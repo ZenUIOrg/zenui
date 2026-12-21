@@ -716,7 +716,7 @@ pub(super) fn prepare_2d_tiles(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_tiled_image_layer(
+pub(super) fn paint_tiled_image_layer(
     target: &mut vello_gpu::Scene,
     image: &BackgroundImageLayer,
     built: &BuiltGradient,

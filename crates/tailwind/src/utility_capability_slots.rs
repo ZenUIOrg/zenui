@@ -125,7 +125,7 @@ pub(crate) fn check_tailwind_internal_prop(
         | "--tw-sepia"
         | "--tw-drop-shadow"
         | "--tw-drop-shadow-size" => {
-            check_tw_filter_slot(property, val, matrix)?;
+            check_tw_filter_slot(property, "filter", val, matrix)?;
             Ok(true)
         }
         "--tw-drop-shadow-color" => {
@@ -134,6 +134,18 @@ pub(crate) fn check_tailwind_internal_prop(
         }
         "--tw-drop-shadow-alpha" => {
             check_tw_slot_as_property(property, "opacity", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-backdrop-blur"
+        | "--tw-backdrop-brightness"
+        | "--tw-backdrop-contrast"
+        | "--tw-backdrop-grayscale"
+        | "--tw-backdrop-hue-rotate"
+        | "--tw-backdrop-invert"
+        | "--tw-backdrop-opacity"
+        | "--tw-backdrop-saturate"
+        | "--tw-backdrop-sepia" => {
+            check_tw_filter_slot(property, "backdrop-filter", val, matrix)?;
             Ok(true)
         }
         "--tw-scroll-snap-strictness" => Err(CapabilityError::new(
@@ -163,71 +175,6 @@ pub(crate) fn check_tailwind_internal_prop(
                 suggestion: None,
             },
         )),
-        "--tw-backdrop-blur"
-        | "--tw-backdrop-brightness"
-        | "--tw-backdrop-contrast"
-        | "--tw-backdrop-grayscale"
-        | "--tw-backdrop-hue-rotate"
-        | "--tw-backdrop-invert"
-        | "--tw-backdrop-opacity"
-        | "--tw-backdrop-saturate"
-        | "--tw-backdrop-sepia" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S09",
-                reason: "`backdrop-filter` requires vello backdrop support scheduled for step S09",
-                suggestion: Some(
-                    "use a translucent `background-color` via `color-mix(in oklab, ...)`",
-                ),
-            },
-        )),
-        "--tw-mask-linear"
-        | "--tw-mask-radial"
-        | "--tw-mask-conic"
-        | "--tw-mask-left"
-        | "--tw-mask-right"
-        | "--tw-mask-bottom"
-        | "--tw-mask-top"
-        | "--tw-mask-linear-position"
-        | "--tw-mask-linear-from-position"
-        | "--tw-mask-linear-to-position"
-        | "--tw-mask-linear-from-color"
-        | "--tw-mask-linear-to-color"
-        | "--tw-mask-radial-from-position"
-        | "--tw-mask-radial-to-position"
-        | "--tw-mask-radial-from-color"
-        | "--tw-mask-radial-to-color"
-        | "--tw-mask-radial-shape"
-        | "--tw-mask-radial-size"
-        | "--tw-mask-radial-position"
-        | "--tw-mask-conic-position"
-        | "--tw-mask-conic-from-position"
-        | "--tw-mask-conic-to-position"
-        | "--tw-mask-conic-from-color"
-        | "--tw-mask-conic-to-color"
-        | "--tw-mask-top-from-position"
-        | "--tw-mask-top-to-position"
-        | "--tw-mask-top-from-color"
-        | "--tw-mask-top-to-color"
-        | "--tw-mask-right-from-position"
-        | "--tw-mask-right-to-position"
-        | "--tw-mask-right-from-color"
-        | "--tw-mask-right-to-color"
-        | "--tw-mask-bottom-from-position"
-        | "--tw-mask-bottom-to-position"
-        | "--tw-mask-bottom-from-color"
-        | "--tw-mask-bottom-to-color"
-        | "--tw-mask-left-from-position"
-        | "--tw-mask-left-to-position"
-        | "--tw-mask-left-from-color"
-        | "--tw-mask-left-to-color" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S09",
-                reason: "CSS masking (`mask-*`) lands in step S09",
-                suggestion: None,
-            },
-        )),
         "--tw-border-spacing-x" | "--tw-border-spacing-y" => Err(CapabilityError::new(
             property.to_owned(),
             CapabilityStatus::Unsupported {
@@ -251,7 +198,7 @@ pub(crate) fn check_tailwind_internal_prop(
                 suggestion: "handle pointer and scroll gestures explicitly in ZenUI",
             },
         )),
-        _ => Ok(false),
+        _ => crate::utility_capability_s09::check_tw_mask_slot(property, val, matrix),
     }
 }
 
@@ -285,10 +232,54 @@ fn tw_slot_target_property(property: &str) -> Option<&'static str> {
         | "--tw-ring-shadow"
         | "--tw-inset-ring-shadow"
         | "--tw-ring-offset-shadow" => Some("box-shadow"),
-        "--tw-blur" => Some("filter-blur"),
-        "--tw-brightness" | "--tw-contrast" | "--tw-grayscale" | "--tw-invert" | "--tw-opacity"
-        | "--tw-saturate" | "--tw-sepia" => Some("opacity"),
-        "--tw-hue-rotate" => Some("rotate"),
+        "--tw-blur" | "--tw-backdrop-blur" => Some("filter-blur"),
+        "--tw-brightness"
+        | "--tw-contrast"
+        | "--tw-grayscale"
+        | "--tw-invert"
+        | "--tw-opacity"
+        | "--tw-saturate"
+        | "--tw-sepia"
+        | "--tw-backdrop-brightness"
+        | "--tw-backdrop-contrast"
+        | "--tw-backdrop-grayscale"
+        | "--tw-backdrop-invert"
+        | "--tw-backdrop-opacity"
+        | "--tw-backdrop-saturate"
+        | "--tw-backdrop-sepia" => Some("opacity"),
+        "--tw-hue-rotate"
+        | "--tw-backdrop-hue-rotate"
+        | "--tw-mask-linear-position"
+        | "--tw-mask-conic-position" => Some("rotate"),
+        "--tw-mask-radial-position" => Some("mask-position"),
+        "--tw-mask-radial-size" => Some("mask-size"),
+        "--tw-mask-conic-from-position" | "--tw-mask-conic-to-position" => Some("mask-conic-stop"),
+        "--tw-mask-linear-from-color"
+        | "--tw-mask-linear-to-color"
+        | "--tw-mask-radial-from-color"
+        | "--tw-mask-radial-to-color"
+        | "--tw-mask-conic-from-color"
+        | "--tw-mask-conic-to-color"
+        | "--tw-mask-top-from-color"
+        | "--tw-mask-top-to-color"
+        | "--tw-mask-right-from-color"
+        | "--tw-mask-right-to-color"
+        | "--tw-mask-bottom-from-color"
+        | "--tw-mask-bottom-to-color"
+        | "--tw-mask-left-from-color"
+        | "--tw-mask-left-to-color" => Some("color"),
+        "--tw-mask-linear-from-position"
+        | "--tw-mask-linear-to-position"
+        | "--tw-mask-radial-from-position"
+        | "--tw-mask-radial-to-position"
+        | "--tw-mask-top-from-position"
+        | "--tw-mask-top-to-position"
+        | "--tw-mask-right-from-position"
+        | "--tw-mask-right-to-position"
+        | "--tw-mask-bottom-from-position"
+        | "--tw-mask-bottom-to-position"
+        | "--tw-mask-left-from-position"
+        | "--tw-mask-left-to-position" => Some("translate"),
         "--tw-drop-shadow" | "--tw-drop-shadow-size" => Some("box-shadow"),
         "--tw-shadow-alpha"
         | "--tw-inset-shadow-alpha"
@@ -426,10 +417,12 @@ fn check_tw_gradient_slot(
     }
 }
 
-/// 校验 S05 `--tw-*` 滤镜组合槽（放行 `blur-none` / `drop-shadow-none` 发出的纯空白清除值，
-/// 其余非空值直接委托 `filter` 能力校验器并递归拦截嵌套 `url()` 与非法 `--tw-drop-shadow-color` 回退）。
+/// 校验 S05/S09 `--tw-*` 滤镜与背景滤镜组合槽（放行 `blur-none` / `backdrop-blur-none` /
+/// `drop-shadow-none` 发出的纯空白清除值，其余非空值直接委托 `filter`/`backdrop-filter`
+/// 能力校验器并递归拦截嵌套 `url()` 与非法 `--tw-drop-shadow-color` 回退）。
 fn check_tw_filter_slot(
     tw_prop: &str,
+    target_prop: &str,
     val: &str,
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
@@ -446,7 +439,7 @@ fn check_tw_filter_slot(
     if trimmed.is_empty() {
         return Ok(());
     }
-    check_tw_slot_as_property(tw_prop, "filter", trimmed, matrix)?;
+    check_tw_slot_as_property(tw_prop, target_prop, trimmed, matrix)?;
     let reject = || {
         CapabilityError::new(
             format!("{tw_prop}: {val}"),
@@ -534,7 +527,7 @@ pub(super) fn check_tw_shadow_color_fallbacks(
 
 /// 穷举遍历 `CssValue` / `CssColor` / `CalcExpr` 全部变体（无通配符兜底），防止嵌套在
 /// `calc()` 或 `color-mix()`/`rgb()`/`hsl()`/`oklch()` 内的 `var()` 回退绕过能力门禁。
-fn walk_css_value_exhaustive<E>(
+pub(crate) fn walk_css_value_exhaustive<E>(
     node: &zenui_css::value::CssValue,
     on_value: &mut impl FnMut(&zenui_css::value::CssValue) -> Result<(), E>,
     on_var: &mut impl FnMut(&str, Option<&str>) -> Result<(), E>,
@@ -682,7 +675,7 @@ fn walk_calc_expr_exhaustive<E>(
     }
 }
 
-fn check_tw_slot_as_property(
+pub(crate) fn check_tw_slot_as_property(
     tw_prop: &str,
     target_prop: &str,
     val: &str,
@@ -708,7 +701,7 @@ fn check_tw_slot_as_property(
         })
 }
 
-fn check_single_axis_tw_value(
+pub(crate) fn check_single_axis_tw_value(
     tw_prop: &str,
     target_prop: &str,
     val: &str,
@@ -981,11 +974,16 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         "transform-origin" | "background-position-x" | "background-position-y" => {
             matches!(data_type, "position" | "length" | "percentage")
         }
-        "background-image" => matches!(data_type, "image" | "url" | "gradient"),
+        "background-image" | "mask-image" => matches!(data_type, "image" | "url" | "gradient"),
         "box-shadow" | "text-shadow" => data_type == "shadow",
         "object-position" => data_type == "position",
-        "background-position" => matches!(data_type, "position" | "percentage"),
-        "background-size" => matches!(data_type, "bg-size" | "length" | "size"),
+        "background-position" | "mask-position" => {
+            matches!(data_type, "position" | "percentage" | "length")
+        }
+        "background-size" | "mask-size" => {
+            matches!(data_type, "bg-size" | "length" | "percentage" | "size")
+        }
+        "mask-conic-stop" => matches!(data_type, "angle" | "percentage" | "length"),
         "font-family" => matches!(data_type, "family-name" | "generic-name"),
         "container-type" | "container-name" => matches!(data_type, "ident" | "custom-ident"),
         "content" => matches!(data_type, "string" | "url" | "image"),

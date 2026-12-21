@@ -8,8 +8,8 @@ use super::animate::{
 };
 use super::clip_path_ir::{ClipBasicShape, ClipPathVal, ClipRoundRadii, ClipShapeRadius};
 use super::computed::{
-    BoxShadowLayer, CustomPropValue, GridTrackBreadth, GridTrackEntry, GridTrackSize,
-    ObjectPositionVal, TextShadowLayer, Transform2dOp,
+    BackgroundSizeLayer, BoxShadowLayer, CustomPropValue, GridTrackBreadth, GridTrackEntry,
+    GridTrackSize, MaskLayers, ObjectPositionVal, TextShadowLayer, Transform2dOp,
 };
 use super::filter_ir::FilterOp;
 use super::types::{ColorRgba, FixedDeg, FixedFactor, FixedPx, LengthPercentage};
@@ -794,6 +794,78 @@ pub(crate) fn interpolate_grid_tracks_cont(
         }
     }
     Some(Some(Arc::from(out)))
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn repeatable_list_len(a: usize, b: usize) -> Option<usize> {
+    let lcm = (a / gcd_usize(a, b)).checked_mul(b)?;
+    (lcm <= 64).then_some(lcm)
+}
+
+/// 按 CSS Values 4 可重复列表规则连续插值 `mask-position` 列表。
+pub(crate) fn interpolate_mask_positions_cont(
+    from: Option<&[ObjectPositionVal]>,
+    to: Option<&[ObjectPositionVal]>,
+    t: f64,
+) -> Option<Option<Arc<[ObjectPositionVal]>>> {
+    let default_slice = [MaskLayers::DEFAULT_POSITION];
+    let a = from.unwrap_or(&default_slice);
+    let b = to.unwrap_or(&default_slice);
+    let len = repeatable_list_len(a.len(), b.len())?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let pa = a[i % a.len()];
+        let pb = b[i % b.len()];
+        let x = interpolate_length_percentage(pa.x, pb.x, t, false)?;
+        let y = interpolate_length_percentage(pa.y, pb.y, t, false)?;
+        out.push(ObjectPositionVal { x, y });
+    }
+    if out.len() == 1 && out[0] == MaskLayers::DEFAULT_POSITION {
+        Some(None)
+    } else {
+        Some(Some(Arc::from(out)))
+    }
+}
+
+/// 按 CSS Values 4 可重复列表规则连续插值 `mask-size` 列表（`cover`/`contain`/`auto` 组合不兼容时返回 `None` 走离散）。
+pub(crate) fn interpolate_mask_sizes_cont(
+    from: Option<&[BackgroundSizeLayer]>,
+    to: Option<&[BackgroundSizeLayer]>,
+    t: f64,
+) -> Option<Option<Arc<[BackgroundSizeLayer]>>> {
+    let default_slice = [BackgroundSizeLayer::default()];
+    let a = from.unwrap_or(&default_slice);
+    let b = to.unwrap_or(&default_slice);
+    let len = repeatable_list_len(a.len(), b.len())?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let sa = a[i % a.len()];
+        let sb = b[i % b.len()];
+        let next = match (sa, sb) {
+            (BackgroundSizeLayer::Explicit(aw, ah), BackgroundSizeLayer::Explicit(bw, bh)) => {
+                BackgroundSizeLayer::Explicit(
+                    interpolate_lp_or_auto(aw, bw, t, true)?,
+                    interpolate_lp_or_auto(ah, bh, t, true)?,
+                )
+            }
+            (x, y) if x == y => x,
+            _ => return None,
+        };
+        out.push(next);
+    }
+    if out.len() == 1 && out[0] == BackgroundSizeLayer::default() {
+        Some(None)
+    } else {
+        Some(Some(Arc::from(out)))
+    }
 }
 
 /// 尝试连续插值已注册 `@property` 的自定义属性计算值文本（支持 `<number>`、`<px>`、`<%>`、`<deg>` 与 `<color>`）。

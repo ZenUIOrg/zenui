@@ -524,18 +524,20 @@ pub(super) fn try_incremental_emit(
         let prev_resolved = prev_el.resolved;
 
         // 穷举校验 `ResolvedStyle` 与 `PaintVisuals` 的全部结构字段：
-        // 任何非纯绘制字段变化立即回退全量发射，避免手工黑名单漏检。
-        let overflow_clips = resolved.effective_overflow_x() != Overflow::Visible
-            || resolved.effective_overflow_y() != Overflow::Visible;
+        // 任何非纯绘制字段变化（含影响 `overflow`/`backdrop-filter`/`mask` 圆角裁剪的圆角变更）立即回退全量发射。
+        let corners_affect_effects = resolved.effective_overflow_x() != Overflow::Visible
+            || resolved.effective_overflow_y() != Overflow::Visible
+            || resolved.has_declared_backdrop_filter()
+            || resolved.has_declared_mask();
         if rec.has_pseudos
             || meta.slide.is_some()
             || meta.cascade_transform != rec.cascade_transform
             || rec.has_scene_decorations
-            || !resolved_structural_equal(resolved, prev_resolved, overflow_clips)
+            || !resolved_structural_equal(resolved, prev_resolved, corners_affect_effects)
             || !paint_visuals_structural_equal(
                 meta.paint_visuals.as_deref(),
                 rec.paint_visuals.as_deref(),
-                overflow_clips,
+                corners_affect_effects,
             )
             || resolve_element_clip_path_opt(rec, resolved, meta.paint_visuals.as_deref())
                 != resolve_element_clip_path_opt(rec, prev_resolved, rec.paint_visuals.as_deref())
@@ -967,7 +969,7 @@ fn expand_container_bounds_for_patched(
 fn has_active_filter_ancestor(pt: &PropertyTrees, mut eid: EffectId) -> bool {
     while eid != EffectId::ROOT {
         let node = pt.effects.get(eid);
-        if node.has_active_filter() {
+        if node.needs_offscreen_slot() {
             return true;
         }
         match node.parent {

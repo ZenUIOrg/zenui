@@ -1267,13 +1267,15 @@ fn check_pe(matrix: CapabilityMatrix, pe_name: &str, label: &str) -> Result<(), 
     }
 }
 
-/// 判断单条遗留供应商前缀声明是否由 Tailwind 静态工具与标准受支持声明成对发射（单源规则，
+/// 判断单条遗留供应商前缀声明是否由 Tailwind 静态/功能工具与标准受支持声明成对发射（单源规则，
 /// 供 `CURRENT` 能力校验与下沉剥离共用）：
 /// - `-webkit-hyphens: <none|manual|auto>` 成对伴随同块同 `!important` 的 `hyphens: <同值>`；
 /// - `-moz-osx-font-smoothing: grayscale|auto` 成对伴随同块同 `!important` 的
-///   `-webkit-font-smoothing: antialiased|auto`。
+///   `-webkit-font-smoothing: antialiased|auto`；
+/// - `-webkit-backdrop-filter: <val>` 成对伴随同块同 `!important` 的 `backdrop-filter: <同值>`。
 ///
-/// 独立出现的 `[-webkit-hyphens:...]` / `[-moz-osx-font-smoothing:...]` 仍由 `CURRENT` 诚实拒绝。
+/// 独立出现的 `[-webkit-hyphens:...]` / `[-moz-osx-font-smoothing:...]` /
+/// `[-webkit-backdrop-filter:...]` 仍由 `CURRENT` 诚实拒绝。
 pub(crate) fn is_paired_legacy_vendor_companion(
     decoded_prop: &str,
     raw_value: &str,
@@ -1294,6 +1296,11 @@ pub(crate) fn is_paired_legacy_vendor_companion(
             _ => return false,
         };
         ("-webkit-font-smoothing", mapped.to_owned())
+    } else if decoded_prop.eq_ignore_ascii_case("-webkit-backdrop-filter") {
+        if val.is_empty() {
+            return false;
+        }
+        ("backdrop-filter", val.to_owned())
     } else {
         return false;
     };

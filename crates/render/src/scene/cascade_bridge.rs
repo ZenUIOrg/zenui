@@ -1106,6 +1106,16 @@ fn overlay_effects_and_misc(
             .and_then(|e| e.filter_ops.as_deref())
             .is_some_and(|ops| !ops.is_empty());
     }
+    if should_apply(out, StandardProperty::BackdropFilter, legacy_winners, &[]) {
+        resolved.has_declared_backdrop_filter = effects
+            .and_then(|e| e.backdrop_filter_ops.as_deref())
+            .is_some_and(|ops| !ops.is_empty());
+    }
+    if should_apply(out, StandardProperty::MaskImage, legacy_winners, &[]) {
+        resolved.has_declared_mask = effects
+            .and_then(|e| e.mask.as_deref())
+            .is_some_and(zenui_style::cascade::MaskLayers::has_active_mask);
+    }
     let mut cascade_transform = None;
     let apply_tr = should_apply(
         out,

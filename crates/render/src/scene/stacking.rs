@@ -686,6 +686,7 @@ impl<'a> DisplayListBuilder<'a> {
                 effect_spans: Arc::new(self.effect_spans),
                 image_item_indices: super::paint_record::empty_u32_arc(),
                 filtered_span_indices: super::paint_record::empty_u32_arc(),
+                backdrop_span_indices: super::paint_record::empty_u32_arc(),
                 effect_to_span: super::paint_record::empty_u32_arc(),
                 spatial_grid: super::paint_record::empty_spatial_grid_arc(),
             },

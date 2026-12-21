@@ -21,7 +21,7 @@ use zenui_style::cascade::BlendModeVal;
 
 use crate::gpu::{RenderError, RenderPalette};
 use crate::layout::geometry::Rect;
-use crate::scene::{Damage, DisplayPayload, EffectId, effective_paint_bounds};
+use crate::scene::{ClipId, Damage, DisplayPayload, EffectId, effective_paint_bounds};
 
 use super::blend::ResolvedFilterSlot;
 use super::clip_stack::ActiveClipStack;
@@ -96,7 +96,7 @@ impl PartialEncodePlan {
             if eff.is_invisible() || span.item_start >= span.item_end {
                 return 0;
             }
-            if eff.has_active_filter() {
+            if eff.needs_offscreen_slot() {
                 return u64::from(
                     resolved_filter_spans.contains(&span_idx)
                         && !pt.clips.get(eff.clip_id).is_empty,
@@ -214,7 +214,7 @@ fn planned_encode_ops_with_damage(
         if eff.is_invisible() || span.item_start >= span.item_end {
             return (0, false);
         }
-        if eff.has_active_filter() {
+        if eff.needs_offscreen_slot() {
             return (
                 u64::from(resolved_filters.contains(&0) && !pt.clips.get(eff.clip_id).is_empty),
                 false,
@@ -243,7 +243,7 @@ fn planned_encode_ops_with_damage(
         if eff.is_invisible() || span.item_start >= span.item_end {
             return 0;
         }
-        if eff.has_active_filter() {
+        if eff.needs_offscreen_slot() {
             return u64::from(
                 resolved_filter_spans.contains(&span_idx) && !pt.clips.get(eff.clip_id).is_empty,
             );
@@ -309,6 +309,32 @@ pub(crate) fn plan_partial_encode(
         return None;
     }
 
+    // 前置条件 2：若物理脏区命中任意活跃 `backdrop-filter` 的输出盒或反向输入采样域，
+    // 保守回退完整帧波次 Render-Graph 路径；严格不相交时允许局部编码直接绕过全部背景滤波。
+    for &span_idx in dl.backdrop_span_indices.iter() {
+        let span = dl.effect_spans[span_idx as usize];
+        let eff = pt.effects.get(span.effect_id);
+        let Some(bf) = eff.backdrop_filter.as_deref() else {
+            continue;
+        };
+        let world = pt
+            .transforms
+            .world_with_offset(eff.transform_id, eff.local_offset);
+        let border_world = world.map_rect(bf.border_rect);
+        let [wl, wt, wr, wb] = bf.world_input_outset;
+        let input_world = Rect::new(
+            border_world.x - wl,
+            border_world.y - wt,
+            border_world.width + wl + wr,
+            border_world.height + wt + wb,
+        );
+        if logical_bounds_intersects_phys_with_aa(span.world_bounds, scale, &physical_rects)
+            || logical_bounds_intersects_phys_with_aa(input_world, scale, &physical_rects)
+        {
+            return None;
+        }
+    }
+
     // 2. 构造带 2px 物理抗锯齿边缘召回余量的逻辑查询矩形（严格覆盖 `floor/ceil ± 1px` 召回上界），经 2D 空间网格召回候选绘制项。
     let inv_scale = 1.0_f64 / f64::from(scale);
     let aa_logical_pad = (2.0 * inv_scale) as f32;
@@ -344,10 +370,10 @@ pub(crate) fn plan_partial_encode(
         included_items.push(item_idx);
     }
 
-    // 4. 收集与物理脏区相交的活跃 CSS `filter` 效果组：
-    //    - 直接命中 `span.world_bounds` 的滤镜组；
-    //    - 任何 `included_items` 的滤镜祖先组（覆盖源盒离屏或被祖先裁剪但 `blur`/`drop-shadow` 渗入视口的场景）；
-    //    - 已激活滤镜组的滤镜祖先闭包与内部嵌套滤镜子组闭包。
+    // 4. 收集与物理脏区相交的活跃离屏槽位效果组（CSS `filter` / `mask` / 嵌套 Backdrop Root）：
+    //    - 直接命中 `span.world_bounds` 的离屏组；
+    //    - 任何 `included_items` 的离屏祖先组（覆盖源盒离屏或被祖先裁剪但 `blur`/`drop-shadow` 渗入视口的场景）；
+    //    - 已激活离屏组的离屏祖先闭包与内部嵌套离屏子组闭包。
     let mut active_filter_spans: HashSet<u32> = HashSet::new();
     for &span_idx in dl.filtered_span_indices.iter() {
         let span = dl.effect_spans[span_idx as usize];
@@ -355,7 +381,7 @@ pub(crate) fn plan_partial_encode(
             continue;
         }
         let eff = pt.effects.get(span.effect_id);
-        if !eff.has_active_filter() || pt.effects.is_effectively_invisible(span.effect_id) {
+        if !eff.needs_offscreen_slot() || pt.effects.is_effectively_invisible(span.effect_id) {
             continue;
         }
         if logical_bounds_intersects_phys_with_aa(span.world_bounds, scale, &physical_rects) {
@@ -370,7 +396,7 @@ pub(crate) fn plan_partial_encode(
                 let span = dl.effect_spans[si as usize];
                 let eff = pt.effects.get(span.effect_id);
                 if span.item_start < span.item_end
-                    && eff.has_active_filter()
+                    && eff.needs_offscreen_slot()
                     && !pt.effects.is_effectively_invisible(span.effect_id)
                 {
                     active_filter_spans.insert(si);
@@ -403,6 +429,14 @@ pub(crate) fn plan_partial_encode(
                 }
                 cur = dl.effect_spans[p as usize].parent_span;
             }
+        }
+        // 若受脏区影响的离屏组包含嵌套 Backdrop Root，回退整帧波次 Render-Graph 执行。
+        if active_filter_spans.iter().any(|&si| {
+            pt.effects
+                .get(dl.effect_spans[si as usize].effect_id)
+                .is_nested_backdrop_root()
+        }) {
+            return None;
         }
     }
 
@@ -466,6 +500,7 @@ pub(crate) fn encode_partial(
     palette: RenderPalette,
     max_filter_dims: (u32, u32),
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -493,6 +528,7 @@ pub(crate) fn encode_partial(
         Affine::IDENTITY,
         None,
         resolved_filters,
+        resolved_backdrops,
         &mut clip_stack,
         target,
         resources,
@@ -509,6 +545,265 @@ pub(crate) fn encode_partial(
     })
 }
 
+/// 按严格区间 `[range_start, range_end)` 编码 Backdrop 作用域 `root_span_idx` 内的单个波次片段。
+///
+/// 不变量：任一需要离屏图层（`needs_gpu_layer()`）的后代 span 要么是嵌套 Backdrop Root
+/// （作为单一离屏槽位整体合成），要么是隔离透传层叠上下文（由 `backdrop_graph` 递归至
+/// 独立持久化隔离表面执行），绝不会在 `encode_span_body_range` 中被波次切点截断成两次
+/// 独立的 `push_layer`；仅无 GPU 图层的普通透传容器才会跨波次区间切分。
+/// `offscreen_root_clip_ignore` 与 `baked_effect_id` 由调用方显式指定（嵌套 Backdrop Root
+/// 忽略自身祖先裁剪并记为已烘焙，而隔离透传层继承外层 Backdrop Root 的裁剪边界）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_span_range(
+    root_span_idx: u32,
+    range_start: u32,
+    range_end: u32,
+    frame: &PaintFrame,
+    child_spans: &[Vec<u32>],
+    scale: f32,
+    palette: RenderPalette,
+    max_filter_dims: (u32, u32),
+    base_transform: Affine,
+    offscreen_slot_clip: Option<KurboRect>,
+    offscreen_root_clip_ignore: Option<ClipId>,
+    baked_effect_id: Option<EffectId>,
+    seed_backdrop_tex: Option<(vello_gpu::TextureId, u32, u32)>,
+    fill_root_bg: Option<[u8; 4]>,
+    resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
+    tile_budget: &mut usize,
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+) -> Result<super::EncodeStats, RenderError> {
+    let dl = &frame.display_list;
+    if dl.effect_spans.is_empty() {
+        return Ok(super::EncodeStats::default());
+    }
+    let scene_w = u32::from(target.width());
+    let scene_h = u32::from(target.height());
+
+    if let Some((tex_id, tw, th)) = seed_backdrop_tex {
+        target.reset_transform();
+        target.reset_paint_transform();
+        target.set_paint(vello_gpu::peniko::ImageBrush {
+            image: vello_gpu::ImageSource::external_texture(
+                tex_id,
+                vello_gpu::TextureRegion::Rect(RectU16::new(0, 0, tw as u16, th as u16)),
+                true,
+            ),
+            sampler: vello_gpu::peniko::ImageSampler {
+                alpha: 1.0,
+                quality: vello_gpu::peniko::ImageQuality::Low,
+                ..Default::default()
+            },
+        });
+        target.fill_rect(&KurboRect::new(0.0, 0.0, f64::from(tw), f64::from(th)));
+    } else if let Some(bg) = fill_root_bg {
+        target.reset_transform();
+        target.set_paint(super::color(bg));
+        target.fill_rect(&KurboRect::new(
+            0.0,
+            0.0,
+            f64::from(scene_w),
+            f64::from(scene_h),
+        ));
+    }
+
+    if range_start >= range_end {
+        target.reset_transform();
+        target.set_fill_rule(Fill::NonZero);
+        return Ok(super::EncodeStats::default());
+    }
+
+    let mut clip_stack = ActiveClipStack::new();
+    if let Some(slot_clip) = offscreen_slot_clip {
+        clip_stack.push_pinned_rect(target, slot_clip);
+    }
+    if let Some(ignore_clip_id) = offscreen_root_clip_ignore {
+        clip_stack.ignore_clip_ancestors(&frame.property_trees.clips, ignore_clip_id);
+    }
+    if let Some(baked_eid) = baked_effect_id {
+        clip_stack.push_baked_effect(baked_eid);
+    }
+
+    let mut glyph_fallbacks = 0_u64;
+    let mut ops_encoded = 0_u64;
+    encode_span_body_range(
+        root_span_idx,
+        range_start,
+        range_end,
+        frame,
+        child_spans,
+        scale,
+        palette,
+        scene_w,
+        scene_h,
+        max_filter_dims,
+        base_transform,
+        offscreen_slot_clip,
+        resolved_filters,
+        resolved_backdrops,
+        &mut clip_stack,
+        target,
+        resources,
+        &mut glyph_fallbacks,
+        &mut ops_encoded,
+        tile_budget,
+    )?;
+
+    clip_stack.clear(target);
+    if let Some(baked_eid) = baked_effect_id {
+        clip_stack.pop_baked_effect(baked_eid);
+    }
+    if offscreen_slot_clip.is_some() {
+        clip_stack.pop_pinned(target);
+    }
+    target.reset_transform();
+    target.set_fill_rule(Fill::NonZero);
+    Ok(super::EncodeStats {
+        glyph_fallbacks,
+        ops_encoded,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_span_body_range(
+    span_idx: u32,
+    range_start: u32,
+    range_end: u32,
+    frame: &PaintFrame,
+    child_spans: &[Vec<u32>],
+    scale: f32,
+    palette: RenderPalette,
+    scene_w: u32,
+    scene_h: u32,
+    max_filter_dims: (u32, u32),
+    base_transform: Affine,
+    offscreen_slot_clip: Option<KurboRect>,
+    resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
+    clip_stack: &mut ActiveClipStack,
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    glyph_fallbacks: &mut u64,
+    ops_encoded: &mut u64,
+    tile_budget: &mut usize,
+) -> Result<(), RenderError> {
+    let dl = &frame.display_list;
+    let span = dl.effect_spans[span_idx as usize];
+    let mut cursor = span.item_start;
+    for &child_idx in &child_spans[span_idx as usize] {
+        let child = dl.effect_spans[child_idx as usize];
+        let gap_s = cursor.max(range_start);
+        let gap_e = child.item_start.min(range_end);
+        if gap_s < gap_e {
+            encode_item_range(
+                gap_s,
+                gap_e,
+                frame,
+                None,
+                scale,
+                palette,
+                scene_w,
+                scene_h,
+                max_filter_dims,
+                base_transform,
+                offscreen_slot_clip,
+                resolved_backdrops,
+                clip_stack,
+                target,
+                resources,
+                glyph_fallbacks,
+                ops_encoded,
+                tile_budget,
+            )?;
+        }
+        if child.item_end > range_start && child.item_start < range_end {
+            if child.item_start >= range_start && child.item_end <= range_end {
+                super::encode_span(
+                    child_idx,
+                    frame,
+                    Some(child_spans),
+                    None,
+                    scale,
+                    palette,
+                    scene_w,
+                    scene_h,
+                    max_filter_dims,
+                    base_transform,
+                    offscreen_slot_clip,
+                    resolved_filters,
+                    resolved_backdrops,
+                    clip_stack,
+                    target,
+                    resources,
+                    glyph_fallbacks,
+                    ops_encoded,
+                    tile_budget,
+                )?;
+            } else {
+                // 非 Backdrop Root 且无需 GPU 图层的透传容器跨越波次边界：按交集区间直接递归发射。
+                // 需要 GPU 图层的隔离透传容器已由 `backdrop_graph` 递归至持久化隔离表面，绝不在此切分。
+                let child_eff = frame.property_trees.effects.get(child.effect_id);
+                if !child_eff.is_invisible() {
+                    debug_assert!(
+                        !child_eff.needs_gpu_layer(),
+                        "needs_gpu_layer span must not straddle a wave boundary in encode_span_body_range"
+                    );
+                    encode_span_body_range(
+                        child_idx,
+                        range_start,
+                        range_end,
+                        frame,
+                        child_spans,
+                        scale,
+                        palette,
+                        scene_w,
+                        scene_h,
+                        max_filter_dims,
+                        base_transform,
+                        offscreen_slot_clip,
+                        resolved_filters,
+                        resolved_backdrops,
+                        clip_stack,
+                        target,
+                        resources,
+                        glyph_fallbacks,
+                        ops_encoded,
+                        tile_budget,
+                    )?;
+                }
+            }
+        }
+        cursor = child.item_end;
+    }
+    let tail_s = cursor.max(range_start);
+    let tail_e = span.item_end.min(range_end);
+    if tail_s < tail_e {
+        encode_item_range(
+            tail_s,
+            tail_e,
+            frame,
+            None,
+            scale,
+            palette,
+            scene_w,
+            scene_h,
+            max_filter_dims,
+            base_transform,
+            offscreen_slot_clip,
+            resolved_backdrops,
+            clip_stack,
+            target,
+            resources,
+            glyph_fallbacks,
+            ops_encoded,
+            tile_budget,
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_item_range(
     start: u32,
@@ -522,6 +817,7 @@ pub(super) fn encode_item_range(
     max_filter_dims: (u32, u32),
     base_transform: Affine,
     offscreen_slot_clip: Option<KurboRect>,
+    resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -543,6 +839,7 @@ pub(super) fn encode_item_range(
                 max_filter_dims,
                 base_transform,
                 offscreen_slot_clip,
+                resolved_backdrops,
                 clip_stack,
                 target,
                 resources,
@@ -563,6 +860,7 @@ pub(super) fn encode_item_range(
                 max_filter_dims,
                 base_transform,
                 offscreen_slot_clip,
+                resolved_backdrops,
                 clip_stack,
                 target,
                 resources,

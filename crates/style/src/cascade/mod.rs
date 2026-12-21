@@ -36,6 +36,7 @@ mod capability_s03;
 mod capability_s04;
 mod capability_s05;
 mod capability_s08;
+mod capability_s09;
 mod capability_values;
 mod capability_values_sizing;
 mod clip_path_ir;
@@ -46,6 +47,7 @@ mod computed_ancestors;
 mod computed_bg;
 mod computed_enums;
 mod computed_extras;
+mod computed_mask;
 mod computed_typed;
 mod decl_validate;
 mod decl_validate_fn;
@@ -115,14 +117,14 @@ pub use computed::{
     GridAutoFlowVal, GridLineNameList, GridLineNames, GridLinePlacement, GridRepeatCount,
     GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry, GridTrackSize,
     GridTracks, HyphensVal, ImageRenderingVal, Inherited, IsolationVal, LayoutStyle,
-    LinearGradientDirection, ListStylePositionVal, NodeProps, ObjectFitVal, ObjectPositionVal,
-    OverflowVal, OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal, PositionVal,
-    RadialExtent, RadialShape, RadialSize, RegisteredProps, ResizeVal, ScrollbarWidthVal,
-    SpacingVal, TabSizeVal, TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal,
-    TextOverflowVal, TextShadowLayer, TextStyle, TextTransformVal, TextWrapModeVal,
-    TextWrapStyleVal, Transform2dOp, TransformBoxVal, TransitionEasing, TransitionPropertyMask,
-    UserSelectVal, VisibilityVal, WebkitBoxOrientVal, WhiteSpaceCollapseVal, WordBreakVal,
-    ZIndexVal, filter_ops_has_active,
+    LinearGradientDirection, ListStylePositionVal, MaskBoxVal, MaskClipVal, MaskCompositeVal,
+    MaskLayers, MaskModeVal, NodeProps, ObjectFitVal, ObjectPositionVal, OverflowVal,
+    OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal, PositionVal, RadialExtent,
+    RadialShape, RadialSize, RegisteredProps, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal,
+    TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal,
+    TextShadowLayer, TextStyle, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, Transform2dOp,
+    TransformBoxVal, TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal,
+    WebkitBoxOrientVal, WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal, filter_ops_has_active,
 };
 pub use deps::{MatchDepRecorder, RelationDeps};
 pub use facts::{
@@ -1471,6 +1473,8 @@ mod s03_paint_ir_tests;
 mod s04_capability_tests;
 #[cfg(test)]
 mod s05_capability_tests;
+#[cfg(test)]
+mod s09_capability_tests;
 #[cfg(test)]
 mod sheet_descendant_tests;
 #[cfg(test)]

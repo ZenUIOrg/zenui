@@ -5,8 +5,12 @@
 //! 颜色来自场景携带的主题派生调色板（[`Scene::palette`]），渲染器不保存
 //! 第二份调色板。
 
+mod backdrop_graph;
+mod backdrop_plan;
 pub(crate) mod filter_graph;
 mod filter_pipeline;
+mod filter_schedule;
+mod mask_pipeline;
 mod persistent;
 
 pub use persistent::PersistentTarget;
@@ -443,6 +447,29 @@ impl GpuRenderer {
 
         let mut glyph_fallbacks = 0_u64;
         let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
+        if filter_graph::frame_has_active_backdrops(frame) {
+            let encoded = backdrop_graph::render_frame_with_backdrops(
+                &self.device,
+                &self.queue,
+                self.config.format,
+                (self.config.width, self.config.height),
+                (max_filter_w, max_filter_h),
+                scene.viewport().scale(),
+                frame,
+                target,
+                Some(&self.depth),
+                encoder,
+                &mut self.renderer,
+                &mut self.resources,
+                &mut self.filter_pipelines,
+                &mut bindings,
+                &mut tile_budget,
+            )?;
+            stats.set_glyph_fallbacks(encoded.glyph_fallbacks);
+            stats.set_ops_encoded(encoded.ops_encoded, false);
+            return Ok(stats);
+        }
+
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
             filter_graph::execute_filter_graph(
                 &self.device,
@@ -467,6 +494,7 @@ impl GpuRenderer {
             HashMap::new()
         };
 
+        let empty_backdrops = HashMap::new();
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
         let encoded = crate::paint::encode(
             frame,
@@ -474,6 +502,7 @@ impl GpuRenderer {
             palette,
             (max_filter_w, max_filter_h),
             &resolved_filters,
+            &empty_backdrops,
             &mut tile_budget,
             &mut vello_scene,
             &mut self.resources,
@@ -605,6 +634,7 @@ impl GpuRenderer {
                 HashMap::new()
             };
 
+            let empty_backdrops = HashMap::new();
             let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
             let encoded = crate::paint::encode_partial(
                 frame,
@@ -613,6 +643,7 @@ impl GpuRenderer {
                 palette,
                 (max_filter_w, max_filter_h),
                 &resolved_filters,
+                &empty_backdrops,
                 &mut tile_budget,
                 &mut vello_scene,
                 &mut self.resources,
@@ -684,6 +715,29 @@ impl GpuRenderer {
             .expect("ensure_compatible initialized view");
 
         // 任一局部编码前置条件未满足：全帧重建写入持久目标。
+        if filter_graph::frame_has_active_backdrops(frame) {
+            let encoded = backdrop_graph::render_frame_with_backdrops(
+                &self.device,
+                &self.queue,
+                self.config.format,
+                (self.config.width, self.config.height),
+                (max_filter_w, max_filter_h),
+                scale,
+                frame,
+                target_view,
+                Some(&self.depth),
+                encoder,
+                &mut self.renderer,
+                &mut self.resources,
+                &mut self.filter_pipelines,
+                &mut bindings,
+                &mut tile_budget,
+            )?;
+            stats.set_glyph_fallbacks(encoded.glyph_fallbacks);
+            stats.set_ops_encoded(encoded.ops_encoded, false);
+            return Ok(stats);
+        }
+
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
             filter_graph::execute_filter_graph(
                 &self.device,
@@ -708,6 +762,7 @@ impl GpuRenderer {
             HashMap::new()
         };
 
+        let empty_backdrops = HashMap::new();
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
         let encoded = crate::paint::encode(
             frame,
@@ -715,6 +770,7 @@ impl GpuRenderer {
             palette,
             (max_filter_w, max_filter_h),
             &resolved_filters,
+            &empty_backdrops,
             &mut tile_budget,
             &mut vello_scene,
             &mut self.resources,

@@ -192,19 +192,24 @@ fn s05_fail_closed_rejects_unsupported_filter_blend_and_keeps_s09_deferred() {
         &[BlendModeVal::Screen, BlendModeVal::Multiply]
     );
 
-    // 确认 S09 延后项（`backdrop-filter` / `-webkit-backdrop-filter` / `mask*`）绝未在 S05 提前解锁。
-    for deferred_decl in [
+    // S09 落地后：标准 `backdrop-filter` / `mask*` 已放行，而遗留 `-webkit-backdrop-filter` 与
+    // SVG `<mask>` 专用的 `mask-type` 保持显式 `Unsupported`。
+    for ok_s09_decl in [
         "backdrop-filter: blur(8px)",
-        "-webkit-backdrop-filter: blur(8px)",
         "mask-image: linear-gradient(black, transparent)",
         "mask: none",
     ] {
+        CapabilityMatrix::CURRENT
+            .check_inline_style_css(ok_s09_decl)
+            .unwrap_or_else(|err| panic!("S09 `{ok_s09_decl}` should pass CURRENT, got {err}"));
+    }
+    for unsupported_s09_decl in ["-webkit-backdrop-filter: blur(8px)", "mask-type: luminance"] {
         let err = CapabilityMatrix::CURRENT
-            .check_inline_style_css(deferred_decl)
-            .expect_err("S09 property must remain rejected under CURRENT");
+            .check_inline_style_css(unsupported_s09_decl)
+            .expect_err("unsupported legacy/SVG S09 property must be rejected under CURRENT");
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step: "S09", .. }),
-            "`{deferred_decl}` must stay Deferred(S09), got {:?}",
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{unsupported_s09_decl}` must be Unsupported, got {:?}",
             err.status
         );
     }

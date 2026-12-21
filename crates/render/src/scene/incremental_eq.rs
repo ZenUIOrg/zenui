@@ -147,6 +147,8 @@ pub(super) fn resolved_structural_equal(
         isolation: a_iso,
         has_declared_transform: a_hdt,
         has_declared_filter: a_hdf,
+        has_declared_backdrop_filter: a_hdbf,
+        has_declared_mask: a_hdm,
         mix_blend_mode: a_mbm,
         direction: a_dir,
         text: a_text,
@@ -188,6 +190,8 @@ pub(super) fn resolved_structural_equal(
         isolation: b_iso,
         has_declared_transform: b_hdt,
         has_declared_filter: b_hdf,
+        has_declared_backdrop_filter: b_hdbf,
+        has_declared_mask: b_hdm,
         mix_blend_mode: b_mbm,
         direction: b_dir,
         text: b_text,
@@ -210,6 +214,8 @@ pub(super) fn resolved_structural_equal(
         && a_iso == b_iso
         && a_hdt == b_hdt
         && a_hdf == b_hdf
+        && a_hdbf == b_hdbf
+        && a_hdm == b_hdm
         && a_mbm == b_mbm
         && a_dir == b_dir
         && text_style_layout_eq(a_text, b_text)
@@ -256,6 +262,8 @@ pub(super) fn paint_visuals_structural_equal(
         transform_box: a_tb,
         clip_path: a_cp,
         filter_ops: a_filters,
+        backdrop_filter_ops: a_backdrop_filters,
+        mask_layers: a_mask_layers,
         placeholder_visual: a_ph,
         selection_visual: a_sel,
     } = a.unwrap_or(default);
@@ -289,6 +297,8 @@ pub(super) fn paint_visuals_structural_equal(
         transform_box: b_tb,
         clip_path: b_cp,
         filter_ops: b_filters,
+        backdrop_filter_ops: b_backdrop_filters,
+        mask_layers: b_mask_layers,
         placeholder_visual: b_ph,
         selection_visual: b_sel,
     } = b.unwrap_or(default);
@@ -305,6 +315,8 @@ pub(super) fn paint_visuals_structural_equal(
         && a_tb == b_tb
         && a_cp == b_cp
         && a_filters == b_filters
+        && a_backdrop_filters == b_backdrop_filters
+        && a_mask_layers == b_mask_layers
         && a_ph == b_ph
         && a_sel == b_sel
 }

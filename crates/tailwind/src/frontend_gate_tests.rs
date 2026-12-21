@@ -97,12 +97,18 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
 
-    // 4. `--tw-*` 内部槽位在直接写入时按目标属性门禁校验（S03/S05/S06 放行，S09 延后，非法值拒绝）。
+    // 4. `--tw-*` 内部槽位在直接写入时按目标属性门禁校验（已支持属性放行，未支持步骤延后，非法值拒绝）。
     for ok_slot in [
         "[--tw-border-style:dashed]",
         "[--tw-outline-style:dashed]",
         "[--tw-blur:blur(4px)]",
         "[--tw-saturate:saturate(50%)]",
+        "[--tw-backdrop-blur:blur(4px)]",
+        "[--tw-mask-linear-position:45deg]",
+        "[--tw-mask-linear-from-position:50%]",
+        "[--tw-mask-linear-stops:black_0%,transparent_100%]",
+        "[--tw-mask-radial-stops:black_0%,transparent_100%]",
+        "[--tw-mask-conic-stops:black_0deg,transparent_180deg]",
         "[--tw-ease:steps(4,end)]",
     ] {
         assert!(
@@ -111,10 +117,8 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
                 .is_some()
         );
     }
-    for (slot_cls, expected_step) in [
-        ("[--tw-backdrop-blur:blur(4px)]", "S09"),
-        ("[--tw-scroll-snap-strictness:mandatory]", "S06"),
-    ] {
+    {
+        let (slot_cls, expected_step) = ("[--tw-scroll-snap-strictness:mandatory]", "S06");
         let err = ds
             .compile_checked(slot_cls, CapabilityMatrix::CURRENT)
             .unwrap_err();
@@ -128,6 +132,10 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-outline-style:solid_solid]",
         "[--tw-duration:bogus]",
         "[--tw-font-weight:bogus]",
+        "[--tw-mask-linear-position:50%]",
+        "[--tw-mask-linear-stops:bogus]",
+        "[--tw-mask-radial-stops:bogus]",
+        "[--tw-mask-conic-stops:bogus]",
     ] {
         assert!(matches!(
             ds.compile_checked(invalid_slot, CapabilityMatrix::CURRENT)
@@ -389,8 +397,13 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         ds.compile_checked("[--tw-backdrop-blur:4px]", CapabilityMatrix::CURRENT)
             .unwrap_err()
             .status,
-        CapabilityStatus::Deferred { step: "S09", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
+    assert!(
+        ds.compile_checked("[--tw-backdrop-blur:blur(4px)]", CapabilityMatrix::CURRENT)
+            .expect("--tw-backdrop-blur filter function should pass CURRENT")
+            .is_some()
+    );
     assert!(
         ds.compile_checked("[--tw-content:'x']", CapabilityMatrix::CURRENT)
             .expect("--tw-content string should pass CURRENT in S03")

@@ -391,7 +391,10 @@ pub(crate) enum CompiledCompoundKind {
         layers: Box<[CompiledImageLayer]>,
         typed_layers: Option<Box<[CompiledTypedBgLayer]>>,
     },
-    ImageList(Box<[CompiledImageLayer]>),
+    MaskImage {
+        layers: Box<[CompiledImageLayer]>,
+        typed_layers: Option<Box<[CompiledTypedBgLayer]>>,
+    },
     SingleImage(Box<CompiledImageLayer>),
     Content {
         items: Box<[CompiledContentItem]>,
@@ -439,13 +442,6 @@ impl CompiledCompoundTemplate {
                 l,
             ))))
         })
-    }
-
-    pub(crate) fn from_image_list(
-        layers: Option<Box<[CompiledImageLayer]>>,
-    ) -> Option<CurrentColorTemplate> {
-        layers
-            .map(|l| CurrentColorTemplate::Compound(Self::new(CompiledCompoundKind::ImageList(l))))
     }
 
     /// 惰性返回规范化后的 CSS 模板串（仅在 CSSOM 查询时构造）。
@@ -562,7 +558,8 @@ impl CompiledCompoundTemplate {
                     parts.join(" ")
                 };
                 let typed =
-                    (prop == P::Filter && all_typed && !ops.is_empty()).then(|| Arc::from(ops));
+                    (matches!(prop, P::Filter | P::BackdropFilter) && all_typed && !ops.is_empty())
+                        .then(|| Arc::from(ops));
                 set_eff_str(style, &txt, "none", |e, x| {
                     if prop == P::Filter {
                         e.filter = x;
@@ -572,6 +569,8 @@ impl CompiledCompoundTemplate {
                 });
                 if prop == P::Filter {
                     set_eff_opt(style, typed, |e, x| e.filter_ops = x);
+                } else if prop == P::BackdropFilter {
+                    set_eff_opt(style, typed, |e, x| e.backdrop_filter_ops = x);
                 }
                 Some((!is_current).then_some(txt))
             }
@@ -605,17 +604,35 @@ impl CompiledCompoundTemplate {
                 style.paint.set_bg_layer(typed, |b, v| b.images = v);
                 Some((!is_current).then_some(txt))
             }
-            CompiledCompoundKind::ImageList(layers) => {
+            CompiledCompoundKind::MaskImage {
+                layers,
+                typed_layers,
+            } => {
                 let mut rendered = Vec::with_capacity(layers.len());
+                let mut evals = Vec::with_capacity(layers.len());
                 for layer in layers {
-                    let (txt, _) = layer.eval(current_color)?;
+                    let (txt, ev) = layer.eval(current_color)?;
                     rendered.push(txt);
+                    evals.push(ev);
                 }
-                let txt = if rendered.len() == 1 && rendered[0] == "none" {
+                let is_single_none = rendered.len() == 1 && rendered[0] == "none";
+                let txt = if is_single_none {
                     "none".to_owned()
                 } else {
                     rendered.join(", ")
                 };
+                let img_text = (!is_single_none).then(|| Arc::from(txt.as_str()));
+                let typed = if let Some(tpls) = typed_layers {
+                    let mut out = Vec::with_capacity(tpls.len());
+                    for (tpl, ev) in tpls.iter().zip(evals.iter()) {
+                        out.push(tpl.rebuild(ev.as_ref())?);
+                    }
+                    Some(Arc::from(out))
+                } else {
+                    None
+                };
+                style.set_mask_layer(img_text, |m, v| m.image_text = v);
+                style.set_mask_layer(typed, |m, v| m.images = v);
                 Some((!is_current).then_some(txt))
             }
             CompiledCompoundKind::SingleImage(layer) => {
@@ -682,7 +699,7 @@ impl CompiledCompoundKind {
                 })
                 .collect::<Vec<_>>()
                 .join(" "),
-            Self::BackgroundImage { layers, .. } | Self::ImageList(layers) => layers
+            Self::BackgroundImage { layers, .. } | Self::MaskImage { layers, .. } => layers
                 .iter()
                 .map(CompiledImageLayer::format_template_css)
                 .collect::<Vec<_>>()
@@ -707,31 +724,33 @@ impl CompiledCompoundKind {
     }
 }
 
-/// 强制配色下保留 `filter`，但同步按最终前景色重算其中依赖 `currentColor` 的 `drop-shadow` 类型化 IR 与文本。
+/// 强制配色下保留 `filter` / `backdrop-filter` / `mask-image`，但同步按最终前景色重算其中
+/// 依赖 `currentColor` 的 `drop-shadow` / 渐变类型化 IR 与文本。
 pub(crate) fn reapply_forced_colors_filter(
     style: &mut ComputedStyle,
     final_fg_eval: EvaluatedColor,
     record_trace: bool,
     traces: &mut std::collections::BTreeMap<String, super::resolve::PropertyTrace>,
 ) {
-    if let Some(super::resolve_current_color::CurrentColorTemplate::Compound(tmpl)) = style
-        .cssom()
-        .and_then(|c| c.current_color_exprs.as_ref())
-        .and_then(|m| m.get(&StandardProperty::Filter))
-        .cloned()
-        && let Some(txt_opt) = tmpl.apply(
-            StandardProperty::Filter,
-            final_fg_eval,
-            style,
-            !record_trace,
-        )
-    {
-        style.clear_text_override(StandardProperty::Filter);
-        if record_trace
-            && let Some(txt) = txt_opt
-            && let Some(tr) = traces.get_mut("filter")
+    for prop in [
+        StandardProperty::Filter,
+        StandardProperty::BackdropFilter,
+        StandardProperty::MaskImage,
+    ] {
+        if let Some(super::resolve_current_color::CurrentColorTemplate::Compound(tmpl)) = style
+            .cssom()
+            .and_then(|c| c.current_color_exprs.as_ref())
+            .and_then(|m| m.get(&prop))
+            .cloned()
+            && let Some(txt_opt) = tmpl.apply(prop, final_fg_eval, style, !record_trace)
         {
-            tr.value = txt;
+            style.clear_text_override(prop);
+            if record_trace
+                && let Some(txt) = txt_opt
+                && let Some(tr) = traces.get_mut(prop.css_name())
+            {
+                tr.value = txt;
+            }
         }
     }
 }

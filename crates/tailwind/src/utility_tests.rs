@@ -716,7 +716,7 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
         )));
     }
 
-    // 5. 全 `backdrop-*` 家族均在 `backdrop-filter` 前紧邻发出 `-webkit-backdrop-filter` 并在 CURRENT 下归 S09。
+    // 5. 全 `backdrop-*` 家族均在 `backdrop-filter` 前紧邻发出 `-webkit-backdrop-filter` 并在 CURRENT 下放行（成对前缀由 lowering 自动裁剪）。
     for bd in [
         "backdrop-filter",
         "backdrop-filter-none",
@@ -757,12 +757,11 @@ fn matches_tailwind_v4_infer_data_type_shadows_backdrop_and_theme_namespaces() {
             std,
             "`{bd}` must emit -webkit-backdrop-filter right before backdrop-filter: {props:?}"
         );
-        assert!(matches!(
+        assert!(
             ds.compile_checked(bd, CapabilityMatrix::CURRENT)
-                .unwrap_err()
-                .status,
-            zenui_style::cascade::CapabilityStatus::Deferred { step: "S09", .. }
-        ));
+                .unwrap_or_else(|e| panic!("`{bd}` must compile under CURRENT: {e}"))
+                .is_some()
+        );
     }
 }
 
@@ -1069,12 +1068,12 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
     }
     assert!(matches!(
         ds.compile_checked(
-            "not-supports-[not(display:flex)]:backdrop-blur-md",
+            "not-supports-[not(display:flex)]:scroll-m-2",
             CapabilityMatrix::CURRENT,
         )
         .unwrap_err()
         .status,
-        zenui_style::cascade::CapabilityStatus::Deferred { step: "S09", .. }
+        zenui_style::cascade::CapabilityStatus::Deferred { step: "S06", .. }
     ));
     for invalid_supports in [
         "supports-[NOT(display:flex)]:p-4",
@@ -1441,12 +1440,12 @@ fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_v
     let _ = starting;
 
     let mut c = ds
-        .compile_candidate("supports-[display:table]:backdrop-blur-sm")
+        .compile_candidate("supports-[display:table]:scroll-m-2")
         .unwrap();
     c.candidate.variants = vec![sup_flex];
     assert!(matches!(
         c.check_capability(cur).unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S09", .. }
+        CapabilityStatus::Deferred { step: "S06", .. }
     ));
     let mut c = ds
         .compile_candidate("supports-[display:flex]:@container")

@@ -653,14 +653,15 @@ pub(crate) fn format_computed_property_typed(
             .as_css_str()
             .to_owned(),
         P::BackfaceVisibility => "visible".to_owned(),
-        P::MaskImage => "none".to_owned(),
-        P::MaskComposite => "add".to_owned(),
-        P::MaskMode => "match-source".to_owned(),
+        P::MaskImage
+        | P::MaskComposite
+        | P::MaskMode
+        | P::MaskSize
+        | P::MaskClip
+        | P::MaskOrigin
+        | P::MaskPosition
+        | P::MaskRepeat => super::computed_mask::format_mask_layer_prop_typed(prop, style),
         P::MaskType => "luminance".to_owned(),
-        P::MaskSize => "auto".to_owned(),
-        P::MaskClip | P::MaskOrigin => "border-box".to_owned(),
-        P::MaskPosition => "0% 0%".to_owned(),
-        P::MaskRepeat => "repeat".to_owned(),
         P::VerticalAlign => "baseline".to_owned(),
         P::WebkitBoxOrient => style.webkit_box_orient.as_css_str().to_owned(),
         P::TransitionBehavior => "normal".to_owned(),

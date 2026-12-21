@@ -214,10 +214,14 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         );
     }
 
-    // 独立遗留供应商前缀（未与标准属性成对）在 CURRENT 中仍闭默认拒绝。
+    // 独立遗留供应商前缀（未与标准属性成对）及 SVG 专用 `mask-type` 在 CURRENT 中闭默认拒绝。
     for bad_vendor in [
         "[-webkit-hyphens:auto]",
         "[-moz-osx-font-smoothing:grayscale]",
+        "[-webkit-backdrop-filter:blur(8px)]",
+        "mask-type-luminance",
+        "mask-[url(https://example.com/a.svg)]",
+        "backdrop-filter-[url(#f)]",
     ] {
         assert!(
             matches!(
@@ -226,16 +230,28 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
                     .status,
                 CapabilityStatus::Unsupported { .. }
             ),
-            "standalone legacy vendor prefix `{bad_vendor}` must remain Unsupported in CURRENT"
+            "standalone legacy vendor prefix or unsupported S09 syntax `{bad_vendor}` must remain Unsupported in CURRENT"
         );
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06 非动效滚动 / S09），在 FULL_CASCADE 中放行。
-    let deferred = [
-        ("scroll-m-2", "S06"),
-        ("backdrop-blur-sm", "S09"),
-        ("[backdrop-filter:blur(8px)]", "S09"),
-    ];
+    // `backdrop-*` 与 `mask-*` 工具族在 CURRENT 中放行。
+    for ok_s09 in [
+        "backdrop-blur-sm",
+        "[backdrop-filter:blur(8px)]",
+        "mask-t-from-50%",
+        "mask-luminance",
+        "mask-intersect",
+    ] {
+        assert!(
+            ds.compile_checked(ok_s09, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("S09 utility `{ok_s09}` rejected: {err}"))
+                .is_some(),
+            "`{ok_s09}` should compile in CURRENT"
+        );
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06 滚动锚点 / S07 will-change），在 FULL_CASCADE 中放行。
+    let deferred = [("scroll-m-2", "S06"), ("[will-change:transform]", "S07")];
     for (cls, expected_step) in deferred {
         let err = ds
             .compile_checked(cls, CapabilityMatrix::CURRENT)

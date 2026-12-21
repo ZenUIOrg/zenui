@@ -555,7 +555,7 @@ fn explicit_keyframes_in_same_sheet_beat_builtin_and_check_rejects_unsupported_k
         name: "bad-kf".to_owned(),
         stops: vec![OwnedLoweredKeyframeStop {
             offsets_bp: vec![0],
-            decls: vec![("backdrop-filter".to_owned(), "blur(4px)".to_owned())],
+            decls: vec![("will-change".to_owned(), "transform".to_owned())],
         }],
     };
     let mut check_sink = LowerSink::Check {
@@ -565,7 +565,7 @@ fn explicit_keyframes_in_same_sheet_beat_builtin_and_check_rejects_unsupported_k
     };
     assert!(
         check_sink.push_keyframes(bad_kf.clone()).is_err(),
-        "LowerSink::Check must reject unsupported `backdrop-filter` inside @keyframes under CURRENT"
+        "LowerSink::Check must reject unsupported `will-change` inside @keyframes under CURRENT"
     );
     let mut bad_build = LowerSink::Build {
         builder: Box::new(LoweredSheetBuilder::new(CapabilityMatrix::CURRENT)),
@@ -577,7 +577,7 @@ fn explicit_keyframes_in_same_sheet_beat_builtin_and_check_rejects_unsupported_k
     };
     assert!(
         bad_build.push_keyframes(bad_kf).is_err(),
-        "LowerSink::Build must reject unsupported `backdrop-filter` inside @keyframes under CURRENT"
+        "LowerSink::Build must reject unsupported `will-change` inside @keyframes under CURRENT"
     );
 }
 

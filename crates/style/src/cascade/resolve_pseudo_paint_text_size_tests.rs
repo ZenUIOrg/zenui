@@ -882,13 +882,12 @@ fn resolve_current_gates_content_targets_and_pseudo_inline_layers() {
     let inline_from_decl = [InlineDecl::from_decl(raw_decl)];
     let inline_full =
         InlineDecl::parse_css(r#"content: "x""#, CapabilityMatrix::FULL_CASCADE).unwrap();
-    let inline_backdrop =
-        InlineDecl::parse_css("backdrop-filter: blur(4px)", CapabilityMatrix::FULL_CASCADE)
-            .unwrap();
+    let inline_deferred =
+        InlineDecl::parse_css("will-change: transform", CapabilityMatrix::FULL_CASCADE).unwrap();
     for inline_slice in [
         &inline_from_decl[..],
         &inline_full[..],
-        &inline_backdrop[..],
+        &inline_deferred[..],
     ] {
         let layers = StyleLayers {
             inline: inline_slice,

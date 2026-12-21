@@ -11,7 +11,7 @@ use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BlendModeVal, BorderRadii,
     BorderStyleVal, BoxShadowLayer, ClipPathVal, ColorRgba, CompiledCurrentColorExpr,
     ComputedStyle, FilterOp, FixedPercent, FixedPx, ImageRenderingVal, LengthPercentage,
-    LengthPercentageOrAuto, ResolveOutput, StandardProperty, TextDecorationLineFlags,
+    LengthPercentageOrAuto, MaskLayers, ResolveOutput, StandardProperty, TextDecorationLineFlags,
     TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer, TransformBoxVal,
 };
 use zenui_style::{BorderStyle, Color, Property, TextDecoration};
@@ -238,6 +238,10 @@ pub(crate) struct PaintVisuals {
     pub(crate) clip_path: Option<Arc<ClipPathVal>>,
     /// 类型化 CSS `filter` 操作链（非空时创建层叠上下文与 `fixed` 包含块；含非恒等项时走 WGSL 滤镜管线）。
     pub(crate) filter_ops: Option<Arc<[FilterOp]>>,
+    /// 类型化 CSS `backdrop-filter` 操作链（非空时创建层叠上下文、Backdrop Root 与 `fixed` 包含块；含非恒等项时走 WGSL 背景滤镜管线）。
+    pub(crate) backdrop_filter_ops: Option<Arc<[FilterOp]>>,
+    /// 类型化 CSS `mask-*` 多图层蒙版规格（含至少一层非 `none` 图层时走 WGSL 蒙版合成管线）。
+    pub(crate) mask_layers: Option<Arc<MaskLayers>>,
     /// `::placeholder` 伪元素在 `<text-input>` 占位态下的文本绘制覆写。
     pub(crate) placeholder_visual: Option<super::pseudo::PlaceholderVisual>,
     /// `::selection` 伪元素在文本选区上的绘制覆写（背景色、前景色、文本阴影与装饰线）。
@@ -276,6 +280,8 @@ impl Default for PaintVisuals {
             transform_box: TransformBoxVal::ViewBox,
             clip_path: None,
             filter_ops: None,
+            backdrop_filter_ops: None,
+            mask_layers: None,
             placeholder_visual: None,
             selection_visual: None,
         }
@@ -317,6 +323,8 @@ impl PaintVisuals {
             )
             && self.clip_path.is_none()
             && self.filter_ops.is_none()
+            && self.backdrop_filter_ops.is_none()
+            && self.mask_layers.is_none()
             && self.placeholder_visual.is_none()
             && self.selection_visual.is_none()
     }
@@ -765,6 +773,24 @@ pub(super) fn overlay_remaining_paint_visuals(
         vis.filter_ops = fx
             .and_then(|e| e.filter_ops.clone())
             .filter(|ops| !ops.is_empty());
+    }
+    if should_apply(out, P::BackdropFilter, legacy_winners, &[]) {
+        vis.backdrop_filter_ops = fx
+            .and_then(|e| e.backdrop_filter_ops.clone())
+            .filter(|ops| !ops.is_empty());
+    }
+    if should_apply(out, P::MaskImage, legacy_winners, &[])
+        || should_apply(out, P::MaskMode, legacy_winners, &[])
+        || should_apply(out, P::MaskComposite, legacy_winners, &[])
+        || should_apply(out, P::MaskOrigin, legacy_winners, &[])
+        || should_apply(out, P::MaskClip, legacy_winners, &[])
+        || should_apply(out, P::MaskRepeat, legacy_winners, &[])
+        || should_apply(out, P::MaskSize, legacy_winners, &[])
+        || should_apply(out, P::MaskPosition, legacy_winners, &[])
+    {
+        vis.mask_layers = fx
+            .and_then(|e| e.mask.clone())
+            .filter(|m| m.has_active_mask());
     }
 }
 

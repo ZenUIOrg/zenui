@@ -269,9 +269,14 @@ pub(crate) fn apply_layer_list_normalization(
     let mask_layers = style
         .computed_text_overrides()
         .and_then(|m| m.get(&P::MaskImage))
-        .map_or(1, |s| count_top_level_layers(s));
-    if mask_layers > 1 || has_text_ov || has_seeds {
+        .map(Arc::as_ref)
+        .or_else(|| style.mask_layers().and_then(|m| m.image_text.as_deref()))
+        .map_or(1, count_top_level_layers);
+    if mask_layers > 1 || has_text_ov || style.mask_layers().is_some() || has_seeds {
         normalize_layer_group(style, &MASK_LAYER_PROPS, mask_layers, traces, record_trace)?;
+    }
+    if style.mask_layers().is_some() {
+        super::computed_mask::normalize_typed_mask_layers(style, mask_layers);
     }
     Ok(())
 }

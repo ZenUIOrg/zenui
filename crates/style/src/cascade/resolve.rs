@@ -1047,14 +1047,23 @@ fn resolve_layers_core(
     if !is_pass2 {
         if !is_current {
             apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
-        } else if style.paint.bg_layers.is_some() {
-            let bg_count = style
-                .paint
-                .bg_layers
-                .as_deref()
-                .and_then(|b| b.images.as_deref())
-                .map_or(1, |imgs| imgs.len().max(1));
-            normalize_typed_bg_layers(&mut style, bg_count);
+        } else {
+            if style.paint.bg_layers.is_some() {
+                let bg_count = style
+                    .paint
+                    .bg_layers
+                    .as_deref()
+                    .and_then(|b| b.images.as_deref())
+                    .map_or(1, |imgs| imgs.len().max(1));
+                normalize_typed_bg_layers(&mut style, bg_count);
+            }
+            if style.mask_layers().is_some() {
+                let mask_count = style
+                    .mask_layers()
+                    .and_then(|m| m.images.as_deref())
+                    .map_or(1, |imgs| imgs.len().max(1));
+                super::computed_mask::normalize_typed_mask_layers(&mut style, mask_count);
+            }
         }
     }
     canonicalize_sparse_blocks(&mut style);

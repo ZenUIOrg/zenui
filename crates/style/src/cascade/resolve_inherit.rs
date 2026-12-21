@@ -1019,12 +1019,28 @@ pub(crate) fn copy_property_from_parent(
                 |e, v| e.filter_ops = v,
             );
         }
-        P::BackdropFilter => copy_eff_opt(
-            style,
-            parent,
-            |e| e.backdrop_filter.clone(),
-            |e, v| e.backdrop_filter = v,
-        ),
+        P::BackdropFilter => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.backdrop_filter.clone(),
+                |e, v| e.backdrop_filter = v,
+            );
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.backdrop_filter_ops.clone(),
+                |e, v| e.backdrop_filter_ops = v,
+            );
+        }
+        P::MaskImage
+        | P::MaskMode
+        | P::MaskComposite
+        | P::MaskOrigin
+        | P::MaskClip
+        | P::MaskRepeat
+        | P::MaskSize
+        | P::MaskPosition => super::computed_mask::inherit_mask_layer_prop(prop, style, parent),
         P::MixBlendMode => {
             let val = parent
                 .effects
@@ -1277,15 +1293,7 @@ pub(crate) fn copy_property_from_parent(
         | P::TransformStyle
         | P::BackfaceVisibility
         | P::BackgroundPosition
-        | P::MaskImage
-        | P::MaskComposite
-        | P::MaskMode
         | P::MaskType
-        | P::MaskSize
-        | P::MaskClip
-        | P::MaskPosition
-        | P::MaskRepeat
-        | P::MaskOrigin
         | P::Padding
         | P::PaddingInline
         | P::PaddingBlock

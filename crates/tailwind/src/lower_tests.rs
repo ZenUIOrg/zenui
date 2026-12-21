@@ -131,7 +131,7 @@ fn checked_lowering_enforces_current_capability_matrix_and_prunes_dead_supports(
 
     let pruned = ds
         .lower_candidates_checked(
-            &["supports-[backdrop-filter:blur(4px)]:p-4"],
+            &["supports-[will-change:transform]:p-4"],
             CapabilityMatrix::CURRENT,
         )
         .expect("dead @supports branch should be pruned cleanly");
@@ -153,9 +153,17 @@ fn checked_lowering_enforces_current_capability_matrix_and_prunes_dead_supports(
         .expect("blur-md should pass CURRENT in S05");
     assert_eq!(blur_ok.sheet.rule_count(), 1);
 
+    let backdrop_ok = ds
+        .lower_candidates_checked(
+            &["backdrop-blur-md", "mask-t-from-50%"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("backdrop-blur-md and mask-t-from-50% must pass CURRENT");
+    assert_eq!(backdrop_ok.sheet.rule_count(), 2);
+
     let err = ds
-        .lower_candidates_checked(&["backdrop-blur-md"], CapabilityMatrix::CURRENT)
-        .expect_err("backdrop-blur-md must be rejected under CURRENT until S09");
+        .lower_candidates_checked(&["scroll-m-2"], CapabilityMatrix::CURRENT)
+        .expect_err("scroll-m-2 must be rejected under CURRENT until S06 scroll-margin");
     assert!(matches!(err, LowerError::Capability(_)));
 }
 

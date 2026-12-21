@@ -11,7 +11,9 @@
 use std::sync::Arc;
 
 use zenui_presentation::NodeId;
-use zenui_style::cascade::{BlendModeVal, FilterOp, filter_ops_has_active};
+use zenui_style::cascade::{
+    BlendModeVal, FilterOp, IsolationVal, MaskLayers, filter_ops_has_active,
+};
 
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::paint::CornerRadii;
@@ -19,7 +21,9 @@ use crate::paint::CornerRadii;
 use super::clip_path::{ResolvedClipPath, rect_contains, rounded_rect_contains};
 use super::intersect_rect;
 use super::motion::PaintMatrix;
+use super::paint_visuals::PaintVisuals;
 use super::pseudo::PaintKey;
+use super::style::ResolvedStyle;
 
 /// [`TransformTree`] 节点句柄（`0` 恒为场景根恒等变换）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -529,6 +533,241 @@ pub(crate) fn map_local_outset_to_world(world: PaintMatrix, outset: [f32; 4]) ->
     [wl.max(0.0), wt.max(0.0), wr.max(0.0), wb.max(0.0)]
 }
 
+/// 按 CSS Filter Effects 2 计算 `backdrop-filter` 反向输入采样在局部坐标系下的保守四向外扩
+/// `[left, top, right, bottom]`（逻辑 px，恒 ≥ 0）。
+///
+/// 对 `drop-shadow(dx, dy, r)`，输出点 `(x, y)` 采样输入点 `(x - dx, y - dy) ± 3r`，
+/// 因此正 `dx` 需要向左侧扩展输入域（与正向输出外扩符号相反）。
+pub(crate) fn compute_backdrop_input_local_outset(ops: &[FilterOp]) -> [f32; 4] {
+    let mut left = 0.0_f32;
+    let mut top = 0.0_f32;
+    let mut right = 0.0_f32;
+    let mut bottom = 0.0_f32;
+    for &op in ops {
+        match op {
+            FilterOp::Blur(px) => {
+                let r = 3.0 * px.to_f32_px().max(0.0);
+                if r.is_finite() && r > 0.0 {
+                    left += r;
+                    top += r;
+                    right += r;
+                    bottom += r;
+                }
+            }
+            FilterOp::DropShadow {
+                offset_x,
+                offset_y,
+                blur_radius,
+                color,
+            } => {
+                if color.alpha() == 0 {
+                    continue;
+                }
+                let dx = offset_x.to_f32_px();
+                let dy = offset_y.to_f32_px();
+                let r = 3.0 * blur_radius.to_f32_px().max(0.0);
+                if dx.is_finite() && dy.is_finite() && r.is_finite() {
+                    left += (dx + r).max(0.0);
+                    right += (-dx + r).max(0.0);
+                    top += (dy + r).max(0.0);
+                    bottom += (-dy + r).max(0.0);
+                }
+            }
+            FilterOp::Brightness(_)
+            | FilterOp::Contrast(_)
+            | FilterOp::Grayscale(_)
+            | FilterOp::HueRotate(_)
+            | FilterOp::Invert(_)
+            | FilterOp::Opacity(_)
+            | FilterOp::Saturate(_)
+            | FilterOp::Sepia(_) => {}
+        }
+    }
+    [left, top, right, bottom]
+}
+
+/// 效果组携带的 CSS `backdrop-filter` 稀疏载荷（仅在可见且声明非空 `backdrop-filter` 时分配）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BackdropEffectData {
+    pub(crate) ops: Arc<[FilterOp]>,
+    pub(crate) border_rect: Rect,
+    pub(crate) corners: CornerRadii,
+    pub(crate) input_outset: [f32; 4],
+    pub(crate) world_input_outset: [f32; 4],
+}
+
+impl BackdropEffectData {
+    pub(crate) fn new(ops: Arc<[FilterOp]>, border_rect: Rect, corners: CornerRadii) -> Self {
+        let input_outset = compute_backdrop_input_local_outset(&ops);
+        Self {
+            ops,
+            border_rect,
+            corners,
+            input_outset,
+            world_input_outset: [0.0; 4],
+        }
+    }
+}
+
+/// 效果组携带的 CSS `mask-*` 稀疏载荷（仅在存在至少一层非 `none` 蒙版图层时分配）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MaskEffectData {
+    pub(crate) layers: Arc<MaskLayers>,
+    pub(crate) border_rect: Rect,
+    pub(crate) border_widths: [f32; 4],
+    pub(crate) padding_widths: [f32; 4],
+    pub(crate) corners: CornerRadii,
+}
+
+/// 供源元素与伪元素共用的 W3C Filter Effects 2 Backdrop Root 与层叠上下文单源判定。
+pub(super) fn classify_element_effect_roles(
+    resolved: ResolvedStyle,
+    own_opacity: f32,
+    has_clip_path: bool,
+    has_declared_transform: bool,
+    is_layer_root: bool,
+    is_positioned: bool,
+    parent_is_flex_or_grid: bool,
+) -> (bool, bool) {
+    let is_backdrop_root = own_opacity < 1.0
+        || has_clip_path
+        || resolved.has_declared_filter()
+        || resolved.has_declared_backdrop_filter()
+        || resolved.has_declared_mask()
+        || resolved.mix_blend_mode() != BlendModeVal::Normal;
+    let creates_stacking_context = is_layer_root
+        || is_backdrop_root
+        || resolved.isolation() == IsolationVal::Isolate
+        || has_declared_transform
+        || (resolved.z_index().is_some() && (is_positioned || parent_is_flex_or_grid))
+        || resolved.container().is_some();
+    (is_backdrop_root, creates_stacking_context)
+}
+
+/// 供源元素与伪元素共用的 `backdrop-filter` / `mask` 稀疏载荷构建。
+pub(super) fn build_backdrop_and_mask_data(
+    local_rect: Rect,
+    layout: &taffy::Layout,
+    resolved: ResolvedStyle,
+    paint_visuals: Option<&PaintVisuals>,
+) -> (Option<Box<BackdropEffectData>>, Option<Box<MaskEffectData>>) {
+    let bf_ops = resolved
+        .is_css_visible()
+        .then(|| {
+            paint_visuals
+                .and_then(|v| v.backdrop_filter_ops.clone())
+                .filter(|ops| !ops.is_empty())
+        })
+        .flatten();
+    let mask_layers = paint_visuals
+        .and_then(|v| v.mask_layers.clone())
+        .filter(|m| m.has_active_mask());
+    if bf_ops.is_none() && mask_layers.is_none() {
+        return (None, None);
+    }
+    let kr = vello_gpu::kurbo::Rect::new(
+        f64::from(local_rect.x),
+        f64::from(local_rect.y),
+        f64::from(local_rect.right()),
+        f64::from(local_rect.bottom()),
+    );
+    let corners = CornerRadii::resolve(resolved, paint_visuals, kr);
+    let backdrop_filter =
+        bf_ops.map(|ops| Box::new(BackdropEffectData::new(ops, local_rect, corners)));
+    let mask = mask_layers.map(|layers| {
+        Box::new(MaskEffectData {
+            layers,
+            border_rect: local_rect,
+            border_widths: [
+                layout.border.top,
+                layout.border.right,
+                layout.border.bottom,
+                layout.border.left,
+            ],
+            padding_widths: [
+                layout.padding.top,
+                layout.padding.right,
+                layout.padding.bottom,
+                layout.padding.left,
+            ],
+            corners,
+        })
+    });
+    (backdrop_filter, mask)
+}
+
+/// 供源元素与伪元素共用的效果组按需创建入口（返回 `(self_effect_id, creates_stacking_context)`）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_element_effect(
+    property_trees: &mut Arc<PropertyTrees>,
+    parent_effect_id: EffectId,
+    group_key: EffectGroupKey,
+    self_tid: TransformId,
+    self_local_offset: Point,
+    parent_clip_id: ClipId,
+    local_rect: Rect,
+    layout: &taffy::Layout,
+    resolved: ResolvedStyle,
+    paint_visuals: Option<&PaintVisuals>,
+    own_clip_path: Option<Arc<ResolvedClipPath>>,
+    has_declared_transform: bool,
+    is_layer_root: bool,
+    is_positioned: bool,
+    parent_is_flex_or_grid: bool,
+) -> (EffectId, bool) {
+    let own_opacity = resolved.opacity().clamp(0.0, 1.0);
+    let (is_backdrop_root, creates_stacking_context) = classify_element_effect_roles(
+        resolved,
+        own_opacity,
+        own_clip_path.is_some(),
+        has_declared_transform,
+        is_layer_root,
+        is_positioned,
+        parent_is_flex_or_grid,
+    );
+    if !creates_stacking_context {
+        return (parent_effect_id, false);
+    }
+    let (backdrop_filter, mask) =
+        build_backdrop_and_mask_data(local_rect, layout, resolved, paint_visuals);
+    let pt = Arc::make_mut(property_trees);
+    let eid = pt.effects.push_spec(
+        &pt.transforms,
+        parent_effect_id,
+        EffectNodeSpec {
+            group_key,
+            transform_id: self_tid,
+            local_offset: self_local_offset,
+            clip_id: parent_clip_id,
+            opacity: own_opacity,
+            clip_path: own_clip_path,
+            mix_blend_mode: resolved.mix_blend_mode(),
+            filter_ops: paint_visuals.and_then(|v| v.filter_ops.clone()),
+            backdrop_filter,
+            mask,
+            isolation: true,
+            is_backdrop_root,
+        },
+    );
+    (eid, true)
+}
+
+/// 推入 [`EffectTree`] 的效果组参数包。
+pub(crate) struct EffectNodeSpec {
+    pub(crate) group_key: EffectGroupKey,
+    pub(crate) transform_id: TransformId,
+    pub(crate) local_offset: Point,
+    pub(crate) clip_id: ClipId,
+    pub(crate) opacity: f32,
+    pub(crate) clip_path: Option<Arc<ResolvedClipPath>>,
+    pub(crate) mix_blend_mode: BlendModeVal,
+    pub(crate) filter_ops: Option<Arc<[FilterOp]>>,
+    pub(crate) backdrop_filter: Option<Box<BackdropEffectData>>,
+    pub(crate) mask: Option<Box<MaskEffectData>>,
+    pub(crate) isolation: bool,
+    pub(crate) is_backdrop_root: bool,
+}
+
 /// 绘制效果组节点（与 CSS 层叠上下文一一对应，保证在展示列表中形成连续非交错区间）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EffectNode {
@@ -547,9 +786,13 @@ pub(crate) struct EffectNode {
     pub(crate) mix_blend_mode: BlendModeVal,
     /// 组级类型化 CSS `filter` 操作链（含非恒等操作时由 WGSL Render-Graph 合成）。
     pub(crate) filter_ops: Option<Arc<[FilterOp]>>,
+    /// 组级类型化 CSS `backdrop-filter` 载荷（含非恒等操作时由 WGSL Render-Graph 采样 Backdrop Root）。
+    pub(crate) backdrop_filter: Option<Box<BackdropEffectData>>,
+    /// 组级类型化 CSS `mask-*` 载荷（存在非 `none` 图层时由 WGSL Render-Graph 合成蒙版）。
+    pub(crate) mask: Option<Box<MaskEffectData>>,
     /// 是否作为 CSS 层叠上下文隔离组（阻止后代 `mix-blend-mode` 穿透本组）。
     pub(crate) isolation: bool,
-    /// CSS Filter Effects 2 Backdrop Root 标记（S09 直接复用）。
+    /// CSS Filter Effects 2 Backdrop Root 标记。
     pub(crate) is_backdrop_root: bool,
     /// 本节点是否直接拥有滤镜绘制项（S03 模糊阴影），供 `finalize` 幂等重算派生位。
     pub(crate) own_has_filter: bool,
@@ -559,6 +802,8 @@ pub(crate) struct EffectNode {
     pub(crate) subtree_has_filter: bool,
     /// 子树内是否存在需要被本组隔离的非 `Normal` 混合模式，由 `finalize` 派生。
     pub(crate) subtree_has_blend: bool,
+    /// 子树内是否存在直属本 Backdrop Root（未被中间 Backdrop Root 阻断）的活跃 `backdrop-filter` 后代，由 `finalize` 派生。
+    pub(crate) subtree_has_backdrop_filter: bool,
     /// 组级滤镜局部坐标四向外扩 `[left, top, right, bottom]`（逻辑 px）。
     pub(crate) filter_outset: [f32; 4],
     /// 组级滤镜经世界变换展开后的四向外扩 `[left, top, right, bottom]`（场景 px）。
@@ -580,6 +825,46 @@ impl EffectNode {
         self.filter_ops
             .as_deref()
             .is_some_and(filter_ops_has_active)
+    }
+
+    /// 该节点是否拥有至少一个非恒等 CSS `backdrop-filter` 操作且边框盒面积为正。
+    pub(crate) fn has_active_backdrop_filter(&self) -> bool {
+        self.backdrop_filter.as_deref().is_some_and(|bf| {
+            bf.border_rect.width > 0.0
+                && bf.border_rect.height > 0.0
+                && filter_ops_has_active(&bf.ops)
+        })
+    }
+
+    /// 该节点是否拥有至少一层非 `none` CSS `mask-image` 图层。
+    pub(crate) fn has_active_mask(&self) -> bool {
+        self.mask
+            .as_deref()
+            .is_some_and(|m| m.layers.has_active_mask())
+    }
+
+    /// 该节点是否为非根 Backdrop Root 且内部存在活跃 `backdrop-filter` 后代（需独立离屏 Backdrop Root 表面）。
+    pub(crate) fn is_nested_backdrop_root(&self) -> bool {
+        self.parent.is_some()
+            && self.is_backdrop_root
+            && self.subtree_has_backdrop_filter
+            && !self.is_invisible()
+    }
+
+    /// 该节点是否为非 Backdrop Root、需独立隔离 GPU 图层（含 `mix-blend-mode` 后代）且
+    /// 子树包含穿透 `backdrop-filter` 的层叠上下文（如 `isolation: isolate`、`transform`、
+    /// `z-index`、`<overlay>`）。
+    pub(crate) fn is_isolated_backdrop_passthrough(&self) -> bool {
+        self.parent.is_some()
+            && !self.is_backdrop_root
+            && self.needs_gpu_layer()
+            && self.subtree_has_backdrop_filter
+            && !self.is_invisible()
+    }
+
+    /// 该节点是否须由统一 WGSL Render-Graph 分配离屏槽位并作为产物纹理合成回父场景。
+    pub(crate) fn needs_offscreen_slot(&self) -> bool {
+        self.has_active_filter() || self.has_active_mask() || self.is_nested_backdrop_root()
     }
 
     /// 是否需要分配 `vello_gpu` 离屏 `Regular` 图层（包裹 `opacity`、`mix-blend-mode`、带滤镜 `clip-path` 或有混合后代的隔离组）。
@@ -623,12 +908,15 @@ impl EffectTree {
                 clip_path: None,
                 mix_blend_mode: BlendModeVal::Normal,
                 filter_ops: None,
+                backdrop_filter: None,
+                mask: None,
                 isolation: false,
                 is_backdrop_root: true,
                 own_has_filter: false,
                 own_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
                 subtree_has_filter: false,
                 subtree_has_blend: false,
+                subtree_has_backdrop_filter: false,
                 filter_outset: [0.0; 4],
                 world_filter_outset: [0.0; 4],
                 subtree_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -637,6 +925,67 @@ impl EffectTree {
         }
     }
 
+    pub(crate) fn push_spec(
+        &mut self,
+        transforms: &TransformTree,
+        parent: EffectId,
+        mut spec: EffectNodeSpec,
+    ) -> EffectId {
+        let p_depth = self.nodes[parent.0 as usize].depth;
+        let opacity = spec.opacity.clamp(0.0, 1.0);
+        let empty_clip = spec.clip_path.as_ref().is_some_and(|cp| cp.is_empty);
+        let filter_outset = spec
+            .filter_ops
+            .as_deref()
+            .map_or([0.0; 4], compute_filter_local_outset);
+        let world_filter_outset = if spec
+            .filter_ops
+            .as_deref()
+            .is_some_and(filter_ops_has_active)
+        {
+            let w = transforms.world_with_offset(spec.transform_id, spec.local_offset);
+            map_local_outset_to_world(w, filter_outset)
+        } else {
+            [0.0; 4]
+        };
+        if let Some(bf) = spec.backdrop_filter.as_deref_mut()
+            && bf.border_rect.width > 0.0
+            && bf.border_rect.height > 0.0
+            && filter_ops_has_active(&bf.ops)
+        {
+            let w = transforms.world_with_offset(spec.transform_id, spec.local_offset);
+            bf.world_input_outset = map_local_outset_to_world(w, bf.input_outset);
+        }
+        let id = EffectId(self.nodes.len() as u32);
+        self.nodes.push(EffectNode {
+            parent: Some(parent),
+            depth: p_depth.saturating_add(1),
+            group_key: spec.group_key,
+            transform_id: spec.transform_id,
+            local_offset: spec.local_offset,
+            clip_id: spec.clip_id,
+            opacity,
+            clip_path: spec.clip_path,
+            mix_blend_mode: spec.mix_blend_mode,
+            filter_ops: spec.filter_ops,
+            backdrop_filter: spec.backdrop_filter,
+            mask: spec.mask,
+            isolation: spec.isolation,
+            is_backdrop_root: spec.is_backdrop_root,
+            own_has_filter: false,
+            own_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+            subtree_has_filter: false,
+            subtree_has_blend: false,
+            subtree_has_backdrop_filter: false,
+            filter_outset,
+            world_filter_outset,
+            subtree_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+            empty_clip,
+        });
+        id
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push(
         &mut self,
@@ -653,42 +1002,24 @@ impl EffectTree {
         isolation: bool,
         is_backdrop_root: bool,
     ) -> EffectId {
-        let p_depth = self.nodes[parent.0 as usize].depth;
-        let opacity = opacity.clamp(0.0, 1.0);
-        let empty_clip = clip_path.as_ref().is_some_and(|cp| cp.is_empty);
-        let filter_outset = filter_ops
-            .as_deref()
-            .map_or([0.0; 4], compute_filter_local_outset);
-        let world_filter_outset = if filter_ops.as_deref().is_some_and(filter_ops_has_active) {
-            let w = transforms.world_with_offset(transform_id, local_offset);
-            map_local_outset_to_world(w, filter_outset)
-        } else {
-            [0.0; 4]
-        };
-        let id = EffectId(self.nodes.len() as u32);
-        self.nodes.push(EffectNode {
-            parent: Some(parent),
-            depth: p_depth.saturating_add(1),
-            group_key,
-            transform_id,
-            local_offset,
-            clip_id,
-            opacity,
-            clip_path,
-            mix_blend_mode,
-            filter_ops,
-            isolation,
-            is_backdrop_root,
-            own_has_filter: false,
-            own_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
-            subtree_has_filter: false,
-            subtree_has_blend: false,
-            filter_outset,
-            world_filter_outset,
-            subtree_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
-            empty_clip,
-        });
-        id
+        self.push_spec(
+            transforms,
+            parent,
+            EffectNodeSpec {
+                group_key,
+                transform_id,
+                local_offset,
+                clip_id,
+                opacity,
+                clip_path,
+                mix_blend_mode,
+                filter_ops,
+                backdrop_filter: None,
+                mask: None,
+                isolation,
+                is_backdrop_root,
+            },
+        )
     }
 
     pub(crate) fn get(&self, id: EffectId) -> &EffectNode {
@@ -716,16 +1047,21 @@ impl EffectTree {
         node.subtree_world_bounds = union_non_empty(node.subtree_world_bounds, rect);
     }
 
-    /// 单遍 O(effects) 自底向上幂等汇总 `subtree_has_filter`、`subtree_has_blend`、`world_filter_outset` 与 `subtree_world_bounds`。
+    /// 单遍 O(effects) 自底向上幂等汇总 `subtree_has_filter`、`subtree_has_blend`、
+    /// `subtree_has_backdrop_filter`、`world_filter_outset`、`world_input_outset` 与 `subtree_world_bounds`。
     ///
     /// - 每次调用前先从 `own_*` 原值重置派生字段，确保退出动画二次调用时结果严格幂等；
     /// - 隔离边界（`isolation == true`）吸收后代的未隔离混合模式，仅将本节点自身的非 `Normal`
-    ///   `mix_blend_mode` 向上传播，避免祖先层叠上下文分配多余隔离图层。
+    ///   `mix_blend_mode` 向上传播，避免祖先层叠上下文分配多余隔离图层；
+    /// - Backdrop Root 边界（`is_backdrop_root == true`）吸收后代的 `backdrop-filter` 依赖，
+    ///   仅将本节点自身的活跃 `backdrop-filter` 向上传播给外层 Backdrop Root。
     pub(crate) fn finalize(&mut self, transforms: &TransformTree) {
         for node in &mut self.nodes {
             let has_own_filter = node.has_active_filter();
+            let has_own_backdrop = node.has_active_backdrop_filter();
             node.subtree_has_filter = node.own_has_filter || has_own_filter;
             node.subtree_has_blend = false;
+            node.subtree_has_backdrop_filter = false;
             node.subtree_world_bounds = node.own_world_bounds;
             node.world_filter_outset = if has_own_filter {
                 let w = transforms.world_with_offset(node.transform_id, node.local_offset);
@@ -733,6 +1069,14 @@ impl EffectTree {
             } else {
                 [0.0; 4]
             };
+            if let Some(bf) = node.backdrop_filter.as_deref_mut() {
+                bf.world_input_outset = if has_own_backdrop {
+                    let w = transforms.world_with_offset(node.transform_id, node.local_offset);
+                    map_local_outset_to_world(w, bf.input_outset)
+                } else {
+                    [0.0; 4]
+                };
+            }
         }
         for idx in (1..self.nodes.len()).rev() {
             let parent = self.nodes[idx].parent;
@@ -744,6 +1088,7 @@ impl EffectTree {
                     *b = Rect::new(b.x - wl, b.y - wt, b.width + wl + wr, b.height + wt + wb);
                 }
             }
+            let invisible = self.nodes[idx].is_invisible();
             let has_filter = self.nodes[idx].subtree_has_filter;
             let self_blends = self.nodes[idx].mix_blend_mode != BlendModeVal::Normal;
             let escapes_blend = if self.nodes[idx].isolation {
@@ -751,11 +1096,20 @@ impl EffectTree {
             } else {
                 self.nodes[idx].subtree_has_blend || self_blends
             };
+            let self_has_backdrop = !invisible && self.nodes[idx].has_active_backdrop_filter();
+            let escapes_backdrop = if invisible {
+                false
+            } else if self.nodes[idx].is_backdrop_root {
+                self_has_backdrop
+            } else {
+                self.nodes[idx].subtree_has_backdrop_filter || self_has_backdrop
+            };
             let bounds = self.nodes[idx].subtree_world_bounds;
             if let Some(pid) = parent {
                 let p = &mut self.nodes[pid.0 as usize];
                 p.subtree_has_filter |= has_filter;
                 p.subtree_has_blend |= escapes_blend;
+                p.subtree_has_backdrop_filter |= escapes_backdrop;
                 if bounds.width > 0.0 && bounds.height > 0.0 {
                     p.subtree_world_bounds = union_non_empty(p.subtree_world_bounds, bounds);
                 }
@@ -972,318 +1326,5 @@ pub(crate) fn union_non_empty(a: Rect, b: Rect) -> Rect {
 }
 
 #[cfg(test)]
-mod tests {
-    use zenui_style::PaintTransform;
-    use zenui_style::cascade::{
-        ClipBasicShape, ClipGeometryBox, ClipPathVal, FixedPercent, FixedPx, LengthPercentage,
-    };
-
-    use super::*;
-    use crate::scene::clip_path::resolve_clip_path;
-
-    #[test]
-    fn clip_tree_tracks_sr_only_overflow_aabb_separately_from_clip_path() {
-        let mut pt = PropertyTrees::new(Viewport::new(800.0, 600.0, 1.0).unwrap());
-        let overflow_clip = pt.clips.push(
-            &pt.transforms,
-            ClipId::ROOT,
-            TransformId::ROOT,
-            Point::new(10.0, 20.0),
-            ClipShape::Rect(Rect::new(0.0, 0.0, 1.0, 1.0)),
-            false,
-            None,
-        );
-        let lp50 = LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0));
-        let sr_cp = Arc::new(resolve_clip_path(
-            &ClipPathVal {
-                reference_box: ClipGeometryBox::BorderBox,
-                shape: Some(ClipBasicShape::Inset {
-                    top: lp50,
-                    right: lp50,
-                    bottom: lp50,
-                    left: lp50,
-                    round: None,
-                }),
-            },
-            Rect::new(0.0, 0.0, 1.0, 1.0),
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-            CornerRadii::ZERO,
-        ));
-        let eff = pt.effects.push(
-            &pt.transforms,
-            EffectId::ROOT,
-            EffectGroupKey::Root,
-            TransformId::ROOT,
-            Point::new(10.0, 20.0),
-            overflow_clip,
-            1.0,
-            Some(Arc::clone(&sr_cp)),
-            BlendModeVal::Normal,
-            None,
-            true,
-            true,
-        );
-        let cp_clip = pt.clips.push(
-            &pt.transforms,
-            overflow_clip,
-            TransformId::ROOT,
-            Point::new(10.0, 20.0),
-            ClipShape::ClipPath(sr_cp),
-            true,
-            Some(eff),
-        );
-
-        let node = pt.clips.get(cp_clip);
-        assert!(node.is_empty);
-        assert_eq!(node.world_aabb.width, 0.0);
-        // `overflow_world_aabb` excludes `clip-path` so UIA keeps `sr-only`'s 1×1 rect!
-        assert_eq!(node.overflow_world_aabb, Rect::new(10.0, 20.0, 1.0, 1.0));
-        assert!(
-            !pt.clips
-                .contains_point(&pt.transforms, cp_clip, Point::new(10.5, 20.5))
-        );
-        assert!(pt.effects.get(eff).is_invisible());
-    }
-
-    #[test]
-    fn rotated_rounded_clip_and_singular_transform_hit_test() {
-        let mut pt = PropertyTrees::new(Viewport::new(400.0, 400.0, 1.0).unwrap());
-        let rot =
-            PaintMatrix::from_transform(PaintTransform::rotate(45.0), Point::new(100.0, 100.0));
-        let t_rot = pt
-            .transforms
-            .push(TransformId::ROOT, None, rot, rot, true, false, false);
-        let clip_rot = pt.clips.push(
-            &pt.transforms,
-            ClipId::ROOT,
-            t_rot,
-            Point::new(50.0, 50.0),
-            ClipShape::RoundedRect {
-                rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-                radii: CornerRadii::uniform(20.0, 20.0),
-            },
-            false,
-            None,
-        );
-        // Center (100, 100) stays inside rotated rounded rect.
-        assert!(
-            pt.clips
-                .contains_point(&pt.transforms, clip_rot, Point::new(100.0, 100.0))
-        );
-        // Far tip of rotated square at (100, 100 - 50*sqrt(2) + 2) ≈ (100, 31) is shaved off by 20px corner radius!
-        assert!(
-            !pt.clips
-                .contains_point(&pt.transforms, clip_rot, Point::new(100.0, 32.0))
-        );
-
-        // Singular `scale(0)` transform returns `None` on inverse map and rejects hit-test.
-        let singular =
-            PaintMatrix::from_transform(PaintTransform::scale(0.0), Point::new(0.0, 0.0));
-        let t_zero = pt.transforms.push(
-            TransformId::ROOT,
-            None,
-            singular,
-            singular,
-            true,
-            false,
-            false,
-        );
-        assert!(pt.transforms.get(t_zero).inv_world.is_none());
-        assert!(
-            pt.transforms
-                .scene_to_local(t_zero, Point::ZERO, Point::new(10.0, 10.0))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn effect_tree_finalize_propagates_filter_and_elides_isolation_without_blend() {
-        let mut pt = PropertyTrees::new(Viewport::new(400.0, 400.0, 1.0).unwrap());
-        let iso = pt.effects.push(
-            &pt.transforms,
-            EffectId::ROOT,
-            EffectGroupKey::Root,
-            TransformId::ROOT,
-            Point::ZERO,
-            ClipId::ROOT,
-            1.0,
-            None,
-            BlendModeVal::Normal,
-            None,
-            true,
-            true,
-        );
-        let lp10 = LengthPercentage::Px(FixedPx::from_px_i32(10));
-        let cp = Arc::new(resolve_clip_path(
-            &ClipPathVal {
-                reference_box: ClipGeometryBox::BorderBox,
-                shape: Some(ClipBasicShape::Inset {
-                    top: lp10,
-                    right: lp10,
-                    bottom: lp10,
-                    left: lp10,
-                    round: None,
-                }),
-            },
-            Rect::new(0.0, 0.0, 100.0, 100.0),
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-            CornerRadii::ZERO,
-        ));
-        let cp_eff = pt.effects.push(
-            &pt.transforms,
-            iso,
-            EffectGroupKey::Root,
-            TransformId::ROOT,
-            Point::ZERO,
-            ClipId::ROOT,
-            1.0,
-            Some(cp),
-            BlendModeVal::Normal,
-            None,
-            true,
-            true,
-        );
-        pt.effects
-            .include_bounds(cp_eff, Rect::new(10.0, 10.0, 80.0, 80.0));
-        pt.effects.finalize(&pt.transforms);
-        // No filter, no blend -> BOTH `isolation` and pure `clip-path` need 0 GPU layers!
-        assert!(!pt.effects.get(iso).needs_gpu_layer());
-        assert!(!pt.effects.get(cp_eff).needs_gpu_layer());
-        assert_eq!(
-            pt.effects.get(iso).subtree_world_bounds,
-            Rect::new(10.0, 10.0, 80.0, 80.0)
-        );
-
-        // Once a child item marks `has_filter`, `cp_eff` promotes to GPU layer so `raw_clips` stay empty for filters!
-        pt.effects.mark_has_filter(cp_eff);
-        pt.effects.finalize(&pt.transforms);
-        assert!(pt.effects.get(cp_eff).needs_gpu_layer());
-        assert!(pt.effects.get(cp_eff).clip_path_baked_by_layer());
-        // `isolation` STILL elides its GPU layer because `subtree_has_blend == false`.
-        assert!(!pt.effects.get(iso).needs_gpu_layer());
-    }
-
-    #[test]
-    fn effect_tree_finalize_is_idempotent_for_active_filters() {
-        let mut pt = PropertyTrees::new(Viewport::new(400.0, 400.0, 1.0).unwrap());
-        let ops: Arc<[FilterOp]> = Arc::from([FilterOp::DropShadow {
-            offset_x: FixedPx::from_px_i32(40),
-            offset_y: FixedPx::from_px_i32(0),
-            blur_radius: FixedPx::from_px_i32(0),
-            color: zenui_style::cascade::ColorRgba::new(0, 255, 0, 255),
-        }]);
-        let f = pt.effects.push(
-            &pt.transforms,
-            EffectId::ROOT,
-            EffectGroupKey::Root,
-            TransformId::ROOT,
-            Point::ZERO,
-            ClipId::ROOT,
-            1.0,
-            None,
-            BlendModeVal::Normal,
-            Some(ops),
-            true,
-            true,
-        );
-        pt.effects
-            .include_bounds(f, Rect::new(10.0, 10.0, 20.0, 20.0));
-        pt.effects.finalize(&pt.transforms);
-        let first = pt.effects.get(f).subtree_world_bounds;
-        assert_eq!(first, Rect::new(10.0, 10.0, 60.0, 20.0));
-        pt.effects.finalize(&pt.transforms);
-        assert_eq!(
-            pt.effects.get(f).subtree_world_bounds,
-            first,
-            "second finalize call must not double-expand world_filter_outset"
-        );
-    }
-
-    #[test]
-    fn propagate_rect_through_effects_respects_pre_vs_post_filter_clip_order() {
-        let mut pt = PropertyTrees::new(Viewport::new(200.0, 200.0, 1.0).unwrap());
-        let ancestor_ovf = pt.clips.push(
-            &pt.transforms,
-            ClipId::ROOT,
-            TransformId::ROOT,
-            Point::ZERO,
-            ClipShape::Rect(Rect::new(50.0, 50.0, 100.0, 100.0)),
-            false,
-            None,
-        );
-        let ops: Arc<[FilterOp]> = Arc::from([FilterOp::DropShadow {
-            offset_x: FixedPx::from_px_i32(40),
-            offset_y: FixedPx::from_px_i32(0),
-            blur_radius: FixedPx::from_px_i32(0),
-            color: zenui_style::cascade::ColorRgba::new(0, 255, 0, 255),
-        }]);
-        let lp0 = LengthPercentage::Px(FixedPx::from_px_i32(0));
-        let lp50 = LengthPercentage::Px(FixedPx::from_px_i32(50));
-        let cp = Arc::new(resolve_clip_path(
-            &ClipPathVal {
-                reference_box: ClipGeometryBox::BorderBox,
-                shape: Some(ClipBasicShape::Inset {
-                    top: lp0,
-                    right: lp0,
-                    bottom: lp0,
-                    left: lp50,
-                    round: None,
-                }),
-            },
-            Rect::new(0.0, 0.0, 150.0, 150.0),
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-            CornerRadii::ZERO,
-        ));
-        let f_eff = pt.effects.push(
-            &pt.transforms,
-            EffectId::ROOT,
-            EffectGroupKey::Root,
-            TransformId::ROOT,
-            Point::ZERO,
-            ancestor_ovf,
-            1.0,
-            Some(Arc::clone(&cp)),
-            BlendModeVal::Normal,
-            Some(ops),
-            true,
-            true,
-        );
-        let self_clip = pt.clips.push(
-            &pt.transforms,
-            ancestor_ovf,
-            TransformId::ROOT,
-            Point::ZERO,
-            ClipShape::ClipPath(cp),
-            true,
-            Some(f_eff),
-        );
-        // Own pre-filter overflow `[10..40]` is strictly disjoint from ancestor_ovf `[50..150]`!
-        let own_ovf = pt.clips.push(
-            &pt.transforms,
-            self_clip,
-            TransformId::ROOT,
-            Point::ZERO,
-            ClipShape::Rect(Rect::new(10.0, 60.0, 30.0, 30.0)),
-            false,
-            None,
-        );
-        // Child inside `[20..40]` casts +40px drop-shadow to `[60..80]` inside both clip-path and ancestor_ovf!
-        let propagated = pt.propagate_rect_through_effects(
-            Rect::new(20.0, 70.0, 20.0, 20.0),
-            own_ovf,
-            f_eff,
-            true,
-            false,
-        );
-        assert_eq!(propagated, Rect::new(50.0, 70.0, 30.0, 20.0));
-        assert!(pt.rect_paint_visible(Rect::new(20.0, 70.0, 20.0, 20.0), own_ovf, f_eff));
-        // Child clipped away by pre-filter `own_ovf` `[10..40]` stays culled even though +40px would reach `[50..150]`.
-        assert!(!pt.rect_paint_visible(Rect::new(0.0, 70.0, 5.0, 20.0), own_ovf, f_eff));
-    }
-}
+#[path = "property_tree_tests.rs"]
+mod tests;

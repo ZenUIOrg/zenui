@@ -1,0 +1,5 @@
+error: class `mask-type` is not supported in S01: `mask-type` is not supported by ZenUI: SVG `<mask>` element `mask-type` is outside ZenUI's 2D CSS mask model (hint: use `mask-mode: alpha` or `mask-mode: luminance` instead)
+ --> tests/compile_fail/class_unsupported_s09.rs:5:21
+  |
+5 |         <view class="mask-type-luminance" />
+  |                     ^^^^^^^^^^^^^^^^^^^^^

@@ -17,8 +17,8 @@ use super::computed::{
 };
 use super::property::StandardProperty;
 pub(crate) use super::resolve_apply_bg::{
-    eval_background_attachment_list, eval_background_image, eval_background_repeat_list,
-    eval_blend_mode_list, eval_font_style, eval_object_position_value, eval_single_image_fn,
+    eval_background_attachment_list, eval_blend_mode_list, eval_font_style,
+    eval_object_position_value, eval_single_image_fn,
 };
 use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_current_color_compound::{

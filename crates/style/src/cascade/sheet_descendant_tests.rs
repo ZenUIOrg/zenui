@@ -322,7 +322,7 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
     static BROKEN_CQ_CACHE: std::sync::OnceLock<CompiledSheet> = std::sync::OnceLock::new();
     static BROKEN_CQ_SCOPE: Sheet = Sheet::scope_css(
         &["broken"],
-        ".broken { backdrop-filter: blur(4px); }",
+        ".broken { will-change: transform; }",
         &BROKEN_CQ_CACHE,
     );
     let mut broken_input = ComposeInput::new();

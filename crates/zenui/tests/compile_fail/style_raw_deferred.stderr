@@ -1,5 +1,5 @@
-error: invalid inline `style`: `backdrop-filter` is not yet supported in this step (planned for S09): `backdrop-filter` requires vello backdrop support scheduled for step S09 (hint: use a translucent `background-color` via `color-mix(in oklab, ...)`)
+error: invalid inline `style`: `will-change` is not yet supported in this step (planned for S07): compositing hints and `all` shorthand land in step S07
  --> tests/compile_fail/style_raw_deferred.rs:5:21
   |
-5 |         <view style="backdrop-filter: blur(4px)" />
-  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+5 |         <view style="will-change: transform" />
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^

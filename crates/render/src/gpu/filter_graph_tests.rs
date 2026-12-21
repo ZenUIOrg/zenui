@@ -17,6 +17,8 @@ fn dummy_task(span_idx: u32, slot_w: u32, slot_h: u32) -> FilterTask {
         offset_sign_y: 1.0,
         quality: ImageQuality::Low,
         ops: Vec::new(),
+        has_mask: false,
+        is_nested_backdrop_root: false,
     }
 }
 
