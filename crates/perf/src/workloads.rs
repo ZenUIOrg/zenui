@@ -1417,6 +1417,7 @@ fn hover_1k() -> PerfResult<Measurement> {
     app.click_label("seed")
         .map_err(|error| fail(error.to_string()))?;
     let mut harness = WindowHarness::new(app, window, true)?;
+    harness.enable_a11y()?;
     let snapshot = harness
         .app
         .presentation_of(harness.window)
@@ -1450,8 +1451,12 @@ fn hover_1k() -> PerfResult<Measurement> {
             ("scene_builds", 1),
             ("layout_nodes_recomputed", 0),
             ("layout_full_rebuilds", 0),
-            // 1,000+ 节点树上在叶子与 5 节点 group 间切换悬停，单 turn 仅重算受影响节点。
+            // 1,000+ 节点树上在叶子与 5 节点 group 间切换悬停，端到端严格 O(K)（ADR-0078）。
             ("styles_resolved", 12),
+            ("nodes_emitted", 12),
+            ("records_compared", 12),
+            ("ops_encoded", 32),
+            ("uia_nodes_built", 0),
             ("damage_elements", 32),
             ("allocations", 4_000),
         ]),

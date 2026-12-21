@@ -224,6 +224,12 @@ pub(super) struct RetainedLayout {
     pub(super) ghost_root_width: Option<f32>,
     /// 非 overlay 退出幽灵卸载前最近 `establishes_fixed_cb` 祖先快照；无此类祖先时为 `None`。
     pub(super) ghost_fixed_cb: Option<GhostFixedCb>,
+    /// 本帧样式刷新脏节点集合（供 O(K) 增量动效与 Tier 1A/1B 增量发射直接消费）。
+    pub(super) last_style_dirty_nodes: Vec<TaffyNodeId>,
+    /// 本帧是否经历了全量构建、全局变更或拓扑 delta（为真时禁止增量动效与增量发射）。
+    pub(super) last_layout_was_full: bool,
+    /// 当前级联树内是否存在任意 Presence 入场/退场节点（为假时跳过全树 Presence 扫描）。
+    pub(super) any_presence_nodes: bool,
 }
 
 /// 快照的 key 索引；保留构建按 key 定位节点与父节点。
@@ -318,6 +324,8 @@ impl RetainedLayout {
         let nodes_recomputed = (builder.meta.len() as u64).saturating_sub(overlay_nodes);
         let styles_resolved = builder.styles_resolved;
         let overlays = std::mem::take(&mut builder.overlays);
+        let any_presence_nodes =
+            super::incremental::snapshot_has_presence(&builder.cascade, snapshot);
         let state = Self {
             snapshot: snapshot.clone(),
             viewport,
@@ -354,6 +362,9 @@ impl RetainedLayout {
             has_active_layout_animation: false,
             ghost_root_width,
             ghost_fixed_cb,
+            last_style_dirty_nodes: Vec::new(),
+            last_layout_was_full: true,
+            any_presence_nodes,
         };
         Ok((state, nodes_recomputed, styles_resolved))
     }
@@ -390,6 +401,8 @@ impl RetainedLayout {
         motion: &Motion,
         shaper: &mut TextShaper,
     ) -> Result<(u64, u64), SceneError> {
+        self.last_style_dirty_nodes.clear();
+        self.last_layout_was_full = false;
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
         let styles_resolved =
             self.refresh_styles(snapshot, viewport, env, paths, motion, &mut invalidated)?;
@@ -473,6 +486,7 @@ impl RetainedLayout {
                 );
             }
             let mut ignored_dirty = BTreeSet::new();
+            self.last_layout_was_full = true;
             self.cascade.sync_interaction_incremental(
                 snapshot,
                 env,
@@ -495,6 +509,7 @@ impl RetainedLayout {
 
         let mut styles_resolved = 0u64;
         if global_changed {
+            self.last_layout_was_full = true;
             let index = SnapshotIndex::new(snapshot);
             let cascade_env = Environment::default();
             for element in snapshot.elements() {
@@ -576,6 +591,9 @@ impl RetainedLayout {
                     &cascade_env,
                     invalidated,
                 )?;
+                if let Some(tnode) = self.element_node(id) {
+                    self.last_style_dirty_nodes.push(tnode);
+                }
                 styles_resolved += 1;
             }
         }
@@ -716,6 +734,8 @@ impl RetainedLayout {
             && !row_bands_changed
         {
             let cascade_env = self.cascade_env_for(snapshot, viewport, env);
+            self.last_style_dirty_nodes.clear();
+            self.last_layout_was_full = false;
             self.size_conditions = has_container_conditions(snapshot);
             let Some(styles_resolved) = self.try_apply_cascade_non_topology(
                 snapshot,
@@ -949,6 +969,10 @@ impl RetainedLayout {
             self.target_layout_dirty = true;
             compute_layout(&mut self.tree, self.root, viewport, shaper)?;
         }
+        self.last_style_dirty_nodes.clear();
+        self.last_layout_was_full = true;
+        self.any_presence_nodes =
+            super::incremental::snapshot_has_presence(&self.cascade, snapshot);
         self.size_conditions = has_container_conditions(snapshot);
         self.record_inputs(snapshot, env, paths);
         Ok(Some((invalidated.len() as u64 + created, styles_resolved)))

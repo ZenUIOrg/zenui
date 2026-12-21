@@ -42,7 +42,8 @@ pub use accessibility::{
 };
 pub use assets::{FontAsset, TextAssetError, TextAssets};
 pub use gpu::{
-    GpuContext, GpuRenderer, HighContrastColors, RenderError, RenderPalette, RenderTargetConfig,
+    GpuContext, GpuRenderer, HighContrastColors, PersistentTarget, RenderError, RenderPalette,
+    RenderTargetConfig,
 };
 pub use icon::{
     BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry,
@@ -53,7 +54,7 @@ pub use image::{
     ImageHandle, ImageInfo, ImageRegistry, MAX_IMAGE_DIMENSION,
 };
 pub use layout::geometry::{Point, Rect, Viewport};
-pub use paint::{PaintCache, PaintStats, Scrollbar};
+pub use paint::{PaintCache, PaintStats, Scrollbar, planned_encode_ops};
 pub use parley::FontData;
 pub use scene::{
     AnchorAlign, AnchorSide, AnchorVisibility, CaretMotion, Damage, Decoration, DecorationKind,

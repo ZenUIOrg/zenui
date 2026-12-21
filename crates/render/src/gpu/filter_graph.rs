@@ -10,7 +10,7 @@
 //! 5. 同深度滤镜子树按货架打包（shelf-pack）合批进单张离屏图集，每深度仅一次 `queue.submit()`，
 //!    彻底规避 `vello_gpu` 字形图集的跨编码器竞态。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vello_gpu::color::AlphaColor;
 use vello_gpu::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
@@ -94,18 +94,12 @@ struct ScheduledPass {
     uniform_offset: u32,
 }
 
-/// 扫描展示列表是否存在至少一个活跃 CSS `filter` 效果组（供快路径短路）。
+/// O(1) 检查展示列表是否存在至少一个活跃 CSS `filter` 效果组（供快路径短路）。
 pub(super) fn frame_has_active_filters(frame: &PaintFrame) -> bool {
-    let dl = &frame.display_list;
-    let effects = &frame.property_trees.effects;
-    dl.effect_spans.iter().any(|span| {
-        span.item_start < span.item_end
-            && effects.get(span.effect_id).has_active_filter()
-            && !effects.is_effectively_invisible(span.effect_id)
-    })
+    !frame.display_list.filtered_span_indices.is_empty()
 }
 
-/// 为当前帧中全部活跃 CSS `filter` 效果组执行自底向上 WGSL Render-Graph 合成。
+/// 为当前帧中全部（或 `allowed_spans` 指定的）活跃 CSS `filter` 效果组执行自底向上 WGSL Render-Graph 合成。
 ///
 /// 返回 `span_idx -> ResolvedFilterSlot` 映射表，并将对应离屏图集纹理写入 `bindings`
 /// 供主场景编码直接采样。
@@ -118,6 +112,7 @@ pub(super) fn execute_filter_graph(
     max_filter_dims: (u32, u32),
     scale: f32,
     frame: &PaintFrame,
+    allowed_spans: Option<&HashSet<u32>>,
     vello: &mut vello_gpu::Renderer,
     resources: &mut vello_gpu::Resources,
     pipelines: &mut Option<FilterPipelines>,
@@ -231,7 +226,7 @@ pub(super) fn execute_filter_graph(
         f32::from(viewport_phys.1) / scale.max(1e-6),
     );
     for (idx, &is_active) in active_flag.iter().enumerate() {
-        if !is_active {
+        if !is_active || allowed_spans.is_some_and(|set| !set.contains(&(idx as u32))) {
             continue;
         }
         if let Some(task) = plan_filter_task(

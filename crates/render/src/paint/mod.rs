@@ -17,6 +17,7 @@ mod gradient_project;
 mod gradient_radial;
 mod gradient_stops;
 mod gradient_subdiv;
+mod partial;
 mod records;
 mod scale;
 mod scrollbar;
@@ -24,6 +25,8 @@ mod shadow;
 mod shape;
 mod text_effects;
 
+pub use partial::planned_encode_ops;
+pub(crate) use partial::{PartialEncodePlan, encode_partial, plan_partial_encode};
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 
@@ -61,6 +64,13 @@ use self::text_effects::{
     paint_text_shadows,
 };
 
+/// 一次主场景编码的字形回退与实际编码条目计数。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EncodeStats {
+    pub(crate) glyph_fallbacks: u64,
+    pub(crate) ops_encoded: u64,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
     frame: &PaintFrame,
@@ -71,10 +81,10 @@ pub(crate) fn encode(
     tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
-) -> Result<u64, RenderError> {
+) -> Result<EncodeStats, RenderError> {
     let dl = &frame.display_list;
     if dl.effect_spans.is_empty() {
-        return Ok(0);
+        return Ok(EncodeStats::default());
     }
     let scene_w = u32::from(target.width());
     let scene_h = u32::from(target.height());
@@ -96,6 +106,7 @@ pub(crate) fn encode(
         ));
     }
     let mut glyph_fallbacks = 0;
+    let mut ops_encoded = 0;
     let mut child_spans: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
     for (idx, span) in dl.effect_spans.iter().enumerate() {
         if let Some(parent) = span.parent_span {
@@ -106,7 +117,8 @@ pub(crate) fn encode(
     encode_span(
         0,
         frame,
-        &child_spans,
+        Some(&child_spans),
+        None,
         scale,
         palette,
         scene_w,
@@ -119,12 +131,16 @@ pub(crate) fn encode(
         target,
         resources,
         &mut glyph_fallbacks,
+        &mut ops_encoded,
         tile_budget,
     )?;
     clip_stack.clear(target);
     target.reset_transform();
     target.set_fill_rule(Fill::NonZero);
-    Ok(glyph_fallbacks)
+    Ok(EncodeStats {
+        glyph_fallbacks,
+        ops_encoded,
+    })
 }
 
 /// 将单个活跃 CSS `filter` 效果组的内部内容光栅化到离屏图集 slot 中（跳过祖先裁剪与本组 `clip-path`/`opacity`/`mix-blend-mode`）。
@@ -165,10 +181,12 @@ pub(crate) fn encode_filtered_span_offscreen(
 
     // 3. 若本组内部存在未隔离的 `mix-blend-mode` 子树，`filter` 建立的层叠上下文已是隔离根，
     //    整张离屏 slot 初始为透明，天然满足 CSS Compositing 1 隔离语义。
+    let mut ops_encoded = 0;
     encode_span_body(
         span_idx,
         frame,
-        child_spans,
+        Some(child_spans),
+        None,
         scale,
         palette,
         scene_w,
@@ -181,6 +199,7 @@ pub(crate) fn encode_filtered_span_offscreen(
         target,
         resources,
         &mut glyph_fallbacks,
+        &mut ops_encoded,
         tile_budget,
     )?;
 
@@ -193,10 +212,11 @@ pub(crate) fn encode_filtered_span_offscreen(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_span(
+pub(super) fn encode_span(
     span_idx: u32,
     frame: &PaintFrame,
-    child_spans: &[Vec<u32>],
+    child_spans: Option<&[Vec<u32>]>,
+    partial: Option<&PartialEncodePlan>,
     scale: f32,
     palette: RenderPalette,
     scene_w: u32,
@@ -209,8 +229,12 @@ fn encode_span(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     glyph_fallbacks: &mut u64,
+    ops_encoded: &mut u64,
     tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
+    if partial.is_some_and(|p| !p.includes_span(span_idx)) {
+        return Ok(());
+    }
     let dl = &frame.display_list;
     let span = dl.effect_spans[span_idx as usize];
     let eff = frame.property_trees.effects.get(span.effect_id);
@@ -222,6 +246,7 @@ fn encode_span(
     if let Some(slot) = resolved_filters.get(&span_idx) {
         let pt = &frame.property_trees;
         if offscreen_slot_clip.is_some() || !pt.clips.get(eff.clip_id).is_empty {
+            *ops_encoded += 1;
             clip_stack.sync_to(
                 target,
                 &pt.clips,
@@ -327,6 +352,7 @@ fn encode_span(
         span_idx,
         frame,
         child_spans,
+        partial,
         scale,
         palette,
         scene_w,
@@ -339,6 +365,7 @@ fn encode_span(
         target,
         resources,
         glyph_fallbacks,
+        ops_encoded,
         tile_budget,
     )?;
 
@@ -356,7 +383,8 @@ fn encode_span(
 fn encode_span_body(
     span_idx: u32,
     frame: &PaintFrame,
-    child_spans: &[Vec<u32>],
+    child_spans: Option<&[Vec<u32>]>,
+    partial: Option<&PartialEncodePlan>,
     scale: f32,
     palette: RenderPalette,
     scene_w: u32,
@@ -369,36 +397,43 @@ fn encode_span_body(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     glyph_fallbacks: &mut u64,
+    ops_encoded: &mut u64,
     tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
     let dl = &frame.display_list;
     let span = dl.effect_spans[span_idx as usize];
+    let children: &[u32] = match (partial, child_spans) {
+        (Some(p), _) => p.child_spans_of(span_idx),
+        (None, Some(cs)) => &cs[span_idx as usize],
+        (None, None) => &[],
+    };
     let mut cursor = span.item_start;
-    for &child_idx in &child_spans[span_idx as usize] {
+    for &child_idx in children {
         let child = dl.effect_spans[child_idx as usize];
-        while cursor < child.item_start {
-            encode_item(
-                &dl.items[cursor as usize],
-                frame,
-                scale,
-                palette,
-                scene_w,
-                scene_h,
-                max_filter_dims,
-                base_transform,
-                offscreen_slot_clip,
-                clip_stack,
-                target,
-                resources,
-                glyph_fallbacks,
-                tile_budget,
-            )?;
-            cursor += 1;
-        }
+        partial::encode_item_range(
+            cursor,
+            child.item_start,
+            frame,
+            partial,
+            scale,
+            palette,
+            scene_w,
+            scene_h,
+            max_filter_dims,
+            base_transform,
+            offscreen_slot_clip,
+            clip_stack,
+            target,
+            resources,
+            glyph_fallbacks,
+            ops_encoded,
+            tile_budget,
+        )?;
         encode_span(
             child_idx,
             frame,
             child_spans,
+            partial,
             scale,
             palette,
             scene_w,
@@ -411,34 +446,34 @@ fn encode_span_body(
             target,
             resources,
             glyph_fallbacks,
+            ops_encoded,
             tile_budget,
         )?;
         cursor = child.item_end;
     }
-    while cursor < span.item_end {
-        encode_item(
-            &dl.items[cursor as usize],
-            frame,
-            scale,
-            palette,
-            scene_w,
-            scene_h,
-            max_filter_dims,
-            base_transform,
-            offscreen_slot_clip,
-            clip_stack,
-            target,
-            resources,
-            glyph_fallbacks,
-            tile_budget,
-        )?;
-        cursor += 1;
-    }
-    Ok(())
+    partial::encode_item_range(
+        cursor,
+        span.item_end,
+        frame,
+        partial,
+        scale,
+        palette,
+        scene_w,
+        scene_h,
+        max_filter_dims,
+        base_transform,
+        offscreen_slot_clip,
+        clip_stack,
+        target,
+        resources,
+        glyph_fallbacks,
+        ops_encoded,
+        tile_budget,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_item(
+pub(super) fn encode_item(
     item: &DisplayItem,
     frame: &PaintFrame,
     scale: f32,

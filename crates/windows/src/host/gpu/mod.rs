@@ -421,7 +421,17 @@ impl Host {
         // 先按已应用记录产出 damage，再决定是否呈现：零 damage 的帧不重建
         // 记录，也不请求重绘。被跳过的帧不推进基线，下一次绘制重试同一份。
         let stats = window.paint.prepare(&scene);
-        if stats.damage().is_empty() && !window.paint_region && self.idle_frame_presentable() {
+        let use_persistent = window
+            .surface_config
+            .usage
+            .contains(wgpu::TextureUsages::COPY_DST);
+        if stats.damage().is_empty()
+            && !window.paint_region
+            && (!use_persistent
+                || (window.persistent_target.is_valid()
+                    && !window.persistent_target.has_uncommitted_dirty()))
+            && self.idle_frame_presentable()
+        {
             // 画面与已应用帧一致；场景仍然提交给输入、无障碍与命中使用。
             let facts_changed = commit_scene(self, window, snapshot, scene);
             window.paint.commit();
@@ -454,11 +464,15 @@ impl Host {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                    // 没有拿到可呈现的帧：保留 damage，下一次绘制重试。
+                    // 没有拿到可呈现的帧：保留 damage 与未提交脏区，下一次绘制重试。
+                    window
+                        .persistent_target
+                        .note_uncommitted(stats.damage(), scene.viewport());
                     window.paint_requested = true;
                     return Ok(false);
                 }
                 wgpu::CurrentSurfaceTexture::Outdated => {
+                    window.persistent_target.invalidate();
                     if reconfigured {
                         return Err(HostError::Surface(String::from(
                             "the surface stayed outdated after reconfiguration",
@@ -470,29 +484,72 @@ impl Host {
                     continue;
                 }
                 wgpu::CurrentSurfaceTexture::Lost => {
+                    window.persistent_target.invalidate();
                     window.paint_requested = true;
                     self.surface_lost()?;
                     return Ok(false);
                 }
                 wgpu::CurrentSurfaceTexture::Validation => {
+                    window.persistent_target.invalidate();
                     window.paint_requested = true;
                     self.validation_status()?;
                     return Ok(false);
                 }
             };
-            let view = frame.texture.create_view(&Default::default());
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            if let Err(error) =
-                self.renderer
-                    .render_prepared(&scene, &mut window.paint, &view, &mut encoder)
-            {
-                if reconfigured {
-                    return Err(HostError::Render(error));
+            let use_persistent = window
+                .surface_config
+                .usage
+                .contains(wgpu::TextureUsages::COPY_DST);
+            let submitted_full_frame = if use_persistent {
+                let render_stats = match self.renderer.render_prepared_persistent(
+                    &scene,
+                    &mut window.paint,
+                    &mut window.persistent_target,
+                    &mut encoder,
+                ) {
+                    Ok(s) => s,
+                    Err(error) => {
+                        window.persistent_target.invalidate();
+                        if reconfigured {
+                            return Err(HostError::Render(error));
+                        }
+                        self.surface_lost()?;
+                        return Ok(false);
+                    }
+                };
+                if let Some(persistent_tex) = window.persistent_target.texture() {
+                    encoder.copy_texture_to_texture(
+                        persistent_tex.as_image_copy(),
+                        frame.texture.as_image_copy(),
+                        wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
                 }
-                self.surface_lost()?;
-                return Ok(false);
-            }
+                Some(!render_stats.partial_encode())
+            } else {
+                let view = frame.texture.create_view(&Default::default());
+                if let Err(error) =
+                    self.renderer
+                        .render_prepared(&scene, &mut window.paint, &view, &mut encoder)
+                {
+                    if reconfigured {
+                        return Err(HostError::Render(error));
+                    }
+                    self.surface_lost()?;
+                    return Ok(false);
+                }
+                None
+            };
             self.queue.submit([encoder.finish()]);
+            if let Some(was_full) = submitted_full_frame {
+                window
+                    .persistent_target
+                    .commit_submitted(scene.build_id(), was_full);
+            }
             self.queue.present(frame);
             #[cfg(test)]
             {
@@ -955,6 +1012,7 @@ impl Host {
         // 客户区回退并计数（ADR-0042 的设备创建/恢复规则）。
         for window in self.windows.values_mut() {
             window.paint.invalidate();
+            window.persistent_target.drop_texture();
             window.paint_region = false;
         }
         self.device_generation = generation;
@@ -1215,6 +1273,7 @@ impl Host {
         // 路径先构建了一次），下一次呈现也按整个客户区回退（ADR-0042）。
         if saw_full_rebuild {
             window.paint.invalidate();
+            window.persistent_target.invalidate();
         }
         Ok(scene)
     }
@@ -1655,6 +1714,9 @@ pub(super) fn surface_configuration(
         })?;
     config.format = wgpu::TextureFormat::Bgra8Unorm;
     config.present_mode = wgpu::PresentMode::Fifo;
+    if capabilities.usages.contains(wgpu::TextureUsages::COPY_DST) {
+        config.usage |= wgpu::TextureUsages::COPY_DST;
+    }
     Ok(config)
 }
 

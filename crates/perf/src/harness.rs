@@ -188,8 +188,10 @@ pub struct WindowHarness {
     /// 模拟呈现的保留绘制记录；场景构建后准备并立即提交，计数随 turn 返回。
     paint: PaintCache,
     scene_enabled: bool,
+    a11y_enabled: bool,
     last_revision: u64,
     last_scene_revision: u64,
+    last_a11y_generation: u64,
 }
 
 /// 与宿主一致的外观主题；高对比度不进入性能负载。
@@ -210,6 +212,8 @@ struct SceneSample {
     elements: usize,
     layout: LayoutStats,
     paint: PaintStats,
+    ops_encoded: u64,
+    uia_nodes_built: u64,
 }
 
 impl WindowHarness {
@@ -230,13 +234,47 @@ impl WindowHarness {
             cache: SceneCache::new(),
             paint: PaintCache::new(),
             scene_enabled,
+            a11y_enabled: false,
             last_revision,
             last_scene_revision: 0,
+            last_a11y_generation: 0,
         };
         if scene_enabled {
             harness.build_scene(&update)?;
         }
         Ok(harness)
+    }
+
+    /// 启用与真实宿主一致的无障碍投影跳过门禁测量，并完成首帧无障碍基线初始化。
+    pub fn enable_a11y(&mut self) -> PerfResult<()> {
+        self.a11y_enabled = true;
+        if self.scene_enabled {
+            let snapshot = self
+                .app
+                .presentation_of(self.window)
+                .map_err(|error| fail(error.to_string()))?;
+            let env = env_of(&self.env, &snapshot);
+            let scene =
+                Scene::build_cached(&snapshot, self.viewport, &env, &self.paths, &mut self.cache)
+                    .map_err(|error| fail(error.to_string()))?;
+            let _ = self.paint.prepare(&scene);
+            self.paint.commit();
+            let _ = self.sync_a11y(&snapshot, &scene);
+        }
+        Ok(())
+    }
+
+    fn sync_a11y(&mut self, snapshot: &PresentationSnapshot, scene: &Scene) -> u64 {
+        if !self.a11y_enabled {
+            return 0;
+        }
+        let generation = scene.a11y_generation();
+        if generation != 0 && generation == self.last_a11y_generation {
+            return 0;
+        }
+        let tree = zenui_render::accessibility::build(snapshot, scene, "perf", true);
+        self.last_a11y_generation = generation;
+        tree.node_count() as u64
     }
 
     /// 当前窗口 snapshot 中对 `label` 的节点身份。
@@ -309,12 +347,17 @@ impl WindowHarness {
         )
         .map_err(|error| fail(error.to_string()))?;
         let paint = self.paint.prepare(&scene);
+        let (ops_encoded, _) =
+            zenui_render::planned_encode_ops(&scene, &self.paint, self.viewport.scale());
         self.paint.commit();
+        let uia_nodes_built = self.sync_a11y(update.snapshot(), &scene);
         self.last_scene_revision = update.snapshot().revision();
         Ok(SceneSample {
             elements: scene.elements().len(),
             layout: scene.layout_stats(),
             paint,
+            ops_encoded,
+            uia_nodes_built,
         })
     }
 
@@ -338,11 +381,15 @@ impl WindowHarness {
         let mut scene_elements = 0;
         let mut layout_stats = LayoutStats::default();
         let mut paint_stats = PaintStats::default();
+        let mut ops_encoded = 0;
+        let mut uia_nodes_built = 0;
         if self.scene_enabled && update.snapshot().revision() != self.last_scene_revision {
             let sample = self.build_scene(&update)?;
             scene_elements = sample.elements;
             layout_stats = sample.layout;
             paint_stats = sample.paint;
+            ops_encoded = sample.ops_encoded;
+            uia_nodes_built = sample.uia_nodes_built;
         }
 
         let elapsed = started.elapsed();
@@ -406,6 +453,14 @@ impl WindowHarness {
             "styles_resolved",
             layout_stats.styles_resolved(),
         );
+        put(&mut counters, "nodes_emitted", layout_stats.nodes_emitted());
+        put(
+            &mut counters,
+            "records_compared",
+            paint_stats.records_compared(),
+        );
+        put(&mut counters, "ops_encoded", ops_encoded);
+        put(&mut counters, "uia_nodes_built", uia_nodes_built);
         put(
             &mut counters,
             "paint_elements_rebuilt",
@@ -437,7 +492,10 @@ impl WindowHarness {
                 .map_err(|error| fail(error.to_string()))?;
         let layout_stats = scene.layout_stats();
         let paint_stats = self.paint.prepare(&scene);
+        let (ops_encoded, _) =
+            zenui_render::planned_encode_ops(&scene, &self.paint, self.viewport.scale());
         self.paint.commit();
+        let uia_nodes_built = self.sync_a11y(&snapshot, &scene);
         let elapsed = started.elapsed();
         let mut counters = Counters::new();
         put(&mut counters, "scene_builds", 1);
@@ -461,6 +519,14 @@ impl WindowHarness {
             "styles_resolved",
             layout_stats.styles_resolved(),
         );
+        put(&mut counters, "nodes_emitted", layout_stats.nodes_emitted());
+        put(
+            &mut counters,
+            "records_compared",
+            paint_stats.records_compared(),
+        );
+        put(&mut counters, "ops_encoded", ops_encoded);
+        put(&mut counters, "uia_nodes_built", uia_nodes_built);
         put(
             &mut counters,
             "paint_elements_rebuilt",

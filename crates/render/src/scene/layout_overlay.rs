@@ -286,7 +286,7 @@ impl Emitter<'_> {
                     let tid = if enter.matrix.is_identity() {
                         TransformId::ROOT
                     } else {
-                        scene.property_trees.transforms.push(
+                        Arc::make_mut(&mut scene.property_trees).transforms.push(
                             TransformId::ROOT,
                             Some(unit.id),
                             enter.matrix,
@@ -332,8 +332,7 @@ impl Emitter<'_> {
                 }
                 collected.overlay_roots.push(root_idx);
             }
-            if let Some(element) = scene
-                .elements
+            if let Some(element) = Arc::make_mut(&mut scene.elements)
                 .iter_mut()
                 .find(|element| element.id() == unit.id)
             {
@@ -709,6 +708,76 @@ impl Emitter<'_> {
     }
 }
 
+/// 全量发射后阶段：组装展示列表、建 `node_index`、嫁接 Presence/旧式退出幽灵、建空间索引并发射行带。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_full_emit(
+    scene: &mut Scene,
+    collected: &CollectedTree,
+    hidden_overlay_nodes: std::collections::HashSet<NodeId>,
+    overlay_nodes: u64,
+    layout: &mut RetainedLayout,
+    motion: &mut Motion,
+    pre_summary: super::motion_pass::PreLayoutMotionSummary,
+    snapshot: &PresentationSnapshot,
+    viewport: Viewport,
+    env: &SceneEnv,
+    shaper: &mut TextShaper,
+    palette: crate::gpu::RenderPalette,
+) -> Result<Vec<Option<u32>>, SceneError> {
+    let (display_list, old_to_new) = assemble_display_list(
+        collected,
+        Arc::make_mut(&mut scene.property_trees),
+        Arc::make_mut(&mut scene.elements),
+        Arc::make_mut(&mut scene.visible),
+    );
+    scene.display_list = display_list;
+    scene.live_display_item_count = scene.display_list.items.len();
+    {
+        let idx_map = Arc::make_mut(&mut scene.node_index);
+        idx_map.clear();
+        idx_map.reserve(scene.elements.len());
+        for (idx, el) in scene.elements.iter().enumerate() {
+            idx_map.insert(el.id(), idx as u32);
+        }
+    }
+    scene.hidden_overlay_nodes = if hidden_overlay_nodes.is_empty() {
+        super::paint_record::empty_hidden_nodes_arc()
+    } else {
+        Arc::new(hidden_overlay_nodes)
+    };
+    let nodes_emitted = (scene.elements.len() + scene.pseudo_elements.len()) as u64;
+    scene.layout_stats = scene
+        .layout_stats
+        .with_overlay_nodes(overlay_nodes)
+        .with_nodes_emitted(nodes_emitted);
+    if layout.any_presence_nodes || !motion.presence_is_empty() {
+        motion.presence.retain_live_records(scene, layout, snapshot);
+    }
+    motion.retain(scene, layout);
+    let now_ms = motion.ticker().now_millis() as f64;
+    let (presence_exiting, presence_deadline_ms) =
+        if layout.any_presence_nodes || !motion.presence_is_empty() {
+            motion.presence.render_and_graft_ghosts(
+                scene,
+                &mut motion.engine,
+                now_ms,
+                env,
+                viewport,
+                shaper,
+                palette,
+            )?
+        } else {
+            (Vec::new(), None)
+        };
+    motion.append_exits(scene);
+    scene
+        .display_list
+        .rebuild_derived_indices(viewport, &scene.property_trees);
+    motion.finish(scene, pre_summary, presence_exiting, presence_deadline_ms);
+    emit_row_bands(layout, snapshot, scene)?;
+    Ok(old_to_new)
+}
+
 /// 发射快照声明的窗口化行带视口信息。
 pub(super) fn emit_row_bands(
     layout: &RetainedLayout,
@@ -736,7 +805,7 @@ pub(super) fn emit_row_bands(
         let element = &scene.elements[index];
         let viewport = band_viewport(scene, &element_index, element);
         let content_top = element.content_rect().y;
-        scene.row_bands.push(SceneRowBand {
+        Arc::make_mut(&mut scene.row_bands).push(SceneRowBand {
             key: band.key(),
             container: viewport.container,
             top: content_top,
@@ -834,24 +903,27 @@ pub(super) fn emit_ghost_scene(
         content_extent: viewport_rect,
         scroll_offset: 0,
         max_scroll_offset: 0,
-        scroll_containers: Vec::new(),
-        scrollbars: Vec::new(),
-        elements: Vec::new(),
-        pseudo_elements: Vec::new(),
-        visible: Vec::new(),
-        property_trees: PropertyTrees::new(viewport),
+        scroll_containers: Arc::new(Vec::new()),
+        scrollbars: Arc::new(Vec::new()),
+        elements: Arc::new(Vec::new()),
+        node_index: Arc::new(HashMap::new()),
+        pseudo_elements: Arc::new(Vec::new()),
+        visible: Arc::new(Vec::new()),
+        property_trees: Arc::new(PropertyTrees::new(viewport)),
         display_list: DisplayList::default(),
         live_display_item_count: 0,
-        row_bands: Vec::new(),
-        decorations: Vec::new(),
+        row_bands: Arc::new(Vec::new()),
+        decorations: Arc::new(Vec::new()),
         caret_visible: false,
         layout_stats: LayoutStats::default(),
+        a11y_generation: 0,
+        patch_manifest: None,
         animating: false,
         frame_delay: None,
         exiting_overlay_roots: Vec::new(),
         entered_overlay_roots: Vec::new(),
         exited_overlay_roots: Vec::new(),
-        hidden_overlay_nodes: std::collections::HashSet::new(),
+        hidden_overlay_nodes: Arc::new(std::collections::HashSet::new()),
     };
     let mut collected = CollectedTree::default();
     let emit_root = overlay_root.unwrap_or(layout.root);
@@ -870,7 +942,7 @@ pub(super) fn emit_ghost_scene(
         Some(cb) if overlay_root.is_none() => match cb.transform.pure_translation() {
             Some(offset) => (TransformId::ROOT, offset),
             None => {
-                let tid = scene.property_trees.transforms.push(
+                let tid = Arc::make_mut(&mut scene.property_trees).transforms.push(
                     TransformId::ROOT,
                     None,
                     cb.transform,
@@ -1034,6 +1106,7 @@ pub(super) fn emit_ghost_scene(
         origins: HashMap::new(),
         cb_frames: HashMap::new(),
         active_clip_paths: Vec::new(),
+        emit_records: HashMap::new(),
         stacking,
     };
     if let (Some(ov_node), Some(ov_state)) = (overlay_root, overlay_state) {
@@ -1139,13 +1212,25 @@ pub(super) fn emit_ghost_scene(
             SceneLayer::Content,
         )?;
     }
-    scene.display_list = assemble_display_list(
+    let (display_list, _) = assemble_display_list(
         &collected,
-        &mut scene.property_trees,
-        &mut scene.elements,
-        &mut scene.visible,
+        Arc::make_mut(&mut scene.property_trees),
+        Arc::make_mut(&mut scene.elements),
+        Arc::make_mut(&mut scene.visible),
     );
+    scene.display_list = display_list;
     scene.live_display_item_count = scene.display_list.items.len();
+    {
+        let idx_map = Arc::make_mut(&mut scene.node_index);
+        idx_map.clear();
+        idx_map.reserve(scene.elements.len());
+        for (idx, el) in scene.elements.iter().enumerate() {
+            idx_map.insert(el.id(), idx as u32);
+        }
+    }
+    scene
+        .display_list
+        .rebuild_derived_indices(viewport, &scene.property_trees);
     let _ = ScrollOffset::ZERO;
     Ok(scene)
 }

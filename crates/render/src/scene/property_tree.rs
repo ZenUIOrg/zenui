@@ -763,6 +763,11 @@ impl EffectTree {
         }
     }
 
+    /// 增量更新既有效果节点的组不透明度（仅用于 Tier 1B 在 `(0, 1)` 开区间内连续更新）。
+    pub(crate) fn set_opacity(&mut self, id: EffectId, opacity: f32) {
+        self.nodes[id.0 as usize].opacity = opacity.clamp(0.0, 1.0);
+    }
+
     /// 判断 `id` 或其任一祖先效果节点是否不可见（`opacity <= 0` 或空 `clip-path`）。
     pub(crate) fn is_effectively_invisible(&self, mut id: EffectId) -> bool {
         loop {

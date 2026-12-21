@@ -530,7 +530,7 @@ impl CollectedTree {
 
 struct DisplayListBuilder<'a> {
     pt: &'a mut PropertyTrees,
-    items: Vec<DisplayItem>,
+    items: super::paint_record::PagedItems,
     chunks: Vec<PaintChunk>,
     effect_spans: Vec<EffectSpan>,
     active_span_stack: Vec<u32>,
@@ -543,7 +543,7 @@ impl<'a> DisplayListBuilder<'a> {
     fn new(pt: &'a mut PropertyTrees, elem_cap: usize) -> Self {
         let mut builder = Self {
             pt,
-            items: Vec::with_capacity(elem_cap),
+            items: super::paint_record::PagedItems::new(),
             chunks: Vec::new(),
             effect_spans: Vec::new(),
             active_span_stack: Vec::new(),
@@ -682,15 +682,19 @@ impl<'a> DisplayListBuilder<'a> {
         (
             DisplayList {
                 items: self.items,
-                chunks: self.chunks,
-                effect_spans: self.effect_spans,
+                chunks: Arc::new(self.chunks),
+                effect_spans: Arc::new(self.effect_spans),
+                image_item_indices: super::paint_record::empty_u32_arc(),
+                filtered_span_indices: super::paint_record::empty_u32_arc(),
+                effect_to_span: super::paint_record::empty_u32_arc(),
+                spatial_grid: super::paint_record::empty_spatial_grid_arc(),
             },
             self.element_order,
         )
     }
 }
 
-fn has_backdrop_filter_op(el: &PaintElement) -> bool {
+pub(super) fn has_backdrop_filter_op(el: &PaintElement) -> bool {
     if el.resolved.shadow().is_some_and(|s| s.blur() > 0.0) {
         return true;
     }
@@ -700,7 +704,7 @@ fn has_backdrop_filter_op(el: &PaintElement) -> bool {
         .is_some_and(|list| list.iter().any(|s| s.blur_radius.to_f32_px() > 0.0))
 }
 
-fn has_foreground_filter_op(el: &PaintElement) -> bool {
+pub(super) fn has_foreground_filter_op(el: &PaintElement) -> bool {
     let Some(v) = el.paint_visuals.as_deref() else {
         return false;
     };
@@ -963,12 +967,14 @@ fn emit_stacking_context(
 }
 
 /// 按 CSS 2.2 Appendix E 组装整帧 [`DisplayList`]，并将 `elements` 与 `visible` 重排为一致的绘制顺序。
+///
+/// 返回 `(display_list, old_to_new)`，后者将发射前序下标映射为最终 `elements` 下标，供 S07 增量基线索引复用。
 pub(super) fn assemble_display_list(
     tree: &CollectedTree,
     pt: &mut PropertyTrees,
     elements: &mut Vec<SceneElement>,
     visible: &mut Vec<u32>,
-) -> DisplayList {
+) -> (DisplayList, Vec<Option<u32>>) {
     let mut out = DisplayListBuilder::new(pt, elements.len());
     let subtree_ends = compute_subtree_ends(tree);
 
@@ -1038,11 +1044,11 @@ pub(super) fn assemble_display_list(
             elements.push(el);
         }
     }
-    for item in &mut display_list.items {
+    for item in display_list.items.iter_mut() {
         if let Some(old_idx) = item.scene_element_idx {
             item.scene_element_idx = old_to_new.get(old_idx as usize).copied().flatten();
         }
     }
 
-    display_list
+    (display_list, old_to_new)
 }

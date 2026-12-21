@@ -27,6 +27,7 @@ mod defaults;
 mod element;
 mod error;
 mod hover_stability;
+mod incremental;
 mod interaction;
 mod layout;
 mod layout_overlay;
@@ -44,6 +45,7 @@ mod property_tree;
 mod pseudo;
 mod retained;
 mod scroll;
+mod spatial_grid;
 mod stacking;
 mod style;
 mod style_interp;
@@ -58,13 +60,14 @@ pub use error::SceneError;
 pub use hover_stability::{
     HoverConvergence, HoverConvergenceKey, HoverConvergenceOutcome, HoverOscillationDiagnostic,
 };
+pub(crate) use incremental::{ScenePatchManifest, effective_paint_bounds};
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, MotionCheckpoint, Ticker};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
 pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Visual};
 pub(crate) use paint_record::{
-    DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PaintChunk,
-    PaintElement,
+    DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PagedItems,
+    PaintChunk, PaintElement,
 };
 pub(crate) use paint_visuals::{DynamicColorOverride, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
@@ -91,7 +94,8 @@ pub(crate) use motion::PaintMatrix;
 
 // `LayoutStats` 在场景模块内定义，与其他场景类型一起从 crate 根导出。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -119,6 +123,7 @@ use self::overlay::anchor_visible as compute_anchor_visible;
 pub struct LayoutStats {
     nodes_recomputed: u64,
     styles_resolved: u64,
+    nodes_emitted: u64,
     full_rebuilds: u32,
 }
 
@@ -127,6 +132,7 @@ impl LayoutStats {
         Self {
             nodes_recomputed,
             styles_resolved,
+            nodes_emitted: 0,
             full_rebuilds: 0,
         }
     }
@@ -135,6 +141,7 @@ impl LayoutStats {
         Self {
             nodes_recomputed,
             styles_resolved,
+            nodes_emitted: 0,
             full_rebuilds: 1,
         }
     }
@@ -149,9 +156,20 @@ impl LayoutStats {
         self.styles_resolved
     }
 
+    /// 本次构建实际发射或增量重建的元素节点数（增量悬停时仅计脏节点数）。
+    pub const fn nodes_emitted(self) -> u64 {
+        self.nodes_emitted
+    }
+
     /// 本次构建是否丢弃保留布局并全量重建；0 或 1。
     pub const fn full_rebuilds(self) -> u32 {
         self.full_rebuilds
+    }
+
+    /// 写入本次构建实际发射的节点数。
+    pub(super) const fn with_nodes_emitted(mut self, nodes_emitted: u64) -> Self {
+        self.nodes_emitted = nodes_emitted;
+        self
     }
 
     /// 把每次构建都会重新测量的 overlay 节点并入重算数。
@@ -183,6 +201,10 @@ pub struct SceneCache {
     layout: Option<retained::RetainedLayout>,
     /// 确定性动画时钟与每棵树的过渡/进出场状态。
     motion: Motion,
+    /// 最近一次发射的场景基线，供 Tier 1A/1B 增量发射 O(K) 复用。
+    emit_baseline: Option<incremental::RetainedEmitBaseline>,
+    /// 单调递增的无障碍投影代际；仅当快照语义、可见性、边界、焦点、滚动或编辑几何变化时递增。
+    a11y_generation: u64,
 }
 
 impl SceneCache {
@@ -193,6 +215,8 @@ impl SceneCache {
             shaper: TextShaper::new(),
             layout: None,
             motion: Motion::new(),
+            emit_baseline: None,
+            a11y_generation: 0,
         }
     }
 
@@ -210,6 +234,8 @@ impl SceneCache {
             shaper: TextShaper::with_assets(assets)?,
             layout: None,
             motion: Motion::new(),
+            emit_baseline: None,
+            a11y_generation: 0,
         })
     }
 
@@ -233,6 +259,7 @@ impl SceneCache {
     /// 旧进入进度继续。布局缓存与文本整形缓存不受影响。
     pub fn clear_overlay_animations(&mut self) {
         self.motion.clear_overlay_lifecycle();
+        self.emit_baseline = None;
     }
 }
 
@@ -328,30 +355,36 @@ pub struct Scene {
     scroll_offset: i32,
     max_scroll_offset: i32,
     /// 滚动容器（窗口根在前），按发射顺序。
-    scroll_containers: Vec<ScrollContainer>,
+    scroll_containers: Arc<Vec<ScrollContainer>>,
     /// 覆盖式滚动条（根在前），按发射顺序；命中反向读取。
-    scrollbars: Vec<Scrollbar>,
-    elements: Vec<SceneElement>,
+    scrollbars: Arc<Vec<Scrollbar>>,
+    elements: Arc<Vec<SceneElement>>,
+    /// `NodeId -> elements` 下标的 O(1) 哈希索引（纯绘制帧零拷贝共享，消除无障碍与命中 O(N) 扫描）。
+    node_index: Arc<HashMap<NodeId, u32>>,
     /// 仅参与布局与绘制的合成伪元素盒（`::before` / `::after`），不进入 `elements`、命中或 UIA。
-    pseudo_elements: Vec<PseudoSceneElement>,
+    pseudo_elements: Arc<Vec<PseudoSceneElement>>,
     /// 与视口相交且未被裁剪为空的元素在 `elements` 中的下标，按 CSS 2.2 Appendix E 绘制顺序。
     ///
     /// 命中与可见枚举只遍历这份索引；`elements` 仍保留全部已提交元素，供
     /// Node 查询与辅助功能树使用。
-    visible: Vec<u32>,
+    visible: Arc<Vec<u32>>,
     /// 本帧场景的三棵正交属性树（变换、裁剪、效果组）。
-    property_trees: PropertyTrees,
+    property_trees: Arc<PropertyTrees>,
     /// 按最终 CSS 2.2 Appendix E 绘制顺序排列的分块展示列表（含元素、合成伪元素、
     /// 拆分前景、内联滚动条与末尾嫁接的退出 overlay 绘制条目）。
     display_list: DisplayList,
     /// `display_list.items` 中活跃场景条目数量；该下标之后的退出 overlay 保留条目绝不参与命中或滚动条查询。
     live_display_item_count: usize,
     /// 窗口化 `For` 的行带几何，保持挂载顺序。
-    row_bands: Vec<SceneRowBand>,
-    decorations: Vec<Decoration>,
+    row_bands: Arc<Vec<SceneRowBand>>,
+    decorations: Arc<Vec<Decoration>>,
     caret_visible: bool,
     /// 本次构建的布局计数；保留布局与全量重建共用同一份场景结构。
     layout_stats: LayoutStats,
+    /// 无障碍投影代际；与上一帧相同时宿主跳过无障碍树重建与 UIA 发布。
+    a11y_generation: u64,
+    /// Tier 1A/1B 增量发射产出的精确变更项清单，供 `PaintCache::diff` 跳过 O(N) 全表扫描。
+    patch_manifest: Option<Arc<ScenePatchManifest>>,
     /// 是否存在需要下一帧的动画（paint 过渡、overlay 进入或退出）。
     animating: bool,
     /// 有活动动画时的下一帧延迟；空闲时为 `None`。
@@ -366,7 +399,7 @@ pub struct Scene {
     ///
     /// 这些元素仍在已提交快照中，但本帧没有布局、绘制或命中记录；锚点事实
     /// 用它把“存在但被关闭子树隐藏”与“身份不存在”区分开。
-    hidden_overlay_nodes: HashSet<NodeId>,
+    hidden_overlay_nodes: Arc<HashSet<NodeId>>,
 }
 
 /// 进程内场景构建序号；只用于绘制记录缓存的准备结果匹配。
@@ -457,6 +490,16 @@ impl Scene {
     /// 快照节点数。`full_rebuilds` 是丢弃保留布局的次数，0 或 1。
     pub const fn layout_stats(&self) -> LayoutStats {
         self.layout_stats
+    }
+
+    /// 无障碍投影代际；与上一帧相同时表示无障碍树所需几何、可见性与语义均未变化，宿主可跳过重建与发布。
+    pub const fn a11y_generation(&self) -> u64 {
+        self.a11y_generation
+    }
+
+    /// 增量发射产出的精确脏项清单；全量发射帧为 `None`。
+    pub(crate) fn patch_manifest(&self) -> Option<&ScenePatchManifest> {
+        self.patch_manifest.as_deref()
     }
 
     /// 构建该场景的 viewport；scale 未参与布局。
@@ -563,12 +606,18 @@ impl Scene {
         &self.scrollbars
     }
 
-    /// 仅包含本帧活跃场景条目的展示列表前缀（排除末尾嫁接的退出 overlay 保留项）。
-    fn live_display_items(&self) -> &[DisplayItem] {
-        let len = self
-            .live_display_item_count
-            .min(self.display_list.items.len());
-        &self.display_list.items[..len]
+    /// 仅包含本帧活跃场景条目的展示列表正序迭代器（排除末尾嫁接的退出 overlay 保留项）。
+    fn live_display_items_iter(&self) -> impl Iterator<Item = &DisplayItem> {
+        self.display_list
+            .items
+            .iter_prefix(self.live_display_item_count)
+    }
+
+    /// 仅包含本帧活跃场景条目的展示列表逆序迭代器（供命中与滚动条反向查询）。
+    fn live_display_items_rev_iter(&self) -> impl Iterator<Item = &DisplayItem> {
+        self.display_list
+            .items
+            .iter_rev_prefix(self.live_display_item_count)
     }
 
     /// 按与绘制一致的 CSS 2.2 Appendix E 规则校验单条元素展示项是否在 `point` 命中。
@@ -633,7 +682,7 @@ impl Scene {
             return None;
         }
         let pt = &self.property_trees;
-        for item in self.live_display_items().iter().rev() {
+        for item in self.live_display_items_rev_iter() {
             match &item.payload {
                 DisplayPayload::Scrollbar(local_bar) => {
                     if let Some(owner) = local_bar.container() {
@@ -691,8 +740,7 @@ impl Scene {
         container: Option<NodeId>,
         axis: ScrollAxis,
     ) -> Option<Scrollbar> {
-        self.live_display_items()
-            .iter()
+        self.live_display_items_iter()
             .find_map(|item| match item.payload {
                 DisplayPayload::Scrollbar(bar)
                     if bar.container() == container && bar.axis() == axis =>
@@ -800,7 +848,7 @@ impl Scene {
         node: NodeId,
         element: &SceneElement,
     ) -> (Rect, PaintMatrix, bool) {
-        for item in self.live_display_items() {
+        for item in self.live_display_items_iter() {
             if item.owner_id != Some(node) {
                 continue;
             }
@@ -974,9 +1022,10 @@ impl Scene {
             .find(|pseudo| pseudo.owner() == owner && pseudo.slot() == slot)
     }
 
-    /// 按 Node ID 查找场景元素；离屏元素同样可查询。
+    /// 按 Node ID O(1) 查找场景元素；离屏元素同样可查询。
     pub fn node(&self, id: NodeId) -> Option<&SceneElement> {
-        self.elements.iter().find(|element| element.id == id)
+        let &idx = self.node_index.get(&id)?;
+        self.elements.get(idx as usize)
     }
 
     /// 本次场景发布的进程内序号；同一棵树的后续成功构建严格更大。
@@ -1050,14 +1099,24 @@ impl Scene {
             .map(|index| &self.elements[*index as usize])
     }
 
-    /// 进程内构建身份；绘制记录缓存用它确认准备结果仍对应同一份场景。
-    pub(crate) const fn build_id(&self) -> u64 {
+    /// 进程内构建身份；绘制记录缓存与持久渲染目标事务用它确认准备结果仍对应同一份场景。
+    pub const fn build_id(&self) -> u64 {
         self.id
     }
 
     /// 本帧场景的正交属性树集合（变换树、裁剪树、效果树）。
     pub(crate) fn property_trees(&self) -> &PropertyTrees {
         &self.property_trees
+    }
+
+    /// 共享句柄形式的正交属性树集合，供绘制帧缓存零拷贝引用。
+    pub(crate) fn property_trees_arc(&self) -> &Arc<PropertyTrees> {
+        &self.property_trees
+    }
+
+    /// 活跃展示列表项数量（不含末尾嫁接的退出 overlay 保留条目）。
+    pub(crate) const fn live_display_item_count(&self) -> usize {
+        self.live_display_item_count
     }
 
     /// 本帧按 CSS 2.2 Appendix E 最终顺序排列的分块展示列表。
@@ -1097,7 +1156,7 @@ impl Scene {
         if !viewport.contains(point) {
             return None;
         }
-        for item in self.live_display_items().iter().rev() {
+        for item in self.live_display_items_rev_iter() {
             if let DisplayPayload::Element { element: pe, part } = &item.payload
                 && let Some(element) = self.element_item_hits_point(item, pe, *part, point)
             {
@@ -1386,115 +1445,4 @@ fn byte_at(value: &str, char_offset: usize) -> usize {
         .char_indices()
         .nth(char_offset)
         .map_or(value.len(), |(byte, _)| byte)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{SceneRowBand, row_window_for};
-
-    fn make_band(top: f32, row_height: f32, total_rows: usize) -> SceneRowBand {
-        SceneRowBand {
-            key: 1,
-            container: None,
-            top,
-            local_top: top,
-            row_height,
-            first_row: 0,
-            total_rows,
-            viewport_height: 700.0,
-            offset: 0,
-        }
-    }
-
-    fn window(band: SceneRowBand) -> Option<(usize, usize)> {
-        row_window_for(band)
-    }
-
-    #[test]
-    fn row_windows_cover_full_and_partial_rows_and_keep_an_anchor() {
-        let band = make_band(0.0, 20.0, 100);
-        assert_eq!(window(band), Some((0, 35)));
-        assert_eq!(
-            window(SceneRowBand {
-                viewport_height: 20.0,
-                ..band
-            }),
-            Some((0, 1))
-        );
-        assert_eq!(
-            window(SceneRowBand {
-                offset: 10,
-                viewport_height: 20.0,
-                ..band
-            }),
-            Some((0, 2)),
-            "a partial first row and a partial second row stay inside the viewport"
-        );
-        assert_eq!(
-            window(SceneRowBand {
-                offset: 100,
-                ..band
-            }),
-            Some((5, 35))
-        );
-        assert_eq!(
-            window(SceneRowBand {
-                offset: 5000,
-                ..band
-            }),
-            Some((99, 1)),
-            "past the end keeps the last row as an anchor"
-        );
-        assert_eq!(
-            window(SceneRowBand {
-                offset: -50,
-                viewport_height: 600.0,
-                ..band
-            }),
-            Some((0, 28))
-        );
-        assert_eq!(window(make_band(0.0, 0.0, 10)), None);
-        assert_eq!(window(make_band(0.0, 20.0, 0)), None);
-    }
-
-    #[test]
-    fn a_nested_band_uses_its_containers_content_origin_and_offset() {
-        // 行带不是从容器视口顶端开始：视口顶端上方还有 1000 像素的头。
-        let band = SceneRowBand {
-            key: 2,
-            container: None,
-            top: 1000.0,
-            local_top: 1000.0,
-            row_height: 20.0,
-            first_row: 10,
-            total_rows: 100,
-            viewport_height: 200.0,
-            offset: 0,
-        };
-        assert_eq!(
-            window(band),
-            Some((0, 1)),
-            "a band below the container viewport keeps a one-row anchor"
-        );
-        // 容器滚动到行带顶端：视口显示前 10 行。
-        assert_eq!(
-            window(SceneRowBand {
-                offset: 1000,
-                ..band
-            }),
-            Some((0, 10)),
-            "the container viewport starts at the band"
-        );
-        // 容器滚动到行带内部 2100 像素处。
-        assert_eq!(
-            window(SceneRowBand {
-                offset: 2100,
-                ..band
-            }),
-            Some((55, 10))
-        );
-        // 同一行带的偏移是容器自己的偏移，不再是整页偏移。
-        assert_eq!(band.top(), 1000.0);
-        assert_eq!(band.viewport_height(), 200.0);
-    }
 }

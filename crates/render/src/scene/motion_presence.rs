@@ -110,6 +110,17 @@ impl MotionPresence {
         Self::default()
     }
 
+    /// 没有任何活跃入场、退出保留记录、托管浮层、重入或退出幽灵时返回 `true`（供 O(K) 增量动效快路径跳过全树扫描）。
+    pub(super) fn is_empty(&self) -> bool {
+        self.entering_nodes.is_empty()
+            && self.live_exit_records.is_empty()
+            && self.live_presence_overlays.is_empty()
+            && self.rescued_reentries.is_empty()
+            && self.exiting_ghosts.is_empty()
+            && self.entered.is_empty()
+            && self.exited.is_empty()
+    }
+
     pub(super) fn checkpoint(&self) -> MotionPresenceCheckpoint {
         MotionPresenceCheckpoint {
             entering_nodes: self.entering_nodes.clone(),

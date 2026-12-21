@@ -1266,6 +1266,7 @@ impl Host {
         if show {
             // 重新显示后窗口内容不可信：按整个客户区回退重建一帧。
             window.paint.invalidate();
+            window.persistent_target.invalidate();
             window.paint_region = false;
         }
         if !show {
@@ -1543,6 +1544,7 @@ impl WindowHost {
             scene: None,
             scene_cache,
             paint: PaintCache::new(),
+            persistent_target: PersistentTarget::new(),
             paint_region: false,
             #[cfg(test)]
             last_paint_region: None,
@@ -1585,6 +1587,7 @@ impl WindowHost {
             title,
             accessibility,
             accessibility_ids: AccessibilityIds::new(),
+            a11y_published_meta: None,
             #[cfg(test)]
             os_composition: None,
             #[cfg(test)]

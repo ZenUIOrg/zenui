@@ -229,17 +229,12 @@ pub(crate) struct TextShaper {
     family_lists: HashMap<FontFamilyId, Vec<FontFamilyName<'static>>>,
     /// 应用提供的分词语料；`None` 表示使用编译进二进制的词典。
     dictionary: Option<Arc<dyn DictionaryProvider>>,
-    /// 未断行 layout 与内容宽度；键包含文本、字号与字重。
-    metrics: HashMap<TextKey, TextMetrics>,
-    /// 已按宽度断行并应用行数限制的 layout；重复场景构建直接克隆。
+    /// 未断行内容宽度；键包含文本、字号与字重。
+    metrics: HashMap<TextKey, ContentWidths>,
+    /// 已按宽度断行并应用行数限制的 layout；重复场景构建经 `Arc` 零拷贝复用。
     shaped: HashMap<ShapedKey, ShapedText>,
     /// Taffy 会对同一 text leaf 以相同输入重复测量；直接复用尺寸结果。
     measured: HashMap<MeasureKey, MeasureResult>,
-}
-
-struct TextMetrics {
-    layout: Layout<()>,
-    content: ContentWidths,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -331,9 +326,9 @@ struct MeasureResult {
 /// 本身不是源文本字符，因此不会产生幻影偏移。
 #[derive(Clone)]
 pub(crate) struct ShapedText {
-    layout: Layout<()>,
+    layout: Arc<Layout<()>>,
     /// 实际参与整形的文本；截断时是可见前缀加收尾省略号。
-    shaped_text: String,
+    shaped_text: Arc<str>,
     /// 源文本中实际显示的字符数。
     visible: usize,
     /// 源文本字符总数。
@@ -344,8 +339,8 @@ impl ShapedText {
     fn whole(layout: Layout<()>, text: &str) -> Self {
         let source = text.chars().count();
         Self {
-            layout,
-            shaped_text: text.to_owned(),
+            layout: Arc::new(layout),
+            shaped_text: Arc::from(text),
             visible: source,
             source,
         }
@@ -353,8 +348,8 @@ impl ShapedText {
 
     fn truncated(layout: Layout<()>, shaped_text: String, source: usize, visible: usize) -> Self {
         Self {
-            layout,
-            shaped_text,
+            layout: Arc::new(layout),
+            shaped_text: Arc::from(shaped_text),
             visible,
             source,
         }
@@ -703,19 +698,18 @@ impl TextShaper {
         layout
     }
 
-    fn metrics(&mut self, text: &str, style: TextStyle) -> (Layout<()>, ContentWidths) {
+    fn content_widths(&mut self, text: &str, style: TextStyle) -> ContentWidths {
         let key = TextKey::new(text, style);
-        if !self.metrics.contains_key(&key) {
-            let layout = self.build(text, style);
-            let content = layout.calculate_content_widths();
-            if self.metrics.len() >= METRICS_LIMIT {
-                self.metrics.clear();
-            }
-            self.metrics
-                .insert(key.clone(), TextMetrics { layout, content });
+        if let Some(&content) = self.metrics.get(&key) {
+            return content;
         }
-        let metrics = self.metrics.get(&key).expect("metrics were just inserted");
-        (metrics.layout.clone(), metrics.content)
+        let layout = self.build(text, style);
+        let content = layout.calculate_content_widths();
+        if self.metrics.len() >= METRICS_LIMIT {
+            self.metrics.clear();
+        }
+        self.metrics.insert(key, content);
+        content
     }
 
     fn remember_shaped(&mut self, key: ShapedKey, shaped: &ShapedText) {
@@ -807,7 +801,7 @@ impl TextShaper {
         if let Some(result) = self.measured.get(&key) {
             return (result.size, result.baseline);
         }
-        let (_, content) = self.metrics(text, style);
+        let content = self.content_widths(text, style);
         let width = match available.width {
             AvailableSpace::MinContent => content.min,
             AvailableSpace::MaxContent => content.max,

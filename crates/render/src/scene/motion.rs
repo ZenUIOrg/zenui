@@ -352,6 +352,19 @@ impl Motion {
         self.ticker.advance(delta);
     }
 
+    pub(super) fn presence_is_empty(&self) -> bool {
+        self.presence.is_empty()
+    }
+
+    pub(super) fn has_legacy_overlay_activity(&self) -> bool {
+        !self.entering.is_empty()
+            || !self.exits.is_empty()
+            || !self.current_roots.is_empty()
+            || !self.retention.is_empty()
+            || !self.entered.is_empty()
+            || !self.exited.is_empty()
+    }
+
     /// 丢弃 overlay / Presence 进入/退出记录与保留帧。
     ///
     /// 窗口隐藏或最终关闭后不会再有动画帧唤醒：继续保留退出记录会让重新
@@ -553,20 +566,15 @@ impl Motion {
             );
         }
         if appended {
-            scene
-                .property_trees
-                .effects
-                .finalize(&scene.property_trees.transforms);
-            if let Some(root_span) = scene.display_list.effect_spans.first_mut() {
+            let pt = Arc::make_mut(&mut scene.property_trees);
+            pt.effects.finalize(&pt.transforms);
+            let spans = Arc::make_mut(&mut scene.display_list.effect_spans);
+            if let Some(root_span) = spans.first_mut() {
                 root_span.item_end = scene.display_list.items.len() as u32;
                 root_span.chunk_end = scene.display_list.chunks.len() as u32;
             }
-            for span in &mut scene.display_list.effect_spans {
-                span.world_bounds = scene
-                    .property_trees
-                    .effects
-                    .get(span.effect_id)
-                    .subtree_world_bounds;
+            for span in spans.iter_mut() {
+                span.world_bounds = pt.effects.get(span.effect_id).subtree_world_bounds;
             }
         }
     }
@@ -635,7 +643,11 @@ impl Motion {
         let now = self.ticker.now_millis();
         let mut keep_keys = HashSet::new();
         self.presence.collect_ghost_motion_keys(&mut keep_keys);
-        self.engine.finish_frame(&keep_keys);
+        if pre_summary.incremental && keep_keys.is_empty() {
+            self.engine.finish_frame_incremental();
+        } else {
+            self.engine.finish_frame(&keep_keys);
+        }
 
         let mut deadline: Option<u64> = None;
         if let Some(d) = pre_summary.finite_deadline_ms {
@@ -714,6 +726,7 @@ impl super::SceneCache {
     /// 恢复此前经 [`super::SceneCache::motion_checkpoint`] 保存的动效与 Presence 状态机检查点。
     pub fn restore_motion_checkpoint(&mut self, checkpoint: MotionCheckpoint) {
         self.motion.restore(checkpoint);
+        self.emit_baseline = None;
     }
 }
 
@@ -730,20 +743,15 @@ pub(super) fn graft_mini_scene_as_exit(
         return;
     }
     graft_exit_subtree(scene, root, &subtree, shift, 1.0, 0.0);
-    scene
-        .property_trees
-        .effects
-        .finalize(&scene.property_trees.transforms);
-    if let Some(root_span) = scene.display_list.effect_spans.first_mut() {
+    let pt = Arc::make_mut(&mut scene.property_trees);
+    pt.effects.finalize(&pt.transforms);
+    let spans = Arc::make_mut(&mut scene.display_list.effect_spans);
+    if let Some(root_span) = spans.first_mut() {
         root_span.item_end = scene.display_list.items.len() as u32;
         root_span.chunk_end = scene.display_list.chunks.len() as u32;
     }
-    for span in &mut scene.display_list.effect_spans {
-        span.world_bounds = scene
-            .property_trees
-            .effects
-            .get(span.effect_id)
-            .subtree_world_bounds;
+    for span in spans.iter_mut() {
+        span.world_bounds = pt.effects.get(span.effect_id).subtree_world_bounds;
     }
 }
 
@@ -933,7 +941,7 @@ fn graft_exit_subtree(
     exit_opacity: f32,
     progress: f32,
 ) {
-    let pt = &mut scene.property_trees;
+    let pt = Arc::make_mut(&mut scene.property_trees);
     let exit_tid = if exit_matrix.is_identity() {
         TransformId::ROOT
     } else {
@@ -1034,12 +1042,14 @@ fn graft_exit_subtree(
     }
 
     let dl = &mut scene.display_list;
-    let exit_span_idx = dl.effect_spans.len() as u32;
+    let spans = Arc::make_mut(&mut dl.effect_spans);
+    let chunks = Arc::make_mut(&mut dl.chunks);
+    let exit_span_idx = spans.len() as u32;
     let start_item = dl.items.len() as u32;
-    let start_chunk = dl.chunks.len() as u32;
-    dl.effect_spans.push(EffectSpan {
+    let start_chunk = chunks.len() as u32;
+    spans.push(EffectSpan {
         effect_id: exit_eid,
-        parent_span: (!dl.effect_spans.is_empty()).then_some(0),
+        parent_span: (!spans.is_empty()).then_some(0),
         item_start: start_item,
         item_end: start_item,
         chunk_start: start_chunk,
@@ -1077,21 +1087,21 @@ fn graft_exit_subtree(
         }
         while active_spans.len() > lcp {
             let (_, closed) = active_spans.pop().expect("non-empty span stack");
-            let span = &mut dl.effect_spans[closed as usize];
+            let span = &mut spans[closed as usize];
             span.item_end = dl.items.len() as u32;
-            span.chunk_end = dl.chunks.len() as u32;
+            span.chunk_end = chunks.len() as u32;
             force_new_chunk = true;
         }
         for &eid in &chain_buf[lcp..] {
             let parent_span = active_spans.last().map(|&(_, s)| s);
-            let si = dl.effect_spans.len() as u32;
-            dl.effect_spans.push(EffectSpan {
+            let si = spans.len() as u32;
+            spans.push(EffectSpan {
                 effect_id: eid,
                 parent_span,
                 item_start: dl.items.len() as u32,
                 item_end: dl.items.len() as u32,
-                chunk_start: dl.chunks.len() as u32,
-                chunk_end: dl.chunks.len() as u32,
+                chunk_start: chunks.len() as u32,
+                chunk_end: chunks.len() as u32,
                 world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
             });
             active_spans.push((eid, si));
@@ -1131,20 +1141,19 @@ fn graft_exit_subtree(
 
         let cur_span_chunk_start = active_spans
             .last()
-            .map_or(0, |&(_, s)| dl.effect_spans[s as usize].chunk_start);
+            .map_or(0, |&(_, s)| spans[s as usize].chunk_start);
         let can_extend = !force_new_chunk
-            && (dl.chunks.len() as u32) > cur_span_chunk_start
-            && dl
-                .chunks
+            && (chunks.len() as u32) > cur_span_chunk_start
+            && chunks
                 .last()
                 .is_some_and(|c| c.effect_id == mapped_eid && c.item_end == item_idx);
         force_new_chunk = false;
         if can_extend {
-            let chunk = dl.chunks.last_mut().expect("chunk exists");
+            let chunk = chunks.last_mut().expect("chunk exists");
             chunk.item_end = item_idx + 1;
             chunk.world_bounds = union_non_empty(chunk.world_bounds, world_paint_bounds);
         } else {
-            dl.chunks.push(PaintChunk {
+            chunks.push(PaintChunk {
                 effect_id: mapped_eid,
                 item_start: item_idx,
                 item_end: item_idx + 1,
@@ -1154,9 +1163,9 @@ fn graft_exit_subtree(
     }
 
     while let Some((_, closed)) = active_spans.pop() {
-        let span = &mut dl.effect_spans[closed as usize];
+        let span = &mut spans[closed as usize];
         span.item_end = dl.items.len() as u32;
-        span.chunk_end = dl.chunks.len() as u32;
+        span.chunk_end = chunks.len() as u32;
     }
 }
 

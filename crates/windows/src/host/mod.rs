@@ -92,8 +92,9 @@ use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
     Cursor, Direction, GpuRenderer, HighContrastColors, HoverConvergence, HoverConvergenceKey,
     HoverOscillationDiagnostic, IconRegistry, ImageRegistry, InteractionPaths, PaintCache,
-    PaintStats, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand,
-    ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets, Viewport, Visual, wgpu,
+    PaintStats, PersistentTarget, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv,
+    SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets, Viewport,
+    Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -560,6 +561,8 @@ struct WindowHost {
     paint_requested: bool,
     /// 每窗口保留的绘制记录；成功呈现才推进基线，damage 由它相对新场景产出。
     paint: PaintCache,
+    /// 每窗口的持久渲染目标与提交事务状态（用于 damage-closed 局部编码）。
+    persistent_target: PersistentTarget,
     /// 本窗口的系统更新区域是否由 damage 标记；成功呈现后清除。
     ///
     /// 跳过呈现时保留标记，OS 会重新投递 `WM_PAINT` 让重绘重试；已经标记
@@ -582,6 +585,9 @@ struct WindowHost {
     accessibility: Arc<WindowAccessibility>,
     /// UIA 运行时 ID 分配器；与发布树一起更新。
     accessibility_ids: AccessibilityIds,
+    /// 最近一次发布无障碍树时的 `(scene.a11y_generation, window.enabled, window.title)`；
+    /// 全部一致且发布槽非空时直接跳过无障碍树重建与 UIA 发布。
+    a11y_published_meta: Option<(u64, bool, String)>,
     /// 测试注入的 OS 组合状态；真实宿主读取 HIMC 的组合串长度。
     #[cfg(test)]
     os_composition: Option<bool>,

@@ -1,6 +1,70 @@
 //! 场景绘制记录载荷、文本字形 run 与文本几何装饰类型。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+pub(crate) fn empty_u32_arc() -> Arc<[u32]> {
+    static EMPTY: OnceLock<Arc<[u32]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [u32; 0])))
+}
+
+fn root_span_map_arc() -> Arc<[u32]> {
+    static ROOT_MAP: OnceLock<Arc<[u32]>> = OnceLock::new();
+    Arc::clone(ROOT_MAP.get_or_init(|| Arc::from([0_u32])))
+}
+
+fn empty_i16_arc() -> Arc<[i16]> {
+    static EMPTY: OnceLock<Arc<[i16]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [i16; 0])))
+}
+
+pub(crate) fn empty_scrollbars_arc() -> Arc<Vec<Scrollbar>> {
+    static EMPTY: OnceLock<Arc<Vec<Scrollbar>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+pub(crate) fn empty_pseudo_elements_arc() -> Arc<Vec<super::PseudoSceneElement>> {
+    static EMPTY: OnceLock<Arc<Vec<super::PseudoSceneElement>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+pub(crate) fn empty_row_bands_arc() -> Arc<Vec<super::SceneRowBand>> {
+    static EMPTY: OnceLock<Arc<Vec<super::SceneRowBand>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+pub(crate) fn empty_decorations_arc() -> Arc<Vec<Decoration>> {
+    static EMPTY: OnceLock<Arc<Vec<Decoration>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+pub(crate) fn empty_hidden_nodes_arc() -> Arc<std::collections::HashSet<NodeId>> {
+    static EMPTY: OnceLock<Arc<std::collections::HashSet<NodeId>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(std::collections::HashSet::new())))
+}
+
+fn empty_chunks_arc() -> Arc<Vec<PaintChunk>> {
+    static EMPTY: OnceLock<Arc<Vec<PaintChunk>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+fn empty_effect_spans_arc() -> Arc<Vec<EffectSpan>> {
+    static EMPTY: OnceLock<Arc<Vec<EffectSpan>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+pub(crate) fn text_runs_arc(runs: Vec<TextRun>) -> Arc<[TextRun]> {
+    if runs.is_empty() {
+        static EMPTY: OnceLock<Arc<[TextRun]>> = OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [TextRun; 0])))
+    } else {
+        Arc::from(runs)
+    }
+}
+
+pub(crate) fn empty_spatial_grid_arc() -> Arc<super::spatial_grid::SpatialGrid> {
+    static EMPTY: OnceLock<Arc<super::spatial_grid::SpatialGrid>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(super::spatial_grid::SpatialGrid::default())))
+}
 
 use zenui_presentation::NodeId;
 
@@ -53,9 +117,9 @@ pub enum Visual {
 pub struct TextRun {
     font: parley::FontData,
     font_size: f32,
-    normalized_coords: Vec<i16>,
+    normalized_coords: Arc<[i16]>,
     baseline: f32,
-    glyphs: Vec<PositionedGlyph>,
+    glyphs: Arc<[PositionedGlyph]>,
     skew_degrees: f32,
     underline_thickness: f32,
     color_format: crate::text::ColorGlyphFormat,
@@ -88,9 +152,13 @@ impl TextRun {
         Self {
             font,
             font_size,
-            normalized_coords,
+            normalized_coords: if normalized_coords.is_empty() {
+                empty_i16_arc()
+            } else {
+                Arc::from(normalized_coords)
+            },
             baseline,
-            glyphs,
+            glyphs: Arc::from(glyphs),
             skew_degrees,
             underline_thickness,
             color_format,
@@ -322,25 +390,164 @@ pub(crate) struct EffectSpan {
     pub(crate) world_bounds: Rect,
 }
 
+/// 写时复制（COW）分页展示项表：每页固定 64 条，增量补丁更新 `K` 条最多复制 `K` 页，
+/// 避免单节点悬停复制整张千/万节点 `Vec<DisplayItem>`。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PagedItems {
+    pages: Vec<Arc<Vec<DisplayItem>>>,
+    len: usize,
+}
+
+const ITEM_PAGE_SHIFT: usize = 6;
+const ITEM_PAGE_SIZE: usize = 1 << ITEM_PAGE_SHIFT;
+const ITEM_PAGE_MASK: usize = ITEM_PAGE_SIZE - 1;
+
+impl PagedItems {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&DisplayItem> {
+        if index >= self.len {
+            return None;
+        }
+        self.pages[index >> ITEM_PAGE_SHIFT].get(index & ITEM_PAGE_MASK)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, item: DisplayItem) {
+        let page_idx = self.len >> ITEM_PAGE_SHIFT;
+        if page_idx == self.pages.len() {
+            let mut page = Vec::with_capacity(ITEM_PAGE_SIZE);
+            page.push(item);
+            self.pages.push(Arc::new(page));
+        } else {
+            Arc::make_mut(&mut self.pages[page_idx]).push(item);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, index: usize, item: DisplayItem) {
+        debug_assert!(index < self.len);
+        let page = Arc::make_mut(&mut self.pages[index >> ITEM_PAGE_SHIFT]);
+        page[index & ITEM_PAGE_MASK] = item;
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &DisplayItem> {
+        self.pages.iter().flat_map(|page| page.iter())
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut DisplayItem> {
+        self.pages
+            .iter_mut()
+            .flat_map(|page| Arc::make_mut(page).iter_mut())
+    }
+
+    pub(crate) fn iter_prefix(&self, count: usize) -> impl Iterator<Item = &DisplayItem> {
+        let limit = count.min(self.len);
+        let full_pages = limit >> ITEM_PAGE_SHIFT;
+        let rem = limit & ITEM_PAGE_MASK;
+        let total_pages = full_pages + usize::from(rem > 0);
+        self.pages[..total_pages]
+            .iter()
+            .enumerate()
+            .flat_map(move |(pi, page)| {
+                let end = if pi < full_pages { page.len() } else { rem };
+                page[..end].iter()
+            })
+    }
+
+    pub(crate) fn iter_rev_prefix(&self, count: usize) -> impl Iterator<Item = &DisplayItem> {
+        let limit = count.min(self.len);
+        let full_pages = limit >> ITEM_PAGE_SHIFT;
+        let rem = limit & ITEM_PAGE_MASK;
+        let total_pages = full_pages + usize::from(rem > 0);
+        self.pages[..total_pages]
+            .iter()
+            .enumerate()
+            .rev()
+            .flat_map(move |(pi, page)| {
+                let end = if pi < full_pages { page.len() } else { rem };
+                page[..end].iter().rev()
+            })
+    }
+}
+
+impl std::ops::Index<usize> for PagedItems {
+    type Output = DisplayItem;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.pages[index >> ITEM_PAGE_SHIFT][index & ITEM_PAGE_MASK]
+    }
+}
+
+impl PartialEq for PagedItems {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len || self.pages.len() != other.pages.len() {
+            return false;
+        }
+        self.pages
+            .iter()
+            .zip(other.pages.iter())
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+    }
+}
+
 /// 一帧场景的完整 EffectSpan 分块展示列表（绘制、命中与 damage 共用同一份顺序）。
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DisplayList {
-    pub(crate) items: Vec<DisplayItem>,
-    pub(crate) chunks: Vec<PaintChunk>,
-    pub(crate) effect_spans: Vec<EffectSpan>,
+    pub(crate) items: PagedItems,
+    pub(crate) chunks: Arc<Vec<PaintChunk>>,
+    pub(crate) effect_spans: Arc<Vec<EffectSpan>>,
+    /// 含图像载荷的展示项下标列表（0 图像页面直接 O(0) 跳过纹理同步）。
+    pub(crate) image_item_indices: Arc<[u32]>,
+    /// 携带非空 CSS `filter` 链的 `EffectSpan` 下标列表（局部编码按需触发离屏滤波）。
+    pub(crate) filtered_span_indices: Arc<[u32]>,
+    /// `EffectId -> EffectSpan` 下标 O(1) 映射表（未映射槽位为 `u32::MAX`）。
+    pub(crate) effect_to_span: Arc<[u32]>,
+    /// 2D 均匀网格空间索引（按 `effective_paint_bounds` 建索引，供 O(K) damage 查询与局部编码召回）。
+    pub(crate) spatial_grid: Arc<super::spatial_grid::SpatialGrid>,
+}
+
+impl Default for DisplayList {
+    fn default() -> Self {
+        Self {
+            items: PagedItems::new(),
+            chunks: empty_chunks_arc(),
+            effect_spans: empty_effect_spans_arc(),
+            image_item_indices: empty_u32_arc(),
+            filtered_span_indices: empty_u32_arc(),
+            effect_to_span: empty_u32_arc(),
+            spatial_grid: empty_spatial_grid_arc(),
+        }
+    }
 }
 
 impl DisplayList {
+    /// 按 `EffectId` O(1) 查找所属的 `EffectSpan` 下标。
+    #[inline]
+    pub(crate) fn span_of_effect(&self, eid: EffectId) -> Option<u32> {
+        let &idx = self.effect_to_span.get(eid.0 as usize)?;
+        (idx != u32::MAX).then_some(idx)
+    }
     /// 校验展示列表内部索引范围单调且无越界，防止损坏状态绕过完整帧回退。
     pub(crate) fn is_well_formed(&self) -> bool {
         let n_items = self.items.len() as u32;
         let n_chunks = self.chunks.len() as u32;
-        for chunk in &self.chunks {
+        for chunk in self.chunks.iter() {
             if chunk.item_start > chunk.item_end || chunk.item_end > n_items {
                 return false;
             }
         }
-        for span in &self.effect_spans {
+        for span in self.effect_spans.iter() {
             if span.item_start > span.item_end
                 || span.item_end > n_items
                 || span.chunk_start > span.chunk_end
@@ -350,5 +557,58 @@ impl DisplayList {
             }
         }
         true
+    }
+
+    /// 一次性构建图像项索引、活跃滤镜 span 索引与 2D 空间网格（全量发射或退出嫁接完成后调用）。
+    pub(crate) fn rebuild_derived_indices(
+        &mut self,
+        viewport: crate::layout::geometry::Viewport,
+        pt: &super::property_tree::PropertyTrees,
+    ) {
+        let mut images = Vec::new();
+        for (idx, item) in self.items.iter().enumerate() {
+            if let DisplayPayload::Element { element, .. } = &item.payload
+                && element.image.is_some()
+            {
+                images.push(idx as u32);
+            }
+        }
+        self.image_item_indices = if images.is_empty() {
+            empty_u32_arc()
+        } else {
+            Arc::from(images)
+        };
+        let mut filtered = Vec::new();
+        if self.effect_spans.len() == 1 && self.effect_spans[0].effect_id == EffectId::ROOT {
+            let eff = pt.effects.get(EffectId::ROOT);
+            if eff.has_active_filter() && !eff.is_invisible() {
+                filtered.push(0);
+            }
+            self.effect_to_span = root_span_map_arc();
+        } else {
+            let mut max_eid = 0_usize;
+            for span in self.effect_spans.iter() {
+                max_eid = max_eid.max(span.effect_id.0 as usize + 1);
+            }
+            let mut effect_to_span = vec![u32::MAX; max_eid];
+            for (idx, span) in self.effect_spans.iter().enumerate() {
+                effect_to_span[span.effect_id.0 as usize] = idx as u32;
+                let eff = pt.effects.get(span.effect_id);
+                if eff.has_active_filter() && !eff.is_invisible() {
+                    filtered.push(idx as u32);
+                }
+            }
+            self.effect_to_span = Arc::from(effect_to_span);
+        }
+        self.filtered_span_indices = if filtered.is_empty() {
+            empty_u32_arc()
+        } else {
+            Arc::from(filtered)
+        };
+        self.spatial_grid = Arc::new(super::spatial_grid::SpatialGrid::build(
+            viewport,
+            &self.items,
+            pt,
+        ));
     }
 }

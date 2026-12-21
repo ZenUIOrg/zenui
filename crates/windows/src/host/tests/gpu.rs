@@ -1651,3 +1651,86 @@ fn device_loss_rebuilds_image_textures_in_a_new_epoch() {
         "the image survives device recovery"
     );
 }
+
+#[test]
+fn s07_host_persistent_target_tracks_generation_and_recovers_on_resize_and_loss() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("S07 Persistent")
+                    .sized(320, 200),
+                |_| {
+                    view! {
+                        <view class="p-[12px]">
+                            <button
+                                aria:label="hover-btn"
+                                class="w-[100px] h-[32px] bg-[#2060c0] hover:bg-[#e03030]"
+                            >"Hover"</button>
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("first render");
+
+    let uses_persistent = host.windows[MAIN]
+        .surface_config
+        .usage
+        .contains(wgpu::TextureUsages::COPY_DST);
+    if !uses_persistent {
+        return;
+    }
+
+    let g1 = host.windows[MAIN].persistent_target.generation();
+    assert!(
+        host.windows[MAIN].persistent_target.is_valid(),
+        "first successful present commits persistent target"
+    );
+    assert!(g1 >= 1);
+
+    // 纯绘制悬停复用持久目标，不递增 generation 且无未提交脏区。
+    let lparam = label_center_lparam(&host, MAIN, "hover-btn");
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_MOUSEMOVE,
+            wParam: WPARAM(0),
+            lParam: lparam,
+            ..Default::default()
+        },
+    );
+    host.render().expect("hover render");
+    assert_eq!(
+        host.windows[MAIN].persistent_target.generation(),
+        g1,
+        "hover partial encode reuses persistent target generation"
+    );
+    assert!(host.windows[MAIN].persistent_target.is_valid());
+    assert!(!host.windows[MAIN].persistent_target.has_uncommitted_dirty());
+
+    // Resize 必须递增 generation 并重建持久目标。
+    host.resize(MAIN, 420, 260).expect("resize");
+    let g2 = host.windows[MAIN].persistent_target.generation();
+    assert!(
+        g2 > g1 && host.windows[MAIN].persistent_target.is_valid(),
+        "resize must advance persistent target generation"
+    );
+
+    // 设备丢失与恢复必须释放并重建持久目标，递增 generation 且正常读回帧。
+    host.surface_lost().expect("mark loss");
+    host.recover_device().expect("recover device");
+    host.render().expect("render after recovery");
+    let g3 = host.windows[MAIN].persistent_target.generation();
+    assert!(
+        g3 > g2 && host.windows[MAIN].persistent_target.is_valid(),
+        "device recovery must rebuild persistent target with a new generation"
+    );
+    let frame = host.read_frame(MAIN).expect("readback after recovery");
+    assert!(frame.width() > 0 && frame.height() > 0);
+}

@@ -82,8 +82,8 @@ impl ActiveClipStack {
         }
     }
 
-    /// 压入跨越 [`Self::clear`] 保持生效的底层固定矩形裁剪（供离屏滤镜图集 slot 隔离边界使用，
-    /// 并完整纳入 [`Self::with_filter_layer`] 的 N 层裁剪屏障烘焙与恢复流程，杜绝模糊阴影跨 slot 渗色或预模糊裁切）。
+    /// 压入跨越 [`Self::clear`] 保持生效的底层固定矩形裁剪（供离屏滤镜图集 slot 隔离边界与单矩形局部编码使用，
+    /// 并完整纳入 [`Self::with_filter_layer`] 的 N 层裁剪屏障烘焙与恢复流程，杜绝模糊阴影跨区渗色或预模糊裁切）。
     pub(crate) fn push_pinned_rect(&mut self, target: &mut vello_gpu::Scene, rect: KurboRect) {
         debug_assert_eq!(self.pushed.len(), self.pinned_count);
         let shape = RawClipKind::Rect(rect);

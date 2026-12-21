@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use taffy::NodeId as TaffyNodeId;
-use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
+use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotElement};
 use zenui_style::Cursor;
 use zenui_style::cascade::{IsolationVal, PointerEventsVal};
 use zenui_style::vocabulary::access_key_matches;
@@ -47,7 +47,7 @@ use super::scroll::{
 };
 use super::stacking::{
     CollectedNode, CollectedScrollbar, CollectedTree, PendingOverlay, SceneLayer, Stacking,
-    assemble_display_list, dom_children, element_has_filter_op,
+    dom_children, element_has_filter_op,
 };
 use super::style::{Intrinsic, visual};
 use super::style_interp::{
@@ -60,7 +60,7 @@ use super::text_decoration::{
 };
 use super::{
     CaretStop, Decoration, DecorationKind, DisplayList, LayoutStats, PaintElement, PaintKey, Scene,
-    SceneCache, SceneElement, SceneKey, TextRun, display_text, next_scene_id, value_index,
+    SceneElement, SceneKey, TextRun, display_text, next_scene_id, value_index,
 };
 
 /// 一个文本输入的已整形显示状态，供 run 与装饰共用。
@@ -116,70 +116,14 @@ pub(super) struct Emitter<'a> {
     pub(super) cb_frames: HashMap<TaffyNodeId, CbFrame>,
     /// 当前 DOM 祖先栈上激活的 `clip-path`（用于向脱离 `overflow` 链的定位后代补挂 DOM 祖先 `clip-path`）。
     pub(super) active_clip_paths: Vec<(EffectId, TransformId, Point, Arc<ResolvedClipPath>)>,
+    /// 全量发射期间记录的逐节点上下文，供 S07 增量发射基线索引复用。
+    pub(super) emit_records: HashMap<TaffyNodeId, super::incremental::NodeEmitRecord>,
     /// 窗口 overlay 提升与关闭子树集合。
     pub(super) stacking: Stacking,
 }
 
-impl SceneCache {
-    /// 构建一份场景：选择全量或保留布局，再发射完整结果。
-    pub(super) fn build_scene(
-        &mut self,
-        snapshot: &PresentationSnapshot,
-        delta: Option<&PresentationDelta>,
-        viewport: Viewport,
-        env: &SceneEnv,
-        paths: &InteractionPaths,
-    ) -> Result<Scene, SceneError> {
-        // 先解析调色板再动保留布局：缺失颜色 token 是构建期错误，不能留下
-        // 已部分更新的缓存状态。
-        let palette = crate::gpu::RenderPalette::from_theme(env.theme()).map_err(|missing| {
-            SceneError::MissingThemeToken {
-                token: missing.token(),
-            }
-        })?;
-        let stats = self.build_layout(snapshot, delta, viewport, env, paths)?;
-        // overlay 放置会重排断开的 overlay 子树，因此发射阶段需要可变布局；
-        // 无论成功或失败都把保留状态放回缓存，下一次构建仍能复用页面布局。
-        let mut layout = self.layout.take().expect("a layout state after building");
-        // container 尺寸条件需要先测量容器内容盒，再对受影响子树做第二次
-        // 布局；没有 container 条件时这一步是空操作。若条件重算在中途失败，
-        // 部分节点已写入新样式但尚未完成二次 `compute_layout`，必须保持
-        // `self.layout = None` 丢弃半更新缓存。
-        let (conditional_nodes, conditional_styles) = layout.resolve_size_conditions(
-            snapshot,
-            viewport,
-            env,
-            paths,
-            &self.motion,
-            &mut self.shaper,
-        )?;
-        let pre_summary = super::motion_pass::apply_pre_layout_motion(
-            &mut layout,
-            &mut self.motion,
-            snapshot,
-            viewport,
-            env,
-            &mut self.shaper,
-        )?;
-        let result = emit(
-            &mut layout,
-            &mut self.motion,
-            pre_summary,
-            snapshot,
-            viewport,
-            env,
-            paths,
-            &mut self.shaper,
-            stats.plus_nodes(conditional_nodes, conditional_styles),
-            palette,
-        );
-        self.layout = Some(layout);
-        result
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn emit(
+pub(super) fn emit(
     layout: &mut RetainedLayout,
     motion: &mut Motion,
     pre_summary: super::motion_pass::PreLayoutMotionSummary,
@@ -190,7 +134,7 @@ fn emit(
     shaper: &mut TextShaper,
     stats: LayoutStats,
     palette: crate::gpu::RenderPalette,
-) -> Result<Scene, SceneError> {
+) -> Result<super::incremental::FullEmitOutput, SceneError> {
     let bases = super::scroll::hoisted_bases(layout)?;
     // 滚动计划只读页面布局；intrinsic overlay 子树与页面根断开，稍后按
     // 放置后的几何单独补算。
@@ -201,6 +145,7 @@ fn emit(
     let max_scroll_offset = plan.root_max;
     let scroll_offset = plan.root_offset;
     let viewport_rect = Rect::new(0.0, 0.0, viewport.width(), viewport.height());
+    let est_nodes = layout.nodes.len();
     let mut scene = Scene {
         id: next_scene_id(),
         key: SceneKey::new(
@@ -214,28 +159,31 @@ fn emit(
         content_extent,
         scroll_offset,
         max_scroll_offset,
-        scroll_containers: Vec::new(),
-        scrollbars: Vec::new(),
-        elements: Vec::new(),
-        pseudo_elements: Vec::new(),
-        visible: Vec::new(),
-        property_trees: PropertyTrees::new(viewport),
+        scroll_containers: Arc::new(Vec::with_capacity(1)),
+        scrollbars: super::paint_record::empty_scrollbars_arc(),
+        elements: Arc::new(Vec::with_capacity(est_nodes)),
+        node_index: Arc::new(HashMap::with_capacity(est_nodes)),
+        pseudo_elements: super::paint_record::empty_pseudo_elements_arc(),
+        visible: Arc::new(Vec::with_capacity(est_nodes)),
+        property_trees: Arc::new(PropertyTrees::new(viewport)),
         display_list: DisplayList::default(),
         live_display_item_count: 0,
-        row_bands: Vec::new(),
-        decorations: Vec::new(),
+        row_bands: super::paint_record::empty_row_bands_arc(),
+        decorations: super::paint_record::empty_decorations_arc(),
         caret_visible: true,
         layout_stats: stats,
+        a11y_generation: 0,
+        patch_manifest: None,
         animating: false,
         frame_delay: None,
         exiting_overlay_roots: Vec::new(),
         entered_overlay_roots: Vec::new(),
         exited_overlay_roots: Vec::new(),
-        hidden_overlay_nodes: std::collections::HashSet::new(),
+        hidden_overlay_nodes: super::paint_record::empty_hidden_nodes_arc(),
     };
     // 窗口根本身是一个隐式垂直滚动容器：padding box 是视口，水平轴裁剪
     // 但不可滚动（整页水平滚动不在当前契约内）。
-    scene.scroll_containers.push(
+    Arc::make_mut(&mut scene.scroll_containers).push(
         ScrollContainer::new(
             None,
             viewport_rect,
@@ -264,7 +212,7 @@ fn emit(
         false,
         viewport_rect,
     ) {
-        scene.scrollbars.push(bar);
+        Arc::make_mut(&mut scene.scrollbars).push(bar);
         collected.root_scrollbars.push(CollectedScrollbar {
             scrollbar: bar,
             transform_id: TransformId::ROOT,
@@ -275,7 +223,7 @@ fn emit(
         });
     }
     let root_tid = if scroll_offset != 0 {
-        scene.property_trees.transforms.push(
+        Arc::make_mut(&mut scene.property_trees).transforms.push(
             TransformId::ROOT,
             None,
             PaintMatrix::translate(0.0, -(scroll_offset as f32)),
@@ -313,6 +261,7 @@ fn emit(
         origins: HashMap::new(),
         cb_frames: HashMap::new(),
         active_clip_paths: Vec::new(),
+        emit_records: HashMap::with_capacity(est_nodes),
         stacking,
     };
     emitter.emit_node(
@@ -359,39 +308,23 @@ fn emit(
             &mut overlay_nodes,
         )?;
     }
-    // Phase 2：按 CSS 2.2 Appendix E 组装展示列表并将 `elements`/`visible` 重排为同一绘制顺序。
-    scene.display_list = assemble_display_list(
-        &collected,
-        &mut scene.property_trees,
-        &mut scene.elements,
-        &mut scene.visible,
-    );
-    scene.live_display_item_count = scene.display_list.items.len();
-    scene.hidden_overlay_nodes = emitter.stacking.take_hidden();
-    scene.layout_stats = scene.layout_stats.with_overlay_nodes(overlay_nodes);
-    motion
-        .presence
-        .retain_live_records(&scene, layout, snapshot);
-    motion.retain(&scene, layout);
-    let now_ms = motion.ticker().now_millis() as f64;
-    let (presence_exiting, presence_deadline_ms) = motion.presence.render_and_graft_ghosts(
+    let emit_records = emitter.emit_records;
+    let hidden = emitter.stacking.take_hidden();
+    let old_to_new = super::layout_overlay::finalize_full_emit(
         &mut scene,
-        &mut motion.engine,
-        now_ms,
-        env,
+        &collected,
+        hidden,
+        overlay_nodes,
+        layout,
+        motion,
+        pre_summary,
+        snapshot,
         viewport,
+        env,
         shaper,
         palette,
     )?;
-    motion.append_exits(&mut scene);
-    motion.finish(
-        &mut scene,
-        pre_summary,
-        presence_exiting,
-        presence_deadline_ms,
-    );
-    super::layout_overlay::emit_row_bands(layout, snapshot, &mut scene)?;
-    Ok(scene)
+    Ok((scene, emit_records, old_to_new))
 }
 
 impl Emitter<'_> {
@@ -607,7 +540,8 @@ impl Emitter<'_> {
             let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
             let target_shift =
                 PaintMatrix::translate(target_pos_in_parent.x, target_pos_in_parent.y);
-            let tid = scene.property_trees.transforms.push_with_target_parent(
+            let pt = Arc::make_mut(&mut scene.property_trees);
+            let tid = pt.transforms.push_with_target_parent(
                 parent_tid,
                 target_parent.tid,
                 Some(id),
@@ -644,8 +578,9 @@ impl Emitter<'_> {
             || resolved.container().is_some();
         // 按 CSS Compositing 1 规范，任意层叠上下文均隔离后代 `mix-blend-mode`；无混合后代时自动省略 GPU 图层。
         let self_effect_id = if creates_stacking_context {
-            scene.property_trees.effects.push(
-                &scene.property_trees.transforms,
+            let pt = Arc::make_mut(&mut scene.property_trees);
+            pt.effects.push(
+                &pt.transforms,
                 parent_effect_id,
                 EffectGroupKey::Element(PaintKey::Node(id)),
                 self_tid,
@@ -663,8 +598,9 @@ impl Emitter<'_> {
         };
         let (self_clip_id, self_clip_for_fixed, pushed_clip_path) = if let Some(cp) = own_clip_path
         {
-            let cid = scene.property_trees.clips.push(
-                &scene.property_trees.transforms,
+            let pt = Arc::make_mut(&mut scene.property_trees);
+            let cid = pt.clips.push(
+                &pt.transforms,
                 parent_clip_id,
                 self_tid,
                 self_local_offset,
@@ -672,8 +608,8 @@ impl Emitter<'_> {
                 true,
                 Some(self_effect_id),
             );
-            let fixed_cid = scene.property_trees.clips.push(
-                &scene.property_trees.transforms,
+            let fixed_cid = pt.clips.push(
+                &pt.transforms,
                 parent_clip_for_fixed,
                 self_tid,
                 self_local_offset,
@@ -699,8 +635,9 @@ impl Emitter<'_> {
                     && local_rect
                         == Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
                 if !is_identity_viewport {
-                    cid = scene.property_trees.clips.push(
-                        &scene.property_trees.transforms,
+                    let pt = Arc::make_mut(&mut scene.property_trees);
+                    cid = pt.clips.push(
+                        &pt.transforms,
                         cid,
                         self_tid,
                         self_local_offset,
@@ -713,8 +650,9 @@ impl Emitter<'_> {
             if let Some(shape) =
                 overflow_clip_shape(local_rect, layout, resolved, paint_visuals.as_deref())
             {
-                cid = scene.property_trees.clips.push(
-                    &scene.property_trees.transforms,
+                let pt = Arc::make_mut(&mut scene.property_trees);
+                cid = pt.clips.push(
+                    &pt.transforms,
                     cid,
                     self_tid,
                     self_local_offset,
@@ -732,7 +670,7 @@ impl Emitter<'_> {
                 self_local_offset.x - own_offset.x() as f32,
                 self_local_offset.y - own_offset.y() as f32,
             );
-            let scroll_tid = scene.property_trees.transforms.push(
+            let scroll_tid = Arc::make_mut(&mut scene.property_trees).transforms.push(
                 self_tid,
                 Some(id),
                 shift,
@@ -891,7 +829,7 @@ impl Emitter<'_> {
             })?;
         let focused = self.snapshot.focus() == Some(id);
         let mut caret = None;
-        let mut caret_stops = None;
+        let mut caret_stops: Option<Vec<CaretStop>> = None;
         let mut word_ranges = None;
         let mut is_placeholder_text = false;
         if intrinsic == Intrinsic::TextInput && css_visible && !paint_clip_empty {
@@ -1041,26 +979,31 @@ impl Emitter<'_> {
             cursor = Cursor::NotAllowed;
         }
         let scene_runs = translated_runs(&local_runs, border_origin);
-        for draw in &local_propagated {
-            scene.decorations.push(Decoration {
-                node: id,
-                kind: draw.kind,
-                rect: world_transform.map_rect(draw.rect),
-            });
-        }
-        for (kind, decoration) in &local_decorations {
-            scene.decorations.push(Decoration {
-                node: id,
-                kind: *kind,
-                rect: world_transform.map_rect(*decoration),
-            });
-        }
-        if let Some(c) = caret {
-            scene.decorations.push(Decoration {
-                node: id,
-                kind: DecorationKind::Caret,
-                rect: world_transform.map_rect(c),
-            });
+        let has_scene_decorations =
+            !local_propagated.is_empty() || !local_decorations.is_empty() || caret.is_some();
+        if has_scene_decorations {
+            let decs = Arc::make_mut(&mut scene.decorations);
+            for draw in &local_propagated {
+                decs.push(Decoration {
+                    node: id,
+                    kind: draw.kind,
+                    rect: world_transform.map_rect(draw.rect),
+                });
+            }
+            for (kind, decoration) in &local_decorations {
+                decs.push(Decoration {
+                    node: id,
+                    kind: *kind,
+                    rect: world_transform.map_rect(*decoration),
+                });
+            }
+            if let Some(c) = caret {
+                decs.push(Decoration {
+                    node: id,
+                    kind: DecorationKind::Caret,
+                    rect: world_transform.map_rect(c),
+                });
+            }
         }
         let outline_extent = if resolved.outline_width() > 0.0 {
             (resolved.outline_offset() + resolved.outline_width()).max(0.0)
@@ -1105,6 +1048,21 @@ impl Emitter<'_> {
                     self_clip_id,
                     self_effect_id,
                 ));
+        let has_foreground = !local_runs.is_empty()
+            || !local_decorations.is_empty()
+            || !local_propagated.is_empty()
+            || caret.is_some()
+            || local_icon.is_some()
+            || local_image.is_some()
+            || resolved.outline_width() > 0.0
+            || matches!(visual, super::Visual::Checkbox { checked: true });
+        let content_box_local = content_box_rect(local_rect, layout);
+        let padding_arr = [
+            layout.padding.top,
+            layout.padding.right,
+            layout.padding.bottom,
+            layout.padding.left,
+        ];
         let paint_element = paint_visible.then(|| {
             Arc::new(PaintElement {
                 paint_key: PaintKey::Node(id),
@@ -1113,13 +1071,8 @@ impl Emitter<'_> {
                 bounds: local_bounds,
                 visual,
                 resolved,
-                paint_visuals,
-                padding: [
-                    layout.padding.top,
-                    layout.padding.right,
-                    layout.padding.bottom,
-                    layout.padding.left,
-                ],
+                paint_visuals: paint_visuals.clone(),
+                padding: padding_arr,
                 disabled: element.disabled(),
                 hovered,
                 pointer_pressed,
@@ -1136,7 +1089,8 @@ impl Emitter<'_> {
         });
         let has_filter_op = paint_element.as_deref().is_some_and(element_has_filter_op);
         let scene_element_idx = scene.elements.len();
-        scene.elements.push(SceneElement {
+        Arc::make_mut(&mut scene.node_index).insert(id, scene_element_idx as u32);
+        Arc::make_mut(&mut scene.elements).push(SceneElement {
             id,
             parent,
             tag: element.tag(),
@@ -1151,15 +1105,15 @@ impl Emitter<'_> {
             pointer_pressed,
             focused,
             cursor,
-            text: scene_runs,
-            caret_stops,
-            word_ranges,
+            text: super::paint_record::text_runs_arc(scene_runs),
+            caret_stops: caret_stops.map(Arc::from),
+            word_ranges: word_ranges.map(Arc::from),
             placement: None,
             overlay_ghost_state: None,
             hit_transparent: meta.hit_transparent
                 || resolved.pointer_events() == PointerEventsVal::None,
-            icon: scene_icon,
-            image: scene_image,
+            icon: scene_icon.map(Arc::new),
+            image: scene_image.map(Arc::new),
             paint_bounds: paint_bounds_world,
             clip_id: self_clip_id,
             content_clip_id: child_content_clip,
@@ -1172,6 +1126,45 @@ impl Emitter<'_> {
             target_visual_bounds,
             target_local_size: (target_local_rect.width, target_local_rect.height),
         });
+        let has_pseudos = self
+            .layout
+            .pseudo_nodes
+            .contains_key(&(node, super::PseudoSlot::Before))
+            || self
+                .layout
+                .pseudo_nodes
+                .contains_key(&(node, super::PseudoSlot::After));
+        self.emit_records.insert(
+            node,
+            super::incremental::NodeEmitRecord::new(
+                id,
+                scene_element_idx,
+                self_tid,
+                self_local_offset,
+                self_clip_id,
+                self_effect_id,
+                creates_stacking_context.then_some(self_effect_id),
+                local_rect,
+                border_origin,
+                content_box_local,
+                padding_arr,
+                paint_clip_empty,
+                clip_empty,
+                clip_aabb,
+                has_filter_op,
+                has_foreground,
+                !meta.child_keys.is_empty(),
+                has_pseudos,
+                has_scene_decorations,
+                intrinsic == Intrinsic::TextInput,
+                inherited_cursor,
+                inherited_disabled,
+                cursor_control,
+                own_prop_spec.clone(),
+                meta.cascade_transform.clone(),
+                paint_visuals,
+            ),
+        );
         emit_scroll_container(
             self.viewport,
             scene,
@@ -1379,9 +1372,10 @@ impl Emitter<'_> {
                 })?;
             let mut eff_clip = frame.clip_id;
             if self.active_clip_paths.len() > frame.cp_depth {
+                let pt = Arc::make_mut(&mut scene.property_trees);
                 for (eff_id, cp_tid, cp_off, cp) in &self.active_clip_paths[frame.cp_depth..] {
-                    eff_clip = scene.property_trees.clips.push(
-                        &scene.property_trees.transforms,
+                    eff_clip = pt.clips.push(
+                        &pt.transforms,
                         eff_clip,
                         *cp_tid,
                         *cp_off,
@@ -1476,7 +1470,7 @@ impl Emitter<'_> {
 /// 元素是否可能落在裁剪内；零面积元素仍保留，和视口剔除的谓词一致。
 ///
 /// 退化元素可能携带溢出的 glyph run，因此不能仅因自身面积为零就丢弃。
-fn overlaps_clip(rect: Rect, clip: Rect) -> bool {
+pub(super) fn overlaps_clip(rect: Rect, clip: Rect) -> bool {
     clip.width > 0.0
         && clip.height > 0.0
         && rect.x < clip.right()

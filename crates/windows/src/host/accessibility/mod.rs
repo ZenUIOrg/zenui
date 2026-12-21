@@ -799,6 +799,8 @@ pub(crate) struct WindowAccessibility {
     /// 最后一次发布对应的快照 revision；UIA 不维护 `applied_revision`，
     /// 因为 delta 不服务无障碍树。
     last_published_revision: AtomicU64,
+    /// 最后一次发布对应的 `Scene::a11y_generation`（0 表示已清空或未带增量代际）。
+    published_generation: AtomicU64,
     actions: Mutex<VecDeque<ProviderAction>>,
 }
 
@@ -810,6 +812,7 @@ impl WindowAccessibility {
             activation,
             published: RwLock::new(None),
             last_published_revision: AtomicU64::new(0),
+            published_generation: AtomicU64::new(0),
             actions: Mutex::new(VecDeque::new()),
         }
     }
@@ -819,15 +822,23 @@ impl WindowAccessibility {
         (self.runtime, self.activation)
     }
 
-    /// 整体替换发布树，并按与上一棵树的差异投递 UIA 事件。
+    /// 整体替换发布树（附带场景无障碍投影代际），并按与上一棵树的差异投递 UIA 事件。
     ///
     /// 差异在发布锁释放后规划与投递：UIA 可能在事件回调中同步查询 provider，
     /// 持锁投递会与属性读取互相等待。关闭事件在替换之前按旧树投递，让
     /// 对话框/菜单/提示的目标 provider 仍能解析；其余事件在替换之后按新树
-    /// 投递。首次发布没有上一棵树，不产生事件。
-    pub(crate) fn publish(self: &Arc<Self>, tree: AccessibilityTree, revision: u64) {
+    /// 投递。首次发布没有上一棵树，不产生事件。代际非零时宿主可在后续同代际帧中
+    /// 安全跳过重建与发布。
+    pub(crate) fn publish_with_generation(
+        self: &Arc<Self>,
+        tree: AccessibilityTree,
+        revision: u64,
+        generation: u64,
+    ) {
         self.last_published_revision
             .store(revision, Ordering::Relaxed);
+        self.published_generation
+            .store(generation, Ordering::Relaxed);
         let next = Arc::new(tree);
         let previous = self
             .published
@@ -859,10 +870,19 @@ impl WindowAccessibility {
             .unwrap_or_else(PoisonError::into_inner);
         *slot = None;
         self.last_published_revision.store(0, Ordering::Relaxed);
+        self.published_generation.store(0, Ordering::Relaxed);
         self.actions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+
+    /// 当前发布槽持有的无障碍代际；已清空或未带代际时返回 `None`。
+    pub(crate) fn published_generation(&self) -> Option<u64> {
+        match self.published_generation.load(Ordering::Relaxed) {
+            0 => None,
+            generation => Some(generation),
+        }
     }
 
     /// 最后一次发布对应的快照 revision；从未发布或已清空时为 `None`。
