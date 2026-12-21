@@ -99,6 +99,17 @@ impl Emitter<'_> {
                 .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
     }
 
+    /// 返回 `viewport_icb_roots` 下 `position: fixed` 节点的基准局部偏移（含静态轴补偿）。
+    pub(super) fn fixed_icb_offset_for(&self, child: TaffyNodeId) -> Point {
+        match self.fixed_root_static_shift {
+            Some((n, shift)) if n == child => Point::new(
+                self.fixed_icb_offset.x + shift.x,
+                self.fixed_icb_offset.y + shift.y,
+            ),
+            _ => self.fixed_icb_offset,
+        }
+    }
+
     /// 解析 `child` 在目标布局中的包含块父变换帧；若所在子树未启用 L2 缓存则沿用当前帧父变换。
     pub(super) fn resolve_target_parent_frame(
         &self,
@@ -112,7 +123,7 @@ impl Emitter<'_> {
             return TargetParentFrame::new(cur_child_tid, cur_child_offset);
         }
         if self.is_target_viewport_fixed(child) {
-            return TargetParentFrame::new(TransformId::ROOT, Point::ZERO);
+            return TargetParentFrame::new(self.fixed_icb_tid, self.fixed_icb_offset_for(child));
         }
         if let Some(&t_base) = self.layout.target_bases.get(&child)
             && let Some(frame) = self.cb_frames.get(&t_base).copied()
@@ -669,6 +680,7 @@ pub(super) fn emit_ghost_scene(
     palette: crate::gpu::RenderPalette,
     root_id: NodeId,
     overlay_state: Option<OverlayGhostState>,
+    fixed_cb: Option<super::build::GhostFixedCb>,
     last_origin: Point,
     anchor_shift: &mut Option<Point>,
 ) -> Result<Scene, SceneError> {
@@ -766,38 +778,88 @@ pub(super) fn emit_ghost_scene(
     if overlay_root.is_none_or(|ov| !layout.node_target_establishes_fixed_cb(ov)) {
         target_viewport_icb_roots.insert(emit_root);
     }
-    // 非 overlay 幽灵同样在真实视口坐标 `non_overlay_origin` 处直接发射，使视口裁剪与
-    // 内部 `position: fixed` 后代均落到真实视口坐标系；若离场根节点自身是 `position: fixed`
-    // 且相对某非零变换祖先定位（`origin != ZERO`），则 `layout.root` 代理该变换祖先而非视口 ICB。
+    // 非 overlay 幽灵在真实视口坐标 `non_overlay_origin` 处直接发射；其托管 `position: fixed`
+    // 节点的基准帧显式来自卸载前记录的最近 `establishes_fixed_cb` 祖先（无此类祖先时为视口原点），
+    // 不依赖启发式猜测。若离场根节点自身是 `position: fixed` 且声明了 `auto` 静态轴，仅补偿该静态轴。
+    let (fixed_icb_tid, fixed_icb_offset) = match fixed_cb {
+        Some(cb) if overlay_root.is_none() => match cb.transform.pure_translation() {
+            Some(offset) => (TransformId::ROOT, offset),
+            None => {
+                let tid = scene.property_trees.transforms.push(
+                    TransformId::ROOT,
+                    None,
+                    cb.transform,
+                    cb.transform,
+                    true,
+                    false,
+                    false,
+                );
+                (tid, Point::ZERO)
+            }
+        },
+        _ => (TransformId::ROOT, Point::ZERO),
+    };
+    let mut fixed_root_static_shift: Option<(TaffyNodeId, Point)> = None;
     let non_overlay_origin = if overlay_root.is_none() {
         let ghost_node = layout.element_node(root_id);
-        let (child_loc, is_hidden, is_fixed_root) = match ghost_node {
+        match ghost_node {
             Some(node) => {
                 let loc = layout.tree.layout(node).map_err(layout_error)?.location;
                 let style = layout.tree.style(node).map_err(layout_error)?;
-                (
-                    Point::new(loc.x, loc.y),
-                    style.display == taffy::prelude::Display::None,
-                    style.position == taffy::prelude::Position::Fixed,
-                )
-            }
-            None => (Point::ZERO, true, false),
-        };
-        let origin = match *anchor_shift {
-            Some(pt) => pt,
-            None => {
-                let pt = Point::new(last_origin.x - child_loc.x, last_origin.y - child_loc.y);
-                if !is_hidden {
-                    *anchor_shift = Some(pt);
+                let is_hidden = style.display == taffy::prelude::Display::None;
+                if style.position == taffy::prelude::Position::Fixed {
+                    let static_x = matches!(
+                        style.inset.left.expand(),
+                        ExpandedLengthPercentageAuto::Auto
+                    ) && matches!(
+                        style.inset.right.expand(),
+                        ExpandedLengthPercentageAuto::Auto
+                    );
+                    let static_y =
+                        matches!(style.inset.top.expand(), ExpandedLengthPercentageAuto::Auto)
+                            && matches!(
+                                style.inset.bottom.expand(),
+                                ExpandedLengthPercentageAuto::Auto
+                            );
+                    if static_x || static_y {
+                        let shift = match *anchor_shift {
+                            Some(pt) => pt,
+                            None => {
+                                let local_last = fixed_cb
+                                    .and_then(|cb| {
+                                        cb.transform.inverse().map(|inv| inv.map_point(last_origin))
+                                    })
+                                    .unwrap_or(last_origin);
+                                let pt = Point::new(
+                                    if static_x { local_last.x - loc.x } else { 0.0 },
+                                    if static_y { local_last.y - loc.y } else { 0.0 },
+                                );
+                                if !is_hidden {
+                                    *anchor_shift = Some(pt);
+                                }
+                                pt
+                            }
+                        };
+                        if shift != Point::ZERO {
+                            fixed_root_static_shift = Some((node, shift));
+                        }
+                    }
+                    Point::ZERO
+                } else {
+                    match *anchor_shift {
+                        Some(pt) => pt,
+                        None => {
+                            let pt = Point::new(last_origin.x - loc.x, last_origin.y - loc.y);
+                            if !is_hidden {
+                                *anchor_shift = Some(pt);
+                            }
+                            pt
+                        }
+                    }
                 }
-                pt
             }
-        };
-        if is_fixed_root && (origin.x != 0.0 || origin.y != 0.0) {
-            viewport_icb_roots.remove(&emit_root);
-            target_viewport_icb_roots.remove(&emit_root);
+            None => Point::ZERO,
         }
-        origin
     } else {
         Point::ZERO
     };
@@ -814,6 +876,9 @@ pub(super) fn emit_ghost_scene(
         bases,
         viewport_icb_roots,
         target_viewport_icb_roots,
+        fixed_icb_tid,
+        fixed_icb_offset,
+        fixed_root_static_shift,
         origins: HashMap::new(),
         cb_frames: HashMap::new(),
         active_clip_paths: Vec::new(),

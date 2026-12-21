@@ -1,0 +1,463 @@
+#![allow(unused_braces)]
+
+use std::time::Duration;
+
+use super::super::SceneCache;
+use super::tests::{label_id, world_rect_of, world_rect_opt};
+use super::*;
+use zenui::prelude::*;
+
+#[test]
+fn overlay_exit_ghost_preserves_placement_caps_transform_origin_and_fixed_cb() {
+    #[component]
+    fn OverlayParityApp() -> MountResult<MountPlan> {
+        let open_caps = signal(true);
+        let open_scale = signal(true);
+        let open_fixed = signal(true);
+        css! {
+            .clamp-pop {
+                width: 100px; height: 150px; display: flex;
+                align-items: center; justify-content: center;
+                opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(255, 0, 0);
+            }
+            .clamp-pop[data-ending-style] { opacity: 0; }
+            .flip-pop {
+                opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(0, 255, 0);
+            }
+            .flip-pop[data-ending-style] { opacity: 0; }
+            .wide-pop {
+                opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(0, 0, 255);
+            }
+            .wide-pop[data-ending-style] { opacity: 0; }
+            .scale-pop {
+                width: 100px; height: 40px; opacity: 1; transform: scale(1);
+                transition: opacity 200ms linear, transform 200ms linear;
+                background-color: rgb(120, 40, 200);
+            }
+            @starting-style { .scale-pop { opacity: 0; transform: scale(0.5); } }
+            .scale-pop[data-ending-style] { opacity: 0; transform: scale(0.5); }
+            .tr-win {
+                transform: translateY(0px); opacity: 1;
+                transition: transform 200ms linear, opacity 200ms linear;
+            }
+            .tr-win[data-ending-style] { transform: translateY(100px); opacity: 0; }
+            .plain-anchored {
+                width: 80px; height: 40px; opacity: 1;
+                transition: opacity 200ms linear;
+                background-color: rgb(40, 120, 40);
+            }
+            .plain-anchored[data-ending-style] { opacity: 0; }
+        }
+        view! {
+            <view style="position: relative; width: 320px; height: 400px">
+                <button aria:label="ToggleCaps" on:click={move || open_caps.set(!open_caps.get())}>"c"</button>
+                <button aria:label="ToggleScale" on:click={move || open_scale.set(!open_scale.get())}>"s"</button>
+                <button aria:label="ToggleFixed" on:click={move || open_fixed.set(!open_fixed.get())}>"f"</button>
+                // 1. collision="clamp" 主轴余量截断（320x400 视口，anchor-y=300 => available_main=92px < 150px）
+                <overlay aria:label="ClampOv" open={open_caps} anchor-x="160" anchor-y="300"
+                         side="bottom" align="start" collision="clamp" class="clamp-pop">
+                    <view aria:label="ClampChild" style="width: 40px; height: 20px; background-color: rgb(255, 255, 0)" />
+                </overlay>
+                // 2. collision="flip" 翻转至上侧后仍受上侧余量截断（anchor-y=250 => top available_main=242px < 300px）
+                <overlay aria:label="FlipOv" open={open_caps} anchor-x="20" anchor-y="250"
+                         side="bottom" align="start" collision="flip" class="flip-pop">
+                    <view style="width: 120px; height: 300px" />
+                </overlay>
+                // 3. 无锚点静浮层：宽度受 viewport - 2 * collision_padding = 304px 截断
+                <overlay aria:label="StaticWideOv" open={open_caps} class="wide-pop">
+                    <view style="width: 400px; height: 20px" />
+                </overlay>
+                // 4. collision="none" 锚定浮层：不截断，保持 400px
+                <overlay aria:label="IgnoreWideOv" open={open_caps} anchor-x="0" anchor-y="10"
+                         side="bottom" align="start" collision="none" class="wide-pop">
+                    <view style="width: 400px; height: 20px" />
+                </overlay>
+                // 5. 锚定缩放浮层：变换原点必须锁定在 (0, 0)（底边起点），退场与入场中途关闭均不瞬移
+                <overlay aria:label="ScaleOv" open={open_scale} anchor-x="140" anchor-y="100"
+                         side="bottom" align="start" class="scale-pop" />
+                // 6a. 带 transform 的 window-frame 退出浮层：`position: fixed` 子元素必须跟随 translateY 移动
+                <overlay aria:label="TrWinOv" frame="window" open={open_fixed} class="tr-win">
+                    <view aria:label="TrFixedChild"
+                          style="position: fixed; left: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(255, 0, 255)" />
+                </overlay>
+                // 6b. 无 transform 的锚定退出浮层：`position: fixed` 子元素必须仍锚定于视口 (10, 20)，不被浮层原点偏移
+                <overlay aria:label="PlainAnchoredOv" open={open_fixed} anchor-x="100" anchor-y="120"
+                         side="bottom" align="start" class="plain-anchored">
+                    <view aria:label="PlainFixedChild"
+                          style="position: fixed; left: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(0, 255, 255)" />
+                </overlay>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <OverlayParityApp /> })
+        .expect("mount");
+    let vp = Viewport::new(320.0, 400.0, 1.0).unwrap();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+
+    let snap0 = runtime.presentation().expect("snap0");
+    let clamp_id = label_id(&snap0, "ClampOv");
+    let clamp_child_id = label_id(&snap0, "ClampChild");
+    let flip_id = label_id(&snap0, "FlipOv");
+    let static_wide_id = label_id(&snap0, "StaticWideOv");
+    let ignore_wide_id = label_id(&snap0, "IgnoreWideOv");
+    let scale_id = label_id(&snap0, "ScaleOv");
+    let tr_fixed_id = label_id(&snap0, "TrFixedChild");
+    let plain_fixed_id = label_id(&snap0, "PlainFixedChild");
+
+    let s_live0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("live0");
+    let live_clamp_r = s_live0.node(clamp_id).unwrap().rect();
+    let live_clamp_child_y = world_rect_of(&s_live0, clamp_child_id).y;
+    let live_flip_r = s_live0.node(flip_id).unwrap().rect();
+    let live_static_w = s_live0.node(static_wide_id).unwrap().rect().width;
+    let live_ignore_w = s_live0.node(ignore_wide_id).unwrap().rect().width;
+    assert!((live_clamp_r.height - 92.0).abs() < 0.5, "{live_clamp_r:?}");
+    assert!((live_flip_r.height - 242.0).abs() < 0.5, "{live_flip_r:?}");
+    assert!((live_static_w - 304.0).abs() < 0.5, "{live_static_w}");
+    assert!((live_ignore_w - 400.0).abs() < 0.5, "{live_ignore_w}");
+    assert!((world_rect_of(&s_live0, tr_fixed_id).y - 20.0).abs() < 0.5);
+    assert!((world_rect_of(&s_live0, plain_fixed_id).x - 10.0).abs() < 0.5);
+    assert!((world_rect_of(&s_live0, plain_fixed_id).y - 20.0).abs() < 0.5);
+
+    // A. ScaleOv 入场 t=100ms（50% -> scale(0.75)）：锚定左上角 (140, 100)，尺寸 75x30；
+    //    此时中途关闭，首帧幽灵必须保持完全相同的 (140, 100, 75, 30) 绝不向中心瞬移 (+12.5, +5.0)。
+    cache.advance(Duration::from_millis(100));
+    let s_enter50 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("e50");
+    let enter_scale_r = world_rect_of(&s_enter50, scale_id);
+    assert!(
+        (enter_scale_r.x - 140.0).abs() < 0.5
+            && (enter_scale_r.y - 100.0).abs() < 0.5
+            && (enter_scale_r.width - 75.0).abs() < 0.5
+            && (enter_scale_r.height - 30.0).abs() < 0.5,
+        "live scale enter at 50% must pivot at (0,0) -> (140,100,75,30), got {enter_scale_r:?}"
+    );
+    runtime.click_label("ToggleScale").expect("close scale");
+    let snap_cs = runtime.presentation().expect("snap_cs");
+    let s_cs0 = Scene::build_cached(&snap_cs, vp, &env, &paths, &mut cache).expect("cs0");
+    let ghost_scale_r0 = world_rect_of(&s_cs0, scale_id);
+    assert!(
+        (ghost_scale_r0.x - 140.0).abs() < 0.5
+            && (ghost_scale_r0.y - 100.0).abs() < 0.5
+            && (ghost_scale_r0.width - 75.0).abs() < 0.5
+            && (ghost_scale_r0.height - 30.0).abs() < 0.5,
+        "mid-enter close must not teleport transform_origin away from (140,100), got {ghost_scale_r0:?}"
+    );
+
+    // 反转缩短后退场总时长 100ms，推进 150ms 至完全退场再重新完整打开，验证完整退场中段原点仍在 (140, 100)。
+    cache.advance(Duration::from_millis(150));
+    let _ = Scene::build_cached(&snap_cs, vp, &env, &paths, &mut cache).expect("cs_done");
+    runtime.click_label("ToggleScale").expect("reopen scale");
+    let snap_rs = runtime.presentation().expect("snap_rs");
+    let _ = Scene::build_cached(&snap_rs, vp, &env, &paths, &mut cache).expect("rs0");
+    cache.advance(Duration::from_millis(250));
+    let _ = Scene::build_cached(&snap_rs, vp, &env, &paths, &mut cache).expect("rs_done");
+
+    // B. 同时关闭 Caps / Scale / Fixed 全部浮层并在 t=100ms（50%）校验退出幽灵全部几何。
+    runtime.click_label("ToggleCaps").expect("close caps");
+    runtime.click_label("ToggleScale").expect("close scale2");
+    runtime.click_label("ToggleFixed").expect("close fixed");
+    let snap_all_off = runtime.presentation().expect("snap_all_off");
+    let _ = Scene::build_cached(&snap_all_off, vp, &env, &paths, &mut cache).expect("off0");
+    cache.advance(Duration::from_millis(100));
+    let s_off50 = Scene::build_cached(&snap_all_off, vp, &env, &paths, &mut cache).expect("off50");
+
+    let ghost_clamp_r = world_rect_of(&s_off50, clamp_id);
+    let ghost_clamp_child_y = world_rect_of(&s_off50, clamp_child_id).y;
+    assert!(
+        (ghost_clamp_r.height - 92.0).abs() < 0.5,
+        "clamped overlay ghost must keep 92px height (not 150px), got {ghost_clamp_r:?}"
+    );
+    assert!(
+        (ghost_clamp_child_y - live_clamp_child_y).abs() < 0.5,
+        "clamped overlay flex-centered child must not jump on exit (live={live_clamp_child_y}, ghost={ghost_clamp_child_y})"
+    );
+    let ghost_flip_r = world_rect_of(&s_off50, flip_id);
+    assert!(
+        (ghost_flip_r.height - 242.0).abs() < 0.5,
+        "flipped tight overlay ghost must keep 242px height (not 300px), got {ghost_flip_r:?}"
+    );
+    let ghost_static_r = world_rect_of(&s_off50, static_wide_id);
+    assert!(
+        (ghost_static_r.width - 304.0).abs() < 0.5,
+        "unanchored wide overlay ghost must keep 304px padded width, got {ghost_static_r:?}"
+    );
+    let ghost_ignore_r = world_rect_of(&s_off50, ignore_wide_id);
+    assert!(
+        (ghost_ignore_r.width - 400.0).abs() < 0.5,
+        "collision=none anchored overlay ghost must keep uncapped 400px width, got {ghost_ignore_r:?}"
+    );
+    let ghost_scale_r50 = world_rect_of(&s_off50, scale_id);
+    assert!(
+        (ghost_scale_r50.x - 140.0).abs() < 0.5
+            && (ghost_scale_r50.y - 100.0).abs() < 0.5
+            && (ghost_scale_r50.width - 75.0).abs() < 0.5
+            && (ghost_scale_r50.height - 30.0).abs() < 0.5,
+        "exit scale at 50% must pivot at anchor edge (140,100), got {ghost_scale_r50:?}"
+    );
+    let ghost_tr_fixed_r = world_rect_of(&s_off50, tr_fixed_id);
+    assert!(
+        (ghost_tr_fixed_r.x - 10.0).abs() < 0.5 && (ghost_tr_fixed_r.y - 70.0).abs() < 0.5,
+        "position:fixed child inside transforming exiting overlay must move with translateY(50) to y=70, got {ghost_tr_fixed_r:?}"
+    );
+    let ghost_plain_fixed_r = world_rect_of(&s_off50, plain_fixed_id);
+    assert!(
+        (ghost_plain_fixed_r.x - 10.0).abs() < 0.5 && (ghost_plain_fixed_r.y - 20.0).abs() < 0.5,
+        "position:fixed child inside non-transforming anchored overlay must stay at viewport (10,20), got {ghost_plain_fixed_r:?}"
+    );
+}
+
+#[test]
+fn non_overlay_exit_ghost_uses_real_viewport_for_culling_fixed_descendants_and_media_vw() {
+    #[component]
+    fn NonOverlayViewportApp() -> MountResult<MountPlan> {
+        let show = signal(true);
+        css! {
+            .slide-up {
+                width: 100px; height: 40px; opacity: 1; transform: translateY(0px);
+                transition: transform 200ms linear, opacity 200ms linear;
+                background-color: rgb(255, 0, 0);
+            }
+            .slide-up[data-ending-style] { transform: translateY(-60px); opacity: 0; }
+            .slide-over {
+                width: 60px; height: 30px; opacity: 1; transform: translateX(0px);
+                transition: transform 200ms linear, opacity 200ms linear;
+                background-color: rgb(255, 128, 0);
+            }
+            .slide-over[data-ending-style] { transform: translateX(160px); opacity: 0; }
+            .card-fixed {
+                width: 80px; height: 40px; opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(0, 180, 0);
+            }
+            .card-fixed[data-ending-style] { opacity: 0; }
+            .tr-card {
+                width: 80px; height: 40px; opacity: 1; transform: translateY(0px);
+                transition: transform 200ms linear, opacity 200ms linear;
+                background-color: rgb(0, 140, 180);
+            }
+            .tr-card[data-ending-style] { transform: translateY(80px); opacity: 0; }
+            .vw-exit {
+                width: 50vw; height: 30px; opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(0, 0, 255);
+            }
+            @media (min-width: 300px) {
+                .vw-exit[data-ending-style] { opacity: 0; }
+            }
+            .tr-host {
+                position: absolute; left: 100px; top: 120px; width: 100px; height: 60px;
+                transform: translateX(0px);
+            }
+            .tr-host-zero {
+                position: absolute; left: 0px; top: 0px; width: 100px; height: 60px;
+                transform: translateX(0px);
+            }
+            .fixed-inset {
+                position: fixed; inset: 0px; opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(200, 0, 200);
+            }
+            .fixed-inset[data-ending-style] { opacity: 0; }
+            .fixed-pct {
+                position: fixed; width: 50%; right: 10px; top: 20px; height: 30px;
+                opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(160, 80, 220);
+            }
+            .fixed-pct[data-ending-style] { opacity: 0; }
+            .tr-panel {
+                width: 80px; height: 30px; opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(80, 160, 80);
+            }
+            .tr-panel[data-ending-style] { opacity: 0; }
+            .toast-jump {
+                position: fixed; left: 20px; top: 20px; width: 100px; height: 40px;
+                opacity: 1; transition: opacity 200ms linear;
+                background-color: rgb(220, 40, 40);
+            }
+            .toast-jump[data-ending-style] { left: 120px; opacity: 0; }
+        }
+        view! {
+            <view style="position: relative; width: 320px; height: 400px">
+                <button aria:label="HideAll" on:click={move || show.set(false)}>"h"</button>
+                <view style="width: 320px; height: 180px" />
+                <Show when={show}>
+                    <view aria:label="SlideUp" class="slide-up" />
+                    <view aria:label="CardFixed" class="card-fixed">
+                        <view aria:label="CardFixedChild"
+                              style="position: fixed; left: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(255, 0, 255)" />
+                    </view>
+                    <view aria:label="TrCard" class="tr-card">
+                        <view aria:label="TrCardFixed"
+                              style="position: fixed; left: 10px; top: 20px; width: 20px; height: 20px; background-color: rgb(255, 255, 0)" />
+                    </view>
+                    <view aria:label="ToastJump" class="toast-jump">
+                        <view aria:label="ToastChild"
+                              style="position: fixed; left: 10px; top: 10px; width: 20px; height: 20px; background-color: rgb(0, 255, 0)" />
+                    </view>
+                </Show>
+                <view style="width: 100px; height: 60px">
+                    <Show when={show}>
+                        <view aria:label="VwExit" class="vw-exit">
+                            <view aria:label="NarrowFixedRight"
+                                  style="position: fixed; right: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(0, 255, 255)" />
+                        </view>
+                        <view aria:label="SlideOver" class="slide-over" />
+                    </Show>
+                </view>
+                <view class="tr-host">
+                    <view style="width: 100px; height: 15px" />
+                    <Show when={show}>
+                        <view aria:label="TrInset" class="fixed-inset" />
+                        <view aria:label="TrPct" class="fixed-pct">
+                            <view aria:label="TrPctChild"
+                                  style="position: fixed; left: 5px; top: 5px; width: 10px; height: 10px; background-color: rgb(255, 200, 0)" />
+                        </view>
+                        <view aria:label="TrPanel" class="tr-panel">
+                            <view aria:label="TrPanelFixed"
+                                  style="position: fixed; left: 10px; top: 20px; width: 20px; height: 20px; background-color: rgb(0, 200, 255)" />
+                        </view>
+                    </Show>
+                </view>
+                <view class="tr-host-zero">
+                    <Show when={show}>
+                        <view aria:label="TrZeroInset" class="fixed-inset" />
+                    </Show>
+                </view>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <NonOverlayViewportApp /> })
+        .expect("mount");
+    let vp = Viewport::new(320.0, 400.0, 1.0).unwrap();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let snap0 = runtime.presentation().expect("snap0");
+    let slide_up_id = label_id(&snap0, "SlideUp");
+    let card_fixed_child = label_id(&snap0, "CardFixedChild");
+    let narrow_fixed_right = label_id(&snap0, "NarrowFixedRight");
+    let tr_card_id = label_id(&snap0, "TrCard");
+    let tr_card_fixed = label_id(&snap0, "TrCardFixed");
+    let vw_exit_id = label_id(&snap0, "VwExit");
+    let slide_over_id = label_id(&snap0, "SlideOver");
+    let tr_inset_id = label_id(&snap0, "TrInset");
+    let tr_pct_id = label_id(&snap0, "TrPct");
+    let tr_pct_child = label_id(&snap0, "TrPctChild");
+    let tr_panel_id = label_id(&snap0, "TrPanel");
+    let tr_panel_fixed = label_id(&snap0, "TrPanelFixed");
+    let tr_zero_inset = label_id(&snap0, "TrZeroInset");
+    let toast_jump_id = label_id(&snap0, "ToastJump");
+    let toast_child_id = label_id(&snap0, "ToastChild");
+
+    let s0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s0");
+    let live_slide_y = s0.node(slide_up_id).unwrap().rect().y;
+    let live_tr_y = s0.node(tr_card_id).unwrap().rect().y;
+    assert_eq!(
+        world_rect_of(&s0, tr_inset_id),
+        crate::layout::geometry::Rect::new(100.0, 120.0, 100.0, 60.0)
+    );
+    assert_eq!(
+        world_rect_of(&s0, tr_pct_id),
+        crate::layout::geometry::Rect::new(140.0, 140.0, 50.0, 30.0)
+    );
+    assert_eq!(
+        world_rect_of(&s0, tr_panel_fixed),
+        crate::layout::geometry::Rect::new(110.0, 140.0, 20.0, 20.0)
+    );
+
+    runtime.click_label("HideAll").expect("hide");
+    let snap1 = runtime.presentation().expect("snap1");
+    let _ = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("hide0");
+    cache.advance(Duration::from_millis(100)); // t=50%
+    let s50 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s50");
+
+    // 1) 无变换退出容器的 position:fixed 后代留在真实视口坐标，且窄父容器 (100px) 内 right:10px 按 320px 视口计算
+    let cf_r = world_rect_of(&s50, card_fixed_child);
+    assert!(
+        (cf_r.x - 10.0).abs() < 0.5 && (cf_r.y - 20.0).abs() < 0.5,
+        "{cf_r:?}"
+    );
+    let nfr_r = world_rect_of(&s50, narrow_fixed_right);
+    assert!(
+        (nfr_r.x - 280.0).abs() < 0.5 && (nfr_r.y - 20.0).abs() < 0.5,
+        "{nfr_r:?}"
+    );
+    // 2) 带 transform 的退出容器内 position:fixed 后代跟随容器平移 +40px
+    let trf_r = world_rect_of(&s50, tr_card_fixed);
+    assert!(
+        (trf_r.y - (live_tr_y + 40.0 + 20.0)).abs() < 0.5,
+        "{trf_r:?}"
+    );
+    // 3) 窄父容器 (100x60) 内的 50vw + @media(min-width: 300px) 保持 160px 且继续退场不提前中止
+    let vw_r = world_rect_opt(&s50, vw_exit_id).expect("vw ghost alive at t=50%");
+    assert!(
+        (vw_r.width - 160.0).abs() < 0.5,
+        "50vw must stay 160px, got {vw_r:?}"
+    );
+    // 4) 变换祖先 (.tr-host 100x60 @ (100,120) 及 @ (0,0)) 内的 fixed 根与普通流下 fixed 后代精确复现祖先包含块
+    let ti_r = world_rect_of(&s50, tr_inset_id);
+    assert!(
+        (ti_r.x - 100.0).abs() < 0.5
+            && (ti_r.y - 120.0).abs() < 0.5
+            && (ti_r.width - 100.0).abs() < 0.5
+            && (ti_r.height - 60.0).abs() < 0.5,
+        "{ti_r:?}"
+    );
+    let tp_r = world_rect_of(&s50, tr_pct_id);
+    assert!(
+        (tp_r.x - 140.0).abs() < 0.5
+            && (tp_r.y - 140.0).abs() < 0.5
+            && (tp_r.width - 50.0).abs() < 0.5,
+        "{tp_r:?}"
+    );
+    let tpc_r = world_rect_of(&s50, tr_pct_child);
+    assert!(
+        (tpc_r.x - 105.0).abs() < 0.5 && (tpc_r.y - 125.0).abs() < 0.5,
+        "{tpc_r:?}"
+    );
+    let tpan_r = world_rect_of(&s50, tr_panel_id);
+    assert!(
+        (tpan_r.x - 100.0).abs() < 0.5 && (tpan_r.y - 135.0).abs() < 0.5,
+        "{tpan_r:?}"
+    );
+    let tpf_r = world_rect_of(&s50, tr_panel_fixed);
+    assert!(
+        (tpf_r.x - 110.0).abs() < 0.5 && (tpf_r.y - 140.0).abs() < 0.5,
+        "{tpf_r:?}"
+    );
+    let tz_r = world_rect_of(&s50, tr_zero_inset);
+    assert!(
+        tz_r.x.abs() < 0.5
+            && tz_r.y.abs() < 0.5
+            && (tz_r.width - 100.0).abs() < 0.5
+            && (tz_r.height - 60.0).abs() < 0.5,
+        "{tz_r:?}"
+    );
+    // 5) 纯视口 position:fixed 幽灵根在 [data-ending-style] 变更 left: 20px -> 120px 时不吞偏移，且子 fixed 留在 (10,10)
+    let tj_r = world_rect_of(&s50, toast_jump_id);
+    assert!(
+        (tj_r.x - 120.0).abs() < 0.5 && (tj_r.y - 20.0).abs() < 0.5,
+        "{tj_r:?}"
+    );
+    let tc_r = world_rect_of(&s50, toast_child_id);
+    assert!(
+        (tc_r.x - 10.0).abs() < 0.5 && (tc_r.y - 10.0).abs() < 0.5,
+        "{tc_r:?}"
+    );
+
+    cache.advance(Duration::from_millis(50)); // t=75% (translateY=-45px, translateX=+120px)
+    let s75 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s75");
+    // 6) 向上滑出（旧微场景原点 (0,0) 下 y=-45 会越出 ClipId::ROOT 顶边被误剔除）与向右滑出窄父容器均正常绘制
+    let su_r = world_rect_opt(&s75, slide_up_id).expect("slide-up must not be culled at t=75%");
+    assert!((su_r.y - (live_slide_y - 45.0)).abs() < 0.5, "{su_r:?}");
+    let so_r = world_rect_opt(&s75, slide_over_id)
+        .expect("slide-over past narrow parent must not be culled");
+    assert!((so_r.x - 120.0).abs() < 0.5, "{so_r:?}");
+}

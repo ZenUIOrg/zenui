@@ -5,6 +5,38 @@ use super::*;
 use zenui::prelude::*;
 use zenui_style::Color;
 
+pub(super) fn label_id(snap: &PresentationSnapshot, label: &str) -> NodeId {
+    snap.elements()
+        .find(|el| el.semantics().label() == Some(label))
+        .expect(label)
+        .id()
+}
+
+pub(super) fn world_rect_opt(scene: &Scene, id: NodeId) -> Option<crate::layout::geometry::Rect> {
+    let (item, pe) = scene
+        .display_list()
+        .items
+        .iter()
+        .find_map(|it| match &it.payload {
+            DisplayPayload::Element { element, .. } if element.id == id => {
+                Some((it, element.as_ref()))
+            }
+            _ => None,
+        })?;
+    let mat = scene.property_trees.transforms.get(item.transform_id).world;
+    let shifted = crate::layout::geometry::Rect::new(
+        pe.rect.x + item.local_offset.x,
+        pe.rect.y + item.local_offset.y,
+        pe.rect.width,
+        pe.rect.height,
+    );
+    Some(mat.map_rect(shifted))
+}
+
+pub(super) fn world_rect_of(scene: &Scene, id: NodeId) -> crate::layout::geometry::Rect {
+    world_rect_opt(scene, id).expect("paint item")
+}
+
 #[test]
 fn detached_ghost_inherits_parent_color_font_and_starting_style_clears_paint_visuals() {
     #[component]
@@ -648,25 +680,7 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
             .collect()
     }
     let world_pos_of = |scene: &Scene, id: NodeId| -> (f32, f32) {
-        let (item, pe) = scene
-            .display_list()
-            .items
-            .iter()
-            .find_map(|it| match &it.payload {
-                DisplayPayload::Element { element, .. } if element.id == id => {
-                    Some((it, element.as_ref()))
-                }
-                _ => None,
-            })
-            .expect("item");
-        let mat = scene.property_trees.transforms.get(item.transform_id).world;
-        let shifted = crate::layout::geometry::Rect::new(
-            pe.rect.x + item.local_offset.x,
-            pe.rect.y + item.local_offset.y,
-            pe.rect.width,
-            pe.rect.height,
-        );
-        let mapped = mat.map_rect(shifted);
+        let mapped = world_rect_of(scene, id);
         (mapped.x, mapped.y)
     };
     let world_x_of = |scene: &Scene, id: NodeId| -> f32 { world_pos_of(scene, id).0 };
@@ -1072,427 +1086,4 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
         TextAlign::Left,
         "direction: rtl placeholder must flip to Left at t=75%"
     );
-}
-
-#[test]
-fn overlay_exit_ghost_preserves_placement_caps_transform_origin_and_fixed_cb() {
-    use std::time::Duration;
-    use zenui_presentation::SnapshotElement;
-
-    fn find_label<'a>(snap: &'a PresentationSnapshot, label: &str) -> Option<&'a SnapshotElement> {
-        snap.elements()
-            .find(|el| el.semantics().label() == Some(label))
-    }
-
-    fn world_rect_of(scene: &Scene, id: NodeId) -> crate::layout::geometry::Rect {
-        let (item, pe) = scene
-            .display_list()
-            .items
-            .iter()
-            .find_map(|it| match &it.payload {
-                DisplayPayload::Element { element, .. } if element.id == id => {
-                    Some((it, element.as_ref()))
-                }
-                _ => None,
-            })
-            .expect("paint item");
-        let mat = scene.property_trees.transforms.get(item.transform_id).world;
-        let shifted = crate::layout::geometry::Rect::new(
-            pe.rect.x + item.local_offset.x,
-            pe.rect.y + item.local_offset.y,
-            pe.rect.width,
-            pe.rect.height,
-        );
-        mat.map_rect(shifted)
-    }
-
-    #[component]
-    fn OverlayParityApp() -> MountResult<MountPlan> {
-        let open_caps = signal(true);
-        let open_scale = signal(true);
-        let open_fixed = signal(true);
-        css! {
-            .clamp-pop {
-                width: 100px; height: 150px; display: flex;
-                align-items: center; justify-content: center;
-                opacity: 1; transition: opacity 200ms linear;
-                background-color: rgb(255, 0, 0);
-            }
-            .clamp-pop[data-ending-style] { opacity: 0; }
-            .flip-pop {
-                opacity: 1; transition: opacity 200ms linear;
-                background-color: rgb(0, 255, 0);
-            }
-            .flip-pop[data-ending-style] { opacity: 0; }
-            .wide-pop {
-                opacity: 1; transition: opacity 200ms linear;
-                background-color: rgb(0, 0, 255);
-            }
-            .wide-pop[data-ending-style] { opacity: 0; }
-            .scale-pop {
-                width: 100px; height: 40px; opacity: 1; transform: scale(1);
-                transition: opacity 200ms linear, transform 200ms linear;
-                background-color: rgb(120, 40, 200);
-            }
-            @starting-style { .scale-pop { opacity: 0; transform: scale(0.5); } }
-            .scale-pop[data-ending-style] { opacity: 0; transform: scale(0.5); }
-            .tr-win {
-                transform: translateY(0px); opacity: 1;
-                transition: transform 200ms linear, opacity 200ms linear;
-            }
-            .tr-win[data-ending-style] { transform: translateY(100px); opacity: 0; }
-            .plain-anchored {
-                width: 80px; height: 40px; opacity: 1;
-                transition: opacity 200ms linear;
-                background-color: rgb(40, 120, 40);
-            }
-            .plain-anchored[data-ending-style] { opacity: 0; }
-        }
-        view! {
-            <view style="position: relative; width: 320px; height: 400px">
-                <button aria:label="ToggleCaps" on:click={move || open_caps.set(!open_caps.get())}>"c"</button>
-                <button aria:label="ToggleScale" on:click={move || open_scale.set(!open_scale.get())}>"s"</button>
-                <button aria:label="ToggleFixed" on:click={move || open_fixed.set(!open_fixed.get())}>"f"</button>
-                // 1. collision="clamp" 主轴余量截断（320x400 视口，anchor-y=300 => available_main=92px < 150px）
-                <overlay aria:label="ClampOv" open={open_caps} anchor-x="160" anchor-y="300"
-                         side="bottom" align="start" collision="clamp" class="clamp-pop">
-                    <view aria:label="ClampChild" style="width: 40px; height: 20px; background-color: rgb(255, 255, 0)" />
-                </overlay>
-                // 2. collision="flip" 翻转至上侧后仍受上侧余量截断（anchor-y=250 => top available_main=242px < 300px）
-                <overlay aria:label="FlipOv" open={open_caps} anchor-x="20" anchor-y="250"
-                         side="bottom" align="start" collision="flip" class="flip-pop">
-                    <view style="width: 120px; height: 300px" />
-                </overlay>
-                // 3. 无锚点静浮层：宽度受 viewport - 2 * collision_padding = 304px 截断
-                <overlay aria:label="StaticWideOv" open={open_caps} class="wide-pop">
-                    <view style="width: 400px; height: 20px" />
-                </overlay>
-                // 4. collision="none" 锚定浮层：不截断，保持 400px
-                <overlay aria:label="IgnoreWideOv" open={open_caps} anchor-x="0" anchor-y="10"
-                         side="bottom" align="start" collision="none" class="wide-pop">
-                    <view style="width: 400px; height: 20px" />
-                </overlay>
-                // 5. 锚定缩放浮层：变换原点必须锁定在 (0, 0)（底边起点），退场与入场中途关闭均不瞬移
-                <overlay aria:label="ScaleOv" open={open_scale} anchor-x="140" anchor-y="100"
-                         side="bottom" align="start" class="scale-pop" />
-                // 6a. 带 transform 的 window-frame 退出浮层：`position: fixed` 子元素必须跟随 translateY 移动
-                <overlay aria:label="TrWinOv" frame="window" open={open_fixed} class="tr-win">
-                    <view aria:label="TrFixedChild"
-                          style="position: fixed; left: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(255, 0, 255)" />
-                </overlay>
-                // 6b. 无 transform 的锚定退出浮层：`position: fixed` 子元素必须仍锚定于视口 (10, 20)，不被浮层原点偏移
-                <overlay aria:label="PlainAnchoredOv" open={open_fixed} anchor-x="100" anchor-y="120"
-                         side="bottom" align="start" class="plain-anchored">
-                    <view aria:label="PlainFixedChild"
-                          style="position: fixed; left: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(0, 255, 255)" />
-                </overlay>
-            </view>
-        }
-    }
-
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| view! { <OverlayParityApp /> })
-        .expect("mount");
-    let vp = Viewport::new(320.0, 400.0, 1.0).unwrap();
-    let env = SceneEnv::default();
-    let paths = InteractionPaths::default();
-    let mut cache = SceneCache::new();
-
-    let snap0 = runtime.presentation().expect("snap0");
-    let clamp_id = find_label(&snap0, "ClampOv").unwrap().id();
-    let clamp_child_id = find_label(&snap0, "ClampChild").unwrap().id();
-    let flip_id = find_label(&snap0, "FlipOv").unwrap().id();
-    let static_wide_id = find_label(&snap0, "StaticWideOv").unwrap().id();
-    let ignore_wide_id = find_label(&snap0, "IgnoreWideOv").unwrap().id();
-    let scale_id = find_label(&snap0, "ScaleOv").unwrap().id();
-    let tr_fixed_id = find_label(&snap0, "TrFixedChild").unwrap().id();
-    let plain_fixed_id = find_label(&snap0, "PlainFixedChild").unwrap().id();
-
-    let s_live0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("live0");
-    // 先记录存活态各测量截断结果与居中子项坐标
-    let live_clamp_r = s_live0.node(clamp_id).unwrap().rect();
-    let live_clamp_child_y = world_rect_of(&s_live0, clamp_child_id).y;
-    let live_flip_r = s_live0.node(flip_id).unwrap().rect();
-    let live_static_w = s_live0.node(static_wide_id).unwrap().rect().width;
-    let live_ignore_w = s_live0.node(ignore_wide_id).unwrap().rect().width;
-    assert!((live_clamp_r.height - 92.0).abs() < 0.5, "{live_clamp_r:?}");
-    assert!((live_flip_r.height - 242.0).abs() < 0.5, "{live_flip_r:?}");
-    assert!((live_static_w - 304.0).abs() < 0.5, "{live_static_w}");
-    assert!((live_ignore_w - 400.0).abs() < 0.5, "{live_ignore_w}");
-    assert!((world_rect_of(&s_live0, tr_fixed_id).y - 20.0).abs() < 0.5);
-    assert!((world_rect_of(&s_live0, plain_fixed_id).x - 10.0).abs() < 0.5);
-    assert!((world_rect_of(&s_live0, plain_fixed_id).y - 20.0).abs() < 0.5);
-
-    // A. ScaleOv 入场 t=100ms（50% -> scale(0.75)）：锚定左上角 (140, 100)，尺寸 75x30；
-    //    此时中途关闭，首帧幽灵必须保持完全相同的 (140, 100, 75, 30) 绝不向中心瞬移 (+12.5, +5.0)。
-    cache.advance(Duration::from_millis(100));
-    let s_enter50 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("e50");
-    let enter_scale_r = world_rect_of(&s_enter50, scale_id);
-    assert!(
-        (enter_scale_r.x - 140.0).abs() < 0.5
-            && (enter_scale_r.y - 100.0).abs() < 0.5
-            && (enter_scale_r.width - 75.0).abs() < 0.5
-            && (enter_scale_r.height - 30.0).abs() < 0.5,
-        "live scale enter at 50% must pivot at (0,0) -> (140,100,75,30), got {enter_scale_r:?}"
-    );
-    runtime.click_label("ToggleScale").expect("close scale");
-    let snap_cs = runtime.presentation().expect("snap_cs");
-    let s_cs0 = Scene::build_cached(&snap_cs, vp, &env, &paths, &mut cache).expect("cs0");
-    let ghost_scale_r0 = world_rect_of(&s_cs0, scale_id);
-    assert!(
-        (ghost_scale_r0.x - 140.0).abs() < 0.5
-            && (ghost_scale_r0.y - 100.0).abs() < 0.5
-            && (ghost_scale_r0.width - 75.0).abs() < 0.5
-            && (ghost_scale_r0.height - 30.0).abs() < 0.5,
-        "mid-enter close must not teleport transform_origin away from (140,100), got {ghost_scale_r0:?}"
-    );
-
-    // 推进至 ScaleOv 退场结束并重新完整打开，再验证完整退场中段 t=50% 原点仍在 (140, 100)。
-    cache.advance(Duration::from_millis(150));
-    let _ = Scene::build_cached(&snap_cs, vp, &env, &paths, &mut cache).expect("cs_done");
-    runtime.click_label("ToggleScale").expect("reopen scale");
-    let snap_rs = runtime.presentation().expect("snap_rs");
-    let _ = Scene::build_cached(&snap_rs, vp, &env, &paths, &mut cache).expect("rs0");
-    cache.advance(Duration::from_millis(250));
-    let _ = Scene::build_cached(&snap_rs, vp, &env, &paths, &mut cache).expect("rs_done");
-
-    // B. 同时关闭 Caps / Scale / Fixed 全部浮层并在 t=100ms（50%）校验退出幽灵全部几何。
-    runtime.click_label("ToggleCaps").expect("close caps");
-    runtime.click_label("ToggleScale").expect("close scale2");
-    runtime.click_label("ToggleFixed").expect("close fixed");
-    let snap_all_off = runtime.presentation().expect("snap_all_off");
-    let _ = Scene::build_cached(&snap_all_off, vp, &env, &paths, &mut cache).expect("off0");
-    cache.advance(Duration::from_millis(100));
-    let s_off50 = Scene::build_cached(&snap_all_off, vp, &env, &paths, &mut cache).expect("off50");
-
-    // 1) collision="clamp" ghost 高度保持 92px（不跳回 150px），居中子项 y 与存活态完全一致
-    let ghost_clamp_r = world_rect_of(&s_off50, clamp_id);
-    let ghost_clamp_child_y = world_rect_of(&s_off50, clamp_child_id).y;
-    assert!(
-        (ghost_clamp_r.height - 92.0).abs() < 0.5,
-        "clamped overlay ghost must keep 92px height (not 150px), got {ghost_clamp_r:?}"
-    );
-    assert!(
-        (ghost_clamp_child_y - live_clamp_child_y).abs() < 0.5,
-        "clamped overlay flex-centered child must not jump on exit (live={live_clamp_child_y}, ghost={ghost_clamp_child_y})"
-    );
-    // 2) collision="flip" ghost 高度保持 242px（不跳回 300px 覆盖锚点）
-    let ghost_flip_r = world_rect_of(&s_off50, flip_id);
-    assert!(
-        (ghost_flip_r.height - 242.0).abs() < 0.5,
-        "flipped tight overlay ghost must keep 242px height (not 300px), got {ghost_flip_r:?}"
-    );
-    // 3) 无锚点静浮层保持 304px（不溢出至 320px）
-    let ghost_static_r = world_rect_of(&s_off50, static_wide_id);
-    assert!(
-        (ghost_static_r.width - 304.0).abs() < 0.5,
-        "unanchored wide overlay ghost must keep 304px padded width, got {ghost_static_r:?}"
-    );
-    // 4) collision="none" 锚定浮层保持 400px（不被强制截断至 320px）
-    let ghost_ignore_r = world_rect_of(&s_off50, ignore_wide_id);
-    assert!(
-        (ghost_ignore_r.width - 400.0).abs() < 0.5,
-        "collision=none anchored overlay ghost must keep uncapped 400px width, got {ghost_ignore_r:?}"
-    );
-    // 5) 完整退场 t=50% 缩放原点仍在 (140, 100)
-    let ghost_scale_r50 = world_rect_of(&s_off50, scale_id);
-    assert!(
-        (ghost_scale_r50.x - 140.0).abs() < 0.5
-            && (ghost_scale_r50.y - 100.0).abs() < 0.5
-            && (ghost_scale_r50.width - 75.0).abs() < 0.5
-            && (ghost_scale_r50.height - 30.0).abs() < 0.5,
-        "exit scale at 50% must pivot at anchor edge (140,100), got {ghost_scale_r50:?}"
-    );
-    // 6a) 带 transform 的退出浮层：`position: fixed` 子元素必须跟随 translateY(50px) 移至 y=70
-    let ghost_tr_fixed_r = world_rect_of(&s_off50, tr_fixed_id);
-    assert!(
-        (ghost_tr_fixed_r.x - 10.0).abs() < 0.5 && (ghost_tr_fixed_r.y - 70.0).abs() < 0.5,
-        "position:fixed child inside transforming exiting overlay must move with translateY(50) to y=70, got {ghost_tr_fixed_r:?}"
-    );
-    // 6b) 无 transform 的锚定退出浮层：`position: fixed` 子元素必须留在视口 (10, 20)，不被原点 (100, 120) 平移
-    let ghost_plain_fixed_r = world_rect_of(&s_off50, plain_fixed_id);
-    assert!(
-        (ghost_plain_fixed_r.x - 10.0).abs() < 0.5 && (ghost_plain_fixed_r.y - 20.0).abs() < 0.5,
-        "position:fixed child inside non-transforming anchored overlay must stay at viewport (10,20), got {ghost_plain_fixed_r:?}"
-    );
-}
-
-#[test]
-fn non_overlay_exit_ghost_uses_real_viewport_for_culling_fixed_descendants_and_media_vw() {
-    use std::time::Duration;
-    use zenui_presentation::SnapshotElement;
-
-    fn find_label<'a>(snap: &'a PresentationSnapshot, label: &str) -> &'a SnapshotElement {
-        snap.elements()
-            .find(|el| el.semantics().label() == Some(label))
-            .expect(label)
-    }
-
-    fn world_rect_opt(scene: &Scene, id: NodeId) -> Option<crate::layout::geometry::Rect> {
-        let (item, pe) = scene
-            .display_list()
-            .items
-            .iter()
-            .find_map(|it| match &it.payload {
-                DisplayPayload::Element { element, .. } if element.id == id => {
-                    Some((it, element.as_ref()))
-                }
-                _ => None,
-            })?;
-        let mat = scene.property_trees.transforms.get(item.transform_id).world;
-        let shifted = crate::layout::geometry::Rect::new(
-            pe.rect.x + item.local_offset.x,
-            pe.rect.y + item.local_offset.y,
-            pe.rect.width,
-            pe.rect.height,
-        );
-        Some(mat.map_rect(shifted))
-    }
-
-    #[component]
-    fn NonOverlayViewportApp() -> MountResult<MountPlan> {
-        let show = signal(true);
-        css! {
-            .slide-up {
-                width: 100px; height: 40px; opacity: 1; transform: translateY(0px);
-                transition: transform 200ms linear, opacity 200ms linear;
-                background-color: rgb(255, 0, 0);
-            }
-            .slide-up[data-ending-style] { transform: translateY(-60px); opacity: 0; }
-            .slide-over {
-                width: 60px; height: 30px; opacity: 1; transform: translateX(0px);
-                transition: transform 200ms linear, opacity 200ms linear;
-                background-color: rgb(255, 128, 0);
-            }
-            .slide-over[data-ending-style] { transform: translateX(160px); opacity: 0; }
-            .card-fixed {
-                width: 80px; height: 40px; opacity: 1; transition: opacity 200ms linear;
-                background-color: rgb(0, 180, 0);
-            }
-            .card-fixed[data-ending-style] { opacity: 0; }
-            .tr-card {
-                width: 80px; height: 40px; opacity: 1; transform: translateY(0px);
-                transition: transform 200ms linear, opacity 200ms linear;
-                background-color: rgb(0, 140, 180);
-            }
-            .tr-card[data-ending-style] { transform: translateY(80px); opacity: 0; }
-            .vw-exit {
-                width: 50vw; height: 30px; opacity: 1; transition: opacity 200ms linear;
-                background-color: rgb(0, 0, 255);
-            }
-            @media (min-width: 300px) {
-                .vw-exit[data-ending-style] { opacity: 0; }
-            }
-            .tr-host {
-                position: absolute; left: 100px; top: 120px; width: 100px; height: 60px;
-                transform: translateX(0px);
-            }
-            .fixed-root {
-                position: fixed; left: 10px; top: 20px; width: 40px; height: 30px;
-                opacity: 1; transition: opacity 200ms linear;
-                background-color: rgb(200, 0, 200);
-            }
-            .fixed-root[data-ending-style] { opacity: 0; }
-        }
-        view! {
-            <view style="position: relative; width: 320px; height: 400px">
-                <button aria:label="HideAll" on:click={move || show.set(false)}>"h"</button>
-                <view style="width: 320px; height: 180px" />
-                <Show when={show}>
-                    <view aria:label="SlideUp" class="slide-up" />
-                    <view aria:label="CardFixed" class="card-fixed">
-                        <view aria:label="CardFixedChild"
-                              style="position: fixed; left: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(255, 0, 255)" />
-                        <view aria:label="CardFixedRight"
-                              style="position: fixed; right: 10px; top: 20px; width: 30px; height: 30px; background-color: rgb(0, 255, 255)" />
-                    </view>
-                    <view aria:label="TrCard" class="tr-card">
-                        <view aria:label="TrCardFixed"
-                              style="position: fixed; left: 10px; top: 20px; width: 20px; height: 20px; background-color: rgb(255, 255, 0)" />
-                    </view>
-                </Show>
-                <view style="width: 100px; height: 60px">
-                    <Show when={show}>
-                        <view aria:label="VwExit" class="vw-exit" />
-                        <view aria:label="SlideOver" class="slide-over" />
-                    </Show>
-                </view>
-                <view class="tr-host">
-                    <Show when={show}>
-                        <view aria:label="FixedRoot" class="fixed-root" />
-                    </Show>
-                </view>
-            </view>
-        }
-    }
-
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| view! { <NonOverlayViewportApp /> })
-        .expect("mount");
-    let vp = Viewport::new(320.0, 400.0, 1.0).unwrap();
-    let env = SceneEnv::default();
-    let paths = InteractionPaths::default();
-    let mut cache = SceneCache::new();
-    let snap0 = runtime.presentation().expect("snap0");
-    let slide_up_id = find_label(&snap0, "SlideUp").id();
-    let card_fixed_child = find_label(&snap0, "CardFixedChild").id();
-    let card_fixed_right = find_label(&snap0, "CardFixedRight").id();
-    let tr_card_id = find_label(&snap0, "TrCard").id();
-    let tr_card_fixed = find_label(&snap0, "TrCardFixed").id();
-    let vw_exit_id = find_label(&snap0, "VwExit").id();
-    let slide_over_id = find_label(&snap0, "SlideOver").id();
-    let fixed_root_id = find_label(&snap0, "FixedRoot").id();
-
-    let s0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s0");
-    let live_slide_y = s0.node(slide_up_id).unwrap().rect().y;
-    let live_tr_y = s0.node(tr_card_id).unwrap().rect().y;
-    let live_fixed_root = world_rect_opt(&s0, fixed_root_id).expect("live fixed root");
-    assert!((live_fixed_root.x - 110.0).abs() < 0.5 && (live_fixed_root.y - 140.0).abs() < 0.5);
-
-    runtime.click_label("HideAll").expect("hide");
-    let snap1 = runtime.presentation().expect("snap1");
-    let _ = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("hide0");
-    cache.advance(Duration::from_millis(100)); // t=50%
-    let s50 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s50");
-
-    // 1) 无变换退出容器的 position:fixed 后代留在真实视口坐标，且 right:10px 按 320px 视口而非窄父容器计算
-    let cf_r = world_rect_opt(&s50, card_fixed_child).expect("cf child");
-    assert!(
-        (cf_r.x - 10.0).abs() < 0.5 && (cf_r.y - 20.0).abs() < 0.5,
-        "{cf_r:?}"
-    );
-    let cfr_r = world_rect_opt(&s50, card_fixed_right).expect("cf right");
-    assert!(
-        (cfr_r.x - 280.0).abs() < 0.5 && (cfr_r.y - 20.0).abs() < 0.5,
-        "{cfr_r:?}"
-    );
-    // 2) 带 transform 的退出容器内 position:fixed 后代跟随容器平移 +40px
-    let trf_r = world_rect_opt(&s50, tr_card_fixed).expect("tr fixed");
-    assert!(
-        (trf_r.y - (live_tr_y + 40.0 + 20.0)).abs() < 0.5,
-        "{trf_r:?}"
-    );
-    // 3) 窄父容器 (100x60) 内的 50vw + @media(min-width: 300px) 保持 160px 且继续退场不提前中止
-    let vw_r = world_rect_opt(&s50, vw_exit_id).expect("vw ghost alive at t=50%");
-    assert!(
-        (vw_r.width - 160.0).abs() < 0.5,
-        "50vw must stay 160px (not 50px), got {vw_r:?}"
-    );
-    // 4) 位于变换祖先内的 position:fixed 幽灵根保持原世界坐标 (110, 140) 不跳回 (10, 20)
-    let fr_r = world_rect_opt(&s50, fixed_root_id).expect("fixed root ghost");
-    assert!(
-        (fr_r.x - 110.0).abs() < 0.5 && (fr_r.y - 140.0).abs() < 0.5,
-        "{fr_r:?}"
-    );
-
-    cache.advance(Duration::from_millis(50)); // t=75% (translateY=-45px, translateX=+120px)
-    let s75 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s75");
-    // 5) 向上滑出 translateY=-45px（完整越过本地 y=0）与向右滑出窄父容器（x=+120px > pw=100）均不得提前被剔除
-    let su_r = world_rect_opt(&s75, slide_up_id).expect("slide-up must not be culled at t=75%");
-    assert!((su_r.y - (live_slide_y - 45.0)).abs() < 0.5, "{su_r:?}");
-    let so_r = world_rect_opt(&s75, slide_over_id)
-        .expect("slide-over past narrow parent must not be culled");
-    assert!((so_r.x - 120.0).abs() < 0.5, "{so_r:?}");
 }

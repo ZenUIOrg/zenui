@@ -23,7 +23,7 @@ use zenui_style::cascade::{ComputedStyle, Environment, LogicalSiblingPosition, S
 use crate::layout::geometry::{Point, Viewport};
 use crate::text::TextShaper;
 
-use super::build::GhostRootContext;
+use super::build::{GhostFixedCb, GhostRootContext};
 use super::cascade_tree::RetainedCascadeTree;
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::layout_overlay::OverlayGhostState;
@@ -46,6 +46,7 @@ pub(super) struct PresenceLiveRecord {
     pub(super) last_parent_size: (f32, f32),
     pub(super) ancestors: Vec<NodeId>,
     pub(super) overlay_state: Option<OverlayGhostState>,
+    pub(super) fixed_cb: Option<GhostFixedCb>,
 }
 
 /// 单个正在执行活体布局退出动画的 `inert` 幽灵子树。
@@ -62,11 +63,12 @@ struct ExitingPresenceGhost {
     ancestor_utilities: Vec<SheetRef>,
     sibling_position: Option<LogicalSiblingPosition>,
     last_origin: Point,
-    /// 首帧确定的微场景视口发射原点补偿，避免重复累加外边距。
+    /// 首个可见帧确定的微场景视口发射原点补偿，避免重复累加外边距。
     anchor_shift: Option<Point>,
     last_parent_size: (f32, f32),
     ancestors: Vec<NodeId>,
     overlay_state: Option<OverlayGhostState>,
+    fixed_cb: Option<GhostFixedCb>,
     finite_deadline_ms: Option<f64>,
 }
 
@@ -360,6 +362,7 @@ impl MotionPresence {
                 last_parent_size: record.last_parent_size,
                 ancestors: record.ancestors,
                 overlay_state: record.overlay_state,
+                fixed_cb: record.fixed_cb,
                 finite_deadline_ms: None,
             };
             // 跨帧退出时保持逻辑祖先早于后代绘制（例如子 `<overlay>` 先关、父 `<overlay>` 后关时，
@@ -454,6 +457,11 @@ impl MotionPresence {
                 element.tag() != "overlay" || overlay_state.is_some(),
                 "live intrinsic overlay element must carry placement and measurement caps"
             );
+            let fixed_cb = if overlay_state.is_some() {
+                None
+            } else {
+                resolve_live_fixed_cb(scene, layout, id)
+            };
             self.live_exit_records.insert(
                 id,
                 PresenceLiveRecord {
@@ -467,6 +475,7 @@ impl MotionPresence {
                     last_parent_size: parent_size,
                     ancestors,
                     overlay_state,
+                    fixed_cb,
                 },
             );
         }
@@ -519,6 +528,7 @@ impl MotionPresence {
                     ancestor_utilities: &ghost.ancestor_utilities,
                     root_sibling_position: ghost.sibling_position,
                     container_size,
+                    fixed_cb: ghost.fixed_cb,
                 }),
             ) else {
                 retired.push((ghost.root_id, ghost.covered_departed, ghost.subtree_keys));
@@ -552,6 +562,7 @@ impl MotionPresence {
                 palette,
                 ghost.root_id,
                 ghost.overlay_state,
+                ghost.fixed_cb,
                 ghost.last_origin,
                 &mut ghost.anchor_shift,
             )?;
@@ -572,6 +583,56 @@ impl MotionPresence {
         }
         Ok((active_roots, max_deadline))
     }
+}
+
+/// 沿存活 Taffy 父链向上查找最近的 `establishes_fixed_cb` 祖先并提取其 padding-box 几何快照。
+///
+/// Taffy 父链在页面合成根与独立 intrinsic `<overlay>` 根处自然终止，不会跨越浮层顶层边界误捕页面祖先。
+fn resolve_live_fixed_cb(
+    scene: &Scene,
+    layout: &RetainedLayout,
+    id: NodeId,
+) -> Option<GhostFixedCb> {
+    let start = layout.element_node(id)?;
+    let mut cur = layout.tree.parent(start);
+    while let Some(ancestor) = cur {
+        if ancestor == layout.root {
+            break;
+        }
+        if layout.tree.establishes_fixed_cb(ancestor)
+            && let Some(meta) = layout.meta.get(&ancestor)
+            && let super::build::Kind::Element(ancestor_id) = meta.kind
+            && let Some(ancestor_el) = scene.node(ancestor_id)
+            && let Ok(ancestor_layout) = layout.tree.layout(ancestor)
+            && let Ok(ancestor_style) = layout.tree.style(ancestor)
+        {
+            let pad_w = (ancestor_layout.size.width
+                - ancestor_layout.border.left
+                - ancestor_layout.border.right)
+                .max(0.0);
+            let pad_h = (ancestor_layout.size.height
+                - ancestor_layout.border.top
+                - ancestor_layout.border.bottom)
+                .max(0.0);
+            let scroll = scene
+                .scroll_container(Some(ancestor_id))
+                .map_or((0.0, 0.0), |sc| {
+                    let off = sc.offset();
+                    (off.x() as f32, off.y() as f32)
+                });
+            let transform = ancestor_el.world_transform.then(PaintMatrix::translate(
+                ancestor_layout.border.left - scroll.0,
+                ancestor_layout.border.top - scroll.1,
+            ));
+            return Some(GhostFixedCb {
+                transform,
+                size: (pad_w, pad_h),
+                direction: ancestor_style.direction,
+            });
+        }
+        cur = layout.tree.parent(ancestor);
+    }
+    None
 }
 
 /// 递归复制退出节点子树，为退出幽灵根节点及子树内一同离场的嵌套 Presence 节点注入
@@ -784,3 +845,7 @@ fn dry_run_ghost_has_finite_exit(
 #[cfg(test)]
 #[path = "motion_presence_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "motion_presence_ghost_tests.rs"]
+mod ghost_tests;

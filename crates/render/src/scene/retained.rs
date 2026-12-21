@@ -29,8 +29,8 @@ use crate::layout::geometry::{Rect, Viewport};
 use crate::layout::{layout_error, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
-use super::build::{Builder, Kind, OverlayRoot, element_layout, is_overlay_element};
-pub(super) use super::build::{compute_layout, compute_layout_with_root_width};
+use super::build::{Builder, GhostFixedCb, Kind, OverlayRoot, element_layout, is_overlay_element};
+pub(super) use super::build::{compute_layout, compute_layout_with_ghost_bounds};
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::conditions::{ContainerMeasure, has_container_conditions};
 use super::interaction::{InteractionPaths, SceneEnv};
@@ -222,6 +222,8 @@ pub(super) struct RetainedLayout {
     pub(super) has_active_layout_animation: bool,
     /// 非 overlay 退出幽灵合成根的父容器内容宽度；常规主场景与 overlay 幽灵为 `None`。
     pub(super) ghost_root_width: Option<f32>,
+    /// 非 overlay 退出幽灵卸载前最近 `establishes_fixed_cb` 祖先快照；无此类祖先时为 `None`。
+    pub(super) ghost_fixed_cb: Option<GhostFixedCb>,
 }
 
 /// 快照的 key 索引；保留构建按 key 定位节点与父节点。
@@ -291,17 +293,19 @@ impl RetainedLayout {
         let ghost_root_width = ghost_ctx
             .as_ref()
             .and_then(|c| c.container_size.map(|(w, _)| w));
+        let ghost_fixed_cb = ghost_ctx.as_ref().and_then(|c| c.fixed_cb);
         let mut builder = Builder::new(snapshot, env, paths, viewport, registered_fonts.clone());
         if let Some(ctx) = ghost_ctx {
             builder = builder.with_ghost_root_context(ctx);
         }
         let root = builder.build_roots()?;
         let _ = motion;
-        compute_layout_with_root_width(
+        compute_layout_with_ghost_bounds(
             &mut builder.tree,
             root,
             viewport,
             ghost_root_width,
+            ghost_fixed_cb,
             shaper,
         )?;
         // overlay 子树与页面根断开，不计入页面布局；它们每次场景构建都会
@@ -349,6 +353,7 @@ impl RetainedLayout {
             target_layout_dirty: true,
             has_active_layout_animation: false,
             ghost_root_width,
+            ghost_fixed_cb,
         };
         Ok((state, nodes_recomputed, styles_resolved))
     }

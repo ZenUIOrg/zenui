@@ -38,7 +38,7 @@ use super::cascade_bridge_conv::overflow_to_taffy;
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
-use super::motion::{CascadeTransform, SlideSide};
+use super::motion::{CascadeTransform, PaintMatrix, SlideSide};
 use super::pseudo::{
     PseudoNodeEntry, PseudoSlot, ResolvedPseudoBox, create_pseudo_taffy_node,
     effective_input_text_style, merge_pseudo_paint_visuals, resolve_pseudo_elements,
@@ -539,7 +539,18 @@ fn resolve_icon(element: &SnapshotElement, env: &SceneEnv) -> Result<IconShape, 
         })
 }
 
-/// 独立退出幽灵微场景的根上下文：保留卸载前父级计算样式、祖先工具表、兄弟序号与父容器内容尺寸。
+/// 非 overlay 退出幽灵卸载前最近固定定位包含块祖先（`establishes_fixed_cb`）的 padding-box 几何快照。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GhostFixedCb {
+    /// 祖先 padding-box 到场景坐标的完整 2D 变换（含祖先变换、边框偏移与自身滚动偏移）。
+    pub(super) transform: PaintMatrix,
+    /// 祖先 padding-box 尺寸 `(width, height)`，供 Taffy `fixed_icb` 求值 `%` 与 `right`/`bottom`。
+    pub(super) size: (f32, f32),
+    /// 祖先 Taffy 排版方向（供 `fixed_icb_direction`）。
+    pub(super) direction: taffy::style::Direction,
+}
+
+/// 独立退出幽灵微场景的根上下文：保留卸载前父级计算样式、祖先工具表、兄弟序号、父容器内容尺寸与最近固定包含块。
 pub(super) struct GhostRootContext<'a> {
     pub(super) detached: bool,
     pub(super) parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
@@ -547,6 +558,8 @@ pub(super) struct GhostRootContext<'a> {
     pub(super) root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
     /// 非 overlay 幽灵卸载前的父容器内容尺寸 `(pw, ph)`；仅约束合成根布局可用区，不替换真实视口。
     pub(super) container_size: Option<(f32, f32)>,
+    /// 非 overlay 幽灵卸载前最近的 `establishes_fixed_cb` 祖先快照；无此类祖先时为 `None`。
+    pub(super) fixed_cb: Option<GhostFixedCb>,
 }
 
 /// 全量构建的 Taffy 树；结果交给 `RetainedLayout` 成为下一轮保留状态。
@@ -894,25 +907,35 @@ pub(super) fn compute_layout(
     viewport: Viewport,
     shaper: &mut TextShaper,
 ) -> Result<(), SceneError> {
-    compute_layout_with_root_width(tree, root, viewport, None, shaper)
+    compute_layout_with_ghost_bounds(tree, root, viewport, None, None, shaper)
 }
 
-pub(super) fn compute_layout_with_root_width(
+pub(super) fn compute_layout_with_ghost_bounds(
     tree: &mut CalcTaffyTree<TextContext>,
     root: TaffyNodeId,
     viewport: Viewport,
     root_width: Option<f32>,
+    fixed_cb: Option<GhostFixedCb>,
     shaper: &mut TextShaper,
 ) -> Result<(), SceneError> {
     let available = TaffySize {
         width: AvailableSpace::Definite(root_width.unwrap_or(viewport.width())),
         height: AvailableSpace::MaxContent,
     };
-    let fixed_icb = TaffySize {
-        width: viewport.width(),
-        height: viewport.height(),
+    let fixed_icb = match fixed_cb {
+        Some(cb) => TaffySize {
+            width: cb.size.0,
+            height: cb.size.1,
+        },
+        None => TaffySize {
+            width: viewport.width(),
+            height: viewport.height(),
+        },
     };
-    let fixed_icb_direction = tree.style(root).map_err(layout_error)?.direction;
+    let fixed_icb_direction = match fixed_cb {
+        Some(cb) => cb.direction,
+        None => tree.style(root).map_err(layout_error)?.direction,
+    };
     tree.compute_layout_with_viewport(
         root,
         available,

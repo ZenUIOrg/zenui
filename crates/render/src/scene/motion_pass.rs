@@ -40,7 +40,7 @@ use super::motion_legacy::{
 use super::paint_visuals::PaintVisuals;
 use super::pseudo::{PseudoSlot, effective_input_text_style, refresh_animated_inline_pseudos};
 use super::retained::{
-    RetainedLayout, TargetLayoutBox, compute_layout, compute_layout_with_root_width, invalidate,
+    RetainedLayout, TargetLayoutBox, compute_layout_with_ghost_bounds, invalidate,
 };
 use super::style::{Intrinsic, ResolvedStyle};
 use super::style_interp::physical_text_align;
@@ -785,7 +785,14 @@ fn run_motion_pass_core(
                     }
                 }
                 if !target_inv.is_empty() {
-                    compute_layout(&mut layout.tree, layout.root, viewport, shaper)?;
+                    compute_layout_with_ghost_bounds(
+                        &mut layout.tree,
+                        layout.root,
+                        viewport,
+                        layout.ghost_root_width,
+                        layout.ghost_fixed_cb,
+                        shaper,
+                    )?;
                 }
                 snapshot_target_subtree(layout, &page_nodes)?;
             }
@@ -920,11 +927,12 @@ fn run_motion_pass_core(
     }
 
     if !invalidated.is_empty() {
-        compute_layout_with_root_width(
+        compute_layout_with_ghost_bounds(
             &mut layout.tree,
             layout.root,
             viewport,
             layout.ghost_root_width,
+            layout.ghost_fixed_cb,
             shaper,
         )?;
     }

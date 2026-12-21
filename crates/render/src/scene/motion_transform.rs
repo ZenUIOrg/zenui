@@ -45,6 +45,12 @@ impl PaintMatrix {
         }
     }
 
+    /// 若矩阵为纯平移（含恒等），返回 `(tx, ty)`；包含缩放/旋转/错切时返回 `None`。
+    pub(crate) fn pure_translation(self) -> Option<Point> {
+        (self.a == 1.0 && self.b == 0.0 && self.c == 0.0 && self.d == 1.0)
+            .then_some(Point::new(self.tx, self.ty))
+    }
+
     /// 以原点 `(0, 0)` 为基准缩放（供级联有序变换列组合后统一包裹 `origin`）。
     fn scale_origin(sx: f32, sy: f32) -> Self {
         Self {
