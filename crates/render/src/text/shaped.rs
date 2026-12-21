@@ -26,6 +26,8 @@ pub(crate) struct ShapedText {
     map: SourceMap,
     /// `shaped_text` 中属于源文本可见前缀的字节上界（排除截断收尾串）。
     visible_display_byte: usize,
+    /// 在 `shaped_text` 中合成注入的断词行尾 `'-'` 字节偏移（升序，均 `< visible_display_byte`）。
+    inserted_hyphen_bytes: Box<[usize]>,
     /// 源文本中实际显示的字符数。
     visible: usize,
     /// 源文本字符总数。
@@ -33,7 +35,12 @@ pub(crate) struct ShapedText {
 }
 
 impl ShapedText {
-    pub(super) fn whole(layout: Layout<()>, display: String, map: SourceMap) -> Self {
+    pub(super) fn whole(
+        layout: Layout<()>,
+        display: String,
+        map: SourceMap,
+        inserted_hyphen_bytes: Vec<usize>,
+    ) -> Self {
         let visible_display_byte = display.len();
         let source = map.source_chars();
         Self {
@@ -41,6 +48,7 @@ impl ShapedText {
             shaped_text: Arc::from(display),
             map,
             visible_display_byte,
+            inserted_hyphen_bytes: inserted_hyphen_bytes.into_boxed_slice(),
             visible: source,
             source,
         }
@@ -52,6 +60,7 @@ impl ShapedText {
         map: SourceMap,
         visible_display_byte: usize,
         visible_source_chars: usize,
+        inserted_hyphen_bytes: Vec<usize>,
     ) -> Self {
         let source = map.source_chars();
         Self {
@@ -59,6 +68,7 @@ impl ShapedText {
             shaped_text: Arc::from(shaped_text),
             map,
             visible_display_byte,
+            inserted_hyphen_bytes: inserted_hyphen_bytes.into_boxed_slice(),
             visible: visible_source_chars.min(source),
             source,
         }
@@ -107,12 +117,31 @@ impl ShapedText {
     }
 
     /// 整形文本中的词区间（源字符偏移，半开）。
+    ///
+    /// 过滤合成断词行尾 `'-'`（不将单个被断词的词拆成两段）、将保留制表位 `U+FFFC` 与全角空白视作
+    /// 分隔符，并按 `(source_start, display_start)` 确定性合并 1-to-N 展开（如 `"ß" -> "SS"`）的词首标志。
     pub(crate) fn word_ranges(&self) -> Vec<(usize, usize)> {
-        let mut clusters: Vec<(usize, usize, bool, bool)> = Vec::new();
+        let mut raw_clusters: Vec<(usize, usize, usize, bool, bool)> = Vec::new();
         for line in self.layout.lines() {
             for run in line.runs() {
                 for cluster in run.clusters() {
                     let range = cluster.text_range();
+                    if range.start >= self.visible_display_byte {
+                        continue;
+                    }
+                    // 忽略合成插入的行尾连字符簇本身。
+                    if self
+                        .inserted_hyphen_bytes
+                        .binary_search(&range.start)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    let follows_synthetic_hyphen = range.start > 0
+                        && self
+                            .inserted_hyphen_bytes
+                            .binary_search(&(range.start - 1))
+                            .is_ok();
                     let start = self.map.display_byte_to_source_char(
                         &self.shaped_text,
                         range.start,
@@ -120,20 +149,53 @@ impl ShapedText {
                     );
                     let end = self.map.display_byte_to_source_char(
                         &self.shaped_text,
-                        range.end,
+                        range.end.min(self.visible_display_byte),
                         self.visible,
                     );
-                    clusters.push((
-                        start,
-                        end,
-                        cluster.is_word_boundary(),
-                        cluster.is_space_or_nbsp() || cluster.is_hard_line_break(),
-                    ));
+                    let slice = self
+                        .shaped_text
+                        .get(range.start..range.end.min(self.visible_display_byte))
+                        .unwrap_or("");
+                    let is_tab_or_ws = slice == "\u{FFFC}"
+                        || (!slice.is_empty() && slice.chars().all(char::is_whitespace));
+                    let separator =
+                        cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || is_tab_or_ws;
+                    let boundary = if follows_synthetic_hyphen {
+                        false
+                    } else {
+                        cluster.is_word_boundary()
+                    };
+                    raw_clusters.push((start, range.start, end, boundary, separator));
                 }
             }
         }
-        clusters.sort_unstable_by_key(|cluster| cluster.0);
-        clusters.dedup_by_key(|cluster| cluster.0);
+        // 保留模式下的 `\t` 以 `InlineBox`（`U+FFFC`）存在，可能不进入 `line.runs()`，显式补充为分隔符。
+        let visible_slice = &self.shaped_text[..self.visible_display_byte];
+        for (byte_pos, _) in visible_slice.match_indices('\u{FFFC}') {
+            let start =
+                self.map
+                    .display_byte_to_source_char(&self.shaped_text, byte_pos, self.visible);
+            let end = self.map.display_byte_to_source_char(
+                &self.shaped_text,
+                (byte_pos + '\u{FFFC}'.len_utf8()).min(self.visible_display_byte),
+                self.visible,
+            );
+            raw_clusters.push((start, byte_pos, end, true, true));
+        }
+
+        raw_clusters.sort_by_key(|c| (c.0, c.1));
+        let mut clusters: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(raw_clusters.len());
+        for (start, _disp_start, end, boundary, separator) in raw_clusters {
+            if let Some(last) = clusters.last_mut()
+                && last.0 == start
+            {
+                last.1 = last.1.max(end);
+                last.2 |= boundary;
+                last.3 &= separator;
+            } else {
+                clusters.push((start, end, boundary, separator));
+            }
+        }
         let mut ranges = Vec::new();
         for (index, cluster) in clusters.iter().enumerate() {
             let (start, _, boundary, separator) = *cluster;

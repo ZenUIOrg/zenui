@@ -220,13 +220,26 @@ impl FontFeatureSettingsId {
     /// `normal` 空列表槽位（固定为 0）。
     pub const NORMAL: Self = Self(0);
 
-    /// 驻留按标签排序去重后的 OpenType 特性列表；超容量或条目超限时返回 [`InternCapacityError`]。
+    /// 规范化（按标签 ASCII 升序、重复标签末项覆写）并驻留 OpenType 特性列表；
+    /// 超容量或去重前条目数超限时返回 [`InternCapacityError`]。
     pub fn try_intern(entries: &[OpenTypeFeature]) -> Result<Self, InternCapacityError> {
         if entries.is_empty() {
             return Ok(Self::NORMAL);
         }
-        let css = format_features_css(entries);
-        Self::try_intern_with_css(&css, entries)
+        if entries.len() > MAX_INTERNED_FONT_SETTINGS_ENTRIES {
+            return Err(InternCapacityError);
+        }
+        let mut by_tag: std::collections::BTreeMap<[u8; 4], u32> =
+            std::collections::BTreeMap::new();
+        for feat in entries {
+            by_tag.insert(feat.tag, feat.value);
+        }
+        let canonical: Vec<OpenTypeFeature> = by_tag
+            .into_iter()
+            .map(|(tag, value)| OpenTypeFeature { tag, value })
+            .collect();
+        let css = format_features_css(&canonical);
+        Self::try_intern_with_css(&css, &canonical)
     }
 
     pub(crate) fn try_intern_with_css(
@@ -358,13 +371,23 @@ impl FontVariationSettingsId {
     /// `normal` 空列表槽位（固定为 0）。
     pub const NORMAL: Self = Self(0);
 
-    /// 驻留按标签排序去重后的可变字体轴列表；超容量或条目超限时返回 [`InternCapacityError`]。
+    /// 规范化（按标签 ASCII 升序、重复标签末项覆写）并驻留可变字体轴列表；
+    /// 超容量或去重前条目数超限时返回 [`InternCapacityError`]。
     pub fn try_intern(entries: &[OpenTypeVariation]) -> Result<Self, InternCapacityError> {
         if entries.is_empty() {
             return Ok(Self::NORMAL);
         }
-        let css = format_variations_css(entries);
-        Self::try_intern_with_css(&css, entries)
+        if entries.len() > MAX_INTERNED_FONT_SETTINGS_ENTRIES {
+            return Err(InternCapacityError);
+        }
+        let mut by_tag: std::collections::BTreeMap<[u8; 4], OpenTypeVariation> =
+            std::collections::BTreeMap::new();
+        for &var in entries {
+            by_tag.insert(var.tag, OpenTypeVariation::new(var.tag, var.value()));
+        }
+        let canonical: Vec<OpenTypeVariation> = by_tag.into_values().collect();
+        let css = format_variations_css(&canonical);
+        Self::try_intern_with_css(&css, &canonical)
     }
 
     pub(crate) fn try_intern_with_css(
@@ -456,4 +479,124 @@ fn font_variation_table() -> std::sync::MutexGuard<'static, FontVariationTable> 
         })
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cascade::{
+        CapabilityMatrix, CompiledSheet, Environment, Facts, Inherited, NodeFacts, Resolve,
+        StyleLayers, TextAlignVal,
+    };
+
+    #[test]
+    fn s08_full_cascade_and_current_share_intern_limits_and_try_intern_canonicalizes() {
+        let env = Environment::full_cascade();
+        let node = || Facts::standalone(NodeFacts::new("div").with_attr("class", "a"));
+        let resolve_fc = |css: &str| {
+            let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE)
+                .expect("full cascade parse");
+            let layers = StyleLayers {
+                utilities: &[&sheet],
+                ..StyleLayers::EMPTY
+            };
+            Resolve::resolve_layers_with_trace(&layers, &node(), &Inherited::default(), None, &env)
+                .expect("over-limit value must not abort resolve with InternCapacity")
+        };
+
+        let long_ov = "x".repeat(MAX_INTERNED_TEXT_OVERFLOW_BYTES + 1);
+        let css_ov = format!(".a {{ text-overflow: \"{long_ov}\"; }}");
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(&css_ov)
+                .is_err()
+        );
+        let res_ov = resolve_fc(&css_ov);
+        assert_eq!(res_ov.style.text.text_overflow, TextOverflowVal::Clip);
+
+        // `@supports` in both profiles agrees on rejecting over-limit `text-overflow`.
+        let sup_ov =
+            format!("@supports (text-overflow: \"{long_ov}\") {{ .a {{ text-align: center; }} }}");
+        let res_sup = resolve_fc(&sup_ov);
+        assert_eq!(res_sup.style.text.text_align, TextAlignVal::Start);
+
+        // `var()`-expanded over-limit values in `FULL_CASCADE` trigger IACVT without aborting `resolve`.
+        let css_ov_var = format!(".a {{ --ov: \"{long_ov}\"; text-overflow: var(--ov); }}");
+        let res_ov_var = resolve_fc(&css_ov_var);
+        assert_eq!(res_ov_var.style.text.text_overflow, TextOverflowVal::Clip);
+
+        let many_feats = (0..=MAX_INTERNED_FONT_SETTINGS_ENTRIES)
+            .map(|i| format!("\"f{i:03}\" 1"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let css_feat = format!(".a {{ font-feature-settings: {many_feats}; }}");
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(&css_feat)
+                .is_err()
+        );
+        let res_feat = resolve_fc(&css_feat);
+        assert_eq!(
+            res_feat.style.text.font_features,
+            FontFeatureSettingsId::NORMAL
+        );
+
+        let many_vars = (0..=MAX_INTERNED_FONT_SETTINGS_ENTRIES)
+            .map(|i| format!("\"v{i:03}\" {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let css_var_axis = format!(".a {{ font-variation-settings: {many_vars}; }}");
+        assert!(
+            CapabilityMatrix::CURRENT
+                .check_stylesheet_css(&css_var_axis)
+                .is_err()
+        );
+        let res_var = resolve_fc(&css_var_axis);
+        assert_eq!(
+            res_var.style.text.font_variations,
+            FontVariationSettingsId::NORMAL
+        );
+
+        let f_id = FontFeatureSettingsId::try_intern(&[
+            OpenTypeFeature {
+                tag: *b"tnum",
+                value: 1,
+            },
+            OpenTypeFeature {
+                tag: *b"liga",
+                value: 1,
+            },
+            OpenTypeFeature {
+                tag: *b"liga",
+                value: 0,
+            },
+        ])
+        .expect("canonical features");
+        assert_eq!(
+            f_id.entries(),
+            &[
+                OpenTypeFeature {
+                    tag: *b"liga",
+                    value: 0,
+                },
+                OpenTypeFeature {
+                    tag: *b"tnum",
+                    value: 1,
+                },
+            ]
+        );
+        let v_id = FontVariationSettingsId::try_intern(&[
+            OpenTypeVariation::new(*b"wght", 400.0),
+            OpenTypeVariation::new(*b"opsz", 16.0),
+            OpenTypeVariation::new(*b"wght", 700.0),
+        ])
+        .expect("canonical variations");
+        assert_eq!(
+            v_id.entries(),
+            &[
+                OpenTypeVariation::new(*b"opsz", 16.0),
+                OpenTypeVariation::new(*b"wght", 700.0),
+            ]
+        );
+    }
 }

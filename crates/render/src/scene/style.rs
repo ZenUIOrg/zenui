@@ -10,10 +10,10 @@ use taffy::prelude::{
 use taffy::style::LengthPercentageAuto;
 use zenui_presentation::{NodeId, SnapshotAttr};
 use zenui_style::cascade::{
-    BlendModeVal, FontFamilyId, FontSmoothingVal, FontVariantCapsVal, HyphensVal, IsolationVal,
-    LegacyCoexistence, LengthPercentage, PointerEventsVal, TextAlignVal, TextOverflowVal,
-    TextTransformVal, TextWrapStyleVal, TransitionEasing, UserSelectVal, VisibilityVal,
-    WhiteSpaceCollapseVal,
+    BlendModeVal, FontFamilyId, FontFeatureSettingsId, FontSmoothingVal, FontVariantCapsVal,
+    FontVariationSettingsId, HyphensVal, IsolationVal, LegacyCoexistence, LengthPercentage,
+    PointerEventsVal, TextAlignVal, TextOverflowVal, TextTransformVal, TextWrapStyleVal,
+    TransitionEasing, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
 };
 use zenui_style::theme::Theme;
 use zenui_style::token::{RadiusValue, TokenId, TokenValue};
@@ -576,6 +576,16 @@ impl ResolvedStyle {
     /// 小型大写/标题大写字体变体。
     pub const fn font_variant_caps(self) -> FontVariantCapsVal {
         self.text.font_variant_caps
+    }
+
+    /// OpenType 特性设置（`font-feature-settings`）。
+    pub const fn font_features(self) -> FontFeatureSettingsId {
+        self.text.font_features
+    }
+
+    /// 可变字体轴设置（`font-variation-settings`）。
+    pub const fn font_variations(self) -> FontVariationSettingsId {
+        self.text.font_variations
     }
 
     /// `-webkit-font-smoothing` 渲染微调/抗锯齿提示。

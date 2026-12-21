@@ -68,4 +68,4 @@ pub use zenui_host::{
     HostWindowId, ProviderError, SystemPreferences, SystemPreferencesProvider, TrayIcon,
 };
 // 文本资产类型属于渲染器，跨平台可用；模板的资产加载不依赖宿主。
-pub use zenui_render::{FontAsset, TextAssetError, TextAssets};
+pub use zenui_render::{FontAsset, HyphenationProvider, TextAssetError, TextAssets};

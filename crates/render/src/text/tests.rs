@@ -703,7 +703,54 @@ fn s08_white_space_collapse_modes_and_word_spacing_and_text_indent() {
             ..TextStyle::DEFAULT
         },
     );
+    assert_eq!(pre_line.display_text(), "alpha beta\ngamma");
     assert_eq!(pre_line.layout().len(), 2);
+    let pre_line_geom = line_geometry(pre_line.layout(), Point::ZERO);
+    assert_eq!(pre_line_geom.len(), 2);
+    assert!(
+        (pre_line_geom[0].left - pre_line_geom[1].left).abs() < 0.5,
+        "preserve-breaks must strip leading space on line 1: {pre_line_geom:?}"
+    );
+    let pre_line_single_lead = shaper.shape(
+        " alpha\nbeta ",
+        400.0,
+        TextStyle {
+            white_space_collapse: WhiteSpaceCollapseVal::PreserveBreaks,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(pre_line_single_lead.display_text(), "alpha\nbeta");
+
+    // 覆盖 `preserve-spaces`、`break-spaces` 与中日文段断行消去。
+    let preserve_spaces = shaper.shape(
+        "a  \nb",
+        400.0,
+        TextStyle {
+            white_space_collapse: WhiteSpaceCollapseVal::PreserveSpaces,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(preserve_spaces.display_text(), "a   b");
+
+    let break_spaces = shaper.shape(
+        "a   b",
+        400.0,
+        TextStyle {
+            white_space_collapse: WhiteSpaceCollapseVal::BreakSpaces,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(break_spaces.display_text(), "a   b");
+
+    let cjk_elide = shaper.shape(
+        "中文\n排版",
+        400.0,
+        TextStyle {
+            white_space_collapse: WhiteSpaceCollapseVal::Collapse,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(cjk_elide.display_text(), "中文排版");
 
     let base = shaper.shape("one two three", 400.0, TextStyle::DEFAULT);
     let spaced = shaper.shape(
@@ -778,4 +825,488 @@ fn s08_hyphens_with_tabs_small_caps_line_clamp_and_empty_collapsed_text() {
     );
     assert_eq!(all_shy.display_text(), "");
     assert_eq!(all_shy.caret_stops(Point::ZERO).len(), 3);
+
+    // 验证合成小型大写（使用不含 GSUB `smcp` 的 Tuffy 字体）在连字符插入后偏移同步生效且制表位仍推进。
+    let tuffy_assets = TextAssets::new("Tuffy")
+        .with_font(crate::assets::FontAsset::new(zenui_test_support::TUFFY));
+    let mut tuffy_shaper = TextShaper::with_assets(tuffy_assets).expect("tuffy shaper");
+    let non_clamped_style = TextStyle {
+        white_space_collapse: WhiteSpaceCollapseVal::Preserve,
+        hyphens: HyphensVal::Manual,
+        font_variant_caps: FontVariantCapsVal::SmallCaps,
+        tab_size: TabSizeVal::Px(FixedPx::from_px_i32(64)),
+        ..TextStyle::DEFAULT
+    };
+    let hy_tab_caps = tuffy_shaper.shape("inter\u{00AD}national\tAb", 72.0, non_clamped_style);
+    assert!(hy_tab_caps.layout().len() >= 2);
+    let run_sizes: Vec<f32> = runs(&hy_tab_caps, Point::ZERO, FontSmoothingVal::Auto)
+        .into_iter()
+        .map(|r| r.font_size())
+        .collect();
+    assert!(
+        run_sizes
+            .iter()
+            .any(|&s| (s - TextStyle::DEFAULT.size * 0.8).abs() < 0.2),
+        "small-cap ranges must remain aligned after hyphen insertion: {run_sizes:?}"
+    );
+}
+
+/// 构造仅含指定 GSUB 特性标签列表的最小合法 OpenType 字体字节供单测验证。
+fn synthetic_gsub_font(tags: &[[u8; 4]]) -> FontData {
+    let feature_list_len = 2usize + tags.len() * 6;
+    let script_list_off: u16 = 10;
+    let feature_list_off: u16 = 12;
+    let lookup_list_off: u16 = (12 + feature_list_len) as u16;
+    let mut gsub = Vec::with_capacity(14 + feature_list_len);
+    gsub.extend_from_slice(&1u16.to_be_bytes()); // major
+    gsub.extend_from_slice(&0u16.to_be_bytes()); // minor
+    gsub.extend_from_slice(&script_list_off.to_be_bytes());
+    gsub.extend_from_slice(&feature_list_off.to_be_bytes());
+    gsub.extend_from_slice(&lookup_list_off.to_be_bytes());
+    gsub.extend_from_slice(&0u16.to_be_bytes()); // empty ScriptList
+    gsub.extend_from_slice(&(tags.len() as u16).to_be_bytes());
+    for tag in tags {
+        gsub.extend_from_slice(tag);
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+    }
+    gsub.extend_from_slice(&0u16.to_be_bytes()); // empty LookupList
+
+    let mut sfnt = Vec::with_capacity(28 + gsub.len());
+    sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    sfnt.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    sfnt.extend_from_slice(&16u16.to_be_bytes()); // searchRange
+    sfnt.extend_from_slice(&0u16.to_be_bytes()); // entrySelector
+    sfnt.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+    sfnt.extend_from_slice(b"GSUB");
+    sfnt.extend_from_slice(&0u32.to_be_bytes()); // checkSum
+    sfnt.extend_from_slice(&28u32.to_be_bytes()); // offset
+    sfnt.extend_from_slice(&(gsub.len() as u32).to_be_bytes());
+    sfnt.extend_from_slice(&gsub);
+    FontData {
+        data: parley::fontique::Blob::new(Arc::new(sfnt)),
+        index: 0,
+    }
+}
+
+#[test]
+fn s08_hyphen_never_renders_mid_line_under_dp_uax14_break_all_or_letter_spacing() {
+    let mut shaper = TextShaper::new();
+
+    // 1. `hyphens: manual | auto` 组合 `text-wrap-style: pretty | balance` 不得残留词中 `'-'`。
+    for wrap_style in [TextWrapStyleVal::Pretty, TextWrapStyleVal::Balance] {
+        for (input, hyphens) in [
+            (
+                "alpha beta gamma inter\u{00AD}nationalization",
+                HyphensVal::Manual,
+            ),
+            ("Hello world inter\u{00AD}national", HyphensVal::Manual),
+            ("aaaa aaaa\u{00AD}bbbb", HyphensVal::Manual),
+            ("alpha beta gamma internationalization", HyphensVal::Auto),
+        ] {
+            for width in [110.0_f32, 135.0, 150.0, 180.0, 210.0, 240.0] {
+                let shaped = shaper.shape(
+                    input,
+                    width,
+                    TextStyle {
+                        hyphens,
+                        text_wrap_style: wrap_style,
+                        ..TextStyle::DEFAULT
+                    },
+                );
+                let disp = shaped.display_text();
+                let line_ranges: Vec<Range<usize>> =
+                    shaped.layout().lines().map(|l| l.text_range()).collect();
+                for (i, r) in line_ranges.iter().enumerate() {
+                    let line_str = &disp[r.clone()];
+                    let trimmed = line_str.trim_end();
+                    // 源文本自身不含 `'-'`，因此任何行内非行尾（或末行任何位置）均不得出现 `'-'`。
+                    if i + 1 == line_ranges.len() {
+                        assert!(
+                            !line_str.contains('-'),
+                            "stray hyphen on last line ({wrap_style:?}, w={width}, {input:?}): {line_str:?}"
+                        );
+                    } else if let Some(hpos) = trimmed.find('-') {
+                        assert_eq!(
+                            hpos,
+                            trimmed.len() - 1,
+                            "stray mid-line hyphen ({wrap_style:?}, w={width}, {input:?}): {line_str:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. UAX-14 原生连字符（`"alpha be\u{00AD}ta-gamma"`）与多连字符长词不产生假连字符。
+    let probe_w = shaper
+        .shape("alpha be-ta-", 500.0, TextStyle::DEFAULT)
+        .layout()
+        .width();
+    let existing_hy = shaper.shape(
+        "alpha be\u{00AD}ta-gamma",
+        probe_w,
+        TextStyle {
+            hyphens: HyphensVal::Manual,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(
+        existing_hy.display_text(),
+        "alpha beta-gamma",
+        "existing hyphen break must prevent spurious '-' inside 'beta-'"
+    );
+
+    let world_test = shaper.shape(
+        "hello world-test-inter\u{00AD}nationalization",
+        150.0,
+        TextStyle {
+            hyphens: HyphensVal::Manual,
+            ..TextStyle::DEFAULT
+        },
+    );
+    let wt_disp = world_test.display_text();
+    assert!(
+        !wt_disp.contains("inter-nationalization")
+            || world_test
+                .layout()
+                .lines()
+                .take(world_test.layout().len().saturating_sub(1))
+                .any(|l| wt_disp[l.text_range()].ends_with("inter-")),
+        "inserted '-' in {wt_disp:?} must terminate a non-final line"
+    );
+
+    // 3. `word-break: break-all` 与 `letter-spacing` 下同样不允许残留词中 `'-'`。
+    let break_all_w = shaper
+        .shape("abcd-ef", 500.0, TextStyle::DEFAULT)
+        .layout()
+        .width();
+    let break_all = shaper.shape(
+        "abcd\u{00AD}efghij",
+        break_all_w,
+        TextStyle {
+            hyphens: HyphensVal::Manual,
+            word_break: WordBreak::BreakAll,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert!(
+        !break_all.display_text().contains('-'),
+        "word-break: break-all must not leave stray hyphen: {:?}",
+        break_all.display_text()
+    );
+
+    let spaced = shaper.shape(
+        "hello inter\u{00AD}nationalization",
+        160.0,
+        TextStyle {
+            hyphens: HyphensVal::Manual,
+            letter_spacing: StyleLetterSpacing::from_fixed(24),
+            ..TextStyle::DEFAULT
+        },
+    );
+    let sp_disp = spaced.display_text();
+    let sp_lines: Vec<Range<usize>> = spaced.layout().lines().map(|l| l.text_range()).collect();
+    for (i, r) in sp_lines.iter().enumerate() {
+        let s = &sp_disp[r.clone()];
+        if i + 1 == sp_lines.len() {
+            assert!(!s.contains('-'), "stray hyphen with letter-spacing: {s:?}");
+        } else if let Some(p) = s.find('-') {
+            assert_eq!(p, s.len() - 1, "mid-line hyphen with letter-spacing: {s:?}");
+        }
+    }
+}
+
+#[test]
+fn s08_negative_text_indent_balance_pretty_and_tail_window_indent() {
+    let mut shaper = TextShaper::new();
+    let text = "Building native desktop interfaces with Rust and GPU rendering";
+    let base_style = TextStyle {
+        text_indent: LengthPercentage::Px(FixedPx::from_px_i32(-120)),
+        ..TextStyle::DEFAULT
+    };
+    let greedy = shaper.shape(
+        text,
+        220.0,
+        TextStyle {
+            text_wrap_style: TextWrapStyleVal::Auto,
+            ..base_style
+        },
+    );
+    let balanced = shaper.shape(
+        text,
+        220.0,
+        TextStyle {
+            text_wrap_style: TextWrapStyleVal::Balance,
+            ..base_style
+        },
+    );
+    assert_eq!(balanced.layout().len(), greedy.layout().len());
+    assert!(
+        balanced.layout().len() >= 2,
+        "negative text-indent must still wrap onto multiple lines"
+    );
+
+    // 确认 `extract_opportunity_units` 不会受负 `text-indent` 影响把所有词融成 1 单元。
+    let prepared = shaper.prepare(text, base_style);
+    let mut raw = shaper.build_prepared(&prepared, base_style);
+    let indent = IndentSpec {
+        amount_px: -120.0,
+        flags: TextIndentFlags::NONE,
+    };
+    raw.set_text_indent(indent.amount_px, indent.to_parley_options());
+    let units = extract_opportunity_units(&mut raw, &prepared.display, indent);
+    assert!(
+        units.len() >= 8,
+        "extract_opportunity_units must preserve individual word units under negative text-indent, got {}",
+        units.len()
+    );
+
+    // 超长段落（>512 单元）在 `pretty` + `hanging` / `each-line` 下的尾窗优化。
+    let long_para = "word ".repeat(540);
+    for flags in [
+        TextIndentFlags::from_flags(true, false),
+        TextIndentFlags::from_flags(false, true),
+    ] {
+        let pretty_long = shaper.shape(
+            &long_para,
+            260.0,
+            TextStyle {
+                text_wrap_style: TextWrapStyleVal::Pretty,
+                text_indent: LengthPercentage::Px(FixedPx::from_px_i32(28)),
+                text_indent_flags: flags,
+                ..TextStyle::DEFAULT
+            },
+        );
+        let greedy_long = shaper.shape(
+            &long_para,
+            260.0,
+            TextStyle {
+                text_wrap_style: TextWrapStyleVal::Auto,
+                text_indent: LengthPercentage::Px(FixedPx::from_px_i32(28)),
+                text_indent_flags: flags,
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert!(pretty_long.layout().len() <= greedy_long.layout().len());
+    }
+}
+
+#[test]
+fn s08_word_ranges_preserve_1_to_n_hyphenated_and_tab_boundaries() {
+    let mut shaper = TextShaper::new();
+
+    // 1. 1-to-N `"ß" -> "SS"` 在长串与 Bidi 文本中均不丢失词首边界。
+    let long_upper = "one two three four five ßtest";
+    let shaped_upper = shaper.shape(
+        long_upper,
+        400.0,
+        TextStyle {
+            text_transform: TextTransformVal::Uppercase,
+            ..TextStyle::DEFAULT
+        },
+    );
+    let ranges = shaped_upper.word_ranges();
+    assert!(
+        ranges.contains(&(24, 29)),
+        "1-to-N uppercase 'ßtest' must retain word range (24, 29), got {ranges:?}"
+    );
+
+    let bidi_upper = "שלום ßa שלום";
+    let shaped_bidi = shaper.shape(
+        bidi_upper,
+        400.0,
+        TextStyle {
+            text_transform: TextTransformVal::Uppercase,
+            ..TextStyle::DEFAULT
+        },
+    );
+    let bidi_ranges = shaped_bidi.word_ranges();
+    assert!(
+        bidi_ranges.contains(&(5, 7)),
+        "bidi 1-to-N uppercase 'ßa' must retain word range (5, 7), got {bidi_ranges:?}"
+    );
+
+    // 2. 断词插入行尾 `'-'` 不得将单个词拆成两段词区间。
+    let hy_word = shaper.shape(
+        "internationalization",
+        72.0,
+        TextStyle {
+            hyphens: HyphensVal::Auto,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert!(hy_word.layout().len() >= 2);
+    assert!(hy_word.display_text().contains('-'));
+    assert_eq!(
+        hy_word.word_ranges(),
+        vec![(0, 20)],
+        "hyphenated single word must stay one word range"
+    );
+
+    // 3. 保留模式 `\t` 必须作为词分隔符，绝不作为独立词发射。
+    let tab_words = shaper.shape(
+        "foo\tbar",
+        200.0,
+        TextStyle {
+            white_space_collapse: WhiteSpaceCollapseVal::Preserve,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(tab_words.word_ranges(), vec![(0, 3), (4, 7)]);
+}
+
+#[test]
+fn s08_petite_caps_falls_back_to_smcp_when_pcap_absent_and_synthesizes_when_both_absent() {
+    let font_smcp_only = synthetic_gsub_font(&[*b"smcp"]);
+    let font_smcp_c2sc = synthetic_gsub_font(&[*b"smcp", *b"c2sc"]);
+    let font_pcap_only = synthetic_gsub_font(&[*b"pcap"]);
+    let font_none = synthetic_gsub_font(&[*b"liga"]);
+
+    assert_eq!(
+        determine_synthetic_caps(
+            FontVariantCapsVal::PetiteCaps,
+            FontFeatureSettingsId::NORMAL,
+            Some(&font_smcp_only),
+        ),
+        SyntheticCapsMode::None
+    );
+    let feats_petite_smcp = resolve_font_features(
+        FontVariantNumericFlags::NORMAL,
+        FontVariantCapsVal::PetiteCaps,
+        FontFeatureSettingsId::NORMAL,
+        Some(&font_smcp_only),
+    );
+    assert!(
+        feats_petite_smcp
+            .iter()
+            .any(|f| f.tag.to_bytes() == *b"smcp" && f.value == 1),
+        "petite-caps on font with smcp (no pcap) must emit smcp=1: {feats_petite_smcp:?}"
+    );
+
+    let feats_all_petite_smcp = resolve_font_features(
+        FontVariantNumericFlags::NORMAL,
+        FontVariantCapsVal::AllPetiteCaps,
+        FontFeatureSettingsId::NORMAL,
+        Some(&font_smcp_c2sc),
+    );
+    assert!(
+        feats_all_petite_smcp
+            .iter()
+            .any(|f| f.tag.to_bytes() == *b"smcp" && f.value == 1)
+            && feats_all_petite_smcp
+                .iter()
+                .any(|f| f.tag.to_bytes() == *b"c2sc" && f.value == 1),
+        "all-petite-caps on font with smcp+c2sc (no pcap/c2pc) must emit smcp=1 & c2sc=1: {feats_all_petite_smcp:?}"
+    );
+
+    let feats_petite_native = resolve_font_features(
+        FontVariantNumericFlags::NORMAL,
+        FontVariantCapsVal::PetiteCaps,
+        FontFeatureSettingsId::NORMAL,
+        Some(&font_pcap_only),
+    );
+    assert!(
+        feats_petite_native
+            .iter()
+            .any(|f| f.tag.to_bytes() == *b"pcap" && f.value == 1)
+            && !feats_petite_native
+                .iter()
+                .any(|f| f.tag.to_bytes() == *b"smcp"),
+        "petite-caps on font with native pcap must emit pcap=1 without extra smcp: {feats_petite_native:?}"
+    );
+
+    assert_eq!(
+        determine_synthetic_caps(
+            FontVariantCapsVal::PetiteCaps,
+            FontFeatureSettingsId::NORMAL,
+            Some(&font_none),
+        ),
+        SyntheticCapsMode::LowercaseOnly
+    );
+    assert_eq!(
+        determine_synthetic_caps(
+            FontVariantCapsVal::AllPetiteCaps,
+            FontFeatureSettingsId::NORMAL,
+            Some(&font_none),
+        ),
+        SyntheticCapsMode::AllLetters
+    );
+}
+
+#[test]
+fn s08_full_width_composes_voiced_kana_and_lowercase_sigma_and_capitalize() {
+    let mut shaper = TextShaper::new();
+
+    // CSS Text 3 半角片假名 + 浊音/半浊音合成，以及孤立浊音符保留。
+    let fw = shaper.shape(
+        "ｶﾞﾊﾟｳﾞﾜﾞｦﾞﾞﾟ",
+        300.0,
+        TextStyle {
+            text_transform: TextTransformVal::FullWidth,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(fw.display_text(), "ガパヴヷヺ゛゜");
+    assert_eq!(
+        fw.caret_stops(Point::ZERO).len(),
+        "ｶﾞﾊﾟｳﾞﾜﾞｦﾞﾞﾟ".chars().count() + 1
+    );
+
+    // 希腊词尾小写 `Σ -> ς` 与孤立 `Σ -> σ`。
+    let greek = shaper.shape(
+        "ΟΔΟΣ Σ",
+        300.0,
+        TextStyle {
+            text_transform: TextTransformVal::Lowercase,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(greek.display_text(), "οδος σ");
+
+    // `capitalize` 不在词内撇号后错误大写。
+    let cap = shaper.shape(
+        "don't stop",
+        300.0,
+        TextStyle {
+            text_transform: TextTransformVal::Capitalize,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert_eq!(cap.display_text(), "Don't Stop");
+}
+
+#[test]
+fn s08_clamp_shape_never_splits_1_to_n_transform_expansion() {
+    let mut shaper = TextShaper::new();
+    let style = TextStyle {
+        text_transform: TextTransformVal::Uppercase,
+        text_wrap: TextWrapMode::NoWrap,
+        text_overflow: TextOverflowVal::Ellipsis,
+        ..TextStyle::DEFAULT
+    };
+    let w_stras = shaper
+        .shape("STRAS…", 500.0, TextStyle::DEFAULT)
+        .layout()
+        .width();
+    let w_full = shaper
+        .shape("STRASSE", 500.0, TextStyle::DEFAULT)
+        .layout()
+        .width();
+    assert!(w_full > w_stras + 1.0);
+    // 宽度恰好能放下 `"STRAS…"` 但放不下完整 `"STRASSE"`：必须完整避开切分 `'ß' -> "SS"`，截断为 `"STRA…"`。
+    let mid_w = (w_stras + w_full) * 0.5;
+    let clamped = shaper.shape("straße", mid_w, style);
+    assert_eq!(clamped.display_text(), "STRA…");
+    assert_eq!(clamped.visible_chars(), 4);
+    assert_eq!(
+        clamped.caret(Point::ZERO, clamped.visible_chars()),
+        clamped.caret(Point::ZERO, clamped.source_chars()),
+        "caret at visible boundary must match caret at end of source"
+    );
+    assert!(
+        clamped
+            .selection(Point::ZERO, CharRange::new(4, 5))
+            .is_empty(),
+        "hidden 'ß' source range (4..5) must have empty selection geometry"
+    );
 }

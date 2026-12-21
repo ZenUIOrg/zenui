@@ -382,7 +382,7 @@ pub(super) fn expand_for_text_overflow_effects(
         right = right.max(r.right());
         bottom = bottom.max(r.bottom());
     };
-    let indent_pad_x = (-style.resolved_indent_px(rect.width)).max(0.0);
+    let indent_pad_x = style.resolved_indent_px(rect.width).abs();
     let dec_rect = if indent_pad_x > 0.0 {
         Rect::new(
             rect.x - indent_pad_x,

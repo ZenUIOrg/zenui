@@ -26,12 +26,133 @@ pub(crate) enum SyntheticCapsMode {
     AllLetters,
 }
 
+/// `font-variant-caps` 的单源规划结果：同时决定发给 HarfRust 的特性标签与合成小型大写回退模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapsPlan {
+    /// 需开启的 OpenType 特性标签列表（最多 4 个，按优先级顺序）。
+    tags: &'static [[u8; 4]],
+    /// 字体原生表缺失对应特性时的合成小型大写回退策略。
+    synthetic: SyntheticCapsMode,
+}
+
+const TAGS_UNIC: &[[u8; 4]] = &[*b"unic"];
+const TAGS_TITL: &[[u8; 4]] = &[*b"titl"];
+const TAGS_SMCP: &[[u8; 4]] = &[*b"smcp"];
+const TAGS_ALL_SMCP: &[[u8; 4]] = &[*b"c2sc", *b"smcp"];
+const TAGS_PCAP: &[[u8; 4]] = &[*b"pcap"];
+const TAGS_PCAP_SMCP: &[[u8; 4]] = &[*b"pcap", *b"smcp"];
+const TAGS_ALL_PCAP: &[[u8; 4]] = &[*b"c2pc", *b"pcap"];
+const TAGS_ALL_PCAP_SMCP: &[[u8; 4]] = &[*b"c2pc", *b"pcap", *b"c2sc", *b"smcp"];
+
+/// 统一判定 `font-variant-caps` 在当前字体与显式 `font-feature-settings` 下的特性与合成策略。
+///
+/// 遵循 CSS Fonts 4 规则：
+/// - `petite-caps` 在字体支持 `pcap` 时直走原生 `pcap`；缺少 `pcap` 但具备 `smcp` 时原生回退到 `smcp`；
+///   两者皆缺时触发 `0.8 × font-size` 合成回退；
+/// - `all-petite-caps` 同理优先 `c2pc`+`pcap`，缺失时原生回退到 `c2sc`+`smcp`，否则合成全字母小型大写；
+/// - 显式 `font-feature-settings` 关闭所需特性（值为 `0`）时尊重作者意图，不触发合成。
+fn resolve_caps_plan(
+    caps: FontVariantCapsVal,
+    explicit: FontFeatureSettingsId,
+    primary_font: Option<&FontData>,
+) -> CapsPlan {
+    let explicit_val = |tag: &[u8; 4]| -> Option<u32> {
+        explicit
+            .entries()
+            .iter()
+            .find(|f| &f.tag == tag)
+            .map(|f| f.value)
+    };
+    let font_has = |tag: [u8; 4]| -> bool {
+        primary_font.is_some_and(|font| font_supports_gsub_feature(font, tag))
+    };
+
+    match caps {
+        FontVariantCapsVal::Normal => CapsPlan {
+            tags: &[],
+            synthetic: SyntheticCapsMode::None,
+        },
+        FontVariantCapsVal::Unicase => CapsPlan {
+            tags: TAGS_UNIC,
+            synthetic: SyntheticCapsMode::None,
+        },
+        FontVariantCapsVal::TitlingCaps => CapsPlan {
+            tags: TAGS_TITL,
+            synthetic: SyntheticCapsMode::None,
+        },
+        FontVariantCapsVal::SmallCaps => {
+            let synthetic = if explicit_val(b"smcp") == Some(0) || font_has(*b"smcp") {
+                SyntheticCapsMode::None
+            } else {
+                SyntheticCapsMode::LowercaseOnly
+            };
+            CapsPlan {
+                tags: TAGS_SMCP,
+                synthetic,
+            }
+        }
+        FontVariantCapsVal::AllSmallCaps => {
+            let synthetic = if (explicit_val(b"smcp") == Some(0)
+                && explicit_val(b"c2sc") == Some(0))
+                || (font_has(*b"smcp") && font_has(*b"c2sc"))
+            {
+                SyntheticCapsMode::None
+            } else {
+                SyntheticCapsMode::AllLetters
+            };
+            CapsPlan {
+                tags: TAGS_ALL_SMCP,
+                synthetic,
+            }
+        }
+        FontVariantCapsVal::PetiteCaps => {
+            if font_has(*b"pcap") || explicit_val(b"pcap") == Some(0) {
+                CapsPlan {
+                    tags: TAGS_PCAP,
+                    synthetic: SyntheticCapsMode::None,
+                }
+            } else if font_has(*b"smcp") {
+                CapsPlan {
+                    tags: TAGS_PCAP_SMCP,
+                    synthetic: SyntheticCapsMode::None,
+                }
+            } else {
+                CapsPlan {
+                    tags: TAGS_PCAP,
+                    synthetic: SyntheticCapsMode::LowercaseOnly,
+                }
+            }
+        }
+        FontVariantCapsVal::AllPetiteCaps => {
+            if (font_has(*b"pcap") && font_has(*b"c2pc"))
+                || (explicit_val(b"pcap") == Some(0) && explicit_val(b"c2pc") == Some(0))
+            {
+                CapsPlan {
+                    tags: TAGS_ALL_PCAP,
+                    synthetic: SyntheticCapsMode::None,
+                }
+            } else if font_has(*b"smcp") && font_has(*b"c2sc") {
+                CapsPlan {
+                    tags: TAGS_ALL_PCAP_SMCP,
+                    synthetic: SyntheticCapsMode::None,
+                }
+            } else {
+                CapsPlan {
+                    tags: TAGS_ALL_PCAP,
+                    synthetic: SyntheticCapsMode::AllLetters,
+                }
+            }
+        }
+    }
+}
+
 /// 合并 `font-variant-numeric`、`font-variant-caps` 与 `font-feature-settings` 为有序
-/// [`FontFeature`] 列表（按 CSS Fonts 4 层级覆写）。
+/// [`FontFeature`] 列表（按 CSS Fonts 4 层级覆写，并与 [`determine_synthetic_caps`] 共享同一回退判定）。
 pub(crate) fn resolve_font_features(
     numeric: FontVariantNumericFlags,
     caps: FontVariantCapsVal,
     explicit: FontFeatureSettingsId,
+    primary_font: Option<&FontData>,
 ) -> Vec<FontFeature> {
     if numeric == FontVariantNumericFlags::NORMAL
         && caps == FontVariantCapsVal::Normal
@@ -69,29 +190,10 @@ pub(crate) fn resolve_font_features(
         }
     }
 
-    // 2. `font-variant-caps`
-    match caps {
-        FontVariantCapsVal::Normal => {}
-        FontVariantCapsVal::SmallCaps => {
-            merged.insert(*b"smcp", 1);
-        }
-        FontVariantCapsVal::AllSmallCaps => {
-            merged.insert(*b"c2sc", 1);
-            merged.insert(*b"smcp", 1);
-        }
-        FontVariantCapsVal::PetiteCaps => {
-            merged.insert(*b"pcap", 1);
-        }
-        FontVariantCapsVal::AllPetiteCaps => {
-            merged.insert(*b"c2pc", 1);
-            merged.insert(*b"pcap", 1);
-        }
-        FontVariantCapsVal::Unicase => {
-            merged.insert(*b"unic", 1);
-        }
-        FontVariantCapsVal::TitlingCaps => {
-            merged.insert(*b"titl", 1);
-        }
+    // 2. `font-variant-caps`（含 `pcap -> smcp` / `c2pc -> c2sc` 单源原生回退）
+    let caps_plan = resolve_caps_plan(caps, explicit, primary_font);
+    for &tag in caps_plan.tags {
+        merged.insert(tag, 1);
     }
 
     // 3. 显式 `font-feature-settings` 始终具有最高优先级，覆盖前述同名标签。
@@ -145,55 +247,7 @@ pub(crate) fn determine_synthetic_caps(
     explicit: FontFeatureSettingsId,
     primary_font: Option<&FontData>,
 ) -> SyntheticCapsMode {
-    let explicit_val = |tag: &[u8; 4]| -> Option<u32> {
-        explicit
-            .entries()
-            .iter()
-            .find(|f| &f.tag == tag)
-            .map(|f| f.value)
-    };
-    let font_has = |tag: [u8; 4]| -> bool {
-        primary_font.is_some_and(|font| font_supports_gsub_feature(font, tag))
-    };
-
-    match caps {
-        FontVariantCapsVal::SmallCaps => {
-            if explicit_val(b"smcp") == Some(0) || font_has(*b"smcp") {
-                SyntheticCapsMode::None
-            } else {
-                SyntheticCapsMode::LowercaseOnly
-            }
-        }
-        FontVariantCapsVal::AllSmallCaps => {
-            if (explicit_val(b"smcp") == Some(0) && explicit_val(b"c2sc") == Some(0))
-                || (font_has(*b"smcp") && font_has(*b"c2sc"))
-            {
-                SyntheticCapsMode::None
-            } else {
-                SyntheticCapsMode::AllLetters
-            }
-        }
-        FontVariantCapsVal::PetiteCaps => {
-            if explicit_val(b"pcap") == Some(0) || font_has(*b"pcap") || font_has(*b"smcp") {
-                SyntheticCapsMode::None
-            } else {
-                SyntheticCapsMode::LowercaseOnly
-            }
-        }
-        FontVariantCapsVal::AllPetiteCaps => {
-            if (explicit_val(b"pcap") == Some(0) && explicit_val(b"c2pc") == Some(0))
-                || (font_has(*b"pcap") && font_has(*b"c2pc"))
-                || (font_has(*b"smcp") && font_has(*b"c2sc"))
-            {
-                SyntheticCapsMode::None
-            } else {
-                SyntheticCapsMode::AllLetters
-            }
-        }
-        FontVariantCapsVal::Normal
-        | FontVariantCapsVal::Unicase
-        | FontVariantCapsVal::TitlingCaps => SyntheticCapsMode::None,
-    }
+    resolve_caps_plan(caps, explicit, primary_font).synthetic
 }
 
 /// 合成小型大写字号比例（CSS Fonts 4 推荐近似值）。

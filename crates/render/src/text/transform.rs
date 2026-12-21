@@ -88,6 +88,46 @@ impl SourceMap {
         raw.min(visible_source_chars)
     }
 
+    /// 判断显示字节偏移 `byte` 是否恰好落在某源字符边界上（避免截断切开 1-to-N 展开字符如 `"ß" -> "SS"`）。
+    pub(crate) fn is_source_boundary(&self, display: &str, byte: usize) -> bool {
+        if byte > display.len() || !display.is_char_boundary(byte) {
+            return false;
+        }
+        match self {
+            Self::Identity { .. } => true,
+            Self::Mapped {
+                source_to_display_byte,
+                display_byte_to_source_char,
+                ..
+            } => {
+                let sc = display_byte_to_source_char[byte];
+                source_to_display_byte.get(sc).copied() == Some(byte)
+            }
+        }
+    }
+
+    /// 向下对齐到不大于 `byte` 的最大合法源字符边界显示字节偏移。
+    pub(crate) fn floor_source_boundary(&self, display: &str, byte: usize) -> usize {
+        let clamped = floor_char_boundary(display, byte);
+        match self {
+            Self::Identity { .. } => clamped,
+            Self::Mapped {
+                source_to_display_byte,
+                display_byte_to_source_char,
+                ..
+            } => {
+                let sc = display_byte_to_source_char[clamped];
+                let mapped = source_to_display_byte.get(sc).copied().unwrap_or(0);
+                if mapped <= clamped {
+                    mapped
+                } else {
+                    // `clamped` 落在插入字节之前（例如合成连字符起点），直接保留该字符边界。
+                    clamped
+                }
+            }
+        }
+    }
+
     /// 在指定显示字节位置插入非源字符（如自动断词行尾 `'-'`）后重建一致映射。
     ///
     /// 插入的新字符映射到紧邻其前的源字符边界，不产生幻影 caret 停靠点。
@@ -219,8 +259,10 @@ pub(crate) fn prepare_text(
 
     let mut at_word_start = true;
     let chars_len = phase1.len();
+    let mut idx = 0usize;
 
-    for (idx, &(ch, src_idx)) in phase1.iter().enumerate() {
+    while idx < chars_len {
+        let (ch, src_idx) = phase1[idx];
         let out_start = display.len();
         if source_to_display_byte[src_idx] == usize::MAX {
             source_to_display_byte[src_idx] = out_start;
@@ -235,6 +277,7 @@ pub(crate) fn prepare_text(
             {
                 manual_hyphen_points.push(out_start);
             }
+            idx += 1;
             continue;
         }
 
@@ -248,6 +291,7 @@ pub(crate) fn prepare_text(
                 src_idx,
             );
             at_word_start = true;
+            idx += 1;
             continue;
         }
 
@@ -257,6 +301,7 @@ pub(crate) fn prepare_text(
         let next_ch = phase1.get(idx + 1).map(|&(c, _)| c);
         let mut transformed = [('\0', false); 4];
         let mut t_len = 0usize;
+        let mut step = 1usize;
 
         match transform {
             TextTransformVal::None => {
@@ -300,7 +345,9 @@ pub(crate) fn prepare_text(
             }
             TextTransformVal::FullWidth => {
                 let (fw, consumed_extra) = to_full_width(ch, next_ch);
-                let _ = consumed_extra;
+                if consumed_extra {
+                    step = 2;
+                }
                 transformed[0] = (fw, false);
                 t_len = 1;
             }
@@ -333,6 +380,7 @@ pub(crate) fn prepare_text(
                 push_mapped_char(&mut display, &mut display_byte_to_source_char, tc, src_idx);
             }
         }
+        idx += step;
     }
 
     let final_len = display.len();
@@ -405,6 +453,9 @@ fn is_whitespace_already_canonical(text: &str, collapse: WhiteSpaceCollapseVal) 
                 return false;
             }
             let bytes = text.as_bytes();
+            if bytes.first() == Some(&b' ') || bytes.last() == Some(&b' ') {
+                return false;
+            }
             for i in 0..bytes.len() {
                 if bytes[i] == b' ' {
                     if i + 1 < bytes.len() && (bytes[i + 1] == b' ' || bytes[i + 1] == b'\n') {
@@ -454,7 +505,7 @@ fn collapse_whitespace_phase1(source: &str, collapse: WhiteSpaceCollapseVal) -> 
             .collect(),
         WhiteSpaceCollapseVal::PreserveBreaks => {
             let mut out: Vec<(char, usize)> = Vec::with_capacity(normalized.len());
-            let mut after_break = false;
+            let mut after_break = true;
             let mut prev_space = false;
             for (ch, idx) in normalized {
                 match ch {
@@ -480,6 +531,9 @@ fn collapse_whitespace_phase1(source: &str, collapse: WhiteSpaceCollapseVal) -> 
                         prev_space = false;
                     }
                 }
+            }
+            if matches!(out.last(), Some(&(' ', _))) {
+                out.pop();
             }
             out
         }
@@ -526,7 +580,8 @@ fn is_cased_letter(ch: char) -> bool {
     ch.is_uppercase() || ch.is_lowercase()
 }
 
-/// 东亚宽字符（汉字/假名/韩文）之间的换行在 `white-space-collapse: collapse` 下消去不插入空格。
+/// 东亚宽字符（汉字/假名/全角标点，不含使用词间空格的韩文）之间的换行在
+/// `white-space-collapse: collapse` 下消去不插入空格。
 #[inline]
 fn is_cjk_segment_break_elide(ch: char) -> bool {
     matches!(
@@ -542,8 +597,51 @@ fn is_cjk_segment_break_elide(ch: char) -> bool {
     )
 }
 
-/// CSS Text 3 `full-width` 映射（ASCII 可打印字符、空格 `U+3000` 与半角片假名）。
-fn to_full_width(ch: char, _next: Option<char>) -> (char, bool) {
+/// CSS Text 3 `full-width` 映射（ASCII 可打印字符、空格 `U+3000` 与半角片假名含浊音/半浊音合成）。
+fn to_full_width(ch: char, next: Option<char>) -> (char, bool) {
+    if next == Some('\u{FF9E}') {
+        let voiced = match ch {
+            'ｶ' => Some('ガ'),
+            'ｷ' => Some('ギ'),
+            'ｸ' => Some('グ'),
+            'ｹ' => Some('ゲ'),
+            'ｺ' => Some('ゴ'),
+            'ｻ' => Some('ザ'),
+            'ｼ' => Some('ジ'),
+            'ｽ' => Some('ズ'),
+            'ｾ' => Some('ゼ'),
+            'ｿ' => Some('ゾ'),
+            'ﾀ' => Some('ダ'),
+            'ﾁ' => Some('ヂ'),
+            'ﾂ' => Some('ヅ'),
+            'ﾃ' => Some('デ'),
+            'ﾄ' => Some('ド'),
+            'ﾊ' => Some('バ'),
+            'ﾋ' => Some('ビ'),
+            'ﾌ' => Some('ブ'),
+            'ﾍ' => Some('ベ'),
+            'ﾎ' => Some('ボ'),
+            'ｳ' => Some('ヴ'),
+            'ﾜ' => Some('ヷ'),
+            'ｦ' => Some('ヺ'),
+            _ => None,
+        };
+        if let Some(composed) = voiced {
+            return (composed, true);
+        }
+    } else if next == Some('\u{FF9F}') {
+        let semi_voiced = match ch {
+            'ﾊ' => Some('パ'),
+            'ﾋ' => Some('ピ'),
+            'ﾌ' => Some('プ'),
+            'ﾍ' => Some('ペ'),
+            'ﾎ' => Some('ポ'),
+            _ => None,
+        };
+        if let Some(composed) = semi_voiced {
+            return (composed, true);
+        }
+    }
     let cp = ch as u32;
     let mapped = match cp {
         0x20 => '\u{3000}',

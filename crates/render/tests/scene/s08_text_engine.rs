@@ -8,6 +8,7 @@
 //! - S07 增量发射与全量重建等价性。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zenui::prelude::*;
 use zenui_render::{
@@ -359,12 +360,14 @@ fn s08_white_space_tab_size_word_spacing_transform_opentype_and_smoothing() {
         WhiteSpaceCollapseVal::Collapse
     );
     assert_eq!(line_widths_of(el("WsNormal")).len(), 1);
-    assert_eq!(line_widths_of(el("WsPreLine")).len(), 2);
+    let pre_line_lines = line_widths_of(el("WsPreLine"));
+    assert_eq!(pre_line_lines.len(), 2);
+    assert!(
+        (pre_line_lines[0].0 - pre_line_lines[1].0).abs() < 0.5,
+        "pre-line must strip leading spaces on line 1 so both lines align at left edge: {pre_line_lines:?}"
+    );
     assert_eq!(line_widths_of(el("WsPreWrap")).len(), 2);
-    let pre_line_w0 = {
-        let l = line_widths_of(el("WsPreLine"))[0];
-        l.1 - l.0
-    };
+    let pre_line_w0 = pre_line_lines[0].1 - pre_line_lines[0].0;
     let pre_wrap_w0 = {
         let l = line_widths_of(el("WsPreWrap"))[0];
         l.1 - l.0
@@ -416,8 +419,24 @@ fn s08_white_space_tab_size_word_spacing_transform_opentype_and_smoothing() {
         TextTransformVal::Lowercase
     );
     assert_eq!(
+        el("TransformLower")
+            .text()
+            .iter()
+            .map(|r| r.glyphs().len())
+            .sum::<usize>(),
+        5
+    );
+    assert_eq!(
         el("TransformCap").resolved_style().text_transform(),
         TextTransformVal::Capitalize
+    );
+    assert_eq!(
+        el("TransformCap")
+            .text()
+            .iter()
+            .map(|r| r.glyphs().len())
+            .sum::<usize>(),
+        10
     );
     assert_eq!(
         el("TransformFullWidth").resolved_style().text_transform(),
@@ -454,8 +473,24 @@ fn s08_white_space_tab_size_word_spacing_transform_opentype_and_smoothing() {
         "small-caps synthetic fallback must mix 20px upper and ~16px lower runs: {sizes:?}"
     );
 
-    // OpenType features & variations parsed cleanly.
-    assert!(!el("OpenType").text().is_empty());
+    // OpenType features & variations parsed and shaped into runs cleanly.
+    let open_type = el("OpenType");
+    assert_eq!(
+        open_type
+            .text()
+            .iter()
+            .map(|r| r.glyphs().len())
+            .sum::<usize>(),
+        5
+    );
+    assert_eq!(
+        open_type.resolved_style().font_features().entries().len(),
+        2
+    );
+    assert_eq!(
+        open_type.resolved_style().font_variations().entries().len(),
+        1
+    );
 
     // `-webkit-font-smoothing` propagates to `TextRun::font_smoothing()`.
     assert_eq!(
@@ -496,12 +531,15 @@ fn s08_white_space_tab_size_word_spacing_transform_opentype_and_smoothing() {
     );
 }
 
-struct FixedHyphenProvider;
+struct FixedHyphenProvider {
+    calls: AtomicUsize,
+}
 
 impl HyphenationProvider for FixedHyphenProvider {
     fn hyphen_points(&self, word: &str) -> Vec<usize> {
-        if word.eq_ignore_ascii_case("supercalifragilistic") {
-            vec![5, 9, 14]
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if word.eq_ignore_ascii_case("qwxzqwxzqwxz") {
+            vec![4, 8]
         } else {
             Vec::new()
         }
@@ -527,8 +565,8 @@ fn s08_hyphens_none_manual_auto_and_custom_provider() {
                     <text aria:label="HyAutoBuiltin" class="hyphens-auto" style="width: 96px">
                         {"internationalization"}
                     </text>
-                    <text aria:label="HyAutoCustom" class="hyphens-auto" style="width: 96px">
-                        {"supercalifragilistic"}
+                    <text aria:label="HyAutoCustom" class="hyphens-auto" style="width: 72px">
+                        {"qwxzqwxzqwxz"}
                     </text>
                 </view>
             }
@@ -576,11 +614,20 @@ fn s08_hyphens_none_manual_auto_and_custom_provider() {
         line_widths_of(&auto_builtin).len() >= 2,
         "built-in Liang engine must hyphenate 'internationalization' at 96px"
     );
+    // 非英语虚构词在内置英文 Liang 引擎下无断点（1 行），确保下方自定义提供器测试非空洞。
+    assert_eq!(
+        line_widths_of(&get(&s_builtin, "HyAutoCustom")).len(),
+        1,
+        "built-in engine must leave synthetic non-English word unbroken"
+    );
 
     // Custom `HyphenationProvider` via `TextAssets::with_hyphenation_provider`.
+    let provider = Arc::new(FixedHyphenProvider {
+        calls: AtomicUsize::new(0),
+    });
     let custom_assets = TextAssets::new("Tuffy")
         .with_font(FontAsset::new(TUFFY))
-        .with_hyphenation_provider(Arc::new(FixedHyphenProvider));
+        .with_hyphenation_provider(provider.clone());
     let mut custom_cache = SceneCache::with_text_assets(custom_assets).expect("custom cache");
     let s_custom = Scene::build_cached(
         &snap,
@@ -592,8 +639,12 @@ fn s08_hyphens_none_manual_auto_and_custom_provider() {
     .expect("custom scene");
     let custom_el = get(&s_custom, "HyAutoCustom");
     assert!(
+        provider.calls.load(Ordering::Relaxed) > 0,
+        "custom HyphenationProvider must actually be invoked"
+    );
+    assert!(
         line_widths_of(&custom_el).len() >= 2,
-        "custom HyphenationProvider must break 'supercalifragilistic' at 96px"
+        "custom HyphenationProvider must break 'qwxzqwxzqwxz' at 72px"
     );
 }
 

@@ -172,6 +172,9 @@ pub(crate) fn apply_typography_and_effects(
             let Some((val, entries)) = eval_font_feature_settings(value, calc_ctx) else {
                 return Ok(None);
             };
+            if entries.len() > super::text_types::MAX_INTERNED_FONT_SETTINGS_ENTRIES {
+                return Ok(None);
+            }
             let css = val.as_deref().unwrap_or("normal");
             let id = FontFeatureSettingsId::try_intern_with_css(css, &entries)
                 .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
@@ -185,6 +188,9 @@ pub(crate) fn apply_typography_and_effects(
             let Some((val, entries)) = eval_font_variation_settings(value, calc_ctx) else {
                 return Ok(None);
             };
+            if entries.len() > super::text_types::MAX_INTERNED_FONT_SETTINGS_ENTRIES {
+                return Ok(None);
+            }
             let css = val.as_deref().unwrap_or("normal");
             let id = FontVariationSettingsId::try_intern_with_css(css, &entries)
                 .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
@@ -342,6 +348,9 @@ pub(crate) fn apply_typography_and_effects(
                 }
             }
             CssValue::String(s) => {
+                if s.len() > super::text_types::MAX_INTERNED_TEXT_OVERFLOW_BYTES {
+                    return Ok(None);
+                }
                 let id = TextOverflowStringId::try_intern(s)
                     .map_err(|e| ResolveError::InternCapacity(e.to_string()))?;
                 style.text.text_overflow = TextOverflowVal::Custom(id);

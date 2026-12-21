@@ -27,17 +27,21 @@ const PRETTY_TAIL_LINES: usize = 6;
 
 /// 机会图中的单个不可再分（常规断行）原子片段。
 #[derive(Clone, Copy, Debug)]
-struct BreakUnit {
+pub(super) struct BreakUnit {
+    /// 该片段在 `display` 中的 UTF-8 起始字节偏移。
+    pub(super) start_byte: usize,
+    /// 该片段在 `display` 中的 UTF-8 结束字节偏移（半开）。
+    pub(super) end_byte: usize,
     /// 该片段包含的显示字符数（直接对应 `BreakLines::break_next_with_length`）。
-    char_len: u32,
+    pub(super) char_len: u32,
     /// 该片段作为行内非末段时占用的总前进宽度（含尾部可折叠空格）。
-    full_advance: f32,
+    pub(super) full_advance: f32,
     /// 该片段位于行尾时的非悬挂前进宽度（排除悬挂尾随空白）。
-    trimmed_advance: f32,
+    pub(super) trimmed_advance: f32,
     /// 该片段末尾是否存在显式硬换行（`\n`）。
-    hard_break_after: bool,
+    pub(super) hard_break_after: bool,
     /// 该片段是否以连字符 `'-'` 收尾（供 `pretty` 惩罚连字符与连续连字符阶梯）。
-    ends_with_hyphen: bool,
+    pub(super) ends_with_hyphen: bool,
 }
 
 /// 逐行 `text-indent` 参数快照（与 Parley `IndentOptions` 同源）。
@@ -56,7 +60,7 @@ impl IndentSpec {
     }
 
     #[inline]
-    fn line_indent(self, is_scope_line: bool) -> f32 {
+    pub(super) fn line_indent(self, is_scope_line: bool) -> f32 {
         if is_scope_line ^ self.flags.hanging() {
             self.amount_px
         } else {
@@ -114,8 +118,9 @@ pub(crate) fn apply_line_breaking(
         return;
     }
 
-    // 2. 零重整形提取机会图：在 `0.0` 宽度下触发全部合法常规/显式断点，并将紧急断点并回所属词。
-    let units = extract_opportunity_units(layout, display);
+    // 2. 零重整形提取机会图：在 `0.0` 宽度且临时清零缩进下触发全部合法常规/显式断点，
+    //    并将紧急断点并回所属词，提取完成后立即恢复真实 `text-indent`。
+    let units = extract_opportunity_units(layout, display, indent);
     if units.len() <= 1 {
         layout.break_all_lines(Some(width));
         return;
@@ -131,7 +136,7 @@ pub(crate) fn apply_line_breaking(
         }
         TextWrapStyleVal::Pretty => {
             if units.len() <= MAX_PRETTY_FULL_UNITS {
-                solve_pretty_dp(&units, width, greedy_lines, indent)
+                solve_pretty_dp(&units, width, greedy_lines, indent, true)
             } else {
                 solve_pretty_tail_dp(&units, &greedy_line_ends, display, width, indent)
             }
@@ -149,7 +154,8 @@ pub(crate) fn apply_line_breaking(
     let expected_lines = line_chars.len();
     let total_chars: u32 = line_chars.iter().copied().sum();
     let expected_chars = display.chars().count() as u32;
-    let width_safe = layout.width() <= width.max(greedy_width) + WIDTH_EPSILON * 4.0;
+    let max_line_cap = width.max(width - indent.amount_px.min(0.0));
+    let width_safe = layout.width() <= max_line_cap.max(greedy_width) + WIDTH_EPSILON * 4.0;
     if !committed_ok
         || layout.len() != expected_lines
         || total_chars != expected_chars
@@ -159,9 +165,15 @@ pub(crate) fn apply_line_breaking(
     }
 }
 
-/// 从已整形的 `Layout` 在 `Some(0.0)` 下提取合法常规/显式断行机会单元，
-/// 合并 `BreakReason::Emergency` 碎片以免 `overflow-wrap: break-word` 把普通词误拆成单字。
-fn extract_opportunity_units(layout: &mut Layout<()>, display: &str) -> Vec<BreakUnit> {
+/// 从已整形的 `Layout` 在 `Some(0.0)` 且无缩进下提取合法常规/显式断行机会单元，
+/// 合并 `BreakReason::Emergency` 碎片以免 `overflow-wrap: break-word` 把普通词误拆成单字，
+/// 并在返回前恢复 `indent`。
+pub(super) fn extract_opportunity_units(
+    layout: &mut Layout<()>,
+    display: &str,
+    indent: IndentSpec,
+) -> Vec<BreakUnit> {
+    layout.set_text_indent(0.0, IndentOptions::default());
     layout.break_all_lines(Some(0.0));
     let mut units: Vec<BreakUnit> = Vec::with_capacity(layout.len());
     let mut pending_start: Option<usize> = None;
@@ -191,6 +203,8 @@ fn extract_opportunity_units(layout: &mut Layout<()>, display: &str) -> Vec<Brea
         let trimmed = (pending_full - metrics.hanging_advance).max(0.0);
         let ends_with_hyphen = slice.trim_end().ends_with(['-', '\u{2010}']);
         units.push(BreakUnit {
+            start_byte: start,
+            end_byte: end,
             char_len,
             full_advance: pending_full,
             trimmed_advance: trimmed,
@@ -206,6 +220,8 @@ fn extract_opportunity_units(layout: &mut Layout<()>, display: &str) -> Vec<Brea
         let char_len = slice.chars().count() as u32;
         if char_len > 0 {
             units.push(BreakUnit {
+                start_byte: start,
+                end_byte: display.len(),
                 char_len,
                 full_advance: pending_full,
                 trimmed_advance: pending_full,
@@ -214,6 +230,7 @@ fn extract_opportunity_units(layout: &mut Layout<()>, display: &str) -> Vec<Brea
             });
         }
     }
+    layout.set_text_indent(indent.amount_px, indent.to_parley_options());
     units
 }
 
@@ -268,8 +285,17 @@ impl PrefixTable {
 
 /// 判断起始于 `units[start_unit]` 的行是否为 CSS `text-indent` 作用域行（首行或 `each-line` 硬换行后首行）。
 #[inline]
-fn is_indent_scope_line(units: &[BreakUnit], start_unit: usize, indent: IndentSpec) -> bool {
-    start_unit == 0 || (indent.flags.each_line() && units[start_unit - 1].hard_break_after)
+fn is_indent_scope_line(
+    units: &[BreakUnit],
+    start_unit: usize,
+    indent: IndentSpec,
+    first_unit_is_scope: bool,
+) -> bool {
+    if start_unit == 0 {
+        first_unit_is_scope
+    } else {
+        indent.flags.each_line() && units[start_unit - 1].hard_break_after
+    }
 }
 
 /// `text-wrap-style: balance`：固定行数 `target_lines` 下的精确方差最小化 DP。
@@ -317,7 +343,7 @@ fn solve_balance_dp(
                     continue;
                 }
                 let line_indent =
-                    f64::from(indent.line_indent(is_indent_scope_line(units, i, indent)));
+                    f64::from(indent.line_indent(is_indent_scope_line(units, i, indent, true)));
                 let avail = (w_cap - line_indent).max(0.0);
                 let content_w = pref.line_width(units, i, j);
                 // 单片段超宽仅在行内只有该单片段时容许。
@@ -361,6 +387,7 @@ fn solve_pretty_dp(
     container_width: f32,
     max_lines: usize,
     indent: IndentSpec,
+    first_unit_is_scope: bool,
 ) -> Option<Vec<u32>> {
     let m = units.len();
     if m < 2 || max_lines < 2 {
@@ -368,6 +395,7 @@ fn solve_pretty_dp(
     }
     let pref = PrefixTable::build(units);
     let w_cap = f64::from(container_width);
+    let max_possible_avail = (w_cap - f64::from(indent.amount_px.min(0.0))).max(0.0);
     let eps = f64::from(WIDTH_EPSILON);
 
     #[derive(Clone, Copy)]
@@ -407,12 +435,20 @@ fn solve_pretty_dp(
             if pref.crosses_hard_break(i, j) {
                 break;
             }
-            let line_indent = f64::from(indent.line_indent(is_indent_scope_line(units, i, indent)));
+            let line_indent = f64::from(indent.line_indent(is_indent_scope_line(
+                units,
+                i,
+                indent,
+                first_unit_is_scope,
+            )));
             let avail = (w_cap - line_indent).max(0.0);
             let content_w = pref.line_width(units, i, j);
             if content_w > avail + eps && j > i + 1 {
-                // 随着 `i` 减小，行只会更宽；可以直接剪枝提前终止内层循环。
-                break;
+                // 仅当超出所有可能缩进下的最大行宽上界时提前剪枝，避免负缩进或 `hanging` 行漏检。
+                if content_w > max_possible_avail + eps {
+                    break;
+                }
+                continue;
             }
 
             let denom = avail.max(1.0);
@@ -513,20 +549,16 @@ fn solve_pretty_tail_dp(
         return None;
     }
 
-    // 尾窗非首段，不套用首行缩进（除非前一行正好是硬换行且启用了 `each-line`）。
-    let tail_indent = if tail_start > 0 && units[tail_start - 1].hard_break_after {
-        indent
-    } else {
-        IndentSpec {
-            amount_px: if indent.flags.hanging() {
-                indent.amount_px
-            } else {
-                0.0
-            },
-            flags: TextIndentFlags::from_flags(false, indent.flags.each_line()),
-        }
-    };
-    let tail_counts = solve_pretty_dp(tail_units, container_width, PRETTY_TAIL_LINES, tail_indent)?;
+    // 保留完整 `indent`（含 `hanging` 与 `each-line`），仅按尾窗首行前是否硬换行决定首行是否为缩进作用域行。
+    let first_unit_is_scope =
+        tail_start == 0 || (indent.flags.each_line() && units[tail_start - 1].hard_break_after);
+    let tail_counts = solve_pretty_dp(
+        tail_units,
+        container_width,
+        PRETTY_TAIL_LINES,
+        indent,
+        first_unit_is_scope,
+    )?;
 
     let mut out = Vec::with_capacity(prefix_line_count + tail_counts.len());
     let mut prev_byte = 0usize;
