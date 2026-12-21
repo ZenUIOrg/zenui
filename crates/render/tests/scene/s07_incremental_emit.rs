@@ -156,6 +156,43 @@ fn assert_scene_equivalent(
             ora.visual(),
             "{label}: element[{idx}] visual diverged"
         );
+        assert_eq!(
+            inc.hovered(),
+            ora.hovered(),
+            "{label}: element[{idx}] hovered diverged"
+        );
+        assert_eq!(
+            inc.pointer_pressed(),
+            ora.pointer_pressed(),
+            "{label}: element[{idx}] pointer_pressed diverged"
+        );
+        assert_eq!(
+            inc.cursor(),
+            ora.cursor(),
+            "{label}: element[{idx}] cursor diverged"
+        );
+    }
+    assert_eq!(
+        incremental.scrollbars(),
+        oracle.scrollbars(),
+        "{label}: scrollbars diverged"
+    );
+    assert_eq!(
+        incremental.scroll_containers().len(),
+        oracle.scroll_containers().len(),
+        "{label}: scroll_containers count diverged"
+    );
+    for (i, (a, b)) in incremental
+        .scroll_containers()
+        .iter()
+        .zip(oracle.scroll_containers().iter())
+        .enumerate()
+    {
+        assert_eq!(
+            a.scrollbar_width(),
+            b.scrollbar_width(),
+            "{label}: scroll_containers[{i}] scrollbar_width diverged"
+        );
     }
     assert_eq!(
         incremental.decorations(),
@@ -806,4 +843,329 @@ fn s07_checkpoint_restore_and_overlay_clear_drop_stale_emit_baseline() {
         cleared.elements().len() as u64,
         "clearing overlay animations must force a clean full emit baseline"
     );
+}
+
+#[test]
+fn s07_path_only_hover_and_press_match_full_build() {
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", |_| {
+            view! {
+                <view class="flex flex-row gap-[8px] p-[8px] bg-[#ffffff]">
+                    <button aria:label="btn-a" class="px-[10px] py-[4px]">"A"</button>
+                    <button aria:label="btn-b" class="px-[10px] py-[4px]">"B"</button>
+                </view>
+            }
+        })
+        .expect("open window");
+    app.refresh().expect("refresh");
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    let id_a = snapshot
+        .find_label("btn-a")
+        .map(SnapshotElement::id)
+        .expect("btn-a");
+    let id_b = snapshot
+        .find_label("btn-b")
+        .map(SnapshotElement::id)
+        .expect("btn-b");
+
+    let viewport = Viewport::new(240.0, 80.0, 1.0).expect("viewport");
+    let mut cache = SceneCache::new();
+    let mut paint = PaintCache::new();
+
+    // 基线：无 hover / press。
+    let base = Scene::build_cached(
+        &snapshot,
+        viewport,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("base");
+    let _ = paint.prepare(&base);
+    paint.commit();
+
+    // 仅通过 InteractionPaths 悬停 btn-a（SceneEnv::hovered 为 None），必须更新 hovered 与 damage。
+    let paths_a = InteractionPaths::new(path_to_root(&snapshot, id_a), Vec::new(), Vec::new(), 1);
+    let inc_a = Scene::build_cached(
+        &snapshot,
+        viewport,
+        &SceneEnv::default(),
+        &paths_a,
+        &mut cache,
+    )
+    .expect("inc_a");
+    let ora_a =
+        Scene::build_with(&snapshot, viewport, &SceneEnv::default(), &paths_a).expect("ora_a");
+    assert!(inc_a.node(id_a).expect("a").hovered());
+    assert!(inc_a.layout_stats().nodes_emitted() <= 2);
+    let st_a = paint.prepare(&inc_a);
+    assert!(
+        !st_a.damage().is_empty(),
+        "path-only hover must produce non-empty damage for built-in button fill"
+    );
+    paint.commit();
+    assert_scene_equivalent(&inc_a, &ora_a, &snapshot, "path-only hover btn-a");
+
+    // SceneEnv 固定指向 btn-a，但 InteractionPaths 切换到 press btn-b（路径优先于 env）。
+    let env_fixed = SceneEnv::default().with_hovered(Some(id_a));
+    let paths_b = InteractionPaths::new(
+        path_to_root(&snapshot, id_b),
+        path_to_root(&snapshot, id_b),
+        Vec::new(),
+        2,
+    );
+    let inc_b =
+        Scene::build_cached(&snapshot, viewport, &env_fixed, &paths_b, &mut cache).expect("inc_b");
+    let ora_b = Scene::build_with(&snapshot, viewport, &env_fixed, &paths_b).expect("ora_b");
+    assert!(!inc_b.node(id_a).expect("a").hovered());
+    assert!(inc_b.node(id_b).expect("b").hovered());
+    assert!(inc_b.node(id_b).expect("b").pointer_pressed());
+    assert!(inc_b.layout_stats().nodes_emitted() <= 2);
+    let st_b = paint.prepare(&inc_b);
+    assert!(!st_b.damage().is_empty());
+    paint.commit();
+    assert_scene_equivalent(&inc_b, &ora_b, &snapshot, "paths override env btn-b");
+
+    // 离开路径后恢复空闲态。
+    let paths_empty = InteractionPaths::new(Vec::new(), Vec::new(), Vec::new(), 3);
+    let inc_clear = Scene::build_cached(
+        &snapshot,
+        viewport,
+        &SceneEnv::default(),
+        &paths_empty,
+        &mut cache,
+    )
+    .expect("inc_clear");
+    let ora_clear =
+        Scene::build_with(&snapshot, viewport, &SceneEnv::default(), &paths_empty).expect("ora");
+    assert!(!inc_clear.node(id_b).expect("b").hovered());
+    assert!(!inc_clear.node(id_b).expect("b").pointer_pressed());
+    assert_scene_equivalent(&inc_clear, &ora_clear, &snapshot, "path-only unhover");
+}
+
+#[test]
+fn s07_overflow_rounded_full_scrollbar_width_offscreen_shadow_and_focused_hover() {
+    use zenui_render::Point;
+
+    // 1. overflow-hidden 容器在 hover 上切换 rounded-full / rounded-[50%] 必须重建 ClipTree 并保持命中等价。
+    {
+        let mut app = Runtime::new();
+        let window = app
+            .open_window("main", |_| {
+                view! {
+                    <view
+                        aria:label="clip-box"
+                        class="w-[80px] h-[80px] overflow-hidden hover:rounded-[50%] bg-[#ffffff]"
+                    >
+                        <view aria:label="inner" class="w-[80px] h-[80px] bg-[#ff0000]" />
+                    </view>
+                }
+            })
+            .expect("open window");
+        app.refresh().expect("refresh");
+        let snapshot = app.presentation_of(window).expect("snapshot");
+        let box_id = snapshot
+            .find_label("clip-box")
+            .map(SnapshotElement::id)
+            .expect("clip-box");
+        let viewport = Viewport::new(120.0, 120.0, 1.0).expect("viewport");
+        let mut cache = SceneCache::new();
+
+        let _ = Scene::build_cached(
+            &snapshot,
+            viewport,
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("base");
+
+        let env = SceneEnv::default().with_hovered(Some(box_id));
+        let paths =
+            InteractionPaths::new(path_to_root(&snapshot, box_id), Vec::new(), Vec::new(), 1);
+        let inc =
+            Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("hover");
+        let ora = Scene::build_with(&snapshot, viewport, &env, &paths).expect("oracle");
+        assert_eq!(
+            inc.hit_test(Point::new(2.0, 2.0)),
+            ora.hit_test(Point::new(2.0, 2.0)),
+            "corner hit-test must reflect updated rounded-[50%] ClipTree"
+        );
+        assert_eq!(
+            inc.hit_test(Point::new(2.0, 2.0)),
+            Some(box_id),
+            "rounded-[50%] clips the red child out of corner (2, 2)"
+        );
+        assert_scene_equivalent(&inc, &ora, &snapshot, "overflow hover rounded-[50%]");
+    }
+
+    // 2. hover 切换 scrollbar-width: none 必须更新 Scene::scrollbars / scrollbar_at / scroll_container。
+    {
+        let mut app = Runtime::new();
+        let window = app
+            .open_window("main", |_| {
+                view! {
+                    <view
+                        aria:label="scroller"
+                        class="w-[100px] h-[60px] overflow-y-auto hover:scrollbar-none"
+                    >
+                        <view class="w-[100px] h-[200px] bg-[#eeeeee]" />
+                    </view>
+                }
+            })
+            .expect("open window");
+        app.refresh().expect("refresh");
+        let snapshot = app.presentation_of(window).expect("snapshot");
+        let scroller_id = snapshot
+            .find_label("scroller")
+            .map(SnapshotElement::id)
+            .expect("scroller");
+        let viewport = Viewport::new(120.0, 120.0, 1.0).expect("viewport");
+        let mut cache = SceneCache::new();
+
+        let base = Scene::build_cached(
+            &snapshot,
+            viewport,
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("base");
+        assert_eq!(base.scrollbars().len(), 1);
+
+        let env = SceneEnv::default().with_hovered(Some(scroller_id));
+        let paths = InteractionPaths::new(
+            path_to_root(&snapshot, scroller_id),
+            Vec::new(),
+            Vec::new(),
+            1,
+        );
+        let inc =
+            Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("hover");
+        let ora = Scene::build_with(&snapshot, viewport, &env, &paths).expect("oracle");
+        assert_eq!(inc.scrollbars().len(), 0);
+        assert_eq!(
+            inc.scroll_container(Some(scroller_id))
+                .expect("sc")
+                .scrollbar_width(),
+            0.0
+        );
+        assert_scene_equivalent(&inc, &ora, &snapshot, "hover scrollbar-none");
+    }
+
+    // 3. 离屏 <text> 在 group-hover 下获得无模糊 text-shadow 投影进视口，必须回退全量并完成整形。
+    {
+        #[component]
+        fn OffscreenShadowGroup() -> MountResult<MountPlan> {
+            css! {
+                .shadow-group:hover .offscreen-label {
+                    text-shadow: 0px 35px 0px #ff0000;
+                }
+            }
+            view! {
+                <view aria:label="grp" class="shadow-group relative w-[200px] h-[100px] bg-[#ffffff]">
+                    <text
+                        aria:label="offscreen-txt"
+                        class="offscreen-label absolute left-[10px] top-[-25px] text-[16px]"
+                    >"Shadow"</text>
+                    <view aria:label="trigger" class="absolute left-[10px] top-[50px] w-[40px] h-[20px]" />
+                </view>
+            }
+        }
+        let mut app = Runtime::new();
+        let window = app
+            .open_window("main", |_| view! { <OffscreenShadowGroup /> })
+            .expect("open window");
+        app.refresh().expect("refresh");
+        let snapshot = app.presentation_of(window).expect("snapshot");
+        let trig_id = snapshot
+            .find_label("trigger")
+            .map(SnapshotElement::id)
+            .expect("trigger");
+        let txt_id = snapshot
+            .find_label("offscreen-txt")
+            .map(SnapshotElement::id)
+            .expect("offscreen-txt");
+        let viewport = Viewport::new(200.0, 100.0, 1.0).expect("viewport");
+        let mut cache = SceneCache::new();
+
+        let base = Scene::build_cached(
+            &snapshot,
+            viewport,
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("base");
+        assert!(base.node(txt_id).expect("txt").text().is_empty());
+
+        let env = SceneEnv::default().with_hovered(Some(trig_id));
+        let paths =
+            InteractionPaths::new(path_to_root(&snapshot, trig_id), Vec::new(), Vec::new(), 1);
+        let inc =
+            Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("hover");
+        let ora = Scene::build_with(&snapshot, viewport, &env, &paths).expect("oracle");
+        assert!(
+            !inc.node(txt_id).expect("txt").text().is_empty(),
+            "offscreen text gaining visible text-shadow on hover must be shaped"
+        );
+        assert_scene_equivalent(&inc, &ora, &snapshot, "offscreen text-shadow reveal");
+    }
+
+    // 4. 输入框聚焦状态下悬停无关按钮，仍应走 O(K) 增量发射而非被焦点装饰拖入全量回退。
+    {
+        let mut app = Runtime::new();
+        let window = app
+            .open_window("main", |_| {
+                view! {
+                    <view class="flex flex-col gap-[4px] p-[8px] bg-[#ffffff]">
+                        <text-input aria:label="editor" value="hello" class="w-[120px] h-[24px]" />
+                        <view aria:label="btn" class="w-[80px] h-[24px] bg-[#202020] hover:bg-[#ff0000]" />
+                        <view class="w-[80px] h-[10px]" />
+                        <view class="w-[80px] h-[10px]" />
+                        <view class="w-[80px] h-[10px]" />
+                        <view class="w-[80px] h-[10px]" />
+                    </view>
+                }
+            })
+            .expect("open window");
+        app.refresh().expect("refresh");
+        let snap0 = app.presentation_of(window).expect("snap0");
+        let input_id = snap0
+            .find_label("editor")
+            .map(SnapshotElement::id)
+            .expect("editor");
+        let btn_id = snap0
+            .find_label("btn")
+            .map(SnapshotElement::id)
+            .expect("btn");
+        app.focus_node(input_id).expect("focus");
+        app.refresh().expect("refresh focused");
+        let snapshot = app.presentation_of(window).expect("snapshot");
+
+        let viewport = Viewport::new(200.0, 200.0, 1.0).expect("viewport");
+        let mut cache = SceneCache::new();
+        let _ = Scene::build_cached(
+            &snapshot,
+            viewport,
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("base");
+
+        let env = SceneEnv::default().with_hovered(Some(btn_id));
+        let paths =
+            InteractionPaths::new(path_to_root(&snapshot, btn_id), Vec::new(), Vec::new(), 1);
+        let inc =
+            Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("hover");
+        let ora = Scene::build_with(&snapshot, viewport, &env, &paths).expect("oracle");
+        assert!(
+            inc.layout_stats().nodes_emitted() <= 2,
+            "unchanged focused text-input must not defeat O(K) incremental hover, emitted {}",
+            inc.layout_stats().nodes_emitted()
+        );
+        assert_scene_equivalent(&inc, &ora, &snapshot, "hover while text-input focused");
+    }
 }

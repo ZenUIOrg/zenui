@@ -4,9 +4,11 @@
 //! 1. 物理像素对齐的脏矩形集合非空、数量与面积占比均在阈值内；
 //! 2. 场景根不含触发 `vello_gpu` `root_is_blend_target` 的未隔离混合模式（既含根级
 //!    `mix-blend-mode`，也含根层直接调用 `push_blend_layer` 的 `background-blend-mode`）；
-//! 3. 所有与物理像素脏区（含 ±1px 抗锯齿边缘召回余量）相交的展示项与滤镜效果组均完整纳入；
-//! 4. 编码前向 `ActiveClipStack` 压入物理像素对齐的固定根裁剪，配合 `ClearSettings::Rects`
-//!    与 `depth_view: None`，杜绝半透明像素在脏区外双混。
+//! 3. 所有与物理像素脏区（含 ±1px 抗锯齿边缘召回余量）相交的展示项与滤镜效果组（含被裁剪盒的
+//!    滤镜外溢祖先与嵌套子滤镜）均完整纳入；
+//! 4. 局部编码在懒分配的同尺寸暂存纹理上以 `ClearSettings::Rects` 与 `depth_view: None`
+//!    用原始未截断几何光栅化受影响条目，再按 `clear_rects` 经硬件 `copy_texture_to_texture`
+//!    精确回写持久纹理，彻底杜绝脏区外双混与非整数缩放边界 1 LSB 舍入漂移。
 //!
 //! 任一条件不满足时返回 `None`，调用方无缝回退整帧渲染。
 
@@ -68,8 +70,12 @@ impl PartialEncodePlan {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// 精确计算该局部编码计划将提交给编码器的绘制操作数（与 `encode_partial` 单源一致）。
-    pub(crate) fn planned_ops(&self, frame: &PaintFrame) -> u64 {
+    /// 精确计算该局部编码计划将提交给编码器的绘制操作数（与 `encode_partial` 及 `filter_graph` 单源一致）。
+    pub(crate) fn planned_ops(
+        &self,
+        frame: &PaintFrame,
+        resolved_filter_spans: &HashSet<u32>,
+    ) -> u64 {
         if self.included_items.is_empty() && self.active_filter_spans.is_empty() {
             return 0;
         }
@@ -78,6 +84,7 @@ impl PartialEncodePlan {
         fn count_span(
             span_idx: u32,
             plan: &PartialEncodePlan,
+            resolved_filter_spans: &HashSet<u32>,
             dl: &crate::scene::DisplayList,
             pt: &crate::scene::PropertyTrees,
         ) -> u64 {
@@ -91,7 +98,7 @@ impl PartialEncodePlan {
             }
             if eff.has_active_filter() {
                 return u64::from(
-                    plan.active_filter_spans.contains(&span_idx)
+                    resolved_filter_spans.contains(&span_idx)
                         && !pt.clips.get(eff.clip_id).is_empty,
                 );
             }
@@ -100,19 +107,21 @@ impl PartialEncodePlan {
             for &child_idx in plan.child_spans_of(span_idx) {
                 let child = dl.effect_spans[child_idx as usize];
                 ops += plan.items_in_range(cursor, child.item_start).len() as u64;
-                ops += count_span(child_idx, plan, dl, pt);
+                ops += count_span(child_idx, plan, resolved_filter_spans, dl, pt);
                 cursor = child.item_end;
             }
             ops += plan.items_in_range(cursor, span.item_end).len() as u64;
             ops
         }
-        count_span(0, self, dl, pt)
+        count_span(0, self, resolved_filter_spans, dl, pt)
     }
 }
 
-/// 纯 CPU 规划与统计本帧编码条目数（与 GPU `render_prepared_persistent` 共用同一份 `plan_partial_encode` 逻辑）。
+/// 纯 CPU 规划与统计本帧编码条目数（与 GPU `render_prepared_persistent` 共用同一份
+/// `plan_partial_encode` 与 `filter_graph::planned_resolved_filter_spans` 逻辑）。
 ///
-/// 返回 `(ops_encoded, partial_encode)`：供无头性能基准在无 GPU 设备下精确测量 `ops_encoded`。
+/// 按已提交且有效的 [`crate::PersistentTarget`] 建模返回 `(ops_encoded, partial_encode)`
+/// （若持久目标已作废或存在未提交脏区，GPU 侧会自动回退整帧编码）；供无头性能基准在无 GPU 设备下精确测量 `ops_encoded`。
 pub fn planned_encode_ops(
     scene: &crate::scene::Scene,
     paint: &super::PaintCache,
@@ -130,13 +139,25 @@ pub fn planned_encode_ops(
     if !stats.full_rebuild()
         && let Some(plan) = plan_partial_encode(frame, stats.damage(), scale, phys_w, phys_h)
     {
-        return (plan.planned_ops(frame), true);
+        let resolved_filters = crate::gpu::filter_graph::planned_resolved_filter_spans(
+            frame,
+            Some(&plan.active_filter_spans),
+            scale,
+            (phys_w, phys_h),
+        );
+        return (plan.planned_ops(frame, &resolved_filters), true);
     }
     let dl = &frame.display_list;
     let pt = &frame.property_trees;
     if dl.effect_spans.is_empty() {
         return (0, false);
     }
+    let resolved_filters = crate::gpu::filter_graph::planned_resolved_filter_spans(
+        frame,
+        None,
+        scale,
+        (phys_w, phys_h),
+    );
     if dl.effect_spans.len() == 1 {
         let span = dl.effect_spans[0];
         let eff = pt.effects.get(span.effect_id);
@@ -144,7 +165,10 @@ pub fn planned_encode_ops(
             return (0, false);
         }
         if eff.has_active_filter() {
-            return (u64::from(!pt.clips.get(eff.clip_id).is_empty), false);
+            return (
+                u64::from(resolved_filters.contains(&0) && !pt.clips.get(eff.clip_id).is_empty),
+                false,
+            );
         }
         return (
             u64::from(span.item_end.saturating_sub(span.item_start)),
@@ -160,6 +184,7 @@ pub fn planned_encode_ops(
     fn count_full_span(
         span_idx: u32,
         child_spans: &[Vec<u32>],
+        resolved_filter_spans: &HashSet<u32>,
         dl: &crate::scene::DisplayList,
         pt: &crate::scene::PropertyTrees,
     ) -> u64 {
@@ -169,20 +194,25 @@ pub fn planned_encode_ops(
             return 0;
         }
         if eff.has_active_filter() {
-            return u64::from(!pt.clips.get(eff.clip_id).is_empty);
+            return u64::from(
+                resolved_filter_spans.contains(&span_idx) && !pt.clips.get(eff.clip_id).is_empty,
+            );
         }
         let mut ops = 0_u64;
         let mut cursor = span.item_start;
         for &child_idx in &child_spans[span_idx as usize] {
             let child = dl.effect_spans[child_idx as usize];
             ops += u64::from(child.item_start.saturating_sub(cursor));
-            ops += count_full_span(child_idx, child_spans, dl, pt);
+            ops += count_full_span(child_idx, child_spans, resolved_filter_spans, dl, pt);
             cursor = child.item_end;
         }
         ops += u64::from(span.item_end.saturating_sub(cursor));
         ops
     }
-    (count_full_span(0, &child_spans, dl, pt), false)
+    (
+        count_full_span(0, &child_spans, &resolved_filters, dl, pt),
+        false,
+    )
 }
 
 /// 校验全部前置条件并规划一次 damage-closed 局部编码；任一条件不满足返回 `None` 走全帧回退。
@@ -229,9 +259,9 @@ pub(crate) fn plan_partial_encode(
         return None;
     }
 
-    // 2. 构造带 ±1 物理像素抗锯齿边缘召回余量的逻辑查询矩形，经 2D 空间网格召回候选绘制项。
+    // 2. 构造带 2px 物理抗锯齿边缘召回余量的逻辑查询矩形（严格覆盖 `floor/ceil ± 1px` 召回上界），经 2D 空间网格召回候选绘制项。
     let inv_scale = 1.0_f64 / f64::from(scale);
-    let aa_logical_pad = inv_scale as f32;
+    let aa_logical_pad = (2.0 * inv_scale) as f32;
     let query_logical_rects: Vec<Rect> = physical_rects
         .iter()
         .map(|r| {
@@ -247,7 +277,7 @@ pub(crate) fn plan_partial_encode(
     dl.spatial_grid
         .query_rects(&query_logical_rects, dl.items.len(), &mut candidates);
 
-    // 3. 精确过滤与物理脏区相交（含 ±1px AA 召回）的绘制项，并检查根层 `background-blend-mode`。
+    // 3. 精确过滤与物理脏区相交（含 ±1px AA 召回）的绘制项，并检查顶层未建 GPU 图层的 `background-blend-mode`。
     let mut included_items: Vec<u32> = Vec::with_capacity(candidates.len());
     for item_idx in candidates {
         let item = &dl.items[item_idx as usize];
@@ -258,13 +288,16 @@ pub(crate) fn plan_partial_encode(
         if !logical_bounds_intersects_phys_with_aa(eff_bounds, scale, &physical_rects) {
             continue;
         }
-        if item.effect_id == EffectId::ROOT && item_has_non_normal_bg_blend(item) {
+        if !has_gpu_layer_ancestor(pt, item.effect_id) && item_has_non_normal_bg_blend(item) {
             return None;
         }
         included_items.push(item_idx);
     }
 
-    // 4. 收集与物理脏区相交的活跃 CSS `filter` 效果组（及其内部嵌套滤镜子组）。
+    // 4. 收集与物理脏区相交的活跃 CSS `filter` 效果组：
+    //    - 直接命中 `span.world_bounds` 的滤镜组；
+    //    - 任何 `included_items` 的滤镜祖先组（覆盖源盒离屏或被祖先裁剪但 `blur`/`drop-shadow` 渗入视口的场景）；
+    //    - 已激活滤镜组的滤镜祖先闭包与内部嵌套滤镜子组闭包。
     let mut active_filter_spans: HashSet<u32> = HashSet::new();
     for &span_idx in dl.filtered_span_indices.iter() {
         let span = dl.effect_spans[span_idx as usize];
@@ -277,6 +310,34 @@ pub(crate) fn plan_partial_encode(
         }
         if logical_bounds_intersects_phys_with_aa(span.world_bounds, scale, &physical_rects) {
             active_filter_spans.insert(span_idx);
+        }
+    }
+    if !dl.filtered_span_indices.is_empty() {
+        let initial_filters: Vec<u32> = active_filter_spans.iter().copied().collect();
+        let mut mark_filter_ancestors = |start_span: u32| {
+            let mut cur = Some(start_span);
+            while let Some(si) = cur {
+                let span = dl.effect_spans[si as usize];
+                let eff = pt.effects.get(span.effect_id);
+                if span.item_start < span.item_end
+                    && eff.has_active_filter()
+                    && !pt.effects.is_effectively_invisible(span.effect_id)
+                {
+                    active_filter_spans.insert(si);
+                }
+                cur = span.parent_span;
+            }
+        };
+        for &item_idx in &included_items {
+            let eid = dl.items[item_idx as usize].effect_id;
+            if let Some(si) = dl.span_of_effect(eid) {
+                mark_filter_ancestors(si);
+            }
+        }
+        for fsi in initial_filters {
+            if let Some(parent) = dl.effect_spans[fsi as usize].parent_span {
+                mark_filter_ancestors(parent);
+            }
         }
     }
     if !active_filter_spans.is_empty() {
@@ -549,6 +610,20 @@ fn logical_bounds_intersects_phys_with_aa(
     phys_rects
         .iter()
         .any(|r| px0 < r.x1 && px1 > r.x0 && py0 < r.y1 && py1 > r.y0)
+}
+
+fn has_gpu_layer_ancestor(pt: &crate::scene::PropertyTrees, mut eid: EffectId) -> bool {
+    while eid != EffectId::ROOT {
+        let node = pt.effects.get(eid);
+        if node.needs_gpu_layer() {
+            return true;
+        }
+        match node.parent {
+            Some(parent) => eid = parent,
+            None => break,
+        }
+    }
+    false
 }
 
 fn item_has_non_normal_bg_blend(item: &crate::scene::DisplayItem) -> bool {

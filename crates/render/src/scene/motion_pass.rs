@@ -1162,11 +1162,19 @@ fn try_run_motion_pass_incremental(
             let mut st = target_style;
             let mut res = target_resolved;
             let mut cur = meta.cursor;
+            let parent_dir = meta
+                .logical_parent
+                .and_then(|parent_key| layout.cascade.cached(parent_key))
+                .map_or(cascade_env.direction, |p| p.primary.props.direction);
+            let has_intrinsic_border = matches!(
+                intrinsic_opt,
+                Some(Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput)
+            );
             let (tr, mut pv, _ord) = overlay_animated_computed_style(
                 &outcome.animated,
                 diff_written,
-                cascade_env.direction,
-                intrinsic_opt == Some(Intrinsic::Button),
+                parent_dir,
+                has_intrinsic_border,
                 meta.intrinsic_aspect_ratio,
                 target_pv.as_deref(),
                 target_tr.as_ref(),

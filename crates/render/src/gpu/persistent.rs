@@ -29,6 +29,7 @@ pub struct PersistentTarget {
     format: Option<TextureFormat>,
     scale_bits: u32,
     palette: Option<RenderPalette>,
+    device_epoch: u64,
     generation: u64,
     valid: bool,
     uncommitted_dirty: Damage,
@@ -49,6 +50,7 @@ impl PersistentTarget {
             format: None,
             scale_bits: 0,
             palette: None,
+            device_epoch: 0,
             generation: 0,
             valid: false,
             uncommitted_dirty: Damage::none(),
@@ -98,6 +100,7 @@ impl PersistentTarget {
         self.width = 0;
         self.height = 0;
         self.format = None;
+        self.device_epoch = 0;
         self.invalidate();
     }
 
@@ -155,7 +158,32 @@ impl PersistentTarget {
         scale: f32,
         palette: RenderPalette,
     ) -> &TextureView {
+        self.ensure_compatible_for_epoch(
+            device,
+            self.device_epoch,
+            width,
+            height,
+            format,
+            scale,
+            palette,
+        )
+    }
+
+    /// 结合渲染器设备代际 `device_epoch` 确保底层持久纹理与当前设备与参数完全匹配，
+    /// 防止调用方跨重建后的 [`super::GpuRenderer`] 误复用旧设备纹理。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_compatible_for_epoch(
+        &mut self,
+        device: &Device,
+        device_epoch: u64,
+        width: u16,
+        height: u16,
+        format: TextureFormat,
+        scale: f32,
+        palette: RenderPalette,
+    ) -> &TextureView {
         let size_or_fmt_changed = self.texture.is_none()
+            || self.device_epoch != device_epoch
             || self.width != width
             || self.height != height
             || self.format != Some(format);
@@ -184,6 +212,7 @@ impl PersistentTarget {
             self.width = width;
             self.height = height;
             self.format = Some(format);
+            self.device_epoch = device_epoch;
             self.scale_bits = scale.to_bits();
             self.palette = Some(palette);
             self.invalidate();

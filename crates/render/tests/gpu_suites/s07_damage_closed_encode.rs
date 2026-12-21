@@ -788,3 +788,107 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
     );
     assert_pixels_identical(&actual_f, &expected_f, "after format change");
 }
+
+#[test]
+fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
+    let ctx = GpuContext::new().expect("gpu context");
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let w: u16 = 200;
+    let h: u16 = 100;
+    let scale = 1.0_f32;
+    let viewport = Viewport::new(f32::from(w), f32::from(h), scale).expect("viewport");
+
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", |_| {
+            view! {
+                <view class="relative w-[200px] h-[100px] bg-[#ffffff]">
+                    <view
+                        class="absolute left-[-25px] top-[10px] w-[20px] h-[40px] bg-[#ff0000]"
+                        style="filter: drop-shadow(35px 0px 0px #ff0000)"
+                    />
+                    <view
+                        class="absolute left-[2000px] top-[10px] w-[40px] h-[40px] bg-[#00ff00]"
+                        style="filter: blur(4px)"
+                    />
+                    <view
+                        aria:label="btn"
+                        class="absolute left-[10px] top-[10px] w-[20px] h-[20px] bg-[#20408080] hover:bg-[#40802080]"
+                    />
+                </view>
+            }
+        })
+        .expect("open window");
+    app.refresh().expect("refresh");
+    let snap = app.presentation_of(window).expect("snapshot");
+    let btn_id = snap
+        .find_label("btn")
+        .map(SnapshotElement::id)
+        .expect("btn");
+
+    let mut renderer = GpuRenderer::new(&ctx, RenderTargetConfig::new(format, w, h).expect("cfg"));
+    let mut cache = SceneCache::new();
+    let mut paint = PaintCache::new();
+    let mut persistent = PersistentTarget::new();
+
+    // 第 0 帧全帧渲染：验证完全离屏滤镜元素被滤镜图剔除时 CPU `planned_encode_ops` 与 GPU `ops_encoded` 严格一致。
+    let s0 = Scene::build_cached(
+        &snap,
+        viewport,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s0");
+    let _ = paint.prepare(&s0);
+    let (planned_ops0, planned_partial0) = planned_encode_ops(&s0, &paint, scale);
+    let mut enc0 = ctx.device().create_command_encoder(&Default::default());
+    let st0 = renderer
+        .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut enc0)
+        .expect("r0");
+    ctx.queue().submit([enc0.finish()]);
+    persistent.commit_submitted(s0.build_id(), !st0.partial_encode());
+    paint.commit();
+    assert_eq!(
+        (planned_ops0, planned_partial0),
+        (st0.ops_encoded(), st0.partial_encode()),
+        "offscreen culled filter span must match GPU ops_encoded"
+    );
+
+    // 第 1 帧悬停与离屏 drop-shadow 重叠的半透明按钮：必须走局部编码且保留背后红色阴影（0 像素偏差）。
+    let env1 = SceneEnv::default().with_hovered(Some(btn_id));
+    let paths1 = InteractionPaths::new(path_to_root(&snap, btn_id), Vec::new(), Vec::new(), 1);
+    let s1 = Scene::build_cached(&snap, viewport, &env1, &paths1, &mut cache).expect("s1");
+    let _ = paint.prepare(&s1);
+    let (planned_ops1, planned_partial1) = planned_encode_ops(&s1, &paint, scale);
+    let mut enc1 = ctx.device().create_command_encoder(&Default::default());
+    let st1 = renderer
+        .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc1)
+        .expect("r1");
+    ctx.queue().submit([enc1.finish()]);
+    persistent.commit_submitted(s1.build_id(), !st1.partial_encode());
+    paint.commit();
+    assert!(
+        st1.partial_encode(),
+        "overlap hover must use partial encode"
+    );
+    assert_eq!(
+        (planned_ops1, planned_partial1),
+        (st1.ops_encoded(), st1.partial_encode()),
+        "partial encode planned_ops must match GPU ops_encoded with offscreen filter bleed"
+    );
+
+    let actual = readback_texture(&ctx, persistent.texture().expect("tex"), w, h);
+    let (expected, _) = render_oracle_full(
+        &ctx,
+        &Scene::build_with(&snap, viewport, &env1, &paths1).expect("ora1"),
+        format,
+        w,
+        h,
+    );
+    assert_pixels_identical(
+        &actual,
+        &expected,
+        "offscreen filter drop-shadow bleed under partial encode",
+    );
+}

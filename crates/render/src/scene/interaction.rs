@@ -390,20 +390,30 @@ pub(super) fn press_path_contains(env: &SceneEnv, paths: &InteractionPaths, id: 
     }
 }
 
+/// 生效的单个 hover 目标（路径非空时优先取路径头，与 `hovered_self` 单源一致）。
+pub(super) fn effective_hovered(env: &SceneEnv, paths: &InteractionPaths) -> Option<NodeId> {
+    if paths.hover_path().is_empty() {
+        env.hovered()
+    } else {
+        paths.hovered()
+    }
+}
+
+/// 生效的单个 press 目标（路径非空时优先取路径头，与 `pressed_self` 单源一致）。
+pub(super) fn effective_pressed(env: &SceneEnv, paths: &InteractionPaths) -> Option<NodeId> {
+    if paths.press_path().is_empty() {
+        env.pressed()
+    } else {
+        paths.pressed()
+    }
+}
+
 /// 内建 hover 视觉只落在最深命中节点。
 pub(super) fn hovered_self(env: &SceneEnv, paths: &InteractionPaths, id: NodeId) -> bool {
-    if paths.hover_path().is_empty() {
-        env.hovered() == Some(id)
-    } else {
-        paths.hovered() == Some(id)
-    }
+    effective_hovered(env, paths) == Some(id)
 }
 
 /// 内建按下视觉只落在 press 目标本身。
 pub(super) fn pressed_self(env: &SceneEnv, paths: &InteractionPaths, id: NodeId) -> bool {
-    if paths.press_path().is_empty() {
-        env.pressed() == Some(id)
-    } else {
-        paths.pressed() == Some(id)
-    }
+    effective_pressed(env, paths) == Some(id)
 }

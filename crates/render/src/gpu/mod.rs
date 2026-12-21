@@ -5,7 +5,7 @@
 //! 颜色来自场景携带的主题派生调色板（[`Scene::palette`]），渲染器不保存
 //! 第二份调色板。
 
-mod filter_graph;
+pub(crate) mod filter_graph;
 mod filter_pipeline;
 mod persistent;
 
@@ -504,7 +504,8 @@ impl GpuRenderer {
     }
 
     /// 用事务性持久目标 [`PersistentTarget`] 编码本帧：前置条件全部满足时走 damage-closed 局部编码
-    /// （物理像素对齐 `ClearSettings::Rects` + 固定根裁剪 + `depth_view: None`），否则无缝回退整帧渲染。
+    /// （在暂存纹理以物理像素对齐 `ClearSettings::Rects` 与 `depth_view: None` 光栅化受影响条目，
+    /// 再按 `clear_rects` 经硬件 `copy_texture_to_texture` 精确回写持久纹理），否则无缝回退整帧渲染。
     ///
     /// 调用方须在 `queue.submit` 成功后调用 [`PersistentTarget::commit_submitted`]，
     /// 并在 `present` 失败 / 设备丢失 / 尺寸或缩放变化时调用 [`PersistentTarget::invalidate`]。
@@ -521,8 +522,9 @@ impl GpuRenderer {
         })?;
         let palette = frame.palette;
         let scale = scene.viewport().scale();
-        persistent.ensure_compatible(
+        persistent.ensure_compatible_for_epoch(
             &self.device,
+            self.epoch,
             self.config.width,
             self.config.height,
             self.config.format,

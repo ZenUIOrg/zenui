@@ -26,7 +26,9 @@ use crate::text::{TextShaper, TextStyle};
 
 use super::cascade_tree::RetainedCascadeTree;
 use super::clip_path::{compute_world_paint_bounds, resolve_element_clip_path};
-use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
+use super::interaction::{
+    InteractionPaths, SceneEnv, effective_hovered, effective_pressed, hovered_self, pressed_self,
+};
 use super::layout::overlaps_clip;
 use super::motion::{CascadeTransform, Motion};
 use super::motion_pass::PreLayoutMotionSummary;
@@ -156,6 +158,7 @@ impl SceneCache {
                     snapshot,
                     viewport,
                     env,
+                    paths,
                     palette,
                     raw_records,
                     &old_to_new,
@@ -352,6 +355,7 @@ impl RetainedEmitBaseline {
         snapshot: &PresentationSnapshot,
         viewport: Viewport,
         env: &SceneEnv,
+        paths: &InteractionPaths,
         palette: RenderPalette,
         mut raw_records: HashMap<TaffyNodeId, NodeEmitRecord>,
         old_to_new: &[Option<u32>],
@@ -399,8 +403,8 @@ impl RetainedEmitBaseline {
             scroll_offset: env.scroll_offset(),
             scroll_offsets: env.scroll_offset_map(),
             overlay_roots: env.overlay_roots().to_vec(),
-            hovered: env.hovered(),
-            pressed: env.pressed(),
+            hovered: effective_hovered(env, paths),
+            pressed: effective_pressed(env, paths),
             focused: snapshot.focus(),
             node_records: raw_records,
         }
@@ -478,24 +482,25 @@ pub(super) fn try_incremental_emit(
     }
 
     // 2. 收集本帧全部可能发生视觉或状态变化的 Taffy 节点（严格 O(K)）。
+    let cur_hovered = effective_hovered(env, paths);
+    let cur_pressed = effective_pressed(env, paths);
     let mut dirty_tnodes: Vec<TaffyNodeId> = Vec::with_capacity(
-        layout.last_style_dirty_nodes.len() + pre_summary.motion_updated_nodes.len() + 6,
+        layout.last_style_dirty_nodes.len() + pre_summary.motion_updated_nodes.len() + 4,
     );
     dirty_tnodes.extend_from_slice(&layout.last_style_dirty_nodes);
     dirty_tnodes.extend_from_slice(&pre_summary.motion_updated_nodes);
 
-    let focus_changed = snapshot.focus() != baseline.focused;
-    let pointer_ids = [
-        baseline.hovered,
-        env.hovered(),
-        baseline.pressed,
-        env.pressed(),
-        baseline.focused,
-        snapshot.focus(),
-    ];
-    for id in pointer_ids.into_iter().flatten() {
-        let tnode = layout.element_node(id)?;
-        dirty_tnodes.push(tnode);
+    if cur_hovered != baseline.hovered {
+        for id in [baseline.hovered, cur_hovered].into_iter().flatten() {
+            let tnode = layout.element_node(id)?;
+            dirty_tnodes.push(tnode);
+        }
+    }
+    if cur_pressed != baseline.pressed {
+        for id in [baseline.pressed, cur_pressed].into_iter().flatten() {
+            let tnode = layout.element_node(id)?;
+            dirty_tnodes.push(tnode);
+        }
     }
     dirty_tnodes.sort_unstable_by_key(|n| u64::from(*n));
     dirty_tnodes.dedup();
@@ -507,7 +512,7 @@ pub(super) fn try_incremental_emit(
     );
 
     // 3. 零变化快路径（例如指针在同元素内移动或无视觉变化）：零分配共享整棵场景。
-    if dirty_tnodes.is_empty() && !focus_changed {
+    if dirty_tnodes.is_empty() {
         let base_id = baseline.scene.id;
         baseline.scene.id = next_scene_id();
         baseline.scene.key = next_key;
@@ -536,60 +541,28 @@ pub(super) fn try_incremental_emit(
         let prev_el = base_elements.get(rec.scene_element_idx as usize)?;
         let prev_resolved = prev_el.resolved;
 
-        // 任何拓扑、可见性、伪元素、文本输入焦点、层叠上下文、变换、裁剪或滤镜结构变化均回退全量发射。
+        // 穷举校验 `ResolvedStyle` 与 `PaintVisuals` 的全部结构字段：
+        // 任何非纯绘制字段变化立即回退全量发射，避免手工黑名单漏检。
+        let overflow_clips = resolved.effective_overflow_x() != Overflow::Visible
+            || resolved.effective_overflow_y() != Overflow::Visible;
         if rec.has_pseudos
-            || resolved.is_css_visible() != prev_resolved.is_css_visible()
-            || resolved.establishes_fixed_cb() != prev_resolved.establishes_fixed_cb()
-            || resolved.z_index() != prev_resolved.z_index()
-            || resolved.effective_overflow_x() != prev_resolved.effective_overflow_x()
-            || resolved.effective_overflow_y() != prev_resolved.effective_overflow_y()
-            || resolved.mix_blend_mode() != prev_resolved.mix_blend_mode()
-            || resolved.isolation() != prev_resolved.isolation()
-            || resolved.transform() != prev_resolved.transform()
-            || resolved.has_declared_transform() != prev_resolved.has_declared_transform()
-            || resolved.has_declared_filter() != prev_resolved.has_declared_filter()
-            || resolved.container() != prev_resolved.container()
             || meta.slide.is_some()
             || meta.cascade_transform != rec.cascade_transform
-            || transform_origin_box_of(meta.paint_visuals.as_deref())
-                != transform_origin_box_of(rec.paint_visuals.as_deref())
-            || !text_style_layout_eq(resolved.text_style(), prev_resolved.text_style())
-            || resolved.text_decoration() != prev_resolved.text_decoration()
+            || rec.has_scene_decorations
+            || !resolved_structural_equal(resolved, prev_resolved, overflow_clips)
+            || !paint_visuals_structural_equal(
+                meta.paint_visuals.as_deref(),
+                rec.paint_visuals.as_deref(),
+                overflow_clips,
+            )
+            || resolve_element_clip_path_opt(rec, resolved, meta.paint_visuals.as_deref())
+                != resolve_element_clip_path_opt(rec, prev_resolved, rec.paint_visuals.as_deref())
         {
             return None;
         }
         let focused = snapshot.focus() == Some(rec.id);
         if rec.is_text_input
             && (focused != prev_el.focused || meta.paint_visuals != rec.paint_visuals)
-        {
-            return None;
-        }
-        // `overflow` 裁剪容器的圆角参与 `ClipTree` 裁剪形状：圆角变化回退全量发射。
-        let overflow_clips = resolved.effective_overflow_x() != Overflow::Visible
-            || resolved.effective_overflow_y() != Overflow::Visible;
-        if overflow_clips
-            && (resolved.radius() != prev_resolved.radius()
-                || border_radii_of(meta.paint_visuals.as_deref())
-                    != border_radii_of(rec.paint_visuals.as_deref()))
-        {
-            return None;
-        }
-        // 组级 `filter` 或 `clip-path` 变化会改变 `EffectTree`/`ClipTree` 结构。
-        if filter_ops_of(meta.paint_visuals.as_deref())
-            != filter_ops_of(rec.paint_visuals.as_deref())
-            || clip_path_of(meta.paint_visuals.as_deref())
-                != clip_path_of(rec.paint_visuals.as_deref())
-            || resolve_element_clip_path_opt(rec, resolved, meta.paint_visuals.as_deref())
-                != resolve_element_clip_path_opt(rec, prev_resolved, rec.paint_visuals.as_deref())
-        {
-            return None;
-        }
-        // 装饰线文本特效变化若会增删 `scene.decorations` 或改变后代传播，回退全量发射保证完全等价。
-        if rec.has_scene_decorations
-            || text_decoration_visuals_differ(
-                meta.paint_visuals.as_deref(),
-                rec.paint_visuals.as_deref(),
-            )
         {
             return None;
         }
@@ -964,10 +937,6 @@ pub(super) fn try_incremental_emit(
         .collect();
     patched_items.sort_unstable_by_key(|p| p.item_idx);
 
-    // 焦点变化会影响 `AccessibleNode::focused`，必须递增 `a11y_generation`；纯 hover/press/颜色/不透明度变化不递增。
-    if focus_changed {
-        *a11y_generation = a11y_generation.wrapping_add(1).max(1);
-    }
     baseline.scene.a11y_generation = *a11y_generation;
     baseline.scene.layout_stats = stats.with_nodes_emitted(prepared.len() as u64);
     baseline.scene.patch_manifest = Some(Arc::new(ScenePatchManifest {
@@ -976,8 +945,8 @@ pub(super) fn try_incremental_emit(
     }));
     motion.finish(&mut baseline.scene, pre_summary.clone(), Vec::new(), None);
 
-    baseline.hovered = env.hovered();
-    baseline.pressed = env.pressed();
+    baseline.hovered = cur_hovered;
+    baseline.pressed = cur_pressed;
     baseline.focused = snapshot.focus();
     Some(baseline.scene.clone())
 }
@@ -1057,36 +1026,211 @@ fn element_has_filter_op_parts(resolved: ResolvedStyle, visuals: Option<&PaintVi
     box_blur || ts_blur || sel_blur || ph_blur
 }
 
-fn border_radii_of(
-    visuals: Option<&PaintVisuals>,
-) -> Option<(
-    Option<zenui_style::cascade::BorderRadii>,
-    Option<zenui_style::cascade::BorderRadii>,
-)> {
-    visuals.map(|v| (v.corner_radii_x, v.corner_radii_y))
+/// 穷举解构 [`ResolvedStyle`] 校验全部非纯绘制结构字段是否相等。
+///
+/// 禁止使用 `..` 省略：未来新增任何字段都会触发编译错误，强制在纯绘制白名单与全量回退结构字段间显式归类。
+fn resolved_structural_equal(a: ResolvedStyle, b: ResolvedStyle, overflow_clips: bool) -> bool {
+    let ResolvedStyle {
+        // 允许 Tier 1A/1B 就地更新的纯绘制字段（其中 `opacity`、`outline_width`、图标/图像与装饰传播另行校验）：
+        background: _,
+        text_color: _,
+        border_color: _,
+        outline_width: _,
+        outline_color: _,
+        outline_offset: _,
+        outline_radius: _,
+        outline_radius_full: _,
+        opacity: _,
+        mirrored: _,
+        icon_stroke: _,
+        object_fit: _,
+        image_align_x: _,
+        image_align_y: _,
+        shadow: _,
+        pointer_events: _,
+        user_select: _,
+        // 结构/布局/层叠/裁剪/滚动/动效字段：
+        border_widths: a_bw,
+        border_style: a_bs,
+        radius: a_rad,
+        radius_full: a_rf,
+        radius_lp: a_rlp,
+        z_index: a_z,
+        overflow_x: a_ox,
+        overflow_y: a_oy,
+        scrollbar_width: a_sw,
+        transform: a_tr,
+        transition: a_trans,
+        animation: a_anim,
+        loop_period_ms: a_lp,
+        loop_easing: a_le,
+        container: a_ct,
+        visibility: a_vis,
+        isolation: a_iso,
+        has_declared_transform: a_hdt,
+        has_declared_filter: a_hdf,
+        mix_blend_mode: a_mbm,
+        direction: a_dir,
+        text: a_text,
+    } = a;
+    let ResolvedStyle {
+        background: _,
+        text_color: _,
+        border_color: _,
+        outline_width: _,
+        outline_color: _,
+        outline_offset: _,
+        outline_radius: _,
+        outline_radius_full: _,
+        opacity: _,
+        mirrored: _,
+        icon_stroke: _,
+        object_fit: _,
+        image_align_x: _,
+        image_align_y: _,
+        shadow: _,
+        pointer_events: _,
+        user_select: _,
+        border_widths: b_bw,
+        border_style: b_bs,
+        radius: b_rad,
+        radius_full: b_rf,
+        radius_lp: b_rlp,
+        z_index: b_z,
+        overflow_x: b_ox,
+        overflow_y: b_oy,
+        scrollbar_width: b_sw,
+        transform: b_tr,
+        transition: b_trans,
+        animation: b_anim,
+        loop_period_ms: b_lp,
+        loop_easing: b_le,
+        container: b_ct,
+        visibility: b_vis,
+        isolation: b_iso,
+        has_declared_transform: b_hdt,
+        has_declared_filter: b_hdf,
+        mix_blend_mode: b_mbm,
+        direction: b_dir,
+        text: b_text,
+    } = b;
+    let radius_ok = !overflow_clips || (a_rad == b_rad && a_rf == b_rf && a_rlp == b_rlp);
+    radius_ok
+        && a_bw == b_bw
+        && a_bs == b_bs
+        && a_z == b_z
+        && a_ox == b_ox
+        && a_oy == b_oy
+        && a_sw == b_sw
+        && a_tr == b_tr
+        && a_trans == b_trans
+        && a_anim == b_anim
+        && a_lp == b_lp
+        && a_le == b_le
+        && a_ct == b_ct
+        && a_vis == b_vis
+        && a_iso == b_iso
+        && a_hdt == b_hdt
+        && a_hdf == b_hdf
+        && a_mbm == b_mbm
+        && a_dir == b_dir
+        && text_style_layout_eq(a_text, b_text)
+        && a_text.decoration == b_text.decoration
 }
 
-fn filter_ops_of(visuals: Option<&PaintVisuals>) -> Option<&[zenui_style::cascade::FilterOp]> {
-    visuals.and_then(|v| v.filter_ops.as_deref())
-}
-
-fn clip_path_of(visuals: Option<&PaintVisuals>) -> Option<&zenui_style::cascade::ClipPathVal> {
-    visuals.and_then(|v| v.clip_path.as_deref())
-}
-
-fn transform_origin_box_of(
-    visuals: Option<&PaintVisuals>,
-) -> (
-    Option<(
-        zenui_style::cascade::LengthPercentage,
-        zenui_style::cascade::LengthPercentage,
-    )>,
-    zenui_style::cascade::TransformBoxVal,
-) {
-    visuals.map_or(
-        (None, zenui_style::cascade::TransformBoxVal::ViewBox),
-        |v| (v.transform_origin, v.transform_box),
-    )
+/// 穷举解构 [`PaintVisuals`] 校验全部影响裁剪、变换、滤镜、装饰传播与离屏文本整形的字段是否相等。
+///
+/// 禁止使用 `..` 省略：新增扩展绘制字段时编译器强制显式归类。
+fn paint_visuals_structural_equal(
+    a: Option<&PaintVisuals>,
+    b: Option<&PaintVisuals>,
+    overflow_clips: bool,
+) -> bool {
+    static DEFAULT_VISUALS: std::sync::OnceLock<PaintVisuals> = std::sync::OnceLock::new();
+    let default = DEFAULT_VISUALS.get_or_init(PaintVisuals::default);
+    let PaintVisuals {
+        // 允许 Tier 1A 就地更新的纯绘制字段（其中 `box_shadows` 的模糊标志与包围盒另行校验）：
+        border_colors: _,
+        border_styles: _,
+        outline_style: _,
+        box_shadows: _,
+        bg_layers: _,
+        bg_pos_x: _,
+        bg_pos_y: _,
+        bg_repeat: _,
+        bg_origin: _,
+        bg_clip: _,
+        bg_blend_mode: _,
+        caret_color: _,
+        accent_color: _,
+        fill: _,
+        stroke: _,
+        image_rendering: _,
+        // 影响裁剪/变换/滤镜/装饰/离屏文本整形的结构字段：
+        corner_radii_x: a_rx,
+        corner_radii_y: a_ry,
+        text_shadows: a_ts,
+        text_decoration_line: a_tdl,
+        text_decoration_stop: a_tds,
+        text_decoration_color: a_tdc,
+        text_decoration_style: a_tdst,
+        text_decoration_thickness: a_tdt,
+        text_underline_offset: a_tuo,
+        transform_origin: a_to,
+        transform_box: a_tb,
+        clip_path: a_cp,
+        filter_ops: a_filters,
+        placeholder_visual: a_ph,
+        selection_visual: a_sel,
+    } = a.unwrap_or(default);
+    let PaintVisuals {
+        border_colors: _,
+        border_styles: _,
+        outline_style: _,
+        box_shadows: _,
+        bg_layers: _,
+        bg_pos_x: _,
+        bg_pos_y: _,
+        bg_repeat: _,
+        bg_origin: _,
+        bg_clip: _,
+        bg_blend_mode: _,
+        caret_color: _,
+        accent_color: _,
+        fill: _,
+        stroke: _,
+        image_rendering: _,
+        corner_radii_x: b_rx,
+        corner_radii_y: b_ry,
+        text_shadows: b_ts,
+        text_decoration_line: b_tdl,
+        text_decoration_stop: b_tds,
+        text_decoration_color: b_tdc,
+        text_decoration_style: b_tdst,
+        text_decoration_thickness: b_tdt,
+        text_underline_offset: b_tuo,
+        transform_origin: b_to,
+        transform_box: b_tb,
+        clip_path: b_cp,
+        filter_ops: b_filters,
+        placeholder_visual: b_ph,
+        selection_visual: b_sel,
+    } = b.unwrap_or(default);
+    let radii_ok = !overflow_clips || (a_rx == b_rx && a_ry == b_ry);
+    radii_ok
+        && a_ts == b_ts
+        && a_tdl == b_tdl
+        && a_tds == b_tds
+        && a_tdc == b_tdc
+        && a_tdst == b_tdst
+        && a_tdt == b_tdt
+        && a_tuo == b_tuo
+        && a_to == b_to
+        && a_tb == b_tb
+        && a_cp == b_cp
+        && a_filters == b_filters
+        && a_ph == b_ph
+        && a_sel == b_sel
 }
 
 fn resolve_element_clip_path_opt(
@@ -1115,41 +1259,6 @@ fn resolve_element_clip_path_opt(
         ..taffy::Layout::new()
     };
     resolve_element_clip_path(rec.local_rect, &dummy_layout, resolved, visuals)
-}
-
-fn text_decoration_visuals_differ(a: Option<&PaintVisuals>, b: Option<&PaintVisuals>) -> bool {
-    static DEFAULT_COLOR: super::paint_visuals::DynamicColorOverride =
-        super::paint_visuals::DynamicColorOverride::Inherit;
-    fn key(
-        v: Option<&PaintVisuals>,
-    ) -> (
-        Option<zenui_style::cascade::TextDecorationLineFlags>,
-        bool,
-        zenui_style::cascade::TextDecorationStyleVal,
-        zenui_style::cascade::TextDecorationThicknessVal,
-        zenui_style::cascade::LengthPercentageOrAuto,
-        &super::paint_visuals::DynamicColorOverride,
-    ) {
-        match v {
-            None => (
-                None,
-                false,
-                zenui_style::cascade::TextDecorationStyleVal::Solid,
-                zenui_style::cascade::TextDecorationThicknessVal::Auto,
-                zenui_style::cascade::LengthPercentageOrAuto::Auto,
-                &DEFAULT_COLOR,
-            ),
-            Some(x) => (
-                x.text_decoration_line,
-                x.text_decoration_stop,
-                x.text_decoration_style,
-                x.text_decoration_thickness,
-                x.text_underline_offset,
-                &x.text_decoration_color,
-            ),
-        }
-    }
-    key(a) != key(b)
 }
 
 #[inline]

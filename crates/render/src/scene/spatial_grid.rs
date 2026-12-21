@@ -142,14 +142,8 @@ impl SpatialGrid {
         }
         let x0 = ((clipped.x / GRID_CELL_SIZE).floor().max(0.0) as u32).min(cols - 1);
         let y0 = ((clipped.y / GRID_CELL_SIZE).floor().max(0.0) as u32).min(rows - 1);
-        let x1 = (((clipped.right() - 1e-4).max(clipped.x) / GRID_CELL_SIZE)
-            .floor()
-            .max(0.0) as u32)
-            .min(cols - 1);
-        let y1 = (((clipped.bottom() - 1e-4).max(clipped.y) / GRID_CELL_SIZE)
-            .floor()
-            .max(0.0) as u32)
-            .min(rows - 1);
+        let x1 = ((clipped.right() / GRID_CELL_SIZE).floor().max(0.0) as u32).min(cols - 1);
+        let y1 = ((clipped.bottom() / GRID_CELL_SIZE).floor().max(0.0) as u32).min(rows - 1);
         let span = (x1 - x0 + 1).saturating_mul(y1 - y0 + 1);
         if span > MAX_CELLS_PER_ITEM {
             GridFootprint::Overflow
@@ -265,14 +259,10 @@ impl SpatialGrid {
             any_valid = true;
             let x0 = ((clipped.x / GRID_CELL_SIZE).floor().max(0.0) as u32).min(self.cols - 1);
             let y0 = ((clipped.y / GRID_CELL_SIZE).floor().max(0.0) as u32).min(self.rows - 1);
-            let x1 = (((clipped.right() - 1e-4).max(clipped.x) / GRID_CELL_SIZE)
-                .floor()
-                .max(0.0) as u32)
-                .min(self.cols - 1);
-            let y1 = (((clipped.bottom() - 1e-4).max(clipped.y) / GRID_CELL_SIZE)
-                .floor()
-                .max(0.0) as u32)
-                .min(self.rows - 1);
+            let x1 =
+                ((clipped.right() / GRID_CELL_SIZE).floor().max(0.0) as u32).min(self.cols - 1);
+            let y1 =
+                ((clipped.bottom() / GRID_CELL_SIZE).floor().max(0.0) as u32).min(self.rows - 1);
             for cy in y0..=y1 {
                 let row_off = (cy * self.cols) as usize;
                 for cx in x0..=x1 {
