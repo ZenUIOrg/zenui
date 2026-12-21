@@ -1,6 +1,5 @@
 //! S08 文本引擎边界回归与不变量测试套件（确定性 Tuffy 字体与合成 GSUB 字体覆盖）。
 
-use super::line_break::extract_opportunity_units;
 use super::*;
 use crate::assets::FontAsset;
 use zenui_style::cascade::{FixedPx, OpenTypeFeature, TextOverflowStringId};
@@ -748,5 +747,148 @@ fn s08_transform_skips_soft_hyphen_and_combining_marks_and_opentype_avoids_doubl
             "pretty tail-window DP under {flags:?} (w={orphan_width}) must pull >= 2 words onto last line, got {p_last_words}"
         );
     }
-    let _ = extract_opportunity_units;
+}
+
+#[test]
+fn preserve_spaces_converts_tabs_to_plain_spaces_without_tab_stops() {
+    let mut shaper = tuffy_shaper();
+    let style = TextStyle {
+        white_space_collapse: WhiteSpaceCollapseVal::PreserveSpaces,
+        tab_size: TabSizeVal::Px(FixedPx::from_px_i32(64)),
+        ..TextStyle::DEFAULT
+    };
+    let with_tab = shaper.shape("a\tb", 400.0, style);
+    let with_space = shaper.shape("a b", 400.0, style);
+    assert_eq!(with_tab.display_text(), "a b");
+    assert!(
+        !with_tab.display_text().contains('\u{FFFC}'),
+        "preserve-spaces must never emit inline tab-stop placeholder"
+    );
+    assert!(
+        (with_tab.layout().width() - with_space.layout().width()).abs() < 0.01,
+        "preserve-spaces tab width {} must match single space width {}, not 64px tab stop",
+        with_tab.layout().width(),
+        with_space.layout().width()
+    );
+    let mixed = shaper.shape("a\t\r\n  b", 400.0, style);
+    assert_eq!(mixed.display_text(), "a    b");
+    assert_eq!(mixed.source_chars(), 7);
+    assert_eq!(mixed.word_ranges(), vec![(0, 1), (6, 7)]);
+}
+
+#[test]
+fn synthetic_all_small_caps_and_all_petite_caps_preserve_uncased_scripts_full_size() {
+    let mut shaper = tuffy_shaper();
+    for caps in [
+        FontVariantCapsVal::AllSmallCaps,
+        FontVariantCapsVal::AllPetiteCaps,
+    ] {
+        let prepared = super::transform::prepare_text(
+            "中A文あ한عאaǅ1!",
+            WhiteSpaceCollapseVal::Collapse,
+            TextTransformVal::None,
+            super::opentype::SyntheticCapsMode::AllLetters,
+            HyphensVal::None,
+            None,
+        );
+        // 仅 Unicode Cased 字符（'A'、'a'、'ǅ'）进入缩小的 small_cap_ranges，
+        // CJK/假名/韩文/阿拉伯/希伯来/数字/标点必须保持原字号。
+        let small_cap_text: String = prepared
+            .small_cap_ranges
+            .iter()
+            .map(|r| &prepared.display[r.clone()])
+            .collect();
+        assert_eq!(
+            small_cap_text, "AAǄ",
+            "only cased characters may shrink under {caps:?}, got ranges {:?} in {:?}",
+            prepared.small_cap_ranges, prepared.display
+        );
+
+        let shaped = shaper.shape(
+            "中A文a",
+            400.0,
+            TextStyle {
+                size: 16.0,
+                font_variant_caps: caps,
+                ..TextStyle::DEFAULT
+            },
+        );
+        let mut sizes: Vec<(String, f32)> = Vec::new();
+        for line in shaped.layout().lines() {
+            for item in line.items() {
+                if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                    let run = gr.run();
+                    sizes.push((
+                        shaped.display_text()[run.text_range()].to_owned(),
+                        run.font_size(),
+                    ));
+                }
+            }
+        }
+        assert!(
+            sizes
+                .iter()
+                .any(|(s, sz)| s.contains('中') && (*sz - 16.0).abs() < 0.01),
+            "CJK '中' must remain 16px under {caps:?}: {sizes:?}"
+        );
+        assert!(
+            sizes
+                .iter()
+                .any(|(s, sz)| s.contains('A') && (*sz - 12.8).abs() < 0.05),
+            "cased 'A'/'a' must shrink to 12.8px under {caps:?}: {sizes:?}"
+        );
+    }
+}
+
+#[test]
+fn final_sigma_honors_full_unicode_case_ignorable_and_cased_rules() {
+    let lower = |s: &str| {
+        super::transform::prepare_text(
+            s,
+            WhiteSpaceCollapseVal::Preserve,
+            TextTransformVal::Lowercase,
+            super::opentype::SyntheticCapsMode::None,
+            HyphensVal::None,
+            None,
+        )
+        .display
+    };
+    // Cf 格式符（U+2060 WORD JOINER、U+200B ZWSP、U+FEFF BOM、双向控制符）均为 Case_Ignorable。
+    assert_eq!(lower("Α\u{2060}Σ"), "α\u{2060}ς");
+    assert_eq!(lower("Α\u{200B}Σ"), "α\u{200B}ς");
+    assert_eq!(lower("Α\u{FEFF}Σ"), "α\u{FEFF}ς");
+    assert_eq!(lower("Α\u{202E}Σ"), "α\u{202E}ς");
+    assert_eq!(lower("ΑΣ\u{2060}Β"), "ασ\u{2060}β");
+    // Titlecase Lt（U+01C5）与兼具 Cased+Case_Ignorable 的修饰字母（U+02B0）均属于 Cased。
+    assert_eq!(lower("ǅΣ"), "ǆς");
+    assert_eq!(lower("ʰΣ"), "ʰς");
+    assert_eq!(lower("ΑΣʰ"), "ασʰ");
+    assert_eq!(lower("Σ"), "σ");
+    assert_eq!(lower("Α Σ"), "α σ");
+}
+
+#[test]
+fn capitalize_apostrophe_context_skips_combining_marks_and_word_format_without_skipping_quotes() {
+    let cap = |s: &str| {
+        super::transform::prepare_text(
+            s,
+            WhiteSpaceCollapseVal::Preserve,
+            TextTransformVal::Capitalize,
+            super::opentype::SyntheticCapsMode::None,
+            HyphensVal::None,
+            None,
+        )
+        .display
+    };
+    // 组合附加符（U+0301）和格式符（U+2060 / U+00AD）不打断词内撇号上下文。
+    assert_eq!(cap("e\u{0301}'s"), "E\u{0301}'s");
+    assert_eq!(cap("e\u{0301}\u{2019}s"), "E\u{0301}\u{2019}s");
+    assert_eq!(cap("e\u{0301}\u{2060}'\u{00AD}s"), "E\u{0301}\u{2060}'s");
+    assert_eq!(cap("don'\u{00AD}t"), "Don't");
+    // 连续引号和 ZWSP（WordBreak::Other）仍是词边界。
+    assert_eq!(cap("foo''bar"), "Foo''Bar");
+    assert_eq!(cap("foo\u{2019}\u{2019}bar"), "Foo\u{2019}\u{2019}Bar");
+    assert_eq!(cap("e\u{200B}'s"), "E\u{200B}'S");
+    // 词首 Titlecase Lt 字符不被误转成全大写。
+    assert_eq!(cap("ǅa"), "ǅa");
 }

@@ -7,6 +7,8 @@
 
 use std::ops::Range;
 
+use icu_properties::props::{CaseIgnorable, Cased, WordBreak};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use zenui_style::cascade::{HyphensVal, TextTransformVal, WhiteSpaceCollapseVal};
 
 use super::hyphen::{HyphenationProvider, collect_auto_hyphen_points};
@@ -169,22 +171,21 @@ impl SourceMap {
         if insertions.is_empty() {
             return self.clone();
         }
+        debug_assert!(insertions.windows(2).all(|w| w[0].0 <= w[1].0));
         let source_chars = self.source_chars();
         let old_len = old_display.len();
         let added_total: usize = insertions.iter().map(|&(_, len)| len).sum();
         let new_len = old_len + added_total;
 
-        // 计算每个旧显示字节对应的累计插入偏移：恰好落在插入点之后的边界向右推移。
-        let shift_at = |old_byte: usize| -> usize {
-            let mut shift = 0usize;
-            for &(pos, len) in insertions {
-                if old_byte >= pos {
-                    shift += len;
-                } else {
-                    break;
-                }
+        // 单调游标一次线性扫描计算累计插入偏移：恰好落在插入点之后的边界向右推移。
+        let mut ins_cursor = 0usize;
+        let mut acc_shift = 0usize;
+        let mut shift_at = |old_byte: usize| -> usize {
+            while ins_cursor < insertions.len() && insertions[ins_cursor].0 <= old_byte {
+                acc_shift += insertions[ins_cursor].1;
+                ins_cursor += 1;
             }
-            shift
+            acc_shift
         };
 
         let (s2d, old_d2s_owned, old_d2s_end_owned);
@@ -213,6 +214,7 @@ impl SourceMap {
                 display_byte_to_source_end,
                 ..
             } => {
+                debug_assert!(source_to_display_byte.windows(2).all(|w| w[0] <= w[1]));
                 s2d = source_to_display_byte
                     .iter()
                     .map(|&old_b| old_b + shift_at(old_b))
@@ -266,14 +268,15 @@ pub(crate) struct PreparedText {
     pub(crate) tab_offsets: Vec<usize>,
 }
 
-/// 指示当前空白折叠模式是否保留原始空格与 `\t` 制表符。
+/// 指示当前空白折叠模式是否将 `\t` 保留为制表位而非转换为普通空格。
+///
+/// CSS Text 4 中仅 `preserve` 与 `break-spaces` 保留制表位；`preserve-spaces`
+/// 保留空格序列，但必须将 `\t` 与段换行符均转换为普通空格。
 #[inline]
 pub(crate) const fn preserves_tabs(collapse: WhiteSpaceCollapseVal) -> bool {
     matches!(
         collapse,
-        WhiteSpaceCollapseVal::Preserve
-            | WhiteSpaceCollapseVal::PreserveSpaces
-            | WhiteSpaceCollapseVal::BreakSpaces
+        WhiteSpaceCollapseVal::Preserve | WhiteSpaceCollapseVal::BreakSpaces
     )
 }
 
@@ -364,11 +367,8 @@ pub(crate) fn prepare_text(
         }
 
         // 收集当前字符经 `text-transform` 变换后的输出字符序列。
-        // 希腊语词尾 `Σ -> ς` 跳过 Unicode Case_Ignorable 与 `\u{00AD}`；词内撇号跳过 `\u{00AD}`。
-        let prev_sigma_cased = prev_effective_char(&phase1, idx, true).is_some_and(is_cased_letter);
-        let next_sigma_cased = next_effective_char(&phase1, idx, true).is_some_and(is_cased_letter);
-        let prev_word_cased = prev_effective_char(&phase1, idx, false).is_some_and(is_cased_letter);
-        let next_word_cased = next_effective_char(&phase1, idx, false).is_some_and(is_cased_letter);
+        // 仅在真正需要上下文的 `Lowercase`（`Σ`）与 `Capitalize`（词内撇号）按需扫描，
+        // 避免无关变换和长组合附加符序列上的无谓遍历并保持严格线性最坏复杂度。
         let next_ch = phase1.get(idx + 1).map(|&(c, _, _)| c);
         let mut transformed = [('\0', false); 4];
         let mut t_len = 0usize;
@@ -388,8 +388,12 @@ pub(crate) fn prepare_text(
                 }
             }
             TextTransformVal::Lowercase => {
-                // 希腊语词尾小写 Σ -> ς（CSS Text 3 / Unicode SpecialCasing）。
-                if ch == 'Σ' && prev_sigma_cased && !next_sigma_cased {
+                // 希腊语词尾小写 Σ -> ς（CSS Text 3 / Unicode SpecialCasing Final_Sigma）：
+                // 跳过 Unicode Case_Ignorable 字符判定前后是否存在 Cased 字符。
+                if ch == 'Σ'
+                    && has_cased_across_case_ignorable(&phase1, idx, false)
+                    && !has_cased_across_case_ignorable(&phase1, idx, true)
+                {
                     transformed[0] = ('ς', false);
                     t_len = 1;
                 } else {
@@ -402,7 +406,7 @@ pub(crate) fn prepare_text(
                 }
             }
             TextTransformVal::Capitalize => {
-                if at_word_start && ch.is_alphabetic() {
+                if at_word_start && ch.is_lowercase() {
                     for up in ch.to_uppercase() {
                         if t_len < transformed.len() {
                             transformed[t_len] = (up, false);
@@ -429,18 +433,26 @@ pub(crate) fn prepare_text(
             }
         }
 
-        // 更新 `capitalize` 词首状态：空白或标点后重启词首，字母/数字/词内撇号/组合附加符保持词中。
-        let in_word = ch.is_alphanumeric()
-            || (!at_word_start && is_combining_mark(ch))
-            || (matches!(ch, '\'' | '\u{2019}') && prev_word_cased && next_word_cased);
-        at_word_start = !in_word;
+        // 更新 `capitalize` 词首状态：字母/数字/词中 UAX-29 Extend|Format|ZWJ/词内撇号保持词中，
+        // 撇号前后跨过 Extend|Format|ZWJ（不跨过引号或 ZWSP）检查是否为有大小写字母。
+        if transform == TextTransformVal::Capitalize {
+            let in_word = ch.is_alphanumeric()
+                || (!at_word_start && is_word_extend_or_format(ch))
+                || (matches!(ch, '\'' | '\u{2019}')
+                    && adjacent_word_char_across_extend(&phase1, idx, false)
+                        .is_some_and(is_cased_letter)
+                    && adjacent_word_char_across_extend(&phase1, idx, true)
+                        .is_some_and(is_cased_letter));
+            at_word_start = !in_word;
+        }
 
-        // 施加合成小型大写（若字体原生缺少 `smcp`/`c2sc`/`pcap`/`c2pc`）。
+        // 施加合成小型大写（若字体原生缺少 `smcp`/`c2sc`/`pcap`/`c2pc`）：
+        // 仅作用于 Unicode `Cased` 字符，绝不缩小时/日/韩/阿/希伯来等无大小写文字。
         for &(tc, _) in &transformed[..t_len] {
             let needs_small_cap = match synthetic_caps {
                 SyntheticCapsMode::None => false,
                 SyntheticCapsMode::LowercaseOnly => tc.is_lowercase(),
-                SyntheticCapsMode::AllLetters => tc.is_alphabetic(),
+                SyntheticCapsMode::AllLetters => is_cased_letter(tc),
             };
             if needs_small_cap {
                 let range_start = display.len();
@@ -554,7 +566,7 @@ fn is_whitespace_already_canonical(text: &str, collapse: WhiteSpaceCollapseVal) 
         WhiteSpaceCollapseVal::Preserve | WhiteSpaceCollapseVal::BreakSpaces => {
             !text.contains('\r')
         }
-        WhiteSpaceCollapseVal::PreserveSpaces => !text.contains(['\r', '\n']),
+        WhiteSpaceCollapseVal::PreserveSpaces => !text.contains(['\r', '\n', '\t']),
         WhiteSpaceCollapseVal::PreserveBreaks => {
             if text.contains(['\r', '\t']) {
                 return false;
@@ -614,7 +626,7 @@ fn collapse_whitespace_phase1(
         WhiteSpaceCollapseVal::Preserve | WhiteSpaceCollapseVal::BreakSpaces => normalized,
         WhiteSpaceCollapseVal::PreserveSpaces => normalized
             .into_iter()
-            .map(|(ch, s, e)| (if ch == '\n' { ' ' } else { ch }, s, e))
+            .map(|(ch, s, e)| (if matches!(ch, '\n' | '\t') { ' ' } else { ch }, s, e))
             .collect(),
         WhiteSpaceCollapseVal::PreserveBreaks => {
             let mut out: Vec<(char, usize, usize)> = Vec::with_capacity(normalized.len());
@@ -690,57 +702,71 @@ fn collapse_whitespace_phase1(
 
 #[inline]
 fn is_cased_letter(ch: char) -> bool {
-    ch.is_uppercase() || ch.is_lowercase()
+    CodePointSetData::new::<Cased>().contains(ch)
 }
 
 #[inline]
-fn is_combining_mark(ch: char) -> bool {
+fn is_word_extend_or_format(ch: char) -> bool {
     matches!(
-        ch as u32,
-        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+        CodePointMapData::<WordBreak>::new().get(ch),
+        WordBreak::Extend | WordBreak::Format | WordBreak::ZWJ
     )
 }
 
-#[inline]
-fn is_sigma_case_ignorable(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}' | '\u{200C}' | '\u{200D}' | '\'' | '\u{2019}' | '\u{00B7}'
-    ) || is_combining_mark(ch)
-}
-
-fn prev_effective_char(
+/// Unicode SpecialCasing `Final_Sigma` 上下文判定：
+/// 检查 `idx` 一侧是否存在 `Cased` 字符且其与 `idx` 之间全为 `Case_Ignorable` 字符。
+/// 先判 `Cased` 再判 `!Case_Ignorable`，确保兼具两者的修饰字母（如 `U+02B0`）按规范生效。
+fn has_cased_across_case_ignorable(
     phase1: &[(char, usize, usize)],
     idx: usize,
-    skip_case_ignorable: bool,
-) -> Option<char> {
-    let mut k = idx;
-    while k > 0 {
-        k -= 1;
-        let c = phase1[k].0;
-        if c == '\u{00AD}' || (skip_case_ignorable && is_sigma_case_ignorable(c)) {
-            continue;
+    forward: bool,
+) -> bool {
+    let cased = CodePointSetData::new::<Cased>();
+    let ignorable = CodePointSetData::new::<CaseIgnorable>();
+    let check = |c: char| -> Option<bool> {
+        if cased.contains(c) {
+            Some(true)
+        } else if !ignorable.contains(c) {
+            Some(false)
+        } else {
+            None
         }
-        return Some(c);
+    };
+    if forward {
+        for &(c, _, _) in &phase1[idx + 1..] {
+            if let Some(res) = check(c) {
+                return res;
+            }
+        }
+    } else {
+        for &(c, _, _) in phase1[..idx].iter().rev() {
+            if let Some(res) = check(c) {
+                return res;
+            }
+        }
     }
-    None
+    false
 }
 
-fn next_effective_char(
+/// UAX-29 WB4 词内上下文前瞻/回顾：跳过 `Extend | Format | ZWJ`（含全部组合附加符与 `\u{00AD}`），
+/// 返回紧邻的有效字符，用于 `capitalize` 词内撇号判定。
+fn adjacent_word_char_across_extend(
     phase1: &[(char, usize, usize)],
     idx: usize,
-    skip_case_ignorable: bool,
+    forward: bool,
 ) -> Option<char> {
-    let mut k = idx + 1;
-    while k < phase1.len() {
-        let c = phase1[k].0;
-        if c == '\u{00AD}' || (skip_case_ignorable && is_sigma_case_ignorable(c)) {
-            k += 1;
-            continue;
-        }
-        return Some(c);
+    if forward {
+        phase1[idx + 1..]
+            .iter()
+            .map(|&(c, _, _)| c)
+            .find(|&c| !is_word_extend_or_format(c))
+    } else {
+        phase1[..idx]
+            .iter()
+            .rev()
+            .map(|&(c, _, _)| c)
+            .find(|&c| !is_word_extend_or_format(c))
     }
-    None
 }
 
 /// 东亚宽字符（汉字/假名/全角标点，不含使用词间空格的韩文）之间的换行在

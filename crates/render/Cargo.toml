@@ -14,6 +14,7 @@ description = "Platform-neutral Taffy/Parley scene construction for ZenUI presen
 # 关闭时这些字形会退化为轮廓或被跳过。vello_gpu 的 `text` feature 不转
 # 发该 feature，因此必须在直接依赖上声明（Cargo 在整张图上合并 feature）。
 glifo = { workspace = true, features = ["png"] }
+icu_properties.workspace = true
 parley.workspace = true
 skrifa.workspace = true
 pollster.workspace = true
