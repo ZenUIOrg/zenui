@@ -1,5 +1,7 @@
 //! 场景元素几何载荷、缓存键与命中路径类型。
 
+use std::sync::Arc;
+
 use zenui_presentation::NodeId;
 use zenui_style::Cursor;
 use zenui_style::cascade::{PointerEventsVal, UserSelectVal};
@@ -82,18 +84,18 @@ pub struct SceneElement {
     pub(super) focused: bool,
     /// 已解析的光标：声明值、角色/固有默认、祖先继承与禁用覆盖的结果。
     pub(super) cursor: Cursor,
-    pub(super) text: Vec<TextRun>,
-    pub(super) caret_stops: Option<Vec<CaretStop>>,
+    pub(super) text: Arc<[TextRun]>,
+    pub(super) caret_stops: Option<Arc<[CaretStop]>>,
     /// 显示映射下的词区间（值字符偏移，半开、按逻辑顺序）。空白与硬换行
     /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
-    pub(super) word_ranges: Option<Box<[(usize, usize)]>>,
+    pub(super) word_ranges: Option<Arc<[(usize, usize)]>>,
     pub(super) placement: Option<ResolvedPlacement>,
     /// 存活 `<overlay>` 的框架、解析放置与最终测量上限快照，供退出幽灵复现与存活态完全一致的布局。
     pub(super) overlay_ghost_state: Option<OverlayGhostState>,
     /// 元素矩形不参与指针命中；子元素仍然正常命中。
     pub(super) hit_transparent: bool,
-    pub(super) icon: Option<IconElement>,
-    pub(super) image: Option<ImageElement>,
+    pub(super) icon: Option<Arc<IconElement>>,
+    pub(super) image: Option<Arc<ImageElement>>,
     /// 绘制变换、阴影与外轮廓之后的保守可视范围（场景坐标）。
     pub(super) paint_bounds: Rect,
     /// 属性树句柄与单源变换/裁剪派生几何（ADR-0077 / ADR-0079）。
@@ -319,7 +321,7 @@ impl SceneElement {
     /// `icon().rect()` 是去掉边框与内边距后的内容盒，坐标系与
     /// [`SceneElement::rect`] 相同（已按滚动偏移平移）。
     pub fn icon(&self) -> Option<&IconElement> {
-        self.icon.as_ref()
+        self.icon.as_deref()
     }
 
     /// 图像叶节点的内容盒、目标矩形与适配/对齐；其他元素返回 `None`。
@@ -328,7 +330,7 @@ impl SceneElement {
     /// `image().rect()` 是按 fit 缩放后的目标矩形，`cover` 与 `none` 时可能
     /// 超出内容盒。坐标系与 [`SceneElement::rect`] 相同（已按滚动偏移平移）。
     pub fn image(&self) -> Option<&ImageElement> {
-        self.image.as_ref()
+        self.image.as_deref()
     }
 
     /// 文本输入内离场景坐标 `point` 最近的字符边界；其他元素或奇异变换返回 `None`。

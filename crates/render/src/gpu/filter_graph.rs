@@ -10,7 +10,7 @@
 //! 5. 同深度滤镜子树按货架打包（shelf-pack）合批进单张离屏图集，每深度仅一次 `queue.submit()`，
 //!    彻底规避 `vello_gpu` 字形图集的跨编码器竞态。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vello_gpu::color::AlphaColor;
 use vello_gpu::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
@@ -94,37 +94,19 @@ struct ScheduledPass {
     uniform_offset: u32,
 }
 
-/// 扫描展示列表是否存在至少一个活跃 CSS `filter` 效果组（供快路径短路）。
-pub(super) fn frame_has_active_filters(frame: &PaintFrame) -> bool {
-    let dl = &frame.display_list;
-    let effects = &frame.property_trees.effects;
-    dl.effect_spans.iter().any(|span| {
-        span.item_start < span.item_end
-            && effects.get(span.effect_id).has_active_filter()
-            && !effects.is_effectively_invisible(span.effect_id)
-    })
+/// O(1) 检查展示列表是否存在至少一个活跃 CSS `filter` 效果组（供快路径短路）。
+pub(crate) fn frame_has_active_filters(frame: &PaintFrame) -> bool {
+    !frame.display_list.filtered_span_indices.is_empty()
 }
 
-/// 为当前帧中全部活跃 CSS `filter` 效果组执行自底向上 WGSL Render-Graph 合成。
-///
-/// 返回 `span_idx -> ResolvedFilterSlot` 映射表，并将对应离屏图集纹理写入 `bindings`
-/// 供主场景编码直接采样。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_filter_graph(
-    device: &Device,
-    queue: &Queue,
-    format: TextureFormat,
-    viewport_phys: (u16, u16),
-    max_filter_dims: (u32, u32),
-    scale: f32,
+/// 纯 CPU 规划本帧真正会产出离屏槽位的滤镜任务与 `EffectSpan` 子表（单源供 GPU `execute_filter_graph` 与 CPU `planned_encode_ops` 共用）。
+fn collect_filter_tasks(
     frame: &PaintFrame,
-    vello: &mut vello_gpu::Renderer,
-    resources: &mut vello_gpu::Resources,
-    pipelines: &mut Option<FilterPipelines>,
-    bindings: &mut TextureBindings,
-    glyph_fallbacks: &mut u64,
-    tile_budget: &mut usize,
-) -> Result<HashMap<u32, ResolvedFilterSlot>, RenderError> {
+    allowed_spans: Option<&HashSet<u32>>,
+    scale: f32,
+    viewport_phys: (u16, u16),
+    max_dim: u32,
+) -> (Vec<Vec<FilterTask>>, Vec<Vec<u32>>) {
     let dl = &frame.display_list;
     let pt = &frame.property_trees;
     let effects = &pt.effects;
@@ -215,13 +197,6 @@ pub(super) fn execute_filter_graph(
         subtree_depth[idx] = max_child_d;
     }
 
-    let max_dim = device
-        .limits()
-        .max_texture_dimension_2d
-        .min(u32::from(u16::MAX))
-        .min(max_filter_dims.0.max(max_filter_dims.1))
-        .max(64);
-
     // 2. 规划每个活跃滤镜任务的滤波空间与安全裁切框（分段 W3C 裁剪与逐级反向输入依赖传播）。
     let mut by_depth: Vec<Vec<FilterTask>> = Vec::new();
     let vp_rect = Rect::new(
@@ -231,7 +206,7 @@ pub(super) fn execute_filter_graph(
         f32::from(viewport_phys.1) / scale.max(1e-6),
     );
     for (idx, &is_active) in active_flag.iter().enumerate() {
-        if !is_active {
+        if !is_active || allowed_spans.is_some_and(|set| !set.contains(&(idx as u32))) {
             continue;
         }
         if let Some(task) = plan_filter_task(
@@ -250,6 +225,73 @@ pub(super) fn execute_filter_graph(
             by_depth[d].push(task);
         }
     }
+    (by_depth, child_spans)
+}
+
+/// 纯 CPU 计算将被滤镜图实际产出槽位的 `EffectSpan` 下标集合（无活跃滤镜时 O(1) 返回空集）。
+pub(crate) fn planned_resolved_filter_spans(
+    frame: &PaintFrame,
+    allowed_spans: Option<&HashSet<u32>>,
+    scale: f32,
+    viewport_phys: (u16, u16),
+) -> HashSet<u32> {
+    if !frame_has_active_filters(frame) || viewport_phys.0 == 0 || viewport_phys.1 == 0 {
+        return HashSet::new();
+    }
+    let max_filter_w = 4096_u32
+        .max(
+            u32::from(viewport_phys.0)
+                .next_multiple_of(4)
+                .saturating_add(512),
+        )
+        .min(u32::from(u16::MAX));
+    let max_filter_h = 4096_u32
+        .max(
+            u32::from(viewport_phys.1)
+                .next_multiple_of(4)
+                .saturating_add(512),
+        )
+        .min(u32::from(u16::MAX));
+    let max_dim = max_filter_w.max(max_filter_h).max(64);
+    let (by_depth, _) = collect_filter_tasks(frame, allowed_spans, scale, viewport_phys, max_dim);
+    let mut out = HashSet::new();
+    for level in by_depth {
+        for task in level {
+            out.insert(task.span_idx);
+        }
+    }
+    out
+}
+
+/// 为当前帧中全部（或 `allowed_spans` 指定的）活跃 CSS `filter` 效果组执行自底向上 WGSL Render-Graph 合成。
+///
+/// 返回 `span_idx -> ResolvedFilterSlot` 映射表，并将对应离屏图集纹理写入 `bindings`
+/// 供主场景编码直接采样。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_filter_graph(
+    device: &Device,
+    queue: &Queue,
+    format: TextureFormat,
+    viewport_phys: (u16, u16),
+    max_filter_dims: (u32, u32),
+    scale: f32,
+    frame: &PaintFrame,
+    allowed_spans: Option<&HashSet<u32>>,
+    vello: &mut vello_gpu::Renderer,
+    resources: &mut vello_gpu::Resources,
+    pipelines: &mut Option<FilterPipelines>,
+    bindings: &mut TextureBindings,
+    glyph_fallbacks: &mut u64,
+    tile_budget: &mut usize,
+) -> Result<HashMap<u32, ResolvedFilterSlot>, RenderError> {
+    let max_dim = device
+        .limits()
+        .max_texture_dimension_2d
+        .min(u32::from(u16::MAX))
+        .min(max_filter_dims.0.max(max_filter_dims.1))
+        .max(64);
+    let (by_depth, child_spans) =
+        collect_filter_tasks(frame, allowed_spans, scale, viewport_phys, max_dim);
 
     if by_depth.iter().all(Vec::is_empty) {
         if let Some(pipes) = pipelines.as_mut() {

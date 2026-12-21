@@ -17,12 +17,12 @@ use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Rect, Viewport};
 use crate::scene::{
     ClipId, Damage, DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectId,
-    ElementPart, PropertyTrees, Scene,
+    ElementPart, PagedItems, PropertyTrees, Scene, ScenePatchManifest, effective_paint_bounds,
 };
 
 /// 一帧待编码的属性树与展示列表；只有成功呈现后才成为已应用状态。
 pub(crate) struct PaintFrame {
-    pub(crate) property_trees: PropertyTrees,
+    pub(crate) property_trees: Arc<PropertyTrees>,
     pub(crate) display_list: DisplayList,
     /// 窗口根的已应用滚动偏移；整页滚动按整个视口计入 damage。
     pub(crate) offset: i32,
@@ -31,13 +31,19 @@ pub(crate) struct PaintFrame {
     pub(crate) palette: RenderPalette,
     viewport: Viewport,
     revision: u64,
+    scene_id: u64,
+    /// 是否由增量补丁清单产出且保持既有 `by_key` / `order` 拓扑不变（`commit` 时 O(1) 复用）。
+    preserved_key_order: bool,
 }
 
-/// 一次 `prepare` 的计数与 damage（ADR-0042）。
+/// 一次 `prepare` 的计数与 damage（ADR-0042 / ADR-0078）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PaintStats {
     damage: Damage,
     elements_rebuilt: u64,
+    records_compared: u64,
+    ops_encoded: u64,
+    partial_encode: bool,
     damaged_elements: u64,
     damage_area: u64,
     full_rebuild: bool,
@@ -53,6 +59,21 @@ impl PaintStats {
     /// 本帧重建的绘制记录数（元素/伪元素记录含其装饰；滚动条按轴计条）。
     pub fn elements_rebuilt(&self) -> u64 {
         self.elements_rebuilt
+    }
+
+    /// 本帧在 `PaintCache::diff` 中实际参与比较的展示记录条数（增量清单命中时为 `K`）。
+    pub fn records_compared(&self) -> u64 {
+        self.records_compared
+    }
+
+    /// 本帧实际编码进 `vello_gpu::Scene` 的绘制条目数（含离屏滤镜回贴；局部编码仅计相交项）。
+    pub fn ops_encoded(&self) -> u64 {
+        self.ops_encoded
+    }
+
+    /// 本帧是否走了 damage-closed 局部编码路径（`false` 表示全帧编码）。
+    pub fn partial_encode(&self) -> bool {
+        self.partial_encode
     }
 
     /// 与 damage 矩形相交的已发射元素数。
@@ -78,11 +99,16 @@ impl PaintStats {
     pub(crate) fn set_glyph_fallbacks(&mut self, glyph_fallbacks: u64) {
         self.glyph_fallbacks = glyph_fallbacks;
     }
+
+    pub(crate) fn set_ops_encoded(&mut self, ops_encoded: u64, partial_encode: bool) {
+        self.ops_encoded = ops_encoded;
+        self.partial_encode = partial_encode;
+    }
 }
 
 /// 上次成功呈现的绘制记录与呈现环境。
 struct Applied {
-    property_trees: PropertyTrees,
+    property_trees: Arc<PropertyTrees>,
     display_list: DisplayList,
     by_key: HashMap<DisplayItemKey, usize>,
     order: Vec<DisplayItemKey>,
@@ -91,6 +117,7 @@ struct Applied {
     palette: RenderPalette,
     caret_visible: bool,
     revision: u64,
+    scene_id: u64,
 }
 
 /// 每窗口的绘制记录缓存；随窗口建立与释放，设备丢失不改变内容。
@@ -115,6 +142,9 @@ impl PaintCache {
             stats: PaintStats {
                 damage: Damage::none(),
                 elements_rebuilt: 0,
+                records_compared: 0,
+                ops_encoded: 0,
+                partial_encode: false,
                 damaged_elements: 0,
                 damage_area: 0,
                 full_rebuild: false,
@@ -158,6 +188,21 @@ impl PaintCache {
         let Some(frame) = self.frame.take() else {
             return;
         };
+        if frame.preserved_key_order
+            && let Some(prev) = self.applied.as_mut()
+            && prev.order.len() == frame.display_list.items.len()
+        {
+            prev.property_trees = frame.property_trees;
+            prev.display_list = frame.display_list;
+            prev.offset = frame.offset;
+            prev.viewport = frame.viewport;
+            prev.palette = frame.palette;
+            prev.caret_visible = frame.caret_visible;
+            prev.revision = frame.revision;
+            prev.scene_id = frame.scene_id;
+            self.prepared = None;
+            return;
+        }
         let by_key = frame
             .display_list
             .items
@@ -181,6 +226,7 @@ impl PaintCache {
             palette: frame.palette,
             caret_visible: frame.caret_visible,
             revision: frame.revision,
+            scene_id: frame.scene_id,
         });
         self.prepared = None;
     }
@@ -193,6 +239,9 @@ impl PaintCache {
         self.stats = PaintStats {
             damage: Damage::none(),
             elements_rebuilt: 0,
+            records_compared: 0,
+            ops_encoded: 0,
+            partial_encode: false,
             damaged_elements: 0,
             damage_area: 0,
             full_rebuild: false,
@@ -204,9 +253,87 @@ impl PaintCache {
         let viewport = scene.viewport();
         let offset = scene.scroll_offset();
         let caret_visible = scene.caret_visible();
-        let pt = scene.property_trees();
+        let pt_arc = scene.property_trees_arc();
+        let pt = pt_arc.as_ref();
         let dl = scene.display_list();
         let revision = scene.cache_key().snapshot_revision();
+
+        // 同一份已提交场景的重复准备（如 WM_PAINT 暴露）：仅当 caret 可见性等均未变化时 O(1) 复用。
+        if let Some(applied) = &self.applied
+            && applied.scene_id == scene.build_id()
+            && applied.viewport == viewport
+            && applied.palette == palette
+            && applied.offset == offset
+            && applied.caret_visible == caret_visible
+        {
+            self.frame = Some(PaintFrame {
+                property_trees: Arc::clone(&applied.property_trees),
+                display_list: applied.display_list.clone(),
+                offset,
+                viewport,
+                palette,
+                caret_visible,
+                revision,
+                scene_id: scene.build_id(),
+                preserved_key_order: true,
+            });
+            return PaintStats {
+                damage: Damage::none(),
+                elements_rebuilt: 0,
+                records_compared: 0,
+                ops_encoded: 0,
+                partial_encode: false,
+                damaged_elements: 0,
+                damage_area: 0,
+                full_rebuild: false,
+                glyph_fallbacks: 0,
+            };
+        }
+
+        // O(K) 增量清单快路径：上一帧已提交场景恰好是本次增量补丁的基线，且无全局切换。
+        if let Some(applied) = &self.applied
+            && let Some(manifest) = scene.patch_manifest()
+            && applied.scene_id == manifest.base_scene_id
+            && scene.layout_stats().full_rebuilds() == 0
+            && applied.viewport == viewport
+            && applied.palette == palette
+            && applied.offset == offset
+            && applied.caret_visible == caret_visible
+            && revision >= applied.revision
+            && dl.items.len() == applied.display_list.items.len()
+            && dl.items.len() >= scene.visible_count()
+            && dl.is_well_formed()
+            && !patched_items_have_non_finite_geometry(manifest, &dl.items, pt)
+        {
+            let (damage, next_dl, rebuilt, compared) =
+                self.diff_incremental(applied, viewport, pt, dl, manifest);
+            let damaged = damaged_elements_via_grid(scene, &damage);
+            let damage_area = damage.area();
+            let stats = PaintStats {
+                damage,
+                elements_rebuilt: rebuilt,
+                records_compared: compared,
+                ops_encoded: 0,
+                partial_encode: false,
+                damaged_elements: damaged,
+                damage_area,
+                full_rebuild: false,
+                glyph_fallbacks: 0,
+            };
+            self.frame = Some(PaintFrame {
+                property_trees: Arc::clone(pt_arc),
+                display_list: next_dl,
+                offset,
+                caret_visible,
+                viewport,
+                palette,
+                revision,
+                scene_id: scene.build_id(),
+                preserved_key_order: true,
+            });
+            return stats;
+        }
+
         let mut full = self.applied.is_none()
             || scene.layout_stats().full_rebuilds() > 0
             || !dl.is_well_formed()
@@ -218,32 +345,135 @@ impl PaintCache {
                 || applied.palette != palette
                 || revision < applied.revision;
         }
-        let (damage, next_dl, rebuilt) = if full {
-            let rebuilt = dl.items.len() as u64;
-            (Damage::full(viewport), dl.clone(), rebuilt)
+        let (damage, next_dl, rebuilt, compared) = if full {
+            let count = dl.items.len() as u64;
+            (Damage::full(viewport), dl.clone(), count, count)
         } else {
-            self.diff(viewport, offset, caret_visible, pt, dl)
+            let (d, built, r) = self.diff(viewport, offset, caret_visible, pt, dl);
+            (d, built, r, dl.items.len() as u64)
         };
-        let damaged_elements = damaged_elements(scene, &damage);
+        let damaged_elements = if full {
+            damaged_elements_full(scene, &damage)
+        } else {
+            damaged_elements_via_grid(scene, &damage)
+        };
         let damage_area = damage.area();
         let stats = PaintStats {
             damage,
             elements_rebuilt: rebuilt,
+            records_compared: compared,
+            ops_encoded: 0,
+            partial_encode: false,
             damaged_elements,
             damage_area,
             full_rebuild: full,
             glyph_fallbacks: 0,
         };
         self.frame = Some(PaintFrame {
-            property_trees: pt.clone(),
+            property_trees: Arc::clone(pt_arc),
             display_list: next_dl,
             offset,
             caret_visible,
             viewport,
             palette,
             revision,
+            scene_id: scene.build_id(),
+            preserved_key_order: false,
         });
         stats
+    }
+
+    /// 基于 `ScenePatchManifest` 的严格 O(K) 增量记录差分（不扫描未变化条目，不建 `HashSet`）。
+    fn diff_incremental(
+        &self,
+        applied: &Applied,
+        viewport: Viewport,
+        next_pt: &PropertyTrees,
+        next_dl: &DisplayList,
+        manifest: &ScenePatchManifest,
+    ) -> (Damage, DisplayList, u64, u64) {
+        let prev_pt = applied.property_trees.as_ref();
+        let prev_items = &applied.display_list.items;
+        let mut damage = Damage::none();
+        let mut rebuilt = 0_u64;
+        let compared = manifest.patched_items.len() as u64;
+        let mut items = next_dl.items.clone();
+
+        for patch in &manifest.patched_items {
+            let idx = patch.item_idx as usize;
+            let prev = &prev_items[idx];
+            let next = &next_dl.items[idx];
+            debug_assert_eq!(prev.key, next.key);
+
+            let (reused_payload, content_changed) = match (&next.payload, &prev.payload) {
+                (
+                    DisplayPayload::Element {
+                        element: next_el,
+                        part,
+                    },
+                    DisplayPayload::Element {
+                        element: prev_el, ..
+                    },
+                ) if Arc::ptr_eq(prev_el, next_el) || *prev_el == *next_el => (
+                    Some(DisplayPayload::Element {
+                        element: Arc::clone(prev_el),
+                        part: *part,
+                    }),
+                    false,
+                ),
+                (DisplayPayload::Scrollbar(nb), DisplayPayload::Scrollbar(pb)) if nb == pb => {
+                    (None, false)
+                }
+                _ => {
+                    rebuilt += 1;
+                    (None, true)
+                }
+            };
+            if let Some(payload) = reused_payload {
+                let mut reused = next.clone();
+                reused.payload = payload;
+                items.set(idx, reused);
+            }
+
+            let prev_vis = !prev_pt.effects.is_effectively_invisible(prev.effect_id);
+            let next_vis = !next_pt.effects.is_effectively_invisible(next.effect_id);
+            if !prev_vis && !next_vis {
+                continue;
+            }
+            if prev_vis != next_vis {
+                if prev_vis {
+                    damage.push(&patch.old_effective_bounds, viewport);
+                }
+                if next_vis {
+                    damage.push(&patch.new_effective_bounds, viewport);
+                }
+            } else {
+                let transform_changed = prev_pt
+                    .transforms
+                    .world_with_offset(prev.transform_id, prev.local_offset)
+                    != next_pt
+                        .transforms
+                        .world_with_offset(next.transform_id, next.local_offset);
+                let clip_changed = !clip_chain_eq(prev_pt, prev.clip_id, next_pt, next.clip_id);
+                let effect_changed =
+                    !effect_chain_eq(prev_pt, prev.effect_id, next_pt, next.effect_id);
+                if content_changed || transform_changed || clip_changed || effect_changed {
+                    damage.push(&patch.old_effective_bounds, viewport);
+                    damage.push(&patch.new_effective_bounds, viewport);
+                }
+            }
+        }
+
+        let built = DisplayList {
+            items,
+            chunks: Arc::clone(&next_dl.chunks),
+            effect_spans: Arc::clone(&next_dl.effect_spans),
+            image_item_indices: Arc::clone(&next_dl.image_item_indices),
+            filtered_span_indices: Arc::clone(&next_dl.filtered_span_indices),
+            effect_to_span: Arc::clone(&next_dl.effect_to_span),
+            spatial_grid: Arc::clone(&next_dl.spatial_grid),
+        };
+        (damage, built, rebuilt, compared)
     }
 
     /// 逐条目比较已应用属性树/展示列表与本次发射，复用未变化载荷并产出保守 damage。
@@ -259,18 +489,18 @@ impl PaintCache {
             .applied
             .as_ref()
             .expect("the caller checked the baseline");
-        let prev_pt = &applied.property_trees;
+        let prev_pt = applied.property_trees.as_ref();
         let prev_items = &applied.display_list.items;
         let mut damage = Damage::none();
         if applied.offset != offset {
             damage.absorb(&Damage::full(viewport), viewport);
         }
 
-        let mut items = Vec::with_capacity(next_dl.items.len());
+        let mut items = PagedItems::new();
         let mut rebuilt = 0_u64;
         let mut current_keys: HashSet<DisplayItemKey> = HashSet::with_capacity(next_dl.items.len());
 
-        for next in &next_dl.items {
+        for next in next_dl.items.iter() {
             current_keys.insert(next.key);
             let prev = applied.by_key.get(&next.key).map(|&idx| &prev_items[idx]);
             let (payload, content_changed) = match (&next.payload, prev.map(|p| &p.payload)) {
@@ -423,8 +653,12 @@ impl PaintCache {
 
         let built = DisplayList {
             items,
-            chunks: next_dl.chunks.clone(),
-            effect_spans: next_dl.effect_spans.clone(),
+            chunks: Arc::clone(&next_dl.chunks),
+            effect_spans: Arc::clone(&next_dl.effect_spans),
+            image_item_indices: Arc::clone(&next_dl.image_item_indices),
+            filtered_span_indices: Arc::clone(&next_dl.filtered_span_indices),
+            effect_to_span: Arc::clone(&next_dl.effect_to_span),
+            spatial_grid: Arc::clone(&next_dl.spatial_grid),
         };
         (damage, built, rebuilt)
     }
@@ -472,35 +706,6 @@ fn clip_chain_eq(
             _ => return false,
         }
     }
-}
-
-/// 沿条目所属效果组祖先链按 W3C 顺序展开四向滤镜外扩并分段施加前后裁剪，得到可用于保守 damage 的最终屏幕边界。
-fn effective_paint_bounds(pt: &PropertyTrees, item: &DisplayItem) -> Rect {
-    // 快路径：祖先链上无非零世界空间滤镜外扩时直接返回条目已裁剪世界边界。
-    if !pt.effects.has_ancestor_filter_outset(item.effect_id) {
-        return item.world_paint_bounds;
-    }
-
-    // 存在滤镜外扩祖先时从未裁剪的本地墨迹范围出发，经统一 W3C 传播链展开外扩并分段裁剪，
-    // 确保屏幕外元素或被外层 `overflow: hidden` 包裹的滤镜子元素投射进可见区的脏区不被提前裁空。
-    let world_mat = pt
-        .transforms
-        .world_with_offset(item.transform_id, item.local_offset);
-    let local_bounds = match &item.payload {
-        DisplayPayload::Element { element, .. } => element.bounds,
-        DisplayPayload::Scrollbar(bar) => bar.track(),
-    };
-    let mut rect = world_mat.map_rect(local_bounds);
-    let aa = world_mat.world_aa_margin();
-    if aa > 0.0 && rect.width > 0.0 && rect.height > 0.0 {
-        rect = Rect::new(
-            rect.x - aa,
-            rect.y - aa,
-            rect.width + 2.0 * aa,
-            rect.height + 2.0 * aa,
-        );
-    }
-    pt.propagate_rect_through_effects(rect, item.clip_id, item.effect_id, true, true)
 }
 
 fn effect_chain_eq(
@@ -556,7 +761,7 @@ fn effect_chain_eq(
 }
 
 /// 已应用或待编码展示列表里可见 caret 的世界坐标矩形（已跳过不可见效果组并按裁剪 AABB 约束）。
-fn caret_rects(items: &[DisplayItem], pt: &PropertyTrees, visible: bool) -> Vec<Rect> {
+fn caret_rects(items: &PagedItems, pt: &PropertyTrees, visible: bool) -> Vec<Rect> {
     if !visible {
         return Vec::new();
     }
@@ -600,7 +805,7 @@ fn caret_rects(items: &[DisplayItem], pt: &PropertyTrees, visible: bool) -> Vec<
         .collect()
 }
 
-fn duplicate_keys(items: &[DisplayItem]) -> bool {
+fn duplicate_keys(items: &PagedItems) -> bool {
     let mut seen = HashSet::with_capacity(items.len());
     !items.iter().all(|item| seen.insert(item.key))
 }
@@ -609,48 +814,65 @@ fn rect_is_finite(r: Rect) -> bool {
     r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
 }
 
-fn has_non_finite_geometry(items: &[DisplayItem], pt: &PropertyTrees) -> bool {
-    items.iter().any(|item| {
-        if !(rect_is_finite(item.world_paint_bounds)
-            && item.local_offset.x.is_finite()
-            && item.local_offset.y.is_finite()
-            && pt.transforms.get(item.transform_id).world.is_finite())
+fn item_has_non_finite_geometry(item: &DisplayItem, pt: &PropertyTrees) -> bool {
+    if !(rect_is_finite(item.world_paint_bounds)
+        && item.local_offset.x.is_finite()
+        && item.local_offset.y.is_finite()
+        && pt.transforms.get(item.transform_id).world.is_finite())
+    {
+        return true;
+    }
+    let mut cid = Some(item.clip_id);
+    while let Some(id) = cid {
+        let cn = pt.clips.get(id);
+        if !(rect_is_finite(cn.world_aabb)
+            && rect_is_finite(cn.shape.local_bounds())
+            && cn.local_offset.x.is_finite()
+            && cn.local_offset.y.is_finite()
+            && pt.transforms.get(cn.transform_id).world.is_finite())
         {
             return true;
         }
-        let mut cid = Some(item.clip_id);
-        while let Some(id) = cid {
-            let cn = pt.clips.get(id);
-            if !(rect_is_finite(cn.world_aabb)
-                && rect_is_finite(cn.shape.local_bounds())
-                && cn.local_offset.x.is_finite()
-                && cn.local_offset.y.is_finite()
-                && pt.transforms.get(cn.transform_id).world.is_finite())
-            {
-                return true;
-            }
-            cid = cn.parent;
+        cid = cn.parent;
+    }
+    let mut eid = Some(item.effect_id);
+    while let Some(id) = eid {
+        let en = pt.effects.get(id);
+        if !(en.opacity.is_finite()
+            && en.filter_outset.iter().all(|v| v.is_finite())
+            && en.world_filter_outset.iter().all(|v| v.is_finite())
+            && rect_is_finite(en.subtree_world_bounds)
+            && en.local_offset.x.is_finite()
+            && en.local_offset.y.is_finite()
+            && pt.transforms.get(en.transform_id).world.is_finite())
+        {
+            return true;
         }
-        let mut eid = Some(item.effect_id);
-        while let Some(id) = eid {
-            let en = pt.effects.get(id);
-            if !(en.opacity.is_finite()
-                && en.filter_outset.iter().all(|v| v.is_finite())
-                && en.world_filter_outset.iter().all(|v| v.is_finite())
-                && rect_is_finite(en.subtree_world_bounds)
-                && en.local_offset.x.is_finite()
-                && en.local_offset.y.is_finite()
-                && pt.transforms.get(en.transform_id).world.is_finite())
-            {
-                return true;
-            }
-            eid = en.parent;
-        }
-        false
+        eid = en.parent;
+    }
+    false
+}
+
+fn patched_items_have_non_finite_geometry(
+    manifest: &ScenePatchManifest,
+    items: &PagedItems,
+    pt: &PropertyTrees,
+) -> bool {
+    manifest.patched_items.iter().any(|p| {
+        let idx = p.item_idx as usize;
+        items
+            .get(idx)
+            .is_none_or(|item| item_has_non_finite_geometry(item, pt))
     })
 }
 
-fn damaged_elements(scene: &Scene, damage: &Damage) -> u64 {
+fn has_non_finite_geometry(items: &PagedItems, pt: &PropertyTrees) -> bool {
+    items
+        .iter()
+        .any(|item| item_has_non_finite_geometry(item, pt))
+}
+
+fn damaged_elements_full(scene: &Scene, damage: &Damage) -> u64 {
     if damage.is_empty() {
         return 0;
     }
@@ -659,4 +881,29 @@ fn damaged_elements(scene: &Scene, damage: &Damage) -> u64 {
         .iter()
         .filter(|element| damage.intersects(element.uia_bounds()))
         .count() as u64
+}
+
+/// 经 2D 空间网格 O(K) 统计与 damage 矩形相交的活跃元素数，避免每次悬停线性扫描全量 `elements`。
+fn damaged_elements_via_grid(scene: &Scene, damage: &Damage) -> u64 {
+    if damage.is_empty() {
+        return 0;
+    }
+    let dl = scene.display_list();
+    let live_len = scene.live_display_item_count().min(dl.items.len());
+    let mut candidates = Vec::new();
+    dl.spatial_grid
+        .query_rects(damage.rects(), live_len, &mut candidates);
+    let mut element_indices: Vec<u32> = Vec::with_capacity(candidates.len());
+    let elements = scene.elements();
+    for item_idx in candidates {
+        if let Some(el_idx) = dl.items[item_idx as usize].scene_element_idx
+            && let Some(el) = elements.get(el_idx as usize)
+            && damage.intersects(el.uia_bounds())
+        {
+            element_indices.push(el_idx);
+        }
+    }
+    element_indices.sort_unstable();
+    element_indices.dedup();
+    element_indices.len() as u64
 }

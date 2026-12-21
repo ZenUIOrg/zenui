@@ -512,14 +512,20 @@ pub(super) fn paint_bounds(
     let mut text_top = f32::MAX;
     let mut text_right = f32::MIN;
     let mut text_bottom = f32::MIN;
+    let mut max_glyph_size = 0.0_f32;
+    let is_italic = resolved.text_style().font_style == FontStyleVal::Italic;
     for run in runs {
         let size = run.font_size();
+        max_glyph_size = max_glyph_size.max(size);
         let skew_pad = if run.skew_degrees().is_finite() && run.skew_degrees() != 0.0 {
             let deg = run
                 .skew_degrees()
                 .abs()
                 .clamp(0.0, MAX_SYNTHETIC_OBLIQUE_DEG);
             (size * deg.to_radians().tan()).max(0.0)
+        } else if is_italic {
+            // 真斜体字体 `skew_degrees == 0`，但右侧笔画常超出 advance，与预整形外扩保持一致。
+            size * 0.35
         } else {
             0.0
         };
@@ -544,16 +550,17 @@ pub(super) fn paint_bounds(
             v.text_shadows.as_deref()
         }
     });
+    let shadow_overhang = max_glyph_size * 0.5;
     let mut include_text_shadows = |shadows: &[zenui_style::cascade::TextShadowLayer]| {
         for ts in shadows {
             let blur = ts.blur_radius.to_f32_px().max(0.0) * 2.0;
             let ox = ts.offset_x.to_f32_px();
             let oy = ts.offset_y.to_f32_px();
             include(Rect::new(
-                text_left + ox - blur,
-                text_top + oy - blur,
-                (text_right - text_left) + blur * 2.0,
-                (text_bottom - text_top) + blur * 2.0,
+                text_left - shadow_overhang + ox - blur,
+                text_top - shadow_overhang + oy - blur,
+                (text_right - text_left) + (shadow_overhang + blur) * 2.0,
+                (text_bottom - text_top) + (shadow_overhang + blur) * 2.0,
             ));
         }
     };

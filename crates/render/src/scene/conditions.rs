@@ -316,6 +316,7 @@ impl RetainedLayout {
             compute_layout(&mut self.tree, self.root, viewport, shaper)?;
         }
         if changed {
+            self.last_layout_was_full = true;
             // 第二次布局后重新测量；条件若依赖它自己控制的尺寸，激活集合会
             // 再次改变，这里显式拒绝，不进入无界迭代。
             let settled = self.measure_containers(snapshot)?;

@@ -867,6 +867,7 @@ impl RetainedLayout {
         )?;
 
         if old_before != new_before || old_after != new_after {
+            self.last_layout_was_full = true;
             let current = self.tree.children(owner_node).map_err(layout_error)?;
             let mut next = Vec::with_capacity(current.len() + 2);
             if let Some(before_node) = new_before {
@@ -1174,7 +1175,8 @@ pub(super) fn emit_pseudo_node(
     {
         let shift = PaintMatrix::translate(pos_in_parent.x, pos_in_parent.y);
         let target_shift = PaintMatrix::translate(target_pos_in_parent.x, target_pos_in_parent.y);
-        let tid = scene.property_trees.transforms.push_with_target_parent(
+        let pt = Arc::make_mut(&mut scene.property_trees);
+        let tid = pt.transforms.push_with_target_parent(
             parent_tid,
             target_parent.tid,
             Some(owner_id),
@@ -1218,8 +1220,9 @@ pub(super) fn emit_pseudo_node(
         || has_declared_filter
         || has_mix_blend;
     let self_effect_id = if owns_effect {
-        scene.property_trees.effects.push(
-            &scene.property_trees.transforms,
+        let pt = Arc::make_mut(&mut scene.property_trees);
+        pt.effects.push(
+            &pt.transforms,
             parent_effect_id,
             EffectGroupKey::Element(PaintKey::Pseudo(owner_id, slot)),
             self_tid,
@@ -1236,8 +1239,9 @@ pub(super) fn emit_pseudo_node(
         parent_effect_id
     };
     let self_clip_id = if let Some(cp) = own_clip_path {
-        scene.property_trees.clips.push(
-            &scene.property_trees.transforms,
+        let pt = Arc::make_mut(&mut scene.property_trees);
+        pt.clips.push(
+            &pt.transforms,
             parent_clip_id,
             self_tid,
             self_local_offset,
@@ -1362,7 +1366,7 @@ pub(super) fn emit_pseudo_node(
         local_bounds,
     );
     let scene_runs = translated_runs(&local_runs, Point::new(rect.x, rect.y));
-    scene.pseudo_elements.push(PseudoSceneElement {
+    Arc::make_mut(&mut scene.pseudo_elements).push(PseudoSceneElement {
         owner: owner_id,
         slot,
         rect,

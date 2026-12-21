@@ -45,12 +45,16 @@ use super::retained::{
 use super::style::{Intrinsic, ResolvedStyle};
 use super::style_interp::physical_text_align;
 
-/// 预布局动效遍汇总（驱动 `Scene::is_animating`、`frame_delay` 与退出幽灵存活判定）。
-#[derive(Clone, Copy, Debug, Default)]
+/// 预布局动效遍汇总（驱动 `Scene::is_animating`、`frame_delay`、退出幽灵存活与 S07 增量发射脏集）。
+#[derive(Clone, Debug, Default)]
 pub(super) struct PreLayoutMotionSummary {
     pub(super) has_running_finite: bool,
     pub(super) has_running_infinite: bool,
     pub(super) finite_deadline_ms: Option<f64>,
+    /// 本次动效遍实际修改了绘制/布局输出的 Taffy 节点集合（供 S07 增量发射纳入脏集）。
+    pub(super) motion_updated_nodes: Vec<TaffyNodeId>,
+    /// 本次是否走了 O(K) 增量动效快路径（无拓扑卸载，结束时跳过 `last_seen` 全表裁剪）。
+    pub(super) incremental: bool,
 }
 
 impl PreLayoutMotionSummary {
@@ -85,30 +89,58 @@ pub(super) fn apply_pre_layout_motion(
     snapshot: &PresentationSnapshot,
     viewport: Viewport,
     env: &SceneEnv,
+    layout_recomputed: bool,
     shaper: &mut TextShaper,
 ) -> Result<PreLayoutMotionSummary, SceneError> {
     let now_ms = motion.ticker().now_millis() as f64;
     let animations_enabled = !env.reduced_motion() && !env.high_contrast();
     let cascade_env = layout.cascade_env_for(snapshot, viewport, env);
 
+    // O(K) 增量动效快路径：无拓扑/布局变更、无覆盖层、无 Presence、无布局动画且所有脏/活跃节点均纯绘制动效时，
+    // 直接只评估受影响节点，彻底消除静态悬停与 60fps 颜色/不透明度过渡时的全树 O(N) 扫描。
+    if !layout_recomputed
+        && !layout.last_layout_was_full
+        && layout.overlays.is_empty()
+        && !layout.any_presence_nodes
+        && motion.presence.is_empty()
+        && !layout.has_active_layout_animation
+        && layout.target_layout_rects.is_empty()
+        && layout.target_overlay_rects.is_empty()
+        && motion.engine.has_seen_build()
+        && let Some(summary) = try_run_motion_pass_incremental(
+            layout,
+            &mut motion.engine,
+            snapshot,
+            &cascade_env,
+            now_ms,
+            animations_enabled,
+        )?
+    {
+        return Ok(summary);
+    }
+
     // 帧初同步 Presence 退出状态（忽略关闭的 `<overlay>` 子树，使其与卸载共享同一 Presence 生命周期，
     // 并在评估活跃节点前处理中途重入平滑反转，保住 `MotionEngine` 轨道）。
-    let live_ids = collect_live_presence_ids(snapshot);
-    motion.engine.begin_frame();
-    motion.presence.begin_frame(
-        &live_ids,
-        layout,
-        &mut motion.engine,
-        snapshot,
-        env,
-        &cascade_env,
-        animations_enabled,
-    );
+    if layout.any_presence_nodes || !motion.presence.is_empty() {
+        let live_ids = collect_live_presence_ids(snapshot);
+        motion.engine.begin_frame();
+        motion.presence.begin_frame(
+            &live_ids,
+            layout,
+            &mut motion.engine,
+            snapshot,
+            env,
+            &cascade_env,
+            animations_enabled,
+        );
+    } else {
+        motion.engine.begin_frame();
+    }
 
     run_motion_pass_core(
         layout,
         &mut motion.engine,
-        Some(&mut motion.presence),
+        (layout.any_presence_nodes || !motion.presence.is_empty()).then_some(&mut motion.presence),
         snapshot,
         viewport,
         &cascade_env,
@@ -937,7 +969,252 @@ fn run_motion_pass_core(
         )?;
     }
 
+    summary.motion_updated_nodes = updated_nodes.into_iter().collect();
+    summary
+        .motion_updated_nodes
+        .sort_unstable_by_key(|n| u64::from(*n));
     Ok(summary)
+}
+
+/// 检查节点是否处于 `display: none` 或关闭 `<overlay>` 祖先下（沿逻辑父链 O(depth) 上溯）。
+fn is_hidden_by_ancestor(
+    layout: &RetainedLayout,
+    snapshot: &PresentationSnapshot,
+    tnode: TaffyNodeId,
+) -> bool {
+    let mut cur_parent = layout.meta.get(&tnode).and_then(|m| m.logical_parent);
+    while let Some(pk) = cur_parent {
+        let Some(&ptnode) = layout.nodes.get(&pk) else {
+            return true;
+        };
+        if let Some(el) = layout.lookup_snapshot_element(snapshot, pk)
+            && is_closed_overlay(el)
+        {
+            return true;
+        }
+        let Some(pmeta) = layout.meta.get(&ptnode) else {
+            return true;
+        };
+        if pmeta
+            .target_style
+            .as_ref()
+            .is_some_and(|s| s.display == taffy::prelude::Display::None)
+            || pmeta
+                .style
+                .as_ref()
+                .is_some_and(|s| s.display == taffy::prelude::Display::None)
+        {
+            return true;
+        }
+        cur_parent = pmeta.logical_parent;
+    }
+    false
+}
+
+/// 尝试执行 O(K) 预布局纯绘制增量动效遍；遇到任何布局/继承/伪元素/display 动效立即返回 `Ok(None)` 走全量遍。
+fn try_run_motion_pass_incremental(
+    layout: &mut RetainedLayout,
+    engine: &mut MotionEngine,
+    snapshot: &PresentationSnapshot,
+    cascade_env: &Environment,
+    now_ms: f64,
+    animations_enabled: bool,
+) -> Result<Option<PreLayoutMotionSummary>, SceneError> {
+    let mut candidates: Vec<TaffyNodeId> =
+        Vec::with_capacity(layout.last_style_dirty_nodes.len() + engine.active_keys().len());
+    candidates.extend_from_slice(&layout.last_style_dirty_nodes);
+    for &key in engine.active_keys() {
+        let MotionKey::Element(id) = key else {
+            return Ok(None);
+        };
+        let Some(tnode) = layout.element_node(id) else {
+            return Ok(None);
+        };
+        candidates.push(tnode);
+    }
+    candidates.sort_unstable_by_key(|n| u64::from(*n));
+    candidates.dedup();
+
+    // 零脏节点且零活跃轨道：O(1) 直接返回空闲汇总。
+    if candidates.is_empty() {
+        engine.begin_frame();
+        return Ok(Some(PreLayoutMotionSummary {
+            incremental: true,
+            ..PreLayoutMotionSummary::default()
+        }));
+    }
+
+    // 第一遍：纯只读验证所有候选节点均安全可增量（验证阶段绝不修改 `engine` 状态）。
+    let mut visible_candidates: Vec<(TaffyNodeId, PresentationKey, NodeId)> =
+        Vec::with_capacity(candidates.len());
+    for &tnode in &candidates {
+        let Some(meta) = layout.meta.get(&tnode) else {
+            continue;
+        };
+        let Some(key) = meta.snapshot_key else {
+            continue;
+        };
+        let Some(el) = layout.lookup_snapshot_element(snapshot, key) else {
+            return Ok(None);
+        };
+        if is_closed_overlay(el) || is_hidden_by_ancestor(layout, snapshot, tnode) {
+            continue;
+        }
+        let (Some(target_style), Some(target_resolved)) =
+            (meta.target_style.as_ref(), meta.target_resolved)
+        else {
+            continue;
+        };
+        if target_style.display == taffy::prelude::Display::None
+            || meta
+                .style
+                .as_ref()
+                .is_some_and(|s| s.display == taffy::prelude::Display::None)
+        {
+            return Ok(None);
+        }
+        let mkey = MotionKey::Element(el.id());
+        if layout.cascade.is_active() {
+            let Some(cached) = layout.cascade.cached(key) else {
+                return Ok(None);
+            };
+            let has_pseudos = layout
+                .pseudo_nodes
+                .contains_key(&(tnode, PseudoSlot::Before))
+                || layout
+                    .pseudo_nodes
+                    .contains_key(&(tnode, PseudoSlot::After))
+                || engine.contains_key(MotionKey::Pseudo(el.id(), PseudoSlot::Before))
+                || engine.contains_key(MotionKey::Pseudo(el.id(), PseudoSlot::After));
+            if has_pseudos {
+                return Ok(None);
+            }
+            let has_children = !meta.child_keys.is_empty();
+            if !engine.is_paint_only_incremental_safe(
+                mkey,
+                &cached.primary,
+                has_children,
+                animations_enabled,
+            ) {
+                return Ok(None);
+            }
+        } else if legacy_needs_motion(target_resolved) || engine.contains_key(mkey) {
+            return Ok(None);
+        }
+        visible_candidates.push((tnode, key, el.id()));
+    }
+
+    // 第二遍：全部候选验证通过，仅评估这 K 个节点。
+    engine.begin_frame();
+    let empty_kf: BTreeMap<String, KeyframesDef> = BTreeMap::new();
+    let mut summary = PreLayoutMotionSummary {
+        incremental: true,
+        ..PreLayoutMotionSummary::default()
+    };
+
+    for (tnode, pk, id) in visible_candidates {
+        if !layout.cascade.is_active() {
+            continue;
+        }
+        let Some(base_target) = layout.cascade.cached(pk).map(|c| Arc::clone(&c.primary)) else {
+            continue;
+        };
+        let Some(meta) = layout.meta.get(&tnode) else {
+            continue;
+        };
+        let Some(target_resolved) = meta.target_resolved else {
+            continue;
+        };
+        let Some(target_style) = meta.target_style.clone() else {
+            continue;
+        };
+        let target_order = meta.target_order;
+        let target_tr = meta.target_cascade_transform.clone();
+        let target_pv = meta.target_paint_visuals.clone();
+        let written_explicit = meta.written_explicit;
+        let owner_logical_align = meta.owner_logical_align;
+        let intrinsic_opt = meta.intrinsic;
+        let cur_resolved = meta.resolved;
+        let cur_tr = meta.cascade_transform.clone();
+        let cur_pv = meta.paint_visuals.clone();
+
+        let outcome = engine.evaluate_node(NodeMotionInput {
+            key: MotionKey::Element(id),
+            target: &base_target,
+            starting_before: None,
+            parent_delta: None,
+            written_explicit,
+            keyframes: &empty_kf,
+            env: cascade_env,
+            now_ms,
+            animations_enabled,
+        });
+        summary.merge(
+            outcome.has_running_finite,
+            outcome.has_running_infinite,
+            outcome.finite_deadline_ms,
+        );
+
+        let (new_resolved, new_tr, new_pv) = if outcome.animated == base_target {
+            (target_resolved, target_tr, target_pv)
+        } else {
+            let diff_written = compute_diff_written(&base_target, &outcome.animated);
+            let mut st = target_style;
+            let mut res = target_resolved;
+            let mut cur = meta.cursor;
+            let parent_dir = meta
+                .logical_parent
+                .and_then(|parent_key| layout.cascade.cached(parent_key))
+                .map_or(cascade_env.direction, |p| p.primary.props.direction);
+            let has_intrinsic_border = matches!(
+                intrinsic_opt,
+                Some(Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput)
+            );
+            let (tr, mut pv, _ord) = overlay_animated_computed_style(
+                &outcome.animated,
+                diff_written,
+                parent_dir,
+                has_intrinsic_border,
+                meta.intrinsic_aspect_ratio,
+                target_pv.as_deref(),
+                target_tr.as_ref(),
+                target_order,
+                layout.tree.calcs_mut(),
+                &mut st,
+                &mut res,
+                &mut cur,
+            );
+            res.text.align = physical_text_align(owner_logical_align, res.direction());
+            if let Some(intrinsic) = intrinsic_opt
+                && let Some(el) = layout.lookup_snapshot_element(snapshot, pk)
+            {
+                refresh_animated_inline_pseudos(
+                    &layout.cascade,
+                    cascade_env,
+                    el,
+                    intrinsic,
+                    &outcome.animated,
+                    diff_written,
+                    base_target.slots != outcome.animated.slots,
+                    res,
+                    owner_logical_align,
+                    &mut pv,
+                )?;
+            }
+            (res, tr, pv)
+        };
+
+        if cur_resolved != Some(new_resolved) || cur_tr != new_tr || cur_pv != new_pv {
+            if let Some(meta_mut) = layout.meta.get_mut(&tnode) {
+                meta_mut.resolved = Some(new_resolved);
+                meta_mut.cascade_transform = new_tr;
+                meta_mut.paint_visuals = new_pv;
+            }
+            summary.motion_updated_nodes.push(tnode);
+        }
+    }
+
+    Ok(Some(summary))
 }
 
 pub(super) fn is_closed_overlay(el: &SnapshotElement) -> bool {

@@ -5,8 +5,11 @@
 //! 颜色来自场景携带的主题派生调色板（[`Scene::palette`]），渲染器不保存
 //! 第二份调色板。
 
-mod filter_graph;
+pub(crate) mod filter_graph;
 mod filter_pipeline;
+mod persistent;
+
+pub use persistent::PersistentTarget;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -350,11 +353,20 @@ impl GpuRenderer {
         }
     }
 
-    /// 调整目标尺寸；复用已有的 vello 渲染器与资源，只重建深度视图。
-    ///
-    /// vello 在每帧准备阶段按目标尺寸更新配置缓冲，因此窗口缩放不需要重建
-    /// pipeline 与渲染资源；滤镜离屏纹理池同步释放以便按新尺寸按需缩容。
+    /// 调整目标尺寸或格式；格式不变时复用已有的 vello 渲染器与资源，仅重建深度视图，
+    /// 格式变更时重建绑定到新格式的 vello 管线与资源，同时释放滤镜离屏纹理池以便按需重建。
     pub fn resize(&mut self, config: RenderTargetConfig) {
+        if self.config.format != config.format {
+            let max_layer_dim =
+                u16::try_from(self.device.limits().max_texture_dimension_2d).unwrap_or(u16::MAX);
+            let mut memory = MemorySettings::default();
+            memory.layers_config.max_texture_size = SizeU16::new(max_layer_dim);
+            let settings = RenderSettings::default().with_memory_settings(memory);
+            let (renderer, resources) =
+                vello_gpu::Renderer::new_with(&self.device, &self.queue, &config.vello(), settings);
+            self.renderer = renderer;
+            self.resources = resources;
+        }
         self.depth = self.renderer.create_depth_texture_view(&RenderSize {
             width: config.width,
             height: config.height,
@@ -440,6 +452,7 @@ impl GpuRenderer {
                 (max_filter_w, max_filter_h),
                 scene.viewport().scale(),
                 frame,
+                None,
                 &mut self.renderer,
                 &mut self.resources,
                 &mut self.filter_pipelines,
@@ -455,7 +468,7 @@ impl GpuRenderer {
         };
 
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
-        glyph_fallbacks += crate::paint::encode(
+        let encoded = crate::paint::encode(
             frame,
             scene.viewport().scale(),
             palette,
@@ -465,7 +478,9 @@ impl GpuRenderer {
             &mut vello_scene,
             &mut self.resources,
         )?;
+        glyph_fallbacks += encoded.glyph_fallbacks;
         stats.set_glyph_fallbacks(glyph_fallbacks);
+        stats.set_ops_encoded(encoded.ops_encoded, false);
         let mut options = RenderOptions::default();
         options.target_init = TargetInit::Clear(ClearSettings::Viewport {
             color: crate::paint::color(palette.background),
@@ -477,6 +492,248 @@ impl GpuRenderer {
                 encoder,
                 RenderTarget {
                     view: target,
+                    depth_view: Some(&self.depth),
+                },
+                &bindings,
+                options,
+            )
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
+        Ok(stats)
+    }
+
+    /// 用事务性持久目标 [`PersistentTarget`] 编码本帧：前置条件全部满足时走 damage-closed 局部编码
+    /// （在暂存纹理以物理像素对齐 `ClearSettings::Rects` 与 `depth_view: None` 光栅化受影响条目，
+    /// 再按 `clear_rects` 经硬件 `copy_texture_to_texture` 精确回写持久纹理），否则无缝回退整帧渲染。
+    ///
+    /// 调用方须在 `queue.submit` 成功后调用 [`PersistentTarget::commit_submitted`]，
+    /// 并在 `present` 失败 / 设备丢失 / 尺寸或缩放变化时调用 [`PersistentTarget::invalidate`]。
+    pub fn render_prepared_persistent(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        persistent: &mut PersistentTarget,
+        encoder: &mut CommandEncoder,
+    ) -> Result<PaintStats, RenderError> {
+        let mut stats = paint.prepare(scene);
+        let frame = paint.frame().ok_or_else(|| RenderError::Render {
+            message: String::from("the paint cache has no prepared frame"),
+        })?;
+        let palette = frame.palette;
+        let scale = scene.viewport().scale();
+        persistent.ensure_compatible_for_epoch(
+            &self.device,
+            self.epoch,
+            self.config.width,
+            self.config.height,
+            self.config.format,
+            scale,
+            palette,
+        );
+        let effective_damage = persistent.effective_damage(stats.damage(), scene.viewport());
+        // 在任何 GPU 编码或提交前先登记未提交脏区，确保中途出错或跳过提交时绝不丢脏。
+        persistent.note_uncommitted(stats.damage(), scene.viewport());
+
+        let can_try_partial = persistent.is_valid() && !stats.full_rebuild();
+        if can_try_partial && effective_damage.is_empty() {
+            if let Some(pipes) = self.filter_pipelines.as_mut() {
+                pipes.note_idle_frame();
+            }
+            stats.set_ops_encoded(0, true);
+            return Ok(stats);
+        }
+
+        let partial_plan = if can_try_partial {
+            crate::paint::plan_partial_encode(
+                frame,
+                &effective_damage,
+                scale,
+                self.config.width,
+                self.config.height,
+            )
+        } else {
+            None
+        };
+
+        let mut bindings = self.sync_image_textures(frame)?;
+        let device_max = self
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(u32::from(u16::MAX));
+        let max_filter_w = 4096_u32
+            .max(
+                u32::from(self.config.width)
+                    .next_multiple_of(4)
+                    .saturating_add(512),
+            )
+            .min(device_max);
+        let max_filter_h = 4096_u32
+            .max(
+                u32::from(self.config.height)
+                    .next_multiple_of(4)
+                    .saturating_add(512),
+            )
+            .min(device_max);
+
+        let mut glyph_fallbacks = 0_u64;
+        let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
+
+        if let Some(plan) = partial_plan {
+            let resolved_filters = if !plan.active_filter_spans.is_empty() {
+                filter_graph::execute_filter_graph(
+                    &self.device,
+                    &self.queue,
+                    self.config.format,
+                    (self.config.width, self.config.height),
+                    (max_filter_w, max_filter_h),
+                    scale,
+                    frame,
+                    Some(&plan.active_filter_spans),
+                    &mut self.renderer,
+                    &mut self.resources,
+                    &mut self.filter_pipelines,
+                    &mut bindings,
+                    &mut glyph_fallbacks,
+                    &mut tile_budget,
+                )?
+            } else {
+                if let Some(pipes) = self.filter_pipelines.as_mut() {
+                    pipes.note_idle_frame();
+                }
+                HashMap::new()
+            };
+
+            let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+            let encoded = crate::paint::encode_partial(
+                frame,
+                &plan,
+                scale,
+                palette,
+                (max_filter_w, max_filter_h),
+                &resolved_filters,
+                &mut tile_budget,
+                &mut vello_scene,
+                &mut self.resources,
+            )?;
+            glyph_fallbacks += encoded.glyph_fallbacks;
+            stats.set_glyph_fallbacks(glyph_fallbacks);
+            stats.set_ops_encoded(encoded.ops_encoded, true);
+
+            let (_, scratch_view) = persistent.ensure_scratch(&self.device);
+            let mut options = RenderOptions::default();
+            options.target_init = TargetInit::Clear(ClearSettings::Rects {
+                color: crate::paint::color(palette.background),
+                rects: &plan.clear_rects,
+            });
+            self.renderer
+                .render(
+                    &vello_scene,
+                    &mut self.resources,
+                    encoder,
+                    RenderTarget {
+                        view: scratch_view,
+                        depth_view: None,
+                    },
+                    &bindings,
+                    options,
+                )
+                .map_err(|error| RenderError::Render {
+                    message: error.to_string(),
+                })?;
+
+            if let Some((scratch_tex, target_tex)) = persistent.scratch_and_target() {
+                for rect in &plan.clear_rects {
+                    let w = u32::from(rect.x1.saturating_sub(rect.x0));
+                    let h = u32::from(rect.y1.saturating_sub(rect.y0));
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let origin = wgpu::Origin3d {
+                        x: u32::from(rect.x0),
+                        y: u32::from(rect.y0),
+                        z: 0,
+                    };
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: scratch_tex,
+                            mip_level: 0,
+                            origin,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: target_tex,
+                            mip_level: 0,
+                            origin,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+            return Ok(stats);
+        }
+
+        let target_view = persistent
+            .view()
+            .expect("ensure_compatible initialized view");
+
+        // 任一局部编码前置条件未满足：全帧重建写入持久目标。
+        let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
+            filter_graph::execute_filter_graph(
+                &self.device,
+                &self.queue,
+                self.config.format,
+                (self.config.width, self.config.height),
+                (max_filter_w, max_filter_h),
+                scale,
+                frame,
+                None,
+                &mut self.renderer,
+                &mut self.resources,
+                &mut self.filter_pipelines,
+                &mut bindings,
+                &mut glyph_fallbacks,
+                &mut tile_budget,
+            )?
+        } else {
+            if let Some(pipes) = self.filter_pipelines.as_mut() {
+                pipes.note_idle_frame();
+            }
+            HashMap::new()
+        };
+
+        let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+        let encoded = crate::paint::encode(
+            frame,
+            scale,
+            palette,
+            (max_filter_w, max_filter_h),
+            &resolved_filters,
+            &mut tile_budget,
+            &mut vello_scene,
+            &mut self.resources,
+        )?;
+        glyph_fallbacks += encoded.glyph_fallbacks;
+        stats.set_glyph_fallbacks(glyph_fallbacks);
+        stats.set_ops_encoded(encoded.ops_encoded, false);
+
+        let mut options = RenderOptions::default();
+        options.target_init = TargetInit::Clear(ClearSettings::Viewport {
+            color: crate::paint::color(palette.background),
+        });
+        self.renderer
+            .render(
+                &vello_scene,
+                &mut self.resources,
+                encoder,
+                RenderTarget {
+                    view: target_view,
                     depth_view: Some(&self.depth),
                 },
                 &bindings,
@@ -510,8 +767,12 @@ impl GpuRenderer {
     /// 代际与渲染器不一致时丢弃并重新上传——这是设备重建后的正常路径。
     fn sync_image_textures(&mut self, frame: &PaintFrame) -> Result<TextureBindings, RenderError> {
         let mut bindings = TextureBindings::new();
+        if frame.display_list.image_item_indices.is_empty() {
+            return Ok(bindings);
+        }
         let mut seen: Vec<u64> = Vec::new();
-        for item in &frame.display_list.items {
+        for &item_idx in frame.display_list.image_item_indices.iter() {
+            let item = &frame.display_list.items[item_idx as usize];
             let crate::scene::DisplayPayload::Element { element, .. } = &item.payload else {
                 continue;
             };

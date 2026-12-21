@@ -39,15 +39,31 @@ pub(in crate::host) fn commit_scene(
     // 这里，缓存重绘等路径不会在清除之后重新发布。
     if window.close_requested || !host.runtime.window_visible(window.ctx) {
         window.accessibility.clear();
+        window.a11y_published_meta = None;
     } else {
-        let tree = accessibility::build_tree(
-            snapshot,
-            &scene,
-            &window.title,
-            window.enabled,
-            &mut window.accessibility_ids,
-        );
-        window.accessibility.publish(tree, snapshot.revision());
+        let generation = scene.a11y_generation();
+        let unchanged = generation != 0
+            && window.accessibility.published_generation() == Some(generation)
+            && window
+                .a11y_published_meta
+                .as_ref()
+                .is_some_and(|(gen_id, enabled, title)| {
+                    *gen_id == generation && *enabled == window.enabled && title == &window.title
+                });
+        if !unchanged {
+            let tree = accessibility::build_tree(
+                snapshot,
+                &scene,
+                &window.title,
+                window.enabled,
+                &mut window.accessibility_ids,
+            );
+            window
+                .accessibility
+                .publish_with_generation(tree, snapshot.revision(), generation);
+            window.a11y_published_meta =
+                (generation != 0).then(|| (generation, window.enabled, window.title.clone()));
+        }
     }
     window.scene = Some(scene);
     // 场景是光标语义的唯一来源；提交后就地刷新，禁用、命中路径或角色变化

@@ -1154,7 +1154,7 @@ pub(super) fn emit_scroll_container(
         (rect.width - layout.border.left - layout.border.right).max(0.0),
         (rect.height - layout.border.top - layout.border.bottom).max(0.0),
     );
-    scene.scroll_containers.push(
+    std::sync::Arc::make_mut(&mut scene.scroll_containers).push(
         ScrollContainer::new(
             Some(id),
             rect,
@@ -1199,7 +1199,7 @@ pub(super) fn emit_scroll_container(
             bar_clip,
         )
     {
-        scene.scrollbars.push(bar);
+        std::sync::Arc::make_mut(&mut scene.scrollbars).push(bar);
     }
     if plan.overflow_x.is_scrollable()
         && let Some(bar) = scrollbar_for(
@@ -1215,7 +1215,7 @@ pub(super) fn emit_scroll_container(
             bar_clip,
         )
     {
-        scene.scrollbars.push(bar);
+        std::sync::Arc::make_mut(&mut scene.scrollbars).push(bar);
     }
 }
 

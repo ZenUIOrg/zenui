@@ -131,6 +131,7 @@ struct NodeMotionState {
 pub(super) struct MotionEngineCheckpoint {
     nodes: HashMap<MotionKey, NodeMotionState>,
     last_seen: HashMap<MotionKey, Arc<ComputedStyle>>,
+    active_keys: HashSet<MotionKey>,
     seen_build: bool,
 }
 
@@ -172,6 +173,8 @@ pub(super) struct MotionEngine {
     nodes: HashMap<MotionKey, NodeMotionState>,
     /// 轻量记录所有最近出现节点的 `Arc<ComputedStyle>`（零深拷贝），支持后置声明过渡（如 `:hover` 或 `[data-ending-style]` 才声明 `transition`）与 `display: none` 切出判定。
     last_seen: HashMap<MotionKey, Arc<ComputedStyle>>,
+    /// 当前仍有活动过渡/关键帧或 `last_animated != last_target` 的活跃节点集合（供 O(K) 增量动效遍直接遍历）。
+    active_keys: HashSet<MotionKey>,
     touched: HashSet<MotionKey>,
     seen_build: bool,
 }
@@ -185,6 +188,7 @@ impl MotionEngine {
         MotionEngineCheckpoint {
             nodes: self.nodes.clone(),
             last_seen: self.last_seen.clone(),
+            active_keys: self.active_keys.clone(),
             seen_build: self.seen_build,
         }
     }
@@ -192,6 +196,7 @@ impl MotionEngine {
     pub(super) fn restore(&mut self, cp: MotionEngineCheckpoint) {
         self.nodes = cp.nodes;
         self.last_seen = cp.last_seen;
+        self.active_keys = cp.active_keys;
         self.touched.clear();
         self.seen_build = cp.seen_build;
     }
@@ -199,8 +204,95 @@ impl MotionEngine {
     pub(super) fn clear_all(&mut self) {
         self.nodes.clear();
         self.last_seen.clear();
+        self.active_keys.clear();
         self.touched.clear();
         self.seen_build = false;
+    }
+
+    pub(super) const fn has_seen_build(&self) -> bool {
+        self.seen_build
+    }
+
+    pub(super) fn active_keys(&self) -> &HashSet<MotionKey> {
+        &self.active_keys
+    }
+
+    /// 只读判定节点在本帧是否可以安全走 O(K) 纯绘制增量动效路径（无布局/文本/继承/`fixed-cb`/`display` 动画）。
+    pub(super) fn is_paint_only_incremental_safe(
+        &self,
+        key: MotionKey,
+        target: &Arc<ComputedStyle>,
+        has_children: bool,
+        animations_enabled: bool,
+    ) -> bool {
+        if target.layout.display == DisplayVal::None {
+            return false;
+        }
+        let motion_opt = target.effects.as_deref().and_then(|e| e.motion.as_deref());
+        let has_anim_decl = motion_opt.is_some_and(MotionStyle::has_any_animation);
+        if has_anim_decl {
+            return false;
+        }
+        let is_prop_safe = |prop: AnimatableProp| -> bool {
+            let cat = anim_category(prop);
+            if cat.contains(AnimCategoryFlags::LAYOUT)
+                || cat.contains(AnimCategoryFlags::TEXT)
+                || cat.contains(AnimCategoryFlags::DISCRETE)
+                || cat.contains(AnimCategoryFlags::AFFECTS_FIXED_CB)
+            {
+                return false;
+            }
+            if matches!(prop, AnimatableProp::Standard(StandardProperty::Display)) {
+                return false;
+            }
+            if has_children && matches!(prop, AnimatableProp::Standard(sp) if sp.is_inherited()) {
+                return false;
+            }
+            if has_children && matches!(prop, AnimatableProp::Custom(_)) {
+                return false;
+            }
+            true
+        };
+        if let Some(state) = self.nodes.get(&key) {
+            if state.last_display_none || !state.animations.is_empty() {
+                return false;
+            }
+            if !state.transitions.keys().all(|&p| is_prop_safe(p)) {
+                return false;
+            }
+            if animations_enabled
+                && state.last_target != *target
+                && motion_opt.is_some_and(MotionStyle::has_any_transition)
+            {
+                for prop in collect_diff_props(&state.last_animated, target) {
+                    if !is_prop_safe(prop) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        let has_trans = motion_opt.is_some_and(MotionStyle::has_any_transition);
+        if !has_trans {
+            return true;
+        }
+        if !animations_enabled {
+            return true;
+        }
+        let Some(prev) = self.last_seen.get(&key) else {
+            return false;
+        };
+        if prev.layout.display == DisplayVal::None {
+            return false;
+        }
+        if prev != target {
+            for prop in collect_diff_props(prev, target) {
+                if !is_prop_safe(prop) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn begin_frame(&mut self) {
@@ -212,6 +304,15 @@ impl MotionEngine {
             .retain(|k, _| self.touched.contains(k) || keep_keys.contains(k));
         self.last_seen
             .retain(|k, _| self.touched.contains(k) || keep_keys.contains(k));
+        self.active_keys.retain(|k| {
+            self.nodes.contains_key(k) && (self.touched.contains(k) || keep_keys.contains(k))
+        });
+        self.touched.clear();
+        self.seen_build = true;
+    }
+
+    /// 增量动效遍结束：无拓扑卸载发生，仅清空本帧 `touched`，避免 O(N) 扫描 `last_seen`。
+    pub(super) fn finish_frame_incremental(&mut self) {
         self.touched.clear();
         self.seen_build = true;
     }
@@ -247,6 +348,7 @@ impl MotionEngine {
     pub(super) fn remove_node(&mut self, key: MotionKey) {
         self.nodes.remove(&key);
         self.last_seen.remove(&key);
+        self.active_keys.remove(&key);
     }
 
     /// 仅干跑判定从 `from_style` 切换到 `exit_target` 是否会启动至少一条有限退出过渡或有限 `@keyframes`
@@ -346,6 +448,11 @@ impl MotionEngine {
                 },
             );
             self.last_seen.insert(key, Arc::clone(&animated));
+            if animated != *target {
+                self.active_keys.insert(key);
+            } else {
+                self.active_keys.remove(&key);
+            }
             return NodeMotionOutcome {
                 animated,
                 categories: inherited_cats,
@@ -403,6 +510,11 @@ impl MotionEngine {
                 Arc::new(out)
             };
             self.last_seen.insert(key, Arc::clone(&animated));
+            if animated != *target {
+                self.active_keys.insert(key);
+            } else {
+                self.active_keys.remove(&key);
+            }
             self.nodes.insert(
                 key,
                 NodeMotionState {
@@ -611,6 +723,7 @@ impl MotionEngine {
             state.last_display_none = true;
             state.last_animated = Arc::clone(target);
             self.last_seen.insert(key, Arc::clone(target));
+            self.active_keys.remove(&key);
             return NodeMotionOutcome {
                 animated: Arc::clone(target),
                 categories: AnimCategoryFlags::NONE,
@@ -701,6 +814,11 @@ impl MotionEngine {
             state.last_display_none = animated.layout.display == DisplayVal::None;
             state.last_animated = Arc::clone(&animated);
             self.last_seen.insert(key, Arc::clone(&animated));
+            if animated != *target {
+                self.active_keys.insert(key);
+            } else {
+                self.active_keys.remove(&key);
+            }
             return NodeMotionOutcome {
                 animated,
                 categories: inherited_cats,
@@ -788,7 +906,17 @@ impl MotionEngine {
         };
         state.last_display_none = animated.layout.display == DisplayVal::None;
         state.last_animated = Arc::clone(&animated);
+        let still_active = has_running_finite
+            || has_running_infinite
+            || !state.transitions.is_empty()
+            || !state.animations.is_empty()
+            || animated != *target;
         self.last_seen.insert(key, Arc::clone(&animated));
+        if still_active {
+            self.active_keys.insert(key);
+        } else {
+            self.active_keys.remove(&key);
+        }
 
         NodeMotionOutcome {
             animated,

@@ -4318,3 +4318,104 @@ fn uia_virtualized_table_reports_logical_rows_and_only_mounted_items() {
     assert_eq!(row.position_in_set(), Some((middle_first + 2) as i32));
     assert_eq!(row.size_of_set(), Some(1_001));
 }
+
+#[test]
+fn s07_paint_only_hover_skips_uia_rebuild_while_title_enabled_clear_and_scroll_republish() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("S07 UIA Skip")
+                    .sized(320, 140),
+                |_| {
+                    view! {
+                        <view class="flex flex-col gap-[8px] p-[8px]">
+                            <button
+                                aria:label="hover-btn"
+                                class="w-[100px] h-[28px] bg-[#202020] hover:bg-[#ff0000]"
+                            >"Hover"</button>
+                            <view class="w-[200px] h-[300px] bg-[#404040]" />
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("initial render");
+
+    let tree1 = host.accessibility_tree(MAIN).expect("tree1");
+    let gen1 = host.scene(MAIN).expect("scene1").a11y_generation();
+    assert_ne!(
+        gen1, 0,
+        "first rendered scene must have nonzero a11y_generation"
+    );
+
+    // 1. 纯绘制悬停：a11y_generation 不变，必须跳过 UIA 重建与发布，复用同一份 Arc<AccessibilityTree>。
+    let hover_lparam = label_center_lparam(&host, MAIN, "hover-btn");
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_MOUSEMOVE,
+            wParam: WPARAM(0),
+            lParam: hover_lparam,
+            ..Default::default()
+        },
+    );
+    host.render().expect("hover render");
+    let tree2 = host.accessibility_tree(MAIN).expect("tree2");
+    let gen2 = host.scene(MAIN).expect("scene2").a11y_generation();
+    assert_eq!(gen2, gen1, "paint-only hover keeps a11y_generation stable");
+    assert!(
+        Arc::ptr_eq(&tree1, &tree2),
+        "unchanged a11y_generation must skip accessibility::build_tree and reuse published Arc"
+    );
+
+    // 2. 外部 clear() 清空发布槽后，同代际下一次提交必须重新发布，不可错误跳过。
+    with_main(&mut host, |_host, window| {
+        window.accessibility.clear();
+        window.paint_region = true;
+        Ok(())
+    });
+    host.render().expect("render after clear");
+    let tree3 = host.accessibility_tree(MAIN).expect("tree3 after clear");
+    assert!(
+        !Arc::ptr_eq(&tree2, &tree3),
+        "external accessibility.clear() must invalidate skip and republish"
+    );
+
+    // 3. 窗口标题变化即使 a11y_generation 未变也必须重新发布。
+    with_main(&mut host, |_host, window| {
+        window.title = String::from("S07 Renamed");
+        window.paint_region = true;
+        Ok(())
+    });
+    host.render().expect("render after rename");
+    let tree4 = host.accessibility_tree(MAIN).expect("tree4 after rename");
+    assert!(!Arc::ptr_eq(&tree3, &tree4));
+    assert_eq!(tree4.root().name(), "S07 Renamed");
+
+    // 4. 窗口启用状态变化必须重新发布。
+    with_main(&mut host, |_host, window| {
+        window.enabled = false;
+        window.paint_region = true;
+        Ok(())
+    });
+    host.render().expect("render after disable");
+    let tree5 = host.accessibility_tree(MAIN).expect("tree5 after disable");
+    assert!(!Arc::ptr_eq(&tree4, &tree5));
+
+    // 5. 滚动变化必须推进 a11y_generation 并重新发布新树。
+    with_main(&mut host, |host, window| {
+        host.explicit_scroll(window, 30);
+        Ok(())
+    });
+    host.render().expect("render after scroll");
+    let tree6 = host.accessibility_tree(MAIN).expect("tree6 after scroll");
+    let gen6 = host.scene(MAIN).expect("scene6").a11y_generation();
+    assert_ne!(gen6, gen1, "scroll must advance a11y_generation");
+    assert!(!Arc::ptr_eq(&tree5, &tree6));
+}

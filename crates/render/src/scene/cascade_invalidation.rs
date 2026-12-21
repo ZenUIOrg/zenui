@@ -367,6 +367,10 @@ impl RetainedLayout {
                 Some(&mut dep_recorder),
             )?;
             styles_resolved += 1;
+            self.last_style_dirty_nodes.push(tnode);
+            if self.cascade.has_enter_presence(key) || self.cascade.has_exit_presence(key) {
+                self.any_presence_nodes = true;
+            }
 
             if let Some((primary, descendant, read_parent_non_inherited)) = fresh.cascade_computed {
                 let new_desc = Arc::clone(&descendant);
