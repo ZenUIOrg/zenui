@@ -621,8 +621,11 @@ fn system_font_shorthands_and_font_family_cssom_serialization() {
             .evaluate_supports_css("(font: 16px menu)")
             .unwrap()
     );
-    // `CapabilityMatrix::CURRENT` 仍延后 `font` 简写。
-    assert!(CompiledSheet::parse_css(".box { font: menu; }", CapabilityMatrix::CURRENT).is_err());
+    // S08：`CapabilityMatrix::CURRENT` 已支持 `font` 系统字体简写并拒绝非法系统字体组合。
+    assert!(CompiledSheet::parse_css(".box { font: menu; }", CapabilityMatrix::CURRENT).is_ok());
+    assert!(
+        CompiledSheet::parse_css(".box { font: bold menu; }", CapabilityMatrix::CURRENT).is_err()
+    );
 
     // Chrome 158 `font-family` CSSOM 引号规范化矩阵。
     let env_unrestricted = Environment::full_cascade();

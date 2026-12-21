@@ -128,8 +128,8 @@ pub(super) struct ElementLayout {
     pub(super) written_explicit: WrittenProperties,
     /// `image` 固有宽高比（供 S06 预布局动效重投影复用）。
     pub(super) intrinsic_aspect_ratio: Option<f32>,
-    /// 逻辑化物理对齐前的原始 `TextAlign`（供 S06 预布局动效重投影复用）。
-    pub(super) owner_logical_align: zenui_style::TextAlign,
+    /// 逻辑化物理对齐前的原始 `TextAlignVal`（供 S06 预布局动效重投影复用）。
+    pub(super) owner_logical_align: zenui_style::cascade::TextAlignVal,
 }
 
 /// 解析一个元素。
@@ -270,6 +270,7 @@ pub(super) fn element_layout(
     )?;
     // 逻辑文本对齐与方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
     let owner_logical_align = resolved.text.align;
+    resolved.text.direction = resolved.direction();
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
     resolved.mirrored &= resolved.direction().is_rtl();
     let (

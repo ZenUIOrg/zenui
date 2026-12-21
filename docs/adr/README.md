@@ -90,6 +90,7 @@
 | [0086](0086-css-compatibility-boundary-and-verification-profile.md) | 样式引擎 CSS 兼容性边界、参考验证档与收敛策略 | accepted | 2026-12-15 | - |
 | [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) | 统一 WGSL Render-Graph 滤镜与效果合成架构 | accepted | 2026-12-20 | supersedes [0077](0077-paint-groups-and-transform-aware-hit-testing.md) |
 | [0088](0088-unified-computed-value-motion-presence-and-target-layout.md) | 统一计算值动效引擎、渲染器托管 Presence 与缓存目标布局 | accepted | 2026-12-20 | - |
+| [0089](0089-unified-optimal-line-breaking-and-text-engine.md) | 统一最优断行引擎与 S08 文本排版扩展 | accepted | 2026-12-21 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

@@ -31,14 +31,13 @@ use zenui_style::cascade::{
     FlexDirectionVal, FlexWrapVal, GapVal, GridAutoFlowVal, GridLineNameList, GridLinePlacement,
     GridRepeatCount, GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, LengthPercentage,
     LengthPercentageOrAuto, ObjectFitVal, ObjectPositionVal, OverflowVal, OverflowWrapVal,
-    PositionVal, ScrollbarWidthVal, SizeValue, SpacingVal, StandardProperty, TextAlignVal,
-    TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, TransitionEasing,
-    TransitionPropertyMask, WordBreakVal, WrittenProperties, ZIndexVal,
+    PositionVal, ScrollbarWidthVal, SizeValue, SpacingVal, StandardProperty,
+    TextDecorationLineFlags, TextWrapModeVal, TransitionEasing, TransitionPropertyMask,
+    WordBreakVal, WrittenProperties, ZIndexVal,
 };
 use zenui_style::{
     BorderStyle, Color, Cursor, Direction, ImageAlignX, ImageAlignY, LoopAnimation, ObjectFit,
-    Overflow, OverflowWrap, Property, TextAlign, TextDecoration, TextOverflow, TextWrapMode,
-    WordBreak,
+    Overflow, OverflowWrap, Property, TextDecoration, TextWrapMode, WordBreak,
 };
 
 use super::cascade_bridge_conv::append_legacy_transform_ops;
@@ -433,10 +432,7 @@ pub(super) fn project_legacy_winners_into_computed(
         });
     }
     if legacy_won(P::TextOverflow, &[Property::TextOverflow]) {
-        let ov = match leg_resolved.text.text_overflow {
-            TextOverflow::Clip => TextOverflowVal::Clip,
-            TextOverflow::Ellipsis => TextOverflowVal::Ellipsis,
-        };
+        let ov = leg_resolved.text.text_overflow;
         targets.write_b(|t| {
             t.text.text_overflow = ov;
             t.clear_legacy_projected_slot(P::TextOverflow);
@@ -1239,13 +1235,7 @@ pub(super) fn project_legacy_winners_into_computed(
         });
     }
     if legacy_won(P::TextAlign, &[Property::TextAlign]) {
-        let ta = match leg_resolved.text.align {
-            TextAlign::Start => TextAlignVal::Start,
-            TextAlign::End => TextAlignVal::End,
-            TextAlign::Left => TextAlignVal::Left,
-            TextAlign::Right => TextAlignVal::Right,
-            TextAlign::Center => TextAlignVal::Center,
-        };
+        let ta = leg_resolved.text.align;
         targets.write_c(|t| {
             t.text.text_align = ta;
             t.clear_legacy_projected_slot(P::TextAlign);

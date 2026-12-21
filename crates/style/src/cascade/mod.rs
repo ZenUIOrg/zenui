@@ -35,6 +35,7 @@ mod capability_resolve;
 mod capability_s03;
 mod capability_s04;
 mod capability_s05;
+mod capability_s08;
 mod capability_values;
 mod capability_values_sizing;
 mod clip_path_ir;
@@ -92,12 +93,14 @@ mod shorthand;
 mod shorthand_bg_font;
 mod shorthand_expand;
 mod shorthand_grid_flex;
+mod text_types;
 pub mod types;
 pub mod value;
 mod value_encode;
 mod value_helpers;
 mod written;
 
+pub use animate::AnimateInput;
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundImageLayer,
@@ -145,6 +148,12 @@ pub use sheet::{
     MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty, Sheet, SheetBuilder,
     SheetInternError, SheetParseError, SheetRef, StaticLoweredKeyframeStop, StaticLoweredKeyframes,
     StaticLoweredProperty, StaticLoweredRule, StyleLayers,
+};
+pub use text_types::{
+    FontFeatureSettingsId, FontVariationSettingsId, MAX_INTERNED_FONT_SETTINGS,
+    MAX_INTERNED_FONT_SETTINGS_ENTRIES, MAX_INTERNED_TEXT_OVERFLOW_BYTES,
+    MAX_INTERNED_TEXT_OVERFLOW_STRINGS, OpenTypeFeature, OpenTypeVariation, TextIndentFlags,
+    TextOverflowStringId,
 };
 pub use types::{
     APP_UNITS_PER_PX, BorderRadii, BoxEdges, CascadeDirection, CascadeMediaType,
@@ -1387,36 +1396,6 @@ impl Resolve {
             environment,
             true,
         )
-    }
-}
-
-/// animate 阶段的输入：相邻两个计算样式与时钟读数。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnimateInput<'a> {
-    from: &'a ComputedStyle,
-    to: &'a ComputedStyle,
-    clock: Clock,
-}
-
-impl<'a> AnimateInput<'a> {
-    /// 一次 animate 的全部输入。
-    pub const fn new(from: &'a ComputedStyle, to: &'a ComputedStyle, clock: Clock) -> Self {
-        Self { from, to, clock }
-    }
-
-    /// 过渡起点。
-    pub const fn from(&self) -> &'a ComputedStyle {
-        self.from
-    }
-
-    /// 过渡终点。
-    pub const fn to(&self) -> &'a ComputedStyle {
-        self.to
-    }
-
-    /// 时钟读数。
-    pub const fn clock(&self) -> Clock {
-        self.clock
     }
 }
 

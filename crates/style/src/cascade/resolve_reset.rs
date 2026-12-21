@@ -343,7 +343,10 @@ pub(crate) fn reset_property_to_initial(
         P::LetterSpacing => style.text.letter_spacing = init.text.letter_spacing,
         P::WordSpacing => style.text.word_spacing = init.text.word_spacing,
         P::TextAlign => style.text.text_align = init.text.text_align,
-        P::TextIndent => style.text.text_indent = init.text.text_indent,
+        P::TextIndent => {
+            style.text.text_indent = init.text.text_indent;
+            style.text.text_indent_flags = init.text.text_indent_flags;
+        }
         P::TextTransform => style.text.text_transform = init.text.text_transform,
         P::TextOverflow => style.text.text_overflow = init.text.text_overflow,
         P::TextDecorationLine => style.text.text_decoration_line = init.text.text_decoration_line,
@@ -615,8 +618,8 @@ pub(crate) fn reset_property_to_initial(
         P::ScrollbarWidth => style.props.scrollbar_width = init.props.scrollbar_width,
         P::ContainerType => style.props.container_type = init.props.container_type,
         P::ContainerName => style.props.container_name = None,
-        P::FontFeatureSettings => style.props.font_feature_settings = None,
-        P::FontVariationSettings => style.props.font_variation_settings = None,
+        P::FontFeatureSettings => style.text.font_features = init.text.font_features,
+        P::FontVariationSettings => style.text.font_variations = init.text.font_variations,
 
         // --- 尚未在 ComputedStyle 开独立强类型槽位的合法长手、简写与逻辑属性 ---
         P::All
@@ -1329,12 +1332,15 @@ fn apply_inherited_fields(
     style.text.font_stretch = inherited.font_stretch;
     style.text.font_variant_caps = inherited.font_variant_caps;
     style.text.font_variant_numeric = inherited.font_variant_numeric;
+    style.text.font_features = inherited.font_features;
+    style.text.font_variations = inherited.font_variations;
     style.text.line_height = inherited.line_height;
     style.set_line_height_exact(inherited.line_height_exact);
     style.text.letter_spacing = inherited.letter_spacing;
     style.text.word_spacing = inherited.word_spacing;
     style.text.text_align = inherited.text_align;
     style.text.text_indent = inherited.text_indent;
+    style.text.text_indent_flags = inherited.text_indent_flags;
     style.text.text_transform = inherited.text_transform;
     style.text.text_wrap_mode = inherited.text_wrap_mode;
     style.text.text_wrap_style = inherited.text_wrap_style;
@@ -1361,8 +1367,6 @@ fn apply_inherited_fields(
     style.props.list_style_type = inherited.list_style_type.clone();
     style.props.list_style_position = inherited.list_style_position;
     style.props.user_select = inherited.user_select;
-    style.props.font_feature_settings = inherited.font_feature_settings.clone();
-    style.props.font_variation_settings = inherited.font_variation_settings.clone();
 }
 
 /// 由父级继承状态构造级联初态样式（边框宽度从 CSS 初始值 `medium`(3px) 起步，

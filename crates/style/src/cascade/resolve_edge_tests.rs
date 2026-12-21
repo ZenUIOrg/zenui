@@ -609,12 +609,9 @@ fn exhaustive_initial_inherit_all_typed_props_formatting_and_forced_colors() {
         Some((ColorRgba::new(1, 2, 3, 255), ColorRgba::new(4, 5, 6, 255)))
     );
     assert_eq!(p_tr.style.props.scrollbar_width, ScrollbarWidthVal::Thin);
+    assert_eq!(p_tr.style.text.font_features.as_str(), Some("\"liga\" 0"));
     assert_eq!(
-        p_tr.style.props.font_feature_settings.as_deref(),
-        Some("\"liga\" 0")
-    );
-    assert_eq!(
-        p_tr.style.props.font_variation_settings.as_deref(),
+        p_tr.style.text.font_variations.as_str(),
         Some("\"wght\" 650")
     );
     assert_eq!(p_tr.style.props.cursor, CursorVal::ColResize);

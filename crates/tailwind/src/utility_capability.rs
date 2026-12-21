@@ -1267,6 +1267,52 @@ fn check_pe(matrix: CapabilityMatrix, pe_name: &str, label: &str) -> Result<(), 
     }
 }
 
+/// 判断单条遗留供应商前缀声明是否由 Tailwind 静态工具与标准受支持声明成对发射（单源规则，
+/// 供 `CURRENT` 能力校验与下沉剥离共用）：
+/// - `-webkit-hyphens: <none|manual|auto>` 成对伴随同块同 `!important` 的 `hyphens: <同值>`；
+/// - `-moz-osx-font-smoothing: grayscale|auto` 成对伴随同块同 `!important` 的
+///   `-webkit-font-smoothing: antialiased|auto`。
+///
+/// 独立出现的 `[-webkit-hyphens:...]` / `[-moz-osx-font-smoothing:...]` 仍由 `CURRENT` 诚实拒绝。
+pub(crate) fn is_paired_legacy_vendor_companion(
+    decoded_prop: &str,
+    raw_value: &str,
+    important: bool,
+    siblings: &[AstNode],
+) -> bool {
+    let val = trim_css_ascii_ws(raw_value);
+    let (partner_prop, partner_val) = if decoded_prop.eq_ignore_ascii_case("-webkit-hyphens") {
+        let lower = val.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "none" | "manual" | "auto") {
+            return false;
+        }
+        ("hyphens", lower)
+    } else if decoded_prop.eq_ignore_ascii_case("-moz-osx-font-smoothing") {
+        let mapped = match val.to_ascii_lowercase().as_str() {
+            "grayscale" => "antialiased",
+            "auto" => "auto",
+            _ => return false,
+        };
+        ("-webkit-font-smoothing", mapped.to_owned())
+    } else {
+        return false;
+    };
+    siblings.iter().any(|sib| {
+        let AstNode::Declaration {
+            property,
+            value: Some(sib_val),
+            important: sib_imp,
+        } = sib
+        else {
+            return false;
+        };
+        *sib_imp == important
+            && decode_single_property_ident(property)
+                .is_ok_and(|p| p.eq_ignore_ascii_case(partner_prop))
+            && trim_css_ascii_ws(sib_val).eq_ignore_ascii_case(&partner_val)
+    })
+}
+
 pub(crate) fn check_ast_nodes_capability(
     nodes: &[AstNode],
     matrix: CapabilityMatrix,
@@ -1279,7 +1325,9 @@ pub(crate) fn check_ast_nodes_capability(
     for node in nodes {
         match node {
             AstNode::Declaration {
-                property, value, ..
+                property,
+                value,
+                important,
             } => {
                 let Some(val) = value else {
                     return Err(unsupported(
@@ -1291,6 +1339,9 @@ pub(crate) fn check_ast_nodes_capability(
                 // 先按 CSS 词法解码单个属性标识符，防止十六进制转义或注释拼写变体绕过
                 // `--tw-*` 内部槽位门禁与条件 `container-type` 禁止，同时使合法转义标准属性按真实属性名校验。
                 let decoded_prop = decode_single_property_ident(property)?;
+                if is_paired_legacy_vendor_companion(&decoded_prop, val, *important, nodes) {
+                    continue;
+                }
                 if forbid_container_type
                     && (decoded_prop.eq_ignore_ascii_case("container-type")
                         || decoded_prop.eq_ignore_ascii_case("container"))

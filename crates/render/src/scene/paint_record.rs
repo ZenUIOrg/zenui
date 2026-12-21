@@ -67,6 +67,7 @@ pub(crate) fn empty_spatial_grid_arc() -> Arc<super::spatial_grid::SpatialGrid> 
 }
 
 use zenui_presentation::NodeId;
+use zenui_style::cascade::FontSmoothingVal;
 
 use crate::icon::IconElement;
 use crate::image::ImageElement;
@@ -122,10 +123,12 @@ pub struct TextRun {
     glyphs: Arc<[PositionedGlyph]>,
     skew_degrees: f32,
     underline_thickness: f32,
+    font_smoothing: FontSmoothingVal,
     color_format: crate::text::ColorGlyphFormat,
 }
 
 impl TextRun {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         font: parley::FontData,
         font_size: f32,
@@ -134,6 +137,7 @@ impl TextRun {
         glyphs: Vec<PositionedGlyph>,
         skew_degrees: f32,
         underline_thickness: f32,
+        font_smoothing: FontSmoothingVal,
     ) -> Self {
         let color_format = crate::text::classify_color_glyphs(&font);
         let skew_degrees = if !skew_degrees.is_finite() || skew_degrees.abs() < 1e-4 {
@@ -161,8 +165,14 @@ impl TextRun {
             glyphs: Arc::from(glyphs),
             skew_degrees,
             underline_thickness,
+            font_smoothing,
             color_format,
         }
+    }
+
+    /// 该 run 的 `-webkit-font-smoothing` 渲染提示。
+    pub const fn font_smoothing(&self) -> FontSmoothingVal {
+        self.font_smoothing
     }
 
     /// 字体合成倾斜角度（度，`0.0` 表示无合成倾斜，由 Parley `synthesis().skew()` 传入）。

@@ -15,20 +15,19 @@ use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
     AspectRatioVal, BlendModeVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
     ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
-    FontStyleVal, GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence,
-    MatchDepRecorder, ObjectFitVal, OverflowWrapVal, PositionVal, Resolve, ResolveError,
-    ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty, TextAlignVal,
-    TextDecorationLineFlags, TextOverflowVal, TextWrapModeVal, ThemeGeneration, Transform2dOp,
-    TransitionEasing, TransitionPropertyMask, WebkitBoxOrientVal, WordBreakVal, WrittenProperties,
-    ZIndexVal,
+    GridAutoFlowVal, GridLinePlacement, Inherited, LegacyCoexistence, MatchDepRecorder,
+    ObjectFitVal, PositionVal, Resolve, ResolveError, ResolveInput, ResolveOutput,
+    ScrollbarWidthVal, SpacingVal, StandardProperty, ThemeGeneration, Transform2dOp,
+    TransitionEasing, TransitionPropertyMask, WebkitBoxOrientVal, WrittenProperties, ZIndexVal,
 };
 use zenui_style::{
-    Color, ContainerType, Cursor, Direction, LetterSpacing, LoopAnimation, ObjectFit, OverflowWrap,
-    PaintTransform, Property, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
+    Color, ContainerType, Cursor, Direction, LoopAnimation, ObjectFit, PaintTransform, Property,
 };
 
 use crate::SceneError;
 use crate::layout::calc_tree::CalcArena;
+
+pub(super) use super::cascade_bridge_conv::overlay_typography;
 
 use super::cascade_bridge_conv::{
     align_content_to_taffy, align_items_to_taffy, align_self_to_taffy, align_x_from_lp,
@@ -405,7 +404,7 @@ pub(super) fn overlay_animated_computed_style(
 }
 
 /// 判定 `display: -webkit-box` 是否在 ADR-0074 共存裁决中胜出（避免败给旧 `ClassList` `display` 时越权覆写排布或清除 `line-clamp`）。
-fn webkit_box_active(out: &ResolveOutput, legacy_winners: LegacyWinners) -> bool {
+pub(super) fn webkit_box_active(out: &ResolveOutput, legacy_winners: LegacyWinners) -> bool {
     out.style.display_webkit_box
         && out.style.layout.display == DisplayVal::FlowRoot
         && should_apply(
@@ -417,7 +416,7 @@ fn webkit_box_active(out: &ResolveOutput, legacy_winners: LegacyWinners) -> bool
 }
 
 /// 判定 `-webkit-box` / `-webkit-box-orient` 是否允许覆盖旧 `ClassList` 上对应的冲突属性（`FlexDirection` 或 `LineClamp`）。
-fn webkit_box_overrides_legacy(
+pub(super) fn webkit_box_overrides_legacy(
     out: &ResolveOutput,
     legacy_winners: LegacyWinners,
     legacy_conflict: Property,
@@ -1081,202 +1080,6 @@ fn overlay_borders_and_paint(
         let pos = p.object_position_val;
         resolved.image_align_x = align_x_from_lp(pos.x);
         resolved.image_align_y = align_y_from_lp(pos.y);
-    }
-}
-
-pub(super) fn overlay_typography(
-    out: &ResolveOutput,
-    legacy_winners: LegacyWinners,
-    resolved: &mut ResolvedStyle,
-) {
-    let t = &out.style.text;
-    if should_apply(out, StandardProperty::FontFamily, legacy_winners, &[]) {
-        resolved.text.font_family = t.font_family;
-    }
-    // `Resolve` 已将 `env.text_scale` 应用于 `font_size`，此处直接使用，绝不二次缩放。
-    if should_apply(
-        out,
-        StandardProperty::FontSize,
-        legacy_winners,
-        &[Property::FontSize],
-    ) {
-        resolved.text.size = t.font_size.to_f32_px().max(0.0);
-    }
-    if should_apply(
-        out,
-        StandardProperty::FontWeight,
-        legacy_winners,
-        &[Property::FontWeight],
-    ) {
-        resolved.text.weight = t.font_weight;
-    }
-    if should_apply(out, StandardProperty::FontStyle, legacy_winners, &[]) {
-        resolved.text.font_style = t.font_style;
-        resolved.text.font_oblique_angle_cdeg = if t.font_style == FontStyleVal::Oblique {
-            out.style.font_oblique_angle_cdeg()
-        } else {
-            0
-        };
-    }
-    if should_apply(out, StandardProperty::FontStretch, legacy_winners, &[]) {
-        resolved.text.font_stretch = t.font_stretch;
-    }
-    if should_apply(
-        out,
-        StandardProperty::FontVariantNumeric,
-        legacy_winners,
-        &[],
-    ) {
-        resolved.text.font_variant_numeric = t.font_variant_numeric;
-    }
-    if should_apply(
-        out,
-        StandardProperty::WebkitLineClamp,
-        legacy_winners,
-        &[Property::LineClamp],
-    ) {
-        resolved.text.line_clamp = (t.line_clamp > 0).then_some(t.line_clamp);
-    }
-    if webkit_box_active(out, legacy_winners)
-        && webkit_box_overrides_legacy(out, legacy_winners, Property::LineClamp)
-        && matches!(
-            out.style.webkit_box_orient,
-            WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis
-        )
-    {
-        resolved.text.line_clamp = None;
-    }
-    if should_apply(
-        out,
-        StandardProperty::LineHeight,
-        legacy_winners,
-        &[Property::LineHeight],
-    ) {
-        resolved.text.line_height = match t.line_height {
-            ComputedLineHeight::Normal => 1.5,
-            ComputedLineHeight::Number(n) => n.to_f32().max(0.0),
-            ComputedLineHeight::Px(px) => {
-                if resolved.text.size > 0.0 {
-                    (px.to_f32_px() / resolved.text.size).max(0.0)
-                } else {
-                    0.0
-                }
-            }
-        };
-    }
-    if should_apply(
-        out,
-        StandardProperty::LetterSpacing,
-        legacy_winners,
-        &[Property::LetterSpacing],
-    ) {
-        resolved.text.letter_spacing = match t.letter_spacing {
-            SpacingVal::Normal => LetterSpacing::from_fixed(0),
-            SpacingVal::Px(px) => {
-                let em = px.to_f32_px() / resolved.text.size.max(1.0);
-                let fixed = (em * 64.0)
-                    .round()
-                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-                    as i16;
-                LetterSpacing::from_fixed(fixed)
-            }
-            SpacingVal::Percent(pct) => {
-                let fixed = (pct.to_f32_ratio() * 64.0)
-                    .round()
-                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-                    as i16;
-                LetterSpacing::from_fixed(fixed)
-            }
-            SpacingVal::Calc(lp) => {
-                let px = lp.resolve_px(resolved.text.size.max(1.0));
-                let em = px / resolved.text.size.max(1.0);
-                let fixed = (em * 64.0)
-                    .round()
-                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-                    as i16;
-                LetterSpacing::from_fixed(fixed)
-            }
-        };
-    }
-    if should_apply(
-        out,
-        StandardProperty::TextAlign,
-        legacy_winners,
-        &[Property::TextAlign],
-    ) {
-        resolved.text.align = match t.text_align {
-            TextAlignVal::Start | TextAlignVal::Justify => TextAlign::Start,
-            TextAlignVal::End => TextAlign::End,
-            TextAlignVal::Left => TextAlign::Left,
-            TextAlignVal::Right => TextAlign::Right,
-            TextAlignVal::Center => TextAlign::Center,
-        };
-    }
-    if should_apply(
-        out,
-        StandardProperty::TextDecorationLine,
-        legacy_winners,
-        &[Property::TextDecoration],
-    ) {
-        resolved.text.decoration = if t
-            .text_decoration_line
-            .contains(TextDecorationLineFlags::UNDERLINE)
-        {
-            TextDecoration::Underline
-        } else if t
-            .text_decoration_line
-            .contains(TextDecorationLineFlags::LINE_THROUGH)
-        {
-            TextDecoration::LineThrough
-        } else {
-            TextDecoration::None
-        };
-    }
-    if should_apply(
-        out,
-        StandardProperty::TextOverflow,
-        legacy_winners,
-        &[Property::TextOverflow],
-    ) {
-        resolved.text.text_overflow = match t.text_overflow {
-            TextOverflowVal::Clip => TextOverflow::Clip,
-            TextOverflowVal::Ellipsis => TextOverflow::Ellipsis,
-        };
-    }
-    if should_apply(
-        out,
-        StandardProperty::TextWrapMode,
-        legacy_winners,
-        &[Property::TextWrap],
-    ) {
-        resolved.text.text_wrap = match t.text_wrap_mode {
-            TextWrapModeVal::Wrap => TextWrapMode::Wrap,
-            TextWrapModeVal::Nowrap => TextWrapMode::NoWrap,
-        };
-    }
-    if should_apply(
-        out,
-        StandardProperty::WordBreak,
-        legacy_winners,
-        &[Property::WordBreak],
-    ) {
-        resolved.text.word_break = match t.word_break {
-            WordBreakVal::Normal | WordBreakVal::AutoPhrase => WordBreak::Normal,
-            WordBreakVal::BreakAll => WordBreak::BreakAll,
-            WordBreakVal::KeepAll => WordBreak::KeepAll,
-        };
-    }
-    if should_apply(
-        out,
-        StandardProperty::OverflowWrap,
-        legacy_winners,
-        &[Property::OverflowWrap],
-    ) {
-        resolved.text.overflow_wrap = match t.overflow_wrap {
-            OverflowWrapVal::Normal => OverflowWrap::Normal,
-            OverflowWrapVal::BreakWord => OverflowWrap::BreakWord,
-            OverflowWrapVal::Anywhere => OverflowWrap::Anywhere,
-        };
     }
 }
 

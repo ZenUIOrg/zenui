@@ -10,7 +10,9 @@ use super::calc_eval::{
     format_css_number, format_css_px,
 };
 use super::color_eval::{ColorEvalCtx, eval_css_color};
-use super::computed::{BoxShadowLayer, FilterOp, TextShadowLayer};
+use super::computed::{
+    BoxShadowLayer, FilterOp, OpenTypeFeature, OpenTypeVariation, TextIndentFlags, TextShadowLayer,
+};
 use super::resolve_apply_eval::{eval_integer, eval_lp};
 use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_current_color_compound::{
@@ -561,9 +563,9 @@ pub(crate) fn is_opentype_tag(s: &str) -> bool {
 pub(crate) fn eval_font_feature_settings(
     value: &CssValue,
     calc_ctx: &CalcContext,
-) -> Option<Option<Arc<str>>> {
+) -> Option<(Option<Arc<str>>, Vec<OpenTypeFeature>)> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
-        return Some(None);
+        return Some((None, Vec::new()));
     }
     let entries = match value {
         CssValue::List {
@@ -576,7 +578,7 @@ pub(crate) fn eval_font_feature_settings(
         return None;
     }
     // CSS Fonts 4：重复 OpenType 特性标签以最后一次声明为准，计算值按标签 ASCII 码点升序序列化。
-    let mut rendered: BTreeMap<&str, String> = BTreeMap::new();
+    let mut rendered: BTreeMap<&str, (String, u32)> = BTreeMap::new();
     for entry in entries {
         let parts = match entry {
             CssValue::List {
@@ -592,39 +594,50 @@ pub(crate) fn eval_font_feature_settings(
             return None;
         }
         let quoted = escape_css_string_literal(tag);
-        let formatted = match parts.len() {
-            1 => quoted,
+        let (formatted, feat_val) = match parts.len() {
+            1 => (quoted, 1_u32),
             2 => match &parts[1] {
-                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => quoted,
-                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => format!("{quoted} 0"),
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("on") => (quoted, 1_u32),
+                CssValue::Ident(kw) if kw.eq_ignore_ascii_case("off") => {
+                    (format!("{quoted} 0"), 0_u32)
+                }
                 other => {
                     let is_calc = matches!(other, CssValue::Calc(_));
                     let n = eval_integer(other, calc_ctx)?;
                     if !is_calc && n < 0 {
                         return None;
                     }
-                    let n = n.max(0);
+                    let n = n.max(0) as u32;
                     if n == 1 {
-                        quoted
+                        (quoted, 1)
                     } else {
-                        format!("{quoted} {n}")
+                        (format!("{quoted} {n}"), n)
                     }
                 }
             },
             _ => return None,
         };
-        rendered.insert(tag.as_str(), formatted);
+        rendered.insert(tag.as_str(), (formatted, feat_val));
     }
-    let joined: Vec<String> = rendered.into_values().collect();
-    Some(Some(Arc::from(joined.join(", ").as_str())))
+    let mut joined = Vec::with_capacity(rendered.len());
+    let mut typed = Vec::with_capacity(rendered.len());
+    for (tag, (formatted, feat_val)) in rendered {
+        let b = tag.as_bytes();
+        typed.push(OpenTypeFeature {
+            tag: [b[0], b[1], b[2], b[3]],
+            value: feat_val,
+        });
+        joined.push(formatted);
+    }
+    Some((Some(Arc::from(joined.join(", ").as_str())), typed))
 }
 
 pub(crate) fn eval_font_variation_settings(
     value: &CssValue,
     calc_ctx: &CalcContext,
-) -> Option<Option<Arc<str>>> {
+) -> Option<(Option<Arc<str>>, Vec<OpenTypeVariation>)> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
-        return Some(None);
+        return Some((None, Vec::new()));
     }
     let entries = match value {
         CssValue::List {
@@ -637,7 +650,7 @@ pub(crate) fn eval_font_variation_settings(
         return None;
     }
     // CSS Fonts 4：重复变体轴标签以最后一次声明为准，计算值按标签 ASCII 码点升序序列化。
-    let mut rendered: BTreeMap<&str, String> = BTreeMap::new();
+    let mut rendered: BTreeMap<&str, (String, f32)> = BTreeMap::new();
     for entry in entries {
         let CssValue::List {
             separator: ListSeparator::Space,
@@ -659,24 +672,38 @@ pub(crate) fn eval_font_variation_settings(
         if !num.is_finite() && !matches!(items[1], CssValue::Calc(_)) {
             return None;
         }
+        let f32_val = if num.is_nan() {
+            0.0_f32
+        } else {
+            num.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+        };
         rendered.insert(
             tag.as_str(),
-            format!(
-                "{} {}",
-                escape_css_string_literal(tag),
-                format_css_number(num)
+            (
+                format!(
+                    "{} {}",
+                    escape_css_string_literal(tag),
+                    format_css_number(num)
+                ),
+                f32_val,
             ),
         );
     }
-    let joined: Vec<String> = rendered.into_values().collect();
-    Some(Some(Arc::from(joined.join(", ").as_str())))
+    let mut joined = Vec::with_capacity(rendered.len());
+    let mut typed = Vec::with_capacity(rendered.len());
+    for (tag, (formatted, f32_val)) in rendered {
+        let b = tag.as_bytes();
+        typed.push(OpenTypeVariation::new([b[0], b[1], b[2], b[3]], f32_val));
+        joined.push(formatted);
+    }
+    Some((Some(Arc::from(joined.join(", ").as_str())), typed))
 }
 
 /// 求值并按 Chrome 规范顺序序列化 `text-indent`：`<length-percentage> [hanging] [each-line]`。
 pub(crate) fn eval_text_indent(
     value: &CssValue,
     calc_ctx: &CalcContext,
-) -> Option<(LengthPercentage, String)> {
+) -> Option<(LengthPercentage, TextIndentFlags, String)> {
     let items = match value {
         CssValue::List {
             separator: ListSeparator::Space,
@@ -720,7 +747,7 @@ pub(crate) fn eval_text_indent(
     if each_line {
         txt.push_str(" each-line");
     }
-    Some((lp, txt))
+    Some((lp, TextIndentFlags::from_flags(hanging, each_line), txt))
 }
 
 /// 求值并规范序列化 `touch-action`（轴序 `x -> y -> pinch-zoom`，`pan-x pan-y pinch-zoom` 归约为 `manipulation`）。

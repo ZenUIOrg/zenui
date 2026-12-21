@@ -10,8 +10,10 @@ use taffy::prelude::{
 use taffy::style::LengthPercentageAuto;
 use zenui_presentation::{NodeId, SnapshotAttr};
 use zenui_style::cascade::{
-    BlendModeVal, FontFamilyId, IsolationVal, LegacyCoexistence, LengthPercentage,
-    PointerEventsVal, TransitionEasing, UserSelectVal, VisibilityVal,
+    BlendModeVal, FontFamilyId, FontSmoothingVal, FontVariantCapsVal, HyphensVal, IsolationVal,
+    LegacyCoexistence, LengthPercentage, PointerEventsVal, TextAlignVal, TextOverflowVal,
+    TextTransformVal, TextWrapStyleVal, TransitionEasing, UserSelectVal, VisibilityVal,
+    WhiteSpaceCollapseVal,
 };
 use zenui_style::theme::Theme;
 use zenui_style::token::{RadiusValue, TokenId, TokenValue};
@@ -511,8 +513,20 @@ impl ResolvedStyle {
     /// 文本行在文本盒内的水平对齐，已按环境方向解析为物理边。
     ///
     /// 声明 `text-start`/`text-end` 的元素在 LTR 中报告 `Left`/`Right`，在 RTL
-    /// 中报告 `Right`/`Left`；显式 `text-left`/`text-right` 不随方向改变。
+    /// 中报告 `Right`/`Left`；显式 `text-left`/`text-right` 不随方向改变；
+    /// `text-align: justify` 在该兼容视图下报告 `Start`（完整值见 [`Self::text_align_val`]）。
     pub const fn text_align(self) -> TextAlign {
+        match self.text.align {
+            TextAlignVal::Start | TextAlignVal::Justify => TextAlign::Start,
+            TextAlignVal::End => TextAlign::End,
+            TextAlignVal::Left => TextAlign::Left,
+            TextAlignVal::Right => TextAlign::Right,
+            TextAlignVal::Center => TextAlign::Center,
+        }
+    }
+
+    /// 完整级联文本对齐值（含 `Justify`；逻辑边已按方向解析为物理边）。
+    pub const fn text_align_val(self) -> TextAlignVal {
         self.text.align
     }
 
@@ -526,9 +540,47 @@ impl ResolvedStyle {
         self.text.letter_spacing.resolve(self.text.size)
     }
 
-    /// 单行溢出的收尾方式。
+    /// 单行溢出的收尾方式（自定义截断串在该兼容视图下报告 `Ellipsis`，完整值见 [`Self::text_overflow_val`]）。
     pub const fn text_overflow(self) -> TextOverflow {
+        match self.text.text_overflow {
+            TextOverflowVal::Clip => TextOverflow::Clip,
+            TextOverflowVal::Ellipsis | TextOverflowVal::Custom(_) => TextOverflow::Ellipsis,
+        }
+    }
+
+    /// 完整级联文本溢出策略（含自定义截断串）。
+    pub const fn text_overflow_val(self) -> TextOverflowVal {
         self.text.text_overflow
+    }
+
+    /// 排版断行策略（`auto` / `balance` / `pretty` / `stable`）。
+    pub const fn text_wrap_style(self) -> TextWrapStyleVal {
+        self.text.text_wrap_style
+    }
+
+    /// 空白折叠策略。
+    pub const fn white_space_collapse(self) -> WhiteSpaceCollapseVal {
+        self.text.white_space_collapse
+    }
+
+    /// 文本大小写与全角/假名变换策略。
+    pub const fn text_transform(self) -> TextTransformVal {
+        self.text.text_transform
+    }
+
+    /// 连字符断词策略。
+    pub const fn hyphens(self) -> HyphensVal {
+        self.text.hyphens
+    }
+
+    /// 小型大写/标题大写字体变体。
+    pub const fn font_variant_caps(self) -> FontVariantCapsVal {
+        self.text.font_variant_caps
+    }
+
+    /// `-webkit-font-smoothing` 渲染微调/抗锯齿提示。
+    pub const fn font_smoothing(self) -> FontSmoothingVal {
+        self.text.font_smoothing
     }
 
     /// 声明的最大行数；`None` 表示没有行数限制。
@@ -1248,13 +1300,22 @@ fn apply_declaration(
             resolved.text.line_height = line_multiplier(line);
         }
         (Property::TextAlign, StyleValue::TextAlign(align)) => {
-            resolved.text.align = align;
+            resolved.text.align = match align {
+                TextAlign::Start => TextAlignVal::Start,
+                TextAlign::End => TextAlignVal::End,
+                TextAlign::Left => TextAlignVal::Left,
+                TextAlign::Right => TextAlignVal::Right,
+                TextAlign::Center => TextAlignVal::Center,
+            };
         }
         (Property::TextDecoration, StyleValue::TextDecoration(decoration)) => {
             resolved.text.decoration = decoration;
         }
         (Property::TextOverflow, StyleValue::TextOverflow(overflow)) => {
-            resolved.text.text_overflow = overflow;
+            resolved.text.text_overflow = match overflow {
+                TextOverflow::Clip => TextOverflowVal::Clip,
+                TextOverflow::Ellipsis => TextOverflowVal::Ellipsis,
+            };
         }
         (Property::LineClamp, StyleValue::LineClamp(lines)) => {
             // 0 只可能来自手工构造的声明；按一行处理，避免退化成“无限制”。

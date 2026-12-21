@@ -20,7 +20,10 @@ use zenui_style::cascade::{
 use crate::lower::{LowerError, MAX_LOWER_AST_DEPTH};
 use crate::lower_conflicts::NormalizedConflictRule;
 use crate::order::AstNode;
-use crate::utility_capability::{check_extracted_at_rule_prelude, decode_single_property_ident};
+use crate::utility_capability::{
+    check_extracted_at_rule_prelude, decode_single_property_ident,
+    is_paired_legacy_vendor_companion,
+};
 use crate::utility_capability_slots::has_unbalanced_or_top_level_semi;
 
 /// 待提交到 [`SheetBuilder`] 的提升 `@property` 或 `@keyframes` 记录。
@@ -950,6 +953,13 @@ pub(crate) fn convert_ast_nodes(
                     && val == "var(--tw-content)"
                 {
                     *strip_injected_content = false;
+                    continue;
+                }
+                if strict_keyframes
+                    && decode_single_property_ident(property).is_ok_and(|decoded| {
+                        is_paired_legacy_vendor_companion(&decoded, val, *important, nodes)
+                    })
+                {
                     continue;
                 }
                 out.push(LowerNode::Decl {

@@ -39,7 +39,7 @@ use vello_gpu::kurbo::{
 use vello_gpu::peniko::{Fill, ImageBrush, ImageQuality, ImageSampler};
 use vello_gpu::{ImageSource, TextureId, TextureRegion};
 
-use zenui_style::cascade::{ImageRenderingVal, TextDecorationStyleVal};
+use zenui_style::cascade::{FontSmoothingVal, ImageRenderingVal, TextDecorationStyleVal};
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::icon::{IconCommand, IconElement};
@@ -1370,13 +1370,22 @@ fn fill_glyphs<Glyphs>(
 where
     Glyphs: Iterator<Item = glifo::Glyph> + Clone,
 {
+    let (hint, aliased) = match run.font_smoothing() {
+        FontSmoothingVal::Auto => (true, false),
+        FontSmoothingVal::Antialiased => (false, false),
+        FontSmoothingVal::None => (false, true),
+    };
+    if aliased {
+        target.set_aliasing_threshold(Some(128));
+    }
     let builder = target
         .glyph_run(resources, run.font())
         .font_size(run.font_size())
         .normalized_coords(run.normalized_coords())
+        .hint(hint)
         .atlas_cache(atlas_cache);
     let raw_skew = run.skew_degrees();
-    if raw_skew.is_finite() && raw_skew != 0.0 {
+    let result = if raw_skew.is_finite() && raw_skew != 0.0 {
         let clamped = raw_skew.clamp(-MAX_SYNTHETIC_OBLIQUE_DEG, MAX_SYNTHETIC_OBLIQUE_DEG);
         let tan = f64::from(clamped).to_radians().tan();
         if tan.is_finite() {
@@ -1388,7 +1397,11 @@ where
         }
     } else {
         builder.fill_glyphs(glyphs)
+    };
+    if aliased {
+        target.set_aliasing_threshold(None);
     }
+    result
 }
 
 fn paint_glyph_fallback(

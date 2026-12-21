@@ -21,7 +21,9 @@ pub use super::computed_bg::{
 };
 pub use super::computed_enums::*;
 pub use super::computed_extras::Effects;
-pub(crate) use super::computed_extras::{CssomExtras, ParentSlotMeta, PropagationState};
+pub(crate) use super::computed_extras::{
+    CssomExtras, InitialCurrentColorMask, LegacyJustifyItems, ParentSlotMeta, PropagationState,
+};
 pub use super::computed_typed::{
     BuiltinAnimationVal, ContentVal, GridLineNameList, GridLineNames, GridLinePlacement,
     GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry,
@@ -187,6 +189,10 @@ pub struct TextStyle {
     pub font_variant_caps: FontVariantCapsVal,
     /// `font-variant-numeric`
     pub font_variant_numeric: FontVariantNumericFlags,
+    /// `font-feature-settings`（结构化驻留句柄，`NORMAL` 表示 `normal`）
+    pub font_features: FontFeatureSettingsId,
+    /// `font-variation-settings`（结构化驻留句柄，`NORMAL` 表示 `normal`）
+    pub font_variations: FontVariationSettingsId,
     /// `line-height`
     pub line_height: ComputedLineHeight,
     /// `letter-spacing`
@@ -197,6 +203,8 @@ pub struct TextStyle {
     pub text_align: TextAlignVal,
     /// `text-indent`
     pub text_indent: LengthPercentage,
+    /// `text-indent` 修饰关键字标志（`hanging` / `each-line`）
+    pub text_indent_flags: TextIndentFlags,
     /// `text-transform`
     pub text_transform: TextTransformVal,
     /// `text-overflow`
@@ -242,11 +250,14 @@ impl Default for TextStyle {
             font_stretch: FixedPercent::HUNDRED,
             font_variant_caps: FontVariantCapsVal::Normal,
             font_variant_numeric: FontVariantNumericFlags::NORMAL,
+            font_features: FontFeatureSettingsId::NORMAL,
+            font_variations: FontVariationSettingsId::NORMAL,
             line_height: ComputedLineHeight::Normal,
             letter_spacing: SpacingVal::Normal,
             word_spacing: SpacingVal::Normal,
             text_align: TextAlignVal::Start,
             text_indent: LengthPercentage::Px(FixedPx::ZERO),
+            text_indent_flags: TextIndentFlags::NONE,
             text_transform: TextTransformVal::None,
             text_overflow: TextOverflowVal::Clip,
             text_decoration_line: TextDecorationLineFlags::NONE,
@@ -473,10 +484,6 @@ pub struct NodeProps {
     pub container_type: ContainerTypeVal,
     /// `container-name`
     pub container_name: Option<Arc<str>>,
-    /// `font-feature-settings`（继承）
-    pub font_feature_settings: Option<Arc<str>>,
-    /// `font-variation-settings`（继承）
-    pub font_variation_settings: Option<Arc<str>>,
 }
 
 impl Default for NodeProps {
@@ -503,8 +510,6 @@ impl Default for NodeProps {
             scrollbar_width: ScrollbarWidthVal::Auto,
             container_type: ContainerTypeVal::Normal,
             container_name: None,
-            font_feature_settings: None,
-            font_variation_settings: None,
         }
     }
 }
@@ -540,75 +545,6 @@ pub struct ComputedStyle {
     pub(crate) written_inherited: PropagationCarrier<CompactInheritedWritten>,
     /// 仅供 `Inherited::from_parent` 沿树传播的容器/宿主/祖先元数据装箱块（不参与本元素 `Eq`）。
     pub(crate) propagation: PropagationCarrier<Option<Box<PropagationState>>>,
-}
-
-/// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum LegacyJustifyItems {
-    Left,
-    Center,
-    Right,
-}
-
-impl LegacyJustifyItems {
-    pub(crate) const fn to_align_val(self) -> AlignVal {
-        match self {
-            Self::Left => AlignVal::Left,
-            Self::Center => AlignVal::Center,
-            Self::Right => AlignVal::Right,
-        }
-    }
-
-    pub(crate) const fn as_css_str(self) -> &'static str {
-        match self {
-            Self::Left => "legacy left",
-            Self::Center => "legacy center",
-            Self::Right => "legacy right",
-        }
-    }
-}
-
-/// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct InitialCurrentColorMask(u8);
-
-impl Default for InitialCurrentColorMask {
-    fn default() -> Self {
-        Self(0b0011_1111)
-    }
-}
-
-impl InitialCurrentColorMask {
-    const fn bit(prop: StandardProperty) -> Option<u8> {
-        match prop {
-            StandardProperty::BorderTopColor => Some(1 << 0),
-            StandardProperty::BorderRightColor => Some(1 << 1),
-            StandardProperty::BorderBottomColor => Some(1 << 2),
-            StandardProperty::BorderLeftColor => Some(1 << 3),
-            StandardProperty::OutlineColor => Some(1 << 4),
-            StandardProperty::TextDecorationColor => Some(1 << 5),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn contains(self, prop: StandardProperty) -> bool {
-        match Self::bit(prop) {
-            Some(b) => (self.0 & b) != 0,
-            None => false,
-        }
-    }
-
-    pub(crate) fn insert(&mut self, prop: StandardProperty) {
-        if let Some(b) = Self::bit(prop) {
-            self.0 |= b;
-        }
-    }
-
-    pub(crate) fn remove(&mut self, prop: StandardProperty) {
-        if let Some(b) = Self::bit(prop) {
-            self.0 &= !b;
-        }
-    }
 }
 
 /// `forced-colors: active` 覆盖作者 `color` 前保留的无损未强制计算色快照。
@@ -897,10 +833,10 @@ pub struct Inherited {
     pub font_variant_caps: FontVariantCapsVal,
     /// `font-variant-numeric`
     pub font_variant_numeric: FontVariantNumericFlags,
-    /// `font-feature-settings`
-    pub font_feature_settings: Option<Arc<str>>,
-    /// `font-variation-settings`
-    pub font_variation_settings: Option<Arc<str>>,
+    /// `font-feature-settings`（结构化驻留句柄）
+    pub font_features: FontFeatureSettingsId,
+    /// `font-variation-settings`（结构化驻留句柄）
+    pub font_variations: FontVariationSettingsId,
     /// `line-height`
     pub line_height: ComputedLineHeight,
     /// `letter-spacing`
@@ -911,6 +847,8 @@ pub struct Inherited {
     pub text_align: TextAlignVal,
     /// `text-indent`
     pub text_indent: LengthPercentage,
+    /// `text-indent` 修饰关键字标志（`hanging` / `each-line`）
+    pub text_indent_flags: TextIndentFlags,
     /// `text-transform`
     pub text_transform: TextTransformVal,
     /// `text-shadow`
@@ -1068,13 +1006,14 @@ impl Inherited {
             font_stretch: text.font_stretch,
             font_variant_caps: text.font_variant_caps,
             font_variant_numeric: text.font_variant_numeric,
-            font_feature_settings: props.font_feature_settings,
-            font_variation_settings: props.font_variation_settings,
+            font_features: text.font_features,
+            font_variations: text.font_variations,
             line_height: text.line_height,
             letter_spacing: text.letter_spacing,
             word_spacing: text.word_spacing,
             text_align: text.text_align,
             text_indent: text.text_indent,
+            text_indent_flags: text.text_indent_flags,
             text_transform: text.text_transform,
             text_shadow: paint.text_shadow,
             text_wrap_mode: text.text_wrap_mode,
@@ -1363,13 +1302,14 @@ impl Inherited {
             font_stretch: parent.text.font_stretch,
             font_variant_caps: parent.text.font_variant_caps,
             font_variant_numeric: parent.text.font_variant_numeric,
-            font_feature_settings: parent.props.font_feature_settings.clone(),
-            font_variation_settings: parent.props.font_variation_settings.clone(),
+            font_features: parent.text.font_features,
+            font_variations: parent.text.font_variations,
             line_height: parent.text.line_height,
             letter_spacing: parent.text.letter_spacing,
             word_spacing: parent.text.word_spacing,
             text_align: parent.text.text_align,
             text_indent: parent.text.text_indent,
+            text_indent_flags: parent.text.text_indent_flags,
             text_transform: parent.text.text_transform,
             text_shadow: parent.paint.text_shadow.clone(),
             text_wrap_mode: parent.text.text_wrap_mode,

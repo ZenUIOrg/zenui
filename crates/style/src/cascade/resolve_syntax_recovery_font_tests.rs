@@ -340,13 +340,18 @@ fn font_shorthand_small_caps_and_font_variant_caps_cascade() {
         assert_eq!(tr.computed_value("font-variant-caps"), want_str);
     }
 
-    // `CapabilityMatrix::CURRENT` 将 `font-variant-caps` 诚实延后至 S08。
-    let err = CapabilityMatrix::CURRENT
-        .check_declaration_css("font-variant-caps", "small-caps")
-        .unwrap_err();
+    // S08：`CapabilityMatrix::CURRENT` 已放行 `font-variant-caps` 全部 7 个合法关键字并拒绝非法值。
+    assert!(
+        CapabilityMatrix::CURRENT
+            .check_declaration_css("font-variant-caps", "small-caps")
+            .is_ok()
+    );
     assert!(matches!(
-        err.status,
-        CapabilityStatus::Deferred { step: "S08", .. }
+        CapabilityMatrix::CURRENT
+            .check_declaration_css("font-variant-caps", "bogus-caps")
+            .unwrap_err()
+            .status,
+        CapabilityStatus::Unsupported { .. }
     ));
 }
 

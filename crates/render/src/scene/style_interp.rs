@@ -9,13 +9,11 @@ use taffy::style::{
 };
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    FixedFactor, FontStyleVal, LengthPercentageOrAuto, TextDecorationLineFlags,
+    FixedFactor, FontStyleVal, LengthPercentageOrAuto, TextAlignVal, TextDecorationLineFlags,
     TextDecorationThicknessVal, TransitionEasing, TransitionPropertyMask,
 };
 use zenui_style::token::{CubicBezier, LineHeight};
-use zenui_style::{
-    Direction, GridSpan, GridTemplate, GridTrack, Property, TextAlign, TextDecoration,
-};
+use zenui_style::{Direction, GridSpan, GridTemplate, GridTrack, Property, TextDecoration};
 
 use crate::icon::IconElement;
 use crate::layout::geometry::{Point, Rect};
@@ -309,14 +307,16 @@ pub(super) const fn taffy_direction(direction: Direction) -> TaffyDirection {
     }
 }
 
-/// 逻辑文本对齐到物理边；显式 left/right 不随方向翻转。
-pub(super) const fn physical_text_align(align: TextAlign, direction: Direction) -> TextAlign {
+/// 逻辑文本对齐到物理边；显式 left/right/center/justify 不随方向翻转。
+pub(super) const fn physical_text_align(align: TextAlignVal, direction: Direction) -> TextAlignVal {
     match align {
-        TextAlign::Start if direction.is_rtl() => TextAlign::Right,
-        TextAlign::Start => TextAlign::Left,
-        TextAlign::End if direction.is_rtl() => TextAlign::Left,
-        TextAlign::End => TextAlign::Right,
-        TextAlign::Left | TextAlign::Center | TextAlign::Right => align,
+        TextAlignVal::Start if direction.is_rtl() => TextAlignVal::Right,
+        TextAlignVal::Start => TextAlignVal::Left,
+        TextAlignVal::End if direction.is_rtl() => TextAlignVal::Left,
+        TextAlignVal::End => TextAlignVal::Right,
+        TextAlignVal::Left | TextAlignVal::Center | TextAlignVal::Right | TextAlignVal::Justify => {
+            align
+        }
     }
 }
 
@@ -357,6 +357,7 @@ pub(super) fn translated_runs(runs: &[TextRun], translation: Point) -> Vec<TextR
                     .collect(),
                 run.skew_degrees(),
                 run.underline_thickness(),
+                run.font_smoothing(),
             )
         })
         .collect()
@@ -381,8 +382,19 @@ pub(super) fn expand_for_text_overflow_effects(
         right = right.max(r.right());
         bottom = bottom.max(r.bottom());
     };
+    let indent_pad_x = (-style.resolved_indent_px(rect.width)).max(0.0);
+    let dec_rect = if indent_pad_x > 0.0 {
+        Rect::new(
+            rect.x - indent_pad_x,
+            rect.y,
+            rect.width + indent_pad_x * 2.0,
+            rect.height,
+        )
+    } else {
+        rect
+    };
     super::text_decoration::include_all_pre_shaping_decoration_pads(
-        rect,
+        dec_rect,
         style,
         visuals,
         propagated,
@@ -403,11 +415,12 @@ pub(super) fn expand_for_text_overflow_effects(
             style.size * deg.to_radians().tan()
         }
     };
-    if skew_pad_x > 0.0 {
+    let horiz_pad_x = skew_pad_x + indent_pad_x;
+    if horiz_pad_x > 0.0 {
         include(Rect::new(
-            rect.x - skew_pad_x,
+            rect.x - horiz_pad_x,
             rect.y,
-            rect.width + skew_pad_x * 2.0,
+            rect.width + horiz_pad_x * 2.0,
             rect.height,
         ));
     }
@@ -430,9 +443,9 @@ pub(super) fn expand_for_text_overflow_effects(
             let ox = ts.offset_x.to_f32_px();
             let oy = ts.offset_y.to_f32_px();
             include(Rect::new(
-                rect.x - skew_pad_x + ox - blur,
+                rect.x - horiz_pad_x + ox - blur,
                 rect.y + oy - blur,
-                rect.width + (skew_pad_x + blur) * 2.0,
+                rect.width + (horiz_pad_x + blur) * 2.0,
                 rect.height + blur * 2.0,
             ));
         }
@@ -936,8 +949,26 @@ mod tests {
             parley::fontique::Blob::new(std::sync::Arc::new(zenui_test_support::TUFFY)),
             0,
         );
-        let run0 = TextRun::new(font.clone(), 20.0, Vec::new(), 40.0, Vec::new(), 0.0, 0.0);
-        let run1 = TextRun::new(font, 20.0, Vec::new(), 40.0, Vec::new(), 0.0, 6.0);
+        let run0 = TextRun::new(
+            font.clone(),
+            20.0,
+            Vec::new(),
+            40.0,
+            Vec::new(),
+            0.0,
+            0.0,
+            zenui_style::cascade::FontSmoothingVal::Auto,
+        );
+        let run1 = TextRun::new(
+            font,
+            20.0,
+            Vec::new(),
+            40.0,
+            Vec::new(),
+            0.0,
+            6.0,
+            zenui_style::cascade::FontSmoothingVal::Auto,
+        );
         let sel_vis = SelectionVisual {
             background_color: None,
             color: None,

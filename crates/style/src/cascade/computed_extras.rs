@@ -12,9 +12,9 @@ use std::sync::Arc;
 use super::clip_path_ir::ClipPathVal;
 use super::color_spaces::ExactColor;
 use super::computed::{
-    BlendModeVal, BuiltinAnimationVal, ComputedStyle, ContainerTypeVal, CustomProps, FilterOp,
-    LegacyJustifyItems, LineHeightExact, RegisteredProps, Transform2dOp, TransformBoxVal,
-    TransitionEasing, TransitionPropertyMask, UnforcedColorSnapshot,
+    AlignVal, BlendModeVal, BuiltinAnimationVal, ComputedStyle, ContainerTypeVal, CustomProps,
+    FilterOp, LineHeightExact, RegisteredProps, Transform2dOp, TransformBoxVal, TransitionEasing,
+    TransitionPropertyMask, UnforcedColorSnapshot,
 };
 use super::computed_ancestors::{
     AncestorChain, ContainerFontMetrics, ContainerStyleSnapshot, ResolvedContainerEntry,
@@ -25,6 +25,75 @@ use super::resolve_current_color::CurrentColorTemplate;
 use super::types::{BoxEdges, FixedDeg, FixedFactor, FixedMs, FixedPx, LengthPercentage, MathF64};
 use super::value::CascadeSystemColor;
 use super::written::{CompactInheritedWritten, WrittenProperties};
+
+/// `justify-items: legacy <left|center|right>` 的内部可继承对齐状态（不破坏公开 [`AlignVal`] 枚举）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LegacyJustifyItems {
+    Left,
+    Center,
+    Right,
+}
+
+impl LegacyJustifyItems {
+    pub(crate) const fn to_align_val(self) -> AlignVal {
+        match self {
+            Self::Left => AlignVal::Left,
+            Self::Center => AlignVal::Center,
+            Self::Right => AlignVal::Right,
+        }
+    }
+
+    pub(crate) const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Left => "legacy left",
+            Self::Center => "legacy center",
+            Self::Right => "legacy right",
+        }
+    }
+}
+
+/// 6 个初始计算值为 `currentColor` 的非继承颜色属性位掩码（零堆分配）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct InitialCurrentColorMask(u8);
+
+impl Default for InitialCurrentColorMask {
+    fn default() -> Self {
+        Self(0b0011_1111)
+    }
+}
+
+impl InitialCurrentColorMask {
+    pub(crate) const fn bit(prop: StandardProperty) -> Option<u8> {
+        match prop {
+            StandardProperty::BorderTopColor => Some(1 << 0),
+            StandardProperty::BorderRightColor => Some(1 << 1),
+            StandardProperty::BorderBottomColor => Some(1 << 2),
+            StandardProperty::BorderLeftColor => Some(1 << 3),
+            StandardProperty::OutlineColor => Some(1 << 4),
+            StandardProperty::TextDecorationColor => Some(1 << 5),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn contains(self, prop: StandardProperty) -> bool {
+        match Self::bit(prop) {
+            Some(b) => (self.0 & b) != 0,
+            None => false,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, prop: StandardProperty) {
+        if let Some(b) = Self::bit(prop) {
+            self.0 |= b;
+        }
+    }
+
+    pub(crate) fn remove(&mut self, prop: StandardProperty) {
+        if let Some(b) = Self::bit(prop) {
+            self.0 &= !b;
+        }
+    }
+}
 
 /// 变换、滤镜、混合、裁剪与过渡/动画稀疏效果块。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

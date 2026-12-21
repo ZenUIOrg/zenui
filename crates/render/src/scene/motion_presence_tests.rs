@@ -558,10 +558,10 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
         SnapshotSemantics, SnapshotValue,
     };
     use zenui_presentation::NodeRef;
+    use zenui_style::StyleList;
     use zenui_style::cascade::{
         CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
     };
-    use zenui_style::{StyleList, TextAlign};
 
     use super::super::paint_visuals::DynamicColorOverride;
     use crate::layout::geometry::Viewport;
@@ -903,7 +903,7 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
     );
     assert_eq!(
         ts_dir25.align,
-        TextAlign::Right,
+        zenui_style::cascade::TextAlignVal::Right,
         "direction: rtl placeholder must follow owner's animated start->end at t=25%"
     );
 
@@ -1083,7 +1083,7 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
     );
     assert_eq!(
         ts_dir75.align,
-        TextAlign::Left,
+        zenui_style::cascade::TextAlignVal::Left,
         "direction: rtl placeholder must flip to Left at t=75%"
     );
 }

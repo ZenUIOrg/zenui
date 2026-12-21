@@ -28,6 +28,7 @@ mod element;
 mod error;
 mod hover_stability;
 mod incremental;
+mod incremental_eq;
 mod interaction;
 mod layout;
 mod layout_overlay;

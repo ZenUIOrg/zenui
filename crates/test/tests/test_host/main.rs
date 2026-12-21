@@ -18,6 +18,7 @@ mod popover_toast;
 mod primitives;
 mod s04_geometry_and_user_select;
 mod s06_motion_and_presence;
+mod s08_text_engine;
 mod scene;
 mod scroll_view;
 mod select_listbox;

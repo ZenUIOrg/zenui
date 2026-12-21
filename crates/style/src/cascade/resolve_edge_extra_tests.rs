@@ -1181,12 +1181,9 @@ fn division_precision_grid_lines_timing_fns_clip_path_and_parity_wins() {
     assert_eq!(tr_fc.style.paint.background_image, None);
     assert_eq!(tr_fc.computed_value("--comment-only"), "");
     assert_eq!(tr_fc.computed_value("--comment-mid"), "1 /*c*/ 2");
+    assert_eq!(tr_fc.style.text.font_features.as_str(), Some("\"a\\\"bc\""));
     assert_eq!(
-        tr_fc.style.props.font_feature_settings.as_deref(),
-        Some("\"a\\\"bc\"")
-    );
-    assert_eq!(
-        tr_fc.style.props.font_variation_settings.as_deref(),
+        tr_fc.style.text.font_variations.as_str(),
         Some("\"x\\\\yz\" 2")
     );
 }

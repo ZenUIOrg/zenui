@@ -14,6 +14,7 @@ use crate::theme::oklch::{
     oklab_to_linear_srgb, oklch_to_rgba8,
 };
 
+use super::Clock;
 use super::animate_complex::{
     interpolate_box_shadows_cont, interpolate_clip_path_cont, interpolate_custom_prop_value_cont,
     interpolate_filter_ops_cont, interpolate_grid_tracks_cont, interpolate_text_shadows,
@@ -38,6 +39,36 @@ use super::types::{
     LengthPercentageOrAuto, SizeValue, TextDecorationThicknessVal,
 };
 use super::written::WrittenProperties;
+
+/// animate 阶段的输入：相邻两个计算样式与时钟读数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimateInput<'a> {
+    from: &'a ComputedStyle,
+    to: &'a ComputedStyle,
+    clock: Clock,
+}
+
+impl<'a> AnimateInput<'a> {
+    /// 一次 animate 的全部输入。
+    pub const fn new(from: &'a ComputedStyle, to: &'a ComputedStyle, clock: Clock) -> Self {
+        Self { from, to, clock }
+    }
+
+    /// 过渡起点。
+    pub const fn from(&self) -> &'a ComputedStyle {
+        self.from
+    }
+
+    /// 过渡终点。
+    pub const fn to(&self) -> &'a ComputedStyle {
+        self.to
+    }
+
+    /// 时钟读数。
+    pub const fn clock(&self) -> Clock {
+        self.clock
+    }
+}
 
 /// 动画属性类别位掩码：用于向渲染管线汇报当前帧插值触及的脏域（`PAINT`/`TEXT`/`LAYOUT` 等）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -208,15 +239,21 @@ const ANIMATABLE_STANDARD_PROPS: &[StandardProperty] = &[
     StandardProperty::Cursor,
     StandardProperty::UserSelect,
     StandardProperty::FontStyle,
+    StandardProperty::FontVariantCaps,
+    StandardProperty::FontFeatureSettings,
+    StandardProperty::FontVariationSettings,
     StandardProperty::TextAlign,
     StandardProperty::TextTransform,
     StandardProperty::TextOverflow,
     StandardProperty::TextDecorationLine,
     StandardProperty::TextDecorationStyle,
     StandardProperty::TextWrapMode,
+    StandardProperty::TextWrapStyle,
     StandardProperty::WhiteSpaceCollapse,
     StandardProperty::WordBreak,
     StandardProperty::OverflowWrap,
+    StandardProperty::Hyphens,
+    StandardProperty::WebkitFontSmoothing,
 ];
 
 /// 可沿父子链增量传播的继承可动画标准属性子集。
@@ -227,6 +264,9 @@ const INHERITED_ANIMATABLE_PROPS: &[StandardProperty] = &[
     StandardProperty::FontWeight,
     StandardProperty::FontStretch,
     StandardProperty::FontStyle,
+    StandardProperty::FontVariantCaps,
+    StandardProperty::FontFeatureSettings,
+    StandardProperty::FontVariationSettings,
     StandardProperty::LineHeight,
     StandardProperty::LetterSpacing,
     StandardProperty::WordSpacing,
@@ -237,9 +277,12 @@ const INHERITED_ANIMATABLE_PROPS: &[StandardProperty] = &[
     StandardProperty::TextAlign,
     StandardProperty::TextTransform,
     StandardProperty::TextWrapMode,
+    StandardProperty::TextWrapStyle,
     StandardProperty::WhiteSpaceCollapse,
     StandardProperty::WordBreak,
     StandardProperty::OverflowWrap,
+    StandardProperty::Hyphens,
+    StandardProperty::WebkitFontSmoothing,
     StandardProperty::AccentColor,
     StandardProperty::CaretColor,
     StandardProperty::Fill,
@@ -362,13 +405,19 @@ pub const fn anim_category(prop: AnimatableProp) -> AnimCategoryFlags {
             F::PAINT.union(F::LAYOUT).union(F::DISCRETE)
         }
         P::FontStyle
+        | P::FontVariantCaps
+        | P::FontFeatureSettings
+        | P::FontVariationSettings
         | P::TextAlign
         | P::TextTransform
         | P::TextOverflow
         | P::TextWrapMode
+        | P::TextWrapStyle
         | P::WhiteSpaceCollapse
         | P::WordBreak
-        | P::OverflowWrap => F::TEXT.union(F::LAYOUT).union(F::DISCRETE),
+        | P::OverflowWrap
+        | P::Hyphens => F::TEXT.union(F::LAYOUT).union(F::DISCRETE),
+        P::WebkitFontSmoothing => F::PAINT.union(F::DISCRETE),
         _ => F::PAINT.union(F::DISCRETE),
     };
     base.union(inherited)

@@ -183,7 +183,10 @@ pub fn property_differs(a: &ComputedStyle, b: &ComputedStyle, prop: AnimatablePr
         P::LineHeight => a.text.line_height != b.text.line_height,
         P::LetterSpacing => a.text.letter_spacing != b.text.letter_spacing,
         P::WordSpacing => a.text.word_spacing != b.text.word_spacing,
-        P::TextIndent => a.text.text_indent != b.text.text_indent,
+        P::TextIndent => {
+            a.text.text_indent != b.text.text_indent
+                || a.text.text_indent_flags != b.text.text_indent_flags
+        }
         P::TextUnderlineOffset => a.text.text_underline_offset != b.text.text_underline_offset,
         P::TextDecorationThickness => {
             a.text.text_decoration_thickness != b.text.text_decoration_thickness
@@ -285,15 +288,21 @@ pub fn property_differs(a: &ComputedStyle, b: &ComputedStyle, prop: AnimatablePr
         P::Cursor => a.props.cursor != b.props.cursor,
         P::UserSelect => a.props.user_select != b.props.user_select,
         P::FontStyle => a.text.font_style != b.text.font_style,
+        P::FontVariantCaps => a.text.font_variant_caps != b.text.font_variant_caps,
+        P::FontFeatureSettings => a.text.font_features != b.text.font_features,
+        P::FontVariationSettings => a.text.font_variations != b.text.font_variations,
         P::TextAlign => a.text.text_align != b.text.text_align,
         P::TextTransform => a.text.text_transform != b.text.text_transform,
         P::TextOverflow => a.text.text_overflow != b.text.text_overflow,
         P::TextDecorationLine => a.text.text_decoration_line != b.text.text_decoration_line,
         P::TextDecorationStyle => a.text.text_decoration_style != b.text.text_decoration_style,
         P::TextWrapMode => a.text.text_wrap_mode != b.text.text_wrap_mode,
+        P::TextWrapStyle => a.text.text_wrap_style != b.text.text_wrap_style,
         P::WhiteSpaceCollapse => a.text.white_space_collapse != b.text.white_space_collapse,
         P::WordBreak => a.text.word_break != b.text.word_break,
         P::OverflowWrap => a.text.overflow_wrap != b.text.overflow_wrap,
+        P::Hyphens => a.text.hyphens != b.text.hyphens,
+        P::WebkitFontSmoothing => a.text.font_smoothing != b.text.font_smoothing,
         _ => false,
     }
 }
@@ -429,7 +438,10 @@ pub fn copy_property_value(src: &ComputedStyle, prop: AnimatableProp, dst: &mut 
         P::LineHeight => dst.text.line_height = src.text.line_height,
         P::LetterSpacing => dst.text.letter_spacing = src.text.letter_spacing,
         P::WordSpacing => dst.text.word_spacing = src.text.word_spacing,
-        P::TextIndent => dst.text.text_indent = src.text.text_indent,
+        P::TextIndent => {
+            dst.text.text_indent = src.text.text_indent;
+            dst.text.text_indent_flags = src.text.text_indent_flags;
+        }
         P::TextUnderlineOffset => dst.text.text_underline_offset = src.text.text_underline_offset,
         P::TextDecorationThickness => {
             dst.text.text_decoration_thickness = src.text.text_decoration_thickness
@@ -535,15 +547,21 @@ pub fn copy_property_value(src: &ComputedStyle, prop: AnimatableProp, dst: &mut 
         P::Cursor => dst.props.cursor = src.props.cursor,
         P::UserSelect => dst.props.user_select = src.props.user_select,
         P::FontStyle => dst.text.font_style = src.text.font_style,
+        P::FontVariantCaps => dst.text.font_variant_caps = src.text.font_variant_caps,
+        P::FontFeatureSettings => dst.text.font_features = src.text.font_features,
+        P::FontVariationSettings => dst.text.font_variations = src.text.font_variations,
         P::TextAlign => dst.text.text_align = src.text.text_align,
         P::TextTransform => dst.text.text_transform = src.text.text_transform,
         P::TextOverflow => dst.text.text_overflow = src.text.text_overflow,
         P::TextDecorationLine => dst.text.text_decoration_line = src.text.text_decoration_line,
         P::TextDecorationStyle => dst.text.text_decoration_style = src.text.text_decoration_style,
         P::TextWrapMode => dst.text.text_wrap_mode = src.text.text_wrap_mode,
+        P::TextWrapStyle => dst.text.text_wrap_style = src.text.text_wrap_style,
         P::WhiteSpaceCollapse => dst.text.white_space_collapse = src.text.white_space_collapse,
         P::WordBreak => dst.text.word_break = src.text.word_break,
         P::OverflowWrap => dst.text.overflow_wrap = src.text.overflow_wrap,
+        P::Hyphens => dst.text.hyphens = src.text.hyphens,
+        P::WebkitFontSmoothing => dst.text.font_smoothing = src.text.font_smoothing,
         _ => {}
     }
     sync_current_color_marker(src, p, dst);
@@ -909,12 +927,16 @@ pub(super) fn try_interpolate_continuous(
             true
         }
         P::TextIndent => {
+            if from.text.text_indent_flags != to.text.text_indent_flags {
+                return false;
+            }
             let Some(v) =
                 interpolate_length_percentage(from.text.text_indent, to.text.text_indent, t, false)
             else {
                 return false;
             };
             dst.text.text_indent = v;
+            dst.text.text_indent_flags = from.text.text_indent_flags;
             true
         }
         P::TextUnderlineOffset => {

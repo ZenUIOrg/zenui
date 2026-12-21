@@ -240,9 +240,18 @@ pub(crate) fn format_computed_property_typed(
             other => fmt_spacing(other),
         },
         P::TextAlign => style.text.text_align.as_css_str().to_owned(),
-        P::TextIndent => format_length_percentage(style.text.text_indent),
+        P::TextIndent => {
+            let mut s = format_length_percentage(style.text.text_indent);
+            if style.text.text_indent_flags.hanging() {
+                s.push_str(" hanging");
+            }
+            if style.text.text_indent_flags.each_line() {
+                s.push_str(" each-line");
+            }
+            s
+        }
         P::TextTransform => style.text.text_transform.as_css_str().to_owned(),
-        P::TextOverflow => style.text.text_overflow.as_css_str().to_owned(),
+        P::TextOverflow => style.text.text_overflow.to_css_string(),
         P::TextDecorationLine => fmt_text_decoration_line(style.text.text_decoration_line),
         P::TextDecorationColor => exact_color
             .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.text.text_decoration_color))
@@ -602,15 +611,15 @@ pub(crate) fn format_computed_property_typed(
             .unwrap_or("none")
             .to_owned(),
         P::FontFeatureSettings => style
-            .props
-            .font_feature_settings
-            .as_deref()
+            .text
+            .font_features
+            .as_str()
             .unwrap_or("normal")
             .to_owned(),
         P::FontVariationSettings => style
-            .props
-            .font_variation_settings
-            .as_deref()
+            .text
+            .font_variations
+            .as_str()
             .unwrap_or("normal")
             .to_owned(),
 
