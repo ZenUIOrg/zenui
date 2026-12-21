@@ -43,6 +43,7 @@ pub(super) struct PresenceLiveRecord {
     pub(super) ancestor_utilities: Vec<SheetRef>,
     pub(super) sibling_position: Option<LogicalSiblingPosition>,
     pub(super) last_origin: Point,
+    pub(super) last_content_origin: Point,
     pub(super) last_parent_size: (f32, f32),
     pub(super) ancestors: Vec<NodeId>,
     pub(super) overlay_state: Option<OverlayGhostState>,
@@ -63,6 +64,7 @@ struct ExitingPresenceGhost {
     ancestor_utilities: Vec<SheetRef>,
     sibling_position: Option<LogicalSiblingPosition>,
     last_origin: Point,
+    last_content_origin: Point,
     /// 首个可见帧确定的微场景视口发射原点补偿（普通流/浮层与 `position: fixed` 静态轴隔离锁存）。
     anchor_shift: GhostAnchorShift,
     last_parent_size: (f32, f32),
@@ -358,6 +360,7 @@ impl MotionPresence {
                 ancestor_utilities: record.ancestor_utilities,
                 sibling_position: record.sibling_position,
                 last_origin: record.last_origin,
+                last_content_origin: record.last_content_origin,
                 anchor_shift: GhostAnchorShift::default(),
                 last_parent_size: record.last_parent_size,
                 ancestors: record.ancestors,
@@ -460,7 +463,7 @@ impl MotionPresence {
             let fixed_cb = if overlay_state.is_some() {
                 None
             } else {
-                resolve_live_fixed_cb(scene, layout, id, scene_el.rect())
+                resolve_live_fixed_cb(scene, layout, id, scene_el.rect(), scene_el.content_rect())
             };
             self.live_exit_records.insert(
                 id,
@@ -472,6 +475,10 @@ impl MotionPresence {
                     ancestor_utilities,
                     sibling_position,
                     last_origin: Point::new(scene_el.rect().x, scene_el.rect().y),
+                    last_content_origin: Point::new(
+                        scene_el.content_rect().x,
+                        scene_el.content_rect().y,
+                    ),
                     last_parent_size: parent_size,
                     ancestors,
                     overlay_state,
@@ -564,6 +571,7 @@ impl MotionPresence {
                 ghost.overlay_state,
                 ghost.fixed_cb,
                 ghost.last_origin,
+                ghost.last_content_origin,
                 &mut ghost.anchor_shift,
             )?;
 
@@ -593,6 +601,7 @@ fn resolve_live_fixed_cb(
     layout: &RetainedLayout,
     id: NodeId,
     element_rect: crate::layout::geometry::Rect,
+    element_content_rect: crate::layout::geometry::Rect,
 ) -> Option<GhostFixedCb> {
     let start = layout.element_node(id)?;
     let mut cur = layout.tree.parent(start);
@@ -626,14 +635,22 @@ fn resolve_live_fixed_cb(
                 ancestor_layout.border.top - scroll.1,
             ));
             // 因为 `ancestor` 是最近 `establishes_fixed_cb` 祖先，两者间无任何中间 CSS 变换；
-            // 用双方变换前布局矩形差值直接得到元素在 `ancestor` padding-box 坐标系内的精确局部原点。
+            // 用双方变换前布局矩形差值直接得到元素在 `ancestor` padding-box 坐标系内的精确局部原点，
+            // 并另用 `content_rect` 差值保存未含中间滚动容器偏移的静态原点供提升的 `position: fixed` 后代使用。
             let local_origin = Point::new(
                 element_rect.x - (ancestor_el.rect().x - scroll.0 + ancestor_layout.border.left),
                 element_rect.y - (ancestor_el.rect().y - scroll.1 + ancestor_layout.border.top),
             );
+            let fixed_static_origin = Point::new(
+                element_content_rect.x
+                    - (ancestor_el.content_rect().x + ancestor_layout.border.left),
+                element_content_rect.y
+                    - (ancestor_el.content_rect().y + ancestor_layout.border.top),
+            );
             return Some(GhostFixedCb {
                 transform,
                 local_origin,
+                fixed_static_origin,
                 size: (pad_w, pad_h),
                 direction: ancestor_style.direction,
             });

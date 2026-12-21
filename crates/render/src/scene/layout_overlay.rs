@@ -77,6 +77,14 @@ impl TargetParentFrame {
     }
 }
 
+/// 非 overlay 退场幽灵根在 `fixed_cb`/视口坐标系中的静态定位补偿（当前帧与 L2 目标帧独立）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GhostFixedStaticShift {
+    pub(super) root_node: TaffyNodeId,
+    pub(super) current: Point,
+    pub(super) target: Point,
+}
+
 impl Emitter<'_> {
     /// 节点是否为以视口（合成根或独立测量 overlay 根）为包含块的 `position: fixed` 元素。
     pub(super) fn is_viewport_fixed(&self, node: TaffyNodeId) -> bool {
@@ -108,15 +116,78 @@ impl Emitter<'_> {
                 .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
     }
 
-    /// 返回 `viewport_icb_roots` 下 `position: fixed` 节点的基准局部偏移（含静态轴补偿）。
-    pub(super) fn fixed_icb_offset_for(&self, child: TaffyNodeId) -> Point {
-        match self.fixed_root_static_shift {
-            Some((n, shift)) if n == child => Point::new(
-                self.fixed_icb_offset.x + shift.x,
-                self.fixed_icb_offset.y + shift.y,
-            ),
-            _ => self.fixed_icb_offset,
+    /// 判断布局样式在 X/Y 轴是否均为 `auto`（采用静态定位而非显式 inset）。
+    fn fixed_static_axes(style: &taffy::Style) -> (bool, bool) {
+        let static_x = matches!(
+            style.inset.left.expand(),
+            ExpandedLengthPercentageAuto::Auto
+        ) && matches!(
+            style.inset.right.expand(),
+            ExpandedLengthPercentageAuto::Auto
+        );
+        let static_y = matches!(style.inset.top.expand(), ExpandedLengthPercentageAuto::Auto)
+            && matches!(
+                style.inset.bottom.expand(),
+                ExpandedLengthPercentageAuto::Auto
+            );
+        (static_x, static_y)
+    }
+
+    /// 返回 `viewport_icb_roots` 下 `position: fixed` 节点的基准局部偏移（含静态轴链补偿）。
+    ///
+    /// 非 overlay 退场幽灵在微场景合成根 `(0, 0)` 处排布后再对齐到 live `fixed_cb`/视口帧；
+    /// 提升至合成根的 `position: fixed` 根或后代（含 `::before`/`::after` 伪元素），只要某轴的
+    /// 静态定位链直达幽灵根且未被中间显式 inset 的 `position: fixed` 祖先截断，就须补回该轴偏移。
+    pub(super) fn fixed_icb_offset_for(&self, child: TaffyNodeId, use_target: bool) -> Point {
+        let Some(ghost_shift) = self.ghost_fixed_static_shift else {
+            return self.fixed_icb_offset;
+        };
+        let shift = if use_target {
+            ghost_shift.target
+        } else {
+            ghost_shift.current
+        };
+        if shift.x == 0.0 && shift.y == 0.0 {
+            return self.fixed_icb_offset;
         }
+        let style_of = |node: TaffyNodeId| -> Option<&taffy::Style> {
+            let meta = self.layout.meta.get(&node)?;
+            if use_target {
+                meta.target_style.as_ref().or(meta.style.as_ref())
+            } else {
+                meta.style.as_ref()
+            }
+        };
+        let Some(child_style) = style_of(child) else {
+            return self.fixed_icb_offset;
+        };
+        let (mut static_x, mut static_y) = Self::fixed_static_axes(child_style);
+        if !static_x && !static_y {
+            return self.fixed_icb_offset;
+        }
+        if child != ghost_shift.root_node {
+            let mut cur = self.layout.tree.parent(child);
+            while let Some(ancestor) = cur {
+                if ancestor == self.layout.root || ancestor == ghost_shift.root_node {
+                    break;
+                }
+                if let Some(ancestor_style) = style_of(ancestor)
+                    && ancestor_style.position == taffy::prelude::Position::Fixed
+                {
+                    let (ancestor_sx, ancestor_sy) = Self::fixed_static_axes(ancestor_style);
+                    static_x &= ancestor_sx;
+                    static_y &= ancestor_sy;
+                    if !static_x && !static_y {
+                        return self.fixed_icb_offset;
+                    }
+                }
+                cur = self.layout.tree.parent(ancestor);
+            }
+        }
+        Point::new(
+            self.fixed_icb_offset.x + if static_x { shift.x } else { 0.0 },
+            self.fixed_icb_offset.y + if static_y { shift.y } else { 0.0 },
+        )
     }
 
     /// 解析 `child` 在目标布局中的包含块父变换帧；若所在子树未启用 L2 缓存则沿用当前帧父变换。
@@ -132,7 +203,10 @@ impl Emitter<'_> {
             return TargetParentFrame::new(cur_child_tid, cur_child_offset);
         }
         if self.is_target_viewport_fixed(child) {
-            return TargetParentFrame::new(self.fixed_icb_tid, self.fixed_icb_offset_for(child));
+            return TargetParentFrame::new(
+                self.fixed_icb_tid,
+                self.fixed_icb_offset_for(child, true),
+            );
         }
         if let Some(&t_base) = self.layout.target_bases.get(&child)
             && let Some(frame) = self.cb_frames.get(&t_base).copied()
@@ -691,6 +765,7 @@ pub(super) fn emit_ghost_scene(
     overlay_state: Option<OverlayGhostState>,
     fixed_cb: Option<super::build::GhostFixedCb>,
     last_origin: Point,
+    last_content_origin: Point,
     anchor_shift: &mut GhostAnchorShift,
 ) -> Result<Scene, SceneError> {
     let overlay_root = match overlay_state {
@@ -808,34 +883,24 @@ pub(super) fn emit_ghost_scene(
         },
         _ => (TransformId::ROOT, Point::ZERO),
     };
-    let mut fixed_root_static_shift: Option<(TaffyNodeId, Point)> = None;
-    let (non_overlay_tid, non_overlay_origin) = if overlay_root.is_none() {
+    let mut ghost_fixed_static_shift: Option<GhostFixedStaticShift> = None;
+    let (non_overlay_tid, non_overlay_origin, non_overlay_target_origin) = if overlay_root.is_none()
+    {
         let ghost_node = layout.element_node(root_id);
-        let local_last = fixed_cb.map_or(last_origin, |cb| cb.local_origin);
+        let flow_last = fixed_cb.map_or(last_origin, |cb| cb.local_origin);
+        let fixed_last = fixed_cb.map_or(last_content_origin, |cb| cb.fixed_static_origin);
         match ghost_node {
             Some(node) => {
                 let loc = layout.tree.layout(node).map_err(layout_error)?.location;
                 let style = layout.tree.style(node).map_err(layout_error)?;
                 let is_hidden = style.display == taffy::prelude::Display::None;
-                if style.position == taffy::prelude::Position::Fixed {
-                    let static_x = matches!(
-                        style.inset.left.expand(),
-                        ExpandedLengthPercentageAuto::Auto
-                    ) && matches!(
-                        style.inset.right.expand(),
-                        ExpandedLengthPercentageAuto::Auto
-                    );
-                    let static_y =
-                        matches!(style.inset.top.expand(), ExpandedLengthPercentageAuto::Auto)
-                            && matches!(
-                                style.inset.bottom.expand(),
-                                ExpandedLengthPercentageAuto::Auto
-                            );
+                let (cur_shift, cur_origin) = if style.position == taffy::prelude::Position::Fixed {
+                    let (static_x, static_y) = Emitter::fixed_static_axes(style);
                     let sx = if static_x {
                         match anchor_shift.fixed_static_x {
                             Some(v) => v,
                             None => {
-                                let v = local_last.x - loc.x;
+                                let v = fixed_last.x - loc.x;
                                 if !is_hidden {
                                     anchor_shift.fixed_static_x = Some(v);
                                 }
@@ -849,7 +914,7 @@ pub(super) fn emit_ghost_scene(
                         match anchor_shift.fixed_static_y {
                             Some(v) => v,
                             None => {
-                                let v = local_last.y - loc.y;
+                                let v = fixed_last.y - loc.y;
                                 if !is_hidden {
                                     anchor_shift.fixed_static_y = Some(v);
                                 }
@@ -859,31 +924,106 @@ pub(super) fn emit_ghost_scene(
                     } else {
                         0.0
                     };
-                    if sx != 0.0 || sy != 0.0 {
-                        fixed_root_static_shift = Some((node, Point::new(sx, sy)));
-                    }
-                    (fixed_icb_tid, fixed_icb_offset)
+                    (Point::new(sx, sy), fixed_icb_offset)
                 } else {
-                    let shift = match anchor_shift.flow {
+                    let flow_shift = match anchor_shift.flow {
                         Some(pt) => pt,
                         None => {
-                            let pt = Point::new(local_last.x - loc.x, local_last.y - loc.y);
+                            let pt = Point::new(flow_last.x - loc.x, flow_last.y - loc.y);
                             if !is_hidden {
                                 anchor_shift.flow = Some(pt);
                             }
                             pt
                         }
                     };
+                    let sx = match anchor_shift.fixed_static_x {
+                        Some(v) => v,
+                        None => {
+                            let v = fixed_last.x - loc.x;
+                            if !is_hidden {
+                                anchor_shift.fixed_static_x = Some(v);
+                            }
+                            v
+                        }
+                    };
+                    let sy = match anchor_shift.fixed_static_y {
+                        Some(v) => v,
+                        None => {
+                            let v = fixed_last.y - loc.y;
+                            if !is_hidden {
+                                anchor_shift.fixed_static_y = Some(v);
+                            }
+                            v
+                        }
+                    };
                     (
-                        fixed_icb_tid,
-                        Point::new(fixed_icb_offset.x + shift.x, fixed_icb_offset.y + shift.y),
+                        Point::new(sx, sy),
+                        Point::new(
+                            fixed_icb_offset.x + flow_shift.x,
+                            fixed_icb_offset.y + flow_shift.y,
+                        ),
                     )
+                };
+                let target_style = layout
+                    .meta
+                    .get(&node)
+                    .and_then(|m| m.target_style.as_ref())
+                    .unwrap_or(style);
+                let target_loc = layout
+                    .target_layout_rects
+                    .get(&node)
+                    .map_or(Point::new(loc.x, loc.y), |tb| {
+                        Point::new(tb.rect.x, tb.rect.y)
+                    });
+                let (target_shift, target_origin) =
+                    if target_style.position == taffy::prelude::Position::Fixed {
+                        let (target_sx, target_sy) = Emitter::fixed_static_axes(target_style);
+                        let sx = if target_sx {
+                            anchor_shift
+                                .fixed_static_x
+                                .unwrap_or(fixed_last.x - target_loc.x)
+                        } else {
+                            0.0
+                        };
+                        let sy = if target_sy {
+                            anchor_shift
+                                .fixed_static_y
+                                .unwrap_or(fixed_last.y - target_loc.y)
+                        } else {
+                            0.0
+                        };
+                        (Point::new(sx, sy), fixed_icb_offset)
+                    } else {
+                        let flow_shift = anchor_shift.flow.unwrap_or_else(|| {
+                            Point::new(flow_last.x - target_loc.x, flow_last.y - target_loc.y)
+                        });
+                        let sx = anchor_shift
+                            .fixed_static_x
+                            .unwrap_or(fixed_last.x - target_loc.x);
+                        let sy = anchor_shift
+                            .fixed_static_y
+                            .unwrap_or(fixed_last.y - target_loc.y);
+                        (
+                            Point::new(sx, sy),
+                            Point::new(
+                                fixed_icb_offset.x + flow_shift.x,
+                                fixed_icb_offset.y + flow_shift.y,
+                            ),
+                        )
+                    };
+                if cur_shift != Point::ZERO || target_shift != Point::ZERO {
+                    ghost_fixed_static_shift = Some(GhostFixedStaticShift {
+                        root_node: node,
+                        current: cur_shift,
+                        target: target_shift,
+                    });
                 }
+                (fixed_icb_tid, cur_origin, target_origin)
             }
-            None => (fixed_icb_tid, fixed_icb_offset),
+            None => (fixed_icb_tid, fixed_icb_offset, fixed_icb_offset),
         }
     } else {
-        (TransformId::ROOT, Point::ZERO)
+        (TransformId::ROOT, Point::ZERO, Point::ZERO)
     };
     let stacking = Stacking::new(snapshot, env, layout)?;
     let mut emitter = Emitter {
@@ -900,7 +1040,7 @@ pub(super) fn emit_ghost_scene(
         target_viewport_icb_roots,
         fixed_icb_tid,
         fixed_icb_offset,
-        fixed_root_static_shift,
+        ghost_fixed_static_shift,
         origins: HashMap::new(),
         cb_frames: HashMap::new(),
         active_clip_paths: Vec::new(),
@@ -991,7 +1131,7 @@ pub(super) fn emit_ghost_scene(
             viewport_rect,
             non_overlay_tid,
             non_overlay_origin,
-            TargetParentFrame::new(non_overlay_tid, non_overlay_origin),
+            TargetParentFrame::new(non_overlay_tid, non_overlay_target_origin),
             ClipId::ROOT,
             ClipId::ROOT,
             EffectId::ROOT,

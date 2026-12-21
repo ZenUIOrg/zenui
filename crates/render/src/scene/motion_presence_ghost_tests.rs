@@ -675,3 +675,433 @@ fn non_overlay_exit_ghost_preserves_non_identity_ancestor_transform_and_per_axis
         "position: relative -> fixed at 60% (left 0->20 = 12px) must not leak flow anchor_shift (+40px), got {r2f120:?}"
     );
 }
+
+fn rect_approx_eq(a: crate::layout::geometry::Rect, b: crate::layout::geometry::Rect, msg: &str) {
+    assert!(
+        (a.x - b.x).abs() < 0.5
+            && (a.y - b.y).abs() < 0.5
+            && (a.width - b.width).abs() < 0.5
+            && (a.height - b.height).abs() < 0.5,
+        "{msg}: got {a:?}, expected {b:?}"
+    );
+}
+
+fn pseudo_world_rect_of(
+    scene: &Scene,
+    owner: NodeId,
+    slot: super::super::PseudoSlot,
+) -> crate::layout::geometry::Rect {
+    let target_key = super::super::PaintKey::Pseudo(owner, slot);
+    let (item, pe) = scene
+        .display_list()
+        .items
+        .iter()
+        .find_map(|it| match &it.payload {
+            super::super::DisplayPayload::Element { element, .. }
+                if element.paint_key == target_key =>
+            {
+                Some((it, element.as_ref()))
+            }
+            _ => None,
+        })
+        .expect("pseudo paint item");
+    let mat = scene.property_trees.transforms.get(item.transform_id).world;
+    mat.map_rect(crate::layout::geometry::Rect::new(
+        pe.rect.x + item.local_offset.x,
+        pe.rect.y + item.local_offset.y,
+        pe.rect.width,
+        pe.rect.height,
+    ))
+}
+
+#[test]
+fn non_overlay_exit_ghost_preserves_hoisted_fixed_descendant_static_shift_and_edge_ancestors() {
+    #[component]
+    fn FixedDescendantsAndEdgeAncestorsApp() -> MountResult<MountPlan> {
+        let show = signal(true);
+        css! {
+            .plain-panel {
+                width: 100px; height: 40px; opacity: 1;
+                transition: opacity 200ms linear;
+                background-color: rgb(60, 140, 80);
+            }
+            .plain-panel[data-ending-style] { opacity: 0; }
+            .plain-panel::before {
+                content: " ";
+                position: fixed;
+                width: 14px; height: 14px;
+                background-color: rgb(255, 0, 128);
+            }
+            .desc-a2e {
+                position: fixed; left: auto; top: auto; width: 20px; height: 20px;
+                transition: left 200ms linear allow-discrete;
+                background-color: rgb(220, 60, 60);
+            }
+            .plain-panel[data-ending-style] .desc-a2e { left: 120px; }
+            .nested-mid-disc {
+                position: fixed; left: 10px; top: auto; width: 30px; height: 20px;
+                transition: left 200ms linear allow-discrete;
+                background-color: rgb(40, 120, 220);
+            }
+            .plain-panel[data-ending-style] .nested-mid-disc { left: auto; }
+            .tr-scale-pad {
+                position: absolute; left: 100px; top: 120px; width: 100px; height: 60px;
+                padding-left: 10px;
+                transform: scale(2);
+            }
+            .tr-panel {
+                width: 60px; height: 20px; opacity: 1;
+                transition: opacity 200ms linear;
+                background-color: rgb(80, 160, 80);
+            }
+            .tr-panel[data-ending-style] { opacity: 0; }
+            .fixed-auto-root {
+                position: fixed; width: 40px; height: 20px; opacity: 1;
+                transition: opacity 200ms linear;
+                background-color: rgb(180, 40, 200);
+            }
+            .fixed-auto-root[data-ending-style] { opacity: 0; }
+            .self-tr-fixed {
+                position: fixed; left: 10px; top: 15px; width: 40px; height: 20px;
+                transform: translateX(5px); opacity: 1;
+                transition: opacity 200ms linear;
+                background-color: rgb(20, 180, 180);
+            }
+            .self-tr-fixed[data-ending-style] { opacity: 0; }
+            .scroll-tr-outer {
+                position: absolute; left: 20px; top: 260px; width: 120px; height: 60px;
+                border-style: solid; border-width: 4px; padding: 6px;
+                overflow: auto;
+                transform: translateX(20px);
+            }
+            .mid-scroller {
+                width: 90px; height: 40px;
+                overflow: auto;
+            }
+            .tr-zero {
+                position: absolute; left: 220px; top: 260px; width: 40px; height: 40px;
+                transform: scale(0);
+            }
+        }
+        view! {
+            <view style="position: relative; width: 320px; height: 400px">
+                <button aria:label="HideDesc" on:click={move || show.set(false)}>"h"</button>
+                // 1) 无变换祖先：panel 位于 (40, 195)，验证双轴 auto / 单轴 auto / 嵌套 fixed 截断 / allow-discrete / ::before
+                <view style="position: absolute; left: 40px; top: 180px; width: 200px; height: 80px">
+                    <view style="width: 80px; height: 15px" />
+                    <Show when={show}>
+                        <view aria:label="PanelPlain" class="plain-panel">
+                            <view aria:label="FixedAutoChild"
+                                  style="position: fixed; width: 20px; height: 20px; background-color: rgb(255, 0, 0)" />
+                            <view aria:label="FixedSingleAutoChild"
+                                  style="position: fixed; left: 10px; width: 20px; height: 20px; background-color: rgb(0, 255, 0)" />
+                            <view aria:label="NestedMidFixed"
+                                  style="position: fixed; left: 10px; width: 30px; height: 20px; background-color: rgb(0, 0, 255)">
+                                <view aria:label="NestedAutoGrandchild"
+                                      style="position: fixed; width: 12px; height: 12px; background-color: rgb(255, 255, 0)" />
+                            </view>
+                            <view aria:label="DescAutoToExplicit" class="desc-a2e" />
+                            <view aria:label="NestedMidDisc" class="nested-mid-disc">
+                                <view aria:label="NestedGrandDisc"
+                                      style="position: fixed; width: 10px; height: 10px; background-color: rgb(0, 255, 255)" />
+                            </view>
+                        </view>
+                    </Show>
+                </view>
+                // 2) 非恒等 scale(2) 祖先（含非零 X padding-left 与 Y spacer）：普通流根、固定根、自变换固定根
+                <view class="tr-scale-pad">
+                    <view style="width: 60px; height: 15px" />
+                    <Show when={show}>
+                        <view aria:label="PanelScaleAuto" class="tr-panel">
+                            <view aria:label="PanelScaleFixedAuto"
+                                  style="position: fixed; width: 20px; height: 20px; background-color: rgb(255, 220, 0)" />
+                        </view>
+                        <view aria:label="FixedAutoRoot" class="fixed-auto-root">
+                            <view aria:label="FixedAutoNested"
+                                  style="position: fixed; width: 10px; height: 10px; background-color: rgb(0, 255, 128)" />
+                        </view>
+                        <view aria:label="SelfTrFixedRoot" class="self-tr-fixed">
+                            <view aria:label="SelfTrFixedChild"
+                                  style="position: fixed; left: 4px; top: 6px; width: 10px; height: 10px; background-color: rgb(255, 128, 0)" />
+                        </view>
+                    </Show>
+                </view>
+                // 3) 带 border + padding + 自身滚动的变换祖先 + 中间滚动容器
+                <view aria:label="ScrollTrOuter" class="scroll-tr-outer">
+                    <view style="width: 80px; height: 30px" />
+                    <view aria:label="MidScroller" class="mid-scroller">
+                        <view style="width: 70px; height: 20px" />
+                        <Show when={show}>
+                            <view aria:label="ScrolledPanel" class="tr-panel">
+                                <view aria:label="ScrolledFixedAuto"
+                                      style="position: fixed; width: 16px; height: 16px; background-color: rgb(160, 80, 255)" />
+                            </view>
+                        </Show>
+                        <view style="width: 70px; height: 60px" />
+                    </view>
+                    <view style="width: 80px; height: 80px" />
+                </view>
+                // 4) 无变换中间滚动容器（验证 fixed_cb == None 路径同样分离 flow 与未滚动 fixed 静态原点）
+                <view aria:label="PlainScroller"
+                      style="position: absolute; left: 150px; top: 330px; width: 100px; height: 40px; overflow: auto">
+                    <view style="width: 80px; height: 14px" />
+                    <Show when={show}>
+                        <view aria:label="PlainScrolledPanel" class="tr-panel">
+                            <view aria:label="PlainScrolledFixedAuto"
+                                  style="position: fixed; width: 12px; height: 12px; background-color: rgb(255, 180, 60)" />
+                        </view>
+                    </Show>
+                    <view style="width: 80px; height: 60px" />
+                </view>
+                // 5) 奇异 scale(0) 变换祖先（无矩阵求逆、不产生 NaN/Inf）
+                <view class="tr-zero">
+                    <Show when={show}>
+                        <view aria:label="SingularPanel" class="tr-panel" />
+                    </Show>
+                </view>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <FixedDescendantsAndEdgeAncestorsApp /> })
+        .expect("mount");
+    let vp = Viewport::new(320.0, 400.0, 1.0).unwrap();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let snap0 = runtime.presentation().expect("snap0");
+
+    let panel_plain = label_id(&snap0, "PanelPlain");
+    let fixed_auto = label_id(&snap0, "FixedAutoChild");
+    let fixed_single = label_id(&snap0, "FixedSingleAutoChild");
+    let nested_grand = label_id(&snap0, "NestedAutoGrandchild");
+    let desc_a2e = label_id(&snap0, "DescAutoToExplicit");
+    let nested_grand_disc = label_id(&snap0, "NestedGrandDisc");
+    let panel_scale_fa = label_id(&snap0, "PanelScaleFixedAuto");
+    let fixed_auto_root = label_id(&snap0, "FixedAutoRoot");
+    let fixed_auto_nested = label_id(&snap0, "FixedAutoNested");
+    let self_tr_child = label_id(&snap0, "SelfTrFixedChild");
+    let scroll_outer = label_id(&snap0, "ScrollTrOuter");
+    let mid_scroller = label_id(&snap0, "MidScroller");
+    let scrolled_panel = label_id(&snap0, "ScrolledPanel");
+    let scrolled_fa = label_id(&snap0, "ScrolledFixedAuto");
+    let plain_scroller = label_id(&snap0, "PlainScroller");
+    let plain_scrolled_panel = label_id(&snap0, "PlainScrolledPanel");
+    let plain_scrolled_fa = label_id(&snap0, "PlainScrolledFixedAuto");
+    let singular_panel = label_id(&snap0, "SingularPanel");
+
+    let env = SceneEnv::default().with_scroll_offsets(vec![
+        (scroll_outer, super::super::ScrollOffset::new(0, 12)),
+        (mid_scroller, super::super::ScrollOffset::new(0, 8)),
+        (plain_scroller, super::super::ScrollOffset::new(0, 6)),
+    ]);
+
+    let s0 = Scene::build_cached(&snap0, vp, &env, &paths, &mut cache).expect("s0");
+    let live_fa = world_rect_of(&s0, fixed_auto);
+    let live_fs = world_rect_of(&s0, fixed_single);
+    let live_ng = world_rect_of(&s0, nested_grand);
+    let live_da2e = world_rect_of(&s0, desc_a2e);
+    let live_ngd = world_rect_of(&s0, nested_grand_disc);
+    let live_pseudo = pseudo_world_rect_of(&s0, panel_plain, super::super::PseudoSlot::Before);
+    let live_psfa = world_rect_of(&s0, panel_scale_fa);
+    let live_far = world_rect_of(&s0, fixed_auto_root);
+    let live_fan = world_rect_of(&s0, fixed_auto_nested);
+    let live_stc = world_rect_of(&s0, self_tr_child);
+    let live_sp = world_rect_of(&s0, scrolled_panel);
+    let live_sfa = world_rect_of(&s0, scrolled_fa);
+    let live_psp = world_rect_of(&s0, plain_scrolled_panel);
+    let live_psfa_plain = world_rect_of(&s0, plain_scrolled_fa);
+    let live_sing = world_rect_of(&s0, singular_panel);
+
+    rect_approx_eq(
+        live_fa,
+        crate::layout::geometry::Rect::new(40.0, 195.0, 20.0, 20.0),
+        "live FixedAutoChild",
+    );
+    rect_approx_eq(
+        live_fs,
+        crate::layout::geometry::Rect::new(10.0, 195.0, 20.0, 20.0),
+        "live FixedSingleAutoChild",
+    );
+    rect_approx_eq(
+        live_ng,
+        crate::layout::geometry::Rect::new(10.0, 195.0, 12.0, 12.0),
+        "live NestedAutoGrandchild",
+    );
+    rect_approx_eq(
+        live_pseudo,
+        crate::layout::geometry::Rect::new(40.0, 195.0, 14.0, 14.0),
+        "live ::before fixed auto pseudo",
+    );
+    // `.tr-scale-pad` 中心 (150, 150) 放大 2x => 原点 (50, 90)；padding-left=10px + spacer=15px => (70, 120)
+    rect_approx_eq(
+        live_psfa,
+        crate::layout::geometry::Rect::new(70.0, 120.0, 40.0, 40.0),
+        "live PanelScaleFixedAuto (non-zero static X & Y under scale(2))",
+    );
+    rect_approx_eq(
+        live_sing,
+        crate::layout::geometry::Rect::new(240.0, 280.0, 0.0, 0.0),
+        "live SingularPanel collapsed at scale(0) origin",
+    );
+
+    runtime.click_label("HideDesc").expect("hide");
+    let snap1 = runtime.presentation().expect("snap1");
+
+    // t=0ms：首帧所有静态后代与 live 完全重合，allow-discrete 尚未翻转
+    let s_ex0 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("ex0");
+    rect_approx_eq(
+        world_rect_of(&s_ex0, fixed_auto),
+        live_fa,
+        "ex0 FixedAutoChild",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, fixed_single),
+        live_fs,
+        "ex0 FixedSingleAutoChild",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, nested_grand),
+        live_ng,
+        "ex0 NestedAutoGrandchild",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, desc_a2e),
+        live_da2e,
+        "ex0 DescAutoToExplicit",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, nested_grand_disc),
+        live_ngd,
+        "ex0 NestedGrandDisc",
+    );
+    rect_approx_eq(
+        pseudo_world_rect_of(&s_ex0, panel_plain, super::super::PseudoSlot::Before),
+        live_pseudo,
+        "ex0 ::before fixed auto pseudo",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, panel_scale_fa),
+        live_psfa,
+        "ex0 PanelScaleFixedAuto",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, fixed_auto_root),
+        live_far,
+        "ex0 FixedAutoRoot",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, fixed_auto_nested),
+        live_fan,
+        "ex0 FixedAutoNested",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, self_tr_child),
+        live_stc,
+        "ex0 SelfTrFixedChild",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, scrolled_panel),
+        live_sp,
+        "ex0 ScrolledPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, scrolled_fa),
+        live_sfa,
+        "ex0 ScrolledFixedAuto",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, plain_scrolled_panel),
+        live_psp,
+        "ex0 PlainScrolledPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s_ex0, plain_scrolled_fa),
+        live_psfa_plain,
+        "ex0 PlainScrolledFixedAuto",
+    );
+
+    // t=120ms（60%，allow-discrete 翻转）：验证所有静态偏移持续保持、allow-discrete 精确切换且奇异矩阵有限
+    cache.advance(Duration::from_millis(120));
+    let s120 = Scene::build_cached(&snap1, vp, &env, &paths, &mut cache).expect("s120");
+    rect_approx_eq(
+        world_rect_of(&s120, fixed_auto),
+        live_fa,
+        "s120 FixedAutoChild",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, fixed_single),
+        live_fs,
+        "s120 FixedSingleAutoChild",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, nested_grand),
+        live_ng,
+        "s120 NestedAutoGrandchild",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, desc_a2e),
+        crate::layout::geometry::Rect::new(120.0, 195.0, 20.0, 20.0),
+        "s120 DescAutoToExplicit flips X to explicit 120 without leaking +40 while keeping Y=195",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, nested_grand_disc),
+        crate::layout::geometry::Rect::new(40.0, 195.0, 10.0, 10.0),
+        "s120 NestedGrandDisc inherits panel static X=40 once intermediate fixed ancestor flips left: 10px -> auto",
+    );
+    rect_approx_eq(
+        pseudo_world_rect_of(&s120, panel_plain, super::super::PseudoSlot::Before),
+        live_pseudo,
+        "s120 ::before fixed auto pseudo",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, panel_scale_fa),
+        live_psfa,
+        "s120 PanelScaleFixedAuto",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, fixed_auto_root),
+        live_far,
+        "s120 FixedAutoRoot",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, fixed_auto_nested),
+        live_fan,
+        "s120 FixedAutoNested",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, self_tr_child),
+        live_stc,
+        "s120 SelfTrFixedChild",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, scrolled_panel),
+        live_sp,
+        "s120 ScrolledPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, scrolled_fa),
+        live_sfa,
+        "s120 ScrolledFixedAuto",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, plain_scrolled_panel),
+        live_psp,
+        "s120 PlainScrolledPanel",
+    );
+    rect_approx_eq(
+        world_rect_of(&s120, plain_scrolled_fa),
+        live_psfa_plain,
+        "s120 PlainScrolledFixedAuto",
+    );
+    let sing120 = world_rect_of(&s120, singular_panel);
+    assert!(
+        sing120.x.is_finite()
+            && sing120.y.is_finite()
+            && sing120.width.is_finite()
+            && sing120.height.is_finite(),
+        "singular scale(0) ghost must stay finite: {sing120:?}"
+    );
+    rect_approx_eq(sing120, live_sing, "s120 SingularPanel");
+}

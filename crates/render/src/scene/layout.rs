@@ -108,8 +108,8 @@ pub(super) struct Emitter<'a> {
     /// `viewport_icb_roots` 托管的 `position: fixed` 节点基准变换帧（主场景为 `(ROOT, ZERO)`）。
     pub(super) fixed_icb_tid: TransformId,
     pub(super) fixed_icb_offset: Point,
-    /// 非 overlay `position: fixed` 幽灵根在声明 `auto` 轴时的静态定位补偿（仅作用于根自身）。
-    pub(super) fixed_root_static_shift: Option<(TaffyNodeId, Point)>,
+    /// 非 overlay 退场幽灵根的静态定位补偿（当前帧与 L2 目标帧独立），供提升至合成根的 `position: fixed` 根与后代按轴链回补。
+    pub(super) ghost_fixed_static_shift: Option<super::layout_overlay::GhostFixedStaticShift>,
     /// 已发射节点的边框盒原点（场景坐标与内容坐标），按 Taffy 节点索引。
     pub(super) origins: HashMap<TaffyNodeId, (Point, Point)>,
     /// 已发射包含块的属性树帧，供脱离流后代解析变换与裁剪链。
@@ -309,7 +309,7 @@ fn emit(
         target_viewport_icb_roots: std::collections::HashSet::from([root]),
         fixed_icb_tid: TransformId::ROOT,
         fixed_icb_offset: Point::ZERO,
-        fixed_root_static_shift: None,
+        ghost_fixed_static_shift: None,
         origins: HashMap::new(),
         cb_frames: HashMap::new(),
         active_clip_paths: Vec::new(),
@@ -1350,7 +1350,7 @@ impl Emitter<'_> {
             child_fixed_clip,
         ) = if viewport_fixed {
             let vp = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
-            let off = self.fixed_icb_offset_for(child);
+            let off = self.fixed_icb_offset_for(child, false);
             (
                 off,
                 off,

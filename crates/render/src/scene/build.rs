@@ -544,8 +544,10 @@ fn resolve_icon(element: &SnapshotElement, env: &SceneEnv) -> Result<IconShape, 
 pub(super) struct GhostFixedCb {
     /// 祖先 padding-box 到场景坐标的完整 2D 变换（含祖先变换、边框偏移与自身滚动偏移）。
     pub(super) transform: PaintMatrix,
-    /// 离场根元素在祖先 padding-box 坐标系内的变换前局部原点（零逆矩阵求值，对奇异变换同样精确）。
+    /// 离场根元素在祖先 padding-box 坐标系内的变换前局部原点（含中间滚动容器偏移，零逆矩阵求值）。
     pub(super) local_origin: Point,
+    /// 离场根元素在祖先 padding-box 坐标系内的未滚动静态原点（排除中间滚动容器偏移，供提升的 `position: fixed` 后代对齐 Taffy 静态位置）。
+    pub(super) fixed_static_origin: Point,
     /// 祖先 padding-box 尺寸 `(width, height)`，供 Taffy `fixed_icb` 求值 `%` 与 `right`/`bottom`。
     pub(super) size: (f32, f32),
     /// 祖先 Taffy 排版方向（供 `fixed_icb_direction`）。
