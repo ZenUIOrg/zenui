@@ -9,6 +9,7 @@ use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect};
 
 use super::intersect_rect;
+use super::layout_overlay::OverlayGhostState;
 use super::motion::PaintMatrix;
 use super::overlay::ResolvedPlacement;
 use super::paint_record::{TextRun, Visual};
@@ -87,6 +88,8 @@ pub struct SceneElement {
     /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
     pub(super) word_ranges: Option<Box<[(usize, usize)]>>,
     pub(super) placement: Option<ResolvedPlacement>,
+    /// 存活 `<overlay>` 的框架、解析放置与最终测量上限快照，供退出幽灵复现与存活态完全一致的布局。
+    pub(super) overlay_ghost_state: Option<OverlayGhostState>,
     /// 元素矩形不参与指针命中；子元素仍然正常命中。
     pub(super) hit_transparent: bool,
     pub(super) icon: Option<IconElement>,
@@ -256,8 +259,14 @@ impl SceneElement {
         self.placement
     }
 
-    pub(super) const fn set_placement(&mut self, placement: ResolvedPlacement) {
-        self.placement = Some(placement);
+    pub(super) const fn set_placement(&mut self, ghost_state: OverlayGhostState) {
+        self.placement = Some(ghost_state.placement);
+        self.overlay_ghost_state = Some(ghost_state);
+    }
+
+    /// 存活 `<overlay>` 根的放置框架、解析放置与最终测量上限快照；非 overlay 元素为 `None`。
+    pub(super) const fn overlay_ghost_state(&self) -> Option<OverlayGhostState> {
+        self.overlay_ghost_state
     }
 
     /// 元素是否只让子树参与指针命中；`hit-transparent` 的已提交结果。

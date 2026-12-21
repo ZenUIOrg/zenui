@@ -2675,6 +2675,9 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
                 from { color: rgb(255, 0, 0); }
                 to { color: rgb(0, 0, 255); }
             }
+            .btn-kf-col {
+                outline-style: solid; outline-width: 2px;
+            }
             .btn-kf-col[data-off="true"] {
                 animation: btn-col-pulse 200ms linear forwards;
             }
@@ -2865,10 +2868,13 @@ fn s06_border_width_zeroing_default_current_color_and_live_placeholder_text_runs
     );
     let kf_btn50 = s50.node(kf_btn_id).unwrap().resolved_style();
     assert!(
-        kf_btn50.text_color().is_some() && kf_btn50.border_color() == kf_btn50.text_color(),
-        "intrinsic button with keyframe-only color animation must sync border_color to live currentColor (text={:?}, border={:?})",
+        kf_btn50.text_color().is_some()
+            && kf_btn50.border_color() == kf_btn50.text_color()
+            && kf_btn50.outline_color() == kf_btn50.text_color(),
+        "intrinsic button with keyframe-only color animation must sync border_color & outline_color to live currentColor (text={:?}, border={:?}, outline={:?})",
         kf_btn50.text_color(),
-        kf_btn50.border_color()
+        kf_btn50.border_color(),
+        kf_btn50.outline_color()
     );
 
     // t=75% (150ms):

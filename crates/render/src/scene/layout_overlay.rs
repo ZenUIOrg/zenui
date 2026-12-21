@@ -39,6 +39,29 @@ pub(super) struct TargetParentFrame {
     pub(super) offset: Point,
 }
 
+/// 存活期 `<overlay>` 最终测量传递的宽高上限。
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct OverlayMeasureCaps {
+    pub(super) width: Option<f32>,
+    pub(super) height: Option<f32>,
+}
+
+/// 存活期 `<overlay>` 根的框架、解析放置与最终测量上限快照，供退出幽灵复现存活态几何与变换原点。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OverlayGhostState {
+    pub(super) is_window_frame: bool,
+    pub(super) placement: ResolvedPlacement,
+    pub(super) measure_caps: OverlayMeasureCaps,
+}
+
+/// 一次 overlay 测量放置的结果。
+struct PlacedOverlay {
+    rect: Rect,
+    placement: ResolvedPlacement,
+    measure_caps: OverlayMeasureCaps,
+    nodes: u64,
+}
+
 impl TargetParentFrame {
     pub(super) const fn new(tid: TransformId, offset: Point) -> Self {
         Self { tid, offset }
@@ -124,8 +147,11 @@ impl Emitter<'_> {
             if !self.layout.node_target_establishes_fixed_cb(unit.node) {
                 self.target_viewport_icb_roots.insert(unit.node);
             }
-            let (rect, placement, nodes) = self.place_overlay(unit.node, &spec, anchor, shaper)?;
-            *overlay_nodes += nodes;
+            let placed = self.place_overlay(unit.node, &spec, anchor, shaper)?;
+            let rect = placed.rect;
+            let placement = placed.placement;
+            let measure_caps = placed.measure_caps;
+            *overlay_nodes += placed.nodes;
             if !self.layout.tree.establishes_fixed_cb(unit.node) {
                 self.viewport_icb_roots.insert(unit.node);
             }
@@ -216,7 +242,11 @@ impl Emitter<'_> {
                 .iter_mut()
                 .find(|element| element.id() == unit.id)
             {
-                element.set_placement(placement);
+                element.set_placement(OverlayGhostState {
+                    is_window_frame: spec.frame == OverlayFrame::Window,
+                    placement,
+                    measure_caps,
+                });
             }
         } else {
             let deferred = pending.get(&unit.id).ok_or_else(|| SceneError::Layout {
@@ -432,7 +462,7 @@ impl Emitter<'_> {
                     .map_err(layout_error)?;
             }
         }
-        let (target_rect, _, _) = placed?;
+        let target_rect = placed?.rect;
         snapped?;
         self.layout
             .target_overlay_rects
@@ -440,14 +470,14 @@ impl Emitter<'_> {
         Ok(Some(target_rect))
     }
 
-    /// 独立测量并放置一个 overlay 根，返回最终矩形、解析结果与重算节点数。
+    /// 独立测量并放置一个 overlay 根，返回最终矩形、解析结果、最终测量上限与重算节点数。
     fn place_overlay(
         &mut self,
         root: TaffyNodeId,
         spec: &OverlaySpec,
         anchor: Option<AnchorGeometry>,
         shaper: &mut TextShaper,
-    ) -> Result<(Rect, ResolvedPlacement, u64), SceneError> {
+    ) -> Result<PlacedOverlay, SceneError> {
         let base = self
             .layout
             .meta
@@ -467,10 +497,10 @@ impl Emitter<'_> {
         spec: &OverlaySpec,
         anchor: Option<AnchorGeometry>,
         shaper: &mut TextShaper,
-    ) -> Result<(Rect, ResolvedPlacement, u64), SceneError> {
+    ) -> Result<PlacedOverlay, SceneError> {
         let layout = &mut *self.layout;
         let viewport = self.viewport;
-        let (rect, placement) = {
+        let (rect, placement, measure_caps) = {
             let tree = &mut layout.tree;
             if spec.frame == OverlayFrame::Window {
                 let mut style = base.clone();
@@ -499,15 +529,21 @@ impl Emitter<'_> {
                 (
                     Rect::new(0.0, 0.0, viewport.width(), viewport.height()),
                     ResolvedPlacement::window_frame(viewport),
+                    OverlayMeasureCaps::default(),
                 )
             } else {
                 let direction = self.env.direction();
-                place(
+                let mut final_caps = OverlayMeasureCaps::default();
+                let (rect, placement) = place(
                     spec,
                     anchor,
                     viewport,
                     direction,
                     |cap_width, cap_height| {
+                        final_caps = OverlayMeasureCaps {
+                            width: cap_width,
+                            height: cap_height,
+                        };
                         let mut style = base.clone();
                         if let Some(cap) = cap_width {
                             style.max_size.width = cap_max_size(style.max_size.width, cap);
@@ -538,11 +574,17 @@ impl Emitter<'_> {
                         let size = tree.layout(root).map_err(layout_error)?.size;
                         Ok((size.width, size.height))
                     },
-                )?
+                )?;
+                (rect, placement, final_caps)
             }
         };
         let nodes = count_nodes(&self.layout.tree, root);
-        Ok((rect, placement, nodes))
+        Ok(PlacedOverlay {
+            rect,
+            placement,
+            measure_caps,
+            nodes,
+        })
     }
 
     /// 刷新一棵独立放置子树（intrinsic overlay）内全部节点的托管包含块映射。
@@ -626,23 +668,23 @@ pub(super) fn emit_ghost_scene(
     shaper: &mut TextShaper,
     palette: crate::gpu::RenderPalette,
     root_id: NodeId,
-    is_overlay: bool,
+    overlay_state: Option<OverlayGhostState>,
+    last_origin: Point,
+    anchor_shift: &mut Option<Point>,
 ) -> Result<Scene, SceneError> {
-    let overlay_root = is_overlay.then(|| layout.element_node(root_id)).flatten();
-    let is_window_frame = overlay_root.is_some()
-        && snapshot
-            .elements()
-            .find(|el| el.id() == root_id)
-            .and_then(|el| OverlaySpec::from_element(el).ok())
-            .is_some_and(|spec| spec.frame == OverlayFrame::Window);
-    if let Some(ov_node) = overlay_root {
+    let overlay_root = overlay_state.and_then(|_| layout.element_node(root_id));
+    if let (Some(ov_node), Some(ov_state)) = (overlay_root, overlay_state) {
         let mut style = layout.tree.style(ov_node).map_err(layout_error)?.clone();
-        if is_window_frame {
+        if ov_state.is_window_frame {
             style.size.width = taffy::style::Dimension::length(viewport.width());
             style.size.height = taffy::style::Dimension::length(viewport.height());
         } else {
-            style.max_size.width = cap_max_size(style.max_size.width, viewport.width());
-            style.max_size.height = cap_max_size(style.max_size.height, viewport.height());
+            if let Some(cap) = ov_state.measure_caps.width {
+                style.max_size.width = cap_max_size(style.max_size.width, cap);
+            }
+            if let Some(cap) = ov_state.measure_caps.height {
+                style.max_size.height = cap_max_size(style.max_size.height, cap);
+            }
         }
         if layout.tree.style(ov_node).map_err(layout_error)? != &style {
             layout
@@ -707,6 +749,14 @@ pub(super) fn emit_ghost_scene(
     };
     let mut collected = CollectedTree::default();
     let emit_root = overlay_root.unwrap_or(layout.root);
+    let mut viewport_icb_roots = std::collections::HashSet::new();
+    let mut target_viewport_icb_roots = std::collections::HashSet::new();
+    if overlay_root.is_none_or(|ov| !layout.tree.establishes_fixed_cb(ov)) {
+        viewport_icb_roots.insert(emit_root);
+    }
+    if overlay_root.is_none_or(|ov| !layout.node_target_establishes_fixed_cb(ov)) {
+        target_viewport_icb_roots.insert(emit_root);
+    }
     let stacking = Stacking::new(snapshot, env, layout)?;
     let mut emitter = Emitter {
         layout,
@@ -718,25 +768,52 @@ pub(super) fn emit_ghost_scene(
         viewport,
         elements: snapshot.elements().map(|e| (e.id(), e)).collect(),
         bases,
-        viewport_icb_roots: std::collections::HashSet::from([emit_root]),
-        target_viewport_icb_roots: std::collections::HashSet::from([emit_root]),
+        viewport_icb_roots,
+        target_viewport_icb_roots,
         origins: HashMap::new(),
         cb_frames: HashMap::new(),
         active_clip_paths: Vec::new(),
         stacking,
     };
-    if let Some(ov_node) = overlay_root {
+    if let (Some(ov_node), Some(ov_state)) = (overlay_root, overlay_state) {
         emitter.refresh_bases_subtree(ov_node)?;
         emitter.refresh_scroll_plan(ov_node, shaper);
+        let ov_layout = emitter.layout.tree.layout(ov_node).map_err(layout_error)?;
+        // `<overlay>` 幽灵直接在真实视口坐标 `origin` 处发射（外层嫁接不叠平移），
+        // 使视口裁剪与无变换浮层内的 `position: fixed` 子元素均与存活 `emit_unit` 保持一致。
+        let origin = *anchor_shift.get_or_insert_with(|| {
+            Point::new(
+                last_origin.x - ov_layout.location.x,
+                last_origin.y - ov_layout.location.y,
+            )
+        });
+        let rect = Rect::new(
+            origin.x + ov_layout.location.x,
+            origin.y + ov_layout.location.y,
+            ov_layout.size.width,
+            ov_layout.size.height,
+        );
+        let clip = intersect_rect(viewport_rect, rect);
+        let local_origin = if ov_state.is_window_frame {
+            ResolvedPlacement::window_frame(viewport).transform_origin()
+        } else {
+            super::overlay::transform_origin_for(
+                ov_state.placement.side(),
+                ov_state.placement.align(),
+                env.direction(),
+                ov_layout.size.width,
+                ov_layout.size.height,
+            )
+        };
         if let Some(idx) = emitter.emit_node(
             ov_node,
-            Point::ZERO,
-            Point::ZERO,
+            origin,
+            origin,
             None,
-            viewport_rect,
+            clip,
             TransformId::ROOT,
-            Point::ZERO,
-            TargetParentFrame::new(TransformId::ROOT, Point::ZERO),
+            origin,
+            TargetParentFrame::new(TransformId::ROOT, origin),
             ClipId::ROOT,
             ClipId::ROOT,
             EffectId::ROOT,
@@ -746,14 +823,14 @@ pub(super) fn emit_ghost_scene(
             Cursor::Default,
             false,
             1.0,
-            None,
+            Some(local_origin),
             &[],
             shaper,
             &mut scene,
             &mut collected,
             SceneLayer::Overlay,
         )? {
-            if is_window_frame
+            if ov_state.is_window_frame
                 && let Some(pe) = collected.nodes[idx as usize].paint_element.as_mut()
             {
                 Arc::make_mut(pe).window_frame_overlay = true;

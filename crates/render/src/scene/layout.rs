@@ -1147,6 +1147,7 @@ impl Emitter<'_> {
             caret_stops,
             word_ranges,
             placement: None,
+            overlay_ghost_state: None,
             hit_transparent: meta.hit_transparent
                 || resolved.pointer_events() == PointerEventsVal::None,
             icon: scene_icon,

@@ -44,7 +44,8 @@ use super::written::WrittenProperties;
 pub struct CompiledKeyframeStop {
     /// 归一化停点偏移（万分之一百分点 `0..=1_000_000`，`1_000_000` 对应 `100%`）。
     pub offset_bp: u32,
-    /// 在该停点处求值完成的目标计算样式。
+    /// 在该停点处求值完成的目标计算样式（未显式声明 `border-*-style` 的停点保留未归零的
+    /// `border-*-width` 中间值，由合成后的 `resync_animated_border_widths` 统一落盘最终计算值）。
     pub style: ComputedStyle,
     /// 该停点显式写入的标准物理属性掩码。
     pub written: WrittenProperties,
@@ -550,8 +551,9 @@ fn apply_direction(direction: AnimationDirectionVal, iter_idx: u64, raw_p: f64) 
 ///
 /// 遵循逐属性停点包络规则：缺失 `0%` 或 `100%` 的属性自动以 `base_style` 合成隐式端点，
 /// 段级缓动优先采用起点停点上的 `animation-timing-function` 覆写，否则回落至 `layer.timing_function`。
-/// 本函数作为独立入口在采样后立即执行 `currentColor` 与 `border-*-width` 重同步；多层叠加场景
-/// 应调用 [`evaluate_keyframe_timeline_layer`] 并在全层及过渡合成后统一执行一次重同步。
+/// 本函数作为独立入口在本次采样实际写入（`res.applied == true`）后立即执行 `currentColor` 与
+/// `border-*-width` 重同步；多层叠加场景应调用 [`evaluate_keyframe_timeline_layer`] 并在全层及过渡
+/// 合成后统一执行一次重同步。
 pub fn evaluate_keyframe_timeline(
     timeline: &CompiledKeyframeTimeline,
     base_style: &ComputedStyle,

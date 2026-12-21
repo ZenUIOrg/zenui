@@ -1077,4 +1077,57 @@ fn border_style_width_zeroing_across_interpolate_and_keyframes() {
         (dst_cross.layout.border_width.top.to_f64_px() - 16.0).abs() < 0.1,
         "width-only keyframes compiled on none base must preserve width when another layer restores solid"
     );
+
+    // 低层显式写入 border-top-color + 高层仅动画 color：累计掩码下的统一 currentColor 重同步
+    // 必须更新其他未声明边（如 border-right-color）但绝不覆盖低层显式声明的 border-top-color。
+    let col_sheet = CompiledSheet::parse_css(
+        r"
+        @keyframes btop-green {
+            from { border-top-color: rgb(0, 255, 0); }
+            to { border-top-color: rgb(0, 255, 0); }
+        }
+        @keyframes col-red {
+            from { color: rgb(255, 0, 0); }
+            to { color: rgb(255, 0, 0); }
+        }
+        ",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("col stack sheet");
+    let find_col = |name: &str| {
+        col_sheet
+            .keyframes()
+            .iter()
+            .find(|k| k.name == name)
+            .expect("kf")
+    };
+    let tl_btop = CompiledKeyframeTimeline::compile(find_col("btop-green"), &solid4, &env);
+    let tl_col = CompiledKeyframeTimeline::compile(find_col("col-red"), &solid4, &env);
+    let mut dst_col = solid4.clone();
+    let rm0 = evaluate_keyframe_timeline_layer(
+        &tl_btop,
+        &solid4,
+        &layer_for("btop-green"),
+        100.0,
+        &mut dst_col,
+    );
+    let rm1 = evaluate_keyframe_timeline_layer(
+        &tl_col,
+        &solid4,
+        &layer_for("col-red"),
+        100.0,
+        &mut dst_col,
+    );
+    let col_written = rm0.written.union(rm1.written);
+    resync_animated_current_color(&mut dst_col, &env, col_written);
+    assert_eq!(
+        dst_col.paint.border_color.top,
+        ColorRgba::new(0, 255, 0, 255),
+        "upper color keyframe layer must not clobber lower layer explicit border-top-color"
+    );
+    assert_eq!(
+        dst_col.paint.border_color.right,
+        ColorRgba::new(255, 0, 0, 255),
+        "unwritten currentColor border sides must follow upper color keyframe layer"
+    );
 }

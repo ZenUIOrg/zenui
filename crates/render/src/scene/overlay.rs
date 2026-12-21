@@ -532,9 +532,10 @@ pub(super) fn place(
                 anchor_rect: None,
                 available_width: max_width,
                 available_height: max_height,
-                transform_origin: transform_origin(
+                transform_origin: transform_origin_for(
                     requested,
-                    physical_align,
+                    spec.align,
+                    direction,
                     content_width,
                     content_height,
                 ),
@@ -726,7 +727,13 @@ pub(super) fn place(
         anchor_rect: Some(anchor),
         available_width,
         available_height,
-        transform_origin: transform_origin(side, physical_align, content_width, content_height),
+        transform_origin: transform_origin_for(
+            side,
+            spec.align,
+            direction,
+            content_width,
+            content_height,
+        ),
         anchor_visible,
         flipped,
         clamped,
@@ -843,6 +850,19 @@ fn align_y(anchor: Rect, height: f32, align: PlacementAlign, align_offset: f32) 
         PlacementAlign::Center => anchor.y + anchor.height / 2.0 - height / 2.0 + align_offset,
         PlacementAlign::End => anchor.bottom() - height - align_offset,
     }
+}
+
+/// 按已解析放置边、逻辑对齐与排版方向计算 overlay 自身局部变换原点（供存活放置与退出幽灵共用）。
+pub(super) fn transform_origin_for(
+    side: PlacementSide,
+    align: PlacementAlign,
+    direction: Direction,
+    width: f32,
+    height: f32,
+) -> Point {
+    let resolved_side = side.resolve(direction);
+    let phys_align = physical_align(resolved_side, align, direction.is_rtl());
+    transform_origin(resolved_side, phys_align, width, height)
 }
 
 fn transform_origin(side: PlacementSide, align: PlacementAlign, width: f32, height: f32) -> Point {

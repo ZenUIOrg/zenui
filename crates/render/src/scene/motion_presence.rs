@@ -25,6 +25,7 @@ use crate::text::TextShaper;
 
 use super::cascade_tree::RetainedCascadeTree;
 use super::interaction::{InteractionPaths, SceneEnv};
+use super::layout_overlay::OverlayGhostState;
 use super::motion::{Motion, PaintMatrix, graft_mini_scene_as_exit};
 use super::motion_engine::{MotionEngine, MotionKey};
 use super::motion_pass::{apply_pre_layout_motion_for_ghost, is_closed_overlay};
@@ -43,7 +44,7 @@ pub(super) struct PresenceLiveRecord {
     pub(super) last_origin: Point,
     pub(super) last_parent_size: (f32, f32),
     pub(super) ancestors: Vec<NodeId>,
-    pub(super) is_overlay: bool,
+    pub(super) overlay_state: Option<OverlayGhostState>,
 }
 
 /// 单个正在执行活体布局退出动画的 `inert` 幽灵子树。
@@ -60,11 +61,11 @@ struct ExitingPresenceGhost {
     ancestor_utilities: Vec<SheetRef>,
     sibling_position: Option<LogicalSiblingPosition>,
     last_origin: Point,
-    /// 首帧在幽灵微场景内确定的原点补偿（`last_origin - initial_mini_origin`），避免重复累加外边距。
+    /// 首帧确定的原点补偿（普通幽灵为嫁接平移，overlay 幽灵为微场景内视口发射原点），避免重复累加外边距。
     anchor_shift: Option<Point>,
     last_parent_size: (f32, f32),
     ancestors: Vec<NodeId>,
-    is_overlay: bool,
+    overlay_state: Option<OverlayGhostState>,
     finite_deadline_ms: Option<f64>,
 }
 
@@ -357,7 +358,7 @@ impl MotionPresence {
                 anchor_shift: None,
                 last_parent_size: record.last_parent_size,
                 ancestors: record.ancestors,
-                is_overlay: record.is_overlay,
+                overlay_state: record.overlay_state,
                 finite_deadline_ms: None,
             };
             // 跨帧退出时保持逻辑祖先早于后代绘制（例如子 `<overlay>` 先关、父 `<overlay>` 后关时，
@@ -445,6 +446,13 @@ impl MotionPresence {
             let ancestor_utilities = layout.cascade.ancestor_utilities(element.key()).to_vec();
             let sibling_position = layout.cascade.sibling_position(element.key());
             let ancestors = layout.logical_ancestors(id);
+            let overlay_state = (element.tag() == "overlay")
+                .then(|| scene_el.overlay_ghost_state())
+                .flatten();
+            debug_assert!(
+                element.tag() != "overlay" || overlay_state.is_some(),
+                "live intrinsic overlay element must carry placement and measurement caps"
+            );
             self.live_exit_records.insert(
                 id,
                 PresenceLiveRecord {
@@ -457,7 +465,7 @@ impl MotionPresence {
                     last_origin: Point::new(scene_el.rect().x, scene_el.rect().y),
                     last_parent_size: parent_size,
                     ancestors,
-                    is_overlay: element.tag() == "overlay",
+                    overlay_state,
                 },
             );
         }
@@ -486,7 +494,7 @@ impl MotionPresence {
         let ghosts = std::mem::take(&mut self.exiting_ghosts);
 
         for mut ghost in ghosts {
-            let mini_vp = if ghost.is_overlay {
+            let mini_vp = if ghost.overlay_state.is_some() {
                 viewport
             } else {
                 let (pw, ph) = ghost
@@ -541,24 +549,30 @@ impl MotionPresence {
                 shaper,
                 palette,
                 ghost.root_id,
-                ghost.is_overlay,
+                ghost.overlay_state,
+                ghost.last_origin,
+                &mut ghost.anchor_shift,
             )?;
 
-            let shift_pt = match ghost.anchor_shift {
-                Some(pt) => pt,
-                None => {
-                    let mini_origin = mini_scene
-                        .node(ghost.root_id)
-                        .map_or(Point::ZERO, |el| Point::new(el.rect().x, el.rect().y));
-                    let pt = Point::new(
-                        ghost.last_origin.x - mini_origin.x,
-                        ghost.last_origin.y - mini_origin.y,
-                    );
-                    ghost.anchor_shift = Some(pt);
-                    pt
-                }
+            let shift = if ghost.overlay_state.is_some() {
+                PaintMatrix::IDENTITY
+            } else {
+                let shift_pt = match ghost.anchor_shift {
+                    Some(pt) => pt,
+                    None => {
+                        let mini_origin = mini_scene
+                            .node(ghost.root_id)
+                            .map_or(Point::ZERO, |el| Point::new(el.rect().x, el.rect().y));
+                        let pt = Point::new(
+                            ghost.last_origin.x - mini_origin.x,
+                            ghost.last_origin.y - mini_origin.y,
+                        );
+                        ghost.anchor_shift = Some(pt);
+                        pt
+                    }
+                };
+                PaintMatrix::translate(shift_pt.x, shift_pt.y)
             };
-            let shift = PaintMatrix::translate(shift_pt.x, shift_pt.y);
             graft_mini_scene_as_exit(scene, ghost.root_id, &mini_scene, shift);
 
             active_roots.push(ghost.root_id);
