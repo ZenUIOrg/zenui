@@ -1,6 +1,8 @@
 //! Tailwind 内部 `--tw-*` 组合槽与任意值显式数据类型提示的能力校验。
 
-use zenui_css::lexer::{CssToken, SpannedToken, has_top_level_semicolon, tokenize};
+use zenui_css::lexer::{
+    CssToken, SpannedToken, has_top_level_semicolon, render_tokens_raw, tokenize, trim_ws_tokens,
+};
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 
@@ -336,14 +338,21 @@ fn check_tw_keyword_slot(
     }
 }
 
-/// 将表达式中的 `var(--name, <fallback>)` 线性替换为其 `<fallback>` 记号流（无回退的 `var(--name)` 原样保留）。
+/// 将表达式中可达的 `var(--name, <fallback>)` 按 `O(N)` 线性展开为其 `<fallback>` 记号流
+/// （无回退的 `var(--name)` 原样保留），并通过 `zenui_css::lexer::render_tokens_raw` 规范序列化
+/// 以保真十六进制转义、反斜杠换行与记号邻接边界；若未包含任何带回退的 `var()` 则返回 `Ok(None)`。
 ///
-/// 预计算配对括号跳转表后单遍遍历记号流，每个记号仅访问常数次（严格 `O(N)`），
-/// 输出长度不超过原输入；若任意 `var()` 存在空/纯空白回退或括号不配对，立即返回 `Err`。
-fn expand_var_fallbacks_linear(input: &str) -> Result<(String, bool), &'static str> {
-    use zenui_css::lexer::{CssToken, SpannedToken, needs_token_comment_separator, tokenize};
-
+/// 预计算配对括号跳转表后单遍遍历记号流，每个记号仅访问常数次（严格 `O(N)` 时间与空间）；
+/// 若任意展开中的 `var()` 存在空/纯空白回退、括号不配对或超过嵌套深度上限，返回 `Err`。
+fn expand_var_fallbacks_linear(input: &str) -> Result<Option<String>, &'static str> {
     let tokens = tokenize(input).map_err(|_| "invalid Tailwind color slot value")?;
+    if !tokens
+        .iter()
+        .any(|st| matches!(&st.token, CssToken::Function(name) if name.eq_ignore_ascii_case("var")))
+    {
+        return Ok(None);
+    }
+
     let mut matching_close = vec![usize::MAX; tokens.len()];
     let mut stack: Vec<(usize, u8)> = Vec::new();
     for (idx, st) in tokens.iter().enumerate() {
@@ -385,16 +394,13 @@ fn expand_var_fallbacks_linear(input: &str) -> Result<(String, bool), &'static s
         return Err("unbalanced brackets in Tailwind color slot");
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_range(
-        input: &str,
         tokens: &[SpannedToken],
         matching_close: &[usize],
         start: usize,
         end: usize,
         depth: usize,
-        out: &mut String,
-        last_tok: &mut Option<CssToken>,
+        out: &mut Vec<SpannedToken>,
         expanded_any: &mut bool,
     ) -> Result<(), &'static str> {
         if depth > zenui_css::value::MAX_VALUE_DEPTH {
@@ -431,83 +437,61 @@ fn expand_var_fallbacks_linear(input: &str) -> Result<(String, bool), &'static s
                     }
                 }
                 if let Some(comma_idx) = comma {
-                    let mut trim_start = comma_idx + 1;
-                    while trim_start < close
-                        && matches!(tokens[trim_start].token, CssToken::Whitespace)
-                    {
-                        trim_start += 1;
-                    }
-                    let mut trim_end = close;
-                    while trim_end > trim_start
-                        && matches!(tokens[trim_end - 1].token, CssToken::Whitespace)
-                    {
-                        trim_end -= 1;
-                    }
-                    if trim_start >= trim_end {
+                    // 使用 `trim_ws_tokens` 剥离首尾空白并保留 `Delim('\\')`/`BadString` 后的非法换行边界。
+                    let fb_slice = &tokens[comma_idx + 1..close];
+                    let trimmed = trim_ws_tokens(fb_slice);
+                    if trimmed.is_empty() {
                         return Err("empty `var()` fallback in Tailwind color slot");
                     }
+                    let trim_start = comma_idx
+                        + 1
+                        + fb_slice
+                            .iter()
+                            .position(|t| !matches!(t.token, CssToken::Whitespace))
+                            .unwrap_or(fb_slice.len());
+                    let trim_end = trim_start + trimmed.len();
                     *expanded_any = true;
                     emit_range(
-                        input,
                         tokens,
                         matching_close,
                         trim_start,
                         trim_end,
                         depth + 1,
                         out,
-                        last_tok,
                         expanded_any,
                     )?;
                     i = close + 1;
                     continue;
                 }
-                let slice = &input
-                    [tokens[i].span.offset..tokens[close].span.offset + tokens[close].span.len];
-                if let Some(prev) = last_tok.as_ref()
-                    && needs_token_comment_separator(prev, &tokens[i].token)
-                {
-                    out.push_str("/**/");
-                }
-                out.push_str(slice);
-                *last_tok = Some(tokens[close].token.clone());
+                out.extend_from_slice(&tokens[i..=close]);
                 i = close + 1;
                 continue;
             }
-            let st = &tokens[i];
-            if let Some(prev) = last_tok.as_ref()
-                && needs_token_comment_separator(prev, &st.token)
-            {
-                out.push_str("/**/");
-            }
-            out.push_str(&input[st.span.offset..st.span.offset + st.span.len]);
-            *last_tok = Some(st.token.clone());
+            out.push(tokens[i].clone());
             i += 1;
         }
         Ok(())
     }
 
-    let mut out = String::with_capacity(input.len());
-    let mut last_tok = None;
+    let mut out_tokens = Vec::with_capacity(tokens.len());
     let mut expanded_any = false;
     emit_range(
-        input,
         &tokens,
         &matching_close,
         0,
         tokens.len(),
         0,
-        &mut out,
-        &mut last_tok,
+        &mut out_tokens,
         &mut expanded_any,
     )?;
-    Ok((out, expanded_any))
+    Ok(expanded_any.then(|| render_tokens_raw(&out_tokens)))
 }
 
 /// 严格校验单色槽位（如 `--tw-scrollbar-{thumb,track}`）：
-/// 先校验原始表达式（允许顶层 CSS 全局关键字，拒绝 `;` / 空值 / 多 token `List` / 畸形 `RawTokens`），
-/// 若存在任意 `var(--name, <fallback>)`（含 `rgb()`/`hsl()`/`oklch()`/`color-mix()`/`calc()` 内嵌回退），
-/// 则按 `O(N)` 线性展开全部回退并用唯一真源 `CapabilityMatrix::check_declaration_css("color", ...)` 校验展开结果
-/// （展开后不再允许顶层 CSS 全局关键字）。
+/// 先校验原始表达式（允许顶层 CSS 全局关键字，拒绝 `;` / 空值 / 多 token `List` / 顶层 `RawTokens`），
+/// 若存在任意 `var(--name, <fallback>)`（含 `rgb()`/`hsl()`/`oklch()`/`color-mix()`/`calc()` 与相对色内嵌回退），
+/// 则按 `O(N)` 线性展开全部回退并通过唯一真源 `CapabilityMatrix::check_declaration_css("color", ...)` 校验展开结果
+/// （展开后不再允许顶层 CSS 全局关键字或任何残余 `RawTokens`）。
 fn check_tw_strict_color_slot(
     tw_prop: &str,
     val: &str,
@@ -522,9 +506,9 @@ fn check_tw_strict_color_slot(
             },
         )
     };
-    let validate_single_color_ast = |src: &str,
-                                     allow_top_wide: bool|
-     -> Result<bool, CapabilityError> {
+    let check_ast_shape = |src: &str,
+                           allow_top_wide: bool|
+     -> Result<Option<zenui_css::value::CssValue>, CapabilityError> {
         if value_has_top_level_semicolon(src) {
             return Err(reject(
                 "Tailwind internal slot value cannot contain a top-level `;`",
@@ -534,42 +518,53 @@ fn check_tw_strict_color_slot(
         match &parsed {
             zenui_css::value::CssValue::Empty
             | zenui_css::value::CssValue::RawTokens(_)
-            | zenui_css::value::CssValue::List { .. } => {
-                return Err(reject(
-                    "invalid or multi-token value in Tailwind color slot",
-                ));
-            }
+            | zenui_css::value::CssValue::List { .. } => Err(reject(
+                "invalid or multi-token value in Tailwind color slot",
+            )),
             zenui_css::value::CssValue::Wide(_) => {
-                return if allow_top_wide {
-                    Ok(true)
+                if allow_top_wide {
+                    Ok(None)
                 } else {
                     Err(reject(
                         "CSS-wide keyword is not allowed inside `var()` fallback",
                     ))
-                };
-            }
-            _ => {}
-        }
-        walk_css_value_exhaustive(
-            &parsed,
-            &mut |sub| {
-                if matches!(sub, zenui_css::value::CssValue::RawTokens(_)) {
-                    return Err(reject("malformed token in Tailwind color slot"));
                 }
-                Ok(())
-            },
-            &mut |_name, _fb| Ok(()),
-        )?;
-        check_tw_slot_as_property(tw_prop, "color", src, matrix)?;
-        Ok(false)
+            }
+            _ => Ok(Some(parsed)),
+        }
     };
+    let reject_nested_raw_tokens =
+        |parsed: &zenui_css::value::CssValue| -> Result<(), CapabilityError> {
+            walk_css_value_exhaustive(
+                parsed,
+                &mut |sub| {
+                    if matches!(sub, zenui_css::value::CssValue::RawTokens(_)) {
+                        return Err(reject("malformed token in Tailwind color slot"));
+                    }
+                    Ok(())
+                },
+                &mut |_name, _fb| Ok(()),
+            )
+        };
 
-    if validate_single_color_ast(val, true)? {
+    let Some(parsed_orig) = check_ast_shape(val, true)? else {
         return Ok(());
+    };
+    let expanded = expand_var_fallbacks_linear(val).map_err(reject)?;
+    if expanded.is_none() {
+        reject_nested_raw_tokens(&parsed_orig)?;
     }
-    let (expanded, expanded_any) = expand_var_fallbacks_linear(val).map_err(reject)?;
-    if expanded_any {
-        let _ = validate_single_color_ast(&expanded, false)?;
+    check_tw_slot_as_property(tw_prop, "color", val, matrix)?;
+    if let Some(exp) = expanded {
+        // 展开后全部 `var()` 回退已落入真实外层上下文（含相对色 `calc(r * 0.5)` 等），
+        // 此时对展开结果的任何顶层 `Wide`、残余 `RawTokens` 与非法颜色均严格拒收。
+        let Some(parsed_exp) = check_ast_shape(&exp, false)? else {
+            return Err(reject(
+                "CSS-wide keyword is not allowed inside `var()` fallback",
+            ));
+        };
+        reject_nested_raw_tokens(&parsed_exp)?;
+        check_tw_slot_as_property(tw_prop, "color", &exp, matrix)?;
     }
     Ok(())
 }
