@@ -393,24 +393,47 @@ fn check_tw_strict_color_slot(
                 if fb_raw.is_empty() {
                     return Err(reject("empty `var()` fallback in Tailwind color slot"));
                 }
-                if value_has_top_level_semicolon(fb_raw) {
-                    return Err(reject(
-                        "Tailwind internal slot value cannot contain a top-level `;`",
-                    ));
-                }
                 node = fb_node;
                 raw = fb_raw;
                 top_level = false;
             }
             other => {
-                // 单遍线性遍历：只拦畸形 `RawTokens`，不把色函数内部通道/百分比 `var()` 当成颜色重入。
+                // 单遍线性遍历：拒绝嵌套 `RawTokens`、非顶层 `Wide` 以及色函数内部空/`List` `var()` 回退，
+                // 不把通道/百分比 `var()` 当成独立 `<color>` 重入。
                 walk_css_value_exhaustive(
                     other,
-                    &mut |sub| {
-                        if matches!(sub, zenui_css::value::CssValue::RawTokens(_)) {
-                            return Err(reject("malformed token in Tailwind color slot"));
+                    &mut |sub| match sub {
+                        zenui_css::value::CssValue::RawTokens(_) => {
+                            Err(reject("malformed token in Tailwind color slot"))
                         }
-                        Ok(())
+                        zenui_css::value::CssValue::Wide(_) => Err(reject(
+                            "CSS-wide keyword is not allowed inside `var()` fallback",
+                        )),
+                        zenui_css::value::CssValue::Var {
+                            fallback: Some(fb),
+                            fallback_raw,
+                            ..
+                        } => {
+                            let fb_raw = fallback_raw.as_deref().map(trim_js).unwrap_or("");
+                            if fb_raw.is_empty() {
+                                return Err(reject(
+                                    "empty `var()` fallback in Tailwind color slot",
+                                ));
+                            }
+                            if matches!(
+                                fb.as_ref(),
+                                zenui_css::value::CssValue::Empty
+                                    | zenui_css::value::CssValue::Wide(_)
+                                    | zenui_css::value::CssValue::List { .. }
+                                    | zenui_css::value::CssValue::RawTokens(_)
+                            ) {
+                                return Err(reject(
+                                    "invalid or multi-token `var()` fallback in Tailwind color slot",
+                                ));
+                            }
+                            Ok(())
+                        }
+                        _ => Ok(()),
                     },
                     &mut |_name, _fb| Ok(()),
                 )?;

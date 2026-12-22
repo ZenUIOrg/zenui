@@ -1293,6 +1293,10 @@ fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
         "[--tw-scrollbar-thumb:var(--x,)]",
         "[--tw-scrollbar-thumb:var(--x,red_blue)]",
         "[--tw-scrollbar-thumb:red_blue]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,inherit)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,red_blue)_0_0)]",
+        "[--tw-scrollbar-thumb:var(--x,rgb(var(--r,inherit)_0_0))]",
     ] {
         let err = ds
             .compile_checked(invalid, CapabilityMatrix::CURRENT)

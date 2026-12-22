@@ -962,6 +962,7 @@ fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
                     <view style="position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; scroll-snap-align: start none" />
                     <view style="position: absolute; left: 0px; top: 200px; width: 100px; height: 100px; scroll-snap-align: start none" />
                     <view aria:label="inline-only-snap" style="position: absolute; left: 160px; top: 220px; width: 100px; height: 60px; scroll-snap-align: none start" />
+                    <view aria:label="both-nonsnap-far" style="position: absolute; left: 380px; top: 220px; width: 40px; height: 40px" />
                 </view>
             </view>
         }
@@ -977,6 +978,7 @@ fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
     let prox_hidden_risk = id_of(&snap, "prox-hidden-risk");
     let both_single_axis = id_of(&snap, "both-single-axis");
     let inline_only_snap = id_of(&snap, "inline-only-snap");
+    let both_nonsnap_far = id_of(&snap, "both-nonsnap-far");
     let scene = build_scene(&snap, 500.0, 1200.0);
 
     // 2D `always` barrier at (150, 100) must intercept vertical directional scroll (0, 0) -> (0, 200).
@@ -989,12 +991,25 @@ fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
         ),
         ScrollOffset::new(150, 100)
     );
-    // Extreme negative `current` passed to public `snap_offset_for` must not overflow i32 arithmetic.
-    let _ = scene.snap_offset_for(
-        Some(grid2d),
-        ScrollOffset::new(i32::MIN, i32::MIN),
-        ScrollOffset::new(100, 100),
-        SnapScrollKind::Directional,
+    // Extreme negative/positive `current` passed to public `snap_offset_for` must not overflow i64
+    // squared-distance math when `always_hit` actually matches (150, 100).
+    assert_eq!(
+        scene.snap_offset_for(
+            Some(grid2d),
+            ScrollOffset::new(i32::MIN, i32::MIN),
+            ScrollOffset::new(200, 200),
+            SnapScrollKind::Directional,
+        ),
+        ScrollOffset::new(150, 100)
+    );
+    assert_eq!(
+        scene.snap_offset_for(
+            Some(grid2d),
+            ScrollOffset::new(i32::MAX, i32::MAX),
+            ScrollOffset::ZERO,
+            SnapScrollKind::Directional,
+        ),
+        ScrollOffset::new(150, 100)
     );
 
     // Revealing non-snap descendant at y=210..230 inside mandatory slide 1 (y=200..400) snaps to 200 (not unsnapped 30!).
@@ -1020,6 +1035,13 @@ fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
     // satisfies mandatory block-axis snapping to 200 (keeping y=220..280 visible inside [200, 400]).
     assert_eq!(
         scene.scroll_offsets_to_reveal_within(inline_only_snap, None),
+        vec![(Some(both_single_axis), ScrollOffset::new(160, 200))]
+    );
+
+    // Revealing a non-snap descendant where only block-axis snap targets keep it visible still
+    // enforces mandatory inline-axis snapping (160) alongside the visible block-axis snap (200).
+    assert_eq!(
+        scene.scroll_offsets_to_reveal_within(both_nonsnap_far, None),
         vec![(Some(both_single_axis), ScrollOffset::new(160, 200))]
     );
 }

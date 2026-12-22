@@ -213,9 +213,9 @@ fn gpu_scrollbar_gutter_separates_child_content_from_gutter_strips() {
                 </view>
                 <view
                     aria:label="padding-clip-gutter"
-                    style="position: absolute; left: 0px; top: 260px; width: 200px; height: 120px; border: 4px solid #ffffff; overflow-y: auto; scrollbar-gutter: stable; background: #ff00ff; background-clip: padding-box"
+                    style="position: absolute; left: 0px; top: 260px; width: 200px; height: 120px; border: 4px solid #ffffff; overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable; background: #ff00ff; background-clip: padding-box"
                 >
-                    <view style="width: 100%; height: 60px; background: #00ffff" />
+                    <view style="width: 220px; height: 60px; background: #00ffff" />
                 </view>
             </view>
         }

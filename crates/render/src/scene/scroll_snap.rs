@@ -700,9 +700,9 @@ pub(crate) fn solve_snap_offset(
                     x_between && y_between
                 })
                 .min_by_key(|&&(px, py, _)| {
-                    let dx = i64::from(px) - i64::from(current.x());
-                    let dy = i64::from(py) - i64::from(current.y());
-                    dx * dx + dy * dy
+                    let dx = i128::from(px) - i128::from(current.x());
+                    let dy = i128::from(py) - i128::from(current.y());
+                    (dx * dx + dy * dy, px, py)
                 });
             if let Some(&(px, py, _)) = always_hit {
                 return ScrollOffset::new(px, py);
@@ -726,8 +726,8 @@ pub(crate) fn solve_snap_offset(
                     x_ok && y_ok
                 })
                 .min_by_key(|&(px, py, _)| {
-                    let dx = i64::from(px) - i64::from(clamped.x());
-                    let dy = i64::from(py) - i64::from(clamped.y());
+                    let dx = i128::from(px) - i128::from(clamped.x());
+                    let dy = i128::from(py) - i128::from(clamped.y());
                     (dx * dx + dy * dy, px, py)
                 });
             // 斜向滚屏若稀疏网格上无双轴同时前进的候选，回退至主移动轴严格前进的候选点。
@@ -748,8 +748,8 @@ pub(crate) fn solve_snap_offset(
                                 }
                             })
                             .min_by_key(|&(px, py, _)| {
-                                let dx = i64::from(px) - i64::from(clamped.x());
-                                let dy = i64::from(py) - i64::from(clamped.y());
+                                let dx = i128::from(px) - i128::from(clamped.x());
+                                let dy = i128::from(py) - i128::from(clamped.y());
                                 (dx * dx + dy * dy, px, py)
                             })
                     })
@@ -762,8 +762,8 @@ pub(crate) fn solve_snap_offset(
             .iter()
             .copied()
             .min_by_key(|&(px, py, _)| {
-                let dx = i64::from(px) - i64::from(clamped.x());
-                let dy = i64::from(py) - i64::from(clamped.y());
+                let dx = i128::from(px) - i128::from(clamped.x());
+                let dy = i128::from(py) - i128::from(clamped.y());
                 (dx * dx + dy * dy, px, py)
             })
             .expect("non-empty xy_pairs");
@@ -943,17 +943,73 @@ pub(crate) fn snap_reveal_offset(
         .copied()
         .filter(|&t| target_keeps_rect_visible(t))
         .collect();
-    let pool = if visible_targets.is_empty() {
+    if visible_targets.is_empty() {
         if snap_type.strictness == ScrollSnapStrictness::Proximity {
             return revealed;
         }
-        targets
-    } else {
-        visible_targets.as_slice()
-    };
+        return solve_snap_offset(
+            container,
+            targets,
+            direction,
+            current,
+            revealed,
+            SnapScrollKind::Endpoint,
+        );
+    }
+    if snap_type.strictness == ScrollSnapStrictness::Mandatory {
+        let needs_x = snap_x
+            && targets
+                .iter()
+                .any(|t| t.align.inline != ScrollSnapAlignAxis::None)
+            && !visible_targets
+                .iter()
+                .any(|t| t.align.inline != ScrollSnapAlignAxis::None);
+        let needs_y = snap_y
+            && targets
+                .iter()
+                .any(|t| t.align.block != ScrollSnapAlignAxis::None)
+            && !visible_targets
+                .iter()
+                .any(|t| t.align.block != ScrollSnapAlignAxis::None);
+        if needs_x || needs_y {
+            let mut augmented = visible_targets;
+            if needs_x {
+                augmented.extend(
+                    targets
+                        .iter()
+                        .copied()
+                        .filter(|t| t.align.inline != ScrollSnapAlignAxis::None)
+                        .map(|mut t| {
+                            t.align.block = ScrollSnapAlignAxis::None;
+                            t
+                        }),
+                );
+            }
+            if needs_y {
+                augmented.extend(
+                    targets
+                        .iter()
+                        .copied()
+                        .filter(|t| t.align.block != ScrollSnapAlignAxis::None)
+                        .map(|mut t| {
+                            t.align.inline = ScrollSnapAlignAxis::None;
+                            t
+                        }),
+                );
+            }
+            return solve_snap_offset(
+                container,
+                &augmented,
+                direction,
+                current,
+                revealed,
+                SnapScrollKind::Endpoint,
+            );
+        }
+    }
     solve_snap_offset(
         container,
-        pool,
+        &visible_targets,
         direction,
         current,
         revealed,

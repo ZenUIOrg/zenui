@@ -739,7 +739,7 @@ fn tailwind_scroll_snap_and_smooth_scroll_advance_via_test_app_motion() {
     };
 
     // Click triggers `scroll_by(0, 40)` on `snap-y snap-mandatory scroll-smooth`.
-    // Target slide 1 sits at y=160, scroll-m-2 (-8px) & scroll-p-4 (16px) -> snap target = 160 - 8 - 16 = 136.
+    // Target slide 1 sits at y=160, scroll-m-2 (8px) & scroll-p-4 (16px) -> snap target = 160 - 8 - 16 = 136.
     app.window(window)
         .expect("view")
         .click("StepBy")
