@@ -391,33 +391,41 @@ pub(super) fn compute_replaced_leaf_layout(
         };
         let aspect_ratio = style.aspect_ratio.filter(|&r| r.is_finite() && r > 0.0);
 
-        // 仅当父布局算法未预填任何轴（如 block 布局传入 `Size::NONE`）时补解析 `stretch` 关键字，
-        // 避免覆盖 Flexbox（如 `margin-top: auto` 抑制交叉轴拉伸）或 Grid/OOF 已裁决的结果。
+        // 仅当父布局算法未预填任何轴（如 block 布局传入 `Size::NONE`），或 Taffy `block.rs`
+        // 在 `justify-self: stretch` 下因先求 `aspect-ratio` 覆盖了 `stretch` 关键字时，
+        // 在此直接解析 `stretch` 关键字；避免覆盖 Flexbox 或 Grid/OOF 已裁决的结果。
         let stretch_from_parent =
             inputs.known_dimensions.width.is_none() && inputs.known_dimensions.height.is_none();
-        let stretch_w =
-            (stretch_from_parent && style.size.width.is_stretch() && parent_size.width.is_some())
+        let resolve_stretch_w = || -> Option<f32> {
+            parent_size
+                .width
+                .is_some()
                 .then(|| inputs.available_space.width.into_option())
-                .flatten();
+                .flatten()
+        };
+        let resolve_stretch_h = || -> Option<f32> {
+            let mut h = parent_size.height?;
+            if !margins_treated_as_zero.start {
+                h -= style
+                    .margin
+                    .top
+                    .maybe_resolve(parent_size.width, resolve_calc)
+                    .unwrap_or(0.0);
+            }
+            if !margins_treated_as_zero.end {
+                h -= style
+                    .margin
+                    .bottom
+                    .maybe_resolve(parent_size.width, resolve_calc)
+                    .unwrap_or(0.0);
+            }
+            Some(h.max(0.0))
+        };
+        let stretch_w = (stretch_from_parent && style.size.width.is_stretch())
+            .then(resolve_stretch_w)
+            .flatten();
         let stretch_h = (stretch_from_parent && style.size.height.is_stretch())
-            .then(|| {
-                let mut h = parent_size.height?;
-                if !margins_treated_as_zero.start {
-                    h -= style
-                        .margin
-                        .top
-                        .maybe_resolve(parent_size.width, resolve_calc)
-                        .unwrap_or(0.0);
-                }
-                if !margins_treated_as_zero.end {
-                    h -= style
-                        .margin
-                        .bottom
-                        .maybe_resolve(parent_size.width, resolve_calc)
-                        .unwrap_or(0.0);
-                }
-                Some(h.max(0.0))
-            })
+            .then(resolve_stretch_h)
             .flatten();
 
         let resolved_raw = style.size.maybe_resolve(parent_size, resolve_calc);
@@ -427,7 +435,8 @@ pub(super) fn compute_replaced_leaf_layout(
         };
         // 仅当某轴在样式上非显式定值时才采纳 `inputs.known_dimensions`；且若另一轴已定值并启用
         // `aspect-ratio`，非 `stretch` 的 `auto` 轴不得采纳 Taffy `block.rs` 预合成的宽高比值，
-        // 以免误判为双轴定值并跳过 CSS Sizing 4 的跨轴上下界传递。
+        // 而 `stretch` 轴在对侧轴已被 `block.rs` 填入时须重算真实 `stretch` 尺寸（而非采纳被
+        // `aspect-ratio` 覆盖的 `known_dimensions`）。
         let base = match (style_definite.width, style_definite.height) {
             (Some(w), Some(h)) => Size {
                 width: Some(w),
@@ -436,7 +445,11 @@ pub(super) fn compute_replaced_leaf_layout(
             (Some(w), None) => Size {
                 width: Some(w),
                 height: if style.size.height.is_stretch() {
-                    inputs.known_dimensions.height.or(stretch_h)
+                    if aspect_ratio.is_some() && inputs.known_dimensions.width.is_some() {
+                        resolve_stretch_h()
+                    } else {
+                        inputs.known_dimensions.height.or(stretch_h)
+                    }
                 } else if aspect_ratio.is_some() {
                     None
                 } else {
@@ -445,7 +458,11 @@ pub(super) fn compute_replaced_leaf_layout(
             },
             (None, Some(h)) => Size {
                 width: if style.size.width.is_stretch() {
-                    inputs.known_dimensions.width.or(stretch_w)
+                    if aspect_ratio.is_some() && inputs.known_dimensions.height.is_some() {
+                        resolve_stretch_w()
+                    } else {
+                        inputs.known_dimensions.width.or(stretch_w)
+                    }
                 } else if aspect_ratio.is_some() {
                     None
                 } else {
