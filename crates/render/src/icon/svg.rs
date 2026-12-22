@@ -1,8 +1,8 @@
 //! SVG 2 路径数据（`d="..."`）到矢量图标 [`IconPath`] / [`IconShape`] 的单源转换。
 //!
-//! 语法解析复用 [`zenui_style::cascade::parse_svg_path_data`]，椭圆弧（`A`/`a`）
-//! 通过 `kurbo::Arc::from_svg_arc` 展开为三次贝塞尔段，确保与 `clip-path: path(...)`
-//! 共享同一路径文法事实源且在帧路径之外一次完成。
+//! 语法解析复用 [`zenui_style::cascade::parse_svg_path_data`]，椭圆弧（`A`/`a`）经显式
+//! SVG 2 F.6.6 端点转中心参数化（`svg_arc_to_kurbo`）与 `kurbo::Arc::append_iter` 展开为
+//! 三次贝塞尔段，确保与 `clip-path: path(...)` 共享同一路径文法事实源且在帧路径之外一次完成。
 
 use std::fmt;
 
@@ -26,10 +26,6 @@ const MAX_ICON_COORD: f64 = 1_000_000.0;
 
 /// 椭圆弧离散为三次贝塞尔的容差（24×24 设计坐标单位）。
 const ARC_TOLERANCE: f64 = 0.05;
-
-/// 最小可参数化椭圆弧弦长（24×24 设计坐标单位，约为 1/64 定点最小步进的 1/15,000）。
-/// 弦长不大于该阈值时直接退化为直线段，防止亚正规弦长在中心参数化阶段下溢。
-const MIN_ARC_CHORD: f64 = 1e-6;
 
 /// 解析 SVG 2 路径数据构造 [`IconPath`] 或 [`IconShape`] 时的错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,8 +94,11 @@ fn scaled_axis_term(coord: f64, num_r: f64, den_r: f64) -> f64 {
 
 /// 按 SVG 2 F.6.6（Endpoint-to-Center Parameterization）将非退化椭圆弧转为 [`KurboArc`]。
 ///
-/// 显式在单位圆坐标中完成 F.6.6.2 半径缩放与 F.6.5 中心/夹角计算，避免 `kurbo::Arc::from_svg_arc`
-/// 将 `0 < r <= 1e-5` 的合法半径提前退化为直线，也从数学上消除亚正规弦长导致的 `sum_of_sq == 0.0` 下溢。
+/// 在单位圆坐标中用 `m = u.hypot(v)` 与单位方向 `(du, dv) = (u / m, v / m)` 直接求解中心偏移
+/// `±sqrt((1 - m)(1 + m))` 与闭式圆心角 `2 * atan2(m, h)`：
+/// - 完整保留 `0 < r <= 1e-5` 的 F.6.6.2 半径放大语义，也完整保留 `large_arc == true` 的极小弦长近整圆弧；
+/// - 避免平方 `u^2 + v^2` 下溢与旋转坐标下 `ux*vy - uy*vx` 的大数相消；
+/// - 仅当 `m` 真正亚正规下溢到 `0.0` 时返回 `Ok(None)`，由调用方退化为直线段。
 fn svg_arc_to_kurbo(
     from: (f64, f64),
     to: (f64, f64),
@@ -108,7 +107,7 @@ fn svg_arc_to_kurbo(
     rot_deg: f64,
     large_arc: bool,
     sweep: bool,
-) -> Result<KurboArc, SvgPathError> {
+) -> Result<Option<KurboArc>, SvgPathError> {
     let angle_rad = rot_deg.rem_euclid(360.0).to_radians();
     let (sin_a, cos_a) = angle_rad.sin_cos();
     let hx = 0.5 * (from.0 - to.0);
@@ -138,34 +137,40 @@ fn svg_arc_to_kurbo(
         return Err(SvgPathError::CoordinateOutOfRange);
     }
 
-    // 归一化到单位圆坐标 `(u, v)`：F.6.6.2 保证 `r2 <= 1`，调用方 `chord > MIN_ARC_CHORD`
-    // 与 `r <= 2 * MAX_ICON_COORD` 保证 `r2 >= 3e-26`，不可能下溢或除零。
+    // 归一化到单位圆坐标 `(u, v)` 并直接取模长 `m = hypot(u, v)` 与单位方向 `(du, dv)`，
+    // 既不对极小值求平方，也能在不丢失精度的前提下处理极小弦长与近整圆弧。
     let u = x1p / rx_eff;
     let v = y1p / ry_eff;
-    let r2 = u * u + v * v;
-    if !r2.is_finite() || r2 == 0.0 {
+    let m = u.hypot(v);
+    if !m.is_finite() {
         return Err(SvgPathError::CoordinateOutOfRange);
     }
-    let k_mag = ((1.0 - r2).max(0.0) / r2).sqrt();
-    let k = if large_arc == sweep { -k_mag } else { k_mag };
-    let cu = k * v;
-    let cv = -k * u;
+    if m == 0.0 {
+        return Ok(None);
+    }
+    let du = u / m;
+    let dv = v / m;
+    let h = ((1.0 - m) * (1.0 + m)).max(0.0).sqrt();
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let cu = sign * h * dv;
+    let cv = -sign * h * du;
     let cxp = rx_eff * cu;
     let cyp = ry_eff * cv;
     let cx = cos_a * cxp - sin_a * cyp + 0.5 * (from.0 + to.0);
     let cy = sin_a * cxp + cos_a * cyp + 0.5 * (from.1 + to.1);
 
-    let ux = u - cu;
-    let uy = v - cv;
-    let vx = -u - cu;
-    let vy = -v - cv;
+    // 起点单位向量 `U = m*(du, dv) - sign*h*(dv, -du)` 恒满足 `|U| = 1`，
+    // 闭式圆心角 `2 * atan2(m, h)` 对任意旋转角与极小 `m` 均无相消误差。
+    let ux = m * du - sign * h * dv;
+    let uy = m * dv + sign * h * du;
     let start_angle = uy.atan2(ux);
-    let mut sweep_angle = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
-    if !sweep && sweep_angle > 0.0 {
-        sweep_angle -= std::f64::consts::TAU;
-    } else if sweep && sweep_angle < 0.0 {
-        sweep_angle += std::f64::consts::TAU;
-    }
+    let half_angle = m.atan2(h);
+    let sweep_mag = if large_arc {
+        std::f64::consts::TAU - 2.0 * half_angle
+    } else {
+        2.0 * half_angle
+    };
+    let sweep_angle = if sweep { sweep_mag } else { -sweep_mag };
 
     let center_limit = 4.0 * MAX_ICON_COORD;
     if !cx.is_finite()
@@ -178,13 +183,13 @@ fn svg_arc_to_kurbo(
         return Err(SvgPathError::CoordinateOutOfRange);
     }
 
-    Ok(KurboArc::new(
+    Ok(Some(KurboArc::new(
         KurboPoint::new(cx, cy),
         Vec2::new(rx_eff, ry_eff),
         start_angle,
         sweep_angle,
         angle_rad,
-    ))
+    )))
 }
 
 /// 量化后发生坍缩的描边微段（如 Lucide `M12 16h.01` 圆点）保留 1/64 单位最小位移，
@@ -452,7 +457,7 @@ fn parse_icon_path_with_budget(
                         sub_start_pt = cur_pt;
                         sub_open = true;
                     }
-                    if rx_v == 0.0 || ry_v == 0.0 || chord <= MIN_ARC_CHORD {
+                    if rx_v == 0.0 || ry_v == 0.0 {
                         if !filled && to_pt == cur_pt {
                             to_pt = nudge_collapsed_point(cur_pt, dx, dy);
                         }
@@ -462,24 +467,26 @@ fn parse_icon_path_with_budget(
                             remaining_commands,
                         )?;
                     } else {
-                        let arc =
-                            svg_arc_to_kurbo(cur, (nx, ny), rx_v, ry_v, rot_deg, large_arc, sweep)?;
                         let mut emitted = false;
-                        for el in arc.append_iter(ARC_TOLERANCE) {
-                            if let PathEl::CurveTo(p1, p2, p3) = el {
-                                let control1 = point_from_f64(p1.x, p1.y)?;
-                                let control2 = point_from_f64(p2.x, p2.y)?;
-                                let to = point_from_f64(p3.x, p3.y)?;
-                                push_cmd(
-                                    &mut commands,
-                                    IconCommand::CubicTo {
-                                        control1,
-                                        control2,
-                                        to,
-                                    },
-                                    remaining_commands,
-                                )?;
-                                emitted = true;
+                        if let Some(arc) =
+                            svg_arc_to_kurbo(cur, (nx, ny), rx_v, ry_v, rot_deg, large_arc, sweep)?
+                        {
+                            for el in arc.append_iter(ARC_TOLERANCE) {
+                                if let PathEl::CurveTo(p1, p2, p3) = el {
+                                    let control1 = point_from_f64(p1.x, p1.y)?;
+                                    let control2 = point_from_f64(p2.x, p2.y)?;
+                                    let to = point_from_f64(p3.x, p3.y)?;
+                                    push_cmd(
+                                        &mut commands,
+                                        IconCommand::CubicTo {
+                                            control1,
+                                            control2,
+                                            to,
+                                        },
+                                        remaining_commands,
+                                    )?;
+                                    emitted = true;
+                                }
                             }
                         }
                         if !emitted {

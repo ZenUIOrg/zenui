@@ -107,7 +107,7 @@ assert_eq!(
 ## 验收
 
 - `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、镜像标记、方向切换的全量重排、锚点六种 side 与对齐。
-- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 Tailwind `rtl:-scale-x-100` 与并存期 `mirror-rtl` 的方向性图标均翻转放置/变换与像素，未标记图标不镜像。
+- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 Tailwind `rtl:-scale-x-100` 与并存期 `mirror-rtl` 的代表性方向性图标（`chevron-left`、`arrow-right`、`panel-left`）翻转放置/变换与像素，未标记图标不镜像。
 - `crates/render/tests/scene/images.rs`：`object-start`/`object-end` 在 LTR/RTL 中落到相反物理边，`object-left`/`object-right` 不翻转。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。

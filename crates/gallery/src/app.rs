@@ -127,11 +127,27 @@ mod tests {
         );
 
         // 先对未筛选的完整初始快照构建场景，确认全部 113 个内建与自定义图标均可解析。
+        for &icon in zenui_render::BuiltinIcon::ALL {
+            assert!(
+                snapshot.find_label(icon.name()).is_some(),
+                "unfiltered gallery snapshot mounts card for `{}`",
+                icon.name()
+            );
+        }
         let env = SceneEnv::default().with_icons(crate::gallery_icons());
         let viewport = Viewport::new(1240.0, 820.0, 1.0).expect("viewport");
         let full_scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
             .expect("full unfiltered gallery scene builds cleanly");
-        assert!(full_scene.elements().len() > 113);
+        let icon_elements = full_scene
+            .elements()
+            .iter()
+            .filter(|element| element.visual() == zenui_render::Visual::Icon)
+            .count();
+        assert!(
+            icon_elements > zenui_render::BuiltinIcon::ALL.len(),
+            "full scene renders at least all {} builtins + custom mark, got {icon_elements}",
+            zenui_render::BuiltinIcon::ALL.len()
+        );
 
         // 切换到 shadcn Core 筛选，过滤掉非核心图标。
         runtime

@@ -128,15 +128,22 @@ impl SelectedIcon {
     }
 }
 
-fn matches_query(icon: BuiltinIcon, query: &str, filter: IconFilter) -> bool {
+fn matches_normalized_query(icon: BuiltinIcon, needle_lower: &str, filter: IconFilter) -> bool {
     if !filter.matches(icon) {
         return false;
     }
-    let needle = query.trim();
-    if needle.is_empty() {
+    if needle_lower.is_empty() {
         return true;
     }
-    icon.name().contains(&needle.to_ascii_lowercase())
+    icon.name().contains(needle_lower)
+}
+
+fn matches_query(icon: BuiltinIcon, query: &str, filter: IconFilter) -> bool {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return filter.matches(icon);
+    }
+    matches_normalized_query(icon, &needle.to_ascii_lowercase(), filter)
 }
 
 /// 图标展示与实时交互检查页。
@@ -157,13 +164,13 @@ pub fn IconsPage() -> MountResult<MountPlan> {
         .count();
     let directional_label = format!("Directional ({directional_count})");
 
-    let has_query = memo(move || !query.get().trim().is_empty());
+    let has_query = memo(move || !query.get().is_empty());
     let summary = memo(move || {
-        let q = query.get();
+        let needle = query.get().trim().to_ascii_lowercase();
         let f = filter.get();
         let count = BuiltinIcon::ALL
             .iter()
-            .filter(|&&icon| matches_query(icon, &q, f))
+            .filter(|&&icon| matches_normalized_query(icon, &needle, f))
             .count();
         format!(
             "Showing {count} of {} Lucide icons + 1 custom SVG icon",

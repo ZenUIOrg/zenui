@@ -365,6 +365,48 @@ fn svg_path_api_parses_primitives_arcs_micro_dots_and_rejects_invalid_inputs() {
         );
     }
 
+    // 极小弦长的 large_arc 属于近整圆弧（SVG 2 F.6.6），不得退化为微线段，
+    // 且在任意旋转角与极小弦长下圆心角均不得发生相消退化。
+    for (near_full_d, expect_span) in [
+        ("M2 12A10 10 0 1 1 2.0000001 12", 18.0_f32),
+        ("M2 12A10 10 0 1 0 2.0000001 12", 18.0_f32),
+        ("M2 12A10 10 45 1 1 2.0000001 12", 18.0_f32),
+        ("M0 0A1 1 45 1 1 1e-158 0", 1.8_f32),
+    ] {
+        for filled_mode in [false, true] {
+            let parsed = if filled_mode {
+                IconPath::filled_from_svg_d(near_full_d)
+            } else {
+                IconPath::from_svg_d(near_full_d)
+            }
+            .expect("near-full large-arc ellipse must parse");
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut cubic_count = 0usize;
+            for cmd in parsed.commands() {
+                if let IconCommand::CubicTo { to, .. } = *cmd {
+                    cubic_count += 1;
+                    min_x = min_x.min(to.x());
+                    max_x = max_x.max(to.x());
+                    min_y = min_y.min(to.y());
+                    max_y = max_y.max(to.y());
+                }
+            }
+            assert!(
+                cubic_count >= 4,
+                "`{near_full_d}` (filled={filled_mode}) must emit full-ellipse cubic segments, got {cubic_count}"
+            );
+            assert!(
+                (max_x - min_x) >= expect_span && (max_y - min_y) >= expect_span,
+                "`{near_full_d}` (filled={filled_mode}) must span full diameter >= {expect_span}, got dx={} dy={}",
+                max_x - min_x,
+                max_y - min_y
+            );
+        }
+    }
+
     // 轴对齐极扁椭圆与大旋转角均可安全完成 F.6.6 参数化。
     assert!(IconPath::from_svg_d("M0 0A1e-50 1 0 0 1 0 10").is_ok());
     assert!(IconPath::from_svg_d("M0 0A10 10 1e20 0 1 10 0").is_ok());

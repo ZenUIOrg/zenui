@@ -1366,8 +1366,13 @@ fn icon_snapshot(
     PresentationSnapshot::new(vec![root], None, Appearance::Light, Vec::new(), revision)
 }
 
-/// 每个图标内容盒内至少有一个像素与容器底色不同。
-fn assert_each_icon_drew_a_glyph(scene: &Scene, pixels: &Pixels, backdrop: [u8; 4]) {
+/// 每个图标内容盒内至少有一个像素与容器底色不同，且图标元素总数严格匹配预期。
+fn assert_each_icon_drew_a_glyph(
+    scene: &Scene,
+    pixels: &Pixels,
+    backdrop: [u8; 4],
+    expected_icons: usize,
+) {
     let mut icons = 0;
     for element in scene.elements() {
         if element.visual() != Visual::Icon {
@@ -1389,7 +1394,10 @@ fn assert_each_icon_drew_a_glyph(scene: &Scene, pixels: &Pixels, backdrop: [u8; 
             element.id()
         );
     }
-    assert!(icons > 0, "the scene emitted icon elements");
+    assert_eq!(
+        icons, expected_icons,
+        "the scene must emit all expected icon elements"
+    );
 }
 
 #[test]
@@ -1428,7 +1436,7 @@ fn icon_leaves_render_builtin_and_registered_glyphs() {
         height,
     );
     // 根 view 是容器，铺 TEST_PALETTE.surface（绿色）；图标是黑色描边。
-    assert_each_icon_drew_a_glyph(&scene, &pixels, GREEN_BGRA);
+    assert_each_icon_drew_a_glyph(&scene, &pixels, GREEN_BGRA, total);
 }
 
 #[test]
