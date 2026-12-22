@@ -8,16 +8,16 @@
 use super::CalcArena;
 use taffy::geometry::Point;
 use taffy::prelude::{
-    AlignContent, AlignItems, BoxSizing, Dimension, FlexDirection, FlexWrap, JustifyContent,
-    LengthPercentage, LengthPercentageAuto, Position, Rect, Size, Style,
+    AlignContent, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+    JustifyContent, LengthPercentage, LengthPercentageAuto, Position, Rect, Size, Style,
 };
 use taffy::style::{
-    BlockContainerStyle, BoxGenerationMode, Contain, ContainingBlockClaims, CoreStyle,
-    Direction as TaffyDirection, FlexboxContainerStyle, GridAutoFlow, GridContainerStyle, Overflow,
-    TextAlign,
+    AlignContentKeyword, BlockContainerStyle, BoxGenerationMode, Contain, ContainingBlockClaims,
+    CoreStyle, Direction as TaffyDirection, FlexboxContainerStyle, GridAutoFlow,
+    GridContainerStyle, Overflow, TextAlign,
 };
 use taffy::util::{MaybeMath, MaybeResolve, ResolveOrZero};
-use taffy::{LayoutInput, SizingMode};
+use taffy::{LayoutInput, LayoutOutput, Line, SizingMode};
 
 /// 携带 ZenUI 包含块声明（`absolute` / `fixed`）的 `taffy::Style` 零拷贝借用包装。
 #[derive(Clone, Copy)]
@@ -314,25 +314,52 @@ fn max_opt(a: Option<f32>, b: Option<f32>) -> Option<f32> {
     }
 }
 
-/// 补齐 Taffy `compute_block_layout` 对替换元素叶子传入 `known_dimensions = Size::NONE` 时跳过的尺寸约束。
+/// 与 Taffy `block.rs` 一致的块容器边缘外边距贴合判定，供替换叶子 `height: stretch` 精确对齐 `resolve_stretch_height`。
+pub(super) fn block_children_margins_adjoin_own_edges(
+    style: &Style,
+    inputs: LayoutInput,
+    calcs: &CalcArena,
+) -> Line<bool> {
+    let resolve_calc = |val: *const (), basis: f32| calcs.resolve(val, basis);
+    let padding = style
+        .padding
+        .resolve_or_zero(inputs.parent_size.width, resolve_calc);
+    let border = style
+        .border
+        .resolve_or_zero(inputs.parent_size.width, resolve_calc);
+    let is_scroll =
+        style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container();
+    let establishes_new_bfc = is_scroll
+        || BlockContainerStyle::align_content(style).keyword != AlignContentKeyword::Normal
+        || style.contain.establishes_independent_formatting_context()
+        || style.display == Display::FlowRoot;
+    let can_collapse = !establishes_new_bfc && !style.position.is_out_of_flow();
+    Line {
+        start: inputs.vertical_margins_are_collapsible.start
+            && can_collapse
+            && padding.top == 0.0
+            && border.top == 0.0,
+        end: inputs.vertical_margins_are_collapsible.end
+            && can_collapse
+            && padding.bottom == 0.0
+            && border.bottom == 0.0,
+    }
+}
+
+/// 替换元素无文本叶子（如 `<image>`）的单源布局求值器。
 ///
-/// Taffy 0.15.1 在块级布局中遇到 `item_is_compressible_replaced && !is_stretch` 会跳过
-/// `max_size` 宽高比传递与 `width/height: stretch` 关键字解析，直接把 `Size::NONE` 交给
-/// `compute_leaf_layout`；而 `compute_leaf_layout` 既不把 `aspect-ratio` 传递到 `max_size`，
-/// 也不解析 `Dimension::stretch()`。在此对 `SizingMode::InherentSize` 下的替换叶子做单源归一化，
-/// 保持 `width/height: auto` 不被拉伸的同时恢复 `aspect-ratio` 上下界传递与 `stretch` 关键字。
-pub(super) fn normalize_replaced_leaf_input(
-    mut inputs: LayoutInput,
+/// Taffy 0.15.1 在块级布局中对 `item_is_compressible_replaced && !is_stretch` 传入
+/// `known_dimensions = Size::NONE`，而 `compute_leaf_layout` 既不解析 `Dimension::stretch()`，
+/// 也不将 `aspect-ratio` 传递到 `max_size`，且会对 `known_dimensions` 重施未受显式上界约束的
+/// `style_min_size` 宽高比传递与无条件 `f32_max(height, width / ratio)`。直接在此单源求值可
+/// 消除双重尺寸裁决，确保 `ComputeSize` 与 `PerformLayout` 严格一致，并遵循 CSS Sizing 4
+/// 显式上下界优先于传递上下界的规则。
+pub(super) fn compute_replaced_leaf_layout(
+    inputs: LayoutInput,
     style: &Style,
     calcs: &CalcArena,
-) -> LayoutInput {
-    if !style.item_is_replaced
-        || inputs.sizing_mode != SizingMode::InherentSize
-        || (inputs.known_dimensions.width.is_some() && inputs.known_dimensions.height.is_some())
-    {
-        return inputs;
-    }
-
+    margins_treated_as_zero: Line<bool>,
+) -> LayoutOutput {
     let resolve_calc = |val: *const (), basis: f32| calcs.resolve(val, basis);
     let parent_size = inputs.parent_size;
     let padding = style
@@ -341,100 +368,156 @@ pub(super) fn normalize_replaced_leaf_input(
     let border = style
         .border
         .resolve_or_zero(parent_size.width, resolve_calc);
-    let pb_sum = (padding + border).sum_axes();
-    let box_adj = if style.box_sizing == BoxSizing::ContentBox {
-        pb_sum
-    } else {
-        Size::ZERO
-    };
-    let aspect_ratio = style.aspect_ratio.filter(|&r| r.is_finite() && r > 0.0);
+    let padding_border = padding + border;
+    let pb_sum = padding_border.sum_axes();
+    let scrollbar_gutter = style.overflow.transpose().map(|overflow| match overflow {
+        Overflow::Scroll => style.scrollbar_width,
+        _ => 0.0,
+    });
+    let mut content_box_inset = padding_border;
+    content_box_inset.right += scrollbar_gutter.x;
+    content_box_inset.bottom += scrollbar_gutter.y;
 
-    // 仅当父布局算法未预填任何轴（如 block 布局传入 `Size::NONE`）时补解析 `stretch` 关键字，
-    // 避免覆盖 Flexbox（如 `margin-top: auto` 抑制交叉轴拉伸）或 Grid/OOF 已裁决的结果。
-    let stretch_from_parent =
-        inputs.known_dimensions.width.is_none() && inputs.known_dimensions.height.is_none();
-    let stretch_w =
-        (stretch_from_parent && style.size.width.is_stretch() && parent_size.width.is_some())
-            .then(|| inputs.available_space.width.into_option())
-            .flatten();
-    let stretch_h = (stretch_from_parent && style.size.height.is_stretch())
-        .then(|| {
-            let parent_h = parent_size.height?;
-            let mt = style
-                .margin
-                .top
-                .maybe_resolve(parent_size.width, resolve_calc)
-                .unwrap_or(0.0);
-            let mb = style
-                .margin
-                .bottom
-                .maybe_resolve(parent_size.width, resolve_calc)
-                .unwrap_or(0.0);
-            Some((parent_h - mt - mb).max(0.0))
-        })
-        .flatten();
-
-    let resolved_raw = style.size.maybe_resolve(parent_size, resolve_calc);
-    let base = Size {
-        width: inputs
+    let (size, base_height, min_height) = if inputs.sizing_mode == SizingMode::ContentSize {
+        let size = inputs
             .known_dimensions
-            .width
-            .or_else(|| resolved_raw.width.map(|w| w + box_adj.width).or(stretch_w)),
-        height: inputs.known_dimensions.height.or_else(|| {
-            resolved_raw
-                .height
-                .map(|h| h + box_adj.height)
-                .or(stretch_h)
-        }),
-    };
-    if base.width.is_none() && base.height.is_none() {
-        return inputs;
-    }
+            .unwrap_or(content_box_inset.sum_axes())
+            .maybe_max(pb_sum.map(Some));
+        (size, inputs.known_dimensions.height, None)
+    } else {
+        let box_adj = if style.box_sizing == BoxSizing::ContentBox {
+            pb_sum
+        } else {
+            Size::ZERO
+        };
+        let aspect_ratio = style.aspect_ratio.filter(|&r| r.is_finite() && r > 0.0);
 
-    // CSS Sizing 4：仅当恰有一轴确定时，`aspect-ratio` 参与推导对侧轴并传递 min/max 约束；
-    // 两轴均已显式确定时，保持各自声明的 min/max 不做跨轴传递。
-    let ratio_active = aspect_ratio.is_some() && (base.width.is_some() != base.height.is_some());
-    let with_ratio = match (aspect_ratio, ratio_active) {
-        (Some(ratio), true) => match (base.width, base.height) {
-            (Some(w), None) => Size {
-                width: Some(w),
-                height: Some((w - box_adj.width).max(0.0) / ratio + box_adj.height),
-            },
-            (None, Some(h)) => Size {
-                width: Some((h - box_adj.height).max(0.0) * ratio + box_adj.width),
-                height: Some(h),
+        // 仅当父布局算法未预填任何轴（如 block 布局传入 `Size::NONE`）时补解析 `stretch` 关键字，
+        // 避免覆盖 Flexbox（如 `margin-top: auto` 抑制交叉轴拉伸）或 Grid/OOF 已裁决的结果。
+        let stretch_from_parent =
+            inputs.known_dimensions.width.is_none() && inputs.known_dimensions.height.is_none();
+        let stretch_w =
+            (stretch_from_parent && style.size.width.is_stretch() && parent_size.width.is_some())
+                .then(|| inputs.available_space.width.into_option())
+                .flatten();
+        let stretch_h = (stretch_from_parent && style.size.height.is_stretch())
+            .then(|| {
+                let mut h = parent_size.height?;
+                if !margins_treated_as_zero.start {
+                    h -= style
+                        .margin
+                        .top
+                        .maybe_resolve(parent_size.width, resolve_calc)
+                        .unwrap_or(0.0);
+                }
+                if !margins_treated_as_zero.end {
+                    h -= style
+                        .margin
+                        .bottom
+                        .maybe_resolve(parent_size.width, resolve_calc)
+                        .unwrap_or(0.0);
+                }
+                Some(h.max(0.0))
+            })
+            .flatten();
+
+        let resolved_raw = style.size.maybe_resolve(parent_size, resolve_calc);
+        let base = Size {
+            width: inputs
+                .known_dimensions
+                .width
+                .or_else(|| resolved_raw.width.map(|w| w + box_adj.width).or(stretch_w)),
+            height: inputs.known_dimensions.height.or_else(|| {
+                resolved_raw
+                    .height
+                    .map(|h| h + box_adj.height)
+                    .or(stretch_h)
+            }),
+        };
+
+        // CSS Sizing 4：至少有一轴为自动尺寸时，`aspect-ratio` 参与推导自动轴并做跨轴 min/max 传递；
+        // 两轴均已显式确定时，保持各自声明的 min/max 不做跨轴传递。
+        let ratio_active =
+            aspect_ratio.is_some() && !(base.width.is_some() && base.height.is_some());
+        let with_ratio = match (aspect_ratio, ratio_active) {
+            (Some(ratio), true) => match (base.width, base.height) {
+                (Some(w), None) => Size {
+                    width: Some(w),
+                    height: Some((w - box_adj.width).max(0.0) / ratio + box_adj.height),
+                },
+                (None, Some(h)) => Size {
+                    width: Some((h - box_adj.height).max(0.0) * ratio + box_adj.width),
+                    height: Some(h),
+                },
+                _ => base,
             },
             _ => base,
-        },
-        _ => base,
+        };
+
+        let raw_min = style.min_size.maybe_resolve(parent_size, resolve_calc);
+        let raw_max = style.max_size.maybe_resolve(parent_size, resolve_calc);
+        let (eff_min, eff_max) = match (aspect_ratio, ratio_active) {
+            (Some(ratio), true) => {
+                // 传递约束不得压过对侧显式声明的 min/max 上下界（CSS Sizing 4 transferred constraints）。
+                let t_min_w = raw_min.height.map(|h| (h * ratio).maybe_min(raw_max.width));
+                let t_min_h = raw_min.width.map(|w| (w / ratio).maybe_min(raw_max.height));
+                let t_max_w = raw_max.height.map(|h| (h * ratio).maybe_max(raw_min.width));
+                let t_max_h = raw_max.width.map(|w| (w / ratio).maybe_max(raw_min.height));
+                (
+                    Size {
+                        width: max_opt(raw_min.width, t_min_w),
+                        height: max_opt(raw_min.height, t_min_h),
+                    }
+                    .maybe_add(box_adj),
+                    Size {
+                        width: min_opt(raw_max.width, t_max_w),
+                        height: min_opt(raw_max.height, t_max_h),
+                    }
+                    .maybe_add(box_adj),
+                )
+            }
+            _ => (raw_min.maybe_add(box_adj), raw_max.maybe_add(box_adj)),
+        };
+
+        let size = with_ratio
+            .unwrap_or(content_box_inset.sum_axes())
+            .maybe_clamp(eff_min, eff_max)
+            .maybe_max(pb_sum.map(Some));
+        (size, with_ratio.height, eff_min.height)
     };
 
-    let raw_min = style.min_size.maybe_resolve(parent_size, resolve_calc);
-    let raw_max = style.max_size.maybe_resolve(parent_size, resolve_calc);
-    let (eff_min, eff_max) = match (aspect_ratio, ratio_active) {
-        (Some(ratio), true) => {
-            // 传递约束不得压过对侧显式声明的 min/max 上下界（CSS Sizing 4 transferred constraints）。
-            let t_min_w = raw_min.height.map(|h| (h * ratio).maybe_min(raw_max.width));
-            let t_min_h = raw_min.width.map(|w| (w / ratio).maybe_min(raw_max.height));
-            let t_max_w = raw_max.height.map(|h| (h * ratio).maybe_max(raw_min.width));
-            let t_max_h = raw_max.width.map(|w| (w / ratio).maybe_max(raw_min.height));
-            (
-                Size {
-                    width: max_opt(raw_min.width, t_min_w),
-                    height: max_opt(raw_min.height, t_min_h),
-                }
-                .maybe_add(box_adj),
-                Size {
-                    width: min_opt(raw_max.width, t_max_w),
-                    height: min_opt(raw_max.height, t_max_h),
-                }
-                .maybe_add(box_adj),
-            )
-        }
-        _ => (raw_min.maybe_add(box_adj), raw_max.maybe_add(box_adj)),
+    let is_scroll_container =
+        style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container();
+    let is_rtl = style.direction.is_rtl();
+    let start_padding = if is_rtl { padding.right } else { padding.left };
+    let end_padding = if is_rtl { padding.left } else { padding.right };
+    let scrollable_overflow_rect = Rect {
+        left: 0.0,
+        right: start_padding
+            + if is_scroll_container {
+                end_padding
+            } else {
+                0.0
+            },
+        top: 0.0,
+        bottom: padding.top
+            + if is_scroll_container {
+                padding.bottom
+            } else {
+                0.0
+            },
     };
-
-    let clamped = with_ratio.maybe_clamp(eff_min, eff_max);
-    inputs.known_dimensions = inputs.known_dimensions.or(clamped);
-    inputs
+    let has_styles_preventing_collapse = !style.is_block()
+        || is_scroll_container
+        || style.position.is_out_of_flow()
+        || style.contain.establishes_independent_formatting_context()
+        || padding.top > 0.0
+        || padding.bottom > 0.0
+        || border.top > 0.0
+        || border.bottom > 0.0
+        || matches!(base_height, Some(h) if h > 0.0)
+        || matches!(min_height, Some(h) if h > 0.0);
+    let mut output = LayoutOutput::from_sizes(size, scrollable_overflow_rect);
+    output.margins_can_collapse_through = !has_styles_preventing_collapse && size.height == 0.0;
+    output
 }

@@ -671,13 +671,32 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
                 <view style="width: 60px">
                     <image aria:label="blk-img-ratio-contain" name="sample" style="contain: size; width: 120px; aspect-ratio: auto 2 / 1" />
                     <image aria:label="blk-img-ratio-plain" name="sample" style="width: 120px; height: auto; aspect-ratio: 2 / 1" />
+                    <image aria:label="blk-img-minh-cap" name="sample" style="width: 120px; height: auto; aspect-ratio: 2 / 1; min-height: 100px" />
                 </view>
                 <view style="width: 300px; height: 200px">
                     <image aria:label="blk-img-maxh-none" name="sample" style="width: 160px; height: auto; aspect-ratio: 16 / 9; max-width: none; max-height: 32px" />
                     <image aria:label="blk-img-maxh-preflight" name="sample" style="width: 160px; height: auto; aspect-ratio: 16 / 9; max-height: 32px" />
+                    <image aria:label="blk-img-minw-maxh" name="sample" style="width: 160px; height: auto; aspect-ratio: 2 / 1; min-width: 100px; max-height: 40px" />
                     <image aria:label="blk-img-w-stretch" name="sample" style="width: stretch" />
                     <image aria:label="blk-img-h-stretch" name="sample" style="height: stretch" />
                     <image aria:label="blk-img-stretch-ratio" name="sample" style="contain: size; width: stretch; aspect-ratio: 2 / 1" />
+                    <image aria:label="blk-img-jstretch-maxh" name="sample" style="contain: size; justify-self: stretch; aspect-ratio: 2 / 1; max-height: 100px" />
+                </view>
+                <view style="display: flex; width: 300px; align-items: flex-start">
+                    <view aria:label="blk-jstretch-auto-parent" style="display: block; width: 300px">
+                        <image aria:label="blk-jstretch-auto-img" name="sample" style="width: auto; height: auto; justify-self: stretch; aspect-ratio: 2 / 1; max-height: 100px" />
+                    </view>
+                </view>
+                <view style="width: 60px; height: 200px">
+                    <image aria:label="blk-float-hstretch-ratio" name="sample" style="float: left; width: auto; height: stretch; aspect-ratio: 2 / 1" />
+                </view>
+                <view style="width: 300px; height: 200px">
+                    <view style="width: 300px; height: 200px">
+                        <image aria:label="blk-hstretch-collapse-margin" name="sample" style="height: stretch; margin-top: 20px" />
+                    </view>
+                </view>
+                <view style="width: 300px; height: 200px; padding-top: 1px">
+                    <image aria:label="blk-hstretch-padded-margin" name="sample" style="height: stretch; margin-top: 20px" />
                 </view>
             </view>
         }
@@ -814,6 +833,74 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
         (blk_stretch_ratio.width - 300.0).abs() < 0.5
             && (blk_stretch_ratio.height - 150.0).abs() < 0.5,
         "block-flow contain: size <image> with width: stretch + aspect-ratio 2/1 must resolve to 300x150: {blk_stretch_ratio:?}"
+    );
+
+    let blk_minh_cap = scene.node(id_of(&snap, "blk-img-minh-cap")).unwrap().rect();
+    assert!(
+        (blk_minh_cap.width - 60.0).abs() < 0.5 && (blk_minh_cap.height - 100.0).abs() < 0.5,
+        "definite preflight max-width:100% (60px) must cap transferred min-height (100px * 2) to 60x100: {blk_minh_cap:?}"
+    );
+
+    let blk_minw_maxh = scene
+        .node(id_of(&snap, "blk-img-minw-maxh"))
+        .unwrap()
+        .rect();
+    assert!(
+        (blk_minw_maxh.width - 100.0).abs() < 0.5 && (blk_minw_maxh.height - 40.0).abs() < 0.5,
+        "explicit min-width:100px + max-height:40px + aspect-ratio 2/1 must honor both definite bounds (100x40): {blk_minw_maxh:?}"
+    );
+
+    let blk_jstretch_maxh = scene
+        .node(id_of(&snap, "blk-img-jstretch-maxh"))
+        .unwrap()
+        .rect();
+    assert!(
+        (blk_jstretch_maxh.width - 200.0).abs() < 0.5
+            && (blk_jstretch_maxh.height - 100.0).abs() < 0.5,
+        "contain: size + justify-self: stretch + aspect-ratio 2/1 + max-height:100px must clamp both axes to 200x100: {blk_jstretch_maxh:?}"
+    );
+
+    let jstretch_parent = scene
+        .node(id_of(&snap, "blk-jstretch-auto-parent"))
+        .unwrap()
+        .rect();
+    let jstretch_img = scene
+        .node(id_of(&snap, "blk-jstretch-auto-img"))
+        .unwrap()
+        .rect();
+    assert!(
+        (jstretch_parent.height - 100.0).abs() < 0.5
+            && (jstretch_img.width - 200.0).abs() < 0.5
+            && (jstretch_img.height - 100.0).abs() < 0.5,
+        "ComputeSize and PerformLayout must both resolve justify-self:stretch + aspect-ratio + max-height:100px to 200x100: parent={jstretch_parent:?}, img={jstretch_img:?}"
+    );
+
+    let float_hstretch = scene
+        .node(id_of(&snap, "blk-float-hstretch-ratio"))
+        .unwrap()
+        .rect();
+    assert!(
+        (float_hstretch.width - 60.0).abs() < 0.5 && (float_hstretch.height - 30.0).abs() < 0.5,
+        "float: left + width: auto + height: stretch + aspect-ratio 2/1 in 60x200 must clamp via preflight max-width:100% to 60x30: {float_hstretch:?}"
+    );
+
+    let hstretch_collapse = scene
+        .node(id_of(&snap, "blk-hstretch-collapse-margin"))
+        .unwrap()
+        .rect();
+    assert!(
+        (hstretch_collapse.width - 100.0).abs() < 0.5
+            && (hstretch_collapse.height - 200.0).abs() < 0.5,
+        "height: stretch inside borderless collapsible block must treat adjoining margin-top as 0 (100x200): {hstretch_collapse:?}"
+    );
+
+    let hstretch_padded = scene
+        .node(id_of(&snap, "blk-hstretch-padded-margin"))
+        .unwrap()
+        .rect();
+    assert!(
+        (hstretch_padded.width - 100.0).abs() < 0.5 && (hstretch_padded.height - 179.0).abs() < 0.5,
+        "height: stretch inside padded block must subtract non-adjoining margin-top (100x179): {hstretch_padded:?}"
     );
 }
 
