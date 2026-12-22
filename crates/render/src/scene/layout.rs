@@ -675,7 +675,7 @@ impl Emitter<'_> {
             border_origin.x - own_offset.x() as f32,
             border_origin.y - own_offset.y() as f32,
         );
-        let content_clip = content_clip(rect, layout, resolved, clip);
+        let content_clip = content_clip(rect, layout, resolved, paint_visuals.as_deref(), clip);
         self.origins
             .insert(node, (content_scene_origin, content_border_origin));
         self.cb_frames.insert(

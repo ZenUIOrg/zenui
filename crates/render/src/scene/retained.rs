@@ -54,8 +54,9 @@ pub(super) struct NodeMeta {
     pub(super) paint_visuals: Option<Arc<super::PaintVisuals>>,
     /// 伪元素目标级联计算样式（元素直接读 `cascade.cached`）。
     pub(super) target_computed: Option<Arc<ComputedStyle>>,
-    /// 动效叠加前的目标 Taffy 样式、排序、文本与绘制样式（供 S06 预布局遍与 L2 目标布局缓存使用）。
+    /// 动效叠加前的目标 Taffy 样式、槽位前快照、排序、文本与绘制样式。
     pub(super) target_style: Option<Style>,
+    pub(super) pre_gutter_box: Option<super::scroll_snap::PreGutterBox>,
     pub(super) target_order: i32,
     pub(super) target_text: Option<TextContext>,
     pub(super) target_resolved: Option<ResolvedStyle>,
@@ -103,6 +104,7 @@ impl NodeMeta {
             paint_visuals: None,
             target_computed: None,
             target_style: None,
+            pre_gutter_box: None,
             target_order: 0,
             target_text: None,
             target_resolved: None,
@@ -1049,6 +1051,7 @@ impl RetainedLayout {
         meta.cascade_transform = fresh.cascade_transform.clone();
         meta.paint_visuals = fresh.paint_visuals.clone();
         meta.target_style = Some(fresh.style);
+        meta.pre_gutter_box = fresh.pre_gutter_box;
         meta.target_order = fresh.order;
         meta.target_resolved = Some(fresh.resolved);
         meta.target_cascade_transform = fresh.cascade_transform;
@@ -1358,6 +1361,7 @@ impl RetainedLayout {
                             paint_visuals: layout.paint_visuals.clone(),
                             target_computed: None,
                             target_style: Some(layout.style),
+                            pre_gutter_box: layout.pre_gutter_box,
                             target_order: layout.order,
                             target_text: text,
                             target_resolved: Some(layout.resolved),

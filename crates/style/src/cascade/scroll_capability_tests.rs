@@ -121,16 +121,19 @@ fn scroll_extensions_zero_s06_deferred_and_fail_closed_validation() {
         "scroll-padding-top: -4px",
         "scrollbar-color: red",
         "scrollbar-gutter: both-edges",
+        "scrollbar-gutter: auto var(--g)",
         "overscroll-behavior: block",
         "scroll-behavior: instant",
     ] {
         let err = CompiledSheet::parse_css(&format!(".x {{ {bad}; }}"), CapabilityMatrix::CURRENT)
             .expect_err(&format!("invalid `{bad}` must fail closed"));
         assert!(
-            err.to_string().contains("unsupported")
-                || err.to_string().contains("invalid")
-                || !err.to_string().is_empty(),
-            "unexpected err for `{bad}`: {err}"
+            matches!(
+                err,
+                crate::cascade::SheetParseError::Capability(ref cap)
+                    if matches!(cap.status, CapabilityStatus::Unsupported { .. })
+            ),
+            "invalid `{bad}` must fail with CapabilityStatus::Unsupported, got: {err:?}"
         );
     }
 }
@@ -221,8 +224,11 @@ fn scroll_extensions_logical_rtl_inherit_forced_colors_and_animation() {
         child_res.style.props.scroll_behavior,
         ScrollBehaviorVal::Smooth
     );
-    // `scrollbar-color: currentColor ...` 按计算值继承（父元素的计算颜色已解析为 rgb(255, 0, 0) 或按子色重算；与引擎规则一致）
-    assert!(child_res.style.props.scrollbar_color.is_some());
+    // CSS Color 4：`currentColor` 作为关键字继承，在子元素上按子元素自身 `color: rgb(0, 0, 255)` 解析。
+    assert_eq!(
+        child_res.style.props.scrollbar_color,
+        Some((ColorRgba([0, 0, 255, 255]), ColorRgba([0, 255, 0, 255])))
+    );
 
     // `forced-colors: active` 将 `scrollbar-color` 重置为 `auto`（`None`）。
     let fc_env = Environment {

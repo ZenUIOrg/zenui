@@ -97,6 +97,7 @@ pub(super) enum Kind {
 pub(super) struct ElementLayout {
     pub(super) intrinsic: Intrinsic,
     pub(super) style: Style,
+    pub(super) pre_gutter_box: Option<super::scroll_snap::PreGutterBox>,
     pub(super) resolved: ResolvedStyle,
     /// `text-input` 的显示文本与最终整形样式（含 `::placeholder` 覆写）；其他 intrinsic 为 `None`。
     pub(super) display_text: Option<TextContext>,
@@ -358,7 +359,7 @@ pub(super) fn element_layout(
     style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
     style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
     style.scrollbar_width = 0.0;
-    super::scroll_snap::apply_scrollbar_gutter_to_taffy(
+    let pre_gutter_box = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
         &mut style,
         resolved,
         paint_visuals.as_deref(),
@@ -419,6 +420,7 @@ pub(super) fn element_layout(
     Ok(ElementLayout {
         intrinsic,
         style,
+        pre_gutter_box,
         resolved,
         display_text,
         icon,
@@ -786,6 +788,7 @@ impl<'a> Builder<'a> {
                 paint_visuals: layout.paint_visuals.clone(),
                 target_computed: None,
                 target_style: Some(layout.style),
+                pre_gutter_box: layout.pre_gutter_box,
                 target_order: layout.order,
                 target_text: text,
                 target_resolved: Some(layout.resolved),

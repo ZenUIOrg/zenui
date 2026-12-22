@@ -481,6 +481,7 @@ impl RetainedLayout {
                 meta.cascade_transform = fresh.cascade_transform.clone();
                 meta.paint_visuals = fresh.paint_visuals.clone();
                 meta.target_style = Some(new_style);
+                meta.pre_gutter_box = fresh.pre_gutter_box;
                 meta.target_order = fresh.order;
                 meta.target_resolved = Some(fresh.resolved);
                 meta.target_cascade_transform = fresh.cascade_transform;
@@ -711,6 +712,7 @@ impl RetainedLayout {
             meta.cascade_transform = fresh.cascade_transform.clone();
             meta.paint_visuals = fresh.paint_visuals.clone();
             meta.target_style = Some(new_style);
+            meta.pre_gutter_box = fresh.pre_gutter_box;
             meta.target_order = fresh.order;
             meta.target_resolved = Some(fresh.resolved);
             meta.target_cascade_transform = fresh.cascade_transform;

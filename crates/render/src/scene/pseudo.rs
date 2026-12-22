@@ -208,6 +208,7 @@ pub(super) struct ResolvedPseudoBox {
     pub(super) written_explicit: WrittenProperties,
     pub(super) owner_logical_align: TextAlignVal,
     pub(super) style: Style,
+    pub(super) pre_gutter_box: Option<super::scroll_snap::PreGutterBox>,
     pub(super) order: i32,
     pub(super) resolved: ResolvedStyle,
     pub(super) cascade_transform: Option<CascadeTransform>,
@@ -550,7 +551,7 @@ fn resolve_generated_box(
     style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
     style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
     style.scrollbar_width = 0.0;
-    super::scroll_snap::apply_scrollbar_gutter_to_taffy(
+    let pre_gutter_box = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
         &mut style,
         resolved,
         paint_visuals.as_deref(),
@@ -562,6 +563,7 @@ fn resolve_generated_box(
         written_explicit: out.written_explicit.without(out.inherited_forwarded),
         owner_logical_align: pseudo_logical_align,
         style,
+        pre_gutter_box,
         order,
         resolved,
         cascade_transform,
@@ -782,6 +784,7 @@ pub(super) fn create_pseudo_taffy_node(
             paint_visuals: spec.paint_visuals.clone(),
             target_computed: Some(spec.computed),
             target_style: Some(spec.style),
+            pre_gutter_box: spec.pre_gutter_box,
             target_order: spec.order,
             target_text: None,
             target_resolved: Some(spec.resolved),
@@ -1044,6 +1047,7 @@ impl RetainedLayout {
                     m.paint_visuals = spec.paint_visuals.clone();
                     m.target_computed = Some(spec.computed);
                     m.target_style = Some(spec.style);
+                    m.pre_gutter_box = spec.pre_gutter_box;
                     m.target_order = spec.order;
                     m.target_resolved = Some(spec.resolved);
                     m.target_cascade_transform = spec.cascade_transform;

@@ -892,17 +892,19 @@ fn text_decorations_with_overrides(
     out
 }
 
-/// 后代生效裁剪：祖先裁剪与自身 padding box 在非 `visible` 轴上的交集。
+/// 后代生效裁剪：祖先裁剪与自身 padding box（扣除 `scrollbar-gutter` 槽宽）在非 `visible` 轴上的交集。
 pub(super) fn content_clip(
     rect: Rect,
     layout: &taffy::Layout,
     resolved: ResolvedStyle,
+    paint_visuals: Option<&super::PaintVisuals>,
     clip: Rect,
 ) -> Rect {
+    let (gl, gr) = super::scroll_snap::scrollbar_gutter_insets(resolved, paint_visuals);
     let pb = Rect::new(
-        rect.x + layout.border.left,
+        rect.x + layout.border.left + gl,
         rect.y + layout.border.top,
-        (rect.width - layout.border.left - layout.border.right).max(0.0),
+        (rect.width - layout.border.left - layout.border.right - gl - gr).max(0.0),
         (rect.height - layout.border.top - layout.border.bottom).max(0.0),
     );
     content_clip_for_box(pb, resolved, clip)

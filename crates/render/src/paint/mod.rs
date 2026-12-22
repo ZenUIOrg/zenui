@@ -584,32 +584,36 @@ fn glyph_scale_from_affine(phys: Affine) -> f32 {
     if uniform { a as f32 } else { 1.0 }
 }
 
-/// 计算元素自身非 `visible` 的 `overflow-x`/`overflow-y` 内边距盒裁剪几何。
+/// 计算元素自身非 `visible` 的 `overflow-x`/`overflow-y` 内边距盒裁剪几何（含 `scrollbar-gutter` 槽宽扣除）。
 fn self_overflow_clip_kind(
     rect: KurboRect,
     border_widths: [f32; 4],
     corners: CornerRadii,
     style: ResolvedStyle,
+    visuals: Option<&crate::scene::PaintVisuals>,
 ) -> Option<RawClipKind> {
     let clip_x = style.effective_overflow_x().clips();
     let clip_y = style.effective_overflow_y().clips();
     if !clip_x && !clip_y {
         return None;
     }
+    let (gl, gr) = crate::scene::scrollbar_gutter_insets(style, visuals);
+    let b_right = border_widths[1] + gr;
+    let b_left = border_widths[3] + gl;
     let pad_box = shape::inset_rect(
         rect,
         f64::from(border_widths[0]),
-        f64::from(border_widths[1]),
+        f64::from(b_right),
         f64::from(border_widths[2]),
-        f64::from(border_widths[3]),
+        f64::from(b_left),
     );
     Some(if clip_x && clip_y {
         let pad_corners = corners
             .inset(
                 f64::from(border_widths[0]),
-                f64::from(border_widths[1]),
+                f64::from(b_right),
                 f64::from(border_widths[2]),
-                f64::from(border_widths[3]),
+                f64::from(b_left),
             )
             .clamp_overlap(pad_box.width(), pad_box.height());
         if pad_corners.is_zero() {
@@ -641,8 +645,9 @@ pub(super) fn push_self_overflow_clip(
     border_widths: [f32; 4],
     corners: CornerRadii,
     style: ResolvedStyle,
+    visuals: Option<&crate::scene::PaintVisuals>,
 ) -> Option<RawClipKind> {
-    let kind = self_overflow_clip_kind(rect, border_widths, corners, style)?;
+    let kind = self_overflow_clip_kind(rect, border_widths, corners, style, visuals)?;
     match &kind {
         RawClipKind::Rect(r) => target.push_clip_rect(r),
         RawClipKind::Path(p) => target.push_clip_path(p),
@@ -817,7 +822,7 @@ fn paint_item(
         || !element.text.is_empty()
         || placeholder_bg.is_some()
         || active_caret.is_some())
-        && let Some(kind) = self_overflow_clip_kind(rect, border_widths, corners, style)
+        && let Some(kind) = self_overflow_clip_kind(rect, border_widths, corners, style, visuals)
     {
         clip_stack.push_ephemeral(target, item_transform, kind, Fill::NonZero);
         target.set_transform(item_transform);

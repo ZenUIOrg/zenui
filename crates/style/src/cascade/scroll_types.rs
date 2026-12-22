@@ -519,10 +519,7 @@ pub(super) fn check_scroll_property_value(
                 && items.iter().any(is_var)
                 && items.iter().all(|i| {
                     is_var(i)
-                        || matches!(
-                            as_ident_lower(i).as_deref(),
-                            Some("auto" | "stable" | "both-edges")
-                        )
+                        || matches!(as_ident_lower(i).as_deref(), Some("stable" | "both-edges"))
                 })
             {
                 return Ok(());

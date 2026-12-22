@@ -359,7 +359,7 @@ fn scrollbar_gutter_reserves_stable_space_across_overflow_rtl_and_box_sizing() {
             <view aria:label="content-box" style="box-sizing: content-box; width: 200px; height: 120px; overflow-y: auto; scrollbar-gutter: stable">
                 <view aria:label="cb-child" style="width: 100%; height: 300px" />
             </view>
-            // 6. `scrollbar-width: thin` (4px -> gutter=12px) & `scrollbar-width: none` (gutter=0px) & `overflow: clip` (gutter=0px).
+            // 6. `scrollbar-width: thin` (CSS 6px -> gutter=14px) & `scrollbar-width: none` (gutter=0px) & `overflow: clip` (gutter=0px).
             <view aria:label="thin-gutter" style="width: 200px; height: 120px; overflow-y: auto; scrollbar-width: thin; scrollbar-gutter: stable">
                 <view aria:label="thin-child" style="width: 100%; height: 300px" />
             </view>
@@ -674,4 +674,345 @@ fn logical_scroll_margin_flips_under_rtl() {
         rtl_scene.scroll_offsets_to_reveal_within(item, None),
         vec![(Some(scroller), ScrollOffset::new(160, 0))]
     );
+}
+
+#[test]
+fn scrollbar_gutter_no_double_application_during_animation_and_discrete_transition() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="op-box"
+                class="w-[200px] h-[120px] overflow-y-auto opacity-100 hover:opacity-50"
+                style="scrollbar-gutter: stable; transition: opacity 200ms linear"
+            >
+                <view aria:label="op-child" style="width: 100%; height: 300px" />
+            </view>
+            <view
+                aria:label="disc-box"
+                class="w-[200px] h-[120px] overflow-y-auto"
+                style="scrollbar-gutter: auto; transition: scrollbar-gutter 200ms linear allow-discrete"
+            >
+                <view aria:label="disc-child" style="width: 100%; height: 300px" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let op_box = id_of(&snap, "op-box");
+    let op_child = id_of(&snap, "op-child");
+    let vp = Viewport::new(300.0, 400.0, 1.0).expect("vp");
+    let mut cache = SceneCache::new();
+
+    // Frame 0: idle -> gutter applied once (child width = 184px, clip width = 184px).
+    let s0 = Scene::build_cached(
+        &snap,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s0");
+    assert_eq!(s0.node(op_child).unwrap().rect().width, 184.0);
+    assert_eq!(s0.node(op_child).unwrap().clip().width, 184.0);
+
+    // Frame 1: trigger opacity hover transition -> mid-transition at 100ms MUST keep child width 184px (never 168px!).
+    let hover_env = SceneEnv::default()
+        .with_hovered(Some(op_box))
+        .with_env_generation(1);
+    let hover_paths = InteractionPaths::new(vec![op_box], vec![], vec![], 1);
+    let _ = Scene::build_cached(&snap, vp, &hover_env, &hover_paths, &mut cache).expect("s1");
+    cache.advance(Duration::from_millis(100));
+    let s_mid = Scene::build_cached(&snap, vp, &hover_env, &hover_paths, &mut cache).expect("mid");
+    assert_eq!(
+        s_mid.node(op_child).unwrap().rect().width,
+        184.0,
+        "opacity transition must not double-apply scrollbar-gutter"
+    );
+    assert_eq!(
+        s_mid
+            .scroll_container(Some(op_box))
+            .unwrap()
+            .padding_box()
+            .width,
+        184.0
+    );
+
+    // Discrete `scrollbar-gutter: auto <-> stable` transition via toggled signal.
+    let mut app2 = Runtime::new();
+    app2.mount(|| {
+        let stable = signal(false);
+        view! {
+            <view style="width: 220px; height: 200px">
+                <button
+                    aria:label="toggle-gutter"
+                    style="width: 1px; height: 1px; padding: 0px; border: 0px"
+                    on:click={move || stable.set(!stable.get())}
+                />
+                <view
+                    aria:label="toggle-box"
+                    class={memo(move || {
+                        if stable.get() {
+                            "w-[200px] h-[120px] overflow-y-auto [scrollbar-gutter:stable]".to_owned()
+                        } else {
+                            "w-[200px] h-[120px] overflow-y-auto [scrollbar-gutter:auto]".to_owned()
+                        }
+                    })}
+                    style="transition: scrollbar-gutter 200ms linear allow-discrete"
+                >
+                    <view aria:label="toggle-child" style="width: 100%; height: 300px" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount2");
+    let snap_a = app2.presentation().expect("snap_a");
+    let child_id = id_of(&snap_a, "toggle-child");
+    let mut cache2 = SceneCache::new();
+    let sa = Scene::build_cached(
+        &snap_a,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sa");
+    assert_eq!(sa.node(child_id).unwrap().rect().width, 200.0);
+
+    // Flip `auto -> stable`: at t=40ms (< 50%), discrete transition holds `auto` (200px); at t=160ms (> 50%), flips to `stable` (184px).
+    app2.click_label("toggle-gutter").expect("toggle stable");
+    let snap_b = app2.presentation().expect("snap_b");
+    let _ = Scene::build_cached(
+        &snap_b,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sb0");
+    cache2.advance(Duration::from_millis(40));
+    let sb_early = Scene::build_cached(
+        &snap_b,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sb_early");
+    assert_eq!(
+        sb_early.node(child_id).unwrap().rect().width,
+        200.0,
+        "discrete auto->stable transition must not leak target gutter before 50%"
+    );
+    cache2.advance(Duration::from_millis(120));
+    let sb_late = Scene::build_cached(
+        &snap_b,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sb_late");
+    assert_eq!(
+        sb_late.node(child_id).unwrap().rect().width,
+        184.0,
+        "discrete auto->stable transition applies gutter cleanly after 50%"
+    );
+
+    // Finish transition, then flip `stable -> auto`: holds `stable` (184px) before 50%, restores `auto` (200px) after 50%.
+    cache2.advance(Duration::from_millis(80));
+    let _ = Scene::build_cached(
+        &snap_b,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sb_done");
+    app2.click_label("toggle-gutter").expect("toggle auto");
+    let snap_c = app2.presentation().expect("snap_c");
+    let _ = Scene::build_cached(
+        &snap_c,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sc0");
+    cache2.advance(Duration::from_millis(40));
+    let sc_early = Scene::build_cached(
+        &snap_c,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sc_early");
+    assert_eq!(
+        sc_early.node(child_id).unwrap().rect().width,
+        184.0,
+        "discrete stable->auto transition must keep animated gutter before 50%"
+    );
+    cache2.advance(Duration::from_millis(120));
+    let sc_late = Scene::build_cached(
+        &snap_c,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache2,
+    )
+    .expect("sc_late");
+    assert_eq!(
+        sc_late.node(child_id).unwrap().rect().width,
+        200.0,
+        "discrete stable->auto transition must undo gutter after 50%"
+    );
+}
+
+#[test]
+fn scrollbar_gutter_content_box_intrinsic_keywords_and_min_width() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="fit-box"
+                style="box-sizing: content-box; width: fit-content; height: 120px; overflow-y: auto; scrollbar-gutter: stable"
+            >
+                <view aria:label="fit-child" style="width: 120px; height: 240px" />
+            </view>
+            <view
+                aria:label="minw-box"
+                style="box-sizing: content-box; width: 150px; min-width: 200px; height: 120px; overflow-y: auto; scrollbar-gutter: stable"
+            >
+                <view aria:label="minw-child" style="width: 100%; height: 240px" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let scene = build_scene(&snap, 400.0, 400.0);
+
+    // `fit-content` must NOT be misinterpreted as a calc() pointer: outer = 120 + 16 = 136px, child stays 120px!
+    assert_eq!(
+        scene.node(id_of(&snap, "fit-child")).unwrap().rect().width,
+        120.0
+    );
+    assert_eq!(
+        scene.node(id_of(&snap, "fit-box")).unwrap().rect().width,
+        136.0
+    );
+
+    // `content-box` `min-width: 200px` with `scrollbar-gutter: stable`: outer stays 200px, child = 184px!
+    assert_eq!(
+        scene.node(id_of(&snap, "minw-box")).unwrap().rect().width,
+        200.0
+    );
+    assert_eq!(
+        scene.node(id_of(&snap, "minw-child")).unwrap().rect().width,
+        184.0
+    );
+}
+
+#[test]
+fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="grid2d"
+                style="width: 200px; height: 200px; overflow: auto; scroll-snap-type: both mandatory"
+            >
+                <view style="position: relative; width: 450px; height: 400px">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; scroll-snap-align: start start" />
+                    <view style="position: absolute; left: 150px; top: 100px; width: 100px; height: 100px; scroll-snap-align: start start; scroll-snap-stop: always" />
+                    <view style="position: absolute; left: 0px; top: 300px; width: 100px; height: 100px; scroll-snap-align: start start" />
+                </view>
+            </view>
+            <view
+                aria:label="mand-reveal"
+                style="width: 200px; height: 200px; overflow-y: auto; scroll-snap-type: y mandatory"
+            >
+                <view style="width: 180px; height: 200px; scroll-snap-align: start" />
+                <view style="position: relative; width: 180px; height: 200px; scroll-snap-align: start">
+                    <view aria:label="inner-btn" style="position: absolute; left: 0px; top: 10px; width: 80px; height: 20px" />
+                </view>
+            </view>
+            <view
+                aria:label="prox-reveal"
+                style="width: 200px; height: 200px; overflow-y: auto; scroll-snap-type: y proximity"
+            >
+                <view style="width: 180px; height: 200px; scroll-snap-align: start" />
+                <view aria:label="prox-slide" style="width: 180px; height: 200px; scroll-snap-align: start" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let grid2d = id_of(&snap, "grid2d");
+    let mand_reveal = id_of(&snap, "mand-reveal");
+    let inner_btn = id_of(&snap, "inner-btn");
+    let prox_reveal = id_of(&snap, "prox-reveal");
+    let prox_slide = id_of(&snap, "prox-slide");
+    let scene = build_scene(&snap, 500.0, 700.0);
+
+    // 2D `always` barrier at (150, 100) must intercept vertical directional scroll (0, 0) -> (0, 200).
+    assert_eq!(
+        scene.snap_offset_for(
+            Some(grid2d),
+            ScrollOffset::ZERO,
+            ScrollOffset::new(0, 200),
+            SnapScrollKind::Directional,
+        ),
+        ScrollOffset::new(150, 100)
+    );
+
+    // Revealing non-snap descendant at y=210..230 inside mandatory slide 1 (y=200..400) snaps to 200 (not unsnapped 30!).
+    assert_eq!(
+        scene.scroll_offsets_to_reveal_within(inner_btn, None),
+        vec![(Some(mand_reveal), ScrollOffset::new(0, 200))]
+    );
+
+    // Revealing a proximity slide when minimal reveal equals 200 (distance 0 <= threshold) snaps cleanly to 200.
+    assert_eq!(
+        scene.scroll_offsets_to_reveal_within(prox_slide, None),
+        vec![(Some(prox_reveal), ScrollOffset::new(0, 200))]
+    );
+}
+
+#[test]
+fn smooth_scroll_tracker_monotonic_on_shrink_and_extreme_bounds_safe() {
+    let mut tracker = SmoothScrollTracker::new();
+    assert_eq!(
+        tracker.start(None, ScrollOffset::ZERO, ScrollOffset::new(0, 1000), false),
+        None
+    );
+    let step1 = tracker.advance(Duration::from_millis(100));
+    let y1 = step1[0].1.y();
+    assert!(y1 > 600 && y1 < 750, "expected ~704, got {y1}");
+
+    // Content shrinks so max = 750 while current = y1 (~704): next tick must stay >= y1 (no backwards jump!).
+    tracker.retain_containers(|_| Some((ScrollOffset::new(0, y1), ScrollOffset::new(0, 750))));
+    let step2 = tracker.advance(Duration::from_millis(16));
+    let y2 = step2[0].1.y();
+    assert!(
+        y2 >= y1 && y2 <= 750,
+        "shrink mid-animation must remain strictly monotonic: {y1} -> {y2}"
+    );
+    let final_step = tracker.advance(Duration::from_millis(500));
+    assert_eq!(final_step, vec![(None, ScrollOffset::new(0, 750))]);
+
+    // Extreme i32 endpoints and negative max bounds must never overflow or panic.
+    assert_eq!(
+        tracker.start(
+            None,
+            ScrollOffset::new(i32::MIN, -1_500_000_000),
+            ScrollOffset::new(i32::MAX, 1_500_000_000),
+            false,
+        ),
+        None
+    );
+    let mid = tracker.advance(Duration::from_millis(50));
+    assert_eq!(mid.len(), 1);
+    tracker.retain_containers(|_| Some((ScrollOffset::ZERO, ScrollOffset::new(-10, -5))));
+    assert!(!tracker.is_animating());
 }

@@ -34,6 +34,7 @@ pub mod properties;
 pub mod tables;
 pub mod utility;
 mod utility_capability;
+mod utility_capability_datatypes;
 mod utility_capability_s09;
 mod utility_capability_slots;
 mod value_ast;

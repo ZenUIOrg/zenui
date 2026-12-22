@@ -320,3 +320,175 @@ fn scroll_behavior_smooth_snaps_instantly_under_reduced_motion() {
         "reduced_motion must not schedule MOTION_TIMER"
     );
 }
+
+#[component]
+fn BoundarySnapChainHost() -> MountResult<MountPlan> {
+    view! {
+        <view
+            aria:label="outer"
+            style="width: 260px; height: 220px; overflow-y: auto"
+        >
+            <view style="width: 200px; height: 200px" />
+            <view
+                aria:label="inner-snap"
+                style="width: 200px; height: 200px; overflow-y: auto; scroll-snap-type: y mandatory; overscroll-behavior: auto"
+            >
+                <view style="width: 180px; height: 150px" />
+                <view style="width: 180px; height: 250px; scroll-snap-align: start" />
+            </view>
+            <view style="width: 200px; height: 300px" />
+        </view>
+    }
+}
+
+#[test]
+fn boundary_wheel_on_mandatory_snap_chains_outer_without_reversing() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 260), |_| {
+                view! { <BoundarySnapChainHost /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open");
+    host.render().expect("initial");
+
+    let outer = labelled(&host, "outer");
+    let inner = labelled(&host, "inner-snap");
+
+    // Position outer at y=200 so inner-snap is at viewport top (y=0..200), while inner sits pinned at y=0.
+    with_main(&mut host, |_, window| {
+        window
+            .container_offsets
+            .insert(outer, ScrollOffset::new(0, 200));
+        window.wheel = wheel(WheelLines::Lines(3));
+        Ok(())
+    });
+    host.render().expect("scrolled outer");
+
+    // Upward wheel (+120) over inner pinned at y=0 must chain upward to outer (200 -> 128) and MUST NOT snap inner down to 150!
+    with_main(&mut host, |host, window| {
+        host.apply_wheel_delta(window, Point::new(40.0, 40.0), 120)
+    });
+    host.render().expect("after upward wheel");
+    assert_eq!(
+        container_offset(&host, inner),
+        ScrollOffset::ZERO,
+        "pinned mandatory snap container must not reverse-snap downward on upward wheel"
+    );
+    assert_eq!(
+        container_offset(&host, outer),
+        ScrollOffset::new(0, 128),
+        "upward wheel must chain cleanly to outer container"
+    );
+}
+
+#[test]
+fn boundary_wheel_thumb_press_and_noop_uia_cancel_active_smooth_scroll() {
+    // 1. Boundary wheel-up at y=0 cancels an active smooth scroll toward 1200.
+    let mut host = open_smooth_host(false);
+    let box_id = labelled(&host, "smooth-box");
+    click_label_in(&mut host, MAIN, "go-smooth");
+    let box_rect = host.scene(MAIN).unwrap().node(box_id).unwrap().rect();
+    assert!(host.windows[MAIN].smooth_scroll.is_animating());
+
+    with_main(&mut host, |host, window| {
+        window.wheel = wheel(WheelLines::Lines(3));
+        host.apply_wheel_delta(
+            window,
+            Point::new(box_rect.x + 20.0, box_rect.y + 20.0),
+            120,
+        )
+    });
+    assert!(
+        !host.windows[MAIN].smooth_scroll.is_animating(),
+        "boundary wheel event must immediately cancel in-flight smooth scroll"
+    );
+
+    // 2. Thumb press via real window proc cancels active smooth scroll immediately before any pointer drag.
+    click_label_in(&mut host, MAIN, "go-smooth");
+    assert!(host.windows[MAIN].smooth_scroll.is_animating());
+    let thumb_lparam = {
+        let scene = host.scene(MAIN).unwrap();
+        let bar = scene
+            .scrollbars()
+            .iter()
+            .copied()
+            .find(|b| b.container() == Some(box_id) && b.axis() == ScrollAxis::Vertical)
+            .expect("bar");
+        let scale = scene.viewport().scale();
+        let x = ((bar.thumb().x + bar.thumb().width / 2.0) * scale).round() as isize;
+        let y = ((bar.thumb().y + bar.thumb().height / 2.0) * scale).round() as isize;
+        LPARAM((x & 0xffff) | ((y & 0xffff) << 16))
+    };
+    send_msg_in(
+        &mut host,
+        MAIN,
+        MSG {
+            message: WM_LBUTTONDOWN,
+            wParam: WPARAM(0),
+            lParam: thumb_lparam,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !host.windows[MAIN].smooth_scroll.is_animating(),
+        "thumb press must cancel active smooth scroll immediately"
+    );
+    send_msg_in(
+        &mut host,
+        MAIN,
+        MSG {
+            message: WM_LBUTTONUP,
+            wParam: WPARAM(0),
+            lParam: thumb_lparam,
+            ..Default::default()
+        },
+    );
+
+    // 3. No-op UIA scroll command at current offset (0%) cancels active smooth scroll.
+    click_label_in(&mut host, MAIN, "go-smooth");
+    assert!(host.windows[MAIN].smooth_scroll.is_animating());
+    with_main(&mut host, |host, window| {
+        host.apply_accessibility_scroll(
+            window,
+            Some(box_id),
+            ScrollCommand::Percent {
+                horizontal: None,
+                vertical: Some(0.0),
+            },
+        );
+        Ok(())
+    });
+    assert!(
+        !host.windows[MAIN].smooth_scroll.is_animating(),
+        "UIA scroll command must cancel active smooth scroll even when destination equals current"
+    );
+}
+
+#[test]
+fn smooth_scroll_timer_frames_preserve_active_press() {
+    let mut host = open_smooth_host(false);
+    let box_id = labelled(&host, "smooth-box");
+    let go_btn = labelled(&host, "go-smooth");
+    click_label_in(&mut host, MAIN, "go-smooth");
+    host.render().expect("start smooth");
+    let timer = host.windows[MAIN].motion_timer.expect("motion timer");
+
+    // Simulate an active capture-based press while smooth scroll ticks advance.
+    with_main(&mut host, |_, window| {
+        window.pressed = Some(go_btn);
+        window.pointer = Some(Point::new(50.0, 100.0));
+        Ok(())
+    });
+    std::thread::sleep(Duration::from_millis(25));
+    tick_motion_timer(&mut host, timer);
+    assert!(container_offset(&host, box_id).y() > 0);
+    assert_eq!(
+        host.windows[MAIN].pressed,
+        Some(go_btn),
+        "smooth scroll timer updates must preserve active capture-based press"
+    );
+}

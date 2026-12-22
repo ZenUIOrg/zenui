@@ -80,6 +80,7 @@ pub(crate) use property_tree::{
 pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
+pub(crate) use scroll_snap::scrollbar_gutter_insets;
 pub use scroll_snap::{ScrollSnapTarget, SmoothScrollTracker, SnapScrollKind};
 pub use stacking::SceneLayer;
 pub use style::{PaintTransition, ResolvedStyle, Shadow};

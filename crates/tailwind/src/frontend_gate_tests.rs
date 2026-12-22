@@ -1240,3 +1240,50 @@ fn saturated_variant_cache_replays_skipped_and_unknown_candidates_identically_to
         DesignSystem::new().get_class_order(&mid_batch)
     );
 }
+
+#[test]
+fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
+    let mut ds = DesignSystem::new();
+    for valid in [
+        "scroll-m-[length:16px]",
+        "scroll-m-(length:--gap)",
+        "scroll-mt-[length:8px]",
+        "scroll-p-[length:16px]",
+        "scroll-p-[percentage:10%]",
+        "scroll-pt-(length:--header-h)",
+        "scroll-pe-(percentage:--pad)",
+        "[--tw-scrollbar-thumb:var(--x,#ff0000)]",
+        "[--tw-scrollbar-track:var(--a,var(--b,currentColor))]",
+        "[--tw-scrollbar-thumb:initial]",
+        "[--tw-scroll-snap-strictness:mandatory]",
+        "[--tw-scroll-snap-strictness:var(--x,proximity)]",
+        "[--tw-scroll-snap-strictness:inherit]",
+    ] {
+        assert!(
+            ds.compile_checked(valid, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{valid}` should pass CURRENT, got {e:?}"))
+                .is_some(),
+            "`{valid}` must compile in CURRENT"
+        );
+    }
+    for invalid in [
+        "scroll-m-[percentage:10%]",
+        "scroll-p-[color:red]",
+        "[--tw-scroll-snap-strictness:var(--x,inherit)]",
+        "[--tw-scroll-snap-strictness:var(--x,initial)]",
+        "[--tw-scrollbar-thumb:var(--x,bogus)]",
+        "[--tw-scrollbar-track:var(--x,bogus)]",
+        "[--tw-scrollbar-thumb:var(--x,inherit)]",
+        "[--tw-scrollbar-thumb:var(--x,red_blue)]",
+        "[--tw-scrollbar-thumb:red_blue]",
+    ] {
+        let err = ds
+            .compile_checked(invalid, CapabilityMatrix::CURRENT)
+            .expect_err(&format!("`{invalid}` must fail closed in CURRENT"));
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{invalid}` must be Unsupported, got {:?}",
+            err.status
+        );
+    }
+}

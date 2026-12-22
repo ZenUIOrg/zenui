@@ -210,28 +210,61 @@ pub(crate) fn scrollbar_gutter_insets(
     }
 }
 
+/// 应用 `scrollbar-gutter` 之前的原始盒内边距与宽度快照，供 `motion_pass` 还原后单次重算。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreGutterBox {
+    pub(crate) pad_l: taffy::prelude::LengthPercentage,
+    pub(crate) pad_r: taffy::prelude::LengthPercentage,
+    pub(crate) width: taffy::prelude::Dimension,
+    pub(crate) min_width: taffy::prelude::LengthPercentageAuto,
+    pub(crate) max_width: taffy::prelude::LengthPercentageAuto,
+}
+
+impl PreGutterBox {
+    /// 将叠加 `scrollbar-gutter` 前的原始内边距与宽度字段写回 `style`，避免动效叠加时重复累加或残留槽宽。
+    pub(crate) fn restore(self, style: &mut TaffyStyle) {
+        style.padding.left = self.pad_l;
+        style.padding.right = self.pad_r;
+        style.size.width = self.width;
+        style.min_size.width = self.min_width;
+        style.max_size.width = self.max_width;
+    }
+}
+
 /// 将 `scrollbar-gutter` 预留槽宽单源同步到 Taffy 布局样式：
 /// 将 `(left, right)` 槽宽并入内边距以收缩内部内容区域，并在 `box-sizing: content-box`
-/// 且显式声明宽度时从 `size.width` 扣除总槽宽以保持外边框盒总宽不变。
+/// 下从显式确定的 `size.width` / `min_size.width` / `max_size.width` 扣除总槽宽以保持外边框盒总宽不变。
+/// 若本次产生了非零槽宽调整，返回调整前的 [`PreGutterBox`] 以便动效阶段无重复累加地重建。
 pub(crate) fn apply_scrollbar_gutter_to_taffy(
     style: &mut TaffyStyle,
     resolved: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     calcs: &mut CalcArena,
-) {
+) -> Option<PreGutterBox> {
     let (gl, gr) = scrollbar_gutter_insets(resolved, visuals);
     if gl <= 0.0 && gr <= 0.0 {
-        return;
+        return None;
     }
+    let snapshot = PreGutterBox {
+        pad_l: style.padding.left,
+        pad_r: style.padding.right,
+        width: style.size.width,
+        min_width: style.min_size.width,
+        max_width: style.max_size.width,
+    };
     if gl > 0.0 {
         style.padding.left = calcs.offset_length_percentage(style.padding.left, gl, true);
     }
     if gr > 0.0 {
         style.padding.right = calcs.offset_length_percentage(style.padding.right, gr, true);
     }
-    if style.box_sizing == TaffyBoxSizing::ContentBox && !style.size.width.is_auto() {
-        style.size.width = calcs.offset_definite_dimension(style.size.width, -(gl + gr), true);
+    if style.box_sizing == TaffyBoxSizing::ContentBox {
+        let delta = -(gl + gr);
+        style.size.width = calcs.offset_definite_dimension(style.size.width, delta, true);
+        style.min_size.width = calcs.offset_definite_lpa(style.min_size.width, delta, true);
+        style.max_size.width = calcs.offset_definite_lpa(style.max_size.width, delta, true);
     }
+    Some(snapshot)
 }
 
 /// 按容器 `scroll-padding` 将滚动口矩形向内收缩为最优可视区（snapport）。
@@ -364,7 +397,17 @@ pub(crate) fn root_propagated_scroll_style(layout: &RetainedLayout) -> ScrollSty
     {
         return ScrollStyle::default();
     }
-    scroll_style_of(meta.paint_visuals.as_deref())
+    let raw = scroll_style_of(meta.paint_visuals.as_deref());
+    // 仅传播视口根级滚动属性；元素级 `scroll-margin`、`scroll-snap-{align,stop}` 与 `scrollbar-gutter` 保持默认。
+    ScrollStyle {
+        scroll_padding: raw.scroll_padding,
+        scroll_snap_type: raw.scroll_snap_type,
+        scrollbar_color: raw.scrollbar_color,
+        overscroll_x: raw.overscroll_x,
+        overscroll_y: raw.overscroll_y,
+        scroll_behavior: raw.scroll_behavior,
+        ..ScrollStyle::default()
+    }
 }
 
 /// 为整棵已布局场景中所有启用 `scroll-snap-type` 的滚动容器收集直接归属其下的吸附目标。
@@ -647,17 +690,18 @@ pub(crate) fn solve_snap_offset(
                     if !always {
                         return false;
                     }
+                    // 静止轴不施加等于约束，避免拦截点因另一轴对齐坐标不同而被跳过。
                     let x_between = (dx_move > 0 && px > current.x() && px <= clamped.x())
                         || (dx_move < 0 && px < current.x() && px >= clamped.x())
-                        || (dx_move == 0 && px == current.x());
+                        || dx_move == 0;
                     let y_between = (dy_move > 0 && py > current.y() && py <= clamped.y())
                         || (dy_move < 0 && py < current.y() && py >= clamped.y())
-                        || (dy_move == 0 && py == current.y());
+                        || dy_move == 0;
                     x_between && y_between
                 })
                 .min_by_key(|&&(px, py, _)| {
-                    let dx = i64::from(px - current.x());
-                    let dy = i64::from(py - current.y());
+                    let dx = i64::from(px) - i64::from(current.x());
+                    let dy = i64::from(py) - i64::from(current.y());
                     dx * dx + dy * dy
                 });
             if let Some(&(px, py, _)) = always_hit {
@@ -665,7 +709,7 @@ pub(crate) fn solve_snap_offset(
             }
         }
         let dir_best = if directional && (dx_move != 0 || dy_move != 0) {
-            xy_pairs
+            let both_dir = xy_pairs
                 .iter()
                 .copied()
                 .filter(|&(px, py, _)| {
@@ -682,10 +726,35 @@ pub(crate) fn solve_snap_offset(
                     x_ok && y_ok
                 })
                 .min_by_key(|&(px, py, _)| {
-                    let dx = i64::from(px - clamped.x());
-                    let dy = i64::from(py - clamped.y());
+                    let dx = i64::from(px) - i64::from(clamped.x());
+                    let dy = i64::from(py) - i64::from(clamped.y());
                     (dx * dx + dy * dy, px, py)
-                })
+                });
+            // 斜向滚屏若稀疏网格上无双轴同时前进的候选，回退至主移动轴严格前进的候选点。
+            both_dir.or_else(|| {
+                (dx_move != 0 && dy_move != 0)
+                    .then(|| {
+                        let x_dominant = dx_move.abs() >= dy_move.abs();
+                        xy_pairs
+                            .iter()
+                            .copied()
+                            .filter(|&(px, py, _)| {
+                                if x_dominant {
+                                    (dx_move > 0 && px > current.x())
+                                        || (dx_move < 0 && px < current.x())
+                                } else {
+                                    (dy_move > 0 && py > current.y())
+                                        || (dy_move < 0 && py < current.y())
+                                }
+                            })
+                            .min_by_key(|&(px, py, _)| {
+                                let dx = i64::from(px) - i64::from(clamped.x());
+                                let dy = i64::from(py) - i64::from(clamped.y());
+                                (dx * dx + dy * dy, px, py)
+                            })
+                    })
+                    .flatten()
+            })
         } else {
             None
         };
@@ -744,22 +813,21 @@ pub(crate) fn solve_snap_offset(
     ScrollOffset::new(next_x, next_y)
 }
 
-/// 在 `scroll_into_view` / 焦点显露期间与 `scroll-snap-type: mandatory` 协同对齐：
-/// 若被显露节点本身是该容器的吸附目标，按其 `scroll-snap-align` 对齐；否则保持显露结果
-/// （绝不把非吸附显露目标滚出可视区）。
+/// 在 `scroll_into_view` / 焦点显露期间与 `scroll-snap-type`（`mandatory` 与 `proximity`）协同对齐：
+/// - 若被显露节点本身是容器的吸附目标，按其 `scroll-snap-align` 求解终点吸附；
+/// - 若为非吸附后代，先筛选吸附后仍与目标在最优可视区内相交的吸附目标，再按 `Endpoint` 求解
+///   （`mandatory` 下若无相交候选则退回全集以坚守 mandatory 不变量，`proximity` 超出阈值则保持原显露位置）。
 pub(crate) fn snap_reveal_offset(
     container: &ScrollContainer,
     targets: &[ScrollSnapTarget],
     direction: Direction,
     revealed_node: NodeId,
+    target_in_content: Rect,
     current: ScrollOffset,
     revealed: ScrollOffset,
 ) -> ScrollOffset {
     let snap_type = container.scroll_snap_type();
-    if !snap_type.is_active()
-        || snap_type.strictness != ScrollSnapStrictness::Mandatory
-        || targets.is_empty()
-    {
+    if !snap_type.is_active() || targets.is_empty() {
         return revealed;
     }
     if let Some(own) = targets.iter().find(|t| t.node == revealed_node) {
@@ -772,7 +840,71 @@ pub(crate) fn snap_reveal_offset(
             SnapScrollKind::Endpoint,
         );
     }
-    revealed
+    let pad = container.padding_box();
+    let local_scrollport = Rect::new(0.0, 0.0, pad.width, pad.height);
+    let snapport = resolve_scroll_padding_box(local_scrollport, container.scroll_padding());
+    let snap_x = snap_type.snaps_x() && container.accepts_horizontal();
+    let snap_y = snap_type.snaps_y() && container.accepts_vertical();
+    let rtl = direction.is_rtl();
+    let max = container.max_offset();
+
+    let visible_targets: Vec<ScrollSnapTarget> = targets
+        .iter()
+        .copied()
+        .filter(|t| {
+            let cx = snap_x
+                .then(|| {
+                    axis_snap_position(
+                        t.snap_area.x,
+                        t.snap_area.right(),
+                        snapport.x,
+                        snapport.right(),
+                        t.align.inline,
+                        rtl,
+                        max.x(),
+                    )
+                })
+                .flatten();
+            let cy = snap_y
+                .then(|| {
+                    axis_snap_position(
+                        t.snap_area.y,
+                        t.snap_area.bottom(),
+                        snapport.y,
+                        snapport.bottom(),
+                        t.align.block,
+                        false,
+                        max.y(),
+                    )
+                })
+                .flatten();
+            if cx.is_none() && cy.is_none() {
+                return false;
+            }
+            let ox = cx.unwrap_or(revealed.x()) as f32;
+            let oy = cy.unwrap_or(revealed.y()) as f32;
+            let x_ok = !snap_x
+                || (target_in_content.right() > snapport.x + ox
+                    && target_in_content.x < snapport.right() + ox);
+            let y_ok = !snap_y
+                || (target_in_content.bottom() > snapport.y + oy
+                    && target_in_content.y < snapport.bottom() + oy);
+            x_ok && y_ok
+        })
+        .collect();
+    let pool = if visible_targets.is_empty() {
+        targets
+    } else {
+        visible_targets.as_slice()
+    };
+    solve_snap_offset(
+        container,
+        pool,
+        direction,
+        current,
+        revealed,
+        SnapScrollKind::Endpoint,
+    )
 }
 
 /// 在 `boundary` 上界内将 `node` 逐层显露到可滚动祖先（支持 `scroll-margin`、`scroll-padding` 与 `mandatory` 吸附）。
@@ -830,11 +962,28 @@ pub(crate) fn scroll_offsets_to_reveal_within(
             let next_offset = if is_edit {
                 revealed_offset
             } else {
+                let target_in_content = container_world
+                    .inverse()
+                    .map(|inv| {
+                        let local_rect = inv.then(target_world).map_rect(target_local_rect);
+                        let pad = container.padding_box();
+                        let border = container.border_box();
+                        let lx = pad.x - border.x;
+                        let ly = pad.y - border.y;
+                        Rect::new(
+                            local_rect.x - lx + container.offset().x() as f32,
+                            local_rect.y - ly + container.offset().y() as f32,
+                            local_rect.width,
+                            local_rect.height,
+                        )
+                    })
+                    .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
                 snap_reveal_offset(
                     container,
                     scene.scroll_snap_targets(Some(id)),
                     parent.resolved_style().direction(),
                     node,
+                    target_in_content,
                     container.offset(),
                     revealed_offset,
                 )
@@ -870,11 +1019,18 @@ pub(crate) fn scroll_offsets_to_reveal_within(
         let next_offset = if is_edit {
             revealed
         } else {
+            let target_in_content = Rect::new(
+                scene_rect.x,
+                scene_rect.y + container.offset().y() as f32,
+                scene_rect.width,
+                scene_rect.height,
+            );
             snap_reveal_offset(
                 container,
                 scene.scroll_snap_targets(None),
                 scene.direction(),
                 node,
+                target_in_content,
                 container.offset(),
                 revealed,
             )
@@ -1002,7 +1158,9 @@ impl SmoothScrollTracker {
             self.active.remove(&target);
             return Some(to);
         }
-        let dist = ((to.x() - from.x()) as f64).hypot((to.y() - from.y()) as f64);
+        let dx = f64::from(to.x()) - f64::from(from.x());
+        let dy = f64::from(to.y()) - f64::from(from.y());
+        let dist = dx.hypot(dy);
         let ms = ((SMOOTH_SCROLL_MIN_MS as f64) + dist * 0.15)
             .clamp(SMOOTH_SCROLL_MIN_MS as f64, SMOOTH_SCROLL_MAX_MS as f64)
             .round() as u64;
@@ -1031,7 +1189,8 @@ impl SmoothScrollTracker {
     /// 按当前场景存活滚动容器裁剪并夹取活跃目标偏移。
     ///
     /// `lookup` 返回存活容器的 `(当前偏移, 最大偏移)`；已卸载或目标被夹取后已与当前偏移重合的
-    /// 条目立即清理，避免无效动画定时器空转。
+    /// 条目立即清理；若内容收缩改变了终点或起点范围，则以 `current` 为新起点重锚剩余时长，
+    /// 保证后续采样在 `[0, max]` 内严格单调无回跳。
     pub fn retain_containers(
         &mut self,
         mut lookup: impl FnMut(Option<NodeId>) -> Option<(ScrollOffset, ScrollOffset)>,
@@ -1040,11 +1199,30 @@ impl SmoothScrollTracker {
             let Some((current, max)) = lookup(target) else {
                 return false;
             };
-            entry.to = ScrollOffset::new(
-                entry.to.x().clamp(0, max.x()),
-                entry.to.y().clamp(0, max.y()),
+            let max_x = max.x().max(0);
+            let max_y = max.y().max(0);
+            let clamped_to =
+                ScrollOffset::new(entry.to.x().clamp(0, max_x), entry.to.y().clamp(0, max_y));
+            let clamped_from = ScrollOffset::new(
+                entry.from.x().clamp(0, max_x),
+                entry.from.y().clamp(0, max_y),
             );
-            entry.to != current
+            let clamped_cur =
+                ScrollOffset::new(current.x().clamp(0, max_x), current.y().clamp(0, max_y));
+            if clamped_to == clamped_cur {
+                return false;
+            }
+            if clamped_to != entry.to || clamped_from != entry.from {
+                let remaining = entry
+                    .duration
+                    .saturating_sub(entry.elapsed)
+                    .max(Duration::from_millis(1));
+                entry.from = clamped_cur;
+                entry.to = clamped_to;
+                entry.elapsed = Duration::ZERO;
+                entry.duration = remaining;
+            }
+            true
         });
     }
 
@@ -1083,12 +1261,14 @@ impl SmoothScrollTracker {
             } else {
                 // 三次缓出 `1 - (1 - p)^3`：初速柔和响应，末端自然减速贴合目标。
                 let eased = 1.0 - (1.0 - p).powi(3);
-                let x = (f64::from(entry.from.x())
-                    + f64::from(entry.to.x() - entry.from.x()) * eased)
-                    .round() as i32;
-                let y = (f64::from(entry.from.y())
-                    + f64::from(entry.to.y() - entry.from.y()) * eased)
-                    .round() as i32;
+                let dx = f64::from(entry.to.x()) - f64::from(entry.from.x());
+                let dy = f64::from(entry.to.y()) - f64::from(entry.from.y());
+                let x = (f64::from(entry.from.x()) + dx * eased)
+                    .round()
+                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+                let y = (f64::from(entry.from.y()) + dy * eased)
+                    .round()
+                    .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
                 updates.push((target, ScrollOffset::new(x, y)));
             }
         }

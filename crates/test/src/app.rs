@@ -591,15 +591,22 @@ impl TestApp {
             ScrollBehaviorVal,
         )> = {
             let scene = self.scene_for(target)?;
+            let allow_smooth = scene.caret(node).is_none();
             scene
                 .scroll_offsets_to_reveal_within(node, boundary)
                 .into_iter()
                 .map(|(container, dest)| {
-                    let (current, behavior) = scene
-                        .scroll_container(container)
-                        .map_or((ScrollOffset::ZERO, ScrollBehaviorVal::Auto), |sc| {
-                            (sc.offset(), sc.scroll_behavior())
-                        });
+                    let (current, behavior) = scene.scroll_container(container).map_or(
+                        (ScrollOffset::ZERO, ScrollBehaviorVal::Auto),
+                        |sc| {
+                            let effective = if allow_smooth {
+                                sc.scroll_behavior()
+                            } else {
+                                ScrollBehaviorVal::Auto
+                            };
+                            (sc.offset(), effective)
+                        },
+                    );
                     (container, current, dest, behavior)
                 })
                 .collect()

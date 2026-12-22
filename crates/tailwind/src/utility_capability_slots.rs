@@ -4,13 +4,10 @@ use zenui_css::lexer::{CssToken, SpannedToken, has_top_level_semicolon, tokenize
 use zenui_css::value::parse_value;
 use zenui_style::cascade::{CapabilityError, CapabilityMatrix, CapabilityStatus};
 
-use crate::candidate::{
-    CandidateValue, UtilityCandidate, parse_candidate_value, split_top_level,
-    trailing_arbitrary_value_group,
-};
+use crate::candidate::split_top_level;
 use crate::compile_util::{ThemeLookup, expand_theme_functions_in_at_rule};
 use crate::ecma::trim_js;
-use crate::order::{AstNode, Variant, VariantValue, VariantValueKind};
+use crate::order::{Variant, VariantValue, VariantValueKind};
 use crate::utility_capability::VariantThresholdLookup;
 use crate::value_ast::{FlatValueAst, FlatValueNode, UnmatchedCloseParen};
 
@@ -63,10 +60,12 @@ pub(crate) fn check_tailwind_internal_prop(
         | "--tw-text-shadow-color"
         | "--tw-ring-color"
         | "--tw-inset-ring-color"
-        | "--tw-ring-offset-color"
-        | "--tw-scrollbar-thumb"
-        | "--tw-scrollbar-track" => {
+        | "--tw-ring-offset-color" => {
             check_tw_slot_as_property(property, "color", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-scrollbar-thumb" | "--tw-scrollbar-track" => {
+            check_tw_strict_color_slot(property, val, matrix)?;
             Ok(true)
         }
         "--tw-gradient-from-position"
@@ -197,7 +196,7 @@ pub(crate) fn check_tailwind_internal_prop(
     }
 }
 
-fn tw_slot_target_property(property: &str) -> Option<&'static str> {
+pub(crate) fn tw_slot_target_property(property: &str) -> Option<&'static str> {
     match property {
         "--tw-translate-x" | "--tw-translate-y" => Some("translate"),
         "--tw-scale-x" | "--tw-scale-y" | "--tw-scale-z" => Some("scale"),
@@ -312,19 +311,19 @@ fn check_tw_keyword_slot(
             },
         )
     })?;
-    fn value_ok(v: &zenui_css::value::CssValue, allowed: &[&str]) -> bool {
+    fn value_ok(v: &zenui_css::value::CssValue, allowed: &[&str], top_level: bool) -> bool {
         match v {
-            zenui_css::value::CssValue::Wide(_) => true,
+            zenui_css::value::CssValue::Wide(_) => top_level,
             zenui_css::value::CssValue::Ident(kw) => {
                 allowed.iter().any(|a| kw.eq_ignore_ascii_case(a))
             }
-            zenui_css::value::CssValue::Var { fallback, .. } => {
-                fallback.as_deref().is_none_or(|fb| value_ok(fb, allowed))
-            }
+            zenui_css::value::CssValue::Var { fallback, .. } => fallback
+                .as_deref()
+                .is_none_or(|fb| value_ok(fb, allowed, false)),
             _ => false,
         }
     }
-    if value_ok(&parsed, allowed) {
+    if value_ok(&parsed, allowed, true) {
         Ok(())
     } else {
         Err(CapabilityError::new(
@@ -335,6 +334,76 @@ fn check_tw_keyword_slot(
             },
         ))
     }
+}
+
+/// 严格校验单色槽位（如 `--tw-scrollbar-{thumb,track}`）：除顶层外拒绝 `Wide` 回退、多 token 注入与非法 `var()` 回退。
+fn check_tw_strict_color_slot(
+    tw_prop: &str,
+    val: &str,
+    matrix: CapabilityMatrix,
+) -> Result<(), CapabilityError> {
+    fn check_inner(
+        tw_prop: &str,
+        val: &str,
+        matrix: CapabilityMatrix,
+        top_level: bool,
+    ) -> Result<(), CapabilityError> {
+        let reject = |reason: &'static str| {
+            CapabilityError::new(
+                format!("{tw_prop}: {val}"),
+                CapabilityStatus::Unsupported {
+                    reason,
+                    suggestion: "use a valid CSS color or `var(--name, <color>)`",
+                },
+            )
+        };
+        if value_has_top_level_semicolon(val) {
+            return Err(reject(
+                "Tailwind internal slot value cannot contain a top-level `;`",
+            ));
+        }
+        let parsed = parse_value(val).map_err(|_| reject("invalid Tailwind color slot value"))?;
+        match &parsed {
+            zenui_css::value::CssValue::Empty
+            | zenui_css::value::CssValue::RawTokens(_)
+            | zenui_css::value::CssValue::List { .. } => {
+                return Err(reject(
+                    "invalid or multi-token value in Tailwind color slot",
+                ));
+            }
+            zenui_css::value::CssValue::Wide(_) => {
+                return if top_level {
+                    Ok(())
+                } else {
+                    Err(reject(
+                        "CSS-wide keyword is not allowed inside `var()` fallback",
+                    ))
+                };
+            }
+            _ => {}
+        }
+        walk_css_value_exhaustive(
+            &parsed,
+            &mut |node| {
+                if matches!(node, zenui_css::value::CssValue::RawTokens(_)) {
+                    return Err(reject("malformed token in Tailwind color slot"));
+                }
+                Ok(())
+            },
+            &mut |_name, fallback_raw| {
+                if let Some(fb) = fallback_raw {
+                    let trimmed = trim_js(fb);
+                    if trimmed.is_empty() {
+                        return Err(reject("empty `var()` fallback in Tailwind color slot"));
+                    }
+                    check_inner(tw_prop, trimmed, matrix, false)?;
+                }
+                Ok(())
+            },
+        )?;
+        check_tw_slot_as_property(tw_prop, "color", val, matrix)
+    }
+    check_inner(tw_prop, val, matrix, true)
 }
 
 fn check_tw_gradient_slot(
@@ -741,267 +810,7 @@ pub(crate) fn check_single_axis_tw_value(
     matrix.check_declaration_css(target_prop, val)
 }
 
-/// 校验任意值（含 `[type:val]` 与 `(type:--var)` 简写）的显式数据类型提示是否与实际承载该值的目标属性匹配。
-pub(crate) fn check_utility_data_type_hints(
-    utility: &UtilityCandidate,
-    nodes: &[AstNode],
-) -> Result<(), CapabilityError> {
-    let UtilityCandidate::Utility { stem, .. } = utility else {
-        return Ok(());
-    };
-    let Some(arb_slice) = trailing_arbitrary_value_group(stem) else {
-        return Ok(());
-    };
-    let Some(CandidateValue::Arbitrary {
-        value,
-        data_type: Some(dt),
-    }) = parse_candidate_value(arb_slice)
-    else {
-        return Ok(());
-    };
-    if stem.starts_with("bg-linear-") && dt == "angle" {
-        return Ok(());
-    }
-    // Tailwind 4 的 `drop-shadow-[shadow:...]` 将值改写进 `drop-shadow(... var(--tw-drop-shadow-color, ...))` 后写入 `filter`，
-    // 不直接出现在 `box-shadow` 声明中，此处显式对 `drop-shadow-*` 放行 `shadow:` 提示。
-    if stem.starts_with("drop-shadow-") && dt == "shadow" {
-        return Ok(());
-    }
-    let mut target_props = Vec::new();
-    // 对带固定伴随默认声明的多声明工具（如 `transition-*`），只校验真实承载用户值的目标属性，
-    // 避免参数名恰好命中伴随默认声明 `var(--tw-duration, var(--default-transition-duration))` 而绕过门禁。
-    if stem.starts_with("transition-") {
-        target_props.push("transition-property");
-    } else {
-        collect_value_carrier_props(nodes, &value, &mut target_props);
-        if target_props.is_empty() {
-            collect_standard_props(nodes, &mut target_props);
-        }
-    }
-    if target_props.is_empty() {
-        return Ok(());
-    }
-    if target_props
-        .iter()
-        .any(|prop| data_type_matches_property(&dt, prop))
-    {
-        return Ok(());
-    }
-    Err(CapabilityError::new(
-        format!("{stem} (`{dt}:` hint)"),
-        CapabilityStatus::Unsupported {
-            reason: "arbitrary value data-type hint does not match the target CSS property",
-            suggestion: "use a data-type hint compatible with the target property (e.g. `length:`, `percentage:`, `number:`, `angle:`, `time:`, `color:`) or omit the hint",
-        },
-    ))
-}
-
-fn value_carries_arbitrary(decl_val: &str, needle: &str) -> bool {
-    if decl_val == needle {
-        return true;
-    }
-    if decl_val.starts_with("var(--tw-") {
-        return false;
-    }
-    if decl_val
-        .strip_prefix("calc(")
-        .and_then(|s| s.strip_suffix(" * -1)"))
-        == Some(needle)
-    {
-        return true;
-    }
-    if let Some(rest) = decl_val.strip_prefix("color-mix(in oklab, ")
-        && rest.starts_with(needle)
-        && rest.as_bytes().get(needle.len()) == Some(&b' ')
-    {
-        return true;
-    }
-    decl_val.contains(needle)
-}
-
-fn collect_value_carrier_props<'a>(nodes: &'a [AstNode], needle: &str, out: &mut Vec<&'a str>) {
-    for node in nodes {
-        match node {
-            AstNode::Declaration {
-                property,
-                value: Some(v),
-                ..
-            } if value_carries_arbitrary(v, needle) => {
-                if !property.starts_with("--") {
-                    out.push(property.as_str());
-                } else if let Some(target) = tw_slot_target_property(property) {
-                    out.push(target);
-                }
-            }
-            AstNode::Rule { nodes, .. }
-            | AstNode::AtRule { nodes, .. }
-            | AstNode::AtRoot { nodes } => collect_value_carrier_props(nodes, needle, out),
-            AstNode::Declaration { .. } => {}
-        }
-    }
-}
-
-fn collect_standard_props<'a>(nodes: &'a [AstNode], out: &mut Vec<&'a str>) {
-    for node in nodes {
-        match node {
-            AstNode::Declaration {
-                property,
-                value: Some(_),
-                ..
-            } if !property.starts_with("--") => out.push(property.as_str()),
-            AstNode::Rule { nodes, .. }
-            | AstNode::AtRule { nodes, .. }
-            | AstNode::AtRoot { nodes } => collect_standard_props(nodes, out),
-            AstNode::Declaration { .. } => {}
-        }
-    }
-}
-
-fn data_type_matches_property(data_type: &str, property: &str) -> bool {
-    let prop = property.to_ascii_lowercase();
-    match prop.as_str() {
-        "padding"
-        | "padding-inline"
-        | "padding-block"
-        | "padding-inline-start"
-        | "padding-inline-end"
-        | "padding-block-start"
-        | "padding-block-end"
-        | "padding-top"
-        | "padding-right"
-        | "padding-bottom"
-        | "padding-left"
-        | "margin"
-        | "margin-inline"
-        | "margin-block"
-        | "margin-inline-start"
-        | "margin-inline-end"
-        | "margin-block-start"
-        | "margin-block-end"
-        | "margin-top"
-        | "margin-right"
-        | "margin-bottom"
-        | "margin-left"
-        | "gap"
-        | "column-gap"
-        | "row-gap"
-        | "width"
-        | "min-width"
-        | "max-width"
-        | "height"
-        | "min-height"
-        | "max-height"
-        | "inset"
-        | "inset-inline"
-        | "inset-block"
-        | "inset-inline-start"
-        | "inset-inline-end"
-        | "inset-block-start"
-        | "inset-block-end"
-        | "top"
-        | "right"
-        | "bottom"
-        | "left"
-        | "border-radius"
-        | "border-top-left-radius"
-        | "border-top-right-radius"
-        | "border-bottom-right-radius"
-        | "border-bottom-left-radius"
-        | "border-start-start-radius"
-        | "border-start-end-radius"
-        | "border-end-start-radius"
-        | "border-end-end-radius"
-        | "translate"
-        | "flex-basis"
-        | "text-indent"
-        | "word-spacing"
-        | "text-decoration-thickness" => matches!(data_type, "length" | "percentage"),
-        // Tailwind 4.3.5 的 `text-*` 将 `length`/`percentage`/`size`/`absolute-size`/`relative-size` 均路由至 `font-size`；
-        // S08 已放行标准 `font-size` 绝对/相对关键字，非合法字面量仍由 `check_property_value` 拦截。
-        "font-size" => matches!(
-            data_type,
-            "length" | "percentage" | "size" | "absolute-size" | "relative-size"
-        ),
-        "tab-size" => matches!(data_type, "number" | "integer" | "length"),
-        "border-width"
-        | "border-inline-width"
-        | "border-block-width"
-        | "border-inline-start-width"
-        | "border-inline-end-width"
-        | "border-block-start-width"
-        | "border-block-end-width"
-        | "border-top-width"
-        | "border-right-width"
-        | "border-bottom-width"
-        | "border-left-width" => matches!(data_type, "length" | "line-width"),
-        // Tailwind 4.3.5 的 `outline-*` 将 `length`/`number`/`percentage` 均路由至 `outline-width`；
-        // 非法字面量（如 `outline-[number:2]`、`outline-[percentage:50%]`）仍由 `check_s01_border_width_list` 拦截。
-        "outline-width" => matches!(data_type, "length" | "number" | "percentage"),
-        "outline-offset" | "letter-spacing" | "text-underline-offset" | "filter-blur" => {
-            data_type == "length"
-        }
-        "line-height" | "stroke-width" => {
-            matches!(data_type, "length" | "percentage" | "number")
-        }
-        "flex" => data_type == "number",
-        "transition-duration" | "transition-delay" => data_type == "time",
-        "transition-timing-function" => {
-            matches!(data_type, "easing-function" | "timing-function")
-        }
-        "transition-property" => matches!(data_type, "custom-ident" | "ident"),
-        "rotate" => data_type == "angle",
-        "opacity" | "scale" => matches!(data_type, "number" | "percentage"),
-        "z-index" | "order" | "grid-column-start" | "grid-column-end" | "grid-row-start"
-        | "grid-row-end" | "grid-column" | "grid-row" => data_type == "integer",
-        "flex-grow" | "flex-shrink" | "font-weight" => matches!(data_type, "number" | "integer"),
-        "aspect-ratio" => matches!(data_type, "ratio" | "number"),
-        "grid-template-columns" | "grid-template-rows" | "grid-auto-columns" | "grid-auto-rows" => {
-            matches!(data_type, "length" | "percentage" | "flex" | "track-list")
-        }
-        "color"
-        | "background-color"
-        | "border-color"
-        | "border-top-color"
-        | "border-right-color"
-        | "border-bottom-color"
-        | "border-left-color"
-        | "border-inline-color"
-        | "border-block-color"
-        | "border-inline-start-color"
-        | "border-inline-end-color"
-        | "border-block-start-color"
-        | "border-block-end-color"
-        | "outline-color"
-        | "caret-color"
-        | "accent-color"
-        | "fill"
-        | "stroke"
-        | "text-decoration-color" => data_type == "color",
-        "font-stretch" => data_type == "percentage",
-        "transform-origin" | "background-position-x" | "background-position-y" => {
-            matches!(data_type, "position" | "length" | "percentage")
-        }
-        "background-image" | "mask-image" => matches!(data_type, "image" | "url" | "gradient"),
-        "box-shadow" | "text-shadow" => data_type == "shadow",
-        "object-position" => data_type == "position",
-        "background-position" | "mask-position" => {
-            matches!(data_type, "position" | "percentage" | "length")
-        }
-        "background-size" | "mask-size" => {
-            matches!(data_type, "bg-size" | "length" | "percentage" | "size")
-        }
-        "mask-conic-stop" => matches!(data_type, "angle" | "percentage" | "length"),
-        "font-family" => matches!(data_type, "family-name" | "generic-name"),
-        "container-type" | "container-name" => matches!(data_type, "ident" | "custom-ident"),
-        "content" => matches!(data_type, "string" | "url" | "image"),
-        "text-overflow" | "font-feature-settings" | "font-variation-settings" => {
-            data_type == "string"
-        }
-        "animation" => matches!(data_type, "custom-ident" | "ident" | "time"),
-        // 闭默认拒绝未登记的数据类型提示（例如非 S01 专用提示或拼写错误），防止经 `var()` 绕过类型校验。
-        _ => false,
-    }
-}
+pub(crate) use crate::utility_capability_datatypes::check_utility_data_type_hints;
 
 /// 将规范化后的任意变体选择器（如 `&:is(.foo)`、`&:is(&.a)`、`&:hover`、`& > view`、`.a &`）
 /// 还原为与 Tailwind 4.3.5 一致的可嵌入 `:has(...)`/`:not(...)`/`:where(...)` 内层选择器文本：

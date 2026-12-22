@@ -144,7 +144,7 @@ impl CalcArena {
                 inner_idx: None,
                 clamp_non_neg,
             }
-        } else {
+        } else if raw.is_plain_calc() {
             let inner_idx = ((raw.calc_value() as usize) >> 3).checked_sub(1);
             CalcEntry::Offset {
                 base_px_raw: FixedPx::from_f64_px(f64::from(delta_px)).raw(),
@@ -152,12 +152,14 @@ impl CalcArena {
                 inner_idx,
                 clamp_non_neg,
             }
+        } else {
+            return lp;
         };
         taffy::prelude::LengthPercentage::calc(self.intern(entry))
     }
 
     /// 对显式确定的 Taffy [`taffy::prelude::Dimension`]（`Length`/`Percent`/`Calc`）叠加固定逻辑像素偏移；
-    /// `Auto` 保持原样不变。
+    /// `Auto` 及固有尺寸关键字（`min-content`/`max-content`/`fit-content`/`stretch`/`content`）保持原样不变。
     pub(crate) fn offset_definite_dimension(
         &mut self,
         dim: taffy::prelude::Dimension,
@@ -179,7 +181,7 @@ impl CalcArena {
                 inner_idx: None,
                 clamp_non_neg,
             }
-        } else {
+        } else if raw.is_plain_calc() {
             let inner_idx = ((raw.calc_value() as usize) >> 3).checked_sub(1);
             CalcEntry::Offset {
                 base_px_raw: FixedPx::from_f64_px(f64::from(delta_px)).raw(),
@@ -187,8 +189,51 @@ impl CalcArena {
                 inner_idx,
                 clamp_non_neg,
             }
+        } else {
+            return dim;
         };
         taffy::prelude::Dimension::calc(self.intern(entry))
+    }
+
+    /// 对显式确定的 Taffy [`taffy::prelude::LengthPercentageAuto`]（`Length`/`Percent`/`Calc`）叠加固定逻辑像素偏移；
+    /// `Auto` 及固有尺寸关键字保持原样不变。
+    pub(crate) fn offset_definite_lpa(
+        &mut self,
+        lpa: taffy::prelude::LengthPercentageAuto,
+        delta_px: f32,
+        clamp_non_neg: bool,
+    ) -> taffy::prelude::LengthPercentageAuto {
+        if delta_px == 0.0 || !delta_px.is_finite() || lpa.is_auto() {
+            return lpa;
+        }
+        let raw = lpa.into_raw();
+        if raw.tag() == taffy::CompactLength::LENGTH_TAG {
+            let v = raw.value() + delta_px;
+            return taffy::prelude::LengthPercentageAuto::length(if clamp_non_neg {
+                v.max(0.0)
+            } else {
+                v
+            });
+        }
+        let entry = if raw.tag() == taffy::CompactLength::PERCENT_TAG {
+            CalcEntry::Offset {
+                base_px_raw: FixedPx::from_f64_px(f64::from(delta_px)).raw(),
+                percent_raw: FixedPercent::from_f64_percent(f64::from(raw.value()) * 100.0).raw(),
+                inner_idx: None,
+                clamp_non_neg,
+            }
+        } else if raw.is_plain_calc() {
+            let inner_idx = ((raw.calc_value() as usize) >> 3).checked_sub(1);
+            CalcEntry::Offset {
+                base_px_raw: FixedPx::from_f64_px(f64::from(delta_px)).raw(),
+                percent_raw: 0,
+                inner_idx,
+                clamp_non_neg,
+            }
+        } else {
+            return lpa;
+        };
+        taffy::prelude::LengthPercentageAuto::calc(self.intern(entry))
     }
 }
 

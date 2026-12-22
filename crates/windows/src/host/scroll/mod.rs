@@ -201,6 +201,8 @@ impl Host {
             .unwrap_or((bar, point));
         let thumb = active_bar.thumb();
         if thumb.contains(active_point) {
+            // 按下 thumb 立即取消该容器正在进行的平滑过渡，防止定时器在拖动前继续移位。
+            window.smooth_scroll.cancel(bar.container());
             // 捕获指针：拖动离开轨道后松开仍回到本窗口。
             // 安全：捕获转移会同步向旧捕获窗口送出 WM_CAPTURECHANGED；
             // 在禁止重入的窗口里调用 SetCapture。
@@ -667,9 +669,22 @@ impl Host {
             window.wheel.reset();
             return Ok(());
         }
+        // 滚轮事件立即取消滚动链上所有接受垂直滚动容器的在途平滑过渡（含边界零位移或亚 notch 累积）。
+        let mut cancel_targets: Vec<Option<NodeId>> = Vec::new();
+        for &target in &chain {
+            if scene
+                .scroll_container(target)
+                .is_some_and(|c| c.accepts_vertical())
+            {
+                cancel_targets.push(target);
+            }
+        }
         let page = page_step(Some(scene));
         let step = window.wheel.step(i32::from(delta), page);
         if step == 0 {
+            for target in cancel_targets {
+                window.smooth_scroll.cancel(target);
+            }
             return Ok(());
         }
         let mut remaining = -step;
@@ -691,6 +706,10 @@ impl Host {
             }
             let current = current_container_offset(window, target, &container);
             let raw_y = (current.y() + remaining).clamp(0, max);
+            // 容器已贴边且该方向无法继续移动时直接把残余交由外层，禁止反向吸附吞掉外层滚轮。
+            if raw_y == current.y() {
+                continue;
+            }
             let raw_offset = ScrollOffset::new(current.x(), raw_y);
             let dest =
                 scene.snap_offset_for(target, current, raw_offset, SnapScrollKind::Directional);
@@ -705,8 +724,10 @@ impl Host {
             }
         }
         let fully_applied = remaining == 0;
-        for (target, offset) in changes {
+        for target in cancel_targets {
             window.smooth_scroll.cancel(target);
+        }
+        for (target, offset) in changes {
             Self::apply_container_offset(window, target, offset, false);
         }
         if !fully_applied || snapped_any {
@@ -730,9 +751,21 @@ impl Host {
             window.wheel.reset();
             return Ok(());
         }
+        let mut cancel_targets: Vec<Option<NodeId>> = Vec::new();
+        for &target in &chain {
+            if scene
+                .scroll_container(target)
+                .is_some_and(|c| c.accepts_horizontal())
+            {
+                cancel_targets.push(target);
+            }
+        }
         let page = page_step(Some(scene));
         let step = window.wheel.step(i32::from(delta), page);
         if step == 0 {
+            for target in cancel_targets {
+                window.smooth_scroll.cancel(target);
+            }
             return Ok(());
         }
         let mut remaining = step;
@@ -754,6 +787,9 @@ impl Host {
             }
             let current = current_container_offset(window, target, &container);
             let raw_x = (current.x() + remaining).clamp(0, max);
+            if raw_x == current.x() {
+                continue;
+            }
             let raw_offset = ScrollOffset::new(raw_x, current.y());
             let dest =
                 scene.snap_offset_for(target, current, raw_offset, SnapScrollKind::Directional);
@@ -768,8 +804,10 @@ impl Host {
             }
         }
         let fully_applied = remaining == 0;
-        for (target, offset) in changes {
+        for target in cancel_targets {
             window.smooth_scroll.cancel(target);
+        }
+        for (target, offset) in changes {
             Self::apply_container_offset(window, target, offset, false);
         }
         if !fully_applied || snapped_any {
@@ -924,6 +962,7 @@ impl Host {
             ScrollCommand::Percent { .. } => SnapScrollKind::Endpoint,
         };
         let dest = scene.snap_offset_for(target, current, offset, kind);
+        window.smooth_scroll.cancel(target);
         if dest != current {
             self.scroll_container_to(window, target, dest);
         }
@@ -990,8 +1029,9 @@ impl Host {
                         changed_immediate = true;
                     }
                 } else {
+                    // `apply_reveal_offsets` 紧随 `build_scene` 之后运行，在此锚定此刻时钟避免首帧 tick 读到 0 增量。
                     if window.motion_timer.is_none() {
-                        window.motion_clock = None;
+                        window.motion_clock = Some(Instant::now());
                     }
                     started_smooth = true;
                 }
@@ -1005,10 +1045,11 @@ impl Host {
         }
         if changed_immediate || started_smooth {
             // 显露不是滚轮输入：它改变偏移或启动平滑滚动时丢弃尚未应用的滚轮距离，
-            // 与键盘滚动和内容重新夹取遵循同一条规则。
+            // 与键盘滚动和内容重新夹取遵循同一条规则，同时在本次滚动重建保留按压目标。
             window.wheel.reset();
             window.reveal_requested = false;
             window.reveal_node = None;
+            window.preserve_press_on_next_rebuild = true;
             window.paint_requested = true;
         }
         changed_immediate
@@ -1030,9 +1071,15 @@ pub(super) fn apply_smooth_scroll_updates(
     window: &mut WindowHost,
     updates: Vec<(Option<NodeId>, ScrollOffset)>,
 ) {
+    let mut changed = false;
     for (target, offset) in updates {
         match target {
-            None => set_scroll_offset(window, offset.y()),
+            None => {
+                if window.scroll_offset != offset.y() {
+                    set_scroll_offset(window, offset.y());
+                    changed = true;
+                }
+            }
             Some(node) => {
                 let current = window
                     .container_offsets
@@ -1042,9 +1089,13 @@ pub(super) fn apply_smooth_scroll_updates(
                 if current != offset {
                     window.container_offsets.insert(node, offset);
                     bump_env_generation(window);
+                    changed = true;
                 }
             }
         }
+    }
+    if changed {
+        window.preserve_press_on_next_rebuild = true;
     }
 }
 
