@@ -681,6 +681,11 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
                     <image aria:label="blk-img-h-stretch" name="sample" style="height: stretch" />
                     <image aria:label="blk-img-stretch-ratio" name="sample" style="contain: size; width: stretch; aspect-ratio: 2 / 1" />
                     <image aria:label="blk-img-jstretch-maxh" name="sample" style="contain: size; justify-self: stretch; aspect-ratio: 2 / 1; max-height: 100px" />
+                    <image aria:label="blk-jstretch-defw-maxh" name="sample" style="justify-self: stretch; width: 160px; height: auto; aspect-ratio: 2 / 1; max-height: 40px" />
+                    <image aria:label="blk-jstretch-inlinesize-maxh" name="sample" style="contain: inline-size; justify-self: stretch; aspect-ratio: 2 / 1; max-height: 40px" />
+                    <image aria:label="blk-jstretch-both-min" name="sample" style="justify-self: stretch; width: 120px; height: auto; aspect-ratio: 2 / 1; min-width: 10px; min-height: 100px" />
+                    <image aria:label="blk-jstretch-both-def-minh" name="sample" style="justify-self: stretch; aspect-ratio: 2 / 1; min-height: 100px" />
+                    <image aria:label="blk-jstretch-both-def-maxh" name="sample" style="justify-self: stretch; aspect-ratio: 2 / 1; max-width: none; max-height: 40px" />
                 </view>
                 <view style="display: flex; width: 300px; align-items: flex-start">
                     <view aria:label="blk-jstretch-auto-parent" style="display: block; width: 300px">
@@ -901,6 +906,50 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
     assert!(
         (hstretch_padded.width - 100.0).abs() < 0.5 && (hstretch_padded.height - 179.0).abs() < 0.5,
         "height: stretch inside padded block must subtract non-adjoining margin-top (100x179): {hstretch_padded:?}"
+    );
+
+    let js_defw_maxh = scene
+        .node(id_of(&snap, "blk-jstretch-defw-maxh"))
+        .unwrap()
+        .rect();
+    let js_inlinesize_maxh = scene
+        .node(id_of(&snap, "blk-jstretch-inlinesize-maxh"))
+        .unwrap()
+        .rect();
+    let js_both_min = scene
+        .node(id_of(&snap, "blk-jstretch-both-min"))
+        .unwrap()
+        .rect();
+    let js_both_def_minh = scene
+        .node(id_of(&snap, "blk-jstretch-both-def-minh"))
+        .unwrap()
+        .rect();
+    let js_both_def_maxh = scene
+        .node(id_of(&snap, "blk-jstretch-both-def-maxh"))
+        .unwrap()
+        .rect();
+    assert!(
+        (js_defw_maxh.width - 80.0).abs() < 0.5 && (js_defw_maxh.height - 40.0).abs() < 0.5,
+        "justify-self:stretch + width:160px + height:auto + aspect-ratio 2/1 + max-height:40px must transfer max-height to 80x40: {js_defw_maxh:?}"
+    );
+    assert!(
+        (js_inlinesize_maxh.width - 80.0).abs() < 0.5
+            && (js_inlinesize_maxh.height - 40.0).abs() < 0.5,
+        "contain:inline-size + justify-self:stretch + aspect-ratio 2/1 + max-height:40px must transfer max-height to 80x40: {js_inlinesize_maxh:?}"
+    );
+    assert!(
+        (js_both_min.width - 200.0).abs() < 0.5 && (js_both_min.height - 100.0).abs() < 0.5,
+        "justify-self:stretch + width:120px + height:auto + min-width:10px + min-height:100px + aspect-ratio 2/1 must transfer min-height to 200x100: {js_both_min:?}"
+    );
+    assert!(
+        (js_both_def_minh.width - 100.0).abs() < 0.5
+            && (js_both_def_minh.height - 100.0).abs() < 0.5,
+        "justify-self:stretch + definite 100x80 + aspect-ratio 2/1 + min-height:100px must NOT transfer min-height across definite axes (100x100): {js_both_def_minh:?}"
+    );
+    assert!(
+        (js_both_def_maxh.width - 100.0).abs() < 0.5
+            && (js_both_def_maxh.height - 40.0).abs() < 0.5,
+        "justify-self:stretch + definite 100x80 + aspect-ratio 2/1 + max-width:none + max-height:40px must NOT transfer max-height across definite axes (100x40): {js_both_def_maxh:?}"
     );
 }
 

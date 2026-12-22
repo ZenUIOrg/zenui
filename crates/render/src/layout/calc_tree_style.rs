@@ -8,8 +8,8 @@
 use super::CalcArena;
 use taffy::geometry::Point;
 use taffy::prelude::{
-    AlignContent, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
-    JustifyContent, LengthPercentage, LengthPercentageAuto, Position, Rect, Size, Style,
+    AlignContent, AlignItems, BoxSizing, Dimension, FlexDirection, FlexWrap, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, Position, Rect, Size, Style,
 };
 use taffy::style::{
     AlignContentKeyword, BlockContainerStyle, BoxGenerationMode, Contain, ContainingBlockClaims,
@@ -331,8 +331,7 @@ pub(super) fn block_children_margins_adjoin_own_edges(
         style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container();
     let establishes_new_bfc = is_scroll
         || BlockContainerStyle::align_content(style).keyword != AlignContentKeyword::Normal
-        || style.contain.establishes_independent_formatting_context()
-        || style.display == Display::FlowRoot;
+        || style.contain.establishes_independent_formatting_context();
     let can_collapse = !establishes_new_bfc && !style.position.is_out_of_flow();
     Line {
         start: inputs.vertical_margins_are_collapsible.start
@@ -422,17 +421,42 @@ pub(super) fn compute_replaced_leaf_layout(
             .flatten();
 
         let resolved_raw = style.size.maybe_resolve(parent_size, resolve_calc);
-        let base = Size {
-            width: inputs
-                .known_dimensions
-                .width
-                .or_else(|| resolved_raw.width.map(|w| w + box_adj.width).or(stretch_w)),
-            height: inputs.known_dimensions.height.or_else(|| {
-                resolved_raw
-                    .height
-                    .map(|h| h + box_adj.height)
-                    .or(stretch_h)
-            }),
+        let style_definite = Size {
+            width: resolved_raw.width.map(|w| w + box_adj.width),
+            height: resolved_raw.height.map(|h| h + box_adj.height),
+        };
+        // 仅当某轴在样式上非显式定值时才采纳 `inputs.known_dimensions`；且若另一轴已定值并启用
+        // `aspect-ratio`，非 `stretch` 的 `auto` 轴不得采纳 Taffy `block.rs` 预合成的宽高比值，
+        // 以免误判为双轴定值并跳过 CSS Sizing 4 的跨轴上下界传递。
+        let base = match (style_definite.width, style_definite.height) {
+            (Some(w), Some(h)) => Size {
+                width: Some(w),
+                height: Some(h),
+            },
+            (Some(w), None) => Size {
+                width: Some(w),
+                height: if style.size.height.is_stretch() {
+                    inputs.known_dimensions.height.or(stretch_h)
+                } else if aspect_ratio.is_some() {
+                    None
+                } else {
+                    inputs.known_dimensions.height
+                },
+            },
+            (None, Some(h)) => Size {
+                width: if style.size.width.is_stretch() {
+                    inputs.known_dimensions.width.or(stretch_w)
+                } else if aspect_ratio.is_some() {
+                    None
+                } else {
+                    inputs.known_dimensions.width
+                },
+                height: Some(h),
+            },
+            (None, None) => Size {
+                width: inputs.known_dimensions.width.or(stretch_w),
+                height: inputs.known_dimensions.height.or(stretch_h),
+            },
         };
 
         // CSS Sizing 4：至少有一轴为自动尺寸时，`aspect-ratio` 参与推导自动轴并做跨轴 min/max 传递；

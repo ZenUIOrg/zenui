@@ -984,11 +984,12 @@ where
             return compute_hidden_layout(self, node_id);
         }
         // 无文本替换叶子（如 `<image>`）绕过 `compute_cached_layout` 与 `compute_leaf_layout`：
-        // 单源算术耗时极低且依赖外层 `block_adjoining_edges`，直接求值可杜绝陈旧缓存与双重裁决。
+        // 单源算术耗时极低且依赖外层 `block_adjoining_edges`，直接求值可杜绝陈旧缓存与双重裁决；
+        // 其 `contain: size | inline-size` 固有轴抑制已在构建阶段写入样式且无子节点可隐藏。
         let fast_idx = self.slot_idx(node_id);
         let fast_slot = &self.tree.slots[fast_idx];
         if fast_slot.children.is_empty()
-            && fast_slot.style.item_is_replaced
+            && fast_slot.style.is_compressible_replaced()
             && fast_slot.context.is_none()
         {
             if fast_slot.style.display == Display::None {
