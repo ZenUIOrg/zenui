@@ -1318,6 +1318,7 @@ impl<'a> CustomResolver<'a> {
         }
 
         // 先对无 `var()` 的脏根直接以最新上下文求值，含 `var()` 的脏节点全部从原始 `winning_source_raw` 重新进入 Pending。
+        self.revision = self.revision.wrapping_add(1);
         for &id in &dirty {
             self.missing_theme_causes.remove(&id);
             self.font_size_custom_unscaled.remove(&id);

@@ -658,6 +658,16 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
                     <image aria:label="img-inline" name="sample" style="contain: inline-size" />
                     <image aria:label="img-ratio" name="sample" style="contain: size; width: 120px; aspect-ratio: auto 2 / 1" />
                 </view>
+                <view style="width: 300px">
+                    <image aria:label="blk-img-plain" name="sample" />
+                    <image aria:label="blk-img-size" name="sample" style="contain: size" />
+                    <image aria:label="blk-img-inline" name="sample" style="contain: inline-size" />
+                    <image aria:label="blk-img-stretch" name="sample" style="contain: size; justify-self: stretch" />
+                </view>
+                <view style="display: grid; grid-template-columns: 300px">
+                    <image aria:label="grid-img-size" name="sample" style="contain: size" />
+                    <image aria:label="grid-img-inline" name="sample" style="contain: inline-size" />
+                </view>
             </view>
         }
     })
@@ -699,6 +709,38 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
     assert!(
         (ratio.width - 120.0).abs() < 0.5 && (ratio.height - 60.0).abs() < 0.5,
         "contain: size on <image> with aspect-ratio: auto 2/1 must ignore natural 100/80 ratio: {ratio:?}"
+    );
+
+    let blk_plain = scene.node(id_of(&snap, "blk-img-plain")).unwrap().rect();
+    let blk_sized = scene.node(id_of(&snap, "blk-img-size")).unwrap().rect();
+    let blk_inlined = scene.node(id_of(&snap, "blk-img-inline")).unwrap().rect();
+    let blk_stretch = scene.node(id_of(&snap, "blk-img-stretch")).unwrap().rect();
+    assert!(
+        (blk_plain.width - 100.0).abs() < 0.5 && (blk_plain.height - 80.0).abs() < 0.5,
+        "block-flow plain <image> must keep 100x80 natural size: {blk_plain:?}"
+    );
+    assert!(
+        blk_sized.width.abs() < 0.5 && blk_sized.height.abs() < 0.5,
+        "block-flow contain: size <image> must collapse to 0x0 instead of stretching to 300px: {blk_sized:?}"
+    );
+    assert!(
+        blk_inlined.width.abs() < 0.5 && (blk_inlined.height - 80.0).abs() < 0.5,
+        "block-flow contain: inline-size <image> must collapse to 0x80 instead of stretching to 300px: {blk_inlined:?}"
+    );
+    assert!(
+        (blk_stretch.width - 300.0).abs() < 0.5 && blk_stretch.height.abs() < 0.5,
+        "block-flow contain: size <image> with explicit justify-self: stretch must stretch width to 300x0: {blk_stretch:?}"
+    );
+
+    let grid_sized = scene.node(id_of(&snap, "grid-img-size")).unwrap().rect();
+    let grid_inlined = scene.node(id_of(&snap, "grid-img-inline")).unwrap().rect();
+    assert!(
+        grid_sized.width.abs() < 0.5 && grid_sized.height.abs() < 0.5,
+        "grid contain: size <image> under normal alignment must collapse to 0x0: {grid_sized:?}"
+    );
+    assert!(
+        grid_inlined.width.abs() < 0.5 && (grid_inlined.height - 80.0).abs() < 0.5,
+        "grid contain: inline-size <image> under normal alignment must collapse to 0x80: {grid_inlined:?}"
     );
 }
 
@@ -755,17 +797,20 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
                     <text-input aria:label="ta-plain" multiline={true} rows={4} style="width: 120px" />
                     <text-input aria:label="ta-size" multiline={true} rows={4} style="width: 120px; contain: size" />
                 </view>
-                // 6. `contain: layout` 后代溢出（含托管 `fixed`）按墨水溢出处理：命中仍不裁剪，但不撑开祖先滚动容器，
-                //    且 `contain: layout; overflow-y: auto` 自身仍正常滚动。
+                // 6. `contain: layout` 后代溢出（含双向溢出与托管 `fixed`）按墨水溢出处理：命中仍不裁剪，但不撑开祖先滚动容器；
+                //    `contain: layout; overflow-y: auto` 自身仍正常滚动，`overflow: hidden` 则裁剪但不建立滚动容器。
                 <view style="display: flex; gap: 10px">
-                    <view aria:label="layout-scroll-outer" style="width: 140px; height: 80px; overflow-y: auto">
+                    <view aria:label="layout-scroll-outer" style="width: 140px; height: 80px; overflow-x: auto; overflow-y: auto">
                         <view aria:label="layout-ink-host" style="width: 100px; height: 30px; contain: layout">
-                            <view aria:label="layout-ink-child" style="width: 80px; height: 260px" />
+                            <view aria:label="layout-ink-child" style="width: 280px; height: 260px" />
                             <view aria:label="layout-ink-fixed" style="position: fixed; left: 0px; top: 200px; width: 40px; height: 40px" />
                         </view>
                     </view>
-                    <view aria:label="layout-self-scroller" style="width: 140px; height: 80px; contain: layout; overflow-y: auto">
+                    <view aria:label="layout-self-scroller" style="width: 120px; height: 80px; contain: layout; overflow-y: auto">
                         <view style="width: 100px; height: 240px" />
+                    </view>
+                    <view aria:label="layout-hidden-non-scroller" style="width: 100px; height: 80px; contain: layout; overflow: hidden">
+                        <view style="width: 240px; height: 240px" />
                     </view>
                 </view>
             </view>
@@ -842,9 +887,14 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
         .find(|c| c.node() == Some(outer_id))
         .expect("outer scroller");
     assert!(
-        outer_sc.content_height() <= 80.5 && outer_sc.max_offset().y() == 0,
-        "contain: layout overflow must be ink overflow and not expand ancestor scroller: content_h={}, max_y={}",
+        outer_sc.content_width() <= 140.5
+            && outer_sc.max_offset().x() == 0
+            && outer_sc.content_height() <= 80.5
+            && outer_sc.max_offset().y() == 0,
+        "contain: layout overflow must be ink overflow and not expand ancestor scroller on either axis: content=({}, {}), max=({}, {})",
+        outer_sc.content_width(),
         outer_sc.content_height(),
+        outer_sc.max_offset().x(),
         outer_sc.max_offset().y()
     );
     let self_id = id_of(&snap, "layout-self-scroller");
@@ -859,9 +909,23 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
         self_sc.content_height(),
         self_sc.max_offset().y()
     );
+    let hidden_id = id_of(&snap, "layout-hidden-non-scroller");
+    assert!(
+        scene.scroll_container(Some(hidden_id)).is_none(),
+        "contain: layout + overflow: hidden must clip without establishing a scroll container"
+    );
+    // `layout-ink-fixed` 被 `contain: layout` 捕获并定位到 host 下方 200px，同时其溢出不撑开 `layout-scroll-outer`。
+    let host_r = scene.node(id_of(&snap, "layout-ink-host")).unwrap().rect();
+    let ink_fixed_r = scene.node(id_of(&snap, "layout-ink-fixed")).unwrap().rect();
+    assert!(
+        (ink_fixed_r.x - host_r.x).abs() < 0.5
+            && (ink_fixed_r.y - (host_r.y + 200.0)).abs() < 0.5
+            && (ink_fixed_r.width - 40.0).abs() < 0.5
+            && (ink_fixed_r.height - 40.0).abs() < 0.5,
+        "hoisted fixed child must position relative to contain: layout host at y+200: host={host_r:?}, fixed={ink_fixed_r:?}"
+    );
     // `layout-ink-child` 在 `layout-ink-host`（高 30px）下方但仍在 `layout-scroll-outer`（高 80px）内，必须可命中（未裁剪）。
     let ink_child = id_of(&snap, "layout-ink-child");
-    let host_r = scene.node(id_of(&snap, "layout-ink-host")).unwrap().rect();
     assert_eq!(
         scene.hit_test(Point::new(host_r.x + 10.0, host_r.bottom() + 20.0)),
         Some(ink_child),

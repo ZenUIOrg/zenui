@@ -278,7 +278,7 @@ struct NodeSlot<NodeContext> {
     establishes_fixed_cb: bool,
     /// 元素因 `will-change: position` 等额外成为 `position: absolute` 包含块（不拦截 `position: fixed`）。
     establishes_abs_cb: bool,
-    /// CSS `contain` 位标志（驱动 `size` / `inline-size` 尺寸隔离与 `size` / `layout` 基线抑制）。
+    /// CSS `contain` 位标志（驱动 `size` / `inline-size` 尺寸隔离与 `layout` 基线抑制）。
     contain: ContainFlags,
     children: Vec<NodeId>,
     /// Flex/Grid 容器在存在需要重排的流内 `order` 子项时的稳定重排视图；为空时直接借用 `children`（零分配）。
@@ -588,7 +588,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(reordered)
     }
 
-    /// 标记节点是否作为 `position: fixed` / `position: absolute` 的变换包含块（CSS Transforms 1）。
+    /// 标记节点是否作为 `position: fixed` / `position: absolute` 的变换/滤镜/包含隔离包含块。
     ///
     /// 仅当状态变化时标脏当前节点与祖先链并返回 `Ok(true)`。
     pub(crate) fn set_establishes_fixed_cb(
@@ -607,7 +607,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(true)
     }
 
-    /// 同步节点的 `contain` 位标志，仅当影响布局的位（`size`/`inline-size`/`layout` 基线抑制）变化时标脏。
+    /// 同步节点的 `contain` 位标志，仅当影响布局的位（`size`/`inline-size` 尺寸隔离与 `layout` 基线抑制）变化时标脏。
     pub(crate) fn set_contain_flags(
         &mut self,
         node: NodeId,
