@@ -116,6 +116,8 @@ const fn is_non_animatable_keyframe_prop(prop: StandardProperty) -> bool {
             | StandardProperty::TransitionDuration
             | StandardProperty::TransitionTimingFunction
             | StandardProperty::Direction
+            | StandardProperty::WillChange
+            | StandardProperty::Contain
             | StandardProperty::All
     )
 }
@@ -255,6 +257,7 @@ impl CompiledKeyframeTimeline {
                             &raw_val,
                             decl.value.raw_var_text().as_deref(),
                             dir,
+                            env.capability,
                         );
                         for item in expanded {
                             match item {

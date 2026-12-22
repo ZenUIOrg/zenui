@@ -56,62 +56,6 @@ pub(crate) fn format_keyword_value(value: &CssValue) -> String {
     }
 }
 
-/// 规范化 `contain` 计算值（按 `size|inline-size layout style paint` 规范序输出，并折叠 `content` / `strict`）。
-pub(crate) fn format_contain_value(value: &CssValue) -> String {
-    let items = space_items(value);
-    if let [CssValue::Ident(s)] = items {
-        let lower = s.to_ascii_lowercase();
-        if matches!(lower.as_str(), "none" | "strict" | "content") {
-            return lower;
-        }
-    }
-    let mut size = false;
-    let mut inline_size = false;
-    let mut layout = false;
-    let mut style = false;
-    let mut paint = false;
-    for item in items {
-        if let CssValue::Ident(s) = item {
-            match s.to_ascii_lowercase().as_str() {
-                "size" => size = true,
-                "inline-size" => inline_size = true,
-                "layout" => layout = true,
-                "style" => style = true,
-                "paint" => paint = true,
-                _ => return format_keyword_value(value),
-            }
-        } else {
-            return format_keyword_value(value);
-        }
-    }
-    if size && layout && style && paint {
-        return "strict".to_owned();
-    }
-    if !size && !inline_size && layout && style && paint {
-        return "content".to_owned();
-    }
-    let mut out = Vec::with_capacity(4);
-    if size {
-        out.push("size");
-    } else if inline_size {
-        out.push("inline-size");
-    }
-    if layout {
-        out.push("layout");
-    }
-    if style {
-        out.push("style");
-    }
-    if paint {
-        out.push("paint");
-    }
-    if out.is_empty() {
-        format_keyword_value(value)
-    } else {
-        out.join(" ")
-    }
-}
-
 /// 规范化 `vertical-align`（关键字小写；无单位 `0` 与长度百分比规范为 `0px`/计算值）。
 pub(crate) fn format_vertical_align(value: &CssValue, ctx: &CalcContext) -> String {
     if let CssValue::Ident(s) = value {

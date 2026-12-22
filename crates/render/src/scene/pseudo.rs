@@ -32,7 +32,7 @@ use crate::text::{TextContext, TextShaper, TextStyle};
 
 use super::build::Kind;
 use super::cascade_bridge::{map_resolve_error, overlay_computed_style, overlay_typography};
-use super::cascade_bridge_conv::overflow_to_taffy;
+use super::cascade_bridge_conv::apply_effective_contain_and_overflow;
 use super::cascade_tree::RetainedCascadeTree;
 use super::clip_path::{compute_world_paint_bounds, resolve_element_clip_path};
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
@@ -548,9 +548,7 @@ fn resolve_generated_box(
     resolved.text.direction = resolved.direction();
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
     resolved.mirrored &= resolved.direction().is_rtl();
-    style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
-    style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
-    style.scrollbar_width = 0.0;
+    apply_effective_contain_and_overflow(&mut style, resolved);
     let pre_gutter_box = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
         &mut style,
         resolved,
@@ -766,9 +764,14 @@ pub(super) fn create_pseudo_taffy_node(
     if spec.order != 0 {
         tree.set_order(box_node, spec.order).map_err(layout_error)?;
     }
-    if spec.resolved.establishes_fixed_cb() {
-        tree.set_establishes_fixed_cb(box_node, true)
-            .map_err(layout_error)?;
+    if spec.resolved.establishes_abs_cb() || !spec.resolved.contain().is_none() {
+        tree.set_layout_roles(
+            box_node,
+            spec.resolved.establishes_fixed_cb(),
+            spec.resolved.establishes_abs_cb(),
+            spec.resolved.contain(),
+        )
+        .map_err(layout_error)?;
     }
     meta.insert(
         box_node,
@@ -976,7 +979,12 @@ impl RetainedLayout {
                 }
                 if self
                     .tree
-                    .set_establishes_fixed_cb(box_node, spec.resolved.establishes_fixed_cb())
+                    .set_layout_roles(
+                        box_node,
+                        spec.resolved.establishes_fixed_cb(),
+                        spec.resolved.establishes_abs_cb(),
+                        spec.resolved.contain(),
+                    )
                     .map_err(layout_error)?
                 {
                     invalidate(&self.tree, self.root, box_node, invalidated);
@@ -1035,8 +1043,8 @@ impl RetainedLayout {
                 if let Some(m) = self.meta.get_mut(&box_node) {
                     if m.target_style.as_ref() != Some(&spec.style)
                         || m.target_order != spec.order
-                        || m.target_resolved.map(ResolvedStyle::establishes_fixed_cb)
-                            != Some(spec.resolved.establishes_fixed_cb())
+                        || m.target_resolved.map(ResolvedStyle::layout_containment_key)
+                            != Some(spec.resolved.layout_containment_key())
                     {
                         self.target_layout_dirty = true;
                     }

@@ -578,7 +578,9 @@ pub(crate) fn reset_property_to_initial(
         }
         P::WillChange => {
             if let Some(ref mut e) = style.effects {
-                Arc::make_mut(e).will_change = None;
+                let e = Arc::make_mut(e);
+                e.will_change = None;
+                e.will_change_flags = super::containment_types::WillChangeFlags::EMPTY;
             }
         }
         P::TransitionProperty
@@ -771,8 +773,8 @@ pub(crate) fn reset_property_to_initial(
         | P::WhiteSpace
         | P::TextDecoration
         | P::Outline
-        | P::Transition
-        | P::Contain => {}
+        | P::Transition => {}
+        P::Contain => style.props.contain = init.props.contain,
     }
 }
 

@@ -29,7 +29,7 @@ use crate::layout::layout_error;
 use crate::text::{TextContext, TextShaper};
 
 use super::cascade_bridge::overlay_animated_computed_style;
-use super::cascade_bridge_conv::overflow_to_taffy;
+use super::cascade_bridge_conv::apply_effective_contain_and_overflow;
 use super::display_text;
 use super::interaction::SceneEnv;
 use super::motion::{CascadeTransform, Motion};
@@ -492,9 +492,7 @@ fn run_motion_pass_core(
                         &mut pv,
                     )?;
                 }
-                st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
-                st.overflow.y = overflow_to_taffy(res.effective_overflow_y());
-                st.scrollbar_width = 0.0;
+                apply_effective_contain_and_overflow(&mut st, res);
                 let _ = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
                     &mut st,
                     res,
@@ -684,9 +682,7 @@ fn run_motion_pass_core(
                         } else {
                             res.text.align = physical_text_align(res.text.align, res.direction());
                         }
-                        st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
-                        st.overflow.y = overflow_to_taffy(res.effective_overflow_y());
-                        st.scrollbar_width = 0.0;
+                        apply_effective_contain_and_overflow(&mut st, res);
                         let _ = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
                             &mut st,
                             res,

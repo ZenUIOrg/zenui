@@ -1070,12 +1070,20 @@ pub(crate) fn copy_property_from_parent(
                 |e, v| e.clip_path_val = v,
             );
         }
-        P::WillChange => copy_eff_opt(
-            style,
-            parent,
-            |e| e.will_change.clone(),
-            |e, v| e.will_change = v,
-        ),
+        P::WillChange => {
+            copy_eff_opt(
+                style,
+                parent,
+                |e| e.will_change.clone(),
+                |e, v| e.will_change = v,
+            );
+            copy_eff_val(
+                style,
+                parent,
+                |e| e.will_change_flags,
+                |e, v| e.will_change_flags = v,
+            );
+        }
         P::TransitionProperty
         | P::TransitionDuration
         | P::TransitionTimingFunction
@@ -1305,8 +1313,8 @@ pub(crate) fn copy_property_from_parent(
         | P::WhiteSpace
         | P::TextDecoration
         | P::Outline
-        | P::Transition
-        | P::Contain => {}
+        | P::Transition => {}
+        P::Contain => style.props.contain = parent.props.contain,
     }
 }
 

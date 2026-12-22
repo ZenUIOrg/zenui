@@ -1463,7 +1463,7 @@ fn compile_candidates_checked_matches_lowering_batch_rule_limit_for_both_profile
         1
     );
     let dead_sup: Vec<String> = (0..65_537)
-        .map(|i| format!("supports-[will-change:transform]:z-[{i}]"))
+        .map(|i| format!("supports-[perspective:400px]:z-[{i}]"))
         .collect();
     let dead_refs: Vec<&str> = dead_sup.iter().map(String::as_str).collect();
     assert!(

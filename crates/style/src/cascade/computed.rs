@@ -33,6 +33,7 @@ pub use super::computed_typed::{
     GridTrackSize, ObjectPositionVal, Transform2dOp, TransformBoxVal, TransitionEasing,
     TransitionPropertyMask, WebkitBoxOrientVal,
 };
+pub use super::containment_types::{ContainFlags, WillChangeFlags};
 use super::facts::Environment;
 pub use super::filter_ir::{FilterOp, filter_ops_has_active};
 use super::property::{CustomPropId, StandardProperty};
@@ -495,6 +496,8 @@ pub struct NodeProps {
     pub scrollbar_width: ScrollbarWidthVal,
     /// `container-type`
     pub container_type: ContainerTypeVal,
+    /// `contain`（紧凑 1 字节位集，与 `container_type` 共用对齐填充字节，零尺寸增长）
+    pub contain: ContainFlags,
     /// `container-name`
     pub container_name: Option<Arc<str>>,
 }
@@ -525,6 +528,7 @@ impl Default for NodeProps {
             scrollbar_color: None,
             scrollbar_width: ScrollbarWidthVal::Auto,
             container_type: ContainerTypeVal::Normal,
+            contain: ContainFlags::NONE,
             container_name: None,
         }
     }

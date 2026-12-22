@@ -30,7 +30,7 @@ use crate::layout::{layout_error, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
 use super::build::{Builder, GhostFixedCb, Kind, OverlayRoot, element_layout, is_overlay_element};
-pub(super) use super::build::{compute_layout, compute_layout_with_ghost_bounds};
+pub(super) use super::build::{compute_layout, compute_layout_with_ghost_bounds, count_nodes};
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::conditions::{ContainerMeasure, has_container_conditions};
 use super::interaction::{InteractionPaths, SceneEnv};
@@ -1025,8 +1025,8 @@ impl RetainedLayout {
             || meta.target_order != fresh.order
             || meta
                 .target_resolved
-                .map(ResolvedStyle::establishes_fixed_cb)
-                != Some(fresh.resolved.establishes_fixed_cb());
+                .map(ResolvedStyle::layout_containment_key)
+                != Some(fresh.resolved.layout_containment_key());
         if meta.target_resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style())
         {
             layout_changed = true;
@@ -1116,9 +1116,10 @@ impl RetainedLayout {
             {
                 invalidate(&self.tree, self.root, parent, invalidated);
             }
+            let (fixed_cb, abs_cb, contain) = resolved.layout_containment_key();
             if self
                 .tree
-                .set_establishes_fixed_cb(tnode, resolved.establishes_fixed_cb())
+                .set_layout_roles(tnode, fixed_cb, abs_cb, contain)
                 .map_err(layout_error)?
             {
                 invalidate(&self.tree, self.root, tnode, invalidated);
@@ -1343,9 +1344,10 @@ impl RetainedLayout {
                                 .set_order(made, layout.order)
                                 .map_err(layout_error)?;
                         }
-                        if layout.resolved.establishes_fixed_cb() {
+                        let (fixed_cb, abs_cb, contain) = layout.resolved.layout_containment_key();
+                        if abs_cb || !contain.is_none() {
                             self.tree
-                                .set_establishes_fixed_cb(made, true)
+                                .set_layout_roles(made, fixed_cb, abs_cb, contain)
                                 .map_err(layout_error)?;
                         }
                         let text = layout.display_text;
@@ -1469,17 +1471,6 @@ impl RetainedLayout {
             &self.measures,
         )
     }
-}
-
-/// 一个 Taffy 子树（含根）的节点数；用于把 overlay 测量计入 `LayoutStats`。
-pub(super) fn count_nodes(tree: &CalcTaffyTree<TextContext>, node: TaffyNodeId) -> u64 {
-    let mut count = 1;
-    if let Ok(children) = tree.children(node) {
-        for child in children {
-            count += count_nodes(tree, child);
-        }
-    }
-    count
 }
 
 /// 从 `node` 沿父链标记失效节点；合成根不计入重算数。

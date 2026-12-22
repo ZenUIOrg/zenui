@@ -150,6 +150,8 @@ pub(super) fn resolved_structural_equal(
         has_declared_backdrop_filter: a_hdbf,
         has_declared_mask: a_hdm,
         mix_blend_mode: a_mbm,
+        contain: a_contain,
+        will_change: a_wc,
         direction: a_dir,
         text: a_text,
     } = a;
@@ -193,6 +195,8 @@ pub(super) fn resolved_structural_equal(
         has_declared_backdrop_filter: b_hdbf,
         has_declared_mask: b_hdm,
         mix_blend_mode: b_mbm,
+        contain: b_contain,
+        will_change: b_wc,
         direction: b_dir,
         text: b_text,
     } = b;
@@ -217,6 +221,8 @@ pub(super) fn resolved_structural_equal(
         && a_hdbf == b_hdbf
         && a_hdm == b_hdm
         && a_mbm == b_mbm
+        && a_contain == b_contain
+        && a_wc == b_wc
         && a_dir == b_dir
         && text_style_layout_eq(a_text, b_text)
         && a_text.decoration == b_text.decoration

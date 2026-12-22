@@ -844,14 +844,12 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
             .with_states(PseudoStateFlags::HOVER.union(PseudoStateFlags::STARTING_STYLE)),
     );
 
-    // 1. Deferred/Unsupported `var()` and `attr()` declarations never short-circuit under CURRENT.
-    for (decl_css, expected_step) in [
-        ("all: var(--a, unset)", Some("S07")),
-        ("contain: var(--c, layout)", Some("S07")),
-        ("will-change: var(--wc, transform)", Some("S07")),
-        ("table-layout: var(--t, fixed)", None),
-        ("width: attr(data-w type(<length>), 20px)", None),
-        ("width: attr(data-w px)", None),
+    // 1. Unsupported `var()` and `attr()` declarations never short-circuit under CURRENT.
+    for decl_css in [
+        "perspective: var(--p, 400px)",
+        "table-layout: var(--t, fixed)",
+        "width: attr(data-w type(<length>), 20px)",
+        "width: attr(data-w px)",
     ] {
         // Via `Decl::parse_inline` -> `InlineDecl::from_decl`
         let inline: Vec<super::InlineDecl> = super::Decl::parse_inline(decl_css)
@@ -871,28 +869,16 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
             &env,
         )
         .expect_err("unchecked inline decl must fail CURRENT resolve");
-        match expected_step {
-            None => assert!(
-                matches!(
-                    inline_err,
-                    ResolveError::Capability(CapabilityError {
-                        status: CapabilityStatus::Unsupported { .. },
-                        ..
-                    })
-                ),
-                "inline `{decl_css}` expected Unsupported, got {inline_err:?}"
+        assert!(
+            matches!(
+                inline_err,
+                ResolveError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
             ),
-            Some(step) => assert!(
-                matches!(
-                    inline_err,
-                    ResolveError::Capability(CapabilityError {
-                        status: CapabilityStatus::Deferred { step: got, .. },
-                        ..
-                    }) if got == step
-                ),
-                "inline `{decl_css}` expected Deferred({step}), got {inline_err:?}"
-            ),
-        }
+            "inline `{decl_css}` expected Unsupported, got {inline_err:?}"
+        );
 
         // Via `FULL_CASCADE` sheet resolved under `Environment::new()`
         let full_sheet = CompiledSheet::parse_css(
@@ -912,62 +898,35 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
             &env,
         )
         .expect_err("unchecked FULL_CASCADE sheet decl must fail CURRENT resolve");
-        match expected_step {
-            None => assert!(
-                matches!(
-                    sheet_err,
-                    ResolveError::Capability(CapabilityError {
-                        status: CapabilityStatus::Unsupported { .. },
-                        ..
-                    })
-                ),
-                "sheet `{decl_css}` expected Unsupported, got {sheet_err:?}"
+        assert!(
+            matches!(
+                sheet_err,
+                ResolveError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
             ),
-            Some(step) => assert!(
-                matches!(
-                    sheet_err,
-                    ResolveError::Capability(CapabilityError {
-                        status: CapabilityStatus::Deferred { step: got, .. },
-                        ..
-                    }) if got == step
-                ),
-                "sheet `{decl_css}` expected Deferred({step}), got {sheet_err:?}"
-            ),
-        }
+            "sheet `{decl_css}` expected Unsupported, got {sheet_err:?}"
+        );
     }
 
     // 2. Sheet-level FULL_CASCADE constructs (layers, conditions, selectors, invalid @keyframes, @property) fail closed.
-    for (css, expected_step) in [
-        ("@layer a { view { color: red; } }", None),
-        ("@media print { view { color: red; } }", None),
-        (
-            "@media (display-mode: browser) { view { color: red; } }",
-            None,
-        ),
-        ("@media (monochrome: 0) { view { color: red; } }", None),
-        (
-            "@supports font-tech(color-colrv1) { view { color: red; } }",
-            None,
-        ),
-        ("view::first-line { color: red; }", None),
-        ("view::marker { color: red; }", None),
-        ("view:visited { color: red; }", None),
-        ("div { color: red; }", None),
-        ("*|view:lang(en) { color: red; }", None),
-        ("view:hover { container-type: inline-size; }", None),
-        (
-            "@keyframes bad_s07 { from { will-change: transform; } to { will-change: auto; } }",
-            Some("S07"),
-        ),
-        (
-            "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: rotateX(45deg); }",
-            None,
-        ),
-        (
-            "@layer a { @property --p { syntax: \"*\"; inherits: false; } }",
-            None,
-        ),
-        ("@container style(--x: 1) { view { color: red; } }", None),
+    for css in [
+        "@layer a { view { color: red; } }",
+        "@media print { view { color: red; } }",
+        "@media (display-mode: browser) { view { color: red; } }",
+        "@media (monochrome: 0) { view { color: red; } }",
+        "@supports font-tech(color-colrv1) { view { color: red; } }",
+        "view::first-line { color: red; }",
+        "view::marker { color: red; }",
+        "view:visited { color: red; }",
+        "div { color: red; }",
+        "*|view:lang(en) { color: red; }",
+        "view:hover { container-type: inline-size; }",
+        "@keyframes bad_3d { from { perspective: 400px; } to { perspective: none; } }",
+        "@property --t { syntax: \"<transform-function>\"; inherits: false; initial-value: rotateX(45deg); }",
+        "@layer a { @property --p { syntax: \"*\"; inherits: false; } }",
+        "@container style(--x: 1) { view { color: red; } }",
     ] {
         let full = CompiledSheet::parse_css(css, CapabilityMatrix::FULL_CASCADE)
             .expect("FULL_CASCADE parse");
@@ -982,28 +941,16 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
             &env,
         )
         .expect_err("FULL_CASCADE construct must fail CURRENT resolve");
-        match expected_step {
-            None => assert!(
-                matches!(
-                    err,
-                    ResolveError::Capability(CapabilityError {
-                        status: CapabilityStatus::Unsupported { .. },
-                        ..
-                    })
-                ),
-                "`{css}` expected Unsupported, got {err:?}"
+        assert!(
+            matches!(
+                err,
+                ResolveError::Capability(CapabilityError {
+                    status: CapabilityStatus::Unsupported { .. },
+                    ..
+                })
             ),
-            Some(step) => assert!(
-                matches!(
-                    err,
-                    ResolveError::Capability(CapabilityError {
-                        status: CapabilityStatus::Deferred { step: got, .. },
-                        ..
-                    }) if got == step
-                ),
-                "`{css}` expected Deferred({step}), got {err:?}"
-            ),
-        }
+            "`{css}` expected Unsupported, got {err:?}"
+        );
     }
 
     // 3. Valid dead `@supports` branch in a FULL_CASCADE sheet behaves identically to `parse_css(..., CURRENT)`.
@@ -1436,17 +1383,17 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
     )
     .expect("valid live @keyframes after dead @supports must pass CURRENT in S06");
 
-    let dead_then_deferred_kf = CompiledSheet::parse_css(
+    let dead_then_unsupported_kf = CompiledSheet::parse_css(
         r#"
-            @supports (display: inline-flex) { @keyframes dead { from { will-change: transform; } } }
-            @keyframes live_s07 { from { will-change: transform; } to { will-change: auto; } }
+            @supports (display: inline-flex) { @keyframes dead { from { perspective: 400px; } } }
+            @keyframes live_3d { from { perspective: 400px; } to { perspective: none; } }
         "#,
         CapabilityMatrix::FULL_CASCADE,
     )
-    .expect("dead then deferred kf");
+    .expect("dead then unsupported kf");
     let live_err = Resolve::resolve_layers_with_trace(
         &StyleLayers {
-            utilities: &[&dead_then_deferred_kf],
+            utilities: &[&dead_then_unsupported_kf],
             ..StyleLayers::EMPTY
         },
         &facts,
@@ -1454,11 +1401,13 @@ fn current_enforces_restricted_selector_structure_and_dead_supports_keyframes() 
         None,
         &cur_env,
     )
-    .expect_err("live @keyframes with S07 property after dead @supports must still fail");
+    .expect_err(
+        "live @keyframes with unsupported 3D property after dead @supports must still fail",
+    );
     assert!(matches!(
         live_err,
         ResolveError::Capability(CapabilityError {
-            status: CapabilityStatus::Deferred { step: "S07", .. },
+            status: CapabilityStatus::Unsupported { .. },
             ..
         })
     ));

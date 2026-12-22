@@ -373,7 +373,7 @@ fn transactional_batch_interning_prevents_global_leaks_on_error() {
 
     assert!(
         InlineDecl::parse_css(
-            "--tx-leak-inline-cur: uniq-tx-val-1; will-change: transform;",
+            "--tx-leak-inline-cur: uniq-tx-val-1; perspective: 400px;",
             CapabilityMatrix::CURRENT,
         )
         .is_err()
@@ -1143,9 +1143,9 @@ fn lowered_keyframes_builder_and_checker_share_single_capability_gate() {
     use super::{LoweredKeyframeStop, LoweredSheetBuilder, LoweredSheetChecker};
 
     let unsupported_cases: [(&str, &str); 3] = [
-        ("will-change", "transform"),
+        ("table-layout", "fixed"),
         ("perspective", "400px"),
-        ("contain", "layout"),
+        ("appearance", "none"),
     ];
     for (prop, val) in unsupported_cases {
         let decls = [(prop.to_owned(), val.to_owned())];

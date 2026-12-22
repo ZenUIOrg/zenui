@@ -620,10 +620,15 @@ fn overlay_layout(
                 let denom = d.to_f32();
                 (denom > 0.0).then_some(n.to_f32() / denom)
             }
-            AspectRatioVal::AutoRatio(n, d) => intrinsic_aspect_ratio.or_else(|| {
-                let denom = d.to_f32();
-                (denom > 0.0).then_some(n.to_f32() / denom)
-            }),
+            AspectRatioVal::AutoRatio(n, d) => {
+                let suppressed =
+                    out.style.props.contain.size() || out.style.props.contain.inline_size();
+                let natural = (!suppressed).then_some(intrinsic_aspect_ratio).flatten();
+                natural.or_else(|| {
+                    let denom = d.to_f32();
+                    (denom > 0.0).then_some(n.to_f32() / denom)
+                })
+            }
         };
     }
     if should_apply(
@@ -1098,6 +1103,14 @@ fn overlay_effects_and_misc(
         *declared_cursor = cursor_to_zenui(out.style.props.cursor);
     }
     let effects = out.style.effects.as_deref();
+    if should_apply(out, StandardProperty::Contain, legacy_winners, &[]) {
+        resolved.contain = out.style.props.contain;
+    }
+    if should_apply(out, StandardProperty::WillChange, legacy_winners, &[]) {
+        resolved.will_change = effects.map_or(zenui_style::cascade::WillChangeFlags::EMPTY, |e| {
+            e.will_change_flags
+        });
+    }
     if should_apply(out, StandardProperty::MixBlendMode, legacy_winners, &[]) {
         resolved.mix_blend_mode = effects.map_or(BlendModeVal::Normal, |e| e.mix_blend_mode);
     }

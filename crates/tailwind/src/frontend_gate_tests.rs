@@ -112,23 +112,17 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-scroll-snap-strictness:mandatory]",
         "[--tw-scrollbar-thumb:red]",
         "[--tw-scrollbar-track:transparent]",
+        "[--tw-contain-size:size]",
+        "[--tw-contain-size:inline-size]",
+        "[--tw-contain-layout:layout]",
+        "[--tw-contain-paint:paint]",
+        "[--tw-contain-style:style]",
         "[--tw-ease:steps(4,end)]",
     ] {
         assert!(
             ds.compile_checked(ok_slot, CapabilityMatrix::CURRENT)
                 .unwrap_or_else(|e| panic!("`{ok_slot}` should pass CURRENT: {e}"))
                 .is_some()
-        );
-    }
-    {
-        let (slot_cls, expected_step) = ("[--tw-contain-size:size]", "S07");
-        let err = ds
-            .compile_checked(slot_cls, CapabilityMatrix::CURRENT)
-            .unwrap_err();
-        assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
-            "`{slot_cls}` should be Deferred({expected_step}), got {:?}",
-            err.status
         );
     }
     for invalid_slot in [
@@ -142,6 +136,11 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-scroll-snap-strictness:bogus]",
         "[--tw-scroll-snap-strictness:var(--x,bogus)]",
         "[--tw-scrollbar-thumb:bogus]",
+        "[--tw-contain-size:layout]",
+        "[--tw-contain-size:bogus]",
+        "[--tw-contain-layout:paint]",
+        "[--tw-contain-paint:var(--x,bogus)]",
+        "[--tw-contain-style:strict]",
     ] {
         assert!(matches!(
             ds.compile_checked(invalid_slot, CapabilityMatrix::CURRENT)

@@ -20,11 +20,12 @@ use taffy::tree::{
     TaffyError, TaffyResult, TraversePartialTree, TraverseTree,
 };
 use taffy::{
-    DetailedGridInfo, LayoutInput, LayoutOutput, RunMode, compute_block_layout,
+    DetailedGridInfo, LayoutInput, LayoutOutput, RequestedAxis, RunMode, compute_block_layout,
     compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
-    compute_oof_layout, compute_oof_layout_for_area, compute_root_layout, round_layout,
+    compute_leaf_layout, compute_oof_layout, compute_oof_layout_for_area, compute_root_layout,
+    round_layout,
 };
-use zenui_style::cascade::{FixedPercent, FixedPx, MathLengthId};
+use zenui_style::cascade::{ContainFlags, FixedPercent, FixedPx, MathLengthId};
 
 /// 树内驻留的一条百分比混合数学表达式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -269,8 +270,12 @@ struct NodeSlot<NodeContext> {
     live: bool,
     style: Style,
     order: i32,
-    /// 元素声明了非 `none` 变换时，按 CSS Transforms 1 规范同时成为 `position: absolute` 与 `position: fixed` 的包含块。
+    /// 元素声明了非 `none` 变换/滤镜/包含隔离时，同时成为 `position: absolute` 与 `position: fixed` 的包含块。
     establishes_fixed_cb: bool,
+    /// 元素因 `will-change: position` 等额外成为 `position: absolute` 包含块（不拦截 `position: fixed`）。
+    establishes_abs_cb: bool,
+    /// CSS `contain` 位标志（驱动 `size` / `inline-size` 尺寸隔离与 `size` / `layout` 基线抑制）。
+    contain: ContainFlags,
     children: Vec<NodeId>,
     /// Flex/Grid 容器在存在需要重排的流内 `order` 子项时的稳定重排视图；为空时直接借用 `children`（零分配）。
     ordered_children: Option<Vec<NodeId>>,
@@ -362,6 +367,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slot.style = style;
             slot.order = 0;
             slot.establishes_fixed_cb = false;
+            slot.establishes_abs_cb = false;
+            slot.contain = ContainFlags::NONE;
             slot.children.clear();
             slot.ordered_children = None;
             slot.hoisted_children.clear();
@@ -383,6 +390,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 style,
                 order: 0,
                 establishes_fixed_cb: false,
+                establishes_abs_cb: false,
+                contain: ContainFlags::NONE,
                 children: Vec::new(),
                 ordered_children: None,
                 hoisted_children: Vec::new(),
@@ -594,7 +603,61 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(true)
     }
 
-    /// 查询节点是否因声明非 `none` 变换而同时成为 `position: fixed` 的包含块。
+    /// 同步节点的 `contain` 位标志，仅当影响布局的位（`size`/`inline-size`/`layout` 基线抑制）变化时标脏。
+    pub(crate) fn set_contain_flags(
+        &mut self,
+        node: NodeId,
+        contain: ContainFlags,
+    ) -> TaffyResult<bool> {
+        let idx = self
+            .slot_index(node)
+            .ok_or(TaffyError::InvalidInputNode(node))?;
+        let prev = self.slots[idx].contain;
+        if prev == contain {
+            return Ok(false);
+        }
+        self.slots[idx].contain = contain;
+        let layout_changed = prev.size() != contain.size()
+            || prev.inline_size() != contain.inline_size()
+            || prev.suppresses_baseline() != contain.suppresses_baseline();
+        if layout_changed {
+            self.mark_dirty_idx(idx);
+        }
+        Ok(layout_changed)
+    }
+
+    /// 标记节点是否额外作为 `position: absolute` 包含块（例如 `will-change: position`）。
+    pub(crate) fn set_establishes_abs_cb(
+        &mut self,
+        node: NodeId,
+        establishes: bool,
+    ) -> TaffyResult<bool> {
+        let idx = self
+            .slot_index(node)
+            .ok_or(TaffyError::InvalidInputNode(node))?;
+        if self.slots[idx].establishes_abs_cb == establishes {
+            return Ok(false);
+        }
+        self.slots[idx].establishes_abs_cb = establishes;
+        self.mark_dirty_idx(idx);
+        Ok(true)
+    }
+
+    /// 原子同步节点的定位包含块与 `contain` 布局标志。
+    pub(crate) fn set_layout_roles(
+        &mut self,
+        node: NodeId,
+        establishes_fixed_cb: bool,
+        establishes_abs_cb: bool,
+        contain: ContainFlags,
+    ) -> TaffyResult<bool> {
+        let fixed_changed = self.set_establishes_fixed_cb(node, establishes_fixed_cb)?;
+        let abs_changed = self.set_establishes_abs_cb(node, establishes_abs_cb)?;
+        let contain_changed = self.set_contain_flags(node, contain)?;
+        Ok(fixed_changed || abs_changed || contain_changed)
+    }
+
+    /// 查询节点是否因声明非 `none` 变换、滤镜或隔离而成为 `position: fixed` 包含块。
     pub(crate) fn establishes_fixed_cb(&self, node: NodeId) -> bool {
         self.slot_index(node)
             .is_some_and(|idx| self.slots[idx].establishes_fixed_cb)
@@ -821,6 +884,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             fixed_icb_direction: fixed_icb.map_or(TaffyDirection::Ltr, |(_, dir)| dir),
             in_fixed_icb_pass: false,
             fixed_icb_style: Style::DEFAULT,
+            hide_children_of: None,
             measure_function,
         };
         compute_root_layout(&mut view, root, available_space);
@@ -837,6 +901,8 @@ struct CalcTaffyView<'a, NodeContext, MeasureFn> {
     fixed_icb_direction: TaffyDirection,
     in_fixed_icb_pass: bool,
     fixed_icb_style: Style,
+    /// `contain: size` / `inline-size` 空盒探测期间临时将目标节点的子节点视为空列表。
+    hide_children_of: Option<NodeId>,
     measure_function: MeasureFn,
 }
 
@@ -868,41 +934,161 @@ where
             let idx = view.slot_idx(node_id);
             let display_mode = view.tree.slots[idx].style.display;
             let has_children = !view.tree.slots[idx].children.is_empty();
-            let mut output = match (display_mode, has_children) {
-                (Display::None, _) => {
-                    view.tree.clear_hoisted_children_idx(idx);
-                    view.tree.detach_hoisted_idx(idx);
-                    compute_hidden_layout(view, node_id)
-                }
-                (Display::Block, true) => compute_block_layout(view, node_id, inputs, block_ctx),
-                (Display::FlowRoot, true) => compute_block_layout(view, node_id, inputs, None),
-                (Display::Flex, true) => compute_flexbox_layout(view, node_id, inputs),
-                (Display::Grid, true) => compute_grid_layout(view, node_id, inputs),
-                (_, false) => {
-                    if inputs.run_mode == RunMode::PerformLayout {
-                        view.tree.clear_hoisted_children_idx(idx);
-                    }
-                    let slot = &mut view.tree.slots[idx];
-                    (view.measure_function)(
-                        inputs,
-                        node_id,
-                        slot.context.as_mut(),
+            let contain = view.tree.slots[idx].contain;
+            if display_mode == Display::None {
+                view.tree.clear_hoisted_children_idx(idx);
+                view.tree.detach_hoisted_idx(idx);
+                return compute_hidden_layout(view, node_id);
+            }
+            let compute_as_empty = |view: &mut Self, axis: RequestedAxis| -> LayoutOutput {
+                let empty_inputs = LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    axis,
+                    vertical_margins_are_collapsible: taffy::Line::FALSE,
+                    ..inputs
+                };
+                if !has_children {
+                    let slot = &view.tree.slots[view.slot_idx(node_id)];
+                    let calcs = &view.tree.calcs;
+                    return compute_leaf_layout(
+                        empty_inputs,
                         &slot.style,
-                        &view.tree.calcs,
+                        |val, basis| calcs.resolve(val, basis),
+                        |_known, _avail| Size::ZERO,
+                    );
+                }
+                let prev_hidden = view.hide_children_of;
+                view.hide_children_of = Some(node_id);
+                let out = match display_mode {
+                    Display::Block | Display::FlowRoot => {
+                        compute_block_layout(view, node_id, empty_inputs, None)
+                    }
+                    Display::Flex => compute_flexbox_layout(view, node_id, empty_inputs),
+                    Display::Grid => compute_grid_layout(view, node_id, empty_inputs),
+                    Display::None => LayoutOutput::HIDDEN,
+                };
+                view.hide_children_of = prev_hidden;
+                out
+            };
+
+            let mut output = if contain.size() {
+                let empty_out = compute_as_empty(view, RequestedAxis::Both);
+                if inputs.run_mode == RunMode::ComputeSize {
+                    let mut out = empty_out;
+                    out.baselines = LayoutOutput::HIDDEN.baselines;
+                    return out;
+                }
+                let mut constrained = inputs;
+                constrained.known_dimensions = Size {
+                    width: Some(empty_out.size.width),
+                    height: Some(empty_out.size.height),
+                };
+                let mut out = if has_children {
+                    match display_mode {
+                        Display::Block => {
+                            compute_block_layout(view, node_id, constrained, block_ctx)
+                        }
+                        Display::FlowRoot => compute_block_layout(view, node_id, constrained, None),
+                        Display::Flex => compute_flexbox_layout(view, node_id, constrained),
+                        Display::Grid => compute_grid_layout(view, node_id, constrained),
+                        Display::None => LayoutOutput::HIDDEN,
+                    }
+                } else {
+                    view.tree.clear_hoisted_children_idx(idx);
+                    let slot = &view.tree.slots[idx];
+                    let calcs = &view.tree.calcs;
+                    compute_leaf_layout(
+                        constrained,
+                        &slot.style,
+                        |val, basis| calcs.resolve(val, basis),
+                        |_known, _avail| Size::ZERO,
                     )
+                };
+                out.size = empty_out.size;
+                out
+            } else if contain.inline_size() {
+                let empty_out = compute_as_empty(view, RequestedAxis::Horizontal);
+                let contained_w = empty_out.size.width;
+                if inputs.run_mode == RunMode::ComputeSize
+                    && inputs.axis == RequestedAxis::Horizontal
+                {
+                    let mut out = empty_out;
+                    if contain.suppresses_baseline() {
+                        out.baselines = LayoutOutput::HIDDEN.baselines;
+                    }
+                    return out;
+                }
+                let mut constrained = inputs;
+                constrained.known_dimensions.width = Some(contained_w);
+                let mut out = match (display_mode, has_children) {
+                    (Display::Block, true) => {
+                        compute_block_layout(view, node_id, constrained, block_ctx)
+                    }
+                    (Display::FlowRoot, true) => {
+                        compute_block_layout(view, node_id, constrained, None)
+                    }
+                    (Display::Flex, true) => compute_flexbox_layout(view, node_id, constrained),
+                    (Display::Grid, true) => compute_grid_layout(view, node_id, constrained),
+                    (_, false) => {
+                        if constrained.run_mode == RunMode::PerformLayout {
+                            view.tree.clear_hoisted_children_idx(idx);
+                        }
+                        let slot = &mut view.tree.slots[idx];
+                        (view.measure_function)(
+                            constrained,
+                            node_id,
+                            slot.context.as_mut(),
+                            &slot.style,
+                            &view.tree.calcs,
+                        )
+                    }
+                    (Display::None, true) => LayoutOutput::HIDDEN,
+                };
+                out.size.width = contained_w;
+                out
+            } else {
+                match (display_mode, has_children) {
+                    (Display::Block, true) => {
+                        compute_block_layout(view, node_id, inputs, block_ctx)
+                    }
+                    (Display::FlowRoot, true) => compute_block_layout(view, node_id, inputs, None),
+                    (Display::Flex, true) => compute_flexbox_layout(view, node_id, inputs),
+                    (Display::Grid, true) => compute_grid_layout(view, node_id, inputs),
+                    (_, false) => {
+                        if inputs.run_mode == RunMode::PerformLayout {
+                            view.tree.clear_hoisted_children_idx(idx);
+                        }
+                        let slot = &mut view.tree.slots[idx];
+                        (view.measure_function)(
+                            inputs,
+                            node_id,
+                            slot.context.as_mut(),
+                            &slot.style,
+                            &view.tree.calcs,
+                        )
+                    }
+                    (Display::None, true) => LayoutOutput::HIDDEN,
                 }
             };
+            if contain.suppresses_baseline() {
+                output.baselines = LayoutOutput::HIDDEN.baselines;
+            }
             if inputs.run_mode == RunMode::PerformLayout {
-                let establishes_fixed_cb =
-                    view.tree.slots[view.slot_idx(node_id)].establishes_fixed_cb;
-                if establishes_fixed_cb {
+                let slot_idx = view.slot_idx(node_id);
+                let establishes_fixed_cb = view.tree.slots[slot_idx].establishes_fixed_cb;
+                let establishes_abs_cb = view.tree.slots[slot_idx].establishes_abs_cb;
+                if establishes_fixed_cb || establishes_abs_cb {
                     if let Some(area) = output.oof_positioning_area {
                         view.clear_hoisted_children(node_id);
                         if !output.oof_candidates.is_empty() {
-                            // 声明了非 `none` 变换的容器（含独立测量的变换 `<overlay>` 根）按
-                            // CSS Transforms 1 同时作为 `absolute` 与 `fixed` 后代的包含块；
-                            // 防御性循环至不再认领新候选，确保浮出的 `fixed` 后代不外泄至视口 ICB。
+                            // 固定包含块（变换/滤镜/`contain: layout|paint`/`will-change`）同时认领
+                            // `absolute` 与 `fixed`；纯 `will-change: position` 仅认领 `absolute`
+                            // 并放行 `fixed` 继续冒泡至外层包含块或视口 ICB。
                             let direction = view.tree.slots[view.slot_idx(node_id)].style.direction;
+                            let claims = ContainingBlockClaims {
+                                absolute: true,
+                                fixed: establishes_fixed_cb,
+                            };
                             let mut candidates = output.oof_candidates.take();
                             while !candidates.is_empty() {
                                 let result = compute_oof_layout_for_area(
@@ -911,10 +1097,7 @@ where
                                     candidates.as_slice(),
                                     area,
                                     direction,
-                                    ContainingBlockClaims {
-                                        absolute: true,
-                                        fixed: true,
-                                    },
+                                    claims,
                                 );
                                 view.add_hoisted_children(node_id, &result.hoisted);
                                 output.scrollable_overflow_rect = output
@@ -1010,6 +1193,9 @@ where
         Self: 'a;
 
     fn child_ids(&self, parent_node_id: NodeId) -> Self::ChildIter<'_> {
+        if self.hide_children_of == Some(parent_node_id) {
+            return [].iter().copied();
+        }
         let idx = self.slot_idx(parent_node_id);
         let slot = &self.tree.slots[idx];
         slot.ordered_children
@@ -1020,6 +1206,9 @@ where
     }
 
     fn child_count(&self, parent_node_id: NodeId) -> usize {
+        if self.hide_children_of == Some(parent_node_id) {
+            return 0;
+        }
         let idx = self.slot_idx(parent_node_id);
         let slot = &self.tree.slots[idx];
         slot.ordered_children

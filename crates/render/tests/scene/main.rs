@@ -10,6 +10,7 @@ mod cascade_invalidation;
 mod cascade_render;
 mod class_merge;
 mod color_glyphs;
+mod containment_and_will_change;
 mod cursor;
 mod damage;
 mod data_conditions;

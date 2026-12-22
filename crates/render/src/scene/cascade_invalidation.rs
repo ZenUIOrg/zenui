@@ -346,9 +346,9 @@ impl RetainedLayout {
             let old_target_style = meta.target_style.clone();
             let old_target_order = meta.target_order;
             let old_target_text_style = meta.target_resolved.map(ResolvedStyle::text_style);
-            let old_target_fixed_cb = meta
+            let old_target_containment = meta
                 .target_resolved
-                .map(ResolvedStyle::establishes_fixed_cb);
+                .map(ResolvedStyle::layout_containment_key);
             let old_target_text = meta.target_text.clone();
             let size = self.size_context_fast(key, viewport);
             let parent_computed = parent_key.and_then(|pk| self.cascade.computed(pk));
@@ -419,7 +419,7 @@ impl RetainedLayout {
             let target_layout_changed = old_target_style.as_ref() != Some(&new_style)
                 || old_target_order != fresh.order
                 || old_target_text_style != Some(fresh.resolved.text_style())
-                || old_target_fixed_cb != Some(fresh.resolved.establishes_fixed_cb())
+                || old_target_containment != Some(fresh.resolved.layout_containment_key())
                 || old_target_text != fresh.display_text;
             if target_layout_changed {
                 self.target_layout_dirty = true;
@@ -442,7 +442,12 @@ impl RetainedLayout {
             let _ = motion;
             if self
                 .tree
-                .set_establishes_fixed_cb(tnode, fresh.resolved.establishes_fixed_cb())
+                .set_layout_roles(
+                    tnode,
+                    fresh.resolved.establishes_fixed_cb(),
+                    fresh.resolved.establishes_abs_cb(),
+                    fresh.resolved.contain(),
+                )
                 .map_err(layout_error)?
             {
                 invalidate(&self.tree, self.root, tnode, invalidated);
@@ -646,8 +651,8 @@ impl RetainedLayout {
             || old_target_text_style != Some(fresh.resolved.text_style())
             || meta
                 .target_resolved
-                .map(ResolvedStyle::establishes_fixed_cb)
-                != Some(fresh.resolved.establishes_fixed_cb())
+                .map(ResolvedStyle::layout_containment_key)
+                != Some(fresh.resolved.layout_containment_key())
             || meta.target_text != fresh.display_text;
         if target_layout_changed {
             self.target_layout_dirty = true;
@@ -670,7 +675,12 @@ impl RetainedLayout {
         let _ = motion;
         if self
             .tree
-            .set_establishes_fixed_cb(node, fresh.resolved.establishes_fixed_cb())
+            .set_layout_roles(
+                node,
+                fresh.resolved.establishes_fixed_cb(),
+                fresh.resolved.establishes_abs_cb(),
+                fresh.resolved.contain(),
+            )
             .map_err(layout_error)?
         {
             invalidate(&self.tree, self.root, node, invalidated);

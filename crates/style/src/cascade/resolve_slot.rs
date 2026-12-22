@@ -259,7 +259,9 @@ pub(super) fn eval_physical_slot(
     let mut copied_from_parent = false;
 
     let applied_wide_kw = match &resolved_css_val {
-        Some(CssValue::Wide(kw @ (CssWideKeyword::Inherit | CssWideKeyword::Unset))) => Some(*kw),
+        Some(CssValue::Wide(
+            kw @ (CssWideKeyword::Initial | CssWideKeyword::Inherit | CssWideKeyword::Unset),
+        )) => Some(*kw),
         _ => None,
     };
     let mut applied_text: Option<String> = None;

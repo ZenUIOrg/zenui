@@ -93,6 +93,7 @@
 | [0089](0089-unified-optimal-line-breaking-and-text-engine.md) | 统一最优断行引擎与 S08 文本排版扩展 | accepted | 2026-12-21 | - |
 | [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) | 统一 WGSL Render-Graph v2：`mask-*` 与 `backdrop-filter` 合成架构 | accepted | 2026-12-22 | supersedes [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) |
 | [0091](0091-css-scroll-behavior-and-scrollbar-extensions.md) | CSS 滚动扩展与滚动条样式：单源场景求解与宿主共享平滑状态机 | accepted | 2026-12-22 | supersedes [0088](0088-unified-computed-value-motion-presence-and-target-layout.md) |
+| [0092](0092-css-will-change-contain-and-all-shorthand.md) | CSS `will-change`、`contain` 与 `all` 简写支持 | accepted | 2026-12-22 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

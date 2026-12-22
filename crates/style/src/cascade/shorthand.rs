@@ -9,7 +9,8 @@
 
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
-use super::capability::CapabilityMatrix;
+use super::capability::{CapabilityMatrix, CapabilityProfile};
+use super::capability_props::standard_property_status;
 use super::decl_validate::is_valid_shorthand_component;
 use super::decl_validate_fn::{
     repeat_counts_have_strict_ints, steps_args_have_strict_ints,
@@ -260,12 +261,13 @@ pub(crate) fn canonical_physical_prop(
     }
 }
 
-/// 将任意标准声明按 `dir` 展开并映射为物理长手列表（供级联决胜使用）。
+/// 将任意标准声明按 `dir` 与能力矩阵展开并映射为物理长手列表（供级联决胜使用）。
 pub(crate) fn expand_to_physical(
     prop: StandardProperty,
     value: &CssValue,
     raw_var_text: Option<&str>,
     dir: CascadeDirection,
+    capability: CapabilityMatrix,
 ) -> Vec<ExpandedDecl> {
     if !prop.is_shorthand() {
         return vec![ExpandedDecl::Direct {
@@ -275,7 +277,7 @@ pub(crate) fn expand_to_physical(
         }];
     }
     if let CssValue::Wide(kw) = value {
-        return shorthand_targets(prop, dir)
+        return shorthand_targets_for(prop, dir, capability)
             .into_iter()
             .map(|target| ExpandedDecl::Direct {
                 target,
@@ -288,7 +290,7 @@ pub(crate) fn expand_to_physical(
         let raw = raw_var_text
             .map(str::to_owned)
             .unwrap_or_else(|| serialize_css_value_raw(value));
-        return shorthand_targets(prop, dir)
+        return shorthand_targets_for(prop, dir, capability)
             .into_iter()
             .map(|target| ExpandedDecl::PendingShorthand {
                 target,
@@ -322,7 +324,7 @@ pub(crate) fn expand_shorthand_after_var(
             .check_substituted_property_value(shorthand, &val, substituted_text)
             .ok()?;
         return Some(
-            shorthand_targets(shorthand, dir)
+            shorthand_targets_for(shorthand, dir, capability)
                 .into_iter()
                 .map(|t| (t, CssValue::Wide(kw)))
                 .collect(),
@@ -370,10 +372,22 @@ pub(crate) fn expand_shorthand_after_var(
     Some(expanded)
 }
 
-/// 返回某简写属性在给定方向下影响的全部物理长手列表。
+/// 返回某简写属性在给定方向下的全部物理长手列表（`FULL_CASCADE` 全集语义）。
 pub(crate) fn shorthand_targets(
     prop: StandardProperty,
     dir: CascadeDirection,
+) -> Vec<StandardProperty> {
+    shorthand_targets_for(prop, dir, CapabilityMatrix::FULL_CASCADE)
+}
+
+/// 按能力矩阵档位返回某简写属性在给定方向下影响的全部物理长手列表。
+///
+/// 在 [`CapabilityProfile::Current`] 下，`all` 仅展开至当前受支持的标准物理长手
+/// （严格排除 `direction`、遗留别名与自定义属性），保证零未支持槽位静默写入。
+pub(crate) fn shorthand_targets_for(
+    prop: StandardProperty,
+    dir: CascadeDirection,
+    capability: CapabilityMatrix,
 ) -> Vec<StandardProperty> {
     use StandardProperty as P;
     let is_rtl = dir == CascadeDirection::Rtl;
@@ -389,6 +403,8 @@ pub(crate) fn shorthand_targets(
                         *p,
                         P::Direction | P::WebkitUserSelect | P::WebkitBoxDecorationBreak
                     )
+                    && (capability.profile() == CapabilityProfile::FullCascade
+                        || standard_property_status(*p).is_supported())
             })
             .collect(),
         P::Padding => vec![

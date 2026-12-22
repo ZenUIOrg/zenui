@@ -233,6 +233,21 @@ pub(super) const fn overflow_to_taffy(v: Overflow) -> TaffyOverflow {
     }
 }
 
+/// 单源同步 `taffy::Style` 的有效溢出、覆盖式滚动条槽宽与 `contain: layout | paint` 独立块格式化上下文。
+pub(super) fn apply_effective_contain_and_overflow(
+    style: &mut taffy::Style,
+    resolved: super::style::ResolvedStyle,
+) {
+    style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
+    style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
+    if style.display == taffy::prelude::Display::Block
+        && resolved.contain().establishes_formatting_context()
+    {
+        style.display = taffy::prelude::Display::FlowRoot;
+    }
+    style.scrollbar_width = 0.0;
+}
+
 pub(super) fn align_items_to_taffy(v: AlignVal) -> AlignItems {
     match v {
         AlignVal::Normal | AlignVal::Auto => AlignItems::NORMAL,

@@ -634,13 +634,16 @@ pub(super) fn classify_element_effect_roles(
         || resolved.has_declared_filter()
         || resolved.has_declared_backdrop_filter()
         || resolved.has_declared_mask()
-        || resolved.mix_blend_mode() != BlendModeVal::Normal;
+        || resolved.mix_blend_mode() != BlendModeVal::Normal
+        || resolved.will_change().is_backdrop_root();
     let creates_stacking_context = is_layer_root
         || is_backdrop_root
         || resolved.isolation() == IsolationVal::Isolate
         || has_declared_transform
         || (resolved.z_index().is_some() && (is_positioned || parent_is_flex_or_grid))
-        || resolved.container().is_some();
+        || resolved.container().is_some()
+        || resolved.contain().creates_stacking_context()
+        || resolved.will_change().creates_stacking_context();
     (is_backdrop_root, creates_stacking_context)
 }
 

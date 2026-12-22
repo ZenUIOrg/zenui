@@ -272,25 +272,49 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         );
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S07），在 FULL_CASCADE 中放行。
-    let deferred = [
-        ("contain-layout", "S07"),
-        ("[will-change:transform]", "S07"),
-    ];
-    for (cls, expected_step) in deferred {
-        let err = ds
-            .compile_checked(cls, CapabilityMatrix::CURRENT)
-            .expect_err(&format!("expected `{cls}` to be deferred in S01"));
+    // `contain`、`will-change` 与 `all` 在 CURRENT 中全量放行；冲突/非法取值与永久不支持项仍显式拒绝。
+    for ok_containment in [
+        "contain-none",
+        "contain-content",
+        "contain-strict",
+        "contain-size",
+        "contain-inline-size",
+        "contain-layout",
+        "contain-paint",
+        "contain-style",
+        "contain-[layout_paint]",
+        "will-change-auto",
+        "will-change-scroll",
+        "will-change-contents",
+        "will-change-transform",
+        "will-change-[opacity,transform]",
+        "[will-change:transform]",
+        "[all:unset]",
+        "[all:initial]",
+        "[all:inherit]",
+    ] {
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
-            "`{cls}` should be Deferred({expected_step}), got {:?}",
-            err.status
-        );
-        assert!(
-            ds.compile_checked(cls, CapabilityMatrix::FULL_CASCADE)
-                .unwrap()
+            ds.compile_checked(ok_containment, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("`{ok_containment}` rejected in CURRENT: {err}"))
                 .is_some(),
-            "`{cls}` should pass FULL_CASCADE"
+            "`{ok_containment}` should compile in CURRENT"
+        );
+    }
+    for bad_containment in [
+        "contain-[size_inline-size]",
+        "contain-[strict_layout]",
+        "will-change-[none]",
+        "will-change-[perspective]",
+        "[all:none]",
+        "border-spacing-2",
+    ] {
+        let err = ds
+            .compile_checked(bad_containment, CapabilityMatrix::CURRENT)
+            .expect_err(&format!("expected `{bad_containment}` to fail CURRENT"));
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{bad_containment}` expected Unsupported, got {:?}",
+            err.status
         );
     }
 
