@@ -1068,12 +1068,12 @@ fn aligns_visual_infer_data_type_comma_splits_math_ops_large_ints_shadows_suppor
     }
     assert!(matches!(
         ds.compile_checked(
-            "not-supports-[not(display:flex)]:scroll-m-2",
+            "not-supports-[not(display:flex)]:contain-layout",
             CapabilityMatrix::CURRENT,
         )
         .unwrap_err()
         .status,
-        zenui_style::cascade::CapabilityStatus::Deferred { step: "S06", .. }
+        zenui_style::cascade::CapabilityStatus::Deferred { step: "S07", .. }
     ));
     for invalid_supports in [
         "supports-[NOT(display:flex)]:p-4",
@@ -1440,12 +1440,12 @@ fn variant_bound_snapshots_resist_in_place_mutation_and_fail_closed_on_unknown_v
     let _ = starting;
 
     let mut c = ds
-        .compile_candidate("supports-[display:table]:scroll-m-2")
+        .compile_candidate("supports-[display:table]:contain-layout")
         .unwrap();
     c.candidate.variants = vec![sup_flex];
     assert!(matches!(
         c.check_capability(cur).unwrap_err().status,
-        CapabilityStatus::Deferred { step: "S06", .. }
+        CapabilityStatus::Deferred { step: "S07", .. }
     ));
     let mut c = ds
         .compile_candidate("supports-[display:flex]:@container")

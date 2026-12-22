@@ -32,6 +32,7 @@ pub(crate) use partial::{
 };
 pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
+pub(crate) use scrollbar::INSET as SCROLLBAR_INSET;
 pub use scrollbar::Scrollbar;
 
 use std::collections::HashMap;
@@ -1119,12 +1120,19 @@ fn world_physical_transform(world: PaintMatrix, scale: f32) -> Affine {
 
 /// 内联覆盖式滚动条（坐标位于所属容器本地边框盒或视口，已挂入容器变换、裁剪与效果组）。
 fn paint_scrollbar_local(target: &mut vello_gpu::Scene, bar: Scrollbar, palette: RenderPalette) {
-    let track = logical_rect(bar.track());
-    target.set_paint(color(palette.scrollbar_track));
-    target.fill_path(&rounded_path(track, RADIUS));
-    let thumb = logical_rect(bar.thumb());
-    target.set_paint(color(palette.scrollbar_thumb));
-    target.fill_path(&rounded_path(thumb, RADIUS));
+    let (thumb_rgba, track_rgba) = bar
+        .colors()
+        .unwrap_or((palette.scrollbar_thumb, palette.scrollbar_track));
+    if track_rgba[3] > 0 {
+        let track = logical_rect(bar.track());
+        target.set_paint(color(track_rgba));
+        target.fill_path(&rounded_path(track, RADIUS));
+    }
+    if thumb_rgba[3] > 0 {
+        let thumb = logical_rect(bar.thumb());
+        target.set_paint(color(thumb_rgba));
+        target.fill_path(&rounded_path(thumb, RADIUS));
+    }
 }
 
 /// 文本、文本装饰线与图标共用的绘制颜色：显式文本色优先，否则按 intrinsic

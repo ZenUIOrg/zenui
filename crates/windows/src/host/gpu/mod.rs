@@ -10,7 +10,8 @@ use crate::host::accessibility::commit_scene;
 use crate::host::ime::focused_composition;
 use crate::host::input::refresh_interaction_paths;
 use crate::host::scroll::{
-    PendingRowWindows, adopt_container_offsets, adopt_scroll_offset, pending_row_windows,
+    PendingRowWindows, adopt_container_offsets, adopt_scroll_offset, apply_smooth_scroll_updates,
+    pending_row_windows,
 };
 use crate::host::window::MOTION_TIMER;
 
@@ -1078,6 +1079,17 @@ impl Host {
         if snapshot_changed {
             window.wheel.reset();
         }
+        // 在采集 `requested_scroll` 与悬停非指针环境签名之前按同一时间增量推进平滑滚动，
+        // 保证两遍悬停收敛与滚动偏移采纳读到一致的本帧偏移与环境代际。
+        let motion_now = Instant::now();
+        let motion_delta = window
+            .motion_clock
+            .map(|previous| motion_now.saturating_duration_since(previous))
+            .unwrap_or(Duration::ZERO);
+        if !motion_delta.is_zero() && window.smooth_scroll.is_animating() {
+            let updates = window.smooth_scroll.advance(motion_delta);
+            apply_smooth_scroll_updates(window, updates);
+        }
         let preserve_press = window.preserve_press_on_next_rebuild;
         let requested_scroll = window.scroll_offset;
         let mut saw_full_rebuild = false;
@@ -1146,7 +1158,7 @@ impl Host {
                     window.hovered = candidate;
                     refresh_interaction_paths(snapshot, window);
                     if first_pass {
-                        sync_motion_clock(window);
+                        sync_motion_clock(window, motion_now, motion_delta);
                     } else {
                         window
                             .scene_cache
@@ -1237,12 +1249,17 @@ impl Host {
         } else {
             window.hover_convergence.reset();
             refresh_interaction_paths(snapshot, window);
-            sync_motion_clock(window);
+            sync_motion_clock(window, motion_now, motion_delta);
             build_once(self, window, delta)?
         };
         // 仅在收敛提交的最终场景上采用滚动偏移，杜绝被丢弃的试探 Pass 污染宿主滚动状态与环境代际。
         adopt_scroll_offset(window, &scene, requested_scroll);
         adopt_container_offsets(window, &scene);
+        window.smooth_scroll.retain_containers(|target| {
+            scene
+                .scroll_container(target)
+                .map(|container| (container.offset(), container.max_offset()))
+        });
         if let Some((diag, active_sig, point)) = oscillation_to_record {
             let settled_sig = window_non_pointer_env_sig(
                 window,
@@ -1313,14 +1330,15 @@ impl Host {
             .ok()
             .flatten();
         let used_caret = scene.caret(target).is_some();
+        let allow_smooth = !used_caret;
         let changes = scene.scroll_offsets_to_reveal_within(target, boundary);
-        if !self.apply_reveal_offsets(window, changes) {
+        if !self.apply_reveal_offsets(window, &scene, changes, allow_smooth) {
             return Ok(scene);
         }
         scene = self.build_scene(window, snapshot, None, width, height, false)?;
         if !used_caret && scene.caret(target).is_some() {
             let changes = scene.scroll_offsets_to_reveal_within(target, boundary);
-            if self.apply_reveal_offsets(window, changes) {
+            if self.apply_reveal_offsets(window, &scene, changes, false) {
                 scene = self.build_scene(window, snapshot, None, width, height, false)?;
             }
         }
@@ -1505,26 +1523,29 @@ pub(super) fn viewport_scale_changed(previous: Option<Viewport>, next: Viewport)
 ///
 /// 时钟只影响动画中间帧；空闲窗口不保留同步时刻，推进因此不改变任何绘制
 /// 属性。两次构建之间按真实经过时间推进，场景按真实时间呈现过渡与循环动画。
-fn sync_motion_clock(window: &mut WindowHost) {
-    let now = Instant::now();
-    if let Some(previous) = window.motion_clock {
-        window
-            .scene_cache
-            .advance(now.saturating_duration_since(previous));
+fn sync_motion_clock(window: &mut WindowHost, now: Instant, delta: Duration) {
+    if !delta.is_zero() {
+        window.scene_cache.advance(delta);
     }
     window.motion_clock = Some(now);
 }
 
-/// 按已提交场景的动画状态安排或撤销下一帧。
+/// 按已提交场景的动画状态与平滑滚动追踪器安排或撤销下一帧。
 ///
-/// 场景自己报告 `is_animating` 与 `frame_delay`：空闲时撤销定时器并停止同步
+/// 场景与平滑滚动各自报告 `frame_delay`：均空闲时撤销定时器并停止同步
 /// 时钟，窗口因此不产生持续重绘。
 fn schedule_motion_frame(window: &mut WindowHost) {
-    let delay = window
+    let scene_delay = window
         .scene
         .as_ref()
         .filter(|scene| scene.is_animating())
         .and_then(Scene::frame_delay);
+    let smooth_delay = window.smooth_scroll.frame_delay();
+    let delay = match (scene_delay, smooth_delay) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
     let Some(delay) = delay else {
         if let Some(timer) = window.motion_timer.take() {
             // 安全：定时器属于本窗口；重复销毁安全。

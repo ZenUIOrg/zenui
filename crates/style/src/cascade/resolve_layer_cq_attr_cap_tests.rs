@@ -849,7 +849,6 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         ("all: var(--a, unset)", Some("S07")),
         ("contain: var(--c, layout)", Some("S07")),
         ("will-change: var(--wc, transform)", Some("S07")),
-        ("scroll-margin-top: var(--sm, 8px)", Some("S06")),
         ("table-layout: var(--t, fixed)", None),
         ("width: attr(data-w type(<length>), 20px)", None),
         ("width: attr(data-w px)", None),

@@ -557,18 +557,11 @@ pub(crate) fn format_computed_property_typed(
         P::ScrollPaddingRight => fmt_lp_auto(style.props.scroll_padding.right),
         P::ScrollPaddingBottom => fmt_lp_auto(style.props.scroll_padding.bottom),
         P::ScrollPaddingLeft => fmt_lp_auto(style.props.scroll_padding.left),
-        P::ScrollSnapType => style
-            .props
-            .scroll_snap_type
-            .as_deref()
-            .unwrap_or("none")
-            .to_owned(),
-        P::ScrollSnapAlign => style
-            .props
-            .scroll_snap_align
-            .as_deref()
-            .unwrap_or("none")
-            .to_owned(),
+        P::ScrollSnapType => style.props.scroll_snap_type.as_css_str().to_owned(),
+        P::ScrollSnapAlign => style.props.scroll_snap_align.to_css_string(),
+        P::ScrollSnapStop => style.props.scroll_snap_stop.as_css_str().to_owned(),
+        P::ScrollbarGutter => style.props.scrollbar_gutter.as_css_str().to_owned(),
+        P::ScrollBehavior => style.props.scroll_behavior.as_css_str().to_owned(),
         P::ListStyleType => style
             .props
             .list_style_type
@@ -633,13 +626,10 @@ pub(crate) fn format_computed_property_typed(
         P::Zoom => "1".to_owned(),
         P::AnimationTimeline => "auto".to_owned(),
         P::AnimationRangeStart | P::AnimationRangeEnd => "normal".to_owned(),
-        P::ScrollSnapStop => "normal".to_owned(),
-        P::ScrollbarGutter => "auto".to_owned(),
         P::ListStyleImage => "none".to_owned(),
         P::Appearance => "none".to_owned(),
         P::ColumnCount | P::ColumnWidth | P::ColumnHeight | P::ColumnWrap => "auto".to_owned(),
         P::BreakBefore | P::BreakInside | P::BreakAfter => "auto".to_owned(),
-        P::ScrollBehavior => "auto".to_owned(),
         P::BoxDecorationBreak | P::WebkitBoxDecorationBreak => "slice".to_owned(),
         P::Perspective => "none".to_owned(),
         P::PerspectiveOrigin => "50% 50%".to_owned(),

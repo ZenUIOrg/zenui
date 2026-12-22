@@ -160,6 +160,7 @@ pub(super) fn emit(
         scroll_offset,
         max_scroll_offset,
         scroll_containers: Arc::new(Vec::with_capacity(1)),
+        snap_targets: Arc::new(HashMap::new()),
         scrollbars: super::paint_record::empty_scrollbars_arc(),
         elements: Arc::new(Vec::with_capacity(est_nodes)),
         node_index: Arc::new(HashMap::with_capacity(est_nodes)),
@@ -183,6 +184,7 @@ pub(super) fn emit(
     };
     // 窗口根本身是一个隐式垂直滚动容器：padding box 是视口，水平轴裁剪
     // 但不可滚动（整页水平滚动不在当前契约内）。
+    let root_scroll_style = super::scroll_snap::root_propagated_scroll_style(layout);
     Arc::make_mut(&mut scene.scroll_containers).push(
         ScrollContainer::new(
             None,
@@ -197,7 +199,8 @@ pub(super) fn emit(
             DEFAULT_SCROLLBAR_WIDTH,
             SceneLayer::Content,
         )
-        .with_target_reveal(viewport_rect, ScrollOffset::new(0, plan.root_target_max)),
+        .with_target_reveal(viewport_rect, ScrollOffset::new(0, plan.root_target_max))
+        .with_scroll_style(root_scroll_style),
     );
     let mut collected = CollectedTree::default();
     if let Some(bar) = super::scroll::scrollbar_for(
@@ -212,6 +215,7 @@ pub(super) fn emit(
         false,
         viewport_rect,
     ) {
+        let bar = bar.with_colors(root_scroll_style.scrollbar_color);
         Arc::make_mut(&mut scene.scrollbars).push(bar);
         collected.root_scrollbars.push(CollectedScrollbar {
             scrollbar: bar,
@@ -1117,6 +1121,7 @@ impl Emitter<'_> {
             uia_bounds,
             target_visual_bounds,
             target_local_size: (target_local_rect.width, target_local_rect.height),
+            scroll_style: paint_visuals.as_deref().and_then(|v| v.scroll.clone()),
         });
         let has_pseudos = self
             .layout

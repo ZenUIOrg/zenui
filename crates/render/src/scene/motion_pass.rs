@@ -489,6 +489,12 @@ fn run_motion_pass_core(
                 st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
                 st.overflow.y = overflow_to_taffy(res.effective_overflow_y());
                 st.scrollbar_width = 0.0;
+                super::scroll_snap::apply_scrollbar_gutter_to_taffy(
+                    &mut st,
+                    res,
+                    pv.as_deref(),
+                    layout.tree.calcs_mut(),
+                );
                 let new_text = (intrinsic_opt == Some(Intrinsic::TextInput)).then(|| {
                     let disp = display_text(el);
                     let ts = effective_input_text_style(disp.placeholder, res, pv.as_deref());
@@ -670,6 +676,12 @@ fn run_motion_pass_core(
                         st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
                         st.overflow.y = overflow_to_taffy(res.effective_overflow_y());
                         st.scrollbar_width = 0.0;
+                        super::scroll_snap::apply_scrollbar_gutter_to_taffy(
+                            &mut st,
+                            res,
+                            pv.as_deref(),
+                            layout.tree.calcs_mut(),
+                        );
                         let ld = st != p_target_st
                             || ord != p_target_ord
                             || res.text_style() != p_target_res.text_style();

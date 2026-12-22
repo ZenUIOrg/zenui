@@ -733,10 +733,11 @@ pub(super) fn overflow_clip_shape(
     if !clip_x && !clip_y {
         return None;
     }
+    let (gl, gr) = super::scroll_snap::scrollbar_gutter_insets(resolved, paint_visuals);
     let b_top = layout.border.top;
-    let b_right = layout.border.right;
+    let b_right = layout.border.right + gr;
     let b_bottom = layout.border.bottom;
-    let b_left = layout.border.left;
+    let b_left = layout.border.left + gl;
     let pad_box = Rect::new(
         local_rect.x + b_left,
         local_rect.y + b_top,

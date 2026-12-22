@@ -1109,10 +1109,11 @@ pub(crate) fn copy_property_from_parent(
             style.props.scroll_padding.bottom = parent.props.scroll_padding.bottom
         }
         P::ScrollPaddingLeft => style.props.scroll_padding.left = parent.props.scroll_padding.left,
-        P::ScrollSnapType => style.props.scroll_snap_type = parent.props.scroll_snap_type.clone(),
-        P::ScrollSnapAlign => {
-            style.props.scroll_snap_align = parent.props.scroll_snap_align.clone()
-        }
+        P::ScrollSnapType => style.props.scroll_snap_type = parent.props.scroll_snap_type,
+        P::ScrollSnapAlign => style.props.scroll_snap_align = parent.props.scroll_snap_align,
+        P::ScrollSnapStop => style.props.scroll_snap_stop = parent.props.scroll_snap_stop,
+        P::ScrollbarGutter => style.props.scrollbar_gutter = parent.props.scrollbar_gutter,
+        P::ScrollBehavior => style.props.scroll_behavior = parent.props.scroll_behavior,
         P::Content => {
             style.props.content = parent.props.content.clone();
             style.props.content_val = parent.props.content_val.clone();
@@ -1204,7 +1205,6 @@ pub(crate) fn copy_property_from_parent(
         | P::AnimationTimeline
         | P::AnimationRangeStart
         | P::AnimationRangeEnd
-        | P::ScrollSnapStop
         | P::ScrollMargin
         | P::ScrollMarginInline
         | P::ScrollMarginBlock
@@ -1219,7 +1219,6 @@ pub(crate) fn copy_property_from_parent(
         | P::ScrollPaddingInlineEnd
         | P::ScrollPaddingBlockStart
         | P::ScrollPaddingBlockEnd
-        | P::ScrollbarGutter
         | P::ListStyle
         | P::ListStyleImage
         | P::Appearance
@@ -1247,7 +1246,6 @@ pub(crate) fn copy_property_from_parent(
         | P::OverscrollBehavior
         | P::OverscrollBehaviorInline
         | P::OverscrollBehaviorBlock
-        | P::ScrollBehavior
         | P::BorderRadius
         | P::BorderStartStartRadius
         | P::BorderStartEndRadius

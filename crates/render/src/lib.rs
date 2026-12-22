@@ -65,11 +65,15 @@ pub use scene::{
     MotionCheckpoint, PaintTransition, PhysicalAlign, PhysicalSide, PlacementArrow,
     PositionedGlyph, PresentationApply, PresentationView, PseudoSceneElement, PseudoSlot,
     ResolvedPlacement, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv, SceneError,
-    SceneKey, SceneLayer, SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Shadow, TextRun,
-    Ticker, Visual,
+    SceneKey, SceneLayer, SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset,
+    ScrollSnapTarget, Shadow, SmoothScrollTracker, SnapScrollKind, TextRun, Ticker, Visual,
 };
 pub use text::{ColorGlyphFormat, HyphenationProvider};
 pub use wgpu;
-pub use zenui_style::cascade::{PointerEventsVal, UserSelectVal};
+pub use zenui_style::cascade::{
+    OverscrollVal, PointerEventsVal, ScrollBehaviorVal, ScrollSnapAlignAxis, ScrollSnapAlignVal,
+    ScrollSnapAxis, ScrollSnapStopVal, ScrollSnapStrictness, ScrollSnapTypeVal, ScrollbarGutterVal,
+    UserSelectVal,
+};
 pub use zenui_style::theme::Theme;
 pub use zenui_style::{Cursor, Direction};

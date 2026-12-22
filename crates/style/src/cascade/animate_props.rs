@@ -138,6 +138,15 @@ pub fn property_differs(a: &ComputedStyle, b: &ComputedStyle, prop: AnimatablePr
         P::TextDecorationColor => a.text.text_decoration_color != b.text.text_decoration_color,
         P::AccentColor => a.paint.accent_color != b.paint.accent_color,
         P::CaretColor => a.paint.caret_color != b.paint.caret_color,
+        P::ScrollbarColor => a.props.scrollbar_color != b.props.scrollbar_color,
+        P::ScrollMarginTop => a.props.scroll_margin.top != b.props.scroll_margin.top,
+        P::ScrollMarginRight => a.props.scroll_margin.right != b.props.scroll_margin.right,
+        P::ScrollMarginBottom => a.props.scroll_margin.bottom != b.props.scroll_margin.bottom,
+        P::ScrollMarginLeft => a.props.scroll_margin.left != b.props.scroll_margin.left,
+        P::ScrollPaddingTop => a.props.scroll_padding.top != b.props.scroll_padding.top,
+        P::ScrollPaddingRight => a.props.scroll_padding.right != b.props.scroll_padding.right,
+        P::ScrollPaddingBottom => a.props.scroll_padding.bottom != b.props.scroll_padding.bottom,
+        P::ScrollPaddingLeft => a.props.scroll_padding.left != b.props.scroll_padding.left,
         P::Fill => a.paint.fill != b.paint.fill,
         P::Stroke => a.paint.stroke != b.paint.stroke,
         P::StrokeWidth => a.paint.stroke_width != b.paint.stroke_width,
@@ -284,6 +293,13 @@ pub fn property_differs(a: &ComputedStyle, b: &ComputedStyle, prop: AnimatablePr
         P::Isolation => a.layout.isolation != b.layout.isolation,
         P::OverflowX => a.layout.overflow_x != b.layout.overflow_x,
         P::OverflowY => a.layout.overflow_y != b.layout.overflow_y,
+        P::OverscrollBehaviorX => a.layout.overscroll_x != b.layout.overscroll_x,
+        P::OverscrollBehaviorY => a.layout.overscroll_y != b.layout.overscroll_y,
+        P::ScrollbarGutter => a.props.scrollbar_gutter != b.props.scrollbar_gutter,
+        P::ScrollSnapType => a.props.scroll_snap_type != b.props.scroll_snap_type,
+        P::ScrollSnapAlign => a.props.scroll_snap_align != b.props.scroll_snap_align,
+        P::ScrollSnapStop => a.props.scroll_snap_stop != b.props.scroll_snap_stop,
+        P::ScrollBehavior => a.props.scroll_behavior != b.props.scroll_behavior,
         P::FlexDirection => a.layout.flex_direction != b.layout.flex_direction,
         P::FlexWrap => a.layout.flex_wrap != b.layout.flex_wrap,
         P::AlignContent => a.layout.align_content != b.layout.align_content,
@@ -361,6 +377,7 @@ const fn is_current_color_bearing(p: StandardProperty) -> bool {
             | P::TextDecorationColor
             | P::AccentColor
             | P::CaretColor
+            | P::ScrollbarColor
             | P::Fill
             | P::Stroke
             | P::BoxShadow
@@ -414,6 +431,15 @@ pub fn copy_property_value(src: &ComputedStyle, prop: AnimatableProp, dst: &mut 
         P::TextDecorationColor => dst.text.text_decoration_color = src.text.text_decoration_color,
         P::AccentColor => dst.paint.accent_color = src.paint.accent_color,
         P::CaretColor => dst.paint.caret_color = src.paint.caret_color,
+        P::ScrollbarColor => dst.props.scrollbar_color = src.props.scrollbar_color,
+        P::ScrollMarginTop => dst.props.scroll_margin.top = src.props.scroll_margin.top,
+        P::ScrollMarginRight => dst.props.scroll_margin.right = src.props.scroll_margin.right,
+        P::ScrollMarginBottom => dst.props.scroll_margin.bottom = src.props.scroll_margin.bottom,
+        P::ScrollMarginLeft => dst.props.scroll_margin.left = src.props.scroll_margin.left,
+        P::ScrollPaddingTop => dst.props.scroll_padding.top = src.props.scroll_padding.top,
+        P::ScrollPaddingRight => dst.props.scroll_padding.right = src.props.scroll_padding.right,
+        P::ScrollPaddingBottom => dst.props.scroll_padding.bottom = src.props.scroll_padding.bottom,
+        P::ScrollPaddingLeft => dst.props.scroll_padding.left = src.props.scroll_padding.left,
         P::Fill => dst.paint.fill = src.paint.fill,
         P::Stroke => dst.paint.stroke = src.paint.stroke,
         P::StrokeWidth => dst.paint.stroke_width = src.paint.stroke_width,
@@ -562,6 +588,13 @@ pub fn copy_property_value(src: &ComputedStyle, prop: AnimatableProp, dst: &mut 
         P::Isolation => dst.layout.isolation = src.layout.isolation,
         P::OverflowX => dst.layout.overflow_x = src.layout.overflow_x,
         P::OverflowY => dst.layout.overflow_y = src.layout.overflow_y,
+        P::OverscrollBehaviorX => dst.layout.overscroll_x = src.layout.overscroll_x,
+        P::OverscrollBehaviorY => dst.layout.overscroll_y = src.layout.overscroll_y,
+        P::ScrollbarGutter => dst.props.scrollbar_gutter = src.props.scrollbar_gutter,
+        P::ScrollSnapType => dst.props.scroll_snap_type = src.props.scroll_snap_type,
+        P::ScrollSnapAlign => dst.props.scroll_snap_align = src.props.scroll_snap_align,
+        P::ScrollSnapStop => dst.props.scroll_snap_stop = src.props.scroll_snap_stop,
+        P::ScrollBehavior => dst.props.scroll_behavior = src.props.scroll_behavior,
         P::FlexDirection => dst.layout.flex_direction = src.layout.flex_direction,
         P::FlexWrap => dst.layout.flex_wrap = src.layout.flex_wrap,
         P::AlignContent => dst.layout.align_content = src.layout.align_content,
@@ -736,6 +769,78 @@ pub(super) fn try_interpolate_continuous(
                 return false;
             };
             dst.paint.caret_color = v;
+            true
+        }
+        P::ScrollbarColor => match (from.props.scrollbar_color, to.props.scrollbar_color) {
+            (Some((fa, fb)), Some((ta, tb))) => {
+                dst.props.scrollbar_color = Some((
+                    interpolate_color_oklab(fa, ta, t),
+                    interpolate_color_oklab(fb, tb, t),
+                ));
+                true
+            }
+            (None, None) => {
+                dst.props.scrollbar_color = None;
+                true
+            }
+            _ => false,
+        },
+        P::ScrollMarginTop | P::ScrollMarginRight | P::ScrollMarginBottom | P::ScrollMarginLeft => {
+            let (a, b, out) = match p {
+                P::ScrollMarginTop => (
+                    from.props.scroll_margin.top,
+                    to.props.scroll_margin.top,
+                    &mut dst.props.scroll_margin.top,
+                ),
+                P::ScrollMarginRight => (
+                    from.props.scroll_margin.right,
+                    to.props.scroll_margin.right,
+                    &mut dst.props.scroll_margin.right,
+                ),
+                P::ScrollMarginBottom => (
+                    from.props.scroll_margin.bottom,
+                    to.props.scroll_margin.bottom,
+                    &mut dst.props.scroll_margin.bottom,
+                ),
+                _ => (
+                    from.props.scroll_margin.left,
+                    to.props.scroll_margin.left,
+                    &mut dst.props.scroll_margin.left,
+                ),
+            };
+            *out = interpolate_fixed_px(a, b, t, false);
+            true
+        }
+        P::ScrollPaddingTop
+        | P::ScrollPaddingRight
+        | P::ScrollPaddingBottom
+        | P::ScrollPaddingLeft => {
+            let (a, b, out) = match p {
+                P::ScrollPaddingTop => (
+                    from.props.scroll_padding.top,
+                    to.props.scroll_padding.top,
+                    &mut dst.props.scroll_padding.top,
+                ),
+                P::ScrollPaddingRight => (
+                    from.props.scroll_padding.right,
+                    to.props.scroll_padding.right,
+                    &mut dst.props.scroll_padding.right,
+                ),
+                P::ScrollPaddingBottom => (
+                    from.props.scroll_padding.bottom,
+                    to.props.scroll_padding.bottom,
+                    &mut dst.props.scroll_padding.bottom,
+                ),
+                _ => (
+                    from.props.scroll_padding.left,
+                    to.props.scroll_padding.left,
+                    &mut dst.props.scroll_padding.left,
+                ),
+            };
+            let Some(v) = interpolate_lp_or_auto(a, b, t, true) else {
+                return false;
+            };
+            *out = v;
             true
         }
         P::Fill => {

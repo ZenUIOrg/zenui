@@ -161,9 +161,16 @@ fn checked_lowering_enforces_current_capability_matrix_and_prunes_dead_supports(
         .expect("backdrop-blur-md and mask-t-from-50% must pass CURRENT");
     assert_eq!(backdrop_ok.sheet.rule_count(), 2);
 
+    let scroll_ok = ds
+        .lower_candidates_checked(
+            &["scroll-m-2", "snap-y", "snap-mandatory", "scroll-smooth"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("scroll utilities must pass CURRENT");
+    assert_eq!(scroll_ok.sheet.rule_count(), 4);
     let err = ds
-        .lower_candidates_checked(&["scroll-m-2"], CapabilityMatrix::CURRENT)
-        .expect_err("scroll-m-2 must be rejected under CURRENT until S06 scroll-margin");
+        .lower_candidates_checked(&["contain-layout"], CapabilityMatrix::CURRENT)
+        .expect_err("contain-layout must be rejected under CURRENT until S07 contain");
     assert!(matches!(err, LowerError::Capability(_)));
 }
 

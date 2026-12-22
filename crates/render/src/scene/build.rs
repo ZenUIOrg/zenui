@@ -358,6 +358,12 @@ pub(super) fn element_layout(
     style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
     style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
     style.scrollbar_width = 0.0;
+    super::scroll_snap::apply_scrollbar_gutter_to_taffy(
+        &mut style,
+        resolved,
+        paint_visuals.as_deref(),
+        calcs,
+    );
     // 声明值覆盖默认；分隔条按语义方向细化默认，方向环境不参与。
     let vocabulary_intrinsic = cursor_intrinsic(intrinsic);
     let cursor = declared_cursor.or_else(|| {

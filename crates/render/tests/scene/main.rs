@@ -35,6 +35,7 @@ mod s07_incremental_emit;
 mod s08_text_engine;
 mod s09_mask_and_backdrop_filter;
 mod scene;
+mod scroll_extensions;
 mod segmentation;
 mod size_conditions;
 mod stacking;

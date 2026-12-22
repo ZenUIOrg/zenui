@@ -550,6 +550,12 @@ fn resolve_generated_box(
     style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
     style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
     style.scrollbar_width = 0.0;
+    super::scroll_snap::apply_scrollbar_gutter_to_taffy(
+        &mut style,
+        resolved,
+        paint_visuals.as_deref(),
+        calcs,
+    );
 
     Ok(Some(ResolvedPseudoBox {
         computed: Arc::new(out.style),

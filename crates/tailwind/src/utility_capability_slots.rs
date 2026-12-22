@@ -63,7 +63,9 @@ pub(crate) fn check_tailwind_internal_prop(
         | "--tw-text-shadow-color"
         | "--tw-ring-color"
         | "--tw-inset-ring-color"
-        | "--tw-ring-offset-color" => {
+        | "--tw-ring-offset-color"
+        | "--tw-scrollbar-thumb"
+        | "--tw-scrollbar-track" => {
             check_tw_slot_as_property(property, "color", val, matrix)?;
             Ok(true)
         }
@@ -99,7 +101,7 @@ pub(crate) fn check_tailwind_internal_prop(
             Ok(true)
         }
         "--tw-ring-inset" => {
-            check_tw_ring_inset(property, val)?;
+            check_tw_keyword_slot(property, val, &["inset"], "use `ring-inset`")?;
             Ok(true)
         }
         "--tw-content" => {
@@ -148,22 +150,15 @@ pub(crate) fn check_tailwind_internal_prop(
             check_tw_filter_slot(property, "backdrop-filter", val, matrix)?;
             Ok(true)
         }
-        "--tw-scroll-snap-strictness" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S06",
-                reason: "scroll-snap behaviors land in step S06",
-                suggestion: None,
-            },
-        )),
-        "--tw-scrollbar-thumb" | "--tw-scrollbar-track" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S06",
-                reason: "custom scrollbar colors land in step S06",
-                suggestion: None,
-            },
-        )),
+        "--tw-scroll-snap-strictness" => {
+            check_tw_keyword_slot(
+                property,
+                val,
+                &["proximity", "mandatory"],
+                "use `snap-proximity` or `snap-mandatory`",
+            )?;
+            Ok(true)
+        }
         "--tw-contain-size"
         | "--tw-contain-layout"
         | "--tw-contain-paint"
@@ -223,7 +218,9 @@ fn tw_slot_target_property(property: &str) -> Option<&'static str> {
         | "--tw-drop-shadow-color"
         | "--tw-ring-color"
         | "--tw-inset-ring-color"
-        | "--tw-ring-offset-color" => Some("color"),
+        | "--tw-ring-offset-color"
+        | "--tw-scrollbar-thumb"
+        | "--tw-scrollbar-track" => Some("color"),
         "--tw-gradient-from-position"
         | "--tw-gradient-via-position"
         | "--tw-gradient-to-position" => Some("translate"),
@@ -291,13 +288,18 @@ fn tw_slot_target_property(property: &str) -> Option<&'static str> {
     }
 }
 
-fn check_tw_ring_inset(tw_prop: &str, val: &str) -> Result<(), CapabilityError> {
+fn check_tw_keyword_slot(
+    tw_prop: &str,
+    val: &str,
+    allowed: &[&str],
+    suggestion: &'static str,
+) -> Result<(), CapabilityError> {
     if value_has_top_level_semicolon(val) {
         return Err(CapabilityError::new(
             format!("{tw_prop}: {val}"),
             CapabilityStatus::Unsupported {
                 reason: "Tailwind internal slot value cannot contain a top-level `;`",
-                suggestion: "use `ring-inset` or omit `--tw-ring-inset`",
+                suggestion,
             },
         ));
     }
@@ -305,26 +307,31 @@ fn check_tw_ring_inset(tw_prop: &str, val: &str) -> Result<(), CapabilityError> 
         CapabilityError::new(
             format!("{tw_prop}: {val}"),
             CapabilityStatus::Unsupported {
-                reason: "invalid `--tw-ring-inset` value",
-                suggestion: "use `inset`, `initial`, or a `var(--...)` reference",
+                reason: "invalid Tailwind internal keyword slot value",
+                suggestion,
             },
         )
     })?;
-    let ok = matches!(
-        &parsed,
-        zenui_css::value::CssValue::Wide(_) | zenui_css::value::CssValue::Var { .. }
-    ) || matches!(
-        &parsed,
-        zenui_css::value::CssValue::Ident(kw) if kw.eq_ignore_ascii_case("inset")
-    );
-    if ok {
+    fn value_ok(v: &zenui_css::value::CssValue, allowed: &[&str]) -> bool {
+        match v {
+            zenui_css::value::CssValue::Wide(_) => true,
+            zenui_css::value::CssValue::Ident(kw) => {
+                allowed.iter().any(|a| kw.eq_ignore_ascii_case(a))
+            }
+            zenui_css::value::CssValue::Var { fallback, .. } => {
+                fallback.as_deref().is_none_or(|fb| value_ok(fb, allowed))
+            }
+            _ => false,
+        }
+    }
+    if value_ok(&parsed, allowed) {
         Ok(())
     } else {
         Err(CapabilityError::new(
             format!("{tw_prop}: {val}"),
             CapabilityStatus::Unsupported {
-                reason: "`--tw-ring-inset` only accepts `inset`, CSS-wide keywords, or `var(...)`",
-                suggestion: "use `ring-inset`",
+                reason: "unsupported keyword in Tailwind internal slot",
+                suggestion,
             },
         ))
     }

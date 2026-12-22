@@ -28,21 +28,25 @@ use super::resolve_apply_eval::{
     eval_background_attachment_list, eval_blend_mode_list, eval_border_style, eval_border_width,
     eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
     eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
-    eval_object_position_value, eval_rotate, eval_scale, eval_scroll_snap_type,
-    eval_single_image_fn, eval_text_decoration_line, eval_transform_origin, eval_transform_text,
-    eval_translate, format_font_family, format_value_with_lengths, format_will_change, set_eff_opt,
-    set_eff_str, set_eff_val,
+    eval_object_position_value, eval_rotate, eval_scale, eval_single_image_fn,
+    eval_text_decoration_line, eval_transform_origin, eval_transform_text, eval_translate,
+    format_font_family, format_value_with_lengths, format_will_change, set_eff_opt, set_eff_str,
+    set_eff_val,
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
-    eval_scroll_snap_align, eval_scrollbar_gutter, eval_text_indent, eval_text_shadow,
-    eval_touch_action, extract_font_family_name, is_predefined_list_style_keyword,
+    eval_text_indent, eval_text_shadow, eval_touch_action, extract_font_family_name,
+    is_predefined_list_style_keyword,
 };
 use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_current_color_compound::CompiledCompoundTemplate;
 use super::resolve_format_fx::{
     eval_perspective_value, format_animation_range, format_animation_timeline,
     format_contain_value, format_keyword_value, format_vertical_align,
+};
+use super::scroll_types::{
+    parse_scroll_behavior, parse_scroll_snap_align, parse_scroll_snap_stop, parse_scroll_snap_type,
+    parse_scrollbar_gutter,
 };
 use super::shorthand::serialize_css_value_raw;
 use super::types::{
@@ -933,24 +937,43 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ScrollSnapType => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+            let Some(v) = parse_scroll_snap_type(value) else {
                 return Ok(None);
-            }
-            let txt = eval_scroll_snap_type(value);
-            style.props.scroll_snap_type = (txt != "none").then(|| Arc::from(txt.as_str()));
+            };
+            style.props.scroll_snap_type = v;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: v.as_css_str().to_owned(),
             }
         }
         P::ScrollSnapAlign => {
-            let Some(txt) = eval_scroll_snap_align(value) else {
+            let Some(v) = parse_scroll_snap_align(value) else {
                 return Ok(None);
             };
-            style.props.scroll_snap_align = (txt != "none").then(|| Arc::from(txt.as_str()));
+            style.props.scroll_snap_align = v;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: v.to_css_string(),
+            }
+        }
+        P::ScrollSnapStop => {
+            let Some(v) = parse_scroll_snap_stop(value) else {
+                return Ok(None);
+            };
+            style.props.scroll_snap_stop = v;
+            AppliedOutcome {
+                color: None,
+                css_text: v.as_css_str().to_owned(),
+            }
+        }
+        P::ScrollBehavior => {
+            let Some(v) = parse_scroll_behavior(value) else {
+                return Ok(None);
+            };
+            style.props.scroll_behavior = v;
+            AppliedOutcome {
+                color: None,
+                css_text: v.as_css_str().to_owned(),
             }
         }
         P::TouchAction => {
@@ -1311,12 +1334,13 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::ScrollbarGutter => {
-            let Some(css_text) = eval_scrollbar_gutter(value) else {
+            let Some(v) = parse_scrollbar_gutter(value) else {
                 return Ok(None);
             };
+            style.props.scrollbar_gutter = v;
             AppliedOutcome {
                 color: None,
-                css_text,
+                css_text: v.as_css_str().to_owned(),
             }
         }
         P::Perspective => {
@@ -1350,8 +1374,6 @@ pub(crate) fn apply_typography_and_effects(
         | P::ColumnWrap
         | P::FieldSizing
         | P::MaskType
-        | P::ScrollBehavior
-        | P::ScrollSnapStop
         | P::TableLayout
         | P::TransformStyle => {
             if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {

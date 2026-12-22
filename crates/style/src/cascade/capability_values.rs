@@ -55,6 +55,7 @@ use super::capability_values_sizing::{
     check_s02_grid_template_areas, check_s02_grid_template_or_grid, check_s02_place_shorthand,
 };
 use super::property::StandardProperty;
+use super::scroll_types::check_scroll_property_value;
 
 pub(super) fn unsupported(
     prop_name: &str,
@@ -780,6 +781,39 @@ pub(super) fn check_property_value(
         P::MaskPosition => check_s09_mask_position(value, raw_value),
         P::MaskRepeat => check_s09_mask_repeat(value, raw_value),
         P::MaskOrigin => check_s09_mask_origin(value, raw_value),
+        P::ScrollSnapType
+        | P::ScrollSnapAlign
+        | P::ScrollSnapStop
+        | P::ScrollMargin
+        | P::ScrollMarginInline
+        | P::ScrollMarginBlock
+        | P::ScrollMarginInlineStart
+        | P::ScrollMarginInlineEnd
+        | P::ScrollMarginBlockStart
+        | P::ScrollMarginBlockEnd
+        | P::ScrollMarginTop
+        | P::ScrollMarginRight
+        | P::ScrollMarginBottom
+        | P::ScrollMarginLeft
+        | P::ScrollPadding
+        | P::ScrollPaddingInline
+        | P::ScrollPaddingBlock
+        | P::ScrollPaddingInlineStart
+        | P::ScrollPaddingInlineEnd
+        | P::ScrollPaddingBlockStart
+        | P::ScrollPaddingBlockEnd
+        | P::ScrollPaddingTop
+        | P::ScrollPaddingRight
+        | P::ScrollPaddingBottom
+        | P::ScrollPaddingLeft
+        | P::ScrollbarColor
+        | P::ScrollbarGutter
+        | P::OverscrollBehavior
+        | P::OverscrollBehaviorInline
+        | P::OverscrollBehaviorBlock
+        | P::OverscrollBehaviorX
+        | P::OverscrollBehaviorY
+        | P::ScrollBehavior => check_scroll_property_value(prop, value, raw_value),
         P::MixBlendMode => check_s05_mix_blend_mode(value, raw_value),
         P::Transform => check_s01_transform(value, raw_value),
         P::Translate => check_s01_translate(value, raw_value),

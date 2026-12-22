@@ -10,7 +10,8 @@ use zenui::presentation::NodeId;
 use zenui_host::{ClipboardError, ClipboardProvider, SystemPreferences};
 use zenui_render::{
     AccessibilitySnapshot, Direction, HoverConvergence, HoverOscillationDiagnostic, IconRegistry,
-    ImageRegistry, InteractionPaths, Point, Scene, SceneCache, SceneKey, ScrollOffset, Viewport,
+    ImageRegistry, InteractionPaths, Point, Scene, SceneCache, SceneKey, ScrollOffset,
+    SmoothScrollTracker, Viewport,
 };
 
 /// 测试宿主。
@@ -54,6 +55,8 @@ pub(crate) struct TreeHostState {
     pub(crate) scroll: i32,
     /// 元素滚动容器的呈现偏移；与真实宿主一样按 NodeId 持久，不进入快照。
     pub(crate) container_offsets: BTreeMap<NodeId, ScrollOffset>,
+    /// `scroll-behavior: smooth` 的确定性平滑滚动追踪器；随 `advance_motion` 推进。
+    pub(crate) smooth_scroll: SmoothScrollTracker,
     /// 指针瞬态与交互路径（hover / press / focus），与真实窗口宿主保持同一契约。
     pub(crate) pointer: Option<Point>,
     pub(crate) hovered: Option<NodeId>,
@@ -90,6 +93,7 @@ impl TestHost {
             state.scene_key = None;
             state.a11y = None;
             state.a11y_key = None;
+            state.smooth_scroll.clear();
             if let Some(cache) = state.scene_cache.as_mut() {
                 cache.clear_overlay_animations();
             }
@@ -175,6 +179,7 @@ impl TestHost {
                 .unwrap_or_else(|_| Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport")),
             scroll: 0,
             container_offsets: BTreeMap::new(),
+            smooth_scroll: SmoothScrollTracker::new(),
             pointer: None,
             hovered: None,
             pressed: None,
@@ -199,6 +204,7 @@ impl TestHost {
             viewport: Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport"),
             scroll: 0,
             container_offsets: BTreeMap::new(),
+            smooth_scroll: SmoothScrollTracker::new(),
             pointer: None,
             hovered: None,
             pressed: None,

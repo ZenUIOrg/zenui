@@ -37,6 +37,10 @@ use super::facts::Environment;
 pub use super::filter_ir::{FilterOp, filter_ops_has_active};
 use super::property::{CustomPropId, StandardProperty};
 use super::resolve_current_color::{CompiledCurrentColorExpr, CurrentColorTemplate};
+pub use super::scroll_types::{
+    ScrollBehaviorVal, ScrollSnapAlignAxis, ScrollSnapAlignVal, ScrollSnapAxis, ScrollSnapStopVal,
+    ScrollSnapStrictness, ScrollSnapTypeVal, ScrollbarGutterVal,
+};
 use super::types::{
     BorderRadii, BoxEdges, CascadeDirection, ColorRgba, FixedFactor, FixedPercent, FixedPx,
     FontFamilyId, ForcedColorAdjust, GapVal, LengthPercentage, LengthPercentageOrAuto, MathF64,
@@ -462,9 +466,15 @@ pub struct NodeProps {
     /// `scroll-padding-{top,right,bottom,left}`
     pub scroll_padding: BoxEdges<LengthPercentageOrAuto>,
     /// `scroll-snap-type`
-    pub scroll_snap_type: Option<Arc<str>>,
+    pub scroll_snap_type: ScrollSnapTypeVal,
     /// `scroll-snap-align`
-    pub scroll_snap_align: Option<Arc<str>>,
+    pub scroll_snap_align: ScrollSnapAlignVal,
+    /// `scroll-snap-stop`
+    pub scroll_snap_stop: ScrollSnapStopVal,
+    /// `scrollbar-gutter`
+    pub scrollbar_gutter: ScrollbarGutterVal,
+    /// `scroll-behavior`
+    pub scroll_behavior: ScrollBehaviorVal,
     /// `list-style-type`（继承）
     pub list_style_type: Option<Arc<str>>,
     /// `list-style-position`（继承）
@@ -500,8 +510,11 @@ impl Default for NodeProps {
             resize: ResizeVal::None,
             scroll_margin: BoxEdges::all(FixedPx::ZERO),
             scroll_padding: BoxEdges::all(LengthPercentageOrAuto::Auto),
-            scroll_snap_type: None,
-            scroll_snap_align: None,
+            scroll_snap_type: ScrollSnapTypeVal::NONE,
+            scroll_snap_align: ScrollSnapAlignVal::NONE,
+            scroll_snap_stop: ScrollSnapStopVal::Normal,
+            scrollbar_gutter: ScrollbarGutterVal::Auto,
+            scroll_behavior: ScrollBehaviorVal::Auto,
             list_style_type: None,
             list_style_position: ListStylePositionVal::Outside,
             content: None,

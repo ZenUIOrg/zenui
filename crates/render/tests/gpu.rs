@@ -9314,3 +9314,5 @@ mod s07_damage_closed_encode;
 mod s08_text_engine;
 #[path = "gpu_suites/s09_mask_and_backdrop_filter.rs"]
 mod s09_mask_and_backdrop_filter;
+#[path = "gpu_suites/scroll_extensions.rs"]
+mod scroll_extensions;

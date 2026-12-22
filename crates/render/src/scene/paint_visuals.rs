@@ -246,6 +246,8 @@ pub(crate) struct PaintVisuals {
     pub(crate) placeholder_visual: Option<super::pseudo::PlaceholderVisual>,
     /// `::selection` 伪元素在文本选区上的绘制覆写（背景色、前景色、文本阴影与装饰线）。
     pub(crate) selection_visual: Option<super::pseudo::SelectionVisual>,
+    /// CSS 滚动扩展计算值（`scroll-margin`/`scroll-padding`/`scroll-snap-*`/`scrollbar-color`/`scrollbar-gutter`/`overscroll-behavior`/`scroll-behavior`）。
+    pub(crate) scroll: Option<Box<super::scroll_snap::ScrollStyle>>,
 }
 
 impl Default for PaintVisuals {
@@ -284,6 +286,7 @@ impl Default for PaintVisuals {
             mask_layers: None,
             placeholder_visual: None,
             selection_visual: None,
+            scroll: None,
         }
     }
 }
@@ -327,6 +330,7 @@ impl PaintVisuals {
             && self.mask_layers.is_none()
             && self.placeholder_visual.is_none()
             && self.selection_visual.is_none()
+            && self.scroll.is_none()
     }
 }
 
@@ -792,6 +796,12 @@ pub(super) fn overlay_remaining_paint_visuals(
             .and_then(|e| e.mask.clone())
             .filter(|m| m.has_active_mask());
     }
+    vis.scroll = super::scroll_snap::ScrollStyle::overlay_from_cascade(
+        out,
+        legacy_winners,
+        vis.scroll.as_deref().copied(),
+    )
+    .map(Box::new);
 }
 
 /// 按显式边框/内边距与 `transform-box` 解析变换参考盒（供当前帧与 L2 目标布局共用）。

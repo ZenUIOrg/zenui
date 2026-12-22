@@ -109,6 +109,9 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-mask-linear-stops:black_0%,transparent_100%]",
         "[--tw-mask-radial-stops:black_0%,transparent_100%]",
         "[--tw-mask-conic-stops:black_0deg,transparent_180deg]",
+        "[--tw-scroll-snap-strictness:mandatory]",
+        "[--tw-scrollbar-thumb:red]",
+        "[--tw-scrollbar-track:transparent]",
         "[--tw-ease:steps(4,end)]",
     ] {
         assert!(
@@ -118,7 +121,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
     {
-        let (slot_cls, expected_step) = ("[--tw-scroll-snap-strictness:mandatory]", "S06");
+        let (slot_cls, expected_step) = ("[--tw-contain-size:size]", "S07");
         let err = ds
             .compile_checked(slot_cls, CapabilityMatrix::CURRENT)
             .unwrap_err();
@@ -136,6 +139,9 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-mask-linear-stops:bogus]",
         "[--tw-mask-radial-stops:bogus]",
         "[--tw-mask-conic-stops:bogus]",
+        "[--tw-scroll-snap-strictness:bogus]",
+        "[--tw-scroll-snap-strictness:var(--x,bogus)]",
+        "[--tw-scrollbar-thumb:bogus]",
     ] {
         assert!(matches!(
             ds.compile_checked(invalid_slot, CapabilityMatrix::CURRENT)

@@ -68,5 +68,6 @@ mod nested_scroll;
 mod node_context_menu;
 mod pointer;
 mod preferences;
+mod scroll_extensions;
 mod soak;
 mod support;

@@ -88,6 +88,7 @@ mod resolve_reset;
 mod resolve_slot;
 mod resolve_theme;
 mod resolve_var;
+mod scroll_types;
 pub mod sheet;
 mod sheet_descendant;
 mod sheet_intern;
@@ -120,11 +121,13 @@ pub use computed::{
     LinearGradientDirection, ListStylePositionVal, MaskBoxVal, MaskClipVal, MaskCompositeVal,
     MaskLayers, MaskModeVal, NodeProps, ObjectFitVal, ObjectPositionVal, OverflowVal,
     OverflowWrapVal, OverscrollVal, PaintStyle, PointerEventsVal, PositionVal, RadialExtent,
-    RadialShape, RadialSize, RegisteredProps, ResizeVal, ScrollbarWidthVal, SpacingVal, TabSizeVal,
-    TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal,
-    TextShadowLayer, TextStyle, TextTransformVal, TextWrapModeVal, TextWrapStyleVal, Transform2dOp,
-    TransformBoxVal, TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal,
-    WebkitBoxOrientVal, WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal, filter_ops_has_active,
+    RadialShape, RadialSize, RegisteredProps, ResizeVal, ScrollBehaviorVal, ScrollSnapAlignAxis,
+    ScrollSnapAlignVal, ScrollSnapAxis, ScrollSnapStopVal, ScrollSnapStrictness, ScrollSnapTypeVal,
+    ScrollbarGutterVal, ScrollbarWidthVal, SpacingVal, TabSizeVal, TextAlignVal,
+    TextDecorationLineFlags, TextDecorationStyleVal, TextOverflowVal, TextShadowLayer, TextStyle,
+    TextTransformVal, TextWrapModeVal, TextWrapStyleVal, Transform2dOp, TransformBoxVal,
+    TransitionEasing, TransitionPropertyMask, UserSelectVal, VisibilityVal, WebkitBoxOrientVal,
+    WhiteSpaceCollapseVal, WordBreakVal, ZIndexVal, filter_ops_has_active,
 };
 pub use deps::{MatchDepRecorder, RelationDeps};
 pub use facts::{
@@ -1475,6 +1478,8 @@ mod s04_capability_tests;
 mod s05_capability_tests;
 #[cfg(test)]
 mod s09_capability_tests;
+#[cfg(test)]
+mod scroll_capability_tests;
 #[cfg(test)]
 mod sheet_descendant_tests;
 #[cfg(test)]

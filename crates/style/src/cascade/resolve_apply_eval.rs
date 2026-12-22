@@ -1126,26 +1126,6 @@ pub(crate) fn eval_content_value(
     }
 }
 
-pub(crate) fn eval_scroll_snap_type(value: &CssValue) -> String {
-    let items = match value {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let mut parts = Vec::new();
-    for item in items {
-        let s = serialize_css_value_raw(item).to_ascii_lowercase();
-        // `proximity` 是 scroll-snap-type 的默认严格度，浏览器序列化省略它。
-        if s == "proximity" && !parts.is_empty() {
-            continue;
-        }
-        parts.push(s);
-    }
-    parts.join(" ")
-}
-
 fn format_counter_fn(name: &str, args: &[CssValue]) -> String {
     let fn_lower = name.to_ascii_lowercase();
     let style_idx = if fn_lower == "counters" { 2 } else { 1 };
