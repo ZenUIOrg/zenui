@@ -891,7 +891,7 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         );
     }
 
-    // 3. `--tw-*` 内部槽校验：单轴 2D 变换拒绝非法值/3D/延后单位，延后步骤配套工具返回明确 Deferred。
+    // 3. `--tw-*` 内部槽校验：单轴 2D 变换拒绝非法值/3D/不支持单位。
     for bad_tw_axis in [
         "translate-x-[red]",
         "translate-y-[10cqw]",

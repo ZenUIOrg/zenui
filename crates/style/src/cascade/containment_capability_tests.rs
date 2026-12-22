@@ -377,10 +377,34 @@ fn will_change_and_contain_are_non_animatable_in_keyframes() {
     let sheet = CompiledSheet::parse_css(
         r#"
             @keyframes k {
-                from { opacity: 0.2; will-change: opacity; contain: strict; }
-                to { opacity: 0.8; will-change: transform; contain: layout; }
+                from {
+                    animation-timing-function: linear;
+                    opacity: 0.2;
+                    will-change: opacity;
+                    contain: strict;
+                    all: initial;
+                }
+                50% {
+                    opacity: 0.5;
+                    all: var(--r, unset);
+                }
+                to {
+                    opacity: 0.8;
+                    will-change: transform;
+                    contain: layout;
+                    all: unset;
+                }
             }
-            .box { opacity: 1; contain: paint; will-change: scroll-position; }
+            .box {
+                --r: initial;
+                display: flex;
+                cursor: pointer;
+                padding: 12px;
+                color: rgb(180, 20, 30);
+                opacity: 1;
+                contain: paint;
+                will-change: scroll-position;
+            }
         "#,
         CapabilityMatrix::CURRENT,
     )
@@ -398,18 +422,34 @@ fn will_change_and_contain_are_non_animatable_in_keyframes() {
             .animated_standard
             .contains(StandardProperty::Opacity)
     );
-    assert!(
-        !timeline
-            .animated_standard
-            .contains(StandardProperty::WillChange)
+    for forbidden in [
+        StandardProperty::WillChange,
+        StandardProperty::Contain,
+        StandardProperty::All,
+        StandardProperty::Display,
+        StandardProperty::Cursor,
+        StandardProperty::PaddingTop,
+        StandardProperty::Color,
+        StandardProperty::FontSize,
+    ] {
+        assert!(
+            !timeline.animated_standard.contains(forbidden),
+            "keyframe must not animate {forbidden:?} via all/will-change/contain"
+        );
+    }
+    assert_eq!(timeline.stops.len(), 3);
+    assert_eq!(
+        timeline.stops[0].timing_override,
+        Some(super::motion_ir::EasingFunction::LINEAR),
+        "all: initial inside @keyframes must not overwrite animation-timing-function"
     );
-    assert!(
-        !timeline
-            .animated_standard
-            .contains(StandardProperty::Contain)
-    );
-    assert!(!timeline.stops.is_empty());
     for stop in &timeline.stops {
+        assert_eq!(stop.style.layout.display, DisplayVal::Flex);
+        assert_eq!(stop.style.props.cursor, CursorVal::Pointer);
+        assert_eq!(
+            stop.style.layout.padding.top,
+            LengthPercentage::Px(FixedPx::from_px_i32(12))
+        );
         assert_eq!(stop.style.props.contain, ContainFlags::PAINT);
         assert_eq!(
             stop.style

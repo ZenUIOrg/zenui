@@ -194,8 +194,9 @@ fn gpu_will_change_backdrop_root_vs_contain_paint_and_layout_passthrough_and_rou
                 <view style="position: absolute; left: 190px; top: 10px; width: 50px; height: 50px; background: transparent; contain: layout">
                     <view style="width: 50px; height: 50px; background: transparent; backdrop-filter: invert(100%)" />
                 </view>
-                // Box E (x=250..300): `contain: paint; border-radius: 16px` 裁剪绿色溢出子项（圆角角部与盒外均见红底）。
-                <view style="position: absolute; left: 250px; top: 10px; width: 50px; height: 50px; background: transparent; contain: paint; border-radius: 16px">
+                // Box E (x=250..300): `contain: paint; border: 6px solid blue; border-radius: 16px`
+                // 按内边距盒 + 内圆角（10px）裁剪绿色溢出子项：内边距区见绿、6px 边框环见蓝（不被子项覆盖）、外圆角与盒外见红。
+                <view style="position: absolute; left: 250px; top: 10px; width: 50px; height: 50px; background: transparent; contain: paint; border: 6px solid #0000ff; border-radius: 16px">
                     <view style="width: 80px; height: 80px; background: #00ff00" />
                 </view>
             </view>
@@ -249,17 +250,22 @@ fn gpu_will_change_backdrop_root_vs_contain_paint_and_layout_passthrough_and_rou
         "contain: layout must NOT create Backdrop Root (backdrop-filter sees red -> cyan), got {pd:?}"
     );
 
-    // E：`contain: paint` + 圆角裁剪绿色溢出子项。
+    // E：`contain: paint` + 非零边框圆角按内边距盒与内圆角裁剪绿色溢出子项。
     let pe_in = px.rgba(275, 35);
+    let pe_border = px.rgba(253, 35);
     let pe_corner = px.rgba(251, 11);
     let pe_out = px.rgba(310, 35);
     assert!(
         pe_in[0] < 15 && pe_in[1] > 240 && pe_in[2] < 15,
-        "inside contain: paint box must be green, got {pe_in:?}"
+        "inside contain: paint padding box must be green, got {pe_in:?}"
+    );
+    assert!(
+        pe_border[0] < 15 && pe_border[1] < 15 && pe_border[2] > 240,
+        "border ring outside contain: paint padding box must stay blue (not painted over by green child), got {pe_border:?}"
     );
     assert!(
         pe_corner[0] > 240 && pe_corner[1] < 15 && pe_corner[2] < 15,
-        "rounded corner outside contain: paint inner radius must stay red, got {pe_corner:?}"
+        "rounded corner outside contain: paint outer radius must stay red, got {pe_corner:?}"
     );
     assert!(
         pe_out[0] > 240 && pe_out[1] < 15 && pe_out[2] < 15,
@@ -281,7 +287,7 @@ fn gpu_will_change_opacity_tier1b_persistent_target_matches_full_render_pixel_fo
                 <view
                     aria:label="card"
                     class="opacity-100 hover:opacity-50"
-                    style="position: absolute; left: 20px; top: 20px; width: 80px; height: 60px; background: #ff4020; will-change: opacity"
+                    style="position: absolute; left: 20px; top: 20px; width: 80px; height: 60px; background: #ff4020; will-change: opacity; clip-path: inset(4px round 6px)"
                 />
                 <view style="position: absolute; left: 120px; top: 20px; width: 60px; height: 60px; background: #30c050" />
             </view>

@@ -1120,7 +1120,8 @@ impl EffectTree {
         }
     }
 
-    /// 增量更新既有效果节点的组不透明度（仅用于 Tier 1B 在 `(0, 1)` 开区间内连续更新）。
+    /// 增量更新既有效果节点的组不透明度（用于 Tier 1B 在 `(0, 1)` 开区间或预分配 Backdrop Root
+    /// `will-change` 节点在 `(0, 1]` 区间内连续更新）。
     pub(crate) fn set_opacity(&mut self, id: EffectId, opacity: f32) {
         self.nodes[id.0 as usize].opacity = opacity.clamp(0.0, 1.0);
     }

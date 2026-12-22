@@ -570,7 +570,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S04 rejection for {}: {err}", decl.property));
     }
 
-    // S06 动效属性与延后步骤项（scroll/S07–S09）边界。
+    // S06 动效属性在 CURRENT 边界下全部放行。
     let s06_ok_decls = parse_inline_style(
         "animation: spin 1s linear infinite; animation-duration: 1s; \
          transition-property: width; transition: width 1s; transition: opacity 150ms 50ms; \

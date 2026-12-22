@@ -701,3 +701,118 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
         "contain: size on <image> with aspect-ratio: auto 2/1 must ignore natural 100/80 ratio: {ratio:?}"
     );
 }
+
+#[test]
+fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_contain_size() {
+    #[component]
+    fn RegressionScene() -> MountResult<MountPlan> {
+        css! {
+            @keyframes slide-in {
+                0% { transform: none; }
+                100% { transform: translateX(40px); }
+            }
+            .anim-outer {
+                position: relative;
+                width: 300px;
+                height: 80px;
+                padding-left: 60px;
+            }
+            .anim-mid {
+                width: 120px;
+                height: 60px;
+                transform: translateX(40px);
+                animation: slide-in 200ms linear;
+            }
+        }
+        view! {
+            <view style="width: 400px; height: 600px">
+                // 1. 静态 Grid + `contain: layout` 成为 OOF 包含块，网格区域静态定位生效（auto inset 落于 (100, 100)）。
+                <view aria:label="grid-layout" style="display: grid; width: 200px; height: 200px; grid-template-columns: 100px 100px; grid-template-rows: 100px 100px; contain: layout">
+                    <view aria:label="grid-layout-abs" style="position: absolute; grid-column: 2; grid-row: 2; justify-self: start; align-self: start; width: 20px; height: 20px" />
+                </view>
+                // 2. 静态 Grid + `will-change: position` 仅捕获 `absolute` 并按网格区域定位，`fixed` 逃逸至视口。
+                <view aria:label="grid-wc-pos" style="display: grid; width: 200px; height: 200px; grid-template-columns: 100px 100px; grid-template-rows: 100px 100px; will-change: position">
+                    <view aria:label="grid-wc-abs" style="position: absolute; grid-column: 2; grid-row: 2; justify-self: start; align-self: start; width: 20px; height: 20px" />
+                    <view aria:label="grid-wc-fixed" style="position: fixed; left: 5px; top: 7px; width: 20px; height: 20px" />
+                </view>
+                // 3. 目标态 `transform: translateX(40px)` 但在 `t = 0ms` 关键帧求值为 `transform: none` 时，
+                //    `establishes_abs_cb` 必须同步清空，不得错误截留 `position: absolute` 后代。
+                <view aria:label="anim-outer" class="anim-outer">
+                    <view aria:label="anim-mid" class="anim-mid">
+                        <view aria:label="anim-abs" style="position: absolute; left: 0px; top: 0px; width: 20px; height: 20px" />
+                    </view>
+                </view>
+                // 4. `contain: size` 抑制基线对齐，而纯 `contain: inline-size` 保留基线对齐。
+                <view style="display: flex; align-items: baseline; width: 300px; height: 90px">
+                    <view style="width: 30px; height: 60px; padding-top: 30px"><text>"R"</text></view>
+                    <view aria:label="base-size" style="width: 40px; height: 50px; contain: size"><text>"S"</text></view>
+                    <view aria:label="base-inline" style="width: 40px; height: 50px; contain: inline-size"><text>"I"</text></view>
+                    <view aria:label="base-plain" style="width: 40px; height: 50px"><text>"P"</text></view>
+                </view>
+                // 5. 多行 `<text-input>` 在 `contain: size` 下抑制默认 `rows` 内容高度。
+                <view style="display: flex; align-items: flex-start">
+                    <text-input aria:label="ta-plain" multiline={true} rows={4} style="width: 120px" />
+                    <text-input aria:label="ta-size" multiline={true} rows={4} style="width: 120px; contain: size" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <RegressionScene /> }).expect("mount");
+    let snap = app.presentation().expect("snapshot");
+    let mut cache = SceneCache::new();
+    let scene = Scene::build_cached(
+        &snap,
+        Viewport::new(400.0, 600.0, 1.0).expect("vp"),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
+
+    let gl = scene.node(id_of(&snap, "grid-layout")).unwrap().rect();
+    let gla = scene.node(id_of(&snap, "grid-layout-abs")).unwrap().rect();
+    assert!(
+        (gla.x - (gl.x + 100.0)).abs() < 0.5 && (gla.y - (gl.y + 100.0)).abs() < 0.5,
+        "static grid + contain: layout must place auto-inset abs child in grid cell (2,2): grid={gl:?}, abs={gla:?}"
+    );
+
+    let gwp = scene.node(id_of(&snap, "grid-wc-pos")).unwrap().rect();
+    let gwa = scene.node(id_of(&snap, "grid-wc-abs")).unwrap().rect();
+    let gwf = scene.node(id_of(&snap, "grid-wc-fixed")).unwrap().rect();
+    assert!(
+        (gwa.x - (gwp.x + 100.0)).abs() < 0.5 && (gwa.y - (gwp.y + 100.0)).abs() < 0.5,
+        "static grid + will-change: position must place abs child in grid cell (2,2): grid={gwp:?}, abs={gwa:?}"
+    );
+    assert!(
+        (gwf.x - 5.0).abs() < 0.5 && (gwf.y - 7.0).abs() < 0.5,
+        "static grid + will-change: position must let fixed child escape to viewport: fixed={gwf:?}"
+    );
+
+    let ao = scene.node(id_of(&snap, "anim-outer")).unwrap().rect();
+    let aa = scene.node(id_of(&snap, "anim-abs")).unwrap().rect();
+    assert!(
+        (aa.x - ao.x).abs() < 0.5 && (aa.y - ao.y).abs() < 0.5,
+        "animated transform: none must release absolute child to outer relative CB: outer={ao:?}, abs={aa:?}"
+    );
+
+    let y_size = scene.node(id_of(&snap, "base-size")).unwrap().rect().y;
+    let y_inline = scene.node(id_of(&snap, "base-inline")).unwrap().rect().y;
+    let y_plain = scene.node(id_of(&snap, "base-plain")).unwrap().rect().y;
+    assert!(
+        (y_inline - y_plain).abs() < 0.5,
+        "bare contain: inline-size must preserve baseline alignment: inline={y_inline}, plain={y_plain}"
+    );
+    assert!(
+        (y_size - y_plain).abs() > 5.0,
+        "contain: size must suppress baseline alignment: size={y_size}, plain={y_plain}"
+    );
+
+    let ta_plain = scene.node(id_of(&snap, "ta-plain")).unwrap().rect();
+    let ta_size = scene.node(id_of(&snap, "ta-size")).unwrap().rect();
+    assert!(
+        ta_plain.height > ta_size.height + 20.0,
+        "contain: size on multiline <text-input> must suppress rows default height: plain={ta_plain:?}, size={ta_size:?}"
+    );
+}

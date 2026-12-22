@@ -77,7 +77,7 @@ struct PendingNodeUpdate {
     cascade_transform: Option<CascadeTransform>,
     paint_visuals: Option<Arc<PaintVisuals>>,
     text_ctx: Option<TextContext>,
-    establishes_fixed_cb: bool,
+    layout_roles: (bool, bool, zenui_style::cascade::ContainFlags),
     layout_differs_from_target: bool,
 }
 
@@ -543,9 +543,9 @@ fn run_motion_pass_core(
                     new_resolved.has_declared_backdrop_filter = true;
                 }
             }
-            let establishes_fixed_cb = new_resolved.establishes_fixed_cb();
+            let layout_roles = new_resolved.layout_containment_key();
             let layout_differs =
-                base_layout_diff || establishes_fixed_cb != target_resolved.establishes_fixed_cb();
+                base_layout_diff || layout_roles != target_resolved.layout_containment_key();
             if layout_differs {
                 layout_animated_nodes.insert(tnode);
             }
@@ -570,7 +570,7 @@ fn run_motion_pass_core(
                     cascade_transform: new_tr,
                     paint_visuals: new_pv,
                     text_ctx: new_text_ctx,
-                    establishes_fixed_cb,
+                    layout_roles,
                     layout_differs_from_target: layout_differs,
                 });
             }
@@ -717,8 +717,9 @@ fn run_motion_pass_core(
                             p_res.has_declared_backdrop_filter = true;
                         }
                     }
+                    let p_layout_roles = p_res.layout_containment_key();
                     let p_layout_diff = p_base_layout_diff
-                        || p_res.establishes_fixed_cb() != p_target_res.establishes_fixed_cb();
+                        || p_layout_roles != p_target_res.layout_containment_key();
                     if p_layout_diff {
                         layout_animated_nodes.insert(pnode);
                     }
@@ -745,7 +746,7 @@ fn run_motion_pass_core(
                             cascade_transform: p_tr,
                             paint_visuals: p_pv,
                             text_ctx: None,
-                            establishes_fixed_cb: p_res.establishes_fixed_cb(),
+                            layout_roles: p_layout_roles,
                             layout_differs_from_target: p_layout_diff,
                         });
                     }
@@ -793,7 +794,7 @@ fn run_motion_pass_core(
                     cascade_transform: new_tr,
                     paint_visuals: target_pv,
                     text_ctx: target_text,
-                    establishes_fixed_cb: new_resolved.establishes_fixed_cb(),
+                    layout_roles: new_resolved.layout_containment_key(),
                     layout_differs_from_target: false,
                 });
             }
@@ -859,14 +860,16 @@ fn run_motion_pass_core(
                         invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
                         restored_for_target.insert(tnode);
                     }
-                    if let Some(tr) = meta.target_resolved
-                        && layout
+                    if let Some(tr) = meta.target_resolved {
+                        let (fixed_cb, abs_cb, contain) = tr.layout_containment_key();
+                        if layout
                             .tree
-                            .set_establishes_fixed_cb(tnode, tr.establishes_fixed_cb())
+                            .set_layout_roles(tnode, fixed_cb, abs_cb, contain)
                             .map_err(layout_error)?
-                    {
-                        invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
-                        restored_for_target.insert(tnode);
+                        {
+                            invalidate(&layout.tree, layout.root, tnode, &mut target_inv);
+                            restored_for_target.insert(tnode);
+                        }
                     }
                 }
                 if !target_inv.is_empty() {
@@ -935,9 +938,10 @@ fn run_motion_pass_core(
             invalidate(&layout.tree, layout.root, upd.tnode, &mut invalidated);
             meta.text = Some(ctx);
         }
+        let (fixed_cb, abs_cb, contain) = upd.layout_roles;
         if layout
             .tree
-            .set_establishes_fixed_cb(upd.tnode, upd.establishes_fixed_cb)
+            .set_layout_roles(upd.tnode, fixed_cb, abs_cb, contain)
             .map_err(layout_error)?
         {
             invalidate(&layout.tree, layout.root, upd.tnode, &mut invalidated);
@@ -988,13 +992,15 @@ fn run_motion_pass_core(
         {
             invalidate(&layout.tree, layout.root, parent, &mut invalidated);
         }
-        if let Some(cur_resolved) = meta.resolved
-            && layout
+        if let Some(cur_resolved) = meta.resolved {
+            let (fixed_cb, abs_cb, contain) = cur_resolved.layout_containment_key();
+            if layout
                 .tree
-                .set_establishes_fixed_cb(tnode, cur_resolved.establishes_fixed_cb())
+                .set_layout_roles(tnode, fixed_cb, abs_cb, contain)
                 .map_err(layout_error)?
-        {
-            invalidate(&layout.tree, layout.root, tnode, &mut invalidated);
+            {
+                invalidate(&layout.tree, layout.root, tnode, &mut invalidated);
+            }
         }
         if let Some(ref cur_text) = meta.text {
             let equal = layout

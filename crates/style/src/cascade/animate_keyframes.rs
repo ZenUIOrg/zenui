@@ -251,6 +251,16 @@ impl CompiledKeyframeTimeline {
             for decl in &decls {
                 match decl.property {
                     PropertyId::Standard(prop) => {
+                        // `all` 简写若先展开会污染全部物理长手与 `animation-timing-function`，
+                        // 须先于简写展开按不可动画属性跳过；`will-change` / `contain` 同理。
+                        if matches!(
+                            prop,
+                            StandardProperty::All
+                                | StandardProperty::WillChange
+                                | StandardProperty::Contain
+                        ) {
+                            continue;
+                        }
                         let raw_val = decl.value.to_css_value();
                         let expanded = expand_to_physical(
                             prop,

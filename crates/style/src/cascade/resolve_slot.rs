@@ -29,6 +29,10 @@ use super::value::{css_value_contains_attr, css_value_contains_var};
 use super::written::{PropertyTrace, SlotEvalOutcome};
 use super::{Importance, Origin};
 
+/// 单个元素求值期间的待代换简写展开缓存（避免 `all: var(--x)` 在每个物理槽位重复代换与展开）。
+pub(super) type PendingShorthandCache =
+    BTreeMap<(CascadeKey, StandardProperty, bool), Option<BTreeMap<StandardProperty, CssValue>>>;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_physical_slot(
     prop: StandardProperty,
@@ -43,6 +47,7 @@ pub(super) fn eval_physical_slot(
     env: &Environment,
     dir: CascadeDirection,
     cyclic_shorthand_keys: &BTreeSet<CascadeKey>,
+    pending_shorthand_cache: &mut PendingShorthandCache,
     exact_colors: &mut BTreeMap<StandardProperty, EvaluatedColor>,
     current_color_props: &mut BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
@@ -163,36 +168,48 @@ pub(super) fn eval_physical_slot(
                 if cyclic_shorthand_keys.contains(&cand.key) {
                     None
                 } else {
-                    let strict_missing = StrictMissing::from_env(env);
-                    let substituted = if prop == StandardProperty::FontSize {
-                        substitute_resolved_vars_for_font_size(
-                            raw_text,
-                            custom,
-                            facts,
-                            strict_missing,
-                            0,
-                        )?
-                    } else {
-                        substitute_resolved_vars_checked(
-                            raw_text,
-                            custom,
-                            facts,
-                            strict_missing,
-                            0,
-                        )?
-                    };
-                    match substituted {
-                        Some(sub)
-                            if sub.tainted_spans.is_empty()
-                                || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
-                        {
-                            expand_shorthand_after_var(*shorthand, &sub.text, dir, env.capability)
-                                .and_then(|pairs| {
-                                    pairs.into_iter().find(|(p, _)| *p == prop).map(|(_, v)| v)
-                                })
+                    let is_font_size = prop == StandardProperty::FontSize;
+                    let cache_key = (cand.key, *shorthand, is_font_size);
+                    let entry_ref = match pending_shorthand_cache.entry(cache_key) {
+                        std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(vac) => {
+                            let strict_missing = StrictMissing::from_env(env);
+                            let substituted = if is_font_size {
+                                substitute_resolved_vars_for_font_size(
+                                    raw_text,
+                                    custom,
+                                    facts,
+                                    strict_missing,
+                                    0,
+                                )?
+                            } else {
+                                substitute_resolved_vars_checked(
+                                    raw_text,
+                                    custom,
+                                    facts,
+                                    strict_missing,
+                                    0,
+                                )?
+                            };
+                            let entry = match substituted {
+                                Some(sub)
+                                    if sub.tainted_spans.is_empty()
+                                        || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
+                                {
+                                    expand_shorthand_after_var(
+                                        *shorthand,
+                                        &sub.text,
+                                        dir,
+                                        env.capability,
+                                    )
+                                    .map(|pairs| pairs.into_iter().collect::<BTreeMap<_, _>>())
+                                }
+                                _ => None,
+                            };
+                            vac.insert(entry)
                         }
-                        _ => None,
-                    }
+                    };
+                    entry_ref.as_ref().and_then(|map| map.get(&prop).cloned())
                 }
             }
         };

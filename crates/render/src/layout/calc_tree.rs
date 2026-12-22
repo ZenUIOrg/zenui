@@ -12,7 +12,7 @@ use std::ptr;
 use taffy::compute::BlockContext;
 use taffy::geometry::Size;
 use taffy::prelude::{AvailableSpace, Display, Layout, NodeId, Style};
-use taffy::style::{ContainingBlockClaims, Direction as TaffyDirection};
+use taffy::style::{ContainingBlockClaims, CoreStyle, Direction as TaffyDirection};
 use taffy::tree::traits::CacheTree;
 use taffy::tree::{
     Cache, ClearState, DetailedLayoutInfo, LayoutBlockContainer, LayoutContainingBlock,
@@ -26,6 +26,10 @@ use taffy::{
     round_layout,
 };
 use zenui_style::cascade::{ContainFlags, FixedPercent, FixedPx, MathLengthId};
+
+#[path = "calc_tree_style.rs"]
+mod calc_tree_style;
+use self::calc_tree_style::NodeStyleRef;
 
 /// 树内驻留的一条百分比混合数学表达式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -917,6 +921,21 @@ where
             .expect("layout pass only visits live nodes")
     }
 
+    fn node_style_ref(&self, node_id: NodeId) -> NodeStyleRef<'_> {
+        if self.in_fixed_icb_pass && Some(node_id) == self.root_id {
+            return NodeStyleRef::plain(&self.fixed_icb_style);
+        }
+        let idx = self.slot_idx(node_id);
+        let slot = &self.tree.slots[idx];
+        let claims = ContainingBlockClaims {
+            absolute: slot.style.position.is_positioned()
+                || slot.establishes_fixed_cb
+                || slot.establishes_abs_cb,
+            fixed: slot.establishes_fixed_cb,
+        };
+        NodeStyleRef::new(&slot.style, claims)
+    }
+
     fn compute_child_layout_inner(
         &mut self,
         node_id: NodeId,
@@ -1075,9 +1094,11 @@ where
             }
             if inputs.run_mode == RunMode::PerformLayout {
                 let slot_idx = view.slot_idx(node_id);
-                let establishes_fixed_cb = view.tree.slots[slot_idx].establishes_fixed_cb;
-                let establishes_abs_cb = view.tree.slots[slot_idx].establishes_abs_cb;
-                if establishes_fixed_cb || establishes_abs_cb {
+                let claims = view.node_style_ref(node_id).is_containing_block();
+                let custom_cb = claims.fixed
+                    || (claims.absolute
+                        && !view.tree.slots[slot_idx].style.position.is_positioned());
+                if custom_cb {
                     if let Some(area) = output.oof_positioning_area {
                         view.clear_hoisted_children(node_id);
                         if !output.oof_candidates.is_empty() {
@@ -1085,10 +1106,6 @@ where
                             // `absolute` 与 `fixed`；纯 `will-change: position` 仅认领 `absolute`
                             // 并放行 `fixed` 继续冒泡至外层包含块或视口 ICB。
                             let direction = view.tree.slots[view.slot_idx(node_id)].style.direction;
-                            let claims = ContainingBlockClaims {
-                                absolute: true,
-                                fixed: establishes_fixed_cb,
-                            };
                             let mut candidates = output.oof_candidates.take();
                             while !candidates.is_empty() {
                                 let result = compute_oof_layout_for_area(
@@ -1218,6 +1235,7 @@ where
     }
 
     fn get_child_id(&self, parent_node_id: NodeId, child_index: usize) -> NodeId {
+        debug_assert_ne!(self.hide_children_of, Some(parent_node_id));
         let idx = self.slot_idx(parent_node_id);
         let slot = &self.tree.slots[idx];
         slot.ordered_children.as_deref().unwrap_or(&slot.children)[child_index]
@@ -1236,18 +1254,14 @@ where
         FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
 {
     type CoreContainerStyle<'a>
-        = &'a Style
+        = NodeStyleRef<'a>
     where
         Self: 'a;
 
     type CustomIdent = String;
 
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
-        if self.in_fixed_icb_pass && Some(node_id) == self.root_id {
-            return &self.fixed_icb_style;
-        }
-        let idx = self.slot_idx(node_id);
-        &self.tree.slots[idx].style
+        self.node_style_ref(node_id)
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -1325,7 +1339,7 @@ where
         FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
 {
     type BlockContainerStyle<'a>
-        = &'a Style
+        = NodeStyleRef<'a>
     where
         Self: 'a;
     type BlockItemStyle<'a>
@@ -1334,11 +1348,12 @@ where
         Self: 'a;
 
     fn get_block_container_style(&self, node_id: NodeId) -> Self::BlockContainerStyle<'_> {
-        self.get_core_container_style(node_id)
+        self.node_style_ref(node_id)
     }
 
     fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_> {
-        self.get_core_container_style(child_node_id)
+        let idx = self.slot_idx(child_node_id);
+        &self.tree.slots[idx].style
     }
 
     fn compute_block_child_layout(
@@ -1357,7 +1372,7 @@ where
         FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
 {
     type FlexboxContainerStyle<'a>
-        = &'a Style
+        = NodeStyleRef<'a>
     where
         Self: 'a;
     type FlexboxItemStyle<'a>
@@ -1366,8 +1381,7 @@ where
         Self: 'a;
 
     fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
-        let idx = self.slot_idx(node_id);
-        &self.tree.slots[idx].style
+        self.node_style_ref(node_id)
     }
 
     fn get_flexbox_child_style(&self, child_node_id: NodeId) -> Self::FlexboxItemStyle<'_> {
@@ -1382,7 +1396,7 @@ where
         FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
 {
     type GridContainerStyle<'a>
-        = &'a Style
+        = NodeStyleRef<'a>
     where
         Self: 'a;
     type GridItemStyle<'a>
@@ -1391,8 +1405,7 @@ where
         Self: 'a;
 
     fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
-        let idx = self.slot_idx(node_id);
-        &self.tree.slots[idx].style
+        self.node_style_ref(node_id)
     }
 
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {

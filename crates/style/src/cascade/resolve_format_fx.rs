@@ -1,4 +1,4 @@
-//! `clip-path`、`animation-timeline`、`animation-range-*`、`transform`、`contain`、`vertical-align`
+//! `clip-path`、`animation-timeline`、`animation-range-*`、`transform`、`vertical-align`
 //! 与纯关键字长手属性的规范 CSS 计算值序列化。
 //!
 //! 统一按浏览器计算值规则将 CSS 关键字规范为小写、将长度槽位中的无单位 `0` 规范为 `0px`、

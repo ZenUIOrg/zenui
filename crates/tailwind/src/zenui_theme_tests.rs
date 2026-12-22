@@ -577,7 +577,7 @@ fn explicit_keyframes_in_same_sheet_beat_builtin_and_check_rejects_unsupported_k
     };
     assert!(
         bad_build.push_keyframes(bad_kf).is_err(),
-        "LowerSink::Build must reject unsupported `will-change` inside @keyframes under CURRENT"
+        "LowerSink::Build must reject unsupported `perspective` inside @keyframes under CURRENT"
     );
 }
 
