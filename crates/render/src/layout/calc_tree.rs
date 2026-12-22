@@ -29,7 +29,7 @@ use zenui_style::cascade::{ContainFlags, FixedPercent, FixedPx, MathLengthId};
 
 #[path = "calc_tree_style.rs"]
 mod calc_tree_style;
-use self::calc_tree_style::NodeStyleRef;
+use self::calc_tree_style::{NodeStyleRef, normalize_replaced_leaf_input};
 
 /// 树内驻留的一条百分比混合数学表达式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -959,6 +959,11 @@ where
                 view.tree.detach_hoisted_idx(idx);
                 return compute_hidden_layout(view, node_id);
             }
+            let inputs = if !has_children {
+                normalize_replaced_leaf_input(inputs, &view.tree.slots[idx].style, &view.tree.calcs)
+            } else {
+                inputs
+            };
             let compute_as_empty = |view: &mut Self, axis: RequestedAxis| -> LayoutOutput {
                 let empty_inputs = LayoutInput {
                     run_mode: RunMode::ComputeSize,

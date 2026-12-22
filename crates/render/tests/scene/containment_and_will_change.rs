@@ -668,6 +668,17 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
                     <image aria:label="grid-img-size" name="sample" style="contain: size" />
                     <image aria:label="grid-img-inline" name="sample" style="contain: inline-size" />
                 </view>
+                <view style="width: 60px">
+                    <image aria:label="blk-img-ratio-contain" name="sample" style="contain: size; width: 120px; aspect-ratio: auto 2 / 1" />
+                    <image aria:label="blk-img-ratio-plain" name="sample" style="width: 120px; height: auto; aspect-ratio: 2 / 1" />
+                </view>
+                <view style="width: 300px; height: 200px">
+                    <image aria:label="blk-img-maxh-none" name="sample" style="width: 160px; height: auto; aspect-ratio: 16 / 9; max-width: none; max-height: 32px" />
+                    <image aria:label="blk-img-maxh-preflight" name="sample" style="width: 160px; height: auto; aspect-ratio: 16 / 9; max-height: 32px" />
+                    <image aria:label="blk-img-w-stretch" name="sample" style="width: stretch" />
+                    <image aria:label="blk-img-h-stretch" name="sample" style="height: stretch" />
+                    <image aria:label="blk-img-stretch-ratio" name="sample" style="contain: size; width: stretch; aspect-ratio: 2 / 1" />
+                </view>
             </view>
         }
     })
@@ -742,6 +753,68 @@ fn will_change_position_traps_absolute_only_and_contain_size_suppresses_image_in
         grid_inlined.width.abs() < 0.5 && (grid_inlined.height - 80.0).abs() < 0.5,
         "grid contain: inline-size <image> under normal alignment must collapse to 0x80: {grid_inlined:?}"
     );
+
+    let blk_ratio_contain = scene
+        .node(id_of(&snap, "blk-img-ratio-contain"))
+        .unwrap()
+        .rect();
+    let blk_ratio_plain = scene
+        .node(id_of(&snap, "blk-img-ratio-plain"))
+        .unwrap()
+        .rect();
+    assert!(
+        (blk_ratio_contain.width - 60.0).abs() < 0.5
+            && (blk_ratio_contain.height - 30.0).abs() < 0.5,
+        "block-flow contain: size <image> with preflight max-width:100% + aspect-ratio 2/1 must clamp to 60x30: {blk_ratio_contain:?}"
+    );
+    assert!(
+        (blk_ratio_plain.width - 60.0).abs() < 0.5 && (blk_ratio_plain.height - 30.0).abs() < 0.5,
+        "block-flow plain <image> with preflight max-width:100% + aspect-ratio 2/1 must clamp to 60x30: {blk_ratio_plain:?}"
+    );
+
+    let blk_maxh_none = scene
+        .node(id_of(&snap, "blk-img-maxh-none"))
+        .unwrap()
+        .rect();
+    let blk_maxh_preflight = scene
+        .node(id_of(&snap, "blk-img-maxh-preflight"))
+        .unwrap()
+        .rect();
+    assert!(
+        (blk_maxh_none.width - 57.0).abs() <= 1.0 && (blk_maxh_none.height - 32.0).abs() < 0.5,
+        "block-flow <image> with max-width:none + max-height:32px + aspect-ratio 16/9 must clamp to ~57x32: {blk_maxh_none:?}"
+    );
+    assert!(
+        (blk_maxh_preflight.width - 57.0).abs() <= 1.0
+            && (blk_maxh_preflight.height - 32.0).abs() < 0.5,
+        "block-flow <image> with preflight max-width:100% + max-height:32px + aspect-ratio 16/9 must clamp to ~57x32: {blk_maxh_preflight:?}"
+    );
+
+    let blk_w_stretch = scene
+        .node(id_of(&snap, "blk-img-w-stretch"))
+        .unwrap()
+        .rect();
+    let blk_h_stretch = scene
+        .node(id_of(&snap, "blk-img-h-stretch"))
+        .unwrap()
+        .rect();
+    let blk_stretch_ratio = scene
+        .node(id_of(&snap, "blk-img-stretch-ratio"))
+        .unwrap()
+        .rect();
+    assert!(
+        (blk_w_stretch.width - 300.0).abs() < 0.5 && (blk_w_stretch.height - 80.0).abs() < 0.5,
+        "block-flow <image> with width: stretch must stretch width to 300x80: {blk_w_stretch:?}"
+    );
+    assert!(
+        (blk_h_stretch.width - 100.0).abs() < 0.5 && (blk_h_stretch.height - 200.0).abs() < 0.5,
+        "block-flow <image> with height: stretch must stretch height to 100x200: {blk_h_stretch:?}"
+    );
+    assert!(
+        (blk_stretch_ratio.width - 300.0).abs() < 0.5
+            && (blk_stretch_ratio.height - 150.0).abs() < 0.5,
+        "block-flow contain: size <image> with width: stretch + aspect-ratio 2/1 must resolve to 300x150: {blk_stretch_ratio:?}"
+    );
 }
 
 #[test]
@@ -810,7 +883,7 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
                         <view style="width: 100px; height: 240px" />
                     </view>
                     <view aria:label="layout-hidden-non-scroller" style="width: 100px; height: 80px; contain: layout; overflow: hidden">
-                        <view style="width: 240px; height: 240px" />
+                        <view aria:label="layout-hidden-child" style="width: 240px; height: 240px" />
                     </view>
                 </view>
             </view>
@@ -913,6 +986,19 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
     assert!(
         scene.scroll_container(Some(hidden_id)).is_none(),
         "contain: layout + overflow: hidden must clip without establishing a scroll container"
+    );
+    let hidden_box = scene.node(hidden_id).unwrap().rect();
+    let hidden_child_id = id_of(&snap, "layout-hidden-child");
+    let hidden_child_clipped = scene.node(hidden_child_id).unwrap().clipped_rect();
+    assert!(
+        (hidden_child_clipped.width - 100.0).abs() < 0.5
+            && (hidden_child_clipped.height - 80.0).abs() < 0.5,
+        "contain: layout + overflow: hidden must clip descendant to its 100x80 padding box: {hidden_child_clipped:?}"
+    );
+    assert_ne!(
+        scene.hit_test(Point::new(hidden_box.x + 10.0, hidden_box.bottom() + 20.0)),
+        Some(hidden_child_id),
+        "contain: layout + overflow: hidden must reject hit-testing outside its clipped box"
     );
     // `layout-ink-fixed` 被 `contain: layout` 捕获并定位到 host 下方 200px，同时其溢出不撑开 `layout-scroll-outer`。
     let host_r = scene.node(id_of(&snap, "layout-ink-host")).unwrap().rect();
