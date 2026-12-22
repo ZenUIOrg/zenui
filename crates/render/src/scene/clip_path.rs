@@ -215,6 +215,8 @@ fn resolve_reference_box(
     match gbox {
         ClipGeometryBox::BorderBox => (border_box, border_radii),
         ClipGeometryBox::PaddingBox => {
+            // CSS Overflow 3：滚动条槽位作为内边距区域的视觉延伸，几何参考盒 `padding-box` 保持在内边框边
+            // （仅滚动视口内容裁剪扣除 `scrollbar-gutter` 槽位宽度）。
             let x = border_box.x + border_widths[3];
             let y = border_box.y + border_widths[0];
             let w = (border_box.width - border_widths[3] - border_widths[1]).max(0.0);
@@ -733,10 +735,11 @@ pub(super) fn overflow_clip_shape(
     if !clip_x && !clip_y {
         return None;
     }
+    let (gl, gr) = super::scroll_snap::scrollbar_gutter_insets(resolved, paint_visuals);
     let b_top = layout.border.top;
-    let b_right = layout.border.right;
+    let b_right = layout.border.right + gr;
     let b_bottom = layout.border.bottom;
-    let b_left = layout.border.left;
+    let b_left = layout.border.left + gl;
     let pad_box = Rect::new(
         local_rect.x + b_left,
         local_rect.y + b_top,

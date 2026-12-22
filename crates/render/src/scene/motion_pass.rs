@@ -214,6 +214,7 @@ fn run_motion_pass_core(
             (
                 m.intrinsic,
                 m.target_style.clone(),
+                m.pre_gutter_box,
                 m.target_order,
                 m.target_resolved,
                 m.target_cascade_transform.clone(),
@@ -235,6 +236,7 @@ fn run_motion_pass_core(
         let (
             intrinsic_opt,
             target_style_opt,
+            target_pre_gutter,
             target_order,
             target_resolved_opt,
             target_tr,
@@ -445,6 +447,10 @@ fn run_motion_pass_core(
             } else {
                 let diff_written = compute_diff_written(&base_target, &anim_computed);
                 let mut st = target_style.clone();
+                // 还原应用 `scrollbar-gutter` 前的原始内边距与宽度，防止动效帧重复叠加或离散过渡残留槽宽。
+                if let Some(pg) = target_pre_gutter {
+                    pg.restore(&mut st);
+                }
                 let mut res = target_resolved;
                 let mut cur = target_cursor;
                 let has_intrinsic_border = matches!(
@@ -489,6 +495,12 @@ fn run_motion_pass_core(
                 st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
                 st.overflow.y = overflow_to_taffy(res.effective_overflow_y());
                 st.scrollbar_width = 0.0;
+                let _ = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
+                    &mut st,
+                    res,
+                    pv.as_deref(),
+                    layout.tree.calcs_mut(),
+                );
                 let new_text = (intrinsic_opt == Some(Intrinsic::TextInput)).then(|| {
                     let disp = display_text(el);
                     let ts = effective_input_text_style(disp.placeholder, res, pv.as_deref());
@@ -576,6 +588,7 @@ fn run_motion_pass_core(
                         Some((
                             pm.target_computed.clone()?,
                             pm.target_style.clone()?,
+                            pm.pre_gutter_box,
                             pm.target_order,
                             pm.target_resolved?,
                             pm.target_cascade_transform.clone(),
@@ -594,6 +607,7 @@ fn run_motion_pass_core(
                     let (
                         p_target_c,
                         p_target_st,
+                        p_target_pre_gutter,
                         p_target_ord,
                         p_target_res,
                         p_target_tr,
@@ -645,6 +659,9 @@ fn run_motion_pass_core(
                     } else {
                         let dw = compute_diff_written(&p_target_c, &p_out.animated);
                         let mut st = p_target_st.clone();
+                        if let Some(pg) = p_target_pre_gutter {
+                            pg.restore(&mut st);
+                        }
                         let mut res = p_target_res;
                         let mut cur = None;
                         let (tr, pv, ord) = overlay_animated_computed_style(
@@ -670,6 +687,12 @@ fn run_motion_pass_core(
                         st.overflow.x = overflow_to_taffy(res.effective_overflow_x());
                         st.overflow.y = overflow_to_taffy(res.effective_overflow_y());
                         st.scrollbar_width = 0.0;
+                        let _ = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
+                            &mut st,
+                            res,
+                            pv.as_deref(),
+                            layout.tree.calcs_mut(),
+                        );
                         let ld = st != p_target_st
                             || ord != p_target_ord
                             || res.text_style() != p_target_res.text_style();

@@ -109,6 +109,9 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-mask-linear-stops:black_0%,transparent_100%]",
         "[--tw-mask-radial-stops:black_0%,transparent_100%]",
         "[--tw-mask-conic-stops:black_0deg,transparent_180deg]",
+        "[--tw-scroll-snap-strictness:mandatory]",
+        "[--tw-scrollbar-thumb:red]",
+        "[--tw-scrollbar-track:transparent]",
         "[--tw-ease:steps(4,end)]",
     ] {
         assert!(
@@ -118,7 +121,7 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         );
     }
     {
-        let (slot_cls, expected_step) = ("[--tw-scroll-snap-strictness:mandatory]", "S06");
+        let (slot_cls, expected_step) = ("[--tw-contain-size:size]", "S07");
         let err = ds
             .compile_checked(slot_cls, CapabilityMatrix::CURRENT)
             .unwrap_err();
@@ -136,6 +139,9 @@ fn variant_identity_paren_hints_supports_comments_and_tw_slots() {
         "[--tw-mask-linear-stops:bogus]",
         "[--tw-mask-radial-stops:bogus]",
         "[--tw-mask-conic-stops:bogus]",
+        "[--tw-scroll-snap-strictness:bogus]",
+        "[--tw-scroll-snap-strictness:var(--x,bogus)]",
+        "[--tw-scrollbar-thumb:bogus]",
     ] {
         assert!(matches!(
             ds.compile_checked(invalid_slot, CapabilityMatrix::CURRENT)
@@ -1233,4 +1239,99 @@ fn saturated_variant_cache_replays_skipped_and_unknown_candidates_identically_to
         make_saturated(2).get_class_order(&mid_batch),
         DesignSystem::new().get_class_order(&mid_batch)
     );
+}
+
+#[test]
+fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
+    let mut ds = DesignSystem::new();
+    // Deep nested `var()` fallback chain (depth 30, where O(2^D) would hang at 2^30 calls):
+    // the slot gate expands fallbacks in a single linear O(N) pass without exponential blowup.
+    let deep_var = format!(
+        "[--tw-scrollbar-thumb:{}red{}]",
+        "var(--a,".repeat(30),
+        ")".repeat(30)
+    );
+    let mut valid_cases: Vec<&str> = vec![
+        "scroll-m-[length:16px]",
+        "scroll-m-(length:--gap)",
+        "scroll-mt-[length:8px]",
+        "scroll-p-[length:16px]",
+        "scroll-p-[percentage:10%]",
+        "scroll-pt-(length:--header-h)",
+        "scroll-pe-(percentage:--pad)",
+        "[--tw-scrollbar-thumb:var(--x,#ff0000)]",
+        "[--tw-scrollbar-track:var(--a,var(--b,currentColor))]",
+        "[--tw-scrollbar-thumb:initial]",
+        "scrollbar-thumb-red-500/(--alpha,50%)",
+        "scrollbar-track-blue-500/[var(--op,50%)]",
+        "scrollbar-thumb-[rgb(var(--r,255)_0_0)]",
+        "scrollbar-thumb-[hsl(var(--h,120deg)_50%_50%)]",
+        "scrollbar-thumb-[oklch(0.6_0.2_var(--h,25))]",
+        "scrollbar-thumb-[rgb(255_0_0/var(--a,0.5))]",
+        "scrollbar-thumb-[hsl(var(--primary,222.2_47.4%_11.2%))]",
+        "scrollbar-thumb-[hsl(var(--primary,222.2_47.4%_11.2%))]/50",
+        "scrollbar-thumb-[rgb(var(--channels,255_0_0))]",
+        "scrollbar-thumb-[rgb(var(--ch,255_0_0)/50%)]",
+        "scrollbar-thumb-[oklch(var(--brand,0.6_0.2_25))]",
+        "scrollbar-thumb-[rgb(var(--rg,255,0),0)]",
+        "scrollbar-thumb-[color-mix(in_oklab,var(--stop,red_50%),blue)]",
+        "scrollbar-thumb-[rgb(from_var(--c,red)_var(--ch,r_g_b))]",
+        "scrollbar-thumb-[rgb(from_var(--c,red)_var(--r,calc(r_*_0.5))_g_b)]",
+        "scrollbar-thumb-[rgb(from_red_r_g_b/var(--a,calc(alpha_/_2)))]",
+        "scrollbar-thumb-[oklch(from_var(--c,red)_var(--l,calc(l_*_0.8))_c_h)]",
+        "scrollbar-thumb-[hsl(var(--h,120de\\67)_50%_50%)]",
+        "scrollbar-thumb-[rgb(from_var(--c,re\\64)_r_g_b)]",
+        "scrollbar-thumb-[color-mix(in_oklab,var(--c,re\\64)_50%,blue)]",
+        "scrollbar-thumb-[color-mix(in_oklab,var(--c,#ff\\30)_50%,blue)]",
+        "scrollbar-track-[hsl(var(--primary,222.2_47.4%_11.2%))]",
+        "scrollbar-thumb-[rgb(var(--r,255)0_0)]",
+        "scrollbar-thumb-[rgb(calc(var(--r,12)_+_1)_0_0)]",
+        "[--tw-scrollbar-thumb:var(--c,color-mix(in_oklab,red_var(--p,50%),blue))]",
+        "[--tw-scroll-snap-strictness:mandatory]",
+        "[--tw-scroll-snap-strictness:var(--x,proximity)]",
+        "[--tw-scroll-snap-strictness:inherit]",
+    ];
+    valid_cases.push(&deep_var);
+    for valid in valid_cases {
+        assert!(
+            ds.compile_checked(valid, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{valid}` should pass CURRENT, got {e:?}"))
+                .is_some(),
+            "`{valid}` must compile in CURRENT"
+        );
+    }
+    for invalid in [
+        "scroll-m-[percentage:10%]",
+        "scroll-p-[color:red]",
+        "[--tw-scroll-snap-strictness:var(--x,inherit)]",
+        "[--tw-scroll-snap-strictness:var(--x,initial)]",
+        "[--tw-scrollbar-thumb:var(--x,bogus)]",
+        "[--tw-scrollbar-track:var(--x,bogus)]",
+        "[--tw-scrollbar-thumb:var(--x,inherit)]",
+        "[--tw-scrollbar-thumb:var(--x,var(--y,initial))]",
+        "[--tw-scrollbar-thumb:var(--x,)]",
+        "[--tw-scrollbar-thumb:var(--x,red_blue)]",
+        "[--tw-scrollbar-thumb:red_blue]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,inherit)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,red_blue)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,bogus)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,12px)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(calc(var(--r,)_+_1)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(calc(var(--r,red_blue)_+_1)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(from_red_var(--r,calc(x_*_0.5))_g_b)]",
+        "scrollbar-thumb-[color-mix(in_oklab,var(--x,dar\\6b)_red,blue)]",
+        "[--tw-scrollbar-thumb:color-mix(in_oklab,var(--a,\\\n)red,blue)]",
+        "[--tw-scrollbar-thumb:rgb(from_red_var(--x,\\\n)r_g_b)]",
+        "[--tw-scrollbar-thumb:var(--x,rgb(var(--r,inherit)_0_0))]",
+    ] {
+        let err = ds
+            .compile_checked(invalid, CapabilityMatrix::CURRENT)
+            .expect_err(&format!("`{invalid}` must fail closed in CURRENT"));
+        assert!(
+            matches!(err.status, CapabilityStatus::Unsupported { .. }),
+            "`{invalid}` must be Unsupported, got {:?}",
+            err.status
+        );
+    }
 }

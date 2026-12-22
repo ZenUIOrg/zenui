@@ -349,6 +349,7 @@ impl Host {
         // 从当前快照重建，不能复用隐藏前的退出记录或旧树。
         if let Some(window) = self.windows.get_mut(ctx.key()) {
             window.scene_cache.clear_overlay_animations();
+            window.smooth_scroll.clear();
             window.last_snapshot = None;
             window.paint_requested = true;
         }
@@ -1571,6 +1572,7 @@ impl WindowHost {
             enabled: true,
             scroll_offset: 0,
             container_offsets: BTreeMap::new(),
+            smooth_scroll: SmoothScrollTracker::new(),
             wheel: WheelScroll::from_system(),
             last_viewport: None,
             env_generation: 0,

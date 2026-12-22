@@ -431,8 +431,8 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
         );
     }
     for (escaped_deferred, step) in [
-        (r"[--tw-scroll-snap-\73trictness:mandatory]", "S06"),
-        ("[--tw-scroll-snap-strictness/**/:mandatory]", "S06"),
+        (r"[--tw-contain-\73ize:size]", "S07"),
+        ("[--tw-contain-size/**/:size]", "S07"),
     ] {
         let err = ds
             .compile_checked(escaped_deferred, CapabilityMatrix::CURRENT)

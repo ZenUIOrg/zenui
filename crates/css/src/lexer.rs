@@ -9,7 +9,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
-pub use crate::at_rule_tokens::needs_comment_separator as needs_token_comment_separator;
+pub use crate::at_rule_tokens::{
+    needs_comment_separator as needs_token_comment_separator, render_tokens_raw,
+};
 use crate::syntax::Delimiter;
 
 /// 源文本中的字节位置区间。

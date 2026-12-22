@@ -602,9 +602,8 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S08 rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（非动效 scroll / S07），在 FULL_CASCADE 中放行。
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S07），在 FULL_CASCADE 中放行。
     let deferred_cases = [
-        ("scroll-margin-top: 8px;", "S06"),
         ("will-change: transform;", "S07"),
         ("contain: layout;", "S07"),
     ];

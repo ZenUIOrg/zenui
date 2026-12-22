@@ -32,6 +32,7 @@ pub(crate) use partial::{
 };
 pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
+pub(crate) use scrollbar::INSET as SCROLLBAR_INSET;
 pub use scrollbar::Scrollbar;
 
 use std::collections::HashMap;
@@ -583,32 +584,36 @@ fn glyph_scale_from_affine(phys: Affine) -> f32 {
     if uniform { a as f32 } else { 1.0 }
 }
 
-/// 计算元素自身非 `visible` 的 `overflow-x`/`overflow-y` 内边距盒裁剪几何。
+/// 计算元素自身非 `visible` 的 `overflow-x`/`overflow-y` 内边距盒裁剪几何（含 `scrollbar-gutter` 槽宽扣除）。
 fn self_overflow_clip_kind(
     rect: KurboRect,
     border_widths: [f32; 4],
     corners: CornerRadii,
     style: ResolvedStyle,
+    visuals: Option<&crate::scene::PaintVisuals>,
 ) -> Option<RawClipKind> {
     let clip_x = style.effective_overflow_x().clips();
     let clip_y = style.effective_overflow_y().clips();
     if !clip_x && !clip_y {
         return None;
     }
+    let (gl, gr) = crate::scene::scrollbar_gutter_insets(style, visuals);
+    let b_right = border_widths[1] + gr;
+    let b_left = border_widths[3] + gl;
     let pad_box = shape::inset_rect(
         rect,
         f64::from(border_widths[0]),
-        f64::from(border_widths[1]),
+        f64::from(b_right),
         f64::from(border_widths[2]),
-        f64::from(border_widths[3]),
+        f64::from(b_left),
     );
     Some(if clip_x && clip_y {
         let pad_corners = corners
             .inset(
                 f64::from(border_widths[0]),
-                f64::from(border_widths[1]),
+                f64::from(b_right),
                 f64::from(border_widths[2]),
-                f64::from(border_widths[3]),
+                f64::from(b_left),
             )
             .clamp_overlap(pad_box.width(), pad_box.height());
         if pad_corners.is_zero() {
@@ -640,8 +645,9 @@ pub(super) fn push_self_overflow_clip(
     border_widths: [f32; 4],
     corners: CornerRadii,
     style: ResolvedStyle,
+    visuals: Option<&crate::scene::PaintVisuals>,
 ) -> Option<RawClipKind> {
-    let kind = self_overflow_clip_kind(rect, border_widths, corners, style)?;
+    let kind = self_overflow_clip_kind(rect, border_widths, corners, style, visuals)?;
     match &kind {
         RawClipKind::Rect(r) => target.push_clip_rect(r),
         RawClipKind::Path(p) => target.push_clip_path(p),
@@ -816,7 +822,7 @@ fn paint_item(
         || !element.text.is_empty()
         || placeholder_bg.is_some()
         || active_caret.is_some())
-        && let Some(kind) = self_overflow_clip_kind(rect, border_widths, corners, style)
+        && let Some(kind) = self_overflow_clip_kind(rect, border_widths, corners, style, visuals)
     {
         clip_stack.push_ephemeral(target, item_transform, kind, Fill::NonZero);
         target.set_transform(item_transform);
@@ -1119,12 +1125,19 @@ fn world_physical_transform(world: PaintMatrix, scale: f32) -> Affine {
 
 /// 内联覆盖式滚动条（坐标位于所属容器本地边框盒或视口，已挂入容器变换、裁剪与效果组）。
 fn paint_scrollbar_local(target: &mut vello_gpu::Scene, bar: Scrollbar, palette: RenderPalette) {
-    let track = logical_rect(bar.track());
-    target.set_paint(color(palette.scrollbar_track));
-    target.fill_path(&rounded_path(track, RADIUS));
-    let thumb = logical_rect(bar.thumb());
-    target.set_paint(color(palette.scrollbar_thumb));
-    target.fill_path(&rounded_path(thumb, RADIUS));
+    let (thumb_rgba, track_rgba) = bar
+        .colors()
+        .unwrap_or((palette.scrollbar_thumb, palette.scrollbar_track));
+    if track_rgba[3] > 0 {
+        let track = logical_rect(bar.track());
+        target.set_paint(color(track_rgba));
+        target.fill_path(&rounded_path(track, RADIUS));
+    }
+    if thumb_rgba[3] > 0 {
+        let thumb = logical_rect(bar.thumb());
+        target.set_paint(color(thumb_rgba));
+        target.fill_path(&rounded_path(thumb, RADIUS));
+    }
 }
 
 /// 文本、文本装饰线与图标共用的绘制颜色：显式文本色优先，否则按 intrinsic

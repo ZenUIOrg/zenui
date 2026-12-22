@@ -358,7 +358,7 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
 
     let guarded_deferred = ds
         .compile_checked(
-            "supports-[will-change:transform]:scroll-m-2",
+            "supports-[will-change:transform]:contain-layout",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -368,12 +368,12 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
 
     assert!(matches!(
         ds.compile_checked(
-            "supports-[display:grid]:scroll-m-2",
+            "supports-[display:grid]:contain-layout",
             CapabilityMatrix::CURRENT
         )
         .unwrap_err()
         .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
+        CapabilityStatus::Deferred { step: "S07", .. }
     ));
 
     let active_backdrop_sup = ds
@@ -524,17 +524,17 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
 
     assert!(matches!(
         ds.compile_checked(
-            "not-supports-[will-change:transform]:scroll-m-2",
+            "not-supports-[will-change:transform]:contain-layout",
             CapabilityMatrix::CURRENT,
         )
         .unwrap_err()
         .status,
-        CapabilityStatus::Deferred { step: "S06", .. }
+        CapabilityStatus::Deferred { step: "S07", .. }
     ));
 
     let not_sup_pruned = ds
         .compile_checked(
-            "not-supports-[display:grid]:scroll-m-2",
+            "not-supports-[display:grid]:contain-layout",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -822,7 +822,7 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         "[@supports/*x*/(display:bogus)]:p-4",
         r"[@sup\70_orts(display:bogus)]:p-4",
         "not-[@supports_/*x*/(display:flex)]:p-4",
-        "[@supports/*x*/(will-change:transform)]:scroll-m-2",
+        "[@supports/*x*/(will-change:transform)]:contain-layout",
     ] {
         let compiled = ds
             .compile_checked(pruned_sup, CapabilityMatrix::CURRENT)
@@ -938,14 +938,12 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
             "`{ok_s03_tw}` should pass CURRENT in S03"
         );
     }
-    for (deferred_tw, expected_step) in [("snap-mandatory", "S06"), ("snap-proximity", "S06")] {
-        let err = ds
-            .compile_checked(deferred_tw, CapabilityMatrix::CURRENT)
-            .expect_err(&format!("`{deferred_tw}` must be deferred in S01"));
+    for ok_snap_tw in ["snap-mandatory", "snap-proximity"] {
         assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
-            "`{deferred_tw}` should be Deferred({expected_step}), got {:?}",
-            err.status
+            ds.compile_checked(ok_snap_tw, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|e| panic!("`{ok_snap_tw}` should pass CURRENT: {e}"))
+                .is_some(),
+            "`{ok_snap_tw}` should pass CURRENT"
         );
     }
     // `ring-offset-[2px]` 归类为宽度而非颜色。

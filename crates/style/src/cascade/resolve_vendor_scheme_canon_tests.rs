@@ -456,8 +456,14 @@ fn subgrid_auto_fill_cap_canonical_serializations_display_and_text_decoration_ma
     );
     let baseline = resolve_full_standalone("", NodeFacts::new("div").with_id("e"), &env);
     assert_eq!(eq_init.style, baseline.style);
-    assert_eq!(eq_init.style.props.scroll_snap_align, None);
-    assert_eq!(eq_init.style.props.scroll_snap_type, None);
+    assert_eq!(
+        eq_init.style.props.scroll_snap_align,
+        super::ScrollSnapAlignVal::NONE
+    );
+    assert_eq!(
+        eq_init.style.props.scroll_snap_type,
+        super::ScrollSnapTypeVal::NONE
+    );
     assert_eq!(eq_init.style.props.touch_action, None);
     assert_eq!(eq_init.style.paint.background_size, None);
     assert_eq!(eq_init.style.props.list_style_type, None);

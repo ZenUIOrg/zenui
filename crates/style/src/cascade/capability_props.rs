@@ -540,7 +540,7 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
             }
         }
 
-        // 滚动吸附、滚动边距与滚动条配色扩展（非动效范围，保持延后）
+        // 滚动吸附、滚动边距、滚动条配色/槽位、过滚链与平滑滚动扩展
         P::ScrollSnapType
         | P::ScrollSnapAlign
         | P::ScrollSnapStop
@@ -573,11 +573,7 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::OverscrollBehaviorBlock
         | P::OverscrollBehaviorX
         | P::OverscrollBehaviorY
-        | P::ScrollBehavior => CapabilityStatus::Deferred {
-            step: "S06",
-            reason: "scroll behaviors and snap/scrollbar controls are not yet implemented",
-            suggestion: None,
-        },
+        | P::ScrollBehavior => CapabilityStatus::Supported,
 
         // S07：增量发射与合成提示
         P::WillChange | P::Contain | P::All => CapabilityStatus::Deferred {

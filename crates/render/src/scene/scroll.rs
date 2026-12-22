@@ -27,6 +27,9 @@ use super::Scene;
 use super::element::SceneElement;
 use super::motion::PaintMatrix;
 use super::retained::RetainedLayout;
+use super::scroll_snap::{
+    ScrollStyle, resolve_scroll_padding_box, scroll_style_of, scrollbar_gutter_insets,
+};
 use super::stacking::SceneLayer;
 use super::style::Intrinsic;
 
@@ -98,6 +101,7 @@ pub struct ScrollContainer {
     overflow_y: Overflow,
     scrollbar_width: f32,
     layer: SceneLayer,
+    scroll_style: ScrollStyle,
 }
 
 impl ScrollContainer {
@@ -149,6 +153,48 @@ impl ScrollContainer {
     /// 该容器覆盖式滚动条的厚度 token 解析值；`0` 不绘制滚动条。
     pub const fn scrollbar_width(self) -> f32 {
         self.scrollbar_width
+    }
+
+    /// 滚动内边距 `scroll-padding-{top,right,bottom,left}` 计算值。
+    pub const fn scroll_padding(
+        self,
+    ) -> zenui_style::cascade::BoxEdges<zenui_style::cascade::LengthPercentageOrAuto> {
+        self.scroll_style.scroll_padding
+    }
+
+    /// 应用 `scroll-padding` 向内收缩后的最优可视区（snapport，场景坐标）。
+    pub fn snapport(self) -> Rect {
+        resolve_scroll_padding_box(self.padding_box, self.scroll_style.scroll_padding)
+    }
+
+    /// 滚动吸附类型 `scroll-snap-type`。
+    pub const fn scroll_snap_type(self) -> zenui_style::cascade::ScrollSnapTypeVal {
+        self.scroll_style.scroll_snap_type
+    }
+
+    /// 水平过滚行为 `overscroll-behavior-x`。
+    pub const fn overscroll_x(self) -> zenui_style::cascade::OverscrollVal {
+        self.scroll_style.overscroll_x
+    }
+
+    /// 垂直过滚行为 `overscroll-behavior-y`。
+    pub const fn overscroll_y(self) -> zenui_style::cascade::OverscrollVal {
+        self.scroll_style.overscroll_y
+    }
+
+    /// 滚动过渡行为 `scroll-behavior`。
+    pub const fn scroll_behavior(self) -> zenui_style::cascade::ScrollBehaviorVal {
+        self.scroll_style.scroll_behavior
+    }
+
+    /// 滚动条槽位预留 `scrollbar-gutter`。
+    pub const fn scrollbar_gutter(self) -> zenui_style::cascade::ScrollbarGutterVal {
+        self.scroll_style.scrollbar_gutter
+    }
+
+    /// 自定义滚动条配色 `scrollbar-color`（`(thumb, track)` RGBA8；`None` 表示 `auto`）。
+    pub const fn scrollbar_color(self) -> Option<([u8; 4], [u8; 4])> {
+        self.scroll_style.scrollbar_color
     }
 
     /// 容器在窗口中的层；overlay 层内的容器不把滚轮传给页面。
@@ -210,7 +256,14 @@ impl ScrollContainer {
             overflow_y,
             scrollbar_width,
             layer,
+            scroll_style: ScrollStyle::DEFAULT,
         }
+    }
+
+    /// 附加 CSS 滚动扩展计算值。
+    pub(super) const fn with_scroll_style(mut self, scroll_style: ScrollStyle) -> Self {
+        self.scroll_style = scroll_style;
+        self
     }
 
     /// 附加 L2 目标布局期的本地内边距盒与最大滚动偏移（供元素焦点显露使用，不影响当前帧渲染与滚动条）。
@@ -298,6 +351,8 @@ pub(super) struct ContainerPlan {
     pub(super) max_offset: ScrollOffset,
     pub(super) target_local_padding: Rect,
     pub(super) target_max_offset: ScrollOffset,
+    pub(super) scroll_style: ScrollStyle,
+    pub(super) gutter_insets: (f32, f32),
 }
 
 impl ScrollPlan {
@@ -825,10 +880,12 @@ fn collect_containers(
                 node_layout.size.width,
                 node_layout.size.height,
             );
+            let scroll_style = scroll_style_of(meta.paint_visuals.as_deref());
+            let (gl, gr) = scrollbar_gutter_insets(resolved, meta.paint_visuals.as_deref());
             let padding_box = Rect::new(
-                border_box.x + border.left,
+                border_box.x + border.left + gl,
                 border_box.y + border.top,
-                (border_box.width - border.left - border.right).max(0.0),
+                (border_box.width - border.left - border.right - gl - gr).max(0.0),
                 (border_box.height - border.top - border.bottom).max(0.0),
             );
             let mut child_right = padding_box.right();
@@ -885,7 +942,7 @@ fn collect_containers(
             };
             let requested = requested.get(&id).copied().unwrap_or(ScrollOffset::ZERO);
             let local_padding = Rect::new(
-                border.left,
+                border.left + gl,
                 border.top,
                 padding_box.width,
                 padding_box.height,
@@ -907,6 +964,8 @@ fn collect_containers(
                     max_offset: ScrollOffset::new(max_x, max_y),
                     target_local_padding: local_padding,
                     target_max_offset: ScrollOffset::new(max_x, max_y),
+                    scroll_style,
+                    gutter_insets: (gl, gr),
                 },
             );
         }
@@ -958,10 +1017,21 @@ fn collect_target_reveal(
         let border = target_box.map_or(node_layout.border, |tb| tb.border);
         let padding = target_box.map_or(node_layout.padding, |tb| tb.padding);
         let border_box = Rect::new(origin.x, origin.y, rect.width, rect.height);
+        let (gl, gr) = meta
+            .target_resolved
+            .or(meta.resolved)
+            .map_or((0.0, 0.0), |res| {
+                scrollbar_gutter_insets(
+                    res,
+                    meta.target_paint_visuals
+                        .as_deref()
+                        .or(meta.paint_visuals.as_deref()),
+                )
+            });
         let padding_box = Rect::new(
-            border_box.x + border.left,
+            border_box.x + border.left + gl,
             border_box.y + border.top,
-            (border_box.width - border.left - border.right).max(0.0),
+            (border_box.width - border.left - border.right - gl - gr).max(0.0),
             (border_box.height - border.top - border.bottom).max(0.0),
         );
         let mut child_right = padding_box.right();
@@ -1022,7 +1092,7 @@ fn collect_target_reveal(
             0
         };
         plan.target_local_padding = Rect::new(
-            border.left,
+            border.left + gl,
             border.top,
             padding_box.width,
             padding_box.height,
@@ -1148,11 +1218,18 @@ pub(super) fn emit_scroll_container(
     let Some(plan) = plan else {
         return;
     };
-    let padding_box = Rect::new(
+    let (gl, gr) = plan.gutter_insets;
+    let border_inner = Rect::new(
         rect.x + layout.border.left,
         rect.y + layout.border.top,
         (rect.width - layout.border.left - layout.border.right).max(0.0),
         (rect.height - layout.border.top - layout.border.bottom).max(0.0),
+    );
+    let padding_box = Rect::new(
+        border_inner.x + gl,
+        border_inner.y,
+        (border_inner.width - gl - gr).max(0.0),
+        border_inner.height,
     );
     std::sync::Arc::make_mut(&mut scene.scroll_containers).push(
         ScrollContainer::new(
@@ -1168,7 +1245,8 @@ pub(super) fn emit_scroll_container(
             plan.scrollbar_width,
             layer,
         )
-        .with_target_reveal(plan.target_local_padding, plan.target_max_offset),
+        .with_target_reveal(plan.target_local_padding, plan.target_max_offset)
+        .with_scroll_style(plan.scroll_style),
     );
     if !css_visible {
         return;
@@ -1182,12 +1260,13 @@ pub(super) fn emit_scroll_container(
         (clip.right().min(viewport_rect.right()) - x).max(0.0),
         (clip.bottom().min(viewport_rect.bottom()) - y).max(0.0),
     );
-    if !intersects(padding_box, bar_clip) {
+    if !intersects(border_inner, bar_clip) {
         return;
     }
+    let bar_colors = plan.scroll_style.scrollbar_color;
     if plan.overflow_y.is_scrollable()
         && let Some(bar) = scrollbar_for(
-            padding_box,
+            border_inner,
             Some(id),
             ScrollAxis::Vertical,
             plan.offset.y(),
@@ -1199,7 +1278,7 @@ pub(super) fn emit_scroll_container(
             bar_clip,
         )
     {
-        std::sync::Arc::make_mut(&mut scene.scrollbars).push(bar);
+        std::sync::Arc::make_mut(&mut scene.scrollbars).push(bar.with_colors(bar_colors));
     }
     if plan.overflow_x.is_scrollable()
         && let Some(bar) = scrollbar_for(
@@ -1215,7 +1294,7 @@ pub(super) fn emit_scroll_container(
             bar_clip,
         )
     {
-        std::sync::Arc::make_mut(&mut scene.scrollbars).push(bar);
+        std::sync::Arc::make_mut(&mut scene.scrollbars).push(bar.with_colors(bar_colors));
     }
 }
 
@@ -1231,16 +1310,24 @@ pub(super) fn local_scrollbars_for(
     let (Some(plan), true) = (plan, css_visible) else {
         return Vec::new();
     };
-    let local_pad = Rect::new(
+    let (gl, gr) = plan.gutter_insets;
+    let local_inner = Rect::new(
         local_rect.x + layout.border.left,
         local_rect.y + layout.border.top,
         (local_rect.width - layout.border.left - layout.border.right).max(0.0),
         (local_rect.height - layout.border.top - layout.border.bottom).max(0.0),
     );
+    let local_pad = Rect::new(
+        local_inner.x + gl,
+        local_inner.y,
+        (local_inner.width - gl - gr).max(0.0),
+        local_inner.height,
+    );
+    let bar_colors = plan.scroll_style.scrollbar_color;
     let mut out = Vec::new();
     if plan.overflow_y.is_scrollable()
         && let Some(bar) = scrollbar_for(
-            local_pad,
+            local_inner,
             Some(id),
             ScrollAxis::Vertical,
             plan.offset.y(),
@@ -1249,10 +1336,10 @@ pub(super) fn local_scrollbars_for(
             direction,
             plan.scrollbar_width,
             plan.overflow_y == Overflow::Scroll,
-            local_pad,
+            local_inner,
         )
     {
-        out.push(bar);
+        out.push(bar.with_colors(bar_colors));
     }
     if plan.overflow_x.is_scrollable()
         && let Some(bar) = scrollbar_for(
@@ -1268,7 +1355,7 @@ pub(super) fn local_scrollbars_for(
             local_pad,
         )
     {
-        out.push(bar);
+        out.push(bar.with_colors(bar_colors));
     }
     out
 }
@@ -1323,14 +1410,15 @@ pub(super) fn reveal_offset_against_box(
     } else {
         container.max_offset()
     };
+    let snapport = resolve_scroll_padding_box(box_rect, container.scroll_padding());
     if container.accepts_vertical() {
         offset = ScrollOffset::new(
             offset.x(),
             reveal_axis(
                 offset.y(),
                 max_offset.y(),
-                box_rect.y,
-                box_rect.bottom(),
+                snapport.y,
+                snapport.bottom(),
                 rect.y,
                 rect.bottom(),
             ),
@@ -1341,8 +1429,8 @@ pub(super) fn reveal_offset_against_box(
             reveal_axis(
                 offset.x(),
                 max_offset.x(),
-                box_rect.x,
-                box_rect.right(),
+                snapport.x,
+                snapport.right(),
                 rect.x,
                 rect.right(),
             ),

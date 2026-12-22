@@ -114,6 +114,8 @@ pub struct SceneElement {
     pub(super) target_visual_bounds: Rect,
     /// 目标帧本地边框盒尺寸 `(width, height)`（供焦点显露在布局展开动画期间按最终尺寸计算）。
     pub(super) target_local_size: (f32, f32),
+    /// 稀疏 CSS 滚动扩展计算值（非默认时分配，供滚动吸附收集、显露边距与过滚阻断查询）。
+    pub(super) scroll_style: Option<Box<super::scroll_snap::ScrollStyle>>,
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
@@ -142,6 +144,22 @@ impl SceneElement {
     /// 绝对逻辑布局边框盒（含滚动偏移，未应用 CSS 变换与裁剪）。
     pub const fn rect(&self) -> Rect {
         self.rect
+    }
+
+    pub(super) fn scroll_style(&self) -> super::scroll_snap::ScrollStyle {
+        self.scroll_style.as_deref().copied().unwrap_or_default()
+    }
+
+    pub(super) const fn world_transform_matrix(&self) -> PaintMatrix {
+        self.world_transform
+    }
+
+    pub(super) const fn target_world_transform_matrix(&self) -> PaintMatrix {
+        self.target_world_transform
+    }
+
+    pub(super) const fn local_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.rect.width, self.rect.height)
     }
 
     /// 显式语义别名：绝对逻辑布局边框盒（等同 [`Self::rect`]，不含变换与裁剪）。

@@ -613,8 +613,11 @@ pub(crate) fn reset_property_to_initial(
             style.props.scroll_padding.bottom = init.props.scroll_padding.bottom
         }
         P::ScrollPaddingLeft => style.props.scroll_padding.left = init.props.scroll_padding.left,
-        P::ScrollSnapType => style.props.scroll_snap_type = None,
-        P::ScrollSnapAlign => style.props.scroll_snap_align = None,
+        P::ScrollSnapType => style.props.scroll_snap_type = init.props.scroll_snap_type,
+        P::ScrollSnapAlign => style.props.scroll_snap_align = init.props.scroll_snap_align,
+        P::ScrollSnapStop => style.props.scroll_snap_stop = init.props.scroll_snap_stop,
+        P::ScrollbarGutter => style.props.scrollbar_gutter = init.props.scrollbar_gutter,
+        P::ScrollBehavior => style.props.scroll_behavior = init.props.scroll_behavior,
         P::ListStyleType => style.props.list_style_type = None,
         P::ListStylePosition => style.props.list_style_position = init.props.list_style_position,
         P::Content => {
@@ -668,7 +671,6 @@ pub(crate) fn reset_property_to_initial(
         | P::AnimationTimeline
         | P::AnimationRangeStart
         | P::AnimationRangeEnd
-        | P::ScrollSnapStop
         | P::ScrollMargin
         | P::ScrollMarginInline
         | P::ScrollMarginBlock
@@ -683,7 +685,6 @@ pub(crate) fn reset_property_to_initial(
         | P::ScrollPaddingInlineEnd
         | P::ScrollPaddingBlockStart
         | P::ScrollPaddingBlockEnd
-        | P::ScrollbarGutter
         | P::ListStyle
         | P::ListStyleImage
         | P::Appearance
@@ -711,7 +712,6 @@ pub(crate) fn reset_property_to_initial(
         | P::OverscrollBehavior
         | P::OverscrollBehaviorInline
         | P::OverscrollBehaviorBlock
-        | P::ScrollBehavior
         | P::BorderRadius
         | P::BorderStartStartRadius
         | P::BorderStartEndRadius

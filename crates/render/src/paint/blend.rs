@@ -152,6 +152,9 @@ pub(super) fn resolve_bg_box(
         | BackgroundBoxVal::BorderArea
         | BackgroundBoxVal::BorderAreaText => (border_rect, corners),
         BackgroundBoxVal::PaddingBox => {
+            // CSS Overflow 3：滚动条槽位位于内边框边与外内边距边之间，空闲或透明槽位的背景按
+            // padding 的延伸绘制，因此背景定位/裁剪的 `padding-box` 仍停留在内边框边，不扣除槽位宽度
+            // （滚动内容裁剪由 `overflow_clip_shape` / `self_overflow_clip_kind` 另行扣除槽位）。
             let r = inset_rect(
                 border_rect,
                 f64::from(border_widths[0]),

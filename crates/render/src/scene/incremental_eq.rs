@@ -266,6 +266,7 @@ pub(super) fn paint_visuals_structural_equal(
         mask_layers: a_mask_layers,
         placeholder_visual: a_ph,
         selection_visual: a_sel,
+        scroll: a_scroll,
     } = a.unwrap_or(default);
     let PaintVisuals {
         border_colors: _,
@@ -301,6 +302,7 @@ pub(super) fn paint_visuals_structural_equal(
         mask_layers: b_mask_layers,
         placeholder_visual: b_ph,
         selection_visual: b_sel,
+        scroll: b_scroll,
     } = b.unwrap_or(default);
     let radii_ok = !overflow_clips || (a_rx == b_rx && a_ry == b_ry);
     radii_ok
@@ -319,4 +321,5 @@ pub(super) fn paint_visuals_structural_equal(
         && a_mask_layers == b_mask_layers
         && a_ph == b_ph
         && a_sel == b_sel
+        && a_scroll == b_scroll
 }

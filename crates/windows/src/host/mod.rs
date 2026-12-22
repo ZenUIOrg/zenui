@@ -93,8 +93,8 @@ use zenui_render::{
     Cursor, Direction, GpuRenderer, HighContrastColors, HoverConvergence, HoverConvergenceKey,
     HoverOscillationDiagnostic, IconRegistry, ImageRegistry, InteractionPaths, PaintCache,
     PaintStats, PersistentTarget, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv,
-    SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets, Viewport,
-    Visual, wgpu,
+    SceneRowBand, ScrollAxis, ScrollBehaviorVal, ScrollContainer, ScrollOffset, Scrollbar,
+    SmoothScrollTracker, SnapScrollKind, TextAssets, Viewport, Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -528,6 +528,8 @@ struct WindowHost {
     /// 偏移是呈现环境，不进入快照、不改变 Node ID；场景构建时夹到内容范围，
     /// 宿主采用场景报告的实际值。
     container_offsets: BTreeMap<NodeId, ScrollOffset>,
+    /// `scroll-behavior: smooth` 的确定性平滑滚动状态机；与 `motion_timer` 共用帧时钟。
+    smooth_scroll: SmoothScrollTracker,
     /// 滚轮累积器与锚点；行数设置在 activation 内缓存。
     wheel: WheelScroll,
     /// 最近一次构建的逻辑 viewport；resize/DPI 变化时丢弃滚轮 residue。

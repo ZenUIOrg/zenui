@@ -14,7 +14,8 @@ use zenui::{
 use zenui_render::accessibility::{self, AccessibilitySnapshot};
 use zenui_render::{
     FontAsset, HoverConvergenceKey, HoverOscillationDiagnostic, InteractionPaths, LiveRegion,
-    Point, Scene, SceneCache, SceneEnv, SceneKey, ScrollOffset, TextAssets,
+    Point, Scene, SceneCache, SceneEnv, SceneKey, ScrollBehaviorVal, ScrollOffset, SnapScrollKind,
+    TextAssets,
 };
 
 use crate::host::{TreeHostState, TreeId};
@@ -496,7 +497,7 @@ impl TestApp {
         }
     }
 
-    /// 引用滚动命令：按当前场景的容器范围夹取后写入测试宿主偏移。
+    /// 引用滚动命令：按当前场景的容器范围、吸附规则与 `scroll-behavior` 写入或启动平滑过渡。
     fn scroll_container_to_request(
         &mut self,
         target: Option<WindowCtx>,
@@ -504,26 +505,67 @@ impl TestApp {
         destination: (i32, i32),
         delta: Option<(i32, i32)>,
     ) {
-        let Some(container) = ({
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        let active_target = self
+            .host
+            .tree(id)
+            .and_then(|state| state.smooth_scroll.target_offset(Some(node)));
+        let planned = {
             let scene = match self.scene_for(target) {
                 Ok(scene) => scene,
                 Err(_) => return,
             };
-            scene.scroll_container(Some(node)).copied()
-        }) else {
+            let Some(container) = scene.scroll_container(Some(node)).copied() else {
+                return;
+            };
+            let current = container.offset();
+            let base = active_target
+                .map(|off| container.clamp(off))
+                .unwrap_or(current);
+            let (wanted, kind) = match delta {
+                Some((dx, dy)) => (
+                    ScrollOffset::new(base.x().saturating_add(dx), base.y().saturating_add(dy)),
+                    SnapScrollKind::Directional,
+                ),
+                None => (
+                    ScrollOffset::new(destination.0, destination.1),
+                    SnapScrollKind::Endpoint,
+                ),
+            };
+            let dest = scene.snap_offset_for(Some(node), base, wanted, kind);
+            (current, dest, container.scroll_behavior())
+        };
+        self.apply_programmatic_scroll(target, Some(node), planned.0, planned.1, planned.2);
+    }
+
+    fn apply_programmatic_scroll(
+        &mut self,
+        target: Option<WindowCtx>,
+        container: Option<NodeId>,
+        current: ScrollOffset,
+        dest: ScrollOffset,
+        behavior: ScrollBehaviorVal,
+    ) {
+        let reduced_motion = self.host.preferences().reduced_motion();
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        if behavior == ScrollBehaviorVal::Smooth && !reduced_motion {
+            let immediate = self
+                .host
+                .tree_state(id)
+                .smooth_scroll
+                .start(container, current, dest, false);
+            if let Some(final_offset) = immediate {
+                self.set_container_scroll(target, container, final_offset);
+            }
             return;
-        };
-        let current = container.offset();
-        let wanted = match delta {
-            Some((dx, dy)) => ScrollOffset::new(
-                current.x().saturating_add(dx),
-                current.y().saturating_add(dy),
-            ),
-            None => ScrollOffset::new(destination.0, destination.1),
-        };
-        let max = container.max_offset();
-        let offset = ScrollOffset::new(wanted.x().clamp(0, max.x()), wanted.y().clamp(0, max.y()));
-        self.set_container_scroll(target, Some(node), offset);
+        }
+        self.set_container_scroll(target, container, dest);
     }
 
     fn reveal(
@@ -542,12 +584,35 @@ impl TestApp {
         // 与真实宿主的窗口路径共用同一份场景显露计算。
         let boundary =
             target.and_then(|window| self.runtime.topmost_modal_root_in(window).ok().flatten());
-        let changes = {
+        let changes: Vec<(
+            Option<NodeId>,
+            ScrollOffset,
+            ScrollOffset,
+            ScrollBehaviorVal,
+        )> = {
             let scene = self.scene_for(target)?;
-            scene.scroll_offsets_to_reveal_within(node, boundary)
+            let allow_smooth = scene.caret(node).is_none();
+            scene
+                .scroll_offsets_to_reveal_within(node, boundary)
+                .into_iter()
+                .map(|(container, dest)| {
+                    let (current, behavior) = scene.scroll_container(container).map_or(
+                        (ScrollOffset::ZERO, ScrollBehaviorVal::Auto),
+                        |sc| {
+                            let effective = if allow_smooth {
+                                sc.scroll_behavior()
+                            } else {
+                                ScrollBehaviorVal::Auto
+                            };
+                            (sc.offset(), effective)
+                        },
+                    );
+                    (container, current, dest, behavior)
+                })
+                .collect()
         };
-        for (container, offset) in changes {
-            self.set_container_scroll(target, container, offset);
+        for (container, current, dest, behavior) in changes {
+            self.apply_programmatic_scroll(target, container, current, dest, behavior);
         }
         Ok(())
     }
@@ -720,6 +785,22 @@ impl TestApp {
                 .expect("text assets were validated when the test app was created")
         });
         cache.advance(delta);
+        for (container, offset) in state.smooth_scroll.advance(delta) {
+            match container {
+                None => {
+                    if state.scroll != offset.y() {
+                        state.scroll = offset.y();
+                        state.env_generation += 1;
+                    }
+                }
+                Some(node) => {
+                    if state.container_offsets.get(&node).copied() != Some(offset) {
+                        state.container_offsets.insert(node, offset);
+                        state.env_generation += 1;
+                    }
+                }
+            }
+        }
         state.scene_key = None;
         self.scene_for(target)
     }
@@ -940,6 +1021,11 @@ impl TestApp {
                 ));
             }
         }
+        state.smooth_scroll.retain_containers(|container| {
+            scene
+                .scroll_container(container)
+                .map(|sc| (sc.offset(), sc.max_offset()))
+        });
         state.scene_key = Some(final_key);
         // 场景完成读数在提交后交给 runtime；处理器提交的新状态只让下一次
         // 构建看到更新，不从场景构建路径递归重建。
@@ -1021,6 +1107,7 @@ impl TestApp {
             None => TreeId::root(),
         };
         let state = self.host.tree_state(id);
+        state.smooth_scroll.cancel(None);
         if state.scroll != offset {
             state.scroll = offset;
             state.env_generation += 1;
@@ -1043,6 +1130,7 @@ impl TestApp {
             None => TreeId::root(),
         };
         let state = self.host.tree_state(id);
+        state.smooth_scroll.cancel(Some(container));
         if state.container_offsets.get(&container).copied() != Some(offset) {
             state.container_offsets.insert(container, offset);
             state.env_generation += 1;

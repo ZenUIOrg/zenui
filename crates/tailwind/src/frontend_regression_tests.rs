@@ -250,8 +250,33 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
         );
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S06 滚动锚点 / S07 will-change），在 FULL_CASCADE 中放行。
-    let deferred = [("scroll-m-2", "S06"), ("[will-change:transform]", "S07")];
+    // 滚动行为与滚动条样式扩展工具族在 CURRENT 中放行。
+    for ok_scroll in [
+        "scroll-m-2",
+        "scroll-px-4",
+        "snap-x",
+        "snap-mandatory",
+        "snap-start",
+        "snap-always",
+        "overscroll-contain",
+        "scroll-smooth",
+        "scrollbar-thumb-red-500",
+        "scrollbar-track-blue-500",
+        "[scrollbar-gutter:stable_both-edges]",
+    ] {
+        assert!(
+            ds.compile_checked(ok_scroll, CapabilityMatrix::CURRENT)
+                .unwrap_or_else(|err| panic!("scroll utility `{ok_scroll}` rejected: {err}"))
+                .is_some(),
+            "`{ok_scroll}` should compile in CURRENT"
+        );
+    }
+
+    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S07），在 FULL_CASCADE 中放行。
+    let deferred = [
+        ("contain-layout", "S07"),
+        ("[will-change:transform]", "S07"),
+    ];
     for (cls, expected_step) in deferred {
         let err = ds
             .compile_checked(cls, CapabilityMatrix::CURRENT)

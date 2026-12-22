@@ -1145,7 +1145,7 @@ fn lowered_keyframes_builder_and_checker_share_single_capability_gate() {
     let unsupported_cases: [(&str, &str); 3] = [
         ("will-change", "transform"),
         ("perspective", "400px"),
-        ("scroll-snap-type", "x mandatory"),
+        ("contain", "layout"),
     ];
     for (prop, val) in unsupported_cases {
         let decls = [(prop.to_owned(), val.to_owned())];

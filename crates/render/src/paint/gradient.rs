@@ -300,8 +300,14 @@ pub(super) fn paint_background_layers(
             if text_cull.width() <= 0.0 || text_cull.height() <= 0.0 {
                 continue;
             }
-            let self_clipped =
-                push_self_overflow_clip(target, border_rect, border_widths, corners, style);
+            let self_clipped = push_self_overflow_clip(
+                target,
+                border_rect,
+                border_widths,
+                corners,
+                style,
+                visuals,
+            );
             let has_prior_box_layer = start > 0 && any_bg_blend;
             if has_prior_box_layer {
                 // 若下方存在非 `text` 盒裁剪背景层且含非 `Normal` 混合，逐层以字形蒙版裁剪后再与下方背景混合。

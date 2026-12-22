@@ -696,3 +696,115 @@ fn windowed_rows_mount_against_the_scroll_view_viewport() {
     assert_eq!(first, 30, "600 logical points at a 20-point row pitch");
     assert!(count > 0);
 }
+
+fn scroll_extensions_window(_: WindowCtx) -> MountResult<MountPlan> {
+    let scroller = element_ref();
+    let slide2 = element_ref();
+    view! {
+        <view>
+            <view
+                ref={scroller}
+                aria:label="SnapSmooth"
+                class="w-[200px] h-[160px] overflow-y-auto snap-y snap-mandatory scroll-smooth scroll-p-4 overscroll-contain scrollbar-thumb-[#ff0000] scrollbar-track-[#0000ff]"
+            >
+                <view class="w-[180px] h-[160px] snap-start scroll-m-2" />
+                <view class="w-[180px] h-[160px] snap-start scroll-m-2" />
+                <view ref={slide2} aria:label="Slide2" class="w-[180px] h-[160px] snap-start scroll-m-2" />
+            </view>
+            <button
+                aria:label="StepBy"
+                on:click={move || {
+                    let _ = scroller.scroll_by(0, 40);
+                }}
+            >"StepBy"</button>
+            <button
+                aria:label="RevealSlide2"
+                on:click={move || {
+                    let _ = slide2.scroll_into_view();
+                }}
+            >"RevealSlide2"</button>
+        </view>
+    }
+}
+
+#[test]
+fn tailwind_scroll_snap_and_smooth_scroll_advance_via_test_app_motion() {
+    use std::time::Duration;
+    use zenui_host::SystemPreferences;
+
+    let (mut app, window) = open(scroll_extensions_window);
+    let scroller = {
+        let mut win = app.window(window).expect("view");
+        id_of(&mut win, "SnapSmooth")
+    };
+
+    // Click triggers `scroll_by(0, 40)` on `snap-y snap-mandatory scroll-smooth`.
+    // Target slide 1 sits at y=160, scroll-m-2 (8px) & scroll-p-4 (16px) -> snap target = 160 - 8 - 16 = 136.
+    app.window(window)
+        .expect("view")
+        .click("StepBy")
+        .expect("click");
+    let start_y = app
+        .window(window)
+        .expect("view")
+        .scene()
+        .expect("scene")
+        .scroll_container(Some(scroller))
+        .expect("container")
+        .offset()
+        .y();
+    assert_eq!(
+        start_y, 0,
+        "smooth scroll begins from current offset before advancing motion"
+    );
+
+    let mid_y = app
+        .window(window)
+        .expect("view")
+        .advance_motion(Duration::from_millis(80))
+        .expect("mid scene")
+        .scroll_container(Some(scroller))
+        .expect("container")
+        .offset()
+        .y();
+    assert!(
+        mid_y > 0 && mid_y < 136,
+        "advance_motion progresses smooth scroll deterministically: {mid_y}"
+    );
+
+    let end_y = app
+        .window(window)
+        .expect("view")
+        .advance_motion(Duration::from_millis(400))
+        .expect("end scene")
+        .scroll_container(Some(scroller))
+        .expect("container")
+        .offset()
+        .y();
+    assert_eq!(
+        end_y, 136,
+        "smooth scroll lands on exact mandatory snap target"
+    );
+
+    // Under reduced_motion, `scroll_into_view` lands immediately without waiting for advance_motion.
+    app.host_mut()
+        .set_preferences(SystemPreferences::default().with_reduced_motion(true));
+    app.window(window)
+        .expect("view")
+        .click("RevealSlide2")
+        .expect("reveal");
+    let final_y = app
+        .window(window)
+        .expect("view")
+        .scene()
+        .expect("scene")
+        .scroll_container(Some(scroller))
+        .expect("container")
+        .offset()
+        .y();
+    // Slide 2 starts at y=320, scroll-m-2 (8px) & scroll-p-4 (16px) -> snap target = 296.
+    assert_eq!(
+        final_y, 296,
+        "reduced_motion lands scroll_into_view immediately at snap target"
+    );
+}

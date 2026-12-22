@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-20
+superseded_by: [0091]
 ---
 
 # 统一计算值动效引擎、渲染器托管 Presence 与缓存目标布局

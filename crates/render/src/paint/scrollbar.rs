@@ -24,10 +24,11 @@ pub struct Scrollbar {
     track: Rect,
     thumb: Rect,
     clip: Rect,
+    colors: Option<([u8; 4], [u8; 4])>,
 }
 
 /// 轨道到容器 padding box 边缘的间距（逻辑像素）。
-const INSET: f32 = 4.0;
+pub(crate) const INSET: f32 = 4.0;
 /// 默认轨道厚度（逻辑像素）。
 pub(crate) const THICKNESS: f32 = 8.0;
 /// thumb 的最小长度（逻辑像素）。
@@ -163,7 +164,19 @@ impl Scrollbar {
             track,
             thumb,
             clip,
+            colors: None,
         })
+    }
+
+    /// 附加解析后的 `scrollbar-color` 自定义 `(thumb, track)` RGBA8 配色。
+    pub(crate) const fn with_colors(mut self, colors: Option<([u8; 4], [u8; 4])>) -> Self {
+        self.colors = colors;
+        self
+    }
+
+    /// 声明的 `scrollbar-color` 自定义 `(thumb, track)` 配色；`None` 表示 `auto`（沿用调色板）。
+    pub const fn colors(self) -> Option<([u8; 4], [u8; 4])> {
+        self.colors
     }
 
     /// 这条滚动条所属的容器元素；窗口根为 `None`。

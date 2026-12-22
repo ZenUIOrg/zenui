@@ -140,6 +140,15 @@ const ANIMATABLE_STANDARD_PROPS: &[StandardProperty] = &[
     StandardProperty::TextDecorationColor,
     StandardProperty::AccentColor,
     StandardProperty::CaretColor,
+    StandardProperty::ScrollbarColor,
+    StandardProperty::ScrollMarginTop,
+    StandardProperty::ScrollMarginRight,
+    StandardProperty::ScrollMarginBottom,
+    StandardProperty::ScrollMarginLeft,
+    StandardProperty::ScrollPaddingTop,
+    StandardProperty::ScrollPaddingRight,
+    StandardProperty::ScrollPaddingBottom,
+    StandardProperty::ScrollPaddingLeft,
     StandardProperty::Fill,
     StandardProperty::Stroke,
     StandardProperty::StrokeWidth,
@@ -216,6 +225,13 @@ const ANIMATABLE_STANDARD_PROPS: &[StandardProperty] = &[
     StandardProperty::Isolation,
     StandardProperty::OverflowX,
     StandardProperty::OverflowY,
+    StandardProperty::OverscrollBehaviorX,
+    StandardProperty::OverscrollBehaviorY,
+    StandardProperty::ScrollbarGutter,
+    StandardProperty::ScrollSnapType,
+    StandardProperty::ScrollSnapAlign,
+    StandardProperty::ScrollSnapStop,
+    StandardProperty::ScrollBehavior,
     StandardProperty::FlexDirection,
     StandardProperty::FlexWrap,
     StandardProperty::AlignContent,
@@ -294,6 +310,7 @@ const INHERITED_ANIMATABLE_PROPS: &[StandardProperty] = &[
     StandardProperty::WebkitFontSmoothing,
     StandardProperty::AccentColor,
     StandardProperty::CaretColor,
+    StandardProperty::ScrollbarColor,
     StandardProperty::Fill,
     StandardProperty::Stroke,
     StandardProperty::StrokeWidth,
@@ -337,6 +354,15 @@ pub const fn anim_category(prop: AnimatableProp) -> AnimCategoryFlags {
         | P::TextDecorationColor
         | P::AccentColor
         | P::CaretColor
+        | P::ScrollbarColor
+        | P::ScrollMarginTop
+        | P::ScrollMarginRight
+        | P::ScrollMarginBottom
+        | P::ScrollMarginLeft
+        | P::ScrollPaddingTop
+        | P::ScrollPaddingRight
+        | P::ScrollPaddingBottom
+        | P::ScrollPaddingLeft
         | P::Fill
         | P::Stroke
         | P::StrokeWidth
@@ -403,6 +429,7 @@ pub const fn anim_category(prop: AnimatableProp) -> AnimCategoryFlags {
         | P::BoxSizing
         | P::OverflowX
         | P::OverflowY
+        | P::ScrollbarGutter
         | P::FlexDirection
         | P::FlexWrap
         | P::AlignContent

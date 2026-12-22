@@ -46,6 +46,7 @@ mod property_tree;
 mod pseudo;
 mod retained;
 mod scroll;
+mod scroll_snap;
 mod spatial_grid;
 mod stacking;
 mod style;
@@ -79,6 +80,8 @@ pub(crate) use property_tree::{
 pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
+pub(crate) use scroll_snap::scrollbar_gutter_insets;
+pub use scroll_snap::{ScrollSnapTarget, SmoothScrollTracker, SnapScrollKind};
 pub use stacking::SceneLayer;
 pub use style::{PaintTransition, ResolvedStyle, Shadow};
 pub(crate) use style_interp::{
@@ -358,6 +361,8 @@ pub struct Scene {
     max_scroll_offset: i32,
     /// 滚动容器（窗口根在前），按发射顺序。
     scroll_containers: Arc<Vec<ScrollContainer>>,
+    /// 各启用 `scroll-snap-type` 滚动容器收集的吸附目标集合。
+    snap_targets: Arc<HashMap<Option<NodeId>, Vec<ScrollSnapTarget>>>,
     /// 覆盖式滚动条（根在前），按发射顺序；命中反向读取。
     scrollbars: Arc<Vec<Scrollbar>>,
     elements: Arc<Vec<SceneElement>>,
@@ -588,6 +593,12 @@ impl Scene {
             self.max_scroll_offset,
             self.direction,
         )
+        .map(|bar| {
+            bar.with_colors(
+                self.scroll_container(None)
+                    .and_then(|c| c.scrollbar_color()),
+            )
+        })
     }
 
     /// 本次场景的全部滚动容器，窗口根在前，其余按发射顺序。
@@ -600,6 +611,40 @@ impl Scene {
         self.scroll_containers
             .iter()
             .find(|container| container.node() == node)
+    }
+
+    /// 返回指定滚动容器收集的全部吸附目标（未启用 `scroll-snap-type` 时为空切片）。
+    pub fn scroll_snap_targets(&self, container: Option<NodeId>) -> &[ScrollSnapTarget] {
+        self.snap_targets.get(&container).map_or(&[], Vec::as_slice)
+    }
+
+    /// 按 CSS Scroll Snap 1 求解容器从 `current` 滚向 `intended` 的最终吸附落点。
+    pub fn snap_offset_for(
+        &self,
+        container: Option<NodeId>,
+        current: ScrollOffset,
+        intended: ScrollOffset,
+        kind: SnapScrollKind,
+    ) -> ScrollOffset {
+        let Some(sc) = self.scroll_container(container) else {
+            return intended;
+        };
+        let direction = container
+            .and_then(|id| self.node(id))
+            .map_or(self.direction, |el| el.resolved_style().direction());
+        scroll_snap::solve_snap_offset(
+            sc,
+            self.scroll_snap_targets(container),
+            direction,
+            current,
+            intended,
+            kind,
+        )
+    }
+
+    /// 沿指定滚动轴解析指针下的滚动链，严格遵守每容器的 `overscroll-behavior-{x,y}` 阻断边界。
+    pub fn scroll_chain_at_axis(&self, point: Point, axis: ScrollAxis) -> Vec<Option<NodeId>> {
+        scroll_snap::scroll_chain_at_axis(self, point, axis)
     }
 
     /// 覆盖式滚动条列表（按发射顺序：窗口根在前，元素容器在后；实际绘制与遮挡顺序以
@@ -845,7 +890,7 @@ impl Scene {
     }
 
     /// 提取显露目标的 `(本地矩形, 对应世界变换, 是否编辑位置)`，供逐层容器本地坐标系显露计算复用。
-    fn reveal_local_geometry(
+    pub(super) fn reveal_local_geometry(
         &self,
         node: NodeId,
         element: &SceneElement,
@@ -909,80 +954,7 @@ impl Scene {
         node: NodeId,
         boundary: Option<NodeId>,
     ) -> Vec<(Option<NodeId>, ScrollOffset)> {
-        let Some(element) = self.node(node) else {
-            return Vec::new();
-        };
-        let (target_local_rect, mut target_world, is_edit) =
-            self.reveal_local_geometry(node, element);
-        let overlay = element.layer() == SceneLayer::Overlay;
-        let mut changes = Vec::new();
-        // 文本输入的文本是它自己的滚动内容：caret/selection 先在输入自己的
-        // 容器里显露，再沿祖先链继续。普通元素不把自身边框盒当作自己的滚动
-        // 目标，只有编辑位置才算。
-        if is_edit && let Some(container) = self.scroll_container(Some(node)) {
-            let container_world = element.world_transform;
-            let (next_offset, shifted_world) = scroll::reveal_in_element_container(
-                container,
-                container_world,
-                target_local_rect,
-                target_world,
-                false,
-            );
-            if next_offset != container.offset() {
-                changes.push((Some(node), next_offset));
-                target_world = shifted_world;
-            }
-        }
-        let mut current = element.parent();
-        while let Some(id) = current {
-            let Some(parent) = self.node(id) else {
-                break;
-            };
-            if boundary.is_none() && overlay && parent.layer() != SceneLayer::Overlay {
-                // 与滚轮链同一条 overlay 边界：层内元素不显露到页面容器。
-                break;
-            }
-            if let Some(container) = self.scroll_container(Some(id)) {
-                let container_world = if is_edit {
-                    parent.world_transform
-                } else {
-                    parent.target_world_transform
-                };
-                let (next_offset, shifted_world) = scroll::reveal_in_element_container(
-                    container,
-                    container_world,
-                    target_local_rect,
-                    target_world,
-                    !is_edit,
-                );
-                if next_offset != container.offset() {
-                    changes.push((Some(id), next_offset));
-                    target_world = shifted_world;
-                }
-            }
-            if boundary == Some(id) {
-                // 模态作用域根是显露的上界：背景容器与窗口根不参与滚动。
-                return changes;
-            }
-            current = parent.parent();
-        }
-        if boundary.is_some() {
-            // 目标不在边界子树内：背景 inert，显式显露不改变任何偏移。
-            return Vec::new();
-        }
-        if !overlay && let Some(container) = self.scroll_container(None) {
-            let scene_rect = target_world.map_rect(target_local_rect);
-            let next_offset = scroll::reveal_offset_against_box(
-                container,
-                container.padding_box(),
-                scene_rect,
-                !is_edit,
-            );
-            if next_offset != container.offset() {
-                changes.push((None, next_offset));
-            }
-        }
-        changes
+        scroll_snap::scroll_offsets_to_reveal_within(self, node, boundary)
     }
 
     /// 是否绘制 caret；几何在 `decorations` 中保留，供 IME 定位使用。
