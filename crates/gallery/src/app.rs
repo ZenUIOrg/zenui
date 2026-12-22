@@ -121,6 +121,17 @@ mod tests {
         assert!(snapshot.find_label("chevron-right").is_some());
         assert!(snapshot.find_label("triangle-alert").is_some());
         assert!(snapshot.find_label("Select custom app-mark icon").is_some());
+        assert!(
+            runtime.texts().iter().any(|text| text == "Dark Mode"),
+            "initial light appearance shows Dark Mode toggle label"
+        );
+
+        // 先对未筛选的完整初始快照构建场景，确认全部 113 个内建与自定义图标均可解析。
+        let env = SceneEnv::default().with_icons(crate::gallery_icons());
+        let viewport = Viewport::new(1240.0, 820.0, 1.0).expect("viewport");
+        let full_scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
+            .expect("full unfiltered gallery scene builds cleanly");
+        assert!(full_scene.elements().len() > 113);
 
         // 切换到 shadcn Core 筛选，过滤掉非核心图标。
         runtime
@@ -130,26 +141,29 @@ mod tests {
         assert!(filtered.find_label("triangle-alert").is_some());
         assert!(filtered.find_label("car").is_none());
 
-        // 点击图标卡片更新检查器，再切换深色模式。
+        // 点击图标卡片与尺寸按钮更新检查器，再切换深色模式验证响应式外观标签与深色场景。
         runtime
             .click_label("triangle-alert")
             .expect("select triangle-alert");
+        runtime.click_label("Size 32px").expect("select 32px");
         runtime.click_label("Toggle theme").expect("toggle dark");
         let dark_snap = runtime.presentation_of(window).expect("dark snapshot");
         assert_eq!(dark_snap.appearance(), Appearance::Dark);
         assert!(
+            runtime.texts().iter().any(|text| text == "Light Mode"),
+            "dark appearance updates the reactive theme toggle label"
+        );
+        assert!(
             runtime
                 .texts()
                 .iter()
-                .any(|text| text.contains("triangle-alert") && text.contains("size-6")),
-            "inspector snippet updates to the clicked icon"
+                .any(|text| text.contains("triangle-alert") && text.contains("size-8")),
+            "inspector snippet updates to the clicked icon and active size"
         );
 
-        // 用真实 IconRegistry 构建整页场景，确认全部图标与 Tailwind 类无错误。
-        let env = SceneEnv::default().with_icons(crate::gallery_icons());
-        let viewport = Viewport::new(1240.0, 820.0, 1.0).expect("viewport");
-        let scene = Scene::build_with(&dark_snap, viewport, &env, &InteractionPaths::default())
-            .expect("gallery scene builds cleanly");
-        assert!(scene.elements().len() > 20);
+        let dark_scene =
+            Scene::build_with(&dark_snap, viewport, &env, &InteractionPaths::default())
+                .expect("dark filtered gallery scene builds cleanly");
+        assert!(dark_scene.elements().len() > 20);
     }
 }

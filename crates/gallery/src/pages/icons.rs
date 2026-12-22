@@ -4,7 +4,7 @@ use zenui::prelude::*;
 use zenui::view::component;
 use zenui_render::BuiltinIcon;
 
-use crate::CUSTOM_MARK_ICON;
+use crate::{CUSTOM_MARK_ICON, CUSTOM_MARK_PATHS};
 
 /// shadcn 核心 UI 组件直接引用的 17 个基础图标。
 const SHADCN_CORE_ICONS: &[&str] = &[
@@ -123,7 +123,7 @@ impl SelectedIcon {
     fn path_count(self) -> usize {
         match self {
             Self::Builtin(icon) => icon.shape().paths().len(),
-            Self::CustomMark => 3,
+            Self::CustomMark => CUSTOM_MARK_PATHS.len(),
         }
     }
 }
@@ -148,6 +148,14 @@ pub fn IconsPage() -> MountResult<MountPlan> {
     let stroke = signal(StrokePreset::Regular);
     let rtl_preview = signal(false);
     let selected = signal(SelectedIcon::Builtin(BuiltinIcon::ChevronRight));
+
+    let all_label = format!("All ({})", BuiltinIcon::ALL.len());
+    let core_label = format!("shadcn Core ({})", SHADCN_CORE_ICONS.len());
+    let directional_count = BuiltinIcon::ALL
+        .iter()
+        .filter(|icon| icon.is_directional())
+        .count();
+    let directional_label = format!("Directional ({directional_count})");
 
     let has_query = memo(move || !query.get().trim().is_empty());
     let summary = memo(move || {
@@ -193,19 +201,19 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                             class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
                             aria:pressed={memo(move || filter.get() == IconFilter::All)}
                             on:click={move || filter.set(IconFilter::All)}
-                        >"All (113)"</button>
+                        ><text>{once(all_label)}</text></button>
                         <button
                             aria:label="Filter shadcn core icons"
                             class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
                             aria:pressed={memo(move || filter.get() == IconFilter::ShadcnCore)}
                             on:click={move || filter.set(IconFilter::ShadcnCore)}
-                        >"shadcn Core (17)"</button>
+                        ><text>{once(core_label)}</text></button>
                         <button
                             aria:label="Filter directional icons"
                             class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
                             aria:pressed={memo(move || filter.get() == IconFilter::Directional)}
                             on:click={move || filter.set(IconFilter::Directional)}
-                        >"Directional (16)"</button>
+                        ><text>{once(directional_label)}</text></button>
                     </view>
                 </view>
 
@@ -269,7 +277,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                         >
                             <view class="flex flex-row items-center gap-1.5 bg-transparent">
                                 <icon name="arrow-left-right" class="size-3.5 stroke-2" />
-                                <text>{move || if rtl_preview.get() { "RTL Mirror: On".to_owned() } else { "RTL Mirror: Off".to_owned() }}</text>
+                                <text>{move || if rtl_preview.get() { "Mirror: Forced".to_owned() } else { "Mirror: Auto (RTL)".to_owned() }}</text>
                             </view>
                         </button>
                     </view>
@@ -331,7 +339,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                     </view>
                 </view>
 
-                <IconInspector selected={selected} stroke={stroke} />
+                <IconInspector selected={selected} size={size} stroke={stroke} />
             </view>
         </view>
     }
@@ -388,7 +396,7 @@ fn icon_card(
         <Show when={visible}>
             <button
                 aria:label={name}
-                class="w-[120px] h-[92px] flex flex-col items-center justify-center gap-2 p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 aria-pressed:border-zinc-900 dark:aria-pressed:border-zinc-100 aria-pressed:bg-zinc-100 dark:aria-pressed:bg-zinc-800 cursor-pointer"
+                class="w-[120px] h-[96px] flex flex-col items-center justify-center gap-1.5 p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 aria-pressed:border-zinc-900 dark:aria-pressed:border-zinc-100 aria-pressed:bg-zinc-100 dark:aria-pressed:bg-zinc-800 cursor-pointer"
                 aria:pressed={is_selected}
                 on:click={move || selected.set(SelectedIcon::Builtin(icon))}
             >
@@ -407,6 +415,7 @@ fn icon_card(
 #[component]
 fn IconInspector(
     selected: Signal<SelectedIcon>,
+    size: Signal<IconSize>,
     stroke: Signal<StrokePreset>,
 ) -> MountResult<MountPlan> {
     let icon_name = memo(move || selected.get().name().to_owned());
@@ -428,14 +437,15 @@ fn IconInspector(
     });
     let snippet = memo(move || {
         let item = selected.get();
+        let sz = size.get().class();
         let sw = stroke.get().class();
         if item.is_directional() {
             format!(
-                "<icon name=\"{}\" class=\"size-6 {sw} rtl:-scale-x-100\" />",
+                "<icon name=\"{}\" class=\"{sz} {sw} rtl:-scale-x-100\" />",
                 item.name()
             )
         } else {
-            format!("<icon name=\"{}\" class=\"size-6 {sw}\" />", item.name())
+            format!("<icon name=\"{}\" class=\"{sz} {sw}\" />", item.name())
         }
     });
     let hero_class =

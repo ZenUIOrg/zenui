@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use vello_gpu::kurbo::{Arc as KurboArc, PathEl, Point as KurboPoint, SvgArc, Vec2};
+use vello_gpu::kurbo::{Arc as KurboArc, PathEl, Point as KurboPoint, Vec2};
 use zenui_style::cascade::{ClipPathSegment, parse_svg_path_data};
 
 use super::{IconCommand, IconPath, IconPoint, IconShape};
@@ -26,6 +26,10 @@ const MAX_ICON_COORD: f64 = 1_000_000.0;
 
 /// 椭圆弧离散为三次贝塞尔的容差（24×24 设计坐标单位）。
 const ARC_TOLERANCE: f64 = 0.05;
+
+/// 最小可参数化椭圆弧弦长（24×24 设计坐标单位，约为 1/64 定点最小步进的 1/15,000）。
+/// 弦长不大于该阈值时直接退化为直线段，防止亚正规弦长在中心参数化阶段下溢。
+const MIN_ARC_CHORD: f64 = 1e-6;
 
 /// 解析 SVG 2 路径数据构造 [`IconPath`] 或 [`IconShape`] 时的错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +81,110 @@ fn push_cmd(
     *remaining_commands -= 1;
     out.push(cmd);
     Ok(())
+}
+
+/// 在不引入中间溢出/下溢的前提下计算 `coord * (num_r / den_r)`，并避免 `0.0 * Inf = NaN`。
+fn scaled_axis_term(coord: f64, num_r: f64, den_r: f64) -> f64 {
+    if coord == 0.0 {
+        return 0.0;
+    }
+    let ratio = coord / den_r;
+    if ratio.is_finite() && ratio != 0.0 {
+        ratio * num_r
+    } else {
+        coord * (num_r / den_r)
+    }
+}
+
+/// 按 SVG 2 F.6.6（Endpoint-to-Center Parameterization）将非退化椭圆弧转为 [`KurboArc`]。
+///
+/// 显式在单位圆坐标中完成 F.6.6.2 半径缩放与 F.6.5 中心/夹角计算，避免 `kurbo::Arc::from_svg_arc`
+/// 将 `0 < r <= 1e-5` 的合法半径提前退化为直线，也从数学上消除亚正规弦长导致的 `sum_of_sq == 0.0` 下溢。
+fn svg_arc_to_kurbo(
+    from: (f64, f64),
+    to: (f64, f64),
+    rx_v: f64,
+    ry_v: f64,
+    rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+) -> Result<KurboArc, SvgPathError> {
+    let angle_rad = rot_deg.rem_euclid(360.0).to_radians();
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let hx = 0.5 * (from.0 - to.0);
+    let hy = 0.5 * (from.1 - to.1);
+    let x1p = cos_a * hx + sin_a * hy;
+    let y1p = -sin_a * hx + cos_a * hy;
+
+    // SVG 2 F.6.6.2：直接求缩放后半径 rx*sqrt(Lambda) / ry*sqrt(Lambda)。
+    let s_rx = x1p.hypot(scaled_axis_term(y1p, rx_v, ry_v));
+    let s_ry = scaled_axis_term(x1p, ry_v, rx_v).hypot(y1p);
+    if !s_rx.is_finite() || !s_ry.is_finite() {
+        return Err(SvgPathError::CoordinateOutOfRange);
+    }
+    let (rx_eff, ry_eff) = if s_rx > rx_v || s_ry > ry_v {
+        (s_rx, s_ry)
+    } else {
+        (rx_v, ry_v)
+    };
+    let scaled_limit = 2.0 * MAX_ICON_COORD;
+    if rx_eff <= 0.0
+        || ry_eff <= 0.0
+        || !rx_eff.is_finite()
+        || !ry_eff.is_finite()
+        || rx_eff > scaled_limit
+        || ry_eff > scaled_limit
+    {
+        return Err(SvgPathError::CoordinateOutOfRange);
+    }
+
+    // 归一化到单位圆坐标 `(u, v)`：F.6.6.2 保证 `r2 <= 1`，调用方 `chord > MIN_ARC_CHORD`
+    // 与 `r <= 2 * MAX_ICON_COORD` 保证 `r2 >= 3e-26`，不可能下溢或除零。
+    let u = x1p / rx_eff;
+    let v = y1p / ry_eff;
+    let r2 = u * u + v * v;
+    if !r2.is_finite() || r2 == 0.0 {
+        return Err(SvgPathError::CoordinateOutOfRange);
+    }
+    let k_mag = ((1.0 - r2).max(0.0) / r2).sqrt();
+    let k = if large_arc == sweep { -k_mag } else { k_mag };
+    let cu = k * v;
+    let cv = -k * u;
+    let cxp = rx_eff * cu;
+    let cyp = ry_eff * cv;
+    let cx = cos_a * cxp - sin_a * cyp + 0.5 * (from.0 + to.0);
+    let cy = sin_a * cxp + cos_a * cyp + 0.5 * (from.1 + to.1);
+
+    let ux = u - cu;
+    let uy = v - cv;
+    let vx = -u - cu;
+    let vy = -v - cv;
+    let start_angle = uy.atan2(ux);
+    let mut sweep_angle = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+    if !sweep && sweep_angle > 0.0 {
+        sweep_angle -= std::f64::consts::TAU;
+    } else if sweep && sweep_angle < 0.0 {
+        sweep_angle += std::f64::consts::TAU;
+    }
+
+    let center_limit = 4.0 * MAX_ICON_COORD;
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !start_angle.is_finite()
+        || !sweep_angle.is_finite()
+        || cx.abs() > center_limit
+        || cy.abs() > center_limit
+    {
+        return Err(SvgPathError::CoordinateOutOfRange);
+    }
+
+    Ok(KurboArc::new(
+        KurboPoint::new(cx, cy),
+        Vec2::new(rx_eff, ry_eff),
+        start_angle,
+        sweep_angle,
+        angle_rad,
+    ))
 }
 
 /// 量化后发生坍缩的描边微段（如 Lucide `M12 16h.01` 圆点）保留 1/64 单位最小位移，
@@ -330,11 +438,10 @@ fn parse_icon_path_with_budget(
                 {
                     return Err(SvgPathError::CoordinateOutOfRange);
                 }
-                let from_k = KurboPoint::new(cur.0, cur.1);
-                let to_k = KurboPoint::new(nx, ny);
                 let dx = nx - cur.0;
                 let dy = ny - cur.1;
-                if (to_k - from_k).hypot2() > 0.0 {
+                let chord = dx.hypot(dy);
+                if chord > 0.0 {
                     if !sub_open {
                         push_cmd(
                             &mut commands,
@@ -345,7 +452,7 @@ fn parse_icon_path_with_budget(
                         sub_start_pt = cur_pt;
                         sub_open = true;
                     }
-                    if rx_v == 0.0 || ry_v == 0.0 {
+                    if rx_v == 0.0 || ry_v == 0.0 || chord <= MIN_ARC_CHORD {
                         if !filled && to_pt == cur_pt {
                             to_pt = nudge_collapsed_point(cur_pt, dx, dy);
                         }
@@ -355,45 +462,24 @@ fn parse_icon_path_with_budget(
                             remaining_commands,
                         )?;
                     } else {
-                        let svg_arc = SvgArc {
-                            from: from_k,
-                            to: to_k,
-                            radii: Vec2::new(rx_v, ry_v),
-                            x_rotation: rot_deg.to_radians(),
-                            large_arc,
-                            sweep,
-                        };
+                        let arc =
+                            svg_arc_to_kurbo(cur, (nx, ny), rx_v, ry_v, rot_deg, large_arc, sweep)?;
                         let mut emitted = false;
-                        if let Some(arc) = KurboArc::from_svg_arc(&svg_arc) {
-                            // SVG 2 F.6.6 会按端点弦长等比放大过小半径；检查放大后的半径，
-                            // 防止极端偏心率（如 rx=1e-50, ry=1）把细分步数推向天文数字。
-                            let scaled_limit = 2.0 * MAX_ICON_COORD;
-                            if !arc.radii.x.is_finite()
-                                || !arc.radii.y.is_finite()
-                                || !arc.center.x.is_finite()
-                                || !arc.center.y.is_finite()
-                                || !arc.sweep_angle.is_finite()
-                                || arc.radii.x.abs() > scaled_limit
-                                || arc.radii.y.abs() > scaled_limit
-                            {
-                                return Err(SvgPathError::CoordinateOutOfRange);
-                            }
-                            for el in arc.append_iter(ARC_TOLERANCE) {
-                                if let PathEl::CurveTo(p1, p2, p3) = el {
-                                    let control1 = point_from_f64(p1.x, p1.y)?;
-                                    let control2 = point_from_f64(p2.x, p2.y)?;
-                                    let to = point_from_f64(p3.x, p3.y)?;
-                                    push_cmd(
-                                        &mut commands,
-                                        IconCommand::CubicTo {
-                                            control1,
-                                            control2,
-                                            to,
-                                        },
-                                        remaining_commands,
-                                    )?;
-                                    emitted = true;
-                                }
+                        for el in arc.append_iter(ARC_TOLERANCE) {
+                            if let PathEl::CurveTo(p1, p2, p3) = el {
+                                let control1 = point_from_f64(p1.x, p1.y)?;
+                                let control2 = point_from_f64(p2.x, p2.y)?;
+                                let to = point_from_f64(p3.x, p3.y)?;
+                                push_cmd(
+                                    &mut commands,
+                                    IconCommand::CubicTo {
+                                        control1,
+                                        control2,
+                                        to,
+                                    },
+                                    remaining_commands,
+                                )?;
+                                emitted = true;
                             }
                         }
                         if !emitted {

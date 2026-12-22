@@ -22,9 +22,12 @@ pub use pages::Page;
 /// Gallery 自定义图标注册名；在图标页展示应用侧 `IconShape::from_svg_paths` 注册路径。
 pub const CUSTOM_MARK_ICON: &str = "app-mark";
 
+/// Gallery 自定义图标（`app-mark`）的 SVG 2 路径定义，作为注册表与检查器的单一事实源。
+pub const CUSTOM_MARK_PATHS: [&str; 3] = ["M12 2L22 20H2Z", "M12 9v5", "M12 17h.01"];
+
 /// 构造 gallery 使用的自定义 [`IconRegistry`]（所有内建 Lucide 字形同时保持可解析）。
 pub fn gallery_icons() -> IconRegistry {
-    let mark = IconShape::from_svg_paths(["M12 2L22 20H2Z", "M12 9v5", "M12 17h.01"])
+    let mark = IconShape::from_svg_paths(CUSTOM_MARK_PATHS)
         .expect("gallery custom SVG mark must be valid");
     IconRegistry::new().with(CUSTOM_MARK_ICON, mark)
 }

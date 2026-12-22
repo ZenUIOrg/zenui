@@ -158,8 +158,18 @@ fn all_required_shadcn_lucide_icons_and_unified_semantics_resolve() {
     );
     assert_eq!(
         BuiltinIcon::MoreHorizontal.shape().paths().len(),
+        3,
+        "`more-horizontal` uses 3 Lucide circle paths"
+    );
+    assert_eq!(
         BuiltinIcon::MoreVertical.shape().paths().len(),
-        "`more-horizontal` and `more-vertical` use matching 3-circle Lucide geometry"
+        3,
+        "`more-vertical` uses 3 Lucide circle paths"
+    );
+    assert_ne!(
+        BuiltinIcon::MoreHorizontal.shape(),
+        BuiltinIcon::MoreVertical.shape(),
+        "`more-horizontal` and `more-vertical` arrange their 3 dots along different axes"
     );
 }
 
@@ -306,6 +316,58 @@ fn svg_path_api_parses_primitives_arcs_micro_dots_and_rejects_invalid_inputs() {
         Err(SvgPathError::CoordinateOutOfRange),
         "extreme arc eccentricity that scales radii past range must fail fast"
     );
+    assert_eq!(
+        IconPath::from_svg_d("M0 0A1e-50 1 0 0 1 10 0"),
+        Err(SvgPathError::CoordinateOutOfRange),
+        "tiny rx with huge eccentricity must follow SVG 2 F.6.6.2 scaling and fail range check"
+    );
+
+    // 极小非零半径仍须按 SVG 2 F.6.6.2 等比放大为真实半圆弧，不得提前退化为直线。
+    for tiny_arc_d in [
+        "M0 0a0.000001 0.000001 0 0 1 10 0",
+        "M0 0a1e-5 1e-5 0 0 1 10 0",
+    ] {
+        let semi = IconPath::from_svg_d(tiny_arc_d).expect("SVG 2 F.6.6.2 tiny-radius semicircle");
+        let cubics: Vec<_> = semi
+            .commands()
+            .iter()
+            .filter_map(|cmd| match *cmd {
+                IconCommand::CubicTo { to, .. } => Some(to),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !cubics.is_empty(),
+            "`{tiny_arc_d}` must scale to cubic arc segments, not a straight line"
+        );
+        assert!(
+            cubics.iter().any(|pt| pt.y() < -4.0),
+            "`{tiny_arc_d}` semicircle should bulge to y ≈ -5, got endpoints {cubics:?}"
+        );
+    }
+
+    // 亚正规/极小弦长椭圆弧不得在 debug 触发 kurbo sum_of_sq 断言 panic 或在 release 误报越界。
+    for tiny_chord_d in [
+        "M0 0A0.0001 0.0001 0 0 1 1e-158 0",
+        "M0 0A1 1 0 0 1 3e-162 0",
+        "M0 0A1e-4 1e-4 0 0 0 1e-159 0",
+        "M0 0A1 1 0 0 0 1e-159 0",
+        "M0 0A0.00002 1 0 0 0 2e-162 0",
+    ] {
+        let tiny = IconPath::from_svg_d(tiny_chord_d).expect("tiny-chord arc must not panic");
+        assert!(
+            tiny.commands().len() >= 2,
+            "tiny-chord stroked arc `{tiny_chord_d}` degrades cleanly to a micro segment"
+        );
+        assert!(
+            IconPath::filled_from_svg_d(tiny_chord_d).is_ok(),
+            "filled tiny-chord arc `{tiny_chord_d}` must not panic"
+        );
+    }
+
+    // 轴对齐极扁椭圆与大旋转角均可安全完成 F.6.6 参数化。
+    assert!(IconPath::from_svg_d("M0 0A1e-50 1 0 0 1 0 10").is_ok());
+    assert!(IconPath::from_svg_d("M0 0A10 10 1e20 0 1 10 0").is_ok());
     let oversized = format!("M0 0{}", "L1 1".repeat(20_000));
     assert_eq!(
         IconPath::from_svg_d(&oversized),

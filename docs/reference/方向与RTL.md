@@ -98,7 +98,7 @@ assert_eq!(
 | `Table` | 无方向选项 | 列的 `Start`/`End` 对齐随环境翻转；显式 `Left`/`Right` 保持物理边 |
 | `DataGrid` | `DataGridOptions::direction` | `Start`/`End` 对齐随环境翻转；方向键、列宽调整、固定列重排与水平列窗口推进在 RTL 下镜像 |
 
-gallery 的 RTL 页面在同一棵树上渲染 LTR 与 RTL 单元，覆盖行序、逻辑对齐、方向性图标与 `Tabs` 标签条；其余组件的方向键盘矩阵由组件入口测试与 test host 用例覆盖（见下方验证列表）。
+可见交互 gallery 可通过 `cargo run -p zenui-gallery --locked --bin zenui-gallery -- --rtl` 以原生 RTL 方向启动图标工作台（配合页内方向预览）；其余组件的方向键盘矩阵与场景/像素验证由组件入口测试、scene/GPU 用例与 test host 用例覆盖（见下方验证列表）。
 
 ## 方向性图标
 
@@ -107,7 +107,7 @@ gallery 的 RTL 页面在同一棵树上渲染 LTR 与 RTL 单元，覆盖行序
 ## 验收
 
 - `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、镜像标记、方向切换的全量重排、锚点六种 side 与对齐。
-- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 `mirror-rtl` 的方向性图标翻转放置点与像素，未标记图标不镜像。
+- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 Tailwind `rtl:-scale-x-100` 与并存期 `mirror-rtl` 的方向性图标均翻转放置/变换与像素，未标记图标不镜像。
 - `crates/render/tests/scene/images.rs`：`object-start`/`object-end` 在 LTR/RTL 中落到相反物理边，`object-left`/`object-right` 不翻转。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
@@ -116,7 +116,7 @@ gallery 的 RTL 页面在同一棵树上渲染 LTR 与 RTL 单元，覆盖行序
 - `crates/zenui/tests/ui/tree.rs`：`TreeOptions::direction(Rtl)` 交换左右键的展开/收起语义。
 - `crates/zenui/tests/ui/navigation/`、`selection_controls.rs` 与 `slider.rs`：tabs/segmented/toolbar/menu/radio/slider 的方向键矩阵与管理顺序。
 - `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。
-- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印全部图标在两种方向下的放置与镜像标记；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
+- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印全部图标在两种方向下的放置与 `rtl_flipped` 翻转状态；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
 
 ```sh,run
 cargo test -p zenui-render --test scene --locked
