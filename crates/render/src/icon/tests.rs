@@ -1,9 +1,31 @@
 use std::collections::HashSet;
 
 use super::{
-    BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPoint, IconRegistry, IconShape,
+    BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry,
+    IconShape, SvgPathError,
 };
 use crate::layout::geometry::{Point, Rect};
+
+/// shadcn `bases/ui-sdk/ui` 组件直接引用的全部 17 个必需 Lucide 图标名称。
+const REQUIRED_SHADCN_ICONS: &[&str] = &[
+    "arrow-down",
+    "check",
+    "chevron-down",
+    "chevron-left",
+    "chevron-right",
+    "chevron-up",
+    "circle-check",
+    "copy",
+    "info",
+    "loader-2",
+    "minus",
+    "more-horizontal",
+    "octagon-x",
+    "panel-left",
+    "search",
+    "triangle-alert",
+    "x",
+];
 
 #[test]
 fn design_points_round_trip_through_fixed_units() {
@@ -19,30 +41,292 @@ fn design_points_round_trip_through_fixed_units() {
 }
 
 #[test]
-fn builtin_names_are_unique_and_round_trip() {
+fn builtin_names_are_unique_sorted_and_produce_valid_lucide_geometry() {
     let mut names = HashSet::new();
-    for icon in BuiltinIcon::ALL {
+    let mut prev_name: Option<&str> = None;
+    for (index, &icon) in BuiltinIcon::ALL.iter().enumerate() {
+        assert_eq!(
+            icon as usize, index,
+            "BuiltinIcon::ALL order must match enum discriminants"
+        );
         let name = icon.name();
-        assert!(names.insert(name), "duplicate builtin icon name `{name}`");
-        assert_eq!(BuiltinIcon::from_name(name), Some(*icon));
-        assert!(!icon.shape().is_empty(), "`{name}` has no paths");
-        for path in icon.shape().paths() {
-            assert!(!path.commands().is_empty(), "`{name}` has an empty subpath");
+        if let Some(prev) = prev_name {
+            assert!(
+                prev < name,
+                "BuiltinIcon::ALL must stay strictly sorted: `{prev}` >= `{name}`"
+            );
         }
+        prev_name = Some(name);
+        assert!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "builtin icon name `{name}` must be ASCII kebab-case"
+        );
+        assert!(names.insert(name), "duplicate builtin icon name `{name}`");
+        assert_eq!(BuiltinIcon::from_name(name), Some(icon));
+
+        let shape = icon.shape();
+        assert!(!shape.is_empty(), "`{name}` has no paths");
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for path in shape.paths() {
+            assert!(
+                !path.is_filled(),
+                "builtin Lucide icon `{name}` must use uniform stroked paths"
+            );
+            assert!(!path.commands().is_empty(), "`{name}` has an empty subpath");
+            assert!(
+                matches!(path.commands()[0], IconCommand::MoveTo(_)),
+                "`{name}` subpath must begin with MoveTo"
+            );
+            for cmd in path.commands() {
+                let mut visit = |pt: IconPoint| {
+                    let (x, y) = (pt.x(), pt.y());
+                    assert!(
+                        x.is_finite() && y.is_finite(),
+                        "`{name}` produced non-finite coordinate"
+                    );
+                    assert!(
+                        (-0.5..=24.5).contains(&x) && (-0.5..=24.5).contains(&y),
+                        "`{name}` coordinate ({x}, {y}) exceeds 24x24 design bounds"
+                    );
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                };
+                match *cmd {
+                    IconCommand::MoveTo(p) | IconCommand::LineTo(p) => visit(p),
+                    IconCommand::QuadTo { control, to } => {
+                        visit(control);
+                        visit(to);
+                    }
+                    IconCommand::CubicTo {
+                        control1,
+                        control2,
+                        to,
+                    } => {
+                        visit(control1);
+                        visit(control2);
+                        visit(to);
+                    }
+                    IconCommand::Close => {}
+                }
+            }
+        }
+        assert!(
+            (max_x - min_x) > 1.0 || (max_y - min_y) > 1.0,
+            "`{name}` bounding box is degenerate: ({min_x}, {min_y})..({max_x}, {max_y})"
+        );
     }
     assert_eq!(names.len(), BuiltinIcon::ALL.len());
     assert_eq!(BuiltinIcon::from_name("Check"), None);
+    assert_eq!(BuiltinIcon::from_name("ArrowDown"), None);
     assert_eq!(BuiltinIcon::from_name("missing"), None);
 }
 
 #[test]
-fn only_horizontal_chevrons_are_directional() {
+fn all_required_shadcn_lucide_icons_and_unified_semantics_resolve() {
+    let registry = IconRegistry::new();
+    for &name in REQUIRED_SHADCN_ICONS {
+        let icon = BuiltinIcon::from_name(name)
+            .unwrap_or_else(|| panic!("required lucide icon `{name}` missing from BuiltinIcon"));
+        let shape = registry
+            .resolve(name)
+            .unwrap_or_else(|| panic!("required lucide icon `{name}` failed to resolve"));
+        assert_eq!(shape, icon.shape());
+        assert!(!shape.is_empty(), "`{name}` must not be empty");
+    }
+    assert_eq!(
+        BuiltinIcon::Loader.shape().paths().len(),
+        8,
+        "`loader` uses Lucide's 8-spoke spinner"
+    );
+    assert_eq!(
+        BuiltinIcon::Loader2.shape().paths().len(),
+        1,
+        "`loader-2` uses Lucide's single-arc loader-circle"
+    );
+    assert_eq!(
+        BuiltinIcon::DragHandle.shape(),
+        BuiltinIcon::GripVertical.shape(),
+        "`drag-handle` and `grip-vertical` share the exact Lucide grip-vertical geometry"
+    );
+    assert_eq!(
+        BuiltinIcon::MoreHorizontal.shape().paths().len(),
+        BuiltinIcon::MoreVertical.shape().paths().len(),
+        "`more-horizontal` and `more-vertical` use matching 3-circle Lucide geometry"
+    );
+}
+
+#[test]
+fn directional_builtin_icons_match_expected_horizontal_set() {
     let directional = BuiltinIcon::ALL
         .iter()
         .filter(|icon| icon.is_directional())
         .map(|icon| icon.name())
         .collect::<Vec<_>>();
-    assert_eq!(directional, ["chevron-left", "chevron-right"]);
+    assert_eq!(
+        directional,
+        [
+            "arrow-left",
+            "arrow-right",
+            "arrow-up-right",
+            "chevron-left",
+            "chevron-right",
+            "chevrons-left",
+            "chevrons-right",
+            "circle-arrow-left",
+            "circle-arrow-right",
+            "external-link",
+            "log-in",
+            "log-out",
+            "panel-left",
+            "panel-right",
+            "panels-top-left",
+            "send",
+        ]
+    );
+}
+
+#[test]
+fn svg_path_api_parses_primitives_arcs_micro_dots_and_rejects_invalid_inputs() {
+    let stroked =
+        IconPath::from_svg_d("M2 12A10 10 0 1 0 22 12a10 10 0 1 0 -20 0Z").expect("circle arc");
+    assert!(!stroked.is_filled());
+    assert!(
+        stroked
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, IconCommand::CubicTo { .. })),
+        "elliptical arcs expand to cubic beziers"
+    );
+    assert!(matches!(
+        stroked.commands().last(),
+        Some(IconCommand::Close)
+    ));
+
+    let filled =
+        IconPath::filled_from_svg_d("M4 4L20 4L12 20Z").expect("filled triangle from svg d");
+    assert!(filled.is_filled());
+    assert_eq!(filled.commands().len(), 4);
+
+    let shape = IconShape::from_svg_paths(["M12 5v14", "m19 12-7 7-7-7"]).expect("multi-path");
+    assert_eq!(shape.paths().len(), 2);
+
+    let single = IconShape::from_svg_path("M5 12h14").expect("single-path");
+    assert_eq!(single.paths().len(), 1);
+
+    let empty_shape = IconShape::from_svg_paths(std::iter::empty::<&str>()).expect("empty shape");
+    assert!(empty_shape.is_empty());
+
+    // 微点段在靠近量化半步边界时不得坍缩为零长（如 Lucide info / triangle-alert 的 h.01）。
+    let boundary_dot = IconPath::from_svg_d("M11.993 16h.01").expect("micro dot");
+    assert_eq!(boundary_dot.commands().len(), 2);
+    let (IconCommand::MoveTo(p0), IconCommand::LineTo(p1)) =
+        (boundary_dot.commands()[0], boundary_dot.commands()[1])
+    else {
+        panic!("expected MoveTo + LineTo");
+    };
+    assert_ne!(
+        p0, p1,
+        "micro dot must remain non-degenerate after quantization"
+    );
+
+    // 显式零长描边圆点（M12 16L12 16）保留最小位移，而多段路径中的重合顶点不产生毛刺。
+    let explicit_dot = IconPath::from_svg_d("M12 16L12 16").expect("zero-length stroked dot");
+    let (IconCommand::MoveTo(d0), IconCommand::LineTo(d1)) =
+        (explicit_dot.commands()[0], explicit_dot.commands()[1])
+    else {
+        panic!("expected MoveTo + LineTo");
+    };
+    assert_ne!(d0, d1, "zero-length stroked dot subpath keeps 1/64 segment");
+
+    let coincident_vertex = IconPath::from_svg_d("M4 4L4 4L20 4").expect("multi-segment path");
+    assert_eq!(
+        coincident_vertex.commands()[1],
+        IconCommand::LineTo(IconPoint::new(4.0, 4.0)),
+        "multi-segment path with a coincident vertex must not inject a 1/64 spur"
+    );
+
+    // 闭合零长描边子路径（M12 16Z）与退化曲线子路径保留最小段；填充路径与孤立 MoveTo 保持原样。
+    let closed_dot = IconPath::from_svg_d("M12 16Z").expect("closed zero-length stroked dot");
+    assert_eq!(closed_dot.commands().len(), 3);
+    assert!(matches!(closed_dot.commands()[0], IconCommand::MoveTo(_)));
+    assert!(
+        matches!(closed_dot.commands()[1], IconCommand::LineTo(p) if p != IconPoint::new(12.0, 16.0))
+    );
+    assert_eq!(closed_dot.commands()[2], IconCommand::Close);
+
+    let filled_closed = IconPath::filled_from_svg_d("M12 16Z").expect("filled closed dot");
+    assert_eq!(
+        filled_closed.commands().len(),
+        2,
+        "filled path does not inject stroked dot segment"
+    );
+
+    let lone_move = IconPath::from_svg_d("M12 16").expect("lone moveto");
+    assert_eq!(
+        lone_move.commands().len(),
+        1,
+        "lone moveto without drawing or Close is not nudged"
+    );
+
+    let degenerate_quad =
+        IconPath::from_svg_d("M12 16Q12 16 12 16").expect("degenerate stroked quad");
+    assert!(matches!(
+        degenerate_quad.commands()[1],
+        IconCommand::QuadTo { to, .. } if to != IconPoint::new(12.0, 16.0)
+    ));
+
+    assert_eq!(IconPath::from_svg_d(""), Err(SvgPathError::InvalidSyntax));
+    assert_eq!(
+        IconPath::from_svg_d("L10 10"),
+        Err(SvgPathError::InvalidSyntax)
+    );
+    assert_eq!(
+        IconPath::from_svg_d("M0 0 X 1 2"),
+        Err(SvgPathError::InvalidSyntax)
+    );
+    assert_eq!(
+        IconPath::from_svg_d("M10000000 0L0 0"),
+        Err(SvgPathError::CoordinateOutOfRange)
+    );
+    assert_eq!(
+        IconPath::from_svg_d("M0 0A1e100 1 0 1 0 10 10"),
+        Err(SvgPathError::CoordinateOutOfRange),
+        "oversized arc radii must fail fast before subdivision"
+    );
+    assert_eq!(
+        IconPath::from_svg_d("M0 0A0.001 100000 0 1 0 10 0"),
+        Err(SvgPathError::CoordinateOutOfRange),
+        "extreme arc eccentricity that scales radii past range must fail fast"
+    );
+    let oversized = format!("M0 0{}", "L1 1".repeat(20_000));
+    assert_eq!(
+        IconPath::from_svg_d(&oversized),
+        Err(SvgPathError::LimitExceeded)
+    );
+    let many_paths = vec!["M0 0L1 1"; 10_000];
+    assert_eq!(
+        IconShape::from_svg_paths(many_paths),
+        Err(SvgPathError::LimitExceeded),
+        "multi-path shape must enforce cumulative command budget"
+    );
+    let padded_path = format!("M0 0{}", " ".repeat(60_000));
+    assert_eq!(
+        IconShape::from_svg_paths(vec![padded_path; 5]),
+        Err(SvgPathError::LimitExceeded),
+        "multi-path shape must enforce cumulative byte budget"
+    );
+    assert_eq!(
+        IconShape::from_svg_paths(["M0 0L10 10", "invalid"]),
+        Err(SvgPathError::InvalidSyntax)
+    );
 }
 
 #[test]
@@ -55,6 +339,10 @@ fn registries_prefer_custom_entries_and_replace_duplicates() {
     let mut registry = IconRegistry::new();
     assert!(registry.is_empty());
     assert_eq!(registry.resolve("check"), Some(BuiltinIcon::Check.shape()));
+    assert_eq!(
+        registry.resolve("triangle-alert"),
+        Some(BuiltinIcon::TriangleAlert.shape())
+    );
     assert_eq!(registry.resolve("app-mark"), None);
 
     registry.register("app-mark", first.clone());

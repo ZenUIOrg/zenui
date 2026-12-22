@@ -1,20 +1,8 @@
-//! ZenUI 验证 gallery 与确定性离屏回归。
+//! ZenUI 可见交互 gallery。
 //!
-//! `zenui-gallery` 不是公共 SDK crate：它把 intrinsic 控件、主题、方向、
-//! 文本缩放与控件状态组合成可交互页面，并用同一棵界面生成离屏“绘制记录”
-//! 黄金文件。离屏管线只读取公共 facade 与 `zenui-render` 的场景输出，
-//! 不初始化 GPU、不读取系统字体、不访问网络，因此可以在没有显示适配器的
-//! 机器上复现。
-//!
-//! 用法与策略见仓库的 gallery 与黄金回归页面；公开入口：
-//!
-//! - [`open_gallery_window`]：声明并显示可见 gallery 窗口（Windows 宿主）。
-//! - [`golden`]：页面矩阵、canonical 投影、检查、更新与失败产物。
-//! - [`Page`]：全部页面；离屏与可见 gallery 共用同一组组件。
-//!
-//! 黄金文件只比较已解析的绘制输入（几何、颜色、文本字形、图标与图像身份），
-//! 不比较 GPU 光栅结果；抗锯齿、着色器与设备差异仍由 render 的 CPU 探针与
-//! GPU smoke 覆盖。
+//! `zenui-gallery` 不是公共 SDK crate：它以文档站式侧栏与全局外观开关承载
+//! 真实可渲染、可点击验证的组件与基础能力页面，随后续组件交付逐页扩展。
+//! 当前覆盖内建 Lucide 图标集合与自定义 SVG 图标注册。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -24,11 +12,19 @@
 )]
 
 mod app;
-mod assets;
-pub mod golden;
 mod pages;
 
+use zenui_render::{IconRegistry, IconShape};
+
 pub use app::{GALLERY_WINDOW, GalleryApp, open_gallery_window};
-pub use assets::{FONT_BYTES, FONT_FAMILY, HIGH_CONTRAST, gallery_images, text_assets};
-pub use golden::{Cell, ThemeKind};
 pub use pages::Page;
+
+/// Gallery 自定义图标注册名；在图标页展示应用侧 `IconShape::from_svg_paths` 注册路径。
+pub const CUSTOM_MARK_ICON: &str = "app-mark";
+
+/// 构造 gallery 使用的自定义 [`IconRegistry`]（所有内建 Lucide 字形同时保持可解析）。
+pub fn gallery_icons() -> IconRegistry {
+    let mark = IconShape::from_svg_paths(["M12 2L22 20H2Z", "M12 9v5", "M12 17h.01"])
+        .expect("gallery custom SVG mark must be valid");
+    IconRegistry::new().with(CUSTOM_MARK_ICON, mark)
+}

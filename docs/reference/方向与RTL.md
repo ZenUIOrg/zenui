@@ -102,7 +102,7 @@ gallery 的 RTL 页面在同一棵树上渲染 LTR 与 RTL 单元，覆盖行序
 
 ## 方向性图标
 
-只有显式声明 `mirror-rtl` 的元素在有效方向为 RTL 时镜像，普通图形、文字与容器不镜像。场景把该标记解析为 `ResolvedStyle::mirrored()`：LTR 为 `false`，RTL 为 `true`。标记不改变布局、测量、命中或文本 run；`icon` 叶节点据此围绕内容盒水平中线翻转路径点与曲线控制点。方向性内建字形是 `chevron-left` 与 `chevron-right`；组件按语义决定是否添加标记，镜像不按字形名称自动推断。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
+图标镜像始终是显式 opt-in，不按字形名称自动推断：Tailwind 4.3.5 中使用 `rtl:-scale-x-100`（经 `:dir(rtl)` 与 2D `TransformTree` 沿元素水平中心翻转），并存期旧封闭词表仍兼容 `mirror-rtl`（解析为 `ResolvedStyle::mirrored()` 并围绕内容盒水平中线翻转路径点）。两种方式都不改变布局、测量或文本 run。方向性内建字形共 16 个（由 `BuiltinIcon::is_directional()` 标记：`arrow-left`/`arrow-right`/`arrow-up-right`、`chevron-left`/`chevron-right`、`chevrons-left`/`chevrons-right`、`circle-arrow-left`/`circle-arrow-right`、`external-link`、`log-in`/`log-out`、`panel-left`/`panel-right`/`panels-top-left`、`send`）。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
 
 ## 验收
 

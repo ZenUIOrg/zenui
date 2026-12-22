@@ -589,7 +589,9 @@ pub(super) fn apply_clip_path(
 }
 
 /// 单源 SVG 2 路径数据解析器：同步承担语法校验与绝对坐标段展开（要求以 `M`/`m` 起始）。
-pub(super) fn parse_svg_path_data(d: &str) -> Option<Vec<ClipPathSegment>> {
+///
+/// 供 `clip-path: path("...")` 与矢量图标（`zenui-render`）共用，保证单一路径文法事实源。
+pub fn parse_svg_path_data(d: &str) -> Option<Vec<ClipPathSegment>> {
     let bytes = d.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;

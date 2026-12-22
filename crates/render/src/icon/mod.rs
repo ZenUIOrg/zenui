@@ -3,17 +3,19 @@
 //! 图标路径在 24×24 的设计坐标中声明，坐标以 1/64 单位定点存储，因此路径
 //! 数据可比较、可跨场景缓存复用，也不引入浮点误差。场景把图标按元素内容盒
 //! 等比缩放并居中；描边宽度同样按设计坐标解释，绘制裁剪到内容盒加半个描边
-//! 宽度。方向性图标通过 `mirror-rtl` 标记的
-//! [`ResolvedStyle::mirrored`](crate::ResolvedStyle::mirrored) 在 RTL 中水平
-//! 镜像。
+//! 宽度。方向性图标在 Tailwind 4.3.5 中经 `rtl:-scale-x-100` 水平翻转，
+//! 并存期也继续兼容旧通道的 `mirror-rtl`（[`ResolvedStyle::mirrored`](crate::ResolvedStyle::mirrored)）。
 //!
-//! 内建集合是封闭的 [`BuiltinIcon`] 枚举；应用可以在 [`IconRegistry`] 中用
-//! 稳定名称登记自定义路径。注册项优先于内建名称，因此同一个名称可以整体替换
-//! 内建字形。场景在构建期解析名称，未知名称是显式错误，不回退到占位图形。
+//! 内建集合 [`BuiltinIcon`] 由 `data/lucide.tsv`（钉住官方 `lucide@0.474.0`）单源生成；
+//! 应用可以在 [`IconRegistry`] 中用稳定名称登记自定义路径（含 SVG 2 `d` 字符串）。
+//! 注册项优先于内建名称，因此同一个名称可以整体替换内建字形。场景在构建期解析名称，
+//! 未知名称是显式错误，不回退到占位图形。
 
 mod builtin;
+mod svg;
 
 pub use builtin::BuiltinIcon;
+pub use svg::SvgPathError;
 
 use std::sync::Arc;
 
@@ -50,6 +52,14 @@ impl IconPoint {
     /// y 的设计坐标。
     pub fn y(self) -> f32 {
         self.y as f32 / 64.0
+    }
+
+    pub(super) const fn fixed_x(self) -> i32 {
+        self.x
+    }
+
+    pub(super) const fn fixed_y(self) -> i32 {
+        self.y
     }
 }
 
@@ -129,8 +139,7 @@ impl IconCommand {
 
 /// 一条图标子路径：描边轮廓或填充区域。
 ///
-/// 内建图标使用描边；填充路径用于点状的 `more-horizontal` 与 `drag-handle`，
-/// 自定义图标也可以选择填充。
+/// 内建 Lucide 图标统一使用描边路径；自定义图标可按需选择描边或填充。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IconPath {
     commands: Arc<[IconCommand]>,
@@ -146,6 +155,28 @@ impl IconPath {
     /// 一条填充路径。
     pub fn filled(commands: impl IntoIterator<Item = IconCommand>) -> Self {
         Self::new(commands, true)
+    }
+
+    /// 从 SVG 2 路径数据字符串（`d="..."`）构造一条描边路径。
+    ///
+    /// 坐标按 24×24 设计坐标解释，椭圆弧（`A`/`a`）自动展开为三次贝塞尔段；
+    /// 描边微点段（如 `M12 16h.01`）在 1/64 定点量化后仍保留最小非零长度，
+    /// 确保圆端描边稳定绘制圆点。
+    ///
+    /// # Errors
+    ///
+    /// 输入语法无效、坐标越界或超出单条路径上限时返回 [`SvgPathError`]。
+    pub fn from_svg_d(d: &str) -> Result<Self, SvgPathError> {
+        svg::parse_icon_path(d, false)
+    }
+
+    /// 从 SVG 2 路径数据字符串（`d="..."`）构造一条填充路径。
+    ///
+    /// # Errors
+    ///
+    /// 输入语法无效、坐标越界或超出单条路径上限时返回 [`SvgPathError`]。
+    pub fn filled_from_svg_d(d: &str) -> Result<Self, SvgPathError> {
+        svg::parse_icon_path(d, true)
     }
 
     fn new(commands: impl IntoIterator<Item = IconCommand>, fill: bool) -> Self {
@@ -201,6 +232,30 @@ impl IconShape {
     /// 是否没有任何子路径。
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty()
+    }
+
+    /// 从单条 SVG 2 路径数据字符串（`d="..."`）构造描边图标字形。
+    ///
+    /// # Errors
+    ///
+    /// 路径数据语法无效、坐标越界或超出上限时返回 [`SvgPathError`]。
+    pub fn from_svg_path(d: &str) -> Result<Self, SvgPathError> {
+        Ok(Self::new([IconPath::from_svg_d(d)?]))
+    }
+
+    /// 从一组 SVG 2 路径数据字符串构造描边图标字形（适用于 Lucide 等 24×24 描边图标）。
+    ///
+    /// 空迭代器构造合法的空字形；任一路径无效时返回 [`SvgPathError`]。
+    ///
+    /// # Errors
+    ///
+    /// 任一条路径数据语法无效、坐标越界或超出上限时返回 [`SvgPathError`]。
+    pub fn from_svg_paths<I, S>(paths: I) -> Result<Self, SvgPathError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        svg::parse_icon_shape(paths)
     }
 }
 
