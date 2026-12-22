@@ -494,3 +494,134 @@ fn changing_an_icon_rebuilds_only_its_paint_record() {
     assert_eq!(stats.elements_rebuilt(), 0);
     assert!(stats.damage().is_empty());
 }
+
+#[test]
+fn tailwind_lucide_required_icons_size_stroke_and_rtl_scale_x_work_end_to_end() {
+    let custom_svg = IconShape::from_svg_paths(["M4 12h16", "M12 4v16"]).expect("custom svg");
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view class="flex flex-row flex-wrap gap-2">
+                <icon aria:label="arrow-down" name="arrow-down" class="size-6 stroke-2 text-primary" />
+                <icon aria:label="check" name="check" class="size-6 stroke-2" />
+                <icon aria:label="chevron-down" name="chevron-down" class="size-6" />
+                <icon aria:label="chevron-left" name="chevron-left" class="size-6 rtl:-scale-x-100" />
+                <icon aria:label="chevron-right" name="chevron-right" class="size-6 rtl:-scale-x-100" />
+                <icon aria:label="chevron-up" name="chevron-up" class="size-6" />
+                <icon aria:label="circle-check" name="circle-check" class="size-6" />
+                <icon aria:label="copy" name="copy" class="size-6" />
+                <icon aria:label="info" name="info" class="size-6 stroke-[1.5]" />
+                <icon aria:label="loader-2" name="loader-2" class="size-6" />
+                <icon aria:label="minus" name="minus" class="size-6 stroke-0" />
+                <icon aria:label="more-horizontal" name="more-horizontal" class="size-6" />
+                <icon aria:label="octagon-x" name="octagon-x" class="size-6" />
+                <icon aria:label="panel-left" name="panel-left" class="size-6 rtl:-scale-x-100" />
+                <icon aria:label="panel-left-plain" name="panel-left" class="size-6" />
+                <icon aria:label="search" name="search" class="size-6" />
+                <icon aria:label="triangle-alert" name="triangle-alert" class="size-6" />
+                <icon aria:label="x" name="x" class="size-6" />
+                <icon aria:label="custom-svg" name="custom-svg-cross" class="size-5" />
+            </view>
+        }
+    })
+    .expect("mount Tailwind lucide icons");
+    let snap = rt.presentation().expect("snapshot");
+    let env_ltr = SceneEnv::default()
+        .with_icons(IconRegistry::new().with("custom-svg-cross", custom_svg.clone()));
+    let env_rtl = env_ltr.clone().with_direction(Direction::Rtl);
+    let ltr = build(&snap, &env_ltr).expect("LTR Tailwind icon scene");
+    let rtl = build(&snap, &env_rtl).expect("RTL Tailwind icon scene");
+
+    let by_label = |lbl: &str| snap.find_label(lbl).unwrap_or_else(|| panic!("{lbl}")).id();
+
+    for lbl in [
+        "arrow-down",
+        "check",
+        "chevron-down",
+        "chevron-left",
+        "chevron-right",
+        "chevron-up",
+        "circle-check",
+        "copy",
+        "info",
+        "loader-2",
+        "minus",
+        "more-horizontal",
+        "octagon-x",
+        "panel-left",
+        "search",
+        "triangle-alert",
+        "x",
+    ] {
+        let el = ltr.node(by_label(lbl)).unwrap_or_else(|| panic!("{lbl}"));
+        let placed = el.icon().expect("icon placement");
+        assert_eq!(placed.rect().width, 24.0, "{lbl}");
+        assert_eq!(placed.rect().height, 24.0, "{lbl}");
+        assert!(!placed.shape().is_empty(), "{lbl}");
+    }
+    assert_eq!(
+        ltr.node(by_label("info"))
+            .expect("info")
+            .icon()
+            .expect("info")
+            .stroke(),
+        1.5,
+        "Tailwind arbitrary stroke-[1.5] drives icon stroke width"
+    );
+    assert_eq!(
+        ltr.node(by_label("minus"))
+            .expect("minus")
+            .icon()
+            .expect("minus")
+            .stroke(),
+        0.0,
+        "Tailwind stroke-0 disables icon stroke"
+    );
+    assert_eq!(
+        ltr.node(by_label("custom-svg"))
+            .expect("custom")
+            .icon()
+            .expect("custom")
+            .shape(),
+        &custom_svg
+    );
+    assert_eq!(
+        ltr.node(by_label("custom-svg"))
+            .expect("custom")
+            .rect()
+            .width,
+        20.0,
+        "size-5 resolves to 20px"
+    );
+
+    // Tailwind 4.3.5 `rtl:-scale-x-100` 经 2D 变换树在 RTL 下水平翻转，LTR 下保持正向；
+    // 未声明翻转类的方向性图标在 RTL 下仍保持正向（显式 opt-in）。
+    for lbl in ["chevron-left", "chevron-right", "panel-left"] {
+        let ltr_m = ltr
+            .node(by_label(lbl))
+            .expect(lbl)
+            .world_transform_components();
+        let rtl_m = rtl
+            .node(by_label(lbl))
+            .expect(lbl)
+            .world_transform_components();
+        assert!(
+            (ltr_m[0] - 1.0).abs() < 1e-4,
+            "{lbl} must stay unflipped in LTR, got {:?}",
+            ltr_m
+        );
+        assert!(
+            (rtl_m[0] + 1.0).abs() < 1e-4,
+            "{lbl} with rtl:-scale-x-100 must flip horizontally in RTL, got {:?}",
+            rtl_m
+        );
+    }
+    let plain_rtl_m = rtl
+        .node(by_label("panel-left-plain"))
+        .expect("panel-left-plain")
+        .world_transform_components();
+    assert!(
+        (plain_rtl_m[0] - 1.0).abs() < 1e-4,
+        "panel-left without rtl:-scale-x-100 must not auto-mirror in RTL"
+    );
+}

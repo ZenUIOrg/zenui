@@ -1366,8 +1366,13 @@ fn icon_snapshot(
     PresentationSnapshot::new(vec![root], None, Appearance::Light, Vec::new(), revision)
 }
 
-/// 每个图标内容盒内至少有一个像素与容器底色不同。
-fn assert_each_icon_drew_a_glyph(scene: &Scene, pixels: &Pixels, backdrop: [u8; 4]) {
+/// 每个图标内容盒内至少有一个像素与容器底色不同，且图标元素总数严格匹配预期。
+fn assert_each_icon_drew_a_glyph(
+    scene: &Scene,
+    pixels: &Pixels,
+    backdrop: [u8; 4],
+    expected_icons: usize,
+) {
     let mut icons = 0;
     for element in scene.elements() {
         if element.visual() != Visual::Icon {
@@ -1389,7 +1394,10 @@ fn assert_each_icon_drew_a_glyph(scene: &Scene, pixels: &Pixels, backdrop: [u8; 
             element.id()
         );
     }
-    assert!(icons > 0, "the scene emitted icon elements");
+    assert_eq!(
+        icons, expected_icons,
+        "the scene must emit all expected icon elements"
+    );
 }
 
 #[test]
@@ -1402,7 +1410,13 @@ fn icon_leaves_render_builtin_and_registered_glyphs() {
         .enumerate()
         .map(|(index, icon)| icon_node(10 + index as u32, icon.name(), "w-6 h-6"))
         .collect();
-    children.push(icon_node(100, "app-mark", "w-6 h-6"));
+    let custom_slot = 10 + children.len() as u32;
+    children.push(icon_node(custom_slot, "app-mark", "w-6 h-6"));
+    let total = children.len();
+    let cols = 12usize;
+    let rows = total.div_ceil(cols);
+    let width = (cols * 28 + 16) as u16;
+    let height = (rows * 28 + 16) as u16;
     let snapshot = icon_snapshot(children, "flex flex-row flex-wrap gap-1", 1);
     let mark = IconShape::new([IconPath::filled([
         IconCommand::move_to(4.0, 4.0),
@@ -1411,12 +1425,18 @@ fn icon_leaves_render_builtin_and_registered_glyphs() {
         IconCommand::Close,
     ])]);
     let env = test_env().with_icons(IconRegistry::new().with("app-mark", mark));
-    let viewport = Viewport::new(200.0, 120.0, 1.0).expect("viewport");
+    let viewport = Viewport::new(width as f32, height as f32, 1.0).expect("viewport");
     let scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
         .expect("icon grid scene");
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 120);
+    let pixels = render(
+        &context,
+        &scene,
+        wgpu::TextureFormat::Bgra8Unorm,
+        width,
+        height,
+    );
     // 根 view 是容器，铺 TEST_PALETTE.surface（绿色）；图标是黑色描边。
-    assert_each_icon_drew_a_glyph(&scene, &pixels, GREEN_BGRA);
+    assert_each_icon_drew_a_glyph(&scene, &pixels, GREEN_BGRA, total);
 }
 
 #[test]
@@ -1424,49 +1444,242 @@ fn a_marked_directional_icon_renders_mirrored_pixels() {
     let Some(context) = context() else {
         return;
     };
-    let snapshot = icon_snapshot(
-        vec![icon_node(
-            2,
-            "chevron-left",
-            "mirror-rtl absolute top-2 left-2 w-6 h-6",
-        )],
-        "",
-        1,
-    );
+    for icon_name in ["chevron-left", "arrow-right", "panel-left"] {
+        let snapshot = icon_snapshot(
+            vec![icon_node(
+                2,
+                icon_name,
+                "mirror-rtl absolute top-2 left-2 w-6 h-6",
+            )],
+            "",
+            1,
+        );
+        let viewport = Viewport::new(64.0, 64.0, 1.0).expect("viewport");
+        let ltr = Scene::build_with(
+            &snapshot,
+            viewport,
+            &test_env(),
+            &InteractionPaths::default(),
+        )
+        .expect("LTR scene");
+        let rtl = Scene::build_with(
+            &snapshot,
+            viewport,
+            &test_env().with_direction(Direction::Rtl),
+            &InteractionPaths::default(),
+        )
+        .expect("RTL scene");
+        let icon_id = ltr
+            .elements()
+            .iter()
+            .find(|element| element.visual() == Visual::Icon)
+            .expect("icon element")
+            .id();
+        assert!(
+            rtl.node(icon_id)
+                .expect("the same icon in RTL")
+                .icon()
+                .expect("icon placement")
+                .mirrored(),
+            "{icon_name} should be marked mirrored in RTL"
+        );
+        let left = render(&context, &ltr, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
+        let right = render(&context, &rtl, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
+        assert!(
+            !left.differing(&right).is_empty(),
+            "the marked directional icon `{icon_name}` flips its pixels in RTL"
+        );
+    }
+}
+
+#[test]
+fn tailwind_rtl_scale_x_mirrors_directional_lucide_icons_on_gpu() {
+    let Some(context) = context() else {
+        return;
+    };
     let viewport = Viewport::new(64.0, 64.0, 1.0).expect("viewport");
-    let ltr = Scene::build_with(
-        &snapshot,
-        viewport,
-        &test_env(),
-        &InteractionPaths::default(),
-    )
-    .expect("LTR scene");
-    let rtl = Scene::build_with(
-        &snapshot,
-        viewport,
-        &test_env().with_direction(Direction::Rtl),
-        &InteractionPaths::default(),
-    )
-    .expect("RTL scene");
-    let icon_id = ltr
-        .elements()
-        .iter()
-        .find(|element| element.visual() == Visual::Icon)
-        .expect("icon element")
-        .id();
-    assert!(
-        rtl.node(icon_id)
-            .expect("the same icon in RTL")
+    for icon_name in ["chevron-left", "arrow-right", "panel-left"] {
+        let mut rt_flipped = zenui::Runtime::new();
+        rt_flipped
+            .mount(move || {
+                zenui::view! {
+                    <view class="relative size-full bg-white text-black">
+                        <icon name={icon_name} class="absolute top-2 left-2 size-6 rtl:-scale-x-100" />
+                    </view>
+                }
+            })
+            .expect("mount Tailwind RTL icon");
+        let mut rt_plain = zenui::Runtime::new();
+        rt_plain
+            .mount(move || {
+                zenui::view! {
+                    <view class="relative size-full bg-white text-black">
+                        <icon name={icon_name} class="absolute top-2 left-2 size-6" />
+                    </view>
+                }
+            })
+            .expect("mount plain RTL icon");
+
+        let snap_flipped = rt_flipped.presentation().expect("flipped snapshot");
+        let snap_plain = rt_plain.presentation().expect("plain snapshot");
+        let rtl_env = test_env().with_direction(Direction::Rtl);
+
+        // 同为 RTL 环境下对比带 `rtl:-scale-x-100` 与不带翻转类的同位图标，排除任何布局偏移导致的重言断言。
+        let scene_ltr = Scene::build_with(
+            &snap_flipped,
+            viewport,
+            &test_env(),
+            &InteractionPaths::default(),
+        )
+        .expect("LTR scene");
+        let scene_rtl_flipped = Scene::build_with(
+            &snap_flipped,
+            viewport,
+            &rtl_env,
+            &InteractionPaths::default(),
+        )
+        .expect("RTL flipped scene");
+        let scene_rtl_plain = Scene::build_with(
+            &snap_plain,
+            viewport,
+            &rtl_env,
+            &InteractionPaths::default(),
+        )
+        .expect("RTL plain scene");
+
+        let rect_flipped = scene_rtl_flipped
+            .elements()
+            .iter()
+            .find(|el| el.visual() == Visual::Icon)
+            .expect("icon")
+            .rect();
+        let rect_plain = scene_rtl_plain
+            .elements()
+            .iter()
+            .find(|el| el.visual() == Visual::Icon)
+            .expect("icon")
+            .rect();
+        assert_eq!(
+            rect_flipped, rect_plain,
+            "{icon_name} must occupy the exact same layout rect in both scenes"
+        );
+
+        let px_ltr = render(
+            &context,
+            &scene_ltr,
+            wgpu::TextureFormat::Bgra8Unorm,
+            64,
+            64,
+        );
+        let px_rtl_flipped = render(
+            &context,
+            &scene_rtl_flipped,
+            wgpu::TextureFormat::Bgra8Unorm,
+            64,
+            64,
+        );
+        let px_rtl_plain = render(
+            &context,
+            &scene_rtl_plain,
+            wgpu::TextureFormat::Bgra8Unorm,
+            64,
+            64,
+        );
+        assert!(
+            px_ltr.differing(&px_rtl_plain).is_empty(),
+            "without `rtl:-scale-x-100`, `{icon_name}` must render identical pixels in LTR and RTL"
+        );
+        assert!(
+            !px_rtl_flipped.differing(&px_rtl_plain).is_empty(),
+            "Tailwind `rtl:-scale-x-100` on `{icon_name}` must mirror pixels relative to the unflipped RTL baseline"
+        );
+    }
+}
+
+#[test]
+fn lucide_stroked_dot_icons_render_dots_and_respect_fill_none_and_stroke_zero() {
+    let Some(context) = context() else {
+        return;
+    };
+    let viewport = Viewport::new(64.0, 64.0, 1.0).expect("viewport");
+    let white_bgra = [255, 255, 255, 255];
+    for (icon_name, dot_y_design) in [("info", 8.0_f32), ("triangle-alert", 17.0_f32)] {
+        let mut rt_fill_none = zenui::Runtime::new();
+        rt_fill_none
+            .mount(move || {
+                zenui::view! {
+                    <view class="size-full bg-white p-2 text-black">
+                        <icon name={icon_name} class="size-12 fill-none stroke-current" />
+                    </view>
+                }
+            })
+            .expect("mount fill-none icon");
+        let snap = rt_fill_none.presentation().expect("snapshot");
+        let scene = Scene::build_with(&snap, viewport, &test_env(), &InteractionPaths::default())
+            .expect("stroked icon scene");
+        let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
+        let icon_el = scene
+            .elements()
+            .iter()
+            .find(|el| el.visual() == Visual::Icon)
+            .expect("icon element")
             .icon()
-            .expect("icon placement")
-            .mirrored()
-    );
-    let left = render(&context, &ltr, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
-    let right = render(&context, &rtl, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
-    assert!(
-        !left.differing(&right).is_empty(),
-        "the marked chevron flips its pixels in RTL"
-    );
+            .expect("icon placement");
+        let dot_pt = icon_el.point(zenui_render::IconPoint::new(12.0, dot_y_design));
+        let cx = dot_pt.x.round() as u32;
+        let cy = dot_pt.y.round() as u32;
+        let mut dot_drawn = false;
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let px = pixels.at((cx as i32 + dx) as u32, (cy as i32 + dy) as u32);
+                if px != white_bgra {
+                    dot_drawn = true;
+                }
+            }
+        }
+        assert!(
+            dot_drawn,
+            "lucide `{icon_name}` stroked dot at design (12, {dot_y_design}) must draw visible pixels even under `fill-none stroke-current`"
+        );
+
+        let mut rt_zero = zenui::Runtime::new();
+        rt_zero
+            .mount(move || {
+                zenui::view! {
+                    <view class="size-full bg-white p-2 text-black">
+                        <icon name={icon_name} class="size-12 stroke-0" />
+                    </view>
+                }
+            })
+            .expect("mount stroke-0 icon");
+        let zero_snap = rt_zero.presentation().expect("zero snapshot");
+        let zero_scene = Scene::build_with(
+            &zero_snap,
+            viewport,
+            &test_env(),
+            &InteractionPaths::default(),
+        )
+        .expect("stroke-0 icon scene");
+        let zero_pixels = render(
+            &context,
+            &zero_scene,
+            wgpu::TextureFormat::Bgra8Unorm,
+            64,
+            64,
+        );
+        let mut any_non_bg = false;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                if zero_pixels.at(x, y) != white_bgra {
+                    any_non_bg = true;
+                }
+            }
+        }
+        assert!(
+            !any_non_bg,
+            "Tailwind `stroke-0` on lucide `{icon_name}` must suppress both outlines and stroked dot"
+        );
+    }
 }
 
 #[test]

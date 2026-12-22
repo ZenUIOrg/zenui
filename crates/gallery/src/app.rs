@@ -1,31 +1,24 @@
-//! 可见 gallery：页面导航、主题切换与全部页面组件。
+//! 可见 gallery 外壳：文档站式侧栏、全局外观切换与当前页面内容区。
 
 use zenui::prelude::*;
-use zenui::ui::{ScrollView, ScrollViewOptions, ScrollViewScrollbar};
 
-use crate::pages::{
-    ActionsPage, CommandsPage, DataPageHost, DisplayPage, FeedbackPage, FormsPage,
-    HighContrastPage, NavigationPage, OverlaysPage, Page, PanelsPage, RtlPage, StatesPage,
-    TextScalePage, ThemesPage,
-};
+use crate::pages::{IconsPage, Page};
 
 /// 可见 gallery 的窗口目录键。
 pub const GALLERY_WINDOW: &str = "gallery";
 
-/// 声明并显示 gallery 窗口；宿主随后把它呈现为真实窗口。
+/// 声明并显示 gallery 主窗口；宿主随后把它呈现为真实 GPU 窗口。
 ///
 /// # Errors
 ///
 /// 目录声明失败或 primary 窗口无法打开时返回 [`WindowError`]。
 pub fn open_gallery_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowError> {
-    // 数据页的 Store 在结构 staging 之外准备；页面挂载时只读。
-    crate::pages::prepare_demo_store();
     runtime.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new(GALLERY_WINDOW)
                 .primary()
                 .titled("ZenUI Gallery")
-                .sized(1120, 780),
+                .sized(1240, 820),
             |window| {
                 view! { <GalleryApp window={window} /> }
             },
@@ -35,269 +28,158 @@ pub fn open_gallery_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowErr
     runtime.show(GALLERY_WINDOW)
 }
 
-/// 带侧栏导航与主题切换的 gallery 外壳。
+/// 文档站式可见 gallery 外壳：左侧导航、顶栏全局开关与页面主体。
 #[component]
 pub fn GalleryApp(window: WindowCtx) -> MountResult<MountPlan> {
-    let page = signal(Page::Actions);
-    let dark = signal(
+    let page = signal(Page::Icons);
+    let dark = memo(move || {
         window
             .appearance()
-            .is_ok_and(|value| value == Appearance::Dark),
-    );
+            .is_ok_and(|value| value == Appearance::Dark)
+    });
     let toggle_theme = move || {
         let next = !dark.get();
-        dark.set(next);
         let _ = window.set_appearance(if next {
             Appearance::Dark
         } else {
             Appearance::Light
         });
     };
+
     view! {
-        <view class="flex flex-row gap-4 p-4 bg-surface">
-            <view class="flex flex-col gap-2" style:width={once(px(176.0))}>
-                <text class="text-lg font-bold">"ZenUI Gallery"</text>
-                <text class="text-xs text-muted">"Validation pages"</text>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Actions page"
-                    pressed={memo(move || page.get() == Page::Actions)}
-                    on:click={move || page.set(Page::Actions)}
-                >"Actions"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Forms page"
-                    pressed={memo(move || page.get() == Page::Forms)}
-                    on:click={move || page.set(Page::Forms)}
-                >"Forms"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Overlays page"
-                    pressed={memo(move || page.get() == Page::Overlays)}
-                    on:click={move || page.set(Page::Overlays)}
-                >"Overlays"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Panels page"
-                    pressed={memo(move || page.get() == Page::Panels)}
-                    on:click={move || page.set(Page::Panels)}
-                >"Panels"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Navigation page"
-                    pressed={memo(move || page.get() == Page::Navigation)}
-                    on:click={move || page.set(Page::Navigation)}
-                >"Navigation"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Feedback page"
-                    pressed={memo(move || page.get() == Page::Feedback)}
-                    on:click={move || page.set(Page::Feedback)}
-                >"Feedback"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Display page"
-                    pressed={memo(move || page.get() == Page::Display)}
-                    on:click={move || page.set(Page::Display)}
-                >"Display"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Data page"
-                    pressed={memo(move || page.get() == Page::Data)}
-                    on:click={move || page.set(Page::Data)}
-                >"Data"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="States page"
-                    pressed={memo(move || page.get() == Page::States)}
-                    on:click={move || page.set(Page::States)}
-                >"States"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Themes page"
-                    pressed={memo(move || page.get() == Page::Themes)}
-                    on:click={move || page.set(Page::Themes)}
-                >"Themes"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="RTL page"
-                    pressed={memo(move || page.get() == Page::Rtl)}
-                    on:click={move || page.set(Page::Rtl)}
-                >"RTL"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Text scale page"
-                    pressed={memo(move || page.get() == Page::TextScale)}
-                    on:click={move || page.set(Page::TextScale)}
-                >"Text scale"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="High contrast page"
-                    pressed={memo(move || page.get() == Page::HighContrast)}
-                    on:click={move || page.set(Page::HighContrast)}
-                >"High contrast"</button>
-                <button
-                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
-                    label="Commands page"
-                    pressed={memo(move || page.get() == Page::Commands)}
-                    on:click={move || page.set(Page::Commands)}
-                >"Commands"</button>
-            </view>
-            <view class="flex flex-col gap-3" style:width={once(px(872.0))}>
-                <view class="flex flex-row justify-between items-center">
-                    <text class="text-sm text-muted">{move || page.get().title().to_owned()}</text>
-                    <button
-                        class="bg-control rounded-md px-3 py-1"
-                        label="Toggle theme"
-                        on:click={move || toggle_theme()}
-                    >"Toggle theme"</button>
+        <view class="w-full h-screen flex flex-row bg-white dark:bg-zinc-950 text-zinc-950 dark:text-zinc-50 overflow-hidden">
+            <view
+                aria:label="Gallery navigation"
+                class="w-[220px] shrink-0 h-full flex flex-col gap-5 p-4 border-e border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900"
+            >
+                <view class="flex flex-row items-center gap-2.5 px-1 bg-transparent">
+                    <view class="size-7 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 flex items-center justify-center shrink-0">
+                        <icon name="layout-dashboard" class="size-4 stroke-2" />
+                    </view>
+                    <view class="flex flex-col bg-transparent">
+                        <text class="text-sm font-semibold text-zinc-950 dark:text-zinc-50">"ZenUI Gallery"</text>
+                        <text class="text-[11px] text-zinc-500 dark:text-zinc-400">"Visible Workbench"</text>
+                    </view>
                 </view>
-                <ScrollView
-                    label="Page content"
-                    options={ScrollViewOptions::default()
-                        .height(px(648.0))
-                        .scrollbar(ScrollViewScrollbar::Auto)}
-                >
-                    <PageBody page={page} />
-                </ScrollView>
+
+                <view class="flex flex-col gap-1 bg-transparent">
+                    <text class="px-2 py-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">"Foundations"</text>
+                    <button
+                        aria:label="Icons page"
+                        class="w-full justify-start gap-2 px-2.5 py-2 rounded-md border-0 bg-transparent text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 cursor-pointer"
+                        aria:pressed={memo(move || page.get() == Page::Icons)}
+                        on:click={move || page.set(Page::Icons)}
+                    >
+                        <icon name="star" class="size-4 stroke-2" />
+                        <text>"Icons"</text>
+                    </button>
+                </view>
+            </view>
+
+            <view class="flex-1 flex flex-col min-w-0 min-h-0 bg-transparent">
+                <view class="h-14 shrink-0 px-6 border-b border-zinc-200 dark:border-zinc-800 flex flex-row items-center justify-between bg-white dark:bg-zinc-950">
+                    <view class="flex flex-col bg-transparent">
+                        <text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">{move || page.get().title().to_owned()}</text>
+                        <text class="text-xs text-zinc-500 dark:text-zinc-400">{move || page.get().subtitle().to_owned()}</text>
+                    </view>
+                    <button
+                        aria:label="Toggle theme"
+                        class="flex flex-row items-center gap-2 px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                        on:click={move || toggle_theme()}
+                    >
+                        <Show
+                            when={dark}
+                            fallback={move || view! {
+                                <icon name="moon" class="size-4 stroke-2" />
+                            }}
+                        >
+                            <icon name="sun" class="size-4 stroke-2" />
+                        </Show>
+                        <text>{move || if dark.get() { "Light Mode".to_owned() } else { "Dark Mode".to_owned() }}</text>
+                    </button>
+                </view>
+
+                <view class="flex-1 min-h-0 p-5 overflow-hidden bg-transparent">
+                    <IconsPage />
+                </view>
             </view>
         </view>
-    }
-}
-
-#[component]
-fn PageBody(page: Signal<Page>) -> MountResult<MountPlan> {
-    let actions = memo(move || page.get() == Page::Actions);
-    let forms = memo(move || page.get() == Page::Forms);
-    let overlays = memo(move || page.get() == Page::Overlays);
-    let panels = memo(move || page.get() == Page::Panels);
-    let navigation = memo(move || page.get() == Page::Navigation);
-    let feedback = memo(move || page.get() == Page::Feedback);
-    let display = memo(move || page.get() == Page::Display);
-    let data = memo(move || page.get() == Page::Data);
-    let states = memo(move || page.get() == Page::States);
-    let themes = memo(move || page.get() == Page::Themes);
-    let rtl = memo(move || page.get() == Page::Rtl);
-    let text_scale = memo(move || page.get() == Page::TextScale);
-    let commands = memo(move || page.get() == Page::Commands);
-    view! {
-
-        <Show when={actions} fallback={move || view! {
-            <Show when={forms} fallback={move || view! {
-                <Show when={overlays} fallback={move || view! {
-                    <Show when={panels} fallback={move || view! {
-                    <Show when={navigation} fallback={move || view! {
-                        <Show when={feedback} fallback={move || view! {
-                            <Show when={display} fallback={move || view! {
-                                <Show when={data} fallback={move || view! {
-                                    <Show when={states} fallback={move || view! {
-                                        <Show when={themes} fallback={move || view! {
-                                            <Show when={rtl} fallback={move || view! {
-                                                <Show when={text_scale} fallback={move || view! {
-                                                    <Show when={commands} fallback={move || view! {
-                                                        <HighContrastPage />
-                                                    }}>
-                                                        <CommandsPage />
-                                                    </Show>
-                                                }}>
-                                                    <TextScalePage />
-                                                </Show>
-                                            }}>
-                                                <RtlPage />
-                                            </Show>
-                                        }}>
-                                            <ThemesPage />
-                                        </Show>
-                                    }}>
-                                        <StatesPage />
-                                    </Show>
-                                }}>
-                                    <DataPageHost />
-                                </Show>
-                            }}>
-                                <DisplayPage />
-                            </Show>
-                        }}>
-                            <FeedbackPage />
-                        </Show>
-                        }}>
-                            <NavigationPage />
-                        </Show>
-                    }}>
-                        <PanelsPage />
-                    </Show>
-                }}>
-                    <OverlaysPage />
-                </Show>
-            }}>
-                <FormsPage />
-            </Show>
-        }}>
-            <ActionsPage />
-        </Show>
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zenui_render::{InteractionPaths, Scene, SceneEnv, Viewport};
 
     #[test]
-    fn the_shell_switches_pages_and_toggles_the_published_appearance() {
+    fn icons_gallery_filters_selects_and_toggles_dark_mode() {
         let mut runtime = Runtime::new();
-        let window = open_gallery_window(&mut runtime).expect("open the gallery");
+        let window = open_gallery_window(&mut runtime).expect("open gallery window");
         let snapshot = runtime.presentation_of(window).expect("initial snapshot");
+
+        assert!(snapshot.find_label("chevron-right").is_some());
+        assert!(snapshot.find_label("triangle-alert").is_some());
+        assert!(snapshot.find_label("Select custom app-mark icon").is_some());
         assert!(
-            snapshot.find_label("Primary action").is_some(),
-            "the actions page is the initial page"
+            runtime.texts().iter().any(|text| text == "Dark Mode"),
+            "initial light appearance shows Dark Mode toggle label"
         );
 
-        runtime.click_label("Forms page").expect("switch to forms");
-        let snapshot = runtime.presentation_of(window).expect("forms snapshot");
+        // 先对未筛选的完整初始快照构建场景，确认全部 113 个内建与自定义图标均可解析。
+        for &icon in zenui_render::BuiltinIcon::ALL {
+            assert!(
+                snapshot.find_label(icon.name()).is_some(),
+                "unfiltered gallery snapshot mounts card for `{}`",
+                icon.name()
+            );
+        }
+        let env = SceneEnv::default().with_icons(crate::gallery_icons());
+        let viewport = Viewport::new(1240.0, 820.0, 1.0).expect("viewport");
+        let full_scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
+            .expect("full unfiltered gallery scene builds cleanly");
+        let icon_elements = full_scene
+            .elements()
+            .iter()
+            .filter(|element| element.visual() == zenui_render::Visual::Icon)
+            .count();
         assert!(
-            snapshot.find_label("Email").is_some(),
-            "the forms page replaced the actions page"
+            icon_elements > zenui_render::BuiltinIcon::ALL.len(),
+            "full scene renders at least all {} builtins + custom mark, got {icon_elements}",
+            zenui_render::BuiltinIcon::ALL.len()
         );
 
+        // 切换到 shadcn Core 筛选，过滤掉非核心图标。
         runtime
-            .click_label("Toggle theme")
-            .expect("toggle the appearance");
-        let snapshot = runtime.presentation_of(window).expect("dark snapshot");
-        assert_eq!(snapshot.appearance(), Appearance::Dark);
-        assert!(
-            snapshot.find_label("Email").is_some(),
-            "theme changes do not remount the page"
-        );
+            .click_label("Filter shadcn core icons")
+            .expect("filter shadcn core");
+        let filtered = runtime.presentation_of(window).expect("filtered snapshot");
+        assert!(filtered.find_label("triangle-alert").is_some());
+        assert!(filtered.find_label("car").is_none());
 
+        // 点击图标卡片与尺寸按钮更新检查器，再切换深色模式验证响应式外观标签与深色场景。
         runtime
-            .click_label("Overlays page")
-            .expect("switch to overlays");
-        let snapshot = runtime.presentation_of(window).expect("overlays snapshot");
+            .click_label("triangle-alert")
+            .expect("select triangle-alert");
+        runtime.click_label("Size 32px").expect("select 32px");
+        runtime.click_label("Toggle theme").expect("toggle dark");
+        let dark_snap = runtime.presentation_of(window).expect("dark snapshot");
+        assert_eq!(dark_snap.appearance(), Appearance::Dark);
         assert!(
-            snapshot.find_label("Cancel rename").is_some(),
-            "the dialog starts open"
+            runtime.texts().iter().any(|text| text == "Light Mode"),
+            "dark appearance updates the reactive theme toggle label"
         );
-        runtime
-            .click_label("Cancel rename")
-            .expect("dismiss the modal dialog");
         assert!(
             runtime
                 .texts()
                 .iter()
-                .any(|text| text.contains("dialog cancelled")),
-            "the modal dialog's own buttons can close it"
+                .any(|text| text.contains("triangle-alert") && text.contains("size-8")),
+            "inspector snippet updates to the clicked icon and active size"
         );
-        runtime
-            .click_label("Show help")
-            .expect("the page is interactive again after the dialog closes");
 
-        runtime
-            .click_label("Commands page")
-            .expect("switch to commands");
-        let snapshot = runtime.presentation_of(window).expect("commands snapshot");
-        assert!(
-            snapshot.find_label("Command palette").is_some(),
-            "the command palette page replaces the overlays page"
-        );
+        let dark_scene =
+            Scene::build_with(&dark_snap, viewport, &env, &InteractionPaths::default())
+                .expect("dark filtered gallery scene builds cleanly");
+        assert!(dark_scene.elements().len() > 20);
     }
 }

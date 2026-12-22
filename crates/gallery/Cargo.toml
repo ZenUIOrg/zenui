@@ -7,7 +7,7 @@ publish.workspace = true
 repository.workspace = true
 readme.workspace = true
 rust-version.workspace = true
-description = "Interactive validation gallery and deterministic offscreen paint-record goldens"
+description = "Interactive visible ZenUI component gallery"
 
 [dependencies]
 zenui.workspace = true
@@ -22,7 +22,3 @@ workspace = true
 [[bin]]
 name = "zenui-gallery"
 path = "src/bin/zenui-gallery.rs"
-
-[[bin]]
-name = "update-goldens"
-path = "src/bin/update_goldens.rs"

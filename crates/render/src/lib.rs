@@ -47,7 +47,7 @@ pub use gpu::{
 };
 pub use icon::{
     BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry,
-    IconShape,
+    IconShape, SvgPathError,
 };
 pub use image::{
     ImageAlphaMode, ImageAsset, ImageColorSpace, ImageElement, ImageError, ImageFormat,

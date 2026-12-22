@@ -97,7 +97,7 @@ pub const TEST_LAYERS: &[TestLayer] = &[
     TestLayer {
         name: "gallery",
         limit: 3,
-        rationale: "gallery 可见验收与确定性离屏回归的容量；当前离屏矩阵占用一个 goldens 目标，其余额度留给后续可见验收。",
+        rationale: "gallery 可见验收与交互验证目标的容量，随组件重写按需登记。",
     },
     TestLayer {
         name: "perf",
@@ -237,11 +237,6 @@ pub const TEST_TARGETS: &[TestTarget] = &[
         package: "zenui-windows",
         target: "hidden_smoke",
         layer: "windows",
-    },
-    TestTarget {
-        package: "zenui-gallery",
-        target: "goldens",
-        layer: "gallery",
     },
     TestTarget {
         package: "zenui-perf",

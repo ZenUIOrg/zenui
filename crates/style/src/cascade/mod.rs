@@ -106,6 +106,7 @@ mod written;
 
 pub use animate::AnimateInput;
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
+pub use clip_path_ir::parse_svg_path_data;
 pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundImageLayer,
     BackgroundLayers, BackgroundRepeatAxis, BackgroundRepeatLayer, BackgroundRepeatVal,
