@@ -336,10 +336,178 @@ fn check_tw_keyword_slot(
     }
 }
 
+/// 将表达式中的 `var(--name, <fallback>)` 线性替换为其 `<fallback>` 记号流（无回退的 `var(--name)` 原样保留）。
+///
+/// 预计算配对括号跳转表后单遍遍历记号流，每个记号仅访问常数次（严格 `O(N)`），
+/// 输出长度不超过原输入；若任意 `var()` 存在空/纯空白回退或括号不配对，立即返回 `Err`。
+fn expand_var_fallbacks_linear(input: &str) -> Result<(String, bool), &'static str> {
+    use zenui_css::lexer::{CssToken, SpannedToken, needs_token_comment_separator, tokenize};
+
+    let tokens = tokenize(input).map_err(|_| "invalid Tailwind color slot value")?;
+    let mut matching_close = vec![usize::MAX; tokens.len()];
+    let mut stack: Vec<(usize, u8)> = Vec::new();
+    for (idx, st) in tokens.iter().enumerate() {
+        match st.token {
+            CssToken::Function(_) | CssToken::LeftParen => stack.push((idx, 0)),
+            CssToken::LeftBracket => stack.push((idx, 1)),
+            CssToken::LeftBrace => stack.push((idx, 2)),
+            CssToken::RightParen => {
+                let (open, kind) = stack
+                    .pop()
+                    .ok_or("unbalanced brackets in Tailwind color slot")?;
+                if kind != 0 {
+                    return Err("mismatched brackets in Tailwind color slot");
+                }
+                matching_close[open] = idx;
+            }
+            CssToken::RightBracket => {
+                let (open, kind) = stack
+                    .pop()
+                    .ok_or("unbalanced brackets in Tailwind color slot")?;
+                if kind != 1 {
+                    return Err("mismatched brackets in Tailwind color slot");
+                }
+                matching_close[open] = idx;
+            }
+            CssToken::RightBrace => {
+                let (open, kind) = stack
+                    .pop()
+                    .ok_or("unbalanced brackets in Tailwind color slot")?;
+                if kind != 2 {
+                    return Err("mismatched brackets in Tailwind color slot");
+                }
+                matching_close[open] = idx;
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err("unbalanced brackets in Tailwind color slot");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_range(
+        input: &str,
+        tokens: &[SpannedToken],
+        matching_close: &[usize],
+        start: usize,
+        end: usize,
+        depth: usize,
+        out: &mut String,
+        last_tok: &mut Option<CssToken>,
+        expanded_any: &mut bool,
+    ) -> Result<(), &'static str> {
+        if depth > zenui_css::value::MAX_VALUE_DEPTH {
+            return Err("exceeded maximum nesting depth in Tailwind color slot");
+        }
+        let mut i = start;
+        while i < end {
+            if let CssToken::Function(ref name) = tokens[i].token
+                && name.eq_ignore_ascii_case("var")
+            {
+                let close = matching_close[i];
+                if close == usize::MAX || close >= end {
+                    return Err("unbalanced `var()` in Tailwind color slot");
+                }
+                let mut comma = None;
+                let mut j = i + 1;
+                while j < close {
+                    match tokens[j].token {
+                        CssToken::Comma => {
+                            comma = Some(j);
+                            break;
+                        }
+                        CssToken::Function(_)
+                        | CssToken::LeftParen
+                        | CssToken::LeftBracket
+                        | CssToken::LeftBrace => {
+                            let sub_close = matching_close[j];
+                            if sub_close == usize::MAX || sub_close >= close {
+                                return Err("unbalanced brackets in Tailwind color slot");
+                            }
+                            j = sub_close + 1;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                if let Some(comma_idx) = comma {
+                    let mut trim_start = comma_idx + 1;
+                    while trim_start < close
+                        && matches!(tokens[trim_start].token, CssToken::Whitespace)
+                    {
+                        trim_start += 1;
+                    }
+                    let mut trim_end = close;
+                    while trim_end > trim_start
+                        && matches!(tokens[trim_end - 1].token, CssToken::Whitespace)
+                    {
+                        trim_end -= 1;
+                    }
+                    if trim_start >= trim_end {
+                        return Err("empty `var()` fallback in Tailwind color slot");
+                    }
+                    *expanded_any = true;
+                    emit_range(
+                        input,
+                        tokens,
+                        matching_close,
+                        trim_start,
+                        trim_end,
+                        depth + 1,
+                        out,
+                        last_tok,
+                        expanded_any,
+                    )?;
+                    i = close + 1;
+                    continue;
+                }
+                let slice = &input
+                    [tokens[i].span.offset..tokens[close].span.offset + tokens[close].span.len];
+                if let Some(prev) = last_tok.as_ref()
+                    && needs_token_comment_separator(prev, &tokens[i].token)
+                {
+                    out.push_str("/**/");
+                }
+                out.push_str(slice);
+                *last_tok = Some(tokens[close].token.clone());
+                i = close + 1;
+                continue;
+            }
+            let st = &tokens[i];
+            if let Some(prev) = last_tok.as_ref()
+                && needs_token_comment_separator(prev, &st.token)
+            {
+                out.push_str("/**/");
+            }
+            out.push_str(&input[st.span.offset..st.span.offset + st.span.len]);
+            *last_tok = Some(st.token.clone());
+            i += 1;
+        }
+        Ok(())
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut last_tok = None;
+    let mut expanded_any = false;
+    emit_range(
+        input,
+        &tokens,
+        &matching_close,
+        0,
+        tokens.len(),
+        0,
+        &mut out,
+        &mut last_tok,
+        &mut expanded_any,
+    )?;
+    Ok((out, expanded_any))
+}
+
 /// 严格校验单色槽位（如 `--tw-scrollbar-{thumb,track}`）：
-/// 仅对顶层 `var()` 回退链做线性迭代解包（`O(D)`，避免在 `walk_css_value_exhaustive` 内重入导致指数爆炸，
-/// 也避免把 `color-mix()` / `rgb()` / `hsl()` / `oklch()` 内的百分比与通道参数 `var()` 误当作独立 `<color>` 校验），
-/// 除顶层外拒绝 CSS 全局关键字、多 token 注入、空回退与非法 token。
+/// 先校验原始表达式（允许顶层 CSS 全局关键字，拒绝 `;` / 空值 / 多 token `List` / 畸形 `RawTokens`），
+/// 若存在任意 `var(--name, <fallback>)`（含 `rgb()`/`hsl()`/`oklch()`/`color-mix()`/`calc()` 内嵌回退），
+/// 则按 `O(N)` 线性展开全部回退并用唯一真源 `CapabilityMatrix::check_declaration_css("color", ...)` 校验展开结果
+/// （展开后不再允许顶层 CSS 全局关键字）。
 fn check_tw_strict_color_slot(
     tw_prop: &str,
     val: &str,
@@ -354,17 +522,16 @@ fn check_tw_strict_color_slot(
             },
         )
     };
-    if value_has_top_level_semicolon(val) {
-        return Err(reject(
-            "Tailwind internal slot value cannot contain a top-level `;`",
-        ));
-    }
-    let parsed = parse_value(val).map_err(|_| reject("invalid Tailwind color slot value"))?;
-    let mut node: &zenui_css::value::CssValue = &parsed;
-    let mut raw: &str = val;
-    let mut top_level = true;
-    loop {
-        match node {
+    let validate_single_color_ast = |src: &str,
+                                     allow_top_wide: bool|
+     -> Result<bool, CapabilityError> {
+        if value_has_top_level_semicolon(src) {
+            return Err(reject(
+                "Tailwind internal slot value cannot contain a top-level `;`",
+            ));
+        }
+        let parsed = parse_value(src).map_err(|_| reject("invalid Tailwind color slot value"))?;
+        match &parsed {
             zenui_css::value::CssValue::Empty
             | zenui_css::value::CssValue::RawTokens(_)
             | zenui_css::value::CssValue::List { .. } => {
@@ -373,74 +540,38 @@ fn check_tw_strict_color_slot(
                 ));
             }
             zenui_css::value::CssValue::Wide(_) => {
-                return if top_level {
-                    Ok(())
+                return if allow_top_wide {
+                    Ok(true)
                 } else {
                     Err(reject(
                         "CSS-wide keyword is not allowed inside `var()` fallback",
                     ))
                 };
             }
-            zenui_css::value::CssValue::Var {
-                fallback,
-                fallback_raw,
-                ..
-            } => {
-                let Some(fb_node) = fallback.as_deref() else {
-                    return Ok(());
-                };
-                let fb_raw = fallback_raw.as_deref().map(trim_js).unwrap_or("");
-                if fb_raw.is_empty() {
-                    return Err(reject("empty `var()` fallback in Tailwind color slot"));
-                }
-                node = fb_node;
-                raw = fb_raw;
-                top_level = false;
-            }
-            other => {
-                // 单遍线性遍历：拒绝嵌套 `RawTokens`、非顶层 `Wide` 以及色函数内部空/`List` `var()` 回退，
-                // 不把通道/百分比 `var()` 当成独立 `<color>` 重入。
-                walk_css_value_exhaustive(
-                    other,
-                    &mut |sub| match sub {
-                        zenui_css::value::CssValue::RawTokens(_) => {
-                            Err(reject("malformed token in Tailwind color slot"))
-                        }
-                        zenui_css::value::CssValue::Wide(_) => Err(reject(
-                            "CSS-wide keyword is not allowed inside `var()` fallback",
-                        )),
-                        zenui_css::value::CssValue::Var {
-                            fallback: Some(fb),
-                            fallback_raw,
-                            ..
-                        } => {
-                            let fb_raw = fallback_raw.as_deref().map(trim_js).unwrap_or("");
-                            if fb_raw.is_empty() {
-                                return Err(reject(
-                                    "empty `var()` fallback in Tailwind color slot",
-                                ));
-                            }
-                            if matches!(
-                                fb.as_ref(),
-                                zenui_css::value::CssValue::Empty
-                                    | zenui_css::value::CssValue::Wide(_)
-                                    | zenui_css::value::CssValue::List { .. }
-                                    | zenui_css::value::CssValue::RawTokens(_)
-                            ) {
-                                return Err(reject(
-                                    "invalid or multi-token `var()` fallback in Tailwind color slot",
-                                ));
-                            }
-                            Ok(())
-                        }
-                        _ => Ok(()),
-                    },
-                    &mut |_name, _fb| Ok(()),
-                )?;
-                return check_tw_slot_as_property(tw_prop, "color", raw, matrix);
-            }
+            _ => {}
         }
+        walk_css_value_exhaustive(
+            &parsed,
+            &mut |sub| {
+                if matches!(sub, zenui_css::value::CssValue::RawTokens(_)) {
+                    return Err(reject("malformed token in Tailwind color slot"));
+                }
+                Ok(())
+            },
+            &mut |_name, _fb| Ok(()),
+        )?;
+        check_tw_slot_as_property(tw_prop, "color", src, matrix)?;
+        Ok(false)
+    };
+
+    if validate_single_color_ast(val, true)? {
+        return Ok(());
     }
+    let (expanded, expanded_any) = expand_var_fallbacks_linear(val).map_err(reject)?;
+    if expanded_any {
+        let _ = validate_single_color_ast(&expanded, false)?;
+    }
+    Ok(())
 }
 
 fn check_tw_gradient_slot(

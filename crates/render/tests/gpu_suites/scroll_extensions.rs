@@ -253,9 +253,10 @@ fn gpu_scrollbar_gutter_separates_child_content_from_gutter_strips() {
         "child starts cleanly after left gutter"
     );
 
-    // Non-overflowing `scrollbar-gutter: stable` + `background-clip: padding-box`:
-    // child fills x=4..180 (cyan), while unoccupied right gutter x=180..196 paints container
-    // background (#ff00ff) as an extension of padding per CSS Overflow 3, inside the 4px white border.
+    // Vertically non-overflowing `scrollbar-gutter: stable` + `background-clip: padding-box` with a
+    // 220px wide child: horizontal overflow is clipped at the gutter inner edge x=180 (cyan in x=4..180),
+    // while unoccupied right gutter x=180..196 paints container background (#ff00ff) as an extension of
+    // padding per CSS Overflow 3, inside the 4px white border.
     assert_eq!(
         px_at(&data, row, 40, 290),
         [0, 255, 255, 255],

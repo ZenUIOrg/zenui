@@ -1244,7 +1244,8 @@ fn saturated_variant_cache_replays_skipped_and_unknown_candidates_identically_to
 #[test]
 fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
     let mut ds = DesignSystem::new();
-    // Deep nested `var()` fallback chain (depth 30, where O(2^D) would hang at 2^30 calls) must remain strictly linear O(D).
+    // Deep nested `var()` fallback chain (depth 30, where O(2^D) would hang at 2^30 calls):
+    // the slot gate expands fallbacks in a single linear O(N) pass without exponential blowup.
     let deep_var = format!(
         "[--tw-scrollbar-thumb:{}red{}]",
         "var(--a,".repeat(30),
@@ -1267,6 +1268,15 @@ fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
         "scrollbar-thumb-[hsl(var(--h,120deg)_50%_50%)]",
         "scrollbar-thumb-[oklch(0.6_0.2_var(--h,25))]",
         "scrollbar-thumb-[rgb(255_0_0/var(--a,0.5))]",
+        "scrollbar-thumb-[hsl(var(--primary,222.2_47.4%_11.2%))]",
+        "scrollbar-thumb-[hsl(var(--primary,222.2_47.4%_11.2%))]/50",
+        "scrollbar-thumb-[rgb(var(--channels,255_0_0))]",
+        "scrollbar-thumb-[rgb(var(--ch,255_0_0)/50%)]",
+        "scrollbar-thumb-[oklch(var(--brand,0.6_0.2_25))]",
+        "scrollbar-thumb-[rgb(var(--rg,255,0),0)]",
+        "scrollbar-thumb-[color-mix(in_oklab,var(--stop,red_50%),blue)]",
+        "scrollbar-thumb-[rgb(from_var(--c,red)_var(--ch,r_g_b))]",
+        "scrollbar-thumb-[rgb(calc(var(--r,12)_+_1)_0_0)]",
         "[--tw-scrollbar-thumb:var(--c,color-mix(in_oklab,red_var(--p,50%),blue))]",
         "[--tw-scroll-snap-strictness:mandatory]",
         "[--tw-scroll-snap-strictness:var(--x,proximity)]",
@@ -1296,6 +1306,10 @@ fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
         "[--tw-scrollbar-thumb:rgb(var(--r,inherit)_0_0)]",
         "[--tw-scrollbar-thumb:rgb(var(--r,)_0_0)]",
         "[--tw-scrollbar-thumb:rgb(var(--r,red_blue)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,bogus)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(var(--r,12px)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(calc(var(--r,)_+_1)_0_0)]",
+        "[--tw-scrollbar-thumb:rgb(calc(var(--r,red_blue)_+_1)_0_0)]",
         "[--tw-scrollbar-thumb:var(--x,rgb(var(--r,inherit)_0_0))]",
     ] {
         let err = ds
