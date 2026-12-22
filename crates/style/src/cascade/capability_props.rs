@@ -573,14 +573,11 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::OverscrollBehaviorBlock
         | P::OverscrollBehaviorX
         | P::OverscrollBehaviorY
-        | P::ScrollBehavior => CapabilityStatus::Supported,
-
-        // S07：增量发射与合成提示
-        P::WillChange | P::Contain | P::All => CapabilityStatus::Deferred {
-            step: "S07",
-            reason: "compositing hints and `all` shorthand land in step S07",
-            suggestion: None,
-        },
+        | P::ScrollBehavior
+        // 合成提示、隔离与全属性重置简写
+        | P::WillChange
+        | P::Contain
+        | P::All => CapabilityStatus::Supported,
 
         // 遗留非标准浏览器前缀属性（与 `is_rejected_in_full_cascade()` 同源，保持 `CURRENT ⊆ FULL_CASCADE`）
         P::WebkitHyphens => CapabilityStatus::Unsupported {

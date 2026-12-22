@@ -131,7 +131,7 @@ fn checked_lowering_enforces_current_capability_matrix_and_prunes_dead_supports(
 
     let pruned = ds
         .lower_candidates_checked(
-            &["supports-[will-change:transform]:p-4"],
+            &["supports-[perspective:400px]:p-4"],
             CapabilityMatrix::CURRENT,
         )
         .expect("dead @supports branch should be pruned cleanly");
@@ -148,29 +148,24 @@ fn checked_lowering_enforces_current_capability_matrix_and_prunes_dead_supports(
             .contains(zenui_style::cascade::PseudoElementMask::BEFORE)
     );
 
-    let blur_ok = ds
-        .lower_candidates_checked(&["blur-md"], CapabilityMatrix::CURRENT)
-        .expect("blur-md should pass CURRENT in S05");
-    assert_eq!(blur_ok.sheet.rule_count(), 1);
-
-    let backdrop_ok = ds
-        .lower_candidates_checked(
-            &["backdrop-blur-md", "mask-t-from-50%"],
-            CapabilityMatrix::CURRENT,
-        )
-        .expect("backdrop-blur-md and mask-t-from-50% must pass CURRENT");
-    assert_eq!(backdrop_ok.sheet.rule_count(), 2);
-
-    let scroll_ok = ds
-        .lower_candidates_checked(
-            &["scroll-m-2", "snap-y", "snap-mandatory", "scroll-smooth"],
-            CapabilityMatrix::CURRENT,
-        )
-        .expect("scroll utilities must pass CURRENT");
-    assert_eq!(scroll_ok.sheet.rule_count(), 4);
+    for (raw, expected) in [
+        ("blur-md", 1),
+        ("backdrop-blur-md mask-t-from-50%", 2),
+        ("scroll-m-2 snap-y snap-mandatory scroll-smooth", 4),
+        (
+            "contain-layout contain-paint will-change-transform [all:unset]",
+            4,
+        ),
+    ] {
+        let cands: Vec<&str> = raw.split_whitespace().collect();
+        let res = ds
+            .lower_candidates_checked(&cands, CapabilityMatrix::CURRENT)
+            .expect("supported utilities must pass CURRENT");
+        assert_eq!(res.sheet.rule_count(), expected);
+    }
     let err = ds
-        .lower_candidates_checked(&["contain-layout"], CapabilityMatrix::CURRENT)
-        .expect_err("contain-layout must be rejected under CURRENT until S07 contain");
+        .lower_candidates_checked(&["border-spacing-2"], CapabilityMatrix::CURRENT)
+        .expect_err("border-spacing-2 must be rejected under CURRENT");
     assert!(matches!(err, LowerError::Capability(_)));
 }
 

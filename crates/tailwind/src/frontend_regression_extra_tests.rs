@@ -356,25 +356,35 @@ fn grid_container_injection_shadows_gradients_and_supports_regressions() {
     assert!(!false_sup.supports_active(CapabilityMatrix::CURRENT));
     assert!(false_sup.is_empty());
 
-    let guarded_deferred = ds
+    let guarded_unsupported = ds
+        .compile_checked(
+            "supports-[perspective:400px]:border-spacing-2",
+            CapabilityMatrix::CURRENT,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!guarded_unsupported.supports_active(CapabilityMatrix::CURRENT));
+    assert!(guarded_unsupported.is_empty());
+
+    assert!(matches!(
+        ds.compile_checked(
+            "supports-[display:grid]:border-spacing-2",
+            CapabilityMatrix::CURRENT
+        )
+        .unwrap_err()
+        .status,
+        CapabilityStatus::Unsupported { .. }
+    ));
+
+    let active_contain_sup = ds
         .compile_checked(
             "supports-[will-change:transform]:contain-layout",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
         .unwrap();
-    assert!(!guarded_deferred.supports_active(CapabilityMatrix::CURRENT));
-    assert!(guarded_deferred.is_empty());
-
-    assert!(matches!(
-        ds.compile_checked(
-            "supports-[display:grid]:contain-layout",
-            CapabilityMatrix::CURRENT
-        )
-        .unwrap_err()
-        .status,
-        CapabilityStatus::Deferred { step: "S07", .. }
-    ));
+    assert!(active_contain_sup.supports_active(CapabilityMatrix::CURRENT));
+    assert!(!active_contain_sup.is_empty());
 
     let active_backdrop_sup = ds
         .compile_checked(
@@ -514,7 +524,7 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
     // 4. `not-supports-*`、`not-[@supports(...)]` 与混合大小写 `[@Supports(...)]` 正确取反和静态裁剪。
     let not_sup_active = ds
         .compile_checked(
-            "not-supports-[will-change:transform]:p-4",
+            "not-supports-[perspective:400px]:p-4",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -524,17 +534,17 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
 
     assert!(matches!(
         ds.compile_checked(
-            "not-supports-[will-change:transform]:contain-layout",
+            "not-supports-[perspective:400px]:border-spacing-2",
             CapabilityMatrix::CURRENT,
         )
         .unwrap_err()
         .status,
-        CapabilityStatus::Deferred { step: "S07", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
 
     let not_sup_pruned = ds
         .compile_checked(
-            "not-supports-[display:grid]:contain-layout",
+            "not-supports-[display:grid]:border-spacing-2",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -544,7 +554,7 @@ fn utf8_opacity_supports_and_s01_utility_regressions() {
 
     let not_arb_sup_active = ds
         .compile_checked(
-            "not-[@supports(will-change:transform)]:p-4",
+            "not-[@supports(perspective:400px)]:p-4",
             CapabilityMatrix::CURRENT,
         )
         .unwrap()
@@ -822,7 +832,7 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         "[@supports/*x*/(display:bogus)]:p-4",
         r"[@sup\70_orts(display:bogus)]:p-4",
         "not-[@supports_/*x*/(display:flex)]:p-4",
-        "[@supports/*x*/(will-change:transform)]:contain-layout",
+        "[@supports/*x*/(perspective:400px)]:border-spacing-2",
     ] {
         let compiled = ds
             .compile_checked(pruned_sup, CapabilityMatrix::CURRENT)
@@ -881,7 +891,7 @@ fn total_order_supports_escape_tw_props_and_data_type_gates() {
         );
     }
 
-    // 3. `--tw-*` 内部槽校验：单轴 2D 变换拒绝非法值/3D/延后单位，延后步骤配套工具返回明确 Deferred。
+    // 3. `--tw-*` 内部槽校验：单轴 2D 变换拒绝非法值/3D/不支持单位。
     for bad_tw_axis in [
         "translate-x-[red]",
         "translate-y-[10cqw]",

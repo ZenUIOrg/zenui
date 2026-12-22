@@ -10,10 +10,11 @@ use taffy::prelude::{
 use taffy::style::LengthPercentageAuto;
 use zenui_presentation::{NodeId, SnapshotAttr};
 use zenui_style::cascade::{
-    BlendModeVal, FontFamilyId, FontFeatureSettingsId, FontSmoothingVal, FontVariantCapsVal,
-    FontVariationSettingsId, HyphensVal, IsolationVal, LegacyCoexistence, LengthPercentage,
-    PointerEventsVal, TextAlignVal, TextOverflowVal, TextTransformVal, TextWrapStyleVal,
-    TransitionEasing, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
+    BlendModeVal, ContainFlags, FontFamilyId, FontFeatureSettingsId, FontSmoothingVal,
+    FontVariantCapsVal, FontVariationSettingsId, HyphensVal, IsolationVal, LegacyCoexistence,
+    LengthPercentage, PointerEventsVal, TextAlignVal, TextOverflowVal, TextTransformVal,
+    TextWrapStyleVal, TransitionEasing, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
+    WillChangeFlags,
 };
 use zenui_style::theme::Theme;
 use zenui_style::token::{RadiusValue, TokenId, TokenValue};
@@ -146,6 +147,10 @@ pub struct ResolvedStyle {
     pub(super) has_declared_mask: bool,
     /// CSS `mix-blend-mode` 计算值（非 `Normal` 时创建层叠上下文与 GPU 混合图层）。
     pub(super) mix_blend_mode: BlendModeVal,
+    /// CSS `contain` 紧凑位集（驱动包含块、层叠上下文、BFC、绘制裁剪与尺寸隔离）。
+    pub(super) contain: ContainFlags,
+    /// CSS `will-change` 派生语义与增量合成提示位集。
+    pub(super) will_change: WillChangeFlags,
     /// 元素生效的书写方向（默认继承环境方向，可由 CSS `direction` 逐元素覆盖）。
     pub(super) direction: Direction,
     pub(super) text: text::TextStyle,
@@ -199,6 +204,8 @@ impl ResolvedStyle {
             has_declared_backdrop_filter: false,
             has_declared_mask: false,
             mix_blend_mode: BlendModeVal::Normal,
+            contain: ContainFlags::NONE,
+            will_change: WillChangeFlags::EMPTY,
             direction: Direction::Ltr,
             text: text::TextStyle::DEFAULT,
         }
@@ -362,9 +369,38 @@ impl ResolvedStyle {
         self.has_declared_mask
     }
 
-    /// 元素是否建立 `position: fixed` / `position: absolute` 包含块（CSS Transforms 1 / Filter Effects 1 & 2）。
+    /// 元素是否建立 `position: fixed` / `position: absolute` 包含块（CSS Transforms 1 /
+    /// Filter Effects 1 & 2 / Containment 2 / Will Change 1）。
     pub const fn establishes_fixed_cb(self) -> bool {
-        self.has_declared_transform || self.has_declared_filter || self.has_declared_backdrop_filter
+        self.has_declared_transform
+            || self.has_declared_filter
+            || self.has_declared_backdrop_filter
+            || self.contain.establishes_containing_block()
+            || self.will_change.establishes_fixed_cb()
+    }
+
+    /// 元素是否额外为 `position: absolute` 后代建立包含块（`establishes_fixed_cb` 或 `will-change: position`）。
+    pub const fn establishes_abs_cb(self) -> bool {
+        self.establishes_fixed_cb() || self.will_change.establishes_abs_cb()
+    }
+
+    /// CSS `contain` 计算位集。
+    pub const fn contain(self) -> ContainFlags {
+        self.contain
+    }
+
+    /// CSS `will-change` 派生语义与增量合成提示位集。
+    pub const fn will_change(self) -> WillChangeFlags {
+        self.will_change
+    }
+
+    /// 供布局缓存失效判定的包含块与尺寸隔离签名。
+    pub(super) const fn layout_containment_key(self) -> (bool, bool, ContainFlags) {
+        (
+            self.establishes_fixed_cb(),
+            self.establishes_abs_cb(),
+            self.contain,
+        )
     }
 
     /// CSS `mix-blend-mode` 计算值。
@@ -428,10 +464,8 @@ impl ResolvedStyle {
         self.overflow_y
     }
 
-    /// 水平轴实际生效的溢出：与 `zenui-style` 配对规范化单源一致，另一轴为滚动容器
-    /// （`hidden` / `scroll` / `auto`）时 `visible` 计算为 `auto`；`clip` 与任意轴组合保持 `clip`，
-    /// 另一轴为 `visible` 或 `clip` 时保持声明值。
-    pub const fn effective_overflow_x(self) -> Overflow {
+    /// 水平轴 CSS Overflow 3 配对规范化值（不含 `contain: paint` 裁剪覆写，供 CSSOM 回写使用）。
+    pub const fn paired_overflow_x(self) -> Overflow {
         match (self.overflow_x, self.overflow_y) {
             (Overflow::Visible, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
                 Overflow::Auto
@@ -440,13 +474,30 @@ impl ResolvedStyle {
         }
     }
 
-    /// 垂直轴实际生效的溢出（与 [`Self::effective_overflow_x`] 对称）。
-    pub const fn effective_overflow_y(self) -> Overflow {
+    /// 垂直轴 CSS Overflow 3 配对规范化值（与 [`Self::paired_overflow_x`] 对称）。
+    pub const fn paired_overflow_y(self) -> Overflow {
         match (self.overflow_y, self.overflow_x) {
             (Overflow::Visible, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) => {
                 Overflow::Auto
             }
             (y, _) => y,
+        }
+    }
+
+    /// 水平轴实际生效的溢出：先按 CSS Overflow 3 配对规范化，再叠加 `contain: paint`
+    /// 对 `visible` 轴的等价 `clip` 裁剪（不创建滚动容器，也不改写 CSSOM `overflow` 计算值）。
+    pub const fn effective_overflow_x(self) -> Overflow {
+        match self.paired_overflow_x() {
+            Overflow::Visible if self.contain.paint() => Overflow::Clip,
+            other => other,
+        }
+    }
+
+    /// 垂直轴实际生效的溢出（与 [`Self::effective_overflow_x`] 对称）。
+    pub const fn effective_overflow_y(self) -> Overflow {
+        match self.paired_overflow_y() {
+            Overflow::Visible if self.contain.paint() => Overflow::Clip,
+            other => other,
         }
     }
 

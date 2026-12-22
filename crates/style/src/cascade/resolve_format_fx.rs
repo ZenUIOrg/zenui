@@ -1,4 +1,4 @@
-//! `clip-path`、`animation-timeline`、`animation-range-*`、`transform`、`contain`、`vertical-align`
+//! `clip-path`、`animation-timeline`、`animation-range-*`、`transform`、`vertical-align`
 //! 与纯关键字长手属性的规范 CSS 计算值序列化。
 //!
 //! 统一按浏览器计算值规则将 CSS 关键字规范为小写、将长度槽位中的无单位 `0` 规范为 `0px`、
@@ -53,62 +53,6 @@ pub(crate) fn format_keyword_value(value: &CssValue) -> String {
                 .join(sep)
         }
         other => serialize_css_value_raw(other),
-    }
-}
-
-/// 规范化 `contain` 计算值（按 `size|inline-size layout style paint` 规范序输出，并折叠 `content` / `strict`）。
-pub(crate) fn format_contain_value(value: &CssValue) -> String {
-    let items = space_items(value);
-    if let [CssValue::Ident(s)] = items {
-        let lower = s.to_ascii_lowercase();
-        if matches!(lower.as_str(), "none" | "strict" | "content") {
-            return lower;
-        }
-    }
-    let mut size = false;
-    let mut inline_size = false;
-    let mut layout = false;
-    let mut style = false;
-    let mut paint = false;
-    for item in items {
-        if let CssValue::Ident(s) = item {
-            match s.to_ascii_lowercase().as_str() {
-                "size" => size = true,
-                "inline-size" => inline_size = true,
-                "layout" => layout = true,
-                "style" => style = true,
-                "paint" => paint = true,
-                _ => return format_keyword_value(value),
-            }
-        } else {
-            return format_keyword_value(value);
-        }
-    }
-    if size && layout && style && paint {
-        return "strict".to_owned();
-    }
-    if !size && !inline_size && layout && style && paint {
-        return "content".to_owned();
-    }
-    let mut out = Vec::with_capacity(4);
-    if size {
-        out.push("size");
-    } else if inline_size {
-        out.push("inline-size");
-    }
-    if layout {
-        out.push("layout");
-    }
-    if style {
-        out.push("style");
-    }
-    if paint {
-        out.push("paint");
-    }
-    if out.is_empty() {
-        format_keyword_value(value)
-    } else {
-        out.join(" ")
     }
 }
 

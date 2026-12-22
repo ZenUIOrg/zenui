@@ -219,6 +219,8 @@ pub(crate) fn icon_style() -> Style {
 
 /// `image` 的默认样式（ADR-0075 preflight：`display: block; max-width: 100%`）：按内容固有像素尺寸布局。
 ///
+/// 标记为替换元素（`item_is_replaced: true`），使块级、网格与绝对定位在默认 `normal` 对齐下
+/// 不对 `width: auto` 做拉伸填充（保障 `contain: size | inline-size` 抑制自然轴尺寸后归零而非撑满容器）。
 /// 没有可解析内容时调用方传入 64×64 的占位尺寸；`w-*`、`h-*`、`style:width`
 /// 与 `style:height` 可以在声明合并时覆盖任一轴。不适配的图像不随 flex
 /// 收缩：内容盒由声明决定，fit 只改变绘制。
@@ -226,6 +228,7 @@ pub(crate) fn image_style(width: f32, height: f32) -> Style {
     Style {
         display: Display::Block,
         box_sizing: BoxSizing::BorderBox,
+        item_is_replaced: true,
         size: TaffySize {
             width: length(width),
             height: length(height),

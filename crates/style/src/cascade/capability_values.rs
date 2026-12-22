@@ -54,6 +54,7 @@ use super::capability_values_sizing::{
     check_s01_line_height, check_s01_size, check_s02_color_scheme, check_s02_font_family,
     check_s02_grid_template_areas, check_s02_grid_template_or_grid, check_s02_place_shorthand,
 };
+use super::containment_types::{check_all_value, check_contain_value, check_will_change_value};
 use super::property::StandardProperty;
 use super::scroll_types::check_scroll_property_value;
 
@@ -814,6 +815,9 @@ pub(super) fn check_property_value(
         | P::OverscrollBehaviorX
         | P::OverscrollBehaviorY
         | P::ScrollBehavior => check_scroll_property_value(prop, value, raw_value),
+        P::Contain => check_contain_value(value, raw_value),
+        P::WillChange => check_will_change_value(value, raw_value),
+        P::All => check_all_value(value, raw_value),
         P::MixBlendMode => check_s05_mix_blend_mode(value, raw_value),
         P::Transform => check_s01_transform(value, raw_value),
         P::Translate => check_s01_translate(value, raw_value),

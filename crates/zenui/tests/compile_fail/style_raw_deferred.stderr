@@ -1,5 +1,5 @@
-error: invalid inline `style`: `will-change` is not yet supported in this step (planned for S07): compositing hints and `all` shorthand land in step S07
+error: invalid inline `style`: `perspective` is not supported by ZenUI: 3D transforms and perspective are outside ZenUI's 2D desktop rendering model (hint: use 2D transforms (`translate`, `scale`, `rotate`, `skew`, `matrix`) instead)
  --> tests/compile_fail/style_raw_deferred.rs:5:21
   |
-5 |         <view style="will-change: transform" />
-  |                     ^^^^^^^^^^^^^^^^^^^^^^^^
+5 |         <view style="perspective: 400px" />
+  |                     ^^^^^^^^^^^^^^^^^^^^

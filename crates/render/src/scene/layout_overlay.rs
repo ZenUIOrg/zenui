@@ -453,7 +453,7 @@ impl Emitter<'_> {
                         .is_some_and(|tt| meta.text.as_ref() != Some(tt))
                     || meta.target_resolved.is_some_and(|tr| {
                         meta.resolved.is_some_and(|cr| {
-                            cr.establishes_fixed_cb() != tr.establishes_fixed_cb()
+                            cr.layout_containment_key() != tr.layout_containment_key()
                         })
                     })
             })
@@ -511,14 +511,16 @@ impl Emitter<'_> {
                     .map_err(layout_error)?;
                 touched = true;
             }
-            if let Some(tr) = meta.target_resolved
-                && self
+            if let Some(tr) = meta.target_resolved {
+                let (fixed_cb, abs_cb, contain) = tr.layout_containment_key();
+                if self
                     .layout
                     .tree
-                    .set_establishes_fixed_cb(tnode, tr.establishes_fixed_cb())
+                    .set_layout_roles(tnode, fixed_cb, abs_cb, contain)
                     .map_err(layout_error)?
-            {
-                touched = true;
+                {
+                    touched = true;
+                }
             }
             if touched {
                 swapped.push(tnode);
@@ -550,9 +552,10 @@ impl Emitter<'_> {
                     .map_err(layout_error)?;
             }
             if let Some(cur_resolved) = meta.resolved {
+                let (fixed_cb, abs_cb, contain) = cur_resolved.layout_containment_key();
                 self.layout
                     .tree
-                    .set_establishes_fixed_cb(tnode, cur_resolved.establishes_fixed_cb())
+                    .set_layout_roles(tnode, fixed_cb, abs_cb, contain)
                     .map_err(layout_error)?;
             }
         }

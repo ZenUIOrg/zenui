@@ -283,7 +283,9 @@ fn data_type_matches_property(data_type: &str, property: &str) -> bool {
         }
         "mask-conic-stop" => matches!(data_type, "angle" | "percentage" | "length"),
         "font-family" => matches!(data_type, "family-name" | "generic-name"),
-        "container-type" | "container-name" => matches!(data_type, "ident" | "custom-ident"),
+        "container-type" | "container-name" | "will-change" | "contain" => {
+            matches!(data_type, "ident" | "custom-ident")
+        }
         "content" => matches!(data_type, "string" | "url" | "image"),
         "text-overflow" | "font-feature-settings" | "font-variation-settings" => {
             data_type == "string"

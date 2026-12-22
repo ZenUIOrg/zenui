@@ -31,7 +31,7 @@ use super::resolve_reset::{
     evaluated_color_from_parts, init_pass2_style_from_primary, initial_style_from_inherited,
     parent_evaluated_color,
 };
-use super::resolve_slot::eval_physical_slot;
+use super::resolve_slot::{PendingShorthandCache, eval_physical_slot};
 use super::resolve_var::winning_candidate_var_raw;
 use super::sheet::{
     CascadeKey, CascadeSpecificity, OriginLayerTable, RegisteredProperty, StyleLayers,
@@ -396,8 +396,13 @@ fn resolve_layers_core(
         }
         let css_val = cand.decl.value.to_css_value();
         let raw_var = cand.decl.value.raw_var_text();
-        let expanded_list =
-            expand_to_physical(std_prop, &css_val, raw_var.as_deref(), resolved_dir);
+        let expanded_list = expand_to_physical(
+            std_prop,
+            &css_val,
+            raw_var.as_deref(),
+            resolved_dir,
+            env.capability,
+        );
         for expanded in expanded_list {
             let target = match &expanded {
                 ExpandedDecl::Direct { target, .. } => *target,
@@ -481,6 +486,7 @@ fn resolve_layers_core(
         calc: base_calc_ctx,
     };
     let mut cyclic_shorthand_keys: BTreeSet<CascadeKey> = BTreeSet::new();
+    let mut pending_shorthand_cache: PendingShorthandCache = BTreeMap::new();
     if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust) {
         let outcome = eval_physical_slot(
             StandardProperty::ForcedColorAdjust,
@@ -495,6 +501,7 @@ fn resolve_layers_core(
             env,
             resolved_dir,
             &cyclic_shorthand_keys,
+            &mut pending_shorthand_cache,
             &mut exact_colors,
             &mut current_color_props,
             &mut prop_traces,
@@ -516,6 +523,7 @@ fn resolve_layers_core(
             env,
             resolved_dir,
             &cyclic_shorthand_keys,
+            &mut pending_shorthand_cache,
             &mut exact_colors,
             &mut current_color_props,
             &mut prop_traces,
@@ -674,6 +682,7 @@ fn resolve_layers_core(
                 env,
                 resolved_dir,
                 &cyclic_shorthand_keys,
+                &mut pending_shorthand_cache,
                 &mut exact_colors,
                 &mut current_color_props,
                 &mut prop_traces,
@@ -819,6 +828,7 @@ fn resolve_layers_core(
                 env,
                 resolved_dir,
                 &cyclic_shorthand_keys,
+                &mut pending_shorthand_cache,
                 &mut exact_colors,
                 &mut current_color_props,
                 &mut prop_traces,
@@ -932,6 +942,7 @@ fn resolve_layers_core(
             env,
             resolved_dir,
             &cyclic_shorthand_keys,
+            &mut pending_shorthand_cache,
             &mut exact_colors,
             &mut current_color_props,
             &mut prop_traces,
@@ -1011,6 +1022,7 @@ fn resolve_layers_core(
             env,
             resolved_dir,
             &cyclic_shorthand_keys,
+            &mut pending_shorthand_cache,
             &mut exact_colors,
             &mut current_color_props,
             &mut prop_traces,

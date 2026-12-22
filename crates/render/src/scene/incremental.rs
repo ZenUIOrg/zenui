@@ -564,16 +564,19 @@ pub(super) fn try_incremental_emit(
             }
         }
 
-        // 不透明度：同值走 Tier 1A；已有 `EffectNode` 且新旧均严格在 `(0, 1)` 走 Tier 1B；其余跨界回退。
+        // 不透明度：同值走 Tier 1A；已有 `EffectNode` 且新旧均严格在 `(0, 1)` 走 Tier 1B；
+        // 若节点声明了预分配 Backdrop Root 的 `will-change`（如 `will-change: opacity`），
+        // 则允许在 `(0, 1]` 区间内跨 `1.0` 直接走 Tier 1B 增量更新，跨越 `0.0` 仍回退全量发射。
         let old_op = prev_resolved.opacity().clamp(0.0, 1.0);
         let new_op = resolved.opacity().clamp(0.0, 1.0);
+        let preallocated_backdrop_root = resolved.will_change().is_backdrop_root()
+            && prev_resolved.will_change().is_backdrop_root();
         let opacity_update = if (new_op - old_op).abs() <= f32::EPSILON {
             None
         } else if let Some(eid) = rec.own_effect_node
             && old_op > 0.0
-            && old_op < 1.0
             && new_op > 0.0
-            && new_op < 1.0
+            && (preallocated_backdrop_root || (old_op < 1.0 && new_op < 1.0))
         {
             any_opacity_tier1b = true;
             Some((eid, new_op))

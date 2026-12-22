@@ -163,14 +163,19 @@ pub(crate) fn check_tailwind_internal_prop(
         "--tw-contain-size"
         | "--tw-contain-layout"
         | "--tw-contain-paint"
-        | "--tw-contain-style" => Err(CapabilityError::new(
-            property.to_owned(),
-            CapabilityStatus::Deferred {
-                step: "S07",
-                reason: "CSS containment (`contain`) lands in step S07",
-                suggestion: None,
-            },
-        )),
+        | "--tw-contain-style" => {
+            let (allowed, hint): (&[&str], &'static str) = match property {
+                "--tw-contain-size" => (
+                    &["size", "inline-size"],
+                    "use `contain-size` or `contain-inline-size`",
+                ),
+                "--tw-contain-layout" => (&["layout"], "use `contain-layout`"),
+                "--tw-contain-paint" => (&["paint"], "use `contain-paint`"),
+                _ => (&["style"], "use `contain-style`"),
+            };
+            check_tw_keyword_slot(property, val, allowed, hint)?;
+            Ok(true)
+        }
         "--tw-border-spacing-x" | "--tw-border-spacing-y" => Err(CapabilityError::new(
             property.to_owned(),
             CapabilityStatus::Unsupported {

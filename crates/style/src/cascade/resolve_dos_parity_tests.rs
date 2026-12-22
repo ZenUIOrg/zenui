@@ -1100,7 +1100,7 @@ fn direction_var_substitution_enforces_current_capability_matrix() {
     assert_eq!(iso_tr.computed_value("isolation"), "isolate");
 
     let sheet = CompiledSheet::parse_css(
-        ".box { --f: revert-layer; will-change: var(--f); }",
+        ".box { --f: revert-layer; perspective: var(--f); }",
         CapabilityMatrix::FULL_CASCADE,
     )
     .unwrap();
@@ -1116,17 +1116,17 @@ fn direction_var_substitution_enforces_current_capability_matrix() {
         &env_cur,
     )
     .expect_err(
-        "unchecked FULL_CASCADE sheet with Deferred(S07) `will-change` must fail CURRENT resolve",
+        "unchecked FULL_CASCADE sheet with Unsupported `perspective` must fail CURRENT resolve",
     );
     assert!(
         matches!(
             err,
             ResolveError::Capability(CapabilityError {
-                status: CapabilityStatus::Deferred { step: "S07", .. },
+                status: CapabilityStatus::Unsupported { .. },
                 ..
             })
         ),
-        "expected Deferred(S07) CapabilityError for `will-change`, got {err:?}"
+        "expected Unsupported CapabilityError for `perspective`, got {err:?}"
     );
 }
 

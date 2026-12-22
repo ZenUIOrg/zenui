@@ -14,7 +14,7 @@ use super::color_spaces::ExactColor;
 use super::computed::{
     AlignVal, BlendModeVal, BuiltinAnimationVal, ComputedStyle, ContainerTypeVal, CustomProps,
     FilterOp, LineHeightExact, RegisteredProps, Transform2dOp, TransformBoxVal, TransitionEasing,
-    TransitionPropertyMask, UnforcedColorSnapshot,
+    TransitionPropertyMask, UnforcedColorSnapshot, WillChangeFlags,
 };
 use super::computed_ancestors::{
     AncestorChain, ContainerFontMetrics, ContainerStyleSnapshot, ResolvedContainerEntry,
@@ -131,6 +131,8 @@ pub struct Effects {
     pub clip_path_val: Option<Arc<ClipPathVal>>,
     /// `will-change`
     pub will_change: Option<Arc<str>>,
+    /// `will-change` 的派生层叠/包含块/Backdrop Root 与增量合成提示标志（默认全空）。
+    pub will_change_flags: WillChangeFlags,
     /// `transition-property`
     pub transition_property: Option<Arc<str>>,
     /// S01 绘制过渡目标位掩码（默认 [`TransitionPropertyMask::ALL`]）。

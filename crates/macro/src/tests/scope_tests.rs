@@ -1090,11 +1090,21 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
         .expect("S09 backdrop-filter inline style must lower");
     assert!(s09_ok.to_string().contains("backdrop-filter"), "{s09_ok}");
 
-    let deferred = expand(quote! { <view style="will-change: transform" /> }).unwrap_err();
+    let contain_ok = expand(
+        quote! { <view style="will-change: transform; contain: layout paint; all: unset; display: block; cursor: default" /> },
+    )
+    .expect("will-change, contain, and all inline style must lower");
     assert!(
-        deferred.to_string().contains("invalid inline `style`")
-            && deferred.to_string().contains("S07"),
-        "{deferred}"
+        contain_ok.to_string().contains("will-change")
+            && contain_ok.to_string().contains("contain"),
+        "{contain_ok}"
+    );
+
+    let unsupported = expand(quote! { <view style="perspective: 400px" /> }).unwrap_err();
+    assert!(
+        unsupported.to_string().contains("invalid inline `style`")
+            && unsupported.to_string().contains("3D transforms"),
+        "{unsupported}"
     );
 }
 
@@ -1161,11 +1171,20 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
         "{s09_class}"
     );
 
-    let deferred = expand(quote! { <view class="will-change-transform" /> }).unwrap_err();
+    let contain_class =
+        expand(quote! { <view class="will-change-transform contain-layout contain-paint" /> })
+            .expect("will-change and contain Tailwind classes must lower");
     assert!(
-        deferred.to_string().contains("not supported in S01")
-            && deferred.to_string().contains("S07"),
-        "{deferred}"
+        contain_class
+            .to_string()
+            .contains("Sheet :: interned_lowered_class"),
+        "{contain_class}"
+    );
+
+    let unsupported = expand(quote! { <view class="border-spacing-2" /> }).unwrap_err();
+    assert!(
+        unsupported.to_string().contains("not supported in S01"),
+        "{unsupported}"
     );
 
     // S03 起 `::after` 伪元素在 `css!` 中合法通过；S05 起 `filter`/`mix-blend-mode` 通过；S09 起 `backdrop-filter`/`mask` 通过，未解锁项仍诚实拒绝。
@@ -1181,7 +1200,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     .expect("::after should pass css! in S03");
     assert!(pseudo_ok.to_string().contains("::after"), "{pseudo_ok}");
 
-    // S05/S09 起 `filter`、`mix-blend-mode`、`backdrop-filter` 与 `mask-image` 在 `css!` 中合法通过，延后项 `will-change` 仍诚实拒绝。
+    // S05/S09 起 `filter`、`mix-blend-mode`、`backdrop-filter` 与 `mask-image` 在 `css!` 中合法通过，不支持的 `perspective` 仍诚实拒绝。
     let s05_ok = expand_component(
         quote! {},
         quote! {
@@ -1194,20 +1213,35 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     .expect("filter, mix-blend-mode, backdrop-filter, and mask-image should pass css!");
     assert!(s05_ok.to_string().contains("card"), "{s05_ok}");
 
-    let deferred_css = expand_component(
+    let contain_css_ok = expand_component(
+        quote! {},
+        quote! {
+            fn ProbeContainOk() -> MountResult<MountPlan> {
+                css! { .card { will-change: transform, opacity; contain: strict; } }
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .expect("will-change and contain should pass css!");
+    assert!(
+        contain_css_ok.to_string().contains("card"),
+        "{contain_css_ok}"
+    );
+
+    let unsupported_css = expand_component(
         quote! {},
         quote! {
             fn Probe() -> MountResult<MountPlan> {
-                css! { .card { will-change: transform; } }
+                css! { .card { perspective: 400px; } }
                 view! { <view class="card" /> }
             }
         },
     )
     .unwrap_err();
     assert!(
-        deferred_css.to_string().contains("invalid `css!` block")
-            && deferred_css.to_string().contains("S07"),
-        "{deferred_css}"
+        unsupported_css.to_string().contains("invalid `css!` block")
+            && unsupported_css.to_string().contains("3D transforms"),
+        "{unsupported_css}"
     );
 }
 

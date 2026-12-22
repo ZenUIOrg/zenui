@@ -34,7 +34,7 @@ use crate::layout::{
 use crate::text::{TextContext, TextShaper};
 
 use super::cascade_bridge::apply_cascade_overlay;
-use super::cascade_bridge_conv::overflow_to_taffy;
+use super::cascade_bridge_conv::apply_effective_contain_and_overflow;
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
@@ -329,15 +329,28 @@ pub(super) fn element_layout(
     } else {
         (None, None)
     };
-    // 多行编辑器拥有内部滚动：默认高度由行数决定，垂直轴默认 overflow auto。
-    // 显式高度与溢出声明仍由作者赢；仅统计当前激活且未被高优先级 `revert`/`revert-layer` 回退的
-    // 旧声明与级联写入，避免未激活的条件变体或已回退旧类误屏蔽默认行数高度。
+    // CSS Containment 2：替换元素 `<image>` 的 `size`/`inline-size` 隔离抑制对应轴固有像素尺寸与自然宽高比；
+    // 多行 `<text-input>` 在 `contain: size` 下同样不注入由 `rows` 派生的默认内容高度。
+    let declared = |property, cascade_prop| {
+        cascade_written.contains(cascade_prop)
+            || (legacy_winners.contains(property) && !cascade_reverted.contains(cascade_prop))
+    };
+    if intrinsic == Intrinsic::Image {
+        if (resolved.contain().size() || resolved.contain().inline_size())
+            && !declared(zenui_style::Property::Width, StandardProperty::Width)
+        {
+            style.size.width = taffy::prelude::auto();
+        }
+        if resolved.contain().size()
+            && !declared(zenui_style::Property::Height, StandardProperty::Height)
+        {
+            style.size.height = taffy::prelude::auto();
+        }
+    }
     if intrinsic == Intrinsic::TextInput && element.multiline() {
-        let declared = |property, cascade_prop| {
-            cascade_written.contains(cascade_prop)
-                || (legacy_winners.contains(property) && !cascade_reverted.contains(cascade_prop))
-        };
-        if !declared(zenui_style::Property::Height, StandardProperty::Height) {
+        if !resolved.contain().size()
+            && !declared(zenui_style::Property::Height, StandardProperty::Height)
+        {
             let resolve_calc = |val: *const (), basis: f32| calcs.resolve(val, basis);
             let padding = style.padding.resolve_or_zero(None, resolve_calc);
             let border = style.border.resolve_or_zero(None, resolve_calc);
@@ -354,11 +367,7 @@ pub(super) fn element_layout(
             resolved.set_overflow_y(zenui_style::Overflow::Auto);
         }
     }
-    // 单源同步 `taffy::Style.overflow`（含 `auto | scroll -> Scroll` 与 `clip -> Clip`）；
-    // ZenUI 使用覆盖式滚动条（ADR-0075），布局期不预留传统滚动条槽宽。
-    style.overflow.x = overflow_to_taffy(resolved.effective_overflow_x());
-    style.overflow.y = overflow_to_taffy(resolved.effective_overflow_y());
-    style.scrollbar_width = 0.0;
+    apply_effective_contain_and_overflow(&mut style, resolved);
     let pre_gutter_box = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
         &mut style,
         resolved,
@@ -768,9 +777,14 @@ impl<'a> Builder<'a> {
                 .set_order(node, layout.order)
                 .map_err(layout_error)?;
         }
-        if layout.resolved.establishes_fixed_cb() {
+        if layout.resolved.establishes_abs_cb() || !layout.resolved.contain().is_none() {
             self.tree
-                .set_establishes_fixed_cb(node, true)
+                .set_layout_roles(
+                    node,
+                    layout.resolved.establishes_fixed_cb(),
+                    layout.resolved.establishes_abs_cb(),
+                    layout.resolved.contain(),
+                )
                 .map_err(layout_error)?;
         }
         self.nodes.insert(key, node);
@@ -913,6 +927,17 @@ impl<'a> Builder<'a> {
         );
         Ok(node)
     }
+}
+
+/// 一个 Taffy 子树（含根）的节点数；用于把 overlay 测量计入 `LayoutStats`。
+pub(super) fn count_nodes(tree: &CalcTaffyTree<TextContext>, node: TaffyNodeId) -> u64 {
+    let mut count = 1;
+    if let Ok(children) = tree.children(node) {
+        for child in children {
+            count += count_nodes(tree, child);
+        }
+    }
+    count
 }
 
 pub(super) fn compute_layout(

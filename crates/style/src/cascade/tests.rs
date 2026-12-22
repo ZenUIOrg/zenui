@@ -570,7 +570,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S04 rejection for {}: {err}", decl.property));
     }
 
-    // S06 动效属性与延后步骤项（scroll/S07–S09）边界。
+    // S06 动效属性在 CURRENT 边界下全部放行。
     let s06_ok_decls = parse_inline_style(
         "animation: spin 1s linear infinite; animation-duration: 1s; \
          transition-property: width; transition: width 1s; transition: opacity 150ms 50ms; \
@@ -602,21 +602,12 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap_or_else(|err| panic!("unexpected S08 rejection for {}: {err}", decl.property));
     }
 
-    // 延后步骤项在 CURRENT 中必须返回对应步骤编号（S07），在 FULL_CASCADE 中放行。
-    let deferred_cases = [
-        ("will-change: transform;", "S07"),
-        ("contain: layout;", "S07"),
-    ];
-    for (css, expected_step) in deferred_cases {
-        let decl = &parse_inline_style(css).unwrap()[0];
-        let err = CapabilityMatrix::CURRENT
+    // `will-change`、`contain` 与 `all` 已在 CURRENT 放行（零剩余 `Deferred` 属性）。
+    for ok_css in ["will-change: transform;", "contain: layout;", "all: unset;"] {
+        let decl = &parse_inline_style(ok_css).unwrap()[0];
+        CapabilityMatrix::CURRENT
             .check_declaration(decl)
-            .expect_err(&format!("expected CURRENT to defer `{css}`"));
-        assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step, .. } if step == expected_step),
-            "`{css}` should be Deferred({expected_step}), got {:?}",
-            err.status
-        );
+            .unwrap_or_else(|err| panic!("expected CURRENT to accept `{ok_css}`: {err}"));
         CapabilityMatrix::FULL_CASCADE
             .check_declaration(decl)
             .unwrap();
@@ -791,7 +782,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     .unwrap();
     assert!(!CapabilityMatrix::CURRENT.evaluate_supports(&sup_bad));
     assert!(
-        !CapabilityMatrix::CURRENT.evaluate_supports(
+        CapabilityMatrix::CURRENT.evaluate_supports(
             &zenui_css::at_rule::parse_supports_condition(
                 "(will-change: transform)",
                 SelectorProfile::Restricted,
@@ -799,9 +790,18 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .unwrap()
         )
     );
+    assert!(
+        !CapabilityMatrix::CURRENT.evaluate_supports(
+            &zenui_css::at_rule::parse_supports_condition(
+                "(perspective: 400px)",
+                SelectorProfile::Restricted,
+            )
+            .unwrap()
+        )
+    );
 
     let mut pruned = parse_stylesheet(
-        "@supports (display: bogus) { .a { color: red; } } @supports (will-change: transform) { .b { will-change: transform; } } @supports (display: grid) { .c { padding: 8px; } }",
+        "@supports (display: bogus) { .a { color: red; } } @supports (perspective: 400px) { .b { perspective: 400px; } } @supports (display: grid) { .c { padding: 8px; } }",
         SelectorProfile::Restricted,
     )
     .unwrap();
@@ -811,7 +811,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     assert_eq!(pruned.rules.len(), 1);
 
     let mut active_bad = parse_stylesheet(
-        "@supports (display: grid) { .c { will-change: transform; } }",
+        "@supports (display: grid) { .c { perspective: 400px; } }",
         SelectorProfile::Restricted,
     )
     .unwrap();
@@ -820,7 +820,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
             .check_and_prune_sheet(&mut active_bad)
             .unwrap_err()
             .status,
-        CapabilityStatus::Deferred { step: "S07", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
 
     // 拒绝未知属性（经能力矩阵或 `Decl::try_from_parsed`）均不得向全局属性驻留表写入条目。
@@ -889,6 +889,10 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     );
     assert_eq!(
         CapabilityMatrix::CURRENT.evaluate_supports_css("(will-change: transform)"),
+        Ok(true)
+    );
+    assert_eq!(
+        CapabilityMatrix::CURRENT.evaluate_supports_css("(perspective: 400px)"),
         Ok(false)
     );
     assert!(
@@ -933,15 +937,15 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     );
     assert!(
         CapabilityMatrix::CURRENT
-            .check_stylesheet_css("@supports (will-change: transform) { .a { will-change: transform; } } .b { display: flex; }")
+            .check_stylesheet_css("@supports (perspective: 400px) { .a { perspective: 400px; } } .b { display: flex; }")
             .is_ok()
     );
     assert!(matches!(
         CapabilityMatrix::CURRENT
-            .check_stylesheet_css(".b { will-change: transform; }")
+            .check_stylesheet_css(".b { perspective: 400px; }")
             .unwrap_err()
             .status,
-        CapabilityStatus::Deferred { step: "S07", .. }
+        CapabilityStatus::Unsupported { .. }
     ));
 
     // `FULL_CASCADE` 下的 `check_declaration_css` 仍强制单声明语法校验，仅放行能力矩阵检查。

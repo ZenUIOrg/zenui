@@ -42,7 +42,7 @@ use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_current_color_compound::CompiledCompoundTemplate;
 use super::resolve_format_fx::{
     eval_perspective_value, format_animation_range, format_animation_timeline,
-    format_contain_value, format_keyword_value, format_vertical_align,
+    format_keyword_value, format_vertical_align,
 };
 use super::scroll_types::{
     parse_scroll_behavior, parse_scroll_snap_align, parse_scroll_snap_stop, parse_scroll_snap_type,
@@ -809,7 +809,9 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = format_will_change(value);
+            let flags = super::containment_types::parse_will_change_flags(value);
             set_eff_str(style, &txt, "auto", |e, x| e.will_change = x);
+            set_eff_val(style, flags, |e, x| e.will_change_flags = x);
             AppliedOutcome {
                 color: None,
                 css_text: txt,
@@ -1325,12 +1327,13 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::Contain => {
-            if !super::decl_validate::is_valid_physical_longhand(prop, value, None) {
+            let Some(flags) = super::containment_types::parse_contain_flags(value) else {
                 return Ok(None);
-            }
+            };
+            style.props.contain = flags;
             AppliedOutcome {
                 color: None,
-                css_text: format_contain_value(value),
+                css_text: flags.as_css_string(),
             }
         }
         P::ScrollbarGutter => {

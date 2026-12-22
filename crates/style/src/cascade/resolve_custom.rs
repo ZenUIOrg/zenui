@@ -98,6 +98,8 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) line_height_finalized: bool,
     pub(super) resolved_theme: Option<BTreeMap<CustomPropId, ThemeResolved>>,
     pub(super) fast_inherited_only: bool,
+    /// 单调递增的状态变更版本号，供 `PendingShorthandCache` 跨 Pass 5 延迟求值/破环自动失效。
+    pub(super) revision: u64,
 }
 
 impl<'a> CustomResolver<'a> {
@@ -157,7 +159,13 @@ impl<'a> CustomResolver<'a> {
             line_height_finalized: false,
             resolved_theme: None,
             fast_inherited_only,
+            revision: 0,
         }
+    }
+
+    /// 返回当前自定义属性求值状态的版本号（任何槽位、主题层或污点变更都会递增）。
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn slot_byte_len(state: &SlotState) -> usize {
@@ -187,6 +195,7 @@ impl<'a> CustomResolver<'a> {
         }
         self.states.insert(id, state);
         self.total_state_bytes = next_total;
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -1251,10 +1260,13 @@ impl<'a> CustomResolver<'a> {
     }
 
     pub(super) fn set_attr_tainted(&mut self, id: CustomPropId, tainted: bool) {
-        if tainted {
-            self.attr_tainted.insert(id);
+        let changed = if tainted {
+            self.attr_tainted.insert(id)
         } else {
-            self.attr_tainted.remove(&id);
+            self.attr_tainted.remove(&id)
+        };
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 

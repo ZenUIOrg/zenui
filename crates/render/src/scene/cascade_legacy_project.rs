@@ -564,8 +564,8 @@ pub(super) fn project_legacy_winners_into_computed(
     if legacy_won(P::OverflowX, &[Property::OverflowX])
         || legacy_won(P::OverflowY, &[Property::OverflowY])
     {
-        let ox = overflow_from_zenui(final_resolved.effective_overflow_x());
-        let oy = overflow_from_zenui(final_resolved.effective_overflow_y());
+        let ox = overflow_from_zenui(final_resolved.paired_overflow_x());
+        let oy = overflow_from_zenui(final_resolved.paired_overflow_y());
         targets.write_b(|t| {
             t.layout.overflow_x = ox;
             t.layout.overflow_y = oy;

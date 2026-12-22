@@ -655,7 +655,7 @@ pub(crate) fn format_computed_property_typed(
         P::VerticalAlign => "baseline".to_owned(),
         P::WebkitBoxOrient => style.webkit_box_orient.as_css_str().to_owned(),
         P::TransitionBehavior => "normal".to_owned(),
-        P::Contain => "none".to_owned(),
+        P::Contain => style.props.contain.as_css_string(),
 
         // --- 简写与逻辑属性（通常不直接作为独立物理槽位存储） ---
         P::All

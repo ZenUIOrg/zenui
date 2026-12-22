@@ -423,6 +423,8 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
         "[--tw-saturate/**/:saturate(50%)]",
         r"[--tw-backdrop-bl\75r:blur(4px)]",
         "[--tw-backdrop-blur/**/:blur(4px)]",
+        r"[--tw-contain-\73ize:size]",
+        "[--tw-contain-size/**/:size]",
     ] {
         assert!(
             ds.compile_checked(escaped_ok, CapabilityMatrix::CURRENT)
@@ -430,21 +432,10 @@ fn non_ascii_decode_arbitrary_amp_drop_shadow_and_theme_slot_regressions() {
                 .is_some()
         );
     }
-    for (escaped_deferred, step) in [
-        (r"[--tw-contain-\73ize:size]", "S07"),
-        ("[--tw-contain-size/**/:size]", "S07"),
-    ] {
-        let err = ds
-            .compile_checked(escaped_deferred, CapabilityMatrix::CURRENT)
-            .expect_err(&format!(
-                "escaped/commented `{escaped_deferred}` must not bypass --tw-* gate"
-            ));
-        assert!(
-            matches!(err.status, CapabilityStatus::Deferred { step: got, .. } if got == step),
-            "`{escaped_deferred}` expected Deferred({step}), got {err:?}"
-        );
-    }
     for escaped_bad in [
+        r"[--tw-contain-\73ize:bogus]",
+        "[--tw-contain-size/**/:layout]",
+        r"[--tw-border-spacing-\78:4px]",
         r"[--tw-border-\73tyle:bogus]",
         r"[--tw-border-\000073tyle:bogus]",
         r"[--tw-border-\style:bogus]",

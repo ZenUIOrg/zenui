@@ -12,7 +12,7 @@ use std::ptr;
 use taffy::compute::BlockContext;
 use taffy::geometry::Size;
 use taffy::prelude::{AvailableSpace, Display, Layout, NodeId, Style};
-use taffy::style::{ContainingBlockClaims, Direction as TaffyDirection};
+use taffy::style::{ContainingBlockClaims, CoreStyle, Direction as TaffyDirection};
 use taffy::tree::traits::CacheTree;
 use taffy::tree::{
     Cache, ClearState, DetailedLayoutInfo, LayoutBlockContainer, LayoutContainingBlock,
@@ -20,11 +20,18 @@ use taffy::tree::{
     TaffyError, TaffyResult, TraversePartialTree, TraverseTree,
 };
 use taffy::{
-    DetailedGridInfo, LayoutInput, LayoutOutput, RunMode, compute_block_layout,
+    DetailedGridInfo, LayoutInput, LayoutOutput, RequestedAxis, RunMode, compute_block_layout,
     compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
-    compute_oof_layout, compute_oof_layout_for_area, compute_root_layout, round_layout,
+    compute_leaf_layout, compute_oof_layout, compute_oof_layout_for_area, compute_root_layout,
+    round_layout,
 };
-use zenui_style::cascade::{FixedPercent, FixedPx, MathLengthId};
+use zenui_style::cascade::{ContainFlags, FixedPercent, FixedPx, MathLengthId};
+
+#[path = "calc_tree_style.rs"]
+mod calc_tree_style;
+use self::calc_tree_style::{
+    NodeStyleRef, block_children_margins_adjoin_own_edges, compute_replaced_leaf_layout,
+};
 
 /// 树内驻留的一条百分比混合数学表达式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -269,8 +276,12 @@ struct NodeSlot<NodeContext> {
     live: bool,
     style: Style,
     order: i32,
-    /// 元素声明了非 `none` 变换时，按 CSS Transforms 1 规范同时成为 `position: absolute` 与 `position: fixed` 的包含块。
+    /// 元素声明了非 `none` 变换/滤镜/包含隔离时，同时成为 `position: absolute` 与 `position: fixed` 的包含块。
     establishes_fixed_cb: bool,
+    /// 元素因 `will-change: position` 等额外成为 `position: absolute` 包含块（不拦截 `position: fixed`）。
+    establishes_abs_cb: bool,
+    /// CSS `contain` 位标志（驱动 `size` / `inline-size` 尺寸隔离与 `layout` 基线抑制）。
+    contain: ContainFlags,
     children: Vec<NodeId>,
     /// Flex/Grid 容器在存在需要重排的流内 `order` 子项时的稳定重排视图；为空时直接借用 `children`（零分配）。
     ordered_children: Option<Vec<NodeId>>,
@@ -362,6 +373,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slot.style = style;
             slot.order = 0;
             slot.establishes_fixed_cb = false;
+            slot.establishes_abs_cb = false;
+            slot.contain = ContainFlags::NONE;
             slot.children.clear();
             slot.ordered_children = None;
             slot.hoisted_children.clear();
@@ -383,6 +396,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 style,
                 order: 0,
                 establishes_fixed_cb: false,
+                establishes_abs_cb: false,
+                contain: ContainFlags::NONE,
                 children: Vec::new(),
                 ordered_children: None,
                 hoisted_children: Vec::new(),
@@ -575,7 +590,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(reordered)
     }
 
-    /// 标记节点是否作为 `position: fixed` / `position: absolute` 的变换包含块（CSS Transforms 1）。
+    /// 标记节点是否作为 `position: fixed` / `position: absolute` 的变换/滤镜/包含隔离包含块。
     ///
     /// 仅当状态变化时标脏当前节点与祖先链并返回 `Ok(true)`。
     pub(crate) fn set_establishes_fixed_cb(
@@ -594,7 +609,61 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(true)
     }
 
-    /// 查询节点是否因声明非 `none` 变换而同时成为 `position: fixed` 的包含块。
+    /// 同步节点的 `contain` 位标志，仅当影响布局的位（`size`/`inline-size` 尺寸隔离与 `layout` 基线抑制）变化时标脏。
+    pub(crate) fn set_contain_flags(
+        &mut self,
+        node: NodeId,
+        contain: ContainFlags,
+    ) -> TaffyResult<bool> {
+        let idx = self
+            .slot_index(node)
+            .ok_or(TaffyError::InvalidInputNode(node))?;
+        let prev = self.slots[idx].contain;
+        if prev == contain {
+            return Ok(false);
+        }
+        self.slots[idx].contain = contain;
+        let layout_changed = prev.size() != contain.size()
+            || prev.inline_size() != contain.inline_size()
+            || prev.suppresses_baseline() != contain.suppresses_baseline();
+        if layout_changed {
+            self.mark_dirty_idx(idx);
+        }
+        Ok(layout_changed)
+    }
+
+    /// 标记节点是否额外作为 `position: absolute` 包含块（例如 `will-change: position`）。
+    pub(crate) fn set_establishes_abs_cb(
+        &mut self,
+        node: NodeId,
+        establishes: bool,
+    ) -> TaffyResult<bool> {
+        let idx = self
+            .slot_index(node)
+            .ok_or(TaffyError::InvalidInputNode(node))?;
+        if self.slots[idx].establishes_abs_cb == establishes {
+            return Ok(false);
+        }
+        self.slots[idx].establishes_abs_cb = establishes;
+        self.mark_dirty_idx(idx);
+        Ok(true)
+    }
+
+    /// 原子同步节点的定位包含块与 `contain` 布局标志。
+    pub(crate) fn set_layout_roles(
+        &mut self,
+        node: NodeId,
+        establishes_fixed_cb: bool,
+        establishes_abs_cb: bool,
+        contain: ContainFlags,
+    ) -> TaffyResult<bool> {
+        let fixed_changed = self.set_establishes_fixed_cb(node, establishes_fixed_cb)?;
+        let abs_changed = self.set_establishes_abs_cb(node, establishes_abs_cb)?;
+        let contain_changed = self.set_contain_flags(node, contain)?;
+        Ok(fixed_changed || abs_changed || contain_changed)
+    }
+
+    /// 查询节点是否因声明非 `none` 变换、滤镜或隔离而成为 `position: fixed` 包含块。
     pub(crate) fn establishes_fixed_cb(&self, node: NodeId) -> bool {
         self.slot_index(node)
             .is_some_and(|idx| self.slots[idx].establishes_fixed_cb)
@@ -821,6 +890,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             fixed_icb_direction: fixed_icb.map_or(TaffyDirection::Ltr, |(_, dir)| dir),
             in_fixed_icb_pass: false,
             fixed_icb_style: Style::DEFAULT,
+            hide_children_of: None,
+            block_adjoining_edges: taffy::Line::FALSE,
             measure_function,
         };
         compute_root_layout(&mut view, root, available_space);
@@ -837,6 +908,10 @@ struct CalcTaffyView<'a, NodeContext, MeasureFn> {
     fixed_icb_direction: TaffyDirection,
     in_fixed_icb_pass: bool,
     fixed_icb_style: Style,
+    /// `contain: size` / `inline-size` 空盒探测期间临时将目标节点的子节点视为空列表。
+    hide_children_of: Option<NodeId>,
+    /// 当前外层块容器的边缘外边距贴合标记，供替换叶子 `height: stretch` 精确对齐 `resolve_stretch_height`。
+    block_adjoining_edges: taffy::Line<bool>,
     measure_function: MeasureFn,
 }
 
@@ -849,6 +924,50 @@ where
         self.tree
             .slot_index(id)
             .expect("layout pass only visits live nodes")
+    }
+
+    fn node_style_ref(&self, node_id: NodeId) -> NodeStyleRef<'_> {
+        if self.in_fixed_icb_pass && Some(node_id) == self.root_id {
+            return NodeStyleRef::plain(&self.fixed_icb_style);
+        }
+        let idx = self.slot_idx(node_id);
+        let slot = &self.tree.slots[idx];
+        let claims = ContainingBlockClaims {
+            absolute: slot.style.position.is_positioned()
+                || slot.establishes_fixed_cb
+                || slot.establishes_abs_cb,
+            fixed: slot.establishes_fixed_cb,
+        };
+        NodeStyleRef::new(&slot.style, claims)
+    }
+
+    fn layout_container(
+        &mut self,
+        node_id: NodeId,
+        display_mode: Display,
+        inputs: LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> LayoutOutput {
+        let prev = self.block_adjoining_edges;
+        self.block_adjoining_edges = if display_mode == Display::Block {
+            let idx = self.slot_idx(node_id);
+            block_children_margins_adjoin_own_edges(
+                &self.tree.slots[idx].style,
+                inputs,
+                &self.tree.calcs,
+            )
+        } else {
+            taffy::Line::FALSE
+        };
+        let out = match display_mode {
+            Display::Block => compute_block_layout(self, node_id, inputs, block_ctx),
+            Display::FlowRoot => compute_block_layout(self, node_id, inputs, None),
+            Display::Flex => compute_flexbox_layout(self, node_id, inputs),
+            Display::Grid => compute_grid_layout(self, node_id, inputs),
+            Display::None => LayoutOutput::HIDDEN,
+        };
+        self.block_adjoining_edges = prev;
+        out
     }
 
     fn compute_child_layout_inner(
@@ -864,44 +983,157 @@ where
             self.tree.slots[idx].final_layout = Layout::with_order(0);
             return compute_hidden_layout(self, node_id);
         }
+        // 无文本替换叶子（如 `<image>`）绕过 `compute_cached_layout` 与 `compute_leaf_layout`：
+        // 单源算术耗时极低且依赖外层 `block_adjoining_edges`，直接求值可杜绝陈旧缓存与双重裁决；
+        // 其 `contain: size | inline-size` 固有轴抑制已在构建阶段写入样式且无子节点可隐藏。
+        let fast_idx = self.slot_idx(node_id);
+        let fast_slot = &self.tree.slots[fast_idx];
+        if fast_slot.children.is_empty()
+            && fast_slot.style.is_compressible_replaced()
+            && fast_slot.context.is_none()
+        {
+            if fast_slot.style.display == Display::None {
+                self.tree.clear_hoisted_children_idx(fast_idx);
+                self.tree.detach_hoisted_idx(fast_idx);
+                return compute_hidden_layout(self, node_id);
+            }
+            if inputs.run_mode == RunMode::PerformLayout {
+                self.tree.clear_hoisted_children_idx(fast_idx);
+            }
+            return compute_replaced_leaf_layout(
+                inputs,
+                &self.tree.slots[fast_idx].style,
+                &self.tree.calcs,
+                self.block_adjoining_edges,
+            );
+        }
         compute_cached_layout(self, node_id, inputs, |view, node_id, inputs| {
             let idx = view.slot_idx(node_id);
             let display_mode = view.tree.slots[idx].style.display;
             let has_children = !view.tree.slots[idx].children.is_empty();
-            let mut output = match (display_mode, has_children) {
-                (Display::None, _) => {
-                    view.tree.clear_hoisted_children_idx(idx);
-                    view.tree.detach_hoisted_idx(idx);
-                    compute_hidden_layout(view, node_id)
+            let contain = view.tree.slots[idx].contain;
+            if display_mode == Display::None {
+                view.tree.clear_hoisted_children_idx(idx);
+                view.tree.detach_hoisted_idx(idx);
+                return compute_hidden_layout(view, node_id);
+            }
+            let compute_as_empty = |view: &mut Self, axis: RequestedAxis| -> LayoutOutput {
+                let empty_inputs = LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    axis,
+                    vertical_margins_are_collapsible: taffy::Line::FALSE,
+                    ..inputs
+                };
+                if !has_children {
+                    let slot = &view.tree.slots[view.slot_idx(node_id)];
+                    let calcs = &view.tree.calcs;
+                    return compute_leaf_layout(
+                        empty_inputs,
+                        &slot.style,
+                        |val, basis| calcs.resolve(val, basis),
+                        |_known, _avail| Size::ZERO,
+                    );
                 }
-                (Display::Block, true) => compute_block_layout(view, node_id, inputs, block_ctx),
-                (Display::FlowRoot, true) => compute_block_layout(view, node_id, inputs, None),
-                (Display::Flex, true) => compute_flexbox_layout(view, node_id, inputs),
-                (Display::Grid, true) => compute_grid_layout(view, node_id, inputs),
-                (_, false) => {
-                    if inputs.run_mode == RunMode::PerformLayout {
-                        view.tree.clear_hoisted_children_idx(idx);
+                let prev_hidden = view.hide_children_of;
+                view.hide_children_of = Some(node_id);
+                let out = view.layout_container(node_id, display_mode, empty_inputs, None);
+                view.hide_children_of = prev_hidden;
+                out
+            };
+
+            let mut output = if contain.size() {
+                let empty_out = compute_as_empty(view, RequestedAxis::Both);
+                if inputs.run_mode == RunMode::ComputeSize {
+                    let mut out = empty_out;
+                    if contain.suppresses_baseline() {
+                        out.baselines = LayoutOutput::HIDDEN.baselines;
                     }
+                    return out;
+                }
+                let mut constrained = inputs;
+                constrained.known_dimensions = Size {
+                    width: Some(empty_out.size.width),
+                    height: Some(empty_out.size.height),
+                };
+                let mut out = if has_children {
+                    view.layout_container(node_id, display_mode, constrained, block_ctx)
+                } else {
+                    view.tree.clear_hoisted_children_idx(idx);
                     let slot = &mut view.tree.slots[idx];
                     (view.measure_function)(
-                        inputs,
+                        constrained,
                         node_id,
                         slot.context.as_mut(),
                         &slot.style,
                         &view.tree.calcs,
                     )
+                };
+                out.size = empty_out.size;
+                out
+            } else if contain.inline_size() {
+                let empty_out = compute_as_empty(view, RequestedAxis::Horizontal);
+                let contained_w = empty_out.size.width;
+                if inputs.run_mode == RunMode::ComputeSize
+                    && inputs.axis == RequestedAxis::Horizontal
+                {
+                    let mut out = empty_out;
+                    if contain.suppresses_baseline() {
+                        out.baselines = LayoutOutput::HIDDEN.baselines;
+                    }
+                    return out;
                 }
+                let mut constrained = inputs;
+                constrained.known_dimensions.width = Some(contained_w);
+                let mut out = if has_children {
+                    view.layout_container(node_id, display_mode, constrained, block_ctx)
+                } else {
+                    if constrained.run_mode == RunMode::PerformLayout {
+                        view.tree.clear_hoisted_children_idx(idx);
+                    }
+                    let slot = &mut view.tree.slots[idx];
+                    (view.measure_function)(
+                        constrained,
+                        node_id,
+                        slot.context.as_mut(),
+                        &slot.style,
+                        &view.tree.calcs,
+                    )
+                };
+                out.size.width = contained_w;
+                out
+            } else if has_children {
+                view.layout_container(node_id, display_mode, inputs, block_ctx)
+            } else {
+                if inputs.run_mode == RunMode::PerformLayout {
+                    view.tree.clear_hoisted_children_idx(idx);
+                }
+                let slot = &mut view.tree.slots[idx];
+                (view.measure_function)(
+                    inputs,
+                    node_id,
+                    slot.context.as_mut(),
+                    &slot.style,
+                    &view.tree.calcs,
+                )
             };
+            if contain.suppresses_baseline() {
+                output.baselines = LayoutOutput::HIDDEN.baselines;
+            }
             if inputs.run_mode == RunMode::PerformLayout {
-                let establishes_fixed_cb =
-                    view.tree.slots[view.slot_idx(node_id)].establishes_fixed_cb;
-                if establishes_fixed_cb {
+                let prev_adjoining = view.block_adjoining_edges;
+                view.block_adjoining_edges = taffy::Line::FALSE;
+                let slot_idx = view.slot_idx(node_id);
+                let claims = view.node_style_ref(node_id).is_containing_block();
+                let custom_cb = claims.fixed
+                    || (claims.absolute
+                        && !view.tree.slots[slot_idx].style.position.is_positioned());
+                if custom_cb {
                     if let Some(area) = output.oof_positioning_area {
                         view.clear_hoisted_children(node_id);
                         if !output.oof_candidates.is_empty() {
-                            // 声明了非 `none` 变换的容器（含独立测量的变换 `<overlay>` 根）按
-                            // CSS Transforms 1 同时作为 `absolute` 与 `fixed` 后代的包含块；
-                            // 防御性循环至不再认领新候选，确保浮出的 `fixed` 后代不外泄至视口 ICB。
+                            // 固定包含块（变换/滤镜/`contain: layout|paint`/`will-change`）同时认领
+                            // `absolute` 与 `fixed`；纯 `will-change: position` 仅认领 `absolute`
+                            // 并放行 `fixed` 继续冒泡至外层包含块或视口 ICB。
                             let direction = view.tree.slots[view.slot_idx(node_id)].style.direction;
                             let mut candidates = output.oof_candidates.take();
                             while !candidates.is_empty() {
@@ -911,10 +1143,7 @@ where
                                     candidates.as_slice(),
                                     area,
                                     direction,
-                                    ContainingBlockClaims {
-                                        absolute: true,
-                                        fixed: true,
-                                    },
+                                    claims,
                                 );
                                 view.add_hoisted_children(node_id, &result.hoisted);
                                 output.scrollable_overflow_rect = output
@@ -993,6 +1222,7 @@ where
                         candidates = abs_res.unclaimed;
                     }
                 }
+                view.block_adjoining_edges = prev_adjoining;
             }
             output
         })
@@ -1010,6 +1240,9 @@ where
         Self: 'a;
 
     fn child_ids(&self, parent_node_id: NodeId) -> Self::ChildIter<'_> {
+        if self.hide_children_of == Some(parent_node_id) {
+            return [].iter().copied();
+        }
         let idx = self.slot_idx(parent_node_id);
         let slot = &self.tree.slots[idx];
         slot.ordered_children
@@ -1020,6 +1253,9 @@ where
     }
 
     fn child_count(&self, parent_node_id: NodeId) -> usize {
+        if self.hide_children_of == Some(parent_node_id) {
+            return 0;
+        }
         let idx = self.slot_idx(parent_node_id);
         let slot = &self.tree.slots[idx];
         slot.ordered_children
@@ -1029,6 +1265,7 @@ where
     }
 
     fn get_child_id(&self, parent_node_id: NodeId, child_index: usize) -> NodeId {
+        debug_assert_ne!(self.hide_children_of, Some(parent_node_id));
         let idx = self.slot_idx(parent_node_id);
         let slot = &self.tree.slots[idx];
         slot.ordered_children.as_deref().unwrap_or(&slot.children)[child_index]
@@ -1047,18 +1284,14 @@ where
         FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
 {
     type CoreContainerStyle<'a>
-        = &'a Style
+        = NodeStyleRef<'a>
     where
         Self: 'a;
 
     type CustomIdent = String;
 
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
-        if self.in_fixed_icb_pass && Some(node_id) == self.root_id {
-            return &self.fixed_icb_style;
-        }
-        let idx = self.slot_idx(node_id);
-        &self.tree.slots[idx].style
+        self.node_style_ref(node_id)
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -1136,7 +1369,7 @@ where
         FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
 {
     type BlockContainerStyle<'a>
-        = &'a Style
+        = NodeStyleRef<'a>
     where
         Self: 'a;
     type BlockItemStyle<'a>
@@ -1145,11 +1378,12 @@ where
         Self: 'a;
 
     fn get_block_container_style(&self, node_id: NodeId) -> Self::BlockContainerStyle<'_> {
-        self.get_core_container_style(node_id)
+        self.node_style_ref(node_id)
     }
 
     fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_> {
-        self.get_core_container_style(child_node_id)
+        let idx = self.slot_idx(child_node_id);
+        &self.tree.slots[idx].style
     }
 
     fn compute_block_child_layout(
@@ -1168,7 +1402,7 @@ where
         FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
 {
     type FlexboxContainerStyle<'a>
-        = &'a Style
+        = NodeStyleRef<'a>
     where
         Self: 'a;
     type FlexboxItemStyle<'a>
@@ -1177,8 +1411,7 @@ where
         Self: 'a;
 
     fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
-        let idx = self.slot_idx(node_id);
-        &self.tree.slots[idx].style
+        self.node_style_ref(node_id)
     }
 
     fn get_flexbox_child_style(&self, child_node_id: NodeId) -> Self::FlexboxItemStyle<'_> {
@@ -1193,7 +1426,7 @@ where
         FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
 {
     type GridContainerStyle<'a>
-        = &'a Style
+        = NodeStyleRef<'a>
     where
         Self: 'a;
     type GridItemStyle<'a>
@@ -1202,8 +1435,7 @@ where
         Self: 'a;
 
     fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
-        let idx = self.slot_idx(node_id);
-        &self.tree.slots[idx].style
+        self.node_style_ref(node_id)
     }
 
     fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {

@@ -558,7 +558,7 @@ fn iacvt_and_cyclic_declarations_mark_written_and_explicit_masks() {
 fn scope_css_compile_failure_propagates_as_resolve_error_without_poisoning() {
     static BAD_CACHE: OnceLock<CompiledSheet> = OnceLock::new();
     static BAD_SCOPE: Sheet =
-        Sheet::scope_css(&["bad"], ".bad { will-change: transform; }", &BAD_CACHE);
+        Sheet::scope_css(&["bad"], ".bad { perspective: 400px; }", &BAD_CACHE);
     let mut input = ComposeInput::new();
     input.push_scope(SheetRef::new(&BAD_SCOPE));
     let set = Compose::run(input).expect("compose");
@@ -626,11 +626,8 @@ fn inline_decl_parse_css_cached_reuses_slice_and_surfaces_errors_without_poisoni
     assert_eq!(a.len(), 1);
 
     static ERR_CACHE: OnceLock<Box<[InlineDecl]>> = OnceLock::new();
-    let err = InlineDecl::parse_css_cached(
-        &ERR_CACHE,
-        "will-change: transform",
-        CapabilityMatrix::CURRENT,
-    );
+    let err =
+        InlineDecl::parse_css_cached(&ERR_CACHE, "perspective: 400px", CapabilityMatrix::CURRENT);
     assert!(err.is_err());
     assert!(ERR_CACHE.get().is_none());
 }
