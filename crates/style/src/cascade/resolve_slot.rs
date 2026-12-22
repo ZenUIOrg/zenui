@@ -29,9 +29,12 @@ use super::value::{css_value_contains_attr, css_value_contains_var};
 use super::written::{PropertyTrace, SlotEvalOutcome};
 use super::{Importance, Origin};
 
-/// 单个元素求值期间的待代换简写展开缓存（避免 `all: var(--x)` 在每个物理槽位重复代换与展开）。
-pub(super) type PendingShorthandCache =
-    BTreeMap<(CascadeKey, StandardProperty, bool), Option<BTreeMap<StandardProperty, CssValue>>>;
+/// 单个元素求值期间的待代换简写展开缓存（键含 `CustomResolver::revision`，跨 Pass 5 变更自动失效，
+/// 避免 `all: var(--x)` 在每个物理槽位重复代换与展开）。
+pub(super) type PendingShorthandCache = BTreeMap<
+    (CascadeKey, StandardProperty, bool, u64),
+    Option<BTreeMap<StandardProperty, CssValue>>,
+>;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_physical_slot(
@@ -169,7 +172,7 @@ pub(super) fn eval_physical_slot(
                     None
                 } else {
                     let is_font_size = prop == StandardProperty::FontSize;
-                    let cache_key = (cand.key, *shorthand, is_font_size);
+                    let cache_key = (cand.key, *shorthand, is_font_size, custom.revision());
                     let entry_ref = match pending_shorthand_cache.entry(cache_key) {
                         std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
                         std::collections::btree_map::Entry::Vacant(vac) => {

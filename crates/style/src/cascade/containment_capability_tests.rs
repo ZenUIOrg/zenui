@@ -425,7 +425,6 @@ fn will_change_and_contain_are_non_animatable_in_keyframes() {
     for forbidden in [
         StandardProperty::WillChange,
         StandardProperty::Contain,
-        StandardProperty::All,
         StandardProperty::Display,
         StandardProperty::Cursor,
         StandardProperty::PaddingTop,
@@ -708,5 +707,101 @@ fn all_shorthand_current_expansion_preserves_direction_and_custom_props_with_zer
     assert_eq!(
         CapabilityMatrix::CURRENT.evaluate_supports_css("(all: none)"),
         Ok(false)
+    );
+}
+
+#[test]
+fn all_var_cache_invalidates_across_deferred_custom_property_cycle_break() {
+    // Pass 5a（`forced-color-adjust` / `color-scheme`）在 `font-size` 延迟循环破环前已求值 `all: var(--kw)`；
+    // 破环后 `--wrap` 变为 guaranteed-invalid 使 `--kw` 转为 `initial` / `inherit`，缓存必须随
+    // `CustomResolver::revision` 自动失效，绝不向 Phase 6a/6b 返回过期 `None`。
+    let parent_sheet = CompiledSheet::parse_css(
+        ".box { display: block; cursor: pointer; color: rgb(200, 0, 0); padding-top: 20px; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let parent_tr = resolve_current(None, &[&parent_sheet], &Inherited::default(), None).unwrap();
+    let parent_inherited = Inherited::from_parent(&parent_tr.style);
+
+    let init_sheet = CompiledSheet::parse_css(
+        r#"
+            @property --em { syntax: "<length>"; inherits: false; initial-value: 10px; }
+            .box {
+                --em: 2em;
+                --wrap: var(--em);
+                all: var(--wrap, initial);
+                display: block;
+                cursor: default;
+                font-size: var(--wrap);
+            }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let tr_init = resolve_current(
+        None,
+        &[&init_sheet],
+        &parent_inherited,
+        Some(&parent_tr.style),
+    )
+    .expect("all: var(--wrap, initial) after cycle break with overrides must succeed");
+    assert_eq!(
+        tr_init.style.text.color,
+        ColorRgba::BLACK,
+        "stale cache must not turn `all: var(--wrap, initial)` into IACVT inheriting parent red"
+    );
+
+    let inherit_sheet = CompiledSheet::parse_css(
+        r#"
+            @property --em { syntax: "<length>"; inherits: false; initial-value: 10px; }
+            .box {
+                --em: 2em;
+                --wrap: var(--em);
+                all: var(--wrap, inherit);
+                display: block;
+                cursor: default;
+                font-size: var(--wrap);
+            }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let tr_inherited = resolve_current(
+        None,
+        &[&inherit_sheet],
+        &parent_inherited,
+        Some(&parent_tr.style),
+    )
+    .expect("all: var(--wrap, inherit) after cycle break must succeed");
+    assert_eq!(
+        tr_inherited.style.layout.padding.top,
+        LengthPercentage::Px(FixedPx::from_px_i32(20)),
+        "stale cache must not drop inherited padding-top after cycle break"
+    );
+
+    // 未覆写 `display` 时，破环后 `all: var(--wrap, initial)` 落入 `initial` 必须触发闭默认 `display: initial` 错误。
+    let fail_closed_sheet = CompiledSheet::parse_css(
+        r#"
+            @property --em { syntax: "<length>"; inherits: false; initial-value: 10px; }
+            .box {
+                --em: 2em;
+                --wrap: var(--em);
+                all: var(--wrap, initial);
+                font-size: var(--wrap);
+            }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let err = resolve_current(
+        None,
+        &[&fail_closed_sheet],
+        &parent_inherited,
+        Some(&parent_tr.style),
+    )
+    .expect_err("un-overridden all: var(--wrap, initial) after cycle break must fail closed");
+    assert!(
+        matches!(err, ResolveError::Capability(CapabilityError { ref target, .. }) if target == "display: initial"),
+        "expected display: initial capability error, got {err:?}"
     );
 }

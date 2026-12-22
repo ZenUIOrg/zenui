@@ -994,7 +994,9 @@ where
                 let empty_out = compute_as_empty(view, RequestedAxis::Both);
                 if inputs.run_mode == RunMode::ComputeSize {
                     let mut out = empty_out;
-                    out.baselines = LayoutOutput::HIDDEN.baselines;
+                    if contain.suppresses_baseline() {
+                        out.baselines = LayoutOutput::HIDDEN.baselines;
+                    }
                     return out;
                 }
                 let mut constrained = inputs;
@@ -1014,13 +1016,13 @@ where
                     }
                 } else {
                     view.tree.clear_hoisted_children_idx(idx);
-                    let slot = &view.tree.slots[idx];
-                    let calcs = &view.tree.calcs;
-                    compute_leaf_layout(
+                    let slot = &mut view.tree.slots[idx];
+                    (view.measure_function)(
                         constrained,
+                        node_id,
+                        slot.context.as_mut(),
                         &slot.style,
-                        |val, basis| calcs.resolve(val, basis),
-                        |_known, _avail| Size::ZERO,
+                        &view.tree.calcs,
                     )
                 };
                 out.size = empty_out.size;

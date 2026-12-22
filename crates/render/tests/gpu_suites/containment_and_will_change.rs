@@ -250,9 +250,10 @@ fn gpu_will_change_backdrop_root_vs_contain_paint_and_layout_passthrough_and_rou
         "contain: layout must NOT create Backdrop Root (backdrop-filter sees red -> cyan), got {pd:?}"
     );
 
-    // E：`contain: paint` + 非零边框圆角按内边距盒与内圆角裁剪绿色溢出子项。
+    // E：`contain: paint` + 非零边框圆角按内边距盒与内圆角（10px）裁剪绿色溢出子项。
     let pe_in = px.rgba(275, 35);
     let pe_border = px.rgba(253, 35);
+    let pe_inner_arc = px.rgba(257, 17);
     let pe_corner = px.rgba(251, 11);
     let pe_out = px.rgba(310, 35);
     assert!(
@@ -262,6 +263,10 @@ fn gpu_will_change_backdrop_root_vs_contain_paint_and_layout_passthrough_and_rou
     assert!(
         pe_border[0] < 15 && pe_border[1] < 15 && pe_border[2] > 240,
         "border ring outside contain: paint padding box must stay blue (not painted over by green child), got {pe_border:?}"
+    );
+    assert!(
+        pe_inner_arc[0] < 15 && pe_inner_arc[1] < 15 && pe_inner_arc[2] > 240,
+        "inner 10px rounded corner pocket at (257, 17) must stay blue border (proving inner-radius arc clips green child), got {pe_inner_arc:?}"
     );
     assert!(
         pe_corner[0] > 240 && pe_corner[1] < 15 && pe_corner[2] < 15,

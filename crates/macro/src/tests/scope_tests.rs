@@ -1200,7 +1200,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     .expect("::after should pass css! in S03");
     assert!(pseudo_ok.to_string().contains("::after"), "{pseudo_ok}");
 
-    // S05/S09 起 `filter`、`mix-blend-mode`、`backdrop-filter` 与 `mask-image` 在 `css!` 中合法通过，延后项 `will-change` 仍诚实拒绝。
+    // S05/S09 起 `filter`、`mix-blend-mode`、`backdrop-filter` 与 `mask-image` 在 `css!` 中合法通过，不支持的 `perspective` 仍诚实拒绝。
     let s05_ok = expand_component(
         quote! {},
         quote! {

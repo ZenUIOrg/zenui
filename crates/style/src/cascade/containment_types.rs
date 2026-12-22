@@ -102,10 +102,11 @@ impl ContainFlags {
         self.layout() || self.paint()
     }
 
-    /// 是否按 CSS Containment 2 抑制元素对外暴露基线（`size` 或 `layout`；纯 `inline-size` 不抑制）。
+    /// 是否按 CSS Containment 2 抑制元素对外暴露基线（仅 `layout` 及其组合 `content`/`strict` 抑制；
+    /// `size` / `inline-size` / `paint` 按规范保留基线对齐）。
     #[must_use]
     pub const fn suppresses_baseline(self) -> bool {
-        self.size() || self.layout()
+        self.layout()
     }
 
     /// 按 CSS Containment 2 规范序序列化计算值（折叠 `strict` / `content`，其余按
@@ -153,9 +154,9 @@ impl WillChangeFlags {
     pub const ESTABLISHES_FIXED_CB: Self = Self(1 << 1);
     /// 列表中存在任意按 W3C Filter Effects 2 创建 Backdrop Root 的 CSS 属性。
     pub const IS_BACKDROP_ROOT: Self = Self(1 << 2);
-    /// 显式提示 `opacity` 即将变化（预分配 Backdrop Root 效果节点，使 `1.0 <-> (0, 1)` 走 Tier 1B）。
+    /// 显式声明了 `opacity` 特征的自省标记（Tier 1B 跨 `1.0` 增量预分配统一由 [`Self::IS_BACKDROP_ROOT`] 驱动）。
     pub const HINTS_OPACITY: Self = Self(1 << 3);
-    /// 显式提示 2D 变换（`transform` / `translate` / `scale` / `rotate`）即将变化。
+    /// 显式声明了 2D 变换（`transform` / `translate` / `scale` / `rotate`）特征的自省标记。
     pub const HINTS_TRANSFORM: Self = Self(1 << 4);
     /// 列表中存在任意会为 `position: absolute` 建立包含块的 CSS 属性（如 `position`）。
     pub const ESTABLISHES_ABS_CB: Self = Self(1 << 5);

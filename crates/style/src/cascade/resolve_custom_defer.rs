@@ -180,6 +180,7 @@ impl<'a> CustomResolver<'a> {
             return Ok(());
         }
         self.resolved_theme = Some(self.compute_resolved_theme(None, None)?);
+        self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -659,6 +660,7 @@ impl<'a> CustomResolver<'a> {
             })
         {
             self.resolved_theme = Some(self.compute_resolved_theme(Some(calc), Some(color_ctx))?);
+            self.revision = self.revision.wrapping_add(1);
         }
         Ok(())
     }

@@ -725,7 +725,7 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
             }
         }
         view! {
-            <view style="width: 400px; height: 600px">
+            <view style="width: 400px; height: 900px">
                 // 1. 静态 Grid + `contain: layout` 成为 OOF 包含块，网格区域静态定位生效（auto inset 落于 (100, 100)）。
                 <view aria:label="grid-layout" style="display: grid; width: 200px; height: 200px; grid-template-columns: 100px 100px; grid-template-rows: 100px 100px; contain: layout">
                     <view aria:label="grid-layout-abs" style="position: absolute; grid-column: 2; grid-row: 2; justify-self: start; align-self: start; width: 20px; height: 20px" />
@@ -742,17 +742,31 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
                         <view aria:label="anim-abs" style="position: absolute; left: 0px; top: 0px; width: 20px; height: 20px" />
                     </view>
                 </view>
-                // 4. `contain: size` 抑制基线对齐，而纯 `contain: inline-size` 保留基线对齐。
-                <view style="display: flex; align-items: baseline; width: 300px; height: 90px">
+                // 4. CSS Containment 2：仅 `layout`（含 `strict`）抑制基线对齐；纯 `size` 与 `inline-size` 保留基线。
+                <view style="display: flex; align-items: baseline; width: 320px; height: 90px">
                     <view style="width: 30px; height: 60px; padding-top: 30px"><text>"R"</text></view>
                     <view aria:label="base-size" style="width: 40px; height: 50px; contain: size"><text>"S"</text></view>
                     <view aria:label="base-inline" style="width: 40px; height: 50px; contain: inline-size"><text>"I"</text></view>
+                    <view aria:label="base-strict" style="width: 40px; height: 50px; contain: strict"><text>"X"</text></view>
                     <view aria:label="base-plain" style="width: 40px; height: 50px"><text>"P"</text></view>
                 </view>
                 // 5. 多行 `<text-input>` 在 `contain: size` 下抑制默认 `rows` 内容高度。
                 <view style="display: flex; align-items: flex-start">
                     <text-input aria:label="ta-plain" multiline={true} rows={4} style="width: 120px" />
                     <text-input aria:label="ta-size" multiline={true} rows={4} style="width: 120px; contain: size" />
+                </view>
+                // 6. `contain: layout` 后代溢出（含托管 `fixed`）按墨水溢出处理：命中仍不裁剪，但不撑开祖先滚动容器，
+                //    且 `contain: layout; overflow-y: auto` 自身仍正常滚动。
+                <view style="display: flex; gap: 10px">
+                    <view aria:label="layout-scroll-outer" style="width: 140px; height: 80px; overflow-y: auto">
+                        <view aria:label="layout-ink-host" style="width: 100px; height: 30px; contain: layout">
+                            <view aria:label="layout-ink-child" style="width: 80px; height: 260px" />
+                            <view aria:label="layout-ink-fixed" style="position: fixed; left: 0px; top: 200px; width: 40px; height: 40px" />
+                        </view>
+                    </view>
+                    <view aria:label="layout-self-scroller" style="width: 140px; height: 80px; contain: layout; overflow-y: auto">
+                        <view style="width: 100px; height: 240px" />
+                    </view>
                 </view>
             </view>
         }
@@ -764,7 +778,7 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
     let mut cache = SceneCache::new();
     let scene = Scene::build_cached(
         &snap,
-        Viewport::new(400.0, 600.0, 1.0).expect("vp"),
+        Viewport::new(400.0, 900.0, 1.0).expect("vp"),
         &SceneEnv::default(),
         &InteractionPaths::default(),
         &mut cache,
@@ -799,14 +813,19 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
 
     let y_size = scene.node(id_of(&snap, "base-size")).unwrap().rect().y;
     let y_inline = scene.node(id_of(&snap, "base-inline")).unwrap().rect().y;
+    let y_strict = scene.node(id_of(&snap, "base-strict")).unwrap().rect().y;
     let y_plain = scene.node(id_of(&snap, "base-plain")).unwrap().rect().y;
+    assert!(
+        (y_size - y_plain).abs() < 0.5,
+        "bare contain: size must preserve baseline alignment per CSS Containment 2: size={y_size}, plain={y_plain}"
+    );
     assert!(
         (y_inline - y_plain).abs() < 0.5,
         "bare contain: inline-size must preserve baseline alignment: inline={y_inline}, plain={y_plain}"
     );
     assert!(
-        (y_size - y_plain).abs() > 5.0,
-        "contain: size must suppress baseline alignment: size={y_size}, plain={y_plain}"
+        (y_strict - y_plain).abs() > 5.0,
+        "contain: strict (includes layout) must suppress baseline alignment: strict={y_strict}, plain={y_plain}"
     );
 
     let ta_plain = scene.node(id_of(&snap, "ta-plain")).unwrap().rect();
@@ -814,5 +833,38 @@ fn grid_oof_static_position_animated_transform_release_baselines_and_multiline_c
     assert!(
         ta_plain.height > ta_size.height + 20.0,
         "contain: size on multiline <text-input> must suppress rows default height: plain={ta_plain:?}, size={ta_size:?}"
+    );
+
+    let outer_id = id_of(&snap, "layout-scroll-outer");
+    let outer_sc = scene
+        .scroll_containers()
+        .iter()
+        .find(|c| c.node() == Some(outer_id))
+        .expect("outer scroller");
+    assert!(
+        outer_sc.content_height() <= 80.5 && outer_sc.max_offset().y() == 0,
+        "contain: layout overflow must be ink overflow and not expand ancestor scroller: content_h={}, max_y={}",
+        outer_sc.content_height(),
+        outer_sc.max_offset().y()
+    );
+    let self_id = id_of(&snap, "layout-self-scroller");
+    let self_sc = scene
+        .scroll_containers()
+        .iter()
+        .find(|c| c.node() == Some(self_id))
+        .expect("self scroller");
+    assert!(
+        self_sc.content_height() >= 239.5 && self_sc.max_offset().y() > 100,
+        "contain: layout + overflow-y: auto must still scroll its own content: content_h={}, max_y={}",
+        self_sc.content_height(),
+        self_sc.max_offset().y()
+    );
+    // `layout-ink-child` 在 `layout-ink-host`（高 30px）下方但仍在 `layout-scroll-outer`（高 80px）内，必须可命中（未裁剪）。
+    let ink_child = id_of(&snap, "layout-ink-child");
+    let host_r = scene.node(id_of(&snap, "layout-ink-host")).unwrap().rect();
+    assert_eq!(
+        scene.hit_test(Point::new(host_r.x + 10.0, host_r.bottom() + 20.0)),
+        Some(ink_child),
+        "contain: layout overflowing child inside outer viewport must remain hit-testable"
     );
 }

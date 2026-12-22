@@ -717,7 +717,8 @@ fn measure(
     let rect = node_layout_rect(layout, node, use_target);
     let own_box = Rect::new(origin.x, origin.y, rect.width, rect.height);
     let own_extent = Extent::from_rect(own_box);
-    let overflow = resolved_overflow(layout, node, use_target);
+    let (overflow, contains_layout) =
+        resolved_overflow_and_layout_contain(layout, node, use_target);
     let mut combined = own_extent;
     let children: Vec<TaffyNodeId> = layout
         .tree
@@ -755,28 +756,31 @@ fn measure(
             combined = combined.union(child_extent);
         }
     }
+    // `contain: layout` 按 CSS Containment 2 将后代溢出视为墨水溢出（绘制与命中仍不裁剪，但不撑开祖先滚动容器）。
+    let clamp_x = overflow.0.clips() || contains_layout;
+    let clamp_y = overflow.1.clips() || contains_layout;
     let pre_transform = Extent {
-        left: if overflow.0.clips() {
+        left: if clamp_x {
             own_extent.left
         } else {
             combined.left
         },
-        right: if overflow.0.clips() {
+        right: if clamp_x {
             own_extent.right
         } else {
             combined.right
         },
-        top: if overflow.1.clips() {
+        top: if clamp_y {
             own_extent.top
         } else {
             combined.top
         },
-        bottom: if overflow.1.clips() {
+        bottom: if clamp_y {
             own_extent.bottom
         } else {
             combined.bottom
         },
-        transformed_bottom: if overflow.1.clips() {
+        transformed_bottom: if clamp_y {
             f32::NEG_INFINITY
         } else {
             combined.transformed_bottom
@@ -823,12 +827,12 @@ fn is_position_fixed(layout: &RetainedLayout, node: TaffyNodeId, use_target: boo
         .is_some_and(|s| s.position == taffy::prelude::Position::Fixed)
 }
 
-/// 节点的有效 `(overflow_x, overflow_y)`；非元素节点按 `visible` 处理。
-fn resolved_overflow(
+/// 节点的有效 `(overflow_x, overflow_y)` 及是否启用 `contain: layout` 滚动溢出隔离；非元素节点按 `visible` 处理。
+fn resolved_overflow_and_layout_contain(
     layout: &RetainedLayout,
     node: TaffyNodeId,
     use_target: bool,
-) -> (Overflow, Overflow) {
+) -> ((Overflow, Overflow), bool) {
     match layout.meta.get(&node) {
         Some(meta) => {
             let resolved = if use_target {
@@ -836,14 +840,20 @@ fn resolved_overflow(
             } else {
                 meta.resolved
             };
-            resolved.map_or((Overflow::Visible, Overflow::Visible), |resolved| {
-                (
-                    resolved.effective_overflow_x(),
-                    resolved.effective_overflow_y(),
-                )
-            })
+            resolved.map_or(
+                ((Overflow::Visible, Overflow::Visible), false),
+                |resolved| {
+                    (
+                        (
+                            resolved.effective_overflow_x(),
+                            resolved.effective_overflow_y(),
+                        ),
+                        resolved.contain().layout(),
+                    )
+                },
+            )
         }
-        None => (Overflow::Visible, Overflow::Visible),
+        None => ((Overflow::Visible, Overflow::Visible), false),
     }
 }
 
