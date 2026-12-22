@@ -336,34 +336,35 @@ fn check_tw_keyword_slot(
     }
 }
 
-/// 严格校验单色槽位（如 `--tw-scrollbar-{thumb,track}`）：除顶层外拒绝 `Wide` 回退、多 token 注入与非法 `var()` 回退。
+/// 严格校验单色槽位（如 `--tw-scrollbar-{thumb,track}`）：
+/// 仅对顶层 `var()` 回退链做线性迭代解包（`O(D)`，避免在 `walk_css_value_exhaustive` 内重入导致指数爆炸，
+/// 也避免把 `color-mix()` / `rgb()` / `hsl()` / `oklch()` 内的百分比与通道参数 `var()` 误当作独立 `<color>` 校验），
+/// 除顶层外拒绝 CSS 全局关键字、多 token 注入、空回退与非法 token。
 fn check_tw_strict_color_slot(
     tw_prop: &str,
     val: &str,
     matrix: CapabilityMatrix,
 ) -> Result<(), CapabilityError> {
-    fn check_inner(
-        tw_prop: &str,
-        val: &str,
-        matrix: CapabilityMatrix,
-        top_level: bool,
-    ) -> Result<(), CapabilityError> {
-        let reject = |reason: &'static str| {
-            CapabilityError::new(
-                format!("{tw_prop}: {val}"),
-                CapabilityStatus::Unsupported {
-                    reason,
-                    suggestion: "use a valid CSS color or `var(--name, <color>)`",
-                },
-            )
-        };
-        if value_has_top_level_semicolon(val) {
-            return Err(reject(
-                "Tailwind internal slot value cannot contain a top-level `;`",
-            ));
-        }
-        let parsed = parse_value(val).map_err(|_| reject("invalid Tailwind color slot value"))?;
-        match &parsed {
+    let reject = |reason: &'static str| {
+        CapabilityError::new(
+            format!("{tw_prop}: {val}"),
+            CapabilityStatus::Unsupported {
+                reason,
+                suggestion: "use a valid CSS color or `var(--name, <color>)`",
+            },
+        )
+    };
+    if value_has_top_level_semicolon(val) {
+        return Err(reject(
+            "Tailwind internal slot value cannot contain a top-level `;`",
+        ));
+    }
+    let parsed = parse_value(val).map_err(|_| reject("invalid Tailwind color slot value"))?;
+    let mut node: &zenui_css::value::CssValue = &parsed;
+    let mut raw: &str = val;
+    let mut top_level = true;
+    loop {
+        match node {
             zenui_css::value::CssValue::Empty
             | zenui_css::value::CssValue::RawTokens(_)
             | zenui_css::value::CssValue::List { .. } => {
@@ -380,30 +381,43 @@ fn check_tw_strict_color_slot(
                     ))
                 };
             }
-            _ => {}
+            zenui_css::value::CssValue::Var {
+                fallback,
+                fallback_raw,
+                ..
+            } => {
+                let Some(fb_node) = fallback.as_deref() else {
+                    return Ok(());
+                };
+                let fb_raw = fallback_raw.as_deref().map(trim_js).unwrap_or("");
+                if fb_raw.is_empty() {
+                    return Err(reject("empty `var()` fallback in Tailwind color slot"));
+                }
+                if value_has_top_level_semicolon(fb_raw) {
+                    return Err(reject(
+                        "Tailwind internal slot value cannot contain a top-level `;`",
+                    ));
+                }
+                node = fb_node;
+                raw = fb_raw;
+                top_level = false;
+            }
+            other => {
+                // 单遍线性遍历：只拦畸形 `RawTokens`，不把色函数内部通道/百分比 `var()` 当成颜色重入。
+                walk_css_value_exhaustive(
+                    other,
+                    &mut |sub| {
+                        if matches!(sub, zenui_css::value::CssValue::RawTokens(_)) {
+                            return Err(reject("malformed token in Tailwind color slot"));
+                        }
+                        Ok(())
+                    },
+                    &mut |_name, _fb| Ok(()),
+                )?;
+                return check_tw_slot_as_property(tw_prop, "color", raw, matrix);
+            }
         }
-        walk_css_value_exhaustive(
-            &parsed,
-            &mut |node| {
-                if matches!(node, zenui_css::value::CssValue::RawTokens(_)) {
-                    return Err(reject("malformed token in Tailwind color slot"));
-                }
-                Ok(())
-            },
-            &mut |_name, fallback_raw| {
-                if let Some(fb) = fallback_raw {
-                    let trimmed = trim_js(fb);
-                    if trimmed.is_empty() {
-                        return Err(reject("empty `var()` fallback in Tailwind color slot"));
-                    }
-                    check_inner(tw_prop, trimmed, matrix, false)?;
-                }
-                Ok(())
-            },
-        )?;
-        check_tw_slot_as_property(tw_prop, "color", val, matrix)
     }
-    check_inner(tw_prop, val, matrix, true)
 }
 
 fn check_tw_gradient_slot(

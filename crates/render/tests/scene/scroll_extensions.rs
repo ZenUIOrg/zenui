@@ -944,6 +944,26 @@ fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
                 <view style="width: 180px; height: 200px; scroll-snap-align: start" />
                 <view aria:label="prox-slide" style="width: 180px; height: 200px; scroll-snap-align: start" />
             </view>
+            <view
+                aria:label="prox-nonsnap"
+                style="width: 200px; height: 200px; overflow-y: auto; scroll-snap-type: y proximity"
+            >
+                <view style="width: 180px; height: 180px; scroll-snap-align: start" />
+                <view style="width: 180px; height: 180px; scroll-snap-align: start" />
+                <view style="width: 180px; height: 30px" />
+                <view aria:label="prox-hidden-risk" style="width: 180px; height: 20px" />
+                <view style="width: 180px; height: 200px" />
+            </view>
+            <view
+                aria:label="both-single-axis"
+                style="width: 200px; height: 200px; overflow: auto; scroll-snap-type: both mandatory"
+            >
+                <view style="position: relative; width: 450px; height: 450px">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; scroll-snap-align: start none" />
+                    <view style="position: absolute; left: 0px; top: 200px; width: 100px; height: 100px; scroll-snap-align: start none" />
+                    <view aria:label="inline-only-snap" style="position: absolute; left: 160px; top: 220px; width: 100px; height: 60px; scroll-snap-align: none start" />
+                </view>
+            </view>
         }
     })
     .expect("mount");
@@ -953,7 +973,11 @@ fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
     let inner_btn = id_of(&snap, "inner-btn");
     let prox_reveal = id_of(&snap, "prox-reveal");
     let prox_slide = id_of(&snap, "prox-slide");
-    let scene = build_scene(&snap, 500.0, 700.0);
+    let prox_nonsnap = id_of(&snap, "prox-nonsnap");
+    let prox_hidden_risk = id_of(&snap, "prox-hidden-risk");
+    let both_single_axis = id_of(&snap, "both-single-axis");
+    let inline_only_snap = id_of(&snap, "inline-only-snap");
+    let scene = build_scene(&snap, 500.0, 1200.0);
 
     // 2D `always` barrier at (150, 100) must intercept vertical directional scroll (0, 0) -> (0, 200).
     assert_eq!(
@@ -964,6 +988,13 @@ fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
             SnapScrollKind::Directional,
         ),
         ScrollOffset::new(150, 100)
+    );
+    // Extreme negative `current` passed to public `snap_offset_for` must not overflow i32 arithmetic.
+    let _ = scene.snap_offset_for(
+        Some(grid2d),
+        ScrollOffset::new(i32::MIN, i32::MIN),
+        ScrollOffset::new(100, 100),
+        SnapScrollKind::Directional,
     );
 
     // Revealing non-snap descendant at y=210..230 inside mandatory slide 1 (y=200..400) snaps to 200 (not unsnapped 30!).
@@ -976,6 +1007,20 @@ fn scroll_snap_2d_always_stationary_axis_and_reveal_mandatory_proximity() {
     assert_eq!(
         scene.scroll_offsets_to_reveal_within(prox_slide, None),
         vec![(Some(prox_reveal), ScrollOffset::new(0, 200))]
+    );
+
+    // Revealing a non-snap descendant under `proximity` when no snap position intersects it must keep
+    // minimal reveal (210) instead of snapping back to 180 and hiding the revealed element [390, 410].
+    assert_eq!(
+        scene.scroll_offsets_to_reveal_within(prox_hidden_risk, None),
+        vec![(Some(prox_nonsnap), ScrollOffset::new(0, 210))]
+    );
+
+    // Revealing an inline-only snap target inside a `both mandatory` container snaps X to 160 AND
+    // satisfies mandatory block-axis snapping to 200 (keeping y=220..280 visible inside [200, 400]).
+    assert_eq!(
+        scene.scroll_offsets_to_reveal_within(inline_only_snap, None),
+        vec![(Some(both_single_axis), ScrollOffset::new(160, 200))]
     );
 }
 

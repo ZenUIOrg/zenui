@@ -198,7 +198,7 @@ fn gpu_scrollbar_gutter_separates_child_content_from_gutter_strips() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view style="position: relative; width: 220px; height: 260px; background: #000000">
+            <view style="position: relative; width: 220px; height: 390px; background: #000000">
                 <view
                     aria:label="stable"
                     style="position: absolute; left: 0px; top: 0px; width: 200px; height: 120px; overflow-y: scroll; scrollbar-gutter: stable; background: #000000; scrollbar-color: #ff0000 #0000ff"
@@ -211,6 +211,12 @@ fn gpu_scrollbar_gutter_separates_child_content_from_gutter_strips() {
                 >
                     <view style="width: 100%; height: 300px; background: #00ff00" />
                 </view>
+                <view
+                    aria:label="padding-clip-gutter"
+                    style="position: absolute; left: 0px; top: 260px; width: 200px; height: 120px; border: 4px solid #ffffff; overflow-y: auto; scrollbar-gutter: stable; background: #ff00ff; background-clip: padding-box"
+                >
+                    <view style="width: 100%; height: 60px; background: #00ffff" />
+                </view>
             </view>
         }
     })
@@ -219,12 +225,12 @@ fn gpu_scrollbar_gutter_separates_child_content_from_gutter_strips() {
     let env = SceneEnv::default().with_theme(dark_theme());
     let sc = Scene::build_with(
         &snap,
-        Viewport::new(220.0, 260.0, 1.0).expect("vp"),
+        Viewport::new(220.0, 390.0, 1.0).expect("vp"),
         &env,
         &InteractionPaths::default(),
     )
     .expect("scene");
-    let (data, row) = render_offscreen_rgba(&ctx, &sc, 220, 260);
+    let (data, row) = render_offscreen_rgba(&ctx, &sc, 220, 390);
 
     // `stable`: child occupies x=0..184 (green); right gutter x=184..200 holds red thumb at x=192, y=20.
     assert_eq!(px_at(&data, row, 10, 60), [0, 255, 0, 255]);
@@ -245,6 +251,25 @@ fn gpu_scrollbar_gutter_separates_child_content_from_gutter_strips() {
         px_at(&data, row, 24, 190),
         [0, 255, 0, 255],
         "child starts cleanly after left gutter"
+    );
+
+    // Non-overflowing `scrollbar-gutter: stable` + `background-clip: padding-box`:
+    // child fills x=4..180 (cyan), while unoccupied right gutter x=180..196 paints container
+    // background (#ff00ff) as an extension of padding per CSS Overflow 3, inside the 4px white border.
+    assert_eq!(
+        px_at(&data, row, 40, 290),
+        [0, 255, 255, 255],
+        "child fills content area inside gutter"
+    );
+    assert_eq!(
+        px_at(&data, row, 188, 290),
+        [255, 0, 255, 255],
+        "unoccupied gutter strip must paint container background under background-clip: padding-box"
+    );
+    assert_eq!(
+        px_at(&data, row, 198, 290),
+        [255, 255, 255, 255],
+        "border stays outside gutter strip"
     );
 }
 

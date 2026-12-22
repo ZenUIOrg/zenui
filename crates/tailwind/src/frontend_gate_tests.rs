@@ -1244,7 +1244,13 @@ fn saturated_variant_cache_replays_skipped_and_unknown_candidates_identically_to
 #[test]
 fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
     let mut ds = DesignSystem::new();
-    for valid in [
+    // Deep nested `var()` fallback chain (depth 30, where O(2^D) would hang at 2^30 calls) must remain strictly linear O(D).
+    let deep_var = format!(
+        "[--tw-scrollbar-thumb:{}red{}]",
+        "var(--a,".repeat(30),
+        ")".repeat(30)
+    );
+    let mut valid_cases: Vec<&str> = vec![
         "scroll-m-[length:16px]",
         "scroll-m-(length:--gap)",
         "scroll-mt-[length:8px]",
@@ -1255,10 +1261,19 @@ fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
         "[--tw-scrollbar-thumb:var(--x,#ff0000)]",
         "[--tw-scrollbar-track:var(--a,var(--b,currentColor))]",
         "[--tw-scrollbar-thumb:initial]",
+        "scrollbar-thumb-red-500/(--alpha,50%)",
+        "scrollbar-track-blue-500/[var(--op,50%)]",
+        "scrollbar-thumb-[rgb(var(--r,255)_0_0)]",
+        "scrollbar-thumb-[hsl(var(--h,120deg)_50%_50%)]",
+        "scrollbar-thumb-[oklch(0.6_0.2_var(--h,25))]",
+        "scrollbar-thumb-[rgb(255_0_0/var(--a,0.5))]",
+        "[--tw-scrollbar-thumb:var(--c,color-mix(in_oklab,red_var(--p,50%),blue))]",
         "[--tw-scroll-snap-strictness:mandatory]",
         "[--tw-scroll-snap-strictness:var(--x,proximity)]",
         "[--tw-scroll-snap-strictness:inherit]",
-    ] {
+    ];
+    valid_cases.push(&deep_var);
+    for valid in valid_cases {
         assert!(
             ds.compile_checked(valid, CapabilityMatrix::CURRENT)
                 .unwrap_or_else(|e| panic!("`{valid}` should pass CURRENT, got {e:?}"))
@@ -1274,6 +1289,8 @@ fn scroll_data_type_hints_and_strict_slot_fallbacks_gate_cleanly() {
         "[--tw-scrollbar-thumb:var(--x,bogus)]",
         "[--tw-scrollbar-track:var(--x,bogus)]",
         "[--tw-scrollbar-thumb:var(--x,inherit)]",
+        "[--tw-scrollbar-thumb:var(--x,var(--y,initial))]",
+        "[--tw-scrollbar-thumb:var(--x,)]",
         "[--tw-scrollbar-thumb:var(--x,red_blue)]",
         "[--tw-scrollbar-thumb:red_blue]",
     ] {

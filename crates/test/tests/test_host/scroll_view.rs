@@ -802,7 +802,7 @@ fn tailwind_scroll_snap_and_smooth_scroll_advance_via_test_app_motion() {
         .expect("container")
         .offset()
         .y();
-    // Slide 2 starts at y=320, scroll-m-2 (-8px) & scroll-p-4 (16px) -> snap target = 296.
+    // Slide 2 starts at y=320, scroll-m-2 (8px) & scroll-p-4 (16px) -> snap target = 296.
     assert_eq!(
         final_y, 296,
         "reduced_motion lands scroll_into_view immediately at snap target"

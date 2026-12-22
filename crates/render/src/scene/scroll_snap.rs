@@ -643,7 +643,7 @@ pub(crate) fn solve_snap_offset(
                 .iter()
                 .copied()
                 .filter(|&(pos, _)| if dest > cur { pos > cur } else { pos < cur })
-                .min_by_key(|&(pos, _)| ((pos - dest).abs(), pos))
+                .min_by_key(|&(pos, _)| ((i64::from(pos) - i64::from(dest)).abs(), pos))
                 .map(|(pos, _)| pos)
         } else {
             None
@@ -651,7 +651,7 @@ pub(crate) fn solve_snap_offset(
         let all_best = cands
             .iter()
             .copied()
-            .min_by_key(|&(pos, _)| ((pos - dest).abs(), pos))
+            .min_by_key(|&(pos, _)| ((i64::from(pos) - i64::from(dest)).abs(), pos))
             .map_or(dest, |(pos, _)| pos);
         match snap_type.strictness {
             ScrollSnapStrictness::Mandatory => dir_best.unwrap_or(all_best),
@@ -666,7 +666,7 @@ pub(crate) fn solve_snap_offset(
                 };
                 let thresh = (port_extent * PROXIMITY_THRESHOLD_RATIO)
                     .clamp(1.0, PROXIMITY_THRESHOLD_MAX_PX);
-                if ((candidate - dest).abs() as f32) <= thresh {
+                if ((i64::from(candidate) - i64::from(dest)).abs() as f32) <= thresh {
                     candidate
                 } else {
                     dest
@@ -681,8 +681,8 @@ pub(crate) fn solve_snap_offset(
         && !xy_pairs.is_empty()
         && xy_pairs.len() == x_cands.len().max(y_cands.len())
     {
-        let dx_move = clamped.x() - current.x();
-        let dy_move = clamped.y() - current.y();
+        let dx_move = i64::from(clamped.x()) - i64::from(current.x());
+        let dy_move = i64::from(clamped.y()) - i64::from(current.y());
         if directional && (dx_move != 0 || dy_move != 0) {
             let always_hit = xy_pairs
                 .iter()
@@ -762,8 +762,8 @@ pub(crate) fn solve_snap_offset(
             .iter()
             .copied()
             .min_by_key(|&(px, py, _)| {
-                let dx = i64::from(px - clamped.x());
-                let dy = i64::from(py - clamped.y());
+                let dx = i64::from(px) - i64::from(clamped.x());
+                let dy = i64::from(py) - i64::from(clamped.y());
                 (dx * dx + dy * dy, px, py)
             })
             .expect("non-empty xy_pairs");
@@ -785,12 +785,12 @@ pub(crate) fn solve_snap_offset(
                     .clamp(1.0, PROXIMITY_THRESHOLD_MAX_PX);
                 let ty = (snapport.height * PROXIMITY_THRESHOLD_RATIO)
                     .clamp(1.0, PROXIMITY_THRESHOLD_MAX_PX);
-                let nx = if ((chosen.0 - clamped.x()).abs() as f32) <= tx {
+                let nx = if ((i64::from(chosen.0) - i64::from(clamped.x())).abs() as f32) <= tx {
                     chosen.0
                 } else {
                     clamped.x()
                 };
-                let ny = if ((chosen.1 - clamped.y()).abs() as f32) <= ty {
+                let ny = if ((i64::from(chosen.1) - i64::from(clamped.y())).abs() as f32) <= ty {
                     chosen.1
                 } else {
                     clamped.y()
@@ -814,9 +814,9 @@ pub(crate) fn solve_snap_offset(
 }
 
 /// 在 `scroll_into_view` / 焦点显露期间与 `scroll-snap-type`（`mandatory` 与 `proximity`）协同对齐：
-/// - 若被显露节点本身是容器的吸附目标，按其 `scroll-snap-align` 求解终点吸附；
+/// - 若被显露节点本身是容器的吸附目标，按其 `scroll-snap-align` 求解终点吸附（`both` 容器中单轴吸附目标同步补齐未覆盖轴）；
 /// - 若为非吸附后代，先筛选吸附后仍与目标在最优可视区内相交的吸附目标，再按 `Endpoint` 求解
-///   （`mandatory` 下若无相交候选则退回全集以坚守 mandatory 不变量，`proximity` 超出阈值则保持原显露位置）。
+///   （`proximity` 无相交候选时直接保持原显露偏移避免将显露目标滚出视口；`mandatory` 退回全集以坚守 mandatory 不变量）。
 pub(crate) fn snap_reveal_offset(
     container: &ScrollContainer,
     targets: &[ScrollSnapTarget],
@@ -830,16 +830,6 @@ pub(crate) fn snap_reveal_offset(
     if !snap_type.is_active() || targets.is_empty() {
         return revealed;
     }
-    if let Some(own) = targets.iter().find(|t| t.node == revealed_node) {
-        return solve_snap_offset(
-            container,
-            std::slice::from_ref(own),
-            direction,
-            current,
-            revealed,
-            SnapScrollKind::Endpoint,
-        );
-    }
     let pad = container.padding_box();
     let local_scrollport = Rect::new(0.0, 0.0, pad.width, pad.height);
     let snapport = resolve_scroll_padding_box(local_scrollport, container.scroll_padding());
@@ -848,51 +838,115 @@ pub(crate) fn snap_reveal_offset(
     let rtl = direction.is_rtl();
     let max = container.max_offset();
 
+    let target_keeps_rect_visible = |t: ScrollSnapTarget| -> bool {
+        let cx = snap_x
+            .then(|| {
+                axis_snap_position(
+                    t.snap_area.x,
+                    t.snap_area.right(),
+                    snapport.x,
+                    snapport.right(),
+                    t.align.inline,
+                    rtl,
+                    max.x(),
+                )
+            })
+            .flatten();
+        let cy = snap_y
+            .then(|| {
+                axis_snap_position(
+                    t.snap_area.y,
+                    t.snap_area.bottom(),
+                    snapport.y,
+                    snapport.bottom(),
+                    t.align.block,
+                    false,
+                    max.y(),
+                )
+            })
+            .flatten();
+        if cx.is_none() && cy.is_none() {
+            return false;
+        }
+        let x_ok = cx.is_none_or(|px| {
+            let ox = px as f32;
+            target_in_content.right() > snapport.x + ox
+                && target_in_content.x < snapport.right() + ox
+        });
+        let y_ok = cy.is_none_or(|py| {
+            let oy = py as f32;
+            target_in_content.bottom() > snapport.y + oy
+                && target_in_content.y < snapport.bottom() + oy
+        });
+        x_ok && y_ok
+    };
+
+    if let Some(own) = targets.iter().find(|t| t.node == revealed_node) {
+        let own_snapped = solve_snap_offset(
+            container,
+            std::slice::from_ref(own),
+            direction,
+            current,
+            revealed,
+            SnapScrollKind::Endpoint,
+        );
+        let covers_x = !snap_x || own.align.inline != ScrollSnapAlignAxis::None;
+        let covers_y = !snap_y || own.align.block != ScrollSnapAlignAxis::None;
+        if covers_x && covers_y {
+            return own_snapped;
+        }
+        let uncovered_targets: Vec<ScrollSnapTarget> = targets
+            .iter()
+            .copied()
+            .map(|mut t| {
+                if covers_x {
+                    t.align.inline = ScrollSnapAlignAxis::None;
+                }
+                if covers_y {
+                    t.align.block = ScrollSnapAlignAxis::None;
+                }
+                t
+            })
+            .filter(|t| {
+                t.align.inline != ScrollSnapAlignAxis::None
+                    || t.align.block != ScrollSnapAlignAxis::None
+            })
+            .collect();
+        if uncovered_targets.is_empty() {
+            return own_snapped;
+        }
+        let visible_uncovered: Vec<ScrollSnapTarget> = uncovered_targets
+            .iter()
+            .copied()
+            .filter(|&t| target_keeps_rect_visible(t))
+            .collect();
+        let pool = if visible_uncovered.is_empty() {
+            if snap_type.strictness == ScrollSnapStrictness::Proximity {
+                return own_snapped;
+            }
+            uncovered_targets.as_slice()
+        } else {
+            visible_uncovered.as_slice()
+        };
+        return solve_snap_offset(
+            container,
+            pool,
+            direction,
+            current,
+            own_snapped,
+            SnapScrollKind::Endpoint,
+        );
+    }
+
     let visible_targets: Vec<ScrollSnapTarget> = targets
         .iter()
         .copied()
-        .filter(|t| {
-            let cx = snap_x
-                .then(|| {
-                    axis_snap_position(
-                        t.snap_area.x,
-                        t.snap_area.right(),
-                        snapport.x,
-                        snapport.right(),
-                        t.align.inline,
-                        rtl,
-                        max.x(),
-                    )
-                })
-                .flatten();
-            let cy = snap_y
-                .then(|| {
-                    axis_snap_position(
-                        t.snap_area.y,
-                        t.snap_area.bottom(),
-                        snapport.y,
-                        snapport.bottom(),
-                        t.align.block,
-                        false,
-                        max.y(),
-                    )
-                })
-                .flatten();
-            if cx.is_none() && cy.is_none() {
-                return false;
-            }
-            let ox = cx.unwrap_or(revealed.x()) as f32;
-            let oy = cy.unwrap_or(revealed.y()) as f32;
-            let x_ok = !snap_x
-                || (target_in_content.right() > snapport.x + ox
-                    && target_in_content.x < snapport.right() + ox);
-            let y_ok = !snap_y
-                || (target_in_content.bottom() > snapport.y + oy
-                    && target_in_content.y < snapport.bottom() + oy);
-            x_ok && y_ok
-        })
+        .filter(|&t| target_keeps_rect_visible(t))
         .collect();
     let pool = if visible_targets.is_empty() {
+        if snap_type.strictness == ScrollSnapStrictness::Proximity {
+            return revealed;
+        }
         targets
     } else {
         visible_targets.as_slice()
