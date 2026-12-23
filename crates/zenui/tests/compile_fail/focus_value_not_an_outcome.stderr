@@ -40,7 +40,7 @@ help: the following other types implement trait `IntoHandlerOutcome`
   |   impl<T: 'static> zenui_view::IntoHandlerOutcome for WriteOp<T> {
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WriteOp<T>`
 note: required by a bound in `on_focus_value`
- --> $WORKSPACE/crates/view/src/event.rs
+ --> $WORKSPACE/crates/view/src/event/handlers.rs
   |
   | pub fn on_focus_value<R>(mut handler: impl FnMut(FocusEvent) -> R + 'static) -> Attr
   |        -------------- required by a bound in this function
