@@ -242,6 +242,30 @@ impl IntoAttr for Read<bool> {
     }
 }
 
+impl IntoAttr for Read<Option<String>> {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::OptionalText(self)
+    }
+}
+
+impl IntoAttr for Option<String> {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::OptionalText(Read::Once(OnceRead::new(self)))
+    }
+}
+
+impl IntoAttr for Option<&'static str> {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::OptionalText(Read::Static(self.map(str::to_owned)))
+    }
+}
+
+impl From<Option<&'static str>> for Read<Option<String>> {
+    fn from(value: Option<&'static str>) -> Self {
+        Self::Static(value.map(str::to_owned))
+    }
+}
+
 /// 整数数据位置按十进制静态文本发布；`rows` 与 `max-length` 等编辑器配置
 /// 在挂载时读取一次，不形成响应式绑定。
 impl IntoAttr for i32 {

@@ -8,7 +8,8 @@ use std::collections::HashMap;
 
 use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-    SnapshotNode, SnapshotOrientation, SnapshotSortDirection, SnapshotState,
+    SnapshotLive, SnapshotNode, SnapshotOrientation, SnapshotSemantics, SnapshotSortDirection,
+    SnapshotState,
 };
 use zenui_style::vocabulary::Role;
 
@@ -87,10 +88,18 @@ pub enum ControlType {
     HeaderItem,
     /// 导航链接。
     Hyperlink,
+    /// 菜单栏容器。
+    MenuBar,
     /// 菜单容器。
     Menu,
     /// 菜单中的一项。
     MenuItem,
+    /// 交互式二维数据网格。
+    DataGrid,
+    /// 步进数值控件。
+    Spinner,
+    /// 文档容器。
+    Document,
     /// 分隔条。
     Separator,
     /// 状态栏。
@@ -101,23 +110,18 @@ pub enum ControlType {
 
 /// 语义角色对应的 UIA 控制类型。
 ///
-/// 映射对 [`Role`] 穷举：新增角色会让本函数编译失败，直到给出映射。UIA 没有
-/// 开关、标题与对话框的专用类型：`switch` 归入
-/// [`ControlType::Button`]，`heading` 归入 [`ControlType::Text`]，对话框、
-/// 警报区、标签页内容与滚动视口归入 [`ControlType::Pane`]。`row` 与 `cell`
-/// 都使用 [`ControlType::DataItem`]，UIA 的该类型明确覆盖表格行与单元格。
-/// `spacer` 在树构建时被跳过，不会产生节点；它的映射只为穷举完整。
+/// 映射对 [`Role`] 穷举：新增角色会让本函数编译失败，直到给出映射。
 pub fn role_control_type(role: Role) -> ControlType {
     match role {
-        Role::Presentation => ControlType::Group,
+        Role::Presentation | Role::None => ControlType::Group,
         Role::Button => ControlType::Button,
         Role::Checkbox => ControlType::CheckBox,
         Role::Radio => ControlType::RadioButton,
         Role::Switch => ControlType::Button,
         Role::RadioGroup => ControlType::Group,
         Role::Combobox => ControlType::ComboBox,
-        Role::List => ControlType::List,
-        Role::ListItem => ControlType::ListItem,
+        Role::Listbox | Role::List => ControlType::List,
+        Role::Option | Role::ListItem => ControlType::ListItem,
         Role::TabList => ControlType::Tab,
         Role::Tab => ControlType::TabItem,
         Role::TabPanel => ControlType::Pane,
@@ -127,26 +131,28 @@ pub fn role_control_type(role: Role) -> ControlType {
         Role::ProgressBar => ControlType::ProgressBar,
         Role::Meter => ControlType::ProgressBar,
         Role::Slider => ControlType::Slider,
+        Role::SpinButton => ControlType::Spinner,
         Role::Separator => ControlType::Separator,
-        Role::Group => ControlType::Group,
+        Role::Group | Role::Navigation | Role::Region => ControlType::Group,
         Role::Toolbar => ControlType::ToolBar,
         Role::Text => ControlType::Text,
+        Role::TextBox | Role::SearchBox => ControlType::Edit,
         Role::Kbd => ControlType::Text,
-        Role::SearchBox => ControlType::Edit,
         Role::Heading => ControlType::Text,
         Role::Status => ControlType::StatusBar,
         Role::Alert => ControlType::Pane,
         Role::Tree => ControlType::Tree,
         Role::TreeItem => ControlType::TreeItem,
         Role::Table => ControlType::Table,
-        Role::Row => ControlType::DataItem,
-        Role::Cell => ControlType::DataItem,
+        Role::Grid => ControlType::DataGrid,
+        Role::Row | Role::Cell | Role::GridCell => ControlType::DataItem,
         Role::RowHeader | Role::ColumnHeader => ControlType::HeaderItem,
         Role::ScrollView => ControlType::Pane,
         Role::Image => ControlType::Image,
         Role::Link => ControlType::Hyperlink,
+        Role::MenuBar => ControlType::MenuBar,
         Role::Menu => ControlType::Menu,
-        Role::MenuItem => ControlType::MenuItem,
+        Role::MenuItem | Role::MenuItemCheckbox | Role::MenuItemRadio => ControlType::MenuItem,
         Role::Main => ControlType::Group,
         Role::Spacer => ControlType::Custom,
     }
@@ -174,8 +180,10 @@ pub struct AccessibleNode {
     automation_id: String,
     access_key: Option<char>,
     enabled: bool,
+    aria_disabled: bool,
     focusable: bool,
     focused: bool,
+    active_descendant: Option<NodeId>,
     offscreen: bool,
     toggle_state: Option<bool>,
     indeterminate: Option<bool>,
@@ -185,6 +193,9 @@ pub struct AccessibleNode {
     required: bool,
     invalid: Option<bool>,
     help_text: Option<String>,
+    value_text: Option<String>,
+    has_popup: Option<String>,
+    current: Option<String>,
     range: Option<RangeValue>,
     selection_container: bool,
     level: Option<u8>,
@@ -749,6 +760,31 @@ impl AccessibleNode {
         &self.name
     }
 
+    /// 元素是否仅声明 `aria-disabled="true"`（语义禁用但保留聚焦能力）。
+    pub const fn aria_disabled(&self) -> bool {
+        self.aria_disabled
+    }
+
+    /// 活动后代关系目标（`aria-activedescendant`）。
+    pub const fn active_descendant(&self) -> Option<NodeId> {
+        self.active_descendant
+    }
+
+    /// 人类可读数值文本（`aria-valuetext`）。
+    pub fn value_text(&self) -> Option<&str> {
+        self.value_text.as_deref()
+    }
+
+    /// 关联弹层类型（`aria-haspopup`）。
+    pub fn has_popup(&self) -> Option<&str> {
+        self.has_popup.as_deref()
+    }
+
+    /// 当前项指示（`aria-current`）。
+    pub fn current(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
     /// `id` 属性映射的 AutomationId。
     pub fn automation_id(&self) -> &str {
         &self.automation_id
@@ -1020,8 +1056,10 @@ pub fn build(
         automation_id: String::new(),
         access_key: None,
         enabled: window_enabled,
+        aria_disabled: false,
         focusable: false,
         focused: false,
+        active_descendant: None,
         offscreen: false,
         toggle_state: None,
         indeterminate: None,
@@ -1031,6 +1069,9 @@ pub fn build(
         required: false,
         invalid: None,
         help_text: None,
+        value_text: None,
+        has_popup: None,
+        current: None,
         range: None,
         selection_container: false,
         level: None,
@@ -1107,6 +1148,10 @@ struct TreeBuilder<'a> {
 
 impl TreeBuilder<'_> {
     fn push_element(&mut self, element: &SnapshotElement, parent: usize) {
+        // `aria-hidden="true"` 与 `inert` 隐藏整个子树，不向辅助技术暴露节点。
+        if element.inert() || element.semantics().state(SnapshotState::AriaHidden) == Some(true) {
+            return;
+        }
         if element.tag() == "view" && element.semantics().role() == Some(Role::Spacer) {
             self.push_children(element, parent);
             return;
@@ -1178,12 +1223,13 @@ impl TreeBuilder<'_> {
         });
         let semantics = element.semantics();
         let role = semantics.role();
-        let live = live_region(role);
+        let live = effective_live_region(&semantics);
         let live_text = if live.is_some() {
             live_text(element, self.in_scene_visibility)
         } else {
             String::new()
         };
+        let aria_disabled = element.aria_disabled();
         let index = self.nodes.len();
         self.nodes.push(AccessibleNode {
             node_id: Some(id),
@@ -1200,9 +1246,12 @@ impl TreeBuilder<'_> {
                 .unwrap_or_default()
                 .to_owned(),
             access_key: element.access_key(),
-            enabled: !element.disabled() && self.window_enabled,
+            enabled: !element.disabled() && !aria_disabled && self.window_enabled,
+            aria_disabled,
+            // `aria-disabled` 遵循 WAI-ARIA `focusableWhenDisabled`：节点逻辑禁用但仍可接收键盘焦点。
             focusable: semantics.focusable() && !element.disabled() && self.window_enabled,
             focused: self.focus == Some(id),
+            active_descendant: semantics.relations().and_then(|r| r.active_descendant()),
             offscreen: self.offscreen(rect),
             toggle_state: element.toggle_state(),
             indeterminate: semantics.state(SnapshotState::Indeterminate),
@@ -1212,11 +1261,16 @@ impl TreeBuilder<'_> {
             required: semantics.state(SnapshotState::Required) == Some(true),
             invalid: semantics.state(SnapshotState::Invalid),
             help_text: described_help(element, self.name_sources),
+            value_text: semantics.value_text().map(str::to_owned),
+            has_popup: semantics.has_popup().map(str::to_owned),
+            current: semantics.current().map(str::to_owned),
             range: range_value_of(element),
             selection_container: false,
             level: semantics.level(),
-            position_in_set: None,
-            size_of_set: None,
+            position_in_set: semantics
+                .pos_in_set()
+                .and_then(|pos| i32::try_from(pos).ok()),
+            size_of_set: semantics.set_size(),
             orientation: semantics.orientation(),
             sort_direction: semantics.sort_direction(),
             column_index: semantics.column_index(),
@@ -1269,7 +1323,10 @@ fn is_decorative_content(element: &SnapshotElement) -> bool {
             .attr("alt")
             .and_then(SnapshotAttr::as_text)
             .is_none_or(|alt| alt.trim().is_empty())
-        && matches!(element.semantics().role(), None | Some(Role::Presentation))
+        && matches!(
+            element.semantics().role(),
+            None | Some(Role::Presentation | Role::None)
+        )
 }
 
 /// 场景中某容器的滚动几何；容器不存在或两轴都不可滚动时为 `None`。
@@ -1314,16 +1371,36 @@ fn collect_name_sources(
     }
 }
 
-/// `described-by` 目标的已解析文本；没有关系或目标为空时为 `None`。
+/// `described-by` 与（无效时的）`error-message` 目标的已解析文本拼接；全部缺失或为空时为 `None`。
 fn described_help(element: &SnapshotElement, sources: &HashMap<NodeId, String>) -> Option<String> {
-    let target = element.semantics().relations()?.described_by()?;
-    let text = sources.get(&target)?.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    let semantics = element.semantics();
+    let relations = semantics.relations()?;
+    let mut parts: Vec<&str> = Vec::new();
+    for target in relations.described_by_all() {
+        if let Some(text) = sources
+            .get(target)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(text);
+        }
+    }
+    if semantics.state(SnapshotState::Invalid) == Some(true)
+        && let Some(err_target) = relations.error_message()
+        && !relations.described_by_all().contains(&err_target)
+        && let Some(text) = sources
+            .get(&err_target)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    {
+        parts.push(text);
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// 元素的辅助技术名称。
 ///
-/// 顺序：自身 `label` → `labelled-by` 目标的已提交文本 → 实时区域内容 →
+/// 顺序：自身 `label` → `labelled-by` 全部有序目标的已提交文本拼接 → 实时区域内容 →
 /// 直接文本子节点 → `alt`。关系目标优先于控件内容，因为字段控件的内容
 /// 通常是值而不是名称。
 fn accessible_name(
@@ -1337,18 +1414,25 @@ fn accessible_name(
             return label.to_owned();
         }
     }
-    if let Some(target) = element
-        .semantics()
-        .relations()
-        .and_then(|relations| relations.labelled_by())
-        && let Some(name) = sources.get(&target)
-        && !name.is_empty()
-    {
-        return name.clone();
+    let semantics = element.semantics();
+    if let Some(relations) = semantics.relations() {
+        let joined: Vec<&str> = relations
+            .labelled_by_all()
+            .iter()
+            .filter_map(|target| {
+                sources
+                    .get(target)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+        if !joined.is_empty() {
+            return joined.join(" ");
+        }
     }
-    // 实时区域的名称来自其内容：`status`/`alert` 通常只包含文本子节点，
+    // 实时区域的名称来自其内容：`status`/`alert` 或显式 `aria-live` 通常只包含文本子节点，
     // 名称是读屏收到 LiveRegionChanged 后朗读的主要属性。
-    if live_region(element.semantics().role()).is_some() {
+    if effective_live_region(&semantics).is_some() {
         let text = live_text(element, visibility);
         if !text.is_empty() {
             return text;
@@ -1367,6 +1451,18 @@ fn accessible_name(
         .map(str::trim)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// 语义与角色派生的最终实时区域优先级（显式 `aria-live` 优先于角色默认值）。
+fn effective_live_region(semantics: &SnapshotSemantics) -> Option<LiveRegion> {
+    if let Some(explicit) = semantics.live() {
+        return match explicit {
+            SnapshotLive::Off => None,
+            SnapshotLive::Polite => Some(LiveRegion::Polite),
+            SnapshotLive::Assertive => Some(LiveRegion::Assertive),
+        };
+    }
+    live_region(semantics.role())
 }
 
 /// 角色派生的实时区域优先级；没有实时语义的角色不产生 LiveSetting。
@@ -1490,12 +1586,15 @@ mod tests {
     /// 每个已登记角色恰好对应一个 ControlType；新增角色必须同时更新这张表。
     const ROLE_CONTROL_TYPES: &[(Role, ControlType)] = &[
         (Role::Presentation, ControlType::Group),
+        (Role::None, ControlType::Group),
         (Role::Button, ControlType::Button),
         (Role::Checkbox, ControlType::CheckBox),
         (Role::Radio, ControlType::RadioButton),
         (Role::Switch, ControlType::Button),
         (Role::RadioGroup, ControlType::Group),
         (Role::Combobox, ControlType::ComboBox),
+        (Role::Listbox, ControlType::List),
+        (Role::Option, ControlType::ListItem),
         (Role::List, ControlType::List),
         (Role::ListItem, ControlType::ListItem),
         (Role::TabList, ControlType::Tab),
@@ -1507,10 +1606,12 @@ mod tests {
         (Role::ProgressBar, ControlType::ProgressBar),
         (Role::Meter, ControlType::ProgressBar),
         (Role::Slider, ControlType::Slider),
+        (Role::SpinButton, ControlType::Spinner),
         (Role::Separator, ControlType::Separator),
         (Role::Group, ControlType::Group),
         (Role::Toolbar, ControlType::ToolBar),
         (Role::Text, ControlType::Text),
+        (Role::TextBox, ControlType::Edit),
         (Role::Kbd, ControlType::Text),
         (Role::SearchBox, ControlType::Edit),
         (Role::Heading, ControlType::Text),
@@ -1519,15 +1620,22 @@ mod tests {
         (Role::Tree, ControlType::Tree),
         (Role::TreeItem, ControlType::TreeItem),
         (Role::Table, ControlType::Table),
+        (Role::Grid, ControlType::DataGrid),
         (Role::Row, ControlType::DataItem),
         (Role::Cell, ControlType::DataItem),
+        (Role::GridCell, ControlType::DataItem),
         (Role::RowHeader, ControlType::HeaderItem),
         (Role::ColumnHeader, ControlType::HeaderItem),
         (Role::ScrollView, ControlType::Pane),
         (Role::Image, ControlType::Image),
         (Role::Link, ControlType::Hyperlink),
+        (Role::MenuBar, ControlType::MenuBar),
         (Role::Menu, ControlType::Menu),
         (Role::MenuItem, ControlType::MenuItem),
+        (Role::MenuItemCheckbox, ControlType::MenuItem),
+        (Role::MenuItemRadio, ControlType::MenuItem),
+        (Role::Navigation, ControlType::Group),
+        (Role::Region, ControlType::Group),
         (Role::Main, ControlType::Group),
         (Role::Spacer, ControlType::Custom),
     ];
@@ -1932,5 +2040,30 @@ mod tests {
 
         let empty = element_with_children("view", SnapshotSemantics::default(), Vec::new());
         assert_eq!(relation_text(&empty, &vis), None);
+    }
+
+    #[test]
+    fn multi_target_relations_and_error_message_concatenate_names_and_descriptions() {
+        let a = NodeId::mint(1, NodeRef::new(10, 1).expect("a"));
+        let b = NodeId::mint(1, NodeRef::new(11, 1).expect("b"));
+        let err = NodeId::mint(1, NodeRef::new(12, 1).expect("err"));
+        let mut semantics = SnapshotSemantics::default()
+            .with_state(zenui_presentation::SnapshotState::Invalid, true);
+        semantics.apply_relation_nodes(AttrKey::LabelledBy, &[a, b]);
+        semantics.apply_relation_nodes(AttrKey::DescribedBy, &[a]);
+        semantics.apply_relation_node(AttrKey::ErrorMessage, err);
+        let control = element_with_children("text-input", semantics, Vec::new());
+        let mut sources = HashMap::new();
+        sources.insert(a, String::from("Email"));
+        sources.insert(b, String::from("required"));
+        sources.insert(err, String::from("Invalid address"));
+        assert_eq!(
+            accessible_name(&control, &sources, &HashMap::new()),
+            "Email required"
+        );
+        assert_eq!(
+            described_help(&control, &sources).as_deref(),
+            Some("Email Invalid address")
+        );
     }
 }

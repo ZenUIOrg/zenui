@@ -14,9 +14,12 @@ impl AttrPlan {
             BindingType::Text => table
                 .text_current(binding)
                 .map(|value| AttrCurrent::Text(value.to_owned())),
+            BindingType::OptText => table
+                .opt_text_current(binding)
+                .map(|value| AttrCurrent::OptText(value.map(str::to_owned))),
             BindingType::Bool => table.bool_current(binding).map(AttrCurrent::Bool),
             BindingType::Role => table.role_current(binding).map(AttrCurrent::Role),
-            _ => unreachable!("an attribute binding is text, bool or role"),
+            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
         };
         Self {
             name,
@@ -37,6 +40,10 @@ impl AttrPlan {
                 ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Text(value)),
                 ReadValue::Fault(fault) => ReadValue::Fault(fault),
             },
+            BindingType::OptText => match self.source.evaluate::<Option<String>>() {
+                ReadValue::Value(value) => ReadValue::Value(AttrCurrent::OptText(value)),
+                ReadValue::Fault(fault) => ReadValue::Fault(fault),
+            },
             BindingType::Bool => match self.source.evaluate::<bool>() {
                 ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Bool(value)),
                 ReadValue::Fault(fault) => ReadValue::Fault(fault),
@@ -45,7 +52,7 @@ impl AttrPlan {
                 ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Role(value)),
                 ReadValue::Fault(fault) => ReadValue::Fault(fault),
             },
-            _ => unreachable!("an attribute binding is text, bool or role"),
+            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
         })
     }
 
@@ -56,6 +63,15 @@ impl AttrPlan {
                     .nodes
                     .binding_table_mut(tree)
                     .slot_mut::<String>(self.binding)
+                {
+                    slot.fault = Some(fault);
+                }
+            }
+            BindingType::OptText => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Option<String>>(self.binding)
                 {
                     slot.fault = Some(fault);
                 }
@@ -78,7 +94,7 @@ impl AttrPlan {
                     slot.fault = Some(fault);
                 }
             }
-            _ => unreachable!("an attribute binding is text, bool or role"),
+            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
         }
     }
 
@@ -119,6 +135,42 @@ impl AttrPlan {
                     slot.current = Some(value.clone());
                 }
                 state.record_binding_patch::<String>(tree, node, part, None, Some(value), None);
+                true
+            }
+            (Some(AttrCurrent::OptText(old)), AttrCurrent::OptText(value)) => {
+                let changed = old != value;
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Option<String>>(self.binding)
+                {
+                    slot.fault = None;
+                    if changed {
+                        slot.current = Some(value.clone());
+                    }
+                }
+                if changed {
+                    state.record_binding_patch(tree, node, part, Some(old), Some(value), None);
+                }
+                changed
+            }
+            (None, AttrCurrent::OptText(value)) => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Option<String>>(self.binding)
+                {
+                    slot.fault = None;
+                    slot.current = Some(value.clone());
+                }
+                state.record_binding_patch::<Option<String>>(
+                    tree,
+                    node,
+                    part,
+                    None,
+                    Some(value),
+                    None,
+                );
                 true
             }
             (Some(AttrCurrent::Bool(old)), AttrCurrent::Bool(value)) => {

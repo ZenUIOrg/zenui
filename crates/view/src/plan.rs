@@ -1040,10 +1040,12 @@ where
     }
 }
 
-/// 一条数据属性值：文本或布尔，二者共用 [`Read`] 的读取与失败契约。
+/// 一条数据属性值：文本、可选文本或布尔，共用 [`Read`] 的读取与失败契约。
 pub enum AttrValue {
     /// 文本属性值；读取失败时保留最后已提交值。
     Text(Read<String>),
+    /// 可选文本属性值；`None` 时从快照属性列表省略该键。
+    OptionalText(Read<Option<String>>),
     /// 布尔属性值；对应 `disabled` 与 `checked` 等数据键。
     Bool(Read<bool>),
 }
@@ -1051,7 +1053,7 @@ pub enum AttrValue {
 /// 语义属性的类型化值。
 ///
 /// 值形状与语义键一一对应：角色只接受封闭的 [`Role`]，三态状态只接受
-/// 布尔值，名称、方向、层级与值范围只接受文本，关系只接受元素引用。
+/// 布尔值，名称、方向、层级与值范围只接受文本，关系只接受元素引用列表。
 /// 语义值只投影进呈现快照的 `SnapshotSemantics`，不进入属性列表。
 pub enum SemanticsValue {
     /// 封闭语义角色。
@@ -1060,8 +1062,8 @@ pub enum SemanticsValue {
     Text(Read<String>),
     /// 三态布尔状态：`pressed`、`selected`、`expanded` 等。
     Bool(Read<bool>),
-    /// 关系语义目标：元素引用身份。
-    Relation(ElementRefId),
+    /// 关系语义目标：一个或多个元素引用身份（按声明顺序）。
+    Relations(Vec<ElementRefId>),
 }
 
 impl SemanticsValue {
@@ -1083,6 +1085,14 @@ impl SemanticsValue {
                     | AttrKey::ColumnIndex
                     | AttrKey::ColumnCount
                     | AttrKey::Sort
+                    | AttrKey::Modal
+                    | AttrKey::HasPopup
+                    | AttrKey::Current
+                    | AttrKey::Live
+                    | AttrKey::AutoComplete
+                    | AttrKey::ValueText
+                    | AttrKey::PosInSet
+                    | AttrKey::SetSize
             ),
             Self::Bool(_) => matches!(
                 key,
@@ -1096,12 +1106,20 @@ impl SemanticsValue {
                     | AttrKey::Required
                     | AttrKey::Invalid
                     | AttrKey::Modal
+                    | AttrKey::AriaDisabled
+                    | AttrKey::AriaHidden
+                    | AttrKey::Busy
+                    | AttrKey::Atomic
+                    | AttrKey::HasPopup
+                    | AttrKey::Current
             ),
-            Self::Relation(_) => matches!(
+            Self::Relations(_) => matches!(
                 key,
                 AttrKey::LabelledBy
                     | AttrKey::DescribedBy
+                    | AttrKey::ErrorMessage
                     | AttrKey::Controls
+                    | AttrKey::Owns
                     | AttrKey::ActiveDescendant
                     | AttrKey::Anchor
             ),
@@ -1109,35 +1127,60 @@ impl SemanticsValue {
     }
 }
 
-/// 关系数据位置接受的值：元素引用。
+/// 关系数据位置接受的值：单个或多个元素引用。
 ///
-/// `ElementRef` 在 runtime crate 中实现本 trait；引用在挂载时校验、在快照
-/// 构建时解析成同一棵树里的已提交 `NodeId`，不存在按 label、id、兄弟或
-/// 位置回退的路径。
+/// `ElementRef`、`[ElementRef; N]`、`Vec<ElementRef>` 与 `&[ElementRef]`
+/// 在 runtime crate 中实现本 trait；引用在挂载时校验、在快照构建时解析成
+/// 同一棵树里的已提交 `NodeId`，不存在按 label、id、兄弟或位置回退的路径。
 #[diagnostic::on_unimplemented(
-    message = "relation attributes expect an `ElementRef`",
+    message = "relation attributes expect an `ElementRef` or slice/array/Vec of `ElementRef`",
     label = "this value is not an element reference",
     note = "create one with `element_ref()` in component setup, bind it with a `ref` attribute, and pass the same handle; string ids are not element identity"
 )]
 pub trait IntoRelationTarget {
-    /// 把关系数据位置归一为元素引用身份。
-    fn into_relation_target(self) -> ElementRefId;
+    /// 把关系数据位置归一为有序的元素引用身份列表。
+    fn into_relation_targets(self) -> Vec<ElementRefId>;
 }
 
 impl IntoRelationTarget for ElementRefId {
-    fn into_relation_target(self) -> ElementRefId {
-        self
+    fn into_relation_targets(self) -> Vec<ElementRefId> {
+        vec![self]
+    }
+}
+
+impl<T: IntoElementRef + Copy, const N: usize> IntoRelationTarget for [T; N] {
+    fn into_relation_targets(self) -> Vec<ElementRefId> {
+        self.into_iter()
+            .map(IntoElementRef::into_element_ref)
+            .collect()
+    }
+}
+
+impl<T: IntoElementRef> IntoRelationTarget for Vec<T> {
+    fn into_relation_targets(self) -> Vec<ElementRefId> {
+        self.into_iter()
+            .map(IntoElementRef::into_element_ref)
+            .collect()
+    }
+}
+
+impl<T: IntoElementRef + Copy> IntoRelationTarget for &[T] {
+    fn into_relation_targets(self) -> Vec<ElementRefId> {
+        self.iter()
+            .copied()
+            .map(IntoElementRef::into_element_ref)
+            .collect()
     }
 }
 
 /// 一条类型化关系语义；`key` 必须是关系键，否则挂载被拒绝。
 ///
-/// 宏把 `labelled-by`、`described-by`、`controls`、`active-descendant` 与
-/// `anchor` 降为本构造器；目标必须是 `ref={handle}` 绑定的 `ElementRef`。
+/// 宏把 `labelled-by`、`described-by`、`error-message`、`controls`、`owns`、
+/// `active-descendant` 与 `anchor` 降为本构造器；目标必须是 `ref={handle}` 绑定的 `ElementRef`。
 pub fn semantic_relation(key: AttrKey, target: impl IntoRelationTarget) -> Attr {
     Attr::Semantics {
         key,
-        value: SemanticsValue::Relation(target.into_relation_target()),
+        value: SemanticsValue::Relations(target.into_relation_targets()),
     }
 }
 

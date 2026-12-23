@@ -181,6 +181,8 @@ pub(crate) fn lower_attribute(
         if matches!(
             attr_key,
             AttrKey::Disabled
+                | AttrKey::Inert
+                | AttrKey::Persistent
                 | AttrKey::Checked
                 | AttrKey::Open
                 | AttrKey::Multiline
@@ -224,6 +226,8 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Value => quote! { Value },
         AttrKey::Checked => quote! { Checked },
         AttrKey::Disabled => quote! { Disabled },
+        AttrKey::Inert => quote! { Inert },
+        AttrKey::Persistent => quote! { Persistent },
         AttrKey::Role => quote! { Role },
         AttrKey::Id => quote! { Id },
         AttrKey::Dir => quote! { Dir },
@@ -248,6 +252,17 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::ReadOnly => quote! { ReadOnly },
         AttrKey::Required => quote! { Required },
         AttrKey::Invalid => quote! { Invalid },
+        AttrKey::AriaDisabled => quote! { AriaDisabled },
+        AttrKey::AriaHidden => quote! { AriaHidden },
+        AttrKey::Busy => quote! { Busy },
+        AttrKey::Atomic => quote! { Atomic },
+        AttrKey::HasPopup => quote! { HasPopup },
+        AttrKey::Current => quote! { Current },
+        AttrKey::Live => quote! { Live },
+        AttrKey::AutoComplete => quote! { AutoComplete },
+        AttrKey::ValueText => quote! { ValueText },
+        AttrKey::PosInSet => quote! { PosInSet },
+        AttrKey::SetSize => quote! { SetSize },
         AttrKey::ValueMin => quote! { ValueMin },
         AttrKey::ValueMax => quote! { ValueMax },
         AttrKey::ValueStep => quote! { ValueStep },
@@ -255,7 +270,9 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Orientation => quote! { Orientation },
         AttrKey::LabelledBy => quote! { LabelledBy },
         AttrKey::DescribedBy => quote! { DescribedBy },
+        AttrKey::ErrorMessage => quote! { ErrorMessage },
         AttrKey::Controls => quote! { Controls },
+        AttrKey::Owns => quote! { Owns },
         AttrKey::ActiveDescendant => quote! { ActiveDescendant },
         AttrKey::Anchor => quote! { Anchor },
         AttrKey::Modal => quote! { Modal },
@@ -280,11 +297,10 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
     quote! { #root::style::vocabulary::AttrKey::#variant }
 }
 
-/// 未登记 `aria:*` 的迁移诊断：已知的 ARIA 拼写只有名称与按下状态，
-/// 其余语义使用不带前缀的类型化键。
+/// 未登记 `aria:*` 的诊断：仅接受已登记的 WAI-ARIA 类型化语义属性。
 fn aria_name_error(key: &str) -> String {
     format!(
-        "unknown aria attribute `{key}`; only `aria:label` and `aria:pressed` map to typed semantics, other state uses typed keys such as `selected`, `expanded` or `level`"
+        "unknown aria attribute `{key}`; use a registered typed ARIA attribute such as `aria:label`, `aria:disabled`, `aria:expanded`, `aria:selected`, `aria:haspopup`, `aria:live`, or `aria:current`"
     )
 }
 
@@ -349,6 +365,10 @@ fn lower_semantic(
             | AttrKey::Required
             | AttrKey::Invalid
             | AttrKey::Modal
+            | AttrKey::AriaDisabled
+            | AttrKey::AriaHidden
+            | AttrKey::Busy
+            | AttrKey::Atomic
     ) {
         let key_tokens = attr_key_tokens(key, root);
         return Ok(quote_spanned! {attribute.span()=>
@@ -364,6 +384,31 @@ fn lower_semantic(
                 #root::view::semantic_label(#value)
             })
         }
+        AttrKey::Modal => {
+            let key_tokens = attr_key_tokens(key, root);
+            if let Some(string) = literal_string(attribute) {
+                return Ok(quote_spanned! {expression.span()=>
+                    #root::view::semantic_text(#key_tokens, #string)
+                });
+            }
+            if let Some(literal) = bool_literal(expression) {
+                return Ok(quote_spanned! {literal.span()=>
+                    #root::view::semantic_state(#key_tokens, #root::once(#literal))
+                });
+            }
+            if let Some(kind) = literal_kind(unbraced(expression)) {
+                return Err(syn::Error::new_spanned(
+                    unbraced(expression),
+                    format!(
+                        "modal expects a bool or mode string (\"trap-focus\" / \"pointer\"), not {kind}"
+                    ),
+                ));
+            }
+            let value = semantic_value(expression, key, root)?;
+            Ok(quote_spanned! {expression.span()=>
+                #root::view::semantic_state(#key_tokens, #value)
+            })
+        }
         AttrKey::Pressed
         | AttrKey::Highlighted
         | AttrKey::Indeterminate
@@ -373,7 +418,10 @@ fn lower_semantic(
         | AttrKey::ReadOnly
         | AttrKey::Required
         | AttrKey::Invalid
-        | AttrKey::Modal => {
+        | AttrKey::AriaDisabled
+        | AttrKey::AriaHidden
+        | AttrKey::Busy
+        | AttrKey::Atomic => {
             let key_tokens = attr_key_tokens(key, root);
             if let Some(literal) = bool_literal(expression) {
                 // 裸布尔与数据属性一致：显式 once 保留“快照”语义。
@@ -397,7 +445,9 @@ fn lower_semantic(
         }
         AttrKey::LabelledBy
         | AttrKey::DescribedBy
+        | AttrKey::ErrorMessage
         | AttrKey::Controls
+        | AttrKey::Owns
         | AttrKey::ActiveDescendant
         | AttrKey::Anchor => {
             // 关系目标只有元素引用：字符串、布尔、数字与闭包都不是身份，
@@ -426,6 +476,19 @@ fn lower_semantic(
                 #root::view::semantic_relation(#key_tokens, #value)
             })
         }
+        AttrKey::HasPopup | AttrKey::Current => {
+            let key_tokens = attr_key_tokens(key, root);
+            if let Some(literal) = bool_literal(expression) {
+                return Ok(quote_spanned! {literal.span()=>
+                    #root::view::semantic_state(#key_tokens, #root::once(#literal))
+                });
+            }
+            reject_non_text_literal(key, expression)?;
+            let value = semantic_value(expression, key, root)?;
+            Ok(quote_spanned! {expression.span()=>
+                #root::view::semantic_text(#key_tokens, #value)
+            })
+        }
         AttrKey::Orientation
         | AttrKey::Level
         | AttrKey::ValueMin
@@ -433,7 +496,12 @@ fn lower_semantic(
         | AttrKey::ValueStep
         | AttrKey::ColumnIndex
         | AttrKey::ColumnCount
-        | AttrKey::Sort => {
+        | AttrKey::Sort
+        | AttrKey::Live
+        | AttrKey::AutoComplete
+        | AttrKey::ValueText
+        | AttrKey::PosInSet
+        | AttrKey::SetSize => {
             reject_non_text_literal(key, expression)?;
             let key_tokens = attr_key_tokens(key, root);
             let value = semantic_value(expression, key, root)?;
@@ -445,6 +513,8 @@ fn lower_semantic(
         | AttrKey::Value
         | AttrKey::Checked
         | AttrKey::Disabled
+        | AttrKey::Inert
+        | AttrKey::Persistent
         | AttrKey::Id
         | AttrKey::Dir
         | AttrKey::Type
@@ -506,29 +576,40 @@ fn reject_non_text_literal(key: AttrKey, expression: &Expr) -> syn::Result<()> {
 /// 把零参数闭包降为隐式 memo；`role`/`id`/`type` 只接受 read 句柄，关系键
 /// 只接受 `ElementRef`，都不走闭包降级。
 fn closure_sugar_attribute(key: AttrKey) -> bool {
-    matches!(key, AttrKey::Value | AttrKey::Checked | AttrKey::Disabled)
-        || (key.is_semantic()
-            && !matches!(
-                key,
-                AttrKey::Role
-                    | AttrKey::LabelledBy
-                    | AttrKey::DescribedBy
-                    | AttrKey::Controls
-                    | AttrKey::ActiveDescendant
-                    | AttrKey::Anchor
-            ))
+    matches!(
+        key,
+        AttrKey::Value
+            | AttrKey::Checked
+            | AttrKey::Disabled
+            | AttrKey::Inert
+            | AttrKey::Persistent
+    ) || (key.is_semantic()
+        && !matches!(
+            key,
+            AttrKey::Role
+                | AttrKey::LabelledBy
+                | AttrKey::DescribedBy
+                | AttrKey::ErrorMessage
+                | AttrKey::Controls
+                | AttrKey::Owns
+                | AttrKey::ActiveDescendant
+                | AttrKey::Anchor
+        ))
 }
 
 /// 登记角色到宏根路径的 token；展开只引用根下的路径。
 fn vocabulary_role_tokens(role: Role, root: &syn::Path) -> TokenStream {
     let variant = match role {
         Role::Presentation => quote! { Presentation },
+        Role::None => quote! { None },
         Role::Button => quote! { Button },
         Role::Checkbox => quote! { Checkbox },
         Role::Radio => quote! { Radio },
         Role::Switch => quote! { Switch },
         Role::RadioGroup => quote! { RadioGroup },
         Role::Combobox => quote! { Combobox },
+        Role::Listbox => quote! { Listbox },
+        Role::Option => quote! { Option },
         Role::List => quote! { List },
         Role::ListItem => quote! { ListItem },
         Role::TabList => quote! { TabList },
@@ -540,10 +621,12 @@ fn vocabulary_role_tokens(role: Role, root: &syn::Path) -> TokenStream {
         Role::ProgressBar => quote! { ProgressBar },
         Role::Meter => quote! { Meter },
         Role::Slider => quote! { Slider },
+        Role::SpinButton => quote! { SpinButton },
         Role::Separator => quote! { Separator },
         Role::Group => quote! { Group },
         Role::Toolbar => quote! { Toolbar },
         Role::Text => quote! { Text },
+        Role::TextBox => quote! { TextBox },
         Role::Kbd => quote! { Kbd },
         Role::SearchBox => quote! { SearchBox },
         Role::Heading => quote! { Heading },
@@ -552,15 +635,22 @@ fn vocabulary_role_tokens(role: Role, root: &syn::Path) -> TokenStream {
         Role::Tree => quote! { Tree },
         Role::TreeItem => quote! { TreeItem },
         Role::Table => quote! { Table },
+        Role::Grid => quote! { Grid },
         Role::Row => quote! { Row },
         Role::Cell => quote! { Cell },
+        Role::GridCell => quote! { GridCell },
         Role::RowHeader => quote! { RowHeader },
         Role::ColumnHeader => quote! { ColumnHeader },
         Role::ScrollView => quote! { ScrollView },
         Role::Image => quote! { Image },
         Role::Link => quote! { Link },
+        Role::MenuBar => quote! { MenuBar },
         Role::Menu => quote! { Menu },
         Role::MenuItem => quote! { MenuItem },
+        Role::MenuItemCheckbox => quote! { MenuItemCheckbox },
+        Role::MenuItemRadio => quote! { MenuItemRadio },
+        Role::Navigation => quote! { Navigation },
+        Role::Region => quote! { Region },
         Role::Main => quote! { Main },
         Role::Spacer => quote! { Spacer },
     };

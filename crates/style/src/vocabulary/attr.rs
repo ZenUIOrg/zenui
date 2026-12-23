@@ -29,6 +29,10 @@ pub enum AttrKey {
     Checked,
     /// 禁用状态；禁用输入、焦点与事件派发。
     Disabled,
+    /// 通用惰性子树标记；命中、焦点、键盘遍历与无障碍树整体忽略本子树。
+    Inert,
+    /// 持久浮层标记（如 Toast）；即使存在模态层也保持可点击交互。
+    Persistent,
     /// 封闭语义角色；宏只接受登记过的字面量或类型化 `Role` 读源。
     Role,
     /// 呈现用标识；节点身份仍由运行时分配。
@@ -94,6 +98,29 @@ pub enum AttrKey {
     Invalid,
     /// 必填状态。
     Required,
+    /// WAI-ARIA 语义禁用（`aria-disabled` / `aria:disabled`）：保留聚焦、键盘导航与悬停，
+    /// 由组件逻辑屏蔽激活（支持 `focusableWhenDisabled`）。
+    AriaDisabled,
+    /// 从辅助功能树隐藏本元素及其子树（`aria-hidden` / `aria:hidden`），不影响视觉呈现。
+    AriaHidden,
+    /// 区域正在更新/加载（`aria-busy` / `aria:busy`）。
+    Busy,
+    /// 实时区域是否整体原子播报（`aria-atomic` / `aria:atomic`）。
+    Atomic,
+    /// 关联弹层类型（`aria-haspopup` / `aria:haspopup`：`true`/`menu`/`listbox`/`tree`/`grid`/`dialog`）。
+    HasPopup,
+    /// 当前导航/步骤指示（`aria-current` / `aria:current`：`page`/`step`/`location`/`date`/`time`/`true`/`false`）。
+    Current,
+    /// 实时区域播报策略（`aria-live` / `aria:live`：`off`/`polite`/`assertive`）。
+    Live,
+    /// 自动完成模式（`aria-autocomplete` / `aria:autocomplete`：`inline`/`list`/`both`/`none`）。
+    AutoComplete,
+    /// 人类可读的数值文本（`aria-valuetext` / `aria:valuetext`）。
+    ValueText,
+    /// 显式 1-based 集合位置（`aria-posinset` / `aria:posinset`）。
+    PosInSet,
+    /// 显式集合总数（`aria-setsize` / `aria:setsize`，`-1` 表示未知）。
+    SetSize,
     /// 值范围下界。
     ValueMin,
     /// 值范围上界。
@@ -104,12 +131,16 @@ pub enum AttrKey {
     Level,
     /// 方向；水平或垂直。
     Orientation,
-    /// 名称来源关系；指向提供名称的元素。
+    /// 名称来源关系；指向提供名称的一个或多个元素。
     LabelledBy,
-    /// 描述来源关系；指向提供详细描述的元素。
+    /// 描述来源关系；指向提供详细描述的一个或多个元素。
     DescribedBy,
-    /// 控制关系；指向该控件操作的元素。
+    /// 错误信息关系；指向错误提示元素（`aria-errormessage` / `aria:errormessage`）。
+    ErrorMessage,
+    /// 控制关系；指向该控件操作的一个或多个元素。
     Controls,
+    /// 拥有关系；指向逻辑子元素（`aria-owns` / `aria:owns`）。
+    Owns,
     /// 活动后代关系；焦点留在控件上时，由它指向当前活动项。
     ActiveDescendant,
     /// 锚点关系；指向 overlay 或 popup 的定位元素。
@@ -175,8 +206,10 @@ pub enum AttrKey {
 /// 当前属性键登记表；顺序即迭代顺序。
 pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Value, "value"),
-    VocabularyEntry::new(AttrKey::Checked, "checked"),
+    VocabularyEntry::with_aliases(AttrKey::Checked, "checked", &["aria:checked"]),
     VocabularyEntry::new(AttrKey::Disabled, "disabled"),
+    VocabularyEntry::new(AttrKey::Inert, "inert"),
+    VocabularyEntry::new(AttrKey::Persistent, "persistent"),
     VocabularyEntry::new(AttrKey::Role, "role"),
     VocabularyEntry::new(AttrKey::Id, "id"),
     VocabularyEntry::new(AttrKey::Dir, "dir"),
@@ -195,26 +228,75 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::with_aliases(AttrKey::Pressed, "pressed", &["aria:pressed"]),
     VocabularyEntry::new(AttrKey::Highlighted, "highlighted"),
     VocabularyEntry::new(AttrKey::Indeterminate, "indeterminate"),
-    VocabularyEntry::new(AttrKey::Selected, "selected"),
-    VocabularyEntry::new(AttrKey::MultiSelectable, "multi-selectable"),
-    VocabularyEntry::new(AttrKey::Expanded, "expanded"),
-    VocabularyEntry::new(AttrKey::ReadOnly, "read-only"),
-    VocabularyEntry::new(AttrKey::Invalid, "invalid"),
-    VocabularyEntry::new(AttrKey::Required, "required"),
-    VocabularyEntry::new(AttrKey::ValueMin, "value-min"),
-    VocabularyEntry::new(AttrKey::ValueMax, "value-max"),
+    VocabularyEntry::with_aliases(AttrKey::Selected, "selected", &["aria:selected"]),
+    VocabularyEntry::with_aliases(
+        AttrKey::MultiSelectable,
+        "multi-selectable",
+        &["aria:multiselectable"],
+    ),
+    VocabularyEntry::with_aliases(AttrKey::Expanded, "expanded", &["aria:expanded"]),
+    VocabularyEntry::with_aliases(AttrKey::ReadOnly, "read-only", &["aria:readonly"]),
+    VocabularyEntry::with_aliases(AttrKey::Invalid, "invalid", &["aria:invalid"]),
+    VocabularyEntry::with_aliases(AttrKey::Required, "required", &["aria:required"]),
+    VocabularyEntry::with_aliases(AttrKey::AriaDisabled, "aria-disabled", &["aria:disabled"]),
+    VocabularyEntry::with_aliases(AttrKey::AriaHidden, "aria-hidden", &["aria:hidden"]),
+    VocabularyEntry::with_aliases(AttrKey::Busy, "busy", &["aria-busy", "aria:busy"]),
+    VocabularyEntry::with_aliases(AttrKey::Atomic, "atomic", &["aria-atomic", "aria:atomic"]),
+    VocabularyEntry::with_aliases(
+        AttrKey::HasPopup,
+        "has-popup",
+        &["aria-haspopup", "aria:haspopup"],
+    ),
+    VocabularyEntry::with_aliases(
+        AttrKey::Current,
+        "current",
+        &["aria-current", "aria:current"],
+    ),
+    VocabularyEntry::with_aliases(AttrKey::Live, "live", &["aria-live", "aria:live"]),
+    VocabularyEntry::with_aliases(
+        AttrKey::AutoComplete,
+        "auto-complete",
+        &["aria-autocomplete", "aria:autocomplete"],
+    ),
+    VocabularyEntry::with_aliases(
+        AttrKey::ValueText,
+        "value-text",
+        &["aria-valuetext", "aria:valuetext"],
+    ),
+    VocabularyEntry::with_aliases(
+        AttrKey::PosInSet,
+        "pos-in-set",
+        &["aria-posinset", "aria:posinset"],
+    ),
+    VocabularyEntry::with_aliases(
+        AttrKey::SetSize,
+        "set-size",
+        &["aria-setsize", "aria:setsize"],
+    ),
+    VocabularyEntry::with_aliases(AttrKey::ValueMin, "value-min", &["aria:valuemin"]),
+    VocabularyEntry::with_aliases(AttrKey::ValueMax, "value-max", &["aria:valuemax"]),
     VocabularyEntry::new(AttrKey::ValueStep, "value-step"),
-    VocabularyEntry::new(AttrKey::Level, "level"),
-    VocabularyEntry::new(AttrKey::Orientation, "orientation"),
-    VocabularyEntry::new(AttrKey::LabelledBy, "labelled-by"),
-    VocabularyEntry::new(AttrKey::DescribedBy, "described-by"),
-    VocabularyEntry::new(AttrKey::Controls, "controls"),
-    VocabularyEntry::new(AttrKey::ActiveDescendant, "active-descendant"),
+    VocabularyEntry::with_aliases(AttrKey::Level, "level", &["aria:level"]),
+    VocabularyEntry::with_aliases(AttrKey::Orientation, "orientation", &["aria:orientation"]),
+    VocabularyEntry::with_aliases(AttrKey::LabelledBy, "labelled-by", &["aria:labelledby"]),
+    VocabularyEntry::with_aliases(AttrKey::DescribedBy, "described-by", &["aria:describedby"]),
+    VocabularyEntry::with_aliases(
+        AttrKey::ErrorMessage,
+        "error-message",
+        &["aria-errormessage", "aria:errormessage"],
+    ),
+    VocabularyEntry::with_aliases(AttrKey::Controls, "controls", &["aria:controls"]),
+    VocabularyEntry::with_aliases(AttrKey::Owns, "owns", &["aria-owns", "aria:owns"]),
+    VocabularyEntry::with_aliases(
+        AttrKey::ActiveDescendant,
+        "active-descendant",
+        &["aria:activedescendant"],
+    ),
     VocabularyEntry::new(AttrKey::Anchor, "anchor"),
-    VocabularyEntry::new(AttrKey::Modal, "modal"),
-    VocabularyEntry::new(AttrKey::ColumnIndex, "column-index"),
-    VocabularyEntry::new(AttrKey::ColumnCount, "column-count"),
-    VocabularyEntry::new(AttrKey::Sort, "sort"),
+    VocabularyEntry::with_aliases(AttrKey::Modal, "modal", &["aria:modal"]),
+    VocabularyEntry::with_aliases(AttrKey::ColumnIndex, "column-index", &["aria:colindex"]),
+    VocabularyEntry::with_aliases(AttrKey::ColumnCount, "column-count", &["aria:colcount"]),
+    VocabularyEntry::with_aliases(AttrKey::Sort, "sort", &["aria:sort"]),
     VocabularyEntry::new(AttrKey::Open, "open"),
     VocabularyEntry::new(AttrKey::Side, "side"),
     VocabularyEntry::new(AttrKey::Align, "align"),
@@ -254,6 +336,8 @@ impl AttrKey {
             Self::Value
                 | Self::Checked
                 | Self::Disabled
+                | Self::Inert
+                | Self::Persistent
                 | Self::Id
                 | Self::Dir
                 | Self::Type

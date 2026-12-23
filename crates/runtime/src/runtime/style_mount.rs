@@ -559,11 +559,35 @@ fn build_runtime_element_node_facts(
             SnapshotValue::Bool(false) => {}
         }
     }
+    let mut saw_open_attr = false;
+    let mut saw_data_state = false;
     semantics.for_each_projected_css_attr(disabled, |name, value| {
+        if name == "data-open" || name == "data-closed" {
+            saw_open_attr = true;
+        }
+        if name == "data-state" {
+            saw_data_state = true;
+        }
         node.attrs
             .entry(name.to_owned())
             .or_insert_with(|| value.to_owned());
     });
+    if let Some(open) = attrs
+        .iter()
+        .find(|a| a.name() == "open")
+        .and_then(SnapshotAttr::as_bool)
+    {
+        if !saw_open_attr {
+            node.attrs
+                .entry(String::from(if open { "data-open" } else { "data-closed" }))
+                .or_default();
+        }
+        if !saw_data_state {
+            node.attrs
+                .entry(String::from("data-state"))
+                .or_insert_with(|| String::from(if open { "open" } else { "closed" }));
+        }
+    }
     node
 }
 

@@ -39,7 +39,7 @@ pub(crate) fn ensure_spacers(
                 name: "role",
                 key: Some(AttrKey::Role),
                 binding: Some(role),
-                relation_ref: None,
+                relation_refs: Vec::new(),
             }],
             style_set: zenui_style::cascade::StyleSet::EMPTY,
             events: Vec::new(),

@@ -579,14 +579,16 @@ impl Runtime {
                         // 或绑定数超限的引用在挂载前显式拒绝；未绑定的活引用
                         // 允许挂载，目标稍后出现时按当前绑定解析。
                         Attr::Semantics {
-                            value: SemanticsValue::Relation(reference),
+                            value: SemanticsValue::Relations(references),
                             ..
                         } => {
-                            if let Err(message) =
-                                with_state(|state| state.element_ref_binding_check(*reference))
-                            {
-                                with_state(|state| state.dispose_owner(owner));
-                                return Err(MountError::ElementRef(message));
+                            for reference in references {
+                                if let Err(message) =
+                                    with_state(|state| state.element_ref_binding_check(*reference))
+                                {
+                                    with_state(|state| state.dispose_owner(owner));
+                                    return Err(MountError::ElementRef(message));
+                                }
                             }
                         }
                         _ => {}
@@ -631,7 +633,7 @@ impl Runtime {
                     matches!(
                         attr,
                         Attr::Semantics {
-                            value: SemanticsValue::Relation(_),
+                            value: SemanticsValue::Relations(_),
                             ..
                         }
                     )
@@ -649,6 +651,9 @@ impl Runtime {
                                     let part = table.part_id(BindingPart::Attr(name));
                                     let binding = match value {
                                         AttrValue::Text(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
+                                        AttrValue::OptionalText(read) => {
                                             crate::node::read_into_binding(read, table)
                                         }
                                         AttrValue::Bool(read) => {
@@ -674,7 +679,7 @@ impl Runtime {
                                 // 引用关系没有绑定槽：目标在每次快照构建时
                                 // 从引用当前绑定解析。
                                 let value = match value {
-                                    SemanticsValue::Relation(reference) => {
+                                    SemanticsValue::Relations(references) => {
                                         push_relation_attr(
                                             state,
                                             tree,
@@ -682,7 +687,7 @@ impl Runtime {
                                             &mut bindings,
                                             name,
                                             key,
-                                            reference,
+                                            references,
                                         );
                                         continue;
                                     }
@@ -701,7 +706,7 @@ impl Runtime {
                                         SemanticsValue::Bool(read) => {
                                             crate::node::read_into_binding(read, table)
                                         }
-                                        SemanticsValue::Relation(_) => {
+                                        SemanticsValue::Relations(_) => {
                                             unreachable!("relation targets have no binding")
                                         }
                                     };

@@ -1211,14 +1211,15 @@ pub struct MountedAttr {
     key: Option<AttrKey>,
     /// 属性值的绑定槽；引用关系目标没有绑定槽。
     binding: Option<BindingRef>,
-    /// 关系属性引用的元素；快照构建时解析为已提交节点身份。
-    relation_ref: Option<zenui_view::ElementRefId>,
+    /// 关系属性引用的一个或多个元素；快照构建时按顺序解析为已提交节点身份。
+    relation_refs: Vec<zenui_view::ElementRefId>,
 }
 
 /// 已提交属性值的比较用投影；值本身只在 `BindingSlot.current`。
 #[derive(Clone, PartialEq, Eq)]
 enum AttrCurrent {
     Text(String),
+    OptText(Option<String>),
     Bool(bool),
     Role(Role),
 }

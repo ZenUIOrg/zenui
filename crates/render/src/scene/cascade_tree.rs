@@ -1226,13 +1226,11 @@ fn build_node_facts(
 
 /// 将类型化无障碍语义投影为对应标准属性，使 `[aria-*]`、`[role="..."]` 与 `[data-state="..."]` 选择器可直接命中。
 fn project_semantics_attrs(element: &SnapshotElement, attrs: &mut BTreeMap<String, String>) {
-    element
-        .semantics()
-        .for_each_projected_css_attr(element.disabled(), |name, value| {
-            attrs
-                .entry(name.to_owned())
-                .or_insert_with(|| value.to_owned());
-        });
+    element.for_each_projected_css_attr(|name, value| {
+        attrs
+            .entry(name.to_owned())
+            .or_insert_with(|| value.to_owned());
+    });
 }
 
 fn compute_pseudo_states(

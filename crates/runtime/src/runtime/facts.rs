@@ -276,8 +276,8 @@ pub(super) fn anchor_relation_ref(plan: &zenui_view::ElementPlan) -> Option<Elem
     plan.attrs.iter().find_map(|attr| match attr {
         Attr::Semantics {
             key: AttrKey::Anchor,
-            value: SemanticsValue::Relation(reference),
-        } => Some(*reference),
+            value: SemanticsValue::Relations(references),
+        } => references.first().copied(),
         _ => None,
     })
 }
@@ -327,8 +327,8 @@ fn plan_has_anchor_relation(plan: &zenui_view::ElementPlan) -> bool {
             attr,
             Attr::Semantics {
                 key: AttrKey::Anchor,
-                value: SemanticsValue::Relation(_),
-            }
+                value: SemanticsValue::Relations(references),
+            } if !references.is_empty()
         )
     })
 }

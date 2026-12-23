@@ -59,14 +59,14 @@ fn dynamic_role_keeps_the_expression_path() {
 
 #[test]
 fn unknown_aria_attributes_name_the_bad_token_and_the_migration() {
-    let error = expand(quote! { <view aria:modal="true" /> }).unwrap_err();
+    let error = expand(quote! { <view aria:bogus="true" /> }).unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("unknown aria attribute `aria:modal`"),
+        message.contains("unknown aria attribute `aria:bogus`"),
         "{message}"
     );
     assert!(message.contains("aria:label"), "{message}");
-    assert!(message.contains("selected"), "{message}");
+    assert!(message.contains("aria:disabled"), "{message}");
 }
 
 #[test]

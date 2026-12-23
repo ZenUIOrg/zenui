@@ -1005,6 +1005,47 @@ impl SnapshotElement {
         self.attr("disabled").and_then(SnapshotAttr::as_bool) == Some(true)
     }
 
+    /// `aria-disabled` 是否为真（`focusableWhenDisabled` 语义：可聚焦但语义禁用）。
+    pub fn aria_disabled(&self) -> bool {
+        self.semantic_state(SnapshotState::AriaDisabled) == Some(true)
+    }
+
+    /// `inert` 是否为真；惰性子树对命中、焦点与无障碍整体不可见。
+    pub fn inert(&self) -> bool {
+        self.attr("inert").and_then(SnapshotAttr::as_bool) == Some(true)
+    }
+
+    /// `persistent` 是否为真；持久浮层（如 Toast）豁免模态层指针拦截。
+    pub fn persistent(&self) -> bool {
+        self.attr("persistent").and_then(SnapshotAttr::as_bool) == Some(true)
+    }
+
+    /// 将本元素的类型化无障碍语义与 `<overlay open>` 状态统一投影为标准 CSS 属性键值对
+    ///（`role`、`aria-*`、`data-open`/`data-closed`/`data-state` 等），供级联元素树与运行时
+    /// 静态选择器过滤共享唯一事实源（显式作者属性由调用方保留优先）。
+    pub fn for_each_projected_css_attr(&self, mut visit: impl FnMut(&'static str, &str)) {
+        let mut saw_open_attr = false;
+        let mut saw_data_state = false;
+        self.semantics()
+            .for_each_projected_css_attr(self.disabled(), |name, value| {
+                if name == "data-open" || name == "data-closed" {
+                    saw_open_attr = true;
+                }
+                if name == "data-state" {
+                    saw_data_state = true;
+                }
+                visit(name, value);
+            });
+        if let Some(open) = self.attr("open").and_then(SnapshotAttr::as_bool) {
+            if !saw_open_attr {
+                visit(if open { "data-open" } else { "data-closed" }, "");
+            }
+            if !saw_data_state {
+                visit("data-state", if open { "open" } else { "closed" });
+            }
+        }
+    }
+
     /// `access-key` 数据属性的已解析助记符；缺失或不是单个字符时为 `None`。
     ///
     /// 这是渲染下划线、runtime 激活与 UIA AccessKey 共用的唯一读取入口；
@@ -1229,6 +1270,54 @@ impl SnapshotSemantics {
         self.rich.as_deref().and_then(|rich| rich.value_range)
     }
 
+    /// 模态模式；支持布尔 `modal={true|false}` 与字符串 `modal="trap-focus"|"pointer"`。
+    pub fn modal_mode(&self) -> Option<SnapshotModalMode> {
+        self.rich.as_deref().and_then(|rich| rich.modal_mode)
+    }
+
+    /// 关联弹层类型（`aria-haspopup`）。
+    pub fn has_popup(&self) -> Option<&str> {
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.has_popup.as_deref())
+    }
+
+    /// 当前项指示（`aria-current`）。
+    pub fn current(&self) -> Option<&str> {
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.current.as_deref())
+    }
+
+    /// 显式实时区域播报策略（`aria-live`）。
+    pub fn live(&self) -> Option<SnapshotLive> {
+        self.rich.as_deref().and_then(|rich| rich.live)
+    }
+
+    /// 自动完成模式（`aria-autocomplete`）。
+    pub fn auto_complete(&self) -> Option<&str> {
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.auto_complete.as_deref())
+    }
+
+    /// 人类可读数值文本（`aria-valuetext`）。
+    pub fn value_text(&self) -> Option<&str> {
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.value_text.as_deref())
+    }
+
+    /// 显式 1-based 集合位置（`aria-posinset`）。
+    pub fn pos_in_set(&self) -> Option<u32> {
+        self.rich.as_deref().and_then(|rich| rich.pos_in_set)
+    }
+
+    /// 显式集合总数（`aria-setsize`，`-1` 表示未知）。
+    pub fn set_size(&self) -> Option<i32> {
+        self.rich.as_deref().and_then(|rich| rich.set_size)
+    }
+
     /// 元素关系语义；没有任何关系时为 `None`。
     pub fn relations(&self) -> Option<&SnapshotRelations> {
         self.rich
@@ -1241,7 +1330,7 @@ impl SnapshotSemantics {
     pub fn for_each_projected_css_attr(
         &self,
         disabled: bool,
-        mut visit: impl FnMut(&'static str, &'static str),
+        mut visit: impl FnMut(&'static str, &str),
     ) {
         if let Some(role) = self.role() {
             visit("role", role.name());
@@ -1254,6 +1343,9 @@ impl SnapshotSemantics {
             (SnapshotState::ReadOnly, "aria-readonly"),
             (SnapshotState::Required, "aria-required"),
             (SnapshotState::Modal, "aria-modal"),
+            (SnapshotState::AriaHidden, "aria-hidden"),
+            (SnapshotState::Busy, "aria-busy"),
+            (SnapshotState::Atomic, "aria-atomic"),
         ];
         for (state, name) in bool_pairs {
             if let Some(v) = self.state(state) {
@@ -1274,9 +1366,11 @@ impl SnapshotSemantics {
                 "",
             );
         }
-        if disabled {
+        if disabled || self.state(SnapshotState::AriaDisabled) == Some(true) {
             visit("aria-disabled", "true");
             visit("data-disabled", "");
+        } else if self.state(SnapshotState::AriaDisabled) == Some(false) {
+            visit("aria-disabled", "false");
         }
         if let Some(expanded) = self.state(SnapshotState::Expanded) {
             visit(if expanded { "data-open" } else { "data-closed" }, "");
@@ -1298,6 +1392,34 @@ impl SnapshotSemantics {
         }
         if self.state(SnapshotState::Required) == Some(true) {
             visit("data-required", "");
+        }
+        if self.state(SnapshotState::Busy) == Some(true) {
+            visit("data-busy", "");
+        }
+        if let Some(popup) = self.has_popup() {
+            visit("aria-haspopup", popup);
+        }
+        if let Some(current) = self.current() {
+            visit("aria-current", current);
+            if current != "false" {
+                visit("data-current", current);
+            }
+        }
+        if let Some(live) = self.live() {
+            visit(
+                "aria-live",
+                match live {
+                    SnapshotLive::Off => "off",
+                    SnapshotLive::Polite => "polite",
+                    SnapshotLive::Assertive => "assertive",
+                },
+            );
+        }
+        if let Some(ac) = self.auto_complete() {
+            visit("aria-autocomplete", ac);
+        }
+        if let Some(vt) = self.value_text() {
+            visit("aria-valuetext", vt);
         }
         if let Some(orient) = self.orientation() {
             let orient_str = match orient {
@@ -1345,7 +1467,8 @@ impl SnapshotSemantics {
     ///
     /// 角色不经过本方法：类型化 `Role` 绑定由 [`Self::set_role`] 直接写入，
     /// 不存在字符串解析回退。无法识别的方向、层级与数值不产生对应语义；
-    /// 状态只接受布尔值。没有产生富语义的属性不会触发分配。
+    /// 状态只接受布尔值（`modal` 额外接受 `"trap-focus"` / `"pointer"`）。
+    /// 没有产生富语义的属性不会触发分配。
     #[doc(hidden)]
     pub fn apply_attr(&mut self, key: AttrKey, value: &SnapshotValue) {
         match key {
@@ -1366,7 +1489,106 @@ impl SnapshotSemantics {
             AttrKey::ReadOnly => self.set_state(SnapshotState::ReadOnly, value),
             AttrKey::Required => self.set_state(SnapshotState::Required, value),
             AttrKey::Invalid => self.set_state(SnapshotState::Invalid, value),
-            AttrKey::Modal => self.set_state(SnapshotState::Modal, value),
+            AttrKey::AriaDisabled => self.set_state(SnapshotState::AriaDisabled, value),
+            AttrKey::AriaHidden => self.set_state(SnapshotState::AriaHidden, value),
+            AttrKey::Busy => self.set_state(SnapshotState::Busy, value),
+            AttrKey::Atomic => self.set_state(SnapshotState::Atomic, value),
+            AttrKey::Modal => {
+                if let Some(flag) = value.as_bool() {
+                    self.set_state_value(SnapshotState::Modal, Some(flag));
+                    self.rich_mut().modal_mode = Some(if flag {
+                        SnapshotModalMode::Full
+                    } else {
+                        SnapshotModalMode::None
+                    });
+                } else if let Some(text) = value.as_text() {
+                    let mode = match text.trim() {
+                        "true" | "full" => Some(SnapshotModalMode::Full),
+                        "trap-focus" => Some(SnapshotModalMode::TrapFocus),
+                        "pointer" => Some(SnapshotModalMode::Pointer),
+                        "false" | "none" => Some(SnapshotModalMode::None),
+                        _ => None,
+                    };
+                    if let Some(mode) = mode {
+                        self.set_state_value(
+                            SnapshotState::Modal,
+                            Some(mode != SnapshotModalMode::None),
+                        );
+                        self.rich_mut().modal_mode = Some(mode);
+                    }
+                }
+            }
+            AttrKey::HasPopup => {
+                if let Some(text) = value.as_text() {
+                    let t = text.trim();
+                    if matches!(
+                        t,
+                        "true" | "false" | "menu" | "listbox" | "tree" | "grid" | "dialog"
+                    ) {
+                        self.rich_mut().has_popup = Some(t.to_owned());
+                    }
+                } else if let Some(flag) = value.as_bool() {
+                    self.rich_mut().has_popup =
+                        Some(if flag { "true" } else { "false" }.to_owned());
+                }
+            }
+            AttrKey::Current => {
+                if let Some(text) = value.as_text() {
+                    let t = text.trim();
+                    if matches!(
+                        t,
+                        "page" | "step" | "location" | "date" | "time" | "true" | "false"
+                    ) {
+                        self.rich_mut().current = Some(t.to_owned());
+                    }
+                } else if let Some(flag) = value.as_bool() {
+                    self.rich_mut().current = Some(if flag { "true" } else { "false" }.to_owned());
+                }
+            }
+            AttrKey::Live => {
+                if let Some(text) = value.as_text() {
+                    let live = match text.trim() {
+                        "off" => Some(SnapshotLive::Off),
+                        "polite" => Some(SnapshotLive::Polite),
+                        "assertive" => Some(SnapshotLive::Assertive),
+                        _ => None,
+                    };
+                    if let Some(live) = live {
+                        self.rich_mut().live = Some(live);
+                    }
+                }
+            }
+            AttrKey::AutoComplete => {
+                if let Some(text) = value.as_text() {
+                    let t = text.trim();
+                    if matches!(t, "inline" | "list" | "both" | "none") {
+                        self.rich_mut().auto_complete = Some(t.to_owned());
+                    }
+                }
+            }
+            AttrKey::ValueText => {
+                if let Some(text) = value.as_text() {
+                    self.rich_mut().value_text = Some(text.to_owned());
+                }
+            }
+            AttrKey::PosInSet => {
+                if let Some(pos) = value
+                    .as_text()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                    .filter(|pos| *pos > 0)
+                {
+                    self.rich_mut().pos_in_set = Some(pos);
+                }
+            }
+            AttrKey::SetSize => {
+                if let Some(size) = value
+                    .as_text()
+                    .and_then(|text| text.trim().parse::<i32>().ok())
+                    .filter(|size| *size >= -1)
+                {
+                    self.rich_mut().set_size = Some(size);
+                }
+            }
             AttrKey::Orientation => {
                 let orientation = value.as_text().and_then(|text| match text {
                     "horizontal" => Some(SnapshotOrientation::Horizontal),
@@ -1415,17 +1637,21 @@ impl SnapshotSemantics {
                     self.rich_mut().column_count = Some(count);
                 }
             }
-            // 关系只经 `apply_relation_node` 发布已解析的元素身份；文本值
-            // 不是关系来源，和未知形状一样被忽略。
+            // 关系只经 `apply_relation_node` / `apply_relation_nodes` 发布已解析的元素身份；
+            // 文本值不是关系来源，和未知形状一样被忽略。
             AttrKey::LabelledBy
             | AttrKey::DescribedBy
+            | AttrKey::ErrorMessage
             | AttrKey::Controls
+            | AttrKey::Owns
             | AttrKey::ActiveDescendant
             | AttrKey::Anchor => {}
             // 数据属性不产生语义；overlay 放置键、图标/图像名称、替代文本与
             // tab 顺序由消费者读取快照属性列表。
             AttrKey::Value
             | AttrKey::Disabled
+            | AttrKey::Inert
+            | AttrKey::Persistent
             | AttrKey::Id
             | AttrKey::Dir
             | AttrKey::Type
@@ -1459,13 +1685,30 @@ impl SnapshotSemantics {
     /// runtime 专用：发布一条已解析到节点身份的关系语义。
     ///
     /// 只有关系键生效；目标来自 `ElementRef` 的当前绑定，已提交目标不再按
-    /// 字符串 id、标签或结构回退。
+    /// 字符串 id、标签或结构回退。对多目标关系键（`labelled-by`、`described-by`、
+    /// `controls`、`owns`）按声明顺序去重追加。
     #[doc(hidden)]
     pub fn apply_relation_node(&mut self, key: AttrKey, target: NodeId) {
         self.rich_mut()
             .relations
             .get_or_insert_with(SnapshotRelations::default)
-            .set_node(key, target);
+            .add_node(key, target);
+    }
+
+    /// runtime 专用：发布多目标关系语义（按顺序去重替换同键目标列表）。
+    #[doc(hidden)]
+    pub fn apply_relation_nodes(&mut self, key: AttrKey, targets: &[NodeId]) {
+        if targets.is_empty() {
+            return;
+        }
+        let relations = self
+            .rich_mut()
+            .relations
+            .get_or_insert_with(SnapshotRelations::default);
+        relations.clear_node(key);
+        for &target in targets {
+            relations.add_node(key, target);
+        }
     }
 
     /// runtime 专用：清除一条已提交关系语义。
@@ -1527,6 +1770,14 @@ pub(crate) struct SnapshotRichSemantics {
     role: Option<Role>,
     label: Option<String>,
     states: SnapshotStates,
+    modal_mode: Option<SnapshotModalMode>,
+    has_popup: Option<String>,
+    current: Option<String>,
+    live: Option<SnapshotLive>,
+    auto_complete: Option<String>,
+    value_text: Option<String>,
+    pos_in_set: Option<u32>,
+    set_size: Option<i32>,
     orientation: Option<SnapshotOrientation>,
     level: Option<u8>,
     sort_direction: Option<SnapshotSortDirection>,
@@ -1540,6 +1791,30 @@ impl SnapshotRichSemantics {
     fn label(&self) -> Option<&str> {
         self.label.as_deref()
     }
+}
+
+/// 浮层模态模式：`Full` 同时拦截焦点与背景指针，`TrapFocus` 仅锁焦点，`Pointer` 仅拦截背景指针。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SnapshotModalMode {
+    /// 非模态。
+    None,
+    /// 完整模态：锁定焦点并拦截背景指针。
+    Full,
+    /// 仅锁定键盘焦点，允许外部指针穿透。
+    TrapFocus,
+    /// 仅拦截外部指针交互，不强制锁定键盘焦点。
+    Pointer,
+}
+
+/// 实时区域显式播报策略（`aria-live`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SnapshotLive {
+    /// 关闭播报。
+    Off,
+    /// 礼貌播报。
+    Polite,
+    /// 立即打断播报。
+    Assertive,
 }
 
 /// 快照语义的三态状态；属性缺失时没有条目，出现时区分 `false` 与 `true`。
@@ -1567,6 +1842,14 @@ pub enum SnapshotState {
     Invalid,
     /// 模态焦点作用域；`dialog`/`alertdialog` 上的 `modal` 属性投影到这里。
     Modal,
+    /// WAI-ARIA 语义禁用（`aria-disabled`）；保留焦点与键盘遍历。
+    AriaDisabled,
+    /// 从无障碍树隐藏（`aria-hidden`）。
+    AriaHidden,
+    /// 区域繁忙/更新中（`aria-busy`）。
+    Busy,
+    /// 实时区域原子播报（`aria-atomic`）。
+    Atomic,
 }
 
 impl SnapshotState {
@@ -1583,13 +1866,17 @@ impl SnapshotState {
             Self::Required => 8,
             Self::Invalid => 9,
             Self::Modal => 10,
+            Self::AriaDisabled => 11,
+            Self::AriaHidden => 12,
+            Self::Busy => 13,
+            Self::Atomic => 14,
         }
     }
 }
 
 /// 三态状态的存储；每项独立，缺省与 `Some(false)` 不同。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SnapshotStates([Option<bool>; 11]);
+struct SnapshotStates([Option<bool>; 15]);
 
 impl SnapshotStates {
     fn get(self, state: SnapshotState) -> Option<bool> {
@@ -1666,34 +1953,62 @@ impl PartialEq for SnapshotValueRange {
 
 impl Eq for SnapshotValueRange {}
 
-/// 元素关系语义：名称、描述、控制、活动后代与锚点目标。
+/// 元素关系语义：名称、描述、错误消息、控制、拥有、活动后代与锚点目标。
 ///
-/// 关系目标来自 `labelled-by`、`described-by`、`controls`、
-/// `active-descendant` 与 `anchor` 语义键。目标只来自 `ElementRef` 的当前
+/// 关系目标来自 `labelled-by`、`described-by`、`error-message`、`controls`、
+/// `owns`、`active-descendant` 与 `anchor` 语义键。目标只来自 `ElementRef` 的当前
 /// 绑定，发布同一棵树里的已提交节点身份；没有字符串 id、标签或结构回退。
+/// `labelled-by`、`described-by`、`controls` 与 `owns` 支持多目标有序列表。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotRelations {
-    labelled_by: Option<NodeId>,
-    described_by: Option<NodeId>,
-    controls: Option<NodeId>,
+    labelled_by: Vec<NodeId>,
+    described_by: Vec<NodeId>,
+    error_message: Option<NodeId>,
+    controls: Vec<NodeId>,
+    owns: Vec<NodeId>,
     active_descendant: Option<NodeId>,
     anchor: Option<NodeId>,
 }
 
 impl SnapshotRelations {
-    /// 提供名称的目标。
-    pub const fn labelled_by(&self) -> Option<NodeId> {
-        self.labelled_by
+    /// 提供名称的首个目标。
+    pub fn labelled_by(&self) -> Option<NodeId> {
+        self.labelled_by.first().copied()
     }
 
-    /// 提供详细描述的目标。
-    pub const fn described_by(&self) -> Option<NodeId> {
-        self.described_by
+    /// 提供名称的全部有序目标。
+    pub fn labelled_by_all(&self) -> &[NodeId] {
+        &self.labelled_by
     }
 
-    /// 被该控件操作的目标。
-    pub const fn controls(&self) -> Option<NodeId> {
-        self.controls
+    /// 提供详细描述的首个目标。
+    pub fn described_by(&self) -> Option<NodeId> {
+        self.described_by.first().copied()
+    }
+
+    /// 提供详细描述的全部有序目标。
+    pub fn described_by_all(&self) -> &[NodeId] {
+        &self.described_by
+    }
+
+    /// 提供错误提示的目标（`aria-errormessage`）。
+    pub const fn error_message(&self) -> Option<NodeId> {
+        self.error_message
+    }
+
+    /// 被该控件操作的首个目标。
+    pub fn controls(&self) -> Option<NodeId> {
+        self.controls.first().copied()
+    }
+
+    /// 被该控件操作的全部有序目标。
+    pub fn controls_all(&self) -> &[NodeId] {
+        &self.controls
+    }
+
+    /// 逻辑拥有的全部有序目标（`aria-owns`）。
+    pub fn owns_all(&self) -> &[NodeId] {
+        &self.owns
     }
 
     /// 焦点停留在控件上时的活动后代目标。
@@ -1706,28 +2021,46 @@ impl SnapshotRelations {
         self.anchor
     }
 
-    fn set_node(&mut self, key: AttrKey, target: NodeId) {
-        let slot = match key {
-            AttrKey::LabelledBy => &mut self.labelled_by,
-            AttrKey::DescribedBy => &mut self.described_by,
-            AttrKey::Controls => &mut self.controls,
-            AttrKey::ActiveDescendant => &mut self.active_descendant,
-            AttrKey::Anchor => &mut self.anchor,
-            _ => return,
-        };
-        *slot = Some(target);
+    fn add_node(&mut self, key: AttrKey, target: NodeId) {
+        match key {
+            AttrKey::LabelledBy => {
+                if !self.labelled_by.contains(&target) {
+                    self.labelled_by.push(target);
+                }
+            }
+            AttrKey::DescribedBy => {
+                if !self.described_by.contains(&target) {
+                    self.described_by.push(target);
+                }
+            }
+            AttrKey::ErrorMessage => self.error_message = Some(target),
+            AttrKey::Controls => {
+                if !self.controls.contains(&target) {
+                    self.controls.push(target);
+                }
+            }
+            AttrKey::Owns => {
+                if !self.owns.contains(&target) {
+                    self.owns.push(target);
+                }
+            }
+            AttrKey::ActiveDescendant => self.active_descendant = Some(target),
+            AttrKey::Anchor => self.anchor = Some(target),
+            _ => {}
+        }
     }
 
     fn clear_node(&mut self, key: AttrKey) {
-        let slot = match key {
-            AttrKey::LabelledBy => &mut self.labelled_by,
-            AttrKey::DescribedBy => &mut self.described_by,
-            AttrKey::Controls => &mut self.controls,
-            AttrKey::ActiveDescendant => &mut self.active_descendant,
-            AttrKey::Anchor => &mut self.anchor,
-            _ => return,
-        };
-        *slot = None;
+        match key {
+            AttrKey::LabelledBy => self.labelled_by.clear(),
+            AttrKey::DescribedBy => self.described_by.clear(),
+            AttrKey::ErrorMessage => self.error_message = None,
+            AttrKey::Controls => self.controls.clear(),
+            AttrKey::Owns => self.owns.clear(),
+            AttrKey::ActiveDescendant => self.active_descendant = None,
+            AttrKey::Anchor => self.anchor = None,
+            _ => {}
+        }
     }
 }
 

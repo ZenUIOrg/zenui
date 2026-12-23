@@ -421,8 +421,8 @@ impl IntoElementRef for ElementRef {
 }
 
 impl IntoRelationTarget for ElementRef {
-    fn into_relation_target(self) -> ElementRefId {
-        self.id()
+    fn into_relation_targets(self) -> Vec<ElementRefId> {
+        vec![self.id()]
     }
 }
 

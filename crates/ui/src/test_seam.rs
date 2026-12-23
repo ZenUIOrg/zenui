@@ -163,13 +163,11 @@ pub(crate) fn resolve_snapshot_element_in_dir(
             facts = facts.with_attr(a.name(), "");
         }
     }
-    element
-        .semantics()
-        .for_each_projected_css_attr(element.disabled(), |k, v| {
-            if !facts.attrs.contains_key(k) {
-                facts.attrs.insert(k.to_owned(), v.to_owned());
-            }
-        });
+    element.for_each_projected_css_attr(|k, v| {
+        if !facts.attrs.contains_key(k) {
+            facts.attrs.insert(k.to_owned(), v.to_owned());
+        }
+    });
     facts.direction = Some(direction);
     let facts = Facts::standalone(facts);
     let mut env = Environment::new();

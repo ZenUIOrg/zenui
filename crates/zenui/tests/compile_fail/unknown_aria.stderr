@@ -1,5 +1,5 @@
-error: unknown aria attribute `aria:modal`; only `aria:label` and `aria:pressed` map to typed semantics, other state uses typed keys such as `selected`, `expanded` or `level`
+error: unknown aria attribute `aria:bogus`; use a registered typed ARIA attribute such as `aria:label`, `aria:disabled`, `aria:expanded`, `aria:selected`, `aria:haspopup`, `aria:live`, or `aria:current`
  --> tests/compile_fail/unknown_aria.rs:4:27
   |
-4 |     let _ = view! { <view aria:modal="true" /> };
+4 |     let _ = view! { <view aria:bogus="true" /> };
   |                           ^^^^^^^^^^

@@ -114,7 +114,7 @@ fn derive_set_positions(nodes: &mut [AccessibleNode]) {
         for child in &nodes[parent].children {
             match nodes[*child].role {
                 Some(Role::TreeItem) => tree_items.push(*child),
-                Some(Role::ListItem) => list_items.push(*child),
+                Some(Role::ListItem | Role::Option) => list_items.push(*child),
                 _ => {}
             }
         }
@@ -127,8 +127,12 @@ fn derive_set_positions(nodes: &mut [AccessibleNode]) {
         }
     }
     for (index, node) in nodes.iter_mut().enumerate() {
-        node.position_in_set = positions[index];
-        node.size_of_set = sizes[index];
+        if node.position_in_set.is_none() {
+            node.position_in_set = positions[index];
+        }
+        if node.size_of_set.is_none() {
+            node.size_of_set = sizes[index];
+        }
     }
 }
 
@@ -182,7 +186,7 @@ fn scan_table_rows(nodes: &[AccessibleNode], parent: usize, scan: &mut RowScan<'
 
     for child in &nodes[parent].children {
         let node = &nodes[*child];
-        if node.role == Some(Role::Table) {
+        if matches!(node.role, Some(Role::Table | Role::Grid)) {
             continue;
         }
         if node.role == Some(Role::Row) {
@@ -210,14 +214,14 @@ fn scan_table_rows(nodes: &[AccessibleNode], parent: usize, scan: &mut RowScan<'
 fn is_cell_role(role: Option<Role>) -> bool {
     matches!(
         role,
-        Some(Role::Cell | Role::RowHeader | Role::ColumnHeader)
+        Some(Role::Cell | Role::GridCell | Role::RowHeader | Role::ColumnHeader)
     )
 }
 
-/// 表格容器派生 Grid/Table 结构，单元格派生 GridItem/TableItem 位置。
+/// 表格/网格容器派生 Grid/Table 结构，单元格派生 GridItem/TableItem 位置。
 fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandSpan>>) {
     let tables: Vec<usize> = (1..nodes.len())
-        .filter(|index| nodes[*index].role == Some(Role::Table))
+        .filter(|index| matches!(nodes[*index].role, Some(Role::Table | Role::Grid)))
         .collect();
     let mut grids = vec![None; nodes.len()];
     let mut grid_items = vec![None; nodes.len()];
@@ -454,8 +458,10 @@ mod tests {
             name: String::new(),
             automation_id: String::new(),
             enabled: true,
+            aria_disabled: false,
             focusable: false,
             focused: false,
+            active_descendant: None,
             offscreen: false,
             toggle_state: None,
             indeterminate: None,
@@ -466,6 +472,9 @@ mod tests {
             required: false,
             invalid: None,
             help_text: None,
+            value_text: None,
+            has_popup: None,
+            current: None,
             range: None,
             selection_container: false,
             level,

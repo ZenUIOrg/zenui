@@ -1169,11 +1169,14 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
     for attr in state.element_attrs(element) {
         // 引用关系在每次构建时解析成当前绑定的节点身份；目标未挂载或
         // 引用失效时不发布关系，不回退到字符串 id 或相邻元素。
-        if let Some(reference) = attr.relation_ref {
-            if let Some(target) = state.relation_target_in_tree(reference, element)
-                && let Some(key) = attr.key
-            {
-                semantics.apply_relation_node(key, target);
+        if !attr.relation_refs.is_empty() {
+            if let Some(key) = attr.key {
+                let targets: Vec<NodeId> = attr
+                    .relation_refs
+                    .iter()
+                    .filter_map(|reference| state.relation_target_in_tree(*reference, element))
+                    .collect();
+                semantics.apply_relation_nodes(key, &targets);
             }
             continue;
         }
@@ -1194,6 +1197,11 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
         let value = if table.is_text(binding) {
             table
                 .text_current(binding)
+                .map(|text| SnapshotValue::Text(text.to_owned()))
+        } else if table.is_opt_text(binding) {
+            table
+                .opt_text_current(binding)
+                .flatten()
                 .map(|text| SnapshotValue::Text(text.to_owned()))
         } else if table.is_bool(binding) {
             table.bool_current(binding).map(SnapshotValue::Bool)

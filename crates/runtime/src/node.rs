@@ -837,6 +837,7 @@ const LENGTH_TABLE: u8 = 3;
 const OPACITY_TABLE: u8 = 4;
 const ROW_SET_TABLE: u8 = 5;
 const ROLE_TABLE: u8 = 6;
+const OPT_TEXT_TABLE: u8 = 7;
 
 enum BindingCell<T> {
     Live(BindingSlot<T>),
@@ -1040,11 +1041,18 @@ binding_value!(Length, LENGTH_TABLE, lengths);
 binding_value!(Opacity, OPACITY_TABLE, opacities);
 binding_value!(RowSet, ROW_SET_TABLE, row_sets);
 binding_value!(Role, ROLE_TABLE, roles);
+binding_value!(
+    Option<String>,
+    OPT_TEXT_TABLE,
+    opt_text,
+    heap = |value: &Option<String>| value.as_ref().map_or(0, String::capacity)
+);
 
 /// 绑定槽的值类型；由 `BindingRef.table` 决定，读取方据此还原 typed 槽。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BindingType {
     Text,
+    OptText,
     Bool,
     Color,
     Length,
@@ -1056,6 +1064,7 @@ pub(crate) enum BindingType {
 /// 每棵树一份的绑定表；元素只存 `BindingListId`，Show/For 存直接 ref。
 pub struct BindingTable {
     text: BindingArena<String>,
+    opt_text: BindingArena<Option<String>>,
     bools: BindingArena<bool>,
     colors: BindingArena<Color>,
     lengths: BindingArena<Length>,
@@ -1071,6 +1080,7 @@ impl BindingTable {
     pub(crate) const fn new() -> Self {
         Self {
             text: BindingArena::new(),
+            opt_text: BindingArena::new(),
             bools: BindingArena::new(),
             colors: BindingArena::new(),
             lengths: BindingArena::new(),
@@ -1153,6 +1163,10 @@ impl BindingTable {
                 .get(reference)
                 .and_then(BindingSlot::last_epoch),
             ROLE_TABLE => self.roles.get(reference).and_then(BindingSlot::last_epoch),
+            OPT_TEXT_TABLE => self
+                .opt_text
+                .get(reference)
+                .and_then(BindingSlot::last_epoch),
             _ => None,
         }
     }
@@ -1186,6 +1200,10 @@ impl BindingTable {
                 .is_some_and(|slot| slot.fault.is_some()),
             ROLE_TABLE => self
                 .roles
+                .get(reference)
+                .is_some_and(|slot| slot.fault.is_some()),
+            OPT_TEXT_TABLE => self
+                .opt_text
                 .get(reference)
                 .is_some_and(|slot| slot.fault.is_some()),
             _ => false,
@@ -1230,6 +1248,11 @@ impl BindingTable {
                     slot.record_epoch(epoch);
                 }
             }
+            OPT_TEXT_TABLE => {
+                if let Some(slot) = self.opt_text.get_mut(reference) {
+                    slot.record_epoch(epoch);
+                }
+            }
             _ => {}
         }
     }
@@ -1244,6 +1267,7 @@ impl BindingTable {
             OPACITY_TABLE => self.opacities.release(reference).is_some(),
             ROW_SET_TABLE => self.row_sets.release(reference).is_some(),
             ROLE_TABLE => self.roles.release(reference).is_some(),
+            OPT_TEXT_TABLE => self.opt_text.release(reference).is_some(),
             _ => false,
         }
     }
@@ -1258,6 +1282,11 @@ impl BindingTable {
         reference.table() == BOOL_TABLE
     }
 
+    /// 引用是否落在可选文本表。
+    pub(crate) fn is_opt_text(&self, reference: BindingRef) -> bool {
+        reference.table() == OPT_TEXT_TABLE
+    }
+
     /// 引用是否落在角色表。
     pub(crate) fn is_role(&self, reference: BindingRef) -> bool {
         reference.table() == ROLE_TABLE
@@ -1267,6 +1296,7 @@ impl BindingTable {
     pub(crate) fn kind(&self, reference: BindingRef) -> Option<BindingType> {
         Some(match reference.table() {
             TEXT_TABLE => BindingType::Text,
+            OPT_TEXT_TABLE => BindingType::OptText,
             BOOL_TABLE => BindingType::Bool,
             COLOR_TABLE => BindingType::Color,
             LENGTH_TABLE => BindingType::Length,
@@ -1281,6 +1311,9 @@ impl BindingTable {
     pub(crate) fn read_slot(&self, reference: BindingRef) -> Option<ReadSlot> {
         match reference.table() {
             TEXT_TABLE => self.slot::<String>(reference).map(|slot| slot.source),
+            OPT_TEXT_TABLE => self
+                .slot::<Option<String>>(reference)
+                .map(|slot| slot.source),
             BOOL_TABLE => self.slot::<bool>(reference).map(|slot| slot.source),
             COLOR_TABLE => self.slot::<Color>(reference).map(|slot| slot.source),
             LENGTH_TABLE => self.slot::<Length>(reference).map(|slot| slot.source),
@@ -1297,6 +1330,12 @@ impl BindingTable {
             .and_then(|slot| slot.current.as_deref())
     }
 
+    /// 已提交可选文本；外层 `None` 表示尚未提交，内层 `None` 表示显式省略该属性。
+    pub(crate) fn opt_text_current(&self, reference: BindingRef) -> Option<Option<&str>> {
+        self.slot::<Option<String>>(reference)
+            .and_then(|slot| slot.current.as_ref().map(Option::as_deref))
+    }
+
     /// 已提交布尔值；`None` 表示首次求值尚未成功。
     pub(crate) fn bool_current(&self, reference: BindingRef) -> Option<bool> {
         self.slot::<bool>(reference).and_then(|slot| slot.current)
@@ -1309,6 +1348,7 @@ impl BindingTable {
 
     pub(crate) fn live(&self) -> usize {
         self.text.live()
+            + self.opt_text.live()
             + self.bools.live()
             + self.colors.live()
             + self.lengths.live()
@@ -1320,6 +1360,7 @@ impl BindingTable {
     /// 已提交绑定值的槽头与字符串堆字节；`RowSet` 数据单独计预算。
     pub(crate) fn memory_bytes(&self) -> usize {
         self.text.memory_bytes()
+            + self.opt_text.memory_bytes()
             + self.bools.memory_bytes()
             + self.colors.memory_bytes()
             + self.lengths.memory_bytes()
@@ -1330,6 +1371,7 @@ impl BindingTable {
 
     pub(crate) fn storage_len(&self) -> usize {
         self.text.storage_len()
+            + self.opt_text.storage_len()
             + self.bools.storage_len()
             + self.colors.storage_len()
             + self.lengths.storage_len()

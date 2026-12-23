@@ -118,6 +118,34 @@ impl zenui_view::IntoAttr for Memo<bool> {
     }
 }
 
+impl zenui_view::IntoAttr for Once<Option<String>> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::OptionalText(zenui_view::Read::Once(zenui_view::OnceRead::new(
+            self.into_inner(),
+        )))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<Option<&'static str>> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::OptionalText(zenui_view::Read::Once(zenui_view::OnceRead::new(
+            self.into_inner().map(str::to_owned),
+        )))
+    }
+}
+
+impl zenui_view::IntoAttr for Signal<Option<String>> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::OptionalText(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Memo<Option<String>> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::OptionalText(zenui_view::Read::from(self))
+    }
+}
+
 impl zenui_view::IntoCssValue for Once<String> {
     fn into_css_value(self) -> zenui_view::CssStyleValue {
         zenui_view::CssStyleValue::Text(zenui_view::IntoText::into_text(self))
