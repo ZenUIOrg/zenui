@@ -462,7 +462,7 @@ impl MotionEngine {
             };
         }
 
-        // 3. 系统关闭动效（`reduced_motion || high_contrast`）：
+        // 3. 系统关闭动效（`reduced_motion`）：
         //    跳过过渡与无限循环，并将有限 `@keyframes` 直接定格到终态（`is_animating == false`）。
         if !input.animations_enabled {
             let mut out = working_base.unwrap_or_else(|| (**target).clone());

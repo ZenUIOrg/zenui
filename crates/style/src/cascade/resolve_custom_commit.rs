@@ -128,6 +128,7 @@ impl<'a> CustomResolver<'a> {
         }
         let reuse_inherited_custom = !self.facts.is_root()
             && self.inherited.from_parent
+            && self.ephemeral_custom_props.is_empty()
             && self
                 .raw_custom
                 .keys()

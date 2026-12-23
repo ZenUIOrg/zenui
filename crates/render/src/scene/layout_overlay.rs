@@ -1,7 +1,7 @@
 //! overlay 单元的独立测量、锚点解析与延迟发射。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use taffy::NodeId as TaffyNodeId;
 use taffy::Size as TaffySize;
@@ -9,7 +9,7 @@ use taffy::prelude::AvailableSpace;
 use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotElement, SnapshotNode};
 use zenui_style::Cursor;
-use zenui_style::cascade::{CapabilityMatrix, InlineDecl};
+use zenui_style::cascade::CustomPropId;
 use zenui_style::vocabulary::CollisionPolicy;
 
 use crate::SceneError;
@@ -427,13 +427,13 @@ impl Emitter<'_> {
             let cascade_env = self
                 .layout
                 .cascade_env_for(self.snapshot, self.viewport, self.env);
-            let decls = overlay_feedback_decls(placed.placement, placed.rect);
+            let feedback_props = overlay_feedback_props(placed.placement, placed.rect);
             let mut dirty = BTreeSet::new();
             let changed = self.layout.cascade.apply_overlay_placement_feedback(
                 overlay_element.key(),
                 placed.placement.side().name(),
                 placed.placement.align().name(),
-                decls,
+                feedback_props,
                 &cascade_env,
                 &mut dirty,
             );
@@ -478,18 +478,19 @@ impl Emitter<'_> {
                     let mut repl = self.place_overlay(root, &locked_spec, anchor, shaper)?;
                     repl.placement = repl.placement.with_flipped(was_flipped);
                     *placed = repl;
-                    // 若二次锁边重排改变了浮层尺寸，同步更新 `--transform-origin`/`--arrow-offset` 等纯值。
-                    let updated_decls = overlay_feedback_decls(placed.placement, placed.rect);
+                    // 若二次锁边重排改变了浮层尺寸，同步更新 `--transform-origin`/`--arrow-offset` 等纯值，
+                    // 并在子树布局样式发生变化时重新执行 Taffy 布局，防止箭头或子项停留在旧位置。
+                    let updated_props = overlay_feedback_props(placed.placement, placed.rect);
                     let mut ignored = BTreeSet::new();
                     if self.layout.cascade.apply_overlay_placement_feedback(
                         overlay_element.key(),
                         placed.placement.side().name(),
                         placed.placement.align().name(),
-                        updated_decls,
+                        updated_props,
                         &cascade_env,
                         &mut ignored,
                     ) {
-                        let mut ignored_inv = HashSet::new();
+                        let mut pass2_invalidated = HashSet::new();
                         refresh_overlay_subtree_top_down(
                             self.layout,
                             self.snapshot,
@@ -501,8 +502,25 @@ impl Emitter<'_> {
                             self.motion,
                             &index,
                             &cascade_env,
-                            &mut ignored_inv,
+                            &mut pass2_invalidated,
                         )?;
+                        if !pass2_invalidated.is_empty() {
+                            relayout_overlay_root(
+                                self.layout,
+                                root,
+                                spec.frame,
+                                placed.measure_caps,
+                                self.viewport,
+                                self.env.direction(),
+                                shaper,
+                            )?;
+                            if spec.frame != OverlayFrame::Window {
+                                let size =
+                                    self.layout.tree.layout(root).map_err(layout_error)?.size;
+                                placed.rect.width = size.width;
+                                placed.rect.height = size.height;
+                            }
+                        }
                     }
                 }
             }
@@ -521,47 +539,7 @@ impl Emitter<'_> {
                 self.motion,
                 shaper,
                 |layout, shaper| {
-                    let base = layout
-                        .meta
-                        .get(&root)
-                        .and_then(|meta| meta.style.clone())
-                        .ok_or_else(|| SceneError::Layout {
-                            message: String::from("an overlay root has no declared layout style"),
-                        })?;
-                    let mut style = base;
-                    if frame == OverlayFrame::Window {
-                        style.size.width = taffy::style::Dimension::length(viewport.width());
-                        style.size.height = taffy::style::Dimension::length(viewport.height());
-                    } else {
-                        if let Some(cap) = caps.width {
-                            style.max_size.width = cap_max_size(style.max_size.width, cap);
-                        }
-                        if let Some(cap) = caps.height {
-                            style.max_size.height = cap_max_size(style.max_size.height, cap);
-                        }
-                    }
-                    if layout.tree.style(root).map_err(layout_error)? != &style {
-                        layout.tree.set_style(root, style).map_err(layout_error)?;
-                    }
-                    layout
-                        .tree
-                        .compute_layout_with_viewport(
-                            root,
-                            TaffySize {
-                                width: AvailableSpace::MaxContent,
-                                height: AvailableSpace::MaxContent,
-                            },
-                            TaffySize {
-                                width: viewport.width(),
-                                height: viewport.height(),
-                            },
-                            taffy_direction(direction),
-                            |inputs, _node, context, style, calcs| {
-                                measure_leaf(shaper, inputs, context, style, calcs)
-                            },
-                        )
-                        .map_err(layout_error)?;
-                    Ok(())
+                    relayout_overlay_root(layout, root, frame, caps, viewport, direction, shaper)
                 },
             )?;
             if relaid_out && frame != OverlayFrame::Window {
@@ -933,7 +911,7 @@ pub(super) fn finalize_full_emit(
         motion.presence.retain_live_records(scene, layout, snapshot);
     }
     motion.retain(scene, layout);
-    let now_ms = motion.ticker().now_millis() as f64;
+    let now_ms = motion.ticker().now_millis_f64();
     let (presence_exiting, presence_deadline_ms) =
         if layout.any_presence_nodes || !motion.presence_is_empty() {
             motion.presence.render_and_graft_ghosts(
@@ -1415,8 +1393,75 @@ pub(super) fn emit_ghost_scene(
     Ok(scene)
 }
 
-/// 构造浮层放置结果回填的 6 条 CSS 自定义属性声明。
-fn overlay_feedback_decls(placement: ResolvedPlacement, rect: Rect) -> Vec<InlineDecl> {
+/// 按已锁定的浮层框架与测量上限重跑单棵 `<overlay>` 根的 Taffy 布局。
+fn relayout_overlay_root(
+    layout: &mut RetainedLayout,
+    root: TaffyNodeId,
+    frame: OverlayFrame,
+    caps: OverlayMeasureCaps,
+    viewport: Viewport,
+    direction: zenui_style::Direction,
+    shaper: &mut TextShaper,
+) -> Result<(), SceneError> {
+    let base = layout
+        .meta
+        .get(&root)
+        .and_then(|meta| meta.style.clone())
+        .ok_or_else(|| SceneError::Layout {
+            message: String::from("an overlay root has no declared layout style"),
+        })?;
+    let mut style = base;
+    if frame == OverlayFrame::Window {
+        style.size.width = taffy::style::Dimension::length(viewport.width());
+        style.size.height = taffy::style::Dimension::length(viewport.height());
+    } else {
+        if let Some(cap) = caps.width {
+            style.max_size.width = cap_max_size(style.max_size.width, cap);
+        }
+        if let Some(cap) = caps.height {
+            style.max_size.height = cap_max_size(style.max_size.height, cap);
+        }
+    }
+    if layout.tree.style(root).map_err(layout_error)? != &style {
+        layout.tree.set_style(root, style).map_err(layout_error)?;
+    }
+    layout
+        .tree
+        .compute_layout_with_viewport(
+            root,
+            TaffySize {
+                width: AvailableSpace::MaxContent,
+                height: AvailableSpace::MaxContent,
+            },
+            TaffySize {
+                width: viewport.width(),
+                height: viewport.height(),
+            },
+            taffy_direction(direction),
+            |inputs, _node, context, style, calcs| {
+                measure_leaf(shaper, inputs, context, style, calcs)
+            },
+        )
+        .map_err(layout_error)
+}
+
+/// 进程级一次性驻留的 6 个浮层放置自定义属性句柄（固定名称，零每帧驻留增长）。
+fn overlay_feedback_prop_ids() -> &'static [CustomPropId; 6] {
+    static IDS: OnceLock<[CustomPropId; 6]> = OnceLock::new();
+    IDS.get_or_init(|| {
+        [
+            CustomPropId::intern("--anchor-width").expect("valid custom property"),
+            CustomPropId::intern("--anchor-height").expect("valid custom property"),
+            CustomPropId::intern("--available-width").expect("valid custom property"),
+            CustomPropId::intern("--available-height").expect("valid custom property"),
+            CustomPropId::intern("--transform-origin").expect("valid custom property"),
+            CustomPropId::intern("--arrow-offset").expect("valid custom property"),
+        ]
+    })
+}
+
+/// 构造浮层放置结果回填的 6 条临时自定义属性值（直接注入 `ResolveInput`，不触碰全局 `VALUE_POOL`）。
+fn overlay_feedback_props(placement: ResolvedPlacement, rect: Rect) -> [(CustomPropId, String); 6] {
     let (anchor_w, anchor_h) = placement
         .anchor_rect()
         .map_or((0.0, 0.0), |r| (r.width, r.height));
@@ -1441,11 +1486,15 @@ fn overlay_feedback_decls(placement: ResolvedPlacement, rect: Rect) -> Vec<Inlin
                 (pt.y - rect.y).max(0.0)
             }
         });
-    let css = format!(
-        "--anchor-width: {anchor_w}px; --anchor-height: {anchor_h}px; --available-width: {avail_w}px; --available-height: {avail_h}px; --transform-origin: {}px {}px; --arrow-offset: {arrow_offset}px",
-        origin.x, origin.y
-    );
-    InlineDecl::parse_css(&css, CapabilityMatrix::CURRENT).unwrap_or_default()
+    let ids = overlay_feedback_prop_ids();
+    [
+        (ids[0], format!("{anchor_w}px")),
+        (ids[1], format!("{anchor_h}px")),
+        (ids[2], format!("{avail_w}px")),
+        (ids[3], format!("{avail_h}px")),
+        (ids[4], format!("{}px {}px", origin.x, origin.y)),
+        (ids[5], format!("{arrow_offset}px")),
+    ]
 }
 
 /// 自顶向下重解析单个 `<overlay>` 单元内的所有元素（在嵌套 `<overlay>` 根处停止）。

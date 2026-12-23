@@ -893,6 +893,14 @@ fn dry_run_ghost_has_finite_exit(
             Some(p) => zenui_style::cascade::Inherited::from_parent(p),
             None => zenui_style::cascade::Inherited::root(cascade_env),
         };
+        let ephemeral_buf: [(zenui_style::cascade::CustomPropId, &str); 6];
+        let ephemeral_slice: &[(zenui_style::cascade::CustomPropId, &str)] =
+            if let Some(props) = cascade.overlay_ephemeral_props(el.key()) {
+                ephemeral_buf = std::array::from_fn(|i| (props[i].0, props[i].1.as_str()));
+                &ephemeral_buf
+            } else {
+                &[]
+            };
         let mut input = zenui_style::cascade::ResolveInput::new(
             el.style_set(),
             &facts,
@@ -905,7 +913,8 @@ fn dry_run_ghost_has_finite_exit(
             Some(super::defaults::intrinsic_components_sheet()),
         )
         .with_ancestor_components(cascade.ancestor_components(el.key()))
-        .with_ancestor_utilities(cascade.ancestor_utilities(el.key()));
+        .with_ancestor_utilities(cascade.ancestor_utilities(el.key()))
+        .with_ephemeral_custom_props(ephemeral_slice);
         if let Some(p) = parent_c {
             input = input.with_parent_style(p);
         }

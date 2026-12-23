@@ -83,6 +83,14 @@ pub(super) fn apply_cascade_overlay(
         Some(parent) => Inherited::from_parent(parent),
         None => Inherited::root(cascade_env),
     };
+    let ephemeral_buf: [(zenui_style::cascade::CustomPropId, &str); 6];
+    let ephemeral_slice: &[(zenui_style::cascade::CustomPropId, &str)] =
+        if let Some(props) = cascade.overlay_ephemeral_props(element.key()) {
+            ephemeral_buf = std::array::from_fn(|i| (props[i].0, props[i].1.as_str()));
+            &ephemeral_buf
+        } else {
+            &[]
+        };
     let mut input = ResolveInput::new(
         element.style_set(),
         &facts,
@@ -95,22 +103,13 @@ pub(super) fn apply_cascade_overlay(
         Some(intrinsic_components_sheet()),
     )
     .with_ancestor_components(cascade.ancestor_components(element.key()))
-    .with_ancestor_utilities(cascade.ancestor_utilities(element.key()));
+    .with_ancestor_utilities(cascade.ancestor_utilities(element.key()))
+    .with_ephemeral_custom_props(ephemeral_slice);
     if let Some(parent) = parent_computed {
         input = input.with_parent_style(parent);
     }
-    let overlay_decls = cascade.overlay_inline_decls(element.key());
-    let out = if overlay_decls.is_empty() {
-        Resolve::run_with_extra_inline_and_deps(input, element.inline_decls(), dep_recorder)
-    } else if element.inline_decls().is_empty() {
-        Resolve::run_with_extra_inline_and_deps(input, overlay_decls, dep_recorder)
-    } else {
-        let mut merged = Vec::with_capacity(overlay_decls.len() + element.inline_decls().len());
-        merged.extend_from_slice(overlay_decls);
-        merged.extend_from_slice(element.inline_decls());
-        Resolve::run_with_extra_inline_and_deps(input, &merged, dep_recorder)
-    }
-    .map_err(|err| map_resolve_error(element.id(), err))?;
+    let out = Resolve::run_with_extra_inline_and_deps(input, element.inline_decls(), dep_recorder)
+        .map_err(|err| map_resolve_error(element.id(), err))?;
 
     let mut cascade_transform = None;
     let mut paint_visuals = None;

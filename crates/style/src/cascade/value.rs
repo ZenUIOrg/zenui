@@ -953,6 +953,21 @@ struct ValuePool {
 
 static VALUE_POOL: OnceLock<Mutex<ValuePool>> = OnceLock::new();
 
+/// 只读检查全局 `VALUE_POOL` 是否已驻留含指定子串的自定义属性值（并行安全，供零泄漏回归测试使用）。
+#[doc(hidden)]
+pub fn value_pool_contains_custom_raw(needle: &str) -> bool {
+    VALUE_POOL.get().is_some_and(|pool| {
+        let guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.values.iter().any(|entry| {
+            matches!(
+                entry,
+                PoolEntry::Custom { raw, author_raw, .. }
+                    if raw.contains(needle) || author_raw.contains(needle)
+            )
+        })
+    })
+}
+
 fn value_pool() -> std::sync::MutexGuard<'static, ValuePool> {
     VALUE_POOL
         .get_or_init(|| {

@@ -3926,7 +3926,7 @@ fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_
         "::before overflow: hidden must clip overflowing text past 20px"
     );
 
-    // 9. Legacy coexistence: `border border-accent` + `border-top-color: red; border-left-style: none`.
+    // 9. Tailwind `border border-accent` 叠加局部 inline 覆写 `border-top-color: red; border-left-style: none`。
     let lc = sc
         .node(snap.find_label("LegacyCoexistBorder").unwrap().id())
         .unwrap()
@@ -8786,7 +8786,7 @@ fn s03_compound_current_color_elongated_radial_and_legacy_pseudo_inherit() {
         );
     }
 
-    // 4. 旧 `ClassList("underline")` 宿主搭配 `::before { text-decoration-line: inherit; text-decoration-color: #ff0000 }`：
+    // 4. `underline` 宿主搭配 `::before { text-decoration-line: inherit; text-decoration-color: #ff0000 }`：
     //    在生成的 `"PPPP"` 伪元素下方渲染红色下划线像素。
     let ul_host_id = snap.find_label("LegacyUlPseudo").unwrap().id();
     let ul_before = sc

@@ -61,6 +61,19 @@ impl std::error::Error for PropertyInternError {}
 pub struct CustomPropId(u32);
 
 impl CustomPropId {
+    /// 按 `--*` 自定义属性语法校验并驻留为 [`CustomPropId`]（供宿主固定名称的临时自定义属性复用）。
+    ///
+    /// # Errors
+    ///
+    /// 属性名不符合 `--*` 自定义属性文法时返回 [`PropertyInternError::UnknownProperty`]，
+    /// 驻留表达到容量上限时返回 [`PropertyInternError::Capacity`]。
+    pub fn intern(name: &str) -> Result<Self, PropertyInternError> {
+        if !PropertyId::is_valid_custom_name(name) {
+            return Err(PropertyInternError::UnknownProperty(name.to_owned()));
+        }
+        Self::try_intern(name).map_err(PropertyInternError::Capacity)
+    }
+
     /// 尝试驻留一个自定义属性名（仅 crate 内经 `PropertyId` 校验 `--` 前缀后调用）。
     pub(crate) fn try_intern(name: &str) -> Result<Self, InternCapacityError> {
         if name.len() > MAX_INTERNED_NAME_BYTES {

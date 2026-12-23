@@ -84,6 +84,7 @@ pub(crate) fn resolve_layers_inner(
         layers,
         (0, 0),
         (0, 0),
+        &[],
         facts,
         inherited,
         parent_style,
@@ -106,6 +107,7 @@ pub(crate) fn resolve_layers_with_written_inner(
         layers,
         (0, 0),
         (0, 0),
+        &[],
         facts,
         inherited,
         parent_style,
@@ -119,6 +121,7 @@ pub(crate) fn resolve_layers_with_defaults_inner(
     layers: &StyleLayers<'_>,
     default_counts: (usize, usize),
     ancestor_counts: (usize, usize),
+    ephemeral_custom_props: &[(CustomPropId, &str)],
     facts: &Facts,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
@@ -129,6 +132,7 @@ pub(crate) fn resolve_layers_with_defaults_inner(
         layers,
         default_counts,
         ancestor_counts,
+        ephemeral_custom_props,
         facts,
         inherited,
         parent_style,
@@ -159,6 +163,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
         layers,
         (0, 0),
         (0, 0),
+        &[],
         facts,
         inherited,
         parent_style,
@@ -230,6 +235,7 @@ fn resolve_layers_core(
     layers: &StyleLayers<'_>,
     default_counts: (usize, usize),
     ancestor_counts: (usize, usize),
+    ephemeral_custom_props: &[(CustomPropId, &str)],
     facts: &Facts,
     inherited: &Inherited,
     parent_style: Option<&ComputedStyle>,
@@ -319,10 +325,16 @@ fn resolve_layers_core(
             sheet_theme_defaults.insert(*id, val.as_ref());
         }
     }
+    let ephemeral_map: BTreeMap<CustomPropId, &str> = if facts.pseudo_element.is_none() {
+        ephemeral_custom_props.iter().copied().collect()
+    } else {
+        BTreeMap::new()
+    };
     let mut custom_state = CustomResolver::new(
         &prop_defs,
         &raw_custom,
         &sheet_theme_defaults,
+        &ephemeral_map,
         facts,
         inherited,
         parent_style,

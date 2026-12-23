@@ -1749,3 +1749,199 @@ fn overlay_placement_feedback_populates_data_side_and_css_custom_properties() {
     assert!(get_prop("--transform-origin").is_some());
     assert!(get_prop("--arrow-offset").is_some());
 }
+
+#[test]
+fn overlay_placement_feedback_never_leaks_value_pool_across_moving_frames() {
+    use zenui_style::cascade::value_pool_contains_custom_raw;
+
+    let mut cache = SceneCache::new();
+    let vp = Viewport::new(600.0, 400.0, 1.0).expect("vp");
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let make_snap = |anchor_x: f32, anchor_w: f32| {
+        snapshot(vec![element(
+            1,
+            "view",
+            "root",
+            "relative flex flex-row",
+            vec![width(600.0), height(400.0)],
+            Vec::new(),
+            vec![
+                boxed(5, "left-spacer", "", anchor_x, 20.0, Vec::new()),
+                boxed(2, "trigger", "", anchor_w, 28.0, Vec::new()),
+                overlay(
+                    3,
+                    Some(2),
+                    placement_attrs("bottom", "start", 4.0),
+                    vec![element(
+                        4,
+                        "view",
+                        "panel",
+                        "w-[var(--anchor-width)] h-[40px]",
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )],
+                ),
+            ],
+        )])
+    };
+
+    // 预热第一帧（完成基础静态 token 驻留与 6 个固定 CustomPropId 驻留）。
+    let first = make_snap(10.0, 100.0);
+    let s0 = Scene::build_cached(&first, vp, &env, &paths, &mut cache).expect("warmup");
+    assert_eq!(s0.node(node(4)).expect("panel").rect().width, 100.0);
+
+    // 随后 120 帧持续移动锚点位置并赋予唯一小数宽度（`.375` 哨兵尾数），验证全局 `VALUE_POOL`
+    // 绝不驻留任何逐帧浮层自定义属性值（并行测试安全），同时面板宽度逐帧准确跟踪 `--anchor-width`。
+    for step in 1..=120 {
+        let w = 90.375 + (step as f32);
+        let x = 12.125 + (step as f32) * 0.75;
+        let snap = make_snap(x, w);
+        let sc = Scene::build_cached(&snap, vp, &env, &paths, &mut cache).expect("frame");
+        let panel_w = sc.node(node(4)).expect("panel").rect().width;
+        assert!(
+            (panel_w - w).abs() <= 1.0,
+            "frame {step}: expected panel width ~{w}, got {panel_w}"
+        );
+        let needle = format!("{w}px");
+        assert!(
+            !value_pool_contains_custom_raw(&needle),
+            "frame {step}: ephemeral overlay custom prop `{needle}` must never be interned into VALUE_POOL"
+        );
+    }
+}
+
+#[test]
+fn overlay_pass2_feedback_relayouts_arrow_child_and_incremental_refresh_preserves_data_side() {
+    // 1. Pass-2 重排：锚点宽 200、居右靠边，Pass-1 时面板默认窄（导致初始 arrow-offset 与 Pass-2 不同）；
+    //    `w-[var(--anchor-width)]` 在 Pass-1 后把面板拉宽到 200px，Pass-2 重新算出 `--arrow-offset = 100px`，
+    //    子箭头 `ml-[var(--arrow-offset)]` 必须落在新位置，而不是停留在 Pass-1 的旧布局。
+    let vp = Viewport::new(400.0, 300.0, 1.0).expect("vp");
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let snap = snapshot(vec![element(
+        1,
+        "view",
+        "root",
+        "relative flex flex-col",
+        vec![width(400.0), height(300.0)],
+        Vec::new(),
+        vec![
+            boxed(5, "top-spacer", "", 10.0, 250.0, Vec::new()),
+            boxed(2, "trigger", "", 200.0, 30.0, Vec::new()),
+            overlay(
+                3,
+                Some(2),
+                placement_attrs("bottom", "start", 4.0),
+                vec![element(
+                    4,
+                    "view",
+                    "panel",
+                    "w-[var(--anchor-width)] h-[60px] transition-opacity duration-300 [[data-side=top]_&]:opacity-50",
+                    Vec::new(),
+                    Vec::new(),
+                    vec![element(
+                        6,
+                        "view",
+                        "arrow",
+                        "w-2 h-2 ml-[var(--arrow-offset)]",
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )],
+                )],
+            ),
+        ],
+    )]);
+
+    let mut cache = SceneCache::new();
+    let s1 = Scene::build_cached(&snap, vp, &env, &paths, &mut cache).expect("s1");
+    let panel1 = s1.node(node(4)).expect("panel");
+    let arrow1 = s1.node(node(6)).expect("arrow");
+    assert_eq!(panel1.rect().width, 200.0);
+    // 锚点 [0..200] 中心为 100px，面板受默认 collision_padding 限制落于 panel1.rect().x，
+    // Pass-2 重新布局后的子箭头左边缘须严格对齐锚点中心 `100.0`（`ml-[var(--arrow-offset)]`）。
+    let expected_offset = 100.0 - panel1.rect().x;
+    let arrow_local_x = arrow1.rect().x - panel1.rect().x;
+    assert!(
+        (arrow_local_x - expected_offset).abs() < 1.0,
+        "pass-2 relayout must position arrow child at updated --arrow-offset (~{expected_offset}px), got {arrow_local_x}"
+    );
+    assert_eq!(panel1.resolved_style().opacity(), 0.5);
+
+    // 2. 增量非拓扑属性更新：给 overlay 改一个无关数据属性（`data-ping="1"`），
+    //    `sync_element_facts_incremental` 不得抹除 `data-side="top"` 从而触发伪 opacity 过渡。
+    let mut snap2_attrs = placement_attrs("bottom", "start", 4.0);
+    snap2_attrs.push(SnapshotAttr::new(
+        "data-ping",
+        SnapshotValue::Text(String::from("1")),
+    ));
+    let snap2 = snapshot(vec![element(
+        1,
+        "view",
+        "root",
+        "relative flex flex-col",
+        vec![width(400.0), height(300.0)],
+        Vec::new(),
+        vec![
+            boxed(5, "top-spacer", "", 10.0, 250.0, Vec::new()),
+            boxed(2, "trigger", "", 200.0, 30.0, Vec::new()),
+            overlay(
+                3,
+                Some(2),
+                snap2_attrs,
+                vec![element(
+                    4,
+                    "view",
+                    "panel",
+                    "w-[var(--anchor-width)] h-[60px] transition-opacity duration-300 [[data-side=top]_&]:opacity-50",
+                    Vec::new(),
+                    Vec::new(),
+                    vec![element(
+                        6,
+                        "view",
+                        "arrow",
+                        "w-2 h-2 ml-[var(--arrow-offset)]",
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )],
+                )],
+            ),
+        ],
+    )]);
+    cache.advance(std::time::Duration::from_millis(50));
+    let s2 = Scene::build_cached(&snap2, vp, &env, &paths, &mut cache).expect("s2");
+    assert!(
+        !s2.is_animating(),
+        "non-topology update on flipped overlay must preserve data-side without spurious CSS transitions"
+    );
+    assert_eq!(
+        s2.node(node(4)).expect("panel").resolved_style().opacity(),
+        0.5
+    );
+}
+
+#[test]
+fn scene_element_css_content_rect_subtracts_border_and_padding() {
+    let snap = snapshot(vec![element(
+        1,
+        "view",
+        "box",
+        "w-[100px] h-[80px] border-4 p-3",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )]);
+    let scene = build(&snap);
+    let el = scene.node(node(1)).expect("box");
+    let r = el.rect();
+    let c = el.css_content_rect();
+    assert_eq!((r.width, r.height), (100.0, 80.0));
+    // border=4px + padding=12px => 16px inset per side -> content box = 68x48.
+    assert!((c.x - (r.x + 16.0)).abs() < 0.01, "c={c:?} r={r:?}");
+    assert!((c.y - (r.y + 16.0)).abs() < 0.01, "c={c:?} r={r:?}");
+    assert!((c.width - 68.0).abs() < 0.01, "c={c:?} r={r:?}");
+    assert!((c.height - 48.0).abs() < 0.01, "c={c:?} r={r:?}");
+}

@@ -168,6 +168,8 @@ pub use types::{
     MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
     PseudoElementMask, ReducedMotionPref, SizeValue, TextDecorationThicknessVal,
 };
+#[doc(hidden)]
+pub use value::value_pool_contains_custom_raw;
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
     DeclParseError, F32Bits, MAX_INTERNED_VALUE_BYTES, NamedColorId, Value, ValuePoolId,
@@ -1129,6 +1131,7 @@ pub struct ResolveInput<'a> {
     default_components: Option<&'a CompiledSheet>,
     ancestor_components: &'a [SheetRef],
     ancestor_utilities: &'a [SheetRef],
+    ephemeral_custom_props: &'a [(CustomPropId, &'a str)],
     environment: &'a Environment,
     theme: ThemeGeneration,
 }
@@ -1151,6 +1154,7 @@ impl<'a> ResolveInput<'a> {
             default_components: None,
             ancestor_components: &[],
             ancestor_utilities: &[],
+            ephemeral_custom_props: &[],
             environment,
             theme,
         }
@@ -1190,6 +1194,19 @@ impl<'a> ResolveInput<'a> {
     #[must_use]
     pub const fn with_ancestor_utilities(mut self, utilities: &'a [SheetRef]) -> Self {
         self.ancestor_utilities = utilities;
+        self
+    }
+
+    /// 附带逐帧临时自定义属性（如浮层放置回填的 `--anchor-width`、`--arrow-offset` 等）。
+    ///
+    /// 这些值直接按借用送入本次求值的自定义属性表并经 [`Inherited`] 向下继承，不进入
+    /// 进程级 `VALUE_POOL` 驻留表，彻底避免高频动画/拖拽导致的全局池泄漏。
+    #[must_use]
+    pub const fn with_ephemeral_custom_props(
+        mut self,
+        props: &'a [(CustomPropId, &'a str)],
+    ) -> Self {
+        self.ephemeral_custom_props = props;
         self
     }
 
@@ -1353,6 +1370,7 @@ impl Resolve {
                 &layers,
                 (default_base_count, default_comp_count),
                 (ancestor_comp_count, ancestor_utility_count),
+                input.ephemeral_custom_props,
                 input.facts,
                 input.inherited,
                 input.parent_style,

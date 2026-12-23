@@ -75,6 +75,8 @@ pub struct SceneElement {
     pub(super) clip: Rect,
     /// 未平移的内容坐标边框盒；绘制记录与行带几何使用。
     pub(super) content_rect: Rect,
+    /// CSS 内容盒（边框盒向内扣除已解析边框宽度与内边距后的场景坐标矩形），供 `ElementGeometry::content_rect` 与 `on:resize` 使用。
+    pub(super) css_content_rect: Rect,
     pub(super) visual: Visual,
     pub(super) computed: Arc<ComputedStyle>,
     pub(super) resolved: ResolvedStyle,
@@ -255,6 +257,11 @@ impl SceneElement {
     /// 行号，而不叠加窗口根的整页偏移。
     pub const fn content_rect(&self) -> Rect {
         self.content_rect
+    }
+
+    /// 场景坐标下的 CSS 内容盒（边框盒扣除已解析边框宽度与内边距，宽高钳位为非负）。
+    pub const fn css_content_rect(&self) -> Rect {
+        self.css_content_rect
     }
 
     /// 后端应绘制的内建视觉。

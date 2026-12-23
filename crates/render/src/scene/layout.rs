@@ -1098,6 +1098,12 @@ impl Emitter<'_> {
         let has_filter_op = paint_element.as_deref().is_some_and(element_has_filter_op);
         let scene_element_idx = scene.elements.len();
         Arc::make_mut(&mut scene.node_index).insert(id, scene_element_idx as u32);
+        let css_content_rect = Rect::new(
+            rect.x + content_box_local.x,
+            rect.y + content_box_local.y,
+            content_box_local.width,
+            content_box_local.height,
+        );
         Arc::make_mut(&mut scene.elements).push(SceneElement {
             id,
             parent,
@@ -1105,6 +1111,7 @@ impl Emitter<'_> {
             rect,
             clip,
             content_rect,
+            css_content_rect,
             visual,
             computed,
             resolved,

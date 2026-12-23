@@ -14,11 +14,11 @@ use zenui_presentation::{
 use zenui_style::cascade::motion_ir::collect_active_keyframes;
 use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorRgba, ColorSchemePref, ComputedStyle,
-    ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
-    FixedFactor, FixedPx, ForcedColorsPref, Inherited, InlineDecl, KeyframesDef,
-    LogicalSiblingPosition, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId,
-    PseudoElementMask, PseudoStateFlags, ReducedMotionPref, RelationDeps, Resolve, ResolveInput,
-    SheetRef, StyleLayers, SystemColorPalette, ThemeGeneration, ThemeVars,
+    ContainerTypeFact, ContainerTypeVal, ContrastPref, CustomPropId, ElementTree, Environment,
+    Facts, FixedFactor, FixedPx, ForcedColorsPref, Inherited, KeyframesDef, LogicalSiblingPosition,
+    MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoElementMask, PseudoStateFlags,
+    ReducedMotionPref, RelationDeps, Resolve, ResolveInput, SheetRef, StyleLayers,
+    SystemColorPalette, ThemeGeneration, ThemeVars,
 };
 use zenui_style::theme::ThemeMode;
 use zenui_style::token::ColorToken;
@@ -44,6 +44,14 @@ const INTERACTION_STATE_BITS: u64 = PseudoStateFlags::HOVER.bits()
 pub(super) struct CachedComputed {
     pub(super) style: Arc<ComputedStyle>,
     pub(super) read_parent_non_inherited: bool,
+}
+
+/// 浮层放置阶段回填到 `<overlay>` 根的瞬态反馈（纯堆内字符串，不写入全局 `VALUE_POOL`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OverlayFeedback {
+    pub(super) side: String,
+    pub(super) align: String,
+    pub(super) custom_props: [(CustomPropId, String); 6],
 }
 
 /// 保留在 `RetainedLayout` 中的级联元素树、依赖索引与样式缓存。
@@ -75,8 +83,8 @@ pub(super) struct RetainedCascadeTree {
     node_pseudo_mask: Vec<PseudoElementMask>,
     /// 已解析的级联计算样式缓存（按 `PresentationKey` 索引）。
     computed: HashMap<PresentationKey, CachedComputed>,
-    /// 浮层放置阶段回填到 `<overlay>` 根的自定义属性声明（`--anchor-width` 等）。
-    overlay_inline_decls: HashMap<PresentationKey, Vec<InlineDecl>>,
+    /// 浮层放置阶段回填到 `<overlay>` 根的 `data-side`/`data-align` 与 6 个临时自定义属性。
+    overlay_feedback: HashMap<PresentationKey, OverlayFeedback>,
     /// 上一帧生效的交互成员列表（用于对称差增量失效，零全树扫描）。
     last_hover_members: Vec<NodeId>,
     last_press_members: Vec<NodeId>,
@@ -106,7 +114,7 @@ impl RetainedCascadeTree {
             node_own_pseudo_mask: Vec::new(),
             node_pseudo_mask: Vec::new(),
             computed: HashMap::new(),
-            overlay_inline_decls: HashMap::new(),
+            overlay_feedback: HashMap::new(),
             last_hover_members: Vec::new(),
             last_press_members: Vec::new(),
             last_focus_members: Vec::new(),
@@ -232,7 +240,7 @@ impl RetainedCascadeTree {
             node_own_pseudo_mask,
             node_pseudo_mask,
             computed: HashMap::new(),
-            overlay_inline_decls: HashMap::new(),
+            overlay_feedback: HashMap::new(),
             last_hover_members,
             last_press_members,
             last_focus_members,
@@ -467,6 +475,14 @@ impl RetainedCascadeTree {
                 Some(parent) => Inherited::from_parent(parent),
                 None => Inherited::root(cascade_env),
             };
+            let ephemeral_buf: [(CustomPropId, &str); 6];
+            let ephemeral_slice: &[(CustomPropId, &str)] =
+                if let Some(props) = self.overlay_ephemeral_props(key) {
+                    ephemeral_buf = std::array::from_fn(|i| (props[i].0, props[i].1.as_str()));
+                    &ephemeral_buf
+                } else {
+                    &[]
+                };
             let mut input = ResolveInput::new(
                 element.style_set(),
                 &facts,
@@ -479,7 +495,8 @@ impl RetainedCascadeTree {
                 Some(super::defaults::intrinsic_components_sheet()),
             )
             .with_ancestor_components(self.ancestor_components(key))
-            .with_ancestor_utilities(self.ancestor_utilities(key));
+            .with_ancestor_utilities(self.ancestor_utilities(key))
+            .with_ephemeral_custom_props(ephemeral_slice);
             if let Some(parent) = parent_computed {
                 input = input.with_parent_style(parent);
             }
@@ -496,22 +513,23 @@ impl RetainedCascadeTree {
         resolved
     }
 
-    /// 读取浮层放置阶段注入的额外内联自定义属性声明。
-    pub(super) fn overlay_inline_decls(&self, key: PresentationKey) -> &[InlineDecl] {
-        self.overlay_inline_decls
-            .get(&key)
-            .map_or(&[], Vec::as_slice)
+    /// 读取浮层放置阶段注入的 6 个逐帧临时自定义属性（不触碰全局 `VALUE_POOL`）。
+    pub(super) fn overlay_ephemeral_props(
+        &self,
+        key: PresentationKey,
+    ) -> Option<&[(CustomPropId, String); 6]> {
+        self.overlay_feedback.get(&key).map(|f| &f.custom_props)
     }
 
-    /// 将浮层解析后的 `data-side`、`data-align` 属性与自定义属性（`--anchor-width`、
+    /// 将浮层解析后的 `data-side`、`data-align` 属性与临时自定义属性（`--anchor-width`、
     /// `--anchor-height`、`--available-width`、`--available-height`、`--transform-origin`、
-    /// `--arrow-offset`）回填到级联树与内联声明，返回是否存在任意变更。
+    /// `--arrow-offset`）回填到级联树与局部缓存，返回是否存在任意变更。
     pub(super) fn apply_overlay_placement_feedback(
         &mut self,
         key: PresentationKey,
         side: &str,
         align: &str,
-        decls: Vec<InlineDecl>,
+        custom_props: [(CustomPropId, String); 6],
         cascade_env: &Environment,
         dirty: &mut BTreeSet<CascadeNodeId>,
     ) -> bool {
@@ -543,13 +561,14 @@ impl RetainedCascadeTree {
             }
             changed = true;
         }
-        let decls_differ = self.overlay_inline_decls.get(&key) != Some(&decls);
-        if decls_differ {
-            if decls.is_empty() {
-                self.overlay_inline_decls.remove(&key);
-            } else {
-                self.overlay_inline_decls.insert(key, decls);
-            }
+        let next_feedback = OverlayFeedback {
+            side: side.to_owned(),
+            align: align.to_owned(),
+            custom_props,
+        };
+        let feedback_differ = self.overlay_feedback.get(&key) != Some(&next_feedback);
+        if feedback_differ {
+            self.overlay_feedback.insert(key, next_feedback);
             dirty.insert(nid);
             changed = true;
         }
@@ -892,6 +911,18 @@ impl RetainedCascadeTree {
         );
         let focus_set: HashSet<NodeId> = focus_members.into_iter().collect();
         let mut fresh = build_node_facts(element, is_root, snapshot, env, paths, &focus_set);
+        // 保留浮层放置阶段注入的 `data-side` / `data-align`，防止非拓扑增量刷新先清空再回填，
+        // 导致 `apply_pre_layout_motion` 看到假状态跳变而误触 CSS 过渡。
+        if let Some(feedback) = self.overlay_feedback.get(&element.key()) {
+            fresh
+                .attrs
+                .entry("data-side".to_owned())
+                .or_insert_with(|| feedback.side.clone());
+            fresh
+                .attrs
+                .entry("data-align".to_owned())
+                .or_insert_with(|| feedback.align.clone());
+        }
         if let Some(existing) = self.tree.node(node_id) {
             fresh.container_type = existing.container_type;
             fresh.container_names.clone_from(&existing.container_names);

@@ -4,7 +4,7 @@
 //! 1. 按快照前序（父严格先于子）求值所有活跃元素与 `::before`/`::after` 伪元素的计算值动效；
 //! 2. O(1) 门控执行 `@starting-style` / `[data-starting-style]` / `[data-entering]` 原子入场求值；
 //! 3. 将插值后的 [`ComputedStyle`] 经 `cascade_bridge::overlay_animated_computed_style` 单源投影回
-//!    Taffy `Style` / `ResolvedStyle` / `CascadeTransform` / `PaintVisuals`（纯旧通道经 `motion_legacy` 复用同一引擎）；
+//!    Taffy `Style` / `ResolvedStyle` / `CascadeTransform` / `PaintVisuals`；
 //! 4. 维护 L2 目标布局缓存（无布局动画时 O(0) 开销；有布局动画时仅在目标输入变化首帧求解并缓存 `target_layout_rects`，
 //!    后续时钟推进帧直接复用缓存供焦点显露与 overlay 锚点放置，而当前帧 Taffy 几何驱动命中/caret/IME/UIA）。
 
