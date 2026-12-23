@@ -98,14 +98,14 @@ pub mod prelude {
     pub use crate::view::{
         AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, ChangeEvent, ChangeSubject, Children,
         ChildrenFactory, ClassInput, ClickEvent, Code, CompositionEvent, CompositionPhase,
-        ContextMenuEvent, CssInlineStyle, EnterFinishedEvent, EventFlow, ExitFinishedEvent,
-        FactTree, FocusCause, FocusEvent, FocusOrigin, For, ForSource, ForStore, GestureEvent,
-        GestureEventKind, HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent, IntoClass,
-        IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan, MountResult,
-        MouseButton, PartContext, PartRenderer, Point, PointerButtons, PointerEvent,
-        PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue, Rect, RowView,
-        StyleMountError, SubmitEvent, WheelDelta, WheelEvent, WheelInput, WindowClosedEvent,
-        WindowHiddenEvent, style_css,
+        ContextMenuEvent, CssInlineStyle, CssStyleValue, EnterFinishedEvent, EventFlow,
+        ExitFinishedEvent, FactTree, FocusCause, FocusEvent, FocusOrigin, For, ForSource, ForStore,
+        GestureEvent, GestureEventKind, HandlerError, HandlerOutcome, HitLevel, HitPath,
+        InputEvent, IntoClass, IntoCssValue, IntoForSource, IntoHandlerOutcome, Key, KeyEvent,
+        MountError, MountPlan, MountResult, MouseButton, PartContext, PartRenderer, Point,
+        PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType, Read, ReadFault,
+        ReadValue, Rect, RowView, StyleMountError, SubmitEvent, WheelDelta, WheelEvent, WheelInput,
+        WindowClosedEvent, WindowHiddenEvent, style_css,
     };
     pub use crate::{
         ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy,

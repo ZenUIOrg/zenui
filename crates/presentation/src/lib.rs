@@ -1282,19 +1282,56 @@ impl SnapshotSemantics {
         }
         if self.state(SnapshotState::Indeterminate) == Some(true) {
             visit("aria-checked", "mixed");
+            visit("data-indeterminate", "");
         } else if let Some(checked) = self.state(SnapshotState::Checked) {
             visit("aria-checked", if checked { "true" } else { "false" });
+            visit(
+                if checked {
+                    "data-checked"
+                } else {
+                    "data-unchecked"
+                },
+                "",
+            );
         }
         if disabled {
             visit("aria-disabled", "true");
+            visit("data-disabled", "");
+        }
+        if let Some(expanded) = self.state(SnapshotState::Expanded) {
+            visit(if expanded { "data-open" } else { "data-closed" }, "");
+        }
+        if self.state(SnapshotState::Selected) == Some(true) {
+            visit("data-selected", "");
+        }
+        if self.state(SnapshotState::Highlighted) == Some(true) {
+            visit("data-highlighted", "");
+        }
+        if self.state(SnapshotState::Pressed) == Some(true) {
+            visit("data-pressed", "");
+        }
+        if self.state(SnapshotState::Invalid) == Some(true) {
+            visit("data-invalid", "");
+        }
+        if self.state(SnapshotState::ReadOnly) == Some(true) {
+            visit("data-readonly", "");
+        }
+        if self.state(SnapshotState::Required) == Some(true) {
+            visit("data-required", "");
         }
         if let Some(orient) = self.orientation() {
+            let orient_str = match orient {
+                SnapshotOrientation::Horizontal => "horizontal",
+                SnapshotOrientation::Vertical => "vertical",
+            };
+            visit("aria-orientation", orient_str);
+            visit("data-orientation", orient_str);
             visit(
-                "aria-orientation",
                 match orient {
-                    SnapshotOrientation::Horizontal => "horizontal",
-                    SnapshotOrientation::Vertical => "vertical",
+                    SnapshotOrientation::Horizontal => "data-horizontal",
+                    SnapshotOrientation::Vertical => "data-vertical",
                 },
+                "",
             );
         }
         if let Some(sort) = self.sort_direction() {

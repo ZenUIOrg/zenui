@@ -87,8 +87,5 @@ pub(super) fn snapshot(runtime: &Runtime) -> zenui::presentation::PresentationSn
 
 /// 元素是否显式选择在 RTL 中镜像。
 pub(super) fn mirrors_rtl(element: &zenui::presentation::SnapshotElement) -> bool {
-    element
-        .styles()
-        .iter()
-        .any(|declaration| declaration.property() == zenui::style::Property::MirrorInRtl)
+    crate::cascade_probe::mirrors_rtl(element)
 }

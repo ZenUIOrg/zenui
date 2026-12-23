@@ -14,8 +14,6 @@
 //! Alt 助记符来自字段选项：标签承载助记符并聚焦输入，与 `TextField`
 //! 完全相同。组件没有自己的状态机、定时器或第二份文本权威。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -25,8 +23,7 @@ use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{MountError, element_ref, memo, signal};
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{StyleDeclaration, parse_class_literal};
-use zenui_view::{PlanNode, keyed_attr, semantic_role, show, styled_element};
+use zenui_view::{PlanNode, keyed_attr, semantic_role, show};
 
 use crate::action::{
     ActivateHandler, ButtonSize, ButtonVariant, IconButtonOptions, icon_button_node,
@@ -226,10 +223,10 @@ pub fn SearchInput(
                 },
                 None,
             );
-            Ok(styled_element(
+            Ok(crate::ui_element(
                 "view",
                 Vec::new(),
-                ROW_STYLES.as_slice(),
+                *ROW_STYLES,
                 Vec::new(),
                 vec![input, clear],
             ))
@@ -255,9 +252,5 @@ pub fn SearchInput(
     )
 }
 
-const ROW_CLASSES: &str = "flex flex-row gap-1";
-
-static ROW_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parse_class_literal(ROW_CLASSES)
-        .unwrap_or_else(|errors| panic!("invalid internal SearchInput class literal: {errors:?}"))
-});
+static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row gap-1"));

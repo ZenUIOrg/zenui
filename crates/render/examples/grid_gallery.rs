@@ -9,19 +9,19 @@ use zenui_render::{Direction, InteractionPaths, Scene, SceneEnv, Viewport};
 fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
         <view class="grid grid-cols-3 gap-2 p-2 bg-surface" aria:label="board">
-            <view class="col-span-2 h-10 bg-control" aria:label="header" />
-            <view class="row-span-2 h-full bg-accent" aria:label="rail" />
-            <view class="h-6 bg-control" aria:label="cell-a" />
-            <view class="h-6 bg-control" aria:label="cell-b" />
-            <view class="col-span-2 h-6 bg-control" aria:label="footer" />
+            <view class="col-span-2 h-10 bg-muted" aria:label="header" />
+            <view class="row-span-2 h-full bg-primary" aria:label="rail" />
+            <view class="h-6 bg-muted" aria:label="cell-a" />
+            <view class="h-6 bg-muted" aria:label="cell-b" />
+            <view class="col-span-2 h-6 bg-muted" aria:label="footer" />
         </view>
         <view
             class="grid grid-cols-none grid-flow-col auto-cols-6 auto-rows-4 gap-1"
             aria:label="implicit"
         >
-            <view class="bg-control" aria:label="fixed-1" />
-            <view class="bg-control" aria:label="fixed-2" />
-            <view class="bg-control" aria:label="fixed-3" />
+            <view class="bg-muted" aria:label="fixed-1" />
+            <view class="bg-muted" aria:label="fixed-2" />
+            <view class="bg-muted" aria:label="fixed-3" />
         </view>
     }
 }

@@ -17,14 +17,14 @@ use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{Read, element_ref};
 use zenui_style::vocabulary::Role;
-use zenui_style::{Color, StyleDeclaration, token::ColorToken};
-use zenui_view::{PlanNode, semantic_role, style_background, style_color, styled_element};
+use zenui_style::{Color, token::ColorToken};
+use zenui_view::{PlanNode, semantic_role, style_css};
 
 use crate::action::{
     ActivateHandler, ButtonSize, ButtonVariant, IconButtonOptions, icon_button_node,
 };
 
-use super::{parsed_classes, require_icon, require_label};
+use super::{require_icon, require_label};
 
 /// 警报的语义变体。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -136,42 +136,42 @@ pub fn Alert(
     }
     let variant = options.variant;
     let color = Color::Token(variant.token());
-    let mut children = vec![styled_element(
+    let mut children = vec![crate::ui_element(
         "view",
         Vec::new(),
-        ACCENT_STYLES.as_slice(),
-        vec![style_background(Read::Static(color))],
+        crate::ui_recipe!("w-1 self-stretch rounded-full"),
+        vec![style_css("background-color", color)],
         Vec::new(),
     )];
     if let Some(icon) = options.icon {
-        children.push(styled_element(
+        children.push(crate::ui_element(
             "icon",
             vec![zenui_view::attr("name", icon)],
-            ICON_STYLES.as_slice(),
-            vec![style_color(Read::Static(color))],
+            crate::ui_recipe!("w-4 h-4"),
+            vec![style_css("color", color)],
             Vec::new(),
         ));
     }
-    let mut content = vec![styled_element(
+    let mut content = vec![crate::ui_element(
         "text",
         Vec::new(),
-        title_styles(),
+        crate::ui_recipe!("text-sm font-semibold text-foreground"),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(title))],
     )];
     if !description.is_empty() {
-        content.push(styled_element(
+        content.push(crate::ui_element(
             "text",
             Vec::new(),
-            description_styles(),
+            crate::ui_recipe!("text-sm text-muted-foreground"),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(description))],
         ));
     }
-    children.push(styled_element(
+    children.push(crate::ui_element(
         "view",
         vec![semantic_role(variant.role())],
-        CONTENT_STYLES.as_slice(),
+        crate::ui_recipe!("flex flex-col gap-1 flex-1"),
         Vec::new(),
         content,
     ));
@@ -188,39 +188,11 @@ pub fn Alert(
             None,
         )?);
     }
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         Vec::new(),
-        ROOT_STYLES.as_slice(),
+        crate::ui_recipe!("flex flex-row gap-3 p-3 bg-surface border rounded-md"),
         Vec::new(),
         children,
     )]))
 }
-
-fn title_styles() -> &'static [StyleDeclaration] {
-    TITLE_STYLES.as_slice()
-}
-
-fn description_styles() -> &'static [StyleDeclaration] {
-    DESCRIPTION_STYLES.as_slice()
-}
-
-const ROOT_CLASSES: &str = "flex flex-row gap-3 p-3 bg-surface border rounded-md";
-const CONTENT_CLASSES: &str = "flex flex-col gap-1 flex-1";
-const TITLE_CLASSES: &str = "text-sm font-semibold text-default";
-const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
-const ICON_CLASSES: &str = "w-4 h-4";
-const ACCENT_CLASSES: &str = "w-1 self-stretch rounded-full";
-
-static ROOT_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> =
-    std::sync::LazyLock::new(|| parsed_classes(ROOT_CLASSES));
-static CONTENT_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> =
-    std::sync::LazyLock::new(|| parsed_classes(CONTENT_CLASSES));
-static TITLE_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> =
-    std::sync::LazyLock::new(|| parsed_classes(TITLE_CLASSES));
-static DESCRIPTION_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> =
-    std::sync::LazyLock::new(|| parsed_classes(DESCRIPTION_CLASSES));
-static ICON_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> =
-    std::sync::LazyLock::new(|| parsed_classes(ICON_CLASSES));
-static ACCENT_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> =
-    std::sync::LazyLock::new(|| parsed_classes(ACCENT_CLASSES));

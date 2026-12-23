@@ -2,10 +2,10 @@
 
 use zenui::prelude::*;
 use zenui::style::LoopAnimation;
-use zenui::style::token::{ColorToken, SpacingToken, TokenId};
+use zenui::style::token::ColorToken;
 use zenui::ui::{Spinner, SpinnerOptions, SpinnerSize, SpinnerTone};
 
-use super::support::{animation, element, snapshot, style};
+use super::support::{animation, element, snapshot, text_color, width};
 
 #[test]
 fn a_labelled_spinner_is_a_named_progressbar_icon() {
@@ -28,7 +28,7 @@ fn a_labelled_spinner_is_a_named_progressbar_icon() {
     );
     assert_eq!(
         animation(spinner),
-        Some(LoopAnimation::Spin),
+        LoopAnimation::Spin,
         "the loader glyph spins"
     );
     assert_eq!(
@@ -57,7 +57,7 @@ fn a_decorative_spinner_has_no_name_or_role() {
     assert_eq!(spinners.len(), 1);
     assert_eq!(spinners[0].semantics().role(), None);
     assert_eq!(spinners[0].label(), None);
-    assert_eq!(animation(spinners[0]), Some(LoopAnimation::Spin));
+    assert_eq!(animation(spinners[0]), LoopAnimation::Spin);
 }
 
 #[test]
@@ -85,26 +85,16 @@ fn sizes_and_tones_map_to_theme_tokens() {
         .expect("mount");
     let presenting = snapshot(&runtime);
     let small = element(&presenting, "Small");
+    assert_eq!(width(small), Some(px(16.0)));
     assert_eq!(
-        style(small, Property::Width),
-        Some(StyleValue::Token(TokenId::Spacing(SpacingToken::Step4)))
-    );
-    assert_eq!(
-        style(small, Property::TextColor),
-        Some(StyleValue::Token(TokenId::Color(
-            ColorToken::MutedForeground
-        )))
+        text_color(small),
+        crate::cascade_probe::token_rgba(ColorToken::MutedForeground)
     );
     let large = element(&presenting, "Large");
+    assert_eq!(width(large), Some(px(32.0)));
     assert_eq!(
-        style(large, Property::Width),
-        Some(StyleValue::Token(TokenId::Spacing(SpacingToken::Step8)))
-    );
-    assert_eq!(
-        style(large, Property::TextColor),
-        Some(StyleValue::Token(TokenId::Color(
-            ColorToken::PrimaryForeground
-        )))
+        text_color(large),
+        crate::cascade_probe::token_rgba(ColorToken::PrimaryForeground)
     );
 }
 

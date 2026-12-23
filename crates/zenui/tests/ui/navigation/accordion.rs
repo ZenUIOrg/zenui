@@ -5,7 +5,6 @@ use std::rc::Rc;
 
 use zenui::prelude::*;
 use zenui::style::vocabulary::Role;
-use zenui::style::{Condition, Property};
 use zenui::ui::{
     Accordion, AccordionExpansion, AccordionItem, AccordionOptions, AccordionPolicy, Collapsible,
     CollapsibleOptions,
@@ -527,26 +526,20 @@ fn expansion_uses_motion_token_paint_and_a_real_chevron_name() {
     let presenting = snapshot(&runtime);
     let header = role_label(&presenting, Role::Button, "General");
     assert!(
-        header
-            .styles()
-            .iter()
-            .any(|declaration| declaration.property() == Property::Transition),
+        crate::cascade_probe::transition_ms(header) > 0,
         "the header animates its state paint through the motion tokens"
     );
-    assert!(
-        header
-            .styles()
-            .iter()
-            .any(|declaration| declaration.condition() == Condition::OPEN
-                && declaration.property() == Property::Background),
-        "the open state is a paint-only class variant"
+    assert_eq!(
+        crate::cascade_probe::resolve(header)
+            .paint
+            .background_color
+            .0,
+        crate::cascade_probe::token_rgba(zenui::style::token::ColorToken::Muted),
+        "the open state resolves its paint-only background variant"
     );
     let panel = only_role(&presenting, Role::Group);
     assert!(
-        panel
-            .styles()
-            .iter()
-            .any(|declaration| declaration.property() == Property::Transition),
+        crate::cascade_probe::transition_ms(panel) > 0,
         "panel paint changes use the same motion contract"
     );
 }

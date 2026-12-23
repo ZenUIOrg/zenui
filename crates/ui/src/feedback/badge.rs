@@ -1,7 +1,5 @@
 //! `Badge`：计数、短标签与状态点。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -10,10 +8,10 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{MountError, Read, memo};
-use zenui_style::StyleDeclaration;
-use zenui_view::{PlanNode, semantic_label, styled_element};
+use zenui_style::cascade::Sheet;
+use zenui_view::{PlanNode, semantic_label};
 
-use super::{CountProp, parse_table, require_label};
+use super::{CountProp, require_label};
 
 /// 徽标的展示内容。
 #[derive(Clone, Debug)]
@@ -61,17 +59,6 @@ pub enum BadgeTone {
     Neutral,
     /// 表面底色加边框。
     Subtle,
-}
-
-impl BadgeTone {
-    const fn index(self) -> usize {
-        match self {
-            Self::Accent => 0,
-            Self::Danger => 1,
-            Self::Neutral => 2,
-            Self::Subtle => 3,
-        }
-    }
 }
 
 /// `Badge` 的色调、可访问名称与计数上限。
@@ -156,7 +143,7 @@ pub fn Badge(content: impl Into<BadgeContent>, options: BadgeOptions) -> MountRe
         }
         BadgeContent::Dot => (1, Vec::new()),
     };
-    let element = styled_element(
+    let element = crate::ui_element(
         "view",
         attrs,
         badge_styles(options.tone, shape),
@@ -175,31 +162,27 @@ pub(super) fn count_text(value: u32, max: u32) -> String {
     }
 }
 
-fn badge_styles(tone: BadgeTone, shape: usize) -> &'static [StyleDeclaration] {
-    BADGE_STYLES[tone.index() * 2 + shape].as_slice()
+fn badge_styles(tone: BadgeTone, shape: usize) -> [&'static Sheet; 2] {
+    let specific = match (tone, shape) {
+        (BadgeTone::Accent, 0) => {
+            crate::ui_recipe!("h-4 min-w-4 px-1 text-xs bg-primary text-primary-foreground")
+        }
+        (BadgeTone::Accent, _) => crate::ui_recipe!("w-2 h-2 bg-primary"),
+        (BadgeTone::Danger, 0) => {
+            crate::ui_recipe!("h-4 min-w-4 px-1 text-xs bg-destructive text-primary-foreground")
+        }
+        (BadgeTone::Danger, _) => crate::ui_recipe!("w-2 h-2 bg-destructive"),
+        (BadgeTone::Neutral, 0) => {
+            crate::ui_recipe!("h-4 min-w-4 px-1 text-xs bg-muted text-foreground")
+        }
+        (BadgeTone::Neutral, _) => crate::ui_recipe!("w-2 h-2 bg-muted"),
+        (BadgeTone::Subtle, 0) => crate::ui_recipe!(
+            "h-4 min-w-4 px-1 text-xs bg-surface text-foreground border border-border"
+        ),
+        (BadgeTone::Subtle, _) => crate::ui_recipe!("w-2 h-2 bg-surface border border-border"),
+    };
+    [
+        specific,
+        crate::ui_recipe!("flex items-center justify-center rounded-full font-semibold"),
+    ]
 }
-
-const BADGE_COMMON: &str = "flex items-center justify-center rounded-full font-semibold";
-
-/// 行按 [`BadgeTone`]，列按内容形状：文本/计数（0）与状态点（1）。
-const BADGE_TABLE: [[&str; 2]; 4] = [
-    [
-        "h-4 min-w-4 px-1 text-xs bg-accent text-inverse",
-        "w-2 h-2 bg-accent",
-    ],
-    [
-        "h-4 min-w-4 px-1 text-xs bg-danger text-inverse",
-        "w-2 h-2 bg-danger",
-    ],
-    [
-        "h-4 min-w-4 px-1 text-xs bg-control text-default",
-        "w-2 h-2 bg-control",
-    ],
-    [
-        "h-4 min-w-4 px-1 text-xs bg-surface text-default border border-default",
-        "w-2 h-2 bg-surface border border-default",
-    ],
-];
-
-static BADGE_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_table(&BADGE_TABLE, BADGE_COMMON));

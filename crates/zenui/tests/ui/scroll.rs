@@ -7,32 +7,16 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::Overflow;
-use zenui::style::token::{ScrollbarWidthToken, TokenId};
+use zenui::style::cascade::{FlexDirectionVal, OverflowVal, ScrollbarWidthVal};
 use zenui::style::vocabulary::Role;
-use zenui::style::{Property, StyleValue};
 use zenui::ui::{ScrollView, ScrollViewAxes, ScrollViewOptions, ScrollViewScrollbar};
 
-fn scroller_styles(runtime: &Runtime, label: &str) -> Vec<StyleValue> {
+fn resolved_of(runtime: &Runtime, label: &str) -> zenui::style::cascade::ComputedStyle {
     let snapshot = runtime.presentation().expect("snapshot");
-    snapshot
+    let element = snapshot
         .find_label(label)
-        .unwrap_or_else(|| panic!("no element labelled {label:?}"))
-        .styles()
-        .iter()
-        .map(|declaration| declaration.value())
-        .collect()
-}
-
-fn style_of(runtime: &Runtime, label: &str, property: Property) -> Option<StyleValue> {
-    let snapshot = runtime.presentation().expect("snapshot");
-    snapshot
-        .find_label(label)
-        .unwrap_or_else(|| panic!("no element labelled {label:?}"))
-        .styles()
-        .iter()
-        .find(|declaration| declaration.property() == property)
-        .map(|declaration| declaration.value())
+        .unwrap_or_else(|| panic!("no element labelled {label:?}"));
+    crate::cascade_probe::resolve(element)
 }
 
 #[test]
@@ -163,35 +147,18 @@ fn the_axis_option_maps_to_per_axis_overflow() {
         })
         .expect("mount");
 
-    let overflow = |property| Some(StyleValue::Overflow(property));
-    assert_eq!(
-        style_of(&runtime, "Vertical", Property::OverflowX),
-        overflow(Overflow::Hidden)
-    );
-    assert_eq!(
-        style_of(&runtime, "Vertical", Property::OverflowY),
-        overflow(Overflow::Auto)
-    );
-    assert_eq!(
-        style_of(&runtime, "Horizontal", Property::OverflowX),
-        overflow(Overflow::Auto)
-    );
-    assert_eq!(
-        style_of(&runtime, "Horizontal", Property::OverflowY),
-        overflow(Overflow::Hidden)
-    );
-    assert_eq!(
-        style_of(&runtime, "Horizontal", Property::FlexDirection),
-        Some(StyleValue::Row)
-    );
-    assert_eq!(
-        style_of(&runtime, "Both", Property::OverflowX),
-        overflow(Overflow::Auto)
-    );
-    assert_eq!(
-        style_of(&runtime, "Both", Property::OverflowY),
-        overflow(Overflow::Auto)
-    );
+    let vertical = resolved_of(&runtime, "Vertical");
+    assert_eq!(vertical.layout.overflow_x, OverflowVal::Hidden);
+    assert_eq!(vertical.layout.overflow_y, OverflowVal::Auto);
+
+    let horizontal = resolved_of(&runtime, "Horizontal");
+    assert_eq!(horizontal.layout.overflow_x, OverflowVal::Auto);
+    assert_eq!(horizontal.layout.overflow_y, OverflowVal::Hidden);
+    assert_eq!(horizontal.layout.flex_direction, FlexDirectionVal::Row);
+
+    let both = resolved_of(&runtime, "Both");
+    assert_eq!(both.layout.overflow_x, OverflowVal::Auto);
+    assert_eq!(both.layout.overflow_y, OverflowVal::Auto);
 }
 
 #[test]
@@ -215,17 +182,24 @@ fn scrollbar_and_size_options_reach_the_committed_styles() {
         })
         .expect("mount");
 
+    let resolved = resolved_of(&runtime, "Scroller");
+    assert_eq!(resolved.props.scrollbar_width, ScrollbarWidthVal::Thin);
     assert_eq!(
-        style_of(&runtime, "Scroller", Property::ScrollbarWidth),
-        Some(StyleValue::Token(TokenId::ScrollbarWidth(
-            ScrollbarWidthToken::Thin
-        )))
+        crate::cascade_probe::size_length(resolved.layout.height),
+        Some(px(120.0))
     );
-    let lengths = scroller_styles(&runtime, "Scroller");
-    assert!(lengths.contains(&StyleValue::Length(px(120.0))));
-    assert!(lengths.contains(&StyleValue::Length(px(240.0))));
-    assert!(lengths.contains(&StyleValue::Length(px(80.0))));
-    assert!(lengths.contains(&StyleValue::Length(px(160.0))));
+    assert_eq!(
+        crate::cascade_probe::size_length(resolved.layout.max_height),
+        Some(px(240.0))
+    );
+    assert_eq!(
+        crate::cascade_probe::size_length(resolved.layout.width),
+        Some(px(80.0))
+    );
+    assert_eq!(
+        crate::cascade_probe::size_length(resolved.layout.max_width),
+        Some(px(160.0))
+    );
 }
 
 #[test]

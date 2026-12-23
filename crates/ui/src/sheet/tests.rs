@@ -9,7 +9,6 @@ use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::view;
 use zenui_presentation::{SnapshotAttr, SnapshotElement, SnapshotState};
 use zenui_runtime::{Intent, Key, Runtime, Signal, element_ref, signal};
-use zenui_style::Property;
 use zenui_style::vocabulary::Role;
 
 use super::*;
@@ -45,20 +44,18 @@ fn panel(runtime: &Runtime) -> SnapshotElement {
 }
 
 fn backdrop(runtime: &Runtime) -> bool {
+    let expected_overlay = zenui_style::theme::Theme::light()
+        .color(zenui_style::token::ColorToken::Overlay)
+        .expect("overlay color");
     runtime
         .presentation()
         .expect("snapshot")
         .elements()
         .any(|element| {
-            element.styles().iter().any(|declaration| {
-                declaration.property() == Property::Background
-                    && matches!(
-                        declaration.value(),
-                        zenui_style::StyleValue::Color(zenui_style::Color::Token(
-                            zenui_style::token::ColorToken::Overlay
-                        ))
-                    )
-            })
+            let bg = crate::test_seam::resolve_snapshot_element(element)
+                .paint
+                .background_color;
+            bg.0 == expected_overlay
         })
 }
 
@@ -475,13 +472,10 @@ fn a_drawer_can_be_modal_and_an_explicit_outside_layer() {
             zenui_presentation::SnapshotNode::Text(_) => None,
         })
         .filter(|element| {
-            element.styles().iter().any(|declaration| {
-                declaration.property() == Property::Position
-                    && matches!(
-                        declaration.value(),
-                        zenui_style::StyleValue::Position(zenui_style::Position::Absolute)
-                    )
-            })
+            crate::test_seam::resolve_snapshot_element(element)
+                .layout
+                .position
+                == zenui_style::cascade::PositionVal::Absolute
         })
         .count();
     assert_eq!(
@@ -493,94 +487,68 @@ fn a_drawer_can_be_modal_and_an_explicit_outside_layer() {
 
 #[test]
 fn sides_select_physical_insets_or_logical_row_edges() {
-    for (side, expected, forbidden) in [
-        (
-            SheetSide::Left,
-            vec![
-                Property::InsetLeft,
-                Property::InsetTop,
-                Property::InsetBottom,
-            ],
-            vec![Property::InsetRight],
-        ),
-        (
-            SheetSide::Right,
-            vec![
-                Property::InsetRight,
-                Property::InsetTop,
-                Property::InsetBottom,
-            ],
-            vec![Property::InsetLeft],
-        ),
-        (
-            SheetSide::Top,
-            vec![
-                Property::InsetTop,
-                Property::InsetLeft,
-                Property::InsetRight,
-            ],
-            vec![Property::InsetBottom],
-        ),
-        (
-            SheetSide::Bottom,
-            vec![
-                Property::InsetBottom,
-                Property::InsetLeft,
-                Property::InsetRight,
-            ],
-            vec![Property::InsetTop],
-        ),
+    use zenui_style::cascade::{FlexDirectionVal, LengthPercentageOrAuto, SizeValue};
+
+    for (side, expect_l, expect_r, expect_t, expect_b) in [
+        (SheetSide::Left, true, false, true, true),
+        (SheetSide::Right, false, true, true, true),
+        (SheetSide::Top, true, true, true, false),
+        (SheetSide::Bottom, true, true, false, true),
     ] {
         let (mut runtime, _) = mount_sheet(SheetOptions::default().side(side));
         runtime.click_label("Open").expect("open");
         let panel = panel(&runtime);
-        for property in expected {
-            assert!(
-                panel
-                    .styles()
-                    .iter()
-                    .any(|declaration| declaration.property() == property),
-                "{side:?} panel is missing {property:?}"
-            );
-        }
-        for property in forbidden {
-            assert!(
-                !panel
-                    .styles()
-                    .iter()
-                    .any(|declaration| declaration.property() == property),
-                "{side:?} panel must not declare {property:?}"
-            );
-        }
+        let insets = crate::test_seam::resolve_snapshot_element(&panel)
+            .layout
+            .insets;
+        assert_eq!(
+            insets.left != LengthPercentageOrAuto::Auto,
+            expect_l,
+            "{side:?} left inset"
+        );
+        assert_eq!(
+            insets.right != LengthPercentageOrAuto::Auto,
+            expect_r,
+            "{side:?} right inset"
+        );
+        assert_eq!(
+            insets.top != LengthPercentageOrAuto::Auto,
+            expect_t,
+            "{side:?} top inset"
+        );
+        assert_eq!(
+            insets.bottom != LengthPercentageOrAuto::Auto,
+            expect_b,
+            "{side:?} bottom inset"
+        );
     }
 
     for side in [SheetSide::Start, SheetSide::End] {
         let (mut runtime, _) = mount_sheet(SheetOptions::default().side(side));
         runtime.click_label("Open").expect("open");
         let panel = panel(&runtime);
-        assert!(
-            !panel.styles().iter().any(|declaration| matches!(
-                declaration.property(),
-                Property::InsetLeft
-                    | Property::InsetRight
-                    | Property::InsetTop
-                    | Property::InsetBottom
-            )),
-            "{side:?} is a logical edge and must not use physical insets"
+        let panel_style = crate::test_seam::resolve_snapshot_element(&panel);
+        assert_eq!(
+            panel_style.layout.insets.left,
+            LengthPercentageOrAuto::Auto,
+            "{side:?} is a logical edge and must not use physical left inset"
         );
-        assert!(
-            panel
-                .styles()
-                .iter()
-                .any(|declaration| declaration.property() == Property::Height),
+        assert_eq!(
+            panel_style.layout.insets.right,
+            LengthPercentageOrAuto::Auto,
+            "{side:?} is a logical edge and must not use physical right inset"
+        );
+        assert_ne!(
+            panel_style.layout.height,
+            SizeValue::Auto,
             "{side:?} fills the frame height in the logical row"
         );
         let frame = frame(&runtime);
-        assert!(
-            frame
-                .styles()
-                .iter()
-                .any(|declaration| declaration.property() == Property::FlexDirection),
+        assert_eq!(
+            crate::test_seam::resolve_snapshot_element(&frame)
+                .layout
+                .flex_direction,
+            FlexDirectionVal::Row,
             "{side:?} lays the panel out in the logical row"
         );
         assert_eq!(

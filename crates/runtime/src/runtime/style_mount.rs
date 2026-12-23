@@ -23,7 +23,7 @@ use zenui_style::cascade::{
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
 use zenui_tailwind::utility::DesignSystem;
-use zenui_view::{CssInlineStyle, InlineStyle, Read, StyleMountError, StyleSlot};
+use zenui_view::{CssInlineStyle, CssStyleValue, InlineStyle, Read, StyleMountError, StyleSlot};
 
 use super::*;
 
@@ -42,11 +42,21 @@ pub(crate) struct DynamicClassState {
     pub(crate) caller_insert_idx: usize,
 }
 
+/// 动态 `style:<prop>` 绑定的底层槽位类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CssStyleKind {
+    Text,
+    Length,
+    Color,
+    Opacity,
+}
+
 /// 单条动态 CSS `style:<prop>` / `style:--<var>` 绑定的运行时状态。
 #[derive(Clone, Debug)]
 pub(crate) struct MountedCssStyle {
     pub(crate) property: &'static str,
     pub(crate) binding: BindingRef,
+    pub(crate) kind: CssStyleKind,
     pub(crate) decls: Vec<InlineDecl>,
 }
 
@@ -67,7 +77,7 @@ pub(crate) fn parse_css_inline_value(
 pub(crate) fn split_and_fold_css_styles(
     css_styles: Vec<CssInlineStyle>,
     compose: &mut ComposeInput,
-) -> Result<Vec<(CssInlineStyle, Vec<InlineDecl>)>, StyleMountError> {
+) -> Result<Vec<(CssInlineStyle, CssStyleKind, Vec<InlineDecl>)>, StyleMountError> {
     if css_styles.is_empty() {
         return Ok(Vec::new());
     }
@@ -82,23 +92,89 @@ pub(crate) fn split_and_fold_css_styles(
     let mut dynamic = Vec::new();
     for item in deduped {
         match &item.value {
-            Read::Static(text) => {
+            CssStyleValue::Text(Read::Static(text)) => {
                 for decl in parse_css_inline_value(item.property, text)? {
                     compose.push_inline(decl);
                 }
             }
-            Read::Once(once) => {
+            CssStyleValue::Text(Read::Once(once)) => {
                 let text = once.clone().into_inner();
                 for decl in parse_css_inline_value(item.property, &text)? {
                     compose.push_inline(decl);
                 }
             }
-            Read::Dynamic(_) => {
-                let initial_decls = match item.value.clone().read_once() {
-                    Ok(text) => parse_css_inline_value(item.property, &text)?,
-                    Err(_) => Vec::new(),
+            CssStyleValue::Text(Read::Dynamic(_)) => {
+                let initial_decls = match &item.value {
+                    CssStyleValue::Text(r) => match r.clone().read_once() {
+                        Ok(text) => parse_css_inline_value(item.property, &text)?,
+                        Err(_) => Vec::new(),
+                    },
+                    _ => Vec::new(),
                 };
-                dynamic.push((item, initial_decls));
+                dynamic.push((item, CssStyleKind::Text, initial_decls));
+            }
+            CssStyleValue::Length(Read::Static(v)) => {
+                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
+                    compose.push_inline(decl);
+                }
+            }
+            CssStyleValue::Length(Read::Once(once)) => {
+                let v = once.clone().into_inner();
+                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
+                    compose.push_inline(decl);
+                }
+            }
+            CssStyleValue::Length(Read::Dynamic(_)) => {
+                let initial_decls = match &item.value {
+                    CssStyleValue::Length(r) => match r.clone().read_once() {
+                        Ok(v) => parse_css_inline_value(item.property, &v.to_css_value())?,
+                        Err(_) => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                dynamic.push((item, CssStyleKind::Length, initial_decls));
+            }
+            CssStyleValue::Color(Read::Static(v)) => {
+                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
+                    compose.push_inline(decl);
+                }
+            }
+            CssStyleValue::Color(Read::Once(once)) => {
+                let v = once.clone().into_inner();
+                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
+                    compose.push_inline(decl);
+                }
+            }
+            CssStyleValue::Color(Read::Dynamic(_)) => {
+                let initial_decls = match &item.value {
+                    CssStyleValue::Color(r) => match r.clone().read_once() {
+                        Ok(v) => parse_css_inline_value(item.property, &v.to_css_value())?,
+                        Err(_) => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                dynamic.push((item, CssStyleKind::Color, initial_decls));
+            }
+            CssStyleValue::Opacity(Read::Static(v)) => {
+                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
+                    compose.push_inline(decl);
+                }
+            }
+            CssStyleValue::Opacity(Read::Once(once)) => {
+                let v = once.clone().into_inner();
+                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
+                    compose.push_inline(decl);
+                }
+            }
+            CssStyleValue::Opacity(Read::Dynamic(_)) => {
+                let initial_decls = match &item.value {
+                    CssStyleValue::Opacity(r) => match r.clone().read_once() {
+                        Ok(v) => parse_css_inline_value(item.property, &v.to_css_value())?,
+                        Err(_) => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                dynamic.push((item, CssStyleKind::Opacity, initial_decls));
             }
         }
     }
@@ -362,6 +438,89 @@ pub(crate) fn snapshot_dynamic_inline_decls(state: &State, element: usize) -> Ve
     out
 }
 
+struct CssStyleRefreshTarget {
+    tree: TreeKey,
+    id: usize,
+    idx: usize,
+    property: &'static str,
+    binding: BindingRef,
+    source: ReadSlot,
+}
+
+fn refresh_css_style_typed<T: crate::node::BindingValue + PartialEq + 'static>(
+    target: CssStyleRefreshTarget,
+    to_css: impl FnOnce(&T) -> String,
+    any_changed: &mut bool,
+    any_fault: &mut bool,
+) {
+    let CssStyleRefreshTarget {
+        tree,
+        id,
+        idx,
+        property,
+        binding,
+        source,
+    } = target;
+    let committed = with_state(|state| {
+        state
+            .nodes
+            .binding_table(tree)
+            .and_then(|table| table.slot::<T>(binding))
+            .and_then(|slot| slot.current.clone())
+    });
+    let next = source.evaluate::<T>();
+    with_state(|state| {
+        state.binding_evaluations = state.binding_evaluations.saturating_add(1);
+        match next {
+            ReadValue::Value(next_val) => {
+                if let Some(epoch) = source.change_epoch(state) {
+                    state
+                        .nodes
+                        .binding_table_mut(tree)
+                        .record_epoch(binding, epoch);
+                }
+                if committed.as_ref() == Some(&next_val) {
+                    if let Some(slot) = state.nodes.binding_table_mut(tree).slot_mut::<T>(binding) {
+                        slot.fault = None;
+                    }
+                    return;
+                }
+                let css_text = to_css(&next_val);
+                if let Ok(decls) = parse_css_inline_value(property, &css_text) {
+                    if let Some(slot) = state.nodes.binding_table_mut(tree).slot_mut::<T>(binding) {
+                        slot.current = Some(next_val);
+                        slot.fault = None;
+                    }
+                    if let Some(list) = state.dynamic_css_styles.get_mut(&id)
+                        && let Some(entry) = list.get_mut(idx)
+                        && entry.decls != decls
+                    {
+                        entry.decls = decls;
+                        *any_changed = true;
+                    }
+                } else {
+                    *any_fault = true;
+                }
+            }
+            ReadValue::Fault(fault) => {
+                if let Some(slot) = state.nodes.binding_table_mut(tree).slot_mut::<T>(binding) {
+                    slot.fault = Some(fault.clone());
+                }
+                if committed.is_none()
+                    && let Some(list) = state.dynamic_css_styles.get_mut(&id)
+                    && let Some(entry) = list.get_mut(idx)
+                    && !entry.decls.is_empty()
+                {
+                    entry.decls.clear();
+                    *any_changed = true;
+                }
+                state.record_read_fault(fault);
+                *any_fault = true;
+            }
+        }
+    });
+}
+
 /// 刷新单个元素的动态 `style:<prop>` / `style:--<var>` 绑定；返回是否有变更及是否出现读取 fault。
 pub(crate) fn refresh_element_dynamic_css_styles(
     tree: TreeKey,
@@ -391,8 +550,7 @@ pub(crate) fn refresh_element_dynamic_css_styles(
             if !should_eval {
                 continue;
             }
-            let committed = table.text_current(item.binding).map(str::to_owned);
-            out.push((idx, item.property, item.binding, source, committed));
+            out.push((idx, item.property, item.binding, item.kind, source));
         }
         out
     });
@@ -401,62 +559,41 @@ pub(crate) fn refresh_element_dynamic_css_styles(
     }
     let mut any_changed = false;
     let mut any_fault = false;
-    for (idx, property, binding, source, committed) in plans {
-        let next = source.evaluate::<String>();
-        with_state(|state| {
-            state.binding_evaluations = state.binding_evaluations.saturating_add(1);
-            match next {
-                ReadValue::Value(next_text) => {
-                    if let Some(epoch) = source.change_epoch(state) {
-                        state
-                            .nodes
-                            .binding_table_mut(tree)
-                            .record_epoch(binding, epoch);
-                    }
-                    if committed.as_deref() == Some(next_text.as_str()) {
-                        if let Some(slot) = state
-                            .nodes
-                            .binding_table_mut(tree)
-                            .slot_mut::<String>(binding)
-                        {
-                            slot.fault = None;
-                        }
-                        return;
-                    }
-                    if let Ok(decls) = parse_css_inline_value(property, &next_text) {
-                        if let Some(slot) = state
-                            .nodes
-                            .binding_table_mut(tree)
-                            .slot_mut::<String>(binding)
-                        {
-                            slot.current = Some(next_text);
-                            slot.fault = None;
-                        }
-                        if let Some(list) = state.dynamic_css_styles.get_mut(&id)
-                            && let Some(entry) = list.get_mut(idx)
-                            && entry.decls != decls
-                        {
-                            entry.decls = decls;
-                            any_changed = true;
-                        }
-                    } else {
-                        // 解析失败保留上次已提交声明，不崩溃也不覆盖旧值。
-                        any_fault = true;
-                    }
-                }
-                ReadValue::Fault(fault) => {
-                    if let Some(slot) = state
-                        .nodes
-                        .binding_table_mut(tree)
-                        .slot_mut::<String>(binding)
-                    {
-                        slot.fault = Some(fault.clone());
-                    }
-                    state.record_read_fault(fault);
-                    any_fault = true;
-                }
-            }
-        });
+    for (idx, property, binding, kind, source) in plans {
+        let target = CssStyleRefreshTarget {
+            tree,
+            id,
+            idx,
+            property,
+            binding,
+            source,
+        };
+        match kind {
+            CssStyleKind::Text => refresh_css_style_typed::<String>(
+                target,
+                Clone::clone,
+                &mut any_changed,
+                &mut any_fault,
+            ),
+            CssStyleKind::Length => refresh_css_style_typed::<zenui_style::Length>(
+                target,
+                |v| v.to_css_value(),
+                &mut any_changed,
+                &mut any_fault,
+            ),
+            CssStyleKind::Color => refresh_css_style_typed::<zenui_style::Color>(
+                target,
+                |v| v.to_css_value(),
+                &mut any_changed,
+                &mut any_fault,
+            ),
+            CssStyleKind::Opacity => refresh_css_style_typed::<zenui_style::Opacity>(
+                target,
+                |v| v.to_css_value(),
+                &mut any_changed,
+                &mut any_fault,
+            ),
+        }
     }
     (any_changed, any_fault)
 }

@@ -1,7 +1,5 @@
 //! `Progress`：确定值与不确定值的进度显示。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -10,14 +8,14 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{MountError, Read, memo};
+use zenui_style::Length;
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Length, StyleDeclaration};
 use zenui_view::{
-    PlanNode, keyed_attr, semantic_label, semantic_role, semantic_state, semantic_text,
-    style_width, styled_element,
+    PlanNode, keyed_attr, semantic_label, semantic_role, semantic_state, semantic_text, style_css,
 };
 
-use super::{NumberProp, parse_table, parsed_classes, require_label};
+use super::{NumberProp, require_label};
 
 /// 不确定进度条的填充比例：一段短条随脉冲呼吸，不假装具体进度。
 const INDETERMINATE_PERCENT: f32 = 35.0;
@@ -74,16 +72,6 @@ pub enum ProgressSize {
     Large,
 }
 
-impl ProgressSize {
-    const fn index(self) -> usize {
-        match self {
-            Self::Small => 0,
-            Self::Medium => 1,
-            Self::Large => 2,
-        }
-    }
-}
-
 /// 填充色来自哪组主题颜色。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ProgressTone {
@@ -94,16 +82,6 @@ pub enum ProgressTone {
     Danger,
     /// 中性控件底色。
     Neutral,
-}
-
-impl ProgressTone {
-    const fn index(self) -> usize {
-        match self {
-            Self::Accent => 0,
-            Self::Danger => 1,
-            Self::Neutral => 2,
-        }
-    }
 }
 
 /// `Progress` 的上限、尺寸、色调与数值文本选项。
@@ -206,10 +184,10 @@ pub fn Progress(
                 let source = prop;
                 let shown =
                     memo(move || format!("{}%", percent_of(source.get(), max).round() as i64));
-                styled_element(
+                crate::ui_element(
                     "text",
                     Vec::new(),
-                    VALUE_TEXT.as_slice(),
+                    value_text_styles(),
                     Vec::new(),
                     vec![PlanNode::Text(Read::from(shown))],
                 )
@@ -225,14 +203,14 @@ pub fn Progress(
             )
         }
     };
-    let fill = styled_element(
+    let fill = crate::ui_element(
         "view",
         Vec::new(),
         fill_styles(options.tone, animation),
-        vec![style_width(fill_width)],
+        vec![style_css("width", fill_width)],
         Vec::new(),
     );
-    let track = styled_element(
+    let track = crate::ui_element(
         "view",
         track_attrs,
         track_styles(options.size),
@@ -243,10 +221,10 @@ pub fn Progress(
     let Some(text) = value_text else {
         return Ok(MountPlan::new(vec![track]));
     };
-    let container = styled_element(
+    let container = crate::ui_element(
         "view",
         Vec::new(),
-        CONTAINER_STYLES.as_slice(),
+        container_styles(),
         Vec::new(),
         vec![track, text],
     );
@@ -271,48 +249,38 @@ pub(super) fn number_text(value: f64) -> String {
     format!("{value}")
 }
 
-pub(super) fn track_styles(size: ProgressSize) -> &'static [StyleDeclaration] {
-    TRACK_STYLES[size.index()].as_slice()
-}
-
-pub(super) fn container_styles() -> &'static [StyleDeclaration] {
-    CONTAINER_STYLES.as_slice()
-}
-
-pub(super) fn value_text_styles() -> &'static [StyleDeclaration] {
-    VALUE_TEXT.as_slice()
-}
-
-fn fill_styles(tone: ProgressTone, animation: usize) -> &'static [StyleDeclaration] {
-    FILL_STYLES[tone.index() * 2 + animation].as_slice()
-}
-
-const CONTAINER_CLASSES: &str = "flex flex-col gap-1 w-full";
-
-const TRACK_COMMON: &str = "w-full overflow-hidden rounded-full bg-control";
-
-/// 行按尺寸；列只是三项高度字面量，与 [`ProgressSize`] 顺序一致。
-const TRACK_TABLE: [[&str; 3]; 1] = [["h-1", "h-2", "h-3"]];
-
-pub(super) const FILL_COMMON: &str = "h-full rounded-full";
-
-/// 行按 [`ProgressTone`]，列按确定值/不确定值；不确定值随脉冲呼吸。
-const FILL_TABLE: [[&str; 2]; 3] = [
-    ["bg-accent animate-none", "bg-accent animate-pulse"],
-    ["bg-danger animate-none", "bg-danger animate-pulse"],
+pub(super) fn track_styles(size: ProgressSize) -> [&'static Sheet; 2] {
+    let specific = match size {
+        ProgressSize::Small => crate::ui_recipe!("h-1"),
+        ProgressSize::Medium => crate::ui_recipe!("h-2"),
+        ProgressSize::Large => crate::ui_recipe!("h-3"),
+    };
     [
-        "bg-control-pressed animate-none",
-        "bg-control-pressed animate-pulse",
-    ],
-];
+        specific,
+        crate::ui_recipe!("w-full overflow-hidden rounded-full bg-muted"),
+    ]
+}
 
-const VALUE_TEXT_CLASSES: &str = "text-xs text-muted text-end";
+pub(super) fn container_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col gap-1 w-full")
+}
 
-static CONTAINER_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed_classes(CONTAINER_CLASSES));
-static TRACK_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_table(&TRACK_TABLE, TRACK_COMMON));
-static FILL_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_table(&FILL_TABLE, FILL_COMMON));
-static VALUE_TEXT: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed_classes(VALUE_TEXT_CLASSES));
+pub(super) fn value_text_styles() -> &'static Sheet {
+    crate::ui_recipe!("text-xs text-muted-foreground text-end")
+}
+
+pub(super) fn fill_common_styles() -> &'static Sheet {
+    crate::ui_recipe!("h-full rounded-full")
+}
+
+fn fill_styles(tone: ProgressTone, animation: usize) -> [&'static Sheet; 2] {
+    let specific = match (tone, animation) {
+        (ProgressTone::Accent, 0) => crate::ui_recipe!("bg-primary animate-none"),
+        (ProgressTone::Accent, _) => crate::ui_recipe!("bg-primary animate-pulse"),
+        (ProgressTone::Danger, 0) => crate::ui_recipe!("bg-destructive animate-none"),
+        (ProgressTone::Danger, _) => crate::ui_recipe!("bg-destructive animate-pulse"),
+        (ProgressTone::Neutral, 0) => crate::ui_recipe!("bg-muted-pressed animate-none"),
+        (ProgressTone::Neutral, _) => crate::ui_recipe!("bg-muted-pressed animate-pulse"),
+    };
+    [specific, fill_common_styles()]
+}

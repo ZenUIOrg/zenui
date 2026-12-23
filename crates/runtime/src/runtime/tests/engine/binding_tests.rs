@@ -3309,15 +3309,37 @@ fn StyledFaultHost() -> MountResult<MountPlan> {
     view! { <button aria:label="styled" style:width={width}>"styled"</button> }
 }
 
-fn styled_width(app: &Runtime) -> Option<StyleValue> {
+fn styled_width_px(app: &Runtime) -> Option<f32> {
+    use zenui_style::cascade::{
+        Environment, Facts, Inherited, LengthPercentage, NodeFacts, Resolve, ResolveInput,
+        SizeValue, ThemeGeneration,
+    };
     let snapshot = app.presentation().expect("snapshot");
-    snapshot
-        .find_label("styled")
-        .expect("the styled element")
-        .styles()
-        .iter()
-        .find(|declaration| declaration.property() == Property::Width)
-        .map(|declaration| declaration.value())
+    let element = snapshot.find_label("styled").expect("the styled element");
+    if element.inline_decls().is_empty() {
+        return None;
+    }
+    let facts = Facts::standalone(NodeFacts::new(element.tag()));
+    let env = Environment::new();
+    let inherited = Inherited::root(&env);
+    let style = Resolve::run_with_coexistence_and_deps(
+        ResolveInput::new(
+            element.style_set(),
+            &facts,
+            &inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ),
+        zenui_style::cascade::LegacyCoexistence::EMPTY,
+        element.inline_decls(),
+        None,
+    )
+    .expect("resolve styled element")
+    .style;
+    match style.layout.width {
+        SizeValue::Length(LengthPercentage::Px(px)) => Some(px.to_f32_px()),
+        _ => None,
+    }
 }
 
 /// 找到带 `aria:label` 的元素并释放它 `style:width` 的来源。
@@ -3330,9 +3352,9 @@ fn dispose_width_source(app: &Runtime, clear_current: bool) {
         .element_tree(element)
         .expect("the element belongs to a tree");
     let binding = state
-        .element_inline_styles(element)
+        .element_dynamic_css_styles(element)
         .iter()
-        .find(|style| style.property == Property::Width)
+        .find(|style| style.property == "width")
         .expect("the width declaration")
         .binding;
     let slot = state
@@ -3361,8 +3383,8 @@ fn a_style_slot_keeps_its_last_committed_value_after_a_source_fault() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <StyledFaultHost /> }).expect("mount");
     assert_eq!(
-        styled_width(&app),
-        Some(StyleValue::Length(px(10.0))),
+        styled_width_px(&app),
+        Some(10.0),
         "the mounted style is committed"
     );
 
@@ -3382,8 +3404,8 @@ fn a_style_slot_keeps_its_last_committed_value_after_a_source_fault() {
         report.faults()
     );
     assert_eq!(
-        styled_width(&app),
-        Some(StyleValue::Length(px(10.0))),
+        styled_width_px(&app),
+        Some(10.0),
         "a later failure keeps the last committed style"
     );
 }
@@ -3409,7 +3431,7 @@ fn a_first_style_failure_uses_the_intrinsic_default() {
         report.faults()
     );
     assert_eq!(
-        styled_width(&app),
+        styled_width_px(&app),
         None,
         "a first failure falls back to the intrinsic default instead of a value"
     );

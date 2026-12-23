@@ -5,64 +5,64 @@
 //! 窗口框架铺满窗口客户区，因此背板、面板与 UIA 边界共享同一份场景几何；
 //! 面板在框架内居中，背板覆盖整个框架。
 
-use std::sync::LazyLock;
-
 use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{
     BlurEvent, ClickEvent, EventSource, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent,
     Read, element_ref,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
+use zenui_style::{Color, em, token::ColorToken};
 use zenui_view::{
     PlanNode, keyed_attr, on_blur, on_click, on_focus, on_keydown, on_keydown_bubble,
     on_pointer_down, semantic_label, semantic_relation, semantic_role, semantic_state,
-    style_background, style_width, styled_element, styled_element_with_ref,
 };
 
 use super::DialogController;
 use super::options::AlertDialogOptions;
 use crate::overlay_shell::WindowSurface;
 
-const FRAME_CLASSES: &str = "flex flex-col items-center justify-center z-modal transition-fast";
-// 声明关闭进出场时根不携带过渡：场景据此跳过进入/退出帧，与 Sheet 的
-// `transition-none` 变体保持同一条路径。
-const FRAME_STILL_CLASSES: &str =
-    "flex flex-col items-center justify-center z-modal transition-none";
-const BACKDROP_CLASSES: &str = "absolute inset-0";
-const PANEL_CLASSES: &str = "relative flex flex-col gap-3 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
-const TITLE_CLASSES: &str = "text-lg font-semibold text-default";
-const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
-const ACTIONS_CLASSES: &str = "flex flex-row justify-between gap-2";
-const ACTIONS_SPACER_CLASSES: &str = "flex-1";
-const CANCEL_CLASSES: &str = "px-2 py-1 rounded-sm bg-control text-default border-0 hover:bg-control-hover focus-visible:ring";
-const CONFIRM_CLASSES: &str =
-    "px-2 py-1 rounded-sm bg-accent text-inverse border-0 hover:bg-accent-hover focus-visible:ring";
-const CONFIRM_DANGER_CLASSES: &str =
-    "px-2 py-1 rounded-sm bg-danger text-inverse border-0 hover:bg-danger-hover focus-visible:ring";
-
-static FRAME_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(FRAME_CLASSES));
-static FRAME_STILL_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(FRAME_STILL_CLASSES));
-static BACKDROP_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(BACKDROP_CLASSES));
-static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_CLASSES));
-static TITLE_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TITLE_CLASSES));
-static DESCRIPTION_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(DESCRIPTION_CLASSES));
-static ACTIONS_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ACTIONS_CLASSES));
-static ACTIONS_SPACER_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ACTIONS_SPACER_CLASSES));
-static CANCEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(CANCEL_CLASSES));
-static CONFIRM_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(CONFIRM_CLASSES));
-static CONFIRM_DANGER_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(CONFIRM_DANGER_CLASSES));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal dialog class literal {classes:?}: {errors:?}")
-    })
-}
+static FRAME_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("flex flex-col items-center justify-center z-50 transition duration-150")
+    });
+static FRAME_STILL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("flex flex-col items-center justify-center z-50 transition-none")
+    });
+static BACKDROP_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute inset-0"));
+static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "relative flex flex-col gap-3 bg-surface text-foreground border border-border rounded-lg shadow-lg p-4"
+        )
+    });
+static TITLE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-lg font-semibold text-foreground"));
+static DESCRIPTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
+static ACTIONS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row justify-between gap-2"));
+static ACTIONS_SPACER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex-1"));
+static CANCEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-2 py-1 rounded-sm bg-muted text-foreground border-0 hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring"
+        )
+    });
+static CONFIRM_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-2 py-1 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-ring"
+        )
+    });
+static CONFIRM_DANGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-2 py-1 rounded-sm bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover focus-visible:outline-2 focus-visible:outline-ring"
+        )
+    });
 
 /// 一次挂载的输入；`Dialog` 与 `AlertDialog` 共用同一份结构。
 pub(crate) struct DialogSpec {
@@ -104,9 +104,9 @@ pub(crate) fn mount_dialog(
     // 进入与退出共用一个根过渡；任一方向声明动画时保留 `transition-fast`，
     // 两个方向都关闭时根不声明过渡，场景因此既不进入也不退出。
     let frame_styles = if options.has_enter_motion() || options.has_exit_motion() {
-        FRAME_STYLES.as_slice()
+        *FRAME_STYLES
     } else {
-        FRAME_STILL_STYLES.as_slice()
+        *FRAME_STILL_STYLES
     };
     // 窗口框架是始终挂载的稳定根；窗口事实不依赖面板当前是否打开。
     let mut frame = WindowSurface::new(controller.clone(), open, frame_styles)
@@ -148,31 +148,31 @@ pub(crate) fn mount_dialog(
     panel_attrs.shrink_to_fit();
 
     let mut panel_children = Vec::with_capacity(2 + body.len());
-    panel_children.push(styled_element_with_ref(
+    panel_children.push(crate::ui_element_with_ref(
         "text",
         title_ref,
         Vec::new(),
-        TITLE_STYLES.as_slice(),
+        *TITLE_STYLES,
         Vec::new(),
         vec![PlanNode::Text(Read::Static(title))],
     ));
     if let (Some(description), Some(description_ref)) = (description, description_ref) {
-        panel_children.push(styled_element_with_ref(
+        panel_children.push(crate::ui_element_with_ref(
             "text",
             description_ref,
             Vec::new(),
-            DESCRIPTION_STYLES.as_slice(),
+            *DESCRIPTION_STYLES,
             Vec::new(),
             vec![PlanNode::Text(Read::Static(description))],
         ));
     }
     panel_children.extend(body);
 
-    let panel = styled_element(
+    let panel = crate::ui_element(
         "view",
         panel_attrs,
-        PANEL_STYLES.as_slice(),
-        vec![style_width(Read::Static(em(22.0)))],
+        *PANEL_STYLES,
+        vec![zenui_view::style_css("width", Read::Static(em(22.0)))],
         panel_children,
     );
 
@@ -192,13 +192,14 @@ fn build_backdrop(controller: &DialogController, outside_dismiss: bool) -> PlanN
         }));
     }
     attrs.shrink_to_fit();
-    styled_element(
+    crate::ui_element(
         "view",
         attrs,
-        BACKDROP_STYLES.as_slice(),
-        vec![style_background(Read::Static(Color::Token(
-            ColorToken::Overlay,
-        )))],
+        *BACKDROP_STYLES,
+        vec![zenui_view::style_css(
+            "background-color",
+            Read::Static(Color::Token(ColorToken::Overlay)),
+        )],
         Vec::new(),
     )
 }
@@ -212,9 +213,9 @@ pub(crate) fn alert_actions(
     let cancel_label = options.cancel_label_value().to_owned();
     let confirm_label = options.confirm_label_value().to_owned();
     let confirm_styles = if options.is_danger() {
-        CONFIRM_DANGER_STYLES.as_slice()
+        *CONFIRM_DANGER_STYLES
     } else {
-        CONFIRM_STYLES.as_slice()
+        *CONFIRM_STYLES
     };
 
     let cancel_click = {
@@ -233,17 +234,17 @@ pub(crate) fn alert_actions(
         }
     };
 
-    let cancel = styled_element(
+    let cancel = crate::ui_element(
         "button",
         vec![
             semantic_label(Read::Static(cancel_label.clone())),
             on_click(cancel_click),
         ],
-        CANCEL_STYLES.as_slice(),
+        *CANCEL_STYLES,
         Vec::new(),
         vec![PlanNode::Text(Read::Static(cancel_label))],
     );
-    let confirm = styled_element(
+    let confirm = crate::ui_element(
         "button",
         vec![
             semantic_label(Read::Static(confirm_label.clone())),
@@ -253,17 +254,17 @@ pub(crate) fn alert_actions(
         Vec::new(),
         vec![PlanNode::Text(Read::Static(confirm_label))],
     );
-    let spacer = styled_element(
+    let spacer = crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
-        ACTIONS_SPACER_STYLES.as_slice(),
+        *ACTIONS_SPACER_STYLES,
         Vec::new(),
         Vec::new(),
     );
-    styled_element(
+    crate::ui_element(
         "view",
         Vec::new(),
-        ACTIONS_STYLES.as_slice(),
+        *ACTIONS_STYLES,
         Vec::new(),
         vec![spacer, cancel, confirm],
     )

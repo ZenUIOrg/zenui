@@ -5,8 +5,6 @@
 //! 读屏与 UIA 客户端能读到它。组件只接受文本，不包裹任意子树：隐藏的
 //! 可聚焦控件会制造没有视觉反馈的 Tab stop，这类组合不在本组件的契约内。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -15,8 +13,8 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{MountError, Read};
-use zenui_style::{Opacity, StyleDeclaration, parse_class_literal};
-use zenui_view::{PlanNode, style_opacity, styled_element};
+use zenui_style::Opacity;
+use zenui_view::PlanNode;
 
 /// 仅供辅助技术的文本。
 ///
@@ -35,31 +33,25 @@ pub fn VisuallyHidden(text: impl Into<Read<String>>) -> MountResult<MountPlan> {
     {
         return Err(MountError::Component("VisuallyHidden"));
     }
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         Vec::new(),
-        CONTAINER_STYLES.as_slice(),
-        vec![style_opacity(Read::Static(Opacity::percent(0)))],
-        vec![styled_element(
+        *CONTAINER_STYLES,
+        vec![zenui_view::style_css(
+            "opacity",
+            Read::Static(Opacity::percent(0)),
+        )],
+        vec![crate::ui_element(
             "text",
             Vec::new(),
-            TEXT_STYLES.as_slice(),
+            *TEXT_STYLES,
             Vec::new(),
             vec![PlanNode::Text(text)],
         )],
     )]))
 }
 
-const CONTAINER_CLASSES: &str = "absolute w-1 h-1 overflow-hidden";
-const TEXT_CLASSES: &str = "text-sm";
-
-static CONTAINER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parse_class_literal(CONTAINER_CLASSES).unwrap_or_else(|errors| {
-        panic!("invalid internal VisuallyHidden class literal: {errors:?}")
-    })
-});
-static TEXT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parse_class_literal(TEXT_CLASSES).unwrap_or_else(|errors| {
-        panic!("invalid internal VisuallyHidden class literal: {errors:?}")
-    })
-});
+static CONTAINER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute w-1 h-1 overflow-hidden"));
+static TEXT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));

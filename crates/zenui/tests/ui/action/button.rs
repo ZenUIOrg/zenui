@@ -5,8 +5,7 @@ use std::rc::Rc;
 
 use zenui::prelude::*;
 use zenui::presentation::SnapshotNode;
-use zenui::style::token::{ColorToken, TokenId};
-use zenui::style::{Condition, Property, StyleValue};
+use zenui::style::token::ColorToken;
 use zenui::ui::{Button, ButtonOptions, ButtonSize, ButtonVariant, IconButton, IconButtonOptions};
 
 use super::support::{
@@ -241,17 +240,10 @@ fn variants_select_tokenized_backgrounds_and_sizes_keep_their_own_classes() {
             );
             let presenting = snapshot(&runtime);
             let element = presenting.find_label("Variant").expect("button");
-            let background = element
-                .styles()
-                .iter()
-                .find(|declaration| {
-                    declaration.property() == Property::Background
-                        && declaration.condition() == Condition::BASE
-                })
-                .map(|declaration| declaration.value());
+            let resolved = crate::cascade_probe::resolve(element);
             assert_eq!(
-                background,
-                Some(StyleValue::Token(TokenId::Color(token))),
+                resolved.paint.background_color.0,
+                crate::cascade_probe::token_rgba(token),
                 "{variant:?}/{size:?} selects a theme token"
             );
         }

@@ -1,7 +1,5 @@
 //! `Image`：注册表图像与解码资产内容的展示叶。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -10,11 +8,10 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{Memo, Once, Read, Signal};
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::AttrKey;
-use zenui_style::{
-    ImageAlignX, ImageAlignY, Length, ObjectFit, StyleDeclaration, parse_class_literal,
-};
-use zenui_view::{IntoText, attr, semantic_state, style_height, style_width, styled_element};
+use zenui_style::{ImageAlignX, ImageAlignY, Length, ObjectFit};
+use zenui_view::{IntoText, attr, semantic_state, style_css};
 
 use crate::control::BoolProp;
 
@@ -101,18 +98,6 @@ pub enum ImageRadius {
     Large,
     /// 胶囊或圆形裁剪；适合头像一类正圆内容。
     Full,
-}
-
-impl ImageRadius {
-    const fn index(self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::Small => 1,
-            Self::Medium => 2,
-            Self::Large => 3,
-            Self::Full => 4,
-        }
-    }
 }
 
 /// `Image` 的适配、放置、尺寸与状态。
@@ -244,12 +229,12 @@ pub fn Image(
     attrs.push(semantic_state(AttrKey::Invalid, options.failed.as_read()));
     let mut inline = Vec::with_capacity(2);
     if let Some(width) = options.width {
-        inline.push(style_width(Read::Static(width)));
+        inline.push(style_css("width", width));
     }
     if let Some(height) = options.height {
-        inline.push(style_height(Read::Static(height)));
+        inline.push(style_css("height", height));
     }
-    let element = styled_element(
+    let element = crate::ui_element(
         "image",
         attrs,
         image_styles(
@@ -269,140 +254,49 @@ fn image_styles(
     align_x: ImageAlignX,
     align_y: ImageAlignY,
     radius: ImageRadius,
-) -> &'static [StyleDeclaration] {
-    let index = (fit_index(fit) * ALIGN_COUNT + align_index(align_x, align_y)) * RADIUS_COUNT
-        + radius.index();
-    IMAGE_STYLES[index].as_slice()
-}
-
-const FIT_COUNT: usize = 5;
-const ALIGN_COUNT: usize = 15;
-const RADIUS_COUNT: usize = 5;
-
-const FITS: [ObjectFit; FIT_COUNT] = [
-    ObjectFit::Contain,
-    ObjectFit::Cover,
-    ObjectFit::Fill,
-    ObjectFit::None,
-    ObjectFit::ScaleDown,
-];
-
-const ALIGNS_X: [ImageAlignX; 5] = [
-    ImageAlignX::Start,
-    ImageAlignX::Center,
-    ImageAlignX::End,
-    ImageAlignX::Left,
-    ImageAlignX::Right,
-];
-
-const ALIGNS_Y: [ImageAlignY; 3] = [ImageAlignY::Start, ImageAlignY::Center, ImageAlignY::End];
-
-const RADII: [ImageRadius; RADIUS_COUNT] = [
-    ImageRadius::None,
-    ImageRadius::Small,
-    ImageRadius::Medium,
-    ImageRadius::Large,
-    ImageRadius::Full,
-];
-
-const fn fit_index(fit: ObjectFit) -> usize {
-    match fit {
-        ObjectFit::Contain => 0,
-        ObjectFit::Cover => 1,
-        ObjectFit::Fill => 2,
-        ObjectFit::None => 3,
-        ObjectFit::ScaleDown => 4,
-    }
-}
-
-const fn align_index(align_x: ImageAlignX, align_y: ImageAlignY) -> usize {
-    let x = match align_x {
-        ImageAlignX::Start => 0,
-        ImageAlignX::Center => 1,
-        ImageAlignX::End => 2,
-        ImageAlignX::Left => 3,
-        ImageAlignX::Right => 4,
+) -> [&'static Sheet; 3] {
+    let fit_sheet = match fit {
+        ObjectFit::Contain => crate::ui_recipe!("object-contain"),
+        ObjectFit::Cover => crate::ui_recipe!("object-cover"),
+        ObjectFit::Fill => crate::ui_recipe!("object-fill"),
+        ObjectFit::None => crate::ui_recipe!("object-none"),
+        ObjectFit::ScaleDown => crate::ui_recipe!("object-scale-down"),
     };
-    let y = match align_y {
-        ImageAlignY::Start => 0,
-        ImageAlignY::Center => 1,
-        ImageAlignY::End => 2,
-    };
-    x * 3 + y
-}
-
-fn fit_class(fit: ObjectFit) -> &'static str {
-    match fit {
-        ObjectFit::Contain => "object-contain",
-        ObjectFit::Cover => "object-cover",
-        ObjectFit::Fill => "object-fill",
-        ObjectFit::None => "object-none",
-        ObjectFit::ScaleDown => "object-scale-down",
-    }
-}
-
-/// `object-center` 同时重置两轴；先它之后再用单轴 token 覆盖另一轴。
-fn align_classes(align_x: ImageAlignX, align_y: ImageAlignY) -> Vec<&'static str> {
-    let x = match align_x {
-        ImageAlignX::Start => "object-start",
-        ImageAlignX::Center => "",
-        ImageAlignX::End => "object-end",
-        ImageAlignX::Left => "object-left",
-        ImageAlignX::Right => "object-right",
-    };
-    let y = match align_y {
-        ImageAlignY::Start => "object-top",
-        ImageAlignY::Center => "",
-        ImageAlignY::End => "object-bottom",
-    };
-    let mut classes = Vec::with_capacity(2);
-    if x.is_empty() || y.is_empty() {
-        classes.push("object-center");
-    }
-    if !x.is_empty() {
-        classes.push(x);
-    }
-    if !y.is_empty() {
-        classes.push(y);
-    }
-    classes
-}
-
-/// 解析一个内部 class 片段；片段是 `'static` 字面量。
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal image class literal {classes:?}: {errors:?}")
-    })
-}
-
-fn radius_class(radius: ImageRadius) -> &'static str {
-    match radius {
-        ImageRadius::None => "rounded-none",
-        ImageRadius::Small => "rounded-sm",
-        ImageRadius::Medium => "rounded-md",
-        ImageRadius::Large => "rounded-lg",
-        ImageRadius::Full => "rounded-full",
-    }
-}
-
-static IMAGE_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> = LazyLock::new(|| {
-    let mut rows = Vec::with_capacity(FIT_COUNT * ALIGN_COUNT * RADIUS_COUNT);
-    for fit in FITS {
-        for align_x in ALIGNS_X {
-            for align_y in ALIGNS_Y {
-                let fit_declarations = parsed(fit_class(fit));
-                let align_declarations: Vec<StyleDeclaration> = align_classes(align_x, align_y)
-                    .into_iter()
-                    .flat_map(parsed)
-                    .collect();
-                for radius in RADII {
-                    let mut declarations = fit_declarations.clone();
-                    declarations.extend(align_declarations.iter().copied());
-                    declarations.extend(parsed(radius_class(radius)));
-                    rows.push(declarations);
-                }
-            }
+    let align_sheet = match (align_x, align_y) {
+        (ImageAlignX::Center, ImageAlignY::Center) => crate::ui_recipe!("object-center"),
+        (ImageAlignX::Center, ImageAlignY::Start) => crate::ui_recipe!("object-top"),
+        (ImageAlignX::Center, ImageAlignY::End) => crate::ui_recipe!("object-bottom"),
+        (ImageAlignX::Left, ImageAlignY::Center) => crate::ui_recipe!("object-left"),
+        (ImageAlignX::Left, ImageAlignY::Start) => crate::ui_recipe!("object-left-top"),
+        (ImageAlignX::Left, ImageAlignY::End) => crate::ui_recipe!("object-left-bottom"),
+        (ImageAlignX::Right, ImageAlignY::Center) => crate::ui_recipe!("object-right"),
+        (ImageAlignX::Right, ImageAlignY::Start) => crate::ui_recipe!("object-right-top"),
+        (ImageAlignX::Right, ImageAlignY::End) => crate::ui_recipe!("object-right-bottom"),
+        (ImageAlignX::Start, ImageAlignY::Center) => {
+            crate::ui_recipe!("ltr:object-left rtl:object-right")
         }
-    }
-    rows
-});
+        (ImageAlignX::Start, ImageAlignY::Start) => {
+            crate::ui_recipe!("ltr:object-left-top rtl:object-right-top")
+        }
+        (ImageAlignX::Start, ImageAlignY::End) => {
+            crate::ui_recipe!("ltr:object-left-bottom rtl:object-right-bottom")
+        }
+        (ImageAlignX::End, ImageAlignY::Center) => {
+            crate::ui_recipe!("ltr:object-right rtl:object-left")
+        }
+        (ImageAlignX::End, ImageAlignY::Start) => {
+            crate::ui_recipe!("ltr:object-right-top rtl:object-left-top")
+        }
+        (ImageAlignX::End, ImageAlignY::End) => {
+            crate::ui_recipe!("ltr:object-right-bottom rtl:object-left-bottom")
+        }
+    };
+    let radius_sheet = match radius {
+        ImageRadius::None => crate::ui_recipe!("rounded-none"),
+        ImageRadius::Small => crate::ui_recipe!("rounded-sm"),
+        ImageRadius::Medium => crate::ui_recipe!("rounded-md"),
+        ImageRadius::Large => crate::ui_recipe!("rounded-lg"),
+        ImageRadius::Full => crate::ui_recipe!("rounded-full"),
+    };
+    [fit_sheet, align_sheet, radius_sheet]
+}

@@ -125,3 +125,85 @@ pub(crate) fn saw_closed(reason: ChangeReason) -> bool {
 pub(crate) fn saw_activation(reason: ChangeReason) -> bool {
     take_activations().contains(&reason)
 }
+
+/// 用真实 Cascade 引擎（含默认浅色主题变量与动态 `inline_decls`）计算快照元素的 [`ComputedStyle`]。
+pub(crate) fn resolve_snapshot_element(
+    element: &zenui_presentation::SnapshotElement,
+) -> zenui_style::cascade::ComputedStyle {
+    resolve_snapshot_element_in_dir(element, zenui_style::cascade::CascadeDirection::Ltr)
+}
+
+/// 在指定书写方向下计算快照元素的 [`ComputedStyle`]。
+pub(crate) fn resolve_snapshot_element_in_dir(
+    element: &zenui_presentation::SnapshotElement,
+    direction: zenui_style::cascade::CascadeDirection,
+) -> zenui_style::cascade::ComputedStyle {
+    use zenui_style::cascade::{
+        Environment, Facts, Inherited, LegacyCoexistence, NodeFacts, Resolve, ResolveInput,
+        ThemeGeneration,
+    };
+    let set = element.style_set();
+    let mut facts = set.with_parts(|parts| {
+        let mut facts = NodeFacts::new(element.tag());
+        for sheet in parts
+            .base()
+            .iter()
+            .chain(parts.components())
+            .chain(parts.utilities())
+        {
+            for &tok in sheet.sheet().tokens().unwrap_or(&[]) {
+                facts = facts.with_class(tok);
+            }
+        }
+        facts
+    });
+    for a in element.attrs() {
+        if let Some(text) = a.as_text() {
+            facts = facts.with_attr(a.name(), text);
+        } else if a.as_bool() == Some(true) {
+            facts = facts.with_attr(a.name(), "");
+        }
+    }
+    element
+        .semantics()
+        .for_each_projected_css_attr(element.disabled(), |k, v| {
+            if !facts.attrs.contains_key(k) {
+                facts.attrs.insert(k.to_owned(), v.to_owned());
+            }
+        });
+    facts.direction = Some(direction);
+    let facts = Facts::standalone(facts);
+    let mut env = Environment::new();
+    env.theme_vars =
+        std::sync::Arc::new(zenui_style::theme::Theme::light().to_cascade_theme_vars());
+    let mut inherited = Inherited::root(&env);
+    inherited.direction = direction;
+    Resolve::run_with_coexistence_and_deps(
+        ResolveInput::new(set, &facts, &inherited, &env, ThemeGeneration::INITIAL),
+        LegacyCoexistence::EMPTY,
+        element.inline_decls(),
+        None,
+    )
+    .expect("resolve snapshot element")
+    .style
+}
+
+/// 返回快照中首个 `<overlay>` 元素的 `transition-duration`（毫秒，无过渡为 `0`）。
+pub(crate) fn overlay_transition_ms(runtime: &zenui_runtime::Runtime) -> u32 {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .map(|element| {
+            let style = resolve_snapshot_element(element);
+            let Some(effects) = style.effects.as_deref() else {
+                return 0;
+            };
+            if effects.transition_property.as_deref() == Some("none") {
+                return 0;
+            }
+            effects.transition_duration.millis().max(0) as u32
+        })
+        .unwrap_or(0)
+}

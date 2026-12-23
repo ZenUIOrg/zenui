@@ -10,7 +10,6 @@ use std::rc::Rc;
 
 use zenui::prelude::*;
 use zenui::presentation::SnapshotAttr;
-use zenui::style::Property;
 use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{Drawer, Sheet, SheetController, SheetOpen, SheetOptions, SheetSide};
 
@@ -126,20 +125,17 @@ fn a_drawer_opens_non_modally_through_the_public_component_path() {
 type SeenOpen = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
 
 fn backdrop_id(runtime: &Runtime) -> NodeId {
+    let overlay_rgba = crate::cascade_probe::token_rgba(zenui::style::token::ColorToken::Overlay);
     runtime
         .presentation()
         .expect("snapshot")
         .elements()
         .find(|element| {
-            element.styles().iter().any(|declaration| {
-                declaration.property() == Property::Background
-                    && matches!(
-                        declaration.value(),
-                        zenui::style::StyleValue::Color(zenui::style::Color::Token(
-                            zenui::style::token::ColorToken::Overlay
-                        ))
-                    )
-            })
+            crate::cascade_probe::resolve(element)
+                .paint
+                .background_color
+                .0
+                == overlay_rgba
         })
         .expect("sheet backdrop")
         .id()

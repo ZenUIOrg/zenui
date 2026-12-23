@@ -405,18 +405,11 @@ fn lower_intrinsic(
     let mut element_ref = None;
     let mut part_ctx: Option<TokenStream> = None;
     let mut class_styles = None;
-    let mut inline_styles = Vec::new();
     let mut css_styles: Vec<(String, TokenStream)> = Vec::new();
     let mut raw_style: Option<TokenStream> = None;
     let mut class_seen = false;
     let mut style_names = Vec::new();
     let mut event_names = Vec::new();
-    let has_raw_style = element.attributes().iter().any(|attr| {
-        matches!(attr, NodeAttribute::Attribute(attr) if {
-            let k = attr.key.to_string();
-            k == "style" || k.starts_with("style:--")
-        })
-    });
     for attribute in element.attributes() {
         if let NodeAttribute::Attribute(attribute) = attribute {
             let key = attribute.key.to_string();
@@ -459,12 +452,7 @@ fn lower_intrinsic(
                     ));
                 }
                 class_seen = true;
-                class_styles = Some(lower_class(
-                    attribute,
-                    root,
-                    scope.is_some(),
-                    has_raw_style,
-                )?);
+                class_styles = Some(lower_class(attribute, root, scope.is_some())?);
                 continue;
             }
             if key == "style" {
@@ -472,12 +460,6 @@ fn lower_intrinsic(
                     return Err(syn::Error::new_spanned(
                         &attribute.key,
                         "duplicate style attribute",
-                    ));
-                }
-                if !inline_styles.is_empty() {
-                    return Err(syn::Error::new_spanned(
-                        &attribute.key,
-                        "cannot combine raw `style=\"...\"` with typed `style:*` attributes on the same element",
                     ));
                 }
                 raw_style = Some(inline_style::lower_raw_style(attribute, root)?);
@@ -491,18 +473,8 @@ fn lower_intrinsic(
                     ));
                 }
                 style_names.push(key.clone());
-                if is_legacy_typed_style_prop(prop_name) && literal_string(attribute).is_none() {
-                    if raw_style.is_some() {
-                        return Err(syn::Error::new_spanned(
-                            &attribute.key,
-                            "cannot combine raw `style=\"...\"` with typed `style:*` attributes on the same element",
-                        ));
-                    }
-                    inline_styles.push(lower_style(&key, attribute, root)?);
-                } else {
-                    let val = lower_general_css_style(prop_name, attribute, root)?;
-                    css_styles.push((prop_name.to_owned(), val));
-                }
+                let val = lower_general_css_style(prop_name, attribute, root)?;
+                css_styles.push((prop_name.to_owned(), val));
                 continue;
             }
             if key.starts_with("on:") {
@@ -522,42 +494,21 @@ fn lower_intrinsic(
         .iter()
         .map(|child| lower_node(child, root, scope))
         .collect::<syn::Result<Vec<_>>>()?;
-    // `ref={handle}` 选择带引用的构造器；没有引用时保持原有构造路径。
-    let (plain, styled, element_ref) = match element_ref {
+    // `ref={handle}` 选择带引用的构造器；没有引用时使用普通 intrinsic 构造路径。
+    let (plain, element_ref) = match element_ref {
         Some(element_ref) => (
             quote! { intrinsic_element_with_ref },
-            quote! { intrinsic_styled_element_with_ref },
             quote! { , #element_ref },
         ),
-        None => (
-            quote! { intrinsic_element },
-            quote! { intrinsic_styled_element },
-            quote! {},
-        ),
+        None => (quote! { intrinsic_element }, quote! {}),
     };
     let class = class_styles.unwrap_or_default();
-    let node = match &class.list {
-        None if inline_styles.is_empty() => quote! {
-            #root::view::#plain(
-                #intrinsic_tokens #element_ref,
-                ::std::vec![#(#attributes),*],
-                ::std::vec![#(#children),*],
-            )
-        },
-        list => {
-            let class_styles = list
-                .clone()
-                .unwrap_or_else(|| quote! { #root::view::ClassList::empty() });
-            quote! {
-                #root::view::#styled(
-                    #intrinsic_tokens #element_ref,
-                    ::std::vec![#(#attributes),*],
-                    #class_styles,
-                    ::std::vec![#(#inline_styles),*],
-                    ::std::vec![#(#children),*],
-                )
-            }
-        }
+    let node = quote! {
+        #root::view::#plain(
+            #intrinsic_tokens #element_ref,
+            ::std::vec![#(#attributes),*],
+            ::std::vec![#(#children),*],
+        )
     };
     let node = if let Some(dyn_expr) = &class.dynamic_expr {
         quote! { #root::view::PlanNode::with_class_input(#node, #dyn_expr) }
@@ -655,21 +606,7 @@ fn intrinsic_tokens(intrinsic: Intrinsic, root: &syn::Path) -> TokenStream {
     quote! { #root::style::vocabulary::Intrinsic::#variant }
 }
 
-fn is_legacy_typed_style_prop(prop: &str) -> bool {
-    matches!(
-        prop,
-        "background"
-            | "color"
-            | "border-color"
-            | "opacity"
-            | "width"
-            | "height"
-            | "max-width"
-            | "max-height"
-    )
-}
-
-/// 把通用 `style:--<custom>` 或任意受支持 CSS 属性 `style:<prop>` 降级为静态/响应式文本读源。
+/// 把通用 `style:--<custom>` 或任意受支持 CSS 属性 `style:<prop>` 降级为静态/响应式 CSS 值。
 fn lower_general_css_style(
     prop_name: &str,
     attribute: &rstml::node::KeyedAttribute,
@@ -699,76 +636,16 @@ fn lower_general_css_style(
         return Ok(quote! { #literal });
     }
     let expr = unbraced(expression(attribute)?);
+    if let Some(kind) = literal_kind(expr) {
+        return Err(syn::Error::new_spanned(
+            expr,
+            format!(
+                "style:{prop_name} expects a CSS string literal or a typed value/read expression, not {kind}"
+            ),
+        ));
+    }
     let value = data_position(expr, root)?;
     Ok(quote_spanned! {expr.span()=> #value })
-}
-
-/// 把 `style:<property>` 降到对应的类型化构造器；属性名与字面量类型在展开期校验。
-fn lower_style(
-    key: &str,
-    attribute: &rstml::node::KeyedAttribute,
-    root: &syn::Path,
-) -> syn::Result<TokenStream> {
-    let (constructor, expected, example) = match key {
-        "style:background" => (
-            quote! { style_background },
-            "a Color",
-            "`Color::Token(ColorToken::Primary)` or `Color::Literal([r, g, b, a])`",
-        ),
-        "style:color" => (
-            quote! { style_color },
-            "a Color",
-            "`Color::Token(ColorToken::Primary)` or `Color::Literal([r, g, b, a])`",
-        ),
-        "style:border-color" => (
-            quote! { style_border_color },
-            "a Color",
-            "`Color::Token(ColorToken::Primary)` or `Color::Literal([r, g, b, a])`",
-        ),
-        "style:opacity" => (
-            quote! { style_opacity },
-            "an Opacity",
-            "`Opacity::percent(50)`",
-        ),
-        "style:width" | "style:height" | "style:max-width" | "style:max-height" => {
-            let constructor = match key {
-                "style:width" => quote! { style_width },
-                "style:height" => quote! { style_height },
-                "style:max-width" => quote! { style_max_width },
-                _ => quote! { style_max_height },
-            };
-            (constructor, "a Length", "`px(12.0)` or `em(1.5)`")
-        }
-        other => {
-            return Err(syn::Error::new_spanned(
-                &attribute.key,
-                format!("unsupported style property `{other}`"),
-            ));
-        }
-    };
-    let expression = unbraced(expression(attribute)?);
-    reject_style_literal(key, expression, expected, example)?;
-    let value = data_position(expression, root)?;
-    Ok(quote_spanned! {expression.span()=>
-        #root::view::#constructor(#value)
-    })
-}
-
-/// 字面量无法转换成任何类型化样式值。这里给出自包含的展开期诊断，
-/// 避免把 `Read`/`Into` 的内部 trait 错误与定义文件路径暴露给调用方。
-fn reject_style_literal(
-    key: &str,
-    expression: &Expr,
-    expected: &str,
-    example: &str,
-) -> syn::Result<()> {
-    let Some(kind) = literal_kind(expression) else {
-        return Ok(());
-    };
-    Err(syn::Error::new_spanned(
-        expression,
-        format!("{key} expects {expected}, not {kind}; use {example}"),
-    ))
 }
 
 /// 识别字面量（含一元负号、括号与宏分组），返回面向用户的字面量种类。
@@ -933,13 +810,11 @@ fn lower_component(
                 ));
             }
             class_seen = true;
-            // 组件的 `class` 经编译期降级为 `&'static Sheet`、动态 `ClassInput` 或过渡期 `ClassList`，
+            // 组件的 `class` 经编译期降级为 `&'static Sheet` 或动态 `ClassInput`，
             // 直接交给组件自身的 `.class(...)` prop 决定落点，不再经 `scoped()` 复制到每个根节点。
-            class = lower_class(attribute, root, scope.is_some(), false)?;
+            class = lower_class(attribute, root, scope.is_some())?;
             if let Some(sheet) = &class.compiled_sheet {
                 setters.push(quote_spanned! {class.span=> .class(#sheet) });
-            } else if let Some(list) = &class.list {
-                setters.push(quote! { .class(#list) });
             } else if let Some(expr) = &class.dynamic_expr {
                 let inner_expr = expr;
                 setters.push(quote_spanned! {class.span=> .class(#inner_expr) });

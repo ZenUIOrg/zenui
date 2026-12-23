@@ -780,17 +780,31 @@ impl Runtime {
                     }
                     let mut mounted_css_styles: Vec<style_mount::MountedCssStyle> =
                         Vec::with_capacity(dynamic_css_mount.len());
-                    for (item, decls) in dynamic_css_mount {
+                    for (item, kind, decls) in dynamic_css_mount {
                         let (part, binding) = {
                             let table = state.nodes.binding_table_mut(tree);
                             let part = table.part_id(BindingPart::CssStyle(item.property));
-                            let binding = crate::node::read_into_binding(item.value, table);
+                            let binding = match item.value {
+                                zenui_view::CssStyleValue::Text(r) => {
+                                    crate::node::read_into_binding(r, table)
+                                }
+                                zenui_view::CssStyleValue::Length(r) => {
+                                    crate::node::read_into_binding(r, table)
+                                }
+                                zenui_view::CssStyleValue::Color(r) => {
+                                    crate::node::read_into_binding(r, table)
+                                }
+                                zenui_view::CssStyleValue::Opacity(r) => {
+                                    crate::node::read_into_binding(r, table)
+                                }
+                            };
                             (part, binding)
                         };
                         bindings.push((part, binding));
                         mounted_css_styles.push(style_mount::MountedCssStyle {
                             property: item.property,
                             binding,
+                            kind,
                             decls,
                         });
                     }

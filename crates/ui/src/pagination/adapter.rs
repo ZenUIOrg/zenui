@@ -14,7 +14,7 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     ChangeEvent, ChangeSubject, ChildrenFactory, PlanNode, on_change, semantic_label,
-    semantic_role, semantic_state, semantic_text, show, styled_element,
+    semantic_role, semantic_state, semantic_text, show,
 };
 
 use super::math::{PageSlot, capacity, clamp_page, slots};
@@ -177,7 +177,7 @@ pub(crate) fn mount_pagination(
     let mut children = vec![first, previous];
     if options.compact_value() {
         let summary = Read::from(memo(move || format!("Page {} of {}", current.get(), total)));
-        children.push(styled_element(
+        children.push(crate::ui_element(
             "text",
             Vec::new(),
             summary_styles(),
@@ -206,7 +206,7 @@ pub(crate) fn mount_pagination(
         semantic_label(label),
         semantic_text(AttrKey::Orientation, "horizontal"),
     ];
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         attrs,
         root_styles(),
@@ -290,7 +290,7 @@ fn page_slot(
     let fallback: ChildrenFactory = ChildrenFactory::from(move || -> MountResult<MountPlan> {
         // 省略号是第二层分支：空槽（未使用的预算位置）保持无结构。
         let gap = ChildrenFactory::from(|| -> MountResult<MountPlan> {
-            Ok(MountPlan::new(vec![styled_element(
+            Ok(MountPlan::new(vec![crate::ui_element(
                 "text",
                 Vec::new(),
                 gap_styles(),

@@ -906,8 +906,8 @@ fn paint_classes_resolve_colors_radius_and_opacity() {
     app.mount(|| {
         view! {
             <view class="bg-surface rounded-lg">
-                <button class="bg-accent text-inverse border border-accent rounded-md opacity-50">"Accent"</button>
-                <text class="text-muted">"Muted"</text>
+                <button class="bg-primary text-primary-foreground border border-primary rounded-md opacity-50">"Accent"</button>
+                <text class="text-muted-foreground">"Muted"</text>
             </view>
         }
     })
@@ -1040,10 +1040,10 @@ fn semantic_conditions_select_declarations_from_committed_state() {
     app.mount(|| {
         view! {
             <view>
-                <button aria:label="dead" disabled={true} class="bg-control disabled:bg-danger">"Dead"</button>
-                <button aria:label="toggle" aria:pressed={true} class="bg-control aria-pressed:bg-accent">"On"</button>
-                <checkbox aria:label="checked" checked={true} class="bg-control checked:bg-accent" />
-                <text-input aria:label="editor" class="bg-control focus:bg-accent" />
+                <button aria:label="dead" disabled={true} class="bg-muted disabled:bg-destructive">"Dead"</button>
+                <button aria:label="toggle" aria:pressed={true} class="bg-muted aria-pressed:bg-primary">"On"</button>
+                <checkbox aria:label="checked" checked={true} class="bg-muted checked:bg-primary" />
+                <text-input aria:label="editor" class="bg-muted focus:bg-primary" />
             </view>
         }
     })
@@ -1097,12 +1097,12 @@ fn condition_rank_and_source_order_break_ties() {
                     aria:label="ranked"
                     aria:pressed={true}
                     disabled={true}
-                    class="aria-pressed:bg-accent disabled:bg-danger"
+                    class="aria-pressed:bg-primary disabled:bg-destructive"
                 >"Ranked"</button>
                 <button
                     aria:label="tied"
                     aria:pressed={true}
-                    class="aria-pressed:bg-control aria-pressed:bg-danger"
+                    class="aria-pressed:bg-muted aria-pressed:bg-destructive"
                 >"Tied"</button>
             </view>
         }
@@ -1131,7 +1131,7 @@ fn stacked_conditions_need_every_layer_and_outrank_their_own_layers() {
             <view>
                 <button
                     aria:label="stacked"
-                    class="bg-control dark:hover:bg-accent hover:bg-danger"
+                    class="bg-muted dark:hover:bg-primary hover:bg-destructive"
                 >"Stacked"</button>
             </view>
         }
@@ -1212,7 +1212,7 @@ fn stacks_with_the_same_layers_break_ties_by_source_order() {
         view! {
             <button
                 aria:label="permuted"
-                class="dark:hover:bg-accent hover:dark:bg-danger"
+                class="dark:hover:bg-primary hover:dark:bg-destructive"
             >"Permuted"</button>
         }
     })
@@ -1343,7 +1343,7 @@ fn inline_styles_beat_class_base_and_state_variants() {
             <button
                 aria:label="styled"
                 disabled={true}
-                class="bg-control disabled:bg-danger"
+                class="bg-muted disabled:bg-destructive"
                 style:background={once(Color::Token(ColorToken::Primary))}
                 style:opacity={once(Opacity::percent(75))}
             >"Styled"</button>
@@ -1527,9 +1527,9 @@ fn pointer_and_modality_conditions_select_from_the_scene_environment() {
             <view>
                 <button
                     aria:label="feedback"
-                    class="bg-control hover:bg-control-hover active:bg-control-pressed"
+                    class="bg-muted hover:bg-muted-hover active:bg-muted-pressed"
                 >"Hover"</button>
-                <text-input aria:label="editor" class="bg-control focus-visible:bg-accent" />
+                <text-input aria:label="editor" class="bg-muted focus-visible:bg-primary" />
             </view>
         }
     })
@@ -3012,7 +3012,7 @@ fn hover_and_press_paths_style_ancestors_and_reach_the_cache_key() {
     #[component]
     fn PathHost() -> MountResult<MountPlan> {
         view! {
-            <view aria:label="row" class="bg-surface hover:bg-accent active:bg-control-pressed">
+            <view aria:label="row" class="bg-surface hover:bg-primary active:bg-muted-pressed">
                 <text aria:label="child">"child"</text>
             </view>
         }
@@ -3138,7 +3138,7 @@ fn env_generations_invalidate_the_scene_key_without_changing_geometry() {
 fn class_tokens_resolve_through_the_scene_theme() {
     let mut app = Runtime::new();
     app.mount(|| {
-        view! { <view aria:label="themed" class="bg-accent p-2 rounded-md" /> }
+        view! { <view aria:label="themed" class="bg-primary p-2 rounded-md" /> }
     })
     .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
@@ -3332,7 +3332,7 @@ fn an_incomplete_theme_is_a_missing_theme_token_error() {
 #[test]
 fn the_scene_cache_re_resolves_class_tokens_when_the_theme_changes() {
     let mut app = Runtime::new();
-    app.mount(|| view! { <view aria:label="themed" class="bg-accent" /> })
+    app.mount(|| view! { <view aria:label="themed" class="bg-primary" /> })
         .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
     let id = snapshot.find_label("themed").expect("themed").id();
@@ -3470,15 +3470,15 @@ fn the_extended_conditions_read_committed_state_and_the_environment() {
     app.mount(|| {
         view! {
             <view>
-                <button aria:label="selected" selected={true} class="bg-control selected:bg-accent" />
-                <button aria:label="open" expanded={true} class="bg-control open:bg-danger" />
-                <button aria:label="highlighted" highlighted={true} class="bg-control highlighted:bg-accent" />
-                <button aria:label="invalid" invalid={true} class="bg-control invalid:bg-danger" />
-                <checkbox aria:label="indeterminate" indeterminate={true} class="bg-control indeterminate:bg-accent" />
-                <text-input aria:label="readonly" read-only={true} class="bg-control read-only:bg-accent" />
-                <text-input aria:label="placeholder" class="bg-control placeholder:bg-danger" />
-                <text-input aria:label="filled" value="text" class="bg-control placeholder:bg-danger" />
-                <view aria:label="drop" class="bg-control drag-over:bg-accent" />
+                <button aria:label="selected" selected={true} class="bg-muted data-selected:bg-primary" />
+                <button aria:label="open" expanded={true} class="bg-muted data-open:bg-destructive" />
+                <button aria:label="highlighted" highlighted={true} class="bg-muted data-highlighted:bg-primary" />
+                <button aria:label="invalid" invalid={true} class="bg-muted data-invalid:bg-destructive" />
+                <checkbox aria:label="indeterminate" indeterminate={true} class="bg-muted indeterminate:bg-primary" />
+                <text-input aria:label="readonly" read-only={true} class="bg-muted read-only:bg-primary" />
+                <text-input aria:label="placeholder" class="bg-muted placeholder-shown:bg-destructive" />
+                <text-input aria:label="filled" value="text" class="bg-muted placeholder-shown:bg-destructive" />
+                <view aria:label="drop" class="bg-muted data-drag-over:bg-primary" />
             </view>
         }
     })
@@ -3527,13 +3527,13 @@ fn extended_condition_ranks_break_ties() {
                     aria:label="invalid-wins"
                     invalid={true}
                     selected={true}
-                    class="invalid:bg-danger selected:bg-accent"
+                    class="data-selected:bg-primary data-invalid:bg-destructive"
                 >"Invalid"</button>
                 <button
                     aria:label="open-wins"
                     selected={true}
                     expanded={true}
-                    class="open:bg-danger selected:bg-accent"
+                    class="data-selected:bg-primary data-open:bg-destructive"
                 >"Open"</button>
             </view>
         }

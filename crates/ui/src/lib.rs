@@ -213,6 +213,82 @@ pub use toast::{
 };
 pub use tooltip::{HoverCard, Tooltip, TooltipController, TooltipOptions};
 
+/// 编译期下沉 UI 内部组件配方表（经 Tailwind 4.3.5 + `CapabilityMatrix::CURRENT` 校验，首次调用后零锁复用）。
+macro_rules! ui_recipe {
+    ($classes:literal) => {{
+        static __ZENUI_UI_RECIPE: ::std::sync::OnceLock<&'static ::zenui_style::cascade::Sheet> =
+            ::std::sync::OnceLock::new();
+        *__ZENUI_UI_RECIPE.get_or_init(|| ::zenui_macro::recipe!(root = ::zenui_runtime; $classes))
+    }};
+}
+pub(crate) use ui_recipe;
+
+/// 单张或多张编译期 `recipe!` 样式表的统一参数契约。
+pub(crate) trait IntoUiRecipes {
+    fn apply_recipes(self, node: zenui_view::PlanNode) -> zenui_view::PlanNode;
+}
+
+impl IntoUiRecipes for &'static zenui_style::cascade::Sheet {
+    fn apply_recipes(self, node: zenui_view::PlanNode) -> zenui_view::PlanNode {
+        if std::ptr::eq(self, &zenui_style::cascade::Sheet::EMPTY) {
+            node
+        } else {
+            node.with_recipe_sheet(self)
+        }
+    }
+}
+
+impl IntoUiRecipes for &[&'static zenui_style::cascade::Sheet] {
+    fn apply_recipes(self, mut node: zenui_view::PlanNode) -> zenui_view::PlanNode {
+        for &sheet in self {
+            node = sheet.apply_recipes(node);
+        }
+        node
+    }
+}
+
+impl<const N: usize> IntoUiRecipes for [&'static zenui_style::cascade::Sheet; N] {
+    fn apply_recipes(self, node: zenui_view::PlanNode) -> zenui_view::PlanNode {
+        self.as_slice().apply_recipes(node)
+    }
+}
+
+/// 构造单引擎 UI 元素：挂载编译期 `recipe!` 样式表（落入 `Origin::Components`）与统一 `CssInlineStyle`。
+pub(crate) fn ui_element(
+    tag: &'static str,
+    attrs: Vec<zenui_view::Attr>,
+    recipes: impl IntoUiRecipes,
+    css_styles: Vec<zenui_view::CssInlineStyle>,
+    children: Vec<zenui_view::PlanNode>,
+) -> zenui_view::PlanNode {
+    let mut node = recipes.apply_recipes(zenui_view::element(tag, attrs, children));
+    for style in css_styles {
+        node = node.with_css_style(style.property, style.value);
+    }
+    node
+}
+
+/// 构造带 `ElementRef` 绑定的单引擎 UI 元素。
+pub(crate) fn ui_element_with_ref(
+    tag: &'static str,
+    element_ref: impl zenui_view::IntoElementRef,
+    attrs: Vec<zenui_view::Attr>,
+    recipes: impl IntoUiRecipes,
+    css_styles: Vec<zenui_view::CssInlineStyle>,
+    children: Vec<zenui_view::PlanNode>,
+) -> zenui_view::PlanNode {
+    let mut node = recipes.apply_recipes(zenui_view::element_with_ref(
+        tag,
+        element_ref,
+        attrs,
+        children,
+    ));
+    for style in css_styles {
+        node = node.with_css_style(style.property, style.value);
+    }
+    node
+}
+
 /// 最小的文本组件：把一段文本渲染为 `text` 元素。
 ///
 /// 它是组件层与 facade 连通性的证明；带交互与变体的基础组件由组件层

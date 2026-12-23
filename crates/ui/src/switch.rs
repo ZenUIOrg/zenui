@@ -142,7 +142,7 @@ pub fn Switch(
         <view
             ref={root}
             role="switch"
-            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:ring disabled:opacity-50"
+            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
             aria:label={label}
             checked={checked_read.clone()}
             disabled={disabled}
@@ -171,13 +171,13 @@ pub fn Switch(
         >
             <view
                 role="presentation"
-                class="w-8 h-4 rounded-full bg-control checked:bg-accent disabled:opacity-50"
+                class="w-8 h-4 rounded-full bg-muted checked:bg-primary disabled:opacity-50"
                 checked={checked_read}
                 disabled={track_disabled}
             >
                 <view role="presentation" class="w-4 h-4 rounded-full bg-surface" />
             </view>
-            <text class="disabled:text-disabled" disabled={text_disabled}>{label_text}</text>
+            <text class="disabled:text-disabled-foreground" disabled={text_disabled}>{label_text}</text>
         </view>
     }
 }

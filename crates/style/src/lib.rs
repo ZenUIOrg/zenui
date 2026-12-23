@@ -1123,6 +1123,23 @@ pub enum Color {
     Literal([u8; 4]),
 }
 
+impl Color {
+    /// 序列化为标准 CSS 颜色值（token 输出 `var(--color-*)`，带透明度的 token 输出 `color-mix()`，字面量输出无损十六进制）。
+    #[must_use]
+    pub fn to_css_value(self) -> String {
+        match self {
+            Self::Token(token) => format!("var({})", crate::theme::color_token_css_var(token)),
+            Self::TokenAlpha(token, pct) => format!(
+                "color-mix(in srgb, var({}) {}%, transparent)",
+                crate::theme::color_token_css_var(token),
+                pct.min(100),
+            ),
+            Self::Literal([r, g, b, 255]) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Self::Literal([r, g, b, a]) => format!("#{r:02x}{g:02x}{b:02x}{a:02x}"),
+        }
+    }
+}
+
 /// 动态长度的单位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LengthUnit {
@@ -1203,6 +1220,17 @@ impl Length {
             LengthUnit::Percent => 0.0,
         }
     }
+
+    /// 序列化为标准 CSS 长度/百分比值（如 `16px`、`1.5em`、`50%`）。
+    #[must_use]
+    pub fn to_css_value(self) -> String {
+        let val = self.value as f32 / 64.0;
+        match self.unit {
+            LengthUnit::Points => format!("{val}px"),
+            LengthUnit::Em => format!("{val}em"),
+            LengthUnit::Percent => format!("{val}%"),
+        }
+    }
 }
 
 /// 动态不透明度，百分比 0–100。
@@ -1218,6 +1246,12 @@ impl Opacity {
     /// 百分比数值。
     pub const fn value(self) -> u8 {
         self.0
+    }
+
+    /// 序列化为标准 CSS `opacity` 数值（`0`..=`1`）。
+    #[must_use]
+    pub fn to_css_value(self) -> String {
+        format!("{}", f32::from(self.0) / 100.0)
     }
 }
 

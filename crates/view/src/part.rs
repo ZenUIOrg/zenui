@@ -13,7 +13,7 @@ use zenui_style::vocabulary::AttrKey;
 use crate::event::chain_events;
 use crate::{
     Attr, ClassInput, ClassList, ComponentPlan, CssInlineStyle, ElementRefId, IntoClass,
-    IntoElementRef, IntoText, MountError, MountPlan, MountResult, PlanNode,
+    IntoCssValue, IntoElementRef, MountError, MountPlan, MountResult, PlanNode,
 };
 
 /// 一个部件交给调用方的渲染上下文。
@@ -98,12 +98,12 @@ impl PartContext {
         self
     }
 
-    /// 追加一条静态或响应式 CSS 属性 / 自定义属性（如 `--anchor-width`），位于元素自身内联声明之前。
+    /// 追加一条静态或响应式 CSS 属性 / 自定义属性（如 `--anchor-width`、`width`），位于元素自身内联声明之前。
     #[must_use]
-    pub fn css_style(mut self, property: &'static str, value: impl IntoText) -> Self {
+    pub fn css_style(mut self, property: &'static str, value: impl IntoCssValue) -> Self {
         self.css_styles.push(CssInlineStyle {
             property,
-            value: value.into_text(),
+            value: value.into_css_value(),
         });
         self
     }

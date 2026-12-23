@@ -23,12 +23,10 @@ use zenui_style::token::ColorToken;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     Attr, ClickEvent, PlanNode, SubmitEvent, keyed_attr, on_click, semantic_relation,
-    semantic_role, semantic_state, show, style_border_color, style_color, styled_element,
-    styled_element_with_ref,
+    semantic_role, semantic_state, show,
 };
 
 use super::options::{FieldContext, FieldFlag, FieldSubmitHandler};
-pub(crate) use super::styles::CONTROL_CLASSES;
 use super::styles::{control_styles, description_styles, error_styles, label_styles, root_styles};
 use crate::form::{FormField, FormFieldRegistration};
 
@@ -278,7 +276,7 @@ pub(crate) fn mount_field(
     }
     let root = if let Some(submit) = spec.on_submit {
         let handler = submit_handler(projection, attempted, control_ref, submit);
-        styled_element(
+        crate::ui_element(
             "form",
             vec![zenui_view::on_submit(handler)],
             root_styles(),
@@ -286,7 +284,7 @@ pub(crate) fn mount_field(
             children,
         )
     } else {
-        styled_element("view", Vec::new(), root_styles(), Vec::new(), children)
+        crate::ui_element("view", Vec::new(), root_styles(), Vec::new(), children)
     };
     Ok(MountPlan::new(vec![root]))
 }
@@ -313,7 +311,7 @@ pub(crate) fn control_attrs(context: &FieldContext) -> Vec<Attr> {
 }
 
 /// 无效时把控件边框切换到破坏性颜色 token。
-pub(crate) fn control_inline_styles(context: &FieldContext) -> Vec<zenui_view::InlineStyle> {
+pub(crate) fn control_inline_styles(context: &FieldContext) -> Vec<zenui_view::CssInlineStyle> {
     let invalid = context.invalid_memo();
     let border = memo(move || {
         if invalid.get() {
@@ -322,7 +320,7 @@ pub(crate) fn control_inline_styles(context: &FieldContext) -> Vec<zenui_view::I
             Color::Token(ColorToken::Border)
         }
     });
-    vec![style_border_color(border)]
+    vec![zenui_view::style_css("border-color", border)]
 }
 
 /// 带字段关系与状态的文本输入控件计划。
@@ -332,7 +330,7 @@ pub(crate) fn text_input_plan(
     children: Vec<PlanNode>,
 ) -> PlanNode {
     attrs.extend(control_attrs(context));
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "text-input",
         context.control(),
         attrs,
@@ -364,7 +362,7 @@ fn label_node(
             Read::<String>::Static(key.to_string()),
         ));
     }
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "text",
         label_ref,
         attrs,
@@ -375,7 +373,7 @@ fn label_node(
 }
 
 fn description_node(text: &str, description_ref: ElementRef) -> PlanNode {
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "text",
         description_ref,
         Vec::new(),
@@ -400,14 +398,15 @@ fn error_node(
         move || {
             let text = text.clone();
             let attrs = vec![semantic_role(role)];
-            Ok(MountPlan::new(vec![styled_element_with_ref(
+            Ok(MountPlan::new(vec![crate::ui_element_with_ref(
                 "text",
                 error_ref,
                 attrs,
                 error_styles(),
-                vec![style_color(Read::Static(Color::Token(
-                    ColorToken::Destructive,
-                )))],
+                vec![zenui_view::style_css(
+                    "color",
+                    Read::Static(Color::Token(ColorToken::Destructive)),
+                )],
                 vec![PlanNode::Text(Read::Static(text))],
             )]))
         },

@@ -40,6 +40,135 @@ mod tooltip_hover;
 mod tree;
 mod tree_advanced;
 
+pub(crate) mod cascade_probe {
+    use std::sync::Arc;
+
+    use zenui::presentation::SnapshotElement;
+    use zenui::style::cascade::{
+        BuiltinAnimationVal, CascadeDirection, ComputedStyle, Environment, Facts, Inherited,
+        LegacyCoexistence, LengthPercentage, NodeFacts, Resolve, ResolveInput, SizeValue,
+        ThemeGeneration, Transform2dOp,
+    };
+    use zenui::style::theme::Theme;
+    use zenui::style::token::ColorToken;
+    use zenui::style::{Length, LoopAnimation};
+
+    pub(crate) fn resolve(element: &SnapshotElement) -> ComputedStyle {
+        resolve_in_dir(element, CascadeDirection::Ltr)
+    }
+
+    pub(crate) fn resolve_in_dir(
+        element: &SnapshotElement,
+        direction: CascadeDirection,
+    ) -> ComputedStyle {
+        let set = element.style_set();
+        let mut facts = set.with_parts(|parts| {
+            let mut facts = NodeFacts::new(element.tag());
+            for sheet in parts
+                .base()
+                .iter()
+                .chain(parts.components())
+                .chain(parts.utilities())
+            {
+                for &tok in sheet.sheet().tokens().unwrap_or(&[]) {
+                    facts = facts.with_class(tok);
+                }
+            }
+            facts
+        });
+        for a in element.attrs() {
+            if let Some(text) = a.as_text() {
+                facts = facts.with_attr(a.name(), text);
+            } else if a.as_bool() == Some(true) {
+                facts = facts.with_attr(a.name(), "");
+            }
+        }
+        element
+            .semantics()
+            .for_each_projected_css_attr(element.disabled(), |k, v| {
+                if !facts.attrs.contains_key(k) {
+                    facts.attrs.insert(k.to_owned(), v.to_owned());
+                }
+            });
+        if element.disabled() {
+            facts.states = facts
+                .states
+                .union(zenui::style::cascade::PseudoStateFlags::DISABLED);
+        }
+        facts.direction = Some(direction);
+        let facts = Facts::standalone(facts);
+        let mut env = Environment::new();
+        env.theme_vars = Arc::new(Theme::light().to_cascade_theme_vars());
+        let mut inherited = Inherited::root(&env);
+        inherited.direction = direction;
+        Resolve::run_with_coexistence_and_deps(
+            ResolveInput::new(set, &facts, &inherited, &env, ThemeGeneration::INITIAL),
+            LegacyCoexistence::EMPTY,
+            element.inline_decls(),
+            None,
+        )
+        .expect("resolve snapshot element")
+        .style
+    }
+
+    pub(crate) fn token_rgba(token: ColorToken) -> [u8; 4] {
+        Theme::light().color(token).expect("light theme color")
+    }
+
+    pub(crate) fn mirrors_rtl(element: &SnapshotElement) -> bool {
+        let ltr = resolve_in_dir(element, CascadeDirection::Ltr);
+        let rtl = resolve_in_dir(element, CascadeDirection::Rtl);
+        let flips = |style: &ComputedStyle| {
+            let Some(effects) = style.effects.as_deref() else {
+                return false;
+            };
+            if let Some((sx, _)) = effects.scale
+                && sx.to_f32() < 0.0
+            {
+                return true;
+            }
+            effects.transform_ops.as_deref().is_some_and(|ops| {
+                ops.iter()
+                    .any(|op| matches!(op, Transform2dOp::Scale(x, _) if x.to_f32() < 0.0))
+            })
+        };
+        !flips(&ltr) && flips(&rtl)
+    }
+
+    pub(crate) fn size_length(v: SizeValue) -> Option<Length> {
+        match v {
+            SizeValue::Length(LengthPercentage::Px(px)) => Some(zenui::style::px(px.to_f32_px())),
+            SizeValue::Length(LengthPercentage::Percent(p)) => {
+                Some(Length::percent(p.to_f64_percent() as f32))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn transition_ms(element: &SnapshotElement) -> u32 {
+        let style = resolve(element);
+        let Some(effects) = style.effects.as_deref() else {
+            return 0;
+        };
+        if effects.transition_property.as_deref() == Some("none") {
+            return 0;
+        }
+        effects.transition_duration.millis().max(0) as u32
+    }
+
+    pub(crate) fn loop_animation(element: &SnapshotElement) -> LoopAnimation {
+        let style = resolve(element);
+        let Some(effects) = style.effects.as_deref() else {
+            return LoopAnimation::None;
+        };
+        match effects.builtin_animation {
+            BuiltinAnimationVal::Spin => LoopAnimation::Spin,
+            BuiltinAnimationVal::Pulse => LoopAnimation::Pulse,
+            BuiltinAnimationVal::None => LoopAnimation::None,
+        }
+    }
+}
+
 use zenui::prelude::*;
 use zenui::ui::Label;
 use zenui::ui::behavior::kernel::ChangeReason;

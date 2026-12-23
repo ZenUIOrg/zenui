@@ -8,7 +8,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 use zenui_behavior::locale::CivilDate;
@@ -18,10 +17,9 @@ use zenui_runtime::{
     Signal, WindowClosedEvent, WindowHiddenEvent, memo, mount_cx, signal,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
     keyed_attr, on_blur, on_click, on_input, on_keydown, on_window_closed, on_window_hidden,
-    semantic_label, semantic_relation, semantic_role, semantic_state, show, styled_element,
+    semantic_label, semantic_relation, semantic_role, semantic_state, show,
 };
 
 use super::options::{DatePickerHandler, DatePickerOpen, DatePickerOptions, DatePickerValue};
@@ -37,26 +35,26 @@ use crate::popover::{
     PopoverChangeHandler, PopoverController, PopoverOpen, PopoverOptions, PopoverTrigger,
 };
 
-const ROOT_CLASSES: &str = "flex flex-col";
-const ROW_CLASSES: &str = "flex flex-row items-center gap-1";
-const TRIGGER_CLASSES: &str = "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-control text-default hover:bg-control-hover focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
-const ICON_CLASSES: &str = "w-4 h-4";
-const PANEL_CLASSES: &str =
-    "flex flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-2";
-const OVERLAY_CLASSES: &str = "z-overlay";
-
-static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROOT_CLASSES));
-static ROW_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROW_CLASSES));
-static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TRIGGER_CLASSES));
-static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ICON_CLASSES));
-static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_CLASSES));
-static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(OVERLAY_CLASSES));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal date picker class literal {classes:?}: {errors:?}")
-    })
-}
+static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col"));
+static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center gap-1"));
+static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-muted text-foreground hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });
+static ICON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));
+static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-2"
+        )
+    });
+static OVERLAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40"));
 
 /// 挂载日期选择器。
 pub(crate) fn mount_date_picker(
@@ -424,7 +422,7 @@ pub(crate) fn mount_date_picker(
         }));
         let input = text_input_plan(&context, input_attrs, Vec::new());
 
-        let trigger = styled_element(
+        let trigger = crate::ui_element(
             "button",
             vec![
                 semantic_label(trigger_label.clone()),
@@ -437,25 +435,25 @@ pub(crate) fn mount_date_picker(
                 ),
                 on_click(trigger_click),
             ],
-            TRIGGER_STYLES.as_slice(),
+            *TRIGGER_STYLES,
             Vec::new(),
-            vec![styled_element(
+            vec![crate::ui_element(
                 "icon",
                 vec![zenui_view::attr("name", "calendar")],
-                ICON_STYLES.as_slice(),
+                *ICON_STYLES,
                 Vec::new(),
                 Vec::new(),
             )],
         );
-        let row = styled_element(
+        let row = crate::ui_element(
             "view",
             Vec::new(),
-            ROW_STYLES.as_slice(),
+            *ROW_STYLES,
             Vec::new(),
             vec![input, trigger],
         );
 
-        let panel = SurfacePanel::new(PANEL_STYLES.as_slice())
+        let panel = SurfacePanel::new(*PANEL_STYLES)
             .with_ref(panel_ref)
             .attr(semantic_role(Role::Group))
             .attr(semantic_label(popup_label))
@@ -474,13 +472,13 @@ pub(crate) fn mount_date_picker(
             align,
             Read::Static(String::from("4")),
             None,
-            OVERLAY_STYLES.as_slice(),
+            *OVERLAY_STYLES,
         )
         .overlay(panel);
-        Ok(MountPlan::new(vec![styled_element(
+        Ok(MountPlan::new(vec![crate::ui_element(
             "view",
             Vec::new(),
-            ROOT_STYLES.as_slice(),
+            *ROOT_STYLES,
             Vec::new(),
             vec![dismiss, row, overlay],
         )]))

@@ -118,6 +118,84 @@ impl zenui_view::IntoAttr for Memo<bool> {
     }
 }
 
+impl zenui_view::IntoCssValue for Once<String> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<&'static str> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Signal<String> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Memo<String> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<zenui_style::Length> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Length(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Signal<zenui_style::Length> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Length(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Memo<zenui_style::Length> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Length(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<zenui_style::Color> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Color(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Signal<zenui_style::Color> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Color(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Memo<zenui_style::Color> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Color(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<zenui_style::Opacity> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Opacity(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Signal<zenui_style::Opacity> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Opacity(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Memo<zenui_style::Opacity> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Opacity(zenui_view::Read::from(self))
+    }
+}
+
 impl zenui_view::IntoRoleRead for Signal<zenui_style::vocabulary::Role> {
     fn into_role_read(self) -> zenui_view::Read<zenui_style::vocabulary::Role> {
         zenui_view::Read::from(self)

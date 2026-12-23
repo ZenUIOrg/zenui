@@ -6,22 +6,21 @@
 //! 不进入 Tab 顺序的 `view` 按钮；点击后把焦点交还输入框。
 
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{Read, memo};
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
-use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
     ClickEvent, InputEvent, KeyEvent, MountPlan, PlanNode, WindowClosedEvent, WindowHiddenEvent,
     attr, keyed_attr, on_change, on_click, on_focus, on_input, on_keydown, on_window_closed,
     on_window_hidden, semantic_label, semantic_relation, semantic_role, semantic_state, show,
-    styled_element, styled_element_with_ref,
 };
 
 use super::controller::{ComboboxInner, CommitPolicy};
 use crate::field::FieldContext;
-use crate::field::mount::{CONTROL_CLASSES, control_attrs, control_inline_styles};
+use crate::field::mount::{control_attrs, control_inline_styles};
+use crate::field::styles::control_styles;
 use crate::listbox;
 use crate::overlay_shell::AnchoredSurface;
 
@@ -33,23 +32,17 @@ pub(crate) fn root(
 ) -> PlanNode {
     let mut children = vec![field_row(inner, context, placeholder), overlay(inner)];
     children.shrink_to_fit();
-    styled_element(
-        "view",
-        Vec::new(),
-        ROOT_STYLES.as_slice(),
-        Vec::new(),
-        children,
-    )
+    crate::ui_element("view", Vec::new(), *ROOT_STYLES, Vec::new(), children)
 }
 
 fn field_row(inner: &Rc<ComboboxInner>, context: &FieldContext, placeholder: &str) -> PlanNode {
     let input = input_node(inner, context, placeholder);
     let clear = clear_slot(inner);
     let chevron = chevron_slot(inner);
-    styled_element(
+    crate::ui_element(
         "view",
         Vec::new(),
-        FIELD_STYLES.as_slice(),
+        *FIELD_STYLES,
         Vec::new(),
         vec![input, clear, chevron],
     )
@@ -104,14 +97,14 @@ fn input_node(inner: &Rc<ComboboxInner>, context: &FieldContext, placeholder: &s
         ));
     }
     attrs.extend(control_attrs(context));
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "text-input",
         context.control(),
         attrs,
         if is_rtl(inner) {
-            INPUT_STYLES_RTL.as_slice()
+            *INPUT_STYLES_RTL
         } else {
-            INPUT_STYLES.as_slice()
+            *INPUT_STYLES
         },
         control_inline_styles(context),
         Vec::new(),
@@ -141,7 +134,7 @@ fn clear_slot(inner: &Rc<ComboboxInner>) -> PlanNode {
 }
 
 fn clear_button(inner: &Rc<ComboboxInner>) -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Button),
@@ -158,15 +151,15 @@ fn clear_button(inner: &Rc<ComboboxInner>) -> PlanNode {
             }),
         ],
         if is_rtl(inner) {
-            CLEAR_STYLES_RTL.as_slice()
+            *CLEAR_STYLES_RTL
         } else {
-            CLEAR_STYLES.as_slice()
+            *CLEAR_STYLES
         },
         Vec::new(),
-        vec![styled_element(
+        vec![crate::ui_element(
             "icon",
             vec![attr("name", "x")],
-            ICON_STYLES.as_slice(),
+            *ICON_STYLES,
             Vec::new(),
             Vec::new(),
         )],
@@ -184,7 +177,7 @@ fn chevron_slot(inner: &Rc<ComboboxInner>) -> PlanNode {
             }
         }
     });
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Button),
@@ -205,15 +198,15 @@ fn chevron_slot(inner: &Rc<ComboboxInner>) -> PlanNode {
             }),
         ],
         if is_rtl(inner) {
-            CHEVRON_STYLES_RTL.as_slice()
+            *CHEVRON_STYLES_RTL
         } else {
-            CHEVRON_STYLES.as_slice()
+            *CHEVRON_STYLES
         },
         Vec::new(),
-        vec![styled_element(
+        vec![crate::ui_element(
             "icon",
             vec![attr("name", "chevron-down")],
-            ICON_STYLES.as_slice(),
+            *ICON_STYLES,
             Vec::new(),
             Vec::new(),
         )],
@@ -314,7 +307,7 @@ fn content(inner: &Rc<ComboboxInner>) -> Vec<PlanNode> {
 
 fn status(text: &Read<String>) -> PlanNode {
     let text = text.clone();
-    styled_element(
+    crate::ui_element(
         "text",
         Vec::new(),
         listbox::status_styles(),
@@ -363,7 +356,7 @@ fn row(inner: &Rc<ComboboxInner>, index: usize) -> PlanNode {
             Read::Static(character.to_string()),
         ));
     }
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "view",
         inner.refs[index],
         attrs,
@@ -373,44 +366,35 @@ fn row(inner: &Rc<ComboboxInner>, index: usize) -> PlanNode {
     )
 }
 
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal combobox class literal {classes:?}: {errors:?}")
-    })
-}
-
-static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex flex-col w-full"));
-static FIELD_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("relative flex flex-row items-center w-full"));
-static CLEAR_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed(
-        "absolute top-0 bottom-0 right-8 flex items-center justify-center w-4 h-4 rounded-sm text-muted hover:bg-control",
+static ROOT_STYLES: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col w-full"));
+static FIELD_STYLES: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("relative flex flex-row items-center w-full"));
+static CLEAR_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!(
+        "absolute top-0 bottom-0 right-8 flex items-center justify-center w-4 h-4 rounded-sm text-muted-foreground hover:bg-muted"
     )
 });
-static CLEAR_STYLES_RTL: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed(
-        "absolute top-0 bottom-0 left-8 flex items-center justify-center w-4 h-4 rounded-sm text-muted hover:bg-control",
+static CLEAR_STYLES_RTL: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!(
+        "absolute top-0 bottom-0 left-8 flex items-center justify-center w-4 h-4 rounded-sm text-muted-foreground hover:bg-muted"
     )
 });
-static CHEVRON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed(
-        "absolute top-0 bottom-0 right-2 flex items-center justify-center w-4 h-4 rounded-sm text-muted hover:bg-control",
+static CHEVRON_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!(
+        "absolute top-0 bottom-0 right-2 flex items-center justify-center w-4 h-4 rounded-sm text-muted-foreground hover:bg-muted"
     )
 });
-static CHEVRON_STYLES_RTL: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed(
-        "absolute top-0 bottom-0 left-2 flex items-center justify-center w-4 h-4 rounded-sm text-muted hover:bg-control",
-    )
-});
-static INPUT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed_input(false));
-static INPUT_STYLES_RTL: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed_input(true));
-static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("w-4 h-4"));
-
-/// 输入文本给右侧（RTL 为左侧）的两个 16px affordance 留出空间。
-fn parsed_input(rtl: bool) -> Vec<StyleDeclaration> {
-    let padding = if rtl { "pl-12" } else { "pr-12" };
-    let mut declarations = parsed(CONTROL_CLASSES);
-    declarations.extend(parsed(padding));
-    declarations
-}
+static CHEVRON_STYLES_RTL: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(
+    || {
+        crate::ui_recipe!(
+            "absolute top-0 bottom-0 left-2 flex items-center justify-center w-4 h-4 rounded-sm text-muted-foreground hover:bg-muted"
+        )
+    },
+);
+static INPUT_STYLES: ::std::sync::LazyLock<[&'static Sheet; 2]> =
+    ::std::sync::LazyLock::new(|| [control_styles(), crate::ui_recipe!("pr-12")]);
+static INPUT_STYLES_RTL: ::std::sync::LazyLock<[&'static Sheet; 2]> =
+    ::std::sync::LazyLock::new(|| [control_styles(), crate::ui_recipe!("pl-12")]);
+static ICON_STYLES: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));

@@ -1,11 +1,10 @@
 //! `Avatar` 的首字母回退、图像叶、图标回退、尺寸与名称。
 
 use zenui::prelude::*;
-use zenui::style::ObjectFit;
-use zenui::style::token::{SpacingToken, TokenId};
+use zenui::style::cascade::ObjectFitVal;
 use zenui::ui::{Avatar, AvatarFit, AvatarImageState, AvatarOptions, AvatarSize};
 
-use super::support::{children, direct_text, element, snapshot, style};
+use super::support::{children, direct_text, element, resolved, snapshot, width};
 
 #[test]
 fn an_avatar_without_an_image_derives_initials_and_publishes_an_image_name() {
@@ -29,16 +28,11 @@ fn an_avatar_without_an_image_derives_initials_and_publishes_an_image_name() {
         "initials are a direct text leaf, not a nested element"
     );
     assert_eq!(direct_text(avatar).as_deref(), Some("AL"));
+    assert_eq!(width(avatar), Some(px(40.0)), "large avatars are 40 points");
     assert_eq!(
-        style(avatar, Property::Width),
-        Some(StyleValue::Token(TokenId::Spacing(SpacingToken::Step10))),
-        "large avatars are 40 points"
-    );
-    assert_eq!(
-        style(avatar, Property::FontSize),
-        Some(StyleValue::Token(TokenId::FontSize(
-            zenui::style::token::FontSizeToken::Base
-        )))
+        resolved(avatar).text.font_size.to_f32_px(),
+        16.0,
+        "large avatars use text-base"
     );
 }
 
@@ -68,10 +62,7 @@ fn an_image_avatar_composes_a_decorative_image_leaf_with_its_fit() {
         "the component publishes the registry name and decodes nothing"
     );
     assert_eq!(image[0].label(), None, "the container owns the name");
-    assert_eq!(
-        style(image[0], Property::ObjectFit),
-        Some(StyleValue::ObjectFit(ObjectFit::Contain))
-    );
+    assert_eq!(resolved(image[0]).paint.object_fit, ObjectFitVal::Contain);
 }
 
 #[test]
@@ -142,7 +133,7 @@ fn a_loading_image_avatar_shows_initials_and_swaps_to_the_image_when_ready() {
     );
     assert!(children(avatar).is_empty(), "no image leaf while loading");
 
-    let size = style(avatar, Property::Width);
+    let size = width(avatar);
     runtime.click_label("ready").expect("mark ready");
     let presenting = snapshot(&runtime);
     let avatar = element(&presenting, "Grace Hopper");
@@ -154,7 +145,7 @@ fn a_loading_image_avatar_shows_initials_and_swaps_to_the_image_when_ready() {
         Some("grace-avatar")
     );
     assert_eq!(direct_text(avatar), None, "the fallback is released");
-    assert_eq!(style(avatar, Property::Width), size, "the size is stable");
+    assert_eq!(width(avatar), size, "the size is stable");
 
     runtime.click_label("fail").expect("mark failed");
     let presenting = snapshot(&runtime);
@@ -173,7 +164,7 @@ fn a_loading_image_avatar_shows_initials_and_swaps_to_the_image_when_ready() {
     let avatar = element(&presenting, "Grace Hopper");
     assert_eq!(children(avatar)[0].tag(), "image", "the image comes back");
     assert_eq!(direct_text(avatar), None);
-    assert_eq!(style(avatar, Property::Width), size);
+    assert_eq!(width(avatar), size);
 }
 
 #[test]

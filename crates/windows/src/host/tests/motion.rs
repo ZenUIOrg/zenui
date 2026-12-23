@@ -11,7 +11,7 @@ fn FlipProbe() -> MountResult<MountPlan> {
     let on = signal(false);
     view! {
         <button
-            class="px-2 py-1 bg-control aria-pressed:bg-accent transition-fast"
+            class="px-2 py-1 bg-muted aria-pressed:bg-primary transition duration-150"
             label="Flip"
             pressed={memo(move || on.get())}
             on:click={move || on.set(!on.get())}

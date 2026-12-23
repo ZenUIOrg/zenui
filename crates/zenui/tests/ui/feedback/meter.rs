@@ -2,10 +2,9 @@
 
 use zenui::prelude::*;
 use zenui::style::token::ColorToken;
-use zenui::style::{Color, Property, StyleValue};
 use zenui::ui::{Meter, MeterOptions, ProgressSize};
 
-use super::support::{children, direct_text, element, label_id, snapshot, style, width};
+use super::support::{bg, children, direct_text, element, height, label_id, snapshot, width};
 
 fn meter(value: f64, options: MeterOptions) -> Runtime {
     let mut runtime = Runtime::with_clock(FakeClock::new());
@@ -19,21 +18,12 @@ fn meter(value: f64, options: MeterOptions) -> Runtime {
     runtime
 }
 
-fn background(element: &zenui::presentation::SnapshotElement) -> StyleValue {
-    element
-        .styles()
-        .iter()
-        .rev()
-        .find(|declaration| {
-            declaration.property() == Property::Background
-                && declaration.condition() == Condition::BASE
-        })
-        .map(|declaration| declaration.value())
-        .expect("a base background")
+fn background(element: &zenui::presentation::SnapshotElement) -> [u8; 4] {
+    bg(element)
 }
 
-fn token(value: ColorToken) -> StyleValue {
-    StyleValue::Color(Color::Token(value))
+fn token(value: ColorToken) -> [u8; 4] {
+    crate::cascade_probe::token_rgba(value)
 }
 
 #[test]
@@ -128,12 +118,7 @@ fn sizes_change_only_the_track_height() {
     let runtime = meter(40.0, MeterOptions::default().size(ProgressSize::Small));
     let presenting = snapshot(&runtime);
     let meter = element(&presenting, "Storage");
-    assert_eq!(
-        style(meter, Property::Height),
-        Some(StyleValue::Token(zenui::style::token::TokenId::Spacing(
-            zenui::style::token::SpacingToken::Step1
-        )))
-    );
+    assert_eq!(height(meter), Some(px(4.0)));
 }
 
 /// 组件内部持有读数，用两个按钮在 turn 内推进它。

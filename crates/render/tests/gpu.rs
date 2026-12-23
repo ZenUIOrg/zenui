@@ -518,10 +518,10 @@ fn class_paint_renders_background_text_border_radius_and_opacity() {
     app.mount(|| {
         view! {
             <view class="bg-surface rounded-lg" style:height={once(px(200.0))}>
-                <button class="bg-accent rounded-md">"Accent"</button>
-                <button class="bg-control border border-accent">"Border"</button>
-                <button class="bg-control opacity-50 rounded-lg">"Faded"</button>
-                <text class="text-muted">"Muted"</text>
+                <button class="bg-primary rounded-md">"Accent"</button>
+                <button class="bg-muted border border-primary">"Border"</button>
+                <button class="bg-muted opacity-50 rounded-lg">"Faded"</button>
+                <text class="text-muted-foreground">"Muted"</text>
             </view>
         }
     })
@@ -630,19 +630,19 @@ fn side_borders_border_style_and_full_radius_paint() {
             <view class="flex-col">
                 <view
                     aria:label="sides"
-                    class="bg-control border-t-2 border-l"
+                    class="bg-muted border-t-2 border-l"
                     style:width={once(px(80.0))}
                     style:height={once(px(40.0))}
                 />
                 <view
                     aria:label="none"
-                    class="bg-control border-2 border-none"
+                    class="bg-muted border-2 border-none"
                     style:width={once(px(80.0))}
                     style:height={once(px(40.0))}
                 />
                 <view
                     aria:label="pill"
-                    class="bg-control rounded-full"
+                    class="bg-muted rounded-full"
                     style:width={once(px(80.0))}
                     style:height={once(px(40.0))}
                 />
@@ -1742,7 +1742,7 @@ fn a_focus_visible_ring_paints_only_for_keyboard_modality() {
             <view class="p-8">
                 <button
                     aria:label="ringed"
-                    class="w-10 h-10 focus-visible:ring focus-visible:outline-offset-1"
+                    class="w-10 h-10 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1"
                 />
             </view>
         }
@@ -2254,8 +2254,8 @@ fn a_paint_transform_moves_pixels_without_moving_geometry() {
     app.mount(|| {
         view! {
             <view class="p-8 flex flex-row">
-                <view aria:label="moved" class="w-10 h-10 bg-accent translate-y-2" />
-                <view aria:label="beside" class="w-10 h-10 bg-control" />
+                <view aria:label="moved" class="w-10 h-10 bg-primary translate-y-2" />
+                <view aria:label="beside" class="w-10 h-10 bg-muted" />
             </view>
         }
     })
@@ -2886,14 +2886,14 @@ fn a_window_frame_overlay_leaves_the_page_visible() {
             <view>
                 <view
                     aria:label="page-box"
-                    class="absolute left-0 top-0 bg-accent"
+                    class="absolute left-0 top-0 bg-primary"
                     style:width={once(px(40.0))}
                     style:height={once(px(40.0))}
                 />
                 <overlay open={true} frame="window">
                     <view
                         aria:label="panel"
-                        class="absolute left-0 bottom-0 bg-control"
+                        class="absolute left-0 bottom-0 bg-muted"
                         style:width={once(px(20.0))}
                         style:height={once(px(20.0))}
                     />

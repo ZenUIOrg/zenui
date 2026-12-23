@@ -17,12 +17,12 @@
 use std::rc::Rc;
 
 use zenui_runtime::{MountPlan, MountResult, Read};
+use zenui_style::Length;
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Length, Property};
 use zenui_view::{
-    InlineStyle, PlanNode, StyleSlot, keyed_attr, on_blur, on_change, on_click, on_focus,
-    on_keydown, semantic_label, semantic_role, semantic_state, semantic_text, show, styled_element,
-    styled_element_with_ref,
+    PlanNode, keyed_attr, on_blur, on_change, on_click, on_focus, on_keydown, semantic_label,
+    semantic_role, semantic_state, semantic_text, show, style_css,
 };
 
 use crate::props::BoolSource;
@@ -52,11 +52,11 @@ pub(crate) fn tree_plan(inner: &Rc<TreeInner>) -> PlanNode {
             Read::<bool>::Static(inner.multiple),
         ),
     ];
-    styled_element(
+    crate::ui_element(
         "view",
         attrs,
         panel_styles(),
-        vec![length_style(Property::MaxHeight, inner.max_height)],
+        vec![style_css("max-height", inner.max_height)],
         children,
     )
 }
@@ -70,11 +70,11 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
     let mut children = Vec::with_capacity(6);
     let indent = f32::from(slot.level.saturating_sub(1)) * INDENT_PER_LEVEL;
     if indent > 0.0 {
-        children.push(styled_element(
+        children.push(crate::ui_element(
             "view",
             vec![semantic_role(Role::Spacer)],
-            &[],
-            vec![length_style(Property::Width, Length::px(indent))],
+            &Sheet::EMPTY,
+            vec![style_css("width", Length::px(indent))],
             Vec::new(),
         ));
     }
@@ -83,7 +83,7 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
         // 延迟状态行：禁用的 treeitem，只有装饰图标与文本，不登记元素
         // 引用，也不接受焦点、选择或勾选写入。
         if let Some(icon) = &slot.icon {
-            children.push(styled_element(
+            children.push(crate::ui_element(
                 "icon",
                 vec![keyed_attr(
                     "name",
@@ -105,11 +105,11 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
             ),
             keyed_attr("disabled", AttrKey::Disabled, Read::<bool>::Static(true)),
         ];
-        let row = styled_element(
+        let row = crate::ui_element(
             "view",
             attrs,
             status_styles(),
-            vec![length_style(Property::Height, inner.row_height)],
+            vec![style_css("height", inner.row_height)],
             children,
         );
         return Ok(MountPlan::new(vec![row]));
@@ -167,7 +167,7 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
     }
 
     if let Some(expanded) = expanded {
-        children.push(styled_element(
+        children.push(crate::ui_element(
             "icon",
             vec![keyed_attr(
                 "name",
@@ -183,7 +183,7 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
         children.push(checkbox(inner, index));
     }
     if let Some(icon) = &slot.icon {
-        children.push(styled_element(
+        children.push(crate::ui_element(
             "icon",
             vec![keyed_attr(
                 "name",
@@ -197,12 +197,12 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
     }
     children.push(PlanNode::Text(Read::<String>::Static(slot.label.clone())));
 
-    let row = styled_element_with_ref(
+    let row = crate::ui_element_with_ref(
         "view",
         reference,
         attrs,
         row_styles(),
-        vec![length_style(Property::Height, inner.row_height)],
+        vec![style_css("height", inner.row_height)],
         children,
     );
     Ok(MountPlan::new(vec![row]))
@@ -236,7 +236,7 @@ fn checkbox(inner: &Rc<TreeInner>, index: usize) -> PlanNode {
         show(
             checked,
             move || {
-                Ok(MountPlan::new(vec![styled_element(
+                Ok(MountPlan::new(vec![crate::ui_element(
                     "icon",
                     vec![zenui_view::attr("name", "check")],
                     checkbox_mark_styles(),
@@ -249,7 +249,7 @@ fn checkbox(inner: &Rc<TreeInner>, index: usize) -> PlanNode {
         show(
             indeterminate,
             move || {
-                Ok(MountPlan::new(vec![styled_element(
+                Ok(MountPlan::new(vec![crate::ui_element(
                     "icon",
                     vec![zenui_view::attr("name", "minus")],
                     checkbox_mark_styles(),
@@ -260,12 +260,5 @@ fn checkbox(inner: &Rc<TreeInner>, index: usize) -> PlanNode {
             None,
         ),
     ];
-    styled_element("view", attrs, checkbox_styles(), Vec::new(), marks)
-}
-
-fn length_style(property: Property, value: Length) -> InlineStyle {
-    InlineStyle {
-        property,
-        slot: StyleSlot::Length(Read::Static(value)),
-    }
+    crate::ui_element("view", attrs, checkbox_styles(), Vec::new(), marks)
 }

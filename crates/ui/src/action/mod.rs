@@ -13,7 +13,6 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::kernel::{
     BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
@@ -23,12 +22,13 @@ use zenui_runtime::{
     ElementRef, KeyEvent, Memo, MountError, MountResult, MouseButton, Once, PointerEvent,
     PointerEventKind, PointerType, Read, Signal, memo, mount_cx,
 };
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
+use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
-    Attr, InlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown,
+    Attr, CssInlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown,
     on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role,
-    semantic_state, style_color, styled_element, styled_element_with_ref,
+    semantic_state, style_css,
 };
 use zenui_view::{ChangeEvent, ClickEvent, EventSource, on_change, on_click};
 
@@ -187,17 +187,6 @@ pub enum ButtonVariant {
     Destructive,
 }
 
-impl ButtonVariant {
-    const fn index(self) -> usize {
-        match self {
-            Self::Primary => 0,
-            Self::Secondary => 1,
-            Self::Ghost => 2,
-            Self::Destructive => 3,
-        }
-    }
-}
-
 /// 按钮尺寸：决定内边距与字号。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ButtonSize {
@@ -208,16 +197,6 @@ pub enum ButtonSize {
     Medium,
     /// 大号。
     Large,
-}
-
-impl ButtonSize {
-    const fn index(self) -> usize {
-        match self {
-            Self::Small => 0,
-            Self::Medium => 1,
-            Self::Large => 2,
-        }
-    }
 }
 
 /// 图标相对标签的逻辑位置。
@@ -681,8 +660,8 @@ pub(crate) fn mount_action_element(
     activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
     reason: ChangeReason,
     tag: &'static str,
-    class_styles: &'static [StyleDeclaration],
-    inline_styles: Vec<InlineStyle>,
+    class_styles: impl crate::IntoUiRecipes,
+    inline_styles: Vec<CssInlineStyle>,
     extra_attrs: Vec<Attr>,
     children: Vec<PlanNode>,
     key_hook: Option<ActionKeyHook>,
@@ -707,7 +686,7 @@ pub(crate) fn mount_action_element(
     attrs.push(on_keydown(key_handler(Rc::clone(&slot), key_hook)));
     attrs.push(on_click(click_handler(Rc::clone(&slot))));
     attrs.push(on_blur(blur_handler(Rc::clone(&slot))));
-    Ok(styled_element_with_ref(
+    Ok(crate::ui_element_with_ref(
         tag,
         target,
         attrs,
@@ -756,15 +735,15 @@ fn label_node(label: String) -> PlanNode {
 
 /// 构造装饰图标子节点；方向性箭头按 RTL 显式镜像。
 pub(crate) fn icon_node(name: &'static str) -> PlanNode {
-    let class_styles = if matches!(name, "chevron-left" | "chevron-right") {
-        ICON_MIRRORED_CLASSES.as_slice()
+    let recipe = if matches!(name, "chevron-left" | "chevron-right") {
+        crate::ui_recipe!("w-4 h-4 rtl:-scale-x-100")
     } else {
-        ICON_STYLES.as_slice()
+        crate::ui_recipe!("w-4 h-4")
     };
-    styled_element(
+    crate::ui_element(
         "icon",
         vec![attr("name", name)],
-        class_styles,
+        recipe,
         Vec::new(),
         Vec::new(),
     )
@@ -796,124 +775,100 @@ pub(crate) fn icon_only_children(icon: &'static str) -> Vec<PlanNode> {
     vec![icon_node(icon)]
 }
 
-const BUTTON_COMMON: &str = "gap-2 rounded-sm focus-visible:ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled aria-pressed:bg-accent aria-pressed:text-inverse";
-
-/// `(variant, size)` 的静态 class 字面量。
-///
-/// 行按 `ButtonVariant`，列按 `ButtonSize`。状态变体只设置绘制属性；间距、
-/// 字号与宽度是基础声明。`aria-pressed:` 只在组件发布了类型化按下状态时
-/// 命中，普通按钮因此共享同一份表。
-const BUTTON_CLASSES: [[&str; 3]; 4] = [
-    [
-        "px-2 py-1 text-sm bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
-        "px-3 py-2 text-base bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
-        "px-4 py-3 text-lg bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
-    ],
-    [
-        "px-2 py-1 text-sm bg-control text-default hover:bg-control-hover active:bg-control-pressed",
-        "px-3 py-2 text-base bg-control text-default hover:bg-control-hover active:bg-control-pressed",
-        "px-4 py-3 text-lg bg-control text-default hover:bg-control-hover active:bg-control-pressed",
-    ],
-    [
-        "px-2 py-1 text-sm bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
-        "px-3 py-2 text-base bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
-        "px-4 py-3 text-lg bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
-    ],
-    [
-        "px-2 py-1 text-sm bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
-        "px-3 py-2 text-base bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
-        "px-4 py-3 text-lg bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
-    ],
-];
-
-/// 只有图标的方形控件；行列组织同上。
-const ICON_BUTTON_CLASSES: [[&str; 3]; 4] = [
-    [
-        "p-1 min-w-6 min-h-6 bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
-        "p-2 min-w-8 min-h-8 bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
-        "p-3 min-w-10 min-h-10 bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
-    ],
-    [
-        "p-1 min-w-6 min-h-6 bg-control text-default hover:bg-control-hover active:bg-control-pressed",
-        "p-2 min-w-8 min-h-8 bg-control text-default hover:bg-control-hover active:bg-control-pressed",
-        "p-3 min-w-10 min-h-10 bg-control text-default hover:bg-control-hover active:bg-control-pressed",
-    ],
-    [
-        "p-1 min-w-6 min-h-6 bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
-        "p-2 min-w-8 min-h-8 bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
-        "p-3 min-w-10 min-h-10 bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
-    ],
-    [
-        "p-1 min-w-6 min-h-6 bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
-        "p-2 min-w-8 min-h-8 bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
-        "p-3 min-w-10 min-h-10 bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
-    ],
-];
-
-const LINK_CLASSES: &str = "underline hover:underline rounded-sm cursor-pointer focus-visible:ring focus-visible:outline-offset-2";
-
-const ICON_CLASSES_TEXT: &str = "w-4 h-4";
-const ICON_MIRRORED_CLASSES_TEXT: &str = "w-4 h-4 mirror-rtl";
-
-fn parsed_classes(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal component class literal {classes:?}: {errors:?}")
-    })
+fn button_common() -> &'static Sheet {
+    crate::ui_recipe!(
+        "gap-2 rounded-sm focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground"
+    )
 }
 
-/// 把字面量表拆成每个 `(variant, size)` 一份声明切片。
-fn parse_button_table(
-    table: &'static [[&'static str; 3]; 4],
-    common: &'static str,
-) -> Vec<Vec<StyleDeclaration>> {
-    let common = parsed_classes(common);
-    table
-        .iter()
-        .flatten()
-        .map(|classes| {
-            let mut declarations = parsed_classes(classes);
-            declarations.extend_from_slice(&common);
-            declarations
-        })
-        .collect()
+pub(crate) fn button_styles(variant: ButtonVariant, size: ButtonSize) -> [&'static Sheet; 2] {
+    let specific = match (variant, size) {
+        (ButtonVariant::Primary, ButtonSize::Small) => crate::ui_recipe!(
+            "px-2 py-1 text-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
+        ),
+        (ButtonVariant::Primary, ButtonSize::Medium) => crate::ui_recipe!(
+            "px-3 py-2 text-base bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
+        ),
+        (ButtonVariant::Primary, ButtonSize::Large) => crate::ui_recipe!(
+            "px-4 py-3 text-lg bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
+        ),
+        (ButtonVariant::Secondary, ButtonSize::Small) => crate::ui_recipe!(
+            "px-2 py-1 text-sm bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Secondary, ButtonSize::Medium) => crate::ui_recipe!(
+            "px-3 py-2 text-base bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Secondary, ButtonSize::Large) => crate::ui_recipe!(
+            "px-4 py-3 text-lg bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Ghost, ButtonSize::Small) => crate::ui_recipe!(
+            "px-2 py-1 text-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Ghost, ButtonSize::Medium) => crate::ui_recipe!(
+            "px-3 py-2 text-base bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Ghost, ButtonSize::Large) => crate::ui_recipe!(
+            "px-4 py-3 text-lg bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Destructive, ButtonSize::Small) => crate::ui_recipe!(
+            "px-2 py-1 text-sm bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
+        ),
+        (ButtonVariant::Destructive, ButtonSize::Medium) => crate::ui_recipe!(
+            "px-3 py-2 text-base bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
+        ),
+        (ButtonVariant::Destructive, ButtonSize::Large) => crate::ui_recipe!(
+            "px-4 py-3 text-lg bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
+        ),
+    };
+    [specific, button_common()]
 }
 
-static BUTTON_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_button_table(&BUTTON_CLASSES, BUTTON_COMMON));
-static ICON_BUTTON_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_button_table(&ICON_BUTTON_CLASSES, BUTTON_COMMON));
-static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed_classes(ICON_CLASSES_TEXT));
-static ICON_MIRRORED_CLASSES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed_classes(ICON_MIRRORED_CLASSES_TEXT));
-static LINK_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed_classes(LINK_CLASSES));
-
-fn table_slice(
-    table: &'static LazyLock<Vec<Vec<StyleDeclaration>>>,
-    variant: ButtonVariant,
-    size: ButtonSize,
-) -> &'static [StyleDeclaration] {
-    let index = variant.index() * 3 + size.index();
-    table[index].as_slice()
+pub(crate) fn icon_button_styles(variant: ButtonVariant, size: ButtonSize) -> [&'static Sheet; 2] {
+    let specific = match (variant, size) {
+        (ButtonVariant::Primary, ButtonSize::Small) => crate::ui_recipe!(
+            "p-1 min-w-6 min-h-6 bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
+        ),
+        (ButtonVariant::Primary, ButtonSize::Medium) => crate::ui_recipe!(
+            "p-2 min-w-8 min-h-8 bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
+        ),
+        (ButtonVariant::Primary, ButtonSize::Large) => crate::ui_recipe!(
+            "p-3 min-w-10 min-h-10 bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
+        ),
+        (ButtonVariant::Secondary, ButtonSize::Small) => crate::ui_recipe!(
+            "p-1 min-w-6 min-h-6 bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Secondary, ButtonSize::Medium) => crate::ui_recipe!(
+            "p-2 min-w-8 min-h-8 bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Secondary, ButtonSize::Large) => crate::ui_recipe!(
+            "p-3 min-w-10 min-h-10 bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Ghost, ButtonSize::Small) => crate::ui_recipe!(
+            "p-1 min-w-6 min-h-6 bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Ghost, ButtonSize::Medium) => crate::ui_recipe!(
+            "p-2 min-w-8 min-h-8 bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Ghost, ButtonSize::Large) => crate::ui_recipe!(
+            "p-3 min-w-10 min-h-10 bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
+        ),
+        (ButtonVariant::Destructive, ButtonSize::Small) => crate::ui_recipe!(
+            "p-1 min-w-6 min-h-6 bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
+        ),
+        (ButtonVariant::Destructive, ButtonSize::Medium) => crate::ui_recipe!(
+            "p-2 min-w-8 min-h-8 bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
+        ),
+        (ButtonVariant::Destructive, ButtonSize::Large) => crate::ui_recipe!(
+            "p-3 min-w-10 min-h-10 bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
+        ),
+    };
+    [specific, button_common()]
 }
 
-pub(crate) fn button_styles(
-    variant: ButtonVariant,
-    size: ButtonSize,
-) -> &'static [StyleDeclaration] {
-    table_slice(&BUTTON_STYLES, variant, size)
-}
-
-pub(crate) fn icon_button_styles(
-    variant: ButtonVariant,
-    size: ButtonSize,
-) -> &'static [StyleDeclaration] {
-    table_slice(&ICON_BUTTON_STYLES, variant, size)
-}
-
-pub(crate) fn link_styles() -> &'static [StyleDeclaration] {
-    LINK_STYLES.as_slice()
+pub(crate) fn link_styles() -> &'static Sheet {
+    crate::ui_recipe!(
+        "underline hover:underline rounded-sm cursor-pointer focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
+    )
 }
 
 /// 链接的颜色：禁用优先，其次已访问，最后主强调色。
@@ -931,8 +886,8 @@ pub(crate) fn link_color(disabled: &BoolProp, visited: &BoolProp) -> Memo<Color>
     })
 }
 
-pub(crate) fn link_text_style(color: Memo<Color>) -> InlineStyle {
-    style_color(color)
+pub(crate) fn link_text_style(color: Memo<Color>) -> CssInlineStyle {
+    style_css("color", color)
 }
 
 /// 链接存在显式 focus handler：普通文本元素借此进入焦点顺序。

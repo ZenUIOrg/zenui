@@ -12,7 +12,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 use zenui_behavior::locale::calendar::{DateRange, YearMonth};
@@ -21,11 +20,10 @@ use zenui_runtime::{
     Signal, WindowClosedEvent, WindowHiddenEvent, memo, signal,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
+use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
     keyed_attr, on_blur, on_click, on_input, on_keydown, on_window_closed, on_window_hidden,
-    semantic_label, semantic_relation, semantic_role, semantic_state, show, style_color,
-    styled_element, styled_element_with_ref,
+    semantic_label, semantic_relation, semantic_role, semantic_state, show,
 };
 
 use super::options::DateRangePickerOptions;
@@ -41,35 +39,38 @@ use crate::popover::{
     PopoverChangeHandler, PopoverController, PopoverOpen, PopoverOptions, PopoverTrigger,
 };
 
-const ROOT_CLASSES: &str = "flex flex-col gap-1";
-const ROW_CLASSES: &str = "flex flex-row items-center gap-1";
-const LABEL_CLASSES: &str = "text-sm text-default font-medium";
-const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
-const INPUT_CLASSES: &str = "flex-1 min-w-0 px-3 py-2 rounded-sm text-sm bg-surface text-default border border-default focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
-const TRIGGER_CLASSES: &str = "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-control text-default hover:bg-control-hover focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
-const ICON_CLASSES: &str = "w-4 h-4";
-const ERROR_CLASSES: &str = "text-sm";
-const PANEL_CLASSES: &str =
-    "flex flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-2";
-const OVERLAY_CLASSES: &str = "z-overlay";
-
-static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROOT_CLASSES));
-static ROW_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROW_CLASSES));
-static LABEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(LABEL_CLASSES));
-static DESCRIPTION_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(DESCRIPTION_CLASSES));
-static INPUT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(INPUT_CLASSES));
-static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TRIGGER_CLASSES));
-static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ICON_CLASSES));
-static ERROR_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ERROR_CLASSES));
-static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_CLASSES));
-static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(OVERLAY_CLASSES));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal date range picker class literal {classes:?}: {errors:?}")
-    })
-}
+static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-1"));
+static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center gap-1"));
+static LABEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-foreground font-medium"));
+static DESCRIPTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
+static INPUT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "flex-1 min-w-0 px-3 py-2 rounded-sm text-sm bg-surface text-foreground border border-border focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });
+static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-muted text-foreground hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });
+static ICON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));
+static ERROR_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));
+static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-2"
+        )
+    });
+static OVERLAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40"));
 
 /// 一次文本提交来自哪个输入；`Both` 表示两侧都是草稿或没有明确来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,11 +522,11 @@ pub(crate) fn mount_date_range_picker(
         AttrKey::Value,
         Read::<String>::from(start_display),
     ));
-    let start_input = styled_element_with_ref(
+    let start_input = crate::ui_element_with_ref(
         "text-input",
         start_ref,
         input_attrs,
-        INPUT_STYLES.as_slice(),
+        *INPUT_STYLES,
         Vec::new(),
         Vec::new(),
     );
@@ -563,16 +564,16 @@ pub(crate) fn mount_date_range_picker(
         AttrKey::Value,
         Read::<String>::from(end_display),
     ));
-    let end_input = styled_element_with_ref(
+    let end_input = crate::ui_element_with_ref(
         "text-input",
         end_ref,
         end_attrs,
-        INPUT_STYLES.as_slice(),
+        *INPUT_STYLES,
         Vec::new(),
         Vec::new(),
     );
 
-    let trigger = styled_element(
+    let trigger = crate::ui_element(
         "button",
         vec![
             semantic_label(trigger_label),
@@ -585,42 +586,42 @@ pub(crate) fn mount_date_range_picker(
             ),
             on_click(trigger_click),
         ],
-        TRIGGER_STYLES.as_slice(),
+        *TRIGGER_STYLES,
         Vec::new(),
-        vec![styled_element(
+        vec![crate::ui_element(
             "icon",
             vec![zenui_view::attr("name", "calendar")],
-            ICON_STYLES.as_slice(),
+            *ICON_STYLES,
             Vec::new(),
             Vec::new(),
         )],
     );
 
     let mut root_children = Vec::with_capacity(6);
-    root_children.push(styled_element(
+    root_children.push(crate::ui_element(
         "text",
         Vec::new(),
-        LABEL_STYLES.as_slice(),
+        *LABEL_STYLES,
         Vec::new(),
         vec![zenui_view::PlanNode::Text(Read::<String>::Static(
             label.clone(),
         ))],
     ));
     if !description.is_empty() {
-        root_children.push(styled_element(
+        root_children.push(crate::ui_element(
             "text",
             Vec::new(),
-            DESCRIPTION_STYLES.as_slice(),
+            *DESCRIPTION_STYLES,
             Vec::new(),
             vec![zenui_view::PlanNode::Text(Read::<String>::Static(
                 description,
             ))],
         ));
     }
-    root_children.push(styled_element(
+    root_children.push(crate::ui_element(
         "view",
         Vec::new(),
-        ROW_STYLES.as_slice(),
+        *ROW_STYLES,
         Vec::new(),
         vec![start_input, end_input, trigger],
     ));
@@ -630,13 +631,14 @@ pub(crate) fn mount_date_range_picker(
             let error_text = parse_error;
             move || {
                 let attrs = vec![semantic_role(Role::Alert)];
-                Ok(MountPlan::new(vec![styled_element(
+                Ok(MountPlan::new(vec![crate::ui_element(
                     "text",
                     attrs,
-                    ERROR_STYLES.as_slice(),
-                    vec![style_color(Read::Static(Color::Token(
-                        ColorToken::Destructive,
-                    )))],
+                    *ERROR_STYLES,
+                    vec![zenui_view::style_css(
+                        "color",
+                        Read::Static(Color::Token(ColorToken::Destructive)),
+                    )],
                     vec![zenui_view::PlanNode::Text(Read::<String>::Static(
                         error_text.clone(),
                     ))],
@@ -646,7 +648,7 @@ pub(crate) fn mount_date_range_picker(
         None,
     ));
     root_children.push(dismiss);
-    let panel = SurfacePanel::new(PANEL_STYLES.as_slice())
+    let panel = SurfacePanel::new(*PANEL_STYLES)
         .with_ref(panel_ref)
         .attr(semantic_role(Role::Group))
         .attr(semantic_label(popup_label))
@@ -665,18 +667,18 @@ pub(crate) fn mount_date_range_picker(
         align,
         Read::Static(String::from("4")),
         None,
-        OVERLAY_STYLES.as_slice(),
+        *OVERLAY_STYLES,
     )
     .overlay(panel);
     root_children.push(overlay);
 
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Group),
             semantic_label(Read::<String>::Static(label)),
         ],
-        ROOT_STYLES.as_slice(),
+        *ROOT_STYLES,
         Vec::new(),
         root_children,
     )]))

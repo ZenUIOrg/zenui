@@ -14,8 +14,7 @@ use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{MountError, Read};
 use zenui_style::vocabulary::Role;
-use zenui_style::{StyleDeclaration, parse_class_literal};
-use zenui_view::{PlanNode, semantic_role, styled_element};
+use zenui_view::{PlanNode, semantic_role};
 
 /// 一组按键。
 ///
@@ -85,44 +84,36 @@ pub fn Kbd(keys: impl Into<KbdKeys>) -> MountResult<MountPlan> {
     let mut children = Vec::with_capacity(keys.0.len() * 2);
     for (index, key) in keys.0.into_iter().enumerate() {
         if index > 0 {
-            children.push(styled_element(
+            children.push(crate::ui_element(
                 "text",
                 Vec::new(),
-                PLUS_STYLES.as_slice(),
+                *PLUS_STYLES,
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static(String::from("+")))],
             ));
         }
-        children.push(styled_element(
+        children.push(crate::ui_element(
             "text",
             vec![semantic_role(Role::Kbd)],
-            KEY_STYLES.as_slice(),
+            *KEY_STYLES,
             Vec::new(),
             vec![PlanNode::Text(Read::Static(key))],
         ));
     }
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         Vec::new(),
-        ROOT_STYLES.as_slice(),
+        *ROOT_STYLES,
         Vec::new(),
         children,
     )]))
 }
 
-const ROOT_CLASSES: &str = "flex flex-row items-center gap-1";
-const KEY_CLASSES: &str = "text-xs bg-control text-default border rounded-sm px-1 py-1";
-const PLUS_CLASSES: &str = "text-xs text-muted";
-
-static ROOT_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> = std::sync::LazyLock::new(|| {
-    parse_class_literal(ROOT_CLASSES)
-        .unwrap_or_else(|errors| panic!("invalid internal Kbd class literal: {errors:?}"))
-});
-static KEY_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> = std::sync::LazyLock::new(|| {
-    parse_class_literal(KEY_CLASSES)
-        .unwrap_or_else(|errors| panic!("invalid internal Kbd class literal: {errors:?}"))
-});
-static PLUS_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> = std::sync::LazyLock::new(|| {
-    parse_class_literal(PLUS_CLASSES)
-        .unwrap_or_else(|errors| panic!("invalid internal Kbd class literal: {errors:?}"))
-});
+static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center gap-1"));
+static KEY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("text-xs bg-muted text-foreground border rounded-sm px-1 py-1")
+    });
+static PLUS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-xs text-muted-foreground"));

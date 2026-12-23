@@ -2,10 +2,12 @@
 
 use zenui::prelude::*;
 use zenui::style::LoopAnimation;
-use zenui::style::token::{ColorToken, TokenId};
+use zenui::style::token::ColorToken;
 use zenui::ui::{Progress, ProgressOptions, ProgressTone, ProgressValue};
 
-use super::support::{animation, children, direct_text, element, label_id, snapshot, style, width};
+use super::support::{
+    animation, bg, children, direct_text, element, label_id, resolved, snapshot, width,
+};
 
 fn determinate(value: f64, options: ProgressOptions) -> Runtime {
     let mut runtime = Runtime::with_clock(FakeClock::new());
@@ -73,7 +75,7 @@ fn determinate_progress_clamps_and_publishes_a_read_only_range() {
         );
         assert_eq!(
             animation(fill),
-            Some(LoopAnimation::None),
+            LoopAnimation::None,
             "determinate fills do not pulse"
         );
     }
@@ -96,8 +98,9 @@ fn max_scales_the_fill_and_the_optional_value_text() {
         .elements()
         .find(|element| direct_text(element).as_deref() == Some("25%"))
         .expect("the visible text is the percentage of the maximum");
-    assert!(
-        style(value_text, Property::TextAlign).is_some(),
+    assert_eq!(
+        resolved(value_text).text.text_align,
+        zenui::style::cascade::TextAlignVal::End,
         "value text aligns to the inline end"
     );
 }
@@ -179,7 +182,7 @@ fn indeterminate_progress_has_no_range_value_and_pulses_a_partial_bar() {
     assert_eq!(width(fill), Some(Length::percent(35.0)));
     assert_eq!(
         animation(fill),
-        Some(LoopAnimation::Pulse),
+        LoopAnimation::Pulse,
         "the partial bar breathes"
     );
     assert_eq!(
@@ -196,8 +199,8 @@ fn tones_select_theme_backgrounds() {
     let progress = element(&presenting, "Upload");
     let fill = children(progress)[0];
     assert_eq!(
-        style(fill, Property::Background),
-        Some(StyleValue::Token(TokenId::Color(ColorToken::Destructive)))
+        bg(fill),
+        crate::cascade_probe::token_rgba(ColorToken::Destructive)
     );
 }
 

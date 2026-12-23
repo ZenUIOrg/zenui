@@ -249,7 +249,7 @@ fn controlled_ranges_only_propose_and_follow_the_parent() {
                 RangeCalendarOptions::new().today(date(2026, 3, 1)),
             )?
             .into_nodes();
-            nodes.push(zenui_view::styled_element(
+            nodes.push(crate::ui_element(
                 "button",
                 vec![
                     zenui_view::semantic_label("Write the range"),
@@ -257,7 +257,7 @@ fn controlled_ranges_only_propose_and_follow_the_parent() {
                         parent.set(Some(DateRange::new(date(2026, 3, 10), date(2026, 3, 12))));
                     }),
                 ],
-                &[],
+                &zenui_style::cascade::Sheet::EMPTY,
                 Vec::new(),
                 vec![zenui_view::PlanNode::Text(zenui_view::Read::Static(
                     "Write".to_owned(),

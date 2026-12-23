@@ -8,32 +8,23 @@
 //! 与字段自身的 `alert` 错误区域分开。动作按钮复用可按下行为；加载与禁用
 //! 只门禁动作，禁用同时经继承语义影响子字段。
 
-use std::sync::LazyLock;
-
 use zenui_runtime::{MountPlan, MountResult, Read, SubmitEvent, element_ref};
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
+use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
     Children, PlanNode, attr, keyed_attr, on_submit, semantic_label, semantic_role, semantic_state,
-    show, style_color, styled_element,
+    show,
 };
 
 use super::controller::FormController;
 use crate::action::{ActivateHandler, ButtonOptions, ButtonVariant, button_node};
 
-const ROOT_CLASSES: &str = "flex flex-col gap-3";
-const SUMMARY_CLASSES: &str = "text-sm";
-const ACTIONS_CLASSES: &str = "flex flex-row gap-2 items-center";
-
-static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROOT_CLASSES));
-static SUMMARY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(SUMMARY_CLASSES));
-static ACTIONS_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ACTIONS_CLASSES));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal form class literal {classes:?}: {errors:?}")
-    })
-}
+static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-3"));
+static SUMMARY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));
+static ACTIONS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row gap-2 items-center"));
 
 /// 构造表单的完整挂载计划。
 pub(crate) fn root(
@@ -52,13 +43,14 @@ pub(crate) fn root(
     let summary_node = show(
         rejected.clone(),
         move || {
-            Ok(MountPlan::new(vec![styled_element(
+            Ok(MountPlan::new(vec![crate::ui_element(
                 "text",
                 vec![semantic_role(Role::Status)],
-                SUMMARY_STYLES.as_slice(),
-                vec![style_color(Read::Static(Color::Token(
-                    ColorToken::Destructive,
-                )))],
+                *SUMMARY_STYLES,
+                vec![zenui_view::style_css(
+                    "color",
+                    Read::Static(Color::Token(ColorToken::Destructive)),
+                )],
                 vec![PlanNode::Text(summary.clone())],
             )]))
         },
@@ -76,10 +68,10 @@ pub(crate) fn root(
         semantic_state(AttrKey::Invalid, rejected),
         on_submit(submit),
     ];
-    Ok(styled_element(
+    Ok(crate::ui_element(
         "form",
         attrs,
-        ROOT_STYLES.as_slice(),
+        *ROOT_STYLES,
         Vec::new(),
         vec![summary_node, PlanNode::Children(children), actions],
     ))
@@ -140,10 +132,10 @@ fn actions_row(
             None,
         )?);
     }
-    Ok(styled_element(
+    Ok(crate::ui_element(
         "view",
         Vec::new(),
-        ACTIONS_STYLES.as_slice(),
+        *ACTIONS_STYLES,
         Vec::new(),
         children,
     ))

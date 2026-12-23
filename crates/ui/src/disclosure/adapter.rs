@@ -30,8 +30,7 @@ use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     ChangeEvent, ChangeSubject, ChildrenFactory, ClickEvent, FocusEvent, Key, KeyEvent, Modifiers,
     PlanNode, Read, keyed_attr, on_change, on_click, on_focus, on_keydown, semantic_label,
-    semantic_relation, semantic_role, semantic_state, semantic_text, show, styled_element,
-    styled_element_with_ref,
+    semantic_relation, semantic_role, semantic_state, semantic_text, show,
 };
 
 use super::styles::{header_styles, icon_styles, panel_styles, root_styles};
@@ -449,7 +448,7 @@ pub(crate) fn mount_disclosure(
             expanded[index].read(),
         ));
     }
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         Vec::new(),
         root_styles(),
@@ -489,7 +488,7 @@ fn header_node(
             Read::<String>::Static(key.to_string()),
         ));
     }
-    let icon = styled_element(
+    let icon = crate::ui_element(
         "icon",
         vec![keyed_attr(
             "name",
@@ -500,7 +499,7 @@ fn header_node(
         Vec::new(),
         Vec::new(),
     );
-    let button = styled_element_with_ref(
+    let button = crate::ui_element_with_ref(
         "view",
         header_ref,
         attrs,
@@ -510,13 +509,13 @@ fn header_node(
     );
     match heading_level {
         // heading 里只有按钮：读屏按标题导航时直接落到可激活的按钮上。
-        Some(level) => styled_element(
+        Some(level) => crate::ui_element(
             "view",
             vec![
                 semantic_role(Role::Heading),
                 semantic_text(AttrKey::Level, Read::<String>::Static(level.to_string())),
             ],
-            Vec::new(),
+            &zenui_style::cascade::Sheet::EMPTY,
             Vec::new(),
             vec![button],
         ),
@@ -548,7 +547,7 @@ fn panel_show(
                 }
                 None => Vec::new(),
             };
-            Ok(MountPlan::new(vec![styled_element_with_ref(
+            Ok(MountPlan::new(vec![crate::ui_element_with_ref(
                 "view",
                 panel_ref,
                 attrs,

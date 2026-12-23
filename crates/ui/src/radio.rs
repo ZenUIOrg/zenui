@@ -538,7 +538,7 @@ fn RadioOption(
         <view
             ref={node_ref}
             role="radio"
-            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:ring disabled:opacity-50"
+            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
             aria:label={label_attr}
             selected={selected.clone()}
             disabled={disabled.clone()}
@@ -588,14 +588,14 @@ fn RadioOption(
         >
             <view
                 role="presentation"
-                class="w-4 h-4 rounded-full border border-default p-1 disabled:opacity-50"
+                class="w-4 h-4 rounded-full border border-border p-1 disabled:opacity-50"
                 disabled={indicator_disabled}
             >
                 <Show when={selected}>
-                    <view role="presentation" class="w-2 h-2 rounded-full bg-accent" />
+                    <view role="presentation" class="w-2 h-2 rounded-full bg-primary" />
                 </Show>
             </view>
-            <text class="disabled:text-disabled" disabled={text_disabled}>{once(label_text)}</text>
+            <text class="disabled:text-disabled-foreground" disabled={text_disabled}>{once(label_text)}</text>
         </view>
     }
 }

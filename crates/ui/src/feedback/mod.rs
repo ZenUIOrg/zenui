@@ -13,7 +13,6 @@
 //! 展示单元发布对应的 UIA 控制类型。
 
 use zenui_runtime::{Memo, Read, Signal};
-use zenui_style::{StyleDeclaration, parse_class_literal};
 
 mod alert;
 mod avatar;
@@ -141,30 +140,6 @@ impl From<Read<u32>> for CountProp {
     fn from(value: Read<u32>) -> Self {
         Self::Read(value)
     }
-}
-
-/// 解析组件内部样式字面量；坏字面量是组件实现的错误，直接 panic。
-pub(crate) fn parsed_classes(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal feedback class literal {classes:?}: {errors:?}")
-    })
-}
-
-/// 把每个变体的 class 字面量拆成静态声明表；行与列的索引由调用方定义。
-pub(crate) fn parse_table<const ROWS: usize, const COLUMNS: usize>(
-    table: &'static [[&'static str; COLUMNS]; ROWS],
-    common: &'static str,
-) -> Vec<Vec<StyleDeclaration>> {
-    let common = parsed_classes(common);
-    table
-        .iter()
-        .flatten()
-        .map(|classes| {
-            let mut declarations = parsed_classes(classes);
-            declarations.extend_from_slice(&common);
-            declarations
-        })
-        .collect()
 }
 
 /// 展示组件必须有稳定的可访问名称；空名称在挂载期拒绝，而不是发布匿名节点。

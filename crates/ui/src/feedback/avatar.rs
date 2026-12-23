@@ -1,7 +1,5 @@
 //! `Avatar`：圆形图像与首字母/图标回退。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -10,13 +8,11 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{Memo, Read, Signal, memo};
-use zenui_style::StyleDeclaration;
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::Role;
-use zenui_view::{
-    ChildrenFactory, PlanNode, attr, semantic_label, semantic_role, show, styled_element,
-};
+use zenui_view::{ChildrenFactory, PlanNode, attr, semantic_label, semantic_role, show};
 
-use super::{parse_table, require_icon, require_label};
+use super::{require_icon, require_label};
 
 /// 头像的尺寸档位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -30,17 +26,6 @@ pub enum AvatarSize {
     Large,
     /// 48×48 逻辑点。
     XLarge,
-}
-
-impl AvatarSize {
-    const fn index(self) -> usize {
-        match self {
-            Self::Small => 0,
-            Self::Medium => 1,
-            Self::Large => 2,
-            Self::XLarge => 3,
-        }
-    }
 }
 
 /// 图像在圆形内容盒内的适配方式。
@@ -244,7 +229,7 @@ pub fn Avatar(name: impl Into<String>, options: AvatarOptions) -> MountResult<Mo
     } else {
         vec![fallback_node(fallback, size)]
     };
-    let element = styled_element("view", attrs, container_styles(size), Vec::new(), children);
+    let element = crate::ui_element("view", attrs, container_styles(size), Vec::new(), children);
     Ok(MountPlan::new(vec![element]))
 }
 
@@ -259,7 +244,7 @@ enum AvatarFallback {
 
 /// 图像叶；圆形内容盒与名称仍由容器拥有，叶节点保持装饰性。
 fn image_node(name: &'static str, fit: AvatarFit) -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "image",
         vec![attr("name", name)],
         image_styles(fit),
@@ -270,7 +255,7 @@ fn image_node(name: &'static str, fit: AvatarFit) -> PlanNode {
 
 fn fallback_node(fallback: AvatarFallback, size: AvatarSize) -> PlanNode {
     match fallback {
-        AvatarFallback::Icon(name) => styled_element(
+        AvatarFallback::Icon(name) => crate::ui_element(
             "icon",
             vec![attr("name", name)],
             fallback_icon_styles(size),
@@ -301,49 +286,34 @@ pub(super) fn initials_of(name: &str) -> String {
     initials
 }
 
-fn container_styles(size: AvatarSize) -> &'static [StyleDeclaration] {
-    CONTAINER_STYLES[size.index()].as_slice()
-}
-
-fn fallback_icon_styles(size: AvatarSize) -> &'static [StyleDeclaration] {
-    FALLBACK_ICON_STYLES[size.index()].as_slice()
-}
-
-fn image_styles(fit: AvatarFit) -> &'static [StyleDeclaration] {
-    let index = match fit {
-        AvatarFit::Cover => 0,
-        AvatarFit::Contain => 1,
-        AvatarFit::Fill => 2,
-        AvatarFit::None => 3,
-        AvatarFit::ScaleDown => 4,
+fn container_styles(size: AvatarSize) -> [&'static Sheet; 2] {
+    let specific = match size {
+        AvatarSize::Small => crate::ui_recipe!("w-6 h-6 text-xs"),
+        AvatarSize::Medium => crate::ui_recipe!("w-8 h-8 text-sm"),
+        AvatarSize::Large => crate::ui_recipe!("w-10 h-10 text-base"),
+        AvatarSize::XLarge => crate::ui_recipe!("w-12 h-12 text-lg"),
     };
-    IMAGE_STYLES[index].as_slice()
+    [
+        specific,
+        crate::ui_recipe!(
+            "flex rounded-full overflow-hidden bg-muted text-foreground items-center justify-center font-medium"
+        ),
+    ]
 }
 
-const CONTAINER_COMMON: &str = "flex rounded-full overflow-hidden bg-control text-default items-center justify-center font-medium";
+fn fallback_icon_styles(size: AvatarSize) -> &'static Sheet {
+    match size {
+        AvatarSize::Small | AvatarSize::Medium => crate::ui_recipe!("w-4 h-4"),
+        AvatarSize::Large | AvatarSize::XLarge => crate::ui_recipe!("w-6 h-6"),
+    }
+}
 
-/// 行按尺寸；字号与直径一起放大，首字母文本直接继承容器的字号与文本色。
-const CONTAINER_TABLE: [[&str; 4]; 1] = [[
-    "w-6 h-6 text-xs",
-    "w-8 h-8 text-sm",
-    "w-10 h-10 text-base",
-    "w-12 h-12 text-lg",
-]];
-
-const FALLBACK_ICON_TABLE: [[&str; 4]; 1] = [["w-4 h-4", "w-4 h-4", "w-6 h-6", "w-6 h-6"]];
-
-/// 行按 [`AvatarFit`]；图像铺满圆形内容盒。
-const IMAGE_TABLE: [[&str; 1]; 5] = [
-    ["w-full h-full rounded-full object-cover"],
-    ["w-full h-full rounded-full object-contain"],
-    ["w-full h-full rounded-full object-fill"],
-    ["w-full h-full rounded-full object-none"],
-    ["w-full h-full rounded-full object-scale-down"],
-];
-
-static CONTAINER_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_table(&CONTAINER_TABLE, CONTAINER_COMMON));
-static FALLBACK_ICON_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_table(&FALLBACK_ICON_TABLE, ""));
-static IMAGE_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_table(&IMAGE_TABLE, ""));
+fn image_styles(fit: AvatarFit) -> &'static Sheet {
+    match fit {
+        AvatarFit::Cover => crate::ui_recipe!("w-full h-full rounded-full object-cover"),
+        AvatarFit::Contain => crate::ui_recipe!("w-full h-full rounded-full object-contain"),
+        AvatarFit::Fill => crate::ui_recipe!("w-full h-full rounded-full object-fill"),
+        AvatarFit::None => crate::ui_recipe!("w-full h-full rounded-full object-none"),
+        AvatarFit::ScaleDown => crate::ui_recipe!("w-full h-full rounded-full object-scale-down"),
+    }
+}

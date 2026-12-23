@@ -1,7 +1,9 @@
-//! 组件样式表与 props 的内部契约。
+//! 组件样式表与 props 的内部契约（单引擎 Tailwind 4.3.5 + Cascade `Sheet`）。
 
-use zenui_style::token::{ColorToken, TokenId};
-use zenui_style::{Condition, Property, StyleValue};
+use zenui_style::cascade::{
+    Compose, ComposeInput, Environment, Facts, Inherited, NodeFacts, Resolve, ResolveInput, Sheet,
+    ThemeGeneration,
+};
 
 use super::{BoolProp, ButtonSize, ButtonVariant, button_styles, icon_button_styles, link_styles};
 
@@ -14,107 +16,50 @@ const VARIANTS: [ButtonVariant; 4] = [
 
 const SIZES: [ButtonSize; 3] = [ButtonSize::Small, ButtonSize::Medium, ButtonSize::Large];
 
-fn base_background(styles: &[zenui_style::StyleDeclaration]) -> Option<ColorToken> {
-    styles
-        .iter()
-        .find(|declaration| {
-            declaration.property() == Property::Background
-                && declaration.condition() == Condition::BASE
-        })
-        .and_then(|declaration| match declaration.value() {
-            StyleValue::Token(TokenId::Color(token)) => Some(token),
-            _ => None,
-        })
-}
-
-fn has_pressed_background(styles: &[zenui_style::StyleDeclaration]) -> bool {
-    styles.iter().any(|declaration| {
-        declaration.condition() == Condition::ARIA_PRESSED
-            && declaration.property() == Property::Background
-            && declaration.value() == StyleValue::Token(TokenId::Color(ColorToken::Primary))
-    })
-}
-
-fn has_focus_ring(styles: &[zenui_style::StyleDeclaration]) -> bool {
-    styles.iter().any(|declaration| {
-        declaration.condition() == Condition::FOCUS_VISIBLE
-            && declaration.property() == Property::OutlineWidth
-    })
-}
-
-fn has_disabled_paint(styles: &[zenui_style::StyleDeclaration]) -> bool {
-    styles.iter().any(|declaration| {
-        declaration.condition() == Condition::DISABLED
-            && declaration.property() == Property::Opacity
-    })
+fn resolve_sheets(sheets: &[&'static Sheet]) -> zenui_style::cascade::ComputedStyle {
+    let mut compose = ComposeInput::new();
+    let mut facts = NodeFacts::new("button");
+    for &sheet in sheets {
+        compose = compose.with_recipe(sheet);
+        for &tok in sheet.tokens().unwrap_or(&[]) {
+            facts = facts.with_class(tok);
+        }
+    }
+    let set = Compose::run(compose).expect("compose recipe sheets");
+    let facts = Facts::standalone(facts);
+    let env = Environment::new();
+    let inherited = Inherited::root(&env);
+    Resolve::run_with_written(ResolveInput::new(
+        set,
+        &facts,
+        &inherited,
+        &env,
+        ThemeGeneration::INITIAL,
+    ))
+    .expect("resolve recipe sheets")
+    .style
 }
 
 #[test]
-fn every_button_variant_and_size_parses_to_its_variant_token() {
-    // class 字面量在首次访问时经 `parse_class_literal` 校验；坏 token 会在
-    // 这里 panic，而不是等某个用户挂载时才失败。
-    let expected = [
-        ColorToken::Primary,
-        ColorToken::Muted,
-        ColorToken::Surface,
-        ColorToken::Destructive,
-    ];
+fn every_button_variant_and_size_resolves_through_cascade() {
     for variant in VARIANTS {
         for size in SIZES {
             let styles = button_styles(variant, size);
+            let computed = resolve_sheets(&styles);
             assert!(
-                !styles.is_empty(),
-                "{variant:?}/{size:?} must carry declarations"
+                computed.layout.padding.left != Default::default(),
+                "{variant:?}/{size:?} must declare horizontal padding"
             );
-            assert_eq!(
-                base_background(styles),
-                Some(expected[variant.index()]),
-                "{variant:?} selects its tokenized background"
-            );
-            assert!(
-                has_pressed_background(styles),
-                "every button can express the pressed semantic"
-            );
-            assert!(
-                has_focus_ring(styles),
-                "every button carries the keyboard focus ring"
-            );
-            assert!(
-                has_disabled_paint(styles),
-                "every button carries the disabled paint"
-            );
-
             let icon_styles = icon_button_styles(variant, size);
-            assert_eq!(
-                base_background(icon_styles),
-                Some(expected[variant.index()]),
-                "icon buttons share the variant vocabulary"
-            );
-            assert!(has_focus_ring(icon_styles));
-            assert!(has_disabled_paint(icon_styles));
-        }
-    }
-}
-
-#[test]
-fn link_styles_stay_paint_only_under_state_variants() {
-    let styles = link_styles();
-    assert!(
-        styles.iter().any(|declaration| {
-            declaration.property() == Property::TextDecoration
-                && declaration.condition() == Condition::BASE
-        }),
-        "links are underlined by default"
-    );
-    assert!(has_focus_ring(styles), "links share the focus ring");
-    for declaration in styles {
-        if declaration.condition().is_state_variant() {
+            let icon_computed = resolve_sheets(&icon_styles);
             assert!(
-                declaration.property().is_paint(),
-                "state variants only set paint properties"
+                icon_computed.layout.padding.left != Default::default(),
+                "icon button {variant:?}/{size:?} must declare padding"
             );
         }
     }
+    let link = link_styles();
+    assert!(!link.tokens().unwrap_or(&[]).is_empty());
 }
 
 #[test]

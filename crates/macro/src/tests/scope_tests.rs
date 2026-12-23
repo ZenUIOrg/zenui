@@ -1069,15 +1069,15 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
         "raw style expansion must not emit runtime .expect() panics: {tokens}"
     );
 
-    let conflict = expand(quote! {
+    let combined = expand(quote! {
         <view style="width: 100px" style:height={once(px(20.0))} />
     })
-    .unwrap_err();
+    .expect("raw `style` and dynamic `style:*` coexist cleanly in unified cascade");
+    let combined_tokens = combined.to_string();
     assert!(
-        conflict
-            .to_string()
-            .contains("cannot combine raw `style=\"...\"` with typed `style:*`"),
-        "{conflict}"
+        combined_tokens.contains("with_inline_decls_result")
+            && combined_tokens.contains("with_css_style"),
+        "{combined_tokens}"
     );
 
     let non_literal = expand(quote! { <view style={dynamic_css} /> }).unwrap_err();

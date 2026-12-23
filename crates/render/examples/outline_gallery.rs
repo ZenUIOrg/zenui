@@ -22,7 +22,7 @@ fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
             />
             <button
                 aria:label="keyboard focus"
-                class="w-10 h-6 focus-visible:ring focus-visible:outline-offset-2"
+                class="w-10 h-6 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
             />
         </view>
     }

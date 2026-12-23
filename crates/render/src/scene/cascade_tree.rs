@@ -786,12 +786,31 @@ impl RetainedCascadeTree {
         }
 
         if drag_changed {
-            for id in [self.last_drag_over, new_drag_over].into_iter().flatten() {
-                if let Some(&nid) = self.id_to_node.get(&id)
-                    && self.node_legacy_drag_over[nid.index()]
+            let old_nid = self
+                .last_drag_over
+                .and_then(|id| self.id_to_node.get(&id).copied());
+            let new_nid = new_drag_over.and_then(|id| self.id_to_node.get(&id).copied());
+            if old_nid.is_some() || new_nid.is_some() {
+                let tree = Arc::make_mut(&mut self.tree);
+                if let Some(nid) = old_nid
+                    && tree.set_node_attr(nid, "data-drag-over", None, cascade_env, dirty)
                 {
                     dirty.insert(nid);
                 }
+                if let Some(nid) = new_nid
+                    && tree.set_node_attr(
+                        nid,
+                        "data-drag-over",
+                        Some(String::new()),
+                        cascade_env,
+                        dirty,
+                    )
+                {
+                    dirty.insert(nid);
+                }
+            }
+            for nid in [old_nid, new_nid].into_iter().flatten() {
+                self.push_structural_dependents(nid, dirty);
             }
         }
 
@@ -1216,6 +1235,9 @@ fn build_node_facts(
         }
     }
     project_semantics_attrs(element, &mut attrs);
+    if env.drag_over() == Some(element.id()) {
+        attrs.entry(String::from("data-drag-over")).or_default();
+    }
     let has_text_content = element.children().any(|c| match c {
         SnapshotNode::Text(t) => !t.text().is_empty(),
         SnapshotNode::Element(_) => false,

@@ -11,32 +11,27 @@
 //!   的一侧并镜像 chevron 朝向；
 //! - 上下边（`Top`/`Bottom`）作为内容前的第一子节点居中。
 
-use std::sync::LazyLock;
-
 use zenui_style::vocabulary::PlacementSide;
-use zenui_style::{StyleDeclaration, parse_class_literal};
-use zenui_view::{PlanNode, attr, styled_element};
+use zenui_view::{PlanNode, attr};
 
-const ARROW_VERTICAL: &str = "w-4 h-4 text-muted self-center";
-const ARROW_LEFT: &str = "absolute top-2 left-2 w-4 h-4 text-muted";
-const ARROW_RIGHT: &str = "absolute top-2 right-2 w-4 h-4 text-muted";
-const ARROW_INLINE_START: &str = "w-4 h-4 text-muted self-start mirror-rtl";
-const ARROW_INLINE_END: &str = "w-4 h-4 text-muted self-end mirror-rtl";
-
-static ARROW_VERTICAL_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ARROW_VERTICAL));
-static ARROW_LEFT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ARROW_LEFT));
-static ARROW_RIGHT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ARROW_RIGHT));
-static ARROW_INLINE_START_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ARROW_INLINE_START));
-static ARROW_INLINE_END_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ARROW_INLINE_END));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal overlay arrow class literal {classes:?}: {errors:?}")
-    })
-}
+static ARROW_VERTICAL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4 text-muted-foreground self-center"));
+static ARROW_LEFT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("absolute top-2 left-2 w-4 h-4 text-muted-foreground")
+    });
+static ARROW_RIGHT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("absolute top-2 right-2 w-4 h-4 text-muted-foreground")
+    });
+static ARROW_INLINE_START_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("w-4 h-4 text-muted-foreground self-start rtl:-scale-x-100")
+    });
+static ARROW_INLINE_END_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("w-4 h-4 text-muted-foreground self-end rtl:-scale-x-100")
+    });
 
 /// 物理左右边放置的箭头绝对定位，面板必须建立包含块并预留顶部内边距；
 /// 逻辑行内边与上下边走常规列流对齐，不需要额外绝对定位内边距。
@@ -47,22 +42,22 @@ pub(crate) const fn uses_absolute_placement(side: PlacementSide) -> bool {
 /// 面板内的方向指示箭头；放在内容之前。
 pub(crate) fn arrow_node(side: PlacementSide) -> PlanNode {
     let (name, styles) = match side {
-        PlacementSide::Bottom => ("chevron-up", ARROW_VERTICAL_STYLES.as_slice()),
-        PlacementSide::Top => ("chevron-down", ARROW_VERTICAL_STYLES.as_slice()),
-        PlacementSide::Right => ("chevron-left", ARROW_LEFT_STYLES.as_slice()),
-        PlacementSide::Left => ("chevron-right", ARROW_RIGHT_STYLES.as_slice()),
+        PlacementSide::Bottom => ("chevron-up", *ARROW_VERTICAL_STYLES),
+        PlacementSide::Top => ("chevron-down", *ARROW_VERTICAL_STYLES),
+        PlacementSide::Right => ("chevron-left", *ARROW_LEFT_STYLES),
+        PlacementSide::Left => ("chevron-right", *ARROW_RIGHT_STYLES),
         // End/InlineEnd 在 LTR 位于锚点右侧（箭头在面板行内起点、指向左），
         // 在 RTL 位于锚点左侧（`self-start` 移到右边缘、`mirror-rtl` 镜像为指向右）。
         PlacementSide::End | PlacementSide::InlineEnd => {
-            ("chevron-left", ARROW_INLINE_START_STYLES.as_slice())
+            ("chevron-left", *ARROW_INLINE_START_STYLES)
         }
         // Start/InlineStart 在 LTR 位于锚点左侧（箭头在面板行内终点、指向右），
         // 在 RTL 位于锚点右侧（`self-end` 移到左边缘、`mirror-rtl` 镜像为指向左）。
         PlacementSide::Start | PlacementSide::InlineStart => {
-            ("chevron-right", ARROW_INLINE_END_STYLES.as_slice())
+            ("chevron-right", *ARROW_INLINE_END_STYLES)
         }
     };
-    styled_element(
+    crate::ui_element(
         "icon",
         vec![attr("name", name)],
         styles,

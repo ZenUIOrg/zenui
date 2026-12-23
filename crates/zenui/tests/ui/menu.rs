@@ -124,15 +124,9 @@ fn a_dropdown_menu_mounts_closed_with_an_expandable_trigger() {
         .elements()
         .find(|element| element.tag() == "overlay")
         .expect("the dropdown owns an overlay");
-    assert!(
-        overlay.styles().iter().any(|declaration| {
-            declaration.property() == zenui::style::Property::Transition
-                && matches!(
-                    declaration.value(),
-                    zenui::style::StyleValue::Transition(transition)
-                        if transition.duration() == zenui::style::token::MotionDurationToken::Fast
-                )
-        }),
+    assert_eq!(
+        crate::cascade_probe::transition_ms(overlay),
+        150,
         "the menu root declares the shared fast overlay transition"
     );
     let menu = snapshot

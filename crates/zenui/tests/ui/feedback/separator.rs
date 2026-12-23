@@ -2,11 +2,11 @@
 
 use zenui::prelude::*;
 use zenui::presentation::SnapshotOrientation;
+use zenui::style::cascade::AlignVal;
 use zenui::style::token::ColorToken;
-use zenui::style::{AlignSelf, Color, StyleValue};
 use zenui::ui::{Separator, SeparatorOptions, SeparatorOrientation};
 
-use super::support::{snapshot, style};
+use super::support::{bg, height, resolved, snapshot, width};
 
 #[test]
 fn a_horizontal_separator_is_a_one_point_semantic_line() {
@@ -21,18 +21,15 @@ fn a_horizontal_separator_is_a_one_point_semantic_line() {
         separator.semantics().orientation(),
         Some(SnapshotOrientation::Horizontal)
     );
+    assert_eq!(height(separator), Some(px(1.0)));
     assert_eq!(
-        style(separator, Property::Height),
-        Some(StyleValue::Length(px(1.0)))
-    );
-    assert_eq!(
-        style(separator, Property::Width),
-        Some(StyleValue::FullWidth),
+        width(separator),
+        Some(Length::percent(100.0)),
         "the horizontal line spans its containing block"
     );
     assert_eq!(
-        style(separator, Property::Background),
-        Some(StyleValue::Color(Color::Token(ColorToken::Border)))
+        bg(separator),
+        crate::cascade_probe::token_rgba(ColorToken::Border)
     );
 
     fn shaping(snapshot: &PresentationSnapshot) -> &SnapshotElement {
@@ -67,13 +64,10 @@ fn a_vertical_separator_stretches_and_publishes_its_orientation() {
         separator.semantics().orientation(),
         Some(SnapshotOrientation::Vertical)
     );
+    assert_eq!(width(separator), Some(px(1.0)));
     assert_eq!(
-        style(separator, Property::Width),
-        Some(StyleValue::Length(px(1.0)))
-    );
-    assert_eq!(
-        style(separator, Property::AlignSelf),
-        Some(StyleValue::AlignSelf(AlignSelf::Stretch)),
+        resolved(separator).layout.align_self,
+        AlignVal::Stretch,
         "vertical separators track the row height instead of collapsing"
     );
 }

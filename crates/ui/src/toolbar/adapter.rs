@@ -22,7 +22,6 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     Attr, FocusEvent, PlanNode, keyed_attr, on_focus, semantic_label, semantic_role, semantic_text,
-    styled_element,
 };
 
 use super::styles::{group_styles, root_styles, separator_styles};
@@ -267,7 +266,7 @@ pub(crate) fn mount_toolbar(
             ],
             None => Vec::new(),
         };
-        children.push(styled_element(
+        children.push(crate::ui_element(
             "view",
             attrs,
             group_styles(),
@@ -281,7 +280,7 @@ pub(crate) fn mount_toolbar(
         semantic_text(AttrKey::Orientation, "horizontal"),
         semantic_label(label),
     ];
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         attrs,
         root_styles(),
@@ -342,7 +341,7 @@ impl PreparedItem {
 }
 
 fn separator_node() -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Separator),

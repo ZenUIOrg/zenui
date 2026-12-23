@@ -14,13 +14,13 @@ use std::rc::Rc;
 
 use zenui_behavior::popup::PopupEvent;
 use zenui_runtime::{ElementRef, Read};
-use zenui_style::StyleDeclaration;
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, CollisionPolicy, PlacementAlign, PlacementSide};
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, Attr, EnterFinishedEvent, ExitFinishedEvent,
-    InlineStyle, PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_anchor_lost,
+    AnchorLostEvent, AnchorVisibilityEvent, Attr, CssInlineStyle, EnterFinishedEvent,
+    ExitFinishedEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_anchor_lost,
     on_anchor_visibility, on_enter_finished, on_exit_finished, on_window_closed, on_window_hidden,
-    semantic_relation, styled_element, styled_element_with_ref,
+    semantic_relation,
 };
 
 use crate::overlay_arrow::arrow_node;
@@ -150,7 +150,7 @@ pub(crate) struct AnchoredSurface<F: AnchoredFacts> {
     align: PlacementAlign,
     offset: Read<String>,
     collision: Option<CollisionPolicy>,
-    styles: &'static [StyleDeclaration],
+    styles: &'static Sheet,
 }
 
 impl<F: AnchoredFacts> AnchoredSurface<F> {
@@ -164,7 +164,7 @@ impl<F: AnchoredFacts> AnchoredSurface<F> {
         align: PlacementAlign,
         offset: Read<String>,
         collision: Option<CollisionPolicy>,
-        styles: &'static [StyleDeclaration],
+        styles: &'static Sheet,
     ) -> Self {
         Self {
             facts,
@@ -191,7 +191,7 @@ impl<F: AnchoredFacts> AnchoredSurface<F> {
         let styles = self.styles;
         let mut attrs = self.root_attrs();
         attrs.shrink_to_fit();
-        styled_element("overlay", attrs, styles, Vec::new(), vec![panel])
+        crate::ui_element("overlay", attrs, styles, Vec::new(), vec![panel])
     }
 
     /// 生成“根即面板”的 `overlay` 根。
@@ -202,15 +202,15 @@ impl<F: AnchoredFacts> AnchoredSurface<F> {
         self,
         reference: Option<ElementRef>,
         extra_attrs: Vec<Attr>,
-        styles: &'static [StyleDeclaration],
-        inline_styles: Vec<InlineStyle>,
+        styles: &'static Sheet,
+        inline_styles: Vec<CssInlineStyle>,
         children: Vec<PlanNode>,
     ) -> PlanNode {
         let mut attrs = self.root_attrs();
         attrs.extend(extra_attrs);
         attrs.shrink_to_fit();
         match reference {
-            Some(reference) => styled_element_with_ref(
+            Some(reference) => crate::ui_element_with_ref(
                 "overlay",
                 reference,
                 attrs,
@@ -218,7 +218,7 @@ impl<F: AnchoredFacts> AnchoredSurface<F> {
                 inline_styles,
                 children,
             ),
-            None => styled_element("overlay", attrs, styles, inline_styles, children),
+            None => crate::ui_element("overlay", attrs, styles, inline_styles, children),
         }
     }
 
@@ -262,12 +262,12 @@ pub(crate) struct WindowSurface<F: WindowFacts> {
     facts: F,
     open: Read<bool>,
     attrs: Vec<Attr>,
-    styles: &'static [StyleDeclaration],
+    styles: &'static Sheet,
     children: Vec<PlanNode>,
 }
 
 impl<F: WindowFacts> WindowSurface<F> {
-    pub(crate) fn new(facts: F, open: Read<bool>, styles: &'static [StyleDeclaration]) -> Self {
+    pub(crate) fn new(facts: F, open: Read<bool>, styles: &'static Sheet) -> Self {
         Self {
             facts,
             open,
@@ -311,7 +311,7 @@ impl<F: WindowFacts> WindowSurface<F> {
         ];
         attrs.extend(self.attrs);
         attrs.shrink_to_fit();
-        styled_element("overlay", attrs, self.styles, Vec::new(), self.children)
+        crate::ui_element("overlay", attrs, self.styles, Vec::new(), self.children)
     }
 }
 
@@ -319,13 +319,13 @@ impl<F: WindowFacts> WindowSurface<F> {
 pub(crate) struct SurfacePanel {
     reference: Option<ElementRef>,
     attrs: Vec<Attr>,
-    styles: &'static [StyleDeclaration],
-    inline_styles: Vec<InlineStyle>,
+    styles: &'static Sheet,
+    inline_styles: Vec<CssInlineStyle>,
     children: Vec<PlanNode>,
 }
 
 impl SurfacePanel {
-    pub(crate) fn new(styles: &'static [StyleDeclaration]) -> Self {
+    pub(crate) fn new(styles: &'static Sheet) -> Self {
         Self {
             reference: None,
             attrs: Vec::new(),
@@ -377,7 +377,7 @@ impl SurfacePanel {
     pub(crate) fn into_node(mut self) -> PlanNode {
         self.attrs.shrink_to_fit();
         match self.reference {
-            Some(reference) => styled_element_with_ref(
+            Some(reference) => crate::ui_element_with_ref(
                 "view",
                 reference,
                 self.attrs,
@@ -385,7 +385,7 @@ impl SurfacePanel {
                 self.inline_styles,
                 self.children,
             ),
-            None => styled_element(
+            None => crate::ui_element(
                 "view",
                 self.attrs,
                 self.styles,
@@ -474,9 +474,9 @@ mod tests {
                         PlacementAlign::Start,
                         Read::Static(String::from("4")),
                         Some(CollisionPolicy::Clamp),
-                        &[],
+                        &Sheet::EMPTY,
                     )
-                    .overlay(SurfacePanel::new(&[])),
+                    .overlay(SurfacePanel::new(&Sheet::EMPTY)),
                 );
                 assert_eq!(root.tag, "overlay");
                 assert_eq!(bool_attr(&root, AttrKey::Open), Some(true));
@@ -522,7 +522,7 @@ mod tests {
                         PlacementAlign::End,
                         Read::Static(String::from("0")),
                         None,
-                        &[],
+                        &Sheet::EMPTY,
                     )
                     .overlay_flat(
                         Some(element_ref()),
@@ -530,7 +530,7 @@ mod tests {
                             keyed_attr("tab-index", AttrKey::TabIndex, 0_i32),
                             semantic_role(Role::List),
                         ],
-                        &[],
+                        &Sheet::EMPTY,
                         Vec::new(),
                         Vec::new(),
                     ),
@@ -565,7 +565,7 @@ mod tests {
         runtime
             .mount(|| -> MountResult<MountPlan> {
                 let root = element(
-                    WindowSurface::new(TestWindowFacts, Read::Static(true), &[])
+                    WindowSurface::new(TestWindowFacts, Read::Static(true), &Sheet::EMPTY)
                         .attr(semantic_role(Role::Dialog))
                         .attr(attr("probe", "kept"))
                         .into_node(),

@@ -219,10 +219,10 @@ impl PlanNode {
 
     /// 宏与组件专用：给节点附加一条通用响应式 CSS `style:<prop>` / `style:--<var>` 内联声明。
     #[doc(hidden)]
-    pub fn with_css_style(self, property: &'static str, value: impl IntoText) -> Self {
+    pub fn with_css_style(self, property: &'static str, value: impl IntoCssValue) -> Self {
         self.with_css_style_read(CssInlineStyle {
             property,
-            value: value.into_text(),
+            value: value.into_css_value(),
         })
     }
 
@@ -441,20 +441,99 @@ pub enum StyleSlot {
     Opacity(Read<Opacity>),
 }
 
+/// `style:<prop>` / `style:--<var>` 的统一 CSS 取值读源（文本或类型化长度/颜色/不透明度）。
+#[derive(Clone)]
+pub enum CssStyleValue {
+    /// CSS 文本值；空串表示不发射/移除该声明。
+    Text(Read<String>),
+    /// 长度读源（如 `px(16.0)`、`Signal<Length>`、`Memo<Length>`）。
+    Length(Read<Length>),
+    /// 颜色读源（如 `Color::Token(...)`、`Signal<Color>`、`Memo<Color>`）。
+    Color(Read<Color>),
+    /// 不透明度读源（如 `Opacity::percent(50)`、`Signal<Opacity>`、`Memo<Opacity>`）。
+    Opacity(Read<Opacity>),
+}
+
+/// 把静态或响应式值归一为 [`CssStyleValue`]，供 `style:<prop>` 与 [`style_css`] 使用。
+pub trait IntoCssValue {
+    /// 归一为 [`CssStyleValue`]。
+    fn into_css_value(self) -> CssStyleValue;
+}
+
+impl IntoCssValue for CssStyleValue {
+    fn into_css_value(self) -> CssStyleValue {
+        self
+    }
+}
+
+impl IntoCssValue for &'static str {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Text(Read::Static(self.to_owned()))
+    }
+}
+
+impl IntoCssValue for String {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Text(Read::Static(self))
+    }
+}
+
+impl IntoCssValue for Read<String> {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Text(self)
+    }
+}
+
+impl IntoCssValue for Length {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Length(Read::Static(self))
+    }
+}
+
+impl IntoCssValue for Read<Length> {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Length(self)
+    }
+}
+
+impl IntoCssValue for Color {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Color(Read::Static(self))
+    }
+}
+
+impl IntoCssValue for Read<Color> {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Color(self)
+    }
+}
+
+impl IntoCssValue for Opacity {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Opacity(Read::Static(self))
+    }
+}
+
+impl IntoCssValue for Read<Opacity> {
+    fn into_css_value(self) -> CssStyleValue {
+        CssStyleValue::Opacity(self)
+    }
+}
+
 /// 通用 CSS 属性 / 自定义属性（`--*`）的静态或响应式内联声明。
 #[derive(Clone)]
 pub struct CssInlineStyle {
-    /// CSS 属性名或自定义属性名（如 `"--anchor-width"`、`"transform"`）。
+    /// CSS 属性名或自定义属性名（如 `"--anchor-width"`、`"transform"`、`"width"`）。
     pub property: &'static str,
-    /// 属性值的静态或响应式字符串读源；空串表示不发射该声明。
-    pub value: Read<String>,
+    /// 属性值的静态或响应式读源。
+    pub value: CssStyleValue,
 }
 
 /// 构造一条通用 CSS `style:<prop>` / `style:--<var>` 内联声明。
-pub fn style_css(property: &'static str, value: impl IntoText) -> CssInlineStyle {
+pub fn style_css(property: &'static str, value: impl IntoCssValue) -> CssInlineStyle {
     CssInlineStyle {
         property,
-        value: value.into_text(),
+        value: value.into_css_value(),
     }
 }
 

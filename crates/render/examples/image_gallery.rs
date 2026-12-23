@@ -18,8 +18,8 @@ fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
             <image name="photo" class="w-20 h-10 object-fill" alt="Fill" />
             <image name="photo" class="w-20 h-10 object-none" alt="None" />
             <image name="photo" class="w-20 h-10 object-scale-down" alt="Scale down" />
-            <image name="photo" class="w-20 h-10 object-contain object-start" alt="Start" />
-            <image name="photo" class="w-20 h-10 object-contain object-end" alt="End" />
+            <image name="photo" class="w-20 h-10 object-contain ltr:object-left rtl:object-right" alt="Start" />
+            <image name="photo" class="w-20 h-10 object-contain ltr:object-right rtl:object-left" alt="End" />
             <image name="photo" class="w-10 h-10 object-fill rounded-full" alt="Avatar" />
             <image class="w-10 h-10" alt="Placeholder" />
         </view>

@@ -1,14 +1,18 @@
-//! `ScrollView` 挂载计划的单元测试：轴、滚动条、焦点与尺寸选项。
+//! `ScrollView` 挂载计划的单元测试：轴、滚动条、焦点与尺寸选项（单引擎 Cascade 验证）。
 
 #![allow(unused_braces)]
 
 use zenui_macro::view;
 use zenui_runtime::{MountPlan, Read, Runtime, element_ref};
-use zenui_style::token::{ScrollbarWidthToken, TokenId};
+use zenui_style::Length;
+use zenui_style::cascade::{
+    Compose, ComputedStyle, Environment, Facts, FixedFactor, FixedPx, FlexDirectionVal, Inherited,
+    LengthPercentage, NodeFacts, OverflowVal, PositionVal, Resolve, ResolveInput,
+    ScrollbarWidthVal, SizeValue, ThemeGeneration,
+};
 use zenui_style::vocabulary::Role;
-use zenui_style::{Length, Property, StyleValue};
 use zenui_view::{
-    Attr, Children, ElementPlan, Event, PlanNode, SemanticsValue, StyleSlot, text_static,
+    Attr, Children, CssStyleValue, ElementPlan, Event, PlanNode, SemanticsValue, text_static,
 };
 
 use super::ScrollView;
@@ -28,6 +32,37 @@ fn element(options: ScrollViewOptions) -> ElementPlan {
         Some(PlanNode::Element(element)) => element,
         _ => panic!("a ScrollView mounts an intrinsic element"),
     }
+}
+
+fn resolve_plan(element: &ElementPlan) -> ComputedStyle {
+    let compose = element.compose.as_deref().cloned().unwrap_or_default();
+    let set = Compose::run(compose).expect("compose");
+    let facts = set.with_parts(|parts| {
+        let mut f = NodeFacts::new(element.tag);
+        for sheet in parts
+            .base()
+            .iter()
+            .chain(parts.components())
+            .chain(parts.utilities())
+        {
+            for &tok in sheet.sheet().tokens().unwrap_or(&[]) {
+                f = f.with_class(tok);
+            }
+        }
+        f
+    });
+    let facts = Facts::standalone(facts);
+    let env = Environment::new();
+    let inherited = Inherited::root(&env);
+    Resolve::run_with_written(ResolveInput::new(
+        set,
+        &facts,
+        &inherited,
+        &env,
+        ThemeGeneration::INITIAL,
+    ))
+    .expect("resolve")
+    .style
 }
 
 fn role(element: &ElementPlan) -> Option<Role> {
@@ -59,21 +94,13 @@ fn has_kind(element: &ElementPlan, focus: bool) -> bool {
     })
 }
 
-fn flow(element: &ElementPlan, property: Property) -> Option<StyleValue> {
-    element
-        .class_styles
-        .iter()
-        .find(|declaration| declaration.property() == property)
-        .map(|declaration| declaration.value())
-}
-
-fn inline_length(element: &ElementPlan, property: Property) -> Option<Length> {
-    element.inline_styles.iter().find_map(|style| {
+fn inline_length(element: &ElementPlan, property: &str) -> Option<Length> {
+    element.css_styles.as_deref()?.iter().find_map(|style| {
         if style.property != property {
             return None;
         }
-        match &style.slot {
-            StyleSlot::Length(Read::Static(length)) => Some(*length),
+        match &style.value {
+            CssStyleValue::Length(Read::Static(length)) => Some(*length),
             _ => None,
         }
     })
@@ -85,8 +112,8 @@ fn the_container_is_a_named_scroll_view() {
     assert_eq!(role(&element), Some(Role::ScrollView));
     assert_eq!(label(&element).as_deref(), Some("Scroller"));
     assert_eq!(
-        flow(&element, Property::Position),
-        Some(StyleValue::Position(zenui_style::Position::Relative))
+        resolve_plan(&element).layout.position,
+        PositionVal::Relative
     );
     assert_eq!(
         element.children.len(),
@@ -96,11 +123,9 @@ fn the_container_is_a_named_scroll_view() {
     let PlanNode::Element(content) = &element.children[0] else {
         panic!("the content layer is an intrinsic element");
     };
-    assert!(
-        content.class_styles.iter().any(|declaration| {
-            declaration.property() == Property::FlexShrink
-                && declaration.value() == StyleValue::Shrink
-        }),
+    assert_eq!(
+        resolve_plan(content).layout.flex_shrink,
+        FixedFactor::ZERO,
         "the content layer keeps its declared extent"
     );
     assert!(
@@ -117,10 +142,7 @@ fn the_default_options_make_a_focusable_vertical_viewport() {
         "focus is wired for keyboard paging"
     );
     assert!(has_kind(&element, false), "blur is wired with focus");
-    assert_eq!(
-        flow(&element, Property::OverflowY),
-        Some(StyleValue::Overflow(zenui_style::Overflow::Auto))
-    );
+    assert_eq!(resolve_plan(&element).layout.overflow_y, OverflowVal::Auto);
 }
 
 #[test]
@@ -136,11 +158,9 @@ fn horizontal_content_lays_out_as_a_row() {
     let PlanNode::Element(content) = &element.children[0] else {
         panic!("the content layer is an intrinsic element");
     };
-    assert!(
-        content.class_styles.iter().any(|declaration| {
-            declaration.property() == Property::FlexDirection
-                && declaration.value() == StyleValue::Row
-        }),
+    assert_eq!(
+        resolve_plan(content).layout.flex_direction,
+        FlexDirectionVal::Row,
         "horizontal content flows along the row axis"
     );
 }
@@ -154,21 +174,39 @@ fn size_options_become_inline_lengths() {
             .width(Length::px(80.0))
             .max_width(Length::px(160.0)),
     );
+    assert_eq!(inline_length(&element, "height"), Some(Length::px(120.0)));
     assert_eq!(
-        inline_length(&element, Property::Height),
-        Some(Length::px(120.0))
-    );
-    assert_eq!(
-        inline_length(&element, Property::MaxHeight),
+        inline_length(&element, "max-height"),
         Some(Length::px(240.0))
     );
+    assert_eq!(inline_length(&element, "width"), Some(Length::px(80.0)));
     assert_eq!(
-        inline_length(&element, Property::Width),
-        Some(Length::px(80.0))
+        inline_length(&element, "max-width"),
+        Some(Length::px(160.0))
+    );
+
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(|| {
+            mount_scroll_view(
+                "Scroller".into(),
+                ScrollViewOptions::default()
+                    .height(Length::px(120.0))
+                    .width(Length::px(80.0)),
+                children(),
+            )
+        })
+        .expect("mount");
+    let snap = runtime.presentation().expect("snapshot");
+    let scroller = snap.find_label("Scroller").expect("scroller");
+    let computed = crate::test_seam::resolve_snapshot_element(scroller);
+    assert_eq!(
+        computed.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(120)))
     );
     assert_eq!(
-        inline_length(&element, Property::MaxWidth),
-        Some(Length::px(160.0))
+        computed.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(80)))
     );
 }
 
@@ -232,8 +270,6 @@ fn negative_sizes_are_rejected_in_setup() {
 
 #[test]
 fn a_component_builder_requires_every_prop() {
-    // 组件的 builder 没有隐式默认值：`options` 与 `children` 遗漏会在挂载期
-    // 报缺失 prop，而不是静默使用另一套语义。
     let missing_options = ScrollView::builder().label("Scroller").mount();
     assert!(missing_options.is_err());
 
@@ -251,21 +287,8 @@ fn axis_and_scrollbar_options_do_not_leak_into_unrelated_declarations() {
             .axes(ScrollViewAxes::Both)
             .scrollbar(ScrollViewScrollbar::Thin),
     );
-    assert_eq!(
-        flow(&element, Property::OverflowX),
-        Some(StyleValue::Overflow(zenui_style::Overflow::Auto))
-    );
-    assert_eq!(
-        flow(&element, Property::ScrollbarWidth),
-        Some(StyleValue::Token(TokenId::ScrollbarWidth(
-            ScrollbarWidthToken::Thin
-        )))
-    );
-    // 声明顺序固定：同一属性的后声明不会覆盖前面的值。
-    let duplicate = element
-        .class_styles
-        .iter()
-        .filter(|entry| entry.property() == Property::ScrollbarWidth)
-        .count();
-    assert_eq!(duplicate, 1);
+    let computed = resolve_plan(&element);
+    assert_eq!(computed.layout.overflow_x, OverflowVal::Auto);
+    assert_eq!(computed.layout.overflow_y, OverflowVal::Auto);
+    assert_eq!(computed.props.scrollbar_width, ScrollbarWidthVal::Thin);
 }

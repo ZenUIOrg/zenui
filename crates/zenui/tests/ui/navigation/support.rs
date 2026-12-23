@@ -175,10 +175,7 @@ pub(super) fn state(element: &SnapshotElement, state: SnapshotState) -> Option<b
 
 /// 元素是否显式选择在 RTL 中镜像。
 pub(super) fn mirrors_rtl(element: &SnapshotElement) -> bool {
-    element
-        .styles()
-        .iter()
-        .any(|declaration| declaration.property() == zenui::style::Property::MirrorInRtl)
+    crate::cascade_probe::mirrors_rtl(element)
 }
 
 /// 直接子图标叶的已提交名称。

@@ -153,12 +153,10 @@ fn ref_binds_intrinsic_elements_through_the_typed_constructor() {
     let expanded = expand(quote! {
         <view ref={handle} class="p-2" />
     })
-    .expect("a styled ref keeps the styled constructor");
+    .expect("a ref with Tailwind class uses intrinsic_element_with_ref + caller sheet");
     let tokens = expanded.to_string();
-    assert!(
-        tokens.contains("intrinsic_styled_element_with_ref"),
-        "{tokens}"
-    );
+    assert!(tokens.contains("intrinsic_element_with_ref"), "{tokens}");
+    assert!(tokens.contains("with_caller_sheet"), "{tokens}");
 }
 
 #[test]
@@ -337,7 +335,7 @@ fn data_position_closures_must_take_no_arguments() {
 }
 
 #[test]
-fn style_literals_name_the_expected_type_and_constructor() {
+fn style_literals_validate_css_and_reject_non_string_literals() {
     let error = expand(quote! { <view style:height="tall" /> }).unwrap_err();
     let message = error.to_string();
     assert!(
@@ -354,18 +352,11 @@ fn style_literals_name_the_expected_type_and_constructor() {
 
     let error = expand(quote! { <view style:width=12 /> }).unwrap_err();
     let message = error.to_string();
-    assert!(
-        message.contains("style:width expects a Length, not an integer literal"),
-        "{message}"
-    );
+    assert!(message.contains("not an integer literal"), "{message}");
 
     let error = expand(quote! { <view style:opacity=-1.0 /> }).unwrap_err();
     let message = error.to_string();
-    assert!(
-        message.contains("style:opacity expects an Opacity, not a float literal"),
-        "{message}"
-    );
-    assert!(message.contains("Opacity::percent(50)"), "{message}");
+    assert!(message.contains("not a float literal"), "{message}");
 
     let ok_css_color = expand(quote! { <view style:color="red" /> })
         .expect("valid CSS literal on style:color lowers");
@@ -376,14 +367,15 @@ fn style_literals_name_the_expected_type_and_constructor() {
 }
 
 #[test]
-fn max_size_styles_lower_to_typed_constructors() {
+fn max_size_styles_lower_to_css_style() {
     let expanded = expand(quote! {
         <view style:max-height={px(120.0)} style:max-width={px(240.0)} />
     })
     .expect("max-size styles lower");
     let tokens = expanded.to_string();
-    assert!(tokens.contains("style_max_height"), "{tokens}");
-    assert!(tokens.contains("style_max_width"), "{tokens}");
+    assert!(tokens.contains("with_css_style"), "{tokens}");
+    assert!(tokens.contains("\"max-height\""), "{tokens}");
+    assert!(tokens.contains("\"max-width\""), "{tokens}");
 
     let error = expand(quote! { <view style:max-height="tall" /> }).unwrap_err();
     let message = error.to_string();
@@ -394,70 +386,35 @@ fn max_size_styles_lower_to_typed_constructors() {
 }
 
 #[test]
-fn stacking_classes_lower_to_z_layer_declarations() {
-    let expanded =
-        expand(quote! { <view class="absolute z-overlay" /> }).expect("stacking classes lower");
-    let tokens = expanded.to_string();
-    assert!(tokens.contains("ZIndex"), "{tokens}");
-    assert!(tokens.contains("ZLayerToken :: Overlay"), "{tokens}");
-}
-
-#[test]
-fn outline_and_ring_classes_lower_to_paint_declarations() {
+fn stacking_and_outline_classes_lower_through_tailwind_4() {
     let expanded = expand(quote! {
-        <view class="focus-visible:ring outline-offset-2 outline-radius-lg" />
+        <view class="absolute z-50 focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 rounded-lg" />
     })
-    .expect("outline classes lower");
-    let tokens = expanded.to_string();
-    for expected in [
-        "OutlineWidth",
-        "OutlineColor",
-        "ColorToken :: Ring",
-        "OutlineOffset",
-        "OutlineRadius",
-        "Condition :: single",
-        "Layer :: FocusVisible",
-    ] {
-        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
-    }
-}
-
-#[test]
-fn stacked_classes_lower_to_an_ordered_layer_list() {
-    let expanded =
-        expand(quote! { <view class="dark:hover:bg-accent" /> }).expect("stacked conditions lower");
+    .expect("Tailwind 4.3.5 stacking and outline classes lower");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Condition :: from_layers ([:: zenui :: style :: Layer :: Dark , :: zenui :: style :: Layer :: Hover])"),
+        tokens.contains("Sheet :: interned_lowered_class"),
         "{tokens}"
     );
+    assert!(tokens.contains("z-index"), "{tokens}");
+    assert!(tokens.contains("outline-offset"), "{tokens}");
+    assert!(tokens.contains(":focus-visible"), "{tokens}");
 }
 
 #[test]
-fn wide_breakpoint_conditions_lower_to_their_variants() {
-    let expanded = expand(quote! { <view class="3xl:flex-row @h-4xl:flex-col" /> })
-        .expect("wide breakpoint conditions lower");
+fn stacked_and_data_variant_classes_lower_through_tailwind_4() {
+    let expanded = expand(quote! {
+        <view class="dark:hover:bg-accent data-[size=lg]:w-4 data-open:opacity-100" />
+    })
+    .expect("stacked dark:hover and data-* conditions lower through Tailwind 4.3.5");
     let tokens = expanded.to_string();
-    for expected in [
-        "Layer :: ViewportWidth (:: zenui :: style :: Breakpoint :: ThreeXLarge)",
-        "Layer :: ContainerHeight (:: zenui :: style :: Breakpoint :: FourXLarge)",
-    ] {
-        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
-    }
-}
-
-#[test]
-fn data_attribute_conditions_lower_to_typed_keys() {
-    let expanded = expand(quote! { <view class="data-[size=lg]:w-4" /> })
-        .expect("data attribute conditions lower");
-    let tokens = expanded.to_string();
-    for expected in [
-        "Layer :: Attr",
-        "DataKey :: Size",
-        "value : :: core :: option :: Option :: Some (\"lg\")",
-    ] {
-        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
-    }
+    assert!(
+        tokens.contains("Sheet :: interned_lowered_class"),
+        "{tokens}"
+    );
+    assert!(tokens.contains("prefers-color-scheme: dark"), "{tokens}");
+    assert!(tokens.contains("data-size"), "{tokens}");
+    assert!(tokens.contains("data-open"), "{tokens}");
 }
 
 #[test]
@@ -474,22 +431,21 @@ fn colons_inside_brackets_do_not_stack() {
 }
 
 #[test]
-fn text_layout_classes_lower_to_typed_declarations() {
+fn text_layout_classes_lower_through_tailwind_4() {
     let expanded = expand(quote! {
         <text class="truncate line-clamp-2 underline tracking-wide break-words break-all whitespace-nowrap" />
     })
     .expect("text layout classes lower");
     let tokens = expanded.to_string();
     for expected in [
-        "TextWrap",
-        "TextOverflow",
-        "LineClamp",
-        "TextDecoration",
-        "LetterSpacing",
-        "LetterSpacingToken :: Wide",
-        "OverflowWrap",
-        "WordBreak",
-        "TextWrapMode :: NoWrap",
+        "Sheet :: interned_lowered_class",
+        "text-overflow",
+        "-webkit-line-clamp",
+        "text-decoration-line",
+        "letter-spacing",
+        "overflow-wrap",
+        "word-break",
+        "white-space",
     ] {
         assert!(tokens.contains(expected), "missing {expected}: {tokens}");
     }
@@ -558,7 +514,11 @@ fn an_explicit_view_root_rewrites_generated_paths() {
     .expect("an explicit root lowers");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains(":: zenui_runtime :: view :: intrinsic_styled_element"),
+        tokens.contains(":: zenui_runtime :: view :: intrinsic_element"),
+        "{tokens}"
+    );
+    assert!(
+        tokens.contains(":: zenui_runtime :: style :: cascade :: Sheet :: interned_lowered_class"),
         "{tokens}"
     );
     assert!(
@@ -698,11 +658,14 @@ fn component_docs_are_moved_to_the_generated_struct() {
 }
 
 #[test]
-fn a_component_class_lowers_to_a_static_class_list() {
+fn a_component_class_lowers_to_a_static_sheet() {
     let expanded = expand(quote! { <Probe class="bg-accent p-2" /> })
         .expect("a component class literal expands");
     let tokens = expanded.to_string();
-    assert!(tokens.contains("ClassList :: from_static"), "{tokens}");
+    assert!(
+        tokens.contains("Sheet :: interned_lowered_class"),
+        "{tokens}"
+    );
     assert!(tokens.contains(". class ("), "{tokens}");
 }
 
@@ -763,17 +726,6 @@ fn unknown_parameter_attributes_are_rejected() {
         error.to_string().contains("only the `optional` attribute"),
         "{error}"
     );
-}
-
-#[test]
-fn data_conditions_lower_to_typed_data_keys() {
-    let expanded = expand(quote! { <view class="data-[size=lg]:w-4 data-slot:w-2" /> })
-        .expect("data conditions expand");
-    let tokens = expanded.to_string();
-    assert!(tokens.contains("Layer :: Attr"), "{tokens}");
-    assert!(tokens.contains("DataKey :: Size"), "{tokens}");
-    assert!(tokens.contains("DataKey :: Slot"), "{tokens}");
-    assert!(tokens.contains("Some (\"lg\")"), "{tokens}");
 }
 
 #[test]

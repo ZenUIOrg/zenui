@@ -1293,15 +1293,15 @@ fn s02_order_ignores_oof_children_and_orders_promoted_overlay_siblings() {
 }
 
 #[test]
-fn s02_per_element_direction_drives_mirror_rtl_icons() {
+fn s02_per_element_direction_drives_rtl_flipped_icons() {
     let mut rt = Runtime::new();
     rt.mount(|| {
         view! {
             <view>
                 <view style="direction: rtl">
-                    <icon aria:label="InheritedRtlIcon" name="chevron-right" class="mirror-rtl" />
+                    <icon aria:label="InheritedRtlIcon" name="chevron-right" class="rtl:-scale-x-100" />
                     <view style="direction: ltr">
-                        <icon aria:label="OverrideLtrIcon" name="chevron-right" class="mirror-rtl" />
+                        <icon aria:label="OverrideLtrIcon" name="chevron-right" class="rtl:-scale-x-100" />
                     </view>
                 </view>
             </view>
@@ -1314,12 +1314,12 @@ fn s02_per_element_direction_drives_mirror_rtl_icons() {
 
     let scene_ltr = Scene::build(&snap, vp(200.0, 100.0)).expect("ltr env");
     assert!(
-        scene_ltr.node(rtl_id).unwrap().resolved_style().mirrored(),
-        "mirror-rtl under CSS direction: rtl must mirror even when SceneEnv is LTR"
+        scene_ltr.node(rtl_id).unwrap().world_transform_components()[0] < 0.0,
+        "rtl:-scale-x-100 under CSS direction: rtl must flip horizontally even when SceneEnv is LTR"
     );
     assert!(
-        !scene_ltr.node(ltr_id).unwrap().resolved_style().mirrored(),
-        "mirror-rtl overridden back to direction: ltr must not mirror"
+        scene_ltr.node(ltr_id).unwrap().world_transform_components()[0] > 0.0,
+        "rtl:-scale-x-100 overridden back to direction: ltr must not flip"
     );
 
     let scene_rtl = Scene::build_with(
@@ -1329,10 +1329,10 @@ fn s02_per_element_direction_drives_mirror_rtl_icons() {
         &InteractionPaths::default(),
     )
     .expect("rtl env");
-    assert!(scene_rtl.node(rtl_id).unwrap().resolved_style().mirrored());
+    assert!(scene_rtl.node(rtl_id).unwrap().world_transform_components()[0] < 0.0);
     assert!(
-        !scene_rtl.node(ltr_id).unwrap().resolved_style().mirrored(),
-        "CSS direction: ltr must disable mirror-rtl even when SceneEnv is RTL"
+        scene_rtl.node(ltr_id).unwrap().world_transform_components()[0] > 0.0,
+        "CSS direction: ltr must disable rtl:-scale-x-100 even when SceneEnv is RTL"
     );
 }
 

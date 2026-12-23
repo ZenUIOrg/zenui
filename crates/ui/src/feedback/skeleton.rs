@@ -1,7 +1,5 @@
 //! `Skeleton`：加载占位块。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -9,12 +7,9 @@ use zenui_macro::component;
 )]
 use zenui_runtime::{MountPlan, MountResult};
 
-use zenui_runtime::Read;
+use zenui_style::Length;
 use zenui_style::vocabulary::Role;
-use zenui_style::{Length, StyleDeclaration};
-use zenui_view::{semantic_role, style_height, style_width, styled_element};
-
-use super::parse_table;
+use zenui_view::{semantic_role, style_css};
 
 /// 占位块的形状。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -26,16 +21,6 @@ pub enum SkeletonShape {
     Rectangle,
     /// 圆形块：32×32 逻辑点。
     Circle,
-}
-
-impl SkeletonShape {
-    const fn index(self) -> usize {
-        match self {
-            Self::Text => 0,
-            Self::Rectangle => 1,
-            Self::Circle => 2,
-        }
-    }
 }
 
 /// `Skeleton` 的形状、显式尺寸与动画开关。
@@ -107,12 +92,12 @@ pub fn Skeleton(options: SkeletonOptions) -> MountResult<MountPlan> {
     let attrs = vec![semantic_role(Role::Spacer)];
     let mut inline = Vec::new();
     if let Some(width) = options.width {
-        inline.push(style_width(Read::Static(width)));
+        inline.push(style_css("width", width));
     }
     if let Some(height) = options.height {
-        inline.push(style_height(Read::Static(height)));
+        inline.push(style_css("height", height));
     }
-    let element = styled_element(
+    let element = crate::ui_element(
         "view",
         attrs,
         skeleton_styles(options.shape, options.animated),
@@ -122,27 +107,21 @@ pub fn Skeleton(options: SkeletonOptions) -> MountResult<MountPlan> {
     Ok(MountPlan::new(vec![element]))
 }
 
-fn skeleton_styles(shape: SkeletonShape, animated: bool) -> &'static [StyleDeclaration] {
-    SKELETON_STYLES[shape.index() * 2 + usize::from(animated)].as_slice()
+fn skeleton_styles(
+    shape: SkeletonShape,
+    animated: bool,
+) -> [&'static zenui_style::cascade::Sheet; 2] {
+    let specific = match (shape, animated) {
+        (SkeletonShape::Text, false) => crate::ui_recipe!("w-full h-4 rounded-sm animate-none"),
+        (SkeletonShape::Text, true) => crate::ui_recipe!("w-full h-4 rounded-sm animate-pulse"),
+        (SkeletonShape::Rectangle, false) => {
+            crate::ui_recipe!("w-full h-6 rounded-md animate-none")
+        }
+        (SkeletonShape::Rectangle, true) => {
+            crate::ui_recipe!("w-full h-6 rounded-md animate-pulse")
+        }
+        (SkeletonShape::Circle, false) => crate::ui_recipe!("w-8 h-8 rounded-full animate-none"),
+        (SkeletonShape::Circle, true) => crate::ui_recipe!("w-8 h-8 rounded-full animate-pulse"),
+    };
+    [specific, crate::ui_recipe!("bg-muted")]
 }
-
-const SKELETON_COMMON: &str = "bg-control";
-
-/// 行按 [`SkeletonShape`]，列按静止/动画；百分比宽度只用于文本与矩形块。
-const SKELETON_TABLE: [[&str; 2]; 3] = [
-    [
-        "w-full h-4 rounded-sm animate-none",
-        "w-full h-4 rounded-sm animate-pulse",
-    ],
-    [
-        "w-full h-6 rounded-md animate-none",
-        "w-full h-6 rounded-md animate-pulse",
-    ],
-    [
-        "w-8 h-8 rounded-full animate-none",
-        "w-8 h-8 rounded-full animate-pulse",
-    ],
-];
-
-static SKELETON_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_table(&SKELETON_TABLE, SKELETON_COMMON));

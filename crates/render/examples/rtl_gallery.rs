@@ -21,7 +21,7 @@ fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
                 </text>
                 <text
                     aria:label="Chevron"
-                    class="mirror-rtl text-end"
+                    class="rtl:-scale-x-100 text-end"
                     style:width={once(px(40.0))}
                 >
                     ">"

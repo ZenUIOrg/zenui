@@ -537,6 +537,50 @@ impl ElementTree {
         changed
     }
 
+    /// 就地更新单个节点的指定属性并同步关系索引（用于 `data-drag-over` 或浮层翻转后的 `data-side`/`data-align`）。
+    pub fn set_node_attr(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        value: Option<String>,
+        env: &Environment,
+        dirty_out: &mut BTreeSet<NodeId>,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(id.index()) else {
+            return false;
+        };
+        let key = name.to_ascii_lowercase();
+        let changed = match value {
+            Some(v) => {
+                if node.facts.attrs.get(&key).map(String::as_str) == Some(v.as_str()) {
+                    false
+                } else {
+                    node.facts.attrs.insert(key, v);
+                    true
+                }
+            }
+            None => node.facts.attrs.remove(&key).is_some(),
+        };
+        if !changed {
+            return false;
+        }
+        let _ = self.index.take();
+        if let Some(mut rel) = self.relation_facts.take() {
+            let tree_index = self.index.get_or_init(|| TreeIndex::build(&self.nodes));
+            rel.update_node(
+                id,
+                PseudoStateFlags::EMPTY,
+                true,
+                &self.nodes,
+                tree_index,
+                env,
+                dirty_out,
+            );
+            self.relation_facts = Some(rel);
+        }
+        true
+    }
+
     /// 就地替换节点事实并保留未受影响的 `TreeIndex` 与关系位集索引；返回事实是否实际变化。
     pub fn update_node_facts_in_place(
         &mut self,

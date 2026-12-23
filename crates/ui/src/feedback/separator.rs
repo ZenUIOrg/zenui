@@ -1,7 +1,5 @@
 //! `Separator`：水平或垂直的分隔线。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -11,11 +9,8 @@ use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::Read;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, Length, StyleDeclaration, token::ColorToken};
-use zenui_view::{
-    PlanNode, semantic_role, semantic_text, style_background, style_height, style_width,
-    styled_element,
-};
+use zenui_style::{Color, Length, token::ColorToken};
+use zenui_view::{PlanNode, semantic_role, semantic_text, style_css};
 
 /// 分隔线的方向。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -89,27 +84,19 @@ pub fn Separator(options: SeparatorOptions) -> MountResult<MountPlan> {
         ]
     };
     let styles = match options.orientation {
-        SeparatorOrientation::Horizontal => HORIZONTAL.as_slice(),
-        SeparatorOrientation::Vertical => VERTICAL.as_slice(),
+        SeparatorOrientation::Horizontal => crate::ui_recipe!("w-full"),
+        SeparatorOrientation::Vertical => crate::ui_recipe!("self-stretch"),
     };
     let inline = match options.orientation {
         SeparatorOrientation::Horizontal => vec![
-            style_height(Read::Static(Length::px(1.0))),
-            style_background(Read::Static(Color::Token(ColorToken::Border))),
+            style_css("height", Length::px(1.0)),
+            style_css("background-color", Color::Token(ColorToken::Border)),
         ],
         SeparatorOrientation::Vertical => vec![
-            style_width(Read::Static(Length::px(1.0))),
-            style_background(Read::Static(Color::Token(ColorToken::Border))),
+            style_css("width", Length::px(1.0)),
+            style_css("background-color", Color::Token(ColorToken::Border)),
         ],
     };
-    let element = styled_element("view", attrs, styles, inline, Vec::<PlanNode>::new());
+    let element = crate::ui_element("view", attrs, styles, inline, Vec::<PlanNode>::new());
     Ok(MountPlan::new(vec![element]))
 }
-
-const HORIZONTAL_CLASSES: &str = "w-full";
-const VERTICAL_CLASSES: &str = "self-stretch";
-
-static HORIZONTAL: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| super::parsed_classes(HORIZONTAL_CLASSES));
-static VERTICAL: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| super::parsed_classes(VERTICAL_CLASSES));

@@ -16,7 +16,7 @@
 
 pub(crate) mod mount;
 mod options;
-mod styles;
+pub(crate) mod styles;
 
 pub use options::{FieldContext, FieldControl, FieldFlag, FieldOptions, FieldSubmitHandler};
 
