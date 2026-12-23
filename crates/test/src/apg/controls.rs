@@ -31,6 +31,15 @@ fn checked_state(ctx: &Context<'_, '_>, id: NodeId) -> &'static str {
     }
 }
 
+/// 按下状态（切换按钮 `aria-pressed`）。
+fn pressed_state(ctx: &Context<'_, '_>, id: NodeId) -> &'static str {
+    match ctx.node(id).and_then(|node| node.pressed) {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "",
+    }
+}
+
 /// 展开状态。
 fn expanded_state(ctx: &Context<'_, '_>, id: NodeId) -> &'static str {
     match ctx.node(id).and_then(|node| node.expanded) {
@@ -246,9 +255,13 @@ pub(crate) fn accordion(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
             .tree()
             .node(button)
             .relations
-            .controls
-            .and_then(|target| ctx.tree().index_of(target))
-            .filter(|&panel| ctx.tree().is_shown(panel));
+            .controls_all
+            .iter()
+            .copied()
+            .find_map(|target| {
+                let panel = ctx.tree().index_of(target)?;
+                ctx.tree().is_shown(panel).then_some(panel)
+            });
         match panel {
             None => ctx.problem(
                 Some(id),
@@ -256,7 +269,7 @@ pub(crate) fn accordion(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
             ),
             Some(panel) => {
                 let node = ctx.tree().node(panel);
-                if node.role == Some(Role::Group) && node.relations.labelled_by != Some(id) {
+                if node.role == Some(Role::Group) && !node.relations.labelled_by_all.contains(&id) {
                     let panel = node.id;
                     ctx.problem(
                         Some(panel),
@@ -572,12 +585,18 @@ pub(crate) fn button(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
         ctx.focus(id)?;
         if ctx.tree().focus() != Some(id) {
             ctx.problem(Some(id), "should receive keyboard focus (APG button).");
+            continue;
+        }
+        if ctx.node(id).is_some_and(|node| node.pressed.is_some()) {
+            for key in [Key::Space, Key::Enter] {
+                check_toggles(ctx, id, key, pressed_state, "pressed", "button", 2)?;
+            }
         }
     }
     Ok(())
 }
 
-/// 链接：名称与可聚焦性。
+/// 链接：名称、Tab 可达性与键盘聚焦。
 pub(crate) fn link(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
     let links = controls(ctx, root, Role::Link);
     if links.is_empty() {
@@ -594,13 +613,12 @@ pub(crate) fn link(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
         .collect();
     for &id in &ids {
         require_name(ctx, id, "link")?;
-        if ctx
-            .node(id)
-            .is_some_and(|node| !node.disabled && !node.focusable)
-        {
+        if ctx.node(id).is_some_and(|node| {
+            !node.disabled && (!node.focusable || node.tab_index.is_some_and(|idx| idx < 0))
+        }) {
             ctx.problem(
                 Some(id),
-                "is enabled but not focusable; a link must be reachable by Tab (APG link).",
+                "is enabled but not reachable by Tab; a link must be focusable in Tab order (APG link).",
             );
         }
     }
@@ -733,13 +751,17 @@ pub(crate) fn window_splitter(ctx: &mut Context<'_, '_>, root: usize) -> Checked
         if node.disabled || min >= max {
             continue;
         }
-        let vertical = orientation_of(ctx, id) == Orientation::Vertical;
-        let (increase, decrease) = if vertical {
-            (Key::ArrowUp, Key::ArrowDown)
-        } else if ctx.rtl() {
-            (Key::ArrowLeft, Key::ArrowRight)
+        // WAI-ARIA Window Splitter：分隔条语义方向与移动轴正交。
+        // 竖向分隔条（vertical）左右拖动，横向分隔条（horizontal）上下拖动。
+        let vertical_bar = orientation_of(ctx, id) == Orientation::Vertical;
+        let (increase, decrease) = if vertical_bar {
+            if ctx.rtl() {
+                (Key::ArrowLeft, Key::ArrowRight)
+            } else {
+                (Key::ArrowRight, Key::ArrowLeft)
+            }
         } else {
-            (Key::ArrowRight, Key::ArrowLeft)
+            (Key::ArrowDown, Key::ArrowUp)
         };
         ctx.focus(id)?;
         let at_max = start >= max;

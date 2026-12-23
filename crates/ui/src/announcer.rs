@@ -195,7 +195,9 @@ pub fn AnnouncerHost(announcer: Announcer<RuntimeClock>) -> MountResult<MountPla
 }
 
 static LIVE_REGION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute w-1 h-1 overflow-hidden"));
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("absolute w-px h-px overflow-hidden pointer-events-none")
+    });
 static LIVE_TEXT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
     ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));
 

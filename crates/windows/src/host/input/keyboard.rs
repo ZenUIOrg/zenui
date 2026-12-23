@@ -458,9 +458,24 @@ impl Host {
                     ignore_expected_dispatch(report)?;
                     window.paint_requested = true;
                 }
-                EditorAction::Copy => self.copy_selection(&snapshot, focused),
-                EditorAction::Paste => self.paste_text(window, focused)?,
-                EditorAction::Cut => self.cut_selection(window, &snapshot, focused)?,
+                EditorAction::Copy => {
+                    let (reveal, paint) =
+                        self.copy_selection_node(window.ctx.key(), &snapshot, focused)?;
+                    window.reveal_requested |= reveal;
+                    window.paint_requested |= paint;
+                }
+                EditorAction::Paste => {
+                    let (reveal, paint) =
+                        self.paste_text_node(window.ctx.key(), &snapshot, focused)?;
+                    window.reveal_requested |= reveal;
+                    window.paint_requested |= paint;
+                }
+                EditorAction::Cut => {
+                    let (reveal, paint) =
+                        self.cut_selection_node(window.ctx.key(), &snapshot, focused)?;
+                    window.reveal_requested |= reveal;
+                    window.paint_requested |= paint;
+                }
             }
             return Ok(key_report);
         }

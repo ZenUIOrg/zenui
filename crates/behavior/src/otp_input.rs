@@ -366,7 +366,7 @@ impl OtpModel {
 
     /// 清空全部槽位。
     pub fn clear(&mut self, reason: ChangeReason, source: ChangeSource) -> OtpOutcome {
-        if self.disabled && reason != ChangeReason::Imperative {
+        if (self.disabled || self.read_only) && reason != ChangeReason::Imperative {
             return OtpOutcome {
                 selection: self.selection,
                 ..Default::default()
@@ -591,5 +591,26 @@ mod tests {
             Some("1")
         );
         assert_eq!(otp.selection(), OtpSelection { start: 1, end: 1 });
+    }
+
+    #[test]
+    fn read_only_blocks_user_clear_but_allows_imperative_clear() {
+        let mut otp = OtpModel::new(OtpConfig {
+            length: 4,
+            pattern: OtpPattern::Digits,
+            read_only: true,
+            ..Default::default()
+        });
+        assert!(otp.sync_value("1234"));
+        let blocked = otp.clear(ChangeReason::ClearPress, ChangeSource::Mouse);
+        assert!(blocked.value_change.is_none());
+        assert_eq!(otp.value(), "1234");
+
+        let imperative = otp.clear(ChangeReason::Imperative, ChangeSource::Programmatic);
+        assert_eq!(
+            imperative.value_change.as_ref().map(|c| c.value.as_str()),
+            Some("")
+        );
+        assert_eq!(otp.value(), "");
     }
 }

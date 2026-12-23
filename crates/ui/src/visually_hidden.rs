@@ -52,6 +52,8 @@ pub fn VisuallyHidden(text: impl Into<Read<String>>) -> MountResult<MountPlan> {
 }
 
 static CONTAINER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute w-1 h-1 overflow-hidden"));
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("absolute w-px h-px overflow-hidden pointer-events-none")
+    });
 static TEXT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
     ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));

@@ -135,7 +135,9 @@ use crate::host::input::pointer_point;
 pub(crate) use crate::host::input::post_drop_drain;
 #[cfg(test)]
 use crate::host::preferences::{WHEEL_PAGESCROLL, sample_system_preferences, wheel_lines_from};
-use crate::host::scroll::{ScrollbarDrag, WheelLines, WheelScroll};
+use crate::host::scroll::{
+    PendingScrollEvent, ScrollbarDrag, WheelLines, WheelScroll, queue_scroll_event,
+};
 #[cfg(test)]
 use crate::host::scroll::{percent_offset, scrollbar_drag_offset};
 #[cfg(test)]
@@ -513,6 +515,9 @@ struct WindowHost {
     release_capture: bool,
     tracking_leave: bool,
     keyboard_modality: bool,
+    /// 最近一次从 runtime 同步的 `focus_visible`；仅在运行时真值跃迁时驱动宿主模态，
+    /// 既覆盖 UIA/编程焦点来源，又不破坏未派发到 runtime 的合成键盘消息。
+    last_runtime_focus_visible: bool,
     /// Alt 按住时的助记符显示瞬态；与键盘 modality 一样只存在于宿主。
     access_keys_visible: bool,
     pending_high_surrogate: Option<u16>,
@@ -554,6 +559,8 @@ struct WindowHost {
     preserve_press_on_next_rebuild: bool,
     /// 滚动条 thumb 拖动的目标容器与抓取位置；捕获与它同生共死。
     scrollbar_drag: Option<ScrollbarDrag>,
+    /// 本帧待在 `commit_scene` 后派发给 runtime 的元素滚动事件（`on:scroll` / `on:scrollend`）。
+    pending_scroll_events: Vec<PendingScrollEvent>,
     /// 下一次构建前把聚焦元素或 caret 显露到视口内；显式滚动会清除它。
     reveal_requested: bool,
     /// 组件能力请求的显式滚动目标；优先于焦点显露，显式滚动会清除它。
@@ -992,6 +999,21 @@ impl Host {
                 attributed.or(window),
                 diagnostic,
             ));
+        }
+    }
+
+    /// 把运行时 `focus_visible` 跃迁同步到宿主模态，确保 UIA/编程聚焦即时驱动 `:focus-visible`。
+    fn sync_runtime_focus_visible(runtime: &Runtime, window: &mut WindowHost) {
+        let Ok(rt_fv) = runtime.focus_visible_in(window.ctx) else {
+            return;
+        };
+        if rt_fv != window.last_runtime_focus_visible {
+            window.last_runtime_focus_visible = rt_fv;
+            if window.keyboard_modality != rt_fv {
+                window.keyboard_modality = rt_fv;
+                window.paint_requested = true;
+                bump_env_generation(window);
+            }
         }
     }
 

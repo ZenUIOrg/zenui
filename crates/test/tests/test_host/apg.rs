@@ -598,3 +598,387 @@ fn new_wai_aria_apg_patterns_validate_button_link_toast_carousel_and_listbox_opt
     apg::check_pattern(&mut root, Pattern::Carousel).expect("carousel APG");
     apg::check_pattern(&mut root, Pattern::Listbox).expect("listbox/option APG");
 }
+
+#[test]
+fn all_nine_new_apg_patterns_have_positive_and_negative_coverage() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::element_ref;
+
+    // 1. Toggle Button（aria-pressed）：正例通过，点击不切换 pressed 时失败。
+    let mut toggle_ok = TestApp::new();
+    toggle_ok
+        .mount_headless(|| {
+            let pressed = signal(false);
+            view! {
+                <button
+                    aria:label="Mute"
+                    aria:pressed={pressed}
+                    on:click={move |_| pressed.set(!pressed.get())}
+                >
+                    "Mute"
+                </button>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut toggle_ok.root(), Pattern::Button).expect("toggle button ok");
+
+    let mut toggle_broken = TestApp::new();
+    toggle_broken
+        .mount_headless(|| {
+            view! {
+                <button aria:label="BrokenMute" aria:pressed={false}>
+                    "BrokenMute"
+                </button>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut toggle_broken.root(), Pattern::Button)
+        .expect_err("toggle button whose pressed never toggles must fail");
+
+    // 2. Link：负 tab-index 不可 Tab 到达时失败。
+    let mut link_bad = TestApp::new();
+    link_bad
+        .mount_headless(|| {
+            view! {
+                <button role="link" tab-index={-1}>"Hidden Link"</button>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut link_bad.root(), Pattern::Link)
+        .expect_err("link removed from Tab order must fail");
+
+    // 3. Menubar：左右方向键移动焦点；单向无移动时失败。
+    let mut menubar_ok = TestApp::new();
+    menubar_ok
+        .mount_headless(|| {
+            let active = signal(0usize);
+            let tab0 = memo(move || active.get() == 0);
+            let tab1 = memo(move || active.get() == 1);
+            let file_ref = element_ref();
+            let edit_ref = element_ref();
+            let focus_index = move |idx: usize| {
+                active.set(idx);
+                if idx == 0 {
+                    let _ = file_ref.focus();
+                } else {
+                    let _ = edit_ref.focus();
+                }
+            };
+            view! {
+                <view role="menubar" aria:label="App menu">
+                    <button
+                        ref={file_ref}
+                        role="menuitem"
+                        tab-index={tab0}
+                        on:keydown={move |ev| match ev.key() {
+                            Key::ArrowRight | Key::End => focus_index(1),
+                            Key::ArrowLeft | Key::Home => focus_index(0),
+                            _ => {}
+                        }}
+                    >
+                        "File"
+                    </button>
+                    <button
+                        ref={edit_ref}
+                        role="menuitem"
+                        tab-index={tab1}
+                        on:keydown={move |ev| match ev.key() {
+                            Key::ArrowLeft | Key::Home => focus_index(0),
+                            Key::ArrowRight | Key::End => focus_index(1),
+                            _ => {}
+                        }}
+                    >
+                        "Edit"
+                    </button>
+                </view>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut menubar_ok.root(), Pattern::Menubar).expect("menubar ok");
+
+    let mut menubar_bad = TestApp::new();
+    menubar_bad
+        .mount_headless(|| view! { <view role="menubar" aria:label="Empty bar" /> })
+        .expect("mount");
+    apg::check_pattern(&mut menubar_bad.root(), Pattern::Menubar)
+        .expect_err("empty menubar must fail");
+
+    // 4. SpinButton：上下步进 + Home/End；缺少 valuenow 时失败。
+    let mut spin_ok = TestApp::new();
+    spin_ok
+        .mount_headless(|| {
+            let val = signal(5i32);
+            view! {
+                <button
+                    role="spinbutton"
+                    aria:label="Quantity"
+                    value={move || val.get().to_string()}
+                    value-min="0"
+                    value-max="10"
+                    on:keydown={move |ev| match ev.key() {
+                        Key::ArrowUp => val.set((val.get() + 1).min(10)),
+                        Key::ArrowDown => val.set((val.get() - 1).max(0)),
+                        Key::Home => val.set(0),
+                        Key::End => val.set(10),
+                        _ => {}
+                    }}
+                >
+                    "Quantity"
+                </button>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut spin_ok.root(), Pattern::SpinButton).expect("spinbutton ok");
+
+    let mut spin_bad = TestApp::new();
+    spin_bad
+        .mount_headless(|| view! { <button role="spinbutton" aria:label="Broken">"X"</button> })
+        .expect("mount");
+    apg::check_pattern(&mut spin_bad.root(), Pattern::SpinButton)
+        .expect_err("spinbutton without valuenow must fail");
+
+    // 5. WindowSplitter：方向键增减值；不可聚焦时失败。
+    let mut splitter_ok = TestApp::new();
+    splitter_ok
+        .mount_headless(|| {
+            let pos = signal(50i32);
+            view! {
+                <button
+                    role="separator"
+                    aria:label="Pane divider"
+                    orientation="vertical"
+                    value={move || pos.get().to_string()}
+                    value-min="10"
+                    value-max="90"
+                    on:keydown={move |ev| match ev.key() {
+                        Key::ArrowRight => pos.set((pos.get() + 5).min(90)),
+                        Key::ArrowLeft => pos.set((pos.get() - 5).max(10)),
+                        _ => {}
+                    }}
+                >
+                    "Resize"
+                </button>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut splitter_ok.root(), Pattern::WindowSplitter).expect("splitter ok");
+
+    let mut splitter_bad = TestApp::new();
+    splitter_bad
+        .mount_headless(|| view! { <view role="separator" aria:label="Static" /> })
+        .expect("mount");
+    apg::check_pattern(&mut splitter_bad.root(), Pattern::WindowSplitter)
+        .expect_err("non-focusable separator must fail WindowSplitter");
+
+    // 6. Grid：单元格位于 row 内且支持方向键导航；行外孤立单元格或无方向键导航均失败。
+    let mut grid_ok = TestApp::new();
+    grid_ok
+        .mount_headless(|| {
+            let active = signal(0usize);
+            let tab0 = memo(move || active.get() == 0);
+            let tab1 = memo(move || active.get() == 1);
+            let c0 = element_ref();
+            let c1 = element_ref();
+            view! {
+                <view role="grid" aria:label="Matrix">
+                    <view role="row">
+                        <button
+                            ref={c0}
+                            role="gridcell"
+                            tab-index={tab0}
+                            on:keydown={move |ev| {
+                                if ev.key() == Key::ArrowRight {
+                                    active.set(1);
+                                    let _ = c1.focus();
+                                }
+                            }}
+                        >
+                            "A1"
+                        </button>
+                        <button
+                            ref={c1}
+                            role="gridcell"
+                            tab-index={tab1}
+                            on:keydown={move |ev| {
+                                if ev.key() == Key::ArrowLeft {
+                                    active.set(0);
+                                    let _ = c0.focus();
+                                }
+                            }}
+                        >
+                            "B1"
+                        </button>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut grid_ok.root(), Pattern::Grid).expect("grid ok");
+
+    let mut grid_orphan = TestApp::new();
+    grid_orphan
+        .mount_headless(|| {
+            view! {
+                <view role="grid" aria:label="Broken grid">
+                    <view role="row" />
+                    <button role="gridcell" tab-index={0}>"Orphan"</button>
+                </view>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut grid_orphan.root(), Pattern::Grid)
+        .expect_err("gridcell outside any row must fail Grid");
+
+    // 7. Tooltip：多目标 described-by（次要目标）+ overlay Escape 关闭；无关联或 Escape 不关均失败。
+    let mut tip_ok = TestApp::new();
+    tip_ok
+        .mount_headless(|| {
+            let open = signal(true);
+            let hint_ref = element_ref();
+            let tip_ref = element_ref();
+            view! {
+                <view>
+                    <text ref={hint_ref}>"Hint"</text>
+                    <button
+                        aria:label="Info"
+                        described-by={vec![hint_ref, tip_ref]}
+                        on:keydown={move |ev| {
+                            if ev.key() == Key::Escape {
+                                open.set(false);
+                            }
+                        }}
+                    >
+                        "Info"
+                    </button>
+                    <overlay open={open}>
+                        <view ref={tip_ref} role="tooltip">"Shortcut Ctrl+S"</view>
+                    </overlay>
+                </view>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut tip_ok.root(), Pattern::Tooltip)
+        .expect("tooltip referenced as second described-by target and closed by Escape must pass");
+
+    let mut tip_bad = TestApp::new();
+    tip_bad
+        .mount_headless(|| {
+            view! {
+                <view>
+                    <button aria:label="Unlinked">"Info"</button>
+                    <view role="tooltip">"Orphan tip"</view>
+                </view>
+            }
+        })
+        .expect("mount");
+    apg::check_pattern(&mut tip_bad.root(), Pattern::Tooltip)
+        .expect_err("unreferenced tooltip must fail");
+
+    // 8. Carousel & Toast 负例：无翻页控件 / 空文本实时区域失败。
+    let mut carousel_bad = TestApp::new();
+    carousel_bad
+        .mount_headless(
+            || view! { <view role="region" aria:label="Slides"><text>"One"</text></view> },
+        )
+        .expect("mount");
+    apg::check_pattern(&mut carousel_bad.root(), Pattern::Carousel)
+        .expect_err("carousel without navigation controls must fail");
+
+    let mut toast_bad = TestApp::new();
+    toast_bad
+        .mount_headless(|| view! { <view role="status" /> })
+        .expect("mount");
+    apg::check_pattern(&mut toast_bad.root(), Pattern::Toast)
+        .expect_err("empty status live region must fail Toast");
+
+    // 9. TestApp：验证 css_content_rect、on:scroll/on:scrollend 与剪贴板事件冒泡。
+    let content_box = Rc::new(Cell::new(None::<(f32, f32)>));
+    let scroll_log = Rc::new(std::cell::RefCell::new(Vec::<(&'static str, f32)>::new()));
+    let paste_seen = Rc::new(Cell::new(false));
+    let cb_out = Rc::clone(&content_box);
+    let sl_out = Rc::clone(&scroll_log);
+    let ps_out = Rc::clone(&paste_seen);
+    let mut host_app = TestApp::new();
+    host_app
+        .mount_headless(move || {
+            let scroller_ref = element_ref();
+            let text_val = signal(String::from("init"));
+            let cb_out = Rc::clone(&cb_out);
+            let sl_a = Rc::clone(&sl_out);
+            let sl_b = Rc::clone(&sl_out);
+            let ps_out = Rc::clone(&ps_out);
+            view! {
+                <view class="flex flex-col">
+                    <view
+                        ref={scroller_ref}
+                        aria:label="TestScroller"
+                        class="w-[100px] h-[60px] border-[2px] p-[8px] overflow-y-scroll flex flex-col"
+                        on:scroll={move |ev| sl_a.borrow_mut().push(("scroll", ev.scroll_y()))}
+                        on:scrollend={move |ev| sl_b.borrow_mut().push(("scrollend", ev.scroll_y()))}
+                    >
+                        <view class="h-[240px] shrink-0" />
+                    </view>
+                    <button
+                        aria:label="MeasureContent"
+                        on:click={move |_| {
+                            if let Ok(Some(geom)) = scroller_ref.geometry() {
+                                let cr = geom.content_rect;
+                                cb_out.set(Some((cr.width(), cr.height())));
+                            }
+                        }}
+                    >
+                        "MeasureContent"
+                    </button>
+                    <text-input
+                        aria:label="TestClip"
+                        value={text_val}
+                        on:input={move |next: String| text_val.set(next)}
+                        on:paste={move |ev| {
+                            ps_out.set(true);
+                            ev.set_text("PASTED_OK");
+                        }}
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+    host_app
+        .host_mut()
+        .clipboard_mut()
+        .set_text(Some("raw-clip"));
+    {
+        let mut root = host_app.root();
+        let scroller = root
+            .snapshot()
+            .expect("snap")
+            .find_label("TestScroller")
+            .expect("scroller")
+            .id();
+        let _ = root.scene().expect("initial scene");
+        root.click("MeasureContent").expect("measure");
+        let (cw, ch) = content_box.get().expect("content rect");
+        assert!(
+            (cw - 80.0).abs() < 1.0 && (ch - 40.0).abs() < 1.0,
+            "expected 80x40 CSS content box (100-20, 60-20), got {cw}x{ch}"
+        );
+        root.scroll_container_to(scroller, zenui_test::ScrollOffset::new(0, 45))
+            .expect("scroll");
+        assert_eq!(
+            scroll_log.borrow().as_slice(),
+            &[("scroll", 45.0), ("scrollend", 45.0)]
+        );
+        root.focus("TestClip").expect("focus");
+        root.select("TestClip", 0, 4).expect("select all");
+        root.paste().expect("paste");
+        assert!(paste_seen.get(), "TestWindow::paste must fire on:paste");
+        assert_eq!(
+            root.snapshot()
+                .expect("snap")
+                .find_label("TestClip")
+                .expect("clip")
+                .text_value(),
+            Some("PASTED_OK")
+        );
+    }
+}

@@ -682,6 +682,7 @@ impl Host {
                 && Some(wparam.0) == window.motion_timer
                 && let Some(timer) = window.motion_timer.take()
             {
+                // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
                     let _ = KillTimer(Some(window.hwnd()), timer);
                 }
@@ -1037,7 +1038,16 @@ impl Host {
                 continue;
             }
             let pressed = other.pressed.take().is_some();
-            let drag = other.scrollbar_drag.take().is_some();
+            let drag = if let Some(drag) = other.scrollbar_drag.take() {
+                if drag.scrolled
+                    && let Some(node) = drag.target
+                {
+                    queue_scroll_event(other, node, false, true);
+                }
+                true
+            } else {
+                false
+            };
             if pressed || drag {
                 other.paint_requested = true;
             }
@@ -1581,6 +1591,7 @@ impl WindowHost {
             release_capture: false,
             tracking_leave: false,
             keyboard_modality: false,
+            last_runtime_focus_visible: false,
             access_keys_visible: false,
             pending_high_surrogate: None,
             char_suppression: None,
@@ -1601,6 +1612,7 @@ impl WindowHost {
             hover_convergence: HoverConvergence::new(),
             preserve_press_on_next_rebuild: false,
             scrollbar_drag: None,
+            pending_scroll_events: Vec::new(),
             reveal_requested: false,
             reveal_node: None,
             defer_row_window_sync: false,

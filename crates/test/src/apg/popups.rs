@@ -580,7 +580,8 @@ fn check_active_option(
     Ok(())
 }
 
-/// 悬停提示（Tooltip）：打开的 `tooltip` 必须有可读文本且不得夺取焦点；若由触发器描述，校验关联并验证 Escape 关闭。
+/// 悬停提示（Tooltip）：打开的 `tooltip` 必须有可读文本且不得夺取焦点，须被某个触发器的
+/// `described-by` 关系引用；若位于打开的 `overlay` 内且触发器可聚焦，校验 `Escape` 关闭。
 pub(crate) fn tooltip(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
     let Some(tip_pos) =
         find_widget(ctx, root, &[Role::Tooltip]).filter(|&pos| ctx.tree().is_shown(pos))
@@ -592,6 +593,7 @@ pub(crate) fn tooltip(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
         return Ok(());
     };
     let tip = id_of(ctx, tip_pos);
+    let in_overlay = ctx.tree().is_in_overlay(tip_pos);
     if ctx
         .node(tip)
         .is_some_and(|node| node.name.trim().is_empty())
@@ -607,13 +609,36 @@ pub(crate) fn tooltip(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
             "holds keyboard focus; a tooltip must never steal focus (APG tooltip).",
         );
     }
-    let trigger =
-        (0..ctx.tree().len()).find(|&pos| ctx.tree().node(pos).relations.described_by == Some(tip));
+    let trigger = (0..ctx.tree().len()).find(|&pos| {
+        ctx.tree()
+            .node(pos)
+            .relations
+            .described_by_all
+            .contains(&tip)
+    });
     if trigger.is_none() {
         ctx.problem(
             Some(tip),
             "is not referenced by any trigger's described-by relation (APG tooltip).",
         );
+        return Ok(());
+    }
+    if in_overlay
+        && let Some(trigger_pos) = trigger
+        && ctx.tree().is_enabled(trigger_pos)
+        && ctx.tree().node(trigger_pos).focusable
+    {
+        let trigger_id = id_of(ctx, trigger_pos);
+        ctx.focus(trigger_id)?;
+        if ctx.index(tip).is_some_and(|pos| ctx.tree().is_shown(pos)) {
+            ctx.press(Key::Escape, Modifiers::default())?;
+            if ctx.index(tip).is_some_and(|pos| ctx.tree().is_shown(pos)) {
+                ctx.problem(
+                    Some(tip),
+                    "Escape should dismiss an open overlay tooltip (APG tooltip).",
+                );
+            }
+        }
     }
     Ok(())
 }

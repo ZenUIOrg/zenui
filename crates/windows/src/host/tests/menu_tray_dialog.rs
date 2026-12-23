@@ -1387,6 +1387,7 @@ fn entering_the_menu_loop_cancels_composition_and_pointer_transients() {
             target: None,
             axis: ScrollAxis::Vertical,
             grab: 2.0,
+            scrolled: false,
         });
         window.tracking_leave = true;
         // 安全：捕获属于这个测试窗口；松开或窗口销毁时清除。

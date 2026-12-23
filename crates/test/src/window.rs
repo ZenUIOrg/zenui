@@ -637,29 +637,49 @@ impl<'a> TestWindow<'a> {
         self.finish(report)
     }
 
-    /// 把聚焦文本输入的已提交选区写入内存剪贴板。
+    /// 把聚焦文本输入的已提交选区经 `on:copy` 写入内存剪贴板。
     ///
-    /// 折叠选区或没有焦点时是无操作。写失败原样返回，不修改编辑状态。
+    /// 密码输入、折叠选区或没有焦点时是无操作。写失败原样返回，不修改编辑状态。
     pub fn copy(&mut self) -> Result<(), TestError> {
-        let Some(text) = self.selected_text()? else {
+        let snapshot = self.snapshot()?;
+        let Some(node) = snapshot.focus() else {
             return Ok(());
         };
-        self.app.host_mut().clipboard_mut().write_text(&text)?;
+        if snapshot.node(node).is_none_or(|el| el.password()) {
+            return Ok(());
+        }
+        let (report, final_text) = self.app.runtime_mut().dispatch_clipboard_node(
+            node,
+            zenui::ClipboardAction::Copy,
+            None,
+        )?;
+        let allow_write =
+            report.is_ok() && !report.outcome().prevent_default() && !report.outcome().consumed();
+        if allow_write
+            && let Some(text) = final_text.as_deref()
+            && !text.is_empty()
+        {
+            self.app.host_mut().clipboard_mut().write_text(text)?;
+        }
+        self.app.settle_checked()?;
         Ok(())
     }
 
-    /// 剪切已提交选区：只有剪贴板写入成功后才删除选区。
+    /// 经 `on:cut` 剪切已提交选区：只有未阻止默认且剪贴板写入成功后才删除选区。
     pub fn cut(&mut self) -> Result<TurnReport, TestError> {
         self.app.note_input("cut");
-        let Some((node, text)) = self.selected_text_with_node()? else {
+        let snapshot = self.snapshot()?;
+        let Some(node) = snapshot.focus() else {
             return Ok(TurnReport::default());
         };
-        self.app.host_mut().clipboard_mut().write_text(&text)?;
-        let report = self.app.runtime_mut().backspace_node(node);
+        if snapshot.node(node).is_none_or(|el| el.password()) {
+            return Ok(TurnReport::default());
+        }
+        let report = self.app.cut_with_clipboard(node)?;
         self.finish(report)
     }
 
-    /// 粘贴内存剪贴板文本；单行输入丢弃控制字符，多行输入保留换行。
+    /// 经 `on:paste` 粘贴内存剪贴板文本；单行输入丢弃控制字符，多行输入保留换行。
     pub fn paste(&mut self) -> Result<TurnReport, TestError> {
         self.app.note_input("paste");
         let text = self
@@ -683,7 +703,11 @@ impl<'a> TestWindow<'a> {
         if filtered.is_empty() {
             return Ok(TurnReport::default());
         }
-        let report = self.app.runtime_mut().type_text_node(node, &filtered);
+        let report = self
+            .app
+            .runtime_mut()
+            .dispatch_clipboard_node(node, zenui::ClipboardAction::Paste, Some(&filtered))
+            .map(|(report, _)| report);
         self.finish(report)
     }
 
@@ -823,25 +847,6 @@ impl<'a> TestWindow<'a> {
         };
         let report = self.app.runtime_mut().dispatch_intent(intent);
         self.finish(report)
-    }
-
-    fn selected_text(&self) -> Result<Option<String>, TestError> {
-        Ok(self.selected_text_with_node()?.map(|(_, text)| text))
-    }
-
-    fn selected_text_with_node(&self) -> Result<Option<(NodeId, String)>, TestError> {
-        let snapshot = self.snapshot()?;
-        let Some(node) = snapshot.focus() else {
-            return Ok(None);
-        };
-        let Some(element) = snapshot.node(node) else {
-            return Ok(None);
-        };
-        // 密码模式的明文不进入剪贴板；复制与剪切因此都是无操作。
-        if element.password() {
-            return Ok(None);
-        }
-        Ok(element.selected_text().map(|text| (node, text)))
     }
 
     fn window_ctx(&self) -> Option<WindowCtx> {

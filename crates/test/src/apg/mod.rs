@@ -335,10 +335,18 @@ fn run_disclosure(
     let Some(position) = ctx.index(id) else {
         return Ok(Vec::new());
     };
-    let target = ctx.tree().node(position).relations.controls;
-    if let Some(target) = target
-        && let Some(target) = ctx.tree().index_of(target)
-        && !ctx.tree().is_shown(target)
+    if ctx
+        .tree()
+        .node(position)
+        .relations
+        .controls_all
+        .iter()
+        .copied()
+        .any(|target| {
+            ctx.tree()
+                .index_of(target)
+                .is_some_and(|target| !ctx.tree().is_shown(target))
+        })
     {
         // 折叠的弹层触发器：它的 `controls` 指向尚未显示的弹层。
         return Ok(Vec::new());

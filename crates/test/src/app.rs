@@ -794,9 +794,14 @@ impl TestApp {
                     }
                 }
                 Some(node) => {
-                    if state.container_offsets.get(&node).copied() != Some(offset) {
+                    let moved = state.container_offsets.get(&node).copied() != Some(offset);
+                    if moved {
                         state.container_offsets.insert(node, offset);
                         state.env_generation += 1;
+                    }
+                    let finished = state.smooth_scroll.target_offset(Some(node)).is_none();
+                    if moved || finished {
+                        queue_test_scroll_event(state, node, moved, finished);
                     }
                 }
             }
@@ -1047,11 +1052,13 @@ impl TestApp {
             .map(|el| {
                 let r = el.rect();
                 let rect = zenui::view::Rect::new(r.x, r.y, r.width, r.height);
+                let cr = el.css_content_rect();
+                let content_rect = zenui::view::Rect::new(cr.x, cr.y, cr.width, cr.height);
                 let geom = if let Some(sc) = scene.scroll_container(Some(el.id())) {
                     let pb = sc.padding_box();
                     zenui::ElementGeometry {
                         rect,
-                        content_rect: zenui::view::Rect::new(pb.x, pb.y, pb.width, pb.height),
+                        content_rect,
                         scroll_offset: (sc.offset().x() as f32, sc.offset().y() as f32),
                         scroll_size: (sc.content_width(), sc.content_height()),
                         client_size: (pb.width, pb.height),
@@ -1059,7 +1066,7 @@ impl TestApp {
                 } else {
                     zenui::ElementGeometry {
                         rect,
-                        content_rect: rect,
+                        content_rect,
                         scroll_offset: (0.0, 0.0),
                         scroll_size: (r.width, r.height),
                         client_size: (r.width, r.height),
@@ -1068,8 +1075,39 @@ impl TestApp {
                 (el.id(), geom)
             })
             .collect();
+        let pending_scrolls = std::mem::take(&mut state.pending_scroll_events);
+        let scroll_metrics: Vec<_> = pending_scrolls
+            .into_iter()
+            .filter_map(|(node, emit_scroll, emit_scrollend)| {
+                let sc = scene.scroll_container(Some(node))?;
+                let pb = sc.padding_box();
+                Some((
+                    node,
+                    emit_scroll,
+                    emit_scrollend,
+                    sc.offset().x() as f32,
+                    sc.offset().y() as f32,
+                    sc.content_width(),
+                    sc.content_height(),
+                    pb.width,
+                    pb.height,
+                ))
+            })
+            .collect();
         state.scene = Some(scene);
         let _ = self.runtime.sync_element_geometries(geometries);
+        for (node, emit_scroll, emit_scrollend, sx, sy, sw, sh, cw, ch) in scroll_metrics {
+            if emit_scroll {
+                let _ = self
+                    .runtime
+                    .dispatch_scroll_node(node, sx, sy, sw, sh, cw, ch, false);
+            }
+            if emit_scrollend {
+                let _ = self
+                    .runtime
+                    .dispatch_scroll_node(node, sx, sy, sw, sh, cw, ch, true);
+            }
+        }
         if !entered.is_empty() || !exited.is_empty() {
             self.runtime
                 .dispatch_overlay_motion(target, &entered, &exited)
@@ -1172,7 +1210,31 @@ impl TestApp {
         if state.container_offsets.get(&container).copied() != Some(offset) {
             state.container_offsets.insert(container, offset);
             state.env_generation += 1;
+            queue_test_scroll_event(state, container, true, true);
         }
+    }
+
+    /// 经 `on:cut` 执行剪切，仅在未阻止默认且内存剪贴板写入成功后删除选区。
+    pub(crate) fn cut_with_clipboard(
+        &mut self,
+        node: NodeId,
+    ) -> Result<Result<TurnReport, zenui::DispatchError>, zenui_host::ClipboardError> {
+        use zenui_host::ClipboardProvider;
+        let clipboard = self.host.clipboard_mut();
+        let mut write_err = None;
+        let dispatched = self
+            .runtime
+            .dispatch_clipboard_cut_with_writer(node, |text| match clipboard.write_text(text) {
+                Ok(()) => true,
+                Err(err) => {
+                    write_err = Some(err);
+                    false
+                }
+            });
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        Ok(dispatched.map(|(report, _)| report))
     }
 
     /// 取走指定树自上次读取以来记录的悬停布局振荡诊断。
@@ -1323,4 +1385,28 @@ fn refresh_interaction_paths(snapshot: &PresentationSnapshot, state: &mut TreeHo
     }
     let generation = state.interaction.generation().wrapping_add(1);
     state.interaction = InteractionPaths::new(hover, press, focus, generation);
+}
+
+/// 按节点合并排队一条元素滚动事件，待 `scene_for` 提交后派发给 runtime。
+fn queue_test_scroll_event(
+    state: &mut TreeHostState,
+    node: NodeId,
+    emit_scroll: bool,
+    emit_scrollend: bool,
+) {
+    if !emit_scroll && !emit_scrollend {
+        return;
+    }
+    if let Some(existing) = state
+        .pending_scroll_events
+        .iter_mut()
+        .find(|(existing_node, _, _)| *existing_node == node)
+    {
+        existing.1 |= emit_scroll;
+        existing.2 |= emit_scrollend;
+    } else {
+        state
+            .pending_scroll_events
+            .push((node, emit_scroll, emit_scrollend));
+    }
 }

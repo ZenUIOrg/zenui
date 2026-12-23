@@ -170,24 +170,32 @@ impl<'w, 'a> Context<'w, 'a> {
             }
             let node = self.tree.node(position);
             let id = node.id;
-            let relations = node.relations;
+            let relations = node.relations.clone();
             let collapsed = node.expanded == Some(false);
-            for (name, target) in [
-                ("labelled-by", relations.labelled_by),
-                ("described-by", relations.described_by),
-                ("controls", relations.controls),
-                ("active-descendant", relations.active_descendant),
-            ] {
-                let Some(target) = target else {
-                    continue;
-                };
+            let mut targets: Vec<(&'static str, NodeId)> = Vec::new();
+            for target in relations.labelled_by_all {
+                targets.push(("labelled-by", target));
+            }
+            for target in relations.described_by_all {
+                targets.push(("described-by", target));
+            }
+            for target in relations.controls_all {
+                targets.push(("controls", target));
+            }
+            if let Some(target) = relations.active_descendant {
+                targets.push(("active-descendant", target));
+            }
+            for (name, target) in targets {
                 if name == "controls" && collapsed {
                     continue;
                 }
-                let resolved = self
-                    .tree
-                    .index_of(target)
-                    .is_some_and(|target| self.tree.is_shown(target));
+                let resolved = self.tree.index_of(target).is_some_and(|target_pos| {
+                    self.tree.is_shown(target_pos)
+                        || (name == "described-by"
+                            && !self.tree.node(target_pos).open
+                            && self.tree.node(target_pos).role
+                                == Some(zenui::style::vocabulary::Role::Tooltip))
+                });
                 if !resolved {
                     self.problem(
                         Some(id),

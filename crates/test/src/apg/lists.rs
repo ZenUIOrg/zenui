@@ -276,9 +276,13 @@ fn check_panels(ctx: &mut Context<'_, '_>, tabs: &[usize]) -> Checked {
         let id = node.id;
         let panel = node
             .relations
-            .controls
-            .and_then(|target| ctx.tree().index_of(target))
-            .filter(|&panel| ctx.tree().is_shown(panel));
+            .controls_all
+            .iter()
+            .copied()
+            .find_map(|target| {
+                let panel = ctx.tree().index_of(target)?;
+                ctx.tree().is_shown(panel).then_some(panel)
+            });
         if node.selected == Some(true) && panel.is_none() {
             ctx.problem(
                 Some(id),
@@ -299,7 +303,7 @@ fn check_panels(ctx: &mut Context<'_, '_>, tabs: &[usize]) -> Checked {
             );
             continue;
         }
-        if panel_node.relations.labelled_by != Some(id) {
+        if !panel_node.relations.labelled_by_all.contains(&id) {
             ctx.problem(
                 Some(panel_node.id),
                 format!(
@@ -744,6 +748,17 @@ pub(crate) fn grid(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
         );
         return Ok(());
     }
+    for &cell in &cells {
+        let inside_row = rows
+            .iter()
+            .any(|&row| row != cell && ctx.tree().is_in_subtree(cell, row));
+        if !inside_row {
+            ctx.problem(
+                Some(id_of(ctx, cell)),
+                "is a grid cell outside any row; every cell must sit inside a row (APG grid).",
+            );
+        }
+    }
     let composite = Composite {
         container: grid,
         items: &|tree: &PatternTree, pos: usize| {
@@ -761,5 +776,36 @@ pub(crate) fn grid(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
         source: "grid",
     };
     check_tab_stop(ctx, &composite, true)?;
+    let enabled_cells = cells
+        .iter()
+        .filter(|&&cell| ctx.tree().is_enabled(cell) && ctx.tree().node(cell).focusable)
+        .count();
+    if enabled_cells < 2 {
+        return Ok(());
+    }
+    let Some(start) = enter(ctx, &composite)? else {
+        return Ok(());
+    };
+    let mut moved = false;
+    for (forward, back) in [
+        (Key::ArrowRight, Key::ArrowLeft),
+        (Key::ArrowDown, Key::ArrowUp),
+        (Key::ArrowLeft, Key::ArrowRight),
+        (Key::ArrowUp, Key::ArrowDown),
+    ] {
+        ctx.press(forward, Modifiers::default())?;
+        let after = current_item(ctx, &composite).map(|pos| id_of(ctx, pos));
+        if after.is_some_and(|next| next != start) {
+            moved = true;
+            ctx.press(back, Modifiers::default())?;
+            break;
+        }
+    }
+    if !moved {
+        ctx.problem(
+            Some(grid),
+            "arrow keys should move focus across cells inside the grid (APG grid).",
+        );
+    }
     Ok(())
 }

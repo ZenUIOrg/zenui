@@ -6,9 +6,8 @@
 //! 能力。一次指针/键盘/助记符/UIA 激活只经过这一条路径，组件不自己合成
 //! 第二套 click。
 //!
-//! 视觉变体与尺寸映射到封闭 class 字面量：字面量在首次使用时经
-//! `parse_class_literal` 校验一次，之后按 `&'static` 声明复用。组件不接受
-//! 用户传入的 class 字符串；颜色、间距、圆角与焦点环全部来自主题 token。
+//! 视觉变体与尺寸映射到编译期配方表：经 `ui_recipe!`（`recipe!` / Tailwind 4.3.5
+//! 级联引擎）校验与下沉，之后按 `&'static Sheet` 复用。组件颜色、间距、圆角与焦点环全部来自主题 token。
 
 use std::cell::RefCell;
 use std::fmt;

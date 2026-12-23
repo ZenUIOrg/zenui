@@ -393,6 +393,7 @@ impl Host {
             // 零尺寸（如最小化）没有可呈现的帧；撤销动画定时器并清空同步时钟，
             // 避免最小化期间空转或恢复后因陈旧时钟产生大幅跳帧。
             if let Some(timer) = window.motion_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
                     let _ = KillTimer(Some(window.hwnd()), timer);
                 }
@@ -1108,6 +1109,8 @@ impl Host {
             let updates = window.smooth_scroll.advance(motion_delta);
             apply_smooth_scroll_updates(window, updates);
         }
+        // 同步 UIA 或编程聚焦触发的 `focus_visible` 跃迁，确保场景环境与悬停收敛签名一致。
+        Self::sync_runtime_focus_visible(&self.runtime, window);
         let preserve_press = window.preserve_press_on_next_rebuild;
         let requested_scroll = window.scroll_offset;
         let mut saw_full_rebuild = false;

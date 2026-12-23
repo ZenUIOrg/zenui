@@ -308,7 +308,9 @@ impl MenubarModel {
             MenubarOrientation::Vertical => RovingAxis::Vertical,
         };
         if let Some(step) = step_for(key, axis, rtl) {
-            if let Some(next_index) = self.move_enabled(current_index, step) {
+            if let Some(next_index) = self.move_enabled(current_index, step)
+                && next_index != current_index
+            {
                 return self.move_to_index(next_index, self.open.is_some(), ChangeSource::Keyboard);
             }
             return Vec::new();
@@ -316,7 +318,7 @@ impl MenubarModel {
 
         // 打开当前触发器的菜单：Enter / Space / 垂直于菜单栏的方向键。
         let open_focus = match (self.config.orientation, key, rtl) {
-            (_, Key::Enter | Key::Character(' '), _) => Some(MenubarOpenFocus::First),
+            (_, Key::Enter | Key::Space, _) => Some(MenubarOpenFocus::First),
             (MenubarOrientation::Horizontal, Key::ArrowDown, _) => Some(MenubarOpenFocus::First),
             (MenubarOrientation::Horizontal, Key::ArrowUp, _) => Some(MenubarOpenFocus::Last),
             (MenubarOrientation::Vertical, Key::ArrowRight, false)
@@ -572,5 +574,30 @@ mod tests {
                 if id == "view" && details.reason() == ChangeReason::TriggerHover
         ));
         assert_eq!(bar.open_menu(), Some("view"));
+    }
+
+    #[test]
+    fn space_opens_menu_and_single_item_arrow_is_a_noop() {
+        let mut bar = MenubarModel::new(
+            MenubarConfig::default(),
+            vec![MenubarItem::new("only", "Only")],
+        );
+        let opened = bar.trigger_keydown("only", Key::Space, None, false, Duration::ZERO);
+        assert!(matches!(
+            opened.as_slice(),
+            [MenubarAction::OpenMenu { id, focus: MenubarOpenFocus::First, .. }] if id == "only"
+        ));
+        assert_eq!(bar.open_menu(), Some("only"));
+
+        // 仅有一个可启用触发器时，按方向键不得触发同项先关再开。
+        assert!(
+            bar.trigger_keydown("only", Key::ArrowRight, None, false, Duration::ZERO)
+                .is_empty()
+        );
+        assert!(
+            bar.trigger_keydown("only", Key::Home, None, false, Duration::ZERO)
+                .is_empty()
+        );
+        assert_eq!(bar.open_menu(), Some("only"));
     }
 }

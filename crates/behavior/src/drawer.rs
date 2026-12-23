@@ -388,10 +388,15 @@ impl DrawerModel {
             projected_extent <= lowest_extent * (1.0 - self.close_distance_ratio);
 
         if fast_dismiss || dragged_past_close {
-            let outcome = self.dismiss(ChangeReason::Swipe, source);
+            let mut outcome = self.dismiss(ChangeReason::Swipe, source);
             if outcome.dismiss_refused.is_some() && self.snap_index != 0 {
-                // 不可关闭但拖至最低点以下时至少回到最低停靠点并轻弹。
+                // 不可关闭但拖至最低点以下时回到最低停靠点，并同步汇报 `snap_change`。
                 self.snap_index = 0;
+                outcome.snap_change = Some(DrawerSnapChange {
+                    snap_index: 0,
+                    snap_point: self.snap_points[0],
+                    details: ChangeDetails::new(ChangeReason::Drag, source),
+                });
             }
             return outcome;
         }
@@ -519,5 +524,31 @@ mod tests {
             closed.open_change.as_ref().map(|c| c.details.reason()),
             Some(ChangeReason::Swipe)
         );
+    }
+
+    #[test]
+    fn refused_dismiss_from_higher_snap_emits_snap_change_to_zero() {
+        let mut model = DrawerModel::new(DrawerConfig {
+            side: DrawerSide::Bottom,
+            initial_open: true,
+            snap_points: vec![SnapPoint::Pixels(200.0), SnapPoint::Pixels(500.0)],
+            default_snap_index: 1,
+            dismissible: false,
+            close_velocity_px_per_s: 400.0,
+            ..Default::default()
+        });
+        assert_eq!(model.snap_index(), 1);
+        assert!(model.drag_start());
+        model.drag_move(0.0, 420.0, 100.0);
+        let refused = model.drag_end(&[200.0, 500.0], 200.0, ChangeSource::Touch);
+        assert!(refused.open_change.is_none());
+        assert!(refused.dismiss_refused.is_some());
+        assert!(refused.should_nudge);
+        let snap = refused
+            .snap_change
+            .expect("resetting snap_index from 1 to 0 must emit snap_change");
+        assert_eq!(snap.snap_index, 0);
+        assert_eq!(snap.details.reason(), ChangeReason::Drag);
+        assert_eq!(model.snap_index(), 0);
     }
 }

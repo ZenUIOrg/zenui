@@ -170,9 +170,21 @@ impl CarouselModel {
         self.disabled
     }
 
-    /// 更新禁用状态。
-    pub fn set_disabled(&mut self, disabled: bool) {
-        self.disabled = disabled;
+    /// 更新禁用状态；禁用期间暂停自动轮播计时并保留剩余时长，恢复启用后重新挂起。
+    pub fn set_disabled(&mut self, disabled: bool, now: Duration) {
+        if self.disabled == disabled {
+            return;
+        }
+        if disabled {
+            if let Some(started) = self.timer_started_at.take() {
+                let elapsed = now.saturating_sub(started);
+                self.remaining = self.remaining.saturating_sub(elapsed);
+            }
+            self.disabled = true;
+        } else {
+            self.disabled = false;
+            self.arm_timer(now);
+        }
     }
 
     /// 更新方向。
@@ -361,6 +373,9 @@ impl CarouselModel {
 
     /// 推进注入时钟：到期时按循环语义前进一页（原因 `Timeout`）。
     pub fn tick(&mut self, now: Duration) -> CarouselOutcome {
+        if self.disabled {
+            return CarouselOutcome::default();
+        }
         let Some(deadline) = self.next_deadline() else {
             return CarouselOutcome::default();
         };
@@ -388,6 +403,8 @@ impl CarouselModel {
     }
 
     /// 同步幻灯片数量；当前页越界时夹紧并报告 `ContentResize`。
+    ///
+    /// 若当前页未变化且倒计时已在运行，保持既有截止时刻，避免无变化同步不断向后推移到期时间。
     pub fn set_slide_count(&mut self, count: usize, now: Duration) -> CarouselOutcome {
         self.slide_count = count;
         let clamped = if count == 0 {
@@ -396,7 +413,11 @@ impl CarouselModel {
             self.slide.min(count - 1)
         };
         if clamped == self.slide {
-            self.arm_timer(now);
+            if self.slide_count <= 1 {
+                self.timer_started_at = None;
+            } else if self.timer_started_at.is_none() {
+                self.arm_timer(now);
+            }
             return CarouselOutcome::default();
         }
         self.slide = clamped;
@@ -416,7 +437,12 @@ impl CarouselModel {
     }
 
     fn arm_timer(&mut self, now: Duration) {
-        if self.playing && self.pauses == 0 && !self.interval.is_zero() && self.slide_count > 1 {
+        if !self.disabled
+            && self.playing
+            && self.pauses == 0
+            && !self.interval.is_zero()
+            && self.slide_count > 1
+        {
             self.timer_started_at = Some(now);
         } else {
             self.timer_started_at = None;
@@ -526,5 +552,40 @@ mod tests {
         );
         assert!(!model.playing());
         assert_eq!(model.next_deadline(), None);
+    }
+
+    #[test]
+    fn slide_count_noop_preserves_deadline_and_disabled_pauses_autoplay() {
+        let mut model = CarouselModel::new(
+            CarouselConfig {
+                slide_count: 3,
+                initial_playing: true,
+                interval: Duration::from_millis(1000),
+                ..Default::default()
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(model.next_deadline(), Some(Duration::from_millis(1000)));
+
+        // 无变化同步 slide_count 不得将到期时间重置推后。
+        let synced = model.set_slide_count(3, Duration::from_millis(600));
+        assert!(synced.slide_change.is_none());
+        assert_eq!(model.next_deadline(), Some(Duration::from_millis(1000)));
+
+        // 禁用后挂起倒计时并阻止 tick；重新启用后沿剩余 400ms 继续。
+        model.set_disabled(true, Duration::from_millis(600));
+        assert_eq!(model.next_deadline(), None);
+        assert!(
+            model
+                .tick(Duration::from_millis(5000))
+                .slide_change
+                .is_none()
+        );
+        assert_eq!(model.slide(), 0);
+
+        model.set_disabled(false, Duration::from_millis(2000));
+        assert_eq!(model.next_deadline(), Some(Duration::from_millis(2400)));
+        let ticked = model.tick(Duration::from_millis(2400));
+        assert_eq!(ticked.slide_change.as_ref().map(|c| c.slide), Some(1));
     }
 }

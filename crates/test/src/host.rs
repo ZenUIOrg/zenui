@@ -57,6 +57,8 @@ pub(crate) struct TreeHostState {
     pub(crate) container_offsets: BTreeMap<NodeId, ScrollOffset>,
     /// `scroll-behavior: smooth` 的确定性平滑滚动追踪器；随 `advance_motion` 推进。
     pub(crate) smooth_scroll: SmoothScrollTracker,
+    /// 本帧待在 `scene_for` 后派发给 runtime 的元素滚动事件 `(node, emit_scroll, emit_scrollend)`。
+    pub(crate) pending_scroll_events: Vec<(NodeId, bool, bool)>,
     /// 指针瞬态与交互路径（hover / press / focus），与真实窗口宿主保持同一契约。
     pub(crate) pointer: Option<Point>,
     pub(crate) hovered: Option<NodeId>,
@@ -95,6 +97,7 @@ impl TestHost {
             state.a11y = None;
             state.a11y_key = None;
             state.smooth_scroll.clear();
+            state.pending_scroll_events.clear();
             if let Some(cache) = state.scene_cache.as_mut() {
                 cache.clear_overlay_animations();
             }
@@ -186,6 +189,7 @@ impl TestHost {
             scroll: 0,
             container_offsets: BTreeMap::new(),
             smooth_scroll: SmoothScrollTracker::new(),
+            pending_scroll_events: Vec::new(),
             pointer: None,
             hovered: None,
             pressed: None,
@@ -212,6 +216,7 @@ impl TestHost {
             scroll: 0,
             container_offsets: BTreeMap::new(),
             smooth_scroll: SmoothScrollTracker::new(),
+            pending_scroll_events: Vec::new(),
             pointer: None,
             hovered: None,
             pressed: None,

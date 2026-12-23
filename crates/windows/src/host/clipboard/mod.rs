@@ -18,7 +18,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use zenui_runtime::prelude::*;
 
 use crate::host::input::ignore_expected_dispatch;
-use crate::host::{Host, HostError, WindowHost};
+use crate::host::{Host, HostError};
 
 const OPEN_ATTEMPTS: usize = 5;
 const OPEN_RETRY: Duration = Duration::from_millis(10);
@@ -145,9 +145,48 @@ impl Host {
         self.clipboard = Some(Box::new(provider));
     }
 
-    /// 把聚焦输入的已提交选区写入剪贴板；不派发 `on:input`。
-    pub(super) fn copy_selection(&mut self, snapshot: &PresentationSnapshot, focused: NodeId) {
-        let _ = self.write_selection(snapshot, focused);
+    /// 把聚焦输入的已提交选区经 `on:copy` 写入剪贴板；不派发 `on:input`。
+    ///
+    /// 密码模式明文不进入事件或剪贴板；`on:copy` 调用 `prevent_default` 或 `consume` 时跳过写入，
+    /// 调用 `set_text` 可覆写最终写入内容。返回 `(reveal, paint)` 标记。
+    pub(super) fn copy_selection_node(
+        &mut self,
+        window_key: &'static str,
+        snapshot: &PresentationSnapshot,
+        target: NodeId,
+    ) -> Result<(bool, bool), HostError> {
+        let Some(element) = snapshot.node(target) else {
+            return Ok((false, false));
+        };
+        if element.password() {
+            return Ok((false, false));
+        }
+        let dispatched = self
+            .runtime
+            .dispatch_clipboard_node(target, ClipboardAction::Copy, None);
+        let (report, final_text) = match dispatched {
+            Ok(pair) => pair,
+            Err(error) => {
+                ignore_expected_dispatch::<()>(Err(error))?;
+                return Ok((false, false));
+            }
+        };
+        let reveal = report.reveal().needs_reveal();
+        let paint = report.changed();
+        let allow_write =
+            report.is_ok() && !report.outcome().prevent_default() && !report.outcome().consumed();
+        self.surface_report(Some(window_key), &report);
+        if allow_write
+            && let Some(text) = final_text.as_deref()
+            && !text.is_empty()
+            && let Some(provider) = self.clipboard.as_mut()
+        {
+            // provider 属于嵌入方；panic 与失败一样按无操作处理。
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.write_text(text)
+            }));
+        }
+        Ok((reveal, paint))
     }
 
     /// 读取 provider 的文本；没有 provider、读取失败或 panic 都返回 `None`。
@@ -162,103 +201,88 @@ impl Host {
             .flatten()
     }
 
-    /// 写入聚焦输入的已提交选区；provider 确认成功时返回 `true`。
+    /// 经 `on:cut` 写入选区，仅在未阻止默认且 provider 确认写入成功后删除选区；写入失败不改模型。
     ///
-    /// 折叠 selection、没有 provider、provider 失败或 panic 都返回 `false`，
-    /// 且不派发 `on:input`。
-    pub(super) fn write_selection(
+    /// 密码模式明文不进入事件或剪贴板；删除只在 provider 确认后发生，因此剪贴板失败不会丢失文本。
+    /// 成功时恰好一次 `on:input`，caret 落在原选区的起点。
+    pub(super) fn cut_selection_node(
         &mut self,
+        window_key: &'static str,
         snapshot: &PresentationSnapshot,
-        focused: NodeId,
-    ) -> bool {
-        let Some(element) = snapshot.node(focused) else {
-            return false;
+        target: NodeId,
+    ) -> Result<(bool, bool), HostError> {
+        let Some(element) = snapshot.node(target) else {
+            return Ok((false, false));
         };
-        // 密码模式的明文不进入剪贴板；剪切因此也是无操作。
         if element.password() {
-            return false;
+            return Ok((false, false));
         }
-        let Some(selected) = element.selected_text() else {
-            return false;
+        let clipboard = &mut self.clipboard;
+        let dispatched = self
+            .runtime
+            .dispatch_clipboard_cut_with_writer(target, |text| {
+                let Some(provider) = clipboard.as_mut() else {
+                    return false;
+                };
+                matches!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        provider.write_text(text)
+                    })),
+                    Ok(Ok(()))
+                )
+            });
+        let (report, _) = match dispatched {
+            Ok(pair) => pair,
+            Err(error) => {
+                ignore_expected_dispatch::<()>(Err(error))?;
+                return Ok((false, false));
+            }
         };
-        let Some(provider) = self.clipboard.as_mut() else {
-            return false;
-        };
-        // provider 属于嵌入方；panic 与失败一样按无操作处理。
-        matches!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                provider.write_text(&selected)
-            })),
-            Ok(Ok(()))
-        )
+        let reveal = report.reveal().needs_reveal();
+        let paint = report.changed();
+        self.surface_report(Some(window_key), &report);
+        Ok((reveal, paint))
     }
 
-    /// 先写入选区，成功后再用 Backspace 语义删除它；写入失败不改模型。
+    /// 读取剪贴板文本，过滤单行输入不接受的控制字符后经 `on:paste` 插入目标输入。
     ///
-    /// 删除只在 provider 确认后发生，因此剪贴板失败不会丢失文本。成功时
-    /// 恰好一次 `on:input`，caret 落在原选区的起点。
-    pub(super) fn cut_selection(
+    /// 空文本、非文本、读取失败或 provider panic 都不改模型；`on:paste` 可阻止默认或经
+    /// `set_text` 改写粘贴内容，未阻止时在同一个 turn 内插入并触发一次 `on:input`。
+    pub(super) fn paste_text_node(
         &mut self,
-        window: &mut WindowHost,
+        window_key: &'static str,
         snapshot: &PresentationSnapshot,
-        focused: NodeId,
-    ) -> Result<(), HostError> {
-        if !self.write_selection(snapshot, focused) {
-            return Ok(());
-        }
-        let report = self.runtime.backspace_node(focused);
-        window.reveal_requested |= report
-            .as_ref()
-            .is_ok_and(|report| report.reveal().needs_reveal());
-        self.surface_turn_report(Some(window.ctx.key()), &report);
-        ignore_expected_dispatch(report)?;
-        window.paint_requested = true;
-        Ok(())
-    }
-
-    /// 读取剪贴板文本，过滤单行输入不接受的控制字符后插入聚焦输入。
-    ///
-    /// 空文本、非文本、读取失败或 provider panic 都不改模型；成功时只调用一次
-    /// `type_text_node`，因此恰好一次 `on:input`。
-    pub(super) fn paste_text(
-        &mut self,
-        window: &mut WindowHost,
-        focused: NodeId,
-    ) -> Result<(), HostError> {
-        let Some(provider) = self.clipboard.as_mut() else {
-            return Ok(());
-        };
-        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.read_text()))
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
-        let Some(text) = text else {
-            return Ok(());
+        target: NodeId,
+    ) -> Result<(bool, bool), HostError> {
+        let Some(text) = self.read_clipboard_text() else {
+            return Ok((false, false));
         };
         // 多行输入保留换行与制表符；单行输入继续丢弃控制字符。
-        let multiline = self
-            .runtime
-            .presentation_of(window.ctx)
-            .ok()
-            .and_then(|snapshot| snapshot.node(focused).map(|element| element.multiline()))
-            .unwrap_or(false);
+        let multiline = snapshot
+            .node(target)
+            .is_some_and(SnapshotElement::multiline);
         let filtered = if multiline {
             multiline_text(&text)
         } else {
             single_line_text(&text)
         };
         if filtered.is_empty() {
-            return Ok(());
+            return Ok((false, false));
         }
-        let report = self.runtime.type_text_node(focused, &filtered);
-        let reveal = report
-            .as_ref()
-            .is_ok_and(|report| report.reveal().needs_reveal());
-        self.surface_turn_report(Some(window.ctx.key()), &report);
-        ignore_expected_dispatch(report)?;
-        window.reveal_requested |= reveal;
-        window.paint_requested = true;
-        Ok(())
+        let dispatched =
+            self.runtime
+                .dispatch_clipboard_node(target, ClipboardAction::Paste, Some(&filtered));
+        let (report, _) = match dispatched {
+            Ok(pair) => pair,
+            Err(error) => {
+                ignore_expected_dispatch::<()>(Err(error))?;
+                return Ok((false, false));
+            }
+        };
+        let reveal = report.reveal().needs_reveal();
+        let paint = report.changed();
+        self.surface_report(Some(window_key), &report);
+        Ok((reveal, paint))
     }
 }
 

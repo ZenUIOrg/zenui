@@ -343,6 +343,7 @@ impl NavigationMenuModel {
         now: Duration,
     ) -> Option<NavigationMenuChange> {
         self.value.take()?;
+        self.hovering_content = false;
         self.closed_at = Some(now);
         self.motion.previous = None;
         self.motion.forward = None;
@@ -435,5 +436,35 @@ mod tests {
         assert_eq!(link.details.reason(), ChangeReason::LinkPress);
         nav.finish_exit();
         assert_eq!(nav.motion().active, None);
+    }
+
+    #[test]
+    fn closing_while_hovering_content_resets_hover_flag_for_next_open() {
+        let mut nav = sample_nav();
+        nav.trigger_hover_enter("docs", Duration::ZERO);
+        let opened = nav.tick(Duration::from_millis(200)).expect("open");
+        assert_eq!(opened.value.as_deref(), Some("docs"));
+
+        // 指针停在面板内期间通过点击链接关闭，必须清掉 hovering_content。
+        nav.content_hover_enter();
+        let closed = nav
+            .link_press(ChangeSource::Mouse, Duration::from_millis(250))
+            .expect("close on link press");
+        assert_eq!(closed.value, None);
+
+        // 再次打开后离开触发器必须正常排队关闭计时，而不是误以为仍在内容面板上。
+        let reopened = nav
+            .trigger_hover_enter("components", Duration::from_millis(300))
+            .expect("warm reopen");
+        assert_eq!(reopened.value.as_deref(), Some("components"));
+        assert!(
+            nav.trigger_hover_leave("components", Duration::from_millis(320))
+                .is_none()
+        );
+        assert_eq!(nav.next_deadline(), Some(Duration::from_millis(470)));
+        let closed_again = nav
+            .tick(Duration::from_millis(470))
+            .expect("close after delay");
+        assert_eq!(closed_again.value, None);
     }
 }

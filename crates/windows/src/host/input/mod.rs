@@ -409,9 +409,18 @@ impl Host {
         window.hover_convergence.unlock_if_point_differs(point);
         window.pointer = Some(point);
         window.pointer_buttons = sample.buttons;
-        if window.scrollbar_drag.take().is_some() {
+        if window.scrollbar_drag.is_some() {
             // 松开只结束拖动：不激活指针下的元素，也不改焦点。
-            window.release_capture = true;
+            if sample.kind == PointerEventKind::Up {
+                self.end_scrollbar_drag(window);
+            } else if let Some(drag) = window.scrollbar_drag.take() {
+                if drag.scrolled
+                    && let Some(node) = drag.target
+                {
+                    queue_scroll_event(window, node, false, true);
+                }
+                window.release_capture = true;
+            }
             window.hovered = window
                 .scene
                 .as_ref()
@@ -718,7 +727,16 @@ impl Host {
 
     /// 捕获丢失（例如系统抢走指针）：结束按压与 thumb 拖动，释放 runtime 捕获。
     pub(super) fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        let drag = window.scrollbar_drag.take().is_some();
+        let drag = if let Some(drag) = window.scrollbar_drag.take() {
+            if drag.scrolled
+                && let Some(node) = drag.target
+            {
+                queue_scroll_event(window, node, false, true);
+            }
+            true
+        } else {
+            false
+        };
         let pressed = window.pressed.take().is_some();
         window.pointer_buttons = PointerButtons::NONE;
         if pressed {
@@ -751,7 +769,16 @@ impl Host {
             window.paint_requested = true;
             bump_env_generation(window);
         }
-        let was_dragging = window.scrollbar_drag.take().is_some();
+        let was_dragging = if let Some(drag) = window.scrollbar_drag.take() {
+            if drag.scrolled
+                && let Some(node) = drag.target
+            {
+                queue_scroll_event(window, node, false, true);
+            }
+            true
+        } else {
+            false
+        };
         let was_pressed = window.pressed.take().is_some();
         if was_pressed || was_dragging {
             window.release_capture = true;
@@ -796,7 +823,13 @@ impl Host {
         }
         // 安全：GetKeyState 只查询本线程最近一条键盘消息的修饰键状态。
         let control = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
-        accelerator_is_shadowed(VIRTUAL_KEY(message.wParam.0 as u16), control, composing)
+        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        accelerator_is_shadowed(
+            VIRTUAL_KEY(message.wParam.0 as u16),
+            control,
+            shift,
+            composing,
+        )
     }
 
     /// 只在第一次进入客户区时请求一次 `WM_MOUSELEAVE`。
