@@ -989,12 +989,6 @@ pub(super) fn hash_committed_element_content(
     {
         hash_rendered_attr(hasher, "value", RenderedValue::Text(&editor.value));
     }
-    for style in state.element_class_styles(element) {
-        8u8.hash(hasher);
-        style.property().hash(hasher);
-        style.value().hash(hasher);
-        style.condition().hash(hasher);
-    }
     let style_set = state.element_style_set(element);
     if style_set != zenui_style::cascade::StyleSet::EMPTY {
         11u8.hash(hasher);
@@ -1004,17 +998,6 @@ pub(super) fn hash_committed_element_content(
     for decl in &dyn_inline {
         12u8.hash(hasher);
         decl.hash(hasher);
-    }
-    let Some(table) = table else {
-        return;
-    };
-    for style in state.element_inline_styles(element) {
-        let Some(value) = table.inline_style(style.binding) else {
-            continue;
-        };
-        9u8.hash(hasher);
-        style.property.hash(hasher);
-        value.hash(hasher);
     }
 }
 
@@ -1118,62 +1101,28 @@ pub(super) fn collect_focusable(state: &State, nodes: &[MountedNode], order: &mu
 /// 运行时侧仅基于元素自身静态样式集与默认环境做最佳努力归属；依赖祖先传播工具类或尺寸条件的
 /// 溢出由渲染层 `SceneRowBand` 在最终场景构建时权威重解析。
 pub(super) fn element_clips_vertically(state: &State, element: usize) -> bool {
-    let mut overflow_x = zenui_style::Overflow::Visible;
-    let mut overflow_y = zenui_style::Overflow::Visible;
-    let mut legacy_has_ox = false;
-    let mut legacy_has_oy = false;
-    for declaration in state.element_class_styles(element) {
-        if declaration.condition() != zenui_style::Condition::BASE {
-            continue;
-        }
-        let zenui_style::StyleValue::Overflow(value) = declaration.value() else {
-            continue;
-        };
-        match declaration.property() {
-            zenui_style::Property::OverflowX => {
-                overflow_x = value;
-                legacy_has_ox = true;
-            }
-            zenui_style::Property::OverflowY => {
-                overflow_y = value;
-                legacy_has_oy = true;
-            }
-            _ => {}
-        }
-    }
     let style_set = state.element_style_set(element);
     let dyn_inline = style_mount::snapshot_dynamic_inline_decls(state, element);
-    if style_set.has_compiled_cascade() || !dyn_inline.is_empty() {
-        let elem_attrs = snapshot_attrs(state, element);
-        let (cascade_ox, cascade_oy) = style_mount::element_style_set_overflow(
-            state.element_tag(element),
-            &elem_attrs.attrs,
-            &elem_attrs.semantics,
-            state.element_is_disabled(element),
-            style_set,
-            &dyn_inline,
-            (legacy_has_ox, legacy_has_oy),
-        );
-        let map_val = |v: zenui_style::cascade::OverflowVal| match v {
-            zenui_style::cascade::OverflowVal::Visible => zenui_style::Overflow::Visible,
-            zenui_style::cascade::OverflowVal::Hidden => zenui_style::Overflow::Hidden,
-            zenui_style::cascade::OverflowVal::Clip => zenui_style::Overflow::Clip,
-            zenui_style::cascade::OverflowVal::Scroll => zenui_style::Overflow::Scroll,
-            zenui_style::cascade::OverflowVal::Auto => zenui_style::Overflow::Auto,
-        };
-        if let Some(ox) = cascade_ox {
-            overflow_x = map_val(ox);
-        }
-        if let Some(oy) = cascade_oy {
-            overflow_y = map_val(oy);
-        }
+    if !style_set.has_compiled_cascade() && dyn_inline.is_empty() {
+        return false;
     }
-    !matches!(overflow_y, zenui_style::Overflow::Visible)
+    let elem_attrs = snapshot_attrs(state, element);
+    let (cascade_ox, cascade_oy) = style_mount::element_style_set_overflow(
+        state.element_tag(element),
+        &elem_attrs.attrs,
+        &elem_attrs.semantics,
+        state.element_is_disabled(element),
+        style_set,
+        &dyn_inline,
+    );
+    let overflow_x = cascade_ox.unwrap_or(zenui_style::cascade::OverflowVal::Visible);
+    let overflow_y = cascade_oy.unwrap_or(zenui_style::cascade::OverflowVal::Visible);
+    !matches!(overflow_y, zenui_style::cascade::OverflowVal::Visible)
         || matches!(
             overflow_x,
-            zenui_style::Overflow::Hidden
-                | zenui_style::Overflow::Scroll
-                | zenui_style::Overflow::Auto
+            zenui_style::cascade::OverflowVal::Hidden
+                | zenui_style::cascade::OverflowVal::Scroll
+                | zenui_style::cascade::OverflowVal::Auto
         )
 }
 
@@ -1199,22 +1148,6 @@ pub(super) fn snapshot_edit(local: &LocalState) -> Option<TextEditState> {
             .as_ref()
             .map(|composition| composition.base_range()),
     ))
-}
-
-/// 只复制已提交的声明；inline 槽的当前值在刷新时已经算好。
-/// 没有 inline 声明时与 arena 共享同一份 class 列表，不复制。
-pub(super) fn snapshot_styles(state: &State, element: usize) -> zenui_style::StyleList {
-    let inline_styles = state.element_inline_styles(element);
-    if inline_styles.is_empty() {
-        return state.element_class_styles_list(element);
-    }
-    let table = state.element_binding_table(element);
-    let mut styles = state.element_class_styles(element).to_vec();
-    styles.extend(inline_styles.iter().filter_map(|style| {
-        let value = table.and_then(|table| table.inline_style(style.binding))?;
-        Some(zenui_style::StyleDeclaration::inline(style.property, value))
-    }));
-    zenui_style::StyleList::from_vec(styles)
 }
 
 /// 快照元素载荷：数据属性与从同一份已提交值投影出的类型化语义。

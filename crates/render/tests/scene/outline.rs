@@ -7,7 +7,6 @@
 //! `color.ring` / `color.ring-border`，高对比度因此使用宿主高亮色。
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
 use zenui::style::theme::{HighContrastColors, Theme};
 use zenui::style::token::ColorToken;
 use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotElement, SnapshotSemantics};
@@ -21,25 +20,27 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    zenui::style::parse_class_literal(text).expect("registered class tokens")
+fn classes(text: &'static str) -> StyleSet {
+    crate::tw_fixture::style_set(text)
 }
 
 fn element(
     slot: u32,
     tag: &'static str,
-    styles: Vec<StyleDeclaration>,
+    styles: StyleSet,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        tag,
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        SnapshotSemantics::default(),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            tag,
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            children,
+        )
+        .with_style_set(styles),
+    )
 }
 
 fn make_snapshot(
@@ -83,15 +84,23 @@ fn outline_utilities_resolve_width_offset_radius_and_theme_colors() {
         vec![element(
             1,
             "view",
-            classes("outline outline-2 outline-ring outline-offset-2 outline-radius-lg rounded-md"),
+            classes("outline outline-2 outline-ring outline-offset-2 rounded-md"),
             Vec::new(),
         )],
     );
     let light = build(&snapshot, &SceneEnv::default());
     let style = light.node(node(1)).expect("element").resolved_style();
     assert_eq!(style.outline_width(), 2.0, "outline-2 wins over outline");
-    assert_eq!(style.outline_offset(), 8.0, "outline-offset-2 is two steps");
-    assert_eq!(style.outline_radius(), Some(10.0), "outline-radius-lg");
+    assert_eq!(
+        style.outline_offset(),
+        2.0,
+        "outline-offset-2 is 2px in Tailwind 4"
+    );
+    assert_eq!(
+        style.outline_radius(),
+        None,
+        "outline follows element border-radius"
+    );
     assert!(!style.is_outline_radius_full());
     assert_eq!(
         style.outline_color(),
@@ -130,7 +139,7 @@ fn outline_utilities_resolve_width_offset_radius_and_theme_colors() {
 }
 
 #[test]
-fn an_outline_without_a_declared_color_uses_the_theme_ring() {
+fn an_outline_without_a_declared_color_uses_current_color() {
     let snapshot = make_snapshot(
         1,
         None,
@@ -144,7 +153,13 @@ fn an_outline_without_a_declared_color_uses_the_theme_ring() {
     let scene = build(&snapshot, &SceneEnv::default());
     let style = scene.node(node(1)).expect("element").resolved_style();
     assert_eq!(style.outline_width(), 1.0);
-    assert_eq!(style.outline_color(), None, "the paint falls back to ring");
+    assert_eq!(
+        style.outline_color(),
+        Some(Color::Literal(
+            Theme::light().color(ColorToken::Foreground).expect("fg")
+        )),
+        "CSS initial outline-color is currentColor"
+    );
     assert_eq!(
         scene.palette().ring,
         Theme::light().color(ColorToken::Ring).expect("ring")
@@ -157,7 +172,9 @@ fn an_outline_without_a_declared_color_uses_the_theme_ring() {
 
 #[test]
 fn a_focus_visible_ring_appears_only_under_keyboard_modality() {
-    let snapshot = focused_button_snapshot("focus-visible:ring focus-visible:outline-offset-2");
+    let snapshot = focused_button_snapshot(
+        "focus-visible:outline-1 focus-visible:outline-ring focus-visible:outline-offset-2",
+    );
     let button = scene_button(&snapshot);
 
     let pointer = build(&snapshot, &SceneEnv::default().with_focus_visible(false));
@@ -171,8 +188,12 @@ fn a_focus_visible_ring_appears_only_under_keyboard_modality() {
 
     let keyboard = build(&snapshot, &SceneEnv::default().with_focus_visible(true));
     let keyboard_style = keyboard.node(button).expect("button").resolved_style();
-    assert_eq!(keyboard_style.outline_width(), 1.0, "ring is one point");
-    assert_eq!(keyboard_style.outline_offset(), 8.0);
+    assert_eq!(
+        keyboard_style.outline_width(),
+        1.0,
+        "outline-1 is one point"
+    );
+    assert_eq!(keyboard_style.outline_offset(), 2.0);
     assert_eq!(
         keyboard_style.outline_color(),
         Some(Color::Literal(
@@ -195,7 +216,9 @@ fn a_focus_visible_ring_appears_only_under_keyboard_modality() {
 
 #[test]
 fn a_focus_ring_does_not_change_layout_hit_testing_or_uia_bounds() {
-    let snapshot = focused_button_snapshot("focus-visible:ring focus-visible:outline-offset-2");
+    let snapshot = focused_button_snapshot(
+        "focus-visible:outline-1 focus-visible:outline-ring focus-visible:outline-offset-2",
+    );
     let button = scene_button(&snapshot);
     let without = build(&snapshot, &SceneEnv::default());
     let with = build(&snapshot, &SceneEnv::default().with_focus_visible(true));
@@ -206,7 +229,7 @@ fn a_focus_ring_does_not_change_layout_hit_testing_or_uia_bounds() {
         "the ring occupies no layout space and moves nothing"
     );
 
-    let ring_point = Point::new(plain_rect.x - 8.5, plain_rect.y + plain_rect.height / 2.0);
+    let ring_point = Point::new(plain_rect.x - 2.5, plain_rect.y + plain_rect.height / 2.0);
     assert!(
         !plain_rect.contains(ring_point),
         "the probe lies outside the committed border box"
@@ -239,7 +262,7 @@ fn nested_rounded_elements_keep_their_own_outline_radius() {
     let inner = element(
         3,
         "view",
-        classes("rounded-md outline outline-accent"),
+        classes("rounded-md outline outline-primary"),
         Vec::new(),
     );
     let outer = element(

@@ -27,7 +27,7 @@ use super::paint_visuals::PaintVisuals;
 use super::retained::RetainedLayout;
 use super::scroll::{DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset};
 use super::stacking::SceneLayer;
-use super::style::{LegacyWinners, ResolvedStyle};
+use super::style::ResolvedStyle;
 
 /// `scroll-snap-type: proximity` 的确定性吸附距离阈值上限（逻辑像素）。
 const PROXIMITY_THRESHOLD_MAX_PX: f32 = 120.0;
@@ -102,61 +102,57 @@ impl ScrollStyle {
     }
 
     /// 从级联输出提取滚动扩展字段并与已有值叠加（支持过渡/关键帧局部覆写）。
-    pub(crate) fn overlay_from_cascade(
-        out: &ResolveOutput,
-        legacy_winners: LegacyWinners,
-        base: Option<Self>,
-    ) -> Option<Self> {
+    pub(crate) fn overlay_from_cascade(out: &ResolveOutput, base: Option<Self>) -> Option<Self> {
         use StandardProperty as P;
         let mut s = base.unwrap_or_default();
         let p = &out.style.props;
         let l = &out.style.layout;
-        if should_apply(out, P::ScrollMarginTop, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollMarginTop) {
             s.scroll_margin.top = p.scroll_margin.top;
         }
-        if should_apply(out, P::ScrollMarginRight, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollMarginRight) {
             s.scroll_margin.right = p.scroll_margin.right;
         }
-        if should_apply(out, P::ScrollMarginBottom, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollMarginBottom) {
             s.scroll_margin.bottom = p.scroll_margin.bottom;
         }
-        if should_apply(out, P::ScrollMarginLeft, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollMarginLeft) {
             s.scroll_margin.left = p.scroll_margin.left;
         }
-        if should_apply(out, P::ScrollPaddingTop, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollPaddingTop) {
             s.scroll_padding.top = p.scroll_padding.top;
         }
-        if should_apply(out, P::ScrollPaddingRight, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollPaddingRight) {
             s.scroll_padding.right = p.scroll_padding.right;
         }
-        if should_apply(out, P::ScrollPaddingBottom, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollPaddingBottom) {
             s.scroll_padding.bottom = p.scroll_padding.bottom;
         }
-        if should_apply(out, P::ScrollPaddingLeft, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollPaddingLeft) {
             s.scroll_padding.left = p.scroll_padding.left;
         }
-        if should_apply(out, P::ScrollSnapType, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollSnapType) {
             s.scroll_snap_type = p.scroll_snap_type;
         }
-        if should_apply(out, P::ScrollSnapAlign, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollSnapAlign) {
             s.scroll_snap_align = p.scroll_snap_align;
         }
-        if should_apply(out, P::ScrollSnapStop, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollSnapStop) {
             s.scroll_snap_stop = p.scroll_snap_stop;
         }
-        if should_apply(out, P::ScrollbarGutter, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollbarGutter) {
             s.scrollbar_gutter = p.scrollbar_gutter;
         }
-        if should_apply(out, P::ScrollbarColor, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollbarColor) {
             s.scrollbar_color = p.scrollbar_color.map(|(t, k)| (t.0, k.0));
         }
-        if should_apply(out, P::OverscrollBehaviorX, legacy_winners, &[]) {
+        if should_apply(out, P::OverscrollBehaviorX) {
             s.overscroll_x = l.overscroll_x;
         }
-        if should_apply(out, P::OverscrollBehaviorY, legacy_winners, &[]) {
+        if should_apply(out, P::OverscrollBehaviorY) {
             s.overscroll_y = l.overscroll_y;
         }
-        if should_apply(out, P::ScrollBehavior, legacy_winners, &[]) {
+        if should_apply(out, P::ScrollBehavior) {
             s.scroll_behavior = p.scroll_behavior;
         }
         (!s.is_default()).then_some(s)

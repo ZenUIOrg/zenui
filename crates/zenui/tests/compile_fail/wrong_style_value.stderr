@@ -1,24 +1,24 @@
-error[E0277]: the trait bound `zenui::view::Read<zenui::prelude::Length>: From<zenui::prelude::Color>` is not satisfied
+error[E0277]: the trait bound `i32: IntoCssValue` is not satisfied
  --> tests/compile_fail/wrong_style_value.rs:5:64
   |
-5 |     let _: MountResult<MountPlan> = view! { <view style:width={color}>"Add"</view> };
+5 |     let _: MountResult<MountPlan> = view! { <view style:width={count}>"Add"</view> };
   |                                     ---------------------------^^^^^----------------
   |                                     |                          |
-  |                                     |                          the trait `From<zenui::prelude::Color>` is not implemented for `zenui::view::Read<zenui::prelude::Length>`
+  |                                     |                          the trait `IntoCssValue` is not implemented for `i32`
   |                                     required by a bound introduced by this call
   |
-  = help: the following other types implement trait `From<T>`:
-            `zenui::view::Read<RowSet>` implements `From<RowSet>`
-            `zenui::view::Read<String>` implements `From<&str>`
-            `zenui::view::Read<String>` implements `From<zenui::Once<&str>>`
-            `zenui::view::Read<T>` implements `From<Signal<T>>`
-            `zenui::view::Read<T>` implements `From<zenui::Field<T>>`
-            `zenui::view::Read<T>` implements `From<zenui::Memo<T>>`
-            `zenui::view::Read<T>` implements `From<zenui::Once<T>>`
-            `zenui::view::Read<zenui::prelude::Role>` implements `From<zenui::prelude::Role>`
-  = note: required for `zenui::prelude::Color` to implement `Into<zenui::view::Read<zenui::prelude::Length>>`
-note: required by a bound in `style_width`
+  = help: the following other types implement trait `IntoCssValue`:
+            &'static str
+            CssStyleValue
+            Signal<String>
+            Signal<zenui::prelude::Color>
+            Signal<zenui::prelude::Length>
+            Signal<zenui::prelude::Opacity>
+            String
+            zenui::Field<String>
+          and $N others
+note: required by a bound in `PlanNode::with_css_style`
  --> $WORKSPACE/crates/view/src/plan.rs
   |
-  | pub fn style_width(value: impl Into<Read<Length>>) -> InlineStyle {
-  |                                ^^^^^^^^^^^^^^^^^^ required by this bound in `style_width`
+  |     pub fn with_css_style(self, property: &'static str, value: impl IntoCssValue) -> Self {
+  |                                                                     ^^^^^^^^^^^^ required by this bound in `PlanNode::with_css_style`

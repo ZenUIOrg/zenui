@@ -12,17 +12,14 @@ use std::rc::Rc;
 use zenui::Modifiers;
 use zenui::prelude::*;
 use zenui::presentation::{SnapshotAttr, SnapshotState};
-use zenui::style::vocabulary::{DataKey, Role};
+use zenui::style::vocabulary::Role;
 use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{
     Checkbox, ListEntry, ListOption, ListSelection, Listbox, ListboxOptions, TabEntry, Tabs,
     TabsOptions, TabsSelection, ToggleControlConfig,
 };
 use zenui::view::Key;
-use zenui::view::{
-    ClassList, PartContext, PartRenderer, data_attr, on_focus, on_keydown, semantic_role,
-    styled_element,
-};
+use zenui::view::{PartContext, PartRenderer, attr, element, on_focus, on_keydown, semantic_role};
 use zenui_test::apg::{self, Pattern, PatternError};
 use zenui_test::{LiveRegion, TestApp, TestError};
 
@@ -153,7 +150,7 @@ fn an_open_popup_menu_without_focus_inside_fails_the_menu_pattern() {
 #[component]
 fn NamelessCheckbox(render: PartRenderer) -> MountResult<MountPlan> {
     let part = PartContext::new()
-        .attr(data_attr(DataKey::Slot, "nameless-checkbox"))
+        .attr(attr("data-slot", "nameless-checkbox"))
         .attr(semantic_role(Role::Checkbox));
     render.render(part)
 }
@@ -164,14 +161,12 @@ fn a_part_is_mounted_without_a_framework_and_reported_by_its_slot() {
     app.mount_part(
         |render| NamelessCheckbox::builder().render(render).mount(),
         |part: PartContext| {
-            let node = styled_element(
+            let node = element(
                 "view",
                 vec![
                     on_focus(|_: &mut FocusEvent| {}),
                     on_keydown(|_: &mut KeyEvent| {}),
                 ],
-                ClassList::from_vec(Vec::new()),
-                Vec::new(),
                 Vec::new(),
             );
             Ok(MountPlan::new(vec![part.apply_to(node)?]))

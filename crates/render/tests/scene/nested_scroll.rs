@@ -6,8 +6,6 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::parse_class_literal;
 use zenui_presentation::{
     Appearance, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotText, SnapshotValue,
 };
@@ -16,6 +14,8 @@ use zenui_render::{
     DecorationKind, Direction, IconPoint, InteractionPaths, PaintCache, Point, Rect, Scene,
     SceneCache, SceneEnv, ScrollAxis, ScrollOffset, Viewport,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(600.0, 400.0, 1.0).expect("viewport")
@@ -29,65 +29,78 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+fn width(value: f32) -> String {
+    format!("width: {value}px")
 }
 
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+fn height(value: f32) -> String {
+    format!("height: {value}px")
 }
 
-fn height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
+fn left_px(value: i32) -> String {
+    format!("left: {value}px")
 }
 
-fn points(property: Property, value: i32) -> StyleDeclaration {
-    StyleDeclaration::inline(property, StyleValue::Points(value))
+fn top_px(value: i32) -> String {
+    format!("top: {value}px")
 }
 
-/// 一个 `view` 元素；class 声明在前，inline 声明在后。
+fn padding_top_px(value: i32) -> String {
+    format!("padding-top: {value}px")
+}
+
+/// 一个 `view` 元素；Tailwind class 进 `StyleSet`，inline CSS 进 `inline_decls`。
 fn element(
     slot: u32,
     label: &'static str,
-    class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    class: &str,
+    inline_styles: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        semantics(label),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "view",
+            Vec::new(),
+            None,
+            semantics(label),
+            children,
+        )
+        .with_style_set(tw_fixture::style_set(class))
+        .with_inline_decls(tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 /// 顶层容器：占满视口并提供元素的父级，避免顶层 grow 影响被测盒子。
 fn page(children: Vec<SnapshotNode>) -> SnapshotNode {
-    element(1, "page", "flex-col", Vec::new(), children)
+    element(1, "page", "flex flex-col", Vec::new(), children)
 }
 
-/// 一个定位的滚动盒子；`relative` 使它成为绝对定位子节点的包含块。
+/// 一个定位的滚动盒子；`absolute left-0 top-0` 使它成为绝对定位子节点的包含块。
 fn scroll_box(
     slot: u32,
-    class: &'static str,
+    class: &str,
     width_value: f32,
     height_value: f32,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut inline = classes(class);
-    inline.extend([width(width_value), height(height_value)]);
-    element(
-        slot,
-        "scroll box",
-        "absolute left-0 top-0",
-        inline,
-        children,
-    )
+    scroll_box_css(slot, class, "", width_value, height_value, children)
+}
+
+fn scroll_box_css(
+    slot: u32,
+    class: &str,
+    extra_css: &str,
+    width_value: f32,
+    height_value: f32,
+    children: Vec<SnapshotNode>,
+) -> SnapshotNode {
+    let classes = format!("absolute left-0 top-0 {class}");
+    let mut inline = vec![width(width_value), height(height_value)];
+    if !extra_css.is_empty() {
+        inline.push(extra_css.to_owned());
+    }
+    element(slot, "scroll box", &classes, inline, children)
 }
 
 /// 盒子的绝对定位子节点，左上角固定，便于对溢出几何做确定性断言。
@@ -97,8 +110,8 @@ fn abs_child(slot: u32, left: i32, top: i32, width_value: f32, height_value: f32
         "content",
         "absolute",
         vec![
-            points(Property::InsetLeft, left),
-            points(Property::InsetTop, top),
+            left_px(left),
+            top_px(top),
             width(width_value),
             height(height_value),
         ],
@@ -305,12 +318,7 @@ fn nested_containers_chain_clips_and_reveal_offsets() {
                     41,
                     "inner",
                     "absolute overflow-y-auto",
-                    vec![
-                        points(Property::InsetLeft, 20),
-                        points(Property::InsetTop, 20),
-                        width(100.0),
-                        height(100.0),
-                    ],
+                    vec![left_px(20), top_px(20), width(100.0), height(100.0)],
                     vec![abs_child(43, 0, 0, 100.0, 300.0)],
                 ),
             ],
@@ -385,12 +393,7 @@ fn overlay_containers_stop_the_wheel_chain_before_the_page() {
                 51,
                 "overlay",
                 "absolute overflow-y-auto",
-                vec![
-                    points(Property::InsetLeft, 20),
-                    points(Property::InsetTop, 20),
-                    width(100.0),
-                    height(100.0),
-                ],
+                vec![left_px(20), top_px(20), width(100.0), height(100.0)],
                 vec![abs_child(52, 0, 0, 100.0, 300.0)],
             )],
         )])],
@@ -423,17 +426,16 @@ fn an_intrinsic_overlay_places_its_own_scroll_container_after_measurement() {
         SnapshotAttr::new("anchor-x", SnapshotValue::Text(String::from("100"))),
         SnapshotAttr::new("anchor-y", SnapshotValue::Text(String::from("50"))),
     ];
-    let mut styles = classes("overflow-y-auto");
-    styles.extend([width(100.0), height(400.0)]);
     let snapshot = scene_snapshot(
         1,
         vec![page(vec![
             element(2, "behind", "", vec![width(50.0), height(50.0)], Vec::new()),
-            SnapshotNode::Element(SnapshotElement::new(
+            SnapshotNode::Element(tw_fixture::element(
                 overlay,
                 "overlay",
+                "overflow-y-auto",
+                "width: 100px; height: 400px",
                 attrs,
-                StyleList::from_vec(styles),
                 None,
                 semantics("overlay"),
                 vec![abs_child(71, 0, 0, 100.0, 400.0)],
@@ -503,13 +505,6 @@ fn an_intrinsic_overlay_places_its_own_scroll_container_after_measurement() {
 fn an_icon_inside_a_container_shares_the_scrolled_scene_geometry() {
     let container = node(80);
     let icon = node(81);
-    let mut styles = classes("absolute");
-    styles.extend([
-        points(Property::InsetLeft, 0),
-        points(Property::InsetTop, 10),
-        width(16.0),
-        height(16.0),
-    ]);
     let snapshot = scene_snapshot(
         1,
         vec![page(vec![scroll_box(
@@ -518,14 +513,15 @@ fn an_icon_inside_a_container_shares_the_scrolled_scene_geometry() {
             100.0,
             100.0,
             vec![
-                SnapshotNode::Element(SnapshotElement::new(
+                SnapshotNode::Element(tw_fixture::element(
                     icon,
                     "icon",
+                    "absolute",
+                    "left: 0px; top: 10px; width: 16px; height: 16px",
                     vec![SnapshotAttr::new(
                         "name",
                         SnapshotValue::Text(String::from("check")),
                     )],
-                    StyleList::from_vec(styles),
                     None,
                     semantics("check icon"),
                     Vec::new(),
@@ -592,9 +588,10 @@ fn auto_and_scroll_bars_and_scrollbar_none() {
 
     let none = scene_snapshot(
         1,
-        vec![page(vec![scroll_box(
+        vec![page(vec![scroll_box_css(
             64,
-            "overflow-y-auto scrollbar-none",
+            "overflow-y-auto",
+            "scrollbar-width: none",
             300.0,
             200.0,
             vec![abs_child(65, 0, 0, 100.0, 600.0)],
@@ -689,9 +686,10 @@ fn container_scroll_damage_is_bounded_and_reuses_records() {
     let container = node(80);
     let snapshot = scene_snapshot(
         1,
-        vec![page(vec![scroll_box(
+        vec![page(vec![scroll_box_css(
             80,
-            "overflow-y-auto scrollbar-none",
+            "overflow-y-auto",
+            "scrollbar-width: none",
             300.0,
             200.0,
             vec![abs_child(81, 0, 0, 100.0, 600.0)],
@@ -785,24 +783,23 @@ fn text_input(
     value: &str,
     caret: usize,
     selection: Option<(usize, usize)>,
-    styles: Vec<StyleDeclaration>,
+    styles: Vec<String>,
 ) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "text-input",
-        vec![SnapshotAttr::new(
-            "value",
-            SnapshotValue::Text(value.to_owned()),
-        )],
-        {
-            let mut all = classes("absolute");
-            all.extend(styles);
-            StyleList::from_vec(all)
-        },
-        Some(TextEditState::new(caret, caret, selection, None, None)),
-        semantics(label),
-        Vec::new(),
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "text-input",
+            vec![SnapshotAttr::new(
+                "value",
+                SnapshotValue::Text(value.to_owned()),
+            )],
+            Some(TextEditState::new(caret, caret, selection, None, None)),
+            semantics(label),
+            Vec::new(),
+        )
+        .with_style_set(tw_fixture::style_set("absolute"))
+        .with_inline_decls(tw_fixture::join_css(&styles)),
+    )
 }
 
 fn focused_snapshot(
@@ -843,11 +840,11 @@ fn reveal_prefers_the_caret_over_the_element_box() {
                 2,
                 None,
                 vec![
-                    points(Property::InsetLeft, 0),
-                    points(Property::InsetTop, 0),
+                    left_px(0),
+                    top_px(0),
                     width(200.0),
                     height(200.0),
-                    points(Property::PaddingTop, 150),
+                    padding_top_px(150),
                 ],
             )],
         )])],
@@ -899,11 +896,11 @@ fn caret_reveal_follows_text_scaling() {
                 2,
                 None,
                 vec![
-                    points(Property::InsetLeft, 0),
-                    points(Property::InsetTop, 0),
+                    left_px(0),
+                    top_px(0),
                     width(200.0),
                     height(200.0),
-                    points(Property::PaddingTop, 150),
+                    padding_top_px(150),
                 ],
             )],
         )])],
@@ -942,11 +939,11 @@ fn reveal_prefers_the_selection_union_when_no_caret_exists() {
                 2,
                 Some((0, 2)),
                 vec![
-                    points(Property::InsetLeft, 0),
-                    points(Property::InsetTop, 0),
+                    left_px(0),
+                    top_px(0),
                     width(200.0),
                     height(200.0),
-                    points(Property::PaddingTop, 150),
+                    padding_top_px(150),
                 ],
             )],
         )])],
@@ -1002,11 +999,11 @@ fn reveal_prefers_the_selection_union_when_no_caret_exists() {
                 2,
                 Some((0, 2)),
                 vec![
-                    points(Property::InsetLeft, 0),
-                    points(Property::InsetTop, 0),
+                    left_px(0),
+                    top_px(0),
                     width(200.0),
                     height(200.0),
-                    points(Property::PaddingTop, 150),
+                    padding_top_px(150),
                 ],
             )],
         )])],
@@ -1034,24 +1031,14 @@ fn reveal_stops_at_a_boundary_and_ignores_targets_outside_it() {
                 120,
                 "outer",
                 "absolute overflow-y-auto",
-                vec![
-                    points(Property::InsetLeft, 0),
-                    points(Property::InsetTop, 500),
-                    width(300.0),
-                    height(200.0),
-                ],
+                vec![left_px(0), top_px(500), width(300.0), height(200.0)],
                 vec![
                     abs_child(122, 0, 0, 50.0, 400.0),
                     element(
                         121,
                         "inner",
                         "absolute overflow-y-auto",
-                        vec![
-                            points(Property::InsetLeft, 20),
-                            points(Property::InsetTop, 20),
-                            width(100.0),
-                            height(100.0),
-                        ],
+                        vec![left_px(20), top_px(20), width(100.0), height(100.0)],
                         vec![abs_child(123, 0, 0, 100.0, 300.0)],
                     ),
                 ],
@@ -1145,12 +1132,7 @@ fn reveal_does_not_cross_an_overlay_layer_boundary() {
                 160,
                 "overlay",
                 "absolute overflow-y-auto",
-                vec![
-                    points(Property::InsetLeft, 0),
-                    points(Property::InsetTop, 300),
-                    width(100.0),
-                    height(100.0),
-                ],
+                vec![left_px(0), top_px(300), width(100.0), height(100.0)],
                 vec![abs_child(161, 0, 0, 100.0, 400.0)],
             ),
         ])],

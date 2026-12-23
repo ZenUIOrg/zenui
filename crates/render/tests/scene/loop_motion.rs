@@ -4,16 +4,15 @@
 #![allow(unused_braces)]
 
 use std::time::Duration;
-use zenui::style::StyleList;
 
 use zenui::prelude::*;
-use zenui_presentation::{
-    NodeRef, PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotSemantics,
-};
+use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotNode, SnapshotSemantics};
 use zenui_render::{
     InteractionPaths, MOTION_FRAME_INTERVAL, PaintCache, Point, Scene, SceneCache, SceneEnv,
     Viewport,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(400.0, 300.0, 1.0).expect("viewport")
@@ -30,20 +29,12 @@ fn view(
     height: f32,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = zenui::style::parse_class_literal(class).expect("class");
-    styles.push(StyleDeclaration::inline(
-        Property::Width,
-        StyleValue::Length(px(width)),
-    ));
-    styles.push(StyleDeclaration::inline(
-        Property::Height,
-        StyleValue::Length(px(height)),
-    ));
-    SnapshotNode::Element(SnapshotElement::new(
+    SnapshotNode::Element(tw_fixture::element(
         node(slot),
         "view",
+        class,
+        &format!("width: {width}px; height: {height}px"),
         Vec::new(),
-        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         children,
@@ -204,7 +195,7 @@ fn a_pulsing_element_changes_opacity_without_moving_geometry() {
     paint.prepare(&start);
     paint.commit();
 
-    cache.advance(Duration::from_millis(800));
+    cache.advance(Duration::from_millis(1000));
     let dim = build(&mut cache, &snapshot, &env);
     let opacity = dim
         .node(node(2))
@@ -224,7 +215,7 @@ fn a_pulsing_element_changes_opacity_without_moving_geometry() {
     );
     paint.commit();
 
-    cache.advance(Duration::from_millis(800));
+    cache.advance(Duration::from_millis(1000));
     let back = build(&mut cache, &snapshot, &env);
     assert!(
         (back
@@ -262,14 +253,12 @@ fn animate_none_is_not_a_running_loop() {
 
 #[test]
 fn percent_widths_resolve_against_the_containing_block() {
-    let fill = SnapshotNode::Element(SnapshotElement::new(
+    let fill = SnapshotNode::Element(tw_fixture::element(
         node(2),
         "view",
+        "",
+        "width: 25%; height: 8px",
         Vec::new(),
-        StyleList::from_vec(vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(Length::percent(25.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(8.0))),
-        ]),
         None,
         SnapshotSemantics::default(),
         Vec::new(),

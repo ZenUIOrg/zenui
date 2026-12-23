@@ -150,8 +150,6 @@ fn every_mounted_kind_is_reachable_through_the_node_arena() {
                 let aux = state.element_aux(payload);
                 for handle in [
                     aux.attrs.raw(),
-                    aux.class_styles.raw(),
-                    aux.inline_styles.raw(),
                     aux.events.raw(),
                     aux.edit.raw(),
                     aux.bindings.raw(),
@@ -173,7 +171,7 @@ fn every_mounted_kind_is_reachable_through_the_node_arena() {
     assert_eq!(roots, 1, "only the window root has no parent");
     assert_eq!(
         state.nodes.aux_live(),
-        elements * 7,
+        elements * 5,
         "one auxiliary handle set per live element"
     );
 }
@@ -206,7 +204,7 @@ fn hiding_a_show_branch_releases_nodes_and_aux_handles() {
             state.nodes.forces.live(),
         )
     };
-    assert_eq!(aux_before % 7, 0);
+    assert_eq!(aux_before % 5, 0);
 
     app.click_label("toggle-show").expect("hide the branch");
     assert!(!app.texts().iter().any(|text| text == "shown"));
@@ -229,7 +227,7 @@ fn hiding_a_show_branch_releases_nodes_and_aux_handles() {
         );
         assert_eq!(
             state.nodes.aux_live(),
-            aux_before - 14,
+            aux_before - 10,
             "both retired elements return their auxiliary handles"
         );
         assert_eq!(

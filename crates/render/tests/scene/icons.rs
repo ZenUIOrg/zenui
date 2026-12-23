@@ -3,7 +3,6 @@
 //! 验收：`icon` 叶节点的词汇、布局、绘制输入、方向、注册表与辅助功能语义。
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
 use zenui::style::theme::Theme;
 use zenui::style::token::ColorToken;
 use zenui::style::vocabulary::Role;
@@ -12,9 +11,9 @@ use zenui_presentation::{
     SnapshotAttr, SnapshotSemantics, SnapshotValue,
 };
 use zenui_render::{
-    BuiltinIcon, IconCommand, IconElement, IconPath, IconPoint, IconRegistry, IconShape,
-    InteractionPaths, PaintCache, Point as ScenePoint, Scene, SceneCache, SceneEnv, SceneError,
-    Viewport, Visual, accessibility,
+    BuiltinIcon, IconCommand, IconElement, IconPath, IconRegistry, IconShape, InteractionPaths,
+    PaintCache, Point as ScenePoint, Scene, SceneCache, SceneEnv, SceneError, Viewport, Visual,
+    accessibility,
 };
 
 fn viewport() -> Viewport {
@@ -25,27 +24,22 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    zenui::style::parse_class_literal(text).expect("registered class tokens")
+fn classes(text: &'static str) -> StyleSet {
+    crate::tw_fixture::style_set(text)
 }
 
 fn element(
     slot: u32,
     tag: &'static str,
     attrs: Vec<SnapshotAttr>,
-    styles: Vec<StyleDeclaration>,
+    styles: StyleSet,
     semantics: SnapshotSemantics,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        tag,
-        attrs,
-        StyleList::from_vec(styles),
-        None,
-        semantics,
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(node(slot), tag, attrs, None, semantics, children)
+            .with_style_set(styles),
+    )
 }
 
 fn name_attr(name: &str) -> SnapshotAttr {
@@ -55,7 +49,7 @@ fn name_attr(name: &str) -> SnapshotAttr {
 fn icon(
     slot: u32,
     name: Option<&str>,
-    styles: Vec<StyleDeclaration>,
+    styles: StyleSet,
     semantics: SnapshotSemantics,
 ) -> SnapshotNode {
     let attrs = name.map(name_attr).into_iter().collect();
@@ -67,7 +61,7 @@ fn view(children: Vec<SnapshotNode>) -> SnapshotNode {
         1,
         "view",
         Vec::new(),
-        Vec::new(),
+        StyleSet::EMPTY,
         SnapshotSemantics::default(),
         children,
     )
@@ -97,7 +91,7 @@ fn every_builtin_icon_emits_a_visible_glyph() {
             vec![view(vec![icon(
                 2,
                 Some(builtin.name()),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             )])],
         );
@@ -125,10 +119,10 @@ fn icons_take_tokenized_size_and_text_color() {
             icon(
                 2,
                 Some("check"),
-                classes("w-6 h-6 text-muted"),
+                classes("w-6 h-6 text-muted-foreground"),
                 SnapshotSemantics::default(),
             ),
-            icon(3, Some("x"), Vec::new(), SnapshotSemantics::default()),
+            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
         ])],
     );
     let scene = build(&snapshot, &SceneEnv::default()).expect("icon scene");
@@ -160,7 +154,7 @@ fn icon_stroke_uses_border_width_tokens_and_defaults_to_two_design_units() {
                 classes("stroke-2 w-4 h-4"),
                 SnapshotSemantics::default(),
             ),
-            icon(3, Some("x"), Vec::new(), SnapshotSemantics::default()),
+            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
             icon(
                 4,
                 Some("minus"),
@@ -174,53 +168,6 @@ fn icon_stroke_uses_border_width_tokens_and_defaults_to_two_design_units() {
     assert_eq!(scene_icon(&scene, 2).stroke_width(), 2.0 * 16.0 / 24.0);
     assert_eq!(scene_icon(&scene, 3).stroke(), 2.0, "the default stroke");
     assert_eq!(scene_icon(&scene, 4).stroke(), 0.0);
-}
-
-#[test]
-fn directional_icons_mirror_only_with_the_explicit_marker() {
-    let snapshot = snapshot(
-        1,
-        vec![view(vec![
-            icon(
-                2,
-                Some("chevron-left"),
-                classes("mirror-rtl"),
-                SnapshotSemantics::default(),
-            ),
-            icon(
-                3,
-                Some("chevron-left"),
-                Vec::new(),
-                SnapshotSemantics::default(),
-            ),
-        ])],
-    );
-    let ltr = build(&snapshot, &SceneEnv::default()).expect("LTR scene");
-    let rtl = build(
-        &snapshot,
-        &SceneEnv::default().with_direction(Direction::Rtl),
-    )
-    .expect("RTL scene");
-    assert!(!scene_icon(&ltr, 2).mirrored());
-    assert!(scene_icon(&rtl, 2).mirrored());
-    assert!(!scene_icon(&rtl, 3).mirrored(), "the marker is opt-in");
-
-    let probe = IconPoint::new(0.0, 6.0);
-    let plain = scene_icon(&ltr, 2).point(probe);
-    let mirrored = scene_icon(&rtl, 2).point(probe);
-    assert_eq!(plain.x, scene_icon(&ltr, 2).rect().x);
-    assert_eq!(mirrored.x, scene_icon(&rtl, 2).rect().right());
-    assert_eq!(plain.y, mirrored.y, "mirroring is horizontal only");
-    assert_eq!(
-        scene_icon(&ltr, 2).rect().width,
-        scene_icon(&rtl, 2).rect().width,
-        "mirroring is a paint flag, not a size change"
-    );
-    assert_eq!(
-        scene_icon(&ltr, 2).rect().height,
-        scene_icon(&rtl, 2).rect().height,
-        "mirroring is a paint flag, not a size change"
-    );
 }
 
 #[test]
@@ -242,11 +189,21 @@ fn custom_registry_entries_resolve_by_stable_name_and_shadow_builtins() {
             icon(
                 2,
                 Some("app-mark"),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
-            icon(3, Some("check"), Vec::new(), SnapshotSemantics::default()),
-            icon(4, Some("star"), Vec::new(), SnapshotSemantics::default()),
+            icon(
+                3,
+                Some("check"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            icon(
+                4,
+                Some("star"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
         ])],
     );
     let scene = build(&snapshot, &env).expect("registered icons resolve");
@@ -293,7 +250,7 @@ fn missing_and_unknown_icon_names_are_explicit_errors() {
         vec![view(vec![icon(
             2,
             None,
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
         )])],
     );
@@ -307,7 +264,7 @@ fn missing_and_unknown_icon_names_are_explicit_errors() {
         vec![view(vec![icon(
             2,
             Some(""),
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
         )])],
     );
@@ -321,7 +278,7 @@ fn missing_and_unknown_icon_names_are_explicit_errors() {
         vec![view(vec![icon(
             2,
             Some("app-missing"),
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
         )])],
     );
@@ -339,13 +296,13 @@ fn missing_and_unknown_icon_names_are_explicit_errors() {
             2,
             "icon",
             vec![name_attr("check")],
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
             vec![element(
                 3,
                 "view",
                 Vec::new(),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default(),
                 Vec::new(),
             )],
@@ -367,23 +324,23 @@ fn decorative_icons_stay_out_of_the_accessibility_tree() {
     let snapshot = snapshot(
         1,
         vec![view(vec![
-            icon(2, Some("x"), Vec::new(), SnapshotSemantics::default()),
+            icon(2, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
             icon(
                 3,
                 Some("search"),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default().with_label("Search"),
             ),
             icon(
                 4,
                 Some("plus"),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default().with_role(Role::Button),
             ),
             icon(
                 5,
                 Some("menu"),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::new(false, actions),
             ),
         ])],
@@ -416,15 +373,25 @@ fn changing_an_icon_rebuilds_only_its_paint_record() {
     let first = snapshot(
         1,
         vec![view(vec![
-            icon(2, Some("check"), Vec::new(), SnapshotSemantics::default()),
-            icon(3, Some("x"), Vec::new(), SnapshotSemantics::default()),
+            icon(
+                2,
+                Some("check"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
         ])],
     );
     let second = snapshot(
         2,
         vec![view(vec![
-            icon(2, Some("menu"), Vec::new(), SnapshotSemantics::default()),
-            icon(3, Some("x"), Vec::new(), SnapshotSemantics::default()),
+            icon(
+                2,
+                Some("menu"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
         ])],
     );
     let delta = PresentationDelta::from_build(
@@ -466,8 +433,13 @@ fn changing_an_icon_rebuilds_only_its_paint_record() {
     let third = snapshot(
         3,
         vec![view(vec![
-            icon(2, Some("menu"), Vec::new(), SnapshotSemantics::default()),
-            icon(3, Some("x"), Vec::new(), SnapshotSemantics::default()),
+            icon(
+                2,
+                Some("menu"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
         ])],
     );
     let unchanged = Scene::build_cached_with_delta(

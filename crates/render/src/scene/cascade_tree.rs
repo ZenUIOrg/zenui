@@ -3,8 +3,6 @@
 //! 长期随 `RetainedLayout` 持有 [`ElementTree`]：快照拓扑未变时，悬停/按下/焦点与
 //! `@container` 尺寸测量均通过 `ElementTree::node_mut` 就地更新受影响节点事实，
 //! 不重建整棵树；快照拓扑变化时整体重建以保持 `TreeIndex` 一致。
-//! 当整份快照没有任何元素携带已编译级联表或动态 `InlineDecl` 时，快速路径跳过
-//! 全部级联树构建，确保纯旧路径零开销且黄金基线零漂移。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -17,15 +15,15 @@ use zenui_style::cascade::motion_ir::collect_active_keyframes;
 use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorRgba, ColorSchemePref, ComputedStyle,
     ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
-    FixedFactor, FixedPx, ForcedColorsPref, Inherited, KeyframesDef, LegacyCoexistence,
-    LogicalSiblingPosition, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId,
-    PseudoElementMask, PseudoStateFlags, ReducedMotionPref, RelationDeps, Resolve, ResolveInput,
-    SheetRef, StyleLayers, SystemColorPalette, ThemeGeneration, ThemeVars,
+    FixedFactor, FixedPx, ForcedColorsPref, Inherited, KeyframesDef, LogicalSiblingPosition,
+    MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoElementMask, PseudoStateFlags,
+    ReducedMotionPref, RelationDeps, Resolve, ResolveInput, SheetRef, StyleLayers,
+    SystemColorPalette, ThemeGeneration, ThemeVars,
 };
 use zenui_style::theme::ThemeMode;
 use zenui_style::token::ColorToken;
 use zenui_style::vocabulary::{Intrinsic as VocabIntrinsic, Role};
-use zenui_style::{Cursor, Direction, Layer};
+use zenui_style::{Cursor, Direction};
 
 use crate::layout::geometry::Viewport;
 
@@ -41,25 +39,22 @@ const INTERACTION_STATE_BITS: u64 = PseudoStateFlags::HOVER.bits()
     | PseudoStateFlags::FOCUS_VISIBLE.bits()
     | PseudoStateFlags::FOCUS_WITHIN.bits();
 
-/// 单个元素的双 `Arc` 级联计算样式缓存（无并存隔离时 `primary` 与 `descendant` 共享同一份 `Arc`）。
+/// 单个元素的级联计算样式缓存。
 #[derive(Clone)]
 pub(super) struct CachedComputed {
-    pub(super) primary: Arc<ComputedStyle>,
-    pub(super) descendant: Arc<ComputedStyle>,
+    pub(super) style: Arc<ComputedStyle>,
     pub(super) read_parent_non_inherited: bool,
 }
 
-/// 保留在 `RetainedLayout` 中的级联元素树、依赖索引与双 `Arc` 样式缓存。
+/// 保留在 `RetainedLayout` 中的级联元素树、依赖索引与样式缓存。
 pub(super) struct RetainedCascadeTree {
     tree: Arc<ElementTree>,
     key_to_node: HashMap<PresentationKey, CascadeNodeId>,
     id_to_node: HashMap<NodeId, CascadeNodeId>,
     node_to_key: Vec<PresentationKey>,
     node_to_id: Vec<NodeId>,
-    /// 每节点自身订阅的伪类状态位（新级联 `self_states` ∪ 旧 `StyleList` 状态条件位）。
+    /// 每节点自身订阅的伪类状态位。
     node_self_states: Vec<PseudoStateFlags>,
-    /// 每节点旧 `StyleList` 是否声明了 `drag-over:` 条件。
-    node_legacy_drag_over: Vec<bool>,
     /// 每节点最近一次结构匹配咨询的非主体节点（用于维护反向依赖边）。
     node_consulted: Vec<Vec<CascadeNodeId>>,
     /// 结构匹配反向依赖边：`dep -> {订阅 dep 的主体节点集合}`。
@@ -78,9 +73,7 @@ pub(super) struct RetainedCascadeTree {
     node_own_pseudo_mask: Vec<PseudoElementMask>,
     /// 每节点自身与祖先传播工具类表合并后的有效伪元素 4 位掩码（供 O(1) 短路跳过）。
     node_pseudo_mask: Vec<PseudoElementMask>,
-    /// 当前快照是否存在至少一个走新级联引擎的元素。
-    any_cascade: bool,
-    /// 已解析的级联计算样式双 `Arc` 缓存（按 `PresentationKey` 索引）。
+    /// 已解析的级联计算样式缓存（按 `PresentationKey` 索引）。
     computed: HashMap<PresentationKey, CachedComputed>,
     /// 上一帧生效的交互成员列表（用于对称差增量失效，零全树扫描）。
     last_hover_members: Vec<NodeId>,
@@ -92,7 +85,7 @@ pub(super) struct RetainedCascadeTree {
 }
 
 impl RetainedCascadeTree {
-    /// 空的占位级联树（用于纯旧路径快照，零节点分配）。
+    /// 空的占位级联树（用于空快照，零节点分配）。
     pub(super) fn empty() -> Self {
         Self {
             tree: Arc::new(ElementTree::new()),
@@ -101,7 +94,6 @@ impl RetainedCascadeTree {
             node_to_key: Vec::new(),
             node_to_id: Vec::new(),
             node_self_states: Vec::new(),
-            node_legacy_drag_over: Vec::new(),
             node_consulted: Vec::new(),
             reverse_deps: HashMap::new(),
             budget_fallback_nodes: BTreeSet::new(),
@@ -111,7 +103,6 @@ impl RetainedCascadeTree {
             node_ancestor_utils: Vec::new(),
             node_own_pseudo_mask: Vec::new(),
             node_pseudo_mask: Vec::new(),
-            any_cascade: false,
             computed: HashMap::new(),
             last_hover_members: Vec::new(),
             last_press_members: Vec::new(),
@@ -122,19 +113,14 @@ impl RetainedCascadeTree {
         }
     }
 
-    /// 检查快照是否包含至少一个需要新级联引擎的元素。
-    pub(super) fn snapshot_uses_cascade(snapshot: &PresentationSnapshot) -> bool {
-        snapshot.elements().any(element_uses_cascade)
-    }
-
-    /// 从完整快照构建保留级联树、窗口化 `For` 逻辑行事实与树级关系位集；纯旧路径快照返回零开销空树。
+    /// 从完整快照构建保留级联树、窗口化 `For` 逻辑行事实与树级关系位集。
     pub(super) fn build(
         snapshot: &PresentationSnapshot,
         env: &SceneEnv,
         paths: &InteractionPaths,
         cascade_env: &Environment,
     ) -> Self {
-        if !Self::snapshot_uses_cascade(snapshot) {
+        if snapshot.roots().is_empty() {
             return Self::empty();
         }
         let focus_ancestors = collect_focus_ancestors(snapshot, paths);
@@ -206,7 +192,6 @@ impl RetainedCascadeTree {
         }
         let mut node_deps: Vec<RelationDeps> = Vec::with_capacity(len);
         let mut node_self_states: Vec<PseudoStateFlags> = Vec::with_capacity(len);
-        let mut node_legacy_drag_over: Vec<bool> = Vec::with_capacity(len);
         for (i, element) in elements_by_node.iter().enumerate() {
             let nid = key_to_node[&node_to_key[i]];
             let deps = element
@@ -218,9 +203,7 @@ impl RetainedCascadeTree {
                     nid,
                 )
                 .unwrap_or_default();
-            let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
-            node_self_states.push(deps.self_states.union(legacy_states));
-            node_legacy_drag_over.push(legacy_drag);
+            node_self_states.push(deps.self_states);
             node_deps.push(deps);
         }
         tree.init_relation_facts(node_deps, cascade_env);
@@ -236,7 +219,6 @@ impl RetainedCascadeTree {
             node_to_key,
             node_to_id,
             node_self_states,
-            node_legacy_drag_over,
             node_consulted: vec![Vec::new(); len],
             reverse_deps: HashMap::new(),
             budget_fallback_nodes: BTreeSet::new(),
@@ -246,7 +228,6 @@ impl RetainedCascadeTree {
             node_ancestor_utils,
             node_own_pseudo_mask,
             node_pseudo_mask,
-            any_cascade: true,
             computed: HashMap::new(),
             last_hover_members,
             last_press_members,
@@ -257,9 +238,9 @@ impl RetainedCascadeTree {
         }
     }
 
-    /// 本树是否启用了新级联引擎。
-    pub(super) const fn is_active(&self) -> bool {
-        self.any_cascade
+    /// 本树是否包含任意级联元素节点。
+    pub(super) fn is_active(&self) -> bool {
+        !self.key_to_node.is_empty()
     }
 
     /// 返回指定元素从严格祖先继承的后代/子元素组件表（如父级配方中的 `[&_icon]:*`、`*:*`）。
@@ -287,7 +268,7 @@ impl RetainedCascadeTree {
 
     /// 标记独立幽灵子树：禁止顶层误匹配 `:root` 并可选注入卸载前兄弟序号。
     pub(super) fn mark_detached_subtree(&mut self, root_pos: Option<LogicalSiblingPosition>) {
-        if self.any_cascade {
+        if self.is_active() {
             Arc::make_mut(&mut self.tree).set_detached_subtree_with_root_position(root_pos);
         }
     }
@@ -498,14 +479,9 @@ impl RetainedCascadeTree {
             if let Some(parent) = parent_computed {
                 input = input.with_parent_style(parent);
             }
-            Resolve::run_with_coexistence_and_deps(
-                input,
-                LegacyCoexistence::EMPTY,
-                element.inline_decls(),
-                None,
-            )
-            .ok()
-            .map(|out| Arc::new(out.style))
+            Resolve::run_with_extra_inline_and_deps(input, element.inline_decls(), None)
+                .ok()
+                .map(|out| Arc::new(out.style))
         })();
         Arc::make_mut(&mut self.tree).update_node_facts_in_place(
             nid,
@@ -539,34 +515,33 @@ impl RetainedCascadeTree {
         self.tree.children(nid)
     }
 
-    /// 读取父节点的已缓存后代传播计算样式（供子元素构造 `Inherited::from_parent`）。
+    /// 读取父节点的已缓存计算样式（供子元素构造 `Inherited::from_parent`）。
     pub(super) fn computed(&self, key: PresentationKey) -> Option<&ComputedStyle> {
-        self.computed.get(&key).map(|c| c.descendant.as_ref())
+        self.computed.get(&key).map(|c| c.style.as_ref())
     }
 
-    /// 读取元素的完整双 `Arc` 缓存条目。
+    /// 读取元素的完整缓存条目。
     pub(super) fn cached(&self, key: PresentationKey) -> Option<&CachedComputed> {
         self.computed.get(&key)
     }
 
-    /// 写入某元素的双 `Arc` 计算样式与本次结构依赖边，并在容器类型或名称变化时同步回 `NodeFacts`
+    /// 写入某元素的计算样式与本次结构依赖边，并在容器类型或名称变化时同步回 `NodeFacts`
     /// （保留树级关系位集索引）；返回 `(旧缓存条目, 容器元数据是否变化)`。
     pub(super) fn set_computed_cached(
         &mut self,
         key: PresentationKey,
-        primary: Arc<ComputedStyle>,
-        descendant: Arc<ComputedStyle>,
+        style: Arc<ComputedStyle>,
         read_parent_non_inherited: bool,
         dep_recorder: Option<MatchDepRecorder>,
     ) -> (Option<CachedComputed>, bool) {
-        let container_type = match descendant.props.container_type {
+        let container_type = match style.props.container_type {
             ContainerTypeVal::Normal => ContainerTypeFact::Normal,
             ContainerTypeVal::InlineSize => ContainerTypeFact::InlineSize,
             ContainerTypeVal::Size => ContainerTypeFact::Size,
         };
         // 保留 CSSOM 转义后的完整 `container-name` 串为单条记录，避免按 ASCII 空白拆分
         // 破坏 `\31 card` / `Foo\ Bar` 等带转义空格的合法 `<custom-ident>`。
-        let container_names: Vec<String> = descendant
+        let container_names: Vec<String> = style
             .props
             .container_name
             .as_deref()
@@ -592,8 +567,7 @@ impl RetainedCascadeTree {
         let prev = self.computed.insert(
             key,
             CachedComputed {
-                primary,
-                descendant,
+                style,
                 read_parent_non_inherited,
             },
         );
@@ -651,7 +625,7 @@ impl RetainedCascadeTree {
 
     /// 全树自顶向下重解析前仅清空样式缓存：不预改写 `ElementTree`，确保不变容器链复用既有 `TreeIndex`。
     pub(super) fn prepare_top_down_refresh(&mut self) {
-        if !self.any_cascade {
+        if !self.is_active() {
             return;
         }
         self.computed.clear();
@@ -667,7 +641,7 @@ impl RetainedCascadeTree {
         cascade_env: &Environment,
         dirty: &mut BTreeSet<CascadeNodeId>,
     ) -> bool {
-        if !self.any_cascade {
+        if !self.is_active() {
             return false;
         }
         let new_hover = effective_hover_members(env, paths);
@@ -834,7 +808,7 @@ impl RetainedCascadeTree {
         cascade_env: &Environment,
         dirty: &mut BTreeSet<CascadeNodeId>,
     ) -> bool {
-        if !self.any_cascade {
+        if !self.is_active() {
             return false;
         }
         let Some(&node_id) = self.key_to_node.get(&element.key()) else {
@@ -939,9 +913,7 @@ impl RetainedCascadeTree {
                 node_id,
             )
             .unwrap_or_default();
-        let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
-        self.node_self_states[node_id.index()] = new_deps.self_states.union(legacy_states);
-        self.node_legacy_drag_over[node_id.index()] = legacy_drag;
+        self.node_self_states[node_id.index()] = new_deps.self_states;
         let deps_changed = match self.tree.node_relation_deps(node_id) {
             Some(old) => *old != new_deps,
             None => !new_deps.all_relation_compounds().is_empty(),
@@ -955,7 +927,7 @@ impl RetainedCascadeTree {
         snapshot: &PresentationSnapshot,
         cascade_env: &Environment,
     ) {
-        if !self.any_cascade {
+        if !self.is_active() {
             return;
         }
         let len = self.tree.len();
@@ -971,9 +943,7 @@ impl RetainedCascadeTree {
                         nid,
                     )
                     .unwrap_or_default();
-                let (legacy_states, legacy_drag) = legacy_interaction_deps(element);
-                self.node_self_states[nid.index()] = deps.self_states.union(legacy_states);
-                self.node_legacy_drag_over[nid.index()] = legacy_drag;
+                self.node_self_states[nid.index()] = deps.self_states;
                 node_deps[nid.index()] = deps;
             }
         }
@@ -986,7 +956,7 @@ impl RetainedCascadeTree {
         &mut self,
         measures: &HashMap<NodeId, ContainerMeasure>,
     ) -> bool {
-        if !self.any_cascade {
+        if !self.is_active() {
             return false;
         }
         let mut updates: Vec<(CascadeNodeId, Option<(FixedPx, FixedPx)>)> = Vec::new();
@@ -1026,7 +996,7 @@ impl RetainedCascadeTree {
 
     /// 清除全部容器节点上缓存的测量尺寸（用于条件循环报错后强制下次重算）。
     pub(super) fn clear_container_measures(&mut self) {
-        if !self.any_cascade {
+        if !self.is_active() {
             return;
         }
         let to_clear: Vec<CascadeNodeId> = self
@@ -1046,11 +1016,6 @@ impl RetainedCascadeTree {
             }
         }
     }
-}
-
-/// 单个元素自身是否携带已编译级联表或动态 `InlineDecl`。
-pub(super) fn element_uses_cascade(element: &SnapshotElement) -> bool {
-    element.style_set().has_compiled_cascade() || !element.inline_decls().is_empty()
 }
 
 /// 使用保留缓存的 `Arc<ThemeVars>` 构造级联求值 [`Environment`]（悬停/交互刷新零主题表分配）。
@@ -1477,30 +1442,11 @@ fn push_symmetric_diff(old: &[NodeId], new: &[NodeId], out: &mut Vec<NodeId>) {
     }
 }
 
-fn legacy_interaction_deps(element: &SnapshotElement) -> (PseudoStateFlags, bool) {
-    let mut states = PseudoStateFlags::EMPTY;
-    let mut drag_over = false;
-    for decl in element.styles().iter() {
-        for layer in decl.condition().layers() {
-            match *layer {
-                Layer::Hover => states = states.union(PseudoStateFlags::HOVER),
-                Layer::Focus => states = states.union(PseudoStateFlags::FOCUS),
-                Layer::FocusVisible => states = states.union(PseudoStateFlags::FOCUS_VISIBLE),
-                Layer::Active => states = states.union(PseudoStateFlags::ACTIVE),
-                Layer::DragOver => drag_over = true,
-                _ => {}
-            }
-        }
-    }
-    (states, drag_over)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scene::{Scene, SceneCache};
     use zenui_presentation::{NodeRef, PresentationDelta, SnapshotSemantics};
-    use zenui_style::StyleList;
     use zenui_style::cascade::{CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef};
 
     #[test]
@@ -1526,7 +1472,6 @@ mod tests {
                         "data-leaf",
                         SnapshotValue::Text(String::new()),
                     )],
-                    StyleList::default(),
                     None,
                     SnapshotSemantics::default(),
                     Vec::new(),
@@ -1543,7 +1488,6 @@ mod tests {
                         nid(slot),
                         "view",
                         Vec::new(),
-                        StyleList::default(),
                         None,
                         SnapshotSemantics::default(),
                         vec![node],

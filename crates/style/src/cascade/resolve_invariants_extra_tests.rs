@@ -4,23 +4,13 @@
 
 use std::sync::Arc;
 
-use crate::token::{ColorToken, RadiusValue, ShadowToken, SpacingToken, TokenId};
-use crate::{
-    BorderStyle, Color, ContainerType, Cursor, Display, ImageAlignX, ImageAlignY, Length,
-    LoopAnimation, PaintTransform, Property, StyleValue, Transition,
-};
-
 use super::computed::{DisplayVal, FontStyleVal};
 use super::facts::{
-    ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, NodeFacts, ResolveError,
-    ThemeVars,
+    ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, NodeFacts, ThemeVars,
 };
 use super::resolve::ResolveTrace;
 use super::sheet::{CompiledSheet, StyleLayers};
-use super::types::{
-    CascadeDirection, ColorSchemePref, FixedPx, GapVal, LengthPercentage, MAX_CSS_PX_VALUE,
-    SizeValue,
-};
+use super::types::{FixedPx, GapVal, LengthPercentage, MAX_CSS_PX_VALUE, SizeValue};
 use super::{CapabilityMatrix, Inherited, InlineDecl, Resolve};
 
 fn resolve_doc(
@@ -546,64 +536,16 @@ fn initial_values_current_display_gate_nan_clamps_and_aspect_ratio() {
 }
 
 #[test]
-fn legacy_typed_inline_decls_lower_honestly_without_silent_drops() {
+fn inline_css_decls_resolve_honestly_with_important_and_color_scheme() {
     let env = Environment::new();
     let facts = Facts::standalone(NodeFacts::new("view"));
     let root = Inherited::root(&env);
 
-    let inline = [
-        InlineDecl::new(Property::PaddingTop, StyleValue::Points(8)),
-        InlineDecl::new(
-            Property::PaddingX,
-            StyleValue::Token(TokenId::Spacing(SpacingToken::Step4)),
-        ),
-        InlineDecl::new(Property::Display, StyleValue::Display(Display::Flex)),
-        InlineDecl::new(Property::FlexGrow, StyleValue::Grow),
-        InlineDecl::new(Property::FlexShrink, StyleValue::Shrink),
-        InlineDecl::new(Property::Width, StyleValue::Length(Length::percent(50.0))),
-        InlineDecl::new(Property::Gap, StyleValue::Points(12)),
-        InlineDecl::new(
-            Property::BorderStyle,
-            StyleValue::BorderStyle(BorderStyle::Solid),
-        ),
-        InlineDecl::new(Property::BorderWidth, StyleValue::Points(2)),
-        InlineDecl::new(Property::Radius, StyleValue::Radius(RadiusValue::Full)),
-        InlineDecl::new(
-            Property::Background,
-            StyleValue::Color(Color::Literal([10, 20, 30, 255])),
-        ),
-        InlineDecl::new(
-            Property::TextColor,
-            StyleValue::Color(Color::Token(ColorToken::Foreground)),
-        ),
-        InlineDecl::parse_css("object-position: left bottom", CapabilityMatrix::CURRENT)
-            .unwrap()
-            .remove(0),
-        InlineDecl::new(
-            Property::Cursor,
-            StyleValue::Cursor(Cursor::ResizeHorizontal),
-        ),
-        InlineDecl::new(
-            Property::Container,
-            StyleValue::Container(ContainerType::InlineSize),
-        ),
-        InlineDecl::new(
-            Property::Shadow,
-            StyleValue::Token(TokenId::Shadow(ShadowToken::Small)),
-        ),
-        InlineDecl::new(
-            Property::Transform,
-            StyleValue::Transform(PaintTransform::rotate(45.0)),
-        ),
-        InlineDecl::new(
-            Property::Transition,
-            StyleValue::Transition(Transition::FAST),
-        ),
-        InlineDecl::new(
-            Property::Animation,
-            StyleValue::Animation(LoopAnimation::Spin),
-        ),
-    ];
+    let inline = InlineDecl::parse_css(
+        "padding-top: 8px; padding-left: 16px; padding-right: 16px; display: flex; flex-grow: 1; flex-shrink: 0; width: 50%; row-gap: 12px; column-gap: 12px; border-style: solid; border-width: 2px; border-radius: 9999px; background-color: rgb(10, 20, 30); object-position: left bottom; cursor: col-resize; container-type: inline-size; transition-duration: 0.1s; animation-name: spin;",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
     let layers = StyleLayers {
         inline: &inline,
         ..StyleLayers::EMPTY
@@ -624,7 +566,6 @@ fn legacy_typed_inline_decls_lower_honestly_without_silent_drops() {
     assert_eq!(tr.style.layout.display, DisplayVal::Flex);
     assert_eq!(tr.computed_value("flex-grow"), "1");
     assert_eq!(tr.computed_value("flex-shrink"), "0");
-    assert_eq!(tr.computed_value("flex-basis"), "0px");
     assert_eq!(tr.computed_value("width"), "50%");
     assert_eq!(tr.computed_value("row-gap"), "12px");
     assert_eq!(tr.computed_value("column-gap"), "12px");
@@ -633,71 +574,17 @@ fn legacy_typed_inline_decls_lower_honestly_without_silent_drops() {
     assert_eq!(tr.computed_value("object-position"), "0% 100%");
     assert_eq!(tr.computed_value("cursor"), "col-resize");
     assert_eq!(tr.computed_value("container-type"), "inline-size");
-    assert_ne!(tr.computed_value("box-shadow"), "none");
     assert_eq!(tr.computed_value("transition-duration"), "0.1s");
     assert_eq!(tr.computed_value("animation-name"), "spin");
 
-    // `Color::Token` 降级为 `light-dark(...)`，在 `env == Light` 时也能自动跟随元素级 `color-scheme: dark`，
-    // 且在 `color-scheme: light dark` 下随 `env.color_scheme` 切换。
-    let dark_scheme_sheet = CompiledSheet::parse_css(
-        ".dark-card { color-scheme: dark; } .auto-card { color-scheme: light dark; }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .unwrap();
-    let token_inline = [InlineDecl::new(
-        Property::TextColor,
-        StyleValue::Color(Color::Token(ColorToken::Foreground)),
-    )];
-    let light_full = Environment::full_cascade();
-    let elem_dark_tr = Resolve::resolve_layers_with_trace(
-        &StyleLayers {
-            utilities: &[&dark_scheme_sheet],
-            inline: &token_inline,
-            ..StyleLayers::EMPTY
-        },
-        &Facts::standalone(NodeFacts::new("view").with_class("dark-card")),
-        &Inherited::root(&light_full),
-        None,
-        &light_full,
-    )
-    .unwrap();
-    assert_ne!(
-        elem_dark_tr.computed_value("color"),
-        tr.computed_value("color"),
-        "theme color token must obey element-level color-scheme: dark even when env is light"
-    );
-
-    let dark_env = Environment {
-        color_scheme: ColorSchemePref::Dark,
-        direction: CascadeDirection::Rtl,
-        ..Environment::full_cascade()
-    };
-    let auto_dark_tr = Resolve::resolve_layers_with_trace(
-        &StyleLayers {
-            utilities: &[&dark_scheme_sheet],
-            inline: &token_inline,
-            ..StyleLayers::EMPTY
-        },
-        &Facts::standalone(NodeFacts::new("view").with_class("auto-card")),
-        &Inherited::root(&dark_env),
-        None,
-        &dark_env,
-    )
-    .unwrap();
-    assert_eq!(
-        auto_dark_tr.computed_value("color"),
-        elem_dark_tr.computed_value("color"),
-        "theme color token with color-scheme: light dark must switch to dark under dark env"
-    );
-
-    // `!important` 遗留 inline 声明压过普通 author 规则。
+    // `!important` 内联声明压过 `!important` author 规则。
     let author = CompiledSheet::parse_css(
         ".box { padding-top: 24px !important; }",
         CapabilityMatrix::CURRENT,
     )
     .unwrap();
     let imp_inline =
-        [InlineDecl::new(Property::PaddingTop, StyleValue::Points(6)).with_important(true)];
+        InlineDecl::parse_css("padding-top: 6px !important;", CapabilityMatrix::CURRENT).unwrap();
     let imp_tr = Resolve::resolve_layers_with_trace(
         &StyleLayers {
             utilities: &[&author],
@@ -711,39 +598,6 @@ fn legacy_typed_inline_decls_lower_honestly_without_silent_drops() {
     )
     .unwrap();
     assert_eq!(imp_tr.computed_value("padding-top"), "6px");
-
-    // 无独立 CSS 属性对应项（`OutlineRadius` / `MirrorInRtl` / `ObjectPositionX` / `ObjectPositionY`）
-    // 与类型不匹配声明均显式返回 `UnsupportedInlineDecl`，绝不静默丢弃或误覆盖 `transform` / `object-position`。
-    for bad in [
-        InlineDecl::new(Property::OutlineRadius, StyleValue::Points(4)),
-        InlineDecl::new(Property::MirrorInRtl, StyleValue::MirrorInRtl),
-        InlineDecl::new(
-            Property::ObjectPositionX,
-            StyleValue::ImageAlignX(ImageAlignX::Left),
-        ),
-        InlineDecl::new(
-            Property::ObjectPositionY,
-            StyleValue::ImageAlignY(ImageAlignY::End),
-        ),
-        InlineDecl::new(Property::PaddingTop, StyleValue::Row),
-    ] {
-        assert!(
-            matches!(
-                Resolve::resolve_layers(
-                    &StyleLayers {
-                        inline: &[bad],
-                        ..StyleLayers::EMPTY
-                    },
-                    &facts,
-                    &root,
-                    None,
-                    &env,
-                ),
-                Err(ResolveError::UnsupportedInlineDecl { .. })
-            ),
-            "unsupported legacy inline declaration must fail explicitly"
-        );
-    }
 }
 
 #[test]

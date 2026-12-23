@@ -7,8 +7,6 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::parse_class_literal;
 use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotText};
 use zenui_render::{
     Direction, InteractionPaths, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv,
@@ -27,16 +25,12 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+fn width(value: f32) -> String {
+    format!("width: {value}px")
 }
 
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
-}
-
-fn height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
+fn height(value: f32) -> String {
+    format!("height: {value}px")
 }
 
 /// 一个 `view` 元素；class 声明在前，inline 声明在后。
@@ -44,20 +38,21 @@ fn element(
     slot: u32,
     label: &'static str,
     class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    inline_styles: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        semantics(label),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "view",
+            Vec::new(),
+            None,
+            semantics(label),
+            children,
+        )
+        .with_style_set(crate::tw_fixture::style_set(class))
+        .with_inline_decls(crate::tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 /// 一个带裸文本子节点的 `text` 元素。
@@ -65,23 +60,24 @@ fn text_element(
     slot: u32,
     text_slot: u32,
     class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    inline_styles: Vec<String>,
     value: &str,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "text",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        semantics("text"),
-        vec![SnapshotNode::Text(SnapshotText::new(
-            node(text_slot).presentation_key(),
-            value.to_owned(),
-        ))],
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "text",
+            Vec::new(),
+            None,
+            semantics("text"),
+            vec![SnapshotNode::Text(SnapshotText::new(
+                node(text_slot).presentation_key(),
+                value.to_owned(),
+            ))],
+        )
+        .with_style_set(crate::tw_fixture::style_set(class))
+        .with_inline_decls(crate::tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 fn snapshot(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
@@ -121,7 +117,7 @@ fn assert_rect(scene: &Scene, slot: u32, expected: Rect) {
 fn grid_snapshot(
     revision: u64,
     grid_class: &'static str,
-    grid_inline: Vec<StyleDeclaration>,
+    grid_inline: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> PresentationSnapshot {
     snapshot(
@@ -136,7 +132,7 @@ fn grid_snapshot(
     )
 }
 
-fn child(slot: u32, class: &'static str, inline: Vec<StyleDeclaration>) -> SnapshotNode {
+fn child(slot: u32, class: &'static str, inline: Vec<String>) -> SnapshotNode {
     element(slot, "item", class, inline, Vec::new())
 }
 
@@ -162,7 +158,7 @@ fn equal_fr_tracks_split_the_container_and_rows_follow_content() {
 fn fixed_implicit_tracks_stay_fixed_under_column_flow() {
     let snapshot = grid_snapshot(
         1,
-        "grid grid-cols-none grid-flow-col auto-cols-4 gap-0",
+        "grid grid-cols-none grid-flow-col auto-cols-[16px] gap-0",
         vec![width(100.0)],
         vec![
             child(3, "", vec![height(10.0)]),
@@ -327,7 +323,7 @@ fn axis_gaps_override_the_shared_gap() {
 fn fixed_auto_rows_stay_fixed_and_auto_rows_follow_content() {
     let fixed = grid_snapshot(
         1,
-        "grid grid-cols-1 grid-flow-row auto-rows-4 gap-0",
+        "grid grid-cols-1 grid-flow-row auto-rows-[16px] gap-0",
         vec![width(100.0)],
         vec![child(3, "", Vec::new()), child(4, "", Vec::new())],
     );
@@ -355,13 +351,13 @@ fn fixed_auto_rows_stay_fixed_and_auto_rows_follow_content() {
 fn content_tracks_follow_min_max_and_fixed_sizing() {
     let min = grid_snapshot(
         1,
-        "grid grid-cols-min gap-0",
+        "grid grid-cols-[min-content] gap-0",
         Vec::new(),
         vec![text_element(3, 13, "", Vec::new(), "alpha beta gamma")],
     );
     let max = grid_snapshot(
         1,
-        "grid grid-cols-max gap-0",
+        "grid grid-cols-[max-content] gap-0",
         Vec::new(),
         vec![text_element(3, 13, "", Vec::new(), "alpha beta gamma")],
     );
@@ -377,7 +373,7 @@ fn content_tracks_follow_min_max_and_fixed_sizing() {
 
     let fixed = grid_snapshot(
         1,
-        "grid grid-cols-fixed-4 gap-0",
+        "grid grid-cols-[16px] gap-0",
         Vec::new(),
         vec![child(3, "", vec![height(10.0)])],
     );
@@ -686,7 +682,7 @@ fn switching_between_flex_and_grid_relayouts_and_damages_the_cells() {
 fn horizontal_grid_overflow_reports_content_width() {
     let snapshot = grid_snapshot(
         1,
-        "grid grid-cols-none grid-flow-col auto-cols-8 gap-0 overflow-x-auto",
+        "grid grid-cols-none grid-flow-col auto-cols-[32px] gap-0 overflow-x-auto",
         vec![width(100.0), height(40.0)],
         (3..=7)
             .map(|slot| child(slot, "", vec![height(10.0)]))

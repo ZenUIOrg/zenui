@@ -822,17 +822,6 @@ pub(crate) fn split_var_args<'a>(
     Some((name.clone(), Some(fb_slice)))
 }
 
-/// 判断该 `(origin, importance)` 位置上的 `revert-layer` 是否会回滚 `Origin::Utilities`（及同级旧类声明）：
-/// `Utilities(Normal)`、`Utilities(Important)`、`Components(Important)`、`Base(Important)` 均满足；
-/// `Inline(Normal)` / `Inline(Important)` 仅回滚 `Inline` 层，回落保留 `Utilities` 层。
-pub(crate) const fn reverts_utilities_layer(origin_importance: u8) -> bool {
-    let util_normal = super::Origin::Utilities.precedence(super::Importance::Normal);
-    let util_imp = super::Origin::Utilities.precedence(super::Importance::Important);
-    let inline_imp = super::Origin::Inline.precedence(super::Importance::Important);
-    origin_importance == util_normal
-        || (origin_importance >= util_imp && origin_importance < inline_imp)
-}
-
 /// 优先求值 `direction` 并同时返回追踪记录（支持 `var()` 展开为 `revert`/`revert-layer`、
 /// `NodeFacts.direction` / `dir` 属性提示与 `strict_theme_tokens`）。
 pub(crate) fn resolve_direction(
@@ -843,16 +832,14 @@ pub(crate) fn resolve_direction(
     has_parent: bool,
     env: &Environment,
     record_trace: bool,
-) -> Result<(CascadeDirection, bool, bool, bool, Option<PropertyTrace>), ResolveError> {
+) -> Result<(CascadeDirection, bool, Option<PropertyTrace>), ResolveError> {
     let fallback_dir =
         resolve_facts_direction_hint(facts, !has_parent).unwrap_or(inherited.direction);
     let mut active: Vec<usize> = (0..cands.len()).collect();
     active.sort_by_key(|&i| cands[i].key);
 
-    let util_normal = super::Origin::Utilities.precedence(super::Importance::Normal);
     let mut chosen: Option<(usize, CssValue, bool)> = None;
     let mut reverted_past_author = false;
-    let mut reverted_legacy = false;
     let mut max_ll: Option<u32> = None;
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
@@ -862,18 +849,12 @@ pub(crate) fn resolve_direction(
         if let Value::Wide(kw) = cand.decl.value {
             match kw.to_css() {
                 CssWideKeyword::RevertLayer => {
-                    if reverts_utilities_layer(cand.key.origin_importance) {
-                        reverted_legacy = true;
-                    }
                     max_ll = Some(cand.logical_layer);
                     continue;
                 }
                 CssWideKeyword::Revert => {
                     // 四档 Origin 均属 Author 原点，且 HTML `dir` 属 Author 表现提示；
                     // `revert` 回滚全部 Author 候选与 `dir` 提示至继承方向。
-                    if cand.key.origin_importance >= util_normal {
-                        reverted_legacy = true;
-                    }
                     reverted_past_author = true;
                     break;
                 }
@@ -910,16 +891,10 @@ pub(crate) fn resolve_direction(
                     {
                         match parsed_val {
                             CssValue::Wide(CssWideKeyword::RevertLayer) => {
-                                if reverts_utilities_layer(cand.key.origin_importance) {
-                                    reverted_legacy = true;
-                                }
                                 max_ll = Some(cand.logical_layer);
                                 continue;
                             }
                             CssValue::Wide(CssWideKeyword::Revert) => {
-                                if cand.key.origin_importance >= util_normal {
-                                    reverted_legacy = true;
-                                }
                                 reverted_past_author = true;
                                 break;
                             }
@@ -957,10 +932,9 @@ pub(crate) fn resolve_direction(
                 invalid_at_computed_value_time: false,
             }
         });
-        return Ok((dir, false, false, reverted_legacy, trace));
+        return Ok((dir, false, trace));
     };
     let winner = &cands[idx];
-    let utilities_or_above = winner.key.origin_importance >= util_normal || reverted_legacy;
     let dir = match &effective {
         CssValue::Wide(CssWideKeyword::Initial) => CascadeDirection::Ltr,
         CssValue::Wide(CssWideKeyword::Inherit | CssWideKeyword::Unset) => inherited.direction,
@@ -985,7 +959,7 @@ pub(crate) fn resolve_direction(
             invalid_at_computed_value_time: iacvt,
         }
     });
-    Ok((dir, true, utilities_or_above, reverted_legacy, trace))
+    Ok((dir, true, trace))
 }
 
 /// 在标准属性或简写中执行记号级 `var()` / `attr()` 互递归代换（含记号邻接安全、
@@ -1319,13 +1293,7 @@ pub(crate) fn tarjan_cyclic_nodes(adj: &[Vec<usize>]) -> Vec<usize> {
     cyclic
 }
 
-pub(super) type WinningVarRaw = (
-    String,
-    Vec<CustomPropId>,
-    Option<CascadeKey>,
-    CascadeKey,
-    bool,
-);
+pub(super) type WinningVarRaw = (String, Vec<CustomPropId>, Option<CascadeKey>, CascadeKey);
 
 pub(super) fn winning_candidate_var_raw(
     cands: &[PhysicalCandidate],
@@ -1337,21 +1305,12 @@ pub(super) fn winning_candidate_var_raw(
 ) -> Result<Option<WinningVarRaw>, ResolveError> {
     let include_font_rel = target_prop == StandardProperty::FontSize;
     let mut active: Vec<usize> = (0..cands.len()).collect();
-    active.sort_by_key(|&i| {
-        (
-            cands[i].key.origin_importance,
-            !cands[i].from_legacy_utility,
-            cands[i].key,
-        )
-    });
+    active.sort_by_key(|&i| cands[i].key);
     let mut max_ll: Option<u32> = None;
-    let mut reverted_legacy = false;
 
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
-        if max_ll.is_some_and(|lim| cand.logical_layer >= lim)
-            || (cand.from_legacy_utility && reverted_legacy)
-        {
+        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
             continue;
         }
         match &cand.expanded {
@@ -1359,9 +1318,6 @@ pub(super) fn winning_candidate_var_raw(
                 value: CssValue::Wide(CssWideKeyword::RevertLayer),
                 ..
             } => {
-                if reverts_utilities_layer(cand.key.origin_importance) {
-                    reverted_legacy = true;
-                }
                 max_ll = Some(cand.logical_layer);
                 continue;
             }
@@ -1380,7 +1336,7 @@ pub(super) fn winning_candidate_var_raw(
                     .clone()
                     .unwrap_or_else(|| serialize_css_value_raw(value));
                 if custom.references_deferred_for(&raw, include_font_rel) {
-                    return Ok(Some((raw, Vec::new(), None, cand.key, reverted_legacy)));
+                    return Ok(Some((raw, Vec::new(), None, cand.key)));
                 }
                 // 若 `var()` / `attr()` 展开为 `revert` / `revert-layer`，继续检查下层候选是否含字号/行高循环。
                 if let Some(sub) = substitute_resolved_vars_checked(
@@ -1392,9 +1348,6 @@ pub(super) fn winning_candidate_var_raw(
                 )? {
                     match reparse_substituted_value(target_prop.css_name(), &sub.text) {
                         Some(CssValue::Wide(CssWideKeyword::RevertLayer)) => {
-                            if reverts_utilities_layer(cand.key.origin_importance) {
-                                reverted_legacy = true;
-                            }
                             max_ll = Some(cand.logical_layer);
                             continue;
                         }
@@ -1404,7 +1357,7 @@ pub(super) fn winning_candidate_var_raw(
                         _ => {}
                     }
                 }
-                return Ok(Some((raw, Vec::new(), None, cand.key, reverted_legacy)));
+                return Ok(Some((raw, Vec::new(), None, cand.key)));
             }
             ExpandedDecl::PendingShorthand {
                 shorthand,
@@ -1418,13 +1371,7 @@ pub(super) fn winning_candidate_var_raw(
                     (raw_text.clone(), Vec::new())
                 };
                 if !slice.is_empty() && custom.references_deferred_for(&slice, include_font_rel) {
-                    return Ok(Some((
-                        slice,
-                        wrappers,
-                        shorthand_key,
-                        cand.key,
-                        reverted_legacy,
-                    )));
+                    return Ok(Some((slice, wrappers, shorthand_key, cand.key)));
                 }
                 if let Some(sub) = substitute_resolved_vars_checked(
                     raw_text,
@@ -1438,9 +1385,6 @@ pub(super) fn winning_candidate_var_raw(
                 {
                     match val {
                         CssValue::Wide(CssWideKeyword::RevertLayer) => {
-                            if reverts_utilities_layer(cand.key.origin_importance) {
-                                reverted_legacy = true;
-                            }
                             max_ll = Some(cand.logical_layer);
                             continue;
                         }
@@ -1455,7 +1399,6 @@ pub(super) fn winning_candidate_var_raw(
                     wrappers,
                     shorthand_key,
                     cand.key,
-                    reverted_legacy,
                 )));
             }
             _ => return Ok(None),

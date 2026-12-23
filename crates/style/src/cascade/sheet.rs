@@ -490,10 +490,6 @@ impl OriginLayerTable {
         self.inline_logical_layer
     }
 
-    pub(crate) const fn utilities_min_logical_layer(&self) -> u32 {
-        self.offsets[2]
-    }
-
     pub(crate) fn collect_origin_properties(
         &self,
         origin: Origin,
@@ -649,7 +645,6 @@ impl OriginLayerTable {
                         logical_layer,
                         decl,
                         label: rule.label.clone(),
-                        from_legacy_inline: false,
                         from_default_sheet: sheet_idx < default_sheet_count,
                     };
                     match decl.property {

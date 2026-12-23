@@ -4,7 +4,6 @@
 
 use zenui::prelude::*;
 use zenui::style::ObjectFit;
-use zenui::style::StyleList;
 use zenui::style::vocabulary::Role;
 use zenui::ui::{Image, ImageOptions, ImageSource};
 use zenui_presentation::{
@@ -25,33 +24,27 @@ fn node(slot: u32) -> NodeId {
 }
 
 /// 解析两段静态 class 字面量并按顺序拼接。
-fn merged_classes(base: &'static str, extra: &'static str) -> Vec<StyleDeclaration> {
-    let mut declarations = classes(base);
-    declarations.extend(classes(extra));
-    declarations
+fn merged_classes(base: &'static str, extra: &'static str) -> StyleSet {
+    let combined = format!("{base} {extra}");
+    crate::tw_fixture::style_set(&combined)
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    zenui::style::parse_class_literal(text).expect("registered class tokens")
+fn classes(text: &'static str) -> StyleSet {
+    crate::tw_fixture::style_set(text)
 }
 
 fn element(
     slot: u32,
     tag: &'static str,
     attrs: Vec<SnapshotAttr>,
-    styles: Vec<StyleDeclaration>,
+    styles: StyleSet,
     semantics: SnapshotSemantics,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        tag,
-        attrs,
-        StyleList::from_vec(styles),
-        None,
-        semantics,
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(node(slot), tag, attrs, None, semantics, children)
+            .with_style_set(styles),
+    )
 }
 
 fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
@@ -62,7 +55,7 @@ fn image(
     slot: u32,
     name: Option<&str>,
     alt: Option<&str>,
-    styles: Vec<StyleDeclaration>,
+    styles: StyleSet,
     semantics: SnapshotSemantics,
 ) -> SnapshotNode {
     let mut attrs = Vec::new();
@@ -80,7 +73,7 @@ fn view(children: Vec<SnapshotNode>) -> SnapshotNode {
         1,
         "view",
         Vec::new(),
-        Vec::new(),
+        StyleSet::EMPTY,
         SnapshotSemantics::default(),
         children,
     )
@@ -136,7 +129,7 @@ fn a_named_image_uses_its_intrinsic_size_and_center_contains() {
             2,
             Some("logo"),
             None,
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
         )])],
     );
@@ -218,11 +211,23 @@ fn object_position_aligns_logically_and_physically() {
     let dot = solid(1, 1, [255, 0, 0, 255]);
     let images = registry("dot", &dot);
     let cases = [
-        ("object-left object-top", Direction::Ltr, (0.0, 0.0)),
-        ("object-right object-bottom", Direction::Ltr, (40.0, 0.0)),
-        ("object-start", Direction::Ltr, (0.0, 0.0)),
-        ("object-start", Direction::Rtl, (40.0, 0.0)),
-        ("object-end", Direction::Rtl, (0.0, 0.0)),
+        ("object-left-top", Direction::Ltr, (0.0, 0.0)),
+        ("object-right-bottom", Direction::Ltr, (40.0, 0.0)),
+        (
+            "ltr:object-left rtl:object-right",
+            Direction::Ltr,
+            (0.0, 0.0),
+        ),
+        (
+            "ltr:object-left rtl:object-right",
+            Direction::Rtl,
+            (40.0, 0.0),
+        ),
+        (
+            "ltr:object-right rtl:object-left",
+            Direction::Rtl,
+            (0.0, 0.0),
+        ),
         ("object-left", Direction::Rtl, (0.0, 0.0)),
     ];
     for (class, direction, expected) in cases {
@@ -306,10 +311,10 @@ fn a_missing_name_or_invalid_state_is_a_placeholder() {
                 2,
                 Some("missing"),
                 None,
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default().with_state(SnapshotState::Invalid, true),
             ),
-            image(3, None, None, Vec::new(), SnapshotSemantics::default()),
+            image(3, None, None, StyleSet::EMPTY, SnapshotSemantics::default()),
         ])],
     );
     let scene = build(&invalid_unknown, &SceneEnv::default()).expect("invalid does not fail");
@@ -335,7 +340,7 @@ fn an_unknown_name_is_a_build_error() {
             2,
             Some("missing"),
             None,
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
         )])],
     );
@@ -385,43 +390,43 @@ fn uia_names_images_from_alt_and_label_and_skips_decorative_ones() {
                 2,
                 Some("logo"),
                 None,
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
             image(
                 3,
                 Some("logo"),
                 Some("A red square"),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
             image(
                 4,
                 Some("logo"),
                 Some("ignored alt"),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default().with_label("Chosen"),
             ),
             image(
                 5,
                 Some("logo"),
                 None,
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::new(false, actions),
             ),
             image(
                 6,
                 Some("logo"),
                 None,
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default().with_role(Role::Presentation),
             ),
-            image(7, None, None, Vec::new(), SnapshotSemantics::default()),
+            image(7, None, None, StyleSet::EMPTY, SnapshotSemantics::default()),
             image(
                 8,
                 None,
                 Some("Loading preview"),
-                Vec::new(),
+                StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
         ])],
@@ -574,7 +579,7 @@ fn a_handle_attribute_selects_the_registered_content_identity() {
             2,
             "image",
             vec![handle],
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
             Vec::new(),
         )])],
@@ -600,7 +605,7 @@ fn unknown_or_malformed_handles_are_explicit_and_invalid_keeps_a_placeholder() {
             2,
             "image",
             vec![text_attr("handle", "999999")],
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
             Vec::new(),
         )])],
@@ -620,7 +625,7 @@ fn unknown_or_malformed_handles_are_explicit_and_invalid_keeps_a_placeholder() {
             2,
             "image",
             vec![text_attr("handle", "999999")],
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default().with_state(SnapshotState::Invalid, true),
             Vec::new(),
         )])],
@@ -638,7 +643,7 @@ fn unknown_or_malformed_handles_are_explicit_and_invalid_keeps_a_placeholder() {
             2,
             "image",
             vec![text_attr("handle", "logo")],
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
             Vec::new(),
         )])],
@@ -658,7 +663,7 @@ fn unknown_or_malformed_handles_are_explicit_and_invalid_keeps_a_placeholder() {
             2,
             "image",
             vec![text_attr("name", "logo"), text_attr("handle", "1")],
-            Vec::new(),
+            StyleSet::EMPTY,
             SnapshotSemantics::default(),
             Vec::new(),
         )])],

@@ -622,22 +622,30 @@ fn a_later_turn_reports_a_deferred_semantic_state_publish() {
 #[test]
 fn a_later_turn_reports_a_deferred_inline_style_publish() {
     let (mut app, armed, idle) = deferred_content_runtime(DeferredContent::Style);
+    let expected_100 = zenui_style::cascade::InlineDecl::parse_css(
+        "width: 100px",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("parse width: 100px");
+    let expected_160 = zenui_style::cascade::InlineDecl::parse_css(
+        "width: 160px",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("parse width: 160px");
     let witness = |app: &Runtime| {
         app.presentation()
             .expect("snapshot")
             .find_label("deferred-attrs")
             .expect("bound attributes")
-            .styles()
-            .iter()
-            .find(|style| style.property() == Property::Width)
-            .map(|style| style.value())
+            .inline_decls()
+            .to_vec()
     };
-    assert_eq!(witness(&app), Some(StyleValue::Length(px(100.0))));
+    assert_eq!(witness(&app), expected_100);
 
     fail_deferred_write(&mut app, &armed);
     assert_eq!(
         witness(&app),
-        Some(StyleValue::Length(px(100.0))),
+        expected_100,
         "the failed turn keeps the committed inline style"
     );
 
@@ -653,7 +661,7 @@ fn a_later_turn_reports_a_deferred_inline_style_publish() {
     );
     assert_eq!(
         witness(&app),
-        Some(StyleValue::Length(px(160.0))),
+        expected_160,
         "the committed snapshot carries the deferred inline style"
     );
 }

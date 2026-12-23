@@ -124,11 +124,12 @@ fn origin_precedence_is_a_total_order_with_important_reversed() {
 
 #[test]
 fn compose_layers_inputs_by_origin_without_merging() {
+    let inline = InlineDecl::parse_css("width: 12px;", CapabilityMatrix::CURRENT).unwrap()[0];
     let input = ComposeInput::new()
         .with_recipe(&RECIPE)
         .with_scope(&SCOPE)
         .with_caller(&CALLER)
-        .with_inline(InlineDecl::new(Property::Width, StyleValue::Points(12)));
+        .with_inline(inline);
     let parts = input.into_parts();
 
     assert!(parts.base().is_empty());
@@ -138,10 +139,7 @@ fn compose_layers_inputs_by_origin_without_merging() {
         "配方与作用域表都在 components 原点，配方在前",
     );
     assert_eq!(parts.utilities(), [SheetRef::new(&CALLER)]);
-    assert_eq!(
-        parts.inline(),
-        [InlineDecl::new(Property::Width, StyleValue::Points(12))],
-    );
+    assert_eq!(parts.inline(), [inline]);
 }
 
 #[test]

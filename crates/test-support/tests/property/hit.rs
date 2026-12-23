@@ -14,7 +14,7 @@ use zenui_view::{HitLevel, HitPath, Point as ViewPoint, Rect as ViewRect};
 
 use crate::support::{
     boxed, cases_from_env, caught, check, check_case, close, element, finite_rect, height_style,
-    node, points_style, seed_from_env, smaller_i32, snapshot, view, width_style,
+    left_style, node, seed_from_env, smaller_i32, snapshot, top_style, view, width_style,
 };
 
 const SUITE: &str = "hit";
@@ -103,10 +103,10 @@ fn build_snapshot(case: &HitCase) -> PresentationSnapshot {
         children.push(element(
             FIRST_BOX_SLOT + index as u32,
             "view",
-            "absolute",
+            "position: absolute",
             vec![
-                points_style(zenui_style::Property::InsetLeft, *x),
-                points_style(zenui_style::Property::InsetTop, *y),
+                left_style(*x),
+                top_style(*y),
                 width_style(*width as f32),
                 height_style(*height as f32),
             ],
@@ -116,7 +116,7 @@ fn build_snapshot(case: &HitCase) -> PresentationSnapshot {
     }
     let root = view(
         ROOT_SLOT,
-        "relative",
+        "position: relative",
         vec![
             width_style(case.viewport.0 as f32),
             height_style(case.viewport.1 as f32),
@@ -500,26 +500,21 @@ fn scroll_scene(offset: (i32, i32)) -> Scene {
     let container = element(
         3,
         "view",
-        "absolute left-0 top-0 overflow-x-auto overflow-y-auto",
+        "position: absolute; left: 0px; top: 0px; overflow-x: auto; overflow-y: auto",
         vec![width_style(200.0), height_style(150.0)],
         Vec::new(),
         vec![element(
             4,
             "view",
-            "absolute left-0 top-0",
-            vec![
-                points_style(zenui_style::Property::InsetLeft, 0),
-                points_style(zenui_style::Property::InsetTop, 0),
-                width_style(500.0),
-                height_style(700.0),
-            ],
+            "position: absolute; left: 0px; top: 0px",
+            vec![width_style(500.0), height_style(700.0)],
             Vec::new(),
             Vec::new(),
         )],
     );
     let root = view(
         ROOT_SLOT,
-        "relative",
+        "position: relative",
         vec![width_style(400.0), height_style(300.0)],
         vec![container],
     );
@@ -584,7 +579,7 @@ fn root_scroll_shifts_the_hit_path() {
     let seed = seed_from_env(SEED);
     let root = view(
         ROOT_SLOT,
-        "flex-col",
+        "display: flex; flex-direction: column",
         Vec::new(),
         vec![boxed(2, "", 300.0, 700.0, Vec::new())],
     );
@@ -631,7 +626,7 @@ fn an_empty_scene_has_no_hits() {
     let seed = seed_from_env(SEED);
     let root = view(
         ROOT_SLOT,
-        "relative",
+        "position: relative",
         vec![width_style(0.0), height_style(0.0)],
         Vec::new(),
     );

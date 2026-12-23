@@ -146,8 +146,5 @@ pub mod prelude {
         SnapshotMountedRow, SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotState,
         SnapshotText, SnapshotValue, TextEditState,
     };
-    pub use zenui_style::{
-        Color, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration, StyleOrigin,
-        StyleValue, em, px,
-    };
+    pub use zenui_style::{Color, Direction, Length, LengthUnit, Opacity, em, px};
 }

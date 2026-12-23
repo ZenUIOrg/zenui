@@ -464,7 +464,7 @@ impl MotionPresence {
             let parent_computed = parent_key_map
                 .get(&id)
                 .and_then(|&pk| layout.cascade.cached(pk))
-                .map(|c| Arc::clone(&c.descendant));
+                .map(|c| Arc::clone(&c.style));
             let ancestor_components = layout.cascade.ancestor_components(element.key()).to_vec();
             let ancestor_utilities = layout.cascade.ancestor_utilities(element.key()).to_vec();
             let sibling_position = layout.cascade.sibling_position(element.key());
@@ -755,7 +755,6 @@ fn inject_exit_attrs_recursive(
             element.id(),
             element.tag(),
             stub_attrs,
-            zenui_style::StyleList::Shared(Arc::from(element.styles())),
             None,
             element.semantics(),
             Vec::new(),
@@ -804,7 +803,6 @@ fn inject_exit_attrs_recursive(
         element.id(),
         element.tag(),
         attrs,
-        zenui_style::StyleList::Shared(Arc::from(element.styles())),
         element.edit().cloned(),
         element.semantics(),
         children,
@@ -911,9 +909,8 @@ fn dry_run_ghost_has_finite_exit(
         if let Some(p) = parent_c {
             input = input.with_parent_style(p);
         }
-        let Ok(out) = zenui_style::cascade::Resolve::run_with_coexistence_and_deps(
+        let Ok(out) = zenui_style::cascade::Resolve::run_with_extra_inline_and_deps(
             input,
-            zenui_style::cascade::LegacyCoexistence::EMPTY,
             el.inline_decls(),
             None,
         ) else {

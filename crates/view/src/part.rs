@@ -12,8 +12,8 @@ use zenui_style::vocabulary::AttrKey;
 
 use crate::event::chain_events;
 use crate::{
-    Attr, ClassInput, ClassList, ComponentPlan, CssInlineStyle, ElementRefId, IntoClass,
-    IntoCssValue, IntoElementRef, MountError, MountPlan, MountResult, PlanNode,
+    Attr, ClassInput, ComponentPlan, CssInlineStyle, ElementRefId, IntoClass, IntoCssValue,
+    IntoElementRef, MountError, MountPlan, MountResult, PlanNode,
 };
 
 /// 一个部件交给调用方的渲染上下文。
@@ -32,7 +32,6 @@ use crate::{
 #[derive(Default)]
 pub struct PartContext {
     attrs: Vec<Attr>,
-    class: ClassList,
     sheets: Vec<SheetRef>,
     caller_classes: Vec<ClassInput>,
     inline_decls: Vec<InlineDecl>,
@@ -54,13 +53,6 @@ impl PartContext {
     #[must_use]
     pub fn attr(mut self, attr: Attr) -> Self {
         push_part_attr(&mut self.attrs, attr);
-        self
-    }
-
-    /// 追加过渡期旧 `ClassList`；调用方 class 在合并后位于其后。
-    #[must_use]
-    pub fn class(mut self, class: impl Into<ClassList>) -> Self {
-        self.class.extend(class.into());
         self
     }
 
@@ -128,7 +120,6 @@ impl PartContext {
         for attr in other.attrs {
             push_part_attr(&mut self.attrs, attr);
         }
-        self.class.extend(other.class);
         self.sheets.extend(other.sheets);
         self.caller_classes.extend(other.caller_classes);
         self.inline_decls.extend(other.inline_decls);
@@ -140,11 +131,6 @@ impl PartContext {
     /// 部件属性，按追加顺序。
     pub fn attrs(&self) -> &[Attr] {
         &self.attrs
-    }
-
-    /// 部件旧 class。
-    pub fn class_styles(&self) -> &ClassList {
-        &self.class
     }
 
     /// 部件级联配方表，按追加顺序。
@@ -184,10 +170,6 @@ impl PartContext {
     pub fn apply_to(self, node: PlanNode) -> Result<PlanNode, MountError> {
         match node {
             PlanNode::Element(mut element) => {
-                let mut class = self.class;
-                class.extend(element.class_styles);
-                element.class_styles = class;
-
                 if !self.sheets.is_empty() {
                     let existing_compose = element.compose.take();
                     let mut merged_compose = ComposeInput::new();
@@ -220,11 +202,6 @@ impl PartContext {
                         match ci {
                             ClassInput::Empty => {}
                             ClassInput::Sheet(sheet) => pre_sheets.push(SheetRef::new(sheet)),
-                            ClassInput::StaticList(list) => {
-                                let mut merged = list;
-                                merged.extend(element.class_styles);
-                                element.class_styles = merged;
-                            }
                             ClassInput::Dynamic(read) => {
                                 pre_dynamic = Some(read);
                             }
@@ -430,15 +407,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        ClickEvent, EventSource, Modifiers, MouseButton, attr, component, on_click, semantic_label,
-        styled_element,
+        ClickEvent, EventSource, Modifiers, MouseButton, attr, component, element as raw_element,
+        on_click, semantic_label,
     };
     use zenui_presentation::{NodeId, NodeRef};
-    use zenui_style::{Condition, Property, StyleValue, parse_class_literal};
 
-    fn styles(text: &'static str) -> ClassList {
-        ClassList::from_vec(parse_class_literal(text).expect("registered class tokens"))
-    }
+    static PART_SHEET: Sheet = Sheet::scope(&["part"]);
+    static CALLER_SHEET: Sheet = Sheet::scope(&["caller"]);
 
     fn reference(slot: u32) -> ElementRefId {
         ElementRefId {
@@ -448,8 +423,8 @@ mod tests {
         }
     }
 
-    fn element(attrs: Vec<Attr>, class: ClassList, refs: Vec<ElementRefId>) -> PlanNode {
-        let node = styled_element("button", attrs, class, Vec::new(), Vec::new());
+    fn element(attrs: Vec<Attr>, refs: Vec<ElementRefId>) -> PlanNode {
+        let node = raw_element("button", attrs, Vec::new());
         match node {
             PlanNode::Element(mut element) => {
                 element.element_refs = refs;
@@ -471,11 +446,7 @@ mod tests {
         let part = PartContext::new()
             .attr(attr("data-slot", "trigger"))
             .attr(semantic_label("part label"));
-        let caller = element(
-            vec![semantic_label("caller label")],
-            ClassList::empty(),
-            Vec::new(),
-        );
+        let caller = element(vec![semantic_label("caller label")], Vec::new());
 
         let merged = part.apply_to(caller).expect("element node");
         let attrs = attrs_of(&merged);
@@ -527,7 +498,6 @@ mod tests {
                 log_caller.borrow_mut().push("caller");
                 e.prevent_default();
             })],
-            ClassList::empty(),
             Vec::new(),
         );
 
@@ -557,7 +527,6 @@ mod tests {
         let comp = component("Inner", || {
             Ok(MountPlan::new(vec![element(
                 Vec::new(),
-                ClassList::empty(),
                 vec![reference(2)],
             )]))
         });
@@ -579,29 +548,23 @@ mod tests {
     }
 
     #[test]
-    fn part_class_precedes_the_caller_class() {
-        let part = PartContext::new().class(styles("bg-accent p-2"));
-        let caller = element(Vec::new(), styles("bg-surface"), Vec::new());
+    fn part_sheet_and_caller_sheet_keep_origin_separation() {
+        let part = PartContext::new().sheet(&PART_SHEET);
+        let caller = element(Vec::new(), Vec::new()).with_caller_sheet(&CALLER_SHEET);
 
         let merged = part.apply_to(caller).expect("element node");
         let PlanNode::Element(element) = merged else {
             panic!("expected an element");
         };
-        let declarations = element.class_styles.as_slice();
-        assert_eq!(declarations[0].property(), Property::Background);
-        assert_eq!(
-            declarations.last().map(|declaration| declaration.value()),
-            Some(StyleValue::Token(zenui_style::token::TokenId::Color(
-                zenui_style::token::ColorToken::Surface
-            ))),
-            "调用方 class 在后，同属性同条件按后来者胜"
-        );
+        let compose = element.compose.expect("compose present");
+        assert_eq!(compose.recipes(), &[SheetRef::new(&PART_SHEET)]);
+        assert_eq!(compose.callers(), &[SheetRef::new(&CALLER_SHEET)]);
     }
 
     #[test]
     fn part_and_caller_references_all_bind_to_the_element() {
         let part = PartContext::new().bind(reference(1));
-        let caller = element(Vec::new(), ClassList::empty(), vec![reference(2)]);
+        let caller = element(Vec::new(), vec![reference(2)]);
 
         let merged = part.apply_to(caller).expect("element node");
         let PlanNode::Element(element) = merged else {
@@ -619,17 +582,5 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, MountError::PartApply(_)), "{error:?}");
-    }
-
-    #[test]
-    fn conditions_survive_the_class_merge() {
-        let part = PartContext::new().class(styles("hover:bg-accent"));
-        let caller = element(Vec::new(), ClassList::empty(), Vec::new());
-
-        let merged = part.apply_to(caller).expect("element node");
-        let PlanNode::Element(element) = merged else {
-            panic!("expected an element");
-        };
-        assert_eq!(element.class_styles[0].condition(), Condition::HOVER);
     }
 }

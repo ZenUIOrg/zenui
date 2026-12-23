@@ -46,8 +46,8 @@ pub(crate) mod cascade_probe {
     use zenui::presentation::SnapshotElement;
     use zenui::style::cascade::{
         BuiltinAnimationVal, CascadeDirection, ComputedStyle, Environment, Facts, Inherited,
-        LegacyCoexistence, LengthPercentage, NodeFacts, Resolve, ResolveInput, SizeValue,
-        ThemeGeneration, Transform2dOp,
+        LengthPercentage, NodeFacts, Resolve, ResolveInput, SizeValue, ThemeGeneration,
+        Transform2dOp,
     };
     use zenui::style::theme::Theme;
     use zenui::style::token::ColorToken;
@@ -101,9 +101,8 @@ pub(crate) mod cascade_probe {
         env.theme_vars = Arc::new(Theme::light().to_cascade_theme_vars());
         let mut inherited = Inherited::root(&env);
         inherited.direction = direction;
-        Resolve::run_with_coexistence_and_deps(
+        Resolve::run_with_extra_inline_and_deps(
             ResolveInput::new(set, &facts, &inherited, &env, ThemeGeneration::INITIAL),
-            LegacyCoexistence::EMPTY,
             element.inline_decls(),
             None,
         )

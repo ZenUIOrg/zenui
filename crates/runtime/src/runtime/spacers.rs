@@ -41,8 +41,6 @@ pub(crate) fn ensure_spacers(
                 binding: Some(role),
                 relation_ref: None,
             }],
-            class_styles: zenui_view::ClassList::empty(),
-            inline_styles: Vec::new(),
             style_set: zenui_style::cascade::StyleSet::EMPTY,
             events: Vec::new(),
             edit: LocalState::None,

@@ -17,7 +17,7 @@ use zenui_css::selector::{CompoundSelector, SelectorList, SelectorProfile, parse
 use super::relation::{CompoundPool, lookup_existing_compound, try_canonicalize_local_compound};
 use super::{
     CapabilityMatrix, ColorRgba, CompiledSheet, Compose, ComposeInput, CompoundId, ElementTree,
-    Environment, Facts, INLINE_RELATION_BITS, Inherited, LegacyCoexistence, LogicalSiblingPosition,
+    Environment, Facts, INLINE_RELATION_BITS, Inherited, LogicalSiblingPosition,
     LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_RELATION_COMPOUNDS, MatchDepRecorder,
     NodeFacts, NodeId, PropertyId, PseudoStateFlags, RelationBitset, RelationCapacityError,
     RelationDeps, Resolve, ResolveInput, Sheet, SheetParseError, StyleLayers, ThemeGeneration,
@@ -356,7 +356,7 @@ fn match_dep_recorder_tracks_multi_combinator_chains_and_set_interaction_preserv
     let env = Environment::new();
     let tree_arc = Arc::new(tree);
     let mut rec = MatchDepRecorder::new();
-    let out = Resolve::run_with_coexistence_and_deps(
+    let out = Resolve::run_with_extra_inline_and_deps(
         ResolveInput::new(
             ss,
             &Facts::in_tree(Arc::clone(&tree_arc), c),
@@ -364,7 +364,6 @@ fn match_dep_recorder_tracks_multi_combinator_chains_and_set_interaction_preserv
             &env,
             ThemeGeneration::INITIAL,
         ),
-        LegacyCoexistence::EMPTY,
         &[],
         Some(&mut rec),
     )
@@ -612,7 +611,7 @@ fn relation_bitset_spills_past_256_compounds_with_oracle_parity_and_static_subje
 
     let oracle_arc = Arc::new(oracle_tree);
     for idx in [0usize, 128, 255, 256, probe, 269] {
-        let f_out = Resolve::run_with_coexistence_and_deps(
+        let f_out = Resolve::run_with_extra_inline_and_deps(
             ResolveInput::new(
                 ss,
                 &Facts::in_tree(Arc::clone(&fast_arc), targets[idx]),
@@ -620,12 +619,11 @@ fn relation_bitset_spills_past_256_compounds_with_oracle_parity_and_static_subje
                 &env,
                 ThemeGeneration::INITIAL,
             ),
-            LegacyCoexistence::EMPTY,
             &[],
             None,
         )
         .expect("fast resolve");
-        let o_out = Resolve::run_with_coexistence_and_deps(
+        let o_out = Resolve::run_with_extra_inline_and_deps(
             ResolveInput::new(
                 ss,
                 &Facts::in_tree(Arc::clone(&oracle_arc), targets[idx]),
@@ -633,7 +631,6 @@ fn relation_bitset_spills_past_256_compounds_with_oracle_parity_and_static_subje
                 &env,
                 ThemeGeneration::INITIAL,
             ),
-            LegacyCoexistence::EMPTY,
             &[],
             None,
         )

@@ -393,7 +393,6 @@ impl SnapshotBuilder<'_> {
             element.id,
             state.element_tag(id),
             attrs.attrs,
-            snapshot_styles(state, id),
             snapshot_edit(state.element_local(id)),
             attrs.semantics,
         )

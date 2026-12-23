@@ -4,8 +4,6 @@
 //! `ResolvedPlacement` 与最终元素矩形，并按同样的安全边距公式独立重算可用
 //! 空间；浮层中心必须出现在命中链中，证明放置、裁剪与命中读取同一份矩形。
 
-use zenui_style::StyleList;
-
 use zenui_presentation::{
     PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotSemantics,
 };
@@ -18,8 +16,8 @@ use zenui_test_support::fuzz::{Rng, corpus_lines};
 
 use crate::support::{
     Fields, SAFE_MARGIN, boxed, cases_from_env, caught, check, check_case, close, element,
-    finite_rect, height_style, node, points_style, seed_from_env, smaller_i32, snapshot, text_attr,
-    view, viewport_contains, width_style,
+    finite_rect, height_style, left_style, node, seed_from_env, smaller_i32, snapshot, text_attr,
+    top_style, view, viewport_contains, width_style,
 };
 
 const SUITE: &str = "placement";
@@ -194,10 +192,10 @@ fn build_snapshot(case: &Case) -> PresentationSnapshot {
         children.push(element(
             ANCHOR_SLOT,
             "view",
-            "absolute",
+            "position: absolute",
             vec![
-                points_style(zenui_style::Property::InsetLeft, x),
-                points_style(zenui_style::Property::InsetTop, y),
+                left_style(x),
+                top_style(y),
                 width_style(width as f32),
                 height_style(height as f32),
             ],
@@ -216,7 +214,6 @@ fn build_snapshot(case: &Case) -> PresentationSnapshot {
         node(OVERLAY_SLOT),
         "overlay",
         overlay_attrs(case),
-        StyleList::empty(),
         None,
         overlay_semantics(case),
         vec![panel],
@@ -224,7 +221,7 @@ fn build_snapshot(case: &Case) -> PresentationSnapshot {
     children.push(SnapshotNode::Element(overlay));
     let root = view(
         ROOT_SLOT,
-        "relative",
+        "position: relative",
         vec![
             width_style(case.viewport.0 as f32),
             height_style(case.viewport.1 as f32),
@@ -846,14 +843,13 @@ fn invalid_placement_attributes_are_explicit_errors() {
             node(OVERLAY_SLOT),
             "overlay",
             attrs,
-            StyleList::empty(),
             None,
             SnapshotSemantics::default(),
             vec![boxed(PANEL_SLOT, "", 40.0, 40.0, Vec::new())],
         );
         let root = view(
             ROOT_SLOT,
-            "relative",
+            "position: relative",
             vec![width_style(400.0), height_style(300.0)],
             vec![SnapshotNode::Element(overlay)],
         );
@@ -963,7 +959,6 @@ fn duplicate_node_ids_never_panic() {
             text_attr("anchor-x", "10"),
             text_attr("anchor-y", "10"),
         ],
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         vec![boxed(PANEL_SLOT, "", 40.0, 40.0, Vec::new())],
@@ -976,14 +971,13 @@ fn duplicate_node_ids_never_panic() {
             text_attr("anchor-x", "20"),
             text_attr("anchor-y", "20"),
         ],
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         vec![boxed(PANEL_SLOT + 1, "", 30.0, 30.0, Vec::new())],
     );
     let root = view(
         ROOT_SLOT,
-        "relative",
+        "position: relative",
         vec![width_style(400.0), height_style(300.0)],
         vec![
             SnapshotNode::Element(overlay),

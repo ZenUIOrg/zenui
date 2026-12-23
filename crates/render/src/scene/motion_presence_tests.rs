@@ -558,7 +558,6 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
         SnapshotSemantics, SnapshotValue,
     };
     use zenui_presentation::NodeRef;
-    use zenui_style::StyleList;
     use zenui_style::cascade::{
         CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
     };
@@ -859,7 +858,6 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
                 "data-kind",
                 SnapshotValue::Text("root-ghost".into()),
             )],
-            StyleList::default(),
             None,
             SnapshotSemantics::default(),
             Vec::new(),
@@ -982,7 +980,6 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
                 id,
                 "text-input",
                 attrs,
-                StyleList::default(),
                 None,
                 SnapshotSemantics::default(),
                 Vec::new(),
@@ -993,7 +990,6 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
             em_root_id,
             "view",
             Vec::new(),
-            StyleList::default(),
             None,
             SnapshotSemantics::default(),
             vec![

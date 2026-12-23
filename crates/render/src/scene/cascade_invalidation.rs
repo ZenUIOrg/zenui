@@ -372,12 +372,11 @@ impl RetainedLayout {
                 self.any_presence_nodes = true;
             }
 
-            if let Some((primary, descendant, read_parent_non_inherited)) = fresh.cascade_computed {
-                let new_desc = Arc::clone(&descendant);
+            if let Some((style, read_parent_non_inherited)) = fresh.cascade_computed {
+                let new_style = Arc::clone(&style);
                 let (prev, container_meta_changed) = self.cascade.set_computed_cached(
                     key,
-                    primary,
-                    descendant,
+                    style,
                     read_parent_non_inherited,
                     Some(dep_recorder),
                 );
@@ -389,7 +388,7 @@ impl RetainedLayout {
                 let propagate_all_children = match &prev {
                     None => true,
                     Some(old) => {
-                        Inherited::from_parent(&old.descendant) != Inherited::from_parent(&new_desc)
+                        Inherited::from_parent(&old.style) != Inherited::from_parent(&new_style)
                     }
                 };
                 if propagate_all_children {
@@ -397,7 +396,7 @@ impl RetainedLayout {
                         dirty.insert(child_nid);
                     }
                 } else if let Some(old) = &prev
-                    && old.descendant != new_desc
+                    && old.style != new_style
                 {
                     for &child_nid in self.cascade.children_of(nid) {
                         let child_reads_non_inherited = self
@@ -631,14 +630,9 @@ impl RetainedLayout {
             self.tree.calcs_mut(),
             dep_recorder.as_mut(),
         )?;
-        if let Some((primary, descendant, read_parent_non_inherited)) = fresh.cascade_computed {
-            self.cascade.set_computed_cached(
-                key,
-                primary,
-                descendant,
-                read_parent_non_inherited,
-                dep_recorder,
-            );
+        if let Some((style, read_parent_non_inherited)) = fresh.cascade_computed {
+            self.cascade
+                .set_computed_cached(key, style, read_parent_non_inherited, dep_recorder);
         }
         let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
         let new_style = fresh.style;

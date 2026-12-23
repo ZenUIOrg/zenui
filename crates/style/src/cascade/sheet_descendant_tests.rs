@@ -6,9 +6,8 @@ use super::facts::{Environment, Facts, NodeFacts};
 use super::sheet::CompiledSheet;
 use super::types::{FixedPx, LengthPercentage, SizeValue};
 use super::{
-    Compose, ComposeInput, ContainerTypeFact, ElementTree, LegacyCoexistence, MatchDepRecorder,
-    PseudoStateFlags, Resolve, ResolveInput, Sheet, SheetBuilder, SheetRef, StyleSet,
-    ThemeGeneration,
+    Compose, ComposeInput, ContainerTypeFact, ElementTree, MatchDepRecorder, PseudoStateFlags,
+    Resolve, ResolveInput, Sheet, SheetBuilder, SheetRef, StyleSet, ThemeGeneration,
 };
 
 #[test]
@@ -254,7 +253,7 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
     .expect("resolve under a");
     assert_eq!(out_a.style.layout.width, SizeValue::Auto);
     let mut rec = MatchDepRecorder::new();
-    let out_cls = Resolve::run_with_coexistence_and_deps(
+    let out_cls = Resolve::run_with_extra_inline_and_deps(
         ResolveInput::new(
             StyleSet::EMPTY,
             &Facts::in_tree(Arc::clone(&tree_lbl), child_under_cls),
@@ -263,7 +262,6 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
             ThemeGeneration::INITIAL,
         )
         .with_ancestor_utilities(&lbl_ancestors),
-        LegacyCoexistence::EMPTY,
         &[],
         Some(&mut rec),
     )

@@ -17,9 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use zenui_style::Length;
 use zenui_style::cascade::{InlineDecl, StyleSet};
 use zenui_style::vocabulary::{AttrKey, Role, access_key_character};
-use zenui_style::{Length, StyleDeclaration, StyleList};
 
 mod children;
 mod editor;
@@ -646,7 +646,6 @@ fn shallow_changed(left: &SnapshotNode, right: &SnapshotNode) -> bool {
             left.id() != right.id()
                 || left.tag != right.tag
                 || left.attrs != right.attrs
-                || left.styles != right.styles
                 || left.style_set != right.style_set
                 || left.extras != right.extras
                 || left.semantics != right.semantics
@@ -665,16 +664,12 @@ pub enum SnapshotNode {
     Text(SnapshotText),
 }
 
-/// 快照节点的头预算：`SnapshotNode`（元素槽头与文本槽头的联合）必须
-/// 落在 64–104 B，元素变体决定实际大小。
+/// 快照节点的头预算：`SnapshotNode`（元素槽头与文本槽头的联合）必须落在 64–96 B。
 ///
 /// 元素槽头把 `NodeId` 拆成 `NodeRef` 与 runtime 以省下一次对齐填充，
-/// attrs/edit/children 全部外置；内联 `TextEditState`（88 B）会立刻
-/// 破坏预算，因此编辑状态装箱。类型化声明列表与样式集句柄并存期间，句柄
-/// 占用的 4 B 连同对齐填充让预算比声明列表单独存在时多 8 B；声明列表退役
-/// 后预算回到 96 B。
+/// attrs/edit/children 全部外置；旧 `StyleList` 退役后每个元素仅持 4 B `StyleSet` 句柄。
 const _: () = assert!(std::mem::size_of::<SnapshotNode>() >= 64);
-const _: () = assert!(std::mem::size_of::<SnapshotNode>() <= 104);
+const _: () = assert!(std::mem::size_of::<SnapshotNode>() <= 96);
 
 impl SnapshotNode {
     /// 若当前节点是元素，返回其元素数据。
@@ -775,7 +770,6 @@ pub struct SnapshotElement {
     pub(crate) actions: SnapshotActions,
     pub(crate) tag: &'static str,
     pub(crate) attrs: Box<[SnapshotAttr]>,
-    pub(crate) styles: StyleList,
     pub(crate) style_set: StyleSet,
     pub(crate) extras: Option<Box<SnapshotElementExtras>>,
     pub(crate) semantics: Option<Arc<SnapshotRichSemantics>>,
@@ -789,7 +783,6 @@ impl fmt::Debug for SnapshotElement {
             .field("id", &self.id())
             .field("tag", &self.tag)
             .field("attrs", &self.attrs)
-            .field("styles", &self.styles)
             .field("style_set", &self.style_set)
             .field("edit", &self.edit())
             .field("inline_decls", &self.inline_decls())
@@ -807,7 +800,6 @@ pub struct SnapshotElementParts {
     runtime: u32,
     tag: &'static str,
     attrs: Box<[SnapshotAttr]>,
-    styles: StyleList,
     style_set: StyleSet,
     edit: Option<TextEditState>,
     inline_decls: Box<[InlineDecl]>,
@@ -821,7 +813,6 @@ impl SnapshotElementParts {
         id: NodeId,
         tag: &'static str,
         attrs: Vec<SnapshotAttr>,
-        styles: StyleList,
         edit: Option<TextEditState>,
         semantics: SnapshotSemantics,
     ) -> Self {
@@ -830,7 +821,6 @@ impl SnapshotElementParts {
             runtime: id.runtime_id(),
             tag,
             attrs: attrs.into_boxed_slice(),
-            styles,
             style_set: StyleSet::EMPTY,
             edit,
             inline_decls: Box::new([]),
@@ -861,7 +851,6 @@ impl SnapshotElementParts {
             && self.runtime == element.runtime
             && self.tag == element.tag
             && self.attrs == element.attrs
-            && self.styles == element.styles
             && self.style_set == element.style_set
             && self.edit.as_ref() == element.edit()
             && self.inline_decls.as_ref() == element.inline_decls()
@@ -878,7 +867,6 @@ impl SnapshotElementParts {
             actions: self.semantics.actions,
             tag: self.tag,
             attrs: self.attrs,
-            styles: self.styles,
             style_set: self.style_set,
             extras: SnapshotElementExtras::from_parts(self.edit, self.inline_decls),
             semantics: self.semantics.rich,
@@ -894,7 +882,6 @@ impl SnapshotElement {
         id: NodeId,
         tag: &'static str,
         attrs: Vec<SnapshotAttr>,
-        styles: StyleList,
         edit: Option<TextEditState>,
         semantics: SnapshotSemantics,
         children: Vec<SnapshotNode>,
@@ -906,7 +893,6 @@ impl SnapshotElement {
             actions: semantics.actions,
             tag,
             attrs: attrs.into_boxed_slice(),
-            styles,
             style_set: StyleSet::EMPTY,
             extras: SnapshotElementExtras::from_parts(edit, Box::new([])),
             semantics: semantics.rich,
@@ -976,12 +962,6 @@ impl SnapshotElement {
     /// 按名称查找已解析的数据属性；语义属性不会命中。
     pub fn attr(&self, name: &str) -> Option<&SnapshotAttr> {
         self.attrs.iter().find(|attr| attr.name == name)
-    }
-
-    /// 类型化样式声明：class 声明保持源码顺序，inline 声明附加在其后，
-    /// 由 `origin` 区分。原始 `class` 字符串不会出现在属性或这里。
-    pub fn styles(&self) -> &[StyleDeclaration] {
-        self.styles.as_slice()
     }
 
     /// 元素挂载时合成的样式集句柄：按原点分层的 sheet 列表。
@@ -1447,6 +1427,7 @@ impl SnapshotSemantics {
             AttrKey::Value
             | AttrKey::Disabled
             | AttrKey::Id
+            | AttrKey::Dir
             | AttrKey::Type
             | AttrKey::Name
             | AttrKey::Alt

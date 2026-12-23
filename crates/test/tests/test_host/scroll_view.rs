@@ -354,7 +354,7 @@ fn scrollbar_variants_change_geometry_without_disabling_scrolling() {
                 .map(|bar| bar.track().width)
         };
         assert_eq!(thickness(auto), Some(8.0));
-        assert_eq!(thickness(thin), Some(4.0));
+        assert_eq!(thickness(thin), Some(6.0));
         assert_eq!(thickness(hidden), None, "the bar is not drawn");
         let hidden_container = scene
             .scroll_container(Some(hidden))

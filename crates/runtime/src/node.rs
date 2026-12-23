@@ -16,7 +16,7 @@ use zenui_core::model::RowSet;
 use zenui_presentation::NodeRef;
 use zenui_style::cascade::StyleSet;
 use zenui_style::vocabulary::Role;
-use zenui_style::{Color, Length, Opacity, Property, StyleValue};
+use zenui_style::{Color, Length, Opacity};
 
 use crate::signal::{Memo, ReactiveValue, Signal};
 use crate::store::Field;
@@ -458,7 +458,6 @@ macro_rules! list_id {
 
 list_id!(
     AttrListId,
-    StyleListId,
     EventListId,
     EditStateId,
     BindingListId,
@@ -469,8 +468,6 @@ list_id!(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct AuxHandles {
     pub(crate) attrs: AttrListId,
-    pub(crate) class_styles: StyleListId,
-    pub(crate) inline_styles: StyleListId,
     pub(crate) style_set: StyleSet,
     pub(crate) events: EventListId,
     pub(crate) edit: EditStateId,
@@ -524,7 +521,6 @@ pub(crate) enum BindingPart {
     ForEach,
     Text,
     Attr(&'static str),
-    Style(Property),
     CssStyle(&'static str),
     Class,
 }
@@ -536,9 +532,8 @@ impl BindingPart {
             Self::ForEach => 1,
             Self::Text => 2,
             Self::Attr(_) => 3,
-            Self::Style(_) => 4,
-            Self::CssStyle(_) => 5,
-            Self::Class => 6,
+            Self::CssStyle(_) => 4,
+            Self::Class => 5,
         }
     }
 }
@@ -549,7 +544,6 @@ impl Ord for BindingPart {
             .cmp(&other.rank())
             .then_with(|| match (self, other) {
                 (Self::Attr(left), Self::Attr(right)) => left.cmp(right),
-                (Self::Style(left), Self::Style(right)) => (*left as u8).cmp(&(*right as u8)),
                 (Self::CssStyle(left), Self::CssStyle(right)) => left.cmp(right),
                 _ => std::cmp::Ordering::Equal,
             })
@@ -1311,25 +1305,6 @@ impl BindingTable {
     /// 已提交类型化角色；`None` 表示首次求值尚未成功。
     pub(crate) fn role_current(&self, reference: BindingRef) -> Option<Role> {
         self.slot::<Role>(reference).and_then(|slot| slot.current)
-    }
-
-    /// 已提交的 inline 样式值；颜色/长度/不透明度映射为统一的样式值。
-    pub(crate) fn inline_style(&self, reference: BindingRef) -> Option<StyleValue> {
-        match reference.table() {
-            COLOR_TABLE => self
-                .slot::<Color>(reference)
-                .and_then(|slot| slot.current)
-                .map(StyleValue::Color),
-            LENGTH_TABLE => self
-                .slot::<Length>(reference)
-                .and_then(|slot| slot.current)
-                .map(StyleValue::Length),
-            OPACITY_TABLE => self
-                .slot::<Opacity>(reference)
-                .and_then(|slot| slot.current)
-                .map(|value| StyleValue::Opacity(value.value())),
-            _ => None,
-        }
     }
 
     pub(crate) fn live(&self) -> usize {

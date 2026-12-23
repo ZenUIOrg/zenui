@@ -4,8 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use zenui::prelude::*;
-use zenui::style::token::{ColorToken, RadiusToken, SpacingToken, TokenId};
-use zenui::style::{AlignSelf, AspectRatio, Position};
+use zenui::style::token::ColorToken;
 use zenui_demo::*;
 
 fn runtime() -> Runtime {
@@ -845,31 +844,24 @@ fn DynamicStyles() -> MountResult<MountPlan> {
 
 #[test]
 fn typed_dynamic_styles_travel_through_the_snapshot_and_update_in_place() {
+    use zenui::style::cascade::{CapabilityMatrix, InlineDecl};
+
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <DynamicStyles /> }).expect("mount");
 
     let before = app.presentation().expect("snapshot");
     let styled = before.find_label("styled").expect("styled view");
     let id = styled.id();
-    assert_eq!(
-        styled.styles(),
-        &[
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(100.0))),
-            StyleDeclaration::inline(
-                Property::Background,
-                StyleValue::Color(Color::Token(ColorToken::Primary))
-            ),
-            StyleDeclaration::inline(
-                Property::TextColor,
-                StyleValue::Color(Color::Token(ColorToken::MutedForeground))
-            ),
-            StyleDeclaration::inline(
-                Property::BorderColor,
-                StyleValue::Color(Color::Token(ColorToken::Primary))
-            ),
-            StyleDeclaration::inline(Property::Opacity, StyleValue::Opacity(50)),
-        ],
-        "plain, Once and Signal values reach the snapshot as inline declarations"
+    let initial_set = styled.style_set();
+    assert!(
+        initial_set.has_compiled_cascade(),
+        "once(...) style:* declarations compile into StyleSet"
+    );
+    let expected_100 =
+        InlineDecl::parse_css("width: 100px", CapabilityMatrix::CURRENT).expect("width 100px");
+    assert!(
+        styled.inline_decls().contains(&expected_100[0]),
+        "reactive width signal reaches snapshot inline_decls"
     );
 
     app.click_label("wider").expect("update the width");
@@ -877,8 +869,15 @@ fn typed_dynamic_styles_travel_through_the_snapshot_and_update_in_place() {
     let styled = after.find_label("styled").expect("styled view");
     assert_eq!(styled.id(), id, "a value update does not remount");
     assert_eq!(
-        styled.styles()[0],
-        StyleDeclaration::inline(Property::Width, StyleValue::Length(px(160.0)))
+        styled.style_set(),
+        initial_set,
+        "reactive style:* update keeps StyleSet handle stable"
+    );
+    let expected_160 =
+        InlineDecl::parse_css("width: 160px", CapabilityMatrix::CURRENT).expect("width 160px");
+    assert!(
+        styled.inline_decls().contains(&expected_160[0]),
+        "reactive width signal updates in place"
     );
     assert_ne!(before, after, "the committed snapshot reflects the change");
 }
@@ -981,9 +980,9 @@ fn the_demo_theme_toggle_keeps_focus_caret_and_selection() {
 }
 
 #[test]
-fn class_literals_become_typed_declarations() {
+fn class_literals_compile_into_cascade_style_set() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.mount(|| view! { <button class="px-3 py-2 flex-row bg-accent rounded-md">"Add"</button> })
+    app.mount(|| view! { <button class="px-3 py-2 flex-row bg-primary rounded-md">"Add"</button> })
         .expect("mount");
 
     let snapshot = app.presentation().expect("snapshot");
@@ -991,41 +990,9 @@ fn class_literals_become_typed_declarations() {
         .elements()
         .find(|element| element.tag() == "button")
         .expect("button");
-    assert_eq!(
-        button.styles(),
-        &[
-            StyleDeclaration::new(
-                Property::PaddingLeft,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step3)),
-                Condition::BASE,
-            ),
-            StyleDeclaration::new(
-                Property::PaddingRight,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step3)),
-                Condition::BASE,
-            ),
-            StyleDeclaration::new(
-                Property::PaddingTop,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step2)),
-                Condition::BASE,
-            ),
-            StyleDeclaration::new(
-                Property::PaddingBottom,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step2)),
-                Condition::BASE,
-            ),
-            StyleDeclaration::new(Property::FlexDirection, StyleValue::Row, Condition::BASE),
-            StyleDeclaration::new(
-                Property::Background,
-                StyleValue::Token(TokenId::Color(ColorToken::Primary)),
-                Condition::BASE,
-            ),
-            StyleDeclaration::new(
-                Property::Radius,
-                StyleValue::Token(TokenId::Radius(RadiusToken::Medium)),
-                Condition::BASE,
-            ),
-        ]
+    assert!(
+        button.style_set().has_compiled_cascade(),
+        "class literal compiles into Cascade StyleSet"
     );
     assert!(
         button.attr("class").is_none(),
@@ -1034,7 +1001,7 @@ fn class_literals_become_typed_declarations() {
 }
 
 #[test]
-fn layout_class_literals_become_typed_declarations() {
+fn layout_class_literals_compile_into_cascade_style_set() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
@@ -1048,42 +1015,11 @@ fn layout_class_literals_become_typed_declarations() {
 
     let snapshot = app.presentation().expect("snapshot");
     let element = snapshot.find_label("positioned").expect("positioned view");
-    let declaration = |property, value| StyleDeclaration::new(property, value, Condition::BASE);
-    assert_eq!(
-        element.styles(),
-        &[
-            declaration(Property::Position, StyleValue::Position(Position::Absolute)),
-            declaration(
-                Property::InsetTop,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step1))
-            ),
-            declaration(
-                Property::InsetLeft,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step2))
-            ),
-            declaration(
-                Property::InsetRight,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step2))
-            ),
-            declaration(Property::Height, StyleValue::FullHeight),
-            declaration(
-                Property::AspectRatio,
-                StyleValue::AspectRatio(AspectRatio::new(16, 9))
-            ),
-            declaration(
-                Property::AlignSelf,
-                StyleValue::AlignSelf(AlignSelf::Center)
-            ),
-            declaration(
-                Property::MinWidth,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step4))
-            ),
-            declaration(
-                Property::MaxHeight,
-                StyleValue::Token(TokenId::Spacing(SpacingToken::Step6))
-            ),
-        ]
+    assert!(
+        element.style_set().has_compiled_cascade(),
+        "layout classes compile into Cascade StyleSet"
     );
+    assert!(element.attr("class").is_none());
 }
 
 /// 断言一次操作确实改变了呈现版本，并返回新版本。

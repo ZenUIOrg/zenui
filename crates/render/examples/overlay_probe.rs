@@ -5,9 +5,8 @@
 //! clamp 与 `ResolvedPlacement` 字段。
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
+use zenui::style::cascade::{CapabilityMatrix, InlineDecl};
 use zenui::style::vocabulary::AttrKey;
-use zenui::style::{Property, StyleValue};
 use zenui_presentation::NodeRef;
 use zenui_render::{Rect, Scene, Viewport};
 
@@ -19,32 +18,24 @@ fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
     SnapshotAttr::new(name, SnapshotValue::Text(value.to_owned()))
 }
 
-fn px_length(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
-}
-
-fn px_height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
-}
-
 fn element(
     slot: u32,
     tag: &'static str,
     _label: &'static str,
-    styles: Vec<StyleDeclaration>,
+    css: &str,
     attrs: Vec<SnapshotAttr>,
     semantics: SnapshotSemantics,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        tag,
-        attrs,
-        StyleList::from_vec(styles),
-        None,
-        semantics,
-        children,
-    ))
+    let inline = if css.trim().is_empty() {
+        Vec::new()
+    } else {
+        InlineDecl::parse_css(css, CapabilityMatrix::CURRENT).expect("valid inline css")
+    };
+    SnapshotNode::Element(
+        SnapshotElement::new(node(slot), tag, attrs, None, semantics, children)
+            .with_inline_decls(inline),
+    )
 }
 
 fn panel(slot: u32, width: f32, height: f32) -> SnapshotNode {
@@ -52,7 +43,7 @@ fn panel(slot: u32, width: f32, height: f32) -> SnapshotNode {
         slot,
         "view",
         "panel",
-        vec![px_length(width), px_height(height)],
+        &format!("width: {width}px; height: {height}px"),
         Vec::new(),
         SnapshotSemantics::default().with_label("panel"),
         Vec::new(),
@@ -66,7 +57,7 @@ fn overlay(side: &str, align: &str, anchor: u32) -> SnapshotNode {
         3,
         "overlay",
         "overlay",
-        Vec::new(),
+        "",
         vec![
             text_attr("side", side),
             text_attr("align", align),
@@ -82,10 +73,7 @@ fn snapshot(side: &str, align: &str) -> PresentationSnapshot {
         1,
         "view",
         "wrapper",
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(400.0))),
-        ],
+        "width: 400px; height: 400px",
         Vec::new(),
         SnapshotSemantics::default().with_label("wrapper"),
         vec![
@@ -93,7 +81,7 @@ fn snapshot(side: &str, align: &str) -> PresentationSnapshot {
                 6,
                 "view",
                 "spacer",
-                vec![px_height(150.0)],
+                "height: 150px",
                 Vec::new(),
                 SnapshotSemantics::default().with_label("spacer"),
                 Vec::new(),
@@ -102,7 +90,7 @@ fn snapshot(side: &str, align: &str) -> PresentationSnapshot {
                 2,
                 "view",
                 "trigger",
-                vec![px_length(120.0), px_height(32.0)],
+                "width: 120px; height: 32px",
                 Vec::new(),
                 SnapshotSemantics::default().with_label("trigger"),
                 Vec::new(),

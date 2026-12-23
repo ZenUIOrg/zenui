@@ -7,8 +7,6 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::{parse_class_literal, px};
 use zenui_presentation::{
     NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotSemantics, SnapshotText,
     SnapshotValue, TextEditState,
@@ -16,6 +14,8 @@ use zenui_presentation::{
 use zenui_render::{
     DecorationKind, Direction, InteractionPaths, Point, Scene, SceneEnv, Viewport, accessibility,
 };
+
+use crate::tw_fixture;
 
 const LONG_LATIN: &str = "the quick brown fox jumps over the lazy dog";
 const LONG_WORD: &str = "antidisestablishmentarianism";
@@ -29,39 +29,36 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
-}
-
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+fn width(value: f32) -> String {
+    format!("width: {value}px")
 }
 
 fn element(
     slot: u32,
     tag: &'static str,
-    class: &'static str,
-    mut inline: Vec<StyleDeclaration>,
+    class: &str,
+    inline: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.append(&mut inline);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        tag,
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        SnapshotSemantics::default(),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            tag,
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            children,
+        )
+        .with_style_set(tw_fixture::style_set(class))
+        .with_inline_decls(tw_fixture::join_css(&inline)),
+    )
 }
 
 fn text_element(
     slot: u32,
     text_slot: u32,
-    class: &'static str,
-    inline: Vec<StyleDeclaration>,
+    class: &str,
+    inline: Vec<String>,
     value: &str,
 ) -> SnapshotNode {
     element(
@@ -78,34 +75,33 @@ fn text_element(
 
 fn input_element(
     slot: u32,
-    class: &'static str,
-    inline: Vec<StyleDeclaration>,
+    class: &str,
+    inline: Vec<String>,
     value: &str,
     caret: usize,
     selection: Option<(usize, usize)>,
 ) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "text-input",
-        vec![SnapshotAttr::new(
-            "value",
-            SnapshotValue::Text(value.to_owned()),
-        )],
-        StyleList::from_vec({
-            let mut styles = classes(class);
-            styles.extend(inline);
-            styles
-        }),
-        Some(TextEditState::new(
-            caret,
-            selection.map_or(caret, |(start, _)| start),
-            selection,
-            None,
-            None,
-        )),
-        SnapshotSemantics::default().with_label("editor"),
-        Vec::new(),
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "text-input",
+            vec![SnapshotAttr::new(
+                "value",
+                SnapshotValue::Text(value.to_owned()),
+            )],
+            Some(TextEditState::new(
+                caret,
+                selection.map_or(caret, |(start, _)| start),
+                selection,
+                None,
+                None,
+            )),
+            SnapshotSemantics::default().with_label("editor"),
+            Vec::new(),
+        )
+        .with_style_set(tw_fixture::style_set(class))
+        .with_inline_decls(tw_fixture::join_css(&inline)),
+    )
 }
 
 fn snapshot(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
@@ -192,20 +188,8 @@ fn single_line_truncation_fits_glyphs_inside_the_box() {
 fn line_clamp_limits_visible_baselines_to_the_declared_count() {
     let mut scene_heights = Vec::new();
     for lines in [1_u16, 2, 3] {
-        let node = text_element(
-            1,
-            2,
-            "",
-            vec![
-                StyleDeclaration::new(
-                    Property::LineClamp,
-                    StyleValue::LineClamp(lines),
-                    Condition::BASE,
-                ),
-                width(120.0),
-            ],
-            LONG_LATIN,
-        );
+        let clamp = format!("line-clamp-{lines}");
+        let node = text_element(1, 2, &clamp, vec![width(120.0)], LONG_LATIN);
         let scene = build(&snapshot(1, vec![node]), viewport(400.0, 300.0));
         let rect = scene_element(&scene, 1).rect();
         let line_positions = baselines(&scene, 1);
@@ -518,7 +502,6 @@ fn access_element(slot: u32, text_slot: u32, key: &str, value: &str) -> Snapshot
             "access-key",
             SnapshotValue::Text(key.to_owned()),
         )],
-        StyleList::from_vec(classes("")),
         None,
         SnapshotSemantics::default().with_label(value),
         vec![SnapshotNode::Text(SnapshotText::new(
@@ -621,7 +604,6 @@ fn access_key_underline_requires_a_visible_single_character() {
             "access-key",
             SnapshotValue::Text(String::from("l")),
         )],
-        StyleList::from_vec(classes("")),
         None,
         SnapshotSemantics::default().with_label("label without text"),
         Vec::new(),

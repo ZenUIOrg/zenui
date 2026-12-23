@@ -33,6 +33,9 @@ pub enum AttrKey {
     Role,
     /// 呈现用标识；节点身份仍由运行时分配。
     Id,
+    /// 元素书写方向（`ltr` / `rtl` / `auto`），驱动 CSS Selectors 4 `:dir(...)`、
+    /// Tailwind `rtl:`/`ltr:` 变体与级联方向提示。
+    Dir,
     /// 控件类型提示；按钮的 `submit` 当前参与表单提交。
     Type,
     /// intrinsic 的内容名称；`icon` 用它选择内建或注册图标，`image` 用它
@@ -176,6 +179,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Disabled, "disabled"),
     VocabularyEntry::new(AttrKey::Role, "role"),
     VocabularyEntry::new(AttrKey::Id, "id"),
+    VocabularyEntry::new(AttrKey::Dir, "dir"),
     VocabularyEntry::new(AttrKey::Type, "type"),
     VocabularyEntry::new(AttrKey::Name, "name"),
     VocabularyEntry::new(AttrKey::Alt, "alt"),
@@ -251,6 +255,7 @@ impl AttrKey {
                 | Self::Checked
                 | Self::Disabled
                 | Self::Id
+                | Self::Dir
                 | Self::Type
                 | Self::Name
                 | Self::Alt

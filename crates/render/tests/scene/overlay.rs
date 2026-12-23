@@ -7,11 +7,8 @@
 //! 字段、绘制/命中顺序、辅助功能边界与 damage。放置只读取逻辑几何；
 //! viewport scale 不改变任何断言。
 
-use zenui::style::StyleList;
-
 use zenui::prelude::*;
 use zenui::style::vocabulary::{AttrKey, PlacementAlign, PlacementSide};
-use zenui::style::{Property, StyleDeclaration, StyleValue};
 use zenui_presentation::{
     NodeRef, PresentationDelta, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode,
     SnapshotSemantics, SnapshotText, SnapshotValue,
@@ -20,6 +17,8 @@ use zenui_render::{
     InteractionPaths, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv, SceneError, SceneLayer,
     Viewport, accessibility,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(400.0, 300.0, 1.0).expect("viewport")
@@ -33,20 +32,20 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    zenui::style::parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+fn width(value: f32) -> String {
+    format!("width: {value}px")
 }
 
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+fn height(value: f32) -> String {
+    format!("height: {value}px")
 }
 
-fn height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
+fn padding_left(value: f32) -> String {
+    format!("padding-left: {value}px")
 }
 
-fn points(property: Property, value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(property, StyleValue::Points(value as i32))
+fn padding_right(value: f32) -> String {
+    format!("padding-right: {value}px")
 }
 
 fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
@@ -66,29 +65,23 @@ fn element(
     tag: &'static str,
     label: &'static str,
     class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    inline_styles: Vec<String>,
     attrs: Vec<SnapshotAttr>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        tag,
-        attrs,
-        StyleList::from_vec(styles),
-        None,
-        semantics(label),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(node(slot), tag, attrs, None, semantics(label), children)
+            .with_style_set(tw_fixture::style_set(class))
+            .with_inline_decls(tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 fn boxed(
     slot: u32,
     label: &'static str,
     class: &'static str,
-    width: f32,
-    height: f32,
+    w: f32,
+    h: f32,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
     element(
@@ -96,10 +89,7 @@ fn boxed(
         "view",
         label,
         class,
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(width))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(height))),
-        ],
+        vec![width(w), height(h)],
         Vec::new(),
         children,
     )
@@ -120,15 +110,7 @@ fn overlay(
     if let Some(anchor) = anchor {
         semantics.apply_relation_node(AttrKey::Anchor, node(anchor));
     }
-    let element = SnapshotElement::new(
-        node(slot),
-        "overlay",
-        attrs,
-        StyleList::empty(),
-        None,
-        semantics,
-        children,
-    );
+    let element = SnapshotElement::new(node(slot), "overlay", attrs, None, semantics, children);
     SnapshotNode::Element(element)
 }
 
@@ -144,7 +126,7 @@ fn placement_attrs(side: &str, align: &str, offset: f32) -> Vec<SnapshotAttr> {
 fn page(
     slot: u32,
     label: &'static str,
-    wrapper_styles: Vec<StyleDeclaration>,
+    wrapper_styles: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
     element(
@@ -153,10 +135,7 @@ fn page(
         "wrapper",
         "relative",
         {
-            let mut styles = vec![
-                StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-                StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-            ];
+            let mut styles = vec![width(400.0), height(300.0)];
             styles.extend(wrapper_styles);
             styles
         },
@@ -306,11 +285,7 @@ fn centered_trigger(overlay: SnapshotNode) -> SnapshotNode {
         "view",
         "wrapper",
         "relative",
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-            points(Property::PaddingLeft, 100.0),
-        ],
+        vec![width(400.0), height(300.0), padding_left(100.0)],
         Vec::new(),
         vec![
             boxed(6, "spacer", "", 100.0, 100.0, Vec::new()),
@@ -418,10 +393,7 @@ fn an_overlay_flips_to_the_side_with_more_space() {
         "view",
         "wrapper",
         "relative",
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-        ],
+        vec![width(400.0), height(300.0)],
         Vec::new(),
         vec![
             boxed(6, "spacer", "", 100.0, 250.0, Vec::new()),
@@ -453,10 +425,7 @@ fn a_cross_axis_overflow_shifts_inside_the_safe_margin() {
         "view",
         "wrapper",
         "relative flex flex-col",
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-        ],
+        vec![width(400.0), height(300.0)],
         Vec::new(),
         vec![
             boxed(2, "trigger", "self-end", 100.0, 30.0, Vec::new()),
@@ -681,11 +650,12 @@ fn a_window_frame_rejects_anchor_and_side_placement_keys() {
         2,
         "trigger",
         Vec::new(),
-        vec![SnapshotNode::Element(SnapshotElement::new(
+        vec![SnapshotNode::Element(tw_fixture::element(
             node(3),
             "overlay",
+            "items-center justify-center",
+            "",
             vec![text_attr("frame", "window")],
-            StyleList::from_vec(classes("items-center justify-center")),
             None,
             semantics,
             vec![panel(4, 10.0, 10.0)],
@@ -705,10 +675,7 @@ fn an_overlay_follows_its_anchor_across_scroll_and_reports_visibility() {
         "view",
         "wrapper",
         "relative",
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(600.0))),
-        ],
+        vec![width(400.0), height(600.0)],
         Vec::new(),
         vec![
             boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
@@ -897,10 +864,7 @@ fn invalid_placement_inputs_fail_explicitly() {
             "view",
             "wrapper",
             "relative",
-            vec![
-                StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-                StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-            ],
+            vec![width(400.0), height(300.0)],
             attrs,
             Vec::new(),
         )]);
@@ -922,10 +886,7 @@ fn moving_the_anchor_damages_the_old_and_new_overlay_rects() {
                 "view",
                 "wrapper",
                 "relative",
-                vec![
-                    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-                    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-                ],
+                vec![width(400.0), height(300.0)],
                 Vec::new(),
                 vec![
                     boxed(6, "spacer", "", 100.0, spacer, Vec::new()),
@@ -1055,10 +1016,7 @@ fn intrinsic_overlays_share_the_overlay_stack_with_promoted_roots() {
         "view",
         "wrapper",
         "relative",
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-        ],
+        vec![width(400.0), height(300.0)],
         Vec::new(),
         vec![
             boxed(6, "trigger", "", 100.0, 30.0, Vec::new()),
@@ -1107,10 +1065,7 @@ fn the_collision_policy_can_keep_the_side_or_ignore_collisions() {
             "view",
             "wrapper",
             "relative",
-            vec![
-                StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-                StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-            ],
+            vec![width(400.0), height(300.0)],
             Vec::new(),
             vec![
                 boxed(6, "spacer", "", 100.0, 250.0, Vec::new()),
@@ -1367,10 +1322,7 @@ fn arrows_are_absent_without_a_visible_anchor_or_valid_size() {
         "view",
         "wrapper",
         "relative",
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(600.0))),
-        ],
+        vec![width(400.0), height(600.0)],
         Vec::new(),
         vec![
             boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
@@ -1507,8 +1459,8 @@ fn logical_sides_and_vertical_alignment_follow_rtl_direction() {
             vec![
                 width(400.0),
                 height(300.0),
-                points(Property::PaddingLeft, 150.0),
-                points(Property::PaddingRight, 150.0),
+                padding_left(150.0),
+                padding_right(150.0),
             ],
             Vec::new(),
             vec![

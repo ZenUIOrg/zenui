@@ -8,10 +8,10 @@ use zenui_core::model::{
     Store as ModelStore, StoreError, StoreId,
 };
 use zenui_style::cascade::{ComposeInput, InlineDecl, Sheet, SheetParseError, SheetRef};
-use zenui_style::vocabulary::{AttrKey, DataKey, Intrinsic, Role};
-use zenui_style::{Color, Length, Opacity, Property};
+use zenui_style::vocabulary::{AttrKey, Intrinsic, Role};
+use zenui_style::{Color, Length, Opacity};
 
-use crate::{ClassInput, ClassList, Event, IntoAttr, IntoClass, IntoText, MountResult, Read};
+use crate::{ClassInput, Event, IntoAttr, IntoClass, IntoText, MountResult, Read};
 
 /// `ElementRef` 在视图计划中的来源身份：runtime、槽位与槽位代际。
 ///
@@ -122,19 +122,12 @@ impl PlanNode {
         self.with_sheet(SheetRef::new(sheet), ComposeInput::push_recipe, true)
     }
 
-    /// 宏专用：按 [`IntoClass`] 挂载 `class={expr}`（支持 `&'static Sheet`、动态 `Read<String>` 与过渡期 `ClassList`）。
+    /// 宏专用：按 [`IntoClass`] 挂载 `class={expr}`（支持 `&'static Sheet` 与动态 `Read<String>`）。
     #[doc(hidden)]
     pub fn with_class_input(self, class: impl IntoClass) -> Self {
         match class.into_class() {
             ClassInput::Empty => self,
             ClassInput::Sheet(sheet) => self.with_caller_sheet(sheet),
-            ClassInput::StaticList(list) => match self {
-                Self::Element(mut el) => {
-                    el.class_styles.extend(list);
-                    Self::Element(el)
-                }
-                other => other,
-            },
             ClassInput::Dynamic(read) => self.with_dynamic_class(read),
         }
     }
@@ -379,10 +372,6 @@ pub struct ElementPlan {
     pub element_refs: Vec<ElementRefId>,
     #[doc(hidden)]
     pub attrs: Vec<Attr>,
-    #[doc(hidden)]
-    pub class_styles: ClassList,
-    #[doc(hidden)]
-    pub inline_styles: Vec<InlineStyle>,
     /// 通用响应式 CSS 属性与自定义属性（`style:<prop>` / `style:--<var>`）内联声明列表（按需装箱，空态零分配）。
     #[doc(hidden)]
     #[allow(clippy::box_collection)]
@@ -427,18 +416,6 @@ impl ElementPlan {
     pub fn take_css_styles(&mut self) -> Vec<CssInlineStyle> {
         self.css_styles.take().map_or_else(Vec::new, |b| *b)
     }
-}
-
-/// 一条 inline `style:` 声明的类型化读源。
-pub enum StyleSlot {
-    /// 颜色读源；`style_background`、`style_color` 与 `style_border_color`
-    /// 产出它。
-    Color(Read<Color>),
-    /// 长度读源；`style_width`、`style_height`、`style_max_width` 与
-    /// `style_max_height` 产出它。
-    Length(Read<Length>),
-    /// 透明度读源；`style_opacity` 产出它。
-    Opacity(Read<Opacity>),
 }
 
 /// `style:<prop>` / `style:--<var>` 的统一 CSS 取值读源（文本或类型化长度/颜色/不透明度）。
@@ -566,78 +543,6 @@ where
 {
     fn into_option_prop(self) -> Option<T> {
         Some(self.into())
-    }
-}
-
-/// `ElementPlan` 里的一条 inline 声明。
-pub struct InlineStyle {
-    #[doc(hidden)]
-    pub property: Property,
-    #[doc(hidden)]
-    pub slot: StyleSlot,
-}
-
-/// `style:background` 的类型化值。
-pub fn style_background(value: impl Into<Read<Color>>) -> InlineStyle {
-    InlineStyle {
-        property: Property::Background,
-        slot: StyleSlot::Color(value.into()),
-    }
-}
-
-/// `style:color` 的类型化值。
-pub fn style_color(value: impl Into<Read<Color>>) -> InlineStyle {
-    InlineStyle {
-        property: Property::TextColor,
-        slot: StyleSlot::Color(value.into()),
-    }
-}
-
-/// `style:border-color` 的类型化值。
-pub fn style_border_color(value: impl Into<Read<Color>>) -> InlineStyle {
-    InlineStyle {
-        property: Property::BorderColor,
-        slot: StyleSlot::Color(value.into()),
-    }
-}
-
-/// `style:opacity` 的类型化值。
-pub fn style_opacity(value: impl Into<Read<Opacity>>) -> InlineStyle {
-    InlineStyle {
-        property: Property::Opacity,
-        slot: StyleSlot::Opacity(value.into()),
-    }
-}
-
-/// `style:width` 的类型化值。
-pub fn style_width(value: impl Into<Read<Length>>) -> InlineStyle {
-    InlineStyle {
-        property: Property::Width,
-        slot: StyleSlot::Length(value.into()),
-    }
-}
-
-/// `style:height` 的类型化值。
-pub fn style_height(value: impl Into<Read<Length>>) -> InlineStyle {
-    InlineStyle {
-        property: Property::Height,
-        slot: StyleSlot::Length(value.into()),
-    }
-}
-
-/// `style:max-width` 的类型化值。
-pub fn style_max_width(value: impl Into<Read<Length>>) -> InlineStyle {
-    InlineStyle {
-        property: Property::MaxWidth,
-        slot: StyleSlot::Length(value.into()),
-    }
-}
-
-/// `style:max-height` 的类型化值。
-pub fn style_max_height(value: impl Into<Read<Length>>) -> InlineStyle {
-    InlineStyle {
-        property: Property::MaxHeight,
-        slot: StyleSlot::Length(value.into()),
     }
 }
 
@@ -1403,18 +1308,6 @@ pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
     }
 }
 
-/// 构造一条 `data-*` 属性；键来自封闭词表。
-///
-/// 部件用它发布变体与结构信息（slot、variant、size…），class 的
-/// `data-[<键>=<值>]` 条件读取同一份已提交属性。值接受文本或布尔读源。
-pub fn data_attr(key: DataKey, value: impl IntoAttr) -> Attr {
-    Attr::Value {
-        name: key.name(),
-        key: None,
-        value: value.into_attr(),
-    }
-}
-
 /// 宏专用：构造一条带词汇登记身份的数据属性；`name` 保留源码拼写，`key`
 /// 是宏展开期解析出的类型化属性键。语义键走独立的类型化构造器。
 #[doc(hidden)]
@@ -1426,20 +1319,12 @@ pub fn keyed_attr(name: &'static str, key: AttrKey, value: impl IntoAttr) -> Att
     }
 }
 
-/// 构造不带 class 声明与 inline 样式的 intrinsic 元素；
-/// [`styled_element`] 用于携带类型化样式。
+/// 构造 intrinsic 元素；样式经 [`PlanNode::with_caller_sheet`] / [`PlanNode::with_recipe_sheet`] / [`PlanNode::with_css_style`] 附加。
 ///
 /// `tag` 是 intrinsic 标签名；直接构造绕过宏的展开期校验，未登记名称的
 /// 类型化身份为 `None`。
 pub fn element(tag: &'static str, attrs: Vec<Attr>, children: Vec<PlanNode>) -> PlanNode {
-    element_at(
-        tag,
-        Vec::new(),
-        attrs,
-        ClassList::empty(),
-        Vec::new(),
-        children,
-    )
+    element_at(tag, Vec::new(), attrs, children)
 }
 
 /// 构造带元素引用的 intrinsic 元素。
@@ -1453,59 +1338,13 @@ pub fn element_with_ref(
     attrs: Vec<Attr>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
-    element_at(
-        tag,
-        vec![element_ref.into_element_ref()],
-        attrs,
-        ClassList::empty(),
-        Vec::new(),
-        children,
-    )
-}
-
-/// 带 type-safe 样式的元素；class 声明来自展开期，inline 声明来自 `style:` 属性。
-pub fn styled_element(
-    tag: &'static str,
-    attrs: Vec<Attr>,
-    class_styles: impl Into<ClassList>,
-    inline_styles: Vec<InlineStyle>,
-    children: Vec<PlanNode>,
-) -> PlanNode {
-    element_at(
-        tag,
-        Vec::new(),
-        attrs,
-        class_styles.into(),
-        inline_styles,
-        children,
-    )
-}
-
-/// 带 type-safe 样式与元素引用的元素。
-pub fn styled_element_with_ref(
-    tag: &'static str,
-    element_ref: impl IntoElementRef,
-    attrs: Vec<Attr>,
-    class_styles: impl Into<ClassList>,
-    inline_styles: Vec<InlineStyle>,
-    children: Vec<PlanNode>,
-) -> PlanNode {
-    element_at(
-        tag,
-        vec![element_ref.into_element_ref()],
-        attrs,
-        class_styles.into(),
-        inline_styles,
-        children,
-    )
+    element_at(tag, vec![element_ref.into_element_ref()], attrs, children)
 }
 
 fn element_at(
     tag: &'static str,
     element_refs: Vec<ElementRefId>,
     attrs: Vec<Attr>,
-    class_styles: ClassList,
-    inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
     PlanNode::Element(ElementPlan {
@@ -1513,8 +1352,6 @@ fn element_at(
         intrinsic: Intrinsic::from_name(tag).ok(),
         element_refs,
         attrs,
-        class_styles,
-        inline_styles,
         css_styles: None,
         compose: None,
         dynamic_class: None,
@@ -1530,14 +1367,7 @@ pub fn intrinsic_element(
     attrs: Vec<Attr>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
-    intrinsic_element_at(
-        intrinsic,
-        Vec::new(),
-        attrs,
-        ClassList::empty(),
-        Vec::new(),
-        children,
-    )
+    intrinsic_element_at(intrinsic, Vec::new(), attrs, children)
 }
 
 /// 宏专用：带词汇登记身份与元素引用的 intrinsic 元素。
@@ -1552,47 +1382,6 @@ pub fn intrinsic_element_with_ref(
         intrinsic,
         vec![element_ref.into_element_ref()],
         attrs,
-        ClassList::empty(),
-        Vec::new(),
-        children,
-    )
-}
-
-/// 宏专用：带词汇登记身份与类型化样式的 intrinsic 元素。
-#[doc(hidden)]
-pub fn intrinsic_styled_element(
-    intrinsic: Intrinsic,
-    attrs: Vec<Attr>,
-    class_styles: impl Into<ClassList>,
-    inline_styles: Vec<InlineStyle>,
-    children: Vec<PlanNode>,
-) -> PlanNode {
-    intrinsic_element_at(
-        intrinsic,
-        Vec::new(),
-        attrs,
-        class_styles.into(),
-        inline_styles,
-        children,
-    )
-}
-
-/// 宏专用：带词汇登记身份、元素引用与类型化样式的 intrinsic 元素。
-#[doc(hidden)]
-pub fn intrinsic_styled_element_with_ref(
-    intrinsic: Intrinsic,
-    element_ref: impl IntoElementRef,
-    attrs: Vec<Attr>,
-    class_styles: impl Into<ClassList>,
-    inline_styles: Vec<InlineStyle>,
-    children: Vec<PlanNode>,
-) -> PlanNode {
-    intrinsic_element_at(
-        intrinsic,
-        vec![element_ref.into_element_ref()],
-        attrs,
-        class_styles.into(),
-        inline_styles,
         children,
     )
 }
@@ -1601,8 +1390,6 @@ fn intrinsic_element_at(
     intrinsic: Intrinsic,
     element_refs: Vec<ElementRefId>,
     attrs: Vec<Attr>,
-    class_styles: ClassList,
-    inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
     PlanNode::Element(ElementPlan {
@@ -1610,8 +1397,6 @@ fn intrinsic_element_at(
         intrinsic: Some(intrinsic),
         element_refs,
         attrs,
-        class_styles,
-        inline_styles,
         css_styles: None,
         compose: None,
         dynamic_class: None,

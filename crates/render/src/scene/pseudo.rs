@@ -17,10 +17,10 @@ use taffy::prelude::Style;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::cascade::{
     CascadeDirection, CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment,
-    Inherited, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask,
-    Resolve, ResolveInput, ResolveOutput, StandardProperty, TextAlignVal, TextDecorationLineFlags,
-    TextDecorationStyleVal, TextDecorationThicknessVal, TextOverflowVal, TextShadowLayer,
-    ThemeGeneration, WrittenProperties,
+    Inherited, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask, Resolve, ResolveInput,
+    ResolveOutput, StandardProperty, TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal,
+    TextDecorationThicknessVal, TextOverflowVal, TextShadowLayer, ThemeGeneration,
+    WrittenProperties,
 };
 use zenui_style::{Color, Direction, TextDecoration};
 
@@ -45,7 +45,7 @@ use super::paint_visuals::{
 use super::property_tree::{ClipId, ClipShape, EffectGroupKey, EffectId, TransformId};
 use super::retained::{NodeMeta, RetainedLayout, invalidate};
 use super::stacking::{CollectedNode, CollectedTree, SceneLayer, element_has_filter_op};
-use super::style::{Intrinsic, LegacyWinners, ResolvedStyle, SizeContext};
+use super::style::{Intrinsic, ResolvedStyle, SizeContext};
 use super::style_interp::{
     expand_for_text_overflow_effects, paint_bounds, physical_text_align, taffy_direction,
     text_decorations, translated_runs,
@@ -347,7 +347,7 @@ impl PseudoResolveCtx<'_> {
         .with_ancestor_utilities(self.ancestor_utils)
         .with_parent_style(self.primary_computed);
         // CSS 内联 `style="..."` 永不作用于伪元素，因此传入空内联声明切片。
-        Resolve::run_with_coexistence_and_deps(input, LegacyCoexistence::EMPTY, &[], dep_recorder)
+        Resolve::run_with_extra_inline_and_deps(input, &[], dep_recorder)
             .map_err(|err| map_resolve_error(self.element.id(), err))
     }
 }
@@ -542,7 +542,6 @@ fn resolve_generated_box(
         ctx.primary_computed.props.direction,
         false,
         None,
-        LegacyWinners::default(),
         calcs,
         &mut style,
         &mut resolved,
@@ -676,7 +675,7 @@ fn resolve_placeholder_visual(
     let text_style = has_typo_override.then(|| {
         let mut r = owner_resolved;
         r.text.align = owner_logical_align;
-        overlay_typography(&out, LegacyWinners::default(), &mut r);
+        overlay_typography(&out, &mut r);
         if exp.contains(StandardProperty::Direction) {
             r.direction = match out.style.props.direction {
                 CascadeDirection::Ltr => Direction::Ltr,

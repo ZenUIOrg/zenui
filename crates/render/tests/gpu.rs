@@ -1,10 +1,8 @@
 #![allow(dead_code, unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
-use zenui::style::{parse_class_literal, px};
 use zenui_demo::*;
 use zenui_presentation::{
     NodeRef, PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotSemantics, SnapshotText,
@@ -321,28 +319,58 @@ impl From<zenui_render::Rect> for RectLike {
     }
 }
 
+fn gpu_tw_style_set(classes: &str) -> StyleSet {
+    use std::convert::Infallible;
+    use zenui::style::cascade::{CapabilityMatrix, Compose, ComposeInput, Sheet};
+    let trimmed = classes.trim();
+    if trimmed.is_empty() {
+        return StyleSet::EMPTY;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut ds = zenui_tailwind::utility::DesignSystem::zenui();
+    let lowered = ds
+        .lower_candidates_with_defaults(&tokens, CapabilityMatrix::CURRENT)
+        .unwrap_or_else(|err| panic!("invalid Tailwind classes {trimmed:?}: {err}"));
+    assert!(
+        lowered.unknown.is_empty(),
+        "unknown Tailwind classes in {trimmed:?}: {:?}",
+        lowered.unknown
+    );
+    let sheet =
+        Sheet::try_intern_lowered_class_with(&tokens, || Ok::<_, Infallible>(lowered.sheet))
+            .expect("infallible")
+            .expect("intern tailwind sheet");
+    Compose::run(ComposeInput::new().with_caller(sheet)).expect("compose tailwind style set")
+}
+
+fn gpu_inline_css(css: &str) -> Vec<zenui::style::cascade::InlineDecl> {
+    zenui::style::cascade::InlineDecl::parse_css(
+        css,
+        zenui::style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .unwrap_or_else(|err| panic!("invalid inline CSS {css:?}: {err}"))
+}
+
 /// 一个顶层 `text` 元素；宽度固定为 90 逻辑点，内容是一段会溢出的拉丁文本。
 fn overflowing_text_snapshot(class: &'static str) -> (PresentationSnapshot, NodeId) {
     let id = NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation"));
-    let mut styles = parse_class_literal(class).expect("registered class tokens");
-    styles.push(StyleDeclaration::inline(
-        Property::Width,
-        StyleValue::Length(px(90.0)),
-    ));
     let text_key =
         NodeId::mint(1, NodeRef::new(2, 1).expect("a nonzero generation")).presentation_key();
-    let text = SnapshotNode::Element(SnapshotElement::new(
-        id,
-        "text",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        SnapshotSemantics::default(),
-        vec![SnapshotNode::Text(SnapshotText::new(
-            text_key,
-            String::from("the quick brown fox jumps over the lazy dog"),
-        ))],
-    ));
+    let text = SnapshotNode::Element(
+        SnapshotElement::new(
+            id,
+            "text",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            vec![SnapshotNode::Text(SnapshotText::new(
+                text_key,
+                String::from("the quick brown fox jumps over the lazy dog"),
+            ))],
+        )
+        .with_style_set(gpu_tw_style_set(class))
+        .with_inline_decls(gpu_inline_css("width: 90px")),
+    );
     let snapshot = PresentationSnapshot::new(vec![text], None, Appearance::Light, Vec::new(), 1);
     (snapshot, id)
 }
@@ -1331,20 +1359,20 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
 }
 
 fn icon_node(slot: u32, name: &str, classes: &'static str) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
-        NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation")),
-        "icon",
-        vec![SnapshotAttr::new(
-            "name",
-            SnapshotValue::Text(name.to_owned()),
-        )],
-        StyleList::from_vec(
-            zenui::style::parse_class_literal(classes).expect("registered classes"),
-        ),
-        None,
-        SnapshotSemantics::default(),
-        Vec::new(),
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation")),
+            "icon",
+            vec![SnapshotAttr::new(
+                "name",
+                SnapshotValue::Text(name.to_owned()),
+            )],
+            None,
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )
+        .with_style_set(gpu_tw_style_set(classes)),
+    )
 }
 
 fn icon_snapshot(
@@ -1352,17 +1380,17 @@ fn icon_snapshot(
     classes: &'static str,
     revision: u64,
 ) -> PresentationSnapshot {
-    let root = SnapshotNode::Element(SnapshotElement::new(
-        NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation")),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(
-            zenui::style::parse_class_literal(classes).expect("registered classes"),
-        ),
-        None,
-        SnapshotSemantics::default(),
-        children,
-    ));
+    let root = SnapshotNode::Element(
+        SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation")),
+            "view",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            children,
+        )
+        .with_style_set(gpu_tw_style_set(classes)),
+    );
     PresentationSnapshot::new(vec![root], None, Appearance::Light, Vec::new(), revision)
 }
 
@@ -1437,59 +1465,6 @@ fn icon_leaves_render_builtin_and_registered_glyphs() {
     );
     // 根 view 是容器，铺 TEST_PALETTE.surface（绿色）；图标是黑色描边。
     assert_each_icon_drew_a_glyph(&scene, &pixels, GREEN_BGRA, total);
-}
-
-#[test]
-fn a_marked_directional_icon_renders_mirrored_pixels() {
-    let Some(context) = context() else {
-        return;
-    };
-    for icon_name in ["chevron-left", "arrow-right", "panel-left"] {
-        let snapshot = icon_snapshot(
-            vec![icon_node(
-                2,
-                icon_name,
-                "mirror-rtl absolute top-2 left-2 w-6 h-6",
-            )],
-            "",
-            1,
-        );
-        let viewport = Viewport::new(64.0, 64.0, 1.0).expect("viewport");
-        let ltr = Scene::build_with(
-            &snapshot,
-            viewport,
-            &test_env(),
-            &InteractionPaths::default(),
-        )
-        .expect("LTR scene");
-        let rtl = Scene::build_with(
-            &snapshot,
-            viewport,
-            &test_env().with_direction(Direction::Rtl),
-            &InteractionPaths::default(),
-        )
-        .expect("RTL scene");
-        let icon_id = ltr
-            .elements()
-            .iter()
-            .find(|element| element.visual() == Visual::Icon)
-            .expect("icon element")
-            .id();
-        assert!(
-            rtl.node(icon_id)
-                .expect("the same icon in RTL")
-                .icon()
-                .expect("icon placement")
-                .mirrored(),
-            "{icon_name} should be marked mirrored in RTL"
-        );
-        let left = render(&context, &ltr, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
-        let right = render(&context, &rtl, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
-        assert!(
-            !left.differing(&right).is_empty(),
-            "the marked directional icon `{icon_name}` flips its pixels in RTL"
-        );
-    }
 }
 
 #[test]
@@ -2318,29 +2293,22 @@ fn color_theme() -> Theme {
 fn color_text_snapshot(text: &'static str, size: i32) -> (PresentationSnapshot, NodeId) {
     let id = NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation"));
     let key = NodeId::mint(1, NodeRef::new(2, 1).expect("a nonzero generation")).presentation_key();
-    let mut styles = parse_class_literal("").expect("registered classes");
-    styles.push(StyleDeclaration::inline(
-        Property::FontSize,
-        StyleValue::Points(size),
-    ));
-    styles.push(StyleDeclaration::inline(
-        Property::Width,
-        StyleValue::Length(px(400.0)),
-    ));
-    let text_node = SnapshotNode::Element(SnapshotElement::new(
-        id,
-        "text",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        SnapshotSemantics::default(),
-        vec![SnapshotNode::Text(SnapshotText::new(key, text.to_owned()))],
-    ));
+    let css = format!("font-size: {size}px; width: 400px");
+    let text_node = SnapshotNode::Element(
+        SnapshotElement::new(
+            id,
+            "text",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            vec![SnapshotNode::Text(SnapshotText::new(key, text.to_owned()))],
+        )
+        .with_inline_decls(gpu_inline_css(&css)),
+    );
     let root = SnapshotNode::Element(SnapshotElement::new(
         NodeId::mint(1, NodeRef::new(9, 1).expect("a nonzero generation")),
         "view",
         Vec::new(),
-        StyleList::from_vec(parse_class_literal("").expect("registered classes")),
         None,
         SnapshotSemantics::default(),
         vec![text_node],
@@ -3709,9 +3677,6 @@ fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_
 
     #[component]
     fn EdgeFixShowcase() -> MountResult<MountPlan> {
-        let legacy_border_box = zenui::view::ClassList::from_vec(
-            parse_class_literal("border border-accent rounded-lg").expect("legacy border class"),
-        );
         css! {
             .ov-host {
                 display: flex;
@@ -3772,7 +3737,7 @@ fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_
                 <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
                     <view
                         aria:label="LegacyCoexistBorder"
-                        class={legacy_border_box}
+                        class="border border-primary rounded-lg"
                         style="width: 60px; height: 30px; background-color: #ffffff; border-top-color: #ff0000; border-left-style: none; border-top-right-radius: 0px"
                     />
                 </view>
@@ -4021,8 +3986,6 @@ fn s03_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip() {
 
     #[component]
     fn BgStackShowcase() -> MountResult<MountPlan> {
-        let legacy_elliptical =
-            zenui::view::ClassList::from_vec(parse_class_literal("rounded-lg").expect("rounded"));
         view! {
             <view style="position: relative; display: flex; flex-direction: column; gap: 6px; width: 360px; height: 420px; background-color: #ffffff; padding: 8px">
                 <view style="display: flex; flex-direction: row; gap: 8px; background-color: #ffffff; padding-left: 60px">
@@ -4046,7 +4009,7 @@ fn s03_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip() {
                     />
                     <view
                         aria:label="EllipticalLegacyBox"
-                        class={legacy_elliptical}
+                        class="rounded-lg"
                         style="width: 60px; height: 40px; background-color: #0000ff; border-top-left-radius: 20px 10px"
                     />
                 </view>
@@ -8725,9 +8688,6 @@ fn s03_compound_current_color_elongated_radial_and_legacy_pseudo_inherit() {
                 );
             }
         }
-        let ul_cls = zenui::view::ClassList::from_vec(
-            parse_class_literal("underline").expect("legacy underline"),
-        );
         view! {
             <view style="display: flex; flex-direction: column; width: 440px; height: 620px; padding: 8px; gap: 8px; background-color: #ffffff">
                 <view style="display: flex; flex-direction: row; gap: 12px; color: #ff0000; text-shadow: 0px 14px 0px color-mix(in srgb, currentColor 50%, #ffffff); background-image: linear-gradient(90deg, currentColor 0% 50%, #0000ff 50% 100%)">
@@ -8741,7 +8701,7 @@ fn s03_compound_current_color_elongated_radial_and_legacy_pseudo_inherit() {
                 </view>
                 <text
                     aria:label="LegacyUlPseudo"
-                    class={ul_cls}
+                    class="underline"
                     style="font-size: 22px; color: #000000; background-color: #ffffff"
                 >"H"</text>
                 <view aria:label="Radial40Ellipse" class="rad-40-ellipse" />

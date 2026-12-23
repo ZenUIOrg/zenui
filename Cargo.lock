@@ -2641,6 +2641,7 @@ dependencies = [
  "zenui-demo",
  "zenui-presentation",
  "zenui-style",
+ "zenui-tailwind",
  "zenui-test-support",
 ]
 

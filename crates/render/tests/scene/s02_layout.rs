@@ -1292,34 +1292,64 @@ fn s02_order_ignores_oof_children_and_orders_promoted_overlay_siblings() {
     );
 }
 
+#[component]
+fn PerElementDirProbe() -> MountResult<MountPlan> {
+    css! {
+        .flip-rtl:dir(rtl) {
+            scale: -1 1;
+        }
+    }
+    view! {
+        <view>
+            <view dir="rtl">
+                <icon aria:label="InheritedRtlIcon" name="chevron-right" class="flip-rtl" />
+                <icon aria:label="TwRtlIcon" name="chevron-right" class="rtl:-scale-x-100" />
+                <view dir="ltr">
+                    <icon aria:label="OverrideLtrIcon" name="chevron-right" class="flip-rtl" />
+                </view>
+            </view>
+            <view dir="ltr">
+                <icon aria:label="TwLtrIcon" name="chevron-right" class="rtl:-scale-x-100" />
+            </view>
+        </view>
+    }
+}
+
 #[test]
 fn s02_per_element_direction_drives_rtl_flipped_icons() {
     let mut rt = Runtime::new();
-    rt.mount(|| {
-        view! {
-            <view>
-                <view style="direction: rtl">
-                    <icon aria:label="InheritedRtlIcon" name="chevron-right" class="rtl:-scale-x-100" />
-                    <view style="direction: ltr">
-                        <icon aria:label="OverrideLtrIcon" name="chevron-right" class="rtl:-scale-x-100" />
-                    </view>
-                </view>
-            </view>
-        }
-    })
-    .expect("mount");
+    rt.mount(|| view! { <PerElementDirProbe /> })
+        .expect("mount");
     let snap = rt.presentation().expect("snap");
     let rtl_id = snap.find_label("InheritedRtlIcon").unwrap().id();
+    let tw_rtl_id = snap.find_label("TwRtlIcon").unwrap().id();
     let ltr_id = snap.find_label("OverrideLtrIcon").unwrap().id();
+    let tw_ltr_id = snap.find_label("TwLtrIcon").unwrap().id();
 
     let scene_ltr = Scene::build(&snap, vp(200.0, 100.0)).expect("ltr env");
     assert!(
         scene_ltr.node(rtl_id).unwrap().world_transform_components()[0] < 0.0,
-        "rtl:-scale-x-100 under CSS direction: rtl must flip horizontally even when SceneEnv is LTR"
+        ":dir(rtl) under dir=\"rtl\" must flip horizontally even when SceneEnv is LTR"
+    );
+    assert!(
+        scene_ltr
+            .node(tw_rtl_id)
+            .unwrap()
+            .world_transform_components()[0]
+            < 0.0,
+        "rtl:-scale-x-100 under dir=\"rtl\" must flip horizontally even when SceneEnv is LTR"
     );
     assert!(
         scene_ltr.node(ltr_id).unwrap().world_transform_components()[0] > 0.0,
-        "rtl:-scale-x-100 overridden back to direction: ltr must not flip"
+        ":dir(rtl) overridden back to nested dir=\"ltr\" must not flip"
+    );
+    assert!(
+        scene_ltr
+            .node(tw_ltr_id)
+            .unwrap()
+            .world_transform_components()[0]
+            > 0.0,
+        "rtl:-scale-x-100 under dir=\"ltr\" must not flip"
     );
 
     let scene_rtl = Scene::build_with(
@@ -1331,8 +1361,23 @@ fn s02_per_element_direction_drives_rtl_flipped_icons() {
     .expect("rtl env");
     assert!(scene_rtl.node(rtl_id).unwrap().world_transform_components()[0] < 0.0);
     assert!(
+        scene_rtl
+            .node(tw_rtl_id)
+            .unwrap()
+            .world_transform_components()[0]
+            < 0.0
+    );
+    assert!(
         scene_rtl.node(ltr_id).unwrap().world_transform_components()[0] > 0.0,
-        "CSS direction: ltr must disable rtl:-scale-x-100 even when SceneEnv is RTL"
+        "nested dir=\"ltr\" must disable :dir(rtl) even when SceneEnv is RTL"
+    );
+    assert!(
+        scene_rtl
+            .node(tw_ltr_id)
+            .unwrap()
+            .world_transform_components()[0]
+            > 0.0,
+        "dir=\"ltr\" must disable rtl:-scale-x-100 even when SceneEnv is RTL"
     );
 }
 
@@ -2016,7 +2061,6 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
             n(4),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             Vec::new(),
@@ -2039,7 +2083,6 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
                     zenui_presentation::SnapshotValue::Text(String::from("10")),
                 ),
             ],
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![ov_child],
@@ -2049,7 +2092,6 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
             n(2),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![overlay],
@@ -2061,7 +2103,6 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
             n(1),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![host],
@@ -2129,7 +2170,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(4),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             Vec::new(),
@@ -2152,7 +2192,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
                     zenui_presentation::SnapshotValue::Text(String::from("10")),
                 ),
             ],
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![ov_view],
@@ -2162,7 +2201,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(2),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![overlay],
@@ -2174,7 +2212,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(1),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![host],
@@ -2212,7 +2249,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(14),
             "text",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             Vec::new(),
@@ -2235,7 +2271,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
                     zenui_presentation::SnapshotValue::Text(String::from("10")),
                 ),
             ],
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![ov_text],
@@ -2245,7 +2280,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(12),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![overlay2],
@@ -2257,7 +2291,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(11),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![host2],

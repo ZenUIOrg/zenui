@@ -565,7 +565,7 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
 
     view! {
         <view role="main" class="flex flex-col p-4 gap-2">
-            <text class="text-sm dark:text-muted">{remaining_txt}</text>
+            <text class="text-sm dark:text-muted-foreground">{remaining_txt}</text>
             <form
                 aria:label="Add task"
                 class="flex flex-row items-center gap-2"
@@ -689,7 +689,7 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
 
     view! {
         <view role="main" class="flex flex-col p-4 gap-3">
-            <text class="text-sm dark:text-muted">{remaining_txt}</text>
+            <text class="text-sm dark:text-muted-foreground">{remaining_txt}</text>
             <text class="font-semibold" aria:label="Details filter">{filter_text}</text>
             <text-input
                 class="focus-visible:border-primary"

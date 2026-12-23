@@ -278,27 +278,6 @@ impl NodeArena {
             .expect("element attr handles stay live until the element is retired")
     }
 
-    pub(super) fn class_styles(&self, id: StyleListId) -> &[zenui_style::StyleDeclaration] {
-        self.aux
-            .class_styles
-            .get(id.raw())
-            .map_or(&[], zenui_style::StyleList::as_slice)
-    }
-
-    pub(super) fn inline_styles(&self, id: StyleListId) -> &[MountedInlineStyle] {
-        self.aux
-            .inline_styles
-            .get(id.raw())
-            .map_or(&[], Vec::as_slice)
-    }
-
-    pub(super) fn inline_styles_mut(&mut self, id: StyleListId) -> &mut Vec<MountedInlineStyle> {
-        self.aux
-            .inline_styles
-            .get_mut(id.raw())
-            .expect("element inline-style handles stay live until the element is retired")
-    }
-
     pub(super) fn events(&self, id: EventListId) -> &[usize] {
         self.aux.events.get(id.raw()).map_or(&[], Vec::as_slice)
     }
@@ -896,9 +875,6 @@ impl State {
                                 collect_slot_memo(table.read_slot(binding), live);
                             }
                         }
-                        for style in self.element_inline_styles(*id) {
-                            collect_slot_memo(table.read_slot(style.binding), live);
-                        }
                         if let Some(dyn_class) = self.dynamic_classes.get(id) {
                             collect_slot_memo(table.read_slot(dyn_class.binding), live);
                         }
@@ -1374,7 +1350,6 @@ impl State {
         match part {
             BindingPart::Text
             | BindingPart::Attr(_)
-            | BindingPart::Style(_)
             | BindingPart::CssStyle(_)
             | BindingPart::Class => {
                 self.mark_snapshot_node(node);

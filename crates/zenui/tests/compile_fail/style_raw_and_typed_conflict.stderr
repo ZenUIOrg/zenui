@@ -1,5 +1,0 @@
-error: cannot combine raw `style="..."` with typed `style:*` attributes on the same element
- --> tests/compile_fail/style_raw_and_typed_conflict.rs:5:36
-  |
-5 |         <view style="width: 100px" style:height={once(px(20.0))} />
-  |                                    ^^^^^^^^^^^^

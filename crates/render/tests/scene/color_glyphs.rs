@@ -5,8 +5,6 @@
 //! 证明整形、caret/selection、辅助功能偏移与场景缓存完全不因彩色格式改变。
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::{parse_class_literal, px};
 use zenui_presentation::{
     NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotSemantics, SnapshotText,
     SnapshotValue, TextEditState,
@@ -33,34 +31,22 @@ fn viewport(width: f32, height: f32) -> Viewport {
     Viewport::new(width, height, 1.0).expect("viewport")
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
-}
-
 fn text_element(slot: u32, text_slot: u32, value: &str, size: Option<i32>) -> SnapshotNode {
-    let mut styles = classes("");
-    if let Some(size) = size {
-        styles.push(StyleDeclaration::inline(
-            Property::FontSize,
-            StyleValue::Points(size),
-        ));
-        styles.push(StyleDeclaration::inline(
-            Property::Width,
-            StyleValue::Length(px(600.0)),
-        ));
-    }
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "text",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        SnapshotSemantics::default(),
-        vec![SnapshotNode::Text(SnapshotText::new(
-            node(text_slot).presentation_key(),
-            value.to_owned(),
-        ))],
-    ))
+    let css = size.map(|s| format!("font-size: {s}px; width: 600px"));
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "text",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            vec![SnapshotNode::Text(SnapshotText::new(
+                node(text_slot).presentation_key(),
+                value.to_owned(),
+            ))],
+        )
+        .with_inline_decls(crate::tw_fixture::inline_css(css.as_deref().unwrap_or(""))),
+    )
 }
 
 fn input_element(
@@ -76,7 +62,6 @@ fn input_element(
             "value",
             SnapshotValue::Text(value.to_owned()),
         )],
-        StyleList::from_vec(classes("")),
         Some(TextEditState::new(
             caret,
             selection.map_or(caret, |(start, _)| start),

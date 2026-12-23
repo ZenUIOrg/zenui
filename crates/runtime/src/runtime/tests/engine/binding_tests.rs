@@ -2,7 +2,7 @@
 
 use crate::prelude::*;
 use crate::runtime::*;
-use zenui_view::{attr, child, element, style_color, styled_element};
+use zenui_view::{attr, child, element};
 
 #[test]
 fn a_completed_flush_drains_pending_changes() {
@@ -3077,16 +3077,9 @@ fn duplicate_attribute_and_style_declarations_keep_one_live_slot() {
                     vec![attr("type", "a"), attr("type", "b")],
                     vec![child("dup")],
                 ),
-                styled_element(
-                    "view",
-                    Vec::new(),
-                    &[],
-                    vec![
-                        style_color(once(Color::Literal([1, 2, 3, 255]))),
-                        style_color(once(Color::Literal([9, 8, 7, 255]))),
-                    ],
-                    Vec::new(),
-                ),
+                element("view", Vec::new(), Vec::new())
+                    .with_css_style("color", once(Color::Literal([1, 2, 3, 255])))
+                    .with_css_style("color", once(Color::Literal([9, 8, 7, 255]))),
             ]))
         })
     })
@@ -3114,24 +3107,16 @@ fn duplicate_attribute_and_style_declarations_keep_one_live_slot() {
         let MountedNode::Element(styled) = tree.nodes[1] else {
             panic!("the second node is the styled element");
         };
-        let styles = state.element_inline_styles(styled);
+        let style_set = state.element_style_set(styled);
         assert_eq!(
-            styles.len(),
+            style_set.parts().inline().len(),
             1,
-            "duplicate style declarations collapse into one"
-        );
-        let table = state
-            .element_binding_table(styled)
-            .expect("the styled element's binding table");
-        assert_eq!(
-            table.inline_style(styles[0].binding),
-            Some(StyleValue::Color(Color::Literal([9, 8, 7, 255]))),
-            "the last style declaration wins"
+            "duplicate static style declarations collapse into one"
         );
         assert_eq!(
             live_binding_slots(&app),
-            3,
-            "role, one text and one style slot stay live"
+            2,
+            "one text attribute and one text child slot stay live"
         );
     }
 
@@ -3322,7 +3307,7 @@ fn styled_width_px(app: &Runtime) -> Option<f32> {
     let facts = Facts::standalone(NodeFacts::new(element.tag()));
     let env = Environment::new();
     let inherited = Inherited::root(&env);
-    let style = Resolve::run_with_coexistence_and_deps(
+    let style = Resolve::run_with_extra_inline(
         ResolveInput::new(
             element.style_set(),
             &facts,
@@ -3330,9 +3315,7 @@ fn styled_width_px(app: &Runtime) -> Option<f32> {
             &env,
             ThemeGeneration::INITIAL,
         ),
-        zenui_style::cascade::LegacyCoexistence::EMPTY,
         element.inline_decls(),
-        None,
     )
     .expect("resolve styled element")
     .style;

@@ -13,64 +13,24 @@ use taffy::style::{
 };
 use zenui_style::cascade::{
     AlignVal, BorderStyleVal, BoxSizingVal, CascadeDirection, ClearVal, ComputedLineHeight,
-    CursorVal, FixedDeg, FixedFactor, FixedPx, FloatVal, FontStyleVal, GridLineNameList,
-    GridLinePlacement, GridRepeatCount, GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry,
-    GridTrackSize, LengthPercentage, LengthPercentageOrAuto, OverflowVal, OverflowWrapVal,
-    ResolveOutput, SizeValue, SpacingVal, StandardProperty, TextDecorationLineFlags,
-    TextWrapModeVal, Transform2dOp, WebkitBoxOrientVal, WordBreakVal,
+    CursorVal, FloatVal, FontStyleVal, GridLineNameList, GridLinePlacement, GridRepeatCount,
+    GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry, GridTrackSize, LengthPercentage,
+    LengthPercentageOrAuto, OverflowVal, OverflowWrapVal, ResolveOutput, SizeValue, SpacingVal,
+    StandardProperty, TextDecorationLineFlags, TextWrapModeVal, Transform2dOp, WebkitBoxOrientVal,
+    WordBreakVal,
 };
 use zenui_style::{
     BorderStyle, Color, Cursor, ImageAlignX, ImageAlignY, LetterSpacing, Overflow, OverflowWrap,
-    PaintTransform, Property, TextDecoration, TextWrapMode, WordBreak,
+    PaintTransform, TextDecoration, TextWrapMode, WordBreak,
 };
 
 use crate::layout::calc_tree::{CalcArena, CalcEntry};
 
-use super::cascade_bridge::{should_apply, webkit_box_active, webkit_box_overrides_legacy};
+use super::cascade_bridge::{should_apply, webkit_box_active};
 use super::paint_visuals::PaintVisuals;
-use super::style::{LegacyWinners, ResolvedStyle};
+use super::style::ResolvedStyle;
 
-/// 按 `PaintMatrix::from_transform`（`T * R * S`）顺序把旧 [`PaintTransform`] 展开为级联变换操作。
-///
-/// 若 `has_declared` 为真且变换求值为恒等（如 `scale-100`），仍写入 `scale(1, 1)` 以保留
-/// CSS Transforms 1 的层叠上下文与 `position: fixed` 包含块语义。
-pub(super) fn append_legacy_transform_ops(
-    tf: PaintTransform,
-    has_declared: bool,
-    ops: &mut Vec<Transform2dOp>,
-) {
-    let start = ops.len();
-    let tx = tf.translate_x();
-    let ty = tf.translate_y();
-    if tx != 0.0 || ty != 0.0 {
-        ops.push(Transform2dOp::Translate(
-            LengthPercentage::Px(FixedPx::from_f64_px(f64::from(tx))),
-            LengthPercentage::Px(FixedPx::from_f64_px(f64::from(ty))),
-        ));
-    }
-    let rot = tf.rotate_degrees();
-    if rot != 0.0 {
-        ops.push(Transform2dOp::Rotate(FixedDeg::from_f64_deg(f64::from(
-            rot,
-        ))));
-    }
-    let sx = tf.scale_x();
-    let sy = tf.scale_y();
-    if (sx - 1.0).abs() > 1e-6 || (sy - 1.0).abs() > 1e-6 {
-        ops.push(Transform2dOp::Scale(
-            FixedFactor::from_f64(f64::from(sx)),
-            FixedFactor::from_f64(f64::from(sy)),
-        ));
-    }
-    if has_declared && ops.len() == start {
-        ops.push(Transform2dOp::Scale(
-            FixedFactor::from_f64(1.0),
-            FixedFactor::from_f64(1.0),
-        ));
-    }
-}
-
-/// 仅当变换列无百分比/calc、顺序与 `T * R * S` 无损等价且缩放落在 `i16` 范围内时填充旧
+/// 仅当变换列无百分比/calc、顺序与 `T * R * S` 无损等价且缩放落在 `i16` 范围内时填充
 /// [`PaintTransform`] 摘要；否则保留 `IDENTITY`，由 `CascadeTransform` 驱动精确矩阵求值。
 pub(super) fn try_pack_legacy_transform(ops: &[Transform2dOp]) -> Option<PaintTransform> {
     let mut stage = 0u8;
@@ -596,88 +556,6 @@ pub(super) fn cursor_to_zenui(v: CursorVal) -> Option<Cursor> {
     }
 }
 
-/// 判断旧 `StyleList` 中因缺失主题令牌而延后的属性是否已被级联 `utilities` 以上写入或回退完全覆盖。
-pub(super) fn legacy_property_superseded_by_cascade(prop: Property, out: &ResolveOutput) -> bool {
-    let targets: &[StandardProperty] = match prop {
-        Property::PaddingX => &[
-            StandardProperty::PaddingLeft,
-            StandardProperty::PaddingRight,
-        ],
-        Property::PaddingY => &[
-            StandardProperty::PaddingTop,
-            StandardProperty::PaddingBottom,
-        ],
-        Property::PaddingTop => &[StandardProperty::PaddingTop],
-        Property::PaddingRight => &[StandardProperty::PaddingRight],
-        Property::PaddingBottom => &[StandardProperty::PaddingBottom],
-        Property::PaddingLeft => &[StandardProperty::PaddingLeft],
-        Property::Gap => &[StandardProperty::RowGap, StandardProperty::ColumnGap],
-        Property::RowGap => &[StandardProperty::RowGap],
-        Property::ColumnGap => &[StandardProperty::ColumnGap],
-        Property::Width => &[StandardProperty::Width],
-        Property::Height => &[StandardProperty::Height],
-        Property::MinWidth => &[StandardProperty::MinWidth],
-        Property::MinHeight => &[StandardProperty::MinHeight],
-        Property::MaxWidth => &[StandardProperty::MaxWidth],
-        Property::MaxHeight => &[StandardProperty::MaxHeight],
-        Property::InsetTop => &[StandardProperty::Top],
-        Property::InsetRight => &[StandardProperty::Right],
-        Property::InsetBottom => &[StandardProperty::Bottom],
-        Property::InsetLeft => &[StandardProperty::Left],
-        Property::GridTemplateColumns => &[StandardProperty::GridTemplateColumns],
-        Property::GridTemplateRows => &[StandardProperty::GridTemplateRows],
-        Property::GridAutoColumns => &[StandardProperty::GridAutoColumns],
-        Property::GridAutoRows => &[StandardProperty::GridAutoRows],
-        Property::Radius => &[
-            StandardProperty::BorderTopLeftRadius,
-            StandardProperty::BorderTopRightRadius,
-            StandardProperty::BorderBottomRightRadius,
-            StandardProperty::BorderBottomLeftRadius,
-        ],
-        Property::ZIndex => &[StandardProperty::ZIndex],
-        Property::ScrollbarWidth => &[StandardProperty::ScrollbarWidth],
-        Property::FontSize => &[StandardProperty::FontSize],
-        Property::FontWeight => &[StandardProperty::FontWeight],
-        Property::LineHeight => &[StandardProperty::LineHeight],
-        Property::LetterSpacing => &[StandardProperty::LetterSpacing],
-        Property::BorderWidth => &[
-            StandardProperty::BorderTopWidth,
-            StandardProperty::BorderRightWidth,
-            StandardProperty::BorderBottomWidth,
-            StandardProperty::BorderLeftWidth,
-        ],
-        Property::BorderTop => &[StandardProperty::BorderTopWidth],
-        Property::BorderRight => &[StandardProperty::BorderRightWidth],
-        Property::BorderBottom => &[StandardProperty::BorderBottomWidth],
-        Property::BorderLeft => &[StandardProperty::BorderLeftWidth],
-        Property::IconStroke => &[StandardProperty::StrokeWidth],
-        Property::OutlineWidth => &[StandardProperty::OutlineWidth],
-        Property::OutlineOffset => &[StandardProperty::OutlineOffset],
-        Property::Background => &[StandardProperty::BackgroundColor],
-        Property::TextColor => &[StandardProperty::Color],
-        Property::BorderColor => &[
-            StandardProperty::BorderTopColor,
-            StandardProperty::BorderRightColor,
-            StandardProperty::BorderBottomColor,
-            StandardProperty::BorderLeftColor,
-        ],
-        Property::OutlineColor => &[StandardProperty::OutlineColor],
-        Property::Shadow => &[StandardProperty::BoxShadow],
-        Property::Opacity => &[StandardProperty::Opacity],
-        Property::Transform => &[StandardProperty::Transform],
-        Property::Transition => &[
-            StandardProperty::TransitionDuration,
-            StandardProperty::TransitionTimingFunction,
-        ],
-        _ => &[],
-    };
-    !targets.is_empty()
-        && targets.iter().all(|&sp| {
-            out.written_utilities_or_above.contains(sp)
-                || out.reverted_utilities_or_above.contains(sp)
-        })
-}
-
 /// 计算四条边当前是否处于可见绘制状态（样式非 `none`/`hidden` 且有效宽度大于 0），
 /// 用于在动画叠加期区分目标态已被抑制的边与固有主题边框控件的未触及边。
 pub(super) fn border_sides_visible(
@@ -703,7 +581,6 @@ pub(super) fn border_sides_visible(
 pub(super) fn overlay_border_colors(
     out: &ResolveOutput,
     has_intrinsic_border: bool,
-    legacy_winners: LegacyWinners,
     is_animation_overlay: bool,
     color_applies: bool,
     any_author_border: bool,
@@ -713,40 +590,16 @@ pub(super) fn overlay_border_colors(
 ) {
     use StandardProperty as P;
     let p = &out.style.paint;
-    let c_t = should_apply(
-        out,
-        P::BorderTopColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_r = should_apply(
-        out,
-        P::BorderRightColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_b = should_apply(
-        out,
-        P::BorderBottomColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
-    let c_l = should_apply(
-        out,
-        P::BorderLeftColor,
-        legacy_winners,
-        &[Property::BorderColor],
-    );
+    let c_t = should_apply(out, P::BorderTopColor);
+    let c_r = should_apply(out, P::BorderRightColor);
+    let c_b = should_apply(out, P::BorderBottomColor);
+    let c_l = should_apply(out, P::BorderLeftColor);
     let became_visible = prev_visible.map(|pv| {
         let cur = border_sides_visible(*resolved, vis, has_intrinsic_border);
         std::array::from_fn::<bool, 4, _>(|i| !pv[i] && cur[i])
     });
     let any_became_visible = became_visible.is_some_and(|b| b.iter().any(|&v| v));
     if c_t || c_r || c_b || c_l || any_became_visible {
-        let legacy_color = legacy_winners
-            .contains(Property::BorderColor)
-            .then_some(resolved.border_color)
-            .flatten();
         let prev_colors =
             is_animation_overlay.then(|| vis.border_colors.unwrap_or([resolved.border_color; 4]));
         let cascade_default_for_unwritten =
@@ -771,11 +624,7 @@ pub(super) fn overlay_border_colors(
                 }
                 return Some(Color::Literal(rgba));
             }
-            if applied {
-                Some(Color::Literal(rgba))
-            } else if let Some(lc) = legacy_color {
-                Some(lc)
-            } else if cascade_default_for_unwritten {
+            if applied || cascade_default_for_unwritten {
                 Some(Color::Literal(rgba))
             } else {
                 None
@@ -796,8 +645,7 @@ pub(super) fn overlay_border_colors(
         }
     } else if !is_animation_overlay {
         let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
-        if !legacy_winners.contains(Property::BorderColor)
-            && resolved.border_style != BorderStyle::None
+        if resolved.border_style != BorderStyle::None
             && resolved
                 .border_widths
                 .iter()
@@ -809,28 +657,17 @@ pub(super) fn overlay_border_colors(
     }
 }
 
-/// 叠加轮廓样式、宽度与 CSS 初始 `currentColor` 颜色回落（保留旧焦点环 `palette.ring` 兼容）。
+/// 叠加轮廓样式、宽度与 CSS 初始 `currentColor` 颜色回落。
 pub(super) fn overlay_outline(
     out: &ResolveOutput,
-    legacy_winners: LegacyWinners,
     is_animation_overlay: bool,
     color_applies: bool,
     resolved: &mut ResolvedStyle,
 ) {
     let p = &out.style.paint;
     let outline_was_hidden = resolved.outline_width <= 0.0;
-    let outline_s = should_apply(
-        out,
-        StandardProperty::OutlineStyle,
-        legacy_winners,
-        &[Property::OutlineWidth],
-    );
-    let outline_w = should_apply(
-        out,
-        StandardProperty::OutlineWidth,
-        legacy_winners,
-        &[Property::OutlineWidth],
-    );
+    let outline_s = should_apply(out, StandardProperty::OutlineStyle);
+    let outline_w = should_apply(out, StandardProperty::OutlineWidth);
     if outline_s || outline_w {
         let suppressed = matches!(
             p.outline_style,
@@ -839,27 +676,18 @@ pub(super) fn overlay_outline(
         if suppressed && outline_s {
             resolved.outline_width = 0.0;
         } else if outline_w {
-            let active =
-                !suppressed || (legacy_winners.contains(Property::OutlineWidth) && !outline_s);
-            resolved.outline_width = if active {
+            resolved.outline_width = if !suppressed {
                 p.outline_width.to_f32_px().max(0.0)
             } else {
                 0.0
             };
-        } else if !legacy_winners.contains(Property::OutlineWidth)
-            && (!is_animation_overlay || resolved.outline_width == 0.0)
-        {
+        } else if !is_animation_overlay || resolved.outline_width == 0.0 {
             resolved.outline_width = p.outline_width.to_f32_px().max(0.0);
         }
     }
     let outline_became_visible =
         is_animation_overlay && outline_was_hidden && resolved.outline_width > 0.0;
-    let outline_c = should_apply(
-        out,
-        StandardProperty::OutlineColor,
-        legacy_winners,
-        &[Property::OutlineColor],
-    );
+    let outline_c = should_apply(out, StandardProperty::OutlineColor);
     if outline_c {
         if !(is_animation_overlay
             && !outline_became_visible
@@ -871,8 +699,7 @@ pub(super) fn overlay_outline(
         {
             resolved.outline_color = Some(Color::Literal(p.outline_color.0));
         }
-    } else if !legacy_winners.contains(Property::OutlineColor)
-        && resolved.outline_width > 0.0
+    } else if resolved.outline_width > 0.0
         && (outline_became_visible
             || (!is_animation_overlay && (outline_s || outline_w || color_applies)))
     {
@@ -882,33 +709,19 @@ pub(super) fn overlay_outline(
 }
 
 /// 将级联排版计算值叠加到 [`ResolvedStyle::text`]（涵盖全部 S03/S08 排版属性）。
-pub(super) fn overlay_typography(
-    out: &ResolveOutput,
-    legacy_winners: LegacyWinners,
-    resolved: &mut ResolvedStyle,
-) {
+pub(super) fn overlay_typography(out: &ResolveOutput, resolved: &mut ResolvedStyle) {
     let t = &out.style.text;
-    if should_apply(out, StandardProperty::FontFamily, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::FontFamily) {
         resolved.text.font_family = t.font_family;
     }
     // `Resolve` 已将 `env.text_scale` 应用于 `font_size`，此处直接使用，绝不二次缩放。
-    if should_apply(
-        out,
-        StandardProperty::FontSize,
-        legacy_winners,
-        &[Property::FontSize],
-    ) {
+    if should_apply(out, StandardProperty::FontSize) {
         resolved.text.size = t.font_size.to_f32_px().max(0.0);
     }
-    if should_apply(
-        out,
-        StandardProperty::FontWeight,
-        legacy_winners,
-        &[Property::FontWeight],
-    ) {
+    if should_apply(out, StandardProperty::FontWeight) {
         resolved.text.weight = t.font_weight;
     }
-    if should_apply(out, StandardProperty::FontStyle, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::FontStyle) {
         resolved.text.font_style = t.font_style;
         resolved.text.font_oblique_angle_cdeg = if t.font_style == FontStyleVal::Oblique {
             out.style.font_oblique_angle_cdeg()
@@ -916,54 +729,28 @@ pub(super) fn overlay_typography(
             0
         };
     }
-    if should_apply(out, StandardProperty::FontStretch, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::FontStretch) {
         resolved.text.font_stretch = t.font_stretch;
     }
-    if should_apply(out, StandardProperty::FontVariantCaps, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::FontVariantCaps) {
         resolved.text.font_variant_caps = t.font_variant_caps;
     }
-    if should_apply(
-        out,
-        StandardProperty::FontVariantNumeric,
-        legacy_winners,
-        &[],
-    ) {
+    if should_apply(out, StandardProperty::FontVariantNumeric) {
         resolved.text.font_variant_numeric = t.font_variant_numeric;
     }
-    if should_apply(
-        out,
-        StandardProperty::FontFeatureSettings,
-        legacy_winners,
-        &[],
-    ) {
+    if should_apply(out, StandardProperty::FontFeatureSettings) {
         resolved.text.font_features = t.font_features;
     }
-    if should_apply(
-        out,
-        StandardProperty::FontVariationSettings,
-        legacy_winners,
-        &[],
-    ) {
+    if should_apply(out, StandardProperty::FontVariationSettings) {
         resolved.text.font_variations = t.font_variations;
     }
-    if should_apply(
-        out,
-        StandardProperty::WebkitFontSmoothing,
-        legacy_winners,
-        &[],
-    ) {
+    if should_apply(out, StandardProperty::WebkitFontSmoothing) {
         resolved.text.font_smoothing = t.font_smoothing;
     }
-    if should_apply(
-        out,
-        StandardProperty::WebkitLineClamp,
-        legacy_winners,
-        &[Property::LineClamp],
-    ) {
+    if should_apply(out, StandardProperty::WebkitLineClamp) {
         resolved.text.line_clamp = (t.line_clamp > 0).then_some(t.line_clamp);
     }
-    if webkit_box_active(out, legacy_winners)
-        && webkit_box_overrides_legacy(out, legacy_winners, Property::LineClamp)
+    if webkit_box_active(out)
         && matches!(
             out.style.webkit_box_orient,
             WebkitBoxOrientVal::Horizontal | WebkitBoxOrientVal::InlineAxis
@@ -971,12 +758,7 @@ pub(super) fn overlay_typography(
     {
         resolved.text.line_clamp = None;
     }
-    if should_apply(
-        out,
-        StandardProperty::LineHeight,
-        legacy_winners,
-        &[Property::LineHeight],
-    ) {
+    if should_apply(out, StandardProperty::LineHeight) {
         resolved.text.line_height = match t.line_height {
             ComputedLineHeight::Normal => 1.5,
             ComputedLineHeight::Number(n) => n.to_f32().max(0.0),
@@ -989,12 +771,7 @@ pub(super) fn overlay_typography(
             }
         };
     }
-    if should_apply(
-        out,
-        StandardProperty::LetterSpacing,
-        legacy_winners,
-        &[Property::LetterSpacing],
-    ) {
+    if should_apply(out, StandardProperty::LetterSpacing) {
         resolved.text.letter_spacing = match t.letter_spacing {
             SpacingVal::Normal => LetterSpacing::from_fixed(0),
             SpacingVal::Px(px) => {
@@ -1023,30 +800,20 @@ pub(super) fn overlay_typography(
             }
         };
     }
-    if should_apply(out, StandardProperty::WordSpacing, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::WordSpacing) {
         resolved.text.word_spacing = t.word_spacing;
     }
-    if should_apply(
-        out,
-        StandardProperty::TextAlign,
-        legacy_winners,
-        &[Property::TextAlign],
-    ) {
+    if should_apply(out, StandardProperty::TextAlign) {
         resolved.text.align = t.text_align;
     }
-    if should_apply(out, StandardProperty::TextIndent, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::TextIndent) {
         resolved.text.text_indent = t.text_indent;
         resolved.text.text_indent_flags = t.text_indent_flags;
     }
-    if should_apply(out, StandardProperty::TextTransform, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::TextTransform) {
         resolved.text.text_transform = t.text_transform;
     }
-    if should_apply(
-        out,
-        StandardProperty::TextDecorationLine,
-        legacy_winners,
-        &[Property::TextDecoration],
-    ) {
+    if should_apply(out, StandardProperty::TextDecorationLine) {
         resolved.text.decoration = if t
             .text_decoration_line
             .contains(TextDecorationLineFlags::UNDERLINE)
@@ -1061,64 +828,39 @@ pub(super) fn overlay_typography(
             TextDecoration::None
         };
     }
-    if should_apply(
-        out,
-        StandardProperty::TextOverflow,
-        legacy_winners,
-        &[Property::TextOverflow],
-    ) {
+    if should_apply(out, StandardProperty::TextOverflow) {
         resolved.text.text_overflow = t.text_overflow;
     }
-    if should_apply(
-        out,
-        StandardProperty::TextWrapMode,
-        legacy_winners,
-        &[Property::TextWrap],
-    ) {
+    if should_apply(out, StandardProperty::TextWrapMode) {
         resolved.text.text_wrap = match t.text_wrap_mode {
             TextWrapModeVal::Wrap => TextWrapMode::Wrap,
             TextWrapModeVal::Nowrap => TextWrapMode::NoWrap,
         };
     }
-    if should_apply(out, StandardProperty::TextWrapStyle, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::TextWrapStyle) {
         resolved.text.text_wrap_style = t.text_wrap_style;
     }
-    if should_apply(
-        out,
-        StandardProperty::WhiteSpaceCollapse,
-        legacy_winners,
-        &[],
-    ) {
+    if should_apply(out, StandardProperty::WhiteSpaceCollapse) {
         resolved.text.white_space_collapse = t.white_space_collapse;
     }
-    if should_apply(
-        out,
-        StandardProperty::WordBreak,
-        legacy_winners,
-        &[Property::WordBreak],
-    ) {
+    if should_apply(out, StandardProperty::WordBreak) {
         resolved.text.word_break = match t.word_break {
             WordBreakVal::Normal | WordBreakVal::AutoPhrase => WordBreak::Normal,
             WordBreakVal::BreakAll => WordBreak::BreakAll,
             WordBreakVal::KeepAll => WordBreak::KeepAll,
         };
     }
-    if should_apply(
-        out,
-        StandardProperty::OverflowWrap,
-        legacy_winners,
-        &[Property::OverflowWrap],
-    ) {
+    if should_apply(out, StandardProperty::OverflowWrap) {
         resolved.text.overflow_wrap = match t.overflow_wrap {
             OverflowWrapVal::Normal => OverflowWrap::Normal,
             OverflowWrapVal::BreakWord => OverflowWrap::BreakWord,
             OverflowWrapVal::Anywhere => OverflowWrap::Anywhere,
         };
     }
-    if should_apply(out, StandardProperty::Hyphens, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::Hyphens) {
         resolved.text.hyphens = t.hyphens;
     }
-    if should_apply(out, StandardProperty::TabSize, legacy_winners, &[]) {
+    if should_apply(out, StandardProperty::TabSize) {
         resolved.text.tab_size = t.tab_size;
     }
 }

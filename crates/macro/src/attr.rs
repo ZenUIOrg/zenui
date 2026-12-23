@@ -226,6 +226,7 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Disabled => quote! { Disabled },
         AttrKey::Role => quote! { Role },
         AttrKey::Id => quote! { Id },
+        AttrKey::Dir => quote! { Dir },
         AttrKey::Type => quote! { Type },
         AttrKey::Name => quote! { Name },
         AttrKey::Alt => quote! { Alt },
@@ -445,6 +446,7 @@ fn lower_semantic(
         | AttrKey::Checked
         | AttrKey::Disabled
         | AttrKey::Id
+        | AttrKey::Dir
         | AttrKey::Type
         | AttrKey::Name
         | AttrKey::Alt

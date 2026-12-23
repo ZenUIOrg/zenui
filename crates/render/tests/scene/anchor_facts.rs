@@ -6,8 +6,6 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::parse_class_literal;
 use zenui_presentation::{
     Appearance, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotValue,
 };
@@ -27,20 +25,20 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+fn width(value: f32) -> String {
+    format!("width: {value}px")
 }
 
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+fn height(value: f32) -> String {
+    format!("height: {value}px")
 }
 
-fn height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
+fn left_px(value: i32) -> String {
+    format!("left: {value}px")
 }
 
-fn points(property: Property, value: i32) -> StyleDeclaration {
-    StyleDeclaration::inline(property, StyleValue::Points(value))
+fn top_px(value: i32) -> String {
+    format!("top: {value}px")
 }
 
 fn bool_attr(name: &'static str, value: bool) -> SnapshotAttr {
@@ -52,21 +50,15 @@ fn element(
     tag: &'static str,
     label: &'static str,
     class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    inline_styles: Vec<String>,
     attrs: Vec<SnapshotAttr>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        tag,
-        attrs,
-        StyleList::from_vec(styles),
-        None,
-        semantics(label),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(node(slot), tag, attrs, None, semantics(label), children)
+            .with_style_set(crate::tw_fixture::style_set(class))
+            .with_inline_decls(crate::tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 fn page(children: Vec<SnapshotNode>) -> SnapshotNode {
@@ -74,7 +66,7 @@ fn page(children: Vec<SnapshotNode>) -> SnapshotNode {
         1,
         "view",
         "page",
-        "flex-col",
+        "flex flex-col",
         Vec::new(),
         Vec::new(),
         children,
@@ -105,8 +97,8 @@ fn abs_child(slot: u32, left: i32, top: i32, width_value: f32, height_value: f32
         "anchor",
         "absolute",
         vec![
-            points(Property::InsetLeft, left),
-            points(Property::InsetTop, top),
+            left_px(left),
+            top_px(top),
             width(width_value),
             height(height_value),
         ],

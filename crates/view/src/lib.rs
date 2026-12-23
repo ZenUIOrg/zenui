@@ -22,7 +22,7 @@ mod plan;
 mod pointer;
 mod read;
 
-pub use class::{ClassInput, ClassList, IntoClass};
+pub use class::{ClassInput, IntoClass};
 pub use error::{
     CreationError, FieldError, MountError, MountResult, Phase, StyleMountError, WriteError,
 };
@@ -53,15 +53,12 @@ pub use part::{PartContext, PartRenderer};
 pub use plan::{
     Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, CssInlineStyle, CssStyleValue,
     ElementPlan, ElementRefId, ErasedRowView, ErasedStore, For, ForDriver, ForPlan, ForRows,
-    ForSource, ForStore, InlineStyle, IntoCssValue, IntoElementRef, IntoForSource, IntoNode,
-    IntoOptionProp, IntoRelationTarget, IntoRoleRead, IntoStateRead, MountPlan, PlanNode, RowView,
-    SemanticsValue, ShowPlan, StoreCommitHook, StoreReader, StyleSlot, attr, child, component,
-    data_attr, element, element_with_ref, for_each, for_each_windowed, for_source,
-    intrinsic_element, intrinsic_element_with_ref, intrinsic_styled_element,
-    intrinsic_styled_element_with_ref, keyed_attr, semantic_label, semantic_relation,
-    semantic_role, semantic_state, semantic_text, show, style_background, style_border_color,
-    style_color, style_css, style_height, style_max_height, style_max_width, style_opacity,
-    style_width, styled_element, styled_element_with_ref, text_static,
+    ForSource, ForStore, IntoCssValue, IntoElementRef, IntoForSource, IntoNode, IntoOptionProp,
+    IntoRelationTarget, IntoRoleRead, IntoStateRead, MountPlan, PlanNode, RowView, SemanticsValue,
+    ShowPlan, StoreCommitHook, StoreReader, attr, child, component, element, element_with_ref,
+    for_each, for_each_windowed, for_source, intrinsic_element, intrinsic_element_with_ref,
+    keyed_attr, semantic_label, semantic_relation, semantic_role, semantic_state, semantic_text,
+    show, style_css, text_static,
 };
 pub use pointer::{
     HitLevel, HitPath, PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType,

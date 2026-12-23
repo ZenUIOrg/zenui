@@ -5,7 +5,6 @@ use std::fmt;
 
 use zenui_presentation::NodeId;
 use zenui_style::token::TokenId;
-use zenui_style::{Property, StyleValue};
 
 /// 从 presentation snapshot 构建场景时的显式失败。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,15 +27,6 @@ pub enum SceneError {
         node: NodeId,
         /// 未知的属性名。
         name: &'static str,
-    },
-    /// 快照中有场景 seam 不理解的样式声明；不会静默丢弃。
-    UnsupportedStyle {
-        /// 携带该声明的元素。
-        node: NodeId,
-        /// 声明影响的属性。
-        property: Property,
-        /// 声明给出的取值。
-        value: StyleValue,
     },
     /// 当前主题没有声明引用的 token 值；不会回退默认值。
     MissingStyleToken {
@@ -158,13 +148,6 @@ impl fmt::Display for SceneError {
             }
             Self::UnsupportedAttribute { node, name } => {
                 write!(f, "{node:?} has unsupported attribute {name:?}")
-            }
-            Self::UnsupportedStyle {
-                node,
-                property,
-                value,
-            } => {
-                write!(f, "{node:?} has unsupported style {property:?} = {value:?}")
             }
             Self::MissingStyleToken { node, token } => {
                 write!(

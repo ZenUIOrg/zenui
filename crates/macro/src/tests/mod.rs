@@ -43,10 +43,7 @@ fn registered_roles_and_aliases_lower_to_typed_semantics() {
     assert!(tokens.contains("AttrKey :: Pressed"), "{tokens}");
     assert!(tokens.contains("AttrKey :: Selected"), "{tokens}");
     assert!(!tokens.contains("keyed_attr"), "no attribute data path");
-    assert!(
-        tokens.contains("intrinsic_element") || tokens.contains("intrinsic_styled_element"),
-        "{tokens}"
-    );
+    assert!(tokens.contains("intrinsic_element"), "{tokens}");
     assert!(tokens.contains("Intrinsic :: View"), "{tokens}");
 }
 
@@ -681,7 +678,7 @@ fn a_component_class_literal_is_validated_and_an_expression_passes_through() {
     let tokens = expanded.to_string();
     assert!(tokens.contains(". class ("), "{tokens}");
     assert!(tokens.contains("classes"), "{tokens}");
-    assert!(!tokens.contains("ClassList :: from_static"), "{tokens}");
+    assert!(!tokens.contains("ClassList"), "{tokens}");
 }
 
 #[test]
@@ -697,7 +694,7 @@ fn optional_parameters_default_and_required_parameters_still_report_missing_prop
         quote! {
             pub fn Probe(
                 label: String,
-                #[optional] class: ClassList,
+                #[optional] class: ClassInput,
             ) -> MountResult<MountPlan> {
                 view! { <text>{label}</text> }
             }

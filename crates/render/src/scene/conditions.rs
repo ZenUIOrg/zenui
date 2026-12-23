@@ -46,24 +46,15 @@ struct VerifiedCondition {
     key: PresentationKey,
     node: TaffyNodeId,
     size_context: SizeContext,
-    cascade_computed: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, bool)>,
+    cascade_computed: Option<(Arc<ComputedStyle>, bool)>,
     dep_recorder: Option<MatchDepRecorder>,
 }
 
 /// 快照里是否有 container 尺寸条件（静态快速检测，用于决定是否进入第二次布局阶段）。
 pub(super) fn has_container_conditions(snapshot: &PresentationSnapshot) -> bool {
-    snapshot.elements().any(|element| {
-        element_has_legacy_container_condition(element)
-            || element.style_set().has_container_queries()
-    })
-}
-
-/// 单个元素是否声明了旧 `StyleList` 路径的 container 尺寸条件。
-fn element_has_legacy_container_condition(element: &SnapshotElement) -> bool {
-    element
-        .styles()
-        .iter()
-        .any(|declaration| declaration.condition().is_container_size())
+    snapshot
+        .elements()
+        .any(|element| element.style_set().has_container_queries())
 }
 
 /// 解析一个元素的尺寸环境：当前视口 + 最近合格容器的测量。
@@ -194,8 +185,7 @@ impl RetainedLayout {
         element: &SnapshotElement,
         cascade_env: &Environment,
     ) -> bool {
-        element_has_legacy_container_condition(element)
-            || self.element_has_cascade_container_query(element, cascade_env)
+        self.element_has_cascade_container_query(element, cascade_env)
     }
 
     /// 拒绝 overlay 子树里的 container 条件：overlay 的尺寸由放置阶段独立测量，
@@ -268,14 +258,12 @@ impl RetainedLayout {
         let mut cascade_refreshed: HashSet<PresentationKey> = HashSet::new();
         let measures_changed = self.measures != measured;
         for element in snapshot.elements() {
-            let legacy_cq = element_has_legacy_container_condition(element);
             let cascade_cq = self.element_has_cascade_container_query(element, &cascade_env);
-            let has_cq = legacy_cq || cascade_cq;
             let ancestor_refreshed = cascade_active
                 && index
                     .parent(element.key())
                     .is_some_and(|pk| cascade_refreshed.contains(&pk));
-            if !has_cq && !ancestor_refreshed {
+            if !cascade_cq && !ancestor_refreshed {
                 continue;
             }
             let context = size_context(
@@ -357,13 +345,10 @@ impl RetainedLayout {
             // 全部固定点校验通过后再原子写回收敛容器尺寸下的依赖元数据与 `SizeContext`，
             // 避免初始值碰巧相同却从字面值切到 `inherit` 或激活新结构规则时残留旧依赖边。
             for update in verified {
-                if let Some((primary, descendant, read_parent_non_inherited)) =
-                    update.cascade_computed
-                {
+                if let Some((style, read_parent_non_inherited)) = update.cascade_computed {
                     self.cascade.set_computed_cached(
                         update.key,
-                        primary,
-                        descendant,
+                        style,
                         read_parent_non_inherited,
                         update.dep_recorder,
                     );
@@ -426,10 +411,7 @@ impl RetainedLayout {
                     self.cascade.cached(element.key()),
                     fresh.cascade_computed.as_ref(),
                 ) {
-                    (Some(prev), Some((primary, descendant, _))) => {
-                        prev.primary.as_ref() == primary.as_ref()
-                            && prev.descendant.as_ref() == descendant.as_ref()
-                    }
+                    (Some(prev), Some((style, _))) => prev.style.as_ref() == style.as_ref(),
                     (None, None) => true,
                     _ => false,
                 });

@@ -754,25 +754,3 @@ pub(crate) fn reapply_forced_colors_filter(
         }
     }
 }
-
-/// 保留当前样式中所有非继承属性的辅助表条目，并与父级继承的同名条目合并。
-pub(crate) fn retain_non_inherited_and_merge<V: Clone>(
-    slot: &mut Option<Arc<std::collections::BTreeMap<StandardProperty, V>>>,
-    from_inherited: Option<&Arc<std::collections::BTreeMap<StandardProperty, V>>>,
-) {
-    let mut kept: std::collections::BTreeMap<StandardProperty, V> = slot
-        .as_ref()
-        .map(|map| {
-            map.iter()
-                .filter(|(p, _)| !p.is_inherited())
-                .map(|(&p, v)| (p, v.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(inherited_map) = from_inherited {
-        for (&p, v) in inherited_map.as_ref() {
-            kept.insert(p, v.clone());
-        }
-    }
-    *slot = (!kept.is_empty()).then(|| Arc::new(kept));
-}

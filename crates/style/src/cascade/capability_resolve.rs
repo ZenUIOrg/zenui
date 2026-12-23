@@ -90,7 +90,7 @@ pub(super) fn check_compiled_sheet_for_current(
         }
         for stop in kf.stops.iter() {
             for &decl in stop.decls.iter() {
-                check_compiled_decl_for_current(decl, false, RuleTargetContext::INLINE)?;
+                check_compiled_decl_for_current(decl, RuleTargetContext::INLINE)?;
             }
         }
     }
@@ -127,7 +127,7 @@ pub(super) fn check_compiled_sheet_for_current(
             rule.match_subject_directly,
         );
         for &decl in rule.decls.iter() {
-            check_compiled_decl_for_current(decl, false, target_ctx)?;
+            check_compiled_decl_for_current(decl, target_ctx)?;
         }
     }
     Ok(())
@@ -149,13 +149,12 @@ pub(super) fn allows_inline_decl_in_full_cascade(decl: Decl) -> bool {
     super::decl_validate::is_valid_full_cascade_decl(std_prop, &css_val, raw_opt.as_deref())
 }
 
-/// 在 `CURRENT` 下校验单条已编译声明（来自未审核样式表、`Decl::parse_inline` 或旧类型化 `InlineDecl::new`）。
+/// 在 `CURRENT` 下校验单条已编译声明（来自未审核样式表或内联 `Decl`）。
 ///
-/// 始终先判定标准属性是否在 S01 支持集合内，再委托 `check_property_value`（旧类型化 `Property::Animation`
-/// 走代换后内置动画白名单）；绝不对含 `var()`/`attr()` 的未支持/延后属性提前放行。
+/// 始终先判定标准属性是否在 S01 支持集合内，再委托 `check_property_value`；
+/// 绝不对含 `var()`/`attr()` 的未支持/延后属性提前放行。
 pub(super) fn check_compiled_decl_for_current(
     decl: Decl,
-    from_legacy_inline: bool,
     target_ctx: RuleTargetContext,
 ) -> Result<(), CapabilityError> {
     match decl.property {
@@ -186,7 +185,6 @@ pub(super) fn check_compiled_decl_for_current(
                 .value
                 .raw_var_text()
                 .unwrap_or_else(|| serialize_css_value_raw(&css_val));
-            let _ = from_legacy_inline;
             check_property_value(std_prop, &css_val, &raw)
         }
     }

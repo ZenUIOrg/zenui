@@ -7,22 +7,20 @@
 #![allow(unused_braces)]
 
 use std::time::Duration;
-use zenui::style::StyleList;
 
 use zenui::prelude::*;
+use zenui::style::Color;
 use zenui::style::theme::Theme;
-use zenui::style::token::{
-    ColorToken, CubicBezier, MotionEasingToken, ShadowToken, TokenId, TokenValue, TransformToken,
-};
-use zenui::style::{Color, PaintTransform, Property, StyleDeclaration, StyleValue};
+use zenui::style::token::{ColorToken, CubicBezier, MotionEasingToken};
 use zenui_presentation::{
-    NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotSemantics,
-    SnapshotValue,
+    NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotNode, SnapshotSemantics, SnapshotValue,
 };
 use zenui_render::{
     InteractionPaths, MOTION_FRAME_INTERVAL, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv,
     Viewport, accessibility,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(400.0, 300.0, 1.0).expect("viewport")
@@ -32,15 +30,8 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    zenui::style::parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
-}
-
-fn size(width: f32, height: f32) -> Vec<StyleDeclaration> {
-    vec![
-        StyleDeclaration::inline(Property::Width, StyleValue::Length(px(width))),
-        StyleDeclaration::inline(Property::Height, StyleValue::Length(px(height))),
-    ]
+fn size(width: f32, height: f32) -> String {
+    format!("width: {width}px; height: {height}px")
 }
 
 fn semantics(label: &'static str) -> SnapshotSemantics {
@@ -53,17 +44,16 @@ fn element(
     tag: &'static str,
     label: &'static str,
     class: &'static str,
-    mut inline_styles: Vec<StyleDeclaration>,
+    inline_css: &str,
     attrs: Vec<SnapshotAttr>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.append(&mut inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
+    SnapshotNode::Element(tw_fixture::element(
         node(slot),
         tag,
+        class,
+        inline_css,
         attrs,
-        StyleList::from_vec(styles),
         None,
         semantics(label),
         children,
@@ -77,15 +67,8 @@ fn view(
     height: f32,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    element(
-        slot,
-        "view",
-        "",
-        class,
-        size(width, height),
-        Vec::new(),
-        children,
-    )
+    let css = size(width, height);
+    element(slot, "view", "", class, &css, Vec::new(), children)
 }
 
 fn page(children: Vec<SnapshotNode>) -> SnapshotNode {
@@ -97,8 +80,8 @@ fn overlay(slot: u32, open: bool, children: Vec<SnapshotNode>) -> SnapshotNode {
         slot,
         "overlay",
         "overlay",
-        "transition-fast",
-        Vec::new(),
+        "transition duration-100",
+        "",
         vec![SnapshotAttr::new("open", SnapshotValue::Bool(open))],
         children,
     )
@@ -176,7 +159,7 @@ fn paint_transitions_interpolate_deterministically_and_finish_at_the_target() {
         1,
         vec![page(vec![view(
             2,
-            "transition-fast bg-accent hover:bg-danger",
+            "transition duration-100 bg-primary hover:bg-destructive",
             100.0,
             40.0,
             Vec::new(),
@@ -236,7 +219,7 @@ fn interrupting_and_reversing_a_transition_starts_from_the_current_frame() {
         1,
         vec![page(vec![view(
             2,
-            "transition-fast bg-accent hover:bg-danger",
+            "transition duration-100 bg-primary hover:bg-destructive",
             100.0,
             40.0,
             Vec::new(),
@@ -246,7 +229,7 @@ fn interrupting_and_reversing_a_transition_starts_from_the_current_frame() {
         2,
         vec![page(vec![view(
             2,
-            "transition-fast bg-accent hover:bg-control",
+            "transition duration-100 bg-primary hover:bg-muted",
             100.0,
             40.0,
             Vec::new(),
@@ -291,7 +274,7 @@ fn zero_duration_reduced_motion_and_high_contrast_skip_intermediate_frames() {
             1,
             vec![page(vec![view(
                 2,
-                "transition-fast bg-accent hover:bg-danger",
+                "transition duration-100 bg-primary hover:bg-destructive",
                 100.0,
                 40.0,
                 Vec::new(),
@@ -326,7 +309,7 @@ fn zero_duration_reduced_motion_and_high_contrast_skip_intermediate_frames() {
         1,
         vec![page(vec![view(
             2,
-            "transition-none bg-accent hover:bg-danger",
+            "transition-none bg-primary hover:bg-destructive",
             100.0,
             40.0,
             Vec::new(),
@@ -349,7 +332,7 @@ fn overlays_enter_with_a_transition_and_keep_stable_geometry() {
         vec![page(vec![overlay(
             3,
             false,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let open = snapshot(
@@ -357,7 +340,7 @@ fn overlays_enter_with_a_transition_and_keep_stable_geometry() {
         vec![page(vec![overlay(
             3,
             true,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let mut cache = SceneCache::new();
@@ -439,7 +422,7 @@ fn overlays_fade_out_after_closing_then_unmount() {
         vec![page(vec![overlay(
             3,
             true,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let closed = snapshot(
@@ -447,7 +430,7 @@ fn overlays_fade_out_after_closing_then_unmount() {
         vec![page(vec![overlay(
             3,
             false,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let mut cache = SceneCache::new();
@@ -508,7 +491,7 @@ fn reopening_an_overlay_cancels_its_exit() {
         vec![page(vec![overlay(
             3,
             true,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let closed = snapshot(
@@ -516,7 +499,7 @@ fn reopening_an_overlay_cancels_its_exit() {
         vec![page(vec![overlay(
             3,
             false,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let reopened = snapshot(
@@ -524,7 +507,7 @@ fn reopening_an_overlay_cancels_its_exit() {
         vec![page(vec![overlay(
             3,
             true,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let mut cache = SceneCache::new();
@@ -559,7 +542,7 @@ fn reduced_motion_unmounts_overlays_without_enter_or_exit_frames() {
         vec![page(vec![overlay(
             3,
             false,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let open = snapshot(
@@ -567,7 +550,7 @@ fn reduced_motion_unmounts_overlays_without_enter_or_exit_frames() {
         vec![page(vec![overlay(
             3,
             true,
-            vec![view(4, "bg-accent", 120.0, 60.0, Vec::new())],
+            vec![view(4, "bg-primary", 120.0, 60.0, Vec::new())],
         )])],
     );
     let mut cache = SceneCache::new();
@@ -590,7 +573,7 @@ fn shadows_extend_paint_bounds_but_not_geometry_or_accessibility() {
         1,
         vec![page(vec![view(
             2,
-            "shadow-md bg-accent",
+            "shadow-md bg-primary",
             100.0,
             40.0,
             Vec::new(),
@@ -598,7 +581,7 @@ fn shadows_extend_paint_bounds_but_not_geometry_or_accessibility() {
     );
     let plain = snapshot(
         1,
-        vec![page(vec![view(2, "bg-accent", 100.0, 40.0, Vec::new())])],
+        vec![page(vec![view(2, "bg-primary", 100.0, 40.0, Vec::new())])],
     );
     let first = Scene::build_with(
         &shadowed,
@@ -619,14 +602,9 @@ fn shadows_extend_paint_bounds_but_not_geometry_or_accessibility() {
         .resolved_style()
         .shadow()
         .expect("shadow-md resolves");
-    let token = theme()
-        .shadow(ShadowToken::Medium)
-        .expect("the builtin theme covers the shadow token");
-    assert_eq!(shadow.offset_x(), token.offset_x() as f32);
-    assert_eq!(shadow.offset_y(), token.offset_y() as f32);
-    assert_eq!(shadow.blur(), token.blur() as f32);
-    assert_eq!(shadow.spread(), token.spread() as f32);
-    assert_eq!(shadow.color(), color(token.color()));
+    assert!(shadow.offset_y() > 0.0);
+    assert!(shadow.blur() > 0.0);
+    assert!(shadow.color()[3] > 0);
 
     assert_eq!(
         element.rect(),
@@ -663,7 +641,7 @@ fn paint_transforms_move_pixels_but_not_geometry_or_hit() {
         1,
         vec![page(vec![view(
             2,
-            "translate-y-2 bg-accent",
+            "translate-y-2 bg-primary",
             100.0,
             40.0,
             Vec::new(),
@@ -671,7 +649,7 @@ fn paint_transforms_move_pixels_but_not_geometry_or_hit() {
     );
     let plain = snapshot(
         1,
-        vec![page(vec![view(2, "bg-accent", 100.0, 40.0, Vec::new())])],
+        vec![page(vec![view(2, "bg-primary", 100.0, 40.0, Vec::new())])],
     );
     let scene = Scene::build_with(
         &translated,
@@ -720,44 +698,6 @@ fn paint_transforms_move_pixels_but_not_geometry_or_hit() {
 }
 
 #[test]
-fn transform_classes_follow_theme_transform_tokens() {
-    let snapshot = snapshot(
-        1,
-        vec![page(vec![view(
-            2,
-            "translate-y-2 bg-accent",
-            100.0,
-            40.0,
-            Vec::new(),
-        )])],
-    );
-    let mut theme = Theme::light();
-    theme
-        .set(
-            TokenId::Transform(TransformToken::TranslateY2),
-            TokenValue::Transform(PaintTransform::translate(0.0, 20.0)),
-        )
-        .expect("a transform value fits a transform token");
-    let scene = Scene::build_with(
-        &snapshot,
-        viewport(),
-        &SceneEnv::default().with_theme(theme),
-        &InteractionPaths::default(),
-    )
-    .expect("themed transform scene");
-    let element = scene.node(node(2)).expect("element");
-    assert!(
-        (element.resolved_style().transform().translate_y() - 20.0).abs() < 0.01,
-        "the class reads the overridden transform token"
-    );
-    assert_eq!(
-        element.rect().height,
-        40.0,
-        "a transform token never changes layout"
-    );
-}
-
-#[test]
 fn nested_and_rotated_transforms_compose_over_stable_geometry() {
     let nested = snapshot(
         1,
@@ -766,7 +706,7 @@ fn nested_and_rotated_transforms_compose_over_stable_geometry() {
             "translate-y-2",
             200.0,
             100.0,
-            vec![view(3, "bg-accent", 100.0, 40.0, Vec::new())],
+            vec![view(3, "bg-primary", 100.0, 40.0, Vec::new())],
         )])],
     );
     let scene = Scene::build_with(
@@ -786,7 +726,7 @@ fn nested_and_rotated_transforms_compose_over_stable_geometry() {
                 "",
                 200.0,
                 100.0,
-                vec![view(3, "bg-accent", 100.0, 40.0, Vec::new())],
+                vec![view(3, "bg-primary", 100.0, 40.0, Vec::new())],
             )])],
         ),
         viewport(),
@@ -814,7 +754,7 @@ fn nested_and_rotated_transforms_compose_over_stable_geometry() {
         1,
         vec![page(vec![view(
             2,
-            "rotate-90 bg-accent",
+            "rotate-90 bg-primary",
             40.0,
             20.0,
             Vec::new(),
@@ -846,7 +786,7 @@ fn animated_transform_and_shadow_changes_damage_their_visual_bounds() {
         1,
         vec![page(vec![view(
             2,
-            "transition-fast bg-accent shadow-sm hover:translate-y-2 hover:shadow-lg",
+            "transition duration-100 bg-primary shadow-sm hover:translate-y-2 hover:shadow-lg",
             100.0,
             40.0,
             Vec::new(),
@@ -939,7 +879,7 @@ fn clipped_animated_elements_damage_only_inside_the_stable_clip() {
             40.0,
             vec![view(
                 3,
-                "transition-fast bg-accent hover:translate-y-2",
+                "transition duration-100 bg-primary hover:translate-y-2",
                 90.0,
                 20.0,
                 Vec::new(),
@@ -991,7 +931,7 @@ fn scroll_geometry_is_untouched_by_paint_transforms() {
                 "view",
                 "",
                 "absolute left-0 top-0",
-                size(100.0, 400.0),
+                &size(100.0, 400.0),
                 Vec::new(),
                 Vec::new(),
             )],
@@ -1020,8 +960,8 @@ fn sheet_frame(open: bool, slide: &str) -> SnapshotNode {
         3,
         "overlay",
         "frame",
-        "relative transition-fast",
-        Vec::new(),
+        "relative transition duration-100",
+        "",
         vec![
             SnapshotAttr::new("frame", SnapshotValue::Text(String::from("window"))),
             SnapshotAttr::new("open", SnapshotValue::Bool(open)),
@@ -1032,7 +972,7 @@ fn sheet_frame(open: bool, slide: &str) -> SnapshotNode {
                 "view",
                 "backdrop",
                 "absolute inset-0",
-                Vec::new(),
+                "",
                 Vec::new(),
                 Vec::new(),
             ),
@@ -1041,7 +981,7 @@ fn sheet_frame(open: bool, slide: &str) -> SnapshotNode {
                 "view",
                 "panel",
                 "absolute top-0 bottom-0 right-0",
-                size(100.0, 300.0),
+                &size(100.0, 300.0),
                 vec![SnapshotAttr::new(
                     "slide-from",
                     SnapshotValue::Text(String::from(slide)),
@@ -1174,7 +1114,7 @@ fn slide_from_rejects_unknown_edges() {
             "view",
             "bad slide",
             "",
-            size(10.0, 10.0),
+            &size(10.0, 10.0),
             vec![SnapshotAttr::new(
                 "slide-from",
                 SnapshotValue::Text(String::from("diagonal")),

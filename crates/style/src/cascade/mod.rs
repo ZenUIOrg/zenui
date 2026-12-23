@@ -57,7 +57,6 @@ mod deps;
 pub mod facts;
 mod facts_index;
 mod filter_ir;
-mod legacy_inline;
 mod matcher;
 mod matcher_attr;
 mod matcher_conditions;
@@ -137,7 +136,6 @@ pub use facts::{
     ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, LogicalSiblingPosition,
     NodeFacts, NodeId, PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
 };
-pub use legacy_inline::{lower_typed_inline_to_decls, supports_typed_inline_decl};
 pub use property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, PropertyInternError,
     StandardProperty,
@@ -146,9 +144,7 @@ pub use relation::{
     CompoundId, INLINE_RELATION_BITS, MAX_INTERNED_RELATION_COMPOUNDS, RelationBitset,
     RelationCapacityError,
 };
-pub use resolve::{
-    LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
-};
+pub use resolve::{PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties};
 pub use resolve_current_color::CompiledCurrentColorExpr;
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
@@ -180,8 +176,6 @@ pub use value::{
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-
-use crate::{Property, StyleValue};
 
 /// 全局 [`StyleSet`] 驻留表的容量上限，避免动态样式组合导致无界内存增长或 `u32` 溢出 panic。
 pub const MAX_INTERNED_STYLE_SETS: usize = 65_536;
@@ -377,39 +371,16 @@ impl Parse {
     }
 }
 
-/// inline 原点的一条声明：兼容旧类型化声明与统一级联 [`Decl`]（支持 `!important`）。
+/// inline 原点的一条统一级联声明（天然携带 `!important` 标记）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InlineDecl {
-    kind: InlineDeclKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum InlineDeclKind {
-    Legacy {
-        property: Property,
-        value: StyleValue,
-        important: bool,
-    },
-    Cascade(Decl),
+    decl: Decl,
 }
 
 impl InlineDecl {
-    /// 构造一条旧类型化 inline 声明（并存迁移期接口）。
-    pub const fn new(property: Property, value: StyleValue) -> Self {
-        Self {
-            kind: InlineDeclKind::Legacy {
-                property,
-                value,
-                important: false,
-            },
-        }
-    }
-
-    /// 构造一条统一级联 [`Decl`] 形态的 inline 声明（天然携带 `important` 标记）。
+    /// 构造一条统一级联 [`Decl`] 形态的 inline 声明。
     pub const fn from_decl(decl: Decl) -> Self {
-        Self {
-            kind: InlineDeclKind::Cascade(decl),
-        }
+        Self { decl }
     }
 
     /// 解析 `style="…"` 内联 CSS 文本并按能力矩阵校验，产出带 `!important` 的 [`InlineDecl`] 列表。
@@ -447,56 +418,24 @@ impl InlineDecl {
 
     /// 是否携带 `!important`。
     pub const fn important(self) -> bool {
-        match self.kind {
-            InlineDeclKind::Legacy { important, .. } => important,
-            InlineDeclKind::Cascade(decl) => decl.important,
-        }
+        self.decl.important
     }
 
     /// 返回修改 `!important` 标志后的副本。
     #[must_use]
-    pub const fn with_important(self, important: bool) -> Self {
-        match self.kind {
-            InlineDeclKind::Legacy {
-                property, value, ..
-            } => Self {
-                kind: InlineDeclKind::Legacy {
-                    property,
-                    value,
-                    important,
-                },
-            },
-            InlineDeclKind::Cascade(mut decl) => {
-                decl.important = important;
-                Self {
-                    kind: InlineDeclKind::Cascade(decl),
-                }
-            }
-        }
+    pub const fn with_important(mut self, important: bool) -> Self {
+        self.decl.important = important;
+        self
     }
 
-    /// 旧类型化声明的属性；统一级联 [`Decl`] 形态返回 `None`（不 panic）。
-    pub const fn property(self) -> Option<Property> {
-        match self.kind {
-            InlineDeclKind::Legacy { property, .. } => Some(property),
-            InlineDeclKind::Cascade(_) => None,
-        }
+    /// 返回底层统一级联 [`Decl`]。
+    pub const fn decl(self) -> Decl {
+        self.decl
     }
 
-    /// 旧类型化声明的取值；统一级联 [`Decl`] 形态返回 `None`（不 panic）。
-    pub const fn value(self) -> Option<StyleValue> {
-        match self.kind {
-            InlineDeclKind::Legacy { value, .. } => Some(value),
-            InlineDeclKind::Cascade(_) => None,
-        }
-    }
-
-    /// 若本条声明是统一级联 [`Decl`] 形态，返回其 [`Decl`]。
+    /// 返回底层统一级联 [`Decl`]（便捷访问器）。
     pub const fn as_decl(self) -> Option<Decl> {
-        match self.kind {
-            InlineDeclKind::Cascade(decl) => Some(decl),
-            InlineDeclKind::Legacy { .. } => None,
-        }
+        Some(self.decl)
     }
 }
 
@@ -1271,32 +1210,17 @@ impl Resolve {
         input: ResolveInput<'_>,
         extra_inline: &[InlineDecl],
     ) -> Result<ResolveOutput, ResolveError> {
-        Self::run_with_coexistence(input, LegacyCoexistence::EMPTY, extra_inline)
+        Self::run_with_extra_inline_and_deps(input, extra_inline, None)
     }
 
-    /// 按 [`StyleSet`] 借用内容、并存期旧 `StyleList` 跨属性依赖胜出值与节点动态 `inline` 声明执行
-    /// resolve，使 `currentColor`、`em`/`lh`、边框归零与跨原点 `revert`/`revert-layer` 在求值期单源一致。
-    ///
-    /// # Errors
-    ///
-    /// 同 [`Self::run`]。
-    pub fn run_with_coexistence(
-        input: ResolveInput<'_>,
-        legacy_coexistence: LegacyCoexistence,
-        extra_inline: &[InlineDecl],
-    ) -> Result<ResolveOutput, ResolveError> {
-        Self::run_with_coexistence_and_deps(input, legacy_coexistence, extra_inline, None)
-    }
-
-    /// 在 [`Self::run_with_coexistence`] 基础上附加 [`MatchDepRecorder`]，供保留场景引擎收集
+    /// 在 [`Self::run_with_extra_inline`] 基础上附加 [`MatchDepRecorder`]，供保留场景引擎收集
     /// 多组合符链、`:nth-*`、复杂 `:has(...)` 与 `@container` 的精确反向依赖边。
     ///
     /// # Errors
     ///
     /// 同 [`Self::run`]。
-    pub fn run_with_coexistence_and_deps(
+    pub fn run_with_extra_inline_and_deps(
         input: ResolveInput<'_>,
-        legacy_coexistence: LegacyCoexistence,
         extra_inline: &[InlineDecl],
         dep_recorder: Option<&mut MatchDepRecorder>,
     ) -> Result<ResolveOutput, ResolveError> {
@@ -1379,11 +1303,10 @@ impl Resolve {
                 utilities: &util_refs,
                 inline: &combined_inline,
             };
-            resolve::resolve_layers_with_coexistence_and_defaults_inner(
+            resolve::resolve_layers_with_defaults_inner(
                 &layers,
                 (default_base_count, default_comp_count),
                 (ancestor_comp_count, ancestor_utility_count),
-                legacy_coexistence,
                 input.facts,
                 input.inherited,
                 input.parent_style,
@@ -1458,10 +1381,6 @@ mod capability_lowered_selector_tests;
 mod capability_tests;
 #[cfg(test)]
 mod containment_capability_tests;
-#[cfg(test)]
-mod phase1_pr3_pass2_tests;
-#[cfg(test)]
-mod phase1_pr3_restore_tests;
 #[cfg(test)]
 mod phase1_pr3_tests;
 #[cfg(test)]

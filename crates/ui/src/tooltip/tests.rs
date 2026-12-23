@@ -15,7 +15,7 @@ use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::view;
 use zenui_presentation::SnapshotAttr;
 use zenui_runtime::{FakeClock, Intent, Key, Modifiers, MountPlan, Runtime, signal};
-use zenui_style::Property;
+use zenui_style::cascade::StandardProperty;
 use zenui_view::PlanNode;
 
 use super::*;
@@ -589,12 +589,12 @@ fn each_side_paints_its_physical_chevron_on_the_panel() {
         (
             PlacementSide::Left,
             "chevron-right",
-            Some(Property::InsetRight),
+            Some(StandardProperty::Right),
         ),
         (
             PlacementSide::Right,
             "chevron-left",
-            Some(Property::InsetLeft),
+            Some(StandardProperty::Left),
         ),
     ] {
         let fixture = mount(TooltipOptions::default().side(side));
@@ -616,11 +616,11 @@ fn each_side_paints_its_physical_chevron_on_the_panel() {
             Some(edge) => {
                 let arrow_style = crate::test_seam::resolve_snapshot_element(arrow);
                 let has_edge = match edge {
-                    Property::InsetLeft => {
+                    StandardProperty::Left => {
                         arrow_style.layout.insets.left
                             != zenui_style::cascade::LengthPercentageOrAuto::Auto
                     }
-                    Property::InsetRight => {
+                    StandardProperty::Right => {
                         arrow_style.layout.insets.right
                             != zenui_style::cascade::LengthPercentageOrAuto::Auto
                     }

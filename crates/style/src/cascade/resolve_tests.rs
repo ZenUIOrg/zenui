@@ -58,8 +58,6 @@ fn s00_contracts_borrowed_styleset_canonical_tokens_and_inline_important() {
     assert_eq!(decls.len(), 2);
     assert!(decls[0].important());
     assert!(!decls[1].important());
-    assert!(decls[0].property().is_none());
-    assert!(decls[0].value().is_none());
     assert!(decls[0].as_decl().is_some());
 
     // 3. StyleSet 借用访问（with_parts）且纯 inline 元素不再是 EMPTY

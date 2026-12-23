@@ -139,8 +139,7 @@ pub(crate) fn resolve_snapshot_element_in_dir(
     direction: zenui_style::cascade::CascadeDirection,
 ) -> zenui_style::cascade::ComputedStyle {
     use zenui_style::cascade::{
-        Environment, Facts, Inherited, LegacyCoexistence, NodeFacts, Resolve, ResolveInput,
-        ThemeGeneration,
+        Environment, Facts, Inherited, NodeFacts, Resolve, ResolveInput, ThemeGeneration,
     };
     let set = element.style_set();
     let mut facts = set.with_parts(|parts| {
@@ -178,9 +177,8 @@ pub(crate) fn resolve_snapshot_element_in_dir(
         std::sync::Arc::new(zenui_style::theme::Theme::light().to_cascade_theme_vars());
     let mut inherited = Inherited::root(&env);
     inherited.direction = direction;
-    Resolve::run_with_coexistence_and_deps(
+    Resolve::run_with_extra_inline_and_deps(
         ResolveInput::new(set, &facts, &inherited, &env, ThemeGeneration::INITIAL),
-        LegacyCoexistence::EMPTY,
         element.inline_decls(),
         None,
     )

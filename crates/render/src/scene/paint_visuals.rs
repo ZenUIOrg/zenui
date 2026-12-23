@@ -14,13 +14,13 @@ use zenui_style::cascade::{
     LengthPercentageOrAuto, MaskLayers, ResolveOutput, StandardProperty, TextDecorationLineFlags,
     TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer, TransformBoxVal,
 };
-use zenui_style::{BorderStyle, Color, Property, TextDecoration};
+use zenui_style::{BorderStyle, Color};
 
 use crate::layout::geometry::{Point, Rect};
 
 use super::cascade_bridge::should_apply;
 use super::cascade_bridge_conv::{border_sides_visible, overlay_border_colors};
-use super::style::{LegacyWinners, ResolvedStyle};
+use super::style::ResolvedStyle;
 
 /// 预编译的复合 `currentColor` 颜色表达式（如 `color-mix(in srgb, currentColor 50%, white)`），
 /// 在绘制期当前文本前景色不同于级联基线 `base_cc` 时零解析直接按 AST 求值。
@@ -343,7 +343,6 @@ impl PaintVisuals {
 pub(super) fn overlay_borders_and_radii(
     out: &ResolveOutput,
     has_intrinsic_border: bool,
-    legacy_winners: LegacyWinners,
     is_animation_overlay: bool,
     color_applies: bool,
     style: &mut Style,
@@ -356,100 +355,35 @@ pub(super) fn overlay_borders_and_radii(
     let prev_visible =
         is_animation_overlay.then(|| border_sides_visible(*resolved, vis, has_intrinsic_border));
 
-    // 1. 逐边边框宽度与样式（统一冲突列表：旧 `BorderWidth` / `Border{Side}` 位于 utilities 级）。
-    let bt_w = should_apply(
-        out,
-        P::BorderTopWidth,
-        legacy_winners,
-        &[Property::BorderWidth, Property::BorderTop],
-    );
-    let bt_s = should_apply(
-        out,
-        P::BorderTopStyle,
-        legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderTop,
-        ],
-    );
-    let br_w = should_apply(
-        out,
-        P::BorderRightWidth,
-        legacy_winners,
-        &[Property::BorderWidth, Property::BorderRight],
-    );
-    let br_s = should_apply(
-        out,
-        P::BorderRightStyle,
-        legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderRight,
-        ],
-    );
-    let bb_w = should_apply(
-        out,
-        P::BorderBottomWidth,
-        legacy_winners,
-        &[Property::BorderWidth, Property::BorderBottom],
-    );
-    let bb_s = should_apply(
-        out,
-        P::BorderBottomStyle,
-        legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderBottom,
-        ],
-    );
-    let bl_w = should_apply(
-        out,
-        P::BorderLeftWidth,
-        legacy_winners,
-        &[Property::BorderWidth, Property::BorderLeft],
-    );
-    let bl_s = should_apply(
-        out,
-        P::BorderLeftStyle,
-        legacy_winners,
-        &[
-            Property::BorderStyle,
-            Property::BorderWidth,
-            Property::BorderLeft,
-        ],
-    );
-    let any_legacy_border_w = legacy_winners.contains(Property::BorderWidth)
-        || legacy_winners.contains(Property::BorderTop)
-        || legacy_winners.contains(Property::BorderRight)
-        || legacy_winners.contains(Property::BorderBottom)
-        || legacy_winners.contains(Property::BorderLeft);
-    let apply_side_width =
-        |w_ok: bool, s_ok: bool, side_style: BorderStyleVal, legacy_side: Property| -> bool {
-            let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
-            let legacy_has_w = legacy_winners.contains(Property::BorderWidth)
-                || legacy_winners.contains(legacy_side);
-            w_ok || (s_ok
-                && (suppressed || (!is_animation_overlay && !legacy_has_w && !any_legacy_border_w)))
-        };
-    if apply_side_width(bt_w, bt_s, p.border_style.top, Property::BorderTop) {
+    // 1. 逐边边框宽度与样式
+    let bt_w = should_apply(out, P::BorderTopWidth);
+    let bt_s = should_apply(out, P::BorderTopStyle);
+    let br_w = should_apply(out, P::BorderRightWidth);
+    let br_s = should_apply(out, P::BorderRightStyle);
+    let bb_w = should_apply(out, P::BorderBottomWidth);
+    let bb_s = should_apply(out, P::BorderBottomStyle);
+    let bl_w = should_apply(out, P::BorderLeftWidth);
+    let bl_s = should_apply(out, P::BorderLeftStyle);
+    let apply_side_width = |w_ok: bool, s_ok: bool, side_style: BorderStyleVal| -> bool {
+        let suppressed = matches!(side_style, BorderStyleVal::None | BorderStyleVal::Hidden);
+        w_ok || (s_ok && (suppressed || !is_animation_overlay))
+    };
+    if apply_side_width(bt_w, bt_s, p.border_style.top) {
         let v = l.border_width.top.to_f32_px().max(0.0);
         style.border.top = TaffyLP::length(v);
         resolved.border_widths[0] = Some(v);
     }
-    if apply_side_width(br_w, br_s, p.border_style.right, Property::BorderRight) {
+    if apply_side_width(br_w, br_s, p.border_style.right) {
         let v = l.border_width.right.to_f32_px().max(0.0);
         style.border.right = TaffyLP::length(v);
         resolved.border_widths[1] = Some(v);
     }
-    if apply_side_width(bb_w, bb_s, p.border_style.bottom, Property::BorderBottom) {
+    if apply_side_width(bb_w, bb_s, p.border_style.bottom) {
         let v = l.border_width.bottom.to_f32_px().max(0.0);
         style.border.bottom = TaffyLP::length(v);
         resolved.border_widths[2] = Some(v);
     }
-    if apply_side_width(bl_w, bl_s, p.border_style.left, Property::BorderLeft) {
+    if apply_side_width(bl_w, bl_s, p.border_style.left) {
         let v = l.border_width.left.to_f32_px().max(0.0);
         style.border.left = TaffyLP::length(v);
         resolved.border_widths[3] = Some(v);
@@ -516,7 +450,6 @@ pub(super) fn overlay_borders_and_radii(
     overlay_border_colors(
         out,
         has_intrinsic_border,
-        legacy_winners,
         is_animation_overlay,
         color_applies,
         any_author_border,
@@ -525,34 +458,13 @@ pub(super) fn overlay_borders_and_radii(
         vis,
     );
 
-    // 3. 逐角与椭圆圆角（合并旧 `Property::Radius` 到未覆写角，同时作用于 X 与 Y 轴半径）。
-    let r_tl = should_apply(
-        out,
-        P::BorderTopLeftRadius,
-        legacy_winners,
-        &[Property::Radius],
-    );
-    let r_tr = should_apply(
-        out,
-        P::BorderTopRightRadius,
-        legacy_winners,
-        &[Property::Radius],
-    );
-    let r_br = should_apply(
-        out,
-        P::BorderBottomRightRadius,
-        legacy_winners,
-        &[Property::Radius],
-    );
-    let r_bl = should_apply(
-        out,
-        P::BorderBottomLeftRadius,
-        legacy_winners,
-        &[Property::Radius],
-    );
+    // 3. 逐角与椭圆圆角（同时作用于 X 与 Y 轴半径）。
+    let r_tl = should_apply(out, P::BorderTopLeftRadius);
+    let r_tr = should_apply(out, P::BorderTopRightRadius);
+    let r_br = should_apply(out, P::BorderBottomRightRadius);
+    let r_bl = should_apply(out, P::BorderBottomLeftRadius);
     if r_tl || r_tr || r_br || r_bl {
-        let base_r = (is_animation_overlay || legacy_winners.contains(Property::Radius))
-            .then(|| resolved_radius_lp(resolved));
+        let base_r = is_animation_overlay.then(|| resolved_radius_lp(resolved));
         let prev_x = is_animation_overlay.then_some(vis.corner_radii_x).flatten();
         let prev_y = is_animation_overlay
             .then(|| vis.corner_radii_y.or(vis.corner_radii_x))
@@ -610,7 +522,6 @@ pub(super) fn overlay_borders_and_radii(
         } else {
             vis.corner_radii_x = Some(x_radii);
             vis.corner_radii_y = y_radii;
-            // 避免旧路径误将非均匀四角当作统一圆角使用。
             resolved.radius = 0.0;
             resolved.radius_full = false;
             resolved.radius_lp = None;
@@ -619,12 +530,7 @@ pub(super) fn overlay_borders_and_radii(
 }
 
 /// 抽取除边框/圆角外的其余 S03 扩展绘制属性（外轮廓线型、多层阴影、渐变背景、文本特效与变换原点）。
-pub(super) fn overlay_remaining_paint_visuals(
-    out: &ResolveOutput,
-    legacy_winners: LegacyWinners,
-    resolved: &ResolvedStyle,
-    vis: &mut PaintVisuals,
-) {
+pub(super) fn overlay_remaining_paint_visuals(out: &ResolveOutput, vis: &mut PaintVisuals) {
     use StandardProperty as P;
     let p = &out.style.paint;
     let t = &out.style.text;
@@ -632,12 +538,7 @@ pub(super) fn overlay_remaining_paint_visuals(
     let fx = out.style.effects.as_deref();
 
     // 4. 外轮廓线型
-    if should_apply(
-        out,
-        P::OutlineStyle,
-        legacy_winners,
-        &[Property::OutlineWidth],
-    ) {
+    if should_apply(out, P::OutlineStyle) {
         vis.outline_style = if matches!(
             p.outline_style,
             BorderStyleVal::Solid | BorderStyleVal::None | BorderStyleVal::Hidden
@@ -650,7 +551,7 @@ pub(super) fn overlay_remaining_paint_visuals(
 
     // 5. 多层与内阴影 `box-shadow`（忽略 Tailwind 未启用槽位产出的全透明占位层，
     //    让单层可见外阴影留在 `ResolvedStyle.shadow` 零分配且可插值快路径上）。
-    if should_apply(out, P::BoxShadow, legacy_winners, &[Property::Shadow]) {
+    if should_apply(out, P::BoxShadow) {
         vis.box_shadows = p.box_shadow.as_ref().and_then(|layers| {
             let visible_count = layers.iter().filter(|l| l.color.0[3] > 0).count();
             let has_visible_inset = layers.iter().any(|l| l.inset && l.color.0[3] > 0);
@@ -659,14 +560,14 @@ pub(super) fn overlay_remaining_paint_visuals(
     }
 
     // 6. 渐变与多图层背景
-    let bg_img = should_apply(out, P::BackgroundImage, legacy_winners, &[]);
-    let bg_sz = should_apply(out, P::BackgroundSize, legacy_winners, &[]);
-    let bg_px = should_apply(out, P::BackgroundPositionX, legacy_winners, &[]);
-    let bg_py = should_apply(out, P::BackgroundPositionY, legacy_winners, &[]);
-    let bg_rep = should_apply(out, P::BackgroundRepeat, legacy_winners, &[]);
-    let bg_orig = should_apply(out, P::BackgroundOrigin, legacy_winners, &[]);
-    let bg_clip = should_apply(out, P::BackgroundClip, legacy_winners, &[]);
-    let bg_blend = should_apply(out, P::BackgroundBlendMode, legacy_winners, &[]);
+    let bg_img = should_apply(out, P::BackgroundImage);
+    let bg_sz = should_apply(out, P::BackgroundSize);
+    let bg_px = should_apply(out, P::BackgroundPositionX);
+    let bg_py = should_apply(out, P::BackgroundPositionY);
+    let bg_rep = should_apply(out, P::BackgroundRepeat);
+    let bg_orig = should_apply(out, P::BackgroundOrigin);
+    let bg_clip = should_apply(out, P::BackgroundClip);
+    let bg_blend = should_apply(out, P::BackgroundBlendMode);
     if bg_img || bg_sz || bg_px || bg_py || bg_rep || bg_orig || bg_clip || bg_blend {
         vis.bg_layers = p.background_layers().cloned();
         if bg_px {
@@ -690,19 +591,14 @@ pub(super) fn overlay_remaining_paint_visuals(
     }
 
     // 7. 文本阴影与扩展文本装饰线
-    if should_apply(out, P::TextShadow, legacy_winners, &[]) {
+    if should_apply(out, P::TextShadow) {
         vis.text_shadows = p
             .text_shadow
             .as_ref()
             .filter(|shadows| !shadows.is_empty())
             .map(Arc::clone);
     }
-    if should_apply(
-        out,
-        P::TextDecorationLine,
-        legacy_winners,
-        &[Property::TextDecoration],
-    ) {
+    if should_apply(out, P::TextDecorationLine) {
         let flags = t.text_decoration_line;
         let needs_ext = flags.contains(TextDecorationLineFlags::OVERLINE)
             || (flags.contains(TextDecorationLineFlags::UNDERLINE)
@@ -710,12 +606,8 @@ pub(super) fn overlay_remaining_paint_visuals(
         vis.text_decoration_line = needs_ext.then_some(flags);
         vis.text_decoration_stop = flags == TextDecorationLineFlags::NONE
             && out.written_explicit.contains(P::TextDecorationLine);
-    } else if legacy_winners.contains(Property::TextDecoration)
-        && resolved.text_decoration() == TextDecoration::None
-    {
-        vis.text_decoration_stop = true;
     }
-    if should_apply(out, P::TextDecorationColor, legacy_winners, &[]) {
+    if should_apply(out, P::TextDecorationColor) {
         vis.text_decoration_color = if (out.written_non_default.contains(P::TextDecorationColor)
             || out.style.has_current_color_expr(P::TextDecorationColor))
             && !out.style.is_direct_current_color(P::TextDecorationColor)
@@ -725,85 +617,82 @@ pub(super) fn overlay_remaining_paint_visuals(
             DynamicColorOverride::Inherit
         };
     }
-    if should_apply(out, P::TextDecorationStyle, legacy_winners, &[]) {
+    if should_apply(out, P::TextDecorationStyle) {
         vis.text_decoration_style = t.text_decoration_style;
     }
-    if should_apply(out, P::TextDecorationThickness, legacy_winners, &[]) {
+    if should_apply(out, P::TextDecorationThickness) {
         vis.text_decoration_thickness = t.text_decoration_thickness;
     }
-    if should_apply(out, P::TextUnderlineOffset, legacy_winners, &[]) {
+    if should_apply(out, P::TextUnderlineOffset) {
         vis.text_underline_offset = t.text_underline_offset;
     }
 
     // 8. 控件色、矢量图标色与采样策略（`fill`/`stroke` 为可继承属性，直接用 `should_apply`
     //    保留祖先继承色，并完整保留直接与复合 `currentColor` 模板）。
-    if should_apply(out, P::CaretColor, legacy_winners, &[]) {
+    if should_apply(out, P::CaretColor) {
         vis.caret_color = match p.caret_color {
             Some(c) => dynamic_color_from_computed(&out.style, P::CaretColor, c),
             None => DynamicColorOverride::Inherit,
         };
     }
-    if should_apply(out, P::AccentColor, legacy_winners, &[]) {
+    if should_apply(out, P::AccentColor) {
         vis.accent_color = match p.accent_color {
             Some(c) => dynamic_color_from_computed(&out.style, P::AccentColor, c),
             None => DynamicColorOverride::Inherit,
         };
     }
-    if should_apply(out, P::Fill, legacy_winners, &[]) {
+    if should_apply(out, P::Fill) {
         vis.fill = icon_paint_from_computed(&out.style, P::Fill, p.fill);
     }
-    if should_apply(out, P::Stroke, legacy_winners, &[]) {
+    if should_apply(out, P::Stroke) {
         vis.stroke = icon_paint_from_computed(&out.style, P::Stroke, p.stroke);
     }
-    if should_apply(out, P::ImageRendering, legacy_winners, &[]) {
+    if should_apply(out, P::ImageRendering) {
         vis.image_rendering = props.image_rendering;
     }
 
     // 9. `transform-origin`、`transform-box`、`clip-path` 与 `filter`（`fx == None` 时同步复位，防止动画帧残留目标态）
-    if should_apply(out, P::TransformOrigin, legacy_winners, &[]) {
+    if should_apply(out, P::TransformOrigin) {
         let half = LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0));
         vis.transform_origin = fx
             .and_then(|e| e.transform_origin)
             .filter(|&(ox, oy)| ox != half || oy != half);
     }
-    if should_apply(out, P::TransformBox, legacy_winners, &[]) {
+    if should_apply(out, P::TransformBox) {
         vis.transform_box = fx
             .map(|e| e.transform_box)
             .filter(|tb| !matches!(tb, TransformBoxVal::ViewBox | TransformBoxVal::BorderBox))
             .unwrap_or(TransformBoxVal::ViewBox);
     }
-    if should_apply(out, P::ClipPath, legacy_winners, &[]) {
+    if should_apply(out, P::ClipPath) {
         vis.clip_path = fx.and_then(|e| e.clip_path_val.clone());
     }
-    if should_apply(out, P::Filter, legacy_winners, &[]) {
+    if should_apply(out, P::Filter) {
         vis.filter_ops = fx
             .and_then(|e| e.filter_ops.clone())
             .filter(|ops| !ops.is_empty());
     }
-    if should_apply(out, P::BackdropFilter, legacy_winners, &[]) {
+    if should_apply(out, P::BackdropFilter) {
         vis.backdrop_filter_ops = fx
             .and_then(|e| e.backdrop_filter_ops.clone())
             .filter(|ops| !ops.is_empty());
     }
-    if should_apply(out, P::MaskImage, legacy_winners, &[])
-        || should_apply(out, P::MaskMode, legacy_winners, &[])
-        || should_apply(out, P::MaskComposite, legacy_winners, &[])
-        || should_apply(out, P::MaskOrigin, legacy_winners, &[])
-        || should_apply(out, P::MaskClip, legacy_winners, &[])
-        || should_apply(out, P::MaskRepeat, legacy_winners, &[])
-        || should_apply(out, P::MaskSize, legacy_winners, &[])
-        || should_apply(out, P::MaskPosition, legacy_winners, &[])
+    if should_apply(out, P::MaskImage)
+        || should_apply(out, P::MaskMode)
+        || should_apply(out, P::MaskComposite)
+        || should_apply(out, P::MaskOrigin)
+        || should_apply(out, P::MaskClip)
+        || should_apply(out, P::MaskRepeat)
+        || should_apply(out, P::MaskSize)
+        || should_apply(out, P::MaskPosition)
     {
         vis.mask_layers = fx
             .and_then(|e| e.mask.clone())
             .filter(|m| m.has_active_mask());
     }
-    vis.scroll = super::scroll_snap::ScrollStyle::overlay_from_cascade(
-        out,
-        legacy_winners,
-        vis.scroll.as_deref().copied(),
-    )
-    .map(Box::new);
+    vis.scroll =
+        super::scroll_snap::ScrollStyle::overlay_from_cascade(out, vis.scroll.as_deref().copied())
+            .map(Box::new);
 }
 
 /// 按显式边框/内边距与 `transform-box` 解析变换参考盒（供当前帧与 L2 目标布局共用）。
@@ -1129,15 +1018,10 @@ mod tests {
     }
 
     #[test]
-    fn forced_colors_paint_visuals_and_legacy_projection_guard() {
-        use super::super::cascade_legacy_project::project_legacy_winners_into_computed;
-        use zenui::style::parse_class_literal;
-        use zenui::view::ClassList;
-        use zenui_style::TextDecoration;
+    fn forced_colors_paint_visuals_and_elliptical_radius_inherit() {
         use zenui_style::cascade::{
-            CapabilityMatrix, ColorRgba, Environment, Facts, ForcedColorsPref, Inherited,
-            InlineDecl, NodeFacts, Resolve, ResolveInput, StyleSet, SystemColorPalette,
-            TextDecorationLineFlags, ThemeGeneration, WrittenProperties,
+            CapabilityMatrix, Environment, Facts, ForcedColorsPref, Inherited, InlineDecl,
+            NodeFacts, Resolve, ResolveInput, StyleSet, SystemColorPalette, ThemeGeneration,
         };
 
         let env = Environment {
@@ -1169,12 +1053,7 @@ mod tests {
         );
         let out = Resolve::run_with_extra_inline(input, &decls).expect("resolve forced visuals");
         let mut vis = PaintVisuals::default();
-        overlay_remaining_paint_visuals(
-            &out,
-            LegacyWinners::default(),
-            &ResolvedStyle::initial(),
-            &mut vis,
-        );
+        overlay_remaining_paint_visuals(&out, &mut vis);
 
         let expected = Color::Literal(palette.canvas_text.0);
         assert_eq!(
@@ -1185,51 +1064,8 @@ mod tests {
         assert_eq!(vis.fill, IconPaint::Color(expected));
         assert_eq!(vis.stroke, IconPaint::Color(expected));
 
-        // 2. `forced_auto == true` 时旧 `ClassList` 投影不得以未强制作者背景色覆盖强制 `Canvas`，
-        //    同时非颜色属性（如 `underline`）仍正常投影给伪元素 `inherit`。
-        let empty_in = ResolveInput::new(
-            StyleSet::EMPTY,
-            &facts,
-            &root_inherited,
-            &env,
-            ThemeGeneration::new(0),
-        );
-        let empty_out = Resolve::run_with_written(empty_in).expect("resolve forced empty");
-        let (mut primary, mut descendant) = empty_out.into_primary_and_descendant();
-        let mut legacy_winners = LegacyWinners::default();
-        legacy_winners.insert(Property::Background);
-        legacy_winners.insert(Property::TextDecoration);
-        let mut resolved = ResolvedStyle::initial();
-        resolved.background = Some(Color::Literal([255, 0, 0, 255]));
-        resolved.text.decoration = TextDecoration::Underline;
-        project_legacy_winners_into_computed(
-            WrittenProperties::EMPTY,
-            WrittenProperties::EMPTY,
-            legacy_winners,
-            true,
-            &Style::default(),
-            &resolved,
-            &resolved,
-            None,
-            &mut primary,
-            &mut descendant,
-        );
-        assert_ne!(
-            primary.paint.background_color,
-            ColorRgba([255, 0, 0, 255]),
-            "forced-colors auto must not overwrite forced Canvas background with legacy red"
-        );
-        assert_eq!(
-            primary.text.text_decoration_line,
-            TextDecorationLineFlags::UNDERLINE
-        );
-        assert_eq!(
-            descendant.text.text_decoration_line,
-            TextDecorationLineFlags::UNDERLINE
-        );
-
-        // 3. 逐角椭圆圆角同步：宿主旧 `rounded-lg` 与内联 `border-top-left-radius: 20px 10px` 共存时，
-        //    `::before` 继承左上角保留完整 `20px / 10px` 椭圆半径，右上角保持旧等圆角。
+        // 2. 逐角椭圆圆角同步：宿主 Tailwind `rounded-lg` 与内联 `border-top-left-radius: 20px 10px` 合并时，
+        //    `::before` 继承左上角保留完整 `20px / 10px` 椭圆半径，右上角保持等圆角。
         #[component]
         fn MixedRadiusPseudoScene() -> MountResult<MountPlan> {
             css! {
@@ -1239,12 +1075,10 @@ mod tests {
                     border-top-right-radius: inherit;
                 }
             }
-            let partial_radius_cls =
-                ClassList::from_vec(parse_class_literal("rounded-lg").expect("rounded-lg"));
             view! {
                 <text
                     aria:label="MixedRadiusHost"
-                    class=partial_radius_cls
+                    class="rounded-lg"
                     style="border-top-left-radius: 20px 10px"
                 >"Mixed"</text>
             }
@@ -1287,179 +1121,12 @@ mod tests {
         assert!(
             (rx.top_left.resolve_px(100.0) - 20.0).abs() < 0.01
                 && (ry.top_left.resolve_px(100.0) - 10.0).abs() < 0.01,
-            "inline elliptical top-left radius must survive legacy rounded-lg projection on other corners: rx={rx:?} ry={ry:?}"
+            "inline elliptical top-left radius must survive: rx={rx:?} ry={ry:?}"
         );
         assert!(
             (rx.top_right.resolve_px(100.0) - ry.top_right.resolve_px(100.0)).abs() < 0.01
                 && rx.top_right.resolve_px(100.0) > 1.0,
-            "legacy rounded-lg top-right corner must stay circular: rx={rx:?} ry={ry:?}"
+            "rounded-lg top-right corner must stay circular: rx={rx:?} ry={ry:?}"
         );
-    }
-
-    #[test]
-    fn legacy_projection_clears_defeated_companions_and_marks_bucket_c_inherited() {
-        use super::super::cascade_legacy_project::project_legacy_winners_into_computed;
-        use zenui_style::cascade::{
-            BuiltinAnimationVal, CapabilityMatrix, CursorVal, DisplayVal, Environment, Facts,
-            FixedMs, Inherited, InlineDecl, NodeFacts, Resolve, ResolveInput, StandardProperty,
-            StyleSet, ThemeGeneration, TransitionEasing, TransitionPropertyMask, WrittenProperties,
-        };
-        use zenui_style::{Cursor, LoopAnimation, Property};
-
-        // 构造带 `-webkit-box`、具名网格线、复杂 `animation` 与 `transition` 的基线 `ComputedStyle`。
-        let env = Environment::default();
-        let facts = Facts::standalone(NodeFacts::new("view"));
-        let root_inherited = Inherited::root(&env);
-        let decls = InlineDecl::parse_css(
-            "display: -webkit-box; \
-             -webkit-box-orient: vertical; \
-             grid-template-columns: [sidebar] 130px [main] 70px [end]; \
-             grid-auto-columns: 45px; \
-             transition: opacity 300ms linear; \
-             animation: var(--animate-pulse)",
-            CapabilityMatrix::CURRENT,
-        )
-        .expect("parse decls");
-        let out = Resolve::run_with_extra_inline(
-            ResolveInput::new(
-                StyleSet::EMPTY,
-                &facts,
-                &root_inherited,
-                &env,
-                ThemeGeneration::new(0),
-            ),
-            &decls,
-        )
-        .expect("resolve components");
-        let (mut primary, mut descendant) = out.into_primary_and_descendant();
-        assert!(
-            primary.display_webkit_box,
-            "precondition: -webkit-box active"
-        );
-        assert!(
-            primary
-                .grid
-                .as_deref()
-                .and_then(|g| g.template_column_names_typed.as_ref())
-                .is_some(),
-            "precondition: named grid lines present"
-        );
-
-        let mut winners = LegacyWinners::default();
-        for p in [
-            Property::Display,
-            Property::GridTemplateColumns,
-            Property::GridAutoColumns,
-            Property::Transition,
-            Property::Animation,
-            Property::Cursor,
-            Property::IconStroke,
-            Property::LetterSpacing,
-        ] {
-            winners.insert(p);
-        }
-        let leg_style = Style {
-            display: taffy::prelude::Display::Flex,
-            grid_template_columns: Vec::new(),
-            grid_auto_columns: vec![taffy::prelude::auto()],
-            ..Style::default()
-        };
-        let mut leg_resolved = ResolvedStyle::initial();
-        leg_resolved.transition = None;
-        leg_resolved.animation = LoopAnimation::Spin;
-        leg_resolved.icon_stroke = 0.0;
-        leg_resolved.text.letter_spacing = zenui_style::LetterSpacing::from_fixed(2);
-        let mut final_resolved = leg_resolved;
-        final_resolved.text.size = 32.0;
-
-        project_legacy_winners_into_computed(
-            WrittenProperties::EMPTY,
-            WrittenProperties::EMPTY,
-            winners,
-            false,
-            &leg_style,
-            &leg_resolved,
-            &final_resolved,
-            Some(Cursor::ResizeHorizontal),
-            &mut primary,
-            &mut descendant,
-        );
-
-        // 1. `display_webkit_box` 清零；`grid` 具名线与隐式轨道规范折叠为 `None`。
-        assert!(!primary.display_webkit_box);
-        assert!(!descendant.display_webkit_box);
-        assert_eq!(primary.layout.display, DisplayVal::Flex);
-        assert!(primary.grid.is_none());
-        assert!(descendant.grid.is_none());
-
-        // 2. `transition-none` 保持 `TransitionPropertyMask::ALL`（仅通过 `0ms` 禁用），且 `animate-spin` 完整同步 8 长手。
-        let eff = primary.effects.as_deref().expect("effects");
-        assert_eq!(eff.transition_duration, FixedMs::ZERO);
-        assert_eq!(eff.transition_property_mask, TransitionPropertyMask::ALL);
-        assert_eq!(eff.builtin_animation, BuiltinAnimationVal::Spin);
-        assert_eq!(eff.animation_name.as_deref(), Some("spin"));
-        assert_eq!(eff.animation_duration, FixedMs::from_f64_ms(1000.0));
-        assert_eq!(eff.animation_easing, Some(TransitionEasing::LINEAR));
-        assert_eq!(eff.animation_timing_function.as_deref(), Some("linear"));
-        assert_eq!(eff.animation_iteration_count.as_deref(), Some("infinite"));
-        assert_eq!(eff.animation_delay, FixedMs::ZERO);
-        assert_eq!(eff.animation_direction, None);
-        assert_eq!(eff.animation_fill_mode, None);
-        assert_eq!(eff.animation_play_state, None);
-
-        // 3. Bucket C 光标严格区分 `ColResize`/`RowResize` 并仅在 `primary` 登记 `written_inherited`（`descendant` 零泄漏）。
-        assert_eq!(primary.props.cursor, CursorVal::ColResize);
-        assert_eq!(descendant.props.cursor, CursorVal::Auto);
-        let p_child_inherited = Inherited::from_parent(&primary);
-        let d_child_inherited = Inherited::from_parent(&descendant);
-        let p_out = Resolve::run_with_written(ResolveInput::new(
-            StyleSet::EMPTY,
-            &facts,
-            &p_child_inherited,
-            &env,
-            ThemeGeneration::new(0),
-        ))
-        .expect("resolve pseudo child from primary");
-        let d_out = Resolve::run_with_written(ResolveInput::new(
-            StyleSet::EMPTY,
-            &facts,
-            &d_child_inherited,
-            &env,
-            ThemeGeneration::new(0),
-        ))
-        .expect("resolve regular child from descendant");
-        for sp in [
-            StandardProperty::Cursor,
-            StandardProperty::StrokeWidth,
-            StandardProperty::LetterSpacing,
-        ] {
-            assert!(
-                p_out.written.contains(sp),
-                "pseudo/child inheriting from primary must receive {sp:?} in written"
-            );
-            assert!(
-                !d_out.written.contains(sp),
-                "regular child inheriting from descendant must isolate {sp:?}"
-            );
-        }
-
-        // 4. `ResizeVertical` 映射为 `RowResize`（防 `ColResize`/`RowResize` 互换）。
-        let mut v_primary = primary.clone();
-        let mut v_descendant = descendant.clone();
-        let mut cur_only = LegacyWinners::default();
-        cur_only.insert(Property::Cursor);
-        project_legacy_winners_into_computed(
-            WrittenProperties::EMPTY,
-            WrittenProperties::EMPTY,
-            cur_only,
-            false,
-            &leg_style,
-            &leg_resolved,
-            &final_resolved,
-            Some(Cursor::ResizeVertical),
-            &mut v_primary,
-            &mut v_descendant,
-        );
-        assert_eq!(v_primary.props.cursor, CursorVal::RowResize);
     }
 }

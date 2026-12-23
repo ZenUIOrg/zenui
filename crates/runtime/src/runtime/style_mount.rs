@@ -14,16 +14,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 
 use zenui_presentation::{SnapshotAttr, SnapshotSemantics, SnapshotValue};
-use zenui_style::StyleValue;
 use zenui_style::cascade::{
     CapabilityMatrix, Compose, ComposeInput, DeclInternError, Environment, Facts, Inherited,
     InlineDecl, NodeFacts, OverflowVal, Resolve, ResolveInput, Sheet, SheetParseError, SheetRef,
-    StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration, supports_typed_inline_decl,
+    StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration,
 };
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
 use zenui_tailwind::utility::DesignSystem;
-use zenui_view::{CssInlineStyle, CssStyleValue, InlineStyle, Read, StyleMountError, StyleSlot};
+use zenui_view::{CssInlineStyle, CssStyleValue, Read, StyleMountError};
 
 use super::*;
 
@@ -104,14 +103,9 @@ pub(crate) fn split_and_fold_css_styles(
                 }
             }
             CssStyleValue::Text(Read::Dynamic(_)) => {
-                let initial_decls = match &item.value {
-                    CssStyleValue::Text(r) => match r.clone().read_once() {
-                        Ok(text) => parse_css_inline_value(item.property, &text)?,
-                        Err(_) => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                };
-                dynamic.push((item, CssStyleKind::Text, initial_decls));
+                // 动态源不在挂载期提前 `read_once`：由紧随其后的值阶段绑定刷新求值一次，
+                // 避免双次求值及在回滚的拟议 `For`/`Show` 分支里泄漏 memo 计算。
+                dynamic.push((item, CssStyleKind::Text, Vec::new()));
             }
             CssStyleValue::Length(Read::Static(v)) => {
                 for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
@@ -125,14 +119,7 @@ pub(crate) fn split_and_fold_css_styles(
                 }
             }
             CssStyleValue::Length(Read::Dynamic(_)) => {
-                let initial_decls = match &item.value {
-                    CssStyleValue::Length(r) => match r.clone().read_once() {
-                        Ok(v) => parse_css_inline_value(item.property, &v.to_css_value())?,
-                        Err(_) => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                };
-                dynamic.push((item, CssStyleKind::Length, initial_decls));
+                dynamic.push((item, CssStyleKind::Length, Vec::new()));
             }
             CssStyleValue::Color(Read::Static(v)) => {
                 for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
@@ -146,14 +133,7 @@ pub(crate) fn split_and_fold_css_styles(
                 }
             }
             CssStyleValue::Color(Read::Dynamic(_)) => {
-                let initial_decls = match &item.value {
-                    CssStyleValue::Color(r) => match r.clone().read_once() {
-                        Ok(v) => parse_css_inline_value(item.property, &v.to_css_value())?,
-                        Err(_) => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                };
-                dynamic.push((item, CssStyleKind::Color, initial_decls));
+                dynamic.push((item, CssStyleKind::Color, Vec::new()));
             }
             CssStyleValue::Opacity(Read::Static(v)) => {
                 for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
@@ -167,14 +147,7 @@ pub(crate) fn split_and_fold_css_styles(
                 }
             }
             CssStyleValue::Opacity(Read::Dynamic(_)) => {
-                let initial_decls = match &item.value {
-                    CssStyleValue::Opacity(r) => match r.clone().read_once() {
-                        Ok(v) => parse_css_inline_value(item.property, &v.to_css_value())?,
-                        Err(_) => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                };
-                dynamic.push((item, CssStyleKind::Opacity, initial_decls));
+                dynamic.push((item, CssStyleKind::Opacity, Vec::new()));
             }
         }
     }
@@ -363,75 +336,13 @@ pub(crate) fn compile_dynamic_class_set(
     Compose::run(compose).map_err(intern_error_to_style_error)
 }
 
-/// 将元素计划中的静态/once `style:*` 声明（按同属性末次生效去重后）降级写入
-/// `ComposeInput::inline`，使纯静态 inline 元素获得非空 [`StyleSet`]。
-pub(crate) fn append_static_inline_to_compose(
-    inline_styles: &[InlineStyle],
-    compose: &mut ComposeInput,
-) -> Result<(), StyleMountError> {
-    if inline_styles.is_empty() {
-        return Ok(());
-    }
-    let mut last_index: Vec<(zenui_style::Property, usize)> =
-        Vec::with_capacity(inline_styles.len());
-    for (idx, item) in inline_styles.iter().enumerate() {
-        if let Some(pos) = last_index.iter().position(|(p, _)| *p == item.property) {
-            last_index.remove(pos);
-        }
-        last_index.push((item.property, idx));
-    }
-    for (property, idx) in last_index {
-        let Some(value) = static_style_slot_value(&inline_styles[idx].slot) else {
-            continue;
-        };
-        if !supports_typed_inline_decl(property, value) {
-            return Err(StyleMountError::Parse(format!(
-                "unsupported static typed inline style `{property:?}`"
-            )));
-        }
-        compose.push_inline(InlineDecl::new(property, value));
-    }
-    Ok(())
-}
-
-fn static_style_slot_value(slot: &StyleSlot) -> Option<StyleValue> {
-    match slot {
-        StyleSlot::Color(Read::Static(v)) => Some(StyleValue::Color(*v)),
-        StyleSlot::Color(Read::Once(once)) => Some(StyleValue::Color(once.clone().into_inner())),
-        StyleSlot::Length(Read::Static(v)) => Some(StyleValue::Length(*v)),
-        StyleSlot::Length(Read::Once(once)) => Some(StyleValue::Length(once.clone().into_inner())),
-        StyleSlot::Opacity(Read::Static(v)) => Some(StyleValue::Opacity(v.value())),
-        StyleSlot::Opacity(Read::Once(once)) => {
-            Some(StyleValue::Opacity(once.clone().into_inner().value()))
-        }
-        _ => None,
-    }
-}
-
 /// 收集元素当前帧全部**动态** `style:*` 与 `style:--*` 的级联 [`InlineDecl`]（不进入 `StyleSet` 驻留池）。
 pub(crate) fn snapshot_dynamic_inline_decls(state: &State, element: usize) -> Vec<InlineDecl> {
-    let inline_styles = state.element_inline_styles(element);
     let dynamic_css = state.element_dynamic_css_styles(element);
-    if inline_styles.is_empty() && dynamic_css.is_empty() {
+    if dynamic_css.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    if let Some(table) = state.element_binding_table(element) {
-        for style in inline_styles {
-            if table
-                .read_slot(style.binding)
-                .is_none_or(ReadSlot::is_static)
-            {
-                continue;
-            }
-            let Some(value) = table.inline_style(style.binding) else {
-                continue;
-            };
-            if supports_typed_inline_decl(style.property, value) {
-                out.push(InlineDecl::new(style.property, value));
-            }
-        }
-    }
     for css in dynamic_css {
         out.extend_from_slice(&css.decls);
     }
@@ -486,20 +397,35 @@ fn refresh_css_style_typed<T: crate::node::BindingValue + PartialEq + 'static>(
                     return;
                 }
                 let css_text = to_css(&next_val);
-                if let Ok(decls) = parse_css_inline_value(property, &css_text) {
-                    if let Some(slot) = state.nodes.binding_table_mut(tree).slot_mut::<T>(binding) {
-                        slot.current = Some(next_val);
-                        slot.fault = None;
+                match parse_css_inline_value(property, &css_text) {
+                    Ok(decls) => {
+                        if let Some(slot) =
+                            state.nodes.binding_table_mut(tree).slot_mut::<T>(binding)
+                        {
+                            slot.current = Some(next_val);
+                            slot.fault = None;
+                        }
+                        if let Some(list) = state.dynamic_css_styles.get_mut(&id)
+                            && let Some(entry) = list.get_mut(idx)
+                            && entry.decls != decls
+                        {
+                            entry.decls = decls;
+                            *any_changed = true;
+                        }
                     }
-                    if let Some(list) = state.dynamic_css_styles.get_mut(&id)
-                        && let Some(entry) = list.get_mut(idx)
-                        && entry.decls != decls
-                    {
-                        entry.decls = decls;
-                        *any_changed = true;
+                    Err(error) => {
+                        if let Some(slot) =
+                            state.nodes.binding_table_mut(tree).slot_mut::<T>(binding)
+                        {
+                            slot.fault = None;
+                        }
+                        if let Some(element_id) = state.elements.get(id).map(|el| el.id) {
+                            state.push_diagnostic(RuntimeDiagnostic::StyleUpdateFailed {
+                                node: element_id,
+                                error,
+                            });
+                        }
                     }
-                } else {
-                    *any_fault = true;
                 }
             }
             ReadValue::Fault(fault) => {
@@ -672,9 +598,7 @@ pub(crate) fn element_style_set_overflow(
     disabled: bool,
     style_set: StyleSet,
     inline_decls: &[InlineDecl],
-    legacy_axes: (bool, bool),
 ) -> (Option<OverflowVal>, Option<OverflowVal>) {
-    let (legacy_has_ox, legacy_has_oy) = legacy_axes;
     if !style_set.has_compiled_cascade() && inline_decls.is_empty() {
         return (None, None);
     }
@@ -693,14 +617,13 @@ pub(crate) fn element_style_set_overflow(
     ) else {
         return (None, None);
     };
-    let apply_axis = |prop: StandardProperty, has_legacy: bool| {
-        out.reverted_utilities_or_above.contains(prop)
-            || (out.written.contains(prop)
-                && (!has_legacy || out.written_utilities_or_above.contains(prop)))
-    };
-    let ox = apply_axis(StandardProperty::OverflowX, legacy_has_ox)
+    let ox = out
+        .written
+        .contains(StandardProperty::OverflowX)
         .then_some(out.style.layout.overflow_x);
-    let oy = apply_axis(StandardProperty::OverflowY, legacy_has_oy)
+    let oy = out
+        .written
+        .contains(StandardProperty::OverflowY)
         .then_some(out.style.layout.overflow_y);
     (ox, oy)
 }
@@ -819,10 +742,9 @@ pub(crate) fn refresh_element_dynamic_class(
 mod tests {
     use std::sync::OnceLock;
 
+    use zenui_style::Opacity;
     use zenui_style::cascade::{CompiledSheet, InlineDecl, Sheet, StyleSet};
-    use zenui_view::{
-        element, on_click0, semantic_label, style_opacity, style_width, styled_element,
-    };
+    use zenui_view::{element, on_click0, semantic_label};
 
     use super::*;
     use crate::{FakeClock, Runtime, once, signal};
@@ -834,16 +756,9 @@ mod tests {
             .mount(move || {
                 let opacity = signal(Opacity::percent(50));
                 Ok(MountPlan::new(vec![
-                    styled_element(
-                        "view",
-                        vec![semantic_label("target")],
-                        zenui_view::ClassList::empty(),
-                        vec![
-                            style_width(once(zenui_style::px(120.0))),
-                            style_opacity(opacity),
-                        ],
-                        Vec::new(),
-                    ),
+                    element("view", vec![semantic_label("target")], Vec::new())
+                        .with_css_style("width", once(zenui_style::px(120.0)))
+                        .with_css_style("opacity", opacity),
                     element(
                         "button",
                         vec![
@@ -1177,22 +1092,25 @@ mod tests {
     }
 
     #[test]
-    fn cascade_overflow_visible_overrides_legacy_overflow_hidden_for_clip_check() {
+    fn inline_overflow_visible_overrides_class_overflow_hidden_for_clip_check() {
         let mut runtime = Runtime::with_clock(FakeClock::new());
-        let legacy = zenui_style::parse_class_literal("overflow-hidden").expect("legacy");
+        let hidden = Sheet::try_intern_compiled_class(
+            &["overflow-hidden"],
+            CompiledSheet::parse_css(
+                ".overflow-hidden { overflow: hidden; }",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("parse hidden"),
+        )
+        .expect("intern");
         let reset = InlineDecl::parse_css("overflow: visible", CapabilityMatrix::CURRENT)
             .expect("parse overflow visible");
         runtime
             .mount(move || {
                 Ok(MountPlan::new(vec![
-                    zenui_view::styled_element(
-                        "view",
-                        vec![semantic_label("box")],
-                        legacy,
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                    .with_inline_decls(reset),
+                    zenui_view::element("view", vec![semantic_label("box")], Vec::new())
+                        .with_caller_sheet(hidden)
+                        .with_inline_decls(reset),
                 ]))
             })
             .expect("mount");
@@ -1213,16 +1131,16 @@ mod tests {
         };
         assert!(
             !clips,
-            "cascade `overflow: visible` must override legacy `overflow-hidden` in vertical-clip detection"
+            "inline `overflow: visible` must override `overflow-hidden` in vertical-clip detection"
         );
     }
 
     #[test]
-    fn element_style_set_overflow_matches_id_selector_and_important_revert_layer() {
+    fn element_style_set_overflow_matches_id_selector_and_enforces_dynamic_class_caps() {
         let sheet = Sheet::try_intern_compiled_class(
-            &["id-overflow-revert-probe"],
+            &["id-overflow-probe"],
             CompiledSheet::parse_css(
-                "#scroll-box { overflow: revert-layer !important; }",
+                "#scroll-box { overflow-x: hidden; overflow-y: auto; }",
                 CapabilityMatrix::CURRENT,
             )
             .expect("parse"),
@@ -1242,10 +1160,9 @@ mod tests {
             false,
             style_set,
             &[],
-            (true, true),
         );
-        assert_eq!(ox, Some(OverflowVal::Visible));
-        assert_eq!(oy, Some(OverflowVal::Visible));
+        assert_eq!(ox, Some(OverflowVal::Hidden));
+        assert_eq!(oy, Some(OverflowVal::Auto));
 
         // 校验动态 class 超长字节与超量 token 防护，防止恶意超长输入放大分配。
         let empty_base = ComposeInput::default();
@@ -1259,5 +1176,102 @@ mod tests {
             compile_dynamic_class_set(&oversized_tokens, &empty_base, 0),
             Err(StyleMountError::Capacity(_))
         ));
+    }
+
+    #[test]
+    fn dynamic_css_color_memo_chain_inside_for_updates_on_store_commit() {
+        use crate::prelude::*;
+        use zenui_style::{Color, token::ColorToken};
+        use zenui_view::{
+            ForStore, MountPlan, PlanNode, Read, element, for_each, keyed_attr, on_change,
+            on_click0, semantic_label,
+        };
+
+        let mut runtime = Runtime::with_clock(FakeClock::new());
+        runtime
+            .mount(move || {
+                let todos = Store::new();
+                let visible = memo(move || todos.rows(Filter::All));
+                Ok(MountPlan::new(vec![
+                    element(
+                        "button",
+                        vec![
+                            semantic_label("Add A"),
+                            on_click0(move || {
+                                let _ = Transaction::new().write(todos.insert("A")).finish();
+                            }),
+                        ],
+                        Vec::new(),
+                    ),
+                    for_each(
+                        todos.for_source(visible),
+                        |row: &crate::TodoRow| row.id,
+                        move |row| {
+                            let todo = row.key();
+                            let completed = todos.completed(todo);
+                            let done = memo(move || completed.get().is_ok_and(|d| d));
+                            let tint = memo(move || {
+                                if done.get() {
+                                    Color::Token(ColorToken::MutedForeground)
+                                } else {
+                                    Color::Token(ColorToken::Foreground)
+                                }
+                            });
+                            Ok(MountPlan::new(vec![element(
+                                "view",
+                                Vec::new(),
+                                vec![
+                                    element(
+                                        "checkbox",
+                                        vec![
+                                            keyed_attr(
+                                                "checked",
+                                                zenui_style::vocabulary::AttrKey::Checked,
+                                                completed,
+                                            ),
+                                            semantic_label("Complete A"),
+                                            on_change(move |event: &mut crate::ChangeEvent| {
+                                                let d = event.proposed();
+                                                let _ = Transaction::new()
+                                                    .write(todos.set_completed(todo, d))
+                                                    .finish();
+                                            }),
+                                        ],
+                                        Vec::new(),
+                                    ),
+                                    element(
+                                        "text",
+                                        vec![semantic_label("RowA")],
+                                        vec![PlanNode::Text(Read::Static("A".to_owned()))],
+                                    )
+                                    .with_css_style("color", tint),
+                                ],
+                            )]))
+                        },
+                    ),
+                ]))
+            })
+            .expect("mount");
+        runtime.click_label("Add A").expect("add A");
+        let before = runtime
+            .presentation()
+            .expect("before")
+            .find_label("RowA")
+            .expect("RowA")
+            .inline_decls()
+            .to_vec();
+        assert_eq!(before.len(), 1);
+        runtime.change("Complete A", true).expect("complete A");
+        let after = runtime
+            .presentation()
+            .expect("after")
+            .find_label("RowA")
+            .expect("RowA")
+            .inline_decls()
+            .to_vec();
+        assert_ne!(
+            before, after,
+            "two-hop memo style:color inside For must update when completed changes"
+        );
     }
 }

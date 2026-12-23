@@ -511,7 +511,6 @@ impl Runtime {
                     ));
                 }
                 let mut compose = plan.take_compose();
-                style_mount::append_static_inline_to_compose(&plan.inline_styles, &mut compose)?;
                 let dynamic_css_mount =
                     style_mount::split_and_fold_css_styles(plan.take_css_styles(), &mut compose)
                         .map_err(MountError::Style)?;
@@ -747,37 +746,6 @@ impl Runtime {
                         Some(Intrinsic::Checkbox) => LocalState::Checkbox { checked: false },
                         _ => LocalState::None,
                     };
-                    let mut inline_styles: Vec<MountedInlineStyle> =
-                        Vec::with_capacity(plan.inline_styles.len());
-                    for InlineStyle { property, slot } in plan.inline_styles {
-                        let (part, binding) = {
-                            let table = state.nodes.binding_table_mut(tree);
-                            let part = table.part_id(BindingPart::Style(property));
-                            let binding = match slot {
-                                StyleSlot::Color(read) => {
-                                    crate::node::read_into_binding(read, table)
-                                }
-                                StyleSlot::Length(read) => {
-                                    crate::node::read_into_binding(read, table)
-                                }
-                                StyleSlot::Opacity(read) => {
-                                    crate::node::read_into_binding(read, table)
-                                }
-                            };
-                            (part, binding)
-                        };
-                        // 同一 property 重复声明时最后一个生效，被替换的槽立即归还。
-                        if let Some(index) = inline_styles
-                            .iter()
-                            .position(|style| style.property == property)
-                        {
-                            let replaced: MountedInlineStyle = inline_styles.remove(index);
-                            bindings.retain(|(item, _)| *item != part);
-                            state.nodes.release_binding(tree, replaced.binding);
-                        }
-                        bindings.push((part, binding));
-                        inline_styles.push(MountedInlineStyle { property, binding });
-                    }
                     let mut mounted_css_styles: Vec<style_mount::MountedCssStyle> =
                         Vec::with_capacity(dynamic_css_mount.len());
                     for (item, kind, decls) in dynamic_css_mount {
@@ -862,8 +830,6 @@ impl Runtime {
                     );
                     let aux = state.nodes.reserve_element_aux(AuxSeed {
                         attrs,
-                        class_styles: plan.class_styles,
-                        inline_styles,
                         style_set,
                         events,
                         edit: local,

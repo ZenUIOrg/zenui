@@ -972,12 +972,10 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
     .expect("valid dead @supports branch must be skipped cleanly");
     assert_eq!(dead_tr.computed_value("color"), "rgb(1, 2, 3)");
 
-    // 4. Legacy typed `Property::LineClamp` resolves under both CURRENT (S03) and FULL_CASCADE,
-    //    and `Property::Animation(Spin)` continues to pass under CURRENT.
-    let clamp_inline = [super::InlineDecl::new(
-        crate::Property::LineClamp,
-        crate::StyleValue::LineClamp(3),
-    )];
+    // 4. CSS inline `-webkit-line-clamp` and `animation-name: spin` resolve under CURRENT.
+    let clamp_inline =
+        super::InlineDecl::parse_css("-webkit-line-clamp: 3;", CapabilityMatrix::CURRENT)
+            .expect("line-clamp");
     let clamp_cur = Resolve::resolve_layers_with_trace(
         &StyleLayers {
             inline: &clamp_inline,
@@ -988,26 +986,12 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         None,
         &env,
     )
-    .expect("legacy Property::LineClamp resolves under CURRENT in S03");
+    .expect("CSS -webkit-line-clamp resolves under CURRENT");
     assert_eq!(clamp_cur.style.text.line_clamp, 3);
-    let full_env = Environment::full_cascade();
-    let clamp_full = Resolve::resolve_layers_with_trace(
-        &StyleLayers {
-            inline: &clamp_inline,
-            ..StyleLayers::EMPTY
-        },
-        &facts,
-        &Inherited::root(&full_env),
-        None,
-        &full_env,
-    )
-    .expect("legacy Property::LineClamp resolves under FULL_CASCADE");
-    assert_eq!(clamp_full.style.text.line_clamp, 3);
 
-    let spin_inline = [super::InlineDecl::new(
-        crate::Property::Animation,
-        crate::StyleValue::Animation(crate::LoopAnimation::Spin),
-    )];
+    let spin_inline =
+        super::InlineDecl::parse_css("animation-name: spin;", CapabilityMatrix::CURRENT)
+            .expect("spin");
     let spin_cur = Resolve::resolve_layers_with_trace(
         &StyleLayers {
             inline: &spin_inline,
@@ -1018,7 +1002,7 @@ fn current_resolve_fail_closes_unchecked_sheets_var_attr_and_legacy_line_clamp()
         None,
         &env,
     )
-    .expect("legacy Property::Animation(Spin) must continue to pass CURRENT");
+    .expect("CSS animation-name: spin must pass CURRENT");
     assert_eq!(spin_cur.computed_value("animation-name"), "spin");
 }
 

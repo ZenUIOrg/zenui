@@ -852,7 +852,6 @@ pub(crate) fn apply_forced_colors(
     current_color_props: &BTreeSet<StandardProperty>,
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
-    inherited_only: bool,
 ) {
     // 按 CSS Color Adjust 1：`preserve-parent-color` 仅影响继承而来的 `color`（取父级 used 颜色）
     // 且截断祖先未强制色向下传播，其余全部行为与 `none` 一致（不覆盖显式作者色、背景、边框、轮廓、阴影）。
@@ -903,7 +902,7 @@ pub(crate) fn apply_forced_colors(
 
     // CSS Color Adjust 1：`background-color` 始终配对系统背景色并保留原始 alpha 通道（含 `alpha == 0` 透明底）；
     // 显式 `currentColor` 不视作系统色关键字，即使 `color` 本身为系统色（如 `LinkText`）也须强制配对背景色，避免前背景同色。
-    if !inherited_only {
+    {
         let bg_eval = exact_colors
             .get(&StandardProperty::BackgroundColor)
             .copied();
@@ -934,7 +933,7 @@ pub(crate) fn apply_forced_colors(
         |p: StandardProperty| saved_sys_props.as_ref().is_some_and(|m| m.contains_key(&p));
     let mut cleared_overrides = Vec::new();
     let mut sys_updates: Vec<(StandardProperty, Option<CascadeSystemColor>)> = Vec::new();
-    if !inherited_only {
+    {
         let border_slots = [
             (
                 StandardProperty::BorderTopColor,
@@ -1052,7 +1051,7 @@ pub(crate) fn apply_forced_colors(
     }
 
     // `background-image` 在强制配色下（仅当顶层列表包含 `url()` 图层时保留，嵌套函数如 `image-set(url(...))` 置为 `none`）。
-    if !inherited_only && let Some(ref bg_img) = style.paint.background_image {
+    if let Some(ref bg_img) = style.paint.background_image {
         let has_url = tokenize(bg_img).is_ok_and(|toks| {
             let mut depth = 0usize;
             for t in &toks {
@@ -1098,7 +1097,7 @@ pub(crate) fn apply_forced_colors(
     }
 
     // 强制配色下阴影置空。
-    if !inherited_only && style.paint.box_shadow.is_some() {
+    if style.paint.box_shadow.is_some() {
         style.paint.box_shadow = None;
         style.clear_text_override(StandardProperty::BoxShadow);
         style.clear_current_color_expr(StandardProperty::BoxShadow);
@@ -1115,14 +1114,12 @@ pub(crate) fn apply_forced_colors(
         }
     }
 
-    if !inherited_only {
-        super::resolve_current_color_compound::reapply_forced_colors_filter(
-            style,
-            final_fg_eval,
-            record_trace,
-            traces,
-        );
-    }
+    super::resolve_current_color_compound::reapply_forced_colors_filter(
+        style,
+        final_fg_eval,
+        record_trace,
+        traces,
+    );
 }
 
 /// 按 CSS Overflow 3 规范化 `overflow-x` / `overflow-y` 配对计算值：
@@ -1393,48 +1390,5 @@ pub(crate) fn initial_style_from_inherited(
         style.layout.justify_items = leg.to_align_val();
         style.set_legacy_justify_items(Some(leg));
     }
-    style
-}
-
-/// 由主求值结果构造 Pass 2 初态样式：完整保留全部非继承计算字段与非继承 CSSOM 辅助表，
-/// 仅将继承字段、继承 CSSOM 辅助表与传播状态重置为父级继承初态，确保后代传播样式与主样式在非继承属性上零漂移。
-pub(crate) fn init_pass2_style_from_primary(
-    primary: &ComputedStyle,
-    inherited: &Inherited,
-    dir: CascadeDirection,
-    is_current: bool,
-) -> ComputedStyle {
-    let mut style = primary.clone();
-    style.slots = None;
-    style.custom = None;
-    style.propagation.0 = None;
-    if let Some(cssom) = style.cssom.as_deref_mut() {
-        cssom.inherited_registered = None;
-        cssom.font_size_custom_unscaled = None;
-        cssom.unforced_color = None;
-        cssom.attr_tainted_custom = None;
-        cssom.missing_theme_causes = None;
-        super::resolve_current_color_compound::retain_non_inherited_and_merge(
-            &mut cssom.computed_text_overrides,
-            inherited.inherited_text_overrides.as_ref(),
-        );
-        super::resolve_current_color_compound::retain_non_inherited_and_merge(
-            &mut cssom.system_color_props,
-            inherited.inherited_system_colors.as_ref(),
-        );
-        super::resolve_current_color_compound::retain_non_inherited_and_merge(
-            &mut cssom.current_color_exprs,
-            None,
-        );
-    } else {
-        if inherited.inherited_text_overrides.is_some() {
-            style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
-        }
-        if inherited.inherited_system_colors.is_some() {
-            style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
-        }
-    }
-    apply_inherited_fields(&mut style, inherited, dir, is_current);
-    style.collapse_default_cssom();
     style
 }

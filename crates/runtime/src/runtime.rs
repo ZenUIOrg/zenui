@@ -20,8 +20,8 @@ use std::sync::{Arc, RwLock};
 use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreError, StoreId};
 use zenui_core::{Counters, PanicInfo, RowSet, catch_panic};
 use zenui_presentation::{NodeRef, PresentationKey};
+use zenui_style::Length;
 use zenui_style::vocabulary::{AttrKey, Role, access_key_character, access_key_matches};
-use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::context::{self, ContextFault, DepKey, Phase, with_state};
 use crate::dispatch::{DispatchError, NodeOperation};
@@ -33,7 +33,7 @@ use crate::node::{
     AttrListId, AuxHandles, BindingList, BindingListId, BindingPart, BindingPatchLog,
     BindingPatchMark, BindingRef, BindingTable, BindingType, BindingValue, EditStateId,
     ElementData, ElementFlags, EventListId, NO_PAYLOAD, NodeKindTag, PartId, Pool, ReadSlot,
-    SemanticsId, SlotArena, StyleListId, TagId, TreeKey,
+    SemanticsId, SlotArena, TagId, TreeKey,
 };
 use crate::owner::{CreationError, MountCx, Owner};
 use crate::session::{SessionAction, SessionCtx, SessionError, SessionPolicy};
@@ -57,9 +57,9 @@ use zenui_view::{
     AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BlurEvent, ChangeEvent,
     ChildrenFactory, ClickEvent, Code, CompositionEvent, CompositionPhase, ElementRefId,
     EnterFinishedEvent, ErasedRowView, ErasedStore, Event, ExitFinishedEvent, FactTree, FocusCause,
-    FocusEvent, FocusOrigin, ForDriver, ForRows, HandlerError, HandlerOutcome, InlineStyle,
-    InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, PlanNode, Read, ReadFault,
-    ReadValue, SemanticsValue, StyleSlot, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
+    FocusEvent, FocusOrigin, ForDriver, ForRows, HandlerError, HandlerOutcome, InputEvent, Key,
+    KeyEvent, MountError, MountPlan, MountResult, PlanNode, Read, ReadFault, ReadValue,
+    SemanticsValue, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
@@ -583,8 +583,6 @@ struct TextData {
 /// 元素挂载时一次性写入辅助 arena 的初始列表。
 struct AuxSeed {
     attrs: Vec<MountedAttr>,
-    class_styles: zenui_view::ClassList,
-    inline_styles: Vec<MountedInlineStyle>,
     style_set: zenui_style::cascade::StyleSet,
     events: Vec<usize>,
     edit: LocalState,
@@ -593,8 +591,6 @@ struct AuxSeed {
 
 struct AuxArenas {
     attrs: Pool<Vec<MountedAttr>>,
-    class_styles: Pool<zenui_style::StyleList>,
-    inline_styles: Pool<Vec<MountedInlineStyle>>,
     events: Pool<Vec<usize>>,
     edits: Pool<LocalState>,
     binding_lists: Pool<BindingList>,
@@ -1204,11 +1200,6 @@ pub struct MountedElement {
     active_descendant_dynamic: bool,
 }
 
-pub(crate) struct MountedInlineStyle {
-    property: zenui_style::Property,
-    binding: BindingRef,
-}
-
 /// 一个已挂载属性：属性名、词汇登记键与其绑定槽。
 ///
 /// 已提交值只保存在绑定槽里；这里保存来源引用，值阶段按槽位求值。
@@ -1239,15 +1230,6 @@ struct AttrPlan {
     source: ReadSlot,
     value_type: BindingType,
     committed: Option<AttrCurrent>,
-}
-
-/// 一条 inline style 绑定的求值计划。
-struct StylePlan {
-    property: Property,
-    binding: BindingRef,
-    source: ReadSlot,
-    value_type: BindingType,
-    committed: Option<StyleValue>,
 }
 
 pub(crate) enum LocalState {
@@ -1755,12 +1737,11 @@ struct TreeRefreshGuard {
     previous_tree: Option<TreeSlot>,
 }
 
-/// 求值元素属性期间临时借出 attrs 与 inline styles；unwind 时原样放回。
+/// 求值元素属性期间临时借出 attrs；unwind 时原样放回。
 struct ElementScratchGuard {
     id: usize,
     aux: AuxHandles,
     attrs: Option<Vec<MountedAttr>>,
-    styles: Option<Vec<MountedInlineStyle>>,
 }
 
 /// 刷新期间临时借出 Show payload；返回或 unwind 时放回同一个槽位。
