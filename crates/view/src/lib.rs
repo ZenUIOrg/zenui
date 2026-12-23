@@ -56,11 +56,11 @@ pub use plan::{
     Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, CssInlineStyle, CssStyleValue,
     ElementPlan, ElementRefId, ErasedRowView, ErasedStore, For, ForDriver, ForPlan, ForRows,
     ForSource, ForStore, IntoCssValue, IntoElementRef, IntoForSource, IntoNode, IntoOptionProp,
-    IntoRelationTarget, IntoRoleRead, IntoStateRead, MountPlan, PlanNode, RowView, SemanticsValue,
-    ShowPlan, StoreCommitHook, StoreReader, attr, child, component, element, element_with_ref,
-    for_each, for_each_windowed, for_source, intrinsic_element, intrinsic_element_with_ref,
-    keyed_attr, semantic_label, semantic_relation, semantic_role, semantic_state, semantic_text,
-    show, style_css, text_static,
+    IntoRelationTarget, IntoRoleRead, IntoStateRead, MountPlan, PartInline, PlanNode, RowView,
+    SemanticsValue, ShowPlan, StoreCommitHook, StoreReader, attr, child, component, element,
+    element_with_ref, for_each, for_each_windowed, for_source, intrinsic_element,
+    intrinsic_element_with_ref, keyed_attr, semantic_label, semantic_relation, semantic_role,
+    semantic_state, semantic_text, show, style_css, text_static,
 };
 pub use pointer::{
     HitLevel, HitPath, PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType,

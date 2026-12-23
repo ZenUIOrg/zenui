@@ -30,7 +30,7 @@ pub(crate) fn ensure_spacers(
             (
                 table.part_id(BindingPart::Attr("role")),
                 table.insert::<Role>(ReadSlot::Static, Some(Role::Spacer), None),
-                table.part_id(BindingPart::CssStyle("height")),
+                table.part_id(BindingPart::CssStyle("height", 0)),
                 table.insert::<Length>(ReadSlot::Static, Some(Length::px(0.0)), None),
             )
         };
@@ -76,7 +76,7 @@ pub(crate) fn ensure_spacers(
             slot,
             vec![style_mount::MountedCssStyle {
                 property: "height",
-                binding: height,
+                binding: Some(height),
                 kind: style_mount::CssStyleKind::Length,
                 decls: initial_decls.clone(),
             }],
@@ -93,7 +93,7 @@ pub(crate) fn set_spacer_height(state: &mut State, spacer: usize, rows: usize, r
         .element_dynamic_css_styles(spacer)
         .iter()
         .find(|style| style.property == "height")
-        .map(|style| style.binding)
+        .and_then(|style| style.binding)
     else {
         return;
     };
@@ -125,7 +125,7 @@ pub(crate) fn set_spacer_height(state: &mut State, spacer: usize, rows: usize, r
         state.record_binding_patch(
             tree,
             node,
-            BindingPart::CssStyle("height"),
+            BindingPart::CssStyle("height", 0),
             old,
             Some(height),
             None,

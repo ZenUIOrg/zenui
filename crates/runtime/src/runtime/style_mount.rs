@@ -22,7 +22,7 @@ use zenui_style::cascade::{
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
 use zenui_tailwind::utility::DesignSystem;
-use zenui_view::{CssInlineStyle, CssStyleValue, Read, StyleMountError};
+use zenui_view::{CssInlineStyle, CssStyleValue, PartInline, Read, StyleMountError};
 
 use super::*;
 
@@ -33,12 +33,19 @@ const MAX_RUNTIME_CLASS_CACHE_ENTRIES: usize = 4_096;
 const MAX_DYNAMIC_CLASS_BYTES: usize = 65_536;
 const MAX_DYNAMIC_CLASS_TOKENS: usize = 4_096;
 
+/// 单条动态 `class={expr}` 绑定的运行时状态。
+#[derive(Clone, Debug)]
+pub(crate) struct DynamicClassEntry {
+    pub(crate) binding: BindingRef,
+    pub(crate) caller_insert_idx: usize,
+    pub(crate) sheet: Option<SheetRef>,
+}
+
 /// 带动态 `class={expr}` 绑定的元素在 runtime 中的稀疏状态。
 #[derive(Clone, Debug)]
 pub(crate) struct DynamicClassState {
-    pub(crate) binding: BindingRef,
     pub(crate) base_compose: ComposeInput,
-    pub(crate) caller_insert_idx: usize,
+    pub(crate) entries: Vec<DynamicClassEntry>,
 }
 
 /// 动态 `style:<prop>` 绑定的底层槽位类型。
@@ -50,108 +57,170 @@ pub(crate) enum CssStyleKind {
     Opacity,
 }
 
-/// 单条动态 CSS `style:<prop>` / `style:--<var>` 绑定的运行时状态。
+/// 单条动态 CSS `style:<prop>` / `style:--<var>` 或动态后置静态内联声明的运行时状态。
 #[derive(Clone, Debug)]
 pub(crate) struct MountedCssStyle {
     pub(crate) property: &'static str,
-    pub(crate) binding: BindingRef,
+    pub(crate) binding: Option<BindingRef>,
     pub(crate) kind: CssStyleKind,
     pub(crate) decls: Vec<InlineDecl>,
 }
 
+/// 挂载期从内联样式序列中切分出的运行期种子条目。
+pub(crate) enum MountedCssStyleSeed {
+    /// 需要建立响应式绑定槽的动态 `style:<prop>` / `style:--<var>`。
+    Dynamic {
+        item: CssInlineStyle,
+        kind: CssStyleKind,
+    },
+    /// 排在某条动态前置部件内联之后的静态内联声明（如元素自身 `style="..."`），
+    /// 以无绑定静态段保留严格源序，确保调用方静态内联仍优先于部件动态 `css_style`。
+    Static(Vec<InlineDecl>),
+}
+
 /// 将单条 CSS `property: value` 文本解析为级联 [`InlineDecl`]（空值表示移除/不发射）。
+///
+/// 通过 [`InlineDecl::parse_single_property`] 拒绝顶层 `;` 声明偷渡，确保单个属性通道
+/// 只能发射该属性自身对应的声明。
 pub(crate) fn parse_css_inline_value(
     property: &str,
     value: &str,
 ) -> Result<Vec<InlineDecl>, StyleMountError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let css = format!("{property}: {trimmed}");
-    InlineDecl::parse_css(&css, CapabilityMatrix::CURRENT).map_err(sheet_parse_error_to_style_error)
+    InlineDecl::parse_single_property(property, value, CapabilityMatrix::CURRENT)
+        .map_err(sheet_parse_error_to_style_error)
 }
 
-/// 将元素计划中静态/once 的 `css_styles` 折叠写入 `compose.inline`，返回需要建立动态绑定的条目。
-pub(crate) fn split_and_fold_css_styles(
-    css_styles: Vec<CssInlineStyle>,
+/// 按严格级联源序（`part_inlines` < 元素静态 `compose.inline` < 元素 `css_styles`）折叠静态项进
+/// `compose.inline`，并返回需要保留在动态内联列表中的条目。
+pub(crate) fn split_and_fold_inline_styles(
+    part_inlines: Vec<PartInline>,
     compose: &mut ComposeInput,
-) -> Result<Vec<(CssInlineStyle, CssStyleKind, Vec<InlineDecl>)>, StyleMountError> {
-    if css_styles.is_empty() {
+    css_styles: Vec<CssInlineStyle>,
+) -> Result<Vec<MountedCssStyleSeed>, StyleMountError> {
+    if part_inlines.is_empty() && css_styles.is_empty() {
         return Ok(Vec::new());
     }
-    // 同属性最后一次声明覆盖先前声明。
-    let mut deduped: Vec<CssInlineStyle> = Vec::with_capacity(css_styles.len());
-    for item in css_styles {
-        if let Some(pos) = deduped.iter().position(|e| e.property == item.property) {
-            deduped.remove(pos);
+    let element_static_inline = compose.take_inline();
+    let mut leading_static: Vec<InlineDecl> = Vec::with_capacity(element_static_inline.len());
+    let mut seeds: Vec<MountedCssStyleSeed> = Vec::new();
+    let mut seen_dynamic = false;
+
+    let push_static_decls = |decls: Vec<InlineDecl>,
+                             seen_dynamic: bool,
+                             leading_static: &mut Vec<InlineDecl>,
+                             seeds: &mut Vec<MountedCssStyleSeed>| {
+        if decls.is_empty() {
+            return;
         }
-        deduped.push(item);
-    }
-    let mut dynamic = Vec::new();
-    for item in deduped {
+        if !seen_dynamic {
+            leading_static.extend(decls);
+        } else if let Some(MountedCssStyleSeed::Static(last)) = seeds.last_mut() {
+            last.extend(decls);
+        } else {
+            seeds.push(MountedCssStyleSeed::Static(decls));
+        }
+    };
+
+    let process_css_style = |item: CssInlineStyle,
+                             seen_dynamic: &mut bool,
+                             leading_static: &mut Vec<InlineDecl>,
+                             seeds: &mut Vec<MountedCssStyleSeed>|
+     -> Result<(), StyleMountError> {
         match &item.value {
             CssStyleValue::Text(Read::Static(text)) => {
-                for decl in parse_css_inline_value(item.property, text)? {
-                    compose.push_inline(decl);
-                }
+                let decls = parse_css_inline_value(item.property, text)?;
+                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
             }
             CssStyleValue::Text(Read::Once(once)) => {
                 let text = once.clone().into_inner();
-                for decl in parse_css_inline_value(item.property, &text)? {
-                    compose.push_inline(decl);
-                }
+                let decls = parse_css_inline_value(item.property, &text)?;
+                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
             }
             CssStyleValue::Text(Read::Dynamic(_)) => {
                 // 动态源不在挂载期提前 `read_once`：由紧随其后的值阶段绑定刷新求值一次，
                 // 避免双次求值及在回滚的拟议 `For`/`Show` 分支里泄漏 memo 计算。
-                dynamic.push((item, CssStyleKind::Text, Vec::new()));
+                *seen_dynamic = true;
+                seeds.push(MountedCssStyleSeed::Dynamic {
+                    item,
+                    kind: CssStyleKind::Text,
+                });
             }
             CssStyleValue::Length(Read::Static(v)) => {
-                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
-                    compose.push_inline(decl);
-                }
+                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
             }
             CssStyleValue::Length(Read::Once(once)) => {
                 let v = once.clone().into_inner();
-                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
-                    compose.push_inline(decl);
-                }
+                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
             }
             CssStyleValue::Length(Read::Dynamic(_)) => {
-                dynamic.push((item, CssStyleKind::Length, Vec::new()));
+                *seen_dynamic = true;
+                seeds.push(MountedCssStyleSeed::Dynamic {
+                    item,
+                    kind: CssStyleKind::Length,
+                });
             }
             CssStyleValue::Color(Read::Static(v)) => {
-                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
-                    compose.push_inline(decl);
-                }
+                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
             }
             CssStyleValue::Color(Read::Once(once)) => {
                 let v = once.clone().into_inner();
-                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
-                    compose.push_inline(decl);
-                }
+                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
             }
             CssStyleValue::Color(Read::Dynamic(_)) => {
-                dynamic.push((item, CssStyleKind::Color, Vec::new()));
+                *seen_dynamic = true;
+                seeds.push(MountedCssStyleSeed::Dynamic {
+                    item,
+                    kind: CssStyleKind::Color,
+                });
             }
             CssStyleValue::Opacity(Read::Static(v)) => {
-                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
-                    compose.push_inline(decl);
-                }
+                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
             }
             CssStyleValue::Opacity(Read::Once(once)) => {
                 let v = once.clone().into_inner();
-                for decl in parse_css_inline_value(item.property, &v.to_css_value())? {
-                    compose.push_inline(decl);
-                }
+                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
             }
             CssStyleValue::Opacity(Read::Dynamic(_)) => {
-                dynamic.push((item, CssStyleKind::Opacity, Vec::new()));
+                *seen_dynamic = true;
+                seeds.push(MountedCssStyleSeed::Dynamic {
+                    item,
+                    kind: CssStyleKind::Opacity,
+                });
+            }
+        }
+        Ok(())
+    };
+
+    for part_item in part_inlines {
+        match part_item {
+            PartInline::Decl(decl) => {
+                push_static_decls(vec![decl], seen_dynamic, &mut leading_static, &mut seeds);
+            }
+            PartInline::Css(item) => {
+                process_css_style(item, &mut seen_dynamic, &mut leading_static, &mut seeds)?;
             }
         }
     }
-    Ok(dynamic)
+    push_static_decls(
+        element_static_inline,
+        seen_dynamic,
+        &mut leading_static,
+        &mut seeds,
+    );
+    for item in css_styles {
+        process_css_style(item, &mut seen_dynamic, &mut leading_static, &mut seeds)?;
+    }
+
+    for decl in leading_static {
+        compose.push_inline(decl);
+    }
+    Ok(seeds)
 }
 
 #[derive(Clone)]
@@ -280,18 +349,11 @@ pub(crate) fn sheet_parse_error_to_style_error(err: SheetParseError) -> StyleMou
     }
 }
 
-/// 解析、校验并合成动态 `class` 文本对应的 [`StyleSet`]。
-///
-/// - 相同 token 集合的不同排列命中同一缓存条目与同一 `&'static Sheet`；
-/// - 未知 token 按原始出现顺序去重并全部收集，不在首个错误处截断；
-/// - 作用域 hook 按当前元素的 `base_compose.scopes()` 实时校验，跨组件不串味；
-/// - 动态 class 表按 `caller_insert_idx` 插入 utilities 原点，确保父级调用方静态 class 保持后胜；
-/// - 任何错误都不污染全局或线程内缓存。
-pub(crate) fn compile_dynamic_class_set(
+/// 解析并校验单条动态 `class` 文本，产出可插入 `utilities` 原点的 [`SheetRef`]（空串返回 `Ok(None)`）。
+pub(crate) fn compile_dynamic_class_sheet(
     raw: &str,
     base_compose: &ComposeInput,
-    caller_insert_idx: usize,
-) -> Result<StyleSet, StyleMountError> {
+) -> Result<Option<SheetRef>, StyleMountError> {
     if raw.len() > MAX_DYNAMIC_CLASS_BYTES {
         return Err(StyleMountError::Capacity(
             "dynamic class string exceeded byte budget",
@@ -307,7 +369,7 @@ pub(crate) fn compile_dynamic_class_set(
         raw_tokens.push(tok);
     }
     if raw_tokens.is_empty() {
-        return Compose::run(base_compose.clone()).map_err(intern_error_to_style_error);
+        return Ok(None);
     }
 
     let canonical: Vec<String> = raw_tokens
@@ -330,10 +392,40 @@ pub(crate) fn compile_dynamic_class_set(
             .borrow_mut()
             .compile_or_get(&canonical, &raw_tokens, is_allowed_unknown)
     })?;
+    Ok(Some(SheetRef::new(compiled.sheet)))
+}
 
+/// 按非递减槽位顺序把多条动态 class 表插入 `base_compose` 并驻留 [`StyleSet`]。
+pub(crate) fn compose_with_dynamic_sheets(
+    base_compose: &ComposeInput,
+    entries: impl IntoIterator<Item = (usize, Option<SheetRef>)>,
+) -> Result<StyleSet, StyleMountError> {
     let mut compose = base_compose.clone();
-    compose.insert_caller(caller_insert_idx, SheetRef::new(compiled.sheet));
+    let mut inserted = 0usize;
+    for (idx, sheet) in entries {
+        if let Some(sheet) = sheet {
+            compose.insert_caller(idx + inserted, sheet);
+            inserted += 1;
+        }
+    }
     Compose::run(compose).map_err(intern_error_to_style_error)
+}
+
+/// 解析、校验并合成单条动态 `class` 文本对应的 [`StyleSet`]。
+///
+/// - 相同 token 集合的不同排列命中同一缓存条目与同一 `&'static Sheet`；
+/// - 未知 token 按原始出现顺序去重并全部收集，不在首个错误处截断；
+/// - 作用域 hook 按当前元素的 `base_compose.scopes()` 实时校验，跨组件不串味；
+/// - 动态 class 表按 `caller_insert_idx` 插入 utilities 原点，确保父级调用方静态 class 保持后胜；
+/// - 任何错误都不污染全局或线程内缓存。
+#[cfg(test)]
+pub(crate) fn compile_dynamic_class_set(
+    raw: &str,
+    base_compose: &ComposeInput,
+    caller_insert_idx: usize,
+) -> Result<StyleSet, StyleMountError> {
+    let sheet = compile_dynamic_class_sheet(raw, base_compose)?;
+    compose_with_dynamic_sheets(base_compose, [(caller_insert_idx, sheet)])
 }
 
 /// 收集元素当前帧全部**动态** `style:*` 与 `style:--*` 的级联 [`InlineDecl`]（不进入 `StyleSet` 驻留池）。
@@ -463,20 +555,23 @@ pub(crate) fn refresh_element_dynamic_css_styles(
         };
         let mut out = Vec::new();
         for (idx, item) in styles.iter().enumerate() {
-            let Some(source) = table.read_slot(item.binding) else {
+            let Some(binding) = item.binding else {
+                continue;
+            };
+            let Some(source) = table.read_slot(binding) else {
                 continue;
             };
             if source.is_static() {
                 continue;
             }
             let should_eval = source.is_disposed(state)
-                || table.has_fault(item.binding)
-                || table.last_epoch(item.binding) != source.change_epoch(state)
+                || table.has_fault(binding)
+                || table.last_epoch(binding) != source.change_epoch(state)
                 || source.is_dirty(state);
             if !should_eval {
                 continue;
             }
-            out.push((idx, item.property, item.binding, item.kind, source));
+            out.push((idx, item.property, binding, item.kind, source));
         }
         out
     });
@@ -652,7 +747,7 @@ pub(crate) fn element_style_set_overflow(
     (ox, oy)
 }
 
-/// 刷新单个元素的动态 `class={expr}` 绑定；返回 `StyleSet` 是否发生变化，以及是否出现读取 fault。
+/// 刷新单个元素的全部动态 `class={expr}` 绑定；返回 `StyleSet` 是否发生变化，以及是否出现读取 fault。
 pub(crate) fn refresh_element_dynamic_class(
     tree: TreeKey,
     node: NodeRef,
@@ -661,102 +756,168 @@ pub(crate) fn refresh_element_dynamic_class(
     let plan = with_state(|state| {
         let dyn_class = state.element_dynamic_class(id)?;
         let table = state.nodes.binding_table(tree)?;
-        let binding = dyn_class.binding;
-        let source = table.read_slot(binding)?;
-        if source.is_static() {
+        let mut dirty = Vec::new();
+        for (idx, entry) in dyn_class.entries.iter().enumerate() {
+            let Some(source) = table.read_slot(entry.binding) else {
+                continue;
+            };
+            if source.is_static() {
+                continue;
+            }
+            let should_eval = source.is_disposed(state)
+                || table.has_fault(entry.binding)
+                || table.last_epoch(entry.binding) != source.change_epoch(state)
+                || source.is_dirty(state);
+            if !should_eval {
+                continue;
+            }
+            let committed = table.text_current(entry.binding).map(str::to_owned);
+            dirty.push((idx, entry.binding, source, committed));
+        }
+        if dirty.is_empty() {
             return None;
         }
-        let should_eval = source.is_disposed(state)
-            || table.has_fault(binding)
-            || table.last_epoch(binding) != source.change_epoch(state)
-            || source.is_dirty(state);
-        if !should_eval {
-            return None;
-        }
-        let committed = table.text_current(binding).map(str::to_owned);
+        let current_slots: Vec<(usize, Option<SheetRef>)> = dyn_class
+            .entries
+            .iter()
+            .map(|e| (e.caller_insert_idx, e.sheet))
+            .collect();
         Some((
-            binding,
-            source,
-            committed,
             dyn_class.base_compose.clone(),
-            dyn_class.caller_insert_idx,
+            current_slots,
+            dirty,
             state.elements[id].id,
         ))
     });
-    let Some((binding, source, committed, base_compose, caller_insert_idx, element_id)) = plan
-    else {
+    let Some((base_compose, mut next_slots, dirty, element_id)) = plan else {
         return (false, false);
     };
 
-    let next = source.evaluate::<String>();
+    let mut evaluated = Vec::with_capacity(dirty.len());
+    for (idx, binding, source, committed) in dirty {
+        let next = source.evaluate::<String>();
+        evaluated.push((idx, binding, source, committed, next));
+    }
+
+    struct PendingClassUpdate {
+        idx: usize,
+        binding: BindingRef,
+        committed: Option<String>,
+        next_text: String,
+        next_sheet: Option<SheetRef>,
+    }
+
     with_state(|state| {
-        state.binding_evaluations = state.binding_evaluations.saturating_add(1);
-        match next {
-            ReadValue::Value(next_text) => {
-                if let Some(epoch) = source.change_epoch(state) {
-                    state
-                        .nodes
-                        .binding_table_mut(tree)
-                        .record_epoch(binding, epoch);
+        let mut any_fault = false;
+        let mut pending_updates: Vec<PendingClassUpdate> = Vec::new();
+        for (idx, binding, source, committed, next) in evaluated {
+            state.binding_evaluations = state.binding_evaluations.saturating_add(1);
+            match next {
+                ReadValue::Value(next_text) => {
+                    if let Some(epoch) = source.change_epoch(state) {
+                        state
+                            .nodes
+                            .binding_table_mut(tree)
+                            .record_epoch(binding, epoch);
+                    }
+                    if committed.as_deref() == Some(next_text.as_str()) {
+                        if let Some(slot) = state
+                            .nodes
+                            .binding_table_mut(tree)
+                            .slot_mut::<String>(binding)
+                        {
+                            slot.fault = None;
+                        }
+                        continue;
+                    }
+                    match compile_dynamic_class_sheet(&next_text, &base_compose) {
+                        Ok(next_sheet) => {
+                            if let Some(slot_pair) = next_slots.get_mut(idx) {
+                                slot_pair.1 = next_sheet;
+                            }
+                            pending_updates.push(PendingClassUpdate {
+                                idx,
+                                binding,
+                                committed,
+                                next_text,
+                                next_sheet,
+                            });
+                        }
+                        Err(error) => {
+                            if let Some(slot) = state
+                                .nodes
+                                .binding_table_mut(tree)
+                                .slot_mut::<String>(binding)
+                            {
+                                slot.fault = None;
+                            }
+                            state.push_diagnostic(RuntimeDiagnostic::StyleUpdateFailed {
+                                node: element_id,
+                                error,
+                            });
+                        }
+                    }
                 }
-                if committed.as_deref() == Some(next_text.as_str()) {
+                ReadValue::Fault(fault) => {
                     if let Some(slot) = state
                         .nodes
                         .binding_table_mut(tree)
                         .slot_mut::<String>(binding)
                     {
-                        slot.fault = None;
+                        slot.fault = Some(fault.clone());
                     }
-                    return (false, false);
-                }
-                match compile_dynamic_class_set(&next_text, &base_compose, caller_insert_idx) {
-                    Ok(new_style_set) => {
-                        let old_style_set = state.element_style_set(id);
-                        if let Some(slot) = state
-                            .nodes
-                            .binding_table_mut(tree)
-                            .slot_mut::<String>(binding)
-                        {
-                            slot.fault = None;
-                            slot.current = Some(next_text.clone());
-                        }
-                        state.set_element_style_set(id, new_style_set);
-                        state.record_binding_patch(
-                            tree,
-                            node,
-                            BindingPart::Class,
-                            committed,
-                            Some(next_text),
-                            None,
-                        );
-                        (old_style_set != new_style_set, false)
-                    }
-                    Err(error) => {
-                        if let Some(slot) = state
-                            .nodes
-                            .binding_table_mut(tree)
-                            .slot_mut::<String>(binding)
-                        {
-                            slot.fault = None;
-                        }
-                        state.push_diagnostic(RuntimeDiagnostic::StyleUpdateFailed {
-                            node: element_id,
-                            error,
-                        });
-                        (false, false)
-                    }
+                    state.record_read_fault(fault);
+                    any_fault = true;
                 }
             }
-            ReadValue::Fault(fault) => {
-                if let Some(slot) = state
-                    .nodes
-                    .binding_table_mut(tree)
-                    .slot_mut::<String>(binding)
-                {
-                    slot.fault = Some(fault.clone());
+        }
+        if pending_updates.is_empty() {
+            return (false, any_fault);
+        }
+        match compose_with_dynamic_sheets(&base_compose, next_slots) {
+            Ok(new_style_set) => {
+                let old_style_set = state.element_style_set(id);
+                for update in pending_updates {
+                    if let Some(slot) = state
+                        .nodes
+                        .binding_table_mut(tree)
+                        .slot_mut::<String>(update.binding)
+                    {
+                        slot.fault = None;
+                        slot.current = Some(update.next_text.clone());
+                    }
+                    if let Some(dyn_state) = state.dynamic_classes.get_mut(&id)
+                        && let Some(entry) = dyn_state.entries.get_mut(update.idx)
+                    {
+                        entry.sheet = update.next_sheet;
+                    }
+                    state.record_binding_patch(
+                        tree,
+                        node,
+                        BindingPart::Class(update.idx as u16),
+                        update.committed,
+                        Some(update.next_text),
+                        None,
+                    );
                 }
-                state.record_read_fault(fault);
-                (false, true)
+                state.set_element_style_set(id, new_style_set);
+                (old_style_set != new_style_set, any_fault)
+            }
+            Err(error) => {
+                for update in pending_updates {
+                    if let Some(slot) = state
+                        .nodes
+                        .binding_table_mut(tree)
+                        .slot_mut::<String>(update.binding)
+                    {
+                        slot.fault = None;
+                    }
+                }
+                state.push_diagnostic(RuntimeDiagnostic::StyleUpdateFailed {
+                    node: element_id,
+                    error,
+                });
+                (false, any_fault)
             }
         }
     })
@@ -1297,5 +1458,198 @@ mod tests {
             before, after,
             "two-hop memo style:color inside For must update when completed changes"
         );
+    }
+
+    #[test]
+    fn single_property_style_rejects_semicolon_smuggling_at_mount_and_refresh() {
+        let mut rt = Runtime::with_clock(FakeClock::new());
+        let err = rt
+            .mount(|| {
+                Ok(MountPlan::new(vec![
+                    element("view", Vec::new(), Vec::new())
+                        .with_css_style("width", "10px; background-color: red"),
+                ]))
+            })
+            .expect_err("smuggled declaration must be rejected at mount");
+        assert!(matches!(err, MountError::Style(_)), "{err:?}");
+
+        // 动态刷新偷渡第二条声明时必须拒绝，保留先前已提交声明并记录诊断。
+        let mut rt2 = Runtime::with_clock(FakeClock::new());
+        rt2.mount(|| {
+            let w = signal(String::from("10px"));
+            Ok(MountPlan::new(vec![
+                element("view", vec![semantic_label("box")], Vec::new()).with_css_style("width", w),
+                element(
+                    "button",
+                    vec![
+                        semantic_label("smuggle"),
+                        on_click0(move || w.set(String::from("20px; background-color: red"))),
+                    ],
+                    Vec::new(),
+                ),
+            ]))
+        })
+        .expect("mount");
+        let before = rt2
+            .presentation()
+            .expect("before")
+            .find_label("box")
+            .expect("box")
+            .inline_decls()
+            .to_vec();
+        assert_eq!(before.len(), 1);
+        rt2.click_label("smuggle").expect("smuggle click");
+        let after = rt2
+            .presentation()
+            .expect("after")
+            .find_label("box")
+            .expect("box")
+            .inline_decls()
+            .to_vec();
+        assert_eq!(
+            after, before,
+            "smuggled refresh must not commit or inject extra declarations"
+        );
+        assert!(
+            rt2.take_diagnostics()
+                .iter()
+                .any(|d| matches!(d, RuntimeDiagnostic::StyleUpdateFailed { .. })),
+            "smuggled refresh must emit StyleUpdateFailed diagnostic"
+        );
+    }
+
+    #[test]
+    fn part_context_multi_dynamic_classes_and_caller_inline_precedence() {
+        use crate::prelude::*;
+        use zenui_style::cascade::{
+            ColorRgba, Environment, Facts, Inherited, LengthPercentage, NodeFacts, Resolve,
+        };
+        use zenui_view::{ForStore, PartContext, for_each};
+
+        let mut rt = Runtime::with_clock(FakeClock::new());
+        rt.mount(|| {
+            let p1_cls = signal(String::from("p-1"));
+            let p2_cls = signal(String::from("text-xs"));
+            let el_cls = signal(String::from("p-4"));
+            let part_dyn_color = signal(String::from("rgb(255, 0, 0)"));
+
+            let part = PartContext::new()
+                .class_input(p1_cls)
+                .css_style("background-color", "rgb(10, 20, 30)")
+                .css_style("color", part_dyn_color)
+                .merge(PartContext::new().class_input(p2_cls));
+
+            let caller_inline = InlineDecl::parse_css(
+                "background-color: rgb(1, 2, 3); color: rgb(4, 5, 6)",
+                CapabilityMatrix::CURRENT,
+            )
+            .expect("caller inline");
+            let node = part
+                .apply_to(
+                    element("view", vec![semantic_label("target")], Vec::new())
+                        .with_dynamic_class(el_cls.into())
+                        .with_inline_decls(caller_inline),
+                )
+                .expect("apply_to");
+
+            // 验证 `For::with_dynamic_class` 同样作用于行根节点并响应刷新。
+            let todos = Store::new();
+            let visible = memo(move || todos.rows(Filter::All));
+            let row_cls = signal(String::from("p-2"));
+            let rows_node = for_each(
+                todos.for_source(visible),
+                |row: &crate::TodoRow| row.id,
+                |_| {
+                    Ok(MountPlan::new(vec![element(
+                        "view",
+                        vec![semantic_label("row")],
+                        Vec::new(),
+                    )]))
+                },
+            )
+            .with_dynamic_class(row_cls.into());
+
+            Ok(MountPlan::new(vec![
+                node,
+                rows_node,
+                element(
+                    "button",
+                    vec![
+                        semantic_label("seed"),
+                        on_click0(move || {
+                            let _ = Transaction::new().write(todos.insert("Item1")).finish();
+                        }),
+                    ],
+                    Vec::new(),
+                ),
+                element(
+                    "button",
+                    vec![
+                        semantic_label("flip"),
+                        on_click0(move || {
+                            p1_cls.set(String::from("p-8"));
+                            el_cls.set(String::from(""));
+                            part_dyn_color.set(String::from("rgb(0, 255, 0)"));
+                            row_cls.set(String::from("p-6"));
+                        }),
+                    ],
+                    Vec::new(),
+                ),
+            ]))
+        })
+        .expect("mount");
+        rt.click_label("seed").expect("seed row");
+
+        let resolve_el = |el: &zenui_presentation::SnapshotElement| {
+            let env = Environment::new();
+            let mut facts_node = NodeFacts::new("view");
+            el.style_set().with_parts(|parts| {
+                for s in parts.utilities() {
+                    if let Some(toks) = s.sheet().tokens() {
+                        for &t in toks {
+                            facts_node.classes.push(t.to_owned());
+                        }
+                    }
+                }
+            });
+            Resolve::run_with_extra_inline(
+                ResolveInput::new(
+                    el.style_set(),
+                    &Facts::standalone(facts_node),
+                    &Inherited::root(&env),
+                    &env,
+                    ThemeGeneration::INITIAL,
+                ),
+                el.inline_decls(),
+            )
+            .expect("resolve")
+            .style
+        };
+        let pad_px = |lp: LengthPercentage| match lp {
+            LengthPercentage::Px(px) => px.to_f64_px(),
+            other => panic!("expected px padding, got {other:?}"),
+        };
+
+        let snap = rt.presentation().expect("initial");
+        let target = snap.find_label("target").expect("target");
+        let st = resolve_el(target);
+        // 元素动态 class `p-4`（16px）胜过部件动态 class `p-1`（4px），且第二条部件动态 class `text-xs` 仍保留。
+        assert!((pad_px(st.layout.padding.top) - 16.0).abs() < 0.1);
+        assert!((st.text.font_size.to_f64_px() - 12.0).abs() < 0.1);
+        // 调用方静态 `style="..."` 胜过部件静态与动态 `css_style`。
+        assert_eq!(st.paint.background_color, ColorRgba::new(1, 2, 3, 255));
+        assert_eq!(st.text.color, ColorRgba::new(4, 5, 6, 255));
+        let row_st = resolve_el(snap.find_label("row").expect("row"));
+        assert!((pad_px(row_st.layout.padding.top) - 8.0).abs() < 0.1);
+
+        // 刷新后：`el_cls` 清空、`p1_cls` 变为 `p-8`（32px）立即生效；调用方 `color` 依然压过部件动态更新；For 行变为 `p-6`（24px）。
+        rt.click_label("flip").expect("flip");
+        let snap2 = rt.presentation().expect("after flip");
+        let st2 = resolve_el(snap2.find_label("target").expect("target"));
+        assert!((pad_px(st2.layout.padding.top) - 32.0).abs() < 0.1);
+        assert!((st2.text.font_size.to_f64_px() - 12.0).abs() < 0.1);
+        assert_eq!(st2.text.color, ColorRgba::new(4, 5, 6, 255));
+        let row_st2 = resolve_el(snap2.find_label("row").expect("row"));
+        assert!((pad_px(row_st2.layout.padding.top) - 24.0).abs() < 0.1);
     }
 }

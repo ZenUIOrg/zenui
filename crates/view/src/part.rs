@@ -7,13 +7,13 @@
 //! 多个部件上下文可通过 [`PartContext::merge`] 叠加组合（例如
 //! `DialogTrigger` + `TooltipTrigger` + `Button`）。
 
-use zenui_style::cascade::{ComposeInput, InlineDecl, Sheet, SheetRef};
+use zenui_style::cascade::{InlineDecl, Sheet, SheetRef};
 use zenui_style::vocabulary::AttrKey;
 
 use crate::event::chain_events;
 use crate::{
     Attr, ClassInput, ComponentPlan, CssInlineStyle, ElementRefId, IntoClass, IntoCssValue,
-    IntoElementRef, MountError, MountPlan, MountResult, PlanNode,
+    IntoElementRef, MountError, MountPlan, MountResult, PartInline, PlanNode,
 };
 
 /// 一个部件交给调用方的渲染上下文。
@@ -34,8 +34,7 @@ pub struct PartContext {
     attrs: Vec<Attr>,
     sheets: Vec<SheetRef>,
     caller_classes: Vec<ClassInput>,
-    inline_decls: Vec<InlineDecl>,
-    css_styles: Vec<CssInlineStyle>,
+    inlines: Vec<PartInline>,
     refs: Vec<ElementRefId>,
 }
 
@@ -86,17 +85,17 @@ impl PartContext {
     /// 追加一条静态 CSS 内联声明（进入 `inline` 原点，位于元素自身内联声明之前）。
     #[must_use]
     pub fn inline_decl(mut self, decl: InlineDecl) -> Self {
-        self.inline_decls.push(decl);
+        self.inlines.push(PartInline::Decl(decl));
         self
     }
 
     /// 追加一条静态或响应式 CSS 属性 / 自定义属性（如 `--anchor-width`、`width`），位于元素自身内联声明之前。
     #[must_use]
     pub fn css_style(mut self, property: &'static str, value: impl IntoCssValue) -> Self {
-        self.css_styles.push(CssInlineStyle {
+        self.inlines.push(PartInline::Css(CssInlineStyle {
             property,
             value: value.into_css_value(),
-        });
+        }));
         self
     }
 
@@ -122,8 +121,7 @@ impl PartContext {
         }
         self.sheets.extend(other.sheets);
         self.caller_classes.extend(other.caller_classes);
-        self.inline_decls.extend(other.inline_decls);
-        self.css_styles.extend(other.css_styles);
+        self.inlines.extend(other.inlines);
         self.refs.extend(other.refs);
         self
     }
@@ -170,93 +168,47 @@ impl PartContext {
     pub fn apply_to(self, node: PlanNode) -> Result<PlanNode, MountError> {
         match node {
             PlanNode::Element(mut element) => {
+                // 前置部件配方表，同时保留元素已有的 `base`、`scope`、`recipe`、`caller` 与 `inline`。
                 if !self.sheets.is_empty() {
-                    let existing_compose = element.compose.take();
-                    let mut merged_compose = ComposeInput::new();
-                    for sheet in self.sheets {
-                        merged_compose.push_recipe(sheet);
-                    }
-                    if let Some(existing) = existing_compose {
-                        let existing = *existing;
-                        for s in existing.scopes() {
-                            merged_compose.push_scope(*s);
-                        }
-                        for r in existing.recipes() {
-                            merged_compose.push_recipe(*r);
-                        }
-                        for c in existing.callers() {
-                            merged_compose.push_caller(*c);
-                        }
-                        for d in existing.inline() {
-                            merged_compose.push_inline(*d);
-                        }
-                    }
-                    element.compose = Some(Box::new(merged_compose));
+                    element.compose_mut().prepend_recipes(self.sheets);
                 }
 
-                // 部件 `caller_classes` 位于元素自身调用方 class 之前（元素调用方后胜）。
+                // 部件 `caller_classes` 位于元素自身调用方 class 之前（元素调用方后胜），
+                // 完整保留静态与动态 class 交错顺序，不覆盖或丢弃任何动态源。
                 if !self.caller_classes.is_empty() {
                     let mut pre_sheets = Vec::new();
-                    let mut pre_dynamic = None;
+                    let mut pre_dynamics = Vec::new();
                     for ci in self.caller_classes {
                         match ci {
                             ClassInput::Empty => {}
                             ClassInput::Sheet(sheet) => pre_sheets.push(SheetRef::new(sheet)),
                             ClassInput::Dynamic(read) => {
-                                pre_dynamic = Some(read);
+                                pre_dynamics.push((read, pre_sheets.len()));
                             }
                         }
                     }
-                    if !pre_sheets.is_empty() {
-                        let compose = element.compose_mut();
-                        let shift = pre_sheets.len();
-                        for (idx, sheet) in pre_sheets.into_iter().enumerate() {
-                            compose.insert_caller(idx, sheet);
-                        }
-                        if let Some(dyn_box) = element.dynamic_class.as_deref_mut() {
-                            dyn_box.1 += shift;
+                    let shift = pre_sheets.len();
+                    if shift > 0 {
+                        element.compose_mut().prepend_callers(pre_sheets);
+                        if let Some(existing_dyn) = element.dynamic_classes.as_deref_mut() {
+                            for (_, idx) in existing_dyn.iter_mut() {
+                                *idx += shift;
+                            }
                         }
                     }
-                    if let Some(read) = pre_dynamic
-                        && element.dynamic_class.is_none()
-                    {
-                        element.dynamic_class = Some(Box::new((read, 0)));
+                    if !pre_dynamics.is_empty() {
+                        let existing = element.take_dynamic_classes();
+                        pre_dynamics.extend(existing);
+                        element.dynamic_classes = Some(Box::new(pre_dynamics));
                     }
                 }
 
-                // 部件内联声明位于元素自身内联声明之前（元素调用方后胜）。
-                if !self.inline_decls.is_empty() {
-                    let existing_compose = element.compose.take();
-                    let mut merged_compose = ComposeInput::new();
-                    if let Some(existing) = existing_compose {
-                        let existing = *existing;
-                        for s in existing.scopes() {
-                            merged_compose.push_scope(*s);
-                        }
-                        for r in existing.recipes() {
-                            merged_compose.push_recipe(*r);
-                        }
-                        for c in existing.callers() {
-                            merged_compose.push_caller(*c);
-                        }
-                        for d in self.inline_decls {
-                            merged_compose.push_inline(d);
-                        }
-                        for d in existing.inline() {
-                            merged_compose.push_inline(*d);
-                        }
-                    } else {
-                        for d in self.inline_decls {
-                            merged_compose.push_inline(d);
-                        }
-                    }
-                    element.compose = Some(Box::new(merged_compose));
-                }
-
-                if !self.css_styles.is_empty() {
-                    let mut merged_css = self.css_styles;
-                    merged_css.extend(element.take_css_styles());
-                    element.css_styles = Some(Box::new(merged_css));
+                // 部件内联声明（静态 `InlineDecl` 与静态/响应式 `CssInlineStyle`）按原序前置，
+                // 严格排在元素自身 `style="..."` 与 `style:<prop>` 之前（元素调用方后胜）。
+                if !self.inlines.is_empty() {
+                    let mut merged_inlines = self.inlines;
+                    merged_inlines.extend(element.take_part_inlines());
+                    element.part_inlines = Some(Box::new(merged_inlines));
                 }
 
                 let mut refs = self.refs;
@@ -582,5 +534,65 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, MountError::PartApply(_)), "{error:?}");
+    }
+
+    #[test]
+    fn part_apply_preserves_base_sheets_multiple_dynamic_classes_and_inline_order() {
+        use zenui_style::cascade::{CapabilityMatrix, InlineDecl};
+
+        static BASE_SHEET: Sheet = Sheet::scope(&[]);
+        static S1: Sheet = Sheet::scope(&[]);
+        static S2: Sheet = Sheet::scope(&[]);
+
+        let d1 = crate::Read::Static(String::from("p-1"));
+        let d2 = crate::Read::Static(String::from("p-2"));
+        let d3 = crate::Read::Static(String::from("p-3"));
+
+        let part1 = PartContext::new()
+            .sheet(&PART_SHEET)
+            .class_input(&S1)
+            .class_input(d1)
+            .css_style("color", "red");
+        let part2 = PartContext::new()
+            .class_input(d2)
+            .class_input(&S2)
+            .inline_decl(
+                InlineDecl::parse_css("opacity: 0.5", CapabilityMatrix::CURRENT).expect("decl")[0],
+            );
+
+        let mut caller = element(Vec::new(), Vec::new())
+            .with_caller_sheet(&CALLER_SHEET)
+            .with_dynamic_class(d3)
+            .with_inline_decls(
+                InlineDecl::parse_css("color: blue", CapabilityMatrix::CURRENT).expect("decl"),
+            );
+        if let PlanNode::Element(ref mut el) = caller {
+            el.compose_mut().push_base(SheetRef::new(&BASE_SHEET));
+        }
+
+        let merged = part1.merge(part2).apply_to(caller).expect("merged");
+        let PlanNode::Element(el) = merged else {
+            panic!("expected element");
+        };
+        let compose = el.compose.as_deref().expect("compose");
+        assert_eq!(compose.bases(), &[SheetRef::new(&BASE_SHEET)]);
+        assert_eq!(compose.recipes(), &[SheetRef::new(&PART_SHEET)]);
+        assert_eq!(
+            compose.callers(),
+            &[
+                SheetRef::new(&S1),
+                SheetRef::new(&S2),
+                SheetRef::new(&CALLER_SHEET)
+            ]
+        );
+        // 动态 class 保留全部三条及其相对静态 callers 的精确槽位：[S1, d1, d2, S2, CALLER_SHEET, d3]。
+        let dyn_classes = el.dynamic_classes.as_deref().expect("dynamic_classes");
+        assert_eq!(dyn_classes.len(), 3);
+        assert_eq!(dyn_classes[0].1, 1);
+        assert_eq!(dyn_classes[1].1, 1);
+        assert_eq!(dyn_classes[2].1, 3);
+        // part_inlines 严格位于元素自身 compose.inline 之前。
+        assert_eq!(el.part_inlines.as_deref().map(Vec::len), Some(2));
+        assert_eq!(compose.inline().len(), 1);
     }
 }

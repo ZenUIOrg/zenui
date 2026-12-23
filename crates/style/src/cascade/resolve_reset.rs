@@ -839,9 +839,6 @@ pub(crate) fn apply_border_style_width_zeroing(
 }
 
 /// CSS Color Adjust Level 1 强制配色（`forced-colors: active`）used-value 系统色覆盖。
-///
-/// `inherited_only == true`（Pass 2 后代传播求值）仅处理继承色属性与未强制色回溯，
-/// 保持已在主求值中完成的非继承背景、边框、轮廓与盒阴影结果原封不动。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_forced_colors(
     style: &mut ComputedStyle,

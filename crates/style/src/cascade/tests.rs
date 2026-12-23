@@ -1487,3 +1487,79 @@ fn current_matrix_rejects_invalid_var_wrapped_color_channels() {
             .unwrap_or_else(|e| panic!("valid gradient `{ok_gradient_bg}` must pass: {e:?}"));
     }
 }
+
+#[test]
+fn parse_single_property_blocks_declaration_smuggling_and_allows_valid_values() {
+    // 合法单属性与速记展开均通过；空值表示不发射声明。
+    assert!(
+        InlineDecl::parse_single_property("width", "   ", CapabilityMatrix::CURRENT)
+            .expect("empty")
+            .is_empty()
+    );
+    let width = InlineDecl::parse_single_property("width", "120px", CapabilityMatrix::CURRENT)
+        .expect("single width");
+    assert_eq!(width.len(), 1);
+    let pad = InlineDecl::parse_single_property("padding", "8px 16px", CapabilityMatrix::CURRENT)
+        .expect("shorthand padding");
+    assert_eq!(pad.len(), 1);
+    // 引号字符串内的分号属于字符串词法单元，不应被误判为顶层声明分隔符。
+    let quoted =
+        InlineDecl::parse_single_property("--label", "\"a; b\"", CapabilityMatrix::CURRENT)
+            .expect("quoted semicolon");
+    assert_eq!(quoted.len(), 1);
+    let font_quoted = InlineDecl::parse_single_property(
+        "font-family",
+        "\"Foo;Bar\", sans-serif",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("quoted semicolon in font-family");
+    assert_eq!(font_quoted.len(), 1);
+    let custom_paren =
+        InlineDecl::parse_single_property("--token", "(a; b)", CapabilityMatrix::CURRENT)
+            .expect("parenthesized semicolon in custom property");
+    assert_eq!(custom_paren.len(), 1);
+
+    // 顶层分号偷渡第二条声明、未闭合分组、非法属性名全部被拒绝。
+    for (prop, bad_val) in [
+        ("width", "10px; background-color: red"),
+        ("width", "10px;"),
+        ("width", "; color: red"),
+        ("width", "10px !important; color: red"),
+        ("--a", "1; --b: 2"),
+        ("width", "calc(10px"),
+        ("width", "10px)"),
+        ("width", "/* comment only */"),
+        ("width: 10px; color", "red"),
+        ("", "10px"),
+    ] {
+        assert!(
+            InlineDecl::parse_single_property(prop, bad_val, CapabilityMatrix::CURRENT).is_err(),
+            "expected `{prop}: {bad_val}` to be rejected"
+        );
+    }
+}
+
+#[test]
+fn element_tree_set_node_attr_bumps_instance_id_under_full_cascade() {
+    let mut tree = ElementTree::new();
+    let root = tree
+        .add_node(None, NodeFacts::new("div"))
+        .expect("add root");
+    let mut full_env = Environment::new();
+    full_env.capability = CapabilityMatrix::FULL_CASCADE;
+    let mut dirty = std::collections::BTreeSet::new();
+
+    let before = tree.instance_id();
+    assert!(tree.set_node_attr(
+        root,
+        "data-side",
+        Some("bottom".to_owned()),
+        &full_env,
+        &mut dirty
+    ));
+    assert_ne!(
+        tree.instance_id(),
+        before,
+        "set_node_attr must bump instance_id under FullCascade so attr()/match caches invalidate"
+    );
+}

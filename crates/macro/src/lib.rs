@@ -621,9 +621,9 @@ fn lower_general_css_style(
     }
     if let Some(literal) = literal_string(attribute) {
         if !literal.trim().is_empty() {
-            let css = format!("{prop_name}: {literal}");
-            zenui_style::cascade::InlineDecl::parse_css(
-                &css,
+            zenui_style::cascade::InlineDecl::parse_single_property(
+                prop_name,
+                &literal,
                 zenui_style::cascade::CapabilityMatrix::CURRENT,
             )
             .map_err(|err| {

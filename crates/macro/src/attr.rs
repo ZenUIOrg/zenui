@@ -402,6 +402,14 @@ fn lower_semantic(
         AttrKey::Modal => {
             let key_tokens = attr_key_tokens(key, root);
             if let Some(string) = literal_string(attribute) {
+                if zenui_style::vocabulary::ModalMode::parse_attr(&string).is_none() {
+                    return Err(syn::Error::new_spanned(
+                        expression,
+                        format!(
+                            "invalid modal mode {string:?}; expected \"true\", \"full\", \"trap-focus\", \"pointer\", \"false\", or \"none\""
+                        ),
+                    ));
+                }
                 return Ok(quote_spanned! {expression.span()=>
                     #root::view::semantic_text(#key_tokens, #string)
                 });
@@ -415,7 +423,7 @@ fn lower_semantic(
                 return Err(syn::Error::new_spanned(
                     unbraced(expression),
                     format!(
-                        "modal expects a bool or mode string (\"trap-focus\" / \"pointer\"), not {kind}"
+                        "modal expects a bool or mode string (\"full\" / \"trap-focus\" / \"pointer\" / \"none\"), not {kind}"
                     ),
                 ));
             }

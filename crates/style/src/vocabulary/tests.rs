@@ -601,3 +601,25 @@ fn names_of_intrinsics_with_aliases() -> Vec<(&'static str, &'static [&'static s
         .map(|entry| (entry.name(), entry.aliases()))
         .collect()
 }
+
+#[test]
+fn modal_mode_parse_attr_handles_aliases_case_and_rejects_unknown() {
+    assert_eq!(ModalMode::parse_attr("true"), Some(ModalMode::Full));
+    assert_eq!(ModalMode::parse_attr("full"), Some(ModalMode::Full));
+    assert_eq!(ModalMode::parse_attr(" FULL "), Some(ModalMode::Full));
+    assert_eq!(
+        ModalMode::parse_attr("trap-focus"),
+        Some(ModalMode::TrapFocus)
+    );
+    assert_eq!(
+        ModalMode::parse_attr("Trap-Focus"),
+        Some(ModalMode::TrapFocus)
+    );
+    assert_eq!(ModalMode::parse_attr("pointer"), Some(ModalMode::Pointer));
+    assert_eq!(ModalMode::parse_attr(" POINTER "), Some(ModalMode::Pointer));
+    assert_eq!(ModalMode::parse_attr("false"), Some(ModalMode::None));
+    assert_eq!(ModalMode::parse_attr("none"), Some(ModalMode::None));
+    assert_eq!(ModalMode::parse_attr("NONE"), Some(ModalMode::None));
+    assert_eq!(ModalMode::parse_attr(""), None);
+    assert_eq!(ModalMode::parse_attr("bogus"), None);
+}

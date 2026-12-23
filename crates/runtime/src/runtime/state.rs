@@ -881,11 +881,15 @@ impl State {
                             }
                         }
                         if let Some(dyn_class) = self.dynamic_classes.get(id) {
-                            collect_slot_memo(table.read_slot(dyn_class.binding), live);
+                            for entry in &dyn_class.entries {
+                                collect_slot_memo(table.read_slot(entry.binding), live);
+                            }
                         }
                         if let Some(css_styles) = self.dynamic_css_styles.get(id) {
                             for style in css_styles {
-                                collect_slot_memo(table.read_slot(style.binding), live);
+                                if let Some(binding) = style.binding {
+                                    collect_slot_memo(table.read_slot(binding), live);
+                                }
                             }
                         }
                     }
@@ -1372,8 +1376,8 @@ impl State {
         match part {
             BindingPart::Text
             | BindingPart::Attr(_)
-            | BindingPart::CssStyle(_)
-            | BindingPart::Class => {
+            | BindingPart::CssStyle(_, _)
+            | BindingPart::Class(_) => {
                 self.mark_snapshot_node(node);
             }
             BindingPart::ShowWhen | BindingPart::ForEach => {

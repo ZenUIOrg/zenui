@@ -598,11 +598,13 @@ impl State {
                 }
                 Some(AttrKey::Modal) if table.is_text(binding) => {
                     modal = table.text_current(binding).and_then(|text| {
-                        match text.trim().to_ascii_lowercase().as_str() {
-                            "true" => Some(ModalMode::Full),
-                            "trap-focus" => Some(ModalMode::TrapFocus),
-                            "pointer" => Some(ModalMode::Pointer),
-                            _ => None,
+                        match zenui_style::vocabulary::ModalMode::parse_attr(text)? {
+                            zenui_style::vocabulary::ModalMode::Full => Some(ModalMode::Full),
+                            zenui_style::vocabulary::ModalMode::TrapFocus => {
+                                Some(ModalMode::TrapFocus)
+                            }
+                            zenui_style::vocabulary::ModalMode::Pointer => Some(ModalMode::Pointer),
+                            zenui_style::vocabulary::ModalMode::None => None,
                         }
                     });
                 }

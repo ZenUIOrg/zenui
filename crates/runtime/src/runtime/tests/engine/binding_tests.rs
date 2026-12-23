@@ -3338,8 +3338,8 @@ fn dispose_width_source(app: &Runtime, clear_current: bool) {
         .element_dynamic_css_styles(element)
         .iter()
         .find(|style| style.property == "width")
-        .expect("the width declaration")
-        .binding;
+        .and_then(|style| style.binding)
+        .expect("the width declaration");
     let slot = state
         .nodes
         .binding_table_mut(tree)

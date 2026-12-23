@@ -138,7 +138,7 @@ impl PlanNode {
         match self {
             Self::Element(mut el) => {
                 let caller_insert_idx = el.compose.as_deref().map_or(0, ComposeInput::callers_len);
-                el.dynamic_class = Some(Box::new((read, caller_insert_idx)));
+                el.push_dynamic_class(read, caller_insert_idx);
                 Self::Element(el)
             }
             Self::Component(plan) => Self::Component(ComponentPlan {
@@ -206,6 +206,15 @@ impl PlanNode {
                     }),
                 })
             }
+            Self::For(plan) => Self::For(ForPlan {
+                store: plan.store,
+                rows: plan.rows,
+                driver: Rc::new(DynamicClassForDriver {
+                    inner: plan.driver,
+                    read,
+                }),
+                row_height: plan.row_height,
+            }),
             other => other,
         }
     }
@@ -247,6 +256,57 @@ impl PlanNode {
                             .collect(),
                     })
                 }),
+            }),
+            Self::Factory(factory) => Self::Factory(ChildrenFactory {
+                mount: Box::new(move || {
+                    let style = style.clone();
+                    factory.mount().map(|p| MountPlan {
+                        nodes: p
+                            .nodes
+                            .into_iter()
+                            .map(|n| n.with_css_style_read(style.clone()))
+                            .collect(),
+                    })
+                }),
+            }),
+            Self::Show(plan) => {
+                let then_style = style.clone();
+                Self::Show(ShowPlan {
+                    when: plan.when,
+                    then: ChildrenFactory {
+                        mount: Box::new(move || {
+                            let style = then_style.clone();
+                            plan.then.mount().map(|p| MountPlan {
+                                nodes: p
+                                    .nodes
+                                    .into_iter()
+                                    .map(|n| n.with_css_style_read(style.clone()))
+                                    .collect(),
+                            })
+                        }),
+                    },
+                    fallback: plan.fallback.map(|fb| ChildrenFactory {
+                        mount: Box::new(move || {
+                            let style = style.clone();
+                            fb.mount().map(|p| MountPlan {
+                                nodes: p
+                                    .nodes
+                                    .into_iter()
+                                    .map(|n| n.with_css_style_read(style.clone()))
+                                    .collect(),
+                            })
+                        }),
+                    }),
+                })
+            }
+            Self::For(plan) => Self::For(ForPlan {
+                store: plan.store,
+                rows: plan.rows,
+                driver: Rc::new(CssStyleForDriver {
+                    inner: plan.driver,
+                    style,
+                }),
+                row_height: plan.row_height,
             }),
             other => other,
         }
@@ -372,21 +432,36 @@ pub struct ElementPlan {
     pub element_refs: Vec<ElementRefId>,
     #[doc(hidden)]
     pub attrs: Vec<Attr>,
-    /// 通用响应式 CSS 属性与自定义属性（`style:<prop>` / `style:--<var>`）内联声明列表（按需装箱，空态零分配）。
+    /// 部件前置内联声明（静态 `InlineDecl` 与 `CssInlineStyle` 按原序混合，严格位于元素自身 `style="..."` 之前）。
+    #[doc(hidden)]
+    #[allow(clippy::box_collection)]
+    pub part_inlines: Option<Box<Vec<PartInline>>>,
+    /// 元素自身通用响应式 CSS 属性与自定义属性（`style:<prop>` / `style:--<var>`）内联声明列表（按需装箱，空态零分配）。
     #[doc(hidden)]
     #[allow(clippy::box_collection)]
     pub css_styles: Option<Box<Vec<CssInlineStyle>>>,
     /// compose 阶段的输入：作用域表、部件配方、调用方 class 表与静态 inline 声明（按需装箱，无样式集时零堆分配）。
     #[doc(hidden)]
     pub compose: Option<Box<ComposeInput>>,
-    /// 动态 `class={expr}` 读源与在 `compose.caller` 中的插入位置（保持组件根动态 class 位于调用方静态 class 之前）。
+    /// 有序动态 `class={expr}` 读源列表及其在 `compose.caller` 中的插入位置（按非递减序保留全部部件与调用方动态 class）。
     #[doc(hidden)]
-    pub dynamic_class: Option<Box<(Read<String>, usize)>>,
+    #[allow(clippy::box_collection, clippy::type_complexity)]
+    pub dynamic_classes: Option<Box<Vec<(Read<String>, usize)>>>,
     /// 静态 `style="..."` 懒缓存解析失败时的延迟错误（挂载期由 runtime 转为 `MountError::Style`）。
     #[doc(hidden)]
     pub inline_style_error: Option<SheetParseError>,
     #[doc(hidden)]
     pub children: Vec<PlanNode>,
+}
+
+/// 部件上下文前置注入的一条内联声明（静态 [`InlineDecl`] 或静态/响应式 [`CssInlineStyle`]）。
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum PartInline {
+    /// 静态解析的级联 inline 声明。
+    Decl(InlineDecl),
+    /// 单属性静态或响应式 CSS 声明。
+    Css(CssInlineStyle),
 }
 
 impl ElementPlan {
@@ -403,6 +478,12 @@ impl ElementPlan {
         self.compose.take().map_or_else(ComposeInput::new, |b| *b)
     }
 
+    /// 取出部件前置内联声明列表；未设置时返回空 `Vec`。
+    #[doc(hidden)]
+    pub fn take_part_inlines(&mut self) -> Vec<PartInline> {
+        self.part_inlines.take().map_or_else(Vec::new, |b| *b)
+    }
+
     /// 追加一条通用 CSS 内联声明。
     #[doc(hidden)]
     pub fn push_css_style(&mut self, style: CssInlineStyle) {
@@ -415,6 +496,20 @@ impl ElementPlan {
     #[doc(hidden)]
     pub fn take_css_styles(&mut self) -> Vec<CssInlineStyle> {
         self.css_styles.take().map_or_else(Vec::new, |b| *b)
+    }
+
+    /// 追加一条动态 `class={expr}` 绑定及其在静态 `compose.caller` 中的插入位置。
+    #[doc(hidden)]
+    pub fn push_dynamic_class(&mut self, read: Read<String>, caller_insert_idx: usize) {
+        self.dynamic_classes
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push((read, caller_insert_idx));
+    }
+
+    /// 取出全部动态 `class={expr}` 绑定列表；未设置时返回空 `Vec`。
+    #[doc(hidden)]
+    pub fn take_dynamic_classes(&mut self) -> Vec<(Read<String>, usize)> {
+        self.dynamic_classes.take().map_or_else(Vec::new, |b| *b)
     }
 }
 
@@ -853,6 +948,98 @@ impl ForDriver for ScopedForDriver {
         self.inner
             .mount_row(view)
             .map(|plan| plan.with_sheet(self.sheet, self.push, self.propagate_children))
+    }
+}
+
+/// 给 `For` 行 factory 产出的顶层节点附加动态 `class={expr}` 的驱动包装。
+struct DynamicClassForDriver {
+    inner: Rc<dyn ForDriver>,
+    read: Read<String>,
+}
+
+impl ForDriver for DynamicClassForDriver {
+    fn row_snapshot(&self, id: RowId) -> Option<Rc<dyn Any>> {
+        self.inner.row_snapshot(id)
+    }
+
+    fn row_live(&self, id: RowId) -> bool {
+        self.inner.row_live(id)
+    }
+
+    fn key_hash(&self, id: RowId) -> Option<u64> {
+        self.inner.key_hash(id)
+    }
+
+    fn key_eq(&self, a: RowId, b: RowId) -> bool {
+        self.inner.key_eq(a, b)
+    }
+
+    fn projection_rowset(&self, filter: FilterId) -> Result<RowSet, StoreError> {
+        self.inner.projection_rowset(filter)
+    }
+
+    fn store_reader(&self) -> StoreReader {
+        self.inner.store_reader()
+    }
+
+    fn commit_hook(&self) -> Rc<dyn StoreCommitHook> {
+        self.inner.commit_hook()
+    }
+
+    fn mount_row(&self, view: ErasedRowView) -> MountResult<MountPlan> {
+        self.inner.mount_row(view).map(|plan| MountPlan {
+            nodes: plan
+                .nodes
+                .into_iter()
+                .map(|n| n.with_dynamic_class(self.read.clone()))
+                .collect(),
+        })
+    }
+}
+
+/// 给 `For` 行 factory 产出的顶层节点附加通用 CSS 内联声明的驱动包装。
+struct CssStyleForDriver {
+    inner: Rc<dyn ForDriver>,
+    style: CssInlineStyle,
+}
+
+impl ForDriver for CssStyleForDriver {
+    fn row_snapshot(&self, id: RowId) -> Option<Rc<dyn Any>> {
+        self.inner.row_snapshot(id)
+    }
+
+    fn row_live(&self, id: RowId) -> bool {
+        self.inner.row_live(id)
+    }
+
+    fn key_hash(&self, id: RowId) -> Option<u64> {
+        self.inner.key_hash(id)
+    }
+
+    fn key_eq(&self, a: RowId, b: RowId) -> bool {
+        self.inner.key_eq(a, b)
+    }
+
+    fn projection_rowset(&self, filter: FilterId) -> Result<RowSet, StoreError> {
+        self.inner.projection_rowset(filter)
+    }
+
+    fn store_reader(&self) -> StoreReader {
+        self.inner.store_reader()
+    }
+
+    fn commit_hook(&self) -> Rc<dyn StoreCommitHook> {
+        self.inner.commit_hook()
+    }
+
+    fn mount_row(&self, view: ErasedRowView) -> MountResult<MountPlan> {
+        self.inner.mount_row(view).map(|plan| MountPlan {
+            nodes: plan
+                .nodes
+                .into_iter()
+                .map(|n| n.with_css_style_read(self.style.clone()))
+                .collect(),
+        })
     }
 }
 
@@ -1395,9 +1582,10 @@ fn element_at(
         intrinsic: Intrinsic::from_name(tag).ok(),
         element_refs,
         attrs,
+        part_inlines: None,
         css_styles: None,
         compose: None,
-        dynamic_class: None,
+        dynamic_classes: None,
         inline_style_error: None,
         children,
     })
@@ -1440,9 +1628,10 @@ fn intrinsic_element_at(
         intrinsic: Some(intrinsic),
         element_refs,
         attrs,
+        part_inlines: None,
         css_styles: None,
         compose: None,
-        dynamic_class: None,
+        dynamic_classes: None,
         inline_style_error: None,
         children,
     })

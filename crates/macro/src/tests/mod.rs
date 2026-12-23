@@ -736,3 +736,32 @@ fn open_data_conditions_lower_through_tailwind_4() {
     );
     assert!(tokens.contains("[data-nope]"), "{tokens}");
 }
+
+#[test]
+fn modal_literal_is_validated_at_compile_time_and_style_prop_blocks_smuggling() {
+    for valid in [
+        "true",
+        "full",
+        "trap-focus",
+        "Trap-Focus",
+        "pointer",
+        "false",
+        "none",
+    ] {
+        expand(quote! { <view role="dialog" modal=#valid /> })
+            .unwrap_or_else(|e| panic!("valid modal={valid:?} must expand: {e}"));
+    }
+    let bad_modal = expand(quote! { <view role="dialog" modal="bogus" /> })
+        .expect_err("unknown modal literal must be rejected at compile time");
+    assert!(
+        bad_modal.to_string().contains("invalid modal mode"),
+        "{bad_modal}"
+    );
+
+    let smuggled = expand(quote! { <view style:width="10px; background-color: red" /> })
+        .expect_err("semicolon declaration smuggling in style:<prop> must be rejected");
+    assert!(
+        smuggled.to_string().contains("invalid CSS value"),
+        "{smuggled}"
+    );
+}

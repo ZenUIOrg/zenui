@@ -365,13 +365,17 @@ impl SnapshotSemantics {
                         SnapshotModalMode::None
                     });
                 } else if let Some(text) = value.as_text() {
-                    let mode = match text.trim() {
-                        "true" | "full" => Some(SnapshotModalMode::Full),
-                        "trap-focus" => Some(SnapshotModalMode::TrapFocus),
-                        "pointer" => Some(SnapshotModalMode::Pointer),
-                        "false" | "none" => Some(SnapshotModalMode::None),
-                        _ => None,
-                    };
+                    let mode =
+                        zenui_style::vocabulary::ModalMode::parse_attr(text).map(|m| match m {
+                            zenui_style::vocabulary::ModalMode::Full => SnapshotModalMode::Full,
+                            zenui_style::vocabulary::ModalMode::TrapFocus => {
+                                SnapshotModalMode::TrapFocus
+                            }
+                            zenui_style::vocabulary::ModalMode::Pointer => {
+                                SnapshotModalMode::Pointer
+                            }
+                            zenui_style::vocabulary::ModalMode::None => SnapshotModalMode::None,
+                        });
                     if let Some(mode) = mode {
                         self.set_state_value(
                             SnapshotState::Modal,

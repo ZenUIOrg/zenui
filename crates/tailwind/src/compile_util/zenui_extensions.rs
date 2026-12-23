@@ -181,7 +181,7 @@ fn compile_zenui_static(name: &str) -> Option<Vec<AstNode>> {
         "shimmer" => Some(vec![
             AstNode::decl(
                 "background-image",
-                "linear-gradient(110deg, transparent 25%, color-mix(in srgb, currentColor 20%, transparent) 50%, transparent 75%)",
+                "linear-gradient(var(--shimmer-angle, 110deg), transparent calc(50% - var(--shimmer-spread, 25%)), var(--shimmer-color, color-mix(in srgb, currentColor 20%, transparent)) 50%, transparent calc(50% + var(--shimmer-spread, 25%)))",
             ),
             AstNode::decl("background-repeat", "no-repeat"),
             AstNode::decl("background-size", "200% 100%"),
@@ -225,19 +225,47 @@ fn compile_zenui_static(name: &str) -> Option<Vec<AstNode>> {
             ),
             AstNode::decl("mask-repeat", "no-repeat"),
         ]),
-        "scroll-fade-l" | "scroll-fade-s" => Some(vec![
+        "scroll-fade-l" => Some(vec![
             AstNode::decl(
                 "mask-image",
                 "linear-gradient(to right, transparent 0, #000 var(--scroll-fade-s-size, var(--scroll-fade-size, 40px)), #000 100%)",
             ),
             AstNode::decl("mask-repeat", "no-repeat"),
         ]),
-        "scroll-fade-r" | "scroll-fade-e" => Some(vec![
+        "scroll-fade-r" => Some(vec![
             AstNode::decl(
                 "mask-image",
                 "linear-gradient(to right, #000 0, #000 calc(100% - var(--scroll-fade-e-size, var(--scroll-fade-size, 40px))), transparent 100%)",
             ),
             AstNode::decl("mask-repeat", "no-repeat"),
+        ]),
+        "scroll-fade-s" => Some(vec![
+            AstNode::decl(
+                "mask-image",
+                "linear-gradient(to right, transparent 0, #000 var(--scroll-fade-s-size, var(--scroll-fade-size, 40px)), #000 100%)",
+            ),
+            AstNode::decl("mask-repeat", "no-repeat"),
+            AstNode::Rule {
+                selector: "&:dir(rtl)".to_owned(),
+                nodes: vec![AstNode::decl(
+                    "mask-image",
+                    "linear-gradient(to left, transparent 0, #000 var(--scroll-fade-s-size, var(--scroll-fade-size, 40px)), #000 100%)",
+                )],
+            },
+        ]),
+        "scroll-fade-e" => Some(vec![
+            AstNode::decl(
+                "mask-image",
+                "linear-gradient(to right, #000 0, #000 calc(100% - var(--scroll-fade-e-size, var(--scroll-fade-size, 40px))), transparent 100%)",
+            ),
+            AstNode::decl("mask-repeat", "no-repeat"),
+            AstNode::Rule {
+                selector: "&:dir(rtl)".to_owned(),
+                nodes: vec![AstNode::decl(
+                    "mask-image",
+                    "linear-gradient(to left, #000 0, #000 calc(100% - var(--scroll-fade-e-size, var(--scroll-fade-size, 40px))), transparent 100%)",
+                )],
+            },
         ]),
         "scroll-fade-none" => Some(vec![AstNode::decl("mask-image", "none")]),
         _ => None,

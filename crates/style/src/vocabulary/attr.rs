@@ -412,3 +412,52 @@ pub fn access_key_character(value: &str) -> Option<char> {
 pub fn access_key_matches(declared: char, pressed: char) -> bool {
     declared.eq_ignore_ascii_case(&pressed)
 }
+
+/// 模态覆盖层的隔离模式（`modal` 属性的唯一规范解析模型）。
+///
+/// 宏展开、呈现快照与运行时焦点/命中作用域共享 [`ModalMode::parse_attr`]，
+/// 确保跨层对 `"true"`、`"full"`、`"trap-focus"`、`"pointer"`、`"false"`、`"none"`
+/// 的大小写与别名解析完全一致。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModalMode {
+    /// 非模态：不隔离背景焦点或指针。
+    None,
+    /// 完整模态：限制焦点遍历并屏蔽背景指针与无障碍树交互。
+    Full,
+    /// 仅限制键盘焦点循环，不阻止背景指针点击。
+    TrapFocus,
+    /// 仅屏蔽背景指针/滚轮交互（outside-click dismissal），不限制键盘焦点环绕。
+    Pointer,
+}
+
+impl ModalMode {
+    /// 解析 `modal="..."` 属性文本（忽略前后空白，ASCII 大小写不敏感）。
+    ///
+    /// 接受 `"true"` / `"full"`（[`Self::Full`]）、`"trap-focus"`（[`Self::TrapFocus`]）、
+    /// `"pointer"`（[`Self::Pointer`]）、`"false"` / `"none"`（[`Self::None`]）；
+    /// 其他值返回 `None`。
+    pub fn parse_attr(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("full") {
+            Some(Self::Full)
+        } else if trimmed.eq_ignore_ascii_case("trap-focus") {
+            Some(Self::TrapFocus)
+        } else if trimmed.eq_ignore_ascii_case("pointer") {
+            Some(Self::Pointer)
+        } else if trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("none") {
+            Some(Self::None)
+        } else {
+            None
+        }
+    }
+
+    /// 对应的规范属性名。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Full => "full",
+            Self::TrapFocus => "trap-focus",
+            Self::Pointer => "pointer",
+        }
+    }
+}

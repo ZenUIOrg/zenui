@@ -395,6 +395,25 @@ impl InlineDecl {
             .collect())
     }
 
+    /// 解析单属性 `style:<prop>` / `style:--<var>` 的值并按能力矩阵校验。
+    ///
+    /// 拒绝顶层 `;` 与多声明偷渡，确保单个属性通道只能产生该属性自身的声明（含合法速记展开）。
+    /// 空/纯空白值返回空列表。
+    ///
+    /// # Errors
+    ///
+    /// 属性名非法、值含顶层 `;` 或未闭合分组、属性/值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
+    pub fn parse_single_property(
+        property: &str,
+        value: &str,
+        matrix: CapabilityMatrix,
+    ) -> Result<Vec<Self>, SheetParseError> {
+        Ok(sheet::parse_single_property_decls(property, value, matrix)?
+            .into_iter()
+            .map(Self::from_decl)
+            .collect())
+    }
+
     /// 供 `view!` 宏静态 `style="…"` 字面量使用的零 panic 懒缓存解析入口：首次成功时驻留于
     /// 调用点静态 [`OnceLock`]，后续挂载零锁借用，错误不污染缓存。
     ///
@@ -503,9 +522,21 @@ impl ComposeInput {
         self
     }
 
+    /// 追加一张 `base` 原点样式表。
+    pub fn push_base(&mut self, sheet: SheetRef) {
+        self.base
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(sheet);
+    }
+
     /// 追加一张部件配方；`PartContext` 合并时把部件配方放进 components 原点。
     pub fn push_recipe(&mut self, sheet: SheetRef) {
         self.recipe.push(sheet);
+    }
+
+    /// 在已有部件配方之前按顺序前置一批配方（保留 `base`/`scope`/`caller`/`inline`）。
+    pub fn prepend_recipes(&mut self, sheets: impl IntoIterator<Item = SheetRef>) {
+        self.recipe.splice(0..0, sheets);
     }
 
     /// 追加一张作用域表；作用域传播用它给已建好的元素补上外层作用域。
@@ -516,6 +547,11 @@ impl ComposeInput {
     /// 追加一张调用方 class 表。
     pub fn push_caller(&mut self, sheet: SheetRef) {
         self.caller.push(sheet);
+    }
+
+    /// 在已有调用方 class 表之前按顺序前置一批表（保留其余层）。
+    pub fn prepend_callers(&mut self, sheets: impl IntoIterator<Item = SheetRef>) {
+        self.caller.splice(0..0, sheets);
     }
 
     /// 在指定位置插入一张调用方 class 表（越界时钳位至末尾），用于保持组件根动态 class
@@ -533,6 +569,16 @@ impl ComposeInput {
     /// 追加一条静态 inline 声明。
     pub fn push_inline(&mut self, declaration: InlineDecl) {
         self.inline.push(declaration);
+    }
+
+    /// 在已有静态 inline 声明之前按顺序前置一批声明（保留其余层）。
+    pub fn prepend_inline(&mut self, declarations: impl IntoIterator<Item = InlineDecl>) {
+        self.inline.splice(0..0, declarations);
+    }
+
+    /// 取出并清空静态 inline 声明列表，用于动态前置内联样式需要与元素静态内联声明保持顺序的场景。
+    pub fn take_inline(&mut self) -> Vec<InlineDecl> {
+        std::mem::take(&mut self.inline)
     }
 
     /// base 原点样式表，按追加顺序。

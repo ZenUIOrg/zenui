@@ -565,6 +565,9 @@ impl ElementTree {
             return false;
         }
         let _ = self.index.take();
+        if env.capability.profile() != super::capability::CapabilityProfile::Current {
+            self.instance_id = next_tree_instance_id();
+        }
         if let Some(mut rel) = self.relation_facts.take() {
             let tree_index = self.index.get_or_init(|| TreeIndex::build(&self.nodes));
             rel.update_node(
