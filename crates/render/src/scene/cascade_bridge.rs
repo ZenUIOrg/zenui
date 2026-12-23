@@ -115,6 +115,7 @@ pub(super) fn apply_cascade_overlay(
         Some(preflight_base_sheet()),
         Some(intrinsic_components_sheet()),
     )
+    .with_ancestor_components(cascade.ancestor_components(element.key()))
     .with_ancestor_utilities(cascade.ancestor_utilities(element.key()));
     if let Some(parent) = parent_computed {
         input = input.with_parent_style(parent);

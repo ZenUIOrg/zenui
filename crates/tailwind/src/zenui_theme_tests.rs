@@ -141,7 +141,7 @@ fn lower_candidates_with_defaults_resolves_palette_spacing_and_animation_standal
     assert!(style.paint.background_color.0[0] > 200);
     assert_eq!(
         style.paint.border_radius.top_left,
-        LengthPercentage::Px(FixedPx::from_px_i32(8))
+        LengthPercentage::Px(FixedPx::from_px_i32(10))
     );
     assert_eq!(style.text.font_size, FixedPx::from_px_i32(14));
     let fx = style.effects.as_ref().expect("effects");
@@ -873,5 +873,81 @@ fn lowered_keyframes_ast_blocks_smuggling_enforces_parity_and_budget() {
             }],
         },
         PropertyId::Standard(StandardProperty::Opacity),
+    );
+}
+
+#[test]
+fn zenui_tw_animate_and_shadcn_extensions_lower_under_current() {
+    let mut ds = DesignSystem::zenui();
+    let tokens = [
+        "animate-in",
+        "animate-out",
+        "fade-in",
+        "fade-in-0",
+        "fade-out-0",
+        "zoom-in-95",
+        "zoom-out-95",
+        "slide-in-from-top-2",
+        "slide-in-from-bottom-2",
+        "slide-in-from-left-2",
+        "slide-in-from-right-2",
+        "slide-in-from-start-2",
+        "slide-in-from-end-2",
+        "slide-out-to-top-2",
+        "slide-out-to-right-52",
+        "fill-mode-forwards",
+        "animate-accordion-down",
+        "animate-accordion-up",
+        "animate-caret-blink",
+        "no-scrollbar",
+        "shimmer",
+        "shimmer-none",
+        "scroll-fade-y",
+        "scroll-fade-x",
+        "scroll-fade-b",
+        "cursor-e-resize",
+        "cursor-w-resize",
+        "cursor-ew-resize",
+        "cursor-auto",
+        "min-h-lh",
+        "min-h-[1lh]",
+        "min-w-[14ch]",
+    ];
+    let lowered = ds
+        .lower_candidates_with_defaults(&tokens, CapabilityMatrix::CURRENT)
+        .expect("all shadcn / tw-animate-css / cursor / lh / ch tokens must pass CURRENT");
+    assert!(
+        lowered.unknown.is_empty(),
+        "expected zero unknown tokens, got {:?}",
+        lowered.unknown
+    );
+    let kf_names: Vec<&str> = lowered
+        .sheet
+        .keyframes()
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    for expected in [
+        "enter",
+        "exit",
+        "accordion-down",
+        "accordion-up",
+        "caret-blink",
+        "tw-shimmer",
+    ] {
+        assert!(
+            kf_names.contains(&expected),
+            "expected builtin keyframe `{expected}`, got {kf_names:?}"
+        );
+    }
+
+    // Pure upstream DesignSystem::new() must NOT expose ZenUI extensions.
+    let mut pure = DesignSystem::new();
+    let pure_lowered = pure
+        .lower_candidates_with_defaults(&["animate-in", "no-scrollbar"], CapabilityMatrix::CURRENT)
+        .expect("pure lower");
+    assert_eq!(
+        pure_lowered.unknown,
+        vec!["animate-in".to_owned(), "no-scrollbar".to_owned()]
     );
 }

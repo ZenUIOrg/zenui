@@ -408,7 +408,7 @@ fn current_color_transitions_partial_borders_pseudo_inherit_and_detached_nth_chi
     ));
     assert_eq!(cc300.caret_color, DynamicColorOverride::CurrentColor);
     assert_eq!(cc300.accent_color, DynamicColorOverride::CurrentColor);
-    assert_eq!(cc300.fill, IconPaint::InheritText);
+    assert_eq!(cc300.fill, IconPaint::CurrentColor);
     assert!(matches!(cc300.stroke, IconPaint::Expr(_)));
 
     // 触发 active 动画并在 50ms（25%，离散属性保持 `from`）与 100ms（50%）及 250ms（终态）核对真实插值与覆写。

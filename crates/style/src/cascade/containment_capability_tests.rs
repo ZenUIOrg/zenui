@@ -544,22 +544,20 @@ fn all_shorthand_current_expansion_preserves_direction_and_custom_props_with_zer
         "got {err_disp:?}"
     );
 
+    // `cursor: auto` 已进入 `CURRENT`，`all: initial; display: block;` 重置 cursor 为 `auto` 合法放行。
     let initial_no_cursor = CompiledSheet::parse_css(
         ".box { all: initial; display: block; }",
         CapabilityMatrix::CURRENT,
     )
     .unwrap();
-    let err_cur = resolve_current(
+    let tr_cur = resolve_current(
         None,
         &[&initial_no_cursor],
         &parent_inherited,
         Some(&parent_tr.style),
     )
-    .expect_err("all: initial without cursor override must fail closed");
-    assert!(
-        matches!(err_cur, ResolveError::Capability(CapabilityError { ref target, .. }) if target == "cursor: initial"),
-        "got {err_cur:?}"
-    );
+    .expect("all: initial with display override resets cursor to supported `auto`");
+    assert_eq!(tr_cur.style.props.cursor, CursorVal::Auto);
 
     // 6. `all: unset; display: flex;` 继承父级 `cursor: pointer` 与 `color`，重置非继承属性。
     let unset_ok = CompiledSheet::parse_css(
@@ -583,13 +581,10 @@ fn all_shorthand_current_expansion_preserves_direction_and_custom_props_with_zer
     );
     assert_eq!(tr_unset.style.props.contain, ContainFlags::NONE);
 
-    // 无合法父级 cursor 时 `all: unset; display: flex;` 同样闭默认报错。
-    let err_unset_root = resolve_current(None, &[&unset_ok], &Inherited::default(), None)
-        .expect_err("all: unset at root without cursor override must fail closed");
-    assert!(
-        matches!(err_unset_root, ResolveError::Capability(CapabilityError { ref target, .. }) if target == "cursor: unset"),
-        "got {err_unset_root:?}"
-    );
+    // 根元素无父级 cursor 时 `all: unset; display: flex;` 落到 `cursor: auto`（现已受支持）。
+    let tr_unset_root = resolve_current(None, &[&unset_ok], &Inherited::default(), None)
+        .expect("all: unset at root resolves cursor to supported `auto`");
+    assert_eq!(tr_unset_root.style.props.cursor, CursorVal::Auto);
 
     // 7. `all: inherit` 继承父级全部受支持属性（含非继承 `padding`/`contain`/`will-change`），保留自身 `direction`。
     let inherit_ok = CompiledSheet::parse_css(

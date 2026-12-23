@@ -575,7 +575,8 @@ impl OriginLayerTable {
         mut dep_recorder: Option<&mut MatchDepRecorder>,
     ) {
         for (sheet_idx, sheet) in sheets.iter().enumerate() {
-            let descendant_only = sheet_idx < ancestor_sheet_count;
+            let descendant_only = sheet_idx >= default_sheet_count
+                && sheet_idx < default_sheet_count + ancestor_sheet_count;
             for rule in &sheet.data.rules {
                 if descendant_only && !rule.targets_descendants {
                     continue;

@@ -66,6 +66,10 @@ pub(super) struct RetainedCascadeTree {
     reverse_deps: HashMap<CascadeNodeId, BTreeSet<CascadeNodeId>>,
     /// 曾触发匹配步数预算上限的主体节点（保守随任意变更失效）。
     budget_fallback_nodes: BTreeSet<CascadeNodeId>,
+    /// 每节点自身 `StyleSet::components` 中含后代/子元素规则的表（常规节点为空，零堆分配）。
+    node_own_desc_comps: Vec<Vec<SheetRef>>,
+    /// 每节点从严格祖先继承的后代/子元素组件表（常规节点为空，零堆分配）。
+    node_ancestor_comps: Vec<Vec<SheetRef>>,
     /// 每节点自身 `StyleSet::utilities` 中含后代/子元素规则的表（常规节点为空，零堆分配）。
     node_own_desc_utils: Vec<Vec<SheetRef>>,
     /// 每节点从严格祖先继承的后代/子元素工具类表（常规节点为空，零堆分配）。
@@ -101,6 +105,8 @@ impl RetainedCascadeTree {
             node_consulted: Vec::new(),
             reverse_deps: HashMap::new(),
             budget_fallback_nodes: BTreeSet::new(),
+            node_own_desc_comps: Vec::new(),
+            node_ancestor_comps: Vec::new(),
             node_own_desc_utils: Vec::new(),
             node_ancestor_utils: Vec::new(),
             node_own_pseudo_mask: Vec::new(),
@@ -162,12 +168,22 @@ impl RetainedCascadeTree {
             apply_windowed_row_bands(&mut tree, snapshot, &id_to_node, &root_nodes);
         }
         let len = tree.len();
+        let mut node_own_desc_comps: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
+        let mut node_ancestor_comps: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
         let mut node_own_desc_utils: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
         let mut node_ancestor_utils: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
         let mut node_own_pseudo_mask: Vec<PseudoElementMask> = Vec::with_capacity(len);
         let mut node_pseudo_mask: Vec<PseudoElementMask> = Vec::with_capacity(len);
         for (i, element) in elements_by_node.iter().enumerate() {
             let nid = key_to_node[&node_to_key[i]];
+            let own_comps = element.style_set().descendant_component_sheets();
+            let ancestor_comps = match tree.parent(nid) {
+                Some(parent_id) => merge_sheet_refs(
+                    &node_ancestor_comps[parent_id.index()],
+                    &node_own_desc_comps[parent_id.index()],
+                ),
+                None => Vec::new(),
+            };
             let own = element.style_set().descendant_utility_sheets();
             let ancestor_utils = match tree.parent(nid) {
                 Some(parent_id) => merge_sheet_refs(
@@ -177,7 +193,12 @@ impl RetainedCascadeTree {
                 None => Vec::new(),
             };
             let own_mask = element.style_set().pseudo_element_mask();
-            let effective_mask = combine_pseudo_mask(own_mask, &ancestor_utils);
+            let effective_mask = combine_pseudo_mask(
+                combine_pseudo_mask(own_mask, &ancestor_comps),
+                &ancestor_utils,
+            );
+            node_own_desc_comps.push(own_comps);
+            node_ancestor_comps.push(ancestor_comps);
             node_own_desc_utils.push(own);
             node_ancestor_utils.push(ancestor_utils);
             node_own_pseudo_mask.push(own_mask);
@@ -191,6 +212,7 @@ impl RetainedCascadeTree {
             let deps = element
                 .style_set()
                 .try_effective_deps_for_tree_node_with_ancestors(
+                    &node_ancestor_comps[i],
                     &node_ancestor_utils[i],
                     &tree,
                     nid,
@@ -218,6 +240,8 @@ impl RetainedCascadeTree {
             node_consulted: vec![Vec::new(); len],
             reverse_deps: HashMap::new(),
             budget_fallback_nodes: BTreeSet::new(),
+            node_own_desc_comps,
+            node_ancestor_comps,
             node_own_desc_utils,
             node_ancestor_utils,
             node_own_pseudo_mask,
@@ -236,6 +260,14 @@ impl RetainedCascadeTree {
     /// 本树是否启用了新级联引擎。
     pub(super) const fn is_active(&self) -> bool {
         self.any_cascade
+    }
+
+    /// 返回指定元素从严格祖先继承的后代/子元素组件表（如父级配方中的 `[&_icon]:*`、`*:*`）。
+    pub(super) fn ancestor_components(&self, key: PresentationKey) -> &[SheetRef] {
+        self.key_to_node
+            .get(&key)
+            .and_then(|nid| self.node_ancestor_comps.get(nid.index()))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// 返回指定元素从严格祖先继承的后代/子元素工具类表（如 `space-x-*`、`*:*`、`**:*`）。
@@ -257,6 +289,30 @@ impl RetainedCascadeTree {
     pub(super) fn mark_detached_subtree(&mut self, root_pos: Option<LogicalSiblingPosition>) {
         if self.any_cascade {
             Arc::make_mut(&mut self.tree).set_detached_subtree_with_root_position(root_pos);
+        }
+    }
+
+    /// 将退出幽灵卸载前捕获的祖先组件表前置注入到独立幽灵子树的所有节点。
+    pub(super) fn prepend_ancestor_components(&mut self, sheets: &[SheetRef]) {
+        if sheets.is_empty() {
+            return;
+        }
+        let mut extra_pseudo = PseudoElementMask::NONE;
+        for sr in sheets {
+            if let Ok(Some(c)) = sr.sheet().try_compiled_ref() {
+                extra_pseudo = extra_pseudo.union(c.descendant_pseudo_element_mask());
+            }
+        }
+        for comps in &mut self.node_ancestor_comps {
+            let mut merged = Vec::with_capacity(sheets.len() + comps.len());
+            merged.extend_from_slice(sheets);
+            merged.extend_from_slice(comps);
+            *comps = merged;
+        }
+        if !extra_pseudo.is_empty() {
+            for mask in &mut self.node_pseudo_mask {
+                *mask = mask.union(extra_pseudo);
+            }
         }
     }
 
@@ -330,6 +386,7 @@ impl RetainedCascadeTree {
         element: &SnapshotElement,
         env: &Environment,
     ) -> BTreeMap<String, KeyframesDef> {
+        let ancestor_comps = self.ancestor_components(element.key());
         let ancestor_utils = self.ancestor_utilities(element.key());
         element.style_set().with_parts(|parts| {
             let mut base = vec![super::defaults::preflight_base_sheet()];
@@ -339,6 +396,11 @@ impl RetainedCascadeTree {
                 }
             }
             let mut components = vec![super::defaults::intrinsic_components_sheet()];
+            for sr in ancestor_comps {
+                if let Ok(Some(s)) = sr.sheet().try_compiled_ref() {
+                    components.push(s);
+                }
+            }
             for sr in parts.components() {
                 if let Ok(Some(s)) = sr.sheet().try_compiled_ref() {
                     components.push(s);
@@ -431,6 +493,7 @@ impl RetainedCascadeTree {
                 Some(super::defaults::preflight_base_sheet()),
                 Some(super::defaults::intrinsic_components_sheet()),
             )
+            .with_ancestor_components(self.ancestor_components(key))
             .with_ancestor_utilities(self.ancestor_utilities(key));
             if let Some(parent) = parent_computed {
                 input = input.with_parent_style(parent);
@@ -804,24 +867,44 @@ impl RetainedCascadeTree {
         }
         let new_own_mask = element.style_set().pseudo_element_mask();
         self.node_own_pseudo_mask[node_id.index()] = new_own_mask;
-        self.node_pseudo_mask[node_id.index()] =
-            combine_pseudo_mask(new_own_mask, &self.node_ancestor_utils[node_id.index()]);
+        self.node_pseudo_mask[node_id.index()] = combine_pseudo_mask(
+            combine_pseudo_mask(new_own_mask, &self.node_ancestor_comps[node_id.index()]),
+            &self.node_ancestor_utils[node_id.index()],
+        );
+        let new_own_desc_comps = element.style_set().descendant_component_sheets();
+        let desc_comps_changed = self.node_own_desc_comps[node_id.index()] != new_own_desc_comps;
+        if desc_comps_changed {
+            self.node_own_desc_comps[node_id.index()] = new_own_desc_comps;
+        }
         let new_own_desc = element.style_set().descendant_utility_sheets();
         let desc_utils_changed = self.node_own_desc_utils[node_id.index()] != new_own_desc;
         if desc_utils_changed {
             self.node_own_desc_utils[node_id.index()] = new_own_desc;
+        }
+        if desc_comps_changed || desc_utils_changed {
             let mut stack: Vec<CascadeNodeId> = self.tree.children(node_id).to_vec();
             while let Some(child_id) = stack.pop() {
                 let parent_id = self
                     .tree
                     .parent(child_id)
                     .expect("descendant always has a parent");
-                self.node_ancestor_utils[child_id.index()] = merge_sheet_refs(
-                    &self.node_ancestor_utils[parent_id.index()],
-                    &self.node_own_desc_utils[parent_id.index()],
-                );
+                if desc_comps_changed {
+                    self.node_ancestor_comps[child_id.index()] = merge_sheet_refs(
+                        &self.node_ancestor_comps[parent_id.index()],
+                        &self.node_own_desc_comps[parent_id.index()],
+                    );
+                }
+                if desc_utils_changed {
+                    self.node_ancestor_utils[child_id.index()] = merge_sheet_refs(
+                        &self.node_ancestor_utils[parent_id.index()],
+                        &self.node_own_desc_utils[parent_id.index()],
+                    );
+                }
                 self.node_pseudo_mask[child_id.index()] = combine_pseudo_mask(
-                    self.node_own_pseudo_mask[child_id.index()],
+                    combine_pseudo_mask(
+                        self.node_own_pseudo_mask[child_id.index()],
+                        &self.node_ancestor_comps[child_id.index()],
+                    ),
                     &self.node_ancestor_utils[child_id.index()],
                 );
                 dirty.insert(child_id);
@@ -831,6 +914,7 @@ impl RetainedCascadeTree {
         let new_deps = element
             .style_set()
             .try_effective_deps_for_tree_node_with_ancestors(
+                &self.node_ancestor_comps[node_id.index()],
                 &self.node_ancestor_utils[node_id.index()],
                 &self.tree,
                 node_id,
@@ -843,7 +927,7 @@ impl RetainedCascadeTree {
             Some(old) => *old != new_deps,
             None => !new_deps.all_relation_compounds().is_empty(),
         };
-        deps_changed || desc_utils_changed
+        deps_changed || desc_comps_changed || desc_utils_changed
     }
 
     /// 当非拓扑增量变更修改了某个节点的动态 `class` 关系订阅时，原位重建树级关系位集索引。
@@ -862,6 +946,7 @@ impl RetainedCascadeTree {
                 let deps = element
                     .style_set()
                     .try_effective_deps_for_tree_node_with_ancestors(
+                        &self.node_ancestor_comps[nid.index()],
                         &self.node_ancestor_utils[nid.index()],
                         &self.tree,
                         nid,

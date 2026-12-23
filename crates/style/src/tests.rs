@@ -623,15 +623,15 @@ fn migrated_utilities_resolve_to_the_previous_defaults() {
     );
     assert_eq!(
         resolved("bg-accent"),
-        vec![(Property::Background, color([0, 0, 0, 255]))]
+        vec![(Property::Background, color([23, 23, 23, 255]))]
     );
     assert_eq!(
         resolved("bg-accent-hover"),
-        vec![(Property::Background, color([51, 51, 51, 255]))]
+        vec![(Property::Background, color([69, 69, 69, 255]))]
     );
     assert_eq!(
         resolved("bg-accent-pressed"),
-        vec![(Property::Background, color([77, 77, 77, 255]))]
+        vec![(Property::Background, color([93, 93, 93, 255]))]
     );
     assert_eq!(
         resolved("bg-danger"),
@@ -643,7 +643,7 @@ fn migrated_utilities_resolve_to_the_previous_defaults() {
     );
     assert_eq!(
         resolved("text-default"),
-        vec![(Property::TextColor, color([0, 0, 0, 255]))]
+        vec![(Property::TextColor, color([10, 10, 10, 255]))]
     );
     assert_eq!(
         resolved("text-muted"),
@@ -663,7 +663,7 @@ fn migrated_utilities_resolve_to_the_previous_defaults() {
     );
     assert_eq!(
         resolved("border-accent"),
-        vec![(Property::BorderColor, color([0, 0, 0, 255]))]
+        vec![(Property::BorderColor, color([23, 23, 23, 255]))]
     );
     assert_eq!(
         resolved("p-2"),
@@ -1300,7 +1300,7 @@ fn cursor_utilities_map_to_the_closed_vocabulary_and_are_base_only() {
         state[0].message(),
         "state variants may only set paint properties"
     );
-    let unknown = parse_class_literal("cursor-wait").expect_err("unknown cursor");
+    let unknown = parse_class_literal("cursor-bogus").expect_err("unknown cursor");
     assert_eq!(unknown[0].message(), "unknown class token");
 }
 

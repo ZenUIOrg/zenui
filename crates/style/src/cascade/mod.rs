@@ -956,26 +956,27 @@ impl StyleSet {
         })
     }
 
-    /// 按树内节点及其惰性排序 class 索引计算样式集（含祖先传播的后代工具类表）的有效 [`RelationDeps`]。
+    /// 按树内节点及其惰性排序 class 索引计算样式集（含祖先传播的后代组件/工具类表）的有效 [`RelationDeps`]。
     ///
     /// # Errors
     ///
     /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
     pub fn try_effective_deps_for_tree_node_with_ancestors(
         self,
+        ancestor_components: &[SheetRef],
         ancestor_utilities: &[SheetRef],
         tree: &ElementTree,
         node_id: NodeId,
     ) -> Result<RelationDeps, SheetParseError> {
         let mut deps = self.try_effective_deps_for_tree_node(tree, node_id)?;
-        if ancestor_utilities.is_empty() {
+        if ancestor_components.is_empty() && ancestor_utilities.is_empty() {
             return Ok(deps);
         }
         let Some(node) = tree.node(node_id) else {
             return Ok(deps);
         };
         let class_idx = tree.tree_index().class_index(node_id);
-        for sheet in ancestor_utilities {
+        for sheet in ancestor_components.iter().chain(ancestor_utilities.iter()) {
             if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
                 deps.union_with(
                     &compiled.effective_deps_for_node_with_index(node, class_idx, true),
@@ -983,6 +984,29 @@ impl StyleSet {
             }
         }
         Ok(deps)
+    }
+
+    /// 收集本样式集 `components` 原点中包含后代/子元素规则（如 `[&_icon]:*`、`*:*`、`**:*`）的表引用；
+    /// 常规节点返回空 `Vec`（零堆分配）。
+    pub fn descendant_component_sheets(self) -> Vec<SheetRef> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        self.with_parts(|parts| {
+            let mut out = Vec::new();
+            for &sheet in parts.components() {
+                if sheet
+                    .sheet()
+                    .try_compiled_ref()
+                    .ok()
+                    .flatten()
+                    .is_some_and(CompiledSheet::targets_descendants)
+                {
+                    out.push(sheet);
+                }
+            }
+            out
+        })
     }
 
     /// 收集本样式集 `utilities` 原点中包含后代/子元素规则（如 `space-x-*`、`*:*`、`**:*`）的表引用；
@@ -1118,6 +1142,7 @@ pub struct ResolveInput<'a> {
     parent_style: Option<&'a ComputedStyle>,
     default_base: Option<&'a CompiledSheet>,
     default_components: Option<&'a CompiledSheet>,
+    ancestor_components: &'a [SheetRef],
     ancestor_utilities: &'a [SheetRef],
     environment: &'a Environment,
     theme: ThemeGeneration,
@@ -1139,6 +1164,7 @@ impl<'a> ResolveInput<'a> {
             parent_style: None,
             default_base: None,
             default_components: None,
+            ancestor_components: &[],
             ancestor_utilities: &[],
             environment,
             theme,
@@ -1163,6 +1189,14 @@ impl<'a> ResolveInput<'a> {
     ) -> Self {
         self.default_base = base;
         self.default_components = components;
+        self
+    }
+
+    /// 附带从祖先传播而来的后代/子元素组件表（如父级 `recipe!` 或 `PartContext::sheet` 中的 `[&_icon]:*`、`*:*`），
+    /// 前置到本元素 `Origin::Components`（默认基底之后、本元素组件表之前），使子元素自身组件规则与工具类在同权重时胜出。
+    #[must_use]
+    pub const fn with_ancestor_components(mut self, components: &'a [SheetRef]) -> Self {
+        self.ancestor_components = components;
         self
     }
 
@@ -1283,11 +1317,22 @@ impl Resolve {
                 }
             }
             let default_comp_count = usize::from(input.default_components.is_some());
-            let mut comp_refs: Vec<&CompiledSheet> =
-                Vec::with_capacity(default_comp_count + parts.components().len());
+            let mut comp_refs: Vec<&CompiledSheet> = Vec::with_capacity(
+                default_comp_count + input.ancestor_components.len() + parts.components().len(),
+            );
             if let Some(sheet) = input.default_components {
                 comp_refs.push(sheet);
             }
+            for s in input.ancestor_components {
+                if let Some(compiled) = s
+                    .sheet()
+                    .try_compiled_ref()
+                    .map_err(ResolveError::SheetCompile)?
+                {
+                    comp_refs.push(compiled);
+                }
+            }
+            let ancestor_comp_count = comp_refs.len() - default_comp_count;
             for s in parts.components() {
                 if let Some(compiled) = s
                     .sheet()
@@ -1337,7 +1382,7 @@ impl Resolve {
             resolve::resolve_layers_with_coexistence_and_defaults_inner(
                 &layers,
                 (default_base_count, default_comp_count),
-                ancestor_utility_count,
+                (ancestor_comp_count, ancestor_utility_count),
                 legacy_coexistence,
                 input.facts,
                 input.inherited,

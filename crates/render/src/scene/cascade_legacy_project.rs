@@ -162,9 +162,16 @@ fn cursor_from_zenui(v: Option<Cursor>) -> CursorVal {
         Some(Cursor::Pointer) => CursorVal::Pointer,
         Some(Cursor::Grab) => CursorVal::Grab,
         Some(Cursor::Grabbing) => CursorVal::Grabbing,
-        // 与 S01 能力矩阵及 `legacy_inline.rs` 一致：`cursor-col-resize`/`cursor-row-resize` 对应 `ColResize`/`RowResize`。
         Some(Cursor::ResizeHorizontal) => CursorVal::ColResize,
         Some(Cursor::ResizeVertical) => CursorVal::RowResize,
+        Some(Cursor::ResizeNesw) => CursorVal::NeswResize,
+        Some(Cursor::ResizeNwse) => CursorVal::NwseResize,
+        Some(Cursor::Move) => CursorVal::Move,
+        Some(Cursor::Crosshair) => CursorVal::Crosshair,
+        Some(Cursor::Wait) => CursorVal::Wait,
+        Some(Cursor::Progress) => CursorVal::Progress,
+        Some(Cursor::Help) => CursorVal::Help,
+        Some(Cursor::None) => CursorVal::None,
         Some(Cursor::NotAllowed) => CursorVal::NotAllowed,
     }
 }

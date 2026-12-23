@@ -569,12 +569,28 @@ pub(super) fn cursor_to_zenui(v: CursorVal) -> Option<Cursor> {
     match v {
         CursorVal::Auto => None,
         CursorVal::Default => Some(Cursor::Default),
-        CursorVal::Text | CursorVal::VerticalText => Some(Cursor::Text),
+        CursorVal::None => Some(Cursor::None),
+        CursorVal::Help => Some(Cursor::Help),
         CursorVal::Pointer => Some(Cursor::Pointer),
+        CursorVal::Progress => Some(Cursor::Progress),
+        CursorVal::Wait => Some(Cursor::Wait),
+        CursorVal::Crosshair => Some(Cursor::Crosshair),
+        CursorVal::Text | CursorVal::VerticalText => Some(Cursor::Text),
+        CursorVal::Move | CursorVal::AllScroll => Some(Cursor::Move),
         CursorVal::Grab => Some(Cursor::Grab),
         CursorVal::Grabbing => Some(Cursor::Grabbing),
-        CursorVal::EwResize | CursorVal::ColResize => Some(Cursor::ResizeHorizontal),
-        CursorVal::NsResize | CursorVal::RowResize => Some(Cursor::ResizeVertical),
+        CursorVal::EwResize | CursorVal::ColResize | CursorVal::EResize | CursorVal::WResize => {
+            Some(Cursor::ResizeHorizontal)
+        }
+        CursorVal::NsResize | CursorVal::RowResize | CursorVal::NResize | CursorVal::SResize => {
+            Some(Cursor::ResizeVertical)
+        }
+        CursorVal::NeswResize | CursorVal::NeResize | CursorVal::SwResize => {
+            Some(Cursor::ResizeNesw)
+        }
+        CursorVal::NwseResize | CursorVal::NwResize | CursorVal::SeResize => {
+            Some(Cursor::ResizeNwse)
+        }
         CursorVal::NotAllowed | CursorVal::NoDrop => Some(Cursor::NotAllowed),
         _ => Some(Cursor::Default),
     }

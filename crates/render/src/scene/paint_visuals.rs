@@ -47,12 +47,14 @@ impl CurrentColorExpr {
     }
 }
 
-/// 矢量图标 `fill` / `stroke` 的绘制覆写（区分未声明/直接 `currentColor`、显式 `none`、字面色与复合 `currentColor`）。
+/// 矢量图标 `fill` / `stroke` 的绘制覆写（区分未声明、显式 `currentColor`、显式 `none`、字面色与复合 `currentColor`）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum IconPaint {
-    /// 未声明或直接 `currentColor`：沿用文本前景色 / 调色板默认。
+    /// 未显式声明：描边图标默认只描边不填充，填充图标默认只填充不描边。
     #[default]
-    InheritText,
+    Unset,
+    /// 显式声明 `currentColor`：绘制时跟随当前文本前景色。
+    CurrentColor,
     /// 显式声明 `fill: none` 或 `stroke: none`：抑制对应路径填充或描边。
     None,
     /// 显式字面颜色（含祖先继承色）。
@@ -68,7 +70,7 @@ impl IconPaint {
         resolve_color: impl Fn(Color) -> [u8; 4],
     ) -> Option<[u8; 4]> {
         match self {
-            Self::InheritText => Some(current_color),
+            Self::Unset | Self::CurrentColor => Some(current_color),
             Self::None => None,
             Self::Color(c) => Some(resolve_color(*c)),
             Self::Expr(e) => Some(e.resolve(current_color, resolve_color)),
@@ -133,7 +135,7 @@ fn icon_paint_from_computed(
         return IconPaint::None;
     };
     if style.is_direct_current_color(prop) {
-        return IconPaint::InheritText;
+        return IconPaint::CurrentColor;
     }
     if let Some(expr) = style.compiled_current_color_expr(prop) {
         return IconPaint::Expr(Box::new(CurrentColorExpr {
@@ -275,8 +277,8 @@ impl Default for PaintVisuals {
             text_underline_offset: LengthPercentageOrAuto::Auto,
             caret_color: DynamicColorOverride::Inherit,
             accent_color: DynamicColorOverride::Inherit,
-            fill: IconPaint::InheritText,
-            stroke: IconPaint::InheritText,
+            fill: IconPaint::Unset,
+            stroke: IconPaint::Unset,
             image_rendering: ImageRenderingVal::Auto,
             transform_origin: None,
             transform_box: TransformBoxVal::ViewBox,
@@ -316,8 +318,8 @@ impl PaintVisuals {
             && self.text_underline_offset == LengthPercentageOrAuto::Auto
             && self.caret_color == DynamicColorOverride::Inherit
             && self.accent_color == DynamicColorOverride::Inherit
-            && self.fill == IconPaint::InheritText
-            && self.stroke == IconPaint::InheritText
+            && self.fill == IconPaint::Unset
+            && self.stroke == IconPaint::Unset
             && self.image_rendering == ImageRenderingVal::Auto
             && self.transform_origin.is_none()
             && matches!(
@@ -1013,10 +1015,10 @@ mod tests {
                 _ => None,
             });
         assert!(
-            icon_cc_pv.is_none_or(
-                |v| v.fill == IconPaint::InheritText && v.stroke == IconPaint::InheritText
+            icon_cc_pv.is_some_and(
+                |v| v.fill == IconPaint::CurrentColor && v.stroke == IconPaint::CurrentColor
             ),
-            "fill/stroke: currentColor must resolve to IconPaint::InheritText (not baked BLACK)"
+            "explicit fill/stroke: currentColor must resolve to IconPaint::CurrentColor (not baked BLACK)"
         );
     }
 

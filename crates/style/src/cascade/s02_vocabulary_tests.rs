@@ -675,7 +675,7 @@ fn s02_r3_ancestor_utility_rule_isolation_and_non_container_condition_gate() {
 
     let env = Environment::new();
     let child_deps = super::StyleSet::EMPTY
-        .try_effective_deps_for_tree_node_with_ancestors(&ancestor_utils, &tree, child)
+        .try_effective_deps_for_tree_node_with_ancestors(&[], &ancestor_utils, &tree, child)
         .expect("child deps");
     assert!(
         !child_deps.has_container_queries,
@@ -810,7 +810,7 @@ fn s02_r3_ancestor_utility_rule_isolation_and_non_container_condition_gate() {
 
     // Descendant `<view>` gets neither `HOVER`, `has_container_queries`, nor `width: 50px`.
     let view_deps = super::StyleSet::EMPTY
-        .try_effective_deps_for_tree_node_with_ancestors(&host2_ancestors, &tree2, child_view)
+        .try_effective_deps_for_tree_node_with_ancestors(&[], &host2_ancestors, &tree2, child_view)
         .expect("view deps");
     assert!(!view_deps.has_container_queries);
     assert!(!view_deps.self_states.contains(PseudoStateFlags::HOVER));
@@ -829,7 +829,7 @@ fn s02_r3_ancestor_utility_rule_isolation_and_non_container_condition_gate() {
 
     // Descendant `<text>` gets `.host > text` (`has_container_queries` + `width: 50px`), without `:hover`.
     let text_deps = super::StyleSet::EMPTY
-        .try_effective_deps_for_tree_node_with_ancestors(&host2_ancestors, &tree2, child_text)
+        .try_effective_deps_for_tree_node_with_ancestors(&[], &host2_ancestors, &tree2, child_text)
         .expect("text deps");
     assert!(text_deps.has_container_queries);
     assert!(!text_deps.self_states.contains(PseudoStateFlags::HOVER));

@@ -439,9 +439,8 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
     Some(ty)
 }
 
-/// S01 放行绝对长度、根/元素字号（`rem`/`em`）与视口长度；依赖字体度量的单位
-/// （`ch`/`ex`/`cap`/`ic`/`lh`/`rlh`）在 `CURRENT` 下留待后续字体度量接入，
-/// 在 `FULL_CASCADE` 下经 [`is_full_cascade_length_unit`] 统一放行。
+/// `CURRENT` 放行绝对长度、根/元素字号与行高/字符度量（`rem`/`em`/`ch`/`lh`/`rlh`）以及视口长度；
+/// 其余字体度量与容器查询长度单位在 `FULL_CASCADE` 下经 [`is_full_cascade_length_unit`] 放行。
 pub(super) fn is_length_unit(unit: &Unit) -> bool {
     matches!(
         unit,
@@ -449,6 +448,9 @@ pub(super) fn is_length_unit(unit: &Unit) -> bool {
             | Unit::Pt
             | Unit::Rem
             | Unit::Em
+            | Unit::Ch
+            | Unit::Lh
+            | Unit::Rlh
             | Unit::Vw
             | Unit::Vh
             | Unit::Dvw

@@ -71,7 +71,7 @@ pub(crate) use paint_record::{
     DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PagedItems,
     PaintChunk, PaintElement,
 };
-pub(crate) use paint_visuals::{DynamicColorOverride, PaintVisuals};
+pub(crate) use paint_visuals::{DynamicColorOverride, IconPaint, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub(crate) use property_tree::{
     ClipId, ClipShape, ClipTree, EffectGroupKey, EffectId, MaskEffectData, PropertyTrees,

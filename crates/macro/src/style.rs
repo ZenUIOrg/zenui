@@ -559,6 +559,14 @@ fn cursor_tokens(value: zenui_style::Cursor) -> TokenStream {
         Grabbing,
         ResizeHorizontal,
         ResizeVertical,
+        ResizeNesw,
+        ResizeNwse,
+        Move,
+        Crosshair,
+        Wait,
+        Progress,
+        Help,
+        None,
         NotAllowed,
     )
 }

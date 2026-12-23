@@ -576,6 +576,7 @@ pub(super) struct GhostFixedCb {
 pub(super) struct GhostRootContext<'a> {
     pub(super) detached: bool,
     pub(super) parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
+    pub(super) ancestor_components: &'a [zenui_style::cascade::SheetRef],
     pub(super) ancestor_utilities: &'a [zenui_style::cascade::SheetRef],
     pub(super) root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
     /// 非 overlay 幽灵卸载前的父容器内容尺寸 `(pw, ph)`；仅约束合成根布局可用区，不替换真实视口。
@@ -675,6 +676,8 @@ impl<'a> Builder<'a> {
                 .mark_detached_subtree(ctx.root_sibling_position);
         }
         self.root_parent_computed = ctx.parent_computed;
+        self.cascade
+            .prepend_ancestor_components(ctx.ancestor_components);
         self.cascade
             .prepend_ancestor_utilities(ctx.ancestor_utilities);
         self.ghost_container_size = ctx.container_size;

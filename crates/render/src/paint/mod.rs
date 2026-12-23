@@ -39,7 +39,7 @@ use std::collections::HashMap;
 
 use vello_gpu::color::{AlphaColor, Srgb};
 use vello_gpu::kurbo::{
-    Affine, BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
+    Affine, BezPath, Cap, Join, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
 };
 use vello_gpu::peniko::{Fill, ImageBrush, ImageQuality, ImageSampler};
 use vello_gpu::{ImageSource, TextureId, TextureRegion};
@@ -1199,14 +1199,17 @@ fn paint_icon(
         palette.text
     };
     let base_color = style.text_color().map_or(intrinsic, resolve_color);
-    let fill_paint = visuals.map_or(Some(base_color), |v| {
-        v.fill.resolve_with_current(base_color, resolve_color)
-    });
-    let stroke_paint = visuals.map_or(Some(base_color), |v| {
-        v.stroke.resolve_with_current(base_color, resolve_color)
-    });
+    let fill_override = visuals.map_or(&super::scene::IconPaint::Unset, |v| &v.fill);
+    let stroke_override = visuals.map_or(&super::scene::IconPaint::Unset, |v| &v.stroke);
+    let fill_paint = fill_override.resolve_with_current(base_color, resolve_color);
+    let stroke_paint = stroke_override.resolve_with_current(base_color, resolve_color);
+    let fill_explicit = !matches!(fill_override, super::scene::IconPaint::Unset);
+    let stroke_explicit = !matches!(stroke_override, super::scene::IconPaint::Unset);
     let stroke_width = icon.stroke_width();
     let stroke = f64::from(stroke_width);
+    let stroke_style = Stroke::new(stroke)
+        .with_caps(Cap::Round)
+        .with_join(Join::Round);
     let device = |point: crate::icon::IconPoint| {
         let placed = icon.point(point);
         KurboPoint::new(f64::from(placed.x), f64::from(placed.y))
@@ -1243,19 +1246,22 @@ fn paint_icon(
                 _ => {}
             }
         }
-        if path.is_filled() {
-            if let Some(fp) = fill_paint
-                && fp[3] > 0
-            {
-                target.set_paint(color(fp));
-                target.fill_path(&bezier);
-            }
-        } else if stroke > 0.0
+        let should_fill = path.is_filled() || fill_explicit;
+        let should_stroke = !path.is_filled() || stroke_explicit;
+        if should_fill
+            && let Some(fp) = fill_paint
+            && fp[3] > 0
+        {
+            target.set_paint(color(fp));
+            target.fill_path(&bezier);
+        }
+        if should_stroke
+            && stroke > 0.0
             && let Some(sp) = stroke_paint
             && sp[3] > 0
         {
             target.set_paint(color(sp));
-            target.set_stroke(Stroke::new(stroke));
+            target.set_stroke(stroke_style.clone());
             target.stroke_path(&bezier);
         }
     }

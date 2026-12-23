@@ -91,7 +91,7 @@ pub(crate) fn resolve_layers_inner(
     let core = resolve_layers_core(
         layers,
         (0, 0),
-        0,
+        (0, 0),
         LegacyCoexistence::EMPTY,
         None,
         facts,
@@ -136,7 +136,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
     resolve_layers_with_coexistence_and_defaults_inner(
         layers,
         (0, 0),
-        0,
+        (0, 0),
         legacy_coexistence,
         facts,
         inherited,
@@ -150,7 +150,7 @@ pub(crate) fn resolve_layers_with_coexistence_inner(
 pub(crate) fn resolve_layers_with_coexistence_and_defaults_inner(
     layers: &StyleLayers<'_>,
     default_counts: (usize, usize),
-    ancestor_utility_count: usize,
+    ancestor_counts: (usize, usize),
     legacy_coexistence: LegacyCoexistence,
     facts: &Facts,
     inherited: &Inherited,
@@ -161,7 +161,7 @@ pub(crate) fn resolve_layers_with_coexistence_and_defaults_inner(
     let primary = resolve_layers_core(
         layers,
         default_counts,
-        ancestor_utility_count,
+        ancestor_counts,
         legacy_coexistence,
         None,
         facts,
@@ -187,7 +187,7 @@ pub(crate) fn resolve_layers_with_coexistence_and_defaults_inner(
         let desc = resolve_layers_core(
             layers,
             default_counts,
-            ancestor_utility_count,
+            ancestor_counts,
             LegacyCoexistence::EMPTY,
             Some(pass2),
             facts,
@@ -224,7 +224,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
     let core = resolve_layers_core(
         layers,
         (0, 0),
-        0,
+        (0, 0),
         LegacyCoexistence::EMPTY,
         None,
         facts,
@@ -241,7 +241,7 @@ pub(crate) fn resolve_layers_with_trace_inner(
 fn resolve_layers_core(
     layers: &StyleLayers<'_>,
     default_counts: (usize, usize),
-    ancestor_utility_count: usize,
+    ancestor_counts: (usize, usize),
     legacy_coexistence: LegacyCoexistence,
     pass2: Option<Pass2Context<'_>>,
     facts: &Facts,
@@ -286,13 +286,13 @@ fn resolve_layers_core(
 
     for (origin, sheets, default_cnt, ancestor_cnt) in [
         (Origin::Base, layers.base, default_counts.0, 0),
-        (Origin::Components, layers.components, default_counts.1, 0),
         (
-            Origin::Utilities,
-            layers.utilities,
-            0,
-            ancestor_utility_count,
+            Origin::Components,
+            layers.components,
+            default_counts.1,
+            ancestor_counts.0,
         ),
+        (Origin::Utilities, layers.utilities, 0, ancestor_counts.1),
     ] {
         layer_table.collect_origin_sheets(
             origin,

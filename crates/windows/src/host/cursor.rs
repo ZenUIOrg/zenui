@@ -18,6 +18,13 @@ pub(super) enum SystemCursor {
     SizeAll,
     SizeWe,
     SizeNs,
+    SizeNesw,
+    SizeNwse,
+    Cross,
+    Wait,
+    AppStarting,
+    Help,
+    None,
     No,
 }
 
@@ -31,22 +38,36 @@ impl SystemCursor {
             Cursor::Default => Self::Arrow,
             Cursor::Text => Self::IBeam,
             Cursor::Pointer => Self::Hand,
-            Cursor::Grab | Cursor::Grabbing => Self::SizeAll,
+            Cursor::Grab | Cursor::Grabbing | Cursor::Move => Self::SizeAll,
             Cursor::ResizeHorizontal => Self::SizeWe,
             Cursor::ResizeVertical => Self::SizeNs,
+            Cursor::ResizeNesw => Self::SizeNesw,
+            Cursor::ResizeNwse => Self::SizeNwse,
+            Cursor::Crosshair => Self::Cross,
+            Cursor::Wait => Self::Wait,
+            Cursor::Progress => Self::AppStarting,
+            Cursor::Help => Self::Help,
+            Cursor::None => Self::None,
             Cursor::NotAllowed => Self::No,
         }
     }
 
-    const fn resource(self) -> PCWSTR {
+    const fn resource(self) -> Option<PCWSTR> {
         match self {
-            Self::Arrow => IDC_ARROW,
-            Self::IBeam => IDC_IBEAM,
-            Self::Hand => IDC_HAND,
-            Self::SizeAll => IDC_SIZEALL,
-            Self::SizeWe => IDC_SIZEWE,
-            Self::SizeNs => IDC_SIZENS,
-            Self::No => IDC_NO,
+            Self::Arrow => Some(IDC_ARROW),
+            Self::IBeam => Some(IDC_IBEAM),
+            Self::Hand => Some(IDC_HAND),
+            Self::SizeAll => Some(IDC_SIZEALL),
+            Self::SizeWe => Some(IDC_SIZEWE),
+            Self::SizeNs => Some(IDC_SIZENS),
+            Self::SizeNesw => Some(IDC_SIZENESW),
+            Self::SizeNwse => Some(IDC_SIZENWSE),
+            Self::Cross => Some(IDC_CROSS),
+            Self::Wait => Some(IDC_WAIT),
+            Self::AppStarting => Some(IDC_APPSTARTING),
+            Self::Help => Some(IDC_HELP),
+            Self::None => None,
+            Self::No => Some(IDC_NO),
         }
     }
 }
@@ -59,6 +80,12 @@ pub(super) struct CursorResources {
     size_all: HCURSOR,
     size_we: HCURSOR,
     size_ns: HCURSOR,
+    size_nesw: HCURSOR,
+    size_nwse: HCURSOR,
+    cross: HCURSOR,
+    wait: HCURSOR,
+    app_starting: HCURSOR,
+    help: HCURSOR,
     no: HCURSOR,
 }
 
@@ -68,8 +95,11 @@ impl CursorResources {
         // 安全：只加载进程无关的系统标准光标，不引用窗口或应用状态。
         let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
         let load = |system: SystemCursor| {
+            let Some(res) = system.resource() else {
+                return HCURSOR::default();
+            };
             // 安全：与箭头相同的系统标准资源查询。
-            let cursor = unsafe { LoadCursorW(None, system.resource()) }.unwrap_or_default();
+            let cursor = unsafe { LoadCursorW(None, res) }.unwrap_or_default();
             if cursor.0.is_null() { arrow } else { cursor }
         };
         Self {
@@ -79,6 +109,12 @@ impl CursorResources {
             size_all: load(SystemCursor::SizeAll),
             size_we: load(SystemCursor::SizeWe),
             size_ns: load(SystemCursor::SizeNs),
+            size_nesw: load(SystemCursor::SizeNesw),
+            size_nwse: load(SystemCursor::SizeNwse),
+            cross: load(SystemCursor::Cross),
+            wait: load(SystemCursor::Wait),
+            app_starting: load(SystemCursor::AppStarting),
+            help: load(SystemCursor::Help),
             no: load(SystemCursor::No),
         }
     }
@@ -92,6 +128,13 @@ impl CursorResources {
             SystemCursor::SizeAll => self.size_all,
             SystemCursor::SizeWe => self.size_we,
             SystemCursor::SizeNs => self.size_ns,
+            SystemCursor::SizeNesw => self.size_nesw,
+            SystemCursor::SizeNwse => self.size_nwse,
+            SystemCursor::Cross => self.cross,
+            SystemCursor::Wait => self.wait,
+            SystemCursor::AppStarting => self.app_starting,
+            SystemCursor::Help => self.help,
+            SystemCursor::None => HCURSOR(std::ptr::null_mut()),
             SystemCursor::No => self.no,
         }
     }

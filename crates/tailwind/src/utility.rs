@@ -736,6 +736,7 @@ pub struct DesignSystem {
     cached_variant_order: Option<CachedVariantOrder>,
     next_cache_generation: u64,
     pub(crate) omit_zenui_color_defaults: bool,
+    pub(crate) enable_zenui_extensions: bool,
 }
 
 struct CachedVariantOrder {
@@ -766,6 +767,7 @@ impl DesignSystem {
             cached_variant_order: None,
             next_cache_generation: 1,
             omit_zenui_color_defaults: false,
+            enable_zenui_extensions: false,
         }
     }
 
@@ -880,7 +882,14 @@ impl DesignSystem {
 
         let (utility, important) = parse_candidate_utility(base_raw)?;
         // 确保有效工具存在（未知类名在 `parseCandidate` 阶段返回空）。
-        if compile_utility_emissions(&self.theme, &self.custom_utilities, &utility).is_empty() {
+        if compile_utility_emissions(
+            &self.theme,
+            &self.custom_utilities,
+            &utility,
+            self.enable_zenui_extensions,
+        )
+        .is_empty()
+        {
             return None;
         }
         Some(Candidate {
@@ -1077,8 +1086,12 @@ impl DesignSystem {
             lowered_at_rules.push(lowered);
         }
         candidate.variants = expanded_variants;
-        let raw_emissions =
-            compile_utility_emissions(&self.theme, &self.custom_utilities, &candidate.utility);
+        let raw_emissions = compile_utility_emissions(
+            &self.theme,
+            &self.custom_utilities,
+            &candidate.utility,
+            self.enable_zenui_extensions,
+        );
         let has_before_or_after = candidate.variants.iter().any(|v| {
             matches!(
                 v,

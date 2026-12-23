@@ -264,6 +264,12 @@ impl Theme {
             "--animate-pulse",
             "pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
         );
+        let _ = vars.insert("--animate-accordion-down", "accordion-down 0.2s ease-out");
+        let _ = vars.insert("--animate-accordion-up", "accordion-up 0.2s ease-out");
+        let _ = vars.insert(
+            "--animate-caret-blink",
+            "caret-blink 1.25s ease-out infinite",
+        );
         if is_custom_or_modified(TokenId::MotionDuration(MotionDurationToken::Normal))
             && let Ok(ms) = self.motion_duration(MotionDurationToken::Normal)
         {
@@ -291,13 +297,32 @@ impl Theme {
             );
         }
         for &(token, var_name) in ZENUI_COLOR_TOKENS {
+            let short_name = var_name
+                .strip_prefix("--color-")
+                .map(|slug| format!("--{slug}"));
             if let Ok(rgba) = self.color(token) {
-                let _ = vars.insert(var_name, format_rgba_css(rgba));
+                let css = format_rgba_css(rgba);
+                let _ = vars.insert(var_name, css.clone());
+                if let Some(short) = short_name {
+                    let _ = vars.insert(&short, css);
+                }
             } else {
                 // 不完整自定义主题缺少该语义色时显式登记缺失名，由级联在无作者覆写/回退消费时报错，
                 // 既避免静默回退浅色默认值，又不影响普通作者自定义属性的 CSS IACVT 语义。
                 vars.mark_missing(var_name);
+                if let Some(short) = short_name {
+                    vars.mark_missing(&short);
+                }
             }
+        }
+        // 无条件发射 `--radius`（shadcn 基线 10px = 0.625rem）与全部 `--radius-*` 档位，
+        // 使 `rounded-sm..4xl` 与 `calc(var(--radius) - 5px)` 在所有主题下严格对齐 ZenUI / shadcn 规格。
+        if let Ok(val) = self.radius(RadiusToken::Large) {
+            let css = match val {
+                RadiusValue::Points(pts) => format!("{pts}px"),
+                RadiusValue::Full => "calc(infinity * 1px)".to_owned(),
+            };
+            let _ = vars.insert("--radius", css);
         }
         for (token, var_name) in [
             (RadiusToken::None, "--radius-none"),
@@ -310,9 +335,7 @@ impl Theme {
             (RadiusToken::FourXLarge, "--radius-4xl"),
             (RadiusToken::Full, "--radius-full"),
         ] {
-            if is_custom_or_modified(TokenId::Radius(token))
-                && let Ok(val) = self.radius(token)
-            {
+            if let Ok(val) = self.radius(token) {
                 let css = match val {
                     RadiusValue::Points(pts) => format!("{pts}px"),
                     RadiusValue::Full => "calc(infinity * 1px)".to_owned(),

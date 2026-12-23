@@ -353,7 +353,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Foreground),
         "color.foreground",
-        TokenValue::Color([0, 0, 0, 255]),
+        TokenValue::Color([10, 10, 10, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Muted),
@@ -393,17 +393,17 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Primary),
         "color.primary",
-        TokenValue::Color([0, 0, 0, 255]),
+        TokenValue::Color([23, 23, 23, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::PrimaryHover),
         "color.primary-hover",
-        TokenValue::Color([51, 51, 51, 255]),
+        TokenValue::Color([69, 69, 69, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::PrimaryPressed),
         "color.primary-pressed",
-        TokenValue::Color([77, 77, 77, 255]),
+        TokenValue::Color([93, 93, 93, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::PrimaryForeground),
@@ -468,7 +468,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::CardForeground),
         "color.card-foreground",
-        TokenValue::Color([0, 0, 0, 255]),
+        TokenValue::Color([10, 10, 10, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Popover),
@@ -478,7 +478,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::PopoverForeground),
         "color.popover-foreground",
-        TokenValue::Color([0, 0, 0, 255]),
+        TokenValue::Color([10, 10, 10, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Secondary),
@@ -533,7 +533,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::SidebarForeground),
         "color.sidebar-foreground",
-        TokenValue::Color([0, 0, 0, 255]),
+        TokenValue::Color([10, 10, 10, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::SidebarPrimary),
@@ -568,7 +568,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::SurfaceForeground),
         "color.surface-foreground",
-        TokenValue::Color([0, 0, 0, 255]),
+        TokenValue::Color([10, 10, 10, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Code),
@@ -578,7 +578,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::CodeForeground),
         "color.code-foreground",
-        TokenValue::Color([0, 0, 0, 255]),
+        TokenValue::Color([10, 10, 10, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::CodeHighlight),
@@ -593,7 +593,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Selection),
         "color.selection",
-        TokenValue::Color([0, 0, 0, 255]),
+        TokenValue::Color([23, 23, 23, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::SelectionForeground),

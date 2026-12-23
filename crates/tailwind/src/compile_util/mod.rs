@@ -23,6 +23,7 @@ mod shadows;
 mod spacing_layout;
 mod static_utils;
 mod theme_fn;
+mod zenui_extensions;
 
 #[cfg(test)]
 mod parity_extra_tests;

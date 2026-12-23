@@ -198,17 +198,41 @@ fn has_text_override(style: &ComputedStyle, prop: StandardProperty) -> bool {
         .is_some_and(|map| map.contains_key(&prop))
 }
 
-fn is_s01_cursor(cursor: CursorVal) -> bool {
+fn is_supported_cursor(cursor: CursorVal) -> bool {
     matches!(
         cursor,
-        CursorVal::Default
-            | CursorVal::Text
+        CursorVal::Auto
+            | CursorVal::Default
+            | CursorVal::None
+            | CursorVal::Help
             | CursorVal::Pointer
+            | CursorVal::Progress
+            | CursorVal::Wait
+            | CursorVal::Crosshair
+            | CursorVal::Text
+            | CursorVal::VerticalText
+            | CursorVal::Move
+            | CursorVal::NoDrop
+            | CursorVal::NotAllowed
             | CursorVal::Grab
             | CursorVal::Grabbing
+            | CursorVal::AllScroll
             | CursorVal::ColResize
             | CursorVal::RowResize
-            | CursorVal::NotAllowed
+            | CursorVal::NResize
+            | CursorVal::EResize
+            | CursorVal::SResize
+            | CursorVal::WResize
+            | CursorVal::NeResize
+            | CursorVal::NwResize
+            | CursorVal::SeResize
+            | CursorVal::SwResize
+            | CursorVal::EwResize
+            | CursorVal::NsResize
+            | CursorVal::NeswResize
+            | CursorVal::NwseResize
+            | CursorVal::ZoomIn
+            | CursorVal::ZoomOut
     )
 }
 
@@ -256,7 +280,7 @@ pub(super) fn check_resolved_s01_wide_outcome(
                 .as_deref()
                 .is_some_and(|map| map.contains_key(&StandardProperty::Cursor))
                 || parent_style.is_some_and(|p| has_text_override(p, StandardProperty::Cursor));
-            if is_s01_cursor(style.props.cursor)
+            if is_supported_cursor(style.props.cursor)
                 && !has_text_override(style, StandardProperty::Cursor)
                 && !has_inherited_override
             {
@@ -265,8 +289,8 @@ pub(super) fn check_resolved_s01_wide_outcome(
                 Err(CapabilityError::new(
                     format!("cursor: {kw_text}"),
                     CapabilityStatus::Unsupported {
-                        reason: "CSS-wide keyword resolved `cursor` to `auto` or a non-supported cursor outside ZenUI's closed `Cursor` vocabulary",
-                        suggestion: "inherit from an ancestor with a supported cursor or declare one of `default`, `text`, `pointer`, `grab`, `grabbing`, `col-resize`, `row-resize`, `not-allowed`",
+                        reason: "CSS-wide keyword resolved `cursor` to a non-supported cursor keyword",
+                        suggestion: "declare a standard CSS cursor keyword such as `auto`, `default`, `text`, `pointer`, `grab`, `grabbing`, `ew-resize`, `ns-resize`, `col-resize`, `row-resize`, or `not-allowed`",
                     },
                 ))
             }

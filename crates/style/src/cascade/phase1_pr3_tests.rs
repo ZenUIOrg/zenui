@@ -884,7 +884,9 @@ fn theme_explicit_overrides_project_into_cascade_theme_vars_without_altering_def
     }
     let light_vars = crate::theme::Theme::light().to_cascade_theme_vars();
     assert_eq!(lookup(&light_vars, "--spacing"), Some("0.25rem"));
-    assert_eq!(lookup(&light_vars, "--radius-md"), None);
+    assert_eq!(lookup(&light_vars, "--radius"), Some("10px"));
+    assert_eq!(lookup(&light_vars, "--radius-md"), Some("8px"));
+    assert_eq!(lookup(&light_vars, "--primary"), Some("rgb(23, 23, 23)"));
     assert_eq!(lookup(&light_vars, "--text-base"), None);
 
     let mut custom = crate::theme::Theme::light();
@@ -910,7 +912,7 @@ fn theme_explicit_overrides_project_into_cascade_theme_vars_without_altering_def
     assert_eq!(lookup(&custom_vars, "--radius-md"), Some("20px"));
     assert_eq!(lookup(&custom_vars, "--text-base"), Some("18px"));
     assert_eq!(lookup(&custom_vars, "--spacing"), Some("8px"));
-    assert_eq!(lookup(&custom_vars, "--radius-lg"), None);
+    assert_eq!(lookup(&custom_vars, "--radius-lg"), Some("10px"));
 
     let mut rad_override = crate::theme::Theme::light();
     rad_override

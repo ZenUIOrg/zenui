@@ -1010,7 +1010,17 @@ fn builtin_fallback_keyframes() -> &'static BTreeMap<String, KeyframesDef> {
              @keyframes bounce { \
                0%, 100% { transform: translateY(-25%); animation-timing-function: cubic-bezier(0.8, 0, 1, 1); } \
                50% { transform: none; animation-timing-function: cubic-bezier(0, 0, 0.2, 1); } \
-             }",
+             } \
+             @keyframes enter { \
+               from { opacity: var(--tw-enter-opacity, 1); transform: translate(var(--tw-enter-translate-x, 0px), var(--tw-enter-translate-y, 0px)) scale(var(--tw-enter-scale, 1)) rotate(var(--tw-enter-rotate, 0deg)); } \
+             } \
+             @keyframes exit { \
+               to { opacity: var(--tw-exit-opacity, 1); transform: translate(var(--tw-exit-translate-x, 0px), var(--tw-exit-translate-y, 0px)) scale(var(--tw-exit-scale, 1)) rotate(var(--tw-exit-rotate, 0deg)); } \
+             } \
+             @keyframes accordion-down { from { height: 0px; } to { height: var(--accordion-panel-height, auto); } } \
+             @keyframes accordion-up { from { height: var(--accordion-panel-height, auto); } to { height: 0px; } } \
+             @keyframes caret-blink { 0%, 70%, 100% { opacity: 1; } 20%, 50% { opacity: 0; } } \
+             @keyframes tw-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }",
             CapabilityMatrix::FULL_CASCADE,
         )
         .expect("builtin keyframes are valid CSS");

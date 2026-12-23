@@ -279,6 +279,7 @@ pub(super) fn refresh_animated_inline_pseudos(
         base_facts: &base_facts,
         inherited: &inherited,
         primary_computed: anim_computed,
+        ancestor_comps: cascade.ancestor_components(element.key()),
         ancestor_utils: cascade.ancestor_utilities(element.key()),
         cascade_env,
     };
@@ -319,6 +320,7 @@ struct PseudoResolveCtx<'a> {
     base_facts: &'a zenui_style::cascade::Facts,
     inherited: &'a Inherited,
     primary_computed: &'a ComputedStyle,
+    ancestor_comps: &'a [zenui_style::cascade::SheetRef],
     ancestor_utils: &'a [zenui_style::cascade::SheetRef],
     cascade_env: &'a Environment,
 }
@@ -341,6 +343,7 @@ impl PseudoResolveCtx<'_> {
             Some(preflight_base_sheet()),
             Some(intrinsic_components_sheet()),
         )
+        .with_ancestor_components(self.ancestor_comps)
         .with_ancestor_utilities(self.ancestor_utils)
         .with_parent_style(self.primary_computed);
         // CSS 内联 `style="..."` 永不作用于伪元素，因此传入空内联声明切片。
@@ -428,6 +431,7 @@ pub(super) fn resolve_pseudo_elements(
         base_facts: &base_facts,
         inherited: &inherited,
         primary_computed,
+        ancestor_comps: cascade.ancestor_components(element.key()),
         ancestor_utils: cascade.ancestor_utilities(element.key()),
         cascade_env,
     };

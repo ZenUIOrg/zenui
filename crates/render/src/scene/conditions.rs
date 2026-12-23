@@ -125,12 +125,15 @@ impl RetainedLayout {
         cascade_env: &Environment,
     ) -> bool {
         let own_has_cq = element.style_set().has_container_queries();
-        let utils = if self.cascade.is_active() {
-            self.cascade.ancestor_utilities(element.key())
+        let (comps, utils) = if self.cascade.is_active() {
+            (
+                self.cascade.ancestor_components(element.key()),
+                self.cascade.ancestor_utilities(element.key()),
+            )
         } else {
-            &[]
+            (&[][..], &[][..])
         };
-        let ancestor_has_cq = utils.iter().any(|s| {
+        let ancestor_has_cq = comps.iter().chain(utils.iter()).any(|s| {
             s.sheet()
                 .try_compiled_ref()
                 .ok()
@@ -149,7 +152,7 @@ impl RetainedLayout {
                     .style_set()
                     .matches_container_query(target, cascade_env))
                 || (ancestor_has_cq
-                    && utils.iter().any(|s| {
+                    && comps.iter().chain(utils.iter()).any(|s| {
                         s.sheet()
                             .try_compiled_ref()
                             .ok()

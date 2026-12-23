@@ -61,7 +61,7 @@ fn light_and_dark_carry_their_own_colors() {
         Ok([255, 255, 255, 255])
     );
     assert_eq!(light.color(ColorToken::Surface), Ok([248, 248, 248, 255]));
-    assert_eq!(light.color(ColorToken::Foreground), Ok([0, 0, 0, 255]));
+    assert_eq!(light.color(ColorToken::Foreground), Ok([10, 10, 10, 255]));
     assert_eq!(
         light.color(ColorToken::MutedHover),
         Ok([235, 235, 235, 255])
@@ -70,11 +70,11 @@ fn light_and_dark_carry_their_own_colors() {
         light.color(ColorToken::DisabledForeground),
         Ok([185, 185, 185, 255])
     );
-    assert_eq!(light.color(ColorToken::Primary), Ok([0, 0, 0, 255]));
-    assert_eq!(light.color(ColorToken::PrimaryHover), Ok([51, 51, 51, 255]));
+    assert_eq!(light.color(ColorToken::Primary), Ok([23, 23, 23, 255]));
+    assert_eq!(light.color(ColorToken::PrimaryHover), Ok([69, 69, 69, 255]));
     assert_eq!(
         light.color(ColorToken::PrimaryPressed),
-        Ok([77, 77, 77, 255])
+        Ok([93, 93, 93, 255])
     );
     assert_eq!(
         light.color(ColorToken::DestructiveHover),
@@ -86,7 +86,7 @@ fn light_and_dark_carry_their_own_colors() {
     assert_eq!(dark.color(ColorToken::Background), Ok([10, 10, 10, 255]));
     assert_eq!(dark.color(ColorToken::Surface), Ok([22, 22, 22, 255]));
     assert_eq!(dark.color(ColorToken::Foreground), Ok([250, 250, 250, 255]));
-    assert_eq!(dark.color(ColorToken::MutedHover), Ok([64, 64, 64, 255]));
+    assert_eq!(dark.color(ColorToken::MutedHover), Ok([38, 38, 38, 255]));
     assert_eq!(dark.color(ColorToken::MutedPressed), Ok([77, 77, 77, 255]));
     assert_eq!(
         dark.color(ColorToken::DisabledForeground),
@@ -184,7 +184,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     ),
     (
         ColorToken::Foreground,
-        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.145, 0.0, 0.0),
         Oklch::new(0.985, 0.0, 0.0),
     ),
     (
@@ -194,7 +194,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     ),
     (
         ColorToken::CardForeground,
-        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.145, 0.0, 0.0),
         Oklch::new(0.985, 0.0, 0.0),
     ),
     (
@@ -204,12 +204,12 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     ),
     (
         ColorToken::PopoverForeground,
-        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.145, 0.0, 0.0),
         Oklch::new(0.985, 0.0, 0.0),
     ),
     (
         ColorToken::Primary,
-        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.205, 0.0, 0.0),
         Oklch::new(0.922, 0.0, 0.0),
     ),
     (
@@ -240,7 +240,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     (
         ColorToken::Accent,
         Oklch::new(0.97, 0.0, 0.0),
-        Oklch::new(0.371, 0.0, 0.0),
+        Oklch::new(0.269, 0.0, 0.0),
     ),
     (
         ColorToken::AccentForeground,
@@ -255,7 +255,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     (
         ColorToken::DestructiveForeground,
         Oklch::new(0.97, 0.01, 17.0),
-        Oklch::new(0.58, 0.22, 27.0),
+        Oklch::new(0.985, 0.0, 0.0),
     ),
     (
         ColorToken::Border,
@@ -304,7 +304,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     ),
     (
         ColorToken::SidebarForeground,
-        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.145, 0.0, 0.0),
         Oklch::new(0.985, 0.0, 0.0),
     ),
     (
@@ -335,7 +335,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     (
         ColorToken::SidebarRing,
         Oklch::new(0.708, 0.0, 0.0),
-        Oklch::new(0.439, 0.0, 0.0),
+        Oklch::new(0.556, 0.0, 0.0),
     ),
     (
         ColorToken::Surface,
@@ -344,7 +344,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     ),
     (
         ColorToken::SurfaceForeground,
-        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.145, 0.0, 0.0),
         Oklch::new(0.708, 0.0, 0.0),
     ),
     (
@@ -354,7 +354,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     ),
     (
         ColorToken::CodeForeground,
-        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.145, 0.0, 0.0),
         Oklch::new(0.708, 0.0, 0.0),
     ),
     (
@@ -369,7 +369,7 @@ const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
     ),
     (
         ColorToken::Selection,
-        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.205, 0.0, 0.0),
         Oklch::new(0.922, 0.0, 0.0),
     ),
     (
@@ -605,7 +605,7 @@ fn recorded_contrast_readings_stay_pinned() {
                 (
                     ColorToken::DestructiveForeground,
                     ColorToken::Destructive,
-                    1.6647,
+                    2.7511,
                 ),
                 (ColorToken::CodeNumber, ColorToken::Code, 7.2598),
             ],
@@ -657,7 +657,7 @@ fn set_rejects_a_value_of_the_wrong_kind() {
     );
     assert_eq!(
         theme.color(ColorToken::Primary),
-        Ok([0, 0, 0, 255]),
+        Ok([23, 23, 23, 255]),
         "a rejected write leaves the theme unchanged"
     );
 }
@@ -673,7 +673,7 @@ fn app_overrides_keep_the_mode_and_other_tokens() {
         .expect("color value for a color token");
     assert_eq!(theme.mode(), ThemeMode::Light);
     assert_eq!(theme.color(ColorToken::Primary), Ok([10, 20, 30, 255]));
-    assert_eq!(theme.color(ColorToken::Foreground), Ok([0, 0, 0, 255]));
+    assert_eq!(theme.color(ColorToken::Foreground), Ok([10, 10, 10, 255]));
 }
 
 #[test]
