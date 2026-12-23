@@ -252,7 +252,7 @@ let accent = theme.color(ColorToken::Primary)?;
 
 | 组件族 | 主要 token 类别 | 说明 |
 | --- | --- | --- |
-| 动作组件（`Button`/`IconButton`/`ToggleButton`/`Link`） | 颜色、间距、圆角、字号、字重、焦点环 | 变体经 Tailwind 工具类与语义色变量组合；`Link` 的默认/已访问/禁用色分别读取 foreground/primary/muted/disabled 角色 |
+| 动作组件（`zenui::shadcn::Button` / `ToggleButton` / `Link`） | 颜色、间距、圆角、字号、字重、焦点环 | `shadcn::Button` 以 `recipe!` 编译的 `style-nova` 配方表读取语义色与 `ring` 变量（无样式 `zenui::ui::Button` 不附带视觉样式）；`Link` 的默认/已访问/禁用色分别读取 foreground/primary/muted/disabled 角色 |
 | 选择控件与列表（`Checkbox`/`Switch`/`RadioGroup`/`Listbox`/`Select`） | 颜色、间距、圆角、焦点环、z 层级 | 选中/部分选中只切换语义色变量，不写死指示器颜色 |
 | 文本字段族 | 颜色、间距、圆角、字号、边框宽度 | 标签、描述与错误文本读取 foreground/muted/destructive；无效边框使用 destructive token |
 | 导航与折叠（`Tabs`/`Accordion`/`Collapsible`/`SegmentedControl`/`Toolbar`/`Pagination`） | 颜色、间距、字号、动效 | 选中态与焦点环来自颜色 token；展开/切换声明 CSS 过渡 |
