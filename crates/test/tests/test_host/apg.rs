@@ -982,3 +982,214 @@ fn all_nine_new_apg_patterns_have_positive_and_negative_coverage() {
         );
     }
 }
+
+#[test]
+fn shadcn_button_satisfies_apg_button_link_space_keyup_icon_sizing_and_focusable_disabled() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::shadcn::{Button, ButtonSize, ButtonVariant, button_variants_part};
+    use zenui::ui::ButtonType;
+
+    let primary_clicks = Rc::new(Cell::new(0u32));
+    let soft_disabled_clicks = Rc::new(Cell::new(0u32));
+    let link_clicks = Rc::new(Cell::new(0u32));
+    let form_submits = Rc::new(Cell::new(0u32));
+
+    let mut app = TestApp::new();
+    app.mount_headless({
+        let primary_clicks = Rc::clone(&primary_clicks);
+        let soft_disabled_clicks = Rc::clone(&soft_disabled_clicks);
+        let link_clicks = Rc::clone(&link_clicks);
+        let form_submits = Rc::clone(&form_submits);
+        move || {
+            let p_clicks = Rc::clone(&primary_clicks);
+            let s_clicks = Rc::clone(&soft_disabled_clicks);
+            let l_clicks = Rc::clone(&link_clicks);
+            let f_submits = Rc::clone(&form_submits);
+            view! {
+                <view class="flex flex-col gap-3 p-4">
+                    <Button
+                        aria:label="Primary"
+                        on:click={move |_| p_clicks.set(p_clicks.get() + 1)}
+                    >
+                        <icon aria:label="DefaultIcon" name="check" data:icon="inline-start" />
+                        "Primary"
+                    </Button>
+                    <Button
+                        aria:label="XsCustomIcon"
+                        variant={ButtonVariant::Outline}
+                        size={ButtonSize::Xs}
+                        on:click={|| {}}
+                    >
+                        <icon aria:label="SmallAutoIcon" name="plus" data:icon="inline-start" />
+                        <icon aria:label="OverrideIcon" name="star" class="size-6" />
+                        "Tiny"
+                    </Button>
+                    <Button
+                        aria:label="IconAction"
+                        variant={ButtonVariant::Secondary}
+                        size={ButtonSize::Icon}
+                        on:click={|| {}}
+                    >
+                        <icon name="search" />
+                    </Button>
+                    <Button
+                        aria:label="SoftLocked"
+                        variant={ButtonVariant::Destructive}
+                        disabled={true}
+                        focusable_when_disabled={true}
+                        on:click={move |_| s_clicks.set(s_clicks.get() + 1)}
+                    >
+                        "Locked"
+                    </Button>
+                    <Button
+                        aria:label="DocsLink"
+                        variant={ButtonVariant::Link}
+                        render={|part| view! { <text role="link" part={part} /> }}
+                        on:click={move |_| l_clicks.set(l_clicks.get() + 1)}
+                    >
+                        "Docs"
+                    </Button>
+                    <text
+                        role="link"
+                        aria:label="PartStyledLink"
+                        tab-index={0}
+                        part={button_variants_part(ButtonVariant::Ghost, ButtonSize::Sm)}
+                    >
+                        "Part Link"
+                    </text>
+                    <form on:submit={move |_| f_submits.set(f_submits.get() + 1)}>
+                        <Button aria:label="FormSubmit" button_type={ButtonType::Submit}>
+                            "Send"
+                        </Button>
+                    </form>
+                </view>
+            }
+        }
+    })
+    .expect("mount shadcn button suite");
+
+    let mut root = app.root();
+    apg::check_pattern(&mut root, Pattern::Button).expect("shadcn buttons satisfy APG Button");
+    apg::check_pattern(&mut root, Pattern::Link).expect("polymorphic link satisfies APG Link");
+
+    // 1. Scene 几何检查：尺寸、正方形图标按钮、图标默认大小 vs 显式 size-6 覆盖。
+    {
+        let snap = root.snapshot().expect("snapshot");
+        let primary_id = snap.find_label("Primary").expect("Primary").id();
+        let icon_btn_id = snap.find_label("IconAction").expect("IconAction").id();
+        let auto_icon_id = snap
+            .find_label("SmallAutoIcon")
+            .expect("SmallAutoIcon")
+            .id();
+        let override_icon_id = snap.find_label("OverrideIcon").expect("OverrideIcon").id();
+        let scene = root.scene().expect("scene");
+
+        let primary_rect = scene.node(primary_id).expect("primary rect").rect();
+        assert!(
+            (primary_rect.height - 32.0).abs() < 0.5,
+            "default button height 32px"
+        );
+
+        let icon_btn_rect = scene.node(icon_btn_id).expect("icon btn rect").rect();
+        assert!(
+            (icon_btn_rect.width - 32.0).abs() < 0.5 && (icon_btn_rect.height - 32.0).abs() < 0.5,
+            "ButtonSize::Icon must be 32x32 square, got {:?}",
+            icon_btn_rect
+        );
+
+        let auto_icon_rect = scene.node(auto_icon_id).expect("auto icon").rect();
+        assert!(
+            (auto_icon_rect.width - 12.0).abs() < 0.5 && (auto_icon_rect.height - 12.0).abs() < 0.5,
+            "ButtonSize::Xs [&_icon:not([class*='size-'])]:size-3 must size icon to 12x12, got {:?}",
+            auto_icon_rect
+        );
+
+        let override_icon_rect = scene.node(override_icon_id).expect("override icon").rect();
+        assert!(
+            (override_icon_rect.width - 24.0).abs() < 0.5
+                && (override_icon_rect.height - 24.0).abs() < 0.5,
+            "explicit class=\"size-6\" on icon must override button default icon size to 24x24, got {:?}",
+            override_icon_rect
+        );
+    }
+
+    // 2. Space key_down 进入 :active 态（驱动 transition-all -> translate-y-px），key_up 激活一次；Escape 取消。
+    root.focus("Primary").expect("focus Primary");
+    root.key_down(Key::Space, Modifiers::default())
+        .expect("space down");
+    assert_eq!(
+        primary_clicks.get(),
+        0,
+        "Space does not activate on keydown"
+    );
+    {
+        let primary_id = root
+            .snapshot()
+            .expect("snap")
+            .find_label("Primary")
+            .expect("Primary")
+            .id();
+        let pressed_scene = root
+            .advance_motion(std::time::Duration::from_millis(200))
+            .expect("advance active transition");
+        assert!(
+            pressed_scene
+                .node(primary_id)
+                .expect("primary node")
+                .computed_style()
+                .effects
+                .as_ref()
+                .and_then(|effects| effects.translate)
+                .is_some(),
+            "holding Space must drive :active -> translate-y-px in Scene"
+        );
+    }
+    root.key_up(Key::Space, Modifiers::default())
+        .expect("space up");
+    assert_eq!(primary_clicks.get(), 1, "Space keyup activates once");
+
+    root.key_down(Key::Space, Modifiers::default())
+        .expect("space down 2");
+    root.key(Key::Escape, Modifiers::default())
+        .expect("escape cancels");
+    root.key_up(Key::Space, Modifiers::default())
+        .expect("canceled space up");
+    assert_eq!(primary_clicks.get(), 1, "Escape cancels Space activation");
+
+    // 3. focusable_when_disabled 保持聚焦与 not-allowed 光标，但拒绝 Enter/Space/click。
+    root.focus("SoftLocked").expect("focus soft-disabled");
+    root.key(Key::Enter, Modifiers::default())
+        .expect("enter blocked");
+    root.key(Key::Space, Modifiers::default())
+        .expect("space blocked");
+    assert_eq!(soft_disabled_clicks.get(), 0);
+    {
+        let soft_id = root
+            .snapshot()
+            .expect("snap")
+            .find_label("SoftLocked")
+            .expect("SoftLocked")
+            .id();
+        let sc = root.scene().expect("scene");
+        assert_eq!(
+            sc.node(soft_id).expect("soft node").cursor(),
+            zenui_render::Cursor::NotAllowed,
+            "aria-disabled button must present Cursor::NotAllowed"
+        );
+    }
+
+    // 4. 多态 link 只响应 Enter，不响应 Space；表单 submit 按钮正常提交。
+    root.focus("DocsLink").expect("focus link");
+    root.key(Key::Space, Modifiers::default())
+        .expect("space on link");
+    assert_eq!(link_clicks.get(), 0, "polymorphic link ignores Space");
+    root.key(Key::Enter, Modifiers::default())
+        .expect("enter on link");
+    assert_eq!(link_clicks.get(), 1);
+
+    root.focus("FormSubmit").expect("focus submit");
+    root.key(Key::Space, Modifiers::default())
+        .expect("space submits form");
+    assert_eq!(form_submits.get(), 1);
+}
