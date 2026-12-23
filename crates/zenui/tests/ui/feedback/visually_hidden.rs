@@ -18,8 +18,8 @@ fn the_text_stays_in_the_tree_but_the_container_is_clipped_and_transparent() {
         .elements()
         .find(|element| resolved(element).layout.position == PositionVal::Absolute)
         .expect("the hidden container");
-    assert_eq!(width(container), Some(px(4.0)));
-    assert_eq!(height(container), Some(px(4.0)));
+    assert_eq!(width(container), Some(px(1.0)));
+    assert_eq!(height(container), Some(px(1.0)));
     let r = resolved(container);
     assert_eq!(r.paint.opacity.to_f32(), 0.0);
     assert_eq!(r.layout.overflow_x, OverflowVal::Hidden);
