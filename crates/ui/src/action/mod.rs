@@ -569,6 +569,11 @@ fn key_handler(
     hook: Option<ActionKeyHook>,
 ) -> impl FnMut(&mut KeyEvent) + 'static {
     move |event: &mut KeyEvent| {
+        if event.key() == zenui_view::Key::Escape
+            && let Ok(mut adapter) = slot.try_borrow_mut()
+        {
+            adapter.dispatch(PressableEvent::CancelKeyboard, None);
+        }
         if let Some(hook) = &hook {
             let handled = hook.try_borrow_mut().is_ok_and(|mut hook| hook(event));
             if handled {

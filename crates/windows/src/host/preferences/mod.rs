@@ -10,7 +10,6 @@ use windows::Win32::System::SystemServices::{
     LANG_ARABIC, LANG_CENTRAL_KURDISH, LANG_DARI, LANG_DIVEHI, LANG_HEBREW, LANG_KASHMIRI,
     LANG_PASHTO, LANG_PERSIAN, LANG_SINDHI, LANG_SYRIAC, LANG_UIGHUR, LANG_URDU,
 };
-use zenui_render::{IconRegistry, ImageRegistry};
 use zenui_style::Direction;
 use zenui_style::cascade::{ColorRgba, SystemColorPalette};
 use zenui_style::theme::Theme;
@@ -327,14 +326,13 @@ pub(super) fn system_color(index: SYS_COLOR_INDEX) -> [u8; 4] {
 }
 
 pub(super) fn scene_env(
+    host: &Host,
     window: &WindowHost,
-    direction: Direction,
-    icons: &Arc<IconRegistry>,
-    images: &Arc<ImageRegistry>,
-    preferences: SystemPreferences,
+    kb_pressed: Option<NodeId>,
     appearance: Appearance,
     colors: impl FnOnce() -> HighContrastColors,
 ) -> SceneEnv {
+    let preferences = host.system_preferences;
     let (theme, system_colors) = if preferences.high_contrast() || preferences.forced_colors() {
         let hc = colors();
         let theme = if preferences.high_contrast() {
@@ -357,12 +355,12 @@ pub(super) fn scene_env(
         )
     };
     let mut env = SceneEnv::default()
-        .with_direction(direction)
-        .with_icons(Arc::clone(icons))
-        .with_images(Arc::clone(images))
+        .with_direction(host.direction)
+        .with_icons(Arc::clone(&host.icons))
+        .with_images(Arc::clone(&host.images))
         .with_hovered(window.hovered)
         .with_drag_over(window.drag_over)
-        .with_pressed(window.pressed)
+        .with_pressed(window.pressed.or(kb_pressed))
         .with_focus_visible(window.keyboard_modality)
         .with_access_keys_visible(window.access_keys_visible)
         .with_scroll_offset(window.scroll_offset)

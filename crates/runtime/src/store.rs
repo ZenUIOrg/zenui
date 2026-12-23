@@ -879,6 +879,10 @@ impl<T: crate::signal::ReactiveValue> zenui_view::ReadSource<T> for Field<T> {
             .map_err(zenui_view::ReadFault::FieldMissing)
     }
 
+    fn read_tracked(&self) -> Result<T, zenui_view::ReadFault> {
+        (*self).get().map_err(zenui_view::ReadFault::FieldMissing)
+    }
+
     fn identity(&self) -> zenui_view::ReadIdentity {
         zenui_view::ReadIdentity::Field(self.field_key())
     }

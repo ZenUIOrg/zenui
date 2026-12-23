@@ -27,18 +27,29 @@ enum BoolPropInner {
 }
 
 impl BoolProp {
-    /// 读取当前布尔值；类型擦除 `Read` 读取失败时按 `false` 处理。
+    /// 响应式追踪读取当前布尔值；源故障时按 `false` 处理（仅用于 `loading`/`pending` 等非安全门控）。
     pub(crate) fn current(&self) -> bool {
         self.current_or(false)
     }
 
-    /// 读取当前布尔值；类型擦除 `Read` 读取失败时回退到调用方指定的保守默认值
-    /// （如 `disabled` 门控传 `true` 以 fail-closed，`pending` 传 `false`）。
+    /// 响应式追踪读取当前布尔值；在 `memo` 中向 `Signal`/`Memo`/`Read` 注册依赖，
+    /// 读取故障（如 owner 已释放或行缺失）时回退到 `fallback` 而不 panic
+    /// （`disabled`/`read_only` 门控传 `true` 以 fail-closed，`pending` 传 `false`）。
     pub(crate) fn current_or(&self, fallback: bool) -> bool {
         match &self.0 {
             BoolPropInner::Static(value) => *value,
-            BoolPropInner::Signal(signal) => signal.get(),
-            BoolPropInner::Memo(memo) => memo.get(),
+            BoolPropInner::Signal(signal) => signal.try_get().unwrap_or(fallback),
+            BoolPropInner::Memo(memo) => memo.try_get().unwrap_or(fallback),
+            BoolPropInner::Read(read) => read.clone().read_tracked().unwrap_or(fallback),
+        }
+    }
+
+    /// 非追踪一次性读取（用于组件 setup 阶段初始化）；读取故障时安全回退到 `fallback` 而不 panic。
+    pub(crate) fn read_once_or(&self, fallback: bool) -> bool {
+        match &self.0 {
+            BoolPropInner::Static(value) => *value,
+            BoolPropInner::Signal(signal) => signal.try_get_once().unwrap_or(fallback),
+            BoolPropInner::Memo(memo) => memo.try_get_once().unwrap_or(fallback),
             BoolPropInner::Read(read) => read.clone().read_once().unwrap_or(fallback),
         }
     }
@@ -96,7 +107,11 @@ impl From<Memo<bool>> for BoolProp {
 
 impl From<Read<bool>> for BoolProp {
     fn from(read: Read<bool>) -> Self {
-        Self(BoolPropInner::Read(read))
+        match read {
+            Read::Static(value) => Self(BoolPropInner::Static(value)),
+            Read::Once(once) => Self(BoolPropInner::Static(once.into_inner())),
+            other @ Read::Dynamic(_) => Self(BoolPropInner::Read(other)),
+        }
     }
 }
 

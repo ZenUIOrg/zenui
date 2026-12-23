@@ -127,6 +127,8 @@ pub enum PressableEvent {
         /// 已过滤的激活键。
         key: ActivationKey,
     },
+    /// 键盘按压取消（如按住 Space 期间按下 Escape）；结束键盘按压瞬态且不激活。
+    CancelKeyboard,
     /// 运行时已路由的 click。
     ///
     /// 一次指针交互只在按下与抬起命中同一激活目标时合成 click；行为把它
@@ -406,6 +408,13 @@ impl<T: Clone + 'static> Behavior for Pressable<T> {
                     self.activate(state, should_activate)
                 }
             },
+            PressableEvent::CancelKeyboard => {
+                if state.keyboard_space {
+                    self.release(state)
+                } else {
+                    Transition::stay()
+                }
+            }
             PressableEvent::Click | PressableEvent::Tap => {
                 if !state.enabled {
                     return Transition::stay();

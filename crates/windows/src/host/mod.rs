@@ -644,6 +644,7 @@ fn window_non_pointer_env_sig(
     snapshot: &PresentationSnapshot,
     direction: Direction,
     preferences: SystemPreferences,
+    kb_pressed: Option<NodeId>,
 ) -> u64 {
     struct Fnv1a(u64);
     impl Hasher for Fnv1a {
@@ -665,7 +666,7 @@ fn window_non_pointer_env_sig(
         offset.x().hash(&mut hasher);
         offset.y().hash(&mut hasher);
     }
-    window.pressed.hash(&mut hasher);
+    window.pressed.or(kb_pressed).hash(&mut hasher);
     window.drag_over.hash(&mut hasher);
     snapshot.focus().hash(&mut hasher);
     (snapshot.appearance() == Appearance::Dark).hash(&mut hasher);

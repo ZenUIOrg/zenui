@@ -2745,6 +2745,7 @@ dependencies = [
  "zenui-presentation",
  "zenui-render",
  "zenui-runtime",
+ "zenui-shadcn",
  "zenui-style",
  "zenui-test-support",
  "zenui-ui",

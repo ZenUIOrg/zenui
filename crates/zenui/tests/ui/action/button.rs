@@ -3,7 +3,7 @@
 //! `pending` + 1 秒延迟读屏播报（`AnnouncerHost` + `FakeClock`）、多态 `render`（`<view>` / `<text role="link">`）
 //! 以及 `view!` 一等组件属性透传。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -516,5 +516,217 @@ fn polymorphic_render_adds_button_role_for_view_and_preserves_link_role_without_
         link_clicks.get(),
         1,
         "role=link activates on Enter only, not Space"
+    );
+}
+
+#[test]
+fn consumed_escape_still_cancels_space_press_on_native_button_and_toggle_button() {
+    use zenui::ui::behavior::kernel::ChangeDetails;
+    use zenui::ui::{ActionOptions, ToggleButton};
+
+    let btn_clicks = Rc::new(Cell::new(0u32));
+    let toggle_changes = Rc::new(Cell::new(0u32));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let btn_clicks = Rc::clone(&btn_clicks);
+            let toggle_changes = Rc::clone(&toggle_changes);
+            move || {
+                let btn_clicks = Rc::clone(&btn_clicks);
+                let toggle_changes = Rc::clone(&toggle_changes);
+                view! {
+                    <view
+                        on:keydown={|e: &mut KeyEvent| {
+                            if e.key() == Key::Escape {
+                                e.consume();
+                            }
+                        }}
+                    >
+                        <Button
+                            aria:label="ConsumedEscapeBtn"
+                            on:click={move |_| btn_clicks.set(btn_clicks.get() + 1)}
+                        >
+                            "Native"
+                        </Button>
+                        <ToggleButton
+                            label="EscapeToggle"
+                            pressed={false}
+                            on_change={move |_: bool, _: ChangeDetails| {
+                                toggle_changes.set(toggle_changes.get() + 1);
+                            }}
+                            options={ActionOptions::default()}
+                        />
+                    </view>
+                }
+            }
+        })
+        .expect("mount");
+
+    // 1. 原生 Button：即便祖先 handler 消费了 Escape，仍取消挂起的 Space 按压。
+    let native = label_id(&runtime, "ConsumedEscapeBtn");
+    runtime.focus_node(native).expect("focus native");
+    keydown(&mut runtime, native, Key::Space);
+    assert_eq!(runtime.keyboard_pressed_node(None), Some(native));
+    keydown(&mut runtime, native, Key::Escape);
+    assert_eq!(
+        runtime.keyboard_pressed_node(None),
+        None,
+        "Escape clears keyboard press unconditionally even when consumed"
+    );
+    runtime
+        .dispatch_keyup_node(native, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up after consumed escape");
+    assert_eq!(btn_clicks.get(), 0);
+
+    // 2. Pressable 驱动的 ToggleButton：Space keydown -> Escape -> Space keyup 不切换。
+    let toggle = label_id(&runtime, "EscapeToggle");
+    runtime.focus_node(toggle).expect("focus toggle");
+    keydown(&mut runtime, toggle, Key::Space);
+    keydown(&mut runtime, toggle, Key::Escape);
+    runtime
+        .dispatch_keyup_node(toggle, Key::Space, Code::Space, Modifiers::default())
+        .expect("toggle space up after escape");
+    assert_eq!(
+        toggle_changes.get(),
+        0,
+        "Escape must cancel Pressable Space press on ToggleButton"
+    );
+}
+
+#[test]
+fn read_bool_prop_tracks_reactively_in_button_and_fails_closed_on_disposed_source() {
+    use zenui::ui::behavior::kernel::ChangeDetails;
+    use zenui::ui::{Checkbox, ToggleControlConfig};
+    use zenui::view::Read;
+
+    let native_clicks = Rc::new(Cell::new(0u32));
+    let poly_clicks = Rc::new(Cell::new(0u32));
+    let checkbox_changes = Rc::new(Cell::new(0u32));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    let disposed_sig_slot = Rc::new(RefCell::new(None));
+    runtime
+        .mount({
+            let native_clicks = Rc::clone(&native_clicks);
+            let poly_clicks = Rc::clone(&poly_clicks);
+            let checkbox_changes = Rc::clone(&checkbox_changes);
+            let disposed_sig_slot = Rc::clone(&disposed_sig_slot);
+            move || {
+                let disabled_sig = signal(false);
+                let disposed_branch = signal(true);
+                let show_consumer = signal(false);
+                let native_clicks = Rc::clone(&native_clicks);
+                let poly_clicks = Rc::clone(&poly_clicks);
+                let checkbox_changes = Rc::clone(&checkbox_changes);
+                let capture = Rc::clone(&disposed_sig_slot);
+                let consumer_slot = Rc::clone(&disposed_sig_slot);
+                let doomed_node = zenui::view::Children::from(move || {
+                    Ok(MountPlan::new(vec![zenui::view::show(
+                        disposed_branch,
+                        move || {
+                            let doomed = signal(false);
+                            *capture.borrow_mut() = Some(doomed);
+                            view! { <text>"alive"</text> }
+                        },
+                        None,
+                    )]))
+                });
+                let consumer_node = zenui::view::Children::from(move || {
+                    Ok(MountPlan::new(vec![zenui::view::show(
+                        show_consumer,
+                        move || {
+                            let stale = consumer_slot.borrow().expect("captured signal");
+                            let cb = Rc::clone(&checkbox_changes);
+                            view! {
+                                <view>
+                                    <Button aria:label="StalePendingBtn" pending={stale}>"Safe"</Button>
+                                    <Checkbox
+                                        label="StaleDisabledCheck"
+                                        checked={false}
+                                        config={ToggleControlConfig::default().disabled(Read::from(stale))}
+                                        on_change={move |_: bool, _: ChangeDetails| cb.set(cb.get() + 1)}
+                                    />
+                                </view>
+                            }
+                        },
+                        None,
+                    )]))
+                });
+                view! {
+                    <view>
+                        <Button
+                            aria:label="ReadNative"
+                            disabled={Read::from(disabled_sig)}
+                            on:click={move |_| native_clicks.set(native_clicks.get() + 1)}
+                        >
+                            "Native"
+                        </Button>
+                        <Button
+                            aria:label="ReadPoly"
+                            disabled={Read::from(disabled_sig)}
+                            render={|part| view! { <view part={part} /> }}
+                            on:click={move |_| poly_clicks.set(poly_clicks.get() + 1)}
+                        >
+                            "Poly"
+                        </Button>
+                        <button
+                            aria:label="toggle-read-disabled"
+                            on:click={move || disabled_sig.set(!disabled_sig.get())}
+                        >"toggle"</button>
+                        {doomed_node}
+                        <button
+                            aria:label="dispose-and-mount"
+                            on:click={move || {
+                                disposed_branch.set(false);
+                                show_consumer.set(true);
+                            }}
+                        >"dispose"</button>
+                        {consumer_node}
+                    </view>
+                }
+            }
+        })
+        .expect("mount");
+
+    let native = label_id(&runtime, "ReadNative");
+    let poly = label_id(&runtime, "ReadPoly");
+    runtime.click_node(native).expect("native click enabled");
+    runtime.click_node(poly).expect("poly click enabled");
+    assert_eq!(native_clicks.get(), 1);
+    assert_eq!(poly_clicks.get(), 1);
+
+    // 通过 Read::from(signal) 切换禁用：原生 disabled 与多态 aria-disabled/tab-index 都必须实时响应。
+    runtime
+        .click_label("toggle-read-disabled")
+        .expect("set disabled=true");
+    {
+        let snap = snapshot(&runtime);
+        let n = snap.find_label("ReadNative").expect("native");
+        assert!(n.disabled(), "Read<bool> must update native disabled");
+        let p = snap.find_label("ReadPoly").expect("poly");
+        assert!(
+            p.aria_disabled(),
+            "Read<bool> must update poly aria-disabled"
+        );
+        assert_eq!(
+            p.attr("tab-index").and_then(SnapshotAttr::as_bool),
+            Some(false),
+            "Read<bool> must update poly tab-index"
+        );
+    }
+    let _ = runtime.click_node(native);
+    let _ = runtime.click_node(poly);
+    assert_eq!(native_clicks.get(), 1);
+    assert_eq!(poly_clicks.get(), 1);
+
+    // 卸载 doomed owner 后挂载消费方：Setup 读取已释放 Signal 不 panic，且 Checkbox disabled 读故障 fail-closed。
+    runtime
+        .click_label("dispose-and-mount")
+        .expect("dispose and mount consumer without panic");
+    let check_id = label_id(&runtime, "StaleDisabledCheck");
+    let _ = runtime.click_node(check_id);
+    assert_eq!(
+        checkbox_changes.get(),
+        0,
+        "faulting Read<bool> on Checkbox disabled gate must fail closed"
     );
 }

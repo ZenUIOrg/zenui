@@ -31,13 +31,39 @@ type AnnouncerRegistry = HashMap<u32, Vec<AnnouncerEntry>>;
 thread_local! {
     /// 按 `runtime_id` 索引当前活跃挂载的 [`AnnouncerHost`] 实例，让同 runtime 内的
     /// 原语（如 `Button` 的 1 秒 pending 播报）无需逐层手传 announcer prop 即可礼貌播报；
-    /// 宿主卸载或 staging 回滚时由 `cx.on_cleanup` 精确移除，跨测试与多 runtime 完全隔离。
+    /// 登记由 [`ActiveAnnouncerGuard`] 的 RAII `Drop` 管理，宿主卸载、staging 回滚、
+    /// setup 失败或 `Runtime` 直接 drop 时均会精确移除并清理 sink，零泄漏且跨 runtime 隔离。
     static ACTIVE_ANNOUNCERS: RefCell<AnnouncerRegistry> =
         RefCell::new(HashMap::new());
     static NEXT_ANNOUNCER_TOKEN: Cell<u64> = const { Cell::new(1) };
 }
 
-fn register_active_announcer(runtime_id: u32, announcer: Announcer<RuntimeClock>) -> u64 {
+struct ActiveAnnouncerGuard {
+    runtime_id: u32,
+    token: u64,
+    announcer: Announcer<RuntimeClock>,
+}
+
+impl Drop for ActiveAnnouncerGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_ANNOUNCERS.try_with(|map| {
+            if let Ok(mut map) = map.try_borrow_mut()
+                && let Some(entries) = map.get_mut(&self.runtime_id)
+            {
+                entries.retain(|(entry_token, _)| *entry_token != self.token);
+                if entries.is_empty() {
+                    map.remove(&self.runtime_id);
+                }
+            }
+        });
+        self.announcer.clear_sink();
+    }
+}
+
+fn register_active_announcer(
+    runtime_id: u32,
+    announcer: Announcer<RuntimeClock>,
+) -> ActiveAnnouncerGuard {
     let token = NEXT_ANNOUNCER_TOKEN.with(|next| {
         let id = next.get();
         next.set(id.wrapping_add(1));
@@ -47,21 +73,13 @@ fn register_active_announcer(runtime_id: u32, announcer: Announcer<RuntimeClock>
         map.borrow_mut()
             .entry(runtime_id)
             .or_default()
-            .push((token, announcer));
+            .push((token, announcer.clone()));
     });
-    token
-}
-
-fn unregister_active_announcer(runtime_id: u32, token: u64) {
-    ACTIVE_ANNOUNCERS.with(|map| {
-        let mut map = map.borrow_mut();
-        if let Some(entries) = map.get_mut(&runtime_id) {
-            entries.retain(|(entry_token, _)| *entry_token != token);
-            if entries.is_empty() {
-                map.remove(&runtime_id);
-            }
-        }
-    });
+    ActiveAnnouncerGuard {
+        runtime_id,
+        token,
+        announcer,
+    }
 }
 
 /// 向指定 `runtime_id` 内最近挂载的 [`AnnouncerHost`] 发起一次 polite 播报。
@@ -199,12 +217,10 @@ pub fn AnnouncerHost(announcer: Announcer<RuntimeClock>) -> MountResult<MountPla
     announcer.prepare();
 
     let runtime_id = cx.owner().runtime_id();
-    let registration_token = register_active_announcer(runtime_id, announcer.clone());
+    let active_guard = register_active_announcer(runtime_id, announcer);
 
-    let cleanup_announcer = announcer.clone();
     cx.on_cleanup(move || {
-        unregister_active_announcer(runtime_id, registration_token);
-        cleanup_announcer.clear_sink();
+        drop(active_guard);
     })?;
 
     let polite_node = crate::ui_element(
@@ -330,5 +346,43 @@ mod tests {
         let texts = collect_texts(&runtime);
         assert!(texts.iter().any(|t| t == "Saved"));
         assert!(texts.iter().any(|t| t == "Network lost"));
+    }
+
+    #[test]
+    fn announcer_host_cleans_up_active_registry_and_sink_when_runtime_drops_without_quit() {
+        let clock = FakeClock::new();
+        let mut runtime = Runtime::with_clock(clock);
+        let runtime_id_slot = Rc::new(std::cell::Cell::new(0u32));
+        let capture_id = Rc::clone(&runtime_id_slot);
+
+        runtime
+            .mount(move || {
+                let cx = mount_cx()?;
+                capture_id.set(cx.owner().runtime_id());
+                let announcer = Announcer::with_delay(cx.clock()?, Duration::from_millis(100));
+                view! {
+                    root = ::zenui_runtime;
+                    <AnnouncerHost announcer={announcer} />
+                }
+            })
+            .expect("mount announcer host");
+
+        let runtime_id = runtime_id_slot.get();
+        assert!(
+            super::ACTIVE_ANNOUNCERS.with(|map| map.borrow().contains_key(&runtime_id)),
+            "mounted AnnouncerHost must register its runtime_id"
+        );
+
+        // 直接 drop Runtime 而不调用 quit()：RAII drop guard 必须移除登记，不能泄漏。
+        drop(runtime);
+
+        assert!(
+            !super::ACTIVE_ANNOUNCERS.with(|map| map.borrow().contains_key(&runtime_id)),
+            "dropping Runtime without quit() must remove its ACTIVE_ANNOUNCERS entry"
+        );
+        assert!(
+            !super::announce_polite_in(runtime_id, "Late message"),
+            "announcements targeted at a dropped Runtime must be ignored"
+        );
     }
 }

@@ -516,10 +516,10 @@ fn push_part_attr(attrs: &mut Vec<Attr>, incoming: Attr) {
     }
 }
 
-/// 属性的声明名；事件没有名字。
+/// 属性的规范声明名（语义别名按 `AttrKey` 归一化）；事件没有名字。
 fn attr_name(attr: &Attr) -> Option<&'static str> {
     match attr {
-        Attr::Value { name, .. } => Some(name),
+        Attr::Value { name, key, .. } => Some(key.map(AttrKey::name).unwrap_or(name)),
         Attr::Semantics { key, .. } => Some(AttrKey::name(*key)),
         Attr::Event(_) => None,
     }

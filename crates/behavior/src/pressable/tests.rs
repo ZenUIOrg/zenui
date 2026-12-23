@@ -378,6 +378,26 @@ fn space_keydown_activates_on_keyup_and_cancels_on_blur_or_disable() {
     let after_disable = *disabled.next_state().expect("disabled clears press");
     assert!(!after_disable.is_pressed());
     assert!(disabled.commands().is_empty());
+
+    // Escape (CancelKeyboard) cancels keyboard Space press without ReleasePointer or Activate.
+    let down3 = behavior.transition(&behavior.initial(), key(ActivationKey::Space, false));
+    let space_pressed3 = *down3.next_state().expect("space presses");
+    let cancelled = behavior.transition(&space_pressed3, PressableEvent::CancelKeyboard);
+    let after_cancel = *cancelled
+        .next_state()
+        .expect("CancelKeyboard clears space press");
+    assert!(!after_cancel.is_pressed());
+    assert!(cancelled.commands().is_empty());
+    let late_up3 = behavior.transition(&after_cancel, keyup(ActivationKey::Space));
+    assert!(late_up3.next_state().is_none());
+    assert!(late_up3.commands().is_empty());
+    // CancelKeyboard while idle or during pointer press is a no-op.
+    assert!(
+        behavior
+            .transition(&behavior.initial(), PressableEvent::CancelKeyboard)
+            .next_state()
+            .is_none()
+    );
 }
 
 #[test]

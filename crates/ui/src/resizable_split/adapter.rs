@@ -138,7 +138,7 @@ impl SplitAdapter {
         match kind {
             PointerEventKind::Down => {
                 self.sync_gates();
-                if self.disabled.current() {
+                if self.disabled.current_or(true) {
                     return false;
                 }
                 if self.state().is_some_and(|state| state.is_active()) {
@@ -242,7 +242,7 @@ impl SplitAdapter {
     ///
     /// 指针手势进行中不接受键盘调整：同一次交互仍然只有一个结束回调。
     pub(super) fn key(&mut self, key: Key) -> bool {
-        if self.disabled.current() || self.pointer_active() {
+        if self.disabled.current_or(true) || self.pointer_active() {
             return false;
         }
         let rtl = self.direction.is_rtl();
@@ -283,7 +283,7 @@ impl SplitAdapter {
 
     /// 双击分隔条复位；返回是否消费这次双击。
     pub(super) fn double_click(&mut self) -> bool {
-        if self.disabled.current() {
+        if self.disabled.current_or(true) {
             return false;
         }
         if self.propose(self.reset_ratio) {
@@ -294,7 +294,7 @@ impl SplitAdapter {
 
     /// 辅助技术 `input` 写入；值按百分比解释。
     pub(super) fn input(&mut self, value: f64) -> bool {
-        if self.disabled.current() || !value.is_finite() {
+        if self.disabled.current_or(true) || !value.is_finite() {
             return false;
         }
         let ratio = (value / 100.0) as f32;
@@ -343,7 +343,7 @@ impl SplitAdapter {
     }
 
     fn sync_gates(&mut self) {
-        let enabled = !self.disabled.current();
+        let enabled = !self.disabled.current_or(true);
         let already = self
             .state()
             .is_some_and(|state| state.is_enabled() == enabled);

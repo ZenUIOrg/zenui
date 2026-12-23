@@ -33,7 +33,7 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 `view!`、`component`、`css!` 与 `recipe!` 默认只生成 facade 路径：
 
-- `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassInput`、`IntoClass`、`PartContext`、`PartRenderer`、`MountPlan`、`MountError`、`StyleMountError`；`class` 属性按静态字面量下沉或动态表达式分别经 `PlanNode::with_caller_sheet` / `in_scope` 或 `PlanNode::with_class_input` 挂到节点；原始 `style="..."` 字面量与类型化 `style:*` 均进入 `StyleSet` 的 inline 原点；开放 `data:*` 属性降为 `attr("data-<suffix>", ...)`。`ref={handle}` 降为 `intrinsic_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
+- `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassInput`、`IntoClass`、`PartContext`、`PartRenderer`、`MountPlan`、`MountError`、`StyleMountError`；`class` 属性按静态字面量下沉或动态表达式分别经 `PlanNode::with_caller_sheet` / `in_scope` 或 `PlanNode::with_class_input` 挂到节点；原始 `style="..."` 字面量与类型化 `style:*` 均进入 `StyleSet` 的 inline 原点；开放 `data:*` 属性降为 `attr("data-<suffix>", ...)`。intrinsic 上的 `ref={handle}` 降为 `intrinsic_element_with_ref`（直接构造用 `element_with_ref`），PascalCase 组件调用点上的 `ref={handle}`、`aria:*`、`data:*`、`on:*`、`style`/`style:*`、`tab-index`、`access-key` 与连字符 ARIA 关系经 `PartContext::apply_overrides_to` 透传到根元素；关系属性降为 `semantic_relation`，均不生成普通数据属性。
 - `::zenui::style::*`：动态样式值（`Color`、`Length`、`Opacity`）、`token`/`theme` 与 `cascade` 下的 `Sheet`（含 `Sheet::interned_lowered_class`、`Sheet::scope_css`）、`InlineDecl::parse_css_cached` 与 `StyleSet`。
 - 根函数 `::zenui::memo`、`::zenui::once`。
 - 根类型 `::zenui::MountError`、`::zenui::MountResult`、`::zenui::MountPlan`。

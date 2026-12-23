@@ -427,32 +427,38 @@ fn PlaygroundPreview(
     for v in ButtonVariant::ALL {
         for s in ButtonSize::ALL {
             let active = memo(move || variant.get() == v && size.get() == s);
-            let show_start = memo(move || {
-                !pending.get() && !is_icon_only(s) && icon_mode.get() == PlaygroundIcon::InlineStart
-            });
-            let show_end = memo(move || {
-                !pending.get() && !is_icon_only(s) && icon_mode.get() == PlaygroundIcon::InlineEnd
-            });
-            let show_only_icon = memo(move || !pending.get() && is_icon_only(s));
-            let show_text = memo(move || !is_icon_only(s));
-            let label_text = memo(move || {
-                if pending.get() {
-                    String::from("Saving...")
-                } else {
-                    String::from("Deploy")
-                }
-            });
-            let popup_attr = memo(move || {
-                if has_popup.get() {
-                    String::from("menu")
-                } else {
-                    String::new()
-                }
-            });
-
             nodes.push(zenui::view::show(
                 active,
                 move || {
+                    let icon_only = is_icon_only(s);
+                    let show_start = memo(move || {
+                        !pending.get()
+                            && !icon_only
+                            && icon_mode.get() == PlaygroundIcon::InlineStart
+                    });
+                    let show_end = memo(move || {
+                        !pending.get()
+                            && !icon_only
+                            && icon_mode.get() == PlaygroundIcon::InlineEnd
+                    });
+                    let show_only_icon = memo(move || !pending.get() && icon_only);
+                    let show_pending_icon_only = memo(move || pending.get() && icon_only);
+                    let show_pending_labeled = memo(move || pending.get() && !icon_only);
+                    let show_text = memo(move || !icon_only);
+                    let label_text = memo(move || {
+                        if pending.get() {
+                            String::from("Saving...")
+                        } else {
+                            String::from("Deploy")
+                        }
+                    });
+                    let popup_attr = memo(move || {
+                        if has_popup.get() {
+                            String::from("menu")
+                        } else {
+                            String::new()
+                        }
+                    });
                     view! {
                         <Button
                             aria:label="Playground target button"
@@ -465,7 +471,10 @@ fn PlaygroundPreview(
                             aria:haspopup={popup_attr}
                             on:click={move |_| activations.set(activations.get() + 1)}
                         >
-                            <Show when={pending}>
+                            <Show when={show_pending_icon_only}>
+                                <icon name="loader-2" class="animate-spin" />
+                            </Show>
+                            <Show when={show_pending_labeled}>
                                 <icon name="loader-2" data:icon="inline-start" class="animate-spin" />
                             </Show>
                             <Show when={show_only_icon}>

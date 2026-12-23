@@ -869,7 +869,13 @@ impl TestApp {
                 state.env_generation += 1;
             }
             let conv_key = state.pointer.map(|point| {
-                let sig = test_non_pointer_env_sig(state, &snapshot, direction, preferences);
+                let sig = test_non_pointer_env_sig(
+                    state,
+                    &snapshot,
+                    direction,
+                    preferences,
+                    keyboard_pressed,
+                );
                 HoverConvergenceKey::new(point, snapshot.revision(), state.viewport, sig)
             });
             match conv_key {
@@ -1041,7 +1047,13 @@ impl TestApp {
         if adopted {
             state.env_generation += 1;
             if oscillation_recorded && let Some(point) = pointer {
-                let sig = test_non_pointer_env_sig(state, &snapshot, direction, preferences);
+                let sig = test_non_pointer_env_sig(
+                    state,
+                    &snapshot,
+                    direction,
+                    preferences,
+                    keyboard_pressed,
+                );
                 state.hover_convergence.rekey_lock(HoverConvergenceKey::new(
                     point,
                     snapshot.revision(),
@@ -1315,6 +1327,7 @@ fn test_non_pointer_env_sig(
     snapshot: &PresentationSnapshot,
     direction: zenui_render::Direction,
     preferences: zenui_host::SystemPreferences,
+    keyboard_pressed: Option<NodeId>,
 ) -> u64 {
     struct Fnv1a(u64);
     impl Hasher for Fnv1a {
@@ -1336,7 +1349,7 @@ fn test_non_pointer_env_sig(
         offset.x().hash(&mut hasher);
         offset.y().hash(&mut hasher);
     }
-    state.pressed.hash(&mut hasher);
+    state.pressed.or(keyboard_pressed).hash(&mut hasher);
     snapshot.focus().hash(&mut hasher);
     (snapshot.appearance() == Appearance::Dark).hash(&mut hasher);
     (direction == zenui_render::Direction::Rtl).hash(&mut hasher);

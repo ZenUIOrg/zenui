@@ -152,7 +152,7 @@ pub fn Button(
         let cx = mount_cx()?;
         let clock = cx.clock()?;
         let runtime_id = cx.owner().runtime_id();
-        let initial_pending = pending.current_or(false);
+        let initial_pending = pending.read_once_or(false);
         let state = Rc::new(RefCell::new(PendingAnnounceState {
             is_pending: initial_pending,
             active_since: initial_pending.then(|| clock.now()),
@@ -170,17 +170,26 @@ pub fn Button(
             let observe_clock = clock;
             let observe_reg = registration;
             let _ = cx.observe_open(pending.as_read(), move |is_pending| {
-                let mut guard = observe_state.borrow_mut();
-                guard.is_pending = is_pending;
-                if is_pending {
-                    if guard.active_since.is_none() && !guard.announced {
-                        guard.active_since = Some(observe_clock.now());
-                        observe_reg.note_schedule_changed();
+                let schedule_changed = {
+                    let mut guard = observe_state.borrow_mut();
+                    guard.is_pending = is_pending;
+                    if is_pending {
+                        if guard.active_since.is_none() && !guard.announced {
+                            guard.active_since = Some(observe_clock.now());
+                            true
+                        } else {
+                            false
+                        }
+                    } else if guard.active_since.is_some() || guard.announced || guard.due_pending {
+                        guard.active_since = None;
+                        guard.announced = false;
+                        guard.due_pending = false;
+                        true
+                    } else {
+                        false
                     }
-                } else if guard.active_since.is_some() || guard.announced || guard.due_pending {
-                    guard.active_since = None;
-                    guard.announced = false;
-                    guard.due_pending = false;
+                };
+                if schedule_changed {
                     observe_reg.note_schedule_changed();
                 }
             })?;

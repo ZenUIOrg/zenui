@@ -984,7 +984,14 @@ impl Runtime {
         // 跳只在 flush 里重算，提前取样会漏掉它们；默认内部 handler 由各自
         // 的 turn 报告负责。
         if let Some(tree) = routed_tree {
-            with_state(|state| state.set_focus_visible_in(tree, true));
+            with_state(|state| {
+                state.set_focus_visible_in(tree, true);
+                // Escape 无条件取消当前树上尚未抬起的键盘 Space 按压瞬态，
+                // 避免上层 handler 消费/阻止 Escape 或触发 turn 预算后残留挂起按压。
+                if key == Key::Escape {
+                    state.clear_keyboard_press_in_tree(tree);
+                }
+            });
         }
         let writes_before = with_state(State::write_witness);
         let revision_before = with_state(|state| state.next_tree_revision);
@@ -1258,12 +1265,7 @@ impl Runtime {
         }
         match key {
             Key::Escape => {
-                let tree = hit
-                    .and_then(|element| with_state(|state| state.tree_for_element(element)))
-                    .or_else(|| window.map(|window| TreeSlot::Window(window.key)));
-                if let Some(tree) = tree {
-                    with_state(|state| state.clear_keyboard_press_in_tree(tree));
-                }
+                // 键盘按压取消已在 keydown 入口无条件执行；Escape 无额外默认动作。
                 return Ok(false);
             }
             Key::Tab => {

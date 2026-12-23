@@ -2,7 +2,7 @@
 
 本页是 `zenui-gallery` 可见交互验证工作台的 canonical home。实现位于 `crates/gallery/`；测试层预算与执行规则见[测试架构](测试架构.md)，主题与 token 语义见[设计 token 与主题](token与主题.md)。
 
-`zenui-gallery` 不属于公共 SDK 面，也不发布。旧版 14 页与离线 `.golden` 绘制记录矩阵已移除：新 gallery 以全语义 shadcn token、Tailwind 4.3.5 与真实 Windows 可见 GPU 窗口从零重写，自身控件全部 dogfood `zenui::shadcn::Button` 与 `zenui::shadcn::Separator`，并随组件迁移逐页扩展。
+`zenui-gallery` 不属于公共 SDK 面，也不发布。旧版 14 页与离线 `.golden` 绘制记录矩阵已移除：新 gallery 以全语义 shadcn token、Tailwind 4.3.5 与真实 Windows 可见 GPU 窗口从零重写，外壳导航、顶栏开关、筛选条与交互控件直接 dogfood `zenui::shadcn::Button` 与 `zenui::shadcn::Separator`（图标网格卡片保持自定义 `<button>` 瓦片），并随组件迁移逐页扩展。
 
 ## 运行可见窗口
 

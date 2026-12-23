@@ -557,10 +557,10 @@ impl ElementPlan {
         self.override_inlines.take().map_or_else(Vec::new, |b| *b)
     }
 
-    /// 元素是否已经声明指定名称的非事件属性（含语义键名，如 `"role"`、`"label"`、`"data-slot"`）。
+    /// 元素是否已经声明指定名称的非事件属性（含语义键名与 `AttrKey` 别名，如 `"role"`、`"checked"`、`"data-slot"`）。
     pub fn has_attr(&self, name: &str) -> bool {
         self.attrs.iter().any(|attr| match attr {
-            Attr::Value { name: n, .. } => *n == name,
+            Attr::Value { name: n, key, .. } => key.map(AttrKey::name).unwrap_or(n) == name,
             Attr::Semantics { key, .. } => key.name() == name,
             Attr::Event(_) => false,
         })

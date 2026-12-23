@@ -84,6 +84,12 @@ fn pointer_handler(slot: Slot) -> impl FnMut(&mut PointerEvent) + 'static {
 
 fn key_handler(slot: Slot) -> impl FnMut(&mut KeyEvent) + 'static {
     move |event: &mut KeyEvent| {
+        if event.key() == Key::Escape {
+            with_adapter(&slot, |adapter| {
+                adapter.dispatch(PressableEvent::CancelKeyboard);
+            });
+            return;
+        }
         // 行为拥有键盘激活：消费激活键，运行时原生按钮默认不再激活一次。
         if let Some(key) = ActivationKey::from_key(event.key()) {
             let repeat = event.repeat();
@@ -309,6 +315,22 @@ fn keyboard_enter_and_space_activate_once_and_repeats_do_not() {
         .expect("space up");
     assert!(!state(&slot).is_pressed());
     assert_eq!(activations.get(), 2);
+
+    // Space 按住期间按 Escape 取消按压，后续 Space keyup 不激活。
+    runtime
+        .keydown_node(node, Key::Space)
+        .expect("space down 2");
+    assert!(state(&slot).is_pressed());
+    runtime.keydown_node(node, Key::Escape).expect("escape");
+    assert!(!state(&slot).is_pressed(), "escape cancels space press");
+    runtime
+        .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up 2");
+    assert_eq!(
+        activations.get(),
+        2,
+        "canceled space keyup must not activate"
+    );
     assert_eq!(failures(&slot), 0);
 }
 

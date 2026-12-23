@@ -71,7 +71,7 @@ pub(super) fn mount_reorder(
     let mut cx = mount_cx()?;
     let clock = cx.clock()?;
     let mut host = BehaviorHost::mount(&mut cx, clock)?;
-    let mut behavior = DragBehavior::new(root).enabled(!disabled.current());
+    let mut behavior = DragBehavior::new(root).enabled(!disabled.read_once_or(true));
     if auto_scroll && options.get_edge_zone() > 0.0 && options.get_max_scroll_step() > 0.0 {
         behavior = behavior.with_settings(
             DragSettings::default()
@@ -186,7 +186,9 @@ fn row(
     };
     let disabled_read = {
         let disabled = disabled.clone();
-        memo(move || disabled.current() || slot_item.get().is_some_and(|(_, disabled)| disabled))
+        memo(move || {
+            disabled.current_or(true) || slot_item.get().is_some_and(|(_, disabled)| disabled)
+        })
     };
     let tab_stop = memo(move || active.get() == Some(slot_key.get()));
     let highlighted = memo(move || {

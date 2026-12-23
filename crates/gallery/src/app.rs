@@ -347,10 +347,36 @@ mod tests {
             "inspector snippet updates to the clicked icon and active size"
         );
 
-        let dark_scene =
-            Scene::build_with(&dark_rtl_snap, viewport, &env, &InteractionPaths::default())
-                .expect("dark RTL scaled gallery scene builds cleanly");
+        let light_bg = full_scene
+            .elements()
+            .first()
+            .map(|el| el.computed_style().paint.background_color);
+        let dark_scene = Scene::build_with(
+            &dark_rtl_snap,
+            viewport,
+            &env.with_theme(zenui::style::theme::Theme::dark())
+                .with_direction(zenui_render::Direction::Rtl),
+            &InteractionPaths::default(),
+        )
+        .expect("dark RTL scaled gallery scene builds cleanly");
         assert!(dark_scene.elements().len() > 20);
+        let dark_bg = dark_scene
+            .elements()
+            .first()
+            .map(|el| el.computed_style().paint.background_color);
+        assert_ne!(
+            light_bg, dark_bg,
+            "dark theme scene must resolve a distinct root background from light theme"
+        );
+        assert_eq!(
+            dark_rtl_snap
+                .elements()
+                .next()
+                .and_then(|el| el.attr("dir"))
+                .and_then(|attr| attr.as_text()),
+            Some("rtl"),
+            "RTL toggle must publish dir=\"rtl\" on the gallery root element"
+        );
     }
 
     #[test]
@@ -451,10 +477,43 @@ mod tests {
         let button_snap = runtime
             .presentation_of(window)
             .expect("button page final snapshot");
+        let playground_id = button_snap
+            .find_label("Playground target button")
+            .expect("playground button")
+            .id();
         let light_scene =
             Scene::build_with(&button_snap, viewport, &env, &InteractionPaths::default())
                 .expect("button gallery light scene builds cleanly");
         assert!(light_scene.elements().len() > 60);
+        let height_100 = light_scene
+            .elements()
+            .iter()
+            .find(|el| el.id() == playground_id)
+            .expect("playground element at 100%")
+            .rect()
+            .height;
+
+        // 切换 Text Scale 100% -> 125%，rem 驱动的按钮高度按比例放大。
+        runtime
+            .click_label("Cycle text scale")
+            .expect("scale to 125%");
+        let scaled_snap = runtime
+            .presentation_of(window)
+            .expect("scaled button snapshot");
+        let scaled_scene =
+            Scene::build_with(&scaled_snap, viewport, &env, &InteractionPaths::default())
+                .expect("scaled button scene builds cleanly");
+        let height_125 = scaled_scene
+            .elements()
+            .iter()
+            .find(|el| el.id() == playground_id)
+            .expect("playground element at 125%")
+            .rect()
+            .height;
+        assert!(
+            height_125 > height_100 + 2.0,
+            "125% --font-size-root must grow rem-based button height ({height_100} -> {height_125})"
+        );
 
         runtime.click_label("Toggle theme").expect("dark");
         runtime.click_label("Toggle direction").expect("rtl");
@@ -464,10 +523,20 @@ mod tests {
         let dark_rtl_scene = Scene::build_with(
             &dark_rtl_snap,
             viewport,
-            &env.with_theme(zenui::style::theme::Theme::dark()),
+            &env.with_theme(zenui::style::theme::Theme::dark())
+                .with_direction(zenui_render::Direction::Rtl),
             &InteractionPaths::default(),
         )
         .expect("button gallery dark RTL scene builds cleanly");
         assert!(dark_rtl_scene.elements().len() > 60);
+        assert_eq!(
+            dark_rtl_snap
+                .elements()
+                .next()
+                .and_then(|el| el.attr("dir"))
+                .and_then(|attr| attr.as_text()),
+            Some("rtl"),
+            "Button page RTL toggle must propagate dir=\"rtl\""
+        );
     }
 }
