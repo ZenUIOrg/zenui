@@ -112,6 +112,7 @@ pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
         "overlay",
         vec![
             keyed_attr("open", AttrKey::Open, controller.any_visible_read()),
+            keyed_attr("persistent", AttrKey::Persistent, Read::Static(true)),
             keyed_attr(
                 "side",
                 AttrKey::Side,

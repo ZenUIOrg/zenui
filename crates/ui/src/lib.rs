@@ -17,6 +17,7 @@
 #![doc(hidden)]
 
 mod action;
+mod announcer;
 pub mod autocomplete;
 mod breadcrumb;
 mod calendar;
@@ -79,6 +80,7 @@ pub use action::{
     ActivateHandler, Button, ButtonOptions, ButtonSize, ButtonVariant, IconButton,
     IconButtonOptions, IconPosition, Link, LinkOptions, ToggleButton, ToggleHandler, TogglePressed,
 };
+pub use announcer::AnnouncerHost;
 pub use autocomplete::{
     Autocomplete, AutocompleteHandle, AutocompleteOptions, AutocompleteSelectHandler,
 };
