@@ -286,8 +286,6 @@ pub fn Button(
             } else {
                 let aria_disabled = if disabled.is_static_false() {
                     pending.as_read()
-                } else if pending.is_static_false() {
-                    disabled.as_read()
                 } else {
                     let d_aria = disabled.clone();
                     let p_aria = pending.clone();

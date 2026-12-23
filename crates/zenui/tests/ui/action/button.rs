@@ -601,6 +601,7 @@ fn read_bool_prop_tracks_reactively_in_button_and_fails_closed_on_disposed_sourc
 
     let native_clicks = Rc::new(Cell::new(0u32));
     let poly_clicks = Rc::new(Cell::new(0u32));
+    let stale_poly_clicks = Rc::new(Cell::new(0u32));
     let checkbox_changes = Rc::new(Cell::new(0u32));
     let mut runtime = Runtime::with_clock(FakeClock::new());
     let disposed_sig_slot = Rc::new(RefCell::new(None));
@@ -608,6 +609,7 @@ fn read_bool_prop_tracks_reactively_in_button_and_fails_closed_on_disposed_sourc
         .mount({
             let native_clicks = Rc::clone(&native_clicks);
             let poly_clicks = Rc::clone(&poly_clicks);
+            let stale_poly_clicks = Rc::clone(&stale_poly_clicks);
             let checkbox_changes = Rc::clone(&checkbox_changes);
             let disposed_sig_slot = Rc::clone(&disposed_sig_slot);
             move || {
@@ -616,6 +618,7 @@ fn read_bool_prop_tracks_reactively_in_button_and_fails_closed_on_disposed_sourc
                 let show_consumer = signal(false);
                 let native_clicks = Rc::clone(&native_clicks);
                 let poly_clicks = Rc::clone(&poly_clicks);
+                let stale_poly_clicks = Rc::clone(&stale_poly_clicks);
                 let checkbox_changes = Rc::clone(&checkbox_changes);
                 let capture = Rc::clone(&disposed_sig_slot);
                 let consumer_slot = Rc::clone(&disposed_sig_slot);
@@ -635,10 +638,19 @@ fn read_bool_prop_tracks_reactively_in_button_and_fails_closed_on_disposed_sourc
                         show_consumer,
                         move || {
                             let stale = consumer_slot.borrow().expect("captured signal");
+                            let sp = Rc::clone(&stale_poly_clicks);
                             let cb = Rc::clone(&checkbox_changes);
                             view! {
                                 <view>
                                     <Button aria:label="StalePendingBtn" pending={stale}>"Safe"</Button>
+                                    <Button
+                                        aria:label="StalePolyDisabled"
+                                        disabled={Read::from(stale)}
+                                        render={|part| view! { <view part={part} /> }}
+                                        on:click={move |_| sp.set(sp.get() + 1)}
+                                    >
+                                        "SafePoly"
+                                    </Button>
                                     <Checkbox
                                         label="StaleDisabledCheck"
                                         checked={false}
@@ -718,10 +730,27 @@ fn read_bool_prop_tracks_reactively_in_button_and_fails_closed_on_disposed_sourc
     assert_eq!(native_clicks.get(), 1);
     assert_eq!(poly_clicks.get(), 1);
 
-    // 卸载 doomed owner 后挂载消费方：Setup 读取已释放 Signal 不 panic，且 Checkbox disabled 读故障 fail-closed。
+    // 卸载 doomed owner 后挂载消费方：Setup 读取已释放 Signal 不 panic，且多态 Button 与 Checkbox disabled 读故障均 fail-closed。
     runtime
         .click_label("dispose-and-mount")
         .expect("dispose and mount consumer without panic");
+    {
+        let snap = snapshot(&runtime);
+        let stale_poly = snap
+            .find_label("StalePolyDisabled")
+            .expect("stale poly button");
+        assert!(
+            stale_poly.aria_disabled(),
+            "faulting Read<bool> on polymorphic Button disabled gate must fail closed to aria-disabled"
+        );
+    }
+    let stale_poly_id = label_id(&runtime, "StalePolyDisabled");
+    let _ = runtime.click_node(stale_poly_id);
+    assert_eq!(
+        stale_poly_clicks.get(),
+        0,
+        "faulting Read<bool> on polymorphic Button must block click activation"
+    );
     let check_id = label_id(&runtime, "StaleDisabledCheck");
     let _ = runtime.click_node(check_id);
     assert_eq!(

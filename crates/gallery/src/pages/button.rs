@@ -146,7 +146,7 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
                 "<icon name=\"loader-2\" data:icon=\"inline-start\" class=\"animate-spin\" /> \"Saving...\""
             }
         } else if is_icon_only(s) {
-            "<icon name=\"send\" />"
+            "<icon name=\"send\" class=\"rtl:-scale-x-100\" />"
         } else {
             match icon_mode.get() {
                 PlaygroundIcon::None => "\"Deploy\"",

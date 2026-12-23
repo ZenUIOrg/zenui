@@ -231,7 +231,7 @@ impl ActionOptions {
 
     /// 挂载时快照的禁用状态；工具栏用它决定成员是否参与 roving。
     pub(crate) fn static_disabled(&self, disabled: bool) -> bool {
-        self.disabled.current_or(true) || self.loading.current_or(true) || disabled
+        self.disabled.read_once_or(true) || self.loading.read_once_or(true) || disabled
     }
 
     /// 声明的 Alt 助记符；组合控件在挂载期校验前读取。
@@ -309,7 +309,7 @@ impl IconActionOptions {
 
     /// 挂载时快照的禁用状态；工具栏用它决定成员是否参与 roving。
     pub(crate) fn static_disabled(&self, disabled: bool) -> bool {
-        self.disabled.current_or(true) || self.loading.current_or(true) || disabled
+        self.disabled.read_once_or(true) || self.loading.read_once_or(true) || disabled
     }
 
     /// 声明的 Alt 助记符；组合控件在挂载期校验前读取。
@@ -494,7 +494,7 @@ impl PressableAdapter {
     /// `source` 是解释这次事件的输入来源；它随这次派发产生的激活命令一起
     /// 交给回调，因此激活报告的来源与产生它的那次输入一致。
     fn dispatch(&mut self, event: PressableEvent, source: Option<ChangeSource>) {
-        let enabled = !self.disabled.get();
+        let enabled = !self.disabled.try_get().unwrap_or(true);
         self.apply(PressableEvent::SetEnabled(enabled), None);
         if !enabled {
             return;
