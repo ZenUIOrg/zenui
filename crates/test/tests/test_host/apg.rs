@@ -470,3 +470,131 @@ fn automatic_tabs_real_pointer_click_emits_once_when_canceled_or_controlled() {
         "keyboard arrow navigation on automatic Tabs must still activate with ListNavigation"
     );
 }
+
+#[test]
+fn test_app_syncs_element_geometry_focus_visible_and_forced_colors() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::element_ref;
+
+    let observed_rect = Rc::new(Cell::new(None));
+    let capture = Rc::clone(&observed_rect);
+    let mut app = TestApp::new();
+    app.declare_windows(move |catalog| {
+        let capture = Rc::clone(&capture);
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let box_ref = element_ref();
+            let out = Rc::clone(&capture);
+            view! {
+                <view>
+                    <button
+                        ref={box_ref}
+                        aria:label="Measured"
+                        class="w-[120px] h-[36px] opacity-100 focus-visible:opacity-50 border-0 forced-colors:border-4"
+                        on:click={move |_| {
+                            out.set(box_ref.rect().ok().flatten());
+                        }}
+                    >
+                        "Measured"
+                    </button>
+                </view>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+
+    {
+        let mut view = app.window(window).expect("view");
+        let id = view
+            .snapshot()
+            .expect("snap")
+            .find_label("Measured")
+            .expect("btn")
+            .id();
+        let scene = view.scene().expect("initial scene");
+        assert_eq!(
+            scene.node(id).expect("node").resolved_style().opacity(),
+            1.0
+        );
+        // 场景构建后自动把几何回写给 Runtime，点击处理器内经 ElementRef::rect 可直接读取。
+        view.click("Measured").expect("click measured");
+    }
+    let rect = observed_rect.get().expect("synced rect observed in click");
+    assert_eq!(rect.width(), 120.0);
+    assert_eq!(rect.height(), 36.0);
+
+    // 键盘 Tab 聚焦触发 focus_visible -> focus-visible:opacity-50。
+    {
+        let mut view = app.window(window).expect("view");
+        view.keys(&["Tab"]).expect("tab");
+        let id = view
+            .snapshot()
+            .expect("snap")
+            .find_label("Measured")
+            .expect("btn")
+            .id();
+        let scene = view.scene().expect("focused scene");
+        assert!(
+            (scene.node(id).expect("node").resolved_style().opacity() - 0.5).abs() < 0.02,
+            "Tab keyboard focus must activate focus-visible: in TestApp"
+        );
+    }
+
+    // 强制颜色偏好触发 forced-colors:border-4（不与 focus-visible 的特异性冲突）。
+    app.host_mut().set_forced_colors(true);
+    {
+        let mut view = app.window(window).expect("view");
+        let id = view
+            .snapshot()
+            .expect("snap")
+            .find_label("Measured")
+            .expect("btn")
+            .id();
+        let scene = view.scene().expect("forced-colors scene");
+        assert!(
+            (scene
+                .node(id)
+                .expect("node")
+                .resolved_style()
+                .border_width()
+                .unwrap_or(0.0)
+                - 4.0)
+                .abs()
+                < 0.02,
+            "TestHost::set_forced_colors(true) must activate forced-colors: variant"
+        );
+    }
+}
+
+#[test]
+fn new_wai_aria_apg_patterns_validate_button_link_toast_carousel_and_listbox_option() {
+    use zenui::ui::{Button, ButtonOptions, Link, LinkOptions};
+
+    let mut app = TestApp::new();
+    app.mount_headless(|| {
+        view! {
+            <view>
+                <Button label="Submit" on_click={|| {}} options={ButtonOptions::default()} />
+                <Link label="Docs" on_click={|| {}} options={LinkOptions::default()} />
+                <view role="status">"Saved successfully"</view>
+                <view role="region" aria:label="Featured slides">
+                    <button aria:label="Previous slide">"Prev"</button>
+                    <button aria:label="Next slide">"Next"</button>
+                </view>
+                <view role="listbox" aria:label="Choices">
+                    <button role="option" aria:selected={true} tab-index={0}>"Alpha"</button>
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let mut root = app.root();
+    apg::check_pattern(&mut root, Pattern::Button).expect("button APG");
+    apg::check_pattern(&mut root, Pattern::Link).expect("link APG");
+    apg::check_pattern(&mut root, Pattern::Toast).expect("toast APG");
+    apg::check_pattern(&mut root, Pattern::Carousel).expect("carousel APG");
+    apg::check_pattern(&mut root, Pattern::Listbox).expect("listbox/option APG");
+}

@@ -69,11 +69,50 @@ pub(in crate::host) fn commit_scene(
     // 场景是光标语义的唯一来源；提交后就地刷新，禁用、命中路径或角色变化
     // 不需要等到下一次鼠标移动。
     host.refresh_cursor(window);
-    // 事实取样发生在成功提交之后、State 借用之外；处理器提交的新状态只
+    // 事实取样与元素几何回写发生在成功提交之后、State 借用之外；处理器提交的新状态只
     // 请求下一条宿主回合重绘，不从渲染路径递归重建。
+    let geom_changed = sync_scene_geometries(host, window);
     let facts_changed = dispatch_anchor_facts(host, window);
     let motion_changed = dispatch_overlay_motion(host, window);
-    facts_changed || motion_changed
+    geom_changed || facts_changed || motion_changed
+}
+
+/// 将本帧场景中所有已布局元素的几何与滚动尺寸回写至 runtime，供 `ElementRef::rect`/`geometry`
+/// 读取并在尺寸变化时触发 `on:resize`。
+fn sync_scene_geometries(host: &mut Host, window: &WindowHost) -> bool {
+    let Some(scene) = window.scene.as_ref() else {
+        return false;
+    };
+    let geometries: Vec<(zenui_presentation::NodeId, zenui_runtime::ElementGeometry)> = scene
+        .elements()
+        .iter()
+        .map(|el| {
+            let r = el.rect();
+            let rect = zenui_runtime::Rect::new(r.x, r.y, r.width, r.height);
+            let geom = if let Some(sc) = scene.scroll_container(Some(el.id())) {
+                let pb = sc.padding_box();
+                zenui_runtime::ElementGeometry {
+                    rect,
+                    content_rect: zenui_runtime::Rect::new(pb.x, pb.y, pb.width, pb.height),
+                    scroll_offset: (sc.offset().x() as f32, sc.offset().y() as f32),
+                    scroll_size: (sc.content_width(), sc.content_height()),
+                    client_size: (pb.width, pb.height),
+                }
+            } else {
+                zenui_runtime::ElementGeometry {
+                    rect,
+                    content_rect: rect,
+                    scroll_offset: (0.0, 0.0),
+                    scroll_size: (r.width, r.height),
+                    client_size: (r.width, r.height),
+                }
+            };
+            (el.id(), geom)
+        })
+        .collect();
+    host.runtime
+        .sync_element_geometries(geometries)
+        .is_ok_and(|report| report.changed())
 }
 
 /// 把场景本帧完成的 overlay 进入/退出读数交回 runtime。

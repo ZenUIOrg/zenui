@@ -829,6 +829,10 @@ impl TestApp {
         self.host.ensure_tree(id, width, height);
         let preferences = self.host.preferences();
         let direction = self.host.direction();
+        let focus_visible = match target {
+            Some(window) => self.runtime.focus_visible_in(window).unwrap_or(false),
+            None => self.runtime.focus_visible(),
+        };
         let (
             viewport,
             scroll,
@@ -841,6 +845,10 @@ impl TestApp {
             conv_key,
         ) = {
             let state = self.host.tree_state(id);
+            if state.last_focus_visible != focus_visible {
+                state.last_focus_visible = focus_visible;
+                state.env_generation += 1;
+            }
             let conv_key = state.pointer.map(|point| {
                 let sig = test_non_pointer_env_sig(state, &snapshot, direction, preferences);
                 HoverConvergenceKey::new(point, snapshot.revision(), state.viewport, sig)
@@ -889,6 +897,7 @@ impl TestApp {
         let base_env = SceneEnv::default()
             .with_hovered(hovered)
             .with_pressed(pressed)
+            .with_focus_visible(focus_visible)
             .with_direction(direction)
             .with_icons(self.host.icons().clone())
             .with_images(self.host.images().clone())
@@ -896,6 +905,7 @@ impl TestApp {
             .with_scroll_offsets(container_offsets)
             .with_text_scale_percent(preferences.text_scale_percent())
             .with_high_contrast(preferences.high_contrast())
+            .with_forced_colors(preferences.forced_colors())
             .with_reduced_motion(preferences.reduced_motion())
             .with_env_generation(env_generation)
             .with_theme(theme);
@@ -1027,11 +1037,39 @@ impl TestApp {
                 .map(|sc| (sc.offset(), sc.max_offset()))
         });
         state.scene_key = Some(final_key);
-        // 场景完成读数在提交后交给 runtime；处理器提交的新状态只让下一次
-        // 构建看到更新，不从场景构建路径递归重建。
+        // 场景完成读数与元素布局几何在提交后交给 runtime；处理器提交的新状态只让
+        // 下一次构建看到更新，不从场景构建路径递归重建。
         let entered: Vec<NodeId> = scene.entered_overlay_roots().to_vec();
         let exited: Vec<NodeId> = scene.exited_overlay_roots().to_vec();
+        let geometries: Vec<(NodeId, zenui::ElementGeometry)> = scene
+            .elements()
+            .iter()
+            .map(|el| {
+                let r = el.rect();
+                let rect = zenui::view::Rect::new(r.x, r.y, r.width, r.height);
+                let geom = if let Some(sc) = scene.scroll_container(Some(el.id())) {
+                    let pb = sc.padding_box();
+                    zenui::ElementGeometry {
+                        rect,
+                        content_rect: zenui::view::Rect::new(pb.x, pb.y, pb.width, pb.height),
+                        scroll_offset: (sc.offset().x() as f32, sc.offset().y() as f32),
+                        scroll_size: (sc.content_width(), sc.content_height()),
+                        client_size: (pb.width, pb.height),
+                    }
+                } else {
+                    zenui::ElementGeometry {
+                        rect,
+                        content_rect: rect,
+                        scroll_offset: (0.0, 0.0),
+                        scroll_size: (r.width, r.height),
+                        client_size: (r.width, r.height),
+                    }
+                };
+                (el.id(), geom)
+            })
+            .collect();
         state.scene = Some(scene);
+        let _ = self.runtime.sync_element_geometries(geometries);
         if !entered.is_empty() || !exited.is_empty() {
             self.runtime
                 .dispatch_overlay_motion(target, &entered, &exited)

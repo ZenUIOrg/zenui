@@ -63,6 +63,24 @@ pub enum Pattern {
     AlertDialog,
     /// 组合框：名称、`expanded`、tab stop、弹层、方向键与 Escape。
     Combobox,
+    /// 按钮：名称、可聚焦与 Enter/Space 激活（切换按钮另检 `pressed`）。
+    Button,
+    /// 链接：名称、可聚焦与 Enter 激活。
+    Link,
+    /// 菜单栏：顶层菜单项的唯一 tab stop 与沿方向箭头导航。
+    Menubar,
+    /// 轮播：具名区域与导航/分页控件。
+    Carousel,
+    /// 微调数字输入：名称、值范围与上下/Home/End 步进。
+    SpinButton,
+    /// 交互式二维网格：名称、行列结构、唯一 tab stop 与二维方向键导航。
+    Grid,
+    /// 悬停提示：打开的 tooltip 文本、触发器 `described-by` 关联且不夺取焦点。
+    Tooltip,
+    /// 短时通知：实时区域角色（`status`/`alert`）与非空播报文本。
+    Toast,
+    /// 窗口分栏手柄：可聚焦带值范围的 `separator` 及方向键/Home/End 调整。
+    WindowSplitter,
 }
 
 impl Pattern {
@@ -83,6 +101,15 @@ impl Pattern {
             Self::Dialog => "dialog (modal)",
             Self::AlertDialog => "alert dialog",
             Self::Combobox => "combobox",
+            Self::Button => "button",
+            Self::Link => "link",
+            Self::Menubar => "menubar",
+            Self::Carousel => "carousel",
+            Self::SpinButton => "spinbutton",
+            Self::Grid => "grid",
+            Self::Tooltip => "tooltip",
+            Self::Toast => "toast",
+            Self::WindowSplitter => "window splitter",
         }
     }
 
@@ -102,6 +129,15 @@ impl Pattern {
             Self::Dialog => |ctx, root| popups::modal(ctx, root, Role::Dialog),
             Self::AlertDialog => |ctx, root| popups::modal(ctx, root, Role::AlertDialog),
             Self::Combobox => popups::combobox,
+            Self::Button => controls::button,
+            Self::Link => controls::link,
+            Self::Menubar => lists::menubar,
+            Self::Carousel => controls::carousel,
+            Self::SpinButton => controls::spin_button,
+            Self::Grid => lists::grid,
+            Self::Tooltip => popups::tooltip,
+            Self::Toast => controls::toast,
+            Self::WindowSplitter => controls::window_splitter,
         }
     }
 }
@@ -193,13 +229,15 @@ pub struct PatternRoot {
 }
 
 /// 弹层角色：折叠的触发器控制着它们时，触发器由弹层的 pattern 校验。
-const POPUP_ROLES: [Role; 6] = [
+const POPUP_ROLES: [Role; 8] = [
     Role::Menu,
     Role::Dialog,
     Role::AlertDialog,
+    Role::Listbox,
     Role::List,
     Role::Tree,
     Role::Table,
+    Role::Grid,
 ];
 
 /// 校验 `root`（缺省是整棵树）是否符合 `pattern`。
@@ -330,10 +368,17 @@ fn roots_of(tree: &PatternTree) -> Vec<(Pattern, usize)> {
             Some(Role::Toolbar) => Pattern::Toolbar,
             Some(Role::Tree) => Pattern::Tree,
             Some(Role::Menu) => Pattern::Menu,
+            Some(Role::MenuBar) => Pattern::Menubar,
             Some(Role::Dialog) => Pattern::Dialog,
             Some(Role::AlertDialog) => Pattern::AlertDialog,
             Some(Role::Combobox) => Pattern::Combobox,
-            Some(Role::List)
+            Some(Role::SpinButton) => Pattern::SpinButton,
+            Some(Role::Grid) => Pattern::Grid,
+            Some(Role::Tooltip) => Pattern::Tooltip,
+            Some(Role::Separator) if node.focusable && node.value.is_some() => {
+                Pattern::WindowSplitter
+            }
+            Some(Role::Listbox | Role::List)
                 if is_selection_list(tree, position) && !is_combobox_popup(tree, position) =>
             {
                 Pattern::Listbox
@@ -363,10 +408,11 @@ fn is_combobox_popup(tree: &PatternTree, position: usize) -> bool {
 
 /// 带可选项的列表才是列表框：选项声明 `selected`，或容器声明多选。
 fn is_selection_list(tree: &PatternTree, position: usize) -> bool {
-    tree.node(position).multi_selectable.is_some()
+    tree.node(position).role == Some(Role::Listbox)
+        || tree.node(position).multi_selectable.is_some()
         || tree.scope(position).into_iter().any(|member| {
             member != position
-                && tree.node(member).role == Some(Role::ListItem)
+                && matches!(tree.node(member).role, Some(Role::ListItem | Role::Option))
                 && tree.node(member).selected.is_some()
         })
 }

@@ -62,6 +62,7 @@ pub(crate) struct TreeHostState {
     pub(crate) hovered: Option<NodeId>,
     pub(crate) pressed: Option<NodeId>,
     pub(crate) interaction: InteractionPaths,
+    pub(crate) last_focus_visible: bool,
     pub(crate) hover_convergence: HoverConvergence,
     pub(crate) hover_diagnostics: Vec<HoverOscillationDiagnostic>,
     pub(crate) env_generation: u64,
@@ -121,6 +122,11 @@ impl TestHost {
         for state in self.trees.values_mut() {
             state.env_generation += 1;
         }
+    }
+
+    /// 便捷开关强制颜色模式（`@media (forced-colors: active)`），保留其余偏好不变。
+    pub fn set_forced_colors(&mut self, forced_colors: bool) {
+        self.set_preferences(self.preferences.with_forced_colors(forced_colors));
     }
 
     /// 当前测试宿主登记的自定义图标；默认没有。
@@ -184,6 +190,7 @@ impl TestHost {
             hovered: None,
             pressed: None,
             interaction: InteractionPaths::default(),
+            last_focus_visible: false,
             hover_convergence: HoverConvergence::new(),
             hover_diagnostics: Vec::new(),
             env_generation: 0,
@@ -209,6 +216,7 @@ impl TestHost {
             hovered: None,
             pressed: None,
             interaction: InteractionPaths::default(),
+            last_focus_visible: false,
             hover_convergence: HoverConvergence::new(),
             hover_diagnostics: Vec::new(),
             env_generation: 0,
