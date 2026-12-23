@@ -25,7 +25,7 @@ use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
-    Attr, CssInlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown,
+    Attr, CssInlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown, on_keyup,
     on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role,
     semantic_state, style_css,
 };
@@ -599,6 +599,18 @@ fn key_handler(
     }
 }
 
+fn keyup_handler(slot: ActionSlot) -> impl FnMut(&mut KeyEvent) + 'static {
+    move |event: &mut KeyEvent| {
+        let Some(key) = ActivationKey::from_key(event.key()) else {
+            return;
+        };
+        if let Ok(mut adapter) = slot.try_borrow_mut() {
+            adapter.dispatch(PressableEvent::KeyUp { key }, Some(ChangeSource::Keyboard));
+        }
+        event.consume();
+    }
+}
+
 fn click_handler(slot: ActionSlot) -> impl FnMut(&mut ClickEvent) + 'static {
     move |event: &mut ClickEvent| {
         let source = ChangeSource::of_input(event.source(), event.pointer_type());
@@ -686,6 +698,7 @@ pub(crate) fn mount_action_element(
     attrs.push(on_pointer_up(pointer_handler(Rc::clone(&slot))));
     attrs.push(on_pointer_cancel(pointer_handler(Rc::clone(&slot))));
     attrs.push(on_keydown(key_handler(Rc::clone(&slot), key_hook)));
+    attrs.push(on_keyup(keyup_handler(Rc::clone(&slot))));
     attrs.push(on_click(click_handler(Rc::clone(&slot))));
     attrs.push(on_blur(blur_handler(Rc::clone(&slot))));
     Ok(crate::ui_element_with_ref(

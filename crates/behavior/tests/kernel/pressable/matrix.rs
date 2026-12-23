@@ -21,6 +21,10 @@ fn keydown(key: ActivationKey, repeat: bool) -> PressableEvent {
     PressableEvent::KeyDown { key, repeat }
 }
 
+fn keyup(key: ActivationKey) -> PressableEvent {
+    PressableEvent::KeyUp { key }
+}
+
 #[test]
 fn instances_keep_independent_press_state_and_commands() {
     let mut host = BehaviorHost::new(FakeClock::new());
@@ -56,7 +60,6 @@ fn every_activation_is_exactly_one_typed_command() {
         PressableEvent::Click,
         PressableEvent::Tap,
         keydown(ActivationKey::Enter, false),
-        keydown(ActivationKey::Space, false),
     ] {
         let mut host = BehaviorHost::new(FakeClock::new());
         let probe = Probe::new();
@@ -88,6 +91,21 @@ fn every_activation_is_exactly_one_typed_command() {
             assert_eq!(probe.activations(), 1, "repeat is ignored");
         }
     }
+
+    // Space 在 keydown 进入按压态，在 keyup 精确激活一次。
+    let mut host = BehaviorHost::new(FakeClock::new());
+    let probe = Probe::new();
+    let handle = start(&mut host, probe.clone());
+    assert!(dispatch(&mut host, &handle, keydown(ActivationKey::Space, false)).is_empty());
+    assert_eq!(
+        host.state(&handle).map(|state| state.is_pressed()),
+        Some(true)
+    );
+    let commands = dispatch(&mut host, &handle, keyup(ActivationKey::Space));
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].kind(), CommandKind::Activate);
+    apply(commands);
+    assert_eq!(probe.activations(), 1);
 }
 
 #[test]

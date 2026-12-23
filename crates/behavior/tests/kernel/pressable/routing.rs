@@ -95,6 +95,17 @@ fn key_handler(slot: Slot) -> impl FnMut(&mut KeyEvent) + 'static {
     }
 }
 
+fn keyup_handler(slot: Slot) -> impl FnMut(&mut KeyEvent) + 'static {
+    move |event: &mut KeyEvent| {
+        if let Some(key) = ActivationKey::from_key(event.key()) {
+            with_adapter(&slot, |adapter| {
+                adapter.dispatch(PressableEvent::KeyUp { key });
+            });
+            event.consume();
+        }
+    }
+}
+
 fn mount(runtime: &mut Runtime, disabled: bool) -> (Slot, Rc<Cell<u32>>) {
     let slot: Slot = Rc::new(RefCell::new(None));
     let activations = Rc::new(Cell::new(0));
@@ -118,6 +129,7 @@ fn mount(runtime: &mut Runtime, disabled: bool) -> (Slot, Rc<Cell<u32>>) {
             let up = pointer_handler(Rc::clone(&slot_in));
             let cancel = pointer_handler(Rc::clone(&slot_in));
             let keys = key_handler(Rc::clone(&slot_in));
+            let keyups = keyup_handler(Rc::clone(&slot_in));
             let clicked = {
                 let slot = Rc::clone(&slot_in);
                 move |_event: &mut ClickEvent| {
@@ -146,6 +158,7 @@ fn mount(runtime: &mut Runtime, disabled: bool) -> (Slot, Rc<Cell<u32>>) {
                     on:pointerup={up}
                     on:pointercancel={cancel}
                     on:keydown={keys}
+                    on:keyup={keyups}
                     on:click={clicked}
                     on:tap={tapped}
                     on:blur={blurred}
@@ -281,7 +294,20 @@ fn keyboard_enter_and_space_activate_once_and_repeats_do_not() {
     runtime.dispatch_intent(repeat).expect("repeat");
     assert_eq!(activations.get(), 1, "key repeat is not a new activation");
 
-    runtime.keydown_node(node, Key::Space).expect("space");
+    runtime.keydown_node(node, Key::Space).expect("space down");
+    assert!(
+        state(&slot).is_pressed(),
+        "space keydown enters press state"
+    );
+    assert_eq!(
+        activations.get(),
+        1,
+        "space activates on keyup, not keydown"
+    );
+    runtime
+        .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
+    assert!(!state(&slot).is_pressed());
     assert_eq!(activations.get(), 2);
     assert_eq!(failures(&slot), 0);
 }

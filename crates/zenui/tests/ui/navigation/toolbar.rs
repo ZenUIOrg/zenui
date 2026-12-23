@@ -183,7 +183,12 @@ fn enter_space_pointer_and_mnemonic_activate_exactly_once() {
     runtime.focus_node(italic).expect("focus Italic");
     runtime.keydown_node(italic, Key::Enter).expect("enter");
     assert_eq!(*log.borrow(), ["bold", "italic"]);
-    runtime.keydown_node(italic, Key::Space).expect("space");
+    runtime
+        .keydown_node(italic, Key::Space)
+        .expect("space down");
+    runtime
+        .dispatch_keyup_node(italic, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
     assert_eq!(*log.borrow(), ["bold", "italic", "italic"]);
 
     click_pointer(&mut runtime, underline, 200);

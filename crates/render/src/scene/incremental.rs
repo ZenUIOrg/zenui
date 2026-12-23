@@ -594,9 +594,9 @@ pub(super) fn try_incremental_emit(
 
         // 光标继承检查：容器修改光标可能影响后代继承，回退全量发射；叶节点则 100% 局部。
         let effective_disabled = rec.inherited_disabled || element.disabled();
+        let cursor_disabled = effective_disabled || element.aria_disabled();
         let mut new_cursor = meta.cursor.unwrap_or(rec.inherited_cursor);
-        if effective_disabled && (rec.cursor_control || rec.inherited_cursor == Cursor::NotAllowed)
-        {
+        if cursor_disabled && (rec.cursor_control || rec.inherited_cursor == Cursor::NotAllowed) {
             new_cursor = Cursor::NotAllowed;
         }
         if rec.has_children && new_cursor != prev_el.cursor {

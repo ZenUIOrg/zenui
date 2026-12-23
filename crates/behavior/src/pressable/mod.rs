@@ -11,9 +11,10 @@
 //! click 各激活一次；运行时保证一次交互最多产生 click 或 tap 中的一个，
 //! 适配器把哪一个喂给行为都不重复。
 //!
-//! 键盘激活只识别 Enter 与 Space。适配器在把 keydown 交给行为后应 consume
-//! 该键，避免原生控件默认或宿主默认动作再触发一次；按住产生的自动重复
-//! 事件不激活。禁用或进入 inert 的目标由适配器投影成 [`PressableEvent::SetEnabled`]：
+//! 键盘激活只识别 Enter 与 Space：Enter 在 keydown（非重复）立即激活；Space 在
+//! keydown（非重复）进入按压态并由适配器阻止默认滚动，在 keyup 激活（中途失焦、
+//! Escape 或禁用则取消按压且不激活），与 HTML `<button>` / Win32 / `@ui-sdk` 语义一致。
+//! 禁用或进入 inert 的目标由适配器投影成 [`PressableEvent::SetEnabled`]：
 //! 它立即结束未完成的按压，并拒绝之后的激活，直到重新启用。
 //!
 //! 焦点与指针捕获是行为的显式命令：按下按配置产生
@@ -46,7 +47,7 @@ pub enum PressPhase {
 pub enum ActivationKey {
     /// Enter/Return；按下立即激活。
     Enter,
-    /// 空格；按下立即激活，与宿主原生控件默认一致。
+    /// 空格；按下进入按压态，抬起时激活（失焦或禁用取消）。
     Space,
 }
 
@@ -114,12 +115,17 @@ pub enum PressableEvent {
         /// 宿主分配的指针身份。
         pointer_id: u32,
     },
-    /// 键盘按下；只有 Enter 与 Space 是激活键。
+    /// 键盘按下；Enter 立即激活，Space 进入按压态并在 `KeyUp` 时激活。
     KeyDown {
         /// 已过滤的激活键。
         key: ActivationKey,
         /// 是否为按住产生的自动重复。
         repeat: bool,
+    },
+    /// 键盘抬起；若之前由 Space 开始了键盘按压且未失焦/取消，则在此激活。
+    KeyUp {
+        /// 已过滤的激活键。
+        key: ActivationKey,
     },
     /// 运行时已路由的 click。
     ///
@@ -148,6 +154,7 @@ pub enum PressableEvent {
 pub struct PressableState {
     phase: PressPhase,
     pointer: Option<u32>,
+    keyboard_space: bool,
     enabled: bool,
     aria_pressed: bool,
 }
@@ -261,17 +268,19 @@ impl<T> Pressable<T> {
 }
 
 impl<T: Clone> Pressable<T> {
-    /// 结束按压并释放捕获；调用方保证当前确实处于 `Pressed`。
+    /// 结束按压并按需释放指针捕获；调用方保证当前确实处于 `Pressed`。
     fn release(
         &self,
         state: PressableState,
     ) -> Transition<PressableState, Command<T>, PressableEvent> {
+        let had_pointer = state.pointer.is_some();
         let mut transition = Transition::to(PressableState {
             phase: PressPhase::Idle,
             pointer: None,
+            keyboard_space: false,
             ..state
         });
-        if self.capture_pointer {
+        if had_pointer && self.capture_pointer {
             transition = transition.with_command(Command::ReleasePointer(self.target.clone()));
         }
         transition
@@ -284,15 +293,17 @@ impl<T: Clone> Pressable<T> {
         activate: bool,
     ) -> Transition<PressableState, Command<T>, PressableEvent> {
         let was_pressed = matches!(state.phase, PressPhase::Pressed);
+        let had_pointer = state.pointer.is_some();
         let aria_pressed = if activate && self.toggle.is_some() {
             !state.aria_pressed
         } else {
             state.aria_pressed
         };
-        let changed = was_pressed || aria_pressed != state.aria_pressed;
+        let changed = was_pressed || state.keyboard_space || aria_pressed != state.aria_pressed;
         let next = PressableState {
             phase: PressPhase::Idle,
             pointer: None,
+            keyboard_space: false,
             enabled: state.enabled,
             aria_pressed,
         };
@@ -301,7 +312,7 @@ impl<T: Clone> Pressable<T> {
         } else {
             Transition::stay()
         };
-        if was_pressed && self.capture_pointer {
+        if was_pressed && had_pointer && self.capture_pointer {
             transition = transition.with_command(Command::ReleasePointer(self.target.clone()));
         }
         if activate {
@@ -323,6 +334,7 @@ impl<T: Clone + 'static> Behavior for Pressable<T> {
         PressableState {
             phase: PressPhase::Idle,
             pointer: None,
+            keyboard_space: false,
             enabled: self.enabled,
             aria_pressed: self.toggle.unwrap_or(false),
         }
@@ -345,6 +357,7 @@ impl<T: Clone + 'static> Behavior for Pressable<T> {
                 let mut transition = Transition::to(PressableState {
                     phase: PressPhase::Pressed,
                     pointer: Some(pointer_id),
+                    keyboard_space: false,
                     ..state
                 });
                 if self.focus_on_press {
@@ -364,12 +377,35 @@ impl<T: Clone + 'static> Behavior for Pressable<T> {
                     Transition::stay()
                 }
             }
-            PressableEvent::KeyDown { repeat, .. } => {
+            PressableEvent::KeyDown { key, repeat } => {
                 if !state.enabled || repeat || self.activation == ActivationMode::Routed {
                     return Transition::stay();
                 }
-                self.activate(state, true)
+                match key {
+                    ActivationKey::Enter => self.activate(state, true),
+                    ActivationKey::Space => {
+                        if matches!(state.phase, PressPhase::Pressed) {
+                            return Transition::stay();
+                        }
+                        Transition::to(PressableState {
+                            phase: PressPhase::Pressed,
+                            pointer: None,
+                            keyboard_space: true,
+                            ..state
+                        })
+                    }
+                }
             }
+            PressableEvent::KeyUp { key } => match key {
+                ActivationKey::Enter => Transition::stay(),
+                ActivationKey::Space => {
+                    if !state.keyboard_space {
+                        return Transition::stay();
+                    }
+                    let should_activate = state.enabled && self.activation == ActivationMode::Owned;
+                    self.activate(state, should_activate)
+                }
+            },
             PressableEvent::Click | PressableEvent::Tap => {
                 if !state.enabled {
                     return Transition::stay();
@@ -393,14 +429,16 @@ impl<T: Clone + 'static> Behavior for Pressable<T> {
                         ..state
                     });
                 }
-                let was_pressed = matches!(state.phase, PressPhase::Pressed);
+                let had_pointer =
+                    matches!(state.phase, PressPhase::Pressed) && state.pointer.is_some();
                 let mut transition = Transition::to(PressableState {
                     phase: PressPhase::Idle,
                     pointer: None,
+                    keyboard_space: false,
                     enabled: false,
                     ..state
                 });
-                if was_pressed && self.capture_pointer {
+                if had_pointer && self.capture_pointer {
                     transition =
                         transition.with_command(Command::ReleasePointer(self.target.clone()));
                 }

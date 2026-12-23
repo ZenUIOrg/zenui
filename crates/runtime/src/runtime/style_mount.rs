@@ -1938,7 +1938,10 @@ mod tests {
                 LengthPercentage::Px(v) => v.to_f64_px(),
                 other => panic!("expected px, got {other:?}"),
             };
-            (px(style.layout.padding.top), px(style.layout.padding.bottom))
+            (
+                px(style.layout.padding.top),
+                px(style.layout.padding.bottom),
+            )
         };
 
         let (top, bottom) = resolve_pad(&rt);

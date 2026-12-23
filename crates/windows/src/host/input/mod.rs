@@ -1139,9 +1139,13 @@ pub(super) fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>)
 }
 
 /// 用当前快照与宿主瞬态刷新交互路径；路径内容变化时推进 generation。
-pub(super) fn refresh_interaction_paths(snapshot: &PresentationSnapshot, window: &mut WindowHost) {
+pub(super) fn refresh_interaction_paths(
+    snapshot: &PresentationSnapshot,
+    window: &mut WindowHost,
+    keyboard_pressed: Option<NodeId>,
+) {
     let hover = node_path(snapshot, window.hovered);
-    let press = node_path(snapshot, window.pressed);
+    let press = node_path(snapshot, window.pressed.or(keyboard_pressed));
     let focus = node_path(snapshot, snapshot.focus());
     if window.interaction.hover_path() == hover.as_slice()
         && window.interaction.press_path() == press.as_slice()

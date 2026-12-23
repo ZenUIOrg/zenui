@@ -1071,7 +1071,10 @@ fn activate(runtime: &mut Runtime, input: Input, proposed: bool) {
             runtime.focus("Cell").expect("focus the control");
             runtime
                 .dispatch_intent(Intent::keydown(node, Key::Space, Modifiers::default()))
-                .expect("space activates");
+                .expect("space down");
+            runtime
+                .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
+                .expect("space up");
         }
         Input::Accessibility => {
             runtime

@@ -74,7 +74,7 @@ impl Runtime {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
-            if with_state(|state| state.element_effectively_disabled(element)) {
+            if with_state(|state| state.element_activation_blocked(element)) {
                 return Ok((TurnReport::default(), false));
             }
             let tree = with_state(|state| state.tree_for_element(element));
@@ -233,7 +233,7 @@ impl Runtime {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
-            if with_state(|state| state.element_effectively_disabled(element)) {
+            if with_state(|state| state.element_activation_blocked(element)) {
                 return Ok((TurnReport::default(), false));
             }
             let tree = with_state(|state| state.tree_for_element(element));
@@ -289,7 +289,7 @@ impl Runtime {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
-            if with_state(|state| state.element_effectively_disabled(element)) {
+            if with_state(|state| state.element_activation_blocked(element)) {
                 return Ok((TurnReport::default(), false));
             }
             let tree = with_state(|state| state.tree_for_element(element));
@@ -364,9 +364,15 @@ impl Runtime {
                 EventTarget::App => return Ok(TurnReport::default()),
             };
             let Some(element) = hit else {
+                if key == Key::Space {
+                    with_state(|state| state.pointer.keyboard_press = None);
+                }
                 return Ok(TurnReport::default());
             };
             if with_state(|state| state.element_effectively_disabled(element)) {
+                if key == Key::Space {
+                    with_state(|state| state.pointer.keyboard_press = None);
+                }
                 return Ok(TurnReport::default());
             }
             let tree = with_state(|state| state.tree_for_element(element));
@@ -376,6 +382,7 @@ impl Runtime {
             let mut key_event = KeyEvent::with_details(key, code, modifiers, false, event_target)
                 .with_composing(composing);
             let writes_before = with_state(State::write_witness);
+            let revision_before = with_state(|state| state.next_tree_revision);
             let _phase = self.enter_event_phase();
             let mut report = TurnReport::default();
             let mut stopped = false;
@@ -411,13 +418,45 @@ impl Runtime {
                         &mut report,
                     )? && stop
                     {
+                        stopped = true;
                         break;
                     }
                 }
             }
+            let mut nested_finalized = false;
+            if key == Key::Space {
+                let pending_press = with_state(|state| state.pointer.keyboard_press.take());
+                if !stopped
+                    && !key_event.is_consumed()
+                    && !key_event.prevents_default()
+                    && report.is_ok()
+                    && !self.turn_budget_exceeded()
+                    && let Some(press) = pending_press
+                    && press.element == element
+                    && with_state(|state| {
+                        state.element_is_current(element, press.node)
+                            && !state.element_activation_blocked(element)
+                            && state.is_button_role(element)
+                            && (state.has_click_handler(element)
+                                || state.is_submit_button(element)
+                                || state.is_reset_button(element))
+                    })
+                {
+                    let (activated, done) =
+                        self.activate_element(element, EventSource::Keyboard)?;
+                    report.absorb(activated);
+                    nested_finalized = done;
+                }
+            }
             report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
-            let committed = self.finish_turn_committed(&mut report);
+            if nested_finalized {
+                self.drain_turn_state(&mut report);
+                self.drain_queued_intents(&mut report);
+            } else {
+                self.finish_turn_committed(&mut report);
+            }
+            let committed = with_state(|state| state.next_tree_revision) != revision_before;
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(tree);
             if diff.moved || (committed && handler_wrote) {

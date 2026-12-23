@@ -916,8 +916,12 @@ impl Runtime {
     ) -> Result<bool, DispatchError> {
         let element = with_state(|state| {
             state.element_for_node(emit.target).ok().filter(|element| {
-                state.element_is_current(*element, emit.target)
-                    && !state.element_effectively_disabled(*element)
+                let blocked = if emit.kind == GestureEventKind::Tap {
+                    state.element_activation_blocked(*element)
+                } else {
+                    state.element_effectively_disabled(*element)
+                };
+                state.element_is_current(*element, emit.target) && !blocked
             })
         });
         let Some(element) = element else {

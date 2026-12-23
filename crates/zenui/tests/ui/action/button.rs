@@ -73,7 +73,11 @@ fn enter_space_and_key_repeat_never_double_activate() {
     repeat_key(&mut runtime, node, Key::Enter);
     assert_eq!(count.get(), 1, "key repeat is not a new activation");
 
-    runtime.keydown_node(node, Key::Space).expect("space");
+    runtime.keydown_node(node, Key::Space).expect("space down");
+    assert_eq!(count.get(), 1, "Space activates on keyup, not keydown");
+    runtime
+        .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
     assert_eq!(
         count.get(),
         2,

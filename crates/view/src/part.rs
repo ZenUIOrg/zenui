@@ -442,9 +442,9 @@ impl PartContext {
                         }
                         other => {
                             if let Some(name) = attr_name(&other)
-                                && let Some(slot) = slots.iter_mut().find(|slot| {
-                                    slot.as_ref().and_then(attr_name) == Some(name)
-                                })
+                                && let Some(slot) = slots
+                                    .iter_mut()
+                                    .find(|slot| slot.as_ref().and_then(attr_name) == Some(name))
                             {
                                 *slot = Some(other);
                             } else {

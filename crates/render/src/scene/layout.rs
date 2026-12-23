@@ -971,8 +971,9 @@ impl Emitter<'_> {
         let hovered = hovered_self(self.env, self.paths, id);
         let pointer_pressed = pressed_self(self.env, self.paths, id);
         let effective_disabled = inherited_disabled || element.disabled();
+        let cursor_disabled = effective_disabled || element.aria_disabled();
         let mut cursor = declared_cursor.unwrap_or(inherited_cursor);
-        if effective_disabled && (cursor_control || inherited_cursor == Cursor::NotAllowed) {
+        if cursor_disabled && (cursor_control || inherited_cursor == Cursor::NotAllowed) {
             cursor = Cursor::NotAllowed;
         }
         let scene_runs = translated_runs(&local_runs, border_origin);

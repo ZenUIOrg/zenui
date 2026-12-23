@@ -57,7 +57,10 @@ fn a_link_is_an_accessible_text_action_activated_by_every_path() {
     );
 
     runtime.keydown_node(node, Key::Enter).expect("enter");
-    runtime.keydown_node(node, Key::Space).expect("space");
+    runtime.keydown_node(node, Key::Space).expect("space down");
+    runtime
+        .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
     assert_eq!(count.get(), 3, "Enter and Space each activate once");
 
     repeat_key(&mut runtime, node, Key::Enter);

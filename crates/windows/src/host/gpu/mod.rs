@@ -1168,6 +1168,7 @@ impl Host {
             #[cfg(test)]
             let mut total_builds = 0usize;
             let host_ref: &Self = self;
+            let kb_pressed = self.runtime.keyboard_pressed_node(Some(window.ctx));
             let first_result = convergence.resolve_with(
                 conv_key,
                 initial_candidate,
@@ -1177,7 +1178,7 @@ impl Host {
                         total_builds += 1;
                     }
                     window.hovered = candidate;
-                    refresh_interaction_paths(snapshot, window);
+                    refresh_interaction_paths(snapshot, window, kb_pressed);
                     if first_pass {
                         sync_motion_clock(window, motion_now, motion_delta);
                     } else {
@@ -1199,12 +1200,12 @@ impl Host {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     window.hovered = saved_hovered;
-                    refresh_interaction_paths(snapshot, window);
+                    refresh_interaction_paths(snapshot, window, kb_pressed);
                     return Err(err);
                 }
             };
             window.hovered = outcome.hovered;
-            refresh_interaction_paths(snapshot, window);
+            refresh_interaction_paths(snapshot, window, kb_pressed);
             let mut active_sig = sig;
 
             // 对最终候选场景统一复核 capture-based 按压目标（覆盖第 1 遍、第 2 遍、锁定与自隐藏回退）：
@@ -1236,7 +1237,7 @@ impl Host {
                             post_builds += 1;
                         }
                         window.hovered = candidate;
-                        refresh_interaction_paths(snapshot, window);
+                        refresh_interaction_paths(snapshot, window, kb_pressed);
                         window
                             .scene_cache
                             .restore_motion_checkpoint(motion_cp.clone());
@@ -1254,12 +1255,12 @@ impl Host {
                     Ok(post_outcome) => post_outcome,
                     Err(err) => {
                         window.hovered = saved_after_first;
-                        refresh_interaction_paths(snapshot, window);
+                        refresh_interaction_paths(snapshot, window, kb_pressed);
                         return Err(err);
                     }
                 };
                 window.hovered = outcome.hovered;
-                refresh_interaction_paths(snapshot, window);
+                refresh_interaction_paths(snapshot, window, kb_pressed);
                 active_sig = post_sig;
             }
 
@@ -1269,7 +1270,8 @@ impl Host {
             outcome.scene
         } else {
             window.hover_convergence.reset();
-            refresh_interaction_paths(snapshot, window);
+            let kb_pressed = self.runtime.keyboard_pressed_node(Some(window.ctx));
+            refresh_interaction_paths(snapshot, window, kb_pressed);
             sync_motion_clock(window, motion_now, motion_delta);
             build_once(self, window, delta)?
         };

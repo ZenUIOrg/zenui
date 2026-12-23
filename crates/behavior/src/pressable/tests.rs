@@ -32,6 +32,10 @@ fn key(key: ActivationKey, repeat: bool) -> PressableEvent {
     PressableEvent::KeyDown { key, repeat }
 }
 
+fn keyup(key: ActivationKey) -> PressableEvent {
+    PressableEvent::KeyUp { key }
+}
+
 fn pressed(pointer_id: u32) -> PressableState {
     let behavior = behavior();
     let state = behavior.transition(&behavior.initial(), down(pointer_id));
@@ -183,11 +187,16 @@ fn a_configured_activation_reason_reaches_both_activation_paths() {
             PressableEvent::Click,
             PressableEvent::Tap,
             key(ActivationKey::Enter, false),
-            key(ActivationKey::Space, false),
         ] {
             let transition = behavior.transition(&behavior.initial(), event);
             assert_eq!(transition.commands(), &expected, "{reason:?} via {event:?}");
         }
+        let down_space = behavior.transition(&behavior.initial(), key(ActivationKey::Space, false));
+        assert!(down_space.commands().is_empty());
+        let pressed = *down_space.next_state().expect("space keydown presses");
+        assert!(pressed.is_pressed());
+        let up_space = behavior.transition(&pressed, keyup(ActivationKey::Space));
+        assert_eq!(up_space.commands(), &expected, "{reason:?} via Space keyup");
     }
 }
 
@@ -325,11 +334,15 @@ fn toggle_semantics_flip_the_pressed_value() {
     let second = *second.next_state().expect("toggled off");
     assert!(!second.aria_pressed());
 
-    let toggled = behavior.transition(&first, key(ActivationKey::Space, false));
+    let space_down = behavior.transition(&first, key(ActivationKey::Space, false));
+    let space_pressed = *space_down.next_state().expect("space presses");
+    assert!(space_down.commands().is_empty());
+    assert!(space_pressed.is_pressed());
+    let toggled = behavior.transition(&space_pressed, keyup(ActivationKey::Space));
     assert!(
         toggled
             .next_state()
-            .is_some_and(|state| !state.aria_pressed())
+            .is_some_and(|state| !state.aria_pressed() && !state.is_pressed())
     );
     assert_eq!(
         toggled.commands(),
@@ -338,6 +351,33 @@ fn toggle_semantics_flip_the_pressed_value() {
             reason: ChangeReason::Press,
         }]
     );
+}
+
+#[test]
+fn space_keydown_activates_on_keyup_and_cancels_on_blur_or_disable() {
+    let behavior = behavior();
+    let down = behavior.transition(&behavior.initial(), key(ActivationKey::Space, false));
+    let space_pressed = *down.next_state().expect("space presses");
+    assert!(space_pressed.is_pressed());
+    assert_eq!(space_pressed.pointer_id(), None);
+    assert!(down.commands().is_empty());
+
+    // Blur cancels keyboard Space press without emitting ReleasePointer or Activate.
+    let blurred = behavior.transition(&space_pressed, PressableEvent::Blur);
+    let after_blur = *blurred.next_state().expect("blur clears space press");
+    assert!(!after_blur.is_pressed());
+    assert!(blurred.commands().is_empty());
+    let late_up = behavior.transition(&after_blur, keyup(ActivationKey::Space));
+    assert!(late_up.next_state().is_none());
+    assert!(late_up.commands().is_empty());
+
+    // Disable cancels keyboard Space press without emitting ReleasePointer or Activate.
+    let down2 = behavior.transition(&behavior.initial(), key(ActivationKey::Space, false));
+    let space_pressed2 = *down2.next_state().expect("space presses");
+    let disabled = behavior.transition(&space_pressed2, PressableEvent::SetEnabled(false));
+    let after_disable = *disabled.next_state().expect("disabled clears press");
+    assert!(!after_disable.is_pressed());
+    assert!(disabled.commands().is_empty());
 }
 
 #[test]

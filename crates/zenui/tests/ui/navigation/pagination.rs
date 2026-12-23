@@ -167,7 +167,10 @@ fn keyboard_enter_and_space_activate_page_buttons() {
     assert_eq!(*log.borrow(), [2]);
     let three = label_id(&runtime, "3");
     runtime.focus_node(three).expect("focus 3");
-    runtime.keydown_node(three, Key::Space).expect("space");
+    runtime.keydown_node(three, Key::Space).expect("space down");
+    runtime
+        .dispatch_keyup_node(three, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
     assert_eq!(*log.borrow(), [2, 3]);
 }
 

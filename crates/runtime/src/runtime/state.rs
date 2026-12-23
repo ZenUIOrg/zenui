@@ -1459,12 +1459,15 @@ impl State {
 
     /// 从命中元素沿父链找最近的可处理 click；交互控件无 handler 时停止。
     ///
-    /// 自身或祖先 `disabled` 让整个派发成为空操作；按钮与复选框即使没有
+    /// 自身或祖先 `disabled` / `aria-disabled` 让整个派发成为空操作；按钮与复选框即使没有
     /// `on:click` 也是激活目标，因为它们有内建默认动作。
     pub(super) fn closest_click_target(&self, hit: NodeId) -> Result<Option<usize>, DispatchError> {
         let element = self.element_for_node(hit)?;
         let path = self.element_path(element);
-        if path.iter().any(|slot| self.element_is_disabled(*slot)) {
+        if path
+            .iter()
+            .any(|slot| self.element_is_disabled(*slot) || self.element_is_aria_disabled(*slot))
+        {
             return Ok(None);
         }
         for payload in path.into_iter().rev() {
@@ -1565,6 +1568,84 @@ impl State {
         };
         self.element_binding_table(element)
             .is_some_and(|table| table.bool_current(binding) == Some(true))
+    }
+
+    /// 元素已提交的类型化语义角色（`role="..."`）。
+    pub(super) fn element_role(&self, element: usize) -> Option<zenui_style::vocabulary::Role> {
+        let table = self.element_binding_table(element)?;
+        let mut role = None;
+        for attr in self.element_attrs(element) {
+            if attr.key == Some(AttrKey::Role)
+                && let Some(binding) = attr.binding
+                && table.is_role(binding)
+            {
+                role = table.role_current(binding);
+            }
+        }
+        role
+    }
+
+    /// 原生 `<button>` 或显式 `role="button"`（且未被 `role="link"` 覆写）的按钮类元素。
+    pub(super) fn is_button_role(&self, element: usize) -> bool {
+        let role = self.element_role(element);
+        role != Some(zenui_style::vocabulary::Role::Link)
+            && (self.element_tag(element) == "button"
+                || role == Some(zenui_style::vocabulary::Role::Button))
+    }
+
+    /// 显式 `role="link"` 的链接元素（仅 Enter 激活，Space 留给滚动）。
+    pub(super) fn is_link_role(&self, element: usize) -> bool {
+        self.element_role(element) == Some(zenui_style::vocabulary::Role::Link)
+    }
+
+    /// 元素是否声明了 `aria-disabled="true"`（语义禁用但保留焦点与悬停）。
+    pub(super) fn element_is_aria_disabled(&self, element: usize) -> bool {
+        let Some(table) = self.element_binding_table(element) else {
+            return false;
+        };
+        let mut active = false;
+        for attr in self.element_attrs(element) {
+            if attr.key != Some(AttrKey::AriaDisabled) {
+                continue;
+            }
+            let Some(binding) = attr.binding else {
+                continue;
+            };
+            if table.is_bool(binding) {
+                active = table.bool_current(binding) == Some(true);
+            } else if table.is_text(binding) {
+                active = table
+                    .text_current(binding)
+                    .is_some_and(|text| text.eq_ignore_ascii_case("true"));
+            }
+        }
+        active
+    }
+
+    /// 自身或任一祖先原生 `disabled` 或语义 `aria-disabled`：阻断 click/tap/change/助记符/键盘激活，
+    /// 但 `aria-disabled` 仍保留可聚焦性、指针 hover/enter/leave 与方向键导航（如 `focusableWhenDisabled`）。
+    pub(super) fn element_activation_blocked(&self, element: usize) -> bool {
+        let mut node = self.elements[element].id.node();
+        loop {
+            let Ok(slot) = self.nodes.get(node) else {
+                return true;
+            };
+            if slot.kind == Some(NodeKindTag::Element) {
+                let payload = slot.payload as usize;
+                if self
+                    .elements
+                    .get(payload)
+                    .is_some_and(|held| held.id.node() == node)
+                    && (self.element_is_disabled(payload) || self.element_is_aria_disabled(payload))
+                {
+                    return true;
+                }
+            }
+            let Some(parent) = slot.parent else {
+                return false;
+            };
+            node = parent;
+        }
     }
 
     /// 自身或任一祖先禁用；整个子树不参与输入、焦点与事件派发。
@@ -2558,11 +2639,12 @@ impl State {
         }
     }
 
-    /// 原生控件与显式挂接 focus/blur 的元素参与遍历；禁用与 `inert` 子树不参与接任或 Tab 顺序。
+    /// 原生控件、显式挂接 focus/blur 或声明有效 `tab-index` 的元素参与焦点管理；禁用与 `inert` 子树除外。
     pub(crate) fn is_focusable(&self, element: usize) -> bool {
         !self.element_effectively_disabled(element)
             && !self.element_has_inert_ancestor(element)
-            && self.element_is_inherently_focusable(element)
+            && (self.element_is_inherently_focusable(element)
+                || self.element_tab_index(element).is_some())
     }
 
     /// 元素本身的键盘可聚焦语义；`disabled` 与可见性由调用方另行组合。

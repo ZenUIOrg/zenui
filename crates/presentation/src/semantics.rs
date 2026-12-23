@@ -70,6 +70,12 @@ impl SnapshotSemantics {
         self.rich_mut().label = Some(label.into());
     }
 
+    /// runtime 专用：同步 `tab-index` 等动态属性决定的可聚焦语义。
+    #[doc(hidden)]
+    pub const fn set_focusable(&mut self, focusable: bool) {
+        self.focusable = focusable;
+    }
+
     /// 元素是否具有键盘可聚焦的固有语义，忽略 `disabled` 与可见性。
     pub const fn focusable(&self) -> bool {
         self.focusable
