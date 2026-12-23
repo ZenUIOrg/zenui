@@ -314,11 +314,13 @@ impl Host {
         if let (Some(snapshot), Some(viewport)) =
             (window.last_snapshot.as_ref(), window.last_viewport)
         {
+            let kb_pressed = self.runtime.keyboard_pressed_node(Some(window.ctx));
             let sig = window_non_pointer_env_sig(
                 window,
                 snapshot,
                 self.direction,
                 self.system_preferences,
+                kb_pressed,
             );
             let key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
             window.hover_convergence.unlock_if_key_differs(key);
@@ -738,6 +740,10 @@ impl Host {
             false
         };
         let pressed = window.pressed.take().is_some();
+        let had_keyboard_press = self
+            .runtime
+            .keyboard_pressed_node(Some(window.ctx))
+            .is_some();
         window.pointer_buttons = PointerButtons::NONE;
         if pressed {
             let sample = PointerSample {
@@ -753,7 +759,7 @@ impl Host {
             let _ = self.pointer_cancelled(window, sample);
         }
         let _ = self.runtime.release_pointer_capture_of(window.ctx);
-        if pressed || drag {
+        if pressed || drag || had_keyboard_press {
             window.paint_requested = true;
         }
         self.refresh_cursor(window);
@@ -780,13 +786,17 @@ impl Host {
             false
         };
         let was_pressed = window.pressed.take().is_some();
+        let was_keyboard_pressed = self
+            .runtime
+            .keyboard_pressed_node(Some(window.ctx))
+            .is_some();
         if was_pressed || was_dragging {
             window.release_capture = true;
         }
         let _ = self.runtime.release_pointer_capture_of(window.ctx);
         window.pointer_buttons = PointerButtons::NONE;
         let cancelled = self.cancel_compositions(window)?;
-        if cancelled || was_pressed || was_dragging {
+        if cancelled || was_pressed || was_dragging || was_keyboard_pressed {
             window.paint_requested = true;
         }
         self.refresh_cursor(window);
@@ -1139,9 +1149,13 @@ pub(super) fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>)
 }
 
 /// 用当前快照与宿主瞬态刷新交互路径；路径内容变化时推进 generation。
-pub(super) fn refresh_interaction_paths(snapshot: &PresentationSnapshot, window: &mut WindowHost) {
+pub(super) fn refresh_interaction_paths(
+    snapshot: &PresentationSnapshot,
+    window: &mut WindowHost,
+    keyboard_pressed: Option<NodeId>,
+) {
     let hover = node_path(snapshot, window.hovered);
-    let press = node_path(snapshot, window.pressed);
+    let press = node_path(snapshot, window.pressed.or(keyboard_pressed));
     let focus = node_path(snapshot, snapshot.focus());
     if window.interaction.hover_path() == hover.as_slice()
         && window.interaction.press_path() == press.as_slice()

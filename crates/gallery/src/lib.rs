@@ -1,8 +1,9 @@
 //! ZenUI 可见交互 gallery。
 //!
-//! `zenui-gallery` 不是公共 SDK crate：它以文档站式侧栏与全局外观开关承载
-//! 真实可渲染、可点击验证的组件与基础能力页面，随后续组件交付逐页扩展。
-//! 当前覆盖内建 Lucide 图标集合与自定义 SVG 图标注册。
+//! `zenui-gallery` 不是公共 SDK crate：它以文档站式侧栏、全语义 shadcn token 与
+//! 顶栏实时全局开关（Light/Dark、LTR/RTL、Text Scale 100%/125%/150%）承载真实可渲染、
+//! 可点击验证的组件与基础能力页面，随后续组件交付逐页扩展。
+//! 当前覆盖 `Foundations: Icons` 与 `Components: Button`。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -16,8 +17,10 @@ mod pages;
 
 use zenui_render::{IconRegistry, IconShape};
 
-pub use app::{GALLERY_WINDOW, GalleryApp, open_gallery_window};
-pub use pages::Page;
+pub use app::{
+    GALLERY_WINDOW, GalleryApp, GalleryLaunchOptions, open_gallery_window, open_gallery_window_with,
+};
+pub use pages::{Page, PageSection};
 
 /// Gallery 自定义图标注册名；在图标页展示应用侧 `IconShape::from_svg_paths` 注册路径。
 pub const CUSTOM_MARK_ICON: &str = "app-mark";

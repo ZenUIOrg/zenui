@@ -26,7 +26,7 @@ use zenui_macro::component;
 )]
 use zenui_runtime::{MountPlan, MountResult, Read, Signal};
 
-use crate::action::BoolProp;
+use crate::control::BoolProp;
 
 /// 当前页的来源。
 ///

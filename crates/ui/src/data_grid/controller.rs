@@ -486,11 +486,11 @@ pub(crate) fn mount(
 
 impl GridInner {
     pub(crate) fn is_disabled(&self) -> bool {
-        self.disabled.current()
+        self.disabled.current_or(true)
     }
 
     pub(crate) fn is_read_only(&self) -> bool {
-        self.read_only.current()
+        self.read_only.current_or(true)
     }
 
     /// 网格当前是否允许进入单元格编辑：编辑模式已启用，且网格不处于

@@ -125,8 +125,15 @@ impl<T: ReactiveValue> Signal<T> {
         }
     }
 
+    /// 可失败追踪读取：注册依赖，所属 owner 已释放时返回 `ReadFault::Disposed` 而不 panic。
+    pub fn try_get(self) -> Result<T, zenui_view::ReadFault> {
+        with_state_of(self.runtime, |state| {
+            state.try_read_signal(self.id, self.generation, true)
+        })
+    }
+
     /// setup 阶段的一次性读取：不注册依赖，读取失败返回 typed fault。
-    pub(crate) fn try_get_once(self) -> Result<T, zenui_view::ReadFault> {
+    pub fn try_get_once(self) -> Result<T, zenui_view::ReadFault> {
         with_state_of(self.runtime, |state| {
             state.try_read_signal(self.id, self.generation, false)
         })
@@ -261,8 +268,13 @@ impl<T: ReactiveValue> Memo<T> {
         }
     }
 
+    /// 可失败追踪读取：向上游 memo 注册依赖，失败返回 typed fault 而不 panic。
+    pub fn try_get(self) -> Result<T, zenui_view::ReadFault> {
+        self.read_result(true, false)
+    }
+
     /// setup 阶段的一次性读取：不向上游 memo 注册依赖，失败返回 typed fault。
-    pub(crate) fn try_get_once(self) -> Result<T, zenui_view::ReadFault> {
+    pub fn try_get_once(self) -> Result<T, zenui_view::ReadFault> {
         self.read_result(false, false)
     }
 
@@ -1386,6 +1398,10 @@ impl<T: ReactiveValue> zenui_view::ReadSource<T> for Signal<T> {
         (*self).try_get_once()
     }
 
+    fn read_tracked(&self) -> Result<T, zenui_view::ReadFault> {
+        (*self).try_get()
+    }
+
     fn identity(&self) -> zenui_view::ReadIdentity {
         zenui_view::ReadIdentity::Signal(self.source())
     }
@@ -1394,6 +1410,10 @@ impl<T: ReactiveValue> zenui_view::ReadSource<T> for Signal<T> {
 impl<T: ReactiveValue> zenui_view::ReadSource<T> for Memo<T> {
     fn read_once(&self) -> Result<T, zenui_view::ReadFault> {
         (*self).try_get_once()
+    }
+
+    fn read_tracked(&self) -> Result<T, zenui_view::ReadFault> {
+        (*self).try_get()
     }
 
     fn identity(&self) -> zenui_view::ReadIdentity {

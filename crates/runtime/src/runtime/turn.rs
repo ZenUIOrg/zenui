@@ -221,6 +221,11 @@ impl TurnReport {
         self.changed = true;
     }
 
+    /// 合并另一条 turn 报告（例如将成对 `keydown` + `keyup` 的变化、错误与显露结果合为一次交互报告）。
+    pub fn merge(&mut self, other: Self) {
+        self.absorb(other);
+    }
+
     /// 合并一个嵌套默认动作的报告：错误、flow、显露标志与 changed 都要回到外层 turn。
     pub(super) fn absorb(&mut self, other: Self) {
         self.errors.extend(other.errors);

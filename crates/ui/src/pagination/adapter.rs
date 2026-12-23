@@ -20,18 +20,19 @@ use zenui_view::{
 use super::math::{PageSlot, capacity, clamp_page, slots};
 use super::styles::{control_styles, gap_styles, page_styles, root_styles, summary_styles};
 use super::{PaginationCurrentSource, PaginationHandler, PaginationOptions};
-use crate::action::{BaseOptions, BoolProp, icon_node, mount_action_element, named};
+use crate::action::{BaseOptions, icon_node, mount_action_element, named};
+use crate::control::BoolProp;
 
 /// 组合禁用门：整组禁用或边界条件任一成立即禁用。
 fn bound_disabled(global: &BoolProp, bound: Memo<bool>) -> BoolProp {
     let global = global.clone();
-    BoolProp::Memo(memo(move || global.get() || bound.get()))
+    BoolProp::from(memo(move || global.current_or(true) || bound.get()))
 }
 
 fn stats_base(disabled: BoolProp) -> BaseOptions {
     BaseOptions {
         disabled,
-        loading: BoolProp::Static(false),
+        loading: BoolProp::from(false),
         access_key: None,
     }
 }
@@ -88,7 +89,7 @@ pub(crate) fn mount_pagination(
         let handler = on_change;
         let source = source_signal;
         Rc::new(move |page: usize, details: ChangeDetails| {
-            if disabled.get() {
+            if disabled.current_or(true) {
                 return;
             }
             let target = clamp_page(page, total);

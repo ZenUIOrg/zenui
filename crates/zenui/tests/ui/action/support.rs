@@ -84,8 +84,3 @@ pub(super) fn alt_key(runtime: &mut Runtime, target: NodeId, key: char) {
 pub(super) fn snapshot(runtime: &Runtime) -> zenui::presentation::PresentationSnapshot {
     runtime.presentation().expect("snapshot")
 }
-
-/// 元素是否显式选择在 RTL 中镜像。
-pub(super) fn mirrors_rtl(element: &zenui::presentation::SnapshotElement) -> bool {
-    crate::cascade_probe::mirrors_rtl(element)
-}

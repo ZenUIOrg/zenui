@@ -367,9 +367,13 @@ impl Host {
         }
         let Some(focused) = focused_input(&snapshot) else {
             // 没有文本输入焦点时仍把 keydown 交给 runtime：焦点控件、窗口
-            // fallback handler 与 Tab/Enter/Space 默认都在那里结算。
+            // fallback handler 与 Tab/Enter/Space/Escape 默认都在那里结算。
+            let kb_before = self.runtime.keyboard_pressed_node(Some(window.ctx));
             let report =
                 self.dispatch_key_intent(window, host_key(key), code, repeat, modifiers)?;
+            if self.runtime.keyboard_pressed_node(Some(window.ctx)) != kb_before {
+                window.paint_requested = true;
+            }
             if matches!(key, VK_HOME | VK_END) && !key_default_blocked(&report) {
                 // 显式滚动优先：丢弃本 turn 的显露请求与更早的 pending 显露。
                 window.reveal_requested = false;

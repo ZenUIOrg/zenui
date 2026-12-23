@@ -188,7 +188,10 @@ fn arrows_move_focus_without_selecting_and_skip_disabled_segments() {
     );
     runtime.keydown_node(alpha, Key::Home).expect("home");
     assert_eq!(focused_label(&runtime), Some("Alpha".to_owned()));
-    runtime.keydown_node(alpha, Key::Space).expect("space");
+    runtime.keydown_node(alpha, Key::Space).expect("space down");
+    runtime
+        .dispatch_keyup_node(alpha, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
     assert_eq!(
         *log.borrow(),
         [vec!["beta".to_owned()], vec!["alpha".to_owned()]]
@@ -629,6 +632,9 @@ fn segmented_change_details_report_reason_source_and_honour_cancel() {
         Key::Space,
         Modifiers::new(false, false, false, false),
     );
+    runtime
+        .dispatch_keyup_node(alpha, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
     runtime
         .change_node_with_subject(beta, true, zenui::view::ChangeSubject::Selected)
         .expect("uia select");

@@ -343,7 +343,7 @@ impl Runtime {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
-            if with_state(|state| state.element_effectively_disabled(element)) {
+            if with_state(|state| state.element_activation_blocked(element)) {
                 return Ok(TurnReport::default());
             }
             let tree = with_state(|state| state.tree_for_element(element));
@@ -426,7 +426,7 @@ impl Runtime {
         element: usize,
         source: EventSource,
     ) -> Result<(TurnReport, bool), DispatchError> {
-        if with_state(|state| state.element_effectively_disabled(element)) {
+        if with_state(|state| state.element_activation_blocked(element)) {
             return Ok((TurnReport::default(), false));
         }
         let node = with_state(|state| state.elements[element].id);
@@ -462,7 +462,7 @@ impl Runtime {
             let writes_before = with_state(State::write_witness);
             let revision_before = with_state(|state| state.next_tree_revision);
             let hit_element = with_state(|state| state.element_for_node(hit))?;
-            if with_state(|state| state.element_effectively_disabled(hit_element)) {
+            if with_state(|state| state.element_activation_blocked(hit_element)) {
                 return Ok((TurnReport::default(), false));
             }
             let tree = with_state(|state| state.tree_for_element(hit_element));
@@ -984,7 +984,14 @@ impl Runtime {
         // 跳只在 flush 里重算，提前取样会漏掉它们；默认内部 handler 由各自
         // 的 turn 报告负责。
         if let Some(tree) = routed_tree {
-            with_state(|state| state.set_focus_visible_in(tree, true));
+            with_state(|state| {
+                state.set_focus_visible_in(tree, true);
+                // Escape 无条件取消当前树上尚未抬起的键盘 Space 按压瞬态，
+                // 避免上层 handler 消费/阻止 Escape 或触发 turn 预算后残留挂起按压。
+                if key == Key::Escape {
+                    state.clear_keyboard_press_in_tree(tree);
+                }
+            });
         }
         let writes_before = with_state(State::write_witness);
         let revision_before = with_state(|state| state.next_tree_revision);
@@ -1059,7 +1066,7 @@ impl Runtime {
                 turn_finalized = finalized;
             } else {
                 turn_finalized =
-                    self.apply_key_default(hit, window, key, modifiers, hint, &mut report)?;
+                    self.apply_key_default(hit, window, key, modifiers, repeat, hint, &mut report)?;
             }
         }
         report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
@@ -1238,12 +1245,14 @@ impl Runtime {
     /// 的编辑都在自己的收尾里提交。调用方这时只结算本 turn 的其余记录与
     /// 排队 Intent，不得再调用 `finish_turn`：失败的 Show/For 仍带 dirty
     /// 标记，重试会重跑用户 factory 并把同一个错误重复记入报告。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_key_default(
         &mut self,
         hit: Option<usize>,
         window: Option<WindowCtx>,
         key: Key,
         modifiers: Modifiers,
+        repeat: bool,
         hint: TextKeyHint,
         report: &mut TurnReport,
     ) -> Result<bool, DispatchError> {
@@ -1255,6 +1264,10 @@ impl Runtime {
             report.extend_outcome(false, true);
         }
         match key {
+            Key::Escape => {
+                // 键盘按压取消已在 keydown 入口无条件执行；Escape 无额外默认动作。
+                return Ok(false);
+            }
             Key::Tab => {
                 let Some(window) = window else {
                     return Ok(false);
@@ -1269,47 +1282,72 @@ impl Runtime {
                 let Some(element) = hit else {
                     return Ok(false);
                 };
-                let tag = with_state(|state| state.element_tag(element));
+                let (tag, is_button, is_link) = with_state(|state| {
+                    (
+                        state.element_tag(element),
+                        state.is_button_role(element),
+                        state.is_link_role(element),
+                    )
+                });
                 let mut finalized = false;
-                match (key, tag) {
-                    (Key::Enter | Key::Space, "button") => {
-                        if with_state(|state| {
-                            state.has_click_handler(element)
-                                || state.is_submit_button(element)
-                                || state.is_reset_button(element)
-                        }) {
-                            let (activated, done) =
-                                self.activate_element(element, EventSource::Keyboard)?;
-                            report.absorb(activated);
-                            finalized = done;
-                        }
-                    }
-                    (Key::Enter | Key::Space, "checkbox") => {
+                if key == Key::Enter && (is_button || is_link) {
+                    if !repeat
+                        && with_state(|state| {
+                            !state.element_activation_blocked(element)
+                                && (state.has_click_handler(element)
+                                    || state.is_submit_button(element)
+                                    || state.is_reset_button(element))
+                        })
+                    {
                         let (activated, done) =
                             self.activate_element(element, EventSource::Keyboard)?;
                         report.absorb(activated);
                         finalized = done;
                     }
-                    (Key::Enter, "text-input") => {
-                        // 多行编辑器的 Enter 是一次本地编辑：插入换行并且
-                        // 不提交最近的表单；显式提交走按钮或组件组合键。
-                        if let Some(done) = self.multiline_enter_default(element, report)? {
-                            return Ok(done);
-                        }
-                        let form = with_state(|state| state.ancestor_form(element));
-                        if let Some(form) = form {
-                            let form_id = with_state(|state| state.elements[form].id);
-                            let has_submit =
-                                with_state(|state| state.has_event(form, EventKind::Submit));
-                            if has_submit {
-                                let (submitted, done) =
-                                    self.submit_node_inner(form_id, EventSource::Keyboard)?;
-                                report.absorb(submitted);
-                                finalized = done;
-                            }
+                } else if key == Key::Space && is_button {
+                    if with_state(|state| !state.element_activation_blocked(element)) {
+                        // Space 在 keydown 阻止宿主滚动并进入按压态（驱动 `:active`），
+                        // 在 `keyup` 时真正激活；长按 repeat 不重复触发。
+                        report.extend_outcome(false, true);
+                        if !repeat {
+                            with_state(|state| {
+                                if let Some(tree) = state.tree_for_element(element) {
+                                    let node = state.elements[element].id;
+                                    state.pointer.keyboard_press =
+                                        Some(super::pointer::KeyboardPress {
+                                            tree,
+                                            element,
+                                            node,
+                                        });
+                                }
+                            });
                         }
                     }
-                    _ => {}
+                } else if tag == "checkbox" {
+                    if !repeat && with_state(|state| !state.element_activation_blocked(element)) {
+                        let (activated, done) =
+                            self.activate_element(element, EventSource::Keyboard)?;
+                        report.absorb(activated);
+                        finalized = done;
+                    }
+                } else if key == Key::Enter && tag == "text-input" {
+                    // 多行编辑器的 Enter 是一次本地编辑：插入换行并且
+                    // 不提交最近的表单；显式提交走按钮或组件组合键。
+                    if let Some(done) = self.multiline_enter_default(element, report)? {
+                        return Ok(done);
+                    }
+                    let form = with_state(|state| state.ancestor_form(element));
+                    if let Some(form) = form {
+                        let form_id = with_state(|state| state.elements[form].id);
+                        let has_submit =
+                            with_state(|state| state.has_event(form, EventKind::Submit));
+                        if has_submit {
+                            let (submitted, done) =
+                                self.submit_node_inner(form_id, EventSource::Keyboard)?;
+                            report.absorb(submitted);
+                            finalized = done;
+                        }
+                    }
                 }
                 return Ok(finalized);
             }

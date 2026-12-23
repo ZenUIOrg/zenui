@@ -1,13 +1,9 @@
-//! 动作组件共享的 props、按压适配器与 token 化样式。
+//! 动作原语与未迁移 C 系列动作控件共享基础设施。
 //!
-//! `Button`、`IconButton`、`ToggleButton` 与 `Link` 都是 C02 可按下行为的
-//! 组件适配器：组件创建 `ElementRef` 与 `BehaviorHost`，把视图事件喂给
-//! `Pressable`，再把 `Command::Activate` 落到业务回调、其余命令落到元素
-//! 能力。一次指针/键盘/助记符/UIA 激活只经过这一条路径，组件不自己合成
-//! 第二套 click。
-//!
-//! 视觉变体与尺寸映射到编译期配方表：经 `ui_recipe!`（`recipe!` / Tailwind 4.3.5
-//! 级联引擎）校验与下沉，之后按 `&'static Sheet` 复用。组件颜色、间距、圆角与焦点环全部来自主题 token。
+//! - [`Button`]（[`button`] 模块）已是全新纯无样式 `@ui-sdk` 按钮原语，零视觉样式、
+//!   零 `Pressable` 双桥接；视觉皮肤由 `zenui::shadcn::Button` 组合叠加。
+//! - `ToggleButton`、`Link` 及 `Toolbar` 成员在各自 C 迁移单落地前暂沿用本模块的
+//!   `Pressable` 适配与 `ActionOptions` / `ActionVariant` / `ActionSize`。
 
 use std::cell::RefCell;
 use std::fmt;
@@ -18,28 +14,29 @@ use zenui_behavior::kernel::{
 };
 use zenui_behavior::pressable::{ActivationKey, Pressable, PressableEvent};
 use zenui_runtime::{
-    ElementRef, KeyEvent, Memo, MountError, MountResult, MouseButton, Once, PointerEvent,
-    PointerEventKind, PointerType, Read, Signal, memo, mount_cx,
+    ElementRef, KeyEvent, Memo, MountError, MountResult, MouseButton, PointerEvent,
+    PointerEventKind, PointerType, Read, memo, mount_cx,
 };
 use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
-    Attr, CssInlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown,
+    Attr, CssInlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown, on_keyup,
     on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role,
     semantic_state, style_css,
 };
 use zenui_view::{ChangeEvent, ClickEvent, EventSource, on_change, on_click};
 
+use crate::control::BoolProp;
+
 mod button;
 mod link;
 mod toggle;
 
-pub use button::{Button, IconButton};
+pub use button::{Button, ButtonType, DEFAULT_PENDING_ANNOUNCEMENT, PENDING_ANNOUNCEMENT_DELAY};
 pub use link::Link;
 pub use toggle::{ToggleButton, TogglePressed};
 
-pub(crate) use button::{button_node, icon_button_node};
 pub(crate) use toggle::toggle_button_node;
 
 /// 动作回调：指针、键盘、助记符或 UIA 激活时调用一次。
@@ -105,76 +102,9 @@ impl fmt::Debug for ToggleHandler {
     }
 }
 
-/// 按钮组件的布尔 prop 读源。
-///
-/// `disabled` 与 `loading` 接受静态 bool、`once`、`Signal<bool>`、
-/// `Memo<bool>` 或已有的 `Read<bool>`；裸值在构造时变成静态读源。
-/// `Signal`/`Memo` 句柄保留类型化读取，组件派生状态因此随它们失效并更新；
-/// 裸 `Read<bool>` 是挂载时的一次性读取，不建立后续更新依赖。读取失败时
-/// 按 `true`（禁用）处理，避免把状态未知的控件当作可激活。
-#[derive(Clone, Debug)]
-pub enum BoolProp {
-    /// 静态值或显式一次快照。
-    Static(bool),
-    /// 响应式 signal；读取注册依赖。
-    Signal(Signal<bool>),
-    /// 响应式 memo；读取注册依赖。
-    Memo(Memo<bool>),
-    /// 类型擦除读源；组件按挂载时值读取，不追踪后续更新。
-    Read(Read<bool>),
-}
-
-impl BoolProp {
-    /// 当前布尔值；失效读源按禁用保守处理。
-    pub(crate) fn get(&self) -> bool {
-        match self {
-            Self::Static(value) => *value,
-            Self::Signal(signal) => signal.get(),
-            Self::Memo(memo) => memo.get(),
-            Self::Read(read) => read.clone().read_once().unwrap_or(true),
-        }
-    }
-}
-
-impl Default for BoolProp {
-    fn default() -> Self {
-        Self::Static(false)
-    }
-}
-
-impl From<bool> for BoolProp {
-    fn from(value: bool) -> Self {
-        Self::Static(value)
-    }
-}
-
-impl From<Once<bool>> for BoolProp {
-    fn from(value: Once<bool>) -> Self {
-        Self::Static(value.into_inner())
-    }
-}
-
-impl From<Signal<bool>> for BoolProp {
-    fn from(value: Signal<bool>) -> Self {
-        Self::Signal(value)
-    }
-}
-
-impl From<Memo<bool>> for BoolProp {
-    fn from(value: Memo<bool>) -> Self {
-        Self::Memo(value)
-    }
-}
-
-impl From<Read<bool>> for BoolProp {
-    fn from(value: Read<bool>) -> Self {
-        Self::Read(value)
-    }
-}
-
-/// 按钮的视觉权重。
+/// 未迁移动作控件（`ToggleButton`、`Toolbar`）的视觉权重。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ButtonVariant {
+pub enum ActionVariant {
     /// 主要操作：强调色底、反色文字。
     Primary,
     /// 次要操作：控件底色，可平移的悬浮与按下反馈。
@@ -186,9 +116,9 @@ pub enum ButtonVariant {
     Destructive,
 }
 
-/// 按钮尺寸：决定内边距与字号。
+/// 未迁移动作控件（`ToggleButton`、`Toolbar`）的尺寸。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ButtonSize {
+pub enum ActionSize {
     /// 小号。
     Small,
     /// 中号，默认。
@@ -203,7 +133,7 @@ pub enum ButtonSize {
 /// 逻辑位置随窗口方向翻转：`flex-row` 在 RTL 中把 leading 放到右侧，组件
 /// 不按物理左右写死顺序。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum IconPosition {
+pub enum ActionIconPosition {
     /// 标签之前（LTR 左侧）。
     #[default]
     Leading,
@@ -211,21 +141,21 @@ pub enum IconPosition {
     Trailing,
 }
 
-/// `Button` 与 `ToggleButton` 的变体、尺寸与状态选项。
+/// `ToggleButton` 与 `Toolbar` 成员的变体、尺寸与状态选项。
 ///
 /// 用链式 setter 构造；未设置的字段取主题中立默认值。
 #[derive(Clone, Debug, Default)]
-pub struct ButtonOptions {
-    variant: ButtonVariant,
-    size: ButtonSize,
-    disabled: BoolProp,
-    loading: BoolProp,
-    access_key: Option<char>,
-    icon: Option<&'static str>,
-    icon_position: IconPosition,
+pub struct ActionOptions {
+    pub(crate) variant: ActionVariant,
+    pub(crate) size: ActionSize,
+    pub(crate) disabled: BoolProp,
+    pub(crate) loading: BoolProp,
+    pub(crate) access_key: Option<char>,
+    pub(crate) icon: Option<&'static str>,
+    pub(crate) icon_position: ActionIconPosition,
 }
 
-impl ButtonOptions {
+impl ActionOptions {
     /// 全部使用默认值的选项。
     pub fn new() -> Self {
         Self::default()
@@ -233,14 +163,14 @@ impl ButtonOptions {
 
     /// 设置视觉权重。
     #[must_use]
-    pub fn variant(mut self, variant: ButtonVariant) -> Self {
+    pub fn variant(mut self, variant: ActionVariant) -> Self {
         self.variant = variant;
         self
     }
 
     /// 设置尺寸。
     #[must_use]
-    pub fn size(mut self, size: ButtonSize) -> Self {
+    pub fn size(mut self, size: ActionSize) -> Self {
         self.size = size;
         self
     }
@@ -277,12 +207,12 @@ impl ButtonOptions {
 
     /// 设置图标相对标签的逻辑位置。
     #[must_use]
-    pub fn icon_position(mut self, position: IconPosition) -> Self {
+    pub fn icon_position(mut self, position: ActionIconPosition) -> Self {
         self.icon_position = position;
         self
     }
 
-    fn base(&self) -> BaseOptions {
+    pub(crate) fn base(&self) -> BaseOptions {
         BaseOptions {
             disabled: self.disabled.clone(),
             loading: self.loading.clone(),
@@ -294,14 +224,14 @@ impl ButtonOptions {
     /// 动态值因此只按挂载时快照处理，加载折叠为同一禁用门。
     pub(crate) fn into_static_item(mut self, disabled: bool) -> Self {
         let frozen = self.static_disabled(disabled);
-        self.disabled = BoolProp::Static(frozen);
-        self.loading = BoolProp::Static(false);
+        self.disabled = BoolProp::from(frozen);
+        self.loading = BoolProp::from(false);
         self
     }
 
     /// 挂载时快照的禁用状态；工具栏用它决定成员是否参与 roving。
     pub(crate) fn static_disabled(&self, disabled: bool) -> bool {
-        self.disabled.get() || self.loading.get() || disabled
+        self.disabled.read_once_or(true) || self.loading.read_once_or(true) || disabled
     }
 
     /// 声明的 Alt 助记符；组合控件在挂载期校验前读取。
@@ -310,17 +240,17 @@ impl ButtonOptions {
     }
 }
 
-/// `IconButton` 的变体、尺寸与状态选项；图标本身是必需 prop。
+/// `ToolbarIconButton` 的变体、尺寸与状态选项；图标本身是必需参数。
 #[derive(Clone, Debug, Default)]
-pub struct IconButtonOptions {
-    variant: ButtonVariant,
-    size: ButtonSize,
+pub struct IconActionOptions {
+    variant: ActionVariant,
+    size: ActionSize,
     disabled: BoolProp,
     loading: BoolProp,
     access_key: Option<char>,
 }
 
-impl IconButtonOptions {
+impl IconActionOptions {
     /// 全部使用默认值的选项。
     pub fn new() -> Self {
         Self::default()
@@ -328,14 +258,14 @@ impl IconButtonOptions {
 
     /// 设置视觉权重。
     #[must_use]
-    pub fn variant(mut self, variant: ButtonVariant) -> Self {
+    pub fn variant(mut self, variant: ActionVariant) -> Self {
         self.variant = variant;
         self
     }
 
     /// 设置尺寸。
     #[must_use]
-    pub fn size(mut self, size: ButtonSize) -> Self {
+    pub fn size(mut self, size: ActionSize) -> Self {
         self.size = size;
         self
     }
@@ -347,7 +277,7 @@ impl IconButtonOptions {
         self
     }
 
-    /// 设置加载读源；语义与 [`ButtonOptions::loading`] 相同。
+    /// 设置加载读源；语义与 [`ActionOptions::loading`] 相同。
     #[must_use]
     pub fn loading(mut self, loading: impl Into<BoolProp>) -> Self {
         self.loading = loading.into();
@@ -369,24 +299,87 @@ impl IconButtonOptions {
         }
     }
 
-    /// 工具栏成员在挂载时固化启用状态；语义与
-    /// [`ButtonOptions::into_static_item`] 相同。
+    /// 工具栏成员在挂载时固化启用状态；语义与 [`ActionOptions::into_static_item`] 相同。
     pub(crate) fn into_static_item(mut self, disabled: bool) -> Self {
         let frozen = self.static_disabled(disabled);
-        self.disabled = BoolProp::Static(frozen);
-        self.loading = BoolProp::Static(false);
+        self.disabled = BoolProp::from(frozen);
+        self.loading = BoolProp::from(false);
         self
     }
 
     /// 挂载时快照的禁用状态；工具栏用它决定成员是否参与 roving。
     pub(crate) fn static_disabled(&self, disabled: bool) -> bool {
-        self.disabled.get() || self.loading.get() || disabled
+        self.disabled.read_once_or(true) || self.loading.read_once_or(true) || disabled
     }
 
     /// 声明的 Alt 助记符；组合控件在挂载期校验前读取。
     pub(crate) fn access_key_value(&self) -> Option<char> {
         self.access_key
     }
+}
+
+/// 工具栏未迁移成员的文本动作按钮节点。
+pub(crate) fn action_button_node(
+    target: ElementRef,
+    label: String,
+    on_click: ActivateHandler,
+    options: ActionOptions,
+    extra_attrs: Vec<Attr>,
+    key_hook: Option<ActionKeyHook>,
+) -> MountResult<PlanNode> {
+    require_label(&label, "Toolbar")?;
+    if let Some(icon) = options.icon {
+        require_icon(icon, "Toolbar")?;
+    }
+    require_access_key(options.access_key, "Toolbar")?;
+    let children = action_children(label.clone(), options.icon, options.icon_position);
+    let mut attrs = extra_attrs;
+    attrs.push(named(&label));
+    let activate =
+        Rc::new(move |_source: Option<ChangeSource>, _reason: ChangeReason| on_click.call());
+    mount_action_element(
+        target,
+        &options.base(),
+        activate,
+        ChangeReason::Press,
+        "button",
+        action_button_styles(options.variant, options.size),
+        Vec::new(),
+        attrs,
+        children,
+        key_hook,
+    )
+}
+
+/// 工具栏未迁移成员的图标动作按钮节点。
+pub(crate) fn action_icon_button_node(
+    target: ElementRef,
+    label: String,
+    icon: &'static str,
+    on_click: ActivateHandler,
+    options: IconActionOptions,
+    extra_attrs: Vec<Attr>,
+    key_hook: Option<ActionKeyHook>,
+) -> MountResult<PlanNode> {
+    require_label(&label, "Toolbar")?;
+    require_icon(icon, "Toolbar")?;
+    require_access_key(options.access_key, "Toolbar")?;
+    let mut attrs = extra_attrs;
+    attrs.push(named(&label));
+    let activate =
+        Rc::new(move |_source: Option<ChangeSource>, _reason: ChangeReason| on_click.call());
+    mount_action_element(
+        target,
+        &options.base(),
+        activate,
+        ChangeReason::Press,
+        "button",
+        action_icon_button_styles(options.variant, options.size),
+        Vec::new(),
+        attrs,
+        vec![icon_node(icon)],
+        key_hook,
+    )
 }
 
 /// 以调用方提供的引用挂载一个导航链接；组合控件用它保持成员顺序。
@@ -477,8 +470,8 @@ impl BaseOptions {
     /// 只带静态状态的输入；工具栏与分段控件要求成员在挂载时固定。
     pub(crate) fn static_state(disabled: bool, access_key: Option<char>) -> Self {
         Self {
-            disabled: BoolProp::Static(disabled),
-            loading: BoolProp::Static(false),
+            disabled: BoolProp::from(disabled),
+            loading: BoolProp::from(false),
             access_key,
         }
     }
@@ -501,7 +494,7 @@ impl PressableAdapter {
     /// `source` 是解释这次事件的输入来源；它随这次派发产生的激活命令一起
     /// 交给回调，因此激活报告的来源与产生它的那次输入一致。
     fn dispatch(&mut self, event: PressableEvent, source: Option<ChangeSource>) {
-        let enabled = !self.disabled.get();
+        let enabled = !self.disabled.try_get().unwrap_or(true);
         self.apply(PressableEvent::SetEnabled(enabled), None);
         if !enabled {
             return;
@@ -576,6 +569,11 @@ fn key_handler(
     hook: Option<ActionKeyHook>,
 ) -> impl FnMut(&mut KeyEvent) + 'static {
     move |event: &mut KeyEvent| {
+        if event.key() == zenui_view::Key::Escape
+            && let Ok(mut adapter) = slot.try_borrow_mut()
+        {
+            adapter.dispatch(PressableEvent::CancelKeyboard, None);
+        }
         if let Some(hook) = &hook {
             let handled = hook.try_borrow_mut().is_ok_and(|mut hook| hook(event));
             if handled {
@@ -595,6 +593,18 @@ fn key_handler(
         }
         // 行为拥有键盘激活：消费激活键，运行时原生按钮默认不再激活一次；
         // 按住重复同样消费但不激活。
+        event.consume();
+    }
+}
+
+fn keyup_handler(slot: ActionSlot) -> impl FnMut(&mut KeyEvent) + 'static {
+    move |event: &mut KeyEvent| {
+        let Some(key) = ActivationKey::from_key(event.key()) else {
+            return;
+        };
+        if let Ok(mut adapter) = slot.try_borrow_mut() {
+            adapter.dispatch(PressableEvent::KeyUp { key }, Some(ChangeSource::Keyboard));
+        }
         event.consume();
     }
 }
@@ -635,7 +645,7 @@ fn mount_adapter(
     let disabled = {
         let disabled = base.disabled.clone();
         let loading = base.loading.clone();
-        memo(move || disabled.get() || loading.get())
+        memo(move || disabled.current_or(true) || loading.current_or(true))
     };
     let slot = Rc::new(RefCell::new(PressableAdapter {
         host,
@@ -686,6 +696,7 @@ pub(crate) fn mount_action_element(
     attrs.push(on_pointer_up(pointer_handler(Rc::clone(&slot))));
     attrs.push(on_pointer_cancel(pointer_handler(Rc::clone(&slot))));
     attrs.push(on_keydown(key_handler(Rc::clone(&slot), key_hook)));
+    attrs.push(on_keyup(keyup_handler(Rc::clone(&slot))));
     attrs.push(on_click(click_handler(Rc::clone(&slot))));
     attrs.push(on_blur(blur_handler(Rc::clone(&slot))));
     Ok(crate::ui_element_with_ref(
@@ -751,120 +762,121 @@ pub(crate) fn icon_node(name: &'static str) -> PlanNode {
     )
 }
 
-/// 按钮子节点：leading 图标在标签前，trailing 在标签后。
-pub(crate) fn button_children(
+/// 未迁移动作控件子节点：leading 图标在标签前，trailing 在标签后。
+pub(crate) fn action_children(
     label: String,
     icon: Option<&'static str>,
-    position: IconPosition,
+    position: ActionIconPosition,
 ) -> Vec<PlanNode> {
     let mut children = Vec::with_capacity(2);
     if let Some(icon) = icon
-        && position == IconPosition::Leading
+        && position == ActionIconPosition::Leading
     {
         children.push(icon_node(icon));
     }
     children.push(label_node(label));
     if let Some(icon) = icon
-        && position == IconPosition::Trailing
+        && position == ActionIconPosition::Trailing
     {
         children.push(icon_node(icon));
     }
     children
 }
 
-/// 只含图标的子节点。
-pub(crate) fn icon_only_children(icon: &'static str) -> Vec<PlanNode> {
-    vec![icon_node(icon)]
-}
-
-fn button_common() -> &'static Sheet {
+fn action_button_common() -> &'static Sheet {
     crate::ui_recipe!(
         "gap-2 rounded-sm focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground"
     )
 }
 
-pub(crate) fn button_styles(variant: ButtonVariant, size: ButtonSize) -> [&'static Sheet; 2] {
+pub(crate) fn action_button_styles(
+    variant: ActionVariant,
+    size: ActionSize,
+) -> [&'static Sheet; 2] {
     let specific = match (variant, size) {
-        (ButtonVariant::Primary, ButtonSize::Small) => crate::ui_recipe!(
+        (ActionVariant::Primary, ActionSize::Small) => crate::ui_recipe!(
             "px-2 py-1 text-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
         ),
-        (ButtonVariant::Primary, ButtonSize::Medium) => crate::ui_recipe!(
+        (ActionVariant::Primary, ActionSize::Medium) => crate::ui_recipe!(
             "px-3 py-2 text-base bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
         ),
-        (ButtonVariant::Primary, ButtonSize::Large) => crate::ui_recipe!(
+        (ActionVariant::Primary, ActionSize::Large) => crate::ui_recipe!(
             "px-4 py-3 text-lg bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
         ),
-        (ButtonVariant::Secondary, ButtonSize::Small) => crate::ui_recipe!(
+        (ActionVariant::Secondary, ActionSize::Small) => crate::ui_recipe!(
             "px-2 py-1 text-sm bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
         ),
-        (ButtonVariant::Secondary, ButtonSize::Medium) => crate::ui_recipe!(
+        (ActionVariant::Secondary, ActionSize::Medium) => crate::ui_recipe!(
             "px-3 py-2 text-base bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
         ),
-        (ButtonVariant::Secondary, ButtonSize::Large) => crate::ui_recipe!(
+        (ActionVariant::Secondary, ActionSize::Large) => crate::ui_recipe!(
             "px-4 py-3 text-lg bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
         ),
-        (ButtonVariant::Ghost, ButtonSize::Small) => crate::ui_recipe!(
+        (ActionVariant::Ghost, ActionSize::Small) => crate::ui_recipe!(
             "px-2 py-1 text-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
         ),
-        (ButtonVariant::Ghost, ButtonSize::Medium) => crate::ui_recipe!(
+        (ActionVariant::Ghost, ActionSize::Medium) => crate::ui_recipe!(
             "px-3 py-2 text-base bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
         ),
-        (ButtonVariant::Ghost, ButtonSize::Large) => crate::ui_recipe!(
+        (ActionVariant::Ghost, ActionSize::Large) => crate::ui_recipe!(
             "px-4 py-3 text-lg bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
         ),
-        (ButtonVariant::Destructive, ButtonSize::Small) => crate::ui_recipe!(
+        (ActionVariant::Destructive, ActionSize::Small) => crate::ui_recipe!(
             "px-2 py-1 text-sm bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
         ),
-        (ButtonVariant::Destructive, ButtonSize::Medium) => crate::ui_recipe!(
+        (ActionVariant::Destructive, ActionSize::Medium) => crate::ui_recipe!(
             "px-3 py-2 text-base bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
         ),
-        (ButtonVariant::Destructive, ButtonSize::Large) => crate::ui_recipe!(
+        (ActionVariant::Destructive, ActionSize::Large) => crate::ui_recipe!(
             "px-4 py-3 text-lg bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
         ),
     };
-    [specific, button_common()]
+    [specific, action_button_common()]
 }
 
-pub(crate) fn icon_button_styles(variant: ButtonVariant, size: ButtonSize) -> [&'static Sheet; 2] {
+pub(crate) fn action_icon_button_styles(
+    variant: ActionVariant,
+    size: ActionSize,
+) -> [&'static Sheet; 2] {
     let specific = match (variant, size) {
-        (ButtonVariant::Primary, ButtonSize::Small) => crate::ui_recipe!(
+        (ActionVariant::Primary, ActionSize::Small) => crate::ui_recipe!(
             "p-1 min-w-6 min-h-6 bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
         ),
-        (ButtonVariant::Primary, ButtonSize::Medium) => crate::ui_recipe!(
+        (ActionVariant::Primary, ActionSize::Medium) => crate::ui_recipe!(
             "p-2 min-w-8 min-h-8 bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
         ),
-        (ButtonVariant::Primary, ButtonSize::Large) => crate::ui_recipe!(
+        (ActionVariant::Primary, ActionSize::Large) => crate::ui_recipe!(
             "p-3 min-w-10 min-h-10 bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed"
         ),
-        (ButtonVariant::Secondary, ButtonSize::Small) => crate::ui_recipe!(
+        (ActionVariant::Secondary, ActionSize::Small) => crate::ui_recipe!(
             "p-1 min-w-6 min-h-6 bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
         ),
-        (ButtonVariant::Secondary, ButtonSize::Medium) => crate::ui_recipe!(
+        (ActionVariant::Secondary, ActionSize::Medium) => crate::ui_recipe!(
             "p-2 min-w-8 min-h-8 bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
         ),
-        (ButtonVariant::Secondary, ButtonSize::Large) => crate::ui_recipe!(
+        (ActionVariant::Secondary, ActionSize::Large) => crate::ui_recipe!(
             "p-3 min-w-10 min-h-10 bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed"
         ),
-        (ButtonVariant::Ghost, ButtonSize::Small) => crate::ui_recipe!(
+        (ActionVariant::Ghost, ActionSize::Small) => crate::ui_recipe!(
             "p-1 min-w-6 min-h-6 bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
         ),
-        (ButtonVariant::Ghost, ButtonSize::Medium) => crate::ui_recipe!(
+        (ActionVariant::Ghost, ActionSize::Medium) => crate::ui_recipe!(
             "p-2 min-w-8 min-h-8 bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
         ),
-        (ButtonVariant::Ghost, ButtonSize::Large) => crate::ui_recipe!(
+        (ActionVariant::Ghost, ActionSize::Large) => crate::ui_recipe!(
             "p-3 min-w-10 min-h-10 bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed"
         ),
-        (ButtonVariant::Destructive, ButtonSize::Small) => crate::ui_recipe!(
+        (ActionVariant::Destructive, ActionSize::Small) => crate::ui_recipe!(
             "p-1 min-w-6 min-h-6 bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
         ),
-        (ButtonVariant::Destructive, ButtonSize::Medium) => crate::ui_recipe!(
+        (ActionVariant::Destructive, ActionSize::Medium) => crate::ui_recipe!(
             "p-2 min-w-8 min-h-8 bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
         ),
-        (ButtonVariant::Destructive, ButtonSize::Large) => crate::ui_recipe!(
+        (ActionVariant::Destructive, ActionSize::Large) => crate::ui_recipe!(
             "p-3 min-w-10 min-h-10 bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover active:bg-destructive-hover"
         ),
     };
-    [specific, button_common()]
+    [specific, action_button_common()]
 }
 
 pub(crate) fn link_styles() -> &'static Sheet {
@@ -878,9 +890,9 @@ pub(crate) fn link_color(disabled: &BoolProp, visited: &BoolProp) -> Memo<Color>
     let disabled = disabled.clone();
     let visited = visited.clone();
     memo(move || {
-        if disabled.get() {
+        if disabled.current_or(true) {
             Color::Token(ColorToken::DisabledForeground)
-        } else if visited.get() {
+        } else if visited.current_or(false) {
             Color::Token(ColorToken::MutedForeground)
         } else {
             Color::Token(ColorToken::Primary)

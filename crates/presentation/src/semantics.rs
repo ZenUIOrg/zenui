@@ -70,6 +70,12 @@ impl SnapshotSemantics {
         self.rich_mut().label = Some(label.into());
     }
 
+    /// runtime 专用：同步 `tab-index` 等动态属性决定的可聚焦语义。
+    #[doc(hidden)]
+    pub const fn set_focusable(&mut self, focusable: bool) {
+        self.focusable = focusable;
+    }
+
     /// 元素是否具有键盘可聚焦的固有语义，忽略 `disabled` 与可见性。
     pub const fn focusable(&self) -> bool {
         self.focusable
@@ -229,11 +235,14 @@ impl SnapshotSemantics {
                 "",
             );
         }
-        if disabled || self.state(SnapshotState::AriaDisabled) == Some(true) {
+        if disabled {
             visit("aria-disabled", "true");
             visit("data-disabled", "");
-        } else if self.state(SnapshotState::AriaDisabled) == Some(false) {
-            visit("aria-disabled", "false");
+        } else if let Some(aria_disabled) = self.state(SnapshotState::AriaDisabled) {
+            visit(
+                "aria-disabled",
+                if aria_disabled { "true" } else { "false" },
+            );
         }
         if let Some(expanded) = self.state(SnapshotState::Expanded) {
             visit(if expanded { "data-open" } else { "data-closed" }, "");

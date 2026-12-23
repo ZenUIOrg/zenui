@@ -5,7 +5,7 @@ use std::rc::Rc;
 use zenui::ui::behavior::kernel::ChangeDetails;
 
 use zenui::prelude::*;
-use zenui::ui::{ButtonOptions, ButtonVariant, ToggleButton, TogglePressed};
+use zenui::ui::{ActionOptions, ActionVariant, ToggleButton, TogglePressed};
 
 use super::support::{alt_key, click_pointer, label_id, repeat_key, snapshot};
 
@@ -22,7 +22,7 @@ fn uncontrolled_toggle_flips_once_per_activation_and_exposes_toggle_semantics() 
                         label="Pin"
                         pressed={false}
                         on_change={move |next: bool, _: ChangeDetails| log.borrow_mut().push(next)}
-                        options={ButtonOptions::default().access_key('p')}
+                        options={ActionOptions::default().access_key('p')}
                     />
                 }
             }
@@ -82,7 +82,7 @@ fn ControlledToggle(proposals: Rc<RefCell<Vec<bool>>>, converge: bool) -> MountR
                     pressed.set(next);
                 }
             }}
-            options={ButtonOptions::default()}
+            options={ActionOptions::default()}
         />
     }
 }
@@ -151,7 +151,7 @@ fn a_disabled_toggle_rejects_every_activation_path() {
                         label="Pin"
                         pressed={true}
                         on_change={move |_next: bool, _: ChangeDetails| calls.set(calls.get() + 1)}
-                        options={ButtonOptions::default()
+                        options={ActionOptions::default()
                             .disabled(true)
                             .access_key('p')}
                     />
@@ -179,7 +179,7 @@ fn a_disabled_toggle_rejects_every_activation_path() {
 #[test]
 fn toggle_pressed_state_works_for_ghost_and_destructive_variants() {
     // 变体只改变 token 化外观，切换语义保持不变。
-    for variant in [ButtonVariant::Ghost, ButtonVariant::Destructive] {
+    for variant in [ActionVariant::Ghost, ActionVariant::Destructive] {
         let mut runtime = Runtime::with_clock(FakeClock::new());
         runtime
             .mount(move || {
@@ -188,7 +188,7 @@ fn toggle_pressed_state_works_for_ghost_and_destructive_variants() {
                         label="Mode"
                         pressed={TogglePressed::Uncontrolled(false)}
                         on_change={|_next: bool, _: ChangeDetails| {}}
-                        options={ButtonOptions::default().variant(variant)}
+                        options={ActionOptions::default().variant(variant)}
                     />
                 }
             })

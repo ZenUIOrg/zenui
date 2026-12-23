@@ -1459,12 +1459,15 @@ impl State {
 
     /// 从命中元素沿父链找最近的可处理 click；交互控件无 handler 时停止。
     ///
-    /// 自身或祖先 `disabled` 让整个派发成为空操作；按钮与复选框即使没有
+    /// 自身或祖先 `disabled` / `aria-disabled` 让整个派发成为空操作；按钮与复选框即使没有
     /// `on:click` 也是激活目标，因为它们有内建默认动作。
     pub(super) fn closest_click_target(&self, hit: NodeId) -> Result<Option<usize>, DispatchError> {
         let element = self.element_for_node(hit)?;
         let path = self.element_path(element);
-        if path.iter().any(|slot| self.element_is_disabled(*slot)) {
+        if path
+            .iter()
+            .any(|slot| self.element_is_disabled(*slot) || self.element_is_aria_disabled(*slot))
+        {
             return Ok(None);
         }
         for payload in path.into_iter().rev() {
@@ -2558,11 +2561,12 @@ impl State {
         }
     }
 
-    /// 原生控件与显式挂接 focus/blur 的元素参与遍历；禁用与 `inert` 子树不参与接任或 Tab 顺序。
+    /// 原生控件、显式挂接 focus/blur 或声明有效 `tab-index` 的元素参与焦点管理；禁用与 `inert` 子树除外。
     pub(crate) fn is_focusable(&self, element: usize) -> bool {
         !self.element_effectively_disabled(element)
             && !self.element_has_inert_ancestor(element)
-            && self.element_is_inherently_focusable(element)
+            && (self.element_is_inherently_focusable(element)
+                || self.element_tab_index(element).is_some())
     }
 
     /// 元素本身的键盘可聚焦语义；`disabled` 与可见性由调用方另行组合。

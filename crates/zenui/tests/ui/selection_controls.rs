@@ -11,7 +11,7 @@ use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 
 use zenui::prelude::*;
 use zenui::ui::{
-    ButtonOptions, Checkbox, CheckboxValue, RadioGroup, RadioGroupConfig, RadioItem, Switch,
+    ActionOptions, Checkbox, CheckboxValue, RadioGroup, RadioGroupConfig, RadioItem, Switch,
     SwitchValue, ToggleButton, ToggleControlConfig, TogglePressed,
 };
 
@@ -1015,7 +1015,7 @@ fn MatrixToggle(owner: Owner, initial: bool, cancel: bool, seen: Matrix) -> Moun
                 label="Cell"
                 pressed={pressed}
                 on_change={record(&seen, cancel)}
-                options={ButtonOptions::default()}
+                options={ActionOptions::default()}
             />
         </view>
     }
@@ -1071,7 +1071,10 @@ fn activate(runtime: &mut Runtime, input: Input, proposed: bool) {
             runtime.focus("Cell").expect("focus the control");
             runtime
                 .dispatch_intent(Intent::keydown(node, Key::Space, Modifiers::default()))
-                .expect("space activates");
+                .expect("space down");
+            runtime
+                .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
+                .expect("space up");
         }
         Input::Accessibility => {
             runtime

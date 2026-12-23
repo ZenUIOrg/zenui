@@ -328,6 +328,19 @@ impl TestApp {
         }
     }
 
+    /// 结算中段复合输入（如 `key` 的 `keydown` 与 `keyup` 之间）但不向交互轨迹追加独立记录。
+    pub(crate) fn settle_checked_quiet(&mut self) -> Result<(), TestError> {
+        let report = self.settle_inner()?;
+        if report.is_ok() {
+            Ok(())
+        } else {
+            Err(TestError::Report {
+                phase: "settle",
+                errors: report.errors().cloned().collect(),
+            })
+        }
+    }
+
     /// 结算本 turn 排队的窗口、会话与滚动请求，并驱动受控观察与锚点事实。
     ///
     /// 顺序固定为窗口请求、会话请求、滚动请求，然后是有界收敛循环：结算
@@ -838,6 +851,7 @@ impl TestApp {
             Some(window) => self.runtime.focus_visible_in(window).unwrap_or(false),
             None => self.runtime.focus_visible(),
         };
+        let keyboard_pressed = self.runtime.keyboard_pressed_node(target);
         let (
             viewport,
             scroll,
@@ -855,7 +869,13 @@ impl TestApp {
                 state.env_generation += 1;
             }
             let conv_key = state.pointer.map(|point| {
-                let sig = test_non_pointer_env_sig(state, &snapshot, direction, preferences);
+                let sig = test_non_pointer_env_sig(
+                    state,
+                    &snapshot,
+                    direction,
+                    preferences,
+                    keyboard_pressed,
+                );
                 HoverConvergenceKey::new(point, snapshot.revision(), state.viewport, sig)
             });
             match conv_key {
@@ -869,7 +889,7 @@ impl TestApp {
                     state.hover_convergence.reset();
                 }
             }
-            refresh_interaction_paths(&snapshot, state);
+            refresh_interaction_paths(&snapshot, state, keyboard_pressed);
             (
                 state.viewport,
                 state.scroll,
@@ -881,7 +901,7 @@ impl TestApp {
                 state.env_generation,
                 state.pointer,
                 state.hovered,
-                state.pressed,
+                state.pressed.or(keyboard_pressed),
                 state.interaction.clone(),
                 conv_key,
             )
@@ -939,7 +959,7 @@ impl TestApp {
                 hovered,
                 |candidate, first_pass| {
                     state.hovered = candidate;
-                    refresh_interaction_paths(update.snapshot(), state);
+                    refresh_interaction_paths(update.snapshot(), state, keyboard_pressed);
                     let env = base_env.clone().with_hovered(state.hovered);
                     let cache = state.scene_cache.get_or_insert_with(|| {
                         SceneCache::with_text_assets(assets.clone())
@@ -965,12 +985,12 @@ impl TestApp {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     state.hovered = saved_hovered;
-                    refresh_interaction_paths(update.snapshot(), state);
+                    refresh_interaction_paths(update.snapshot(), state, keyboard_pressed);
                     return Err(err.into());
                 }
             };
             state.hovered = outcome.hovered;
-            refresh_interaction_paths(update.snapshot(), state);
+            refresh_interaction_paths(update.snapshot(), state, keyboard_pressed);
             if let Some(diag) = outcome.oscillation {
                 state.hover_diagnostics.push(diag);
                 oscillation_recorded = true;
@@ -1027,7 +1047,13 @@ impl TestApp {
         if adopted {
             state.env_generation += 1;
             if oscillation_recorded && let Some(point) = pointer {
-                let sig = test_non_pointer_env_sig(state, &snapshot, direction, preferences);
+                let sig = test_non_pointer_env_sig(
+                    state,
+                    &snapshot,
+                    direction,
+                    preferences,
+                    keyboard_pressed,
+                );
                 state.hover_convergence.rekey_lock(HoverConvergenceKey::new(
                     point,
                     snapshot.revision(),
@@ -1301,6 +1327,7 @@ fn test_non_pointer_env_sig(
     snapshot: &PresentationSnapshot,
     direction: zenui_render::Direction,
     preferences: zenui_host::SystemPreferences,
+    keyboard_pressed: Option<NodeId>,
 ) -> u64 {
     struct Fnv1a(u64);
     impl Hasher for Fnv1a {
@@ -1322,7 +1349,7 @@ fn test_non_pointer_env_sig(
         offset.x().hash(&mut hasher);
         offset.y().hash(&mut hasher);
     }
-    state.pressed.hash(&mut hasher);
+    state.pressed.or(keyboard_pressed).hash(&mut hasher);
     snapshot.focus().hash(&mut hasher);
     (snapshot.appearance() == Appearance::Dark).hash(&mut hasher);
     (direction == zenui_render::Direction::Rtl).hash(&mut hasher);
@@ -1366,16 +1393,25 @@ fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>) -> Vec<Nod
     }
 }
 
-/// 用当前快照与指针瞬态刷新交互路径；已卸载的悬停/按下目标自动清空，任一路径变化时推进 `generation`。
-fn refresh_interaction_paths(snapshot: &PresentationSnapshot, state: &mut TreeHostState) {
+/// 用当前快照与指针/键盘按压瞬态刷新交互路径；已卸载的悬停/按下目标自动清空，任一路径变化时推进 `generation`。
+fn refresh_interaction_paths(
+    snapshot: &PresentationSnapshot,
+    state: &mut TreeHostState,
+    keyboard_pressed: Option<NodeId>,
+) {
     let hover = node_path(snapshot, state.hovered);
-    let press = node_path(snapshot, state.pressed);
+    let pointer_press = node_path(snapshot, state.pressed);
+    if pointer_press.is_empty() {
+        state.pressed = None;
+    }
+    let press = if pointer_press.is_empty() {
+        node_path(snapshot, keyboard_pressed)
+    } else {
+        pointer_press
+    };
     let focus = node_path(snapshot, snapshot.focus());
     if hover.is_empty() {
         state.hovered = None;
-    }
-    if press.is_empty() {
-        state.pressed = None;
     }
     if state.interaction.hover_path() == hover.as_slice()
         && state.interaction.press_path() == press.as_slice()

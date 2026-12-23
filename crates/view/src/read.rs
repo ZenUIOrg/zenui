@@ -112,6 +112,7 @@ pub enum ReadIdentity {
 #[doc(hidden)]
 pub trait ReadSource<T>: fmt::Debug {
     fn read_once(&self) -> Result<T, ReadFault>;
+    fn read_tracked(&self) -> Result<T, ReadFault>;
     fn identity(&self) -> ReadIdentity;
 }
 
@@ -167,6 +168,16 @@ impl<T> Read<T> {
             Self::Static(value) => Ok(value),
             Self::Once(value) => Ok(value.into_inner()),
             Self::Dynamic(source) => source.read_once(),
+        }
+    }
+
+    /// 响应式追踪读取：在 `memo` 计算中向 `Signal`/`Memo`/`Field` 注册依赖，
+    /// 并在资源释放或行缺失时返回 typed `ReadFault` 而不 panic。
+    pub fn read_tracked(self) -> Result<T, ReadFault> {
+        match self {
+            Self::Static(value) => Ok(value),
+            Self::Once(value) => Ok(value.into_inner()),
+            Self::Dynamic(source) => source.read_tracked(),
         }
     }
 

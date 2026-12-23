@@ -747,7 +747,7 @@ impl<'a> TestWindow<'a> {
         self.app.settle_checked()
     }
 
-    /// 向当前焦点节点派发 keydown；没有焦点时窗口目标回退到窗口根。
+    /// 向当前焦点节点派发一次完整按键（`keydown` 后跟 `keyup`）；没有焦点时窗口目标回退到窗口根。
     ///
     /// 多行输入的 Home/End、Up/Down 与 PageUp/PageDown 与真实宿主相同：
     /// 测试宿主按场景 caret 几何算出视觉行目标，随 keydown 提示带回运行时。
@@ -755,6 +755,44 @@ impl<'a> TestWindow<'a> {
     /// 的分词语料。
     pub fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
         self.app.note_input(format!("key {key:?}"));
+        let mut report = self.dispatch_key_down(key, modifiers)?;
+        // 与真实键盘交互一致：先安静结算 keydown 产生的窗口/观察副作用，再派发
+        // 同键 `keyup` 完成完整按键生命周期（如 Space 抬起激活），最终只记一条
+        // `key <Key>` 结算轨迹。
+        self.app.settle_checked_quiet()?;
+        let can_keyup = match self.target {
+            TreeTarget::Window(window) => self.app.runtime().window_alive(window),
+            TreeTarget::Root => self.snapshot().ok().and_then(|s| s.focus()).is_some(),
+        };
+        if can_keyup {
+            let up_report = self.dispatch_key_up(key, modifiers)?;
+            report.merge(up_report);
+        }
+        self.app.settle_checked()?;
+        Ok(report)
+    }
+
+    /// 仅向当前焦点节点派发 `keydown`（不派发 `keyup`），供测试按住 Space 等中段按压态。
+    pub fn key_down(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
+        self.app.note_input(format!("key_down {key:?}"));
+        let report = self.dispatch_key_down(key, modifiers)?;
+        self.app.settle_checked()?;
+        Ok(report)
+    }
+
+    /// 仅向当前焦点节点派发 `keyup`，与 [`Self::key_down`] 配对测试 Space 抬起激活与取消路径。
+    pub fn key_up(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
+        self.app.note_input(format!("key_up {key:?}"));
+        let report = self.dispatch_key_up(key, modifiers)?;
+        self.app.settle_checked()?;
+        Ok(report)
+    }
+
+    fn dispatch_key_down(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> Result<TurnReport, TestError> {
         let snapshot = self.snapshot()?;
         let effective_modifiers = if modifiers.shift()
             && is_nav_key(key)
@@ -809,8 +847,7 @@ impl<'a> TestWindow<'a> {
                     false,
                     hint,
                 );
-                let report = self.app.runtime_mut().dispatch_intent(intent);
-                return self.finish(report);
+                return Ok(self.app.runtime_mut().dispatch_intent(intent)?);
             }
         }
         if !effective_modifiers.control()
@@ -835,8 +872,7 @@ impl<'a> TestWindow<'a> {
                 false,
                 target,
             );
-            let report = self.app.runtime_mut().dispatch_intent(intent);
-            return self.finish(report);
+            return Ok(self.app.runtime_mut().dispatch_intent(intent)?);
         }
         let intent = match (self.target, snapshot.focus()) {
             (_, Some(node)) => Intent::keydown(node, key, effective_modifiers),
@@ -845,8 +881,19 @@ impl<'a> TestWindow<'a> {
             }
             (TreeTarget::Root, None) => return Err(TestError::NoFocus),
         };
-        let report = self.app.runtime_mut().dispatch_intent(intent);
-        self.finish(report)
+        Ok(self.app.runtime_mut().dispatch_intent(intent)?)
+    }
+
+    fn dispatch_key_up(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
+        let snapshot = self.snapshot()?;
+        let intent = match (self.target, snapshot.focus()) {
+            (_, Some(node)) => Intent::keyup_with(node, key, Code::Other(0), modifiers),
+            (TreeTarget::Window(window), None) => {
+                Intent::keyup_window_with(window, key, Code::Other(0), modifiers)
+            }
+            (TreeTarget::Root, None) => return Err(TestError::NoFocus),
+        };
+        Ok(self.app.runtime_mut().dispatch_intent(intent)?)
     }
 
     fn window_ctx(&self) -> Option<WindowCtx> {

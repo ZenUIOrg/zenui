@@ -1,26 +1,109 @@
-//! 可见 gallery 外壳：文档站式侧栏、全局外观切换与当前页面内容区。
+//! 可见 gallery 外壳：全语义 shadcn token、分组侧栏导航、顶栏实时全局开关
+//! （Light/Dark、LTR/RTL、Text Scale 100%/125%/150%）与当前页面内容区。
+
+use std::time::Duration;
 
 use zenui::prelude::*;
+use zenui::shadcn::{Button, ButtonSize, ButtonVariant, Separator};
+use zenui::ui::AnnouncerHost;
+use zenui::ui::behavior::announce::Announcer;
 
-use crate::pages::{IconsPage, Page};
+use crate::pages::{ButtonPage, IconsPage, Page, PageSection};
 
 /// 可见 gallery 的窗口目录键。
 pub const GALLERY_WINDOW: &str = "gallery";
 
-/// 声明并显示 gallery 主窗口；宿主随后把它呈现为真实 GPU 窗口。
+/// 可见 gallery 的启动选项（默认打开 `Page::Icons`、LTR）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GalleryLaunchOptions {
+    initial_page: Page,
+    initial_rtl: bool,
+}
+
+impl GalleryLaunchOptions {
+    /// 默认启动选项（`Page::Icons`、LTR）。
+    pub const fn new() -> Self {
+        Self {
+            initial_page: Page::Icons,
+            initial_rtl: false,
+        }
+    }
+
+    /// 指定初始页面。
+    #[must_use]
+    pub const fn initial_page(mut self, page: Page) -> Self {
+        self.initial_page = page;
+        self
+    }
+
+    /// 指定初始方向是否为 RTL。
+    #[must_use]
+    pub const fn initial_rtl(mut self, rtl: bool) -> Self {
+        self.initial_rtl = rtl;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TextScale {
+    #[default]
+    Pct100,
+    Pct125,
+    Pct150,
+}
+
+impl TextScale {
+    const fn next(self) -> Self {
+        match self {
+            Self::Pct100 => Self::Pct125,
+            Self::Pct125 => Self::Pct150,
+            Self::Pct150 => Self::Pct100,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Pct100 => "100%",
+            Self::Pct125 => "125%",
+            Self::Pct150 => "150%",
+        }
+    }
+
+    const fn root_font_size(self) -> &'static str {
+        match self {
+            Self::Pct100 => "16px",
+            Self::Pct125 => "20px",
+            Self::Pct150 => "24px",
+        }
+    }
+}
+
+/// 以默认选项声明并显示 gallery 主窗口。
 ///
 /// # Errors
 ///
 /// 目录声明失败或 primary 窗口无法打开时返回 [`WindowError`]。
 pub fn open_gallery_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowError> {
-    runtime.declare_windows(|catalog| {
+    open_gallery_window_with(runtime, GalleryLaunchOptions::default())
+}
+
+/// 按自定义启动选项声明并显示 gallery 主窗口。
+///
+/// # Errors
+///
+/// 目录声明失败或 primary 窗口无法打开时返回 [`WindowError`]。
+pub fn open_gallery_window_with(
+    runtime: &mut Runtime,
+    options: GalleryLaunchOptions,
+) -> Result<WindowCtx, WindowError> {
+    runtime.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new(GALLERY_WINDOW)
                 .primary()
                 .titled("ZenUI Gallery")
-                .sized(1240, 820),
-            |window| {
-                view! { <GalleryApp window={window} /> }
+                .sized(1280, 840),
+            move |window| {
+                view! { <GalleryApp window={window} options={options} /> }
             },
         )?;
         Ok(())
@@ -28,15 +111,34 @@ pub fn open_gallery_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowErr
     runtime.show(GALLERY_WINDOW)
 }
 
-/// 文档站式可见 gallery 外壳：左侧导航、顶栏全局开关与页面主体。
+/// 文档站式可见 gallery 外壳：左侧分组导航、顶栏全局开关与页面主体。
 #[component]
-pub fn GalleryApp(window: WindowCtx) -> MountResult<MountPlan> {
-    let page = signal(Page::Icons);
+pub fn GalleryApp(
+    window: WindowCtx,
+    #[optional] options: GalleryLaunchOptions,
+) -> MountResult<MountPlan> {
+    let cx = mount_cx()?;
+    let announcer = Announcer::with_delay(cx.clock()?, Duration::from_millis(50));
+
+    let page = signal(options.initial_page);
+    let rtl = signal(options.initial_rtl);
+    let text_scale = signal(TextScale::Pct100);
     let dark = memo(move || {
         window
             .appearance()
             .is_ok_and(|value| value == Appearance::Dark)
     });
+    let dir_attr = memo(move || {
+        if rtl.get() {
+            String::from("rtl")
+        } else {
+            String::from("ltr")
+        }
+    });
+    let root_font_size = memo(move || text_scale.get().root_font_size().to_owned());
+    let is_icons = memo(move || page.get() == Page::Icons);
+    let is_button = memo(move || page.get() == Page::Button);
+
     let toggle_theme = move || {
         let next = !dark.get();
         let _ = window.set_appearance(if next {
@@ -47,63 +149,120 @@ pub fn GalleryApp(window: WindowCtx) -> MountResult<MountPlan> {
     };
 
     view! {
-        <view class="w-full h-screen flex flex-row bg-white dark:bg-zinc-950 text-zinc-950 dark:text-zinc-50 overflow-hidden">
+        <view
+            dir={dir_attr}
+            style:--font-size-root={root_font_size}
+            class="w-full h-screen flex flex-row bg-background text-foreground overflow-hidden"
+        >
+            <AnnouncerHost announcer={announcer} />
+
             <view
                 aria:label="Gallery navigation"
-                class="w-[220px] shrink-0 h-full flex flex-col gap-5 p-4 border-e border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900"
+                class="w-[232px] shrink-0 h-full flex flex-col gap-5 p-4 border-e border-sidebar-border bg-sidebar text-sidebar-foreground"
             >
                 <view class="flex flex-row items-center gap-2.5 px-1 bg-transparent">
-                    <view class="size-7 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 flex items-center justify-center shrink-0">
+                    <view class="size-7 rounded-md bg-sidebar-primary text-sidebar-primary-foreground flex items-center justify-center shrink-0">
                         <icon name="layout-dashboard" class="size-4 stroke-2" />
                     </view>
                     <view class="flex flex-col bg-transparent">
-                        <text class="text-sm font-semibold text-zinc-950 dark:text-zinc-50">"ZenUI Gallery"</text>
-                        <text class="text-[11px] text-zinc-500 dark:text-zinc-400">"Visible Workbench"</text>
+                        <text class="text-sm font-semibold text-sidebar-foreground">"ZenUI Gallery"</text>
+                        <text class="text-[11px] text-muted-foreground">"shadcn nova Workbench"</text>
                     </view>
                 </view>
 
+                <Separator />
+
                 <view class="flex flex-col gap-1 bg-transparent">
-                    <text class="px-2 py-1 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">"Foundations"</text>
-                    <button
-                        aria:label="Icons page"
-                        class="w-full justify-start gap-2 px-2.5 py-2 rounded-md border-0 bg-transparent text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 cursor-pointer"
-                        aria:pressed={memo(move || page.get() == Page::Icons)}
-                        on:click={move || page.set(Page::Icons)}
-                    >
-                        <icon name="star" class="size-4 stroke-2" />
-                        <text>"Icons"</text>
-                    </button>
+                    <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+                        {PageSection::Foundations.title()}
+                    </text>
+                    <SidebarNavItem page={Page::Icons} active_page={page} />
+                </view>
+
+                <view class="flex flex-col gap-1 bg-transparent">
+                    <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+                        {PageSection::Components.title()}
+                    </text>
+                    <SidebarNavItem page={Page::Button} active_page={page} />
                 </view>
             </view>
 
             <view class="flex-1 flex flex-col min-w-0 min-h-0 bg-transparent">
-                <view class="h-14 shrink-0 px-6 border-b border-zinc-200 dark:border-zinc-800 flex flex-row items-center justify-between bg-white dark:bg-zinc-950">
-                    <view class="flex flex-col bg-transparent">
-                        <text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">{move || page.get().title().to_owned()}</text>
-                        <text class="text-xs text-zinc-500 dark:text-zinc-400">{move || page.get().subtitle().to_owned()}</text>
+                <view class="h-14 shrink-0 px-6 border-b border-border flex flex-row items-center justify-between gap-4 bg-background">
+                    <view class="flex flex-col min-w-0 bg-transparent">
+                        <text class="text-base font-semibold text-foreground">{move || page.get().title().to_owned()}</text>
+                        <text class="text-xs text-muted-foreground truncate">{move || page.get().subtitle().to_owned()}</text>
                     </view>
-                    <button
-                        aria:label="Toggle theme"
-                        class="flex flex-row items-center gap-2 px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                        on:click={move || toggle_theme()}
-                    >
-                        <Show
-                            when={dark}
-                            fallback={move || view! {
-                                <icon name="moon" class="size-4 stroke-2" />
-                            }}
+
+                    <view class="flex flex-row items-center gap-2 shrink-0 bg-transparent">
+                        <Button
+                            aria:label="Cycle text scale"
+                            variant={ButtonVariant::Outline}
+                            size={ButtonSize::Sm}
+                            on:click={move || text_scale.set(text_scale.get().next())}
                         >
-                            <icon name="sun" class="size-4 stroke-2" />
-                        </Show>
-                        <text>{move || if dark.get() { "Light Mode".to_owned() } else { "Dark Mode".to_owned() }}</text>
-                    </button>
+                            <text>{move || format!("Scale {}", text_scale.get().label())}</text>
+                        </Button>
+
+                        <Button
+                            aria:label="Toggle direction"
+                            variant={ButtonVariant::Outline}
+                            size={ButtonSize::Sm}
+                            aria:pressed={rtl}
+                            on:click={move || rtl.set(!rtl.get())}
+                        >
+                            <icon name="arrow-left-right" data:icon="inline-start" />
+                            <text>{move || if rtl.get() { "RTL".to_owned() } else { "LTR".to_owned() }}</text>
+                        </Button>
+
+                        <Button
+                            aria:label="Toggle theme"
+                            variant={ButtonVariant::Outline}
+                            size={ButtonSize::Sm}
+                            on:click={move || toggle_theme()}
+                        >
+                            <Show
+                                when={dark}
+                                fallback={move || view! {
+                                    <icon name="moon" data:icon="inline-start" />
+                                }}
+                            >
+                                <icon name="sun" data:icon="inline-start" />
+                            </Show>
+                            <text>{move || if dark.get() { "Light Mode".to_owned() } else { "Dark Mode".to_owned() }}</text>
+                        </Button>
+                    </view>
                 </view>
 
                 <view class="flex-1 min-h-0 p-5 overflow-hidden bg-transparent">
-                    <IconsPage />
+                    <Show when={is_icons}>
+                        <IconsPage />
+                    </Show>
+                    <Show when={is_button}>
+                        <ButtonPage />
+                    </Show>
                 </view>
             </view>
         </view>
+    }
+}
+
+#[component]
+fn SidebarNavItem(page: Page, active_page: Signal<Page>) -> MountResult<MountPlan> {
+    let selected = memo(move || active_page.get() == page);
+    let label = format!("{} page", page.title());
+    view! {
+        <Button
+            aria:label={once(label)}
+            variant={ButtonVariant::Ghost}
+            size={ButtonSize::Default}
+            class="w-full justify-start aria-pressed:bg-sidebar-accent aria-pressed:text-sidebar-accent-foreground"
+            aria:pressed={selected}
+            on:click={move || active_page.set(page)}
+        >
+            <icon name={page.icon()} data:icon="inline-start" />
+            <text>{page.title()}</text>
+        </Button>
     }
 }
 
@@ -113,7 +272,7 @@ mod tests {
     use zenui_render::{InteractionPaths, Scene, SceneEnv, Viewport};
 
     #[test]
-    fn icons_gallery_filters_selects_and_toggles_dark_mode() {
+    fn icons_gallery_filters_selects_and_toggles_global_controls() {
         let mut runtime = Runtime::new();
         let window = open_gallery_window(&mut runtime).expect("open gallery window");
         let snapshot = runtime.presentation_of(window).expect("initial snapshot");
@@ -122,9 +281,16 @@ mod tests {
         assert!(snapshot.find_label("triangle-alert").is_some());
         assert!(snapshot.find_label("Select custom app-mark icon").is_some());
         assert!(
+            snapshot
+                .find_label("Selected icon button preview")
+                .is_some()
+        );
+        assert!(
             runtime.texts().iter().any(|text| text == "Dark Mode"),
             "initial light appearance shows Dark Mode toggle label"
         );
+        assert!(runtime.texts().iter().any(|text| text == "LTR"));
+        assert!(runtime.texts().iter().any(|text| text == "Scale 100%"));
 
         // 先对未筛选的完整初始快照构建场景，确认全部 113 个内建与自定义图标均可解析。
         for &icon in zenui_render::BuiltinIcon::ALL {
@@ -135,7 +301,7 @@ mod tests {
             );
         }
         let env = SceneEnv::default().with_icons(crate::gallery_icons());
-        let viewport = Viewport::new(1240.0, 820.0, 1.0).expect("viewport");
+        let viewport = Viewport::new(1280.0, 840.0, 1.0).expect("viewport");
         let full_scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
             .expect("full unfiltered gallery scene builds cleanly");
         let icon_elements = full_scene
@@ -145,7 +311,7 @@ mod tests {
             .count();
         assert!(
             icon_elements > zenui_render::BuiltinIcon::ALL.len(),
-            "full scene renders at least all {} builtins + custom mark, got {icon_elements}",
+            "full scene renders at least all {} builtins + custom mark + button previews, got {icon_elements}",
             zenui_render::BuiltinIcon::ALL.len()
         );
 
@@ -157,18 +323,22 @@ mod tests {
         assert!(filtered.find_label("triangle-alert").is_some());
         assert!(filtered.find_label("car").is_none());
 
-        // 点击图标卡片与尺寸按钮更新检查器，再切换深色模式验证响应式外观标签与深色场景。
+        // 点击图标卡片、尺寸按钮与全部全局顶栏开关（Dark、RTL、Text Scale 125%）。
         runtime
             .click_label("triangle-alert")
             .expect("select triangle-alert");
         runtime.click_label("Size 32px").expect("select 32px");
         runtime.click_label("Toggle theme").expect("toggle dark");
-        let dark_snap = runtime.presentation_of(window).expect("dark snapshot");
-        assert_eq!(dark_snap.appearance(), Appearance::Dark);
-        assert!(
-            runtime.texts().iter().any(|text| text == "Light Mode"),
-            "dark appearance updates the reactive theme toggle label"
-        );
+        runtime.click_label("Toggle direction").expect("toggle rtl");
+        runtime
+            .click_label("Cycle text scale")
+            .expect("cycle text scale");
+
+        let dark_rtl_snap = runtime.presentation_of(window).expect("dark rtl snapshot");
+        assert_eq!(dark_rtl_snap.appearance(), Appearance::Dark);
+        assert!(runtime.texts().iter().any(|text| text == "Light Mode"));
+        assert!(runtime.texts().iter().any(|text| text == "RTL"));
+        assert!(runtime.texts().iter().any(|text| text == "Scale 125%"));
         assert!(
             runtime
                 .texts()
@@ -177,9 +347,196 @@ mod tests {
             "inspector snippet updates to the clicked icon and active size"
         );
 
-        let dark_scene =
-            Scene::build_with(&dark_snap, viewport, &env, &InteractionPaths::default())
-                .expect("dark filtered gallery scene builds cleanly");
+        let light_bg = full_scene
+            .elements()
+            .first()
+            .map(|el| el.computed_style().paint.background_color);
+        let dark_scene = Scene::build_with(
+            &dark_rtl_snap,
+            viewport,
+            &env.with_theme(zenui::style::theme::Theme::dark())
+                .with_direction(zenui_render::Direction::Rtl),
+            &InteractionPaths::default(),
+        )
+        .expect("dark RTL scaled gallery scene builds cleanly");
         assert!(dark_scene.elements().len() > 20);
+        let dark_bg = dark_scene
+            .elements()
+            .first()
+            .map(|el| el.computed_style().paint.background_color);
+        assert_ne!(
+            light_bg, dark_bg,
+            "dark theme scene must resolve a distinct root background from light theme"
+        );
+        assert_eq!(
+            dark_rtl_snap
+                .elements()
+                .next()
+                .and_then(|el| el.attr("dir"))
+                .and_then(|attr| attr.as_text()),
+            Some("rtl"),
+            "RTL toggle must publish dir=\"rtl\" on the gallery root element"
+        );
+    }
+
+    #[test]
+    fn button_gallery_page_navigates_drives_playground_form_and_builds_scenes() {
+        let mut runtime = Runtime::new();
+        let window = open_gallery_window(&mut runtime).expect("open gallery window");
+
+        // 通过侧栏切到 Components -> Button 页。
+        runtime
+            .click_label("Button page")
+            .expect("navigate to Button page");
+        let snap = runtime
+            .presentation_of(window)
+            .expect("button page snapshot");
+        assert!(snap.find_label("Playground target button").is_some());
+        assert!(snap.find_label("Form Submit Button").is_some());
+        assert!(snap.find_label("Polymorphic Link Button").is_some());
+        assert_eq!(Page::from_name("button"), Some(Page::Button));
+
+        // 1. Playground 点击计数 + 变体/尺寸切换 + 实时代码片段同步。
+        runtime
+            .click_label("Playground target button")
+            .expect("activate playground button");
+        assert!(
+            runtime.texts().iter().any(|t| t == "Activated 1 times"),
+            "clicking playground button increments activation telemetry"
+        );
+
+        runtime
+            .click_label("Select variant destructive")
+            .expect("select destructive");
+        runtime.click_label("Select size lg").expect("select lg");
+        runtime
+            .click_label("Toggle Pending (1s announce)")
+            .expect("toggle pending");
+        assert!(
+            runtime.texts().iter().any(|t| {
+                t.contains("ButtonVariant::Destructive")
+                    && t.contains("ButtonSize::Lg")
+                    && t.contains("pending={true}")
+            }),
+            "live snippet reflects variant, size, and pending toggles"
+        );
+        // pending 态阻断再次激活。
+        runtime
+            .click_label("Playground target button")
+            .expect("pending blocks activation");
+        assert!(
+            runtime.texts().iter().any(|t| t == "Activated 1 times"),
+            "pending playground button blocks click activation"
+        );
+
+        // 2. 表单集成：type="button" 不提交，Submit 提交，Reset 重置。
+        let plain = runtime
+            .presentation_of(window)
+            .expect("snap")
+            .find_label("Form Plain Button")
+            .expect("plain btn")
+            .id();
+        runtime.activate_node(plain).expect("activate plain");
+        assert!(
+            runtime
+                .texts()
+                .iter()
+                .any(|t| t.contains("Submits: 0 · Resets: 0")),
+            "ButtonType::Button must never submit the form"
+        );
+        runtime
+            .click_label("Form Submit Button")
+            .expect("submit form");
+        runtime
+            .click_label("Form Reset Button")
+            .expect("reset form");
+        assert!(
+            runtime
+                .texts()
+                .iter()
+                .any(|t| t.contains("Submits: 1 · Resets: 1")),
+            "Submit and Reset buttons drive ancestor <form> natively"
+        );
+
+        // 3. 多态 render 链接与 button_variants_part 均可激活并构建完整场景（Light + Dark + RTL）。
+        runtime
+            .click_label("Polymorphic Link Button")
+            .expect("click polymorphic link");
+        runtime
+            .click_label("Direct Part Link")
+            .expect("click direct part link");
+        assert!(
+            runtime
+                .texts()
+                .iter()
+                .any(|t| t == "Polymorphic activations: 2")
+        );
+
+        let viewport = Viewport::new(1280.0, 840.0, 1.0).expect("viewport");
+        let env = SceneEnv::default().with_icons(crate::gallery_icons());
+        let button_snap = runtime
+            .presentation_of(window)
+            .expect("button page final snapshot");
+        let playground_id = button_snap
+            .find_label("Playground target button")
+            .expect("playground button")
+            .id();
+        let light_scene =
+            Scene::build_with(&button_snap, viewport, &env, &InteractionPaths::default())
+                .expect("button gallery light scene builds cleanly");
+        assert!(light_scene.elements().len() > 60);
+        let height_100 = light_scene
+            .elements()
+            .iter()
+            .find(|el| el.id() == playground_id)
+            .expect("playground element at 100%")
+            .rect()
+            .height;
+
+        // 切换 Text Scale 100% -> 125%，rem 驱动的按钮高度按比例放大。
+        runtime
+            .click_label("Cycle text scale")
+            .expect("scale to 125%");
+        let scaled_snap = runtime
+            .presentation_of(window)
+            .expect("scaled button snapshot");
+        let scaled_scene =
+            Scene::build_with(&scaled_snap, viewport, &env, &InteractionPaths::default())
+                .expect("scaled button scene builds cleanly");
+        let height_125 = scaled_scene
+            .elements()
+            .iter()
+            .find(|el| el.id() == playground_id)
+            .expect("playground element at 125%")
+            .rect()
+            .height;
+        assert!(
+            height_125 > height_100 + 2.0,
+            "125% --font-size-root must grow rem-based button height ({height_100} -> {height_125})"
+        );
+
+        runtime.click_label("Toggle theme").expect("dark");
+        runtime.click_label("Toggle direction").expect("rtl");
+        let dark_rtl_snap = runtime
+            .presentation_of(window)
+            .expect("button page dark rtl snapshot");
+        let dark_rtl_scene = Scene::build_with(
+            &dark_rtl_snap,
+            viewport,
+            &env.with_theme(zenui::style::theme::Theme::dark())
+                .with_direction(zenui_render::Direction::Rtl),
+            &InteractionPaths::default(),
+        )
+        .expect("button gallery dark RTL scene builds cleanly");
+        assert!(dark_rtl_scene.elements().len() > 60);
+        assert_eq!(
+            dark_rtl_snap
+                .elements()
+                .next()
+                .and_then(|el| el.attr("dir"))
+                .and_then(|attr| attr.as_text()),
+            Some("rtl"),
+            "Button page RTL toggle must propagate dir=\"rtl\""
+        );
     }
 }

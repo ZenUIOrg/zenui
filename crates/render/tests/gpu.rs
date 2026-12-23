@@ -9546,6 +9546,118 @@ fn container_checkbox_renders_child_icon_without_native_fallback_square() {
     );
 }
 
+#[test]
+fn shadcn_button_renders_all_six_variants_across_light_dark_high_contrast_and_rings() {
+    use zenui::shadcn::{Button, ButtonSize, ButtonVariant};
+
+    let Some(context) = context() else {
+        return;
+    };
+
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex flex-col gap-3 p-4 bg-background w-full h-full">
+                <view class="flex flex-row gap-2 items-center">
+                    <Button aria:label="VarDefault" variant={ButtonVariant::Default}>"Default"</Button>
+                    <Button aria:label="VarOutline" variant={ButtonVariant::Outline}>"Outline"</Button>
+                    <Button aria:label="VarSecondary" variant={ButtonVariant::Secondary}>"Secondary"</Button>
+                    <Button aria:label="VarGhost" variant={ButtonVariant::Ghost}>"Ghost"</Button>
+                    <Button aria:label="VarDestructive" variant={ButtonVariant::Destructive}>"Delete"</Button>
+                    <Button aria:label="VarLink" variant={ButtonVariant::Link}>"Link"</Button>
+                </view>
+                <view class="flex flex-row gap-3 items-center">
+                    <Button aria:label="InvalidBtn" variant={ButtonVariant::Outline} aria:invalid={true}>"Invalid"</Button>
+                    <Button aria:label="IconBtn" variant={ButtonVariant::Default} size={ButtonSize::Icon}>
+                        <icon name="check" />
+                    </Button>
+                </view>
+            </view>
+        }
+    })
+    .expect("mount shadcn button GPU matrix");
+
+    let snap = app.presentation().expect("snapshot");
+    let variants = [
+        "VarDefault",
+        "VarOutline",
+        "VarSecondary",
+        "VarGhost",
+        "VarDestructive",
+        "VarLink",
+        "InvalidBtn",
+        "IconBtn",
+    ];
+    let viewport = Viewport::new(560.0, 120.0, 1.0).expect("viewport");
+    let light_env = SceneEnv::default().with_theme(zenui::style::theme::Theme::light());
+    let dark_env = SceneEnv::default().with_theme(zenui::style::theme::Theme::dark());
+    let hc_env = SceneEnv::default()
+        .with_theme(zenui::style::theme::Theme::light())
+        .with_high_contrast(true)
+        .with_forced_colors(true);
+
+    let mut light_pixels_opt = None;
+    let mut dark_pixels_opt = None;
+
+    for (name, env) in [
+        ("light", &light_env),
+        ("dark", &dark_env),
+        ("high_contrast", &hc_env),
+    ] {
+        let sc = Scene::build_with(&snap, viewport, env, &InteractionPaths::default())
+            .expect("build shadcn button scene");
+        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 560, 120);
+        let bg_pixel = px.at(2, 2);
+
+        for label in variants {
+            let id = snap.find_label(label).expect(label).id();
+            let rect = sc.node(id).expect(label).rect();
+            assert!(
+                rect.width >= 24.0 && rect.height >= 24.0,
+                "{name}/{label} must have non-degenerate layout rect: {rect:?}"
+            );
+            let x0 = rect.x.max(0.0) as u32;
+            let y0 = rect.y.max(0.0) as u32;
+            let x1 = rect.right().min(560.0) as u32;
+            let y1 = rect.bottom().min(120.0) as u32;
+            let mut non_bg = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if px.at(x, y) != bg_pixel {
+                        non_bg += 1;
+                    }
+                }
+            }
+            assert!(
+                non_bg > 15,
+                "{name}/{label} must paint visible pixels (got {non_bg} non-bg pixels in {rect:?})"
+            );
+        }
+
+        // aria:invalid 按钮应在边框外侧 1-3px 绘制可见的 destructive ring（与纯背景不同）。
+        if name == "light" {
+            let inv_id = snap.find_label("InvalidBtn").expect("InvalidBtn").id();
+            let inv_rect = sc.node(inv_id).expect("InvalidBtn").rect();
+            let ring_x = (inv_rect.x + inv_rect.width / 2.0) as u32;
+            let ring_y = (inv_rect.y - 2.0).max(0.0) as u32;
+            assert_ne!(
+                px.at(ring_x, ring_y),
+                bg_pixel,
+                "aria-invalid:ring-3 must paint visible ring outside InvalidBtn border box"
+            );
+            light_pixels_opt = Some(px);
+        } else if name == "dark" {
+            dark_pixels_opt = Some(px);
+        }
+    }
+
+    assert_ne!(
+        light_pixels_opt.unwrap().at(2, 2),
+        dark_pixels_opt.unwrap().at(2, 2),
+        "Light and Dark themes must produce distinct canvas backgrounds"
+    );
+}
+
 #[path = "gpu_suites/containment_and_will_change.rs"]
 mod containment_and_will_change;
 #[path = "gpu_suites/s05_filters_and_blending.rs"]

@@ -105,7 +105,7 @@ impl ReorderAdapter {
     /// 按下拖拽手柄（或整行）；返回是否消费按下。
     pub(super) fn pointer_down(&mut self, slot: usize, event: &PointerEvent) -> bool {
         self.sync_gates();
-        if self.disabled.current() {
+        if self.disabled.current_or(true) {
             return false;
         }
         if self.session.is_some() || self.state().is_some_and(|state| state.is_active()) {
@@ -225,7 +225,7 @@ impl ReorderAdapter {
 
     /// 行点击：选择这一项。
     pub(super) fn click(&mut self, slot: usize, event: &ClickEvent) {
-        if self.disabled.current() {
+        if self.disabled.current_or(true) {
             return;
         }
         let order = self.model.order();
@@ -238,7 +238,7 @@ impl ReorderAdapter {
 
     /// 行键盘；返回是否消费。
     pub(super) fn key(&mut self, slot: usize, key: Key, modifiers: Modifiers) -> bool {
-        if self.disabled.current()
+        if self.disabled.current_or(true)
             || self.session.is_some()
             || self.state().is_some_and(|state| state.is_active())
         {
@@ -567,7 +567,7 @@ impl ReorderAdapter {
     }
 
     fn sync_gates(&mut self) {
-        let enabled = !self.disabled.current();
+        let enabled = !self.disabled.current_or(true);
         let already = self
             .state()
             .is_some_and(|state| state.is_enabled() == enabled);

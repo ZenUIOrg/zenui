@@ -1113,6 +1113,7 @@ impl Host {
         Self::sync_runtime_focus_visible(&self.runtime, window);
         let preserve_press = window.preserve_press_on_next_rebuild;
         let requested_scroll = window.scroll_offset;
+        let kb_pressed = self.runtime.keyboard_pressed_node(Some(window.ctx));
         let mut saw_full_rebuild = false;
         let mut build_once = |host: &Self,
                               win: &mut WindowHost,
@@ -1123,11 +1124,9 @@ impl Host {
                 pass_delta,
                 viewport,
                 &scene_env(
+                    host,
                     win,
-                    host.direction,
-                    &host.icons,
-                    &host.images,
-                    host.system_preferences,
+                    kb_pressed,
                     snapshot.appearance(),
                     high_contrast_colors,
                 ),
@@ -1150,6 +1149,7 @@ impl Host {
                 snapshot,
                 self.direction,
                 self.system_preferences,
+                kb_pressed,
             );
             let conv_key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
             window.hover_convergence.unlock_if_key_differs(conv_key);
@@ -1177,7 +1177,7 @@ impl Host {
                         total_builds += 1;
                     }
                     window.hovered = candidate;
-                    refresh_interaction_paths(snapshot, window);
+                    refresh_interaction_paths(snapshot, window, kb_pressed);
                     if first_pass {
                         sync_motion_clock(window, motion_now, motion_delta);
                     } else {
@@ -1199,12 +1199,12 @@ impl Host {
                 Ok(outcome) => outcome,
                 Err(err) => {
                     window.hovered = saved_hovered;
-                    refresh_interaction_paths(snapshot, window);
+                    refresh_interaction_paths(snapshot, window, kb_pressed);
                     return Err(err);
                 }
             };
             window.hovered = outcome.hovered;
-            refresh_interaction_paths(snapshot, window);
+            refresh_interaction_paths(snapshot, window, kb_pressed);
             let mut active_sig = sig;
 
             // 对最终候选场景统一复核 capture-based 按压目标（覆盖第 1 遍、第 2 遍、锁定与自隐藏回退）：
@@ -1218,6 +1218,7 @@ impl Host {
                     snapshot,
                     self.direction,
                     self.system_preferences,
+                    kb_pressed,
                 );
                 let post_key =
                     HoverConvergenceKey::new(point, snapshot.revision(), viewport, post_sig);
@@ -1236,7 +1237,7 @@ impl Host {
                             post_builds += 1;
                         }
                         window.hovered = candidate;
-                        refresh_interaction_paths(snapshot, window);
+                        refresh_interaction_paths(snapshot, window, kb_pressed);
                         window
                             .scene_cache
                             .restore_motion_checkpoint(motion_cp.clone());
@@ -1254,12 +1255,12 @@ impl Host {
                     Ok(post_outcome) => post_outcome,
                     Err(err) => {
                         window.hovered = saved_after_first;
-                        refresh_interaction_paths(snapshot, window);
+                        refresh_interaction_paths(snapshot, window, kb_pressed);
                         return Err(err);
                     }
                 };
                 window.hovered = outcome.hovered;
-                refresh_interaction_paths(snapshot, window);
+                refresh_interaction_paths(snapshot, window, kb_pressed);
                 active_sig = post_sig;
             }
 
@@ -1269,7 +1270,7 @@ impl Host {
             outcome.scene
         } else {
             window.hover_convergence.reset();
-            refresh_interaction_paths(snapshot, window);
+            refresh_interaction_paths(snapshot, window, kb_pressed);
             sync_motion_clock(window, motion_now, motion_delta);
             build_once(self, window, delta)?
         };
@@ -1287,6 +1288,7 @@ impl Host {
                 snapshot,
                 self.direction,
                 self.system_preferences,
+                kb_pressed,
             );
             if settled_sig != active_sig {
                 window

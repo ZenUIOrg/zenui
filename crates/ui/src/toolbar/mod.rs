@@ -1,7 +1,7 @@
 //! `Toolbar`：动作分组、roving 焦点与辅助功能工具栏语义。
 //!
-//! 工具栏是动作组件的组合容器，不复制按下语义：每个成员仍由 `Button`、
-//! `IconButton` 或 `ToggleButton` 的同一份
+//! 工具栏是动作组件的组合容器，不复制按下语义：每个成员（`ToolbarButton`、
+//! `ToolbarIconButton` 或 `ToolbarToggleButton`）仍由同一份
 //! [`Pressable`](zenui_behavior::pressable::Pressable) 适配挂载，指针、
 //! Enter/Space、助记符与辅助技术激活只走一条路径。容器只补两件事：
 //!
@@ -29,7 +29,7 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult, Read, Typeahead};
 
 use crate::action::{
-    ActivateHandler, ButtonOptions, IconButtonOptions, ToggleHandler, TogglePressed,
+    ActionOptions, ActivateHandler, IconActionOptions, ToggleHandler, TogglePressed,
 };
 
 /// 一个文本动作成员。
@@ -40,7 +40,7 @@ use crate::action::{
 pub struct ToolbarButton {
     label: String,
     on_click: ActivateHandler,
-    options: ButtonOptions,
+    options: ActionOptions,
     disabled: bool,
 }
 
@@ -50,14 +50,14 @@ impl ToolbarButton {
         Self {
             label: label.into(),
             on_click: on_click.into(),
-            options: ButtonOptions::default(),
+            options: ActionOptions::default(),
             disabled: false,
         }
     }
 
     /// 替换动作选项；禁用/加载读源只取挂载时的快照。
     #[must_use]
-    pub fn options(mut self, options: ButtonOptions) -> Self {
+    pub fn options(mut self, options: ActionOptions) -> Self {
         self.options = options;
         self
     }
@@ -84,7 +84,7 @@ pub struct ToolbarIconButton {
     label: String,
     icon: &'static str,
     on_click: ActivateHandler,
-    options: IconButtonOptions,
+    options: IconActionOptions,
     disabled: bool,
 }
 
@@ -99,14 +99,14 @@ impl ToolbarIconButton {
             label: label.into(),
             icon,
             on_click: on_click.into(),
-            options: IconButtonOptions::default(),
+            options: IconActionOptions::default(),
             disabled: false,
         }
     }
 
     /// 替换动作选项；禁用/加载读源只取挂载时的快照。
     #[must_use]
-    pub fn options(mut self, options: IconButtonOptions) -> Self {
+    pub fn options(mut self, options: IconActionOptions) -> Self {
         self.options = options;
         self
     }
@@ -134,7 +134,7 @@ pub struct ToolbarToggleButton {
     label: String,
     pressed: TogglePressed,
     on_change: ToggleHandler,
-    options: ButtonOptions,
+    options: ActionOptions,
     disabled: bool,
 }
 
@@ -150,14 +150,14 @@ impl ToolbarToggleButton {
             label: label.into(),
             pressed: pressed.into(),
             on_change: on_change.into(),
-            options: ButtonOptions::default(),
+            options: ActionOptions::default(),
             disabled: false,
         }
     }
 
     /// 替换动作选项；禁用/加载读源只取挂载时的快照。
     #[must_use]
-    pub fn options(mut self, options: ButtonOptions) -> Self {
+    pub fn options(mut self, options: ActionOptions) -> Self {
         self.options = options;
         self
     }
@@ -343,17 +343,17 @@ struct PreparedItem {
 enum PreparedKind {
     Button {
         on_click: ActivateHandler,
-        options: ButtonOptions,
+        options: ActionOptions,
     },
     IconButton {
         icon: &'static str,
         on_click: ActivateHandler,
-        options: IconButtonOptions,
+        options: IconActionOptions,
     },
     ToggleButton {
         pressed: TogglePressed,
         on_change: ToggleHandler,
-        options: ButtonOptions,
+        options: ActionOptions,
     },
 }
 

@@ -288,11 +288,11 @@ impl ListboxInner {
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
-        self.disabled.current()
+        self.disabled.current_or(true)
     }
 
     pub(crate) fn is_read_only(&self) -> bool {
-        self.read_only.current()
+        self.read_only.current_or(true)
     }
 
     pub(crate) fn disabled_read(&self) -> Read<bool> {

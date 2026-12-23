@@ -7,13 +7,13 @@
 //! 多个部件上下文可通过 [`PartContext::merge`] 叠加组合（例如
 //! `DialogTrigger` + `TooltipTrigger` + `Button`）。
 
-use zenui_style::cascade::{InlineDecl, Sheet, SheetRef};
+use zenui_style::cascade::{InlineDecl, Sheet, SheetParseError, SheetRef};
 use zenui_style::vocabulary::AttrKey;
 
 use crate::event::chain_events;
 use crate::{
-    Attr, ClassInput, ComponentPlan, CssInlineStyle, ElementRefId, IntoClass, IntoCssValue,
-    IntoElementRef, MountError, MountPlan, MountResult, PartInline, PlanNode,
+    Attr, Children, ClassInput, ComponentPlan, CssInlineStyle, ElementRefId, IntoClass,
+    IntoCssValue, IntoElementRef, MountError, MountPlan, MountResult, PartInline, PlanNode,
 };
 
 /// 一个部件交给调用方的渲染上下文。
@@ -35,7 +35,9 @@ pub struct PartContext {
     sheets: Vec<SheetRef>,
     caller_classes: Vec<ClassInput>,
     inlines: Vec<PartInline>,
+    inline_style_error: Option<SheetParseError>,
     refs: Vec<ElementRefId>,
+    children: Option<Children>,
 }
 
 impl PartContext {
@@ -99,11 +101,52 @@ impl PartContext {
         self
     }
 
+    /// 追加经 [`InlineDecl::parse_css_cached`] 缓存解析的 `style="..."` 声明结果；
+    /// 失败时暂存错误由 runtime 在挂载期统一报告为 `MountError::Style`。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn inline_decls_result(
+        mut self,
+        decls: Result<&'static [InlineDecl], SheetParseError>,
+    ) -> Self {
+        match decls {
+            Ok(slice) => {
+                for &decl in slice {
+                    self.inlines.push(PartInline::Decl(decl));
+                }
+            }
+            Err(err) => {
+                if self.inline_style_error.is_none() {
+                    self.inline_style_error = Some(err);
+                }
+            }
+        }
+        self
+    }
+
     /// 绑定一个引用到调用方渲染的元素。
     #[must_use]
     pub fn bind(mut self, reference: impl IntoElementRef) -> Self {
         self.refs.push(reference.into_element_ref());
         self
+    }
+
+    /// 挂载由组件携带的默认子节点，供 `render={|part| view! { <text part={part} role="link" /> }}`
+    /// 在渲染元素未显式声明子节点时自动注入（或由高级自定义渲染器通过 [`Self::take_children`] 取出放置）。
+    #[must_use]
+    pub fn children(mut self, children: Children) -> Self {
+        self.children = Some(children);
+        self
+    }
+
+    /// 取出组件携带的子节点，供自定义 `render` 放到任意内部包装位置；取出后不再自动注入根元素。
+    pub fn take_children(&mut self) -> Option<Children> {
+        self.children.take()
+    }
+
+    /// 是否携带待注入的默认子节点。
+    pub fn has_children(&self) -> bool {
+        self.children.is_some()
     }
 
     /// 把另一个部件上下文叠加到当前上下文之上（用于多层原语组合，如
@@ -122,7 +165,13 @@ impl PartContext {
         self.sheets.extend(other.sheets);
         self.caller_classes.extend(other.caller_classes);
         self.inlines.extend(other.inlines);
+        if self.inline_style_error.is_none() {
+            self.inline_style_error = other.inline_style_error;
+        }
         self.refs.extend(other.refs);
+        if other.children.is_some() {
+            self.children = other.children;
+        }
         self
     }
 
@@ -210,10 +259,19 @@ impl PartContext {
                     merged_inlines.extend(element.take_part_inlines());
                     element.part_inlines = Some(Box::new(merged_inlines));
                 }
+                if element.inline_style_error.is_none() {
+                    element.inline_style_error = self.inline_style_error;
+                }
 
                 let mut refs = self.refs;
                 refs.extend(element.element_refs.iter().copied());
                 element.element_refs = refs;
+
+                if element.children.is_empty()
+                    && let Some(children) = self.children
+                {
+                    element.children.push(PlanNode::Children(children));
+                }
 
                 let mut slots: Vec<Option<Attr>> = element.attrs.into_iter().map(Some).collect();
                 for part_attr in self.attrs {
@@ -273,6 +331,143 @@ impl PartContext {
             )),
         }
     }
+
+    /// 把调用点覆写上下文合并进一个单根 [`MountPlan`] 的根元素或根组件。
+    ///
+    /// 与 [`Self::apply_to_plan`] 相反，本方法表示组件调用点声明的外层属性（例如
+    /// `<Button aria:label="Close" style:min-width="120px" ref={r} on:click={...} />`）：
+    /// - 同名非事件属性由调用方覆盖组件默认；
+    /// - 同种事件由调用方先运行（可 `prevent_default()` / `consume()` 取消组件默认）；
+    /// - 内联样式追加在元素自身 `style="..."` 与 `style:*` 之后（调用方后胜）；
+    /// - 配方表、调用方 class 与引用全部后置合并到同一元素。
+    ///
+    /// # Errors
+    ///
+    /// 计划不是恰好包含一个根节点，或根节点无法接收属性覆写时返回 [`MountError::PartApply`]。
+    pub fn apply_overrides_to_plan(self, plan: MountPlan) -> Result<MountPlan, MountError> {
+        let mut nodes = plan.into_nodes();
+        if nodes.len() != 1 {
+            return Err(MountError::PartApply(
+                "apply_overrides_to_plan requires a MountPlan with exactly one root node",
+            ));
+        }
+        let root = nodes.pop().expect("checked len == 1");
+        let merged = self.apply_overrides_to(root)?;
+        Ok(MountPlan::new(vec![merged]))
+    }
+
+    /// 把调用点声明的属性、样式、事件与引用以「调用方胜出」规则合并进目标节点。
+    ///
+    /// 支持 [`PlanNode::Element`] 与 [`PlanNode::Component`]（延后应用到组件产出的单根元素）。
+    ///
+    /// # Errors
+    ///
+    /// 节点不是元素或组件时返回 [`MountError::PartApply`]。
+    pub fn apply_overrides_to(self, node: PlanNode) -> Result<PlanNode, MountError> {
+        match node {
+            PlanNode::Element(mut element) => {
+                if !self.sheets.is_empty() {
+                    let compose = element.compose_mut();
+                    for sheet in self.sheets {
+                        compose.push_recipe(sheet);
+                    }
+                }
+
+                if !self.caller_classes.is_empty() {
+                    for ci in self.caller_classes {
+                        match ci {
+                            ClassInput::Empty => {}
+                            ClassInput::Sheet(sheet) => {
+                                element.compose_mut().push_caller(SheetRef::new(sheet));
+                            }
+                            ClassInput::Dynamic(read) => {
+                                let insert_idx = element
+                                    .compose
+                                    .as_deref()
+                                    .map_or(0, |compose| compose.callers().len());
+                                element.push_dynamic_class(read, insert_idx);
+                            }
+                        }
+                    }
+                }
+
+                // 调用点内联声明严格追加在组件内部 `part_inlines`、`compose.inline` 与 `css_styles` 之后。
+                if !self.inlines.is_empty() {
+                    let mut existing = element.take_override_inlines();
+                    existing.extend(self.inlines);
+                    element.override_inlines = Some(Box::new(existing));
+                }
+                if element.inline_style_error.is_none() {
+                    element.inline_style_error = self.inline_style_error;
+                }
+
+                element.element_refs.extend(self.refs);
+
+                if element.children.is_empty()
+                    && let Some(children) = self.children
+                {
+                    element.children.push(PlanNode::Children(children));
+                }
+
+                let mut slots: Vec<Option<Attr>> = element.attrs.into_iter().map(Some).collect();
+                for override_attr in self.attrs {
+                    match override_attr {
+                        Attr::Event(override_event) => {
+                            let mut pending = Some(override_event);
+                            for slot in slots.iter_mut() {
+                                if !matches!(slot, Some(Attr::Event(_))) {
+                                    continue;
+                                }
+                                let Some(Attr::Event(existing)) = slot.take() else {
+                                    continue;
+                                };
+                                let outer = pending
+                                    .take()
+                                    .expect("pending event is taken once per slot");
+                                // 调用点事件作为外层先运行，未 prevent_default/consume 时再运行组件内部处理器。
+                                match chain_events(outer, existing) {
+                                    Ok(merged) => {
+                                        *slot = Some(Attr::Event(merged));
+                                        break;
+                                    }
+                                    Err((outer, existing)) => {
+                                        *slot = Some(Attr::Event(existing));
+                                        pending = Some(outer);
+                                    }
+                                }
+                            }
+                            if let Some(event) = pending {
+                                slots.push(Some(Attr::Event(event)));
+                            }
+                        }
+                        other => {
+                            if let Some(name) = attr_name(&other)
+                                && let Some(slot) = slots
+                                    .iter_mut()
+                                    .find(|slot| slot.as_ref().and_then(attr_name) == Some(name))
+                            {
+                                *slot = Some(other);
+                            } else {
+                                slots.push(Some(other));
+                            }
+                        }
+                    }
+                }
+                element.attrs = slots.into_iter().flatten().collect();
+                Ok(PlanNode::Element(element))
+            }
+            PlanNode::Component(component) => Ok(PlanNode::Component(ComponentPlan {
+                label: component.label,
+                mount: Box::new(move || {
+                    let plan = (component.mount)()?;
+                    self.apply_overrides_to_plan(plan)
+                }),
+            })),
+            _ => Err(MountError::PartApply(
+                "apply_overrides_to merges into an element or component node",
+            )),
+        }
+    }
 }
 
 /// 向部件属性列表写入属性：非事件同名属性后写覆盖，同种事件链式合并（外层先运行）。
@@ -321,10 +516,10 @@ fn push_part_attr(attrs: &mut Vec<Attr>, incoming: Attr) {
     }
 }
 
-/// 属性的声明名；事件没有名字。
+/// 属性的规范声明名（语义别名按 `AttrKey` 归一化）；事件没有名字。
 fn attr_name(attr: &Attr) -> Option<&'static str> {
     match attr {
-        Attr::Value { name, .. } => Some(name),
+        Attr::Value { name, key, .. } => Some(key.map(AttrKey::name).unwrap_or(name)),
         Attr::Semantics { key, .. } => Some(AttrKey::name(*key)),
         Attr::Event(_) => None,
     }
@@ -594,5 +789,147 @@ mod tests {
         // part_inlines 严格位于元素自身 compose.inline 之前。
         assert_eq!(el.part_inlines.as_deref().map(Vec::len), Some(2));
         assert_eq!(compose.inline().len(), 1);
+    }
+
+    #[test]
+    fn part_overrides_overwrite_attrs_append_override_inlines_and_chain_events_outer_first() {
+        use zenui_style::cascade::{CapabilityMatrix, InlineDecl};
+
+        let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let log_inner = Rc::clone(&log);
+        let log_outer = Rc::clone(&log);
+
+        let inner = element(
+            vec![
+                attr("data-slot", "button"),
+                semantic_label("inner label"),
+                on_click(move |_e| {
+                    log_inner.borrow_mut().push("inner");
+                }),
+            ],
+            vec![reference(1)],
+        )
+        .with_css_style("padding-top", "4px");
+
+        let overrides = PartContext::new()
+            .attr(semantic_label("caller label"))
+            .attr(attr("data-testid", "save"))
+            .attr(on_click(move |_e| {
+                log_outer.borrow_mut().push("caller");
+            }))
+            .inline_decl(
+                InlineDecl::parse_css("padding: 12px", CapabilityMatrix::CURRENT).expect("decl")[0],
+            )
+            .bind(reference(2));
+
+        let merged = overrides.apply_overrides_to(inner).expect("merged");
+        let PlanNode::Element(mut el) = merged else {
+            panic!("expected element");
+        };
+        assert_eq!(el.element_refs, vec![reference(1), reference(2)]);
+        assert_eq!(el.override_inlines.as_deref().map(Vec::len), Some(1));
+        assert_eq!(el.css_styles.as_deref().map(Vec::len), Some(1));
+        assert!(el.has_attr("data-slot"));
+        assert!(el.has_attr("data-testid"));
+        let label = el.attrs.iter().find_map(|a| match a {
+            Attr::Semantics {
+                key: AttrKey::Label,
+                value: crate::SemanticsValue::Text(crate::Read::Static(s)),
+            } => Some(s.as_str()),
+            _ => None,
+        });
+        assert_eq!(label, Some("caller label"));
+
+        let Some(Attr::Event(crate::Event::Click(mut handler))) = el
+            .attrs
+            .drain(..)
+            .find(|a| matches!(a, Attr::Event(crate::Event::Click(_))))
+        else {
+            panic!("expected chained click event");
+        };
+        let mut ev = ClickEvent::new(
+            EventSource::Pointer,
+            NodeId::mint(1, NodeRef::new(1, 1).expect("node ref")),
+            None,
+            Some(MouseButton::Primary),
+            1,
+            None,
+            Modifiers::default(),
+        );
+        let _ = handler(&mut ev);
+        assert_eq!(*log.borrow(), vec!["caller", "inner"]);
+    }
+
+    #[test]
+    fn part_children_auto_inject_into_empty_rendered_element_and_respect_explicit_children() {
+        let ch1 = Children::from(|| {
+            Ok(MountPlan::new(vec![PlanNode::Text(crate::Read::Static(
+                String::from("Injected"),
+            ))]))
+        });
+        let part_empty = PartContext::new().children(ch1);
+        let target_empty = element(Vec::new(), Vec::new());
+        let PlanNode::Element(el) = part_empty.apply_to(target_empty).expect("apply") else {
+            panic!("expected element");
+        };
+        assert_eq!(el.children.len(), 1);
+        assert!(matches!(el.children[0], PlanNode::Children(_)));
+
+        let ch2 = Children::from(|| {
+            Ok(MountPlan::new(vec![PlanNode::Text(crate::Read::Static(
+                String::from("Ignored"),
+            ))]))
+        });
+        let part_explicit = PartContext::new().children(ch2);
+        let target_with_child = raw_element(
+            "text",
+            Vec::new(),
+            vec![PlanNode::Text(crate::Read::Static(String::from(
+                "Explicit",
+            )))],
+        );
+        let PlanNode::Element(el2) = part_explicit.apply_to(target_with_child).expect("apply")
+        else {
+            panic!("expected element");
+        };
+        assert_eq!(el2.children.len(), 1);
+        assert!(matches!(el2.children[0], PlanNode::Text(_)));
+    }
+
+    #[test]
+    fn map_root_element_unwraps_nested_component_and_reads_static_role() {
+        use zenui_style::vocabulary::Role;
+
+        let comp = component("Outer", || {
+            Ok(MountPlan::new(vec![component("Inner", || {
+                Ok(MountPlan::new(vec![raw_element(
+                    "text",
+                    vec![crate::semantic_role(Role::Link)],
+                    Vec::new(),
+                )]))
+            })]))
+        });
+        let seen_tag = Rc::new(RefCell::new(None::<(&'static str, Option<Role>)>));
+        let seen_tag_cb = Rc::clone(&seen_tag);
+        let mapped = comp
+            .map_root_element(move |el| {
+                *seen_tag_cb.borrow_mut() = Some((el.tag, el.static_role()));
+                el.attrs.push(attr("data-inspected", "yes"));
+                Ok(())
+            })
+            .expect("map_root_element");
+        let PlanNode::Component(outer) = mapped else {
+            panic!("expected wrapped outer component");
+        };
+        let outer_plan = (outer.mount)().expect("mount outer");
+        let PlanNode::Component(inner) = outer_plan.into_nodes().pop().unwrap() else {
+            panic!("expected wrapped inner component");
+        };
+        let inner_plan = (inner.mount)().expect("mount inner");
+        let PlanNode::Element(el) = inner_plan.into_nodes().pop().unwrap() else {
+            panic!("expected root element");
+        };
+        assert_eq!(*seen_tag.borrow(), Some(("text", Some(Role::Link))));
+        assert!(el.has_attr("data-inspected"));
     }
 }

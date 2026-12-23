@@ -1248,17 +1248,45 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
 }
 
 #[test]
-fn component_rejects_namespace_attrs_and_invalid_ident_without_panicking() {
-    let err_data = expand(quote! { <Child data:slot="card" /> }).unwrap_err();
+fn component_forwards_element_attrs_and_rejects_invalid_identifiers_without_panicking() {
+    let expanded = expand(quote! {
+        <Child
+            aria:label="Save"
+            aria:invalid={has_err}
+            data:slot="card"
+            style="padding: 8px"
+            style:color={color}
+            tab-index={0}
+            access-key="s"
+            ref={handle}
+            on:click={move || {}}
+            part={outer}
+            class="w-full"
+        />
+    })
+    .expect("component element-level attributes forward via PartContext::apply_overrides_to");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("apply_to (outer"), "{tokens}");
+    assert!(tokens.contains("apply_overrides_to"), "{tokens}");
+    assert!(tokens.contains("semantic_label"), "{tokens}");
+    assert!(tokens.contains("data-slot"), "{tokens}");
+    assert!(tokens.contains("inline_decls_result"), "{tokens}");
+    assert!(tokens.contains("css_style (\"color\""), "{tokens}");
+    assert!(tokens.contains(". bind (handle)"), "{tokens}");
+    assert!(tokens.contains("on_click0"), "{tokens}");
+
+    let err_unknown_ns = expand(quote! { <Child foo:bar="x" /> }).unwrap_err();
     assert!(
-        err_data.to_string().contains("binds intrinsic elements"),
-        "{err_data}"
+        err_unknown_ns
+            .to_string()
+            .contains("not a valid Rust prop identifier"),
+        "{err_unknown_ns}"
     );
 
-    let err_style = expand(quote! { <Child style:color={color} /> }).unwrap_err();
+    let err_bad_aria = expand(quote! { <Child aria:bogus="x" /> }).unwrap_err();
     assert!(
-        err_style.to_string().contains("binds intrinsic elements"),
-        "{err_style}"
+        err_bad_aria.to_string().contains("unknown aria attribute"),
+        "{err_bad_aria}"
     );
 
     let err_tag = expand(quote! { <My-Card /> }).unwrap_err();

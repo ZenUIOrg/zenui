@@ -1221,6 +1221,9 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
             attrs.push(SnapshotAttr::new(attr.name, value));
         }
     }
+    if state.element_tab_index(element).is_some() {
+        semantics.set_focusable(true);
+    }
     // 动态 active descendant 覆盖静态关系属性：目标仍挂载且在同一棵树时
     // 发布动态目标；能力接管过而目标失效时清除同键静态关系，不回退到
     // 其它项。

@@ -14,12 +14,13 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_TAB, VK_UP,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    SystemParametersInfoW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 use zenui_behavior::drag::{
     DragAxis, DragEvent, SliderBehavior, SliderEvent, TrackGeometry, ValueRange,
@@ -387,6 +388,15 @@ fn post_key(host: &Host, key: VIRTUAL_KEY) {
     unsafe {
         PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(0))
             .expect("post the key");
+    }
+}
+
+fn post_keyup(host: &Host, key: VIRTUAL_KEY) {
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    // 安全：HWND 由 Host 持有，消息只排队，不跨线程解引用。
+    unsafe {
+        PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(key.0 as usize), LPARAM(0))
+            .expect("post the keyup");
     }
 }
 
@@ -4632,4 +4642,225 @@ fn a_disabled_trigger_never_opens_under_real_hover() {
         !tooltip_published(&host, "Never opens"),
         "a disabled trigger never schedules or shows a tooltip"
     );
+}
+
+#[test]
+fn shadcn_button_windows_host_keyboard_active_and_accessibility_smoke() {
+    use zenui_shadcn::{Button, ButtonSize, ButtonVariant};
+
+    let enabled_clicks = Rc::new(Cell::new(0u32));
+    let soft_clicks = Rc::new(Cell::new(0u32));
+    let pending_clicks = Rc::new(Cell::new(0u32));
+
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows({
+            let enabled_clicks = Rc::clone(&enabled_clicks);
+            let soft_clicks = Rc::clone(&soft_clicks);
+            let pending_clicks = Rc::clone(&pending_clicks);
+            move |catalog| {
+                let e_clicks = Rc::clone(&enabled_clicks);
+                let s_clicks = Rc::clone(&soft_clicks);
+                let p_clicks = Rc::clone(&pending_clicks);
+                catalog.window(
+                    zenui::WindowSpec::new(MAIN).primary().sized(420, 180),
+                    move |_| {
+                        let e = Rc::clone(&e_clicks);
+                        let s = Rc::clone(&s_clicks);
+                        let p = Rc::clone(&p_clicks);
+                        view! {
+                            <view class="flex flex-row gap-3 p-4 bg-background">
+                                <Button
+                                    variant={ButtonVariant::Default}
+                                    size={ButtonSize::Default}
+                                    class="transition-none"
+                                    aria:label="SaveAction"
+                                    on:click={move |_| e.set(e.get() + 1)}
+                                >
+                                    "Save"
+                                </Button>
+                                <Button
+                                    variant={ButtonVariant::Secondary}
+                                    aria:label="SoftDisabled"
+                                    disabled={true}
+                                    focusable_when_disabled={true}
+                                    on:click={move |_| s.set(s.get() + 1)}
+                                >
+                                    "Locked"
+                                </Button>
+                                <Button
+                                    variant={ButtonVariant::Outline}
+                                    aria:label="PendingAction"
+                                    pending={true}
+                                    on:click={move |_| p.set(p.get() + 1)}
+                                >
+                                    "Saving"
+                                </Button>
+                            </view>
+                        }
+                    },
+                )?;
+                Ok(())
+            }
+        })
+        .expect("declare button window");
+    runtime.show(MAIN).expect("show button window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open hidden host");
+    host.render().expect("render initial frame");
+
+    let tree = host.accessibility_tree(MAIN).expect("published a11y tree");
+    let save_node = tree.find_name("SaveAction").expect("SaveAction a11y node");
+    assert_eq!(save_node.control_type(), ControlType::Button);
+    assert!(save_node.enabled());
+    assert!(save_node.focusable());
+
+    let soft_node = tree
+        .find_name("SoftDisabled")
+        .expect("SoftDisabled a11y node");
+    assert_eq!(soft_node.control_type(), ControlType::Button);
+    assert!(
+        !soft_node.enabled(),
+        "focusable_when_disabled must report UIA IsEnabled=false"
+    );
+    assert!(
+        soft_node.focusable(),
+        "focusable_when_disabled must remain UIA IsKeyboardFocusable=true"
+    );
+
+    let pending_node = tree
+        .find_name("PendingAction")
+        .expect("PendingAction a11y node");
+    assert_eq!(pending_node.control_type(), ControlType::Button);
+    assert!(!pending_node.enabled(), "pending reports IsEnabled=false");
+    assert!(pending_node.focusable(), "pending stays focusable");
+
+    let save_id = host
+        .presentation(MAIN)
+        .expect("snap")
+        .find_label("SaveAction")
+        .expect("save")
+        .id();
+    let soft_id = host
+        .presentation(MAIN)
+        .expect("snap")
+        .find_label("SoftDisabled")
+        .expect("soft")
+        .id();
+    let pending_id = host
+        .presentation(MAIN)
+        .expect("snap")
+        .find_label("PendingAction")
+        .expect("pending")
+        .id();
+
+    let save_translate = |host: &Host| {
+        host.scene(MAIN)
+            .expect("published scene")
+            .elements()
+            .iter()
+            .find(|el| el.id() == save_id)
+            .expect("save element")
+            .computed_style()
+            .effects
+            .as_deref()
+            .and_then(|effects| effects.translate)
+    };
+
+    // 1. Tab 到 SaveAction 并确认初始未按压样式。
+    post_key(&host, VK_TAB);
+    host.pump().expect("tab to SaveAction");
+    assert_eq!(
+        host.presentation(MAIN).expect("snap").focus(),
+        Some(save_id)
+    );
+    let idle_translate = save_translate(&host);
+
+    // 2. WM_KEYDOWN(VK_SPACE) + pump()（不手调 host.render()）：宿主自动重绘并进入 shadcn :active（translate-y-px），不提前激活。
+    post_key(&host, VK_SPACE);
+    host.pump().expect("space down auto-repaints :active");
+    assert_eq!(
+        enabled_clicks.get(),
+        0,
+        "Win32 WM_KEYDOWN(VK_SPACE) must not activate before WM_KEYUP"
+    );
+    let pressed_translate = save_translate(&host);
+    assert_ne!(
+        pressed_translate, idle_translate,
+        "WM_KEYDOWN(VK_SPACE) + pump() must automatically repaint shadcn::Button :active translate"
+    );
+
+    // 3. WM_KEYDOWN(VK_ESCAPE) + pump()：自动重绘清除 :active，随后 WM_KEYUP(VK_SPACE) 不激活。
+    post_key(&host, VK_ESCAPE);
+    host.pump().expect("escape auto-repaints cleared :active");
+    assert_eq!(
+        save_translate(&host),
+        idle_translate,
+        "WM_KEYDOWN(VK_ESCAPE) + pump() must clear :active translate"
+    );
+    post_keyup(&host, VK_SPACE);
+    host.pump().expect("canceled space up");
+    assert_eq!(enabled_clicks.get(), 0, "Escape cancels Space activation");
+
+    // 4. Space 按住期间 WM_KILLFOCUS + pump()：自动重绘清除 :active，且随后 WM_KEYUP 不激活。
+    post_key(&host, VK_SPACE);
+    host.pump().expect("space down before killfocus");
+    assert_ne!(save_translate(&host), idle_translate);
+    post_focus_lost(&host);
+    host.pump()
+        .expect("killfocus auto-repaints cleared :active");
+    assert_eq!(
+        save_translate(&host),
+        idle_translate,
+        "WM_KILLFOCUS + pump() must clear :active translate without manual render"
+    );
+    post_keyup(&host, VK_SPACE);
+    host.pump().expect("space up after killfocus");
+    assert_eq!(
+        enabled_clicks.get(),
+        0,
+        "WM_KILLFOCUS cancels Space activation"
+    );
+
+    // 5. 完整 Space keydown -> keyup 激活 SaveAction 一次并恢复未按压态。
+    post_key(&host, VK_SPACE);
+    host.pump().expect("space down for activate");
+    post_keyup(&host, VK_SPACE);
+    host.pump().expect("space up activates SaveAction");
+    assert_eq!(
+        enabled_clicks.get(),
+        1,
+        "real Win32 WM_KEYDOWN + WM_KEYUP Space must activate shadcn::Button once"
+    );
+    assert_eq!(save_translate(&host), idle_translate);
+
+    // 6. Tab 到 SoftDisabled 验证可聚焦但 Enter / Space 都不激活。
+    post_key(&host, VK_TAB);
+    host.pump().expect("tab to SoftDisabled");
+    assert_eq!(
+        host.presentation(MAIN).expect("snap").focus(),
+        Some(soft_id),
+        "Tab must reach focusable_when_disabled Button"
+    );
+    post_key(&host, VK_RETURN);
+    post_key(&host, VK_SPACE);
+    post_keyup(&host, VK_SPACE);
+    host.pump().expect("enter/space blocked on SoftDisabled");
+    assert_eq!(soft_clicks.get(), 0);
+
+    // 7. Tab 到 PendingAction 验证可聚焦但 Enter / Space 都不激活。
+    post_key(&host, VK_TAB);
+    host.pump().expect("tab to PendingAction");
+    assert_eq!(
+        host.presentation(MAIN).expect("snap").focus(),
+        Some(pending_id),
+        "Tab must reach pending Button"
+    );
+    post_key(&host, VK_RETURN);
+    post_key(&host, VK_SPACE);
+    post_keyup(&host, VK_SPACE);
+    host.pump().expect("enter/space blocked on PendingAction");
+    assert_eq!(pending_clicks.get(), 0);
+
+    post_close(&host);
+    host.run().expect("close host");
 }

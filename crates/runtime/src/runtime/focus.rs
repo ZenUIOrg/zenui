@@ -139,7 +139,10 @@ impl Runtime {
         if settlement.blur_old
             && let Some(old) = settlement.old
         {
-            with_state(|state| state.set_focused_in(key, None));
+            with_state(|state| {
+                state.clear_keyboard_press_in_tree(key);
+                state.set_focused_in(key, None);
+            });
             panicked = self.fire_blur(
                 old,
                 FocusCause::Settlement,
@@ -576,6 +579,7 @@ impl Runtime {
             return Ok(());
         }
         with_state(|state| {
+            state.clear_keyboard_press_in_tree(tree);
             state.phase = Phase::Event;
             state.fault = None;
             state.write_error = None;

@@ -322,8 +322,8 @@ impl ToggleControl {
 
     /// 把动态禁用与只读 props 同步进行为状态。
     fn sync(&self, state: ToggleState<()>) -> ToggleState<()> {
-        let enabled = !self.config.disabled.current();
-        let read_only = self.config.read_only.current();
+        let enabled = !self.config.disabled.current_or(true);
+        let read_only = self.config.read_only.current_or(true);
         let mut next = state;
         if next.is_enabled() != enabled {
             next = self

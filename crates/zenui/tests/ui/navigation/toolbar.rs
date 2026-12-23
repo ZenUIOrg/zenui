@@ -10,7 +10,7 @@ use zenui::presentation::{PresentationSnapshot, SnapshotElement, SnapshotOrienta
 use zenui::style::vocabulary::Role;
 use zenui::ui::behavior::roving::RovingDirection;
 use zenui::ui::{
-    ButtonOptions, Toolbar, ToolbarButton, ToolbarGroup, ToolbarIconButton, ToolbarItem,
+    ActionOptions, Toolbar, ToolbarButton, ToolbarGroup, ToolbarIconButton, ToolbarItem,
     ToolbarOptions, ToolbarToggleButton,
 };
 
@@ -64,7 +64,7 @@ fn mount(options: ToolbarOptions, log: Log) -> Runtime {
                             "Format",
                             vec![
                                 ToolbarButton::new("Bold", bold)
-                                    .options(ButtonOptions::default().access_key('b')),
+                                    .options(ActionOptions::default().access_key('b')),
                                 ToolbarButton::new("Italic", italic),
                                 ToolbarButton::new("Underline", underline).disabled(true),
                             ],
@@ -183,7 +183,12 @@ fn enter_space_pointer_and_mnemonic_activate_exactly_once() {
     runtime.focus_node(italic).expect("focus Italic");
     runtime.keydown_node(italic, Key::Enter).expect("enter");
     assert_eq!(*log.borrow(), ["bold", "italic"]);
-    runtime.keydown_node(italic, Key::Space).expect("space");
+    runtime
+        .keydown_node(italic, Key::Space)
+        .expect("space down");
+    runtime
+        .dispatch_keyup_node(italic, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
     assert_eq!(*log.borrow(), ["bold", "italic", "italic"]);
 
     click_pointer(&mut runtime, underline, 200);
@@ -335,7 +340,7 @@ fn invalid_toolbars_are_rejected_at_mount() {
             view! {
                 <Toolbar
                     groups={vec![ToolbarGroup::new(vec![
-                        ToolbarButton::new("Bold", || {}).options(ButtonOptions::default().access_key(' ')),
+                        ToolbarButton::new("Bold", || {}).options(ActionOptions::default().access_key(' ')),
                     ])]}
                     label="Editor"
                     options={ToolbarOptions::default()}

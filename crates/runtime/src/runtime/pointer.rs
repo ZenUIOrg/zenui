@@ -76,8 +76,19 @@ pub(crate) struct PointerState {
     /// 最近一次按下在文本输入上的提示；抬起合成点击时按次数取用，
     /// 移动时按保存的 anchor 扩展 selection。
     pub(crate) text_press: Option<TextPress>,
+    /// 键盘 Space 在原生 `<button>` 上按住期间的瞬态按压记录；`keyup` 时激活，
+    /// 失焦、Escape、禁用或卸载时取消且不激活。
+    pub(crate) keyboard_press: Option<KeyboardPress>,
     /// 手势识别状态；与捕获、按压序列共享同一生命周期。
     pub(crate) gesture: GestureState,
+}
+
+/// 键盘 Space 按住原生 `<button>` 期间的瞬态记录；不进入快照。
+#[derive(Clone, Copy)]
+pub(crate) struct KeyboardPress {
+    pub(crate) tree: TreeSlot,
+    pub(crate) element: usize,
+    pub(crate) node: NodeId,
 }
 
 /// 一次文本输入按下保存的编辑提示；不进入快照。
@@ -303,6 +314,7 @@ impl State {
         // 已经结束的交互。文本拖选提示与按压序列共享生命周期。
         let deadline_changed = self.pointer.gesture.clear_tree(tree);
         self.clear_text_press_in_tree(tree);
+        self.clear_keyboard_press_in_tree(tree);
         if deadline_changed {
             self.bump_deadline_revision();
         }
@@ -337,8 +349,20 @@ impl State {
             self.pointer.last_click = None;
         }
         self.clear_text_press_in_tree(tree);
+        self.clear_keyboard_press_in_tree(tree);
         if deadline_changed {
             self.bump_deadline_revision();
+        }
+    }
+
+    /// 清除指定树上未完成的键盘 Space 按压瞬态（失焦、Escape、隐藏或关闭时调用）。
+    pub(crate) fn clear_keyboard_press_in_tree(&mut self, tree: TreeSlot) {
+        if self.pointer.keyboard_press.is_some_and(|press| {
+            press.tree == tree
+                || !self.element_is_current(press.element, press.node)
+                || self.tree_for_element(press.element) == Some(tree)
+        }) {
+            self.pointer.keyboard_press = None;
         }
     }
 
@@ -428,6 +452,28 @@ impl Runtime {
     /// 当前 click 合成阈值。
     pub fn pointer_settings(&self) -> PointerSettings {
         self.state.borrow().pointer.settings
+    }
+
+    /// 当前因按住 Space 处于键盘按压态的原生按钮节点（供宿主并入 `:active` 路径）。
+    pub fn keyboard_pressed_node(&self, window: Option<WindowCtx>) -> Option<NodeId> {
+        let state = self.state.borrow();
+        let tree = match window {
+            Some(window) => {
+                if window.runtime != state.id || !state.window_live_in_tree(window) {
+                    return None;
+                }
+                TreeSlot::Window(window.key)
+            }
+            None => TreeSlot::Root,
+        };
+        let press = state.pointer.keyboard_press?;
+        if press.tree != tree
+            || !state.element_is_current(press.element, press.node)
+            || state.element_activation_blocked(press.element)
+        {
+            return None;
+        }
+        Some(press.node)
     }
 
     /// 手势占用一次按压序列后抑制抬起时的 click 合成。

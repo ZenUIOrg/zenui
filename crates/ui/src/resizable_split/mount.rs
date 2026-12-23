@@ -63,7 +63,7 @@ pub(super) fn mount_split(
     let mut cx = mount_cx()?;
     let clock = cx.clock()?;
     let mut host = BehaviorHost::mount(&mut cx, clock)?;
-    let behavior = DragBehavior::new(divider).enabled(!disabled.current());
+    let behavior = DragBehavior::new(divider).enabled(!disabled.read_once_or(true));
     let key = host
         .start(behavior)
         .map_err(|_| MountError::Setup("split behavior host is stopped or exhausted"))?;
@@ -81,7 +81,7 @@ pub(super) fn mount_split(
     let pane_extent = memo(move || Length::percent(fraction.get() * 100.0));
 
     let disabled_for_attr = disabled.clone();
-    let gesture_guard = memo(move || disabled_for_attr.current() && !gesture_active.get());
+    let gesture_guard = memo(move || disabled_for_attr.current_or(true) && !gesture_active.get());
     let disabled_read = Read::from(gesture_guard);
 
     let slot = Rc::new(RefCell::new(SplitAdapter::new(

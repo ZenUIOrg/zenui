@@ -254,8 +254,8 @@ pub fn RadioGroup(
             axis: config.axis,
             direction: config.direction,
             wrap: config.wrap,
-            enabled: !config.disabled.current(),
-            read_only: config.read_only.current(),
+            enabled: !config.disabled.read_once_or(true),
+            read_only: config.read_only.read_once_or(true),
         },
         items
             .iter()
@@ -400,7 +400,7 @@ impl RadioGroupInner {
     }
 
     fn item_enabled(&self, index: usize) -> bool {
-        !self.disabled.current()
+        !self.disabled.current_or(true)
             && self
                 .items
                 .get(index)
@@ -425,8 +425,8 @@ impl RadioGroupInner {
     }
 
     fn sync(&self) -> RadioState<()> {
-        let enabled = !self.disabled.current();
-        let read_only = self.read_only.current();
+        let enabled = !self.disabled.current_or(true);
+        let read_only = self.read_only.current_or(true);
         let current = self.state.get();
         let mut state = current.clone();
         if state.is_enabled() != enabled

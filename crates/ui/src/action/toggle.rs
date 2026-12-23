@@ -15,8 +15,9 @@ use zenui_view::{Attr, PlanNode};
 use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 
 use super::{
-    ActionKeyHook, ButtonOptions, ToggleHandler, button_children, button_styles, change_attr,
-    mount_action_element, named, pressed_attr, require_access_key, require_icon, require_label,
+    ActionKeyHook, ActionOptions, ToggleHandler, action_button_styles, action_children,
+    change_attr, mount_action_element, named, pressed_attr, require_access_key, require_icon,
+    require_label,
 };
 
 /// 切换按钮的值模型。
@@ -115,7 +116,7 @@ pub fn ToggleButton(
     label: impl Into<String>,
     pressed: TogglePressed,
     on_change: ToggleHandler,
-    options: ButtonOptions,
+    options: ActionOptions,
 ) -> MountResult<MountPlan> {
     let element = toggle_button_node(
         element_ref(),
@@ -135,7 +136,7 @@ pub(crate) fn toggle_button_node(
     label: String,
     pressed: TogglePressed,
     on_change: ToggleHandler,
-    options: ButtonOptions,
+    options: ActionOptions,
     extra_attrs: Vec<Attr>,
     key_hook: Option<ActionKeyHook>,
 ) -> MountResult<PlanNode> {
@@ -167,7 +168,7 @@ pub(crate) fn toggle_button_node(
         })
     };
 
-    let children = button_children(label.clone(), options.icon, options.icon_position);
+    let children = action_children(label.clone(), options.icon, options.icon_position);
     let mut attrs = extra_attrs;
     attrs.push(named(&label));
     attrs.push(pressed_attr(pressed_read));
@@ -178,7 +179,7 @@ pub(crate) fn toggle_button_node(
         activate,
         ChangeReason::Press,
         "button",
-        button_styles(options.variant, options.size),
+        action_button_styles(options.variant, options.size),
         Vec::new(),
         attrs,
         children,

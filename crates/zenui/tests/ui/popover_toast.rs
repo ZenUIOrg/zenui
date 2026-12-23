@@ -12,8 +12,8 @@ use zenui::prelude::*;
 use zenui::presentation::SnapshotAttr;
 use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{
-    Button, ButtonOptions, Popconfirm, PopconfirmOptions, Popover, PopoverController, PopoverOpen,
-    PopoverOptions, PopoverTrigger, ToastHost, ToastOptions, ToastQueue, ToastRequest,
+    Button, Popconfirm, PopconfirmOptions, Popover, PopoverController, PopoverOpen, PopoverOptions,
+    PopoverTrigger, ToastHost, ToastOptions, ToastQueue, ToastRequest,
 };
 
 fn trigger(text: &'static str) -> impl Fn() -> MountResult<MountPlan> + 'static {
@@ -88,12 +88,13 @@ fn a_toast_pushed_by_keyboard_activation_expires_on_the_injected_clock() {
             view! {
                 <view>
                     <Button
-                        label="Push"
-                        on_click={move || {
+                        aria:label="Push"
+                        on:click={move || {
                             push.push(ToastRequest::new("Keyed"));
                         }}
-                        options={ButtonOptions::default()}
-                    />
+                    >
+                        "Push"
+                    </Button>
                     <ToastHost controller={host} />
                 </view>
             }
@@ -108,7 +109,7 @@ fn a_toast_pushed_by_keyboard_activation_expires_on_the_injected_clock() {
         .id();
     runtime.focus_node(button).expect("focus the button");
     runtime
-        .keydown_node(button, Key::Enter)
+        .dispatch_intent(Intent::keydown(button, Key::Enter, Modifiers::default()))
         .expect("activate the button");
     assert!(runtime.texts().contains(&String::from("Keyed")));
 

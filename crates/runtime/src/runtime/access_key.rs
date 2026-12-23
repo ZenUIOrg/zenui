@@ -77,9 +77,9 @@ fn collect_from_element(
     character: char,
     found: &mut Option<usize>,
 ) -> bool {
-    // 禁用容器让整棵子树退出输入；与焦点顺序的剪枝规则一致。关闭的
+    // 禁用（含 `aria-disabled`）容器让整棵子树退出助记符激活；关闭的
     // overlay 子树不进入场景，也不参与助记符。
-    if state.element_is_disabled(element) {
+    if state.element_is_disabled(element) || state.element_is_aria_disabled(element) {
         return false;
     }
     if state.element_tag(element) == "overlay"

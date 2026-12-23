@@ -108,9 +108,103 @@ fn enter_and_space_activate_a_focused_button_through_the_default() {
         .expect("enter turn");
     app.focus("space").expect("focus space");
     app.dispatch_intent(Intent::keydown(space, Key::Space, Modifiers::default()))
-        .expect("space turn");
+        .expect("space down turn");
+    assert_eq!(
+        *clicks.borrow(),
+        ["enter"],
+        "Space keydown enters press state without activating before keyup"
+    );
+    assert_eq!(app.keyboard_pressed_node(None), Some(space));
+    app.dispatch_keyup_node(space, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up turn");
+    assert_eq!(app.keyboard_pressed_node(None), None);
 
     assert_eq!(*clicks.borrow(), ["enter", "space"]);
+}
+
+#[test]
+fn space_press_cancels_on_blur_or_escape_and_aria_disabled_blocks_activation_but_keeps_focus() {
+    let clicks: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let submitted = Rc::new(std::cell::Cell::new(0u32));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let clicks = clicks.clone();
+        let submitted = submitted.clone();
+        move || {
+            let c1 = clicks.clone();
+            let c2 = clicks.clone();
+            let sub = submitted.clone();
+            view! {
+                <form on:submit={move |_| sub.set(sub.get() + 1)}>
+                    <button aria:label="first" on:click={move || record(&c1, "first")}>
+                        "First"
+                    </button>
+                    <button
+                        aria:label="aria-disabled-submit"
+                        aria:disabled={true}
+                        type="submit"
+                        access-key="s"
+                        on:click={move || record(&c2, "aria-disabled")}
+                    >
+                        "Aria Disabled Submit"
+                    </button>
+                </form>
+            }
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let first = snap.find_label("first").expect("first").id();
+    let aria_dis = snap
+        .find_label("aria-disabled-submit")
+        .expect("aria-disabled-submit")
+        .id();
+
+    // 1) Space keydown -> Escape -> Space keyup must cancel without activating.
+    app.focus_node(first).expect("focus first");
+    app.dispatch_intent(Intent::keydown(first, Key::Space, Modifiers::default()))
+        .expect("space down");
+    assert_eq!(app.keyboard_pressed_node(None), Some(first));
+    app.dispatch_intent(Intent::keydown(first, Key::Escape, Modifiers::default()))
+        .expect("escape cancels space press");
+    assert_eq!(app.keyboard_pressed_node(None), None);
+    app.dispatch_keyup_node(first, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up after escape");
+    assert!(clicks.borrow().is_empty());
+
+    // 2) Space keydown -> Blur (focus another button) -> Space keyup must cancel without activating.
+    app.dispatch_intent(Intent::keydown(first, Key::Space, Modifiers::default()))
+        .expect("space down");
+    assert_eq!(app.keyboard_pressed_node(None), Some(first));
+    app.focus_node(aria_dis)
+        .expect("aria-disabled button stays focusable");
+    assert_eq!(app.keyboard_pressed_node(None), None);
+    app.dispatch_keyup_node(aria_dis, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up on other button");
+    assert!(clicks.borrow().is_empty());
+
+    // 3) aria-disabled button blocks click, Enter, Space, Alt+s access-key, and form submit.
+    assert_eq!(
+        app.presentation().expect("snap").focus(),
+        Some(aria_dis),
+        "aria-disabled keeps keyboard focus"
+    );
+    app.click_node(aria_dis).expect("direct click blocked");
+    app.dispatch_intent(Intent::keydown(aria_dis, Key::Enter, Modifiers::default()))
+        .expect("enter blocked");
+    app.dispatch_intent(Intent::keydown(aria_dis, Key::Space, Modifiers::default()))
+        .expect("space down blocked");
+    assert_eq!(app.keyboard_pressed_node(None), None);
+    app.dispatch_keyup_node(aria_dis, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up blocked");
+    app.dispatch_intent(Intent::keydown(
+        aria_dis,
+        Key::Character('s'),
+        Modifiers::new(false, false, true, false),
+    ))
+    .expect("access key blocked");
+    assert!(clicks.borrow().is_empty());
+    assert_eq!(submitted.get(), 0);
 }
 
 #[test]
@@ -2595,9 +2689,18 @@ fn enter_and_space_activation_defaults_finalize_the_turn_exactly_once() {
             .expect("gate")
             .id();
 
-        let report = app
-            .dispatch_intent(Intent::keydown(gate, key, Modifiers::default()))
-            .expect("the activation failure is contained");
+        let report = if key == Key::Space {
+            let down = app
+                .dispatch_intent(Intent::keydown(gate, key, Modifiers::default()))
+                .expect("space keydown starts press");
+            assert!(down.errors().is_empty());
+            assert_eq!(activations.get(), 0, "Space waits for keyup to activate");
+            app.dispatch_keyup_node(gate, Key::Space, Code::Space, Modifiers::default())
+                .expect("the Space activation failure is contained")
+        } else {
+            app.dispatch_intent(Intent::keydown(gate, key, Modifiers::default()))
+                .expect("the activation failure is contained")
+        };
         assert_eq!(
             report.errors(),
             [TurnError::FactoryFailed(MountError::Component(
@@ -2632,9 +2735,18 @@ fn enter_and_space_submit_defaults_finalize_the_turn_exactly_once() {
             .expect("send")
             .id();
 
-        let report = app
-            .dispatch_intent(Intent::keydown(send, key, Modifiers::default()))
-            .expect("the submit failure is contained");
+        let report = if key == Key::Space {
+            let down = app
+                .dispatch_intent(Intent::keydown(send, key, Modifiers::default()))
+                .expect("space keydown starts press");
+            assert!(down.errors().is_empty());
+            assert_eq!(submits.get(), 0, "Space waits for keyup to submit");
+            app.dispatch_keyup_node(send, Key::Space, Code::Space, Modifiers::default())
+                .expect("the Space submit failure is contained")
+        } else {
+            app.dispatch_intent(Intent::keydown(send, key, Modifiers::default()))
+                .expect("the submit failure is contained")
+        };
         assert_eq!(
             report.errors(),
             [TurnError::FactoryFailed(MountError::Component(
