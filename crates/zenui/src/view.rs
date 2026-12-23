@@ -6,13 +6,13 @@
 pub use zenui_view::{
     AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BlurEvent, ChangeEvent, ChangeSubject,
     Children, ChildrenFactory, ClassInput, ClassList, ClickEvent, Code, ComponentPlan,
-    CompositionEvent, CompositionPhase, ContextMenuEvent, ElementPlan, ElementRefId,
-    EnterFinishedEvent, Event, EventFlow, ExitFinishedEvent, FactTree, FocusCause, FocusEvent,
-    FocusOrigin, For, ForPlan, ForSource, ForStore, GestureEvent, GestureEventKind, HandlerError,
-    HandlerOutcome, HitLevel, HitPath, InlineStyle, InputEvent, IntoAttr, IntoClass,
+    CompositionEvent, CompositionPhase, ContextMenuEvent, CssInlineStyle, ElementPlan,
+    ElementRefId, EnterFinishedEvent, Event, EventFlow, ExitFinishedEvent, FactTree, FocusCause,
+    FocusEvent, FocusOrigin, For, ForPlan, ForSource, ForStore, GestureEvent, GestureEventKind,
+    HandlerError, HandlerOutcome, HitLevel, HitPath, InlineStyle, InputEvent, IntoAttr, IntoClass,
     IntoElementRef, IntoForSource, IntoHandlerOutcome, IntoHandlerPayload, IntoNode,
-    IntoRelationTarget, IntoRoleRead, IntoStateRead, IntoText, Key, KeyEvent, MountError,
-    MountPlan, MountResult, MouseButton, PartContext, PartRenderer, PlanNode, Point,
+    IntoOptionProp, IntoRelationTarget, IntoRoleRead, IntoStateRead, IntoText, Key, KeyEvent,
+    MountError, MountPlan, MountResult, MouseButton, PartContext, PartRenderer, PlanNode, Point,
     PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType, Read, ReadFault,
     ReadValue, Rect, RowView, SemanticsValue, ShowPlan, StyleMountError, StyleSlot, SubmitEvent,
     WheelDelta, WheelEvent, WheelInput, WindowClosedEvent, WindowHiddenEvent, attr, chain_events,
@@ -20,8 +20,8 @@ pub use zenui_view::{
     for_source, intrinsic_element, intrinsic_element_with_ref, intrinsic_styled_element,
     intrinsic_styled_element_with_ref, keyed_attr, semantic_label, semantic_relation,
     semantic_role, semantic_state, semantic_text, show, style_background, style_border_color,
-    style_color, style_height, style_max_height, style_max_width, style_opacity, style_width,
-    styled_element, styled_element_with_ref, text_static,
+    style_color, style_css, style_height, style_max_height, style_max_width, style_opacity,
+    style_width, styled_element, styled_element_with_ref, text_static,
 };
 // 拆分层：按值 payload 的旧适配器仍属于既有公开面。
 #[allow(deprecated)]

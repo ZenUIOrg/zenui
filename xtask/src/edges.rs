@@ -26,7 +26,13 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     (
         "zenui-shadcn",
-        &["zenui-macro", "zenui-style", "zenui-ui", "zenui-view"],
+        &[
+            "zenui-macro",
+            "zenui-runtime",
+            "zenui-style",
+            "zenui-ui",
+            "zenui-view",
+        ],
     ),
     (
         "zenui-ui",

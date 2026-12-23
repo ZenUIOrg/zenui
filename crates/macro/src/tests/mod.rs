@@ -341,10 +341,16 @@ fn style_literals_name_the_expected_type_and_constructor() {
     let error = expand(quote! { <view style:height="tall" /> }).unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("style:height expects a Length, not a string literal"),
+        message.contains("invalid CSS value for `style:height`"),
         "{message}"
     );
-    assert!(message.contains("px(12.0)"), "{message}");
+
+    let ok_css_height = expand(quote! { <view style:height="120px" /> })
+        .expect("valid CSS literal on style:height lowers");
+    assert!(
+        ok_css_height.to_string().contains("with_css_style"),
+        "{ok_css_height}"
+    );
 
     let error = expand(quote! { <view style:width=12 /> }).unwrap_err();
     let message = error.to_string();
@@ -361,14 +367,12 @@ fn style_literals_name_the_expected_type_and_constructor() {
     );
     assert!(message.contains("Opacity::percent(50)"), "{message}");
 
-    let error = expand(quote! { <view style:color="red" /> }).unwrap_err();
-    let message = error.to_string();
+    let ok_css_color = expand(quote! { <view style:color="red" /> })
+        .expect("valid CSS literal on style:color lowers");
     assert!(
-        message.contains("style:color expects a Color, not a string literal"),
-        "{message}"
+        ok_css_color.to_string().contains("with_css_style"),
+        "{ok_css_color}"
     );
-    assert!(message.contains("Color::Token"), "{message}");
-    assert!(!message.contains("plan.rs"), "{message}");
 }
 
 #[test]
@@ -384,7 +388,7 @@ fn max_size_styles_lower_to_typed_constructors() {
     let error = expand(quote! { <view style:max-height="tall" /> }).unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("style:max-height expects a Length, not a string literal"),
+        message.contains("invalid CSS value for `style:max-height`"),
         "{message}"
     );
 }

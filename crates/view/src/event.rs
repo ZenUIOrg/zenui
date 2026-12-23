@@ -1073,6 +1073,11 @@ impl SubmitEvent {
     pub const fn is_prevented(&self) -> bool {
         self.flow.prevents_default()
     }
+
+    /// 是否跳过默认动作（与其余事件类型统一的命名）。
+    pub const fn prevents_default(&self) -> bool {
+        self.flow.prevents_default()
+    }
 }
 
 pub use crate::focus_event::{BlurEvent, FocusCause, FocusEvent, FocusOrigin};
@@ -1806,11 +1811,26 @@ where
 }
 
 macro_rules! chain_events {
-    ($first:expr, $second:expr; $($variant:ident),+ $(,)?) => {
+    ($first:expr, $second:expr; flow: [$($flow_variant:ident),+ $(,)?]; fact: [$($fact_variant:ident),+ $(,)?]) => {
         match ($first, $second) {
             $(
-                (Event::$variant(mut first), Event::$variant(mut second)) => {
-                    Ok(Event::$variant(Box::new(move |event| {
+                (Event::$flow_variant(mut first), Event::$flow_variant(mut second)) => {
+                    Ok(Event::$flow_variant(Box::new(move |event| {
+                        let outcome = first(event);
+                        if outcome.is_err() {
+                            return outcome;
+                        }
+                        if event.is_consumed() || event.prevents_default() {
+                            return outcome;
+                        }
+                        let later = second(event);
+                        if later.is_err() { later } else { outcome }
+                    })))
+                }
+            )+
+            $(
+                (Event::$fact_variant(mut first), Event::$fact_variant(mut second)) => {
+                    Ok(Event::$fact_variant(Box::new(move |event| {
                         let outcome = first(event);
                         if outcome.is_err() {
                             return outcome;
@@ -1826,21 +1846,29 @@ macro_rules! chain_events {
 }
 /// 把两个同种事件合并成一个处理器。
 ///
-/// 合并后的处理器先运行 `first`：它返回错误时停止，否则再运行 `second`，
-/// 任一错误优先返回。两个处理器收到同一份载荷，`consume` 与
-/// `prevent_default` 的结果按最终 flow 结算。种类不同返回
-/// `Err((first, second))`，调用方据此判断两个事件是否冲突。
+/// 合并后的处理器先运行 `first`（调用方处理器）：
+/// - 若 `first` 返回错误，停止；
+/// - 若为携带 [`EventFlow`] 的交互事件且 `first` 调用了 `consume()` 或 `prevent_default()`，
+///   停止运行 `second`（部件默认行为处理器），使调用方可以显式拦截部件默认行为；
+/// - 否则继续运行 `second`，任一错误优先返回。
+///
+/// 种类不同返回 `Err((first, second))`，调用方据此判断两个事件是否冲突。
 pub fn chain_events(first: Event, second: Event) -> Result<Event, (Event, Event)> {
     chain_events!(
         first, second;
-        Click, ClickCapture, ClickBubble, DblClick, ContextMenu, ContextMenuCapture,
-        ContextMenuBubble, Input, Change, Submit, KeyDown, KeyDownCapture, KeyDownBubble, Focus,
-        Blur, CompositionStart, CompositionUpdate, CompositionEnd, CompositionCancel, PointerDown,
-        PointerDownCapture, PointerDownBubble, PointerMove, PointerMoveCapture, PointerMoveBubble,
-        PointerUp, PointerUpCapture, PointerUpBubble, PointerCancel, PointerCancelCapture,
-        PointerCancelBubble, PointerEnter, PointerLeave, GestureTap, GestureLongPress,
-        GesturePanStart, GesturePanMove, GesturePanEnd, GesturePanCancel, GesturePinchStart,
-        GesturePinchMove, GesturePinchEnd, GesturePinchCancel, Wheel, WheelCapture, WheelBubble,
-        AnchorVisibility, AnchorLost, WindowHidden, WindowClosed, EnterFinished, ExitFinished,
+        flow: [
+            Click, ClickCapture, ClickBubble, DblClick, ContextMenu, ContextMenuCapture,
+            ContextMenuBubble, Input, Change, Submit, KeyDown, KeyDownCapture, KeyDownBubble,
+            Focus, Blur, CompositionStart, CompositionUpdate, CompositionEnd, CompositionCancel,
+            PointerDown, PointerDownCapture, PointerDownBubble, PointerMove, PointerMoveCapture,
+            PointerMoveBubble, PointerUp, PointerUpCapture, PointerUpBubble, PointerCancel,
+            PointerCancelCapture, PointerCancelBubble, PointerEnter, PointerLeave, GestureTap,
+            GestureLongPress, GesturePanStart, GesturePanMove, GesturePanEnd, GesturePanCancel,
+            GesturePinchStart, GesturePinchMove, GesturePinchEnd, GesturePinchCancel, Wheel,
+            WheelCapture, WheelBubble,
+        ];
+        fact: [
+            AnchorVisibility, AnchorLost, WindowHidden, WindowClosed, EnterFinished, ExitFinished,
+        ]
     )
 }

@@ -41,6 +41,17 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
         .into()
 }
 
+/// 编译期把 Tailwind 4.3.5 / shadcn 类名字符串下沉为 `&'static Sheet`（供 `PartContext::sheet` 复用）。
+///
+/// 支持可选的 `root = <path>;` 前缀与一个或多个以逗号分隔的字符串字面量：
+/// `recipe!("flex items-center gap-2")` 或 `recipe!(root = ::zenui_runtime; "bg-primary", "text-primary-foreground")`。
+#[proc_macro]
+pub fn recipe(input: TokenStream1) -> TokenStream1 {
+    expand_recipe(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 /// 把带 `#[component]` 的函数展开为挂载入口。
 ///
 /// 函数体里的 `css!` 语句被收集成组件的作用域表（一张组件级的 `static`），函数体里
@@ -235,11 +246,68 @@ impl Parse for ComponentOptions {
     }
 }
 
+struct RecipeInput {
+    root: syn::Path,
+    span: proc_macro2::Span,
+    text: String,
+}
+
+impl Parse for RecipeInput {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut root = None;
+        if let Some((name, path)) = parse_view_prefix(input)? {
+            if name != "root" {
+                return Err(syn::Error::new(
+                    input.span(),
+                    "`recipe!` only accepts an optional `root = <path>;` prefix",
+                ));
+            }
+            root = Some(path);
+        }
+        let mut parts = Vec::new();
+        let mut first_span = None;
+        while !input.is_empty() {
+            let lit: syn::LitStr = input.parse()?;
+            if first_span.is_none() {
+                first_span = Some(lit.span());
+            }
+            parts.push(lit.value());
+            if input.peek(syn::Token![,]) {
+                let _: syn::Token![,] = input.parse()?;
+            } else {
+                break;
+            }
+        }
+        if !input.is_empty() {
+            return Err(input.error("expected string literal or end of `recipe!` input"));
+        }
+        let span = first_span.unwrap_or_else(proc_macro2::Span::call_site);
+        Ok(Self {
+            root: root.unwrap_or_else(default_root),
+            span,
+            text: parts.join(" "),
+        })
+    }
+}
+
+fn expand_recipe(input: TokenStream) -> syn::Result<TokenStream> {
+    let RecipeInput { root, span, text } = syn::parse2(input)?;
+    let found = style::tokens_with_offsets(&text);
+    let tokens: Vec<String> = found.iter().map(|(_, t)| (*t).to_owned()).collect();
+    if tokens.is_empty() {
+        return Ok(quote! { &#root::style::cascade::Sheet::EMPTY });
+    }
+    let lowered =
+        inline_style::lower_tailwind_class_sheet(&text, &found, &tokens, &root, false, span)?;
+    Ok(lowered.sheet_expr)
+}
+
 fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let ViewInput { root, scope, nodes } = syn::parse2(input)?;
     // 模板 token 流里嵌套的 `view!`（属性闭包、行 factory、子节点块）与外层
-    // 模板属于同一个组件作用域；它们在 token 层拿到同一张表。
-    let nodes = scope::inject_into_tokens(nodes, scope.as_ref())?;
+    // 模板属于同一个组件作用域与 `root`；它们在 token 层拿到同一张表。
+    let root_override = (root != default_root()).then_some(&root);
+    let nodes = scope::inject_into_tokens(nodes, scope.as_ref(), root_override)?;
     let nodes = rstml::parse2(nodes)?;
     let nodes = nodes
         .iter()
@@ -301,6 +369,13 @@ fn single_expression(block: &Block) -> syn::Result<Option<&Expr>> {
     Ok(Some(expression))
 }
 
+fn is_component_tag(tag: &str) -> bool {
+    tag.rsplit("::")
+        .next()
+        .and_then(|seg| seg.chars().next())
+        .is_some_and(char::is_uppercase)
+}
+
 fn lower_element(
     element: &NodeElement<rstml::Infallible>,
     root: &syn::Path,
@@ -310,9 +385,7 @@ fn lower_element(
     match tag.as_str() {
         "Show" => lower_show(element, root, scope),
         "For" => lower_for(element, root),
-        _ if tag.chars().next().is_some_and(char::is_uppercase) => {
-            lower_component(element, &tag, root, scope)
-        }
+        _ if is_component_tag(&tag) => lower_component(element, &tag, root, scope),
         _ => lower_intrinsic(element, &tag, root, scope),
     }
 }
@@ -330,15 +403,20 @@ fn lower_intrinsic(
     let intrinsic_tokens = intrinsic_tokens(intrinsic, root);
     let mut attributes = Vec::new();
     let mut element_ref = None;
+    let mut part_ctx: Option<TokenStream> = None;
     let mut class_styles = None;
     let mut inline_styles = Vec::new();
+    let mut css_styles: Vec<(String, TokenStream)> = Vec::new();
     let mut raw_style: Option<TokenStream> = None;
     let mut class_seen = false;
     let mut style_names = Vec::new();
     let mut event_names = Vec::new();
-    let has_raw_style = element.attributes().iter().any(
-        |attr| matches!(attr, NodeAttribute::Attribute(attr) if attr.key.to_string() == "style"),
-    );
+    let has_raw_style = element.attributes().iter().any(|attr| {
+        matches!(attr, NodeAttribute::Attribute(attr) if {
+            let k = attr.key.to_string();
+            k == "style" || k.starts_with("style:--")
+        })
+    });
     for attribute in element.attributes() {
         if let NodeAttribute::Attribute(attribute) = attribute {
             let key = attribute.key.to_string();
@@ -357,7 +435,20 @@ fn lower_intrinsic(
                         format!("ref expects an ElementRef created in component setup, not {kind}"),
                     ));
                 }
-                element_ref = Some(quote_spanned! {expression.span()=> #expression });
+                let inner = unbraced(expression);
+                element_ref = Some(quote_spanned! {expression.span()=> #inner });
+                continue;
+            }
+            if key == "part" {
+                if part_ctx.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &attribute.key,
+                        "duplicate part attribute",
+                    ));
+                }
+                let expr = expression(attribute)?;
+                let inner = unbraced(expr);
+                part_ctx = Some(quote_spanned! {expr.span()=> #inner });
                 continue;
             }
             if key == "class" {
@@ -383,7 +474,7 @@ fn lower_intrinsic(
                         "duplicate style attribute",
                     ));
                 }
-                if !style_names.is_empty() {
+                if !inline_styles.is_empty() {
                     return Err(syn::Error::new_spanned(
                         &attribute.key,
                         "cannot combine raw `style=\"...\"` with typed `style:*` attributes on the same element",
@@ -392,13 +483,7 @@ fn lower_intrinsic(
                 raw_style = Some(inline_style::lower_raw_style(attribute, root)?);
                 continue;
             }
-            if key.starts_with("style:") {
-                if raw_style.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        &attribute.key,
-                        "cannot combine raw `style=\"...\"` with typed `style:*` attributes on the same element",
-                    ));
-                }
+            if let Some(prop_name) = key.strip_prefix("style:") {
                 if style_names.contains(&key) {
                     return Err(syn::Error::new_spanned(
                         &attribute.key,
@@ -406,7 +491,18 @@ fn lower_intrinsic(
                     ));
                 }
                 style_names.push(key.clone());
-                inline_styles.push(lower_style(&key, attribute, root)?);
+                if is_legacy_typed_style_prop(prop_name) && literal_string(attribute).is_none() {
+                    if raw_style.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            &attribute.key,
+                            "cannot combine raw `style=\"...\"` with typed `style:*` attributes on the same element",
+                        ));
+                    }
+                    inline_styles.push(lower_style(&key, attribute, root)?);
+                } else {
+                    let val = lower_general_css_style(prop_name, attribute, root)?;
+                    css_styles.push((prop_name.to_owned(), val));
+                }
                 continue;
             }
             if key.starts_with("on:") {
@@ -473,7 +569,17 @@ fn lower_intrinsic(
     } else {
         node
     };
-    Ok(scoped(&node, root, scope, &class))
+    let mut node = node;
+    for (prop_name, val_expr) in &css_styles {
+        node = quote! { #root::view::PlanNode::with_css_style(#node, #prop_name, #val_expr) };
+    }
+    let node = scoped(&node, root, scope, &class);
+    let node = if let Some(part) = part_ctx {
+        quote! { #root::view::PartContext::apply_to(#part, #node)? }
+    } else {
+        node
+    };
+    Ok(node)
 }
 
 /// 把节点包进作用域块。
@@ -547,6 +653,54 @@ fn intrinsic_tokens(intrinsic: Intrinsic, root: &syn::Path) -> TokenStream {
         Intrinsic::Image => quote! { Image },
     };
     quote! { #root::style::vocabulary::Intrinsic::#variant }
+}
+
+fn is_legacy_typed_style_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "background"
+            | "color"
+            | "border-color"
+            | "opacity"
+            | "width"
+            | "height"
+            | "max-width"
+            | "max-height"
+    )
+}
+
+/// 把通用 `style:--<custom>` 或任意受支持 CSS 属性 `style:<prop>` 降级为静态/响应式文本读源。
+fn lower_general_css_style(
+    prop_name: &str,
+    attribute: &rstml::node::KeyedAttribute,
+    root: &syn::Path,
+) -> syn::Result<TokenStream> {
+    let status = zenui_style::cascade::CapabilityMatrix::CURRENT.property_name_status(prop_name);
+    if !matches!(status, zenui_style::cascade::CapabilityStatus::Supported) {
+        return Err(syn::Error::new_spanned(
+            &attribute.key,
+            format!("unsupported style property `style:{prop_name}`: {status:?}"),
+        ));
+    }
+    if let Some(literal) = literal_string(attribute) {
+        if !literal.trim().is_empty() {
+            let css = format!("{prop_name}: {literal}");
+            zenui_style::cascade::InlineDecl::parse_css(
+                &css,
+                zenui_style::cascade::CapabilityMatrix::CURRENT,
+            )
+            .map_err(|err| {
+                syn::Error::new_spanned(
+                    attribute,
+                    format!("invalid CSS value for `style:{prop_name}`: {err}"),
+                )
+            })?;
+        }
+        return Ok(quote! { #literal });
+    }
+    let expr = unbraced(expression(attribute)?);
+    let value = data_position(expr, root)?;
+    Ok(quote_spanned! {expr.span()=> #value })
 }
 
 /// 把 `style:<property>` 降到对应的类型化构造器；属性名与字面量类型在展开期校验。
@@ -743,6 +897,7 @@ fn lower_component(
 ) -> syn::Result<TokenStream> {
     let mut setters = Vec::new();
     let mut class_seen = false;
+    let mut part_ctx: Option<TokenStream> = None;
     let mut class = ClassLowering::default();
     for attribute in element.attributes() {
         let NodeAttribute::Attribute(attribute) = attribute else {
@@ -758,6 +913,18 @@ fn lower_component(
                 "`ref` binds intrinsic elements; a component exposes refs through its own props",
             ));
         }
+        if key_text == "part" {
+            if part_ctx.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &attribute.key,
+                    "duplicate part attribute",
+                ));
+            }
+            let expr = expression(attribute)?;
+            let inner = unbraced(expr);
+            part_ctx = Some(quote_spanned! {expr.span()=> #inner });
+            continue;
+        }
         if key_text == "class" {
             if class_seen {
                 return Err(syn::Error::new_spanned(
@@ -766,17 +933,18 @@ fn lower_component(
                 ));
             }
             class_seen = true;
-            // 组件的 class 与 intrinsic 走同一套降级：字面量在展开期校验，表达式
-            // 位置只接受能转成 `ClassList` 的类型；配方与调用方 class 的合并顺序
-            // 由组件决定。
+            // 组件的 `class` 经编译期降级为 `&'static Sheet`、动态 `ClassInput` 或过渡期 `ClassList`，
+            // 直接交给组件自身的 `.class(...)` prop 决定落点，不再经 `scoped()` 复制到每个根节点。
             class = lower_class(attribute, root, scope.is_some(), false)?;
-            if let Some(list) = &class.list {
+            if let Some(sheet) = &class.compiled_sheet {
+                setters.push(quote_spanned! {class.span=> .class(#sheet) });
+            } else if let Some(list) = &class.list {
                 setters.push(quote! { .class(#list) });
             } else if let Some(expr) = &class.dynamic_expr {
-                setters.push(quote! { .class(#expr) });
+                let inner_expr = expr;
+                setters.push(quote_spanned! {class.span=> .class(#inner_expr) });
             } else {
-                setters
-                    .push(quote_spanned! {class.span=> .class(#root::view::ClassList::empty()) });
+                setters.push(quote_spanned! {class.span=> .class(#root::view::ClassInput::Empty) });
             }
             continue;
         }
@@ -790,17 +958,20 @@ fn lower_component(
             };
             syn::Error::new_spanned(&attribute.key, message)
         })?;
-        if let Some(string) = literal_string(attribute) {
+        if matches!(attribute.possible_value, KeyedAttributeValue::None) {
+            setters.push(quote_spanned! {attribute.span()=> .#key(true) });
+        } else if let Some(string) = literal_string(attribute) {
             setters.push(quote! { .#key(#string) });
         } else {
             let expression = expression(attribute)?;
-            setters.push(quote_spanned! {expression.span()=> .#key(#expression) });
+            let inner = unbraced(expression);
+            setters.push(quote_spanned! {expression.span()=> .#key(#inner) });
         }
     }
-    let component = syn::parse_str::<syn::Ident>(tag).map_err(|_| {
+    let component = syn::parse_str::<syn::Path>(tag).map_err(|_| {
         syn::Error::new_spanned(
             &element.open_tag.name,
-            format!("`{tag}` is not a valid Rust component identifier"),
+            format!("`{tag}` is not a valid Rust component path"),
         )
     })?;
     let label = tag;
@@ -815,7 +986,20 @@ fn lower_component(
             #component::builder() #(#setters)* #children .mount()
         })
     };
-    Ok(scoped(&node, root, scope, &class))
+    // 仅把 `css!` 作用域表与 hook 断言套到组件节点上；调用方 `class` 已直接通过 `.class(...)`
+    // 传给组件本身，避免 `scoped()` 重复下沉到组件全部根节点。
+    let hook_only_class = ClassLowering {
+        hooks: class.hooks,
+        span: class.span,
+        ..ClassLowering::default()
+    };
+    let node = scoped(&node, root, scope, &hook_only_class);
+    let node = if let Some(part) = part_ctx {
+        quote! { #root::view::PartContext::apply_to(#part, #node)? }
+    } else {
+        node
+    };
+    Ok(node)
 }
 
 fn lower_show(
@@ -966,12 +1150,6 @@ fn children_plan(
 fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let ComponentOptions { root } = syn::parse2(attribute)?;
     let mut function: ItemFn = syn::parse2(item)?;
-    if !function.sig.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &function.sig.generics,
-            "#[component] does not support generic parameters",
-        ));
-    }
     if let ReturnType::Type(_, ty) = &function.sig.output
         && !matches!(&**ty, Type::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == "MountResult"))
     {
@@ -985,12 +1163,51 @@ fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<To
     let visibility = &function.vis;
     let builder_name = format_ident!("{name}Builder");
     let render_name = format_ident!("__zenui_render_{name}");
-    // 组件的 rustdoc 属于生成的类型；函数头本身被替换，文档必须搬到
-    // 组件结构上，否则 `deny(missing_docs)` 的内部 crate 无法公开组件。
-    let docs = function
+    let generics = &function.sig.generics;
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let has_generics = !generics.params.is_empty();
+    let phantom_type_params: Vec<TokenStream> = generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Type(tp) => {
+                let id = &tp.ident;
+                Some(quote! { #id })
+            }
+            syn::GenericParam::Lifetime(lt) => {
+                let l = &lt.lifetime;
+                Some(quote! { &#l () })
+            }
+            syn::GenericParam::Const(_) => None,
+        })
+        .collect();
+    let phantom_field = if phantom_type_params.is_empty() {
+        quote! {}
+    } else {
+        quote! { __zenui_marker: ::core::marker::PhantomData<fn() -> (#(#phantom_type_params,)*)>, }
+    };
+    let phantom_init = if phantom_type_params.is_empty() {
+        quote! {}
+    } else {
+        quote! { __zenui_marker: ::core::marker::PhantomData, }
+    };
+
+    // 保留文档与常见外层属性（`#[doc]`、`#[cfg]`、`#[allow]`、`#[deprecated]`）。
+    let preserved_attrs: Vec<&syn::Attribute> = function
         .attrs
         .iter()
-        .filter(|attribute| attribute.path().is_ident("doc"));
+        .filter(|attr| {
+            attr.path().is_ident("doc")
+                || attr.path().is_ident("cfg")
+                || attr.path().is_ident("allow")
+                || attr.path().is_ident("deprecated")
+        })
+        .collect();
+    let cfg_and_allow_attrs: Vec<&syn::Attribute> = function
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("allow"))
+        .collect();
 
     let mut fields = Vec::new();
     let mut defaults = Vec::new();
@@ -1015,56 +1232,96 @@ fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<To
         let field_type = builder_type(&argument.ty)?;
         fields.push(quote! { #field: ::core::option::Option<#field_type> });
         defaults.push(quote! { #field: ::core::option::Option::None });
-        setters.push(quote! {
-            pub fn #field(mut self, value: impl ::core::convert::Into<#field_type>) -> Self {
-                self.#field = ::core::option::Option::Some(value.into());
-                self
-            }
-        });
+        if let Some(inner_ty) = option_inner_type(&field_type) {
+            setters.push(quote! {
+                pub fn #field<__ZenuiOptMarker>(
+                    mut self,
+                    value: impl #root::view::IntoOptionProp<#inner_ty, __ZenuiOptMarker>,
+                ) -> Self {
+                    self.#field = ::core::option::Option::Some(value.into_option_prop());
+                    self
+                }
+            });
+        } else {
+            setters.push(quote! {
+                pub fn #field(mut self, value: impl ::core::convert::Into<#field_type>) -> Self {
+                    self.#field = ::core::option::Option::Some(value.into());
+                    self
+                }
+            });
+        }
         let pat = &argument.pat;
         let ty = &argument.ty;
         parameters.push(quote! { #pat: #ty });
-        arguments.push(if optional {
-            quote! { self.#field.unwrap_or_default() }
-        } else {
-            quote! {
+        arguments.push(match optional {
+            OptionalKind::Required => quote! {
                 self.#field.ok_or_else(|| #root::MountError::missing_prop(stringify!(#field)))?
-            }
+            },
+            OptionalKind::Default => quote! { self.#field.unwrap_or_default() },
+            OptionalKind::DefaultExpr(expr) => quote! { self.#field.unwrap_or_else(|| #expr) },
         });
     }
 
     // 函数体里的 `css!` 语句在展开期合成组件的作用域表并从函数体移除；
-    // 有 `css!` 时每个 `view!` 都拿到这张表。
-    let scope = scope::rewrite_component_body(&mut function.block, &root)?;
+    // 有 `css!` 或显式 `root = ...` 时内部 `view!`/`recipe!` 自动继承。
+    let propagate_root = root != default_root();
+    let scope = scope::rewrite_component_body(&mut function.block, &root, propagate_root)?;
     let body = &function.block;
+    let struct_def = if has_generics {
+        quote! {
+            #(#preserved_attrs)*
+            #visibility struct #name #generics (
+                ::core::marker::PhantomData<fn() -> (#(#phantom_type_params,)*)>
+            ) #where_clause;
+        }
+    } else {
+        quote! {
+            #(#preserved_attrs)*
+            #visibility struct #name;
+        }
+    };
+    let render_call = if has_generics {
+        let turbofish = ty_generics.as_turbofish();
+        quote! { #render_name #turbofish (#(#arguments),*) }
+    } else {
+        quote! { #render_name(#(#arguments),*) }
+    };
     Ok(quote! {
-        #(#docs)*
-        #visibility struct #name;
+        #struct_def
 
         // 生成的 builder 是组件宏的固定 API 面；作者写的文档落在组件结构上。
+        #(#cfg_and_allow_attrs)*
         #[allow(missing_docs)]
         #[allow(non_camel_case_types)]
-        #visibility struct #builder_name {
-            #(#fields),*
+        #visibility struct #builder_name #generics #where_clause {
+            #(#fields,)*
+            #phantom_field
         }
 
+        #(#cfg_and_allow_attrs)*
         #[allow(missing_docs)]
-        impl #name {
-            pub fn builder() -> #builder_name {
-                #builder_name { #(#defaults),* }
+        impl #impl_generics #name #ty_generics #where_clause {
+            pub fn builder() -> #builder_name #ty_generics {
+                #builder_name {
+                    #(#defaults,)*
+                    #phantom_init
+                }
             }
         }
 
+        #(#cfg_and_allow_attrs)*
         #[allow(missing_docs)]
-        impl #builder_name {
+        impl #impl_generics #builder_name #ty_generics #where_clause {
             #(#setters)*
 
             pub fn mount(self) -> #root::MountResult<#root::MountPlan> {
-                #render_name(#(#arguments),*)
+                #render_call
             }
         }
 
-        fn #render_name(#(#parameters),*) -> #root::MountResult<#root::MountPlan> {
+        #(#cfg_and_allow_attrs)*
+        #[allow(non_snake_case)]
+        fn #render_name #generics (#(#parameters),*) -> #root::MountResult<#root::MountPlan> #where_clause {
             #scope
             #body
         }
@@ -1095,15 +1352,55 @@ fn builder_type(ty: &Type) -> syn::Result<Type> {
     Ok(ty.clone())
 }
 
-/// 参数是否标注 `#[optional]`；其它参数属性一律拒绝，避免被静默忽略。
-///
-/// 可选参数在 builder 省略时取 `Default::default()`，因此它们的类型必须实现
-/// `Default`；必需参数仍然在挂载期报 `missing_prop`。
-fn optional_param(argument: &syn::PatType) -> syn::Result<bool> {
-    let mut optional = false;
+fn option_inner_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    if last.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match &args.args[0] {
+        syn::GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+enum OptionalKind {
+    Required,
+    Default,
+    DefaultExpr(Box<Expr>),
+}
+
+/// 参数是否标注 `#[optional]` 或 `#[optional(default_expr)]`；其它参数属性一律拒绝。
+fn optional_param(argument: &syn::PatType) -> syn::Result<OptionalKind> {
+    let mut kind = OptionalKind::Required;
     for attribute in &argument.attrs {
         if attribute.path().is_ident("optional") {
-            optional = true;
+            match &attribute.meta {
+                syn::Meta::Path(_) => kind = OptionalKind::Default,
+                syn::Meta::List(list) => {
+                    let expr: Expr = syn::parse2(list.tokens.clone()).map_err(|err| {
+                        syn::Error::new(
+                            err.span(),
+                            "`#[optional(...)]` expects a default value expression",
+                        )
+                    })?;
+                    kind = OptionalKind::DefaultExpr(Box::new(expr));
+                }
+                syn::Meta::NameValue(_) => {
+                    return Err(syn::Error::new_spanned(
+                        attribute,
+                        "use `#[optional]` or `#[optional(default_expr)]`",
+                    ));
+                }
+            }
         } else {
             return Err(syn::Error::new_spanned(
                 attribute,
@@ -1111,7 +1408,7 @@ fn optional_param(argument: &syn::PatType) -> syn::Result<bool> {
             ));
         }
     }
-    Ok(optional)
+    Ok(kind)
 }
 
 #[cfg(test)]

@@ -32,9 +32,21 @@ impl zenui_view::IntoClass for Once<String> {
     }
 }
 
+impl From<Once<String>> for zenui_view::ClassInput {
+    fn from(value: Once<String>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
 impl zenui_view::IntoClass for Once<&'static str> {
     fn into_class(self) -> zenui_view::ClassInput {
         zenui_view::ClassInput::Dynamic(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl From<Once<&'static str>> for zenui_view::ClassInput {
+    fn from(value: Once<&'static str>) -> Self {
+        zenui_view::IntoClass::into_class(value)
     }
 }
 
@@ -44,9 +56,21 @@ impl zenui_view::IntoClass for Signal<String> {
     }
 }
 
+impl From<Signal<String>> for zenui_view::ClassInput {
+    fn from(value: Signal<String>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
 impl zenui_view::IntoClass for Memo<String> {
     fn into_class(self) -> zenui_view::ClassInput {
         zenui_view::ClassInput::Dynamic(zenui_view::Read::from(self))
+    }
+}
+
+impl From<Memo<String>> for zenui_view::ClassInput {
+    fn from(value: Memo<String>) -> Self {
+        zenui_view::IntoClass::into_class(value)
     }
 }
 

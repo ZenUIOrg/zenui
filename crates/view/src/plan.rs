@@ -68,12 +68,17 @@ impl MountPlan {
     }
 
     /// 给顶层节点加上一张表。
-    fn with_sheet(self, sheet: SheetRef, push: fn(&mut ComposeInput, SheetRef)) -> Self {
+    fn with_sheet(
+        self,
+        sheet: SheetRef,
+        push: fn(&mut ComposeInput, SheetRef),
+        propagate_children: bool,
+    ) -> Self {
         Self {
             nodes: self
                 .nodes
                 .into_iter()
-                .map(|node| node.with_sheet(sheet, push))
+                .map(|node| node.with_sheet(sheet, push, propagate_children))
                 .collect(),
         }
     }
@@ -102,42 +107,156 @@ impl PlanNode {
     /// 宏专用：给节点加上 `css!` 作用域表；它落在 components 原点。
     #[doc(hidden)]
     pub fn in_scope(self, scope: &'static Sheet) -> Self {
-        self.with_sheet(SheetRef::new(scope), ComposeInput::push_scope)
+        self.with_sheet(SheetRef::new(scope), ComposeInput::push_scope, false)
     }
 
     /// 宏专用：给节点加上调用方 class 表；它落在 utilities 原点。
     #[doc(hidden)]
     pub fn with_caller_sheet(self, sheet: &'static Sheet) -> Self {
-        self.with_sheet(SheetRef::new(sheet), ComposeInput::push_caller)
+        self.with_sheet(SheetRef::new(sheet), ComposeInput::push_caller, true)
     }
 
     /// 宏专用：给节点加上部件配方表；它落在 components 原点。
     #[doc(hidden)]
     pub fn with_recipe_sheet(self, sheet: &'static Sheet) -> Self {
-        self.with_sheet(SheetRef::new(sheet), ComposeInput::push_recipe)
+        self.with_sheet(SheetRef::new(sheet), ComposeInput::push_recipe, true)
     }
 
-    /// 宏专用：按 [`IntoClass`] 挂载 `class={expr}`（支持 `ClassList` 与动态 `Read<String>`）。
+    /// 宏专用：按 [`IntoClass`] 挂载 `class={expr}`（支持 `&'static Sheet`、动态 `Read<String>` 与过渡期 `ClassList`）。
     #[doc(hidden)]
     pub fn with_class_input(self, class: impl IntoClass) -> Self {
-        match (self, class.into_class()) {
-            (Self::Element(mut el), ClassInput::StaticList(list)) => {
-                el.class_styles = list;
-                Self::Element(el)
-            }
-            (Self::Element(mut el), ClassInput::Dynamic(read)) => {
+        match class.into_class() {
+            ClassInput::Empty => self,
+            ClassInput::Sheet(sheet) => self.with_caller_sheet(sheet),
+            ClassInput::StaticList(list) => match self {
+                Self::Element(mut el) => {
+                    el.class_styles.extend(list);
+                    Self::Element(el)
+                }
+                other => other,
+            },
+            ClassInput::Dynamic(read) => self.with_dynamic_class(read),
+        }
+    }
+
+    /// 宏专用：给节点附加动态 `class={expr}` 读源（挂载与刷新期下沉到 utilities 原点）。
+    #[doc(hidden)]
+    pub fn with_dynamic_class(self, read: Read<String>) -> Self {
+        match self {
+            Self::Element(mut el) => {
                 let caller_insert_idx = el.compose.as_deref().map_or(0, ComposeInput::callers_len);
                 el.dynamic_class = Some(Box::new((read, caller_insert_idx)));
                 Self::Element(el)
             }
-            (other, _) => other,
+            Self::Component(plan) => Self::Component(ComponentPlan {
+                label: plan.label,
+                mount: Box::new(move || {
+                    (plan.mount)().map(|p| MountPlan {
+                        nodes: p
+                            .nodes
+                            .into_iter()
+                            .map(|n| n.with_dynamic_class(read.clone()))
+                            .collect(),
+                    })
+                }),
+            }),
+            Self::Children(children) => Self::Children(Children {
+                mount: Box::new(move || {
+                    children.mount().map(|p| MountPlan {
+                        nodes: p
+                            .nodes
+                            .into_iter()
+                            .map(|n| n.with_dynamic_class(read.clone()))
+                            .collect(),
+                    })
+                }),
+            }),
+            Self::Factory(factory) => Self::Factory(ChildrenFactory {
+                mount: Box::new(move || {
+                    let read = read.clone();
+                    factory.mount().map(|p| MountPlan {
+                        nodes: p
+                            .nodes
+                            .into_iter()
+                            .map(|n| n.with_dynamic_class(read.clone()))
+                            .collect(),
+                    })
+                }),
+            }),
+            Self::Show(plan) => {
+                let then_read = read.clone();
+                Self::Show(ShowPlan {
+                    when: plan.when,
+                    then: ChildrenFactory {
+                        mount: Box::new(move || {
+                            let read = then_read.clone();
+                            plan.then.mount().map(|p| MountPlan {
+                                nodes: p
+                                    .nodes
+                                    .into_iter()
+                                    .map(|n| n.with_dynamic_class(read.clone()))
+                                    .collect(),
+                            })
+                        }),
+                    },
+                    fallback: plan.fallback.map(|fb| ChildrenFactory {
+                        mount: Box::new(move || {
+                            let read = read.clone();
+                            fb.mount().map(|p| MountPlan {
+                                nodes: p
+                                    .nodes
+                                    .into_iter()
+                                    .map(|n| n.with_dynamic_class(read.clone()))
+                                    .collect(),
+                            })
+                        }),
+                    }),
+                })
+            }
+            other => other,
         }
     }
 
-    /// 宏专用：给元素节点附加动态 `class={expr}` 读源（挂载与刷新期下沉到 utilities 原点）。
+    /// 宏与组件专用：给节点附加一条通用响应式 CSS `style:<prop>` / `style:--<var>` 内联声明。
     #[doc(hidden)]
-    pub fn with_dynamic_class(self, class: Read<String>) -> Self {
-        self.with_class_input(ClassInput::Dynamic(class))
+    pub fn with_css_style(self, property: &'static str, value: impl IntoText) -> Self {
+        self.with_css_style_read(CssInlineStyle {
+            property,
+            value: value.into_text(),
+        })
+    }
+
+    pub(crate) fn with_css_style_read(self, style: CssInlineStyle) -> Self {
+        match self {
+            Self::Element(mut el) => {
+                el.push_css_style(style);
+                Self::Element(el)
+            }
+            Self::Component(plan) => Self::Component(ComponentPlan {
+                label: plan.label,
+                mount: Box::new(move || {
+                    (plan.mount)().map(|p| MountPlan {
+                        nodes: p
+                            .nodes
+                            .into_iter()
+                            .map(|n| n.with_css_style_read(style.clone()))
+                            .collect(),
+                    })
+                }),
+            }),
+            Self::Children(children) => Self::Children(Children {
+                mount: Box::new(move || {
+                    children.mount().map(|p| MountPlan {
+                        nodes: p
+                            .nodes
+                            .into_iter()
+                            .map(|n| n.with_css_style_read(style.clone()))
+                            .collect(),
+                    })
+                }),
+            }),
+            other => other,
+        }
     }
 
     /// 宏专用：给元素节点附加静态解析后的 `style="..."` 内联声明（进入 `StyleSet` inline 原点）。
@@ -189,9 +308,14 @@ impl PlanNode {
 
     /// 元素节点把表追加到自己的 compose 输入。组件、`Show`、`For` 与 factory
     /// 节点把它传给它们产出的顶层节点：子组件的根元素属于父作用域，子组件
-    /// 内部的元素不属于。文本与 children 槽的内容由创建它们的 `view!` 负责，
-    /// 这里不再追加。
-    fn with_sheet(self, sheet: SheetRef, push: fn(&mut ComposeInput, SheetRef)) -> Self {
+    /// 内部的元素不属于。`css!` 作用域（`propagate_children == false`）不进入
+    /// 外部传入的 children 槽；显式 class/recipe 合并可透传给 children 根。
+    fn with_sheet(
+        self,
+        sheet: SheetRef,
+        push: fn(&mut ComposeInput, SheetRef),
+        propagate_children: bool,
+    ) -> Self {
         match self {
             Self::Element(mut element) => {
                 push(element.compose_mut(), sheet);
@@ -199,12 +323,16 @@ impl PlanNode {
             }
             Self::Component(plan) => Self::Component(ComponentPlan {
                 label: plan.label,
-                mount: Box::new(move || (plan.mount)().map(|plan| plan.with_sheet(sheet, push))),
+                mount: Box::new(move || {
+                    (plan.mount)().map(|plan| plan.with_sheet(sheet, push, propagate_children))
+                }),
             }),
             Self::Show(plan) => Self::Show(ShowPlan {
                 when: plan.when,
-                then: plan.then.with_sheet(sheet, push),
-                fallback: plan.fallback.map(|factory| factory.with_sheet(sheet, push)),
+                then: plan.then.with_sheet(sheet, push, propagate_children),
+                fallback: plan
+                    .fallback
+                    .map(|factory| factory.with_sheet(sheet, push, propagate_children)),
             }),
             Self::For(plan) => Self::For(ForPlan {
                 store: plan.store,
@@ -213,10 +341,20 @@ impl PlanNode {
                     inner: plan.driver,
                     sheet,
                     push,
+                    propagate_children,
                 }),
                 row_height: plan.row_height,
             }),
-            Self::Factory(factory) => Self::Factory(factory.with_sheet(sheet, push)),
+            Self::Factory(factory) => {
+                Self::Factory(factory.with_sheet(sheet, push, propagate_children))
+            }
+            Self::Children(children) if propagate_children => Self::Children(Children {
+                mount: Box::new(move || {
+                    children
+                        .mount()
+                        .map(|plan| plan.with_sheet(sheet, push, propagate_children))
+                }),
+            }),
             other => other,
         }
     }
@@ -245,6 +383,10 @@ pub struct ElementPlan {
     pub class_styles: ClassList,
     #[doc(hidden)]
     pub inline_styles: Vec<InlineStyle>,
+    /// 通用响应式 CSS 属性与自定义属性（`style:<prop>` / `style:--<var>`）内联声明列表（按需装箱，空态零分配）。
+    #[doc(hidden)]
+    #[allow(clippy::box_collection)]
+    pub css_styles: Option<Box<Vec<CssInlineStyle>>>,
     /// compose 阶段的输入：作用域表、部件配方、调用方 class 表与静态 inline 声明（按需装箱，无样式集时零堆分配）。
     #[doc(hidden)]
     pub compose: Option<Box<ComposeInput>>,
@@ -271,6 +413,20 @@ impl ElementPlan {
     pub fn take_compose(&mut self) -> ComposeInput {
         self.compose.take().map_or_else(ComposeInput::new, |b| *b)
     }
+
+    /// 追加一条通用 CSS 内联声明。
+    #[doc(hidden)]
+    pub fn push_css_style(&mut self, style: CssInlineStyle) {
+        self.css_styles
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(style);
+    }
+
+    /// 取出本元素的通用 CSS 内联声明列表；未设置时返回空 `Vec`。
+    #[doc(hidden)]
+    pub fn take_css_styles(&mut self) -> Vec<CssInlineStyle> {
+        self.css_styles.take().map_or_else(Vec::new, |b| *b)
+    }
 }
 
 /// 一条 inline `style:` 声明的类型化读源。
@@ -283,6 +439,55 @@ pub enum StyleSlot {
     Length(Read<Length>),
     /// 透明度读源；`style_opacity` 产出它。
     Opacity(Read<Opacity>),
+}
+
+/// 通用 CSS 属性 / 自定义属性（`--*`）的静态或响应式内联声明。
+#[derive(Clone)]
+pub struct CssInlineStyle {
+    /// CSS 属性名或自定义属性名（如 `"--anchor-width"`、`"transform"`）。
+    pub property: &'static str,
+    /// 属性值的静态或响应式字符串读源；空串表示不发射该声明。
+    pub value: Read<String>,
+}
+
+/// 构造一条通用 CSS `style:<prop>` / `style:--<var>` 内联声明。
+pub fn style_css(property: &'static str, value: impl IntoText) -> CssInlineStyle {
+    CssInlineStyle {
+        property,
+        value: value.into_text(),
+    }
+}
+
+/// [`IntoOptionProp`] 的标记类型：调用方直接传入 `Option<T>`。
+#[doc(hidden)]
+pub struct OptionPropMarker;
+
+/// [`IntoOptionProp`] 的标记类型：调用方传入 `impl Into<T>` 并自动包装为 `Some(...)`。
+#[doc(hidden)]
+pub struct IntoInnerPropMarker;
+
+/// `#[component]` 中 `#[optional] prop: Option<T>` 参数的 setter 归一契约。
+///
+/// 允许调用方直接传入裸值（如 `"label"`、`<Comp>child</Comp>`、`|part| ...`）
+/// 或显式 `Option<T>`（`Some(...)` / `None`），无需手动套一层 `Some(...)`。
+pub trait IntoOptionProp<T, M> {
+    /// 归一为 `Option<T>`。
+    fn into_option_prop(self) -> Option<T>;
+}
+
+impl<T> IntoOptionProp<T, OptionPropMarker> for Option<T> {
+    fn into_option_prop(self) -> Option<T> {
+        self
+    }
+}
+
+impl<T, U> IntoOptionProp<T, IntoInnerPropMarker> for U
+where
+    U: Into<T>,
+{
+    fn into_option_prop(self) -> Option<T> {
+        Some(self.into())
+    }
 }
 
 /// `ElementPlan` 里的一条 inline 声明。
@@ -628,6 +833,7 @@ struct ScopedForDriver {
     inner: Rc<dyn ForDriver>,
     sheet: SheetRef,
     push: fn(&mut ComposeInput, SheetRef),
+    propagate_children: bool,
 }
 
 impl ForDriver for ScopedForDriver {
@@ -662,7 +868,7 @@ impl ForDriver for ScopedForDriver {
     fn mount_row(&self, view: ErasedRowView) -> MountResult<MountPlan> {
         self.inner
             .mount_row(view)
-            .map(|plan| plan.with_sheet(self.sheet, self.push))
+            .map(|plan| plan.with_sheet(self.sheet, self.push, self.propagate_children))
     }
 }
 
@@ -824,10 +1030,17 @@ impl ChildrenFactory {
     }
 
     /// 给 factory 产出的顶层节点加上一张表。
-    fn with_sheet(self, sheet: SheetRef, push: fn(&mut ComposeInput, SheetRef)) -> Self {
+    fn with_sheet(
+        self,
+        sheet: SheetRef,
+        push: fn(&mut ComposeInput, SheetRef),
+        propagate_children: bool,
+    ) -> Self {
         let mount = self.mount;
         Self {
-            mount: Box::new(move || mount().map(|plan| plan.with_sheet(sheet, push))),
+            mount: Box::new(move || {
+                mount().map(|plan| plan.with_sheet(sheet, push, propagate_children))
+            }),
         }
     }
 }
@@ -1223,6 +1436,7 @@ fn element_at(
         attrs,
         class_styles,
         inline_styles,
+        css_styles: None,
         compose: None,
         dynamic_class: None,
         inline_style_error: None,
@@ -1319,6 +1533,7 @@ fn intrinsic_element_at(
         attrs,
         class_styles,
         inline_styles,
+        css_styles: None,
         compose: None,
         dynamic_class: None,
         inline_style_error: None,

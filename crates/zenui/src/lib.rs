@@ -43,7 +43,7 @@ pub use zenui_ui as ui;
 pub use zenui_shadcn as shadcn;
 
 pub use zenui_core::{Filter, PanicInfo};
-pub use zenui_macro::{component, css, view};
+pub use zenui_macro::{component, css, recipe, view};
 
 // 根路径只承载 runtime 发布的类型和它与输入/呈现契约共享的词汇。契约模块
 // 自身的类型（挂载计划、事件、快照、样式、行模型）只经规范路径模块导出。
@@ -89,6 +89,7 @@ pub mod prelude {
         SnapshotMountedRow, SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotState,
         SnapshotText, SnapshotValue, TextEditState,
     };
+    pub use crate::style::cascade::{Sheet, StyleSet};
     pub use crate::style::vocabulary::Role;
     pub use crate::style::{
         Color, Condition, Direction, Length, LengthUnit, Opacity, Property, StyleDeclaration,
@@ -96,14 +97,15 @@ pub mod prelude {
     };
     pub use crate::view::{
         AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, ChangeEvent, ChangeSubject, Children,
-        ChildrenFactory, ClickEvent, Code, CompositionEvent, CompositionPhase, ContextMenuEvent,
-        EnterFinishedEvent, EventFlow, ExitFinishedEvent, FactTree, FocusCause, FocusEvent,
-        FocusOrigin, For, ForSource, ForStore, GestureEvent, GestureEventKind, HandlerError,
-        HandlerOutcome, HitLevel, HitPath, InputEvent, IntoForSource, IntoHandlerOutcome, Key,
-        KeyEvent, MountError, MountPlan, MountResult, MouseButton, Point, PointerButtons,
-        PointerEvent, PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue,
-        Rect, RowView, StyleMountError, SubmitEvent, WheelDelta, WheelEvent, WheelInput,
-        WindowClosedEvent, WindowHiddenEvent,
+        ChildrenFactory, ClassInput, ClickEvent, Code, CompositionEvent, CompositionPhase,
+        ContextMenuEvent, CssInlineStyle, EnterFinishedEvent, EventFlow, ExitFinishedEvent,
+        FactTree, FocusCause, FocusEvent, FocusOrigin, For, ForSource, ForStore, GestureEvent,
+        GestureEventKind, HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent, IntoClass,
+        IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan, MountResult,
+        MouseButton, PartContext, PartRenderer, Point, PointerButtons, PointerEvent,
+        PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue, Rect, RowView,
+        StyleMountError, SubmitEvent, WheelDelta, WheelEvent, WheelInput, WindowClosedEvent,
+        WindowHiddenEvent, style_css,
     };
     pub use crate::{
         ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy,
@@ -124,7 +126,7 @@ pub mod prelude {
         TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction, TrayError, TraySpec,
         TurnBudget, TurnError, TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError,
         WindowInfo, WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, component, css,
-        element_ref, element_ref_in, memo, memo_in, mount_cx, on_cleanup, once, signal, signal_in,
-        view,
+        element_ref, element_ref_in, memo, memo_in, mount_cx, on_cleanup, once, recipe, signal,
+        signal_in, view,
     };
 }

@@ -23,7 +23,7 @@ use zenui_style::cascade::{
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
 use zenui_tailwind::utility::DesignSystem;
-use zenui_view::{InlineStyle, Read, StyleMountError, StyleSlot};
+use zenui_view::{CssInlineStyle, InlineStyle, Read, StyleMountError, StyleSlot};
 
 use super::*;
 
@@ -40,6 +40,69 @@ pub(crate) struct DynamicClassState {
     pub(crate) binding: BindingRef,
     pub(crate) base_compose: ComposeInput,
     pub(crate) caller_insert_idx: usize,
+}
+
+/// 单条动态 CSS `style:<prop>` / `style:--<var>` 绑定的运行时状态。
+#[derive(Clone, Debug)]
+pub(crate) struct MountedCssStyle {
+    pub(crate) property: &'static str,
+    pub(crate) binding: BindingRef,
+    pub(crate) decls: Vec<InlineDecl>,
+}
+
+/// 将单条 CSS `property: value` 文本解析为级联 [`InlineDecl`]（空值表示移除/不发射）。
+pub(crate) fn parse_css_inline_value(
+    property: &str,
+    value: &str,
+) -> Result<Vec<InlineDecl>, StyleMountError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let css = format!("{property}: {trimmed}");
+    InlineDecl::parse_css(&css, CapabilityMatrix::CURRENT).map_err(sheet_parse_error_to_style_error)
+}
+
+/// 将元素计划中静态/once 的 `css_styles` 折叠写入 `compose.inline`，返回需要建立动态绑定的条目。
+pub(crate) fn split_and_fold_css_styles(
+    css_styles: Vec<CssInlineStyle>,
+    compose: &mut ComposeInput,
+) -> Result<Vec<(CssInlineStyle, Vec<InlineDecl>)>, StyleMountError> {
+    if css_styles.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 同属性最后一次声明覆盖先前声明。
+    let mut deduped: Vec<CssInlineStyle> = Vec::with_capacity(css_styles.len());
+    for item in css_styles {
+        if let Some(pos) = deduped.iter().position(|e| e.property == item.property) {
+            deduped.remove(pos);
+        }
+        deduped.push(item);
+    }
+    let mut dynamic = Vec::new();
+    for item in deduped {
+        match &item.value {
+            Read::Static(text) => {
+                for decl in parse_css_inline_value(item.property, text)? {
+                    compose.push_inline(decl);
+                }
+            }
+            Read::Once(once) => {
+                let text = once.clone().into_inner();
+                for decl in parse_css_inline_value(item.property, &text)? {
+                    compose.push_inline(decl);
+                }
+            }
+            Read::Dynamic(_) => {
+                let initial_decls = match item.value.clone().read_once() {
+                    Ok(text) => parse_css_inline_value(item.property, &text)?,
+                    Err(_) => Vec::new(),
+                };
+                dynamic.push((item, initial_decls));
+            }
+        }
+    }
+    Ok(dynamic)
 }
 
 #[derive(Clone)]
@@ -269,31 +332,133 @@ fn static_style_slot_value(slot: &StyleSlot) -> Option<StyleValue> {
     }
 }
 
-/// 收集元素当前帧全部**动态** `style:*` 的类型化级联 [`InlineDecl`]（不进入 `StyleSet` 驻留池）。
+/// 收集元素当前帧全部**动态** `style:*` 与 `style:--*` 的级联 [`InlineDecl`]（不进入 `StyleSet` 驻留池）。
 pub(crate) fn snapshot_dynamic_inline_decls(state: &State, element: usize) -> Vec<InlineDecl> {
     let inline_styles = state.element_inline_styles(element);
-    if inline_styles.is_empty() {
+    let dynamic_css = state.element_dynamic_css_styles(element);
+    if inline_styles.is_empty() && dynamic_css.is_empty() {
         return Vec::new();
     }
-    let Some(table) = state.element_binding_table(element) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for style in inline_styles {
-        if table
-            .read_slot(style.binding)
-            .is_none_or(ReadSlot::is_static)
-        {
-            continue;
+    if let Some(table) = state.element_binding_table(element) {
+        for style in inline_styles {
+            if table
+                .read_slot(style.binding)
+                .is_none_or(ReadSlot::is_static)
+            {
+                continue;
+            }
+            let Some(value) = table.inline_style(style.binding) else {
+                continue;
+            };
+            if supports_typed_inline_decl(style.property, value) {
+                out.push(InlineDecl::new(style.property, value));
+            }
         }
-        let Some(value) = table.inline_style(style.binding) else {
-            continue;
-        };
-        if supports_typed_inline_decl(style.property, value) {
-            out.push(InlineDecl::new(style.property, value));
-        }
+    }
+    for css in dynamic_css {
+        out.extend_from_slice(&css.decls);
     }
     out
+}
+
+/// 刷新单个元素的动态 `style:<prop>` / `style:--<var>` 绑定；返回是否有变更及是否出现读取 fault。
+pub(crate) fn refresh_element_dynamic_css_styles(
+    tree: TreeKey,
+    _node: NodeRef,
+    id: usize,
+) -> (bool, bool) {
+    let plans = with_state(|state| {
+        let styles = state.element_dynamic_css_styles(id);
+        if styles.is_empty() {
+            return Vec::new();
+        }
+        let Some(table) = state.nodes.binding_table(tree) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (idx, item) in styles.iter().enumerate() {
+            let Some(source) = table.read_slot(item.binding) else {
+                continue;
+            };
+            if source.is_static() {
+                continue;
+            }
+            let should_eval = source.is_disposed(state)
+                || table.has_fault(item.binding)
+                || table.last_epoch(item.binding) != source.change_epoch(state)
+                || source.is_dirty(state);
+            if !should_eval {
+                continue;
+            }
+            let committed = table.text_current(item.binding).map(str::to_owned);
+            out.push((idx, item.property, item.binding, source, committed));
+        }
+        out
+    });
+    if plans.is_empty() {
+        return (false, false);
+    }
+    let mut any_changed = false;
+    let mut any_fault = false;
+    for (idx, property, binding, source, committed) in plans {
+        let next = source.evaluate::<String>();
+        with_state(|state| {
+            state.binding_evaluations = state.binding_evaluations.saturating_add(1);
+            match next {
+                ReadValue::Value(next_text) => {
+                    if let Some(epoch) = source.change_epoch(state) {
+                        state
+                            .nodes
+                            .binding_table_mut(tree)
+                            .record_epoch(binding, epoch);
+                    }
+                    if committed.as_deref() == Some(next_text.as_str()) {
+                        if let Some(slot) = state
+                            .nodes
+                            .binding_table_mut(tree)
+                            .slot_mut::<String>(binding)
+                        {
+                            slot.fault = None;
+                        }
+                        return;
+                    }
+                    if let Ok(decls) = parse_css_inline_value(property, &next_text) {
+                        if let Some(slot) = state
+                            .nodes
+                            .binding_table_mut(tree)
+                            .slot_mut::<String>(binding)
+                        {
+                            slot.current = Some(next_text);
+                            slot.fault = None;
+                        }
+                        if let Some(list) = state.dynamic_css_styles.get_mut(&id)
+                            && let Some(entry) = list.get_mut(idx)
+                            && entry.decls != decls
+                        {
+                            entry.decls = decls;
+                            any_changed = true;
+                        }
+                    } else {
+                        // 解析失败保留上次已提交声明，不崩溃也不覆盖旧值。
+                        any_fault = true;
+                    }
+                }
+                ReadValue::Fault(fault) => {
+                    if let Some(slot) = state
+                        .nodes
+                        .binding_table_mut(tree)
+                        .slot_mut::<String>(binding)
+                    {
+                        slot.fault = Some(fault.clone());
+                    }
+                    state.record_read_fault(fault);
+                    any_fault = true;
+                }
+            }
+        });
+    }
+    (any_changed, any_fault)
 }
 
 fn build_runtime_element_node_facts(

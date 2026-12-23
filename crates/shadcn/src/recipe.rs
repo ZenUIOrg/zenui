@@ -1,14 +1,10 @@
-//! 配方数据：类型化变体枚举与 class 字面量。
+//! 配方数据：类型化变体枚举与编译期下沉的 Tailwind 4.3.5 级联 [`Sheet`]。
 //!
-//! 配方是数据而不是代码：变体是枚举，视觉是 class 字面量。字面量经
-//! `parse_class_literal` 按封闭词表解析，坏 token 是 crate 内部错误，由本
-//! 模块的单元测试覆盖，不会等到用户挂载时才变成场景失败。配方与调用方
-//! class 的合并顺序由部件上下文固定：配方在前、调用方 class 在后。
+//! 配方在编译期经 [`zenui_macro::recipe!`] 下沉为 `&'static Sheet` 并落入
+//! `Origin::Components`，调用方 `class`（`Origin::Utilities`）按 CSS 级联原点序覆写。
 
-use std::sync::LazyLock;
-
-use zenui_style::{StyleDeclaration, parse_class_literal};
-use zenui_view::ClassList;
+use zenui_macro::recipe;
+use zenui_style::cascade::Sheet;
 
 /// 分隔线的方向；镜像 shadcn `Separator` 的 `orientation`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -30,92 +26,38 @@ impl SeparatorOrientation {
     }
 }
 
-const SEPARATOR_BASE: &str = "shrink-0";
-const SEPARATOR_HORIZONTAL: &str = "data-[orientation=horizontal]:w-full";
-const SEPARATOR_VERTICAL: &str = "data-[orientation=vertical]:self-stretch";
-
-/// `Separator` 的配方：基础 class 加当前方向的变体 class。
-///
-/// 这是 nova 配方里当前封闭词表能表达的部分。nova 的 `bg-border` 与
-/// `h-px`/`w-px` 需要颜色角色与刻度补齐后才进入词表，届时这里换成 nova
-/// 的写法；在此之前不画线的部分由调用方自己的元素决定。
-pub fn separator_recipe(orientation: SeparatorOrientation) -> ClassList {
-    let mut declarations = separator_base().to_vec();
-    declarations.extend(match orientation {
-        SeparatorOrientation::Horizontal => separator_horizontal().iter().copied(),
-        SeparatorOrientation::Vertical => separator_vertical().iter().copied(),
-    });
-    ClassList::from_vec(declarations)
-}
-
-fn separator_base() -> &'static [StyleDeclaration] {
-    static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(SEPARATOR_BASE));
-    STYLES.as_slice()
-}
-
-fn separator_horizontal() -> &'static [StyleDeclaration] {
-    static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(SEPARATOR_HORIZONTAL));
-    STYLES.as_slice()
-}
-
-fn separator_vertical() -> &'static [StyleDeclaration] {
-    static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(SEPARATOR_VERTICAL));
-    STYLES.as_slice()
-}
-
-fn parse(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal shadcn class literal {classes:?}: {errors:?}")
-    })
+/// `Separator` 的编译期 nova 配方表（直接落入 `Origin::Components`）。
+#[must_use]
+pub fn separator_recipe(orientation: SeparatorOrientation) -> &'static Sheet {
+    match orientation {
+        SeparatorOrientation::Horizontal => recipe!(
+            root = ::zenui_runtime;
+            "bg-border shrink-0 data-[orientation=horizontal]:h-px data-[orientation=horizontal]:w-full"
+        ),
+        SeparatorOrientation::Vertical => recipe!(
+            root = ::zenui_runtime;
+            "bg-border shrink-0 data-[orientation=vertical]:h-full data-[orientation=vertical]:w-px data-[orientation=vertical]:self-stretch"
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use zenui_style::vocabulary::DataKey;
-    use zenui_style::{Condition, Property};
-
     use super::{SeparatorOrientation, separator_recipe};
 
     #[test]
-    fn every_recipe_literal_parses_against_the_closed_vocabulary() {
-        // 三段字面量都经 `separator_recipe` 解析；能取到声明即证明没有坏 token。
+    fn separator_recipes_compile_into_valid_cascade_sheets() {
         for orientation in [
             SeparatorOrientation::Horizontal,
             SeparatorOrientation::Vertical,
         ] {
+            let sheet = separator_recipe(orientation);
             assert!(
-                !separator_recipe(orientation).is_empty(),
-                "{orientation:?} 配方至少有一条声明"
+                sheet.is_compiled(),
+                "{orientation:?} recipe must be compiled"
             );
         }
-    }
-
-    #[test]
-    fn the_orientation_text_matches_the_class_condition() {
-        for (orientation, text) in [
-            (SeparatorOrientation::Horizontal, "horizontal"),
-            (SeparatorOrientation::Vertical, "vertical"),
-        ] {
-            assert_eq!(orientation.as_str(), text);
-            assert!(
-                separator_recipe(orientation).iter().any(|declaration| {
-                    declaration.condition() == Condition::attr(DataKey::Orientation, Some(text))
-                }),
-                "{orientation:?} 的变体 class 按 data-orientation 条件分支"
-            );
-        }
-    }
-
-    #[test]
-    fn the_recipe_starts_with_the_base_declarations() {
-        let recipe = separator_recipe(SeparatorOrientation::Vertical);
-        let declarations = recipe.as_slice();
-        assert_eq!(declarations[0].property(), Property::FlexShrink);
-        assert_eq!(declarations[0].condition(), Condition::BASE);
-        assert_eq!(
-            declarations[1].condition(),
-            Condition::attr(DataKey::Orientation, Some("vertical")),
-            "变体声明在基础声明之后"
-        );
+        assert_eq!(SeparatorOrientation::Horizontal.as_str(), "horizontal");
+        assert_eq!(SeparatorOrientation::Vertical.as_str(), "vertical");
     }
 }

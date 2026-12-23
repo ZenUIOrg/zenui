@@ -525,6 +525,7 @@ pub(crate) enum BindingPart {
     Text,
     Attr(&'static str),
     Style(Property),
+    CssStyle(&'static str),
     Class,
 }
 
@@ -536,7 +537,8 @@ impl BindingPart {
             Self::Text => 2,
             Self::Attr(_) => 3,
             Self::Style(_) => 4,
-            Self::Class => 5,
+            Self::CssStyle(_) => 5,
+            Self::Class => 6,
         }
     }
 }
@@ -548,6 +550,7 @@ impl Ord for BindingPart {
             .then_with(|| match (self, other) {
                 (Self::Attr(left), Self::Attr(right)) => left.cmp(right),
                 (Self::Style(left), Self::Style(right)) => (*left as u8).cmp(&(*right as u8)),
+                (Self::CssStyle(left), Self::CssStyle(right)) => left.cmp(right),
                 _ => std::cmp::Ordering::Equal,
             })
     }

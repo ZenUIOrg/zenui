@@ -174,6 +174,27 @@ pub(crate) fn lower_attribute(
         return lower_semantic(attribute, attr_key, root);
     }
     let key_tokens = attr_key_tokens(attr_key, root);
+    if matches!(
+        attribute.possible_value,
+        rstml::node::KeyedAttributeValue::None
+    ) {
+        if matches!(
+            attr_key,
+            AttrKey::Disabled
+                | AttrKey::Checked
+                | AttrKey::Open
+                | AttrKey::Multiline
+                | AttrKey::HitTransparent
+        ) {
+            return Ok(quote_spanned! {attribute.span()=>
+                #root::view::keyed_attr(#key, #key_tokens, #root::once(true))
+            });
+        }
+        return Err(syn::Error::new_spanned(
+            attribute,
+            "view! attributes must have a value",
+        ));
+    }
     match literal_string(attribute) {
         Some(string) => Ok(quote! { #root::view::keyed_attr(#key, #key_tokens, #string) }),
         None => {
@@ -312,6 +333,27 @@ fn lower_semantic(
     key: AttrKey,
     root: &syn::Path,
 ) -> syn::Result<TokenStream> {
+    if matches!(
+        attribute.possible_value,
+        rstml::node::KeyedAttributeValue::None
+    ) && matches!(
+        key,
+        AttrKey::Pressed
+            | AttrKey::Highlighted
+            | AttrKey::Indeterminate
+            | AttrKey::Selected
+            | AttrKey::MultiSelectable
+            | AttrKey::Expanded
+            | AttrKey::ReadOnly
+            | AttrKey::Required
+            | AttrKey::Invalid
+            | AttrKey::Modal
+    ) {
+        let key_tokens = attr_key_tokens(key, root);
+        return Ok(quote_spanned! {attribute.span()=>
+            #root::view::semantic_state(#key_tokens, #root::once(true))
+        });
+    }
     let expression = expression(attribute)?;
     match key {
         AttrKey::Label => {
@@ -590,6 +632,8 @@ fn event_payload(event: &str, root: &syn::Path) -> TokenStream {
         "anchorlost" => quote! { #root::view::AnchorLostEvent },
         "windowhidden" => quote! { #root::view::WindowHiddenEvent },
         "windowclosed" => quote! { #root::view::WindowClosedEvent },
+        "enterfinished" => quote! { #root::view::EnterFinishedEvent },
+        "exitfinished" => quote! { #root::view::ExitFinishedEvent },
         event if event.starts_with("pointer") => quote! { #root::view::PointerEvent },
         event if event.starts_with("wheel") => quote! { #root::view::WheelEvent },
         other => unreachable!("every supported event has a payload: {other}"),

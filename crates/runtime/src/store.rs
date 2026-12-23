@@ -902,6 +902,12 @@ impl zenui_view::IntoClass for Field<String> {
     }
 }
 
+impl From<Field<String>> for zenui_view::ClassInput {
+    fn from(value: Field<String>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
 impl zenui_view::IntoAttr for Field<String> {
     fn into_attr(self) -> zenui_view::AttrValue {
         zenui_view::AttrValue::Text(zenui_view::Read::from(self))

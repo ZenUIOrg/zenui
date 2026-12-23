@@ -51,16 +51,17 @@ pub use gesture::{
 pub use handler::{HandlerError, HandlerOutcome, IntoHandlerOutcome, IntoHandlerPayload};
 pub use part::{PartContext, PartRenderer};
 pub use plan::{
-    Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, ElementPlan, ElementRefId,
-    ErasedRowView, ErasedStore, For, ForDriver, ForPlan, ForRows, ForSource, ForStore, InlineStyle,
-    IntoElementRef, IntoForSource, IntoNode, IntoRelationTarget, IntoRoleRead, IntoStateRead,
-    MountPlan, PlanNode, RowView, SemanticsValue, ShowPlan, StoreCommitHook, StoreReader,
-    StyleSlot, attr, child, component, data_attr, element, element_with_ref, for_each,
-    for_each_windowed, for_source, intrinsic_element, intrinsic_element_with_ref,
-    intrinsic_styled_element, intrinsic_styled_element_with_ref, keyed_attr, semantic_label,
-    semantic_relation, semantic_role, semantic_state, semantic_text, show, style_background,
-    style_border_color, style_color, style_height, style_max_height, style_max_width,
-    style_opacity, style_width, styled_element, styled_element_with_ref, text_static,
+    Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, CssInlineStyle, ElementPlan,
+    ElementRefId, ErasedRowView, ErasedStore, For, ForDriver, ForPlan, ForRows, ForSource,
+    ForStore, InlineStyle, IntoElementRef, IntoForSource, IntoNode, IntoOptionProp,
+    IntoRelationTarget, IntoRoleRead, IntoStateRead, MountPlan, PlanNode, RowView, SemanticsValue,
+    ShowPlan, StoreCommitHook, StoreReader, StyleSlot, attr, child, component, data_attr, element,
+    element_with_ref, for_each, for_each_windowed, for_source, intrinsic_element,
+    intrinsic_element_with_ref, intrinsic_styled_element, intrinsic_styled_element_with_ref,
+    keyed_attr, semantic_label, semantic_relation, semantic_role, semantic_state, semantic_text,
+    show, style_background, style_border_color, style_color, style_css, style_height,
+    style_max_height, style_max_width, style_opacity, style_width, styled_element,
+    styled_element_with_ref, text_static,
 };
 pub use pointer::{
     HitLevel, HitPath, PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType,

@@ -99,6 +99,27 @@ impl State {
         self.dynamic_classes.insert(element, state);
     }
 
+    pub(crate) fn element_dynamic_css_styles(
+        &self,
+        element: usize,
+    ) -> &[style_mount::MountedCssStyle] {
+        self.dynamic_css_styles
+            .get(&element)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn set_element_dynamic_css_styles(
+        &mut self,
+        element: usize,
+        styles: Vec<style_mount::MountedCssStyle>,
+    ) {
+        if styles.is_empty() {
+            self.dynamic_css_styles.remove(&element);
+        } else {
+            self.dynamic_css_styles.insert(element, styles);
+        }
+    }
+
     pub(crate) fn element_inline_styles(&self, element: usize) -> &[MountedInlineStyle] {
         self.nodes
             .inline_styles(self.element_aux(element).inline_styles)

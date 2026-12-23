@@ -103,7 +103,7 @@ pub(crate) fn lower_class(
 }
 
 /// 字面量里的 token 与各自的字符偏移。
-fn tokens_with_offsets(text: &str) -> Vec<(usize, &str)> {
+pub(crate) fn tokens_with_offsets(text: &str) -> Vec<(usize, &str)> {
     let mut found = Vec::new();
     let mut start: Option<(usize, usize)> = None;
     for (character, (byte, symbol)) in text.char_indices().enumerate() {

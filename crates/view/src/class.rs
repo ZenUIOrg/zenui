@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::ops::Deref;
 
+use zenui_style::cascade::Sheet;
 use zenui_style::{StyleDeclaration, StyleList};
 
 use crate::Read;
@@ -113,23 +114,34 @@ impl From<Cow<'static, [StyleDeclaration]>> for ClassList {
     }
 }
 
-/// 元素 `class={expr}` 位置接受的输入：类型化 `ClassList` 或动态字符串读源 `Read<String>`。
+/// 元素 `class={expr}` 与组件 `class` prop 接受的统一输入：空、编译期 `&'static Sheet`、
+/// 动态字符串读源 `Read<String>`，以及过渡期的旧 `ClassList`。
+#[derive(Default)]
 pub enum ClassInput {
-    /// 类型化声明列表（`ClassList`、`&'static [StyleDeclaration]`、`Vec<StyleDeclaration>`）。
+    /// 空 class（等价于未传 class）。
+    #[default]
+    Empty,
+    /// 编译期下沉的 Tailwind 4.3.5 / CSS 级联样式表（进入 `utilities` 原点）。
+    Sheet(&'static Sheet),
+    /// 过渡期旧封闭词表声明列表。
     StaticList(ClassList),
     /// 响应式或显式一次性字符串读源（`Signal<String>`、`Memo<String>`、`Read<String>`、`once(...)`）。
     Dynamic(Read<String>),
 }
 
-impl Default for ClassInput {
-    fn default() -> Self {
-        Self::StaticList(ClassList::empty())
+impl From<&'static Sheet> for ClassInput {
+    fn from(sheet: &'static Sheet) -> Self {
+        Self::Sheet(sheet)
     }
 }
 
 impl From<ClassList> for ClassInput {
     fn from(list: ClassList) -> Self {
-        Self::StaticList(list)
+        if list.is_empty() {
+            Self::Empty
+        } else {
+            Self::StaticList(list)
+        }
     }
 }
 
@@ -139,11 +151,11 @@ impl From<Read<String>> for ClassInput {
     }
 }
 
-/// 元素 `class={expr}` 位置的归一契约；裸 `&str`/`String` 不会隐式成为静态快照。
+/// 元素 `class={expr}` 与组件 `class` 位置的归一契约；裸 `&str`/`String` 不会隐式成为静态快照。
 #[diagnostic::on_unimplemented(
-    message = "`class` expects a string literal, `ClassList`, `Signal<String>`, `Memo<String>`, `once(...)`, or a closure",
+    message = "`class` expects a string literal, `&'static Sheet`, `Signal<String>`, `Memo<String>`, `once(...)`, or a closure",
     label = "this value cannot be used as a `class` source",
-    note = "write a literal `class=\"p-2\"`, `once(\"p-2\")`, a `Signal<String>`/`Memo<String>`/`Read<String>`, or a `ClassList`"
+    note = "write a literal `class=\"p-2\"`, `once(\"p-2\")`, a `Signal<String>`/`Memo<String>`/`Read<String>`, or a `&'static Sheet`"
 )]
 pub trait IntoClass {
     /// 消费本值并归一为 [`ClassInput`]。
@@ -153,6 +165,12 @@ pub trait IntoClass {
 impl IntoClass for ClassInput {
     fn into_class(self) -> ClassInput {
         self
+    }
+}
+
+impl IntoClass for &'static Sheet {
+    fn into_class(self) -> ClassInput {
+        ClassInput::Sheet(self)
     }
 }
 

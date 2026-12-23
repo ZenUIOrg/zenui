@@ -793,6 +793,7 @@ pub(crate) struct State {
     nodes: NodeArena,
     /// 带动态 `class={expr}` 绑定的稀疏元素状态表（随元素卸载清理）。
     pub(super) dynamic_classes: BTreeMap<usize, style_mount::DynamicClassState>,
+    pub(super) dynamic_css_styles: BTreeMap<usize, Vec<style_mount::MountedCssStyle>>,
     /// runtime 树槽位到 arena 树键的映射。
     arena_trees: BTreeMap<TreeSlot, TreeKey>,
     /// 反向映射：从节点槽位的 TreeKey 解析回 runtime 树槽位。

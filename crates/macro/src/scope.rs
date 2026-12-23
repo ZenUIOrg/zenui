@@ -335,18 +335,21 @@ fn expr_attrs(expr: &Expr) -> &[Attribute] {
     }
 }
 
-/// 给函数体里每个宏调用的 token 套上作用域规则。
+/// 给函数体里每个宏调用的 token 套上作用域与可选 `root` 传播规则。
 pub(crate) struct ScopeInjector<'a> {
-    /// 组件的作用域表；组件没有 `css!` 时为 `None`，此时只校验 token。
+    /// 组件的作用域表；组件没有 `css!` 时为 `None`，此时只校验 token 或传播 `root`。
     scope: Option<&'a syn::Path>,
+    /// 非默认 `#[component(root = ...)]` 路径，自动注入给内部未显式写 `root = ...` 的 `view!`/`recipe!`。
+    root_override: Option<&'a syn::Path>,
     errors: Vec<syn::Error>,
 }
 
 impl<'a> ScopeInjector<'a> {
     /// 注入器。
-    pub(crate) fn new(scope: Option<&'a syn::Path>) -> Self {
+    pub(crate) fn new(scope: Option<&'a syn::Path>, root_override: Option<&'a syn::Path>) -> Self {
         Self {
             scope,
+            root_override,
             errors: Vec::new(),
         }
     }
@@ -366,12 +369,16 @@ impl VisitMut for ScopeInjector<'_> {
 
     fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
         let result = if is_macro(mac, "view") {
-            match self.scope {
-                Some(scope) => rewrite_view(mac.tokens.clone(), scope, mac.path.span()),
-                None => Ok(mac.tokens.clone()),
-            }
+            rewrite_view(
+                mac.tokens.clone(),
+                self.scope,
+                self.root_override,
+                mac.path.span(),
+            )
+        } else if is_macro(mac, "recipe") {
+            Ok(rewrite_recipe_root(mac.tokens.clone(), self.root_override))
         } else {
-            rewrite_tokens(mac.tokens.clone(), self.scope)
+            rewrite_tokens(mac.tokens.clone(), self.scope, self.root_override)
         };
         match result {
             Ok(tokens) => mac.tokens = tokens,
@@ -382,20 +389,19 @@ impl VisitMut for ScopeInjector<'_> {
     fn visit_meta_list_mut(&mut self, meta: &mut syn::MetaList) {
         // 属性宏在 `#[component]` 之后才展开：它捕获的 token 里的 `view!` 同样按
         // 函数体里的 `view!` 处理。
-        match rewrite_tokens(meta.tokens.clone(), self.scope) {
+        match rewrite_tokens(meta.tokens.clone(), self.scope, self.root_override) {
             Ok(tokens) => meta.tokens = tokens,
             Err(error) => self.errors.push(error),
         }
     }
 }
 
-/// 重写 `#[component]` 的函数体：移除 `css!` 语句并返回作用域表常量的声明。
-///
-/// 函数体里没有 `css!` 时返回空 token，函数体保持原样；藏在其它宏 token 树里
-/// 的 `css!` 照样被校验。
+/// 重写 `#[component]` 的函数体：移除 `css!` 语句并返回作用域表常量的声明，
+/// 同时把显式 `root = ...` 传播到函数体内部未显式指定 `root` 的 `view!`/`recipe!`。
 pub(crate) fn rewrite_component_body(
     block: &mut Block,
     root: &syn::Path,
+    propagate_root: bool,
 ) -> syn::Result<TokenStream> {
     let mut collector = ScopeCollector::new();
     collector.visit_block_mut(block);
@@ -409,7 +415,8 @@ pub(crate) fn rewrite_component_body(
     let hooks = &compiled.hooks;
     let css = &compiled.css;
     let scope: syn::Path = syn::parse_str(SCOPE_CONST).expect("a plain identifier is a path");
-    let mut injector = ScopeInjector::new((!blocks.is_empty()).then_some(&scope));
+    let root_override = propagate_root.then_some(root);
+    let mut injector = ScopeInjector::new((!blocks.is_empty()).then_some(&scope), root_override);
     injector.visit_block_mut(block);
     injector.finish()?;
     if blocks.is_empty() {
@@ -431,21 +438,11 @@ pub(crate) fn rewrite_component_body(
     })
 }
 
-/// 给 token 流里的宏调用套上作用域规则。
-///
-/// 语法树看不到宏的 token 内部，模板里嵌套的 `view!` 与其它宏 token 里的
-/// `view!` 只能在 token 层识别：`名字` `!` 加一个括号组。藏在 token 里的
-/// `css!` 由 [`scan_hidden_css`] 单独校验，这里不重复报告。
-///
-/// - item（`fn`、`impl`、`const`、`static`、`mod`、`macro_rules!` …）整段原样
-///   跳过：它自带作用域，等同于写在组件之外。
-/// - `view ! { … }` 补上 `scope = <表>;` 前缀；已经自带前缀时报错。补完不再
-///   往里递归，那一层由这次 `view!` 展开时自己处理。没有作用域表时不补。
-/// - 其它括号组继续递归。重建的括号组保留原来的 span，组内的编译错误仍然指向
-///   源码里的位置。
+/// 给 token 流里的宏调用套上作用域与可选 `root` 规则。
 pub(crate) fn rewrite_tokens(
     stream: TokenStream,
     scope: Option<&syn::Path>,
+    root_override: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut output = Vec::with_capacity(trees.len());
@@ -470,10 +467,18 @@ pub(crate) fn rewrite_tokens(
                 let Some(TokenTree::Group(group)) = trees.get(index + 2) else {
                     unreachable!("a macro invocation ends in a group");
                 };
-                let inner = match scope {
-                    Some(scope) => rewrite_view(group.stream(), scope, trees[index].span())?,
-                    None => group.stream(),
+                let inner =
+                    rewrite_view(group.stream(), scope, root_override, trees[index].span())?;
+                output.push(trees[index].clone());
+                output.push(trees[index + 1].clone());
+                output.push(TokenTree::Group(regroup(group, inner)));
+                index += 3;
+            }
+            Some("recipe") => {
+                let Some(TokenTree::Group(group)) = trees.get(index + 2) else {
+                    unreachable!("a macro invocation ends in a group");
                 };
+                let inner = rewrite_recipe_root(group.stream(), root_override);
                 output.push(trees[index].clone());
                 output.push(trees[index + 1].clone());
                 output.push(TokenTree::Group(regroup(group, inner)));
@@ -482,7 +487,7 @@ pub(crate) fn rewrite_tokens(
             _ => {
                 match &trees[index] {
                     TokenTree::Group(group) => {
-                        let inner = rewrite_tokens(group.stream(), scope)?;
+                        let inner = rewrite_tokens(group.stream(), scope, root_override)?;
                         output.push(TokenTree::Group(regroup(group, inner)));
                     }
                     other => output.push(other.clone()),
@@ -558,52 +563,90 @@ impl Parse for ItemAndRest {
     }
 }
 
-/// 给一次 `view!` 调用的模板补上 `scope = <表>;` 前缀。
-///
-/// 已经有前缀说明调用方想自己指定作用域，而外层已经有作用域，两者冲突。
-/// 补完不再往模板里递归：模板内部嵌套的宏由这次 `view!` 展开时自己处理。
+/// 给一次 `view!` 调用的模板按需补上 `scope = <表>;` 与 `root = <路径>;` 前缀。
 fn rewrite_view(
     template: TokenStream,
-    scope: &syn::Path,
+    scope: Option<&syn::Path>,
+    root_override: Option<&syn::Path>,
     span: proc_macro2::Span,
 ) -> syn::Result<TokenStream> {
-    if starts_with_scope(&template) {
-        return Err(syn::Error::new(
-            span,
-            "a `view!` with an enclosing scope takes it from there: a component's `view!` gets \
-             the component's `css!` scope and a nested `view!` inherits the enclosing one; \
-             remove the `scope = …` prefix",
-        ));
+    let mut out = template;
+    if let Some(scope) = scope {
+        if has_prefix(&out, "scope") {
+            return Err(syn::Error::new(
+                span,
+                "a `view!` with an enclosing scope takes it from there: a component's `view!` gets \
+                 the component's `css!` scope and a nested `view!` inherits the enclosing one; \
+                 remove the `scope = …` prefix",
+            ));
+        }
+        out = quote! { scope = #scope; #out };
     }
-    Ok(quote! { scope = #scope; #template })
+    if let Some(root) = root_override
+        && !has_prefix(&out, "root")
+    {
+        out = quote! { root = #root; #out };
+    }
+    Ok(out)
 }
 
-/// 模板 token 流里嵌套的宏调用套上外层作用域；没有作用域时原样返回。
+fn rewrite_recipe_root(template: TokenStream, root_override: Option<&syn::Path>) -> TokenStream {
+    if let Some(root) = root_override
+        && !has_prefix(&template, "root")
+    {
+        quote! { root = #root; #template }
+    } else {
+        template
+    }
+}
+
+/// 模板 token 流里嵌套的宏调用套上外层作用域与 `root`；两者均无时原样返回。
 ///
 /// 带作用域的模板先扫一遍藏在任何深度的 `css!`，再注入作用域。
 pub(crate) fn inject_into_tokens(
     stream: TokenStream,
     scope: Option<&syn::Path>,
+    root_override: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
-    let Some(scope) = scope else {
+    if scope.is_none() && root_override.is_none() {
         return Ok(stream);
-    };
-    let mut errors = Vec::new();
-    scan_hidden_css(&stream, None, &mut errors);
-    if let Some(error) = combine(errors) {
-        return Err(error);
     }
-    rewrite_tokens(stream, Some(scope))
+    if scope.is_some() {
+        let mut errors = Vec::new();
+        scan_hidden_css(&stream, None, &mut errors);
+        if let Some(error) = combine(errors) {
+            return Err(error);
+        }
+    }
+    rewrite_tokens(stream, scope, root_override)
 }
 
-/// token 流是否以 `scope =` 开头；`r#scope` 是同一个名字。
-fn starts_with_scope(tokens: &TokenStream) -> bool {
-    let mut trees = tokens.clone().into_iter();
-    matches!(
-        (trees.next(), trees.next()),
-        (Some(TokenTree::Ident(name)), Some(TokenTree::Punct(punct)))
-            if is_ident(&name, "scope") && punct.as_char() == '='
-    )
+/// 检查 token 流头部前缀序列（`key = <path>; ...`）是否包含给定键（`root` 或 `scope`）。
+fn has_prefix(tokens: &TokenStream, key: &str) -> bool {
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let mut i = 0;
+    while i + 1 < trees.len() {
+        let TokenTree::Ident(name) = &trees[i] else {
+            break;
+        };
+        let is_prefix_key = is_ident(name, "root") || is_ident(name, "scope");
+        if !is_prefix_key || !matches!(&trees[i + 1], TokenTree::Punct(p) if p.as_char() == '=') {
+            break;
+        }
+        if is_ident(name, key) {
+            return true;
+        }
+        // 跳过到当前前缀结尾 `;`
+        i += 2;
+        while i < trees.len() {
+            if matches!(&trees[i], TokenTree::Punct(p) if p.as_char() == ';') {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 fn combine(errors: Vec<syn::Error>) -> Option<syn::Error> {

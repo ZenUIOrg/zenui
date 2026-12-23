@@ -512,6 +512,9 @@ impl Runtime {
                 }
                 let mut compose = plan.take_compose();
                 style_mount::append_static_inline_to_compose(&plan.inline_styles, &mut compose)?;
+                let dynamic_css_mount =
+                    style_mount::split_and_fold_css_styles(plan.take_css_styles(), &mut compose)
+                        .map_err(MountError::Style)?;
                 let (style_set, dynamic_class_mount) = match plan.dynamic_class.take() {
                     Some(dyn_box) => {
                         let (read, caller_insert_idx) = *dyn_box;
@@ -775,6 +778,22 @@ impl Runtime {
                         bindings.push((part, binding));
                         inline_styles.push(MountedInlineStyle { property, binding });
                     }
+                    let mut mounted_css_styles: Vec<style_mount::MountedCssStyle> =
+                        Vec::with_capacity(dynamic_css_mount.len());
+                    for (item, decls) in dynamic_css_mount {
+                        let (part, binding) = {
+                            let table = state.nodes.binding_table_mut(tree);
+                            let part = table.part_id(BindingPart::CssStyle(item.property));
+                            let binding = crate::node::read_into_binding(item.value, table);
+                            (part, binding)
+                        };
+                        bindings.push((part, binding));
+                        mounted_css_styles.push(style_mount::MountedCssStyle {
+                            property: item.property,
+                            binding,
+                            decls,
+                        });
+                    }
                     let dynamic_class_state =
                         dynamic_class_mount.map(|(read, base_compose, caller_insert_idx)| {
                             let (part, binding) = {
@@ -904,6 +923,9 @@ impl Runtime {
                     );
                     if let Some(dyn_class) = dynamic_class_state {
                         state.set_element_dynamic_class(slot, dyn_class);
+                    }
+                    if !mounted_css_styles.is_empty() {
+                        state.set_element_dynamic_css_styles(slot, mounted_css_styles);
                     }
                     let fact_tree = state.building_tree.unwrap_or(TreeSlot::Root);
                     if anchor_slot.is_some()
