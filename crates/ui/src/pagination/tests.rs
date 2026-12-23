@@ -11,10 +11,10 @@ fn options_default_to_one_sibling_and_full_mode() {
     let options = PaginationOptions::new();
     assert_eq!(options.siblings_value(), 1);
     assert!(!options.compact_value());
-    assert!(!options.disabled_source().get());
+    assert!(!options.disabled_source().current_or(true));
     assert!(options.clone().compact(true).compact_value());
     assert_eq!(options.clone().siblings(3).siblings_value(), 3);
-    assert!(options.disabled(true).disabled_source().get());
+    assert!(options.disabled(true).disabled_source().current_or(true));
 }
 
 #[test]

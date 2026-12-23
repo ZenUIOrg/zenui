@@ -570,13 +570,13 @@ fn test_app_syncs_element_geometry_focus_visible_and_forced_colors() {
 
 #[test]
 fn new_wai_aria_apg_patterns_validate_button_link_toast_carousel_and_listbox_option() {
-    use zenui::ui::{Button, ButtonOptions, Link, LinkOptions};
+    use zenui::ui::{Button, Link, LinkOptions};
 
     let mut app = TestApp::new();
     app.mount_headless(|| {
         view! {
             <view>
-                <Button label="Submit" on_click={|| {}} options={ButtonOptions::default()} />
+                <Button aria:label="Submit" on:click={|| {}}>"Submit"</Button>
                 <Link label="Docs" on_click={|| {}} options={LinkOptions::default()} />
                 <view role="status">"Saved successfully"</view>
                 <view role="region" aria:label="Featured slides">

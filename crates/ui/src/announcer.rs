@@ -6,6 +6,7 @@
 //! 线程状态借用冲突）。宿主卸载时自动清理 sink 并解除截止登记。
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -23,6 +24,57 @@ use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::Opacity;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{PlanNode, semantic_role, semantic_state, semantic_text};
+
+type AnnouncerEntry = (u64, Announcer<RuntimeClock>);
+type AnnouncerRegistry = HashMap<u32, Vec<AnnouncerEntry>>;
+
+thread_local! {
+    /// 按 `runtime_id` 索引当前活跃挂载的 [`AnnouncerHost`] 实例，让同 runtime 内的
+    /// 原语（如 `Button` 的 1 秒 pending 播报）无需逐层手传 announcer prop 即可礼貌播报；
+    /// 宿主卸载或 staging 回滚时由 `cx.on_cleanup` 精确移除，跨测试与多 runtime 完全隔离。
+    static ACTIVE_ANNOUNCERS: RefCell<AnnouncerRegistry> =
+        RefCell::new(HashMap::new());
+    static NEXT_ANNOUNCER_TOKEN: Cell<u64> = const { Cell::new(1) };
+}
+
+fn register_active_announcer(runtime_id: u32, announcer: Announcer<RuntimeClock>) -> u64 {
+    let token = NEXT_ANNOUNCER_TOKEN.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1));
+        id
+    });
+    ACTIVE_ANNOUNCERS.with(|map| {
+        map.borrow_mut()
+            .entry(runtime_id)
+            .or_default()
+            .push((token, announcer));
+    });
+    token
+}
+
+fn unregister_active_announcer(runtime_id: u32, token: u64) {
+    ACTIVE_ANNOUNCERS.with(|map| {
+        let mut map = map.borrow_mut();
+        if let Some(entries) = map.get_mut(&runtime_id) {
+            entries.retain(|(entry_token, _)| *entry_token != token);
+            if entries.is_empty() {
+                map.remove(&runtime_id);
+            }
+        }
+    });
+}
+
+/// 向指定 `runtime_id` 内最近挂载的 [`AnnouncerHost`] 发起一次 polite 播报。
+///
+/// 未挂载 [`AnnouncerHost`] 时静默返回 `false`，不强制要求调用方外包宿主。
+pub(crate) fn announce_polite_in(runtime_id: u32, text: &str) -> bool {
+    let announcer = ACTIVE_ANNOUNCERS.with(|map| {
+        map.borrow()
+            .get(&runtime_id)
+            .and_then(|entries| entries.last().map(|(_, announcer)| announcer.clone()))
+    });
+    announcer.is_some_and(|announcer| announcer.announce_polite(text))
+}
 
 #[derive(Default)]
 struct PendingLiveText {
@@ -146,8 +198,12 @@ pub fn AnnouncerHost(announcer: Announcer<RuntimeClock>) -> MountResult<MountPla
     });
     announcer.prepare();
 
+    let runtime_id = cx.owner().runtime_id();
+    let registration_token = register_active_announcer(runtime_id, announcer.clone());
+
     let cleanup_announcer = announcer.clone();
     cx.on_cleanup(move || {
+        unregister_active_announcer(runtime_id, registration_token);
         cleanup_announcer.clear_sink();
     })?;
 

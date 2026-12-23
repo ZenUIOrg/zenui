@@ -30,8 +30,8 @@ use super::{PreparedItem, PreparedKind, ToolbarFocus, ToolbarGroup, ToolbarOptio
 /// 已挂载的适配槽与每个成员的 tab stop 镜像。
 type MountedAdapter = (Rc<RefCell<ToolbarAdapter>>, Vec<Signal<bool>>);
 use crate::action::{
-    ActionKeyHook, button_node, icon_button_node, require_access_key, require_icon, require_label,
-    toggle_button_node,
+    ActionKeyHook, action_button_node, action_icon_button_node, require_access_key, require_icon,
+    require_label, toggle_button_node,
 };
 
 /// 工具栏 roving 组的共享适配槽。
@@ -381,13 +381,13 @@ fn member_node(
 ) -> MountResult<PlanNode> {
     match item.kind {
         PreparedKind::Button { on_click, options } => {
-            button_node(target, item.label, on_click, options, attrs, key_hook)
+            action_button_node(target, item.label, on_click, options, attrs, key_hook)
         }
         PreparedKind::IconButton {
             icon,
             on_click,
             options,
-        } => icon_button_node(target, item.label, icon, on_click, options, attrs, key_hook),
+        } => action_icon_button_node(target, item.label, icon, on_click, options, attrs, key_hook),
         PreparedKind::ToggleButton {
             pressed,
             on_change,

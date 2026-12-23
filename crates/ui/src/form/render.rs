@@ -8,16 +8,16 @@
 //! 与字段自身的 `alert` 错误区域分开。动作按钮复用可按下行为；加载与禁用
 //! 只门禁动作，禁用同时经继承语义影响子字段。
 
-use zenui_runtime::{MountPlan, MountResult, Read, SubmitEvent, element_ref};
+use zenui_runtime::{MountPlan, MountResult, Read, SubmitEvent};
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
-    Children, PlanNode, attr, keyed_attr, on_submit, semantic_label, semantic_role, semantic_state,
-    show,
+    Children, ClickEvent, PlanNode, keyed_attr, on_click, on_submit, semantic_label, semantic_role,
+    semantic_state, show,
 };
 
 use super::controller::FormController;
-use crate::action::{ActivateHandler, ButtonOptions, ButtonVariant, button_node};
+use crate::action::require_label;
 
 static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
     ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-3"));
@@ -83,54 +83,53 @@ fn actions_row(
     reset_label: Option<String>,
     cancel_label: Option<String>,
 ) -> MountResult<PlanNode> {
+    require_label(&submit_label, "Form")?;
     let blocked = controller.blocked_memo();
     let disabled = controller.disabled_memo();
-    let submit = button_node(
-        element_ref(),
-        submit_label,
-        ActivateHandler::new(|| {
-            // 提交由运行时 `type="submit"` 默认动作派发到最近 form；这里
-            // 只保留可按下行为的一次激活，不合成第二条提交路径。
-        }),
-        ButtonOptions::new()
-            .variant(ButtonVariant::Primary)
-            .disabled(blocked),
-        vec![attr("type", "submit")],
-        None,
-    )?;
+    let submit = crate::ui_element(
+        "button",
+        vec![
+            keyed_attr("type", AttrKey::Type, "submit"),
+            semantic_label(Read::Static(submit_label.clone())),
+            keyed_attr("disabled", AttrKey::Disabled, Read::from(blocked)),
+        ],
+        *SUBMIT_BUTTON_STYLES,
+        Vec::new(),
+        vec![PlanNode::Text(Read::Static(submit_label))],
+    );
     let mut children = Vec::with_capacity(3);
     children.push(submit);
     if let Some(label) = reset_label {
-        let reset = {
-            let controller = controller.clone();
-            move || controller.reset()
-        };
-        children.push(button_node(
-            element_ref(),
-            label,
-            ActivateHandler::new(reset),
-            ButtonOptions::new()
-                .variant(ButtonVariant::Secondary)
-                .disabled(blocked),
+        require_label(&label, "Form")?;
+        let reset_controller = controller.clone();
+        children.push(crate::ui_element(
+            "button",
+            vec![
+                keyed_attr("type", AttrKey::Type, "button"),
+                semantic_label(Read::Static(label.clone())),
+                keyed_attr("disabled", AttrKey::Disabled, Read::from(blocked)),
+                on_click(move |_event: &mut ClickEvent| reset_controller.reset()),
+            ],
+            *SECONDARY_BUTTON_STYLES,
             Vec::new(),
-            None,
-        )?);
+            vec![PlanNode::Text(Read::Static(label))],
+        ));
     }
     if let Some(label) = cancel_label {
-        let cancel = {
-            let controller = controller.clone();
-            move || controller.cancel()
-        };
-        children.push(button_node(
-            element_ref(),
-            label,
-            ActivateHandler::new(cancel),
-            ButtonOptions::new()
-                .variant(ButtonVariant::Ghost)
-                .disabled(disabled),
+        require_label(&label, "Form")?;
+        let cancel_controller = controller.clone();
+        children.push(crate::ui_element(
+            "button",
+            vec![
+                keyed_attr("type", AttrKey::Type, "button"),
+                semantic_label(Read::Static(label.clone())),
+                keyed_attr("disabled", AttrKey::Disabled, Read::from(disabled)),
+                on_click(move |_event: &mut ClickEvent| cancel_controller.cancel()),
+            ],
+            *GHOST_BUTTON_STYLES,
             Vec::new(),
-            None,
-        )?);
+            vec![PlanNode::Text(Read::Static(label))],
+        ));
     }
     Ok(crate::ui_element(
         "view",
@@ -140,3 +139,22 @@ fn actions_row(
         children,
     ))
 }
+
+static SUBMIT_BUTTON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-3 py-2 text-base gap-2 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });
+static SECONDARY_BUTTON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-3 py-2 text-base gap-2 rounded-sm bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });
+static GHOST_BUTTON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-3 py-2 text-base gap-2 rounded-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });

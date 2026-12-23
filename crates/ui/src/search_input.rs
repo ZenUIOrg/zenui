@@ -21,13 +21,11 @@ use zenui_macro::component;
 )]
 use zenui_runtime::{MountPlan, MountResult};
 
-use zenui_runtime::{MountError, element_ref, memo, signal};
+use zenui_runtime::{MountError, Read, memo, signal};
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_view::{PlanNode, keyed_attr, semantic_role, show};
+use zenui_view::{ClickEvent, PlanNode, keyed_attr, on_click, semantic_label, semantic_role, show};
 
-use crate::action::{
-    ActivateHandler, ButtonSize, ButtonVariant, IconButtonOptions, icon_button_node,
-};
+use crate::action::icon_node;
 use crate::field::{FieldContext, FieldFlag, FieldOptions};
 use crate::text_field::{
     ControlDecorator, TextFieldHandler, TextFieldOptions, TextFieldValue, TextInputMode,
@@ -200,25 +198,24 @@ pub fn SearchInput(
                     move || {
                         let handler = handler.clone();
                         let label = clear_label.clone();
-                        let activate = ActivateHandler::new(move || {
-                            if !controlled {
-                                text.set(String::new());
-                            }
-                            handler.call(String::new());
-                            let _ = control.focus();
-                        });
-                        icon_button_node(
-                            element_ref(),
-                            label,
-                            "x",
-                            activate,
-                            IconButtonOptions::new()
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Small),
+                        let clear_button = crate::ui_element(
+                            "button",
+                            vec![
+                                keyed_attr("type", AttrKey::Type, "button"),
+                                semantic_label(Read::Static(label)),
+                                on_click(move |_event: &mut ClickEvent| {
+                                    if !controlled {
+                                        text.set(String::new());
+                                    }
+                                    handler.call(String::new());
+                                    let _ = control.focus();
+                                }),
+                            ],
+                            *CLEAR_STYLES,
                             Vec::new(),
-                            None,
-                        )
-                        .map(|node| MountPlan::new(vec![node]))
+                            vec![icon_node("x")],
+                        );
+                        Ok(MountPlan::new(vec![clear_button]))
                     }
                 },
                 None,
@@ -254,3 +251,9 @@ pub fn SearchInput(
 
 static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
     ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row gap-1"));
+static CLEAR_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "p-1 min-w-6 min-h-6 gap-2 rounded-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });

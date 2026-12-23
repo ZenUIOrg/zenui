@@ -9,46 +9,94 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use zenui_behavior::kernel::ChangeDetails;
-use zenui_runtime::{Read, Signal};
+use zenui_runtime::{Memo, Once, Read, Signal};
 
-/// 布尔 prop：静态字面量或受控 `Signal<bool>`。
+/// 布尔 prop 读源：统一承载静态字面量、`Once<bool>`、`Signal<bool>`、`Memo<bool>` 与 `Read<bool>`。
 ///
-/// 组件把它绑定到 `disabled`/`read-only` 语义；动态值必须是 signal，这样
-/// 每个成员的禁用投影、tab stop 与事件门读取的是同一份响应式来源。
+/// 裸值与 `Once` 在构造时归一为静态值；`Signal` 与 `Memo` 保留类型化响应式身份，
+/// 在属性绑定、派生态与事件门控间共享同一份响应式来源。
 #[derive(Clone, Debug)]
-pub struct BoolProp {
-    static_value: bool,
-    signal: Option<Signal<bool>>,
+pub struct BoolProp(BoolPropInner);
+
+#[derive(Clone, Debug)]
+enum BoolPropInner {
+    Static(bool),
+    Signal(Signal<bool>),
+    Memo(Memo<bool>),
+    Read(Read<bool>),
 }
 
 impl BoolProp {
-    /// 当前值。
+    /// 读取当前布尔值；类型擦除 `Read` 读取失败时按 `false` 处理。
     pub(crate) fn current(&self) -> bool {
-        self.signal.map_or(self.static_value, |signal| signal.get())
+        self.current_or(false)
     }
 
-    /// 视图绑定使用的读源。
+    /// 读取当前布尔值；类型擦除 `Read` 读取失败时回退到调用方指定的保守默认值
+    /// （如 `disabled` 门控传 `true` 以 fail-closed，`pending` 传 `false`）。
+    pub(crate) fn current_or(&self, fallback: bool) -> bool {
+        match &self.0 {
+            BoolPropInner::Static(value) => *value,
+            BoolPropInner::Signal(signal) => signal.get(),
+            BoolPropInner::Memo(memo) => memo.get(),
+            BoolPropInner::Read(read) => read.clone().read_once().unwrap_or(fallback),
+        }
+    }
+
+    /// 当前是否为静态常量（无后续响应式变化）。
+    pub(crate) const fn is_static(&self) -> bool {
+        matches!(self.0, BoolPropInner::Static(_))
+    }
+
+    /// 当前是否为静态 `false`；用于跳过零成本的默认语义属性与观察登记。
+    pub(crate) const fn is_static_false(&self) -> bool {
+        matches!(self.0, BoolPropInner::Static(false))
+    }
+
+    /// 视图绑定与提交观察使用的读源。
     pub(crate) fn as_read(&self) -> Read<bool> {
-        self.signal
-            .map_or(Read::Static(self.static_value), Read::from)
+        match &self.0 {
+            BoolPropInner::Static(value) => Read::Static(*value),
+            BoolPropInner::Signal(signal) => Read::from(*signal),
+            BoolPropInner::Memo(memo) => Read::from(*memo),
+            BoolPropInner::Read(read) => read.clone(),
+        }
+    }
+}
+
+impl Default for BoolProp {
+    fn default() -> Self {
+        Self(BoolPropInner::Static(false))
     }
 }
 
 impl From<bool> for BoolProp {
     fn from(value: bool) -> Self {
-        Self {
-            static_value: value,
-            signal: None,
-        }
+        Self(BoolPropInner::Static(value))
+    }
+}
+
+impl From<Once<bool>> for BoolProp {
+    fn from(value: Once<bool>) -> Self {
+        Self(BoolPropInner::Static(value.into_inner()))
     }
 }
 
 impl From<Signal<bool>> for BoolProp {
     fn from(signal: Signal<bool>) -> Self {
-        Self {
-            static_value: false,
-            signal: Some(signal),
-        }
+        Self(BoolPropInner::Signal(signal))
+    }
+}
+
+impl From<Memo<bool>> for BoolProp {
+    fn from(memo: Memo<bool>) -> Self {
+        Self(BoolPropInner::Memo(memo))
+    }
+}
+
+impl From<Read<bool>> for BoolProp {
+    fn from(read: Read<bool>) -> Self {
+        Self(BoolPropInner::Read(read))
     }
 }
 

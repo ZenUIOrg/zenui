@@ -10,7 +10,7 @@ use zenui::presentation::{PresentationSnapshot, SnapshotElement, SnapshotOrienta
 use zenui::style::vocabulary::Role;
 use zenui::ui::behavior::roving::RovingDirection;
 use zenui::ui::{
-    ButtonOptions, Toolbar, ToolbarButton, ToolbarGroup, ToolbarIconButton, ToolbarItem,
+    ActionOptions, Toolbar, ToolbarButton, ToolbarGroup, ToolbarIconButton, ToolbarItem,
     ToolbarOptions, ToolbarToggleButton,
 };
 
@@ -64,7 +64,7 @@ fn mount(options: ToolbarOptions, log: Log) -> Runtime {
                             "Format",
                             vec![
                                 ToolbarButton::new("Bold", bold)
-                                    .options(ButtonOptions::default().access_key('b')),
+                                    .options(ActionOptions::default().access_key('b')),
                                 ToolbarButton::new("Italic", italic),
                                 ToolbarButton::new("Underline", underline).disabled(true),
                             ],
@@ -340,7 +340,7 @@ fn invalid_toolbars_are_rejected_at_mount() {
             view! {
                 <Toolbar
                     groups={vec![ToolbarGroup::new(vec![
-                        ToolbarButton::new("Bold", || {}).options(ButtonOptions::default().access_key(' ')),
+                        ToolbarButton::new("Bold", || {}).options(ActionOptions::default().access_key(' ')),
                     ])]}
                     label="Editor"
                     options={ToolbarOptions::default()}

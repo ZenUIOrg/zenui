@@ -15,14 +15,14 @@ use zenui_macro::component;
 )]
 use zenui_runtime::{MountPlan, MountResult};
 
-use zenui_runtime::{Read, element_ref};
-use zenui_style::vocabulary::Role;
+use zenui_runtime::Read;
+use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, token::ColorToken};
-use zenui_view::{PlanNode, semantic_role, style_css};
-
-use crate::action::{
-    ActivateHandler, ButtonSize, ButtonVariant, IconButtonOptions, icon_button_node,
+use zenui_view::{
+    ClickEvent, PlanNode, keyed_attr, on_click, semantic_label, semantic_role, style_css,
 };
+
+use crate::action::{ActivateHandler, icon_node};
 
 use super::{require_icon, require_label};
 
@@ -176,17 +176,17 @@ pub fn Alert(
         content,
     ));
     if let Some(on_dismiss) = options.on_dismiss {
-        children.push(icon_button_node(
-            element_ref(),
-            options.dismiss_label,
-            "x",
-            on_dismiss,
-            IconButtonOptions::new()
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Small),
+        children.push(crate::ui_element(
+            "button",
+            vec![
+                keyed_attr("type", AttrKey::Type, "button"),
+                semantic_label(Read::Static(options.dismiss_label)),
+                on_click(move |_event: &mut ClickEvent| on_dismiss.call()),
+            ],
+            *DISMISS_STYLES,
             Vec::new(),
-            None,
-        )?);
+            vec![icon_node("x")],
+        ));
     }
     Ok(MountPlan::new(vec![crate::ui_element(
         "view",
@@ -196,3 +196,10 @@ pub fn Alert(
         children,
     )]))
 }
+
+static DISMISS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "p-1 min-w-6 min-h-6 gap-2 rounded-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });

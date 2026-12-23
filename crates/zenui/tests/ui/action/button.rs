@@ -1,443 +1,520 @@
-//! `Button` 与 `IconButton` 的指针、键盘、助记符、禁用/加载与语义矩阵。
+//! 无样式 `zenui::ui::Button` 原语的完整行为矩阵：
+//! 原生 `<button>`、表单 `type="button|submit|reset"`、`disabled` vs `focusable_when_disabled`、
+//! `pending` + 1 秒延迟读屏播报（`AnnouncerHost` + `FakeClock`）、多态 `render`（`<view>` / `<text role="link">`）
+//! 以及 `view!` 一等组件属性透传。
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use zenui::prelude::*;
-use zenui::presentation::SnapshotNode;
-use zenui::style::token::ColorToken;
-use zenui::ui::{Button, ButtonOptions, ButtonSize, ButtonVariant, IconButton, IconButtonOptions};
+use zenui::ui::behavior::announce::Announcer;
+use zenui::ui::{AnnouncerHost, Button, ButtonType, PENDING_ANNOUNCEMENT_DELAY};
 
-use super::support::{
-    alt_key, click_pointer, hit, label_id, mirrors_rtl, mouse, repeat_key, snapshot,
-};
+use super::support::{alt_key, click_pointer, label_id, repeat_key, snapshot};
 
-fn counting_button(
-    label: &'static str,
-    options: ButtonOptions,
-) -> (Runtime, Rc<Cell<u32>>, NodeId) {
-    let count = Rc::new(Cell::new(0u32));
+fn keydown(runtime: &mut Runtime, node: NodeId, key: Key) {
+    runtime
+        .dispatch_intent(Intent::keydown(node, key, Modifiers::default()))
+        .expect("keydown intent");
+}
+
+fn live_region_texts(runtime: &Runtime) -> Vec<String> {
+    let presenting = snapshot(runtime);
+    let mut texts = Vec::new();
+    for el in presenting.elements() {
+        if el.semantics().role() == Some(Role::Status) {
+            for child in el.children() {
+                if let SnapshotNode::Element(text_el) = child {
+                    for leaf in text_el.children() {
+                        if let SnapshotNode::Text(t) = leaf {
+                            texts.push(t.text().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    texts
+}
+
+#[test]
+fn native_button_is_unstyled_defaults_to_type_button_and_activates_on_click_enter_and_space_keyup()
+{
+    let clicks = Rc::new(Cell::new(0u32));
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
-            let count = Rc::clone(&count);
+            let clicks = Rc::clone(&clicks);
             move || {
+                let clicks = Rc::clone(&clicks);
                 view! {
                     <Button
-                        label={label}
-                        on_click={move || count.set(count.get() + 1)}
-                        options={options}
-                    />
+                        aria:label="Save"
+                        data:testid="save-btn"
+                        access-key="s"
+                        on:click={move |_| clicks.set(clicks.get() + 1)}
+                    >
+                        "Save"
+                    </Button>
                 }
             }
         })
         .expect("mount");
-    let node = label_id(&runtime, label);
-    (runtime, count, node)
-}
 
-#[test]
-fn a_pointer_press_focuses_and_releases_into_exactly_one_activation() {
-    let (mut runtime, count, node) = counting_button(
-        "Save",
-        ButtonOptions::default().variant(ButtonVariant::Primary),
-    );
-
-    mouse(&mut runtime, PointerEventKind::Down, Some(hit(node)), 0);
-    assert_eq!(count.get(), 0, "the press alone never activates");
+    let presenting = snapshot(&runtime);
+    let button = presenting.find_label("Save").expect("button");
+    assert_eq!(button.tag(), "button");
     assert_eq!(
-        runtime.focused().as_ref().map(|focus| focus.tag),
-        Some("button"),
-        "pressing focuses the button"
+        button.attr("type").and_then(SnapshotAttr::as_text),
+        Some("button")
     );
+    assert_eq!(
+        button.attr("data-testid").and_then(SnapshotAttr::as_text),
+        Some("save-btn")
+    );
+    assert_eq!(button.access_key(), Some('s'));
+    assert!(button.semantics().focusable());
+    assert!(button.semantics().has_action(SnapshotAction::Click));
+    assert!(!button.disabled());
+    assert!(!button.aria_disabled());
+    assert!(button.attr("data-disabled").is_none());
+    assert!(button.attr("data-pending").is_none());
+    assert!(
+        button.style_set().is_empty(),
+        "zenui::ui::Button must carry zero default visual styles"
+    );
+    let node = button.id();
 
-    mouse(&mut runtime, PointerEventKind::Up, Some(hit(node)), 100);
-    assert_eq!(count.get(), 1, "one click is one activation");
+    click_pointer(&mut runtime, node, 0);
+    assert_eq!(clicks.get(), 1, "pointer click activates once");
 
-    // 抬起落在目标之外：捕获只收束按压，不合成 click。
-    mouse(&mut runtime, PointerEventKind::Down, Some(hit(node)), 200);
-    mouse(&mut runtime, PointerEventKind::Up, None, 300);
-    assert_eq!(count.get(), 1, "releasing outside does not activate");
-
-    click_pointer(&mut runtime, node, 400);
-    assert_eq!(count.get(), 2);
-}
-
-#[test]
-fn enter_space_and_key_repeat_never_double_activate() {
-    let (mut runtime, count, node) = counting_button("Save", ButtonOptions::default());
-
-    runtime.keydown_node(node, Key::Enter).expect("enter");
-    assert_eq!(count.get(), 1);
+    runtime.focus_node(node).expect("focus");
+    keydown(&mut runtime, node, Key::Enter);
+    assert_eq!(clicks.get(), 2, "Enter activates on keydown");
 
     repeat_key(&mut runtime, node, Key::Enter);
-    assert_eq!(count.get(), 1, "key repeat is not a new activation");
+    assert_eq!(clicks.get(), 2, "Enter repeat never double-activates");
 
-    runtime.keydown_node(node, Key::Space).expect("space down");
-    assert_eq!(count.get(), 1, "Space activates on keyup, not keydown");
+    keydown(&mut runtime, node, Key::Space);
+    assert_eq!(clicks.get(), 2, "Space must not activate on keydown");
+    assert_eq!(
+        runtime.keyboard_pressed_node(None),
+        Some(node),
+        "Space keydown enters keyboard :active press state"
+    );
     runtime
         .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
         .expect("space up");
-    assert_eq!(
-        count.get(),
-        2,
-        "the consumed key never reaches a native default"
-    );
+    assert_eq!(clicks.get(), 3, "Space activates on keyup");
+    assert_eq!(runtime.keyboard_pressed_node(None), None);
+
+    // Space 按住期间按 Escape 应取消激活。
+    keydown(&mut runtime, node, Key::Space);
+    assert_eq!(runtime.keyboard_pressed_node(None), Some(node));
+    keydown(&mut runtime, node, Key::Escape);
+    assert_eq!(runtime.keyboard_pressed_node(None), None);
+    runtime
+        .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
+        .expect("canceled space up");
+    assert_eq!(clicks.get(), 3, "Escape cancels pending Space activation");
+
+    alt_key(&mut runtime, node, 's');
+    assert_eq!(clicks.get(), 4, "forwarded access-key activates once");
 }
 
 #[test]
-fn access_keys_activate_once_and_resolve_conflicts_by_mount_order() {
-    let save = Rc::new(Cell::new(0u32));
-    let open = Rc::new(Cell::new(0u32));
+fn form_button_types_separate_button_submit_and_reset() {
+    let submits = Rc::new(Cell::new(0u32));
+    let resets = Rc::new(Cell::new(0u32));
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
-            let save = Rc::clone(&save);
-            let open = Rc::clone(&open);
+            let submits = Rc::clone(&submits);
+            let resets = Rc::clone(&resets);
             move || {
+                let submits = Rc::clone(&submits);
+                let resets = Rc::clone(&resets);
+                view! {
+                    <form
+                        on:submit={move |_| submits.set(submits.get() + 1)}
+                        on:reset={move |_| resets.set(resets.get() + 1)}
+                    >
+                        <Button aria:label="Plain">"Plain"</Button>
+                        <Button aria:label="Send" button_type={ButtonType::Submit}>"Send"</Button>
+                        <Button aria:label="Clear" button_type={ButtonType::Reset}>"Clear"</Button>
+                    </form>
+                }
+            }
+        })
+        .expect("mount");
+
+    let plain = label_id(&runtime, "Plain");
+    let send = label_id(&runtime, "Send");
+    let clear = label_id(&runtime, "Clear");
+
+    runtime.activate_node(plain).expect("activate plain");
+    assert_eq!(submits.get(), 0, "default ButtonType::Button never submits");
+    assert_eq!(resets.get(), 0);
+
+    runtime.click_node(send).expect("click submit");
+    assert_eq!(submits.get(), 1);
+
+    runtime.focus_node(send).expect("focus submit");
+    keydown(&mut runtime, send, Key::Space);
+    runtime
+        .dispatch_keyup_node(send, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
+    assert_eq!(submits.get(), 2, "Space keyup submits form");
+
+    runtime.click_node(clear).expect("click reset");
+    assert_eq!(resets.get(), 1);
+}
+
+#[test]
+fn disabled_vs_focusable_when_disabled_and_reactive_switching() {
+    let clicks = Rc::new(Cell::new(0u32));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let clicks = Rc::clone(&clicks);
+            move || {
+                let disabled = signal(true);
+                let focusable = signal(false);
+                let clicks = Rc::clone(&clicks);
                 view! {
                     <view>
                         <Button
-                            label="Save"
-                            on_click={move || save.set(save.get() + 1)}
-                            options={ButtonOptions::default().access_key('s')}
-                        />
-                        <Button
-                            label="Open"
-                            on_click={move || open.set(open.get() + 1)}
-                            options={ButtonOptions::default().access_key('o')}
-                        />
+                            aria:label="Deploy"
+                            access-key="d"
+                            disabled={disabled}
+                            focusable_when_disabled={focusable}
+                            on:click={move |_| clicks.set(clicks.get() + 1)}
+                        >
+                            "Deploy"
+                        </Button>
+                        <button
+                            aria:label="make-focusable"
+                            on:click={move || focusable.set(true)}
+                        >"f"</button>
+                        <button
+                            aria:label="enable"
+                            on:click={move || disabled.set(false)}
+                        >"e"</button>
                     </view>
                 }
             }
         })
         .expect("mount");
-    let save_node = label_id(&runtime, "Save");
-    let open_node = label_id(&runtime, "Open");
 
-    alt_key(&mut runtime, open_node, 's');
-    assert_eq!((save.get(), open.get()), (1, 0), "the declared key wins");
+    let node = label_id(&runtime, "Deploy");
 
-    alt_key(&mut runtime, save_node, 'O');
-    assert_eq!(
-        (save.get(), open.get()),
-        (1, 1),
-        "ASCII access keys match case-insensitively"
-    );
+    // 1. 硬禁用（disabled=true, focusable=false）：原生 disabled，不可聚焦，拒绝激活。
+    {
+        let snap = snapshot(&runtime);
+        let el = snap.find_label("Deploy").expect("btn");
+        assert!(el.disabled());
+        assert!(!el.aria_disabled());
+        assert_eq!(
+            el.attr("data-disabled").and_then(SnapshotAttr::as_bool),
+            Some(true)
+        );
+    }
     assert!(
-        runtime.focused().is_none(),
-        "mnemonic activation does not move focus"
+        runtime.focus_node(node).is_err(),
+        "hard-disabled button rejects focus"
+    );
+    let _ = runtime.click_node(node);
+    alt_key(&mut runtime, node, 'd');
+    assert_eq!(clicks.get(), 0);
+
+    // 2. 软禁用（disabled=true, focusable=true）：切到 aria-disabled，可聚焦但拒绝激活。
+    runtime.click_label("make-focusable").expect("focusable");
+    {
+        let snap = snapshot(&runtime);
+        let el = snap.find_label("Deploy").expect("btn");
+        assert!(!el.disabled());
+        assert!(el.aria_disabled());
+        assert_eq!(
+            el.attr("data-disabled").and_then(SnapshotAttr::as_bool),
+            Some(true)
+        );
+    }
+    runtime
+        .focus_node(node)
+        .expect("focusable_when_disabled stays focusable");
+    assert_eq!(snapshot(&runtime).focus(), Some(node));
+    runtime
+        .click_node(node)
+        .expect("click turn runs but blocked");
+    keydown(&mut runtime, node, Key::Enter);
+    keydown(&mut runtime, node, Key::Space);
+    runtime
+        .dispatch_keyup_node(node, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up blocked");
+    alt_key(&mut runtime, node, 'd');
+    assert_eq!(
+        clicks.get(),
+        0,
+        "aria-disabled blocks every activation path"
     );
 
-    // 冲突：前序注册的第一个元素拥有该键。
-    let first = Rc::new(Cell::new(0u32));
-    let second = Rc::new(Cell::new(0u32));
-    let mut conflicted = Runtime::with_clock(FakeClock::new());
-    conflicted
+    // 3. 恢复启用：click 立即生效。
+    runtime.click_label("enable").expect("enable");
+    {
+        let snap = snapshot(&runtime);
+        let el = snap.find_label("Deploy").expect("btn");
+        assert!(!el.disabled());
+        assert!(!el.aria_disabled());
+        assert_eq!(
+            el.attr("data-disabled").and_then(SnapshotAttr::as_bool),
+            Some(false)
+        );
+    }
+    runtime.click_node(node).expect("enabled click");
+    assert_eq!(clicks.get(), 1);
+}
+
+#[test]
+fn pending_blocks_activation_keeps_focus_and_announces_after_one_second() {
+    let clock = FakeClock::new();
+    let clicks = Rc::new(Cell::new(0u32));
+    let mut runtime = Runtime::with_clock(clock.clone());
+    runtime
         .mount({
-            let first = Rc::clone(&first);
-            let second = Rc::clone(&second);
+            let clicks = Rc::clone(&clicks);
             move || {
+                let cx = mount_cx()?;
+                let announcer = Announcer::with_delay(cx.clock()?, Duration::ZERO);
+                let pending = signal(false);
+                let clicks = Rc::clone(&clicks);
                 view! {
                     <view>
+                        <AnnouncerHost announcer={announcer} />
                         <Button
-                            label="First"
-                            on_click={move || first.set(first.get() + 1)}
-                            options={ButtonOptions::default().access_key('k')}
-                        />
-                        <Button
-                            label="Second"
-                            on_click={move || second.set(second.get() + 1)}
-                            options={ButtonOptions::default().access_key('k')}
-                        />
+                            aria:label="Submit"
+                            pending={pending}
+                            pending_announcement="Saving changes..."
+                            on:click={move |_| clicks.set(clicks.get() + 1)}
+                        >
+                            "Submit"
+                        </Button>
+                        <button
+                            aria:label="start-pending"
+                            on:click={move || pending.set(true)}
+                        >"start"</button>
+                        <button
+                            aria:label="stop-pending"
+                            on:click={move || pending.set(false)}
+                        >"stop"</button>
                     </view>
                 }
             }
         })
         .expect("mount");
-    let first_node = label_id(&conflicted, "First");
-    alt_key(&mut conflicted, first_node, 'k');
-    assert_eq!((first.get(), second.get()), (1, 0));
-}
 
-/// 内部持有加载 signal 的挂载单元；switch 按钮在同一棵树里切换它。
-#[component]
-fn LoadingButton(count: Rc<Cell<u32>>) -> MountResult<MountPlan> {
-    let loading = signal(false);
-    view! {
-        <view>
-            <Button
-                label="Run"
-                on_click={move || count.set(count.get() + 1)}
-                options={ButtonOptions::default()
-                    .loading(loading)
-                    .access_key('r')}
-            />
-            <button
-                aria:label="toggle-loading"
-                on:click={move || loading.set(!loading.get())}
-            >"L"</button>
-        </view>
-    }
-}
+    let node = label_id(&runtime, "Submit");
+    runtime.focus_node(node).expect("focus");
 
-#[test]
-fn loading_reuses_disabled_semantics_and_blocks_a_mid_press_activation() {
-    let count = Rc::new(Cell::new(0u32));
-    let mut runtime = Runtime::with_clock(FakeClock::new());
+    // 进入 pending：不丢焦点、aria-disabled + aria-busy + data-pending，无 data-disabled。
+    runtime.click_label("start-pending").expect("start pending");
     runtime
-        .mount({
-            let count = Rc::clone(&count);
-            move || view! { <LoadingButton count={count} /> }
-        })
-        .expect("mount");
-    let run = label_id(&runtime, "Run");
-    let toggle = label_id(&runtime, "toggle-loading");
+        .focus_node(node)
+        .expect("focus stays allowed while pending");
+    runtime.settle_observations().expect("observe pending true");
+    {
+        let snap = snapshot(&runtime);
+        let el = snap.find_label("Submit").expect("btn");
+        assert!(!el.disabled(), "pending must not set native disabled");
+        assert!(el.aria_disabled(), "pending sets aria-disabled");
+        assert_eq!(el.semantics().state(SnapshotState::Busy), Some(true));
+        assert_eq!(
+            el.attr("data-pending").and_then(SnapshotAttr::as_bool),
+            Some(true)
+        );
+        assert!(el.attr("data-disabled").is_none());
+    }
+    assert_eq!(
+        snapshot(&runtime).focus(),
+        Some(node),
+        "focus stays on pending button"
+    );
+    runtime.click_node(node).expect("blocked click");
+    keydown(&mut runtime, node, Key::Enter);
+    assert_eq!(clicks.get(), 0, "pending blocks re-activation");
 
-    // 按下之后、抬起之前进入加载：禁用门必须在同一序列里挡住 click。
-    mouse(&mut runtime, PointerEventKind::Down, Some(hit(run)), 0);
-    runtime.click_node(toggle).expect("toggle loading");
-    let presenting = snapshot(&runtime);
+    // 999ms 时尚未播报。
+    clock.advance(PENDING_ANNOUNCEMENT_DELAY - Duration::from_millis(1));
+    runtime.dispatch_tick().expect("tick 999ms");
     assert!(
-        presenting.find_label("Run").expect("button").disabled(),
-        "loading publishes disabled semantics"
+        !live_region_texts(&runtime)
+            .iter()
+            .any(|t| t == "Saving changes...")
     );
 
-    mouse(&mut runtime, PointerEventKind::Up, Some(hit(run)), 100);
-    assert_eq!(
-        count.get(),
-        0,
-        "a mid-press loading transition suppresses activation"
+    // 满 1000ms 时触发播报（再一次 tick 冲刷 AnnouncerHost 零延迟队列）。
+    clock.advance(Duration::from_millis(1));
+    runtime.dispatch_tick().expect("tick 1000ms");
+    runtime.dispatch_tick().expect("flush announcer");
+    assert!(
+        live_region_texts(&runtime)
+            .iter()
+            .any(|t| t == "Saving changes..."),
+        "pending >= 1s must announce politely via AnnouncerHost"
     );
 
-    let _ = runtime.click_node(run);
-    runtime.keydown_node(run, Key::Enter).expect("enter");
-    alt_key(&mut runtime, run, 'r');
-    assert_eq!(
-        count.get(),
-        0,
-        "disabled rejects pointer, keyboard and mnemonic paths"
-    );
-
-    runtime.click_node(toggle).expect("stop loading");
-    click_pointer(&mut runtime, run, 200);
-    assert_eq!(
-        count.get(),
-        1,
-        "re-enabling restores the same single activation path"
-    );
-}
-
-#[test]
-fn variants_select_tokenized_backgrounds_and_sizes_keep_their_own_classes() {
-    let expected = [
-        (ButtonVariant::Primary, ColorToken::Primary),
-        (ButtonVariant::Secondary, ColorToken::Muted),
-        (ButtonVariant::Ghost, ColorToken::Surface),
-        (ButtonVariant::Destructive, ColorToken::Destructive),
-    ];
-    for (variant, token) in expected {
-        for size in [ButtonSize::Small, ButtonSize::Medium, ButtonSize::Large] {
-            let (runtime, _count, _node) = counting_button(
-                "Variant",
-                ButtonOptions::default().variant(variant).size(size),
-            );
-            let presenting = snapshot(&runtime);
-            let element = presenting.find_label("Variant").expect("button");
-            let resolved = crate::cascade_probe::resolve(element);
-            assert_eq!(
-                resolved.paint.background_color.0,
-                crate::cascade_probe::token_rgba(token),
-                "{variant:?}/{size:?} selects a theme token"
-            );
-        }
-    }
-}
-
-#[test]
-fn icon_placement_is_logical_and_directional_glyphs_mirror_in_rtl() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
+    // 恢复启用后可再次激活。
+    runtime.click_label("stop-pending").expect("stop pending");
     runtime
-        .mount(|| {
+        .settle_observations()
+        .expect("observe pending false");
+    runtime.click_node(node).expect("enabled again");
+    assert_eq!(clicks.get(), 1);
+}
+
+#[test]
+fn empty_pending_announcement_and_unmount_never_announce() {
+    let clock = FakeClock::new();
+    let mut runtime = Runtime::with_clock(clock.clone());
+    runtime
+        .mount(move || {
+            let cx = mount_cx()?;
+            let announcer = Announcer::with_delay(cx.clock()?, Duration::ZERO);
+            let mounted = signal(true);
             view! {
                 <view>
-                    <Button
-                        label="Next"
-                        on_click={|| {}}
-                        options={ButtonOptions::default()
-                            .icon("chevron-right")
-                            .variant(ButtonVariant::Ghost)}
-                    />
-                    <Button
-                        label="Back"
-                        on_click={|| {}}
-                        options={ButtonOptions::default()
-                            .icon("chevron-right")
-                            .icon_position(zenui::ui::IconPosition::Trailing)
-                            .variant(ButtonVariant::Ghost)}
-                    />
-                    <Button
-                        label="Plain"
-                        on_click={|| {}}
-                        options={ButtonOptions::default().icon("check")}
-                    />
+                    <AnnouncerHost announcer={announcer} />
+                    <Button aria:label="Silent" pending={true} pending_announcement="">
+                        "Silent"
+                    </Button>
+                    <Show when={mounted}>
+                        <Button aria:label="Transient" pending={true} pending_announcement="Gone">
+                            "Transient"
+                        </Button>
+                    </Show>
+                    <button
+                        aria:label="unmount-transient"
+                        on:click={move || mounted.set(false)}
+                    >"unmount"</button>
                 </view>
             }
         })
         .expect("mount");
-    let presenting = snapshot(&runtime);
 
-    let leading = presenting.find_label("Next").expect("leading button");
+    clock.advance(Duration::from_millis(400));
+    runtime.dispatch_tick().expect("tick 400ms");
+    runtime
+        .click_label("unmount-transient")
+        .expect("unmount transient");
+    clock.advance(Duration::from_secs(2));
+    runtime.dispatch_tick().expect("tick 2.4s");
+    runtime.dispatch_tick().expect("flush");
+    let texts = live_region_texts(&runtime);
     assert!(
-        matches!(leading.children().next(), Some(SnapshotNode::Element(icon)) if mirrors_rtl(icon)),
-        "a leading directional icon is first and mirrors in RTL"
-    );
-    assert!(
-        matches!(leading.children().last(), Some(SnapshotNode::Text(text)) if text.text() == "Next"),
-        "the label follows the leading icon"
-    );
-
-    let trailing = presenting.find_label("Back").expect("trailing button");
-    assert!(
-        matches!(trailing.children().next(), Some(SnapshotNode::Text(text)) if text.text() == "Back"),
-        "a trailing icon leaves the label first"
-    );
-    assert!(
-        matches!(trailing.children().last(), Some(SnapshotNode::Element(icon)) if icon.tag() == "icon"),
-        "the trailing icon is the last child"
-    );
-
-    let plain = presenting.find_label("Plain").expect("plain button");
-    let icon = plain
-        .children()
-        .find_map(|child| match child {
-            SnapshotNode::Element(element) if element.tag() == "icon" => Some(element),
-            _ => None,
-        })
-        .expect("decorative icon");
-    assert!(
-        !mirrors_rtl(icon),
-        "only directional glyphs opt into RTL mirroring"
+        texts.iter().all(|t| t.is_empty()),
+        "empty pending_announcement and unmounted pending buttons must not announce: {texts:?}"
     );
 }
 
 #[test]
-fn an_empty_label_is_rejected_before_an_unnamed_control_is_published() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    let error = runtime
-        .mount(|| {
-            view! {
-                <IconButton
-                    label=""
-                    icon="x"
-                    on_click={|| {}}
-                    options={IconButtonOptions::default()}
-                />
-            }
-        })
-        .expect_err("an icon button without a name is a mount error");
-    assert!(
-        matches!(error, MountError::Component("IconButton")),
-        "{error:?}"
-    );
-
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    let error = runtime
-        .mount(|| {
-            view! {
-                <Button
-                    label="   "
-                    on_click={|| {}}
-                    options={ButtonOptions::default()}
-                />
-            }
-        })
-        .expect_err("whitespace is not an accessible name");
-    assert!(
-        matches!(error, MountError::Component("Button")),
-        "{error:?}"
-    );
-
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    let error = runtime
-        .mount(|| {
-            view! {
-                <Button
-                    label="Save"
-                    on_click={|| {}}
-                    options={ButtonOptions::default().icon("")}
-                />
-            }
-        })
-        .expect_err("an empty icon name is not a scene key");
-    assert!(
-        matches!(error, MountError::Component("Button")),
-        "{error:?}"
-    );
-
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    let error = runtime
-        .mount(|| {
-            view! {
-                <Button
-                    label="Save"
-                    on_click={|| {}}
-                    options={ButtonOptions::default().access_key(' ')}
-                />
-            }
-        })
-        .expect_err("whitespace is not an activatable mnemonic");
-    assert!(
-        matches!(error, MountError::Component("Button")),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn icon_button_keeps_a_required_name_and_a_decorative_icon() {
-    let count = Rc::new(Cell::new(0u32));
+fn polymorphic_render_adds_button_role_for_view_and_preserves_link_role_without_type() {
+    let view_clicks = Rc::new(Cell::new(0u32));
+    let link_clicks = Rc::new(Cell::new(0u32));
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
-            let count = Rc::clone(&count);
+            let view_clicks = Rc::clone(&view_clicks);
+            let link_clicks = Rc::clone(&link_clicks);
             move || {
+                let view_clicks = Rc::clone(&view_clicks);
+                let link_clicks = Rc::clone(&link_clicks);
                 view! {
-                    <IconButton
-                        label="Close"
-                        icon="x"
-                        on_click={move || count.set(count.get() + 1)}
-                        options={IconButtonOptions::default()}
-                    />
+                    <view>
+                        <Button
+                            aria:label="Custom"
+                            button_type={ButtonType::Submit}
+                            render={|part| view! { <view part={part} /> }}
+                            on:click={move |_| view_clicks.set(view_clicks.get() + 1)}
+                        >
+                            "Custom"
+                        </Button>
+                        <Button
+                            aria:label="DisabledCustom"
+                            disabled={true}
+                            render={|part| view! { <view part={part} /> }}
+                        >
+                            "DisabledCustom"
+                        </Button>
+                        <Button
+                            aria:label="Docs"
+                            render={|part| view! { <text role="link" part={part} /> }}
+                            on:click={move |_| link_clicks.set(link_clicks.get() + 1)}
+                        >
+                            "Docs"
+                        </Button>
+                    </view>
                 }
             }
         })
         .expect("mount");
-    let node = label_id(&runtime, "Close");
-    let presenting = snapshot(&runtime);
-    let button = presenting.find_label("Close").expect("button");
-    assert_eq!(button.tag(), "button");
-    assert_eq!(
-        button.label(),
-        Some("Close"),
-        "the icon-only button keeps its name"
-    );
-    assert!(button.semantics().has_action(SnapshotAction::Click));
-    assert!(!button.semantics().has_action(SnapshotAction::Change));
 
-    let icon = button
-        .children()
-        .find_map(|child| match child {
-            SnapshotNode::Element(element) if element.tag() == "icon" => Some(element),
-            _ => None,
-        })
-        .expect("icon leaf");
-    assert_eq!(
-        icon.attr("name").and_then(|value| value.as_text()),
-        Some("x")
+    let snap = snapshot(&runtime);
+    let custom = snap.find_label("Custom").expect("custom view button");
+    assert_eq!(custom.tag(), "view");
+    assert_eq!(custom.semantics().role(), Some(Role::Button));
+    assert!(
+        custom.attr("type").is_none(),
+        "non-button must not receive HTML type"
     );
-    assert_eq!(icon.label(), None, "the icon is decorative");
-    assert!(!icon.semantics().has_action(SnapshotAction::Click));
+    assert!(custom.semantics().focusable());
 
-    click_pointer(&mut runtime, node, 0);
-    assert_eq!(count.get(), 1);
+    let disabled_custom = snap.find_label("DisabledCustom").expect("disabled custom");
+    assert!(disabled_custom.aria_disabled());
+    assert_eq!(
+        disabled_custom
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+
+    let docs = snap.find_label("Docs").expect("polymorphic link");
+    assert_eq!(docs.tag(), "text");
+    assert_eq!(docs.semantics().role(), Some(Role::Link));
+    assert!(docs.attr("type").is_none());
+    assert!(docs.semantics().focusable());
+
+    let custom_id = custom.id();
+    let docs_id = docs.id();
+
+    // Tab 序应跳过 DisabledCustom（tab-index=-1），直接从 Custom 跳到 Docs。
+    runtime.focus_next().expect("tab 1");
+    assert_eq!(snapshot(&runtime).focus(), Some(custom_id));
+    runtime.focus_next().expect("tab 2");
+    assert_eq!(
+        snapshot(&runtime).focus(),
+        Some(docs_id),
+        "disabled polymorphic button leaves Tab order"
+    );
+
+    // Custom `<view role="button">` 响应 Enter 与 Space keyup。
+    runtime.focus_node(custom_id).expect("focus custom");
+    keydown(&mut runtime, custom_id, Key::Enter);
+    keydown(&mut runtime, custom_id, Key::Space);
+    runtime
+        .dispatch_keyup_node(custom_id, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up");
+    assert_eq!(view_clicks.get(), 2);
+
+    // Polymorphic `<text role="link">` 响应 Enter，不响应 Space。
+    runtime.focus_node(docs_id).expect("focus docs");
+    keydown(&mut runtime, docs_id, Key::Enter);
+    keydown(&mut runtime, docs_id, Key::Space);
+    runtime
+        .dispatch_keyup_node(docs_id, Key::Space, Code::Space, Modifiers::default())
+        .expect("space up link");
+    assert_eq!(
+        link_clicks.get(),
+        1,
+        "role=link activates on Enter only, not Space"
+    );
 }

@@ -235,11 +235,14 @@ impl SnapshotSemantics {
                 "",
             );
         }
-        if disabled || self.state(SnapshotState::AriaDisabled) == Some(true) {
+        if disabled {
             visit("aria-disabled", "true");
             visit("data-disabled", "");
-        } else if self.state(SnapshotState::AriaDisabled) == Some(false) {
-            visit("aria-disabled", "false");
+        } else if let Some(aria_disabled) = self.state(SnapshotState::AriaDisabled) {
+            visit(
+                "aria-disabled",
+                if aria_disabled { "true" } else { "false" },
+            );
         }
         if let Some(expanded) = self.state(SnapshotState::Expanded) {
             visit(if expanded { "data-open" } else { "data-closed" }, "");

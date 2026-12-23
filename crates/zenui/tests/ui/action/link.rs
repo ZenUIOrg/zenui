@@ -6,7 +6,7 @@ use std::rc::Rc;
 use zenui::prelude::*;
 use zenui::style::token::ColorToken;
 use zenui::style::vocabulary::Role;
-use zenui::ui::{Button, ButtonOptions, Link, LinkOptions};
+use zenui::ui::{Button, Link, LinkOptions};
 
 use super::support::{alt_key, click_pointer, label_id, repeat_key, snapshot};
 
@@ -128,11 +128,7 @@ fn a_link_never_traps_focus() {
             view! {
                 <view>
                     <Link label="Docs" on_click={|| {}} options={LinkOptions::default()} />
-                    <Button
-                        label="Next"
-                        on_click={|| {}}
-                        options={ButtonOptions::default()}
-                    />
+                    <Button aria:label="Next" on:click={|| {}}>"Next"</Button>
                 </view>
             }
         })

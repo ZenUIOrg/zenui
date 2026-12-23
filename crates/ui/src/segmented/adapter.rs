@@ -30,7 +30,7 @@ use zenui_view::{
 use super::styles::{root_styles, segment_styles};
 use super::{SegmentEntry, SegmentedChange, SegmentedOptions, SegmentedSelection};
 use crate::action::{
-    ActionKeyHook, BaseOptions, IconPosition, button_children, mount_action_element,
+    ActionIconPosition, ActionKeyHook, BaseOptions, action_children, mount_action_element,
 };
 use crate::props::BoolSource;
 
@@ -409,8 +409,11 @@ pub(crate) fn mount_segmented(
             on_change(change_handler(Rc::clone(&adapter), index)),
         ];
         let base = BaseOptions::static_state(segment.disabled, segment.access_key);
-        let children_nodes =
-            button_children(segment.label.clone(), segment.icon, IconPosition::Leading);
+        let children_nodes = action_children(
+            segment.label.clone(),
+            segment.icon,
+            ActionIconPosition::Leading,
+        );
         let node = mount_action_element(
             refs[index],
             &base,
