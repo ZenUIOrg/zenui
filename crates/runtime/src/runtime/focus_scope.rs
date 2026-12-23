@@ -123,10 +123,18 @@ impl State {
         let Some(key) = self.tree_for_element(element) else {
             return false;
         };
-        let Some((root, _)) = self.topmost_pointer_modal_root(key) else {
+        let roots = self.modal_roots(key);
+        let Some(ptr_idx) = roots
+            .iter()
+            .rposition(|(_, _, mode)| matches!(mode, ModalMode::Full | ModalMode::Pointer))
+        else {
             return false;
         };
-        !self.element_is_in_subtree(element, root)
+        // 与 `element_is_inert` 对称：位于 topmost `Full`/`Pointer` 模态或其之上的更高层模态浮层
+        // （例如弹在 `Full`/`Pointer` 之上的 `TrapFocus` portal）内部时保持可交互。
+        !roots[ptr_idx..]
+            .iter()
+            .any(|(root, _, _)| self.element_is_in_subtree(element, *root))
     }
 
     /// `element` 是否等于 `root` 或在它的子树里；两者必须都已挂载。

@@ -553,8 +553,14 @@ impl Host {
                 };
                 match dispatched {
                     Ok(report) => {
-                        if is_set_focus {
-                            Self::sync_runtime_focus_visible(&self.runtime, window);
+                        if is_set_focus && let Ok(rt_fv) = self.runtime.focus_visible_in(window.ctx)
+                        {
+                            window.last_runtime_focus_visible = rt_fv;
+                            if window.keyboard_modality != rt_fv {
+                                window.keyboard_modality = rt_fv;
+                                window.paint_requested = true;
+                                super::super::bump_env_generation(window);
+                            }
                         }
                         // 无障碍动作也是用户输入：处理器结算的焦点或 caret 与服务端点击
                         // 同样需要显露。

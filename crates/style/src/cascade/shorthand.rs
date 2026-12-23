@@ -261,6 +261,48 @@ pub(crate) fn canonical_physical_prop(
     }
 }
 
+/// 判定两个标准 CSS 属性在任意书写方向（LTR/RTL）下展开为规范物理长手后是否存在交集。
+///
+/// 由 `shorthand_targets` 与 `canonical_physical_prop` 单源驱动，保证对称且覆盖 `all`、
+/// 全部简写/逻辑属性与别名，避免调用方平行维护影子属性分组表。
+pub(crate) fn standard_properties_may_overlap(a: StandardProperty, b: StandardProperty) -> bool {
+    if a == b {
+        return true;
+    }
+    if a == StandardProperty::All {
+        return b != StandardProperty::Direction;
+    }
+    if b == StandardProperty::All {
+        return a != StandardProperty::Direction;
+    }
+    if !a.is_shorthand() && !b.is_shorthand() && !a.is_logical() && !b.is_logical() {
+        return canonical_physical_prop(a, CascadeDirection::Ltr)
+            == canonical_physical_prop(b, CascadeDirection::Ltr);
+    }
+    let physical_targets = |prop: StandardProperty| -> Vec<StandardProperty> {
+        if prop.is_shorthand() {
+            let mut list = shorthand_targets(prop, CascadeDirection::Ltr);
+            for target in shorthand_targets(prop, CascadeDirection::Rtl) {
+                if !list.contains(&target) {
+                    list.push(target);
+                }
+            }
+            list
+        } else {
+            let ltr = canonical_physical_prop(prop, CascadeDirection::Ltr);
+            let rtl = canonical_physical_prop(prop, CascadeDirection::Rtl);
+            if ltr == rtl {
+                vec![ltr]
+            } else {
+                vec![ltr, rtl]
+            }
+        }
+    };
+    let targets_a = physical_targets(a);
+    let targets_b = physical_targets(b);
+    targets_a.iter().any(|target| targets_b.contains(target))
+}
+
 /// 将任意标准声明按 `dir` 与能力矩阵展开并映射为物理长手列表（供级联决胜使用）。
 pub(crate) fn expand_to_physical(
     prop: StandardProperty,

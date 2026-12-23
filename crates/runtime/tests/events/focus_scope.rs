@@ -1171,16 +1171,26 @@ fn full_modal_keeps_background_inert_under_upper_pointer_or_trap_focus_modal() {
     let mut app = Runtime::with_clock(FakeClock::new());
     let bg_clicks = Rc::new(Cell::new(0usize));
     let upper_clicks = Rc::new(Cell::new(0usize));
+    let trap_pointer_downs = Rc::new(Cell::new(0usize));
     let bg_c = Rc::clone(&bg_clicks);
+    let bg_pointer_downs = Rc::new(Cell::new(0usize));
+    let bg_p = Rc::clone(&bg_pointer_downs);
     let up_c = Rc::clone(&upper_clicks);
+    let trap_p = Rc::clone(&trap_pointer_downs);
 
     app.mount(move || {
         let upper_kind = signal(1u8); // 1 = pointer, 2 = Trap-Focus
         let bg_c = Rc::clone(&bg_c);
+        let bg_p = Rc::clone(&bg_p);
         let up_c = Rc::clone(&up_c);
+        let trap_p = Rc::clone(&trap_p);
         view! {
             <view>
-                <button aria:label="bg-btn" on:click={move || bg_c.set(bg_c.get() + 1)}>"BG"</button>
+                <button
+                    aria:label="bg-btn"
+                    on:pointerdown={move |_: &mut PointerEvent| bg_p.set(bg_p.get() + 1)}
+                    on:click={move || bg_c.set(bg_c.get() + 1)}
+                >"BG"</button>
                 <view role="dialog" modal="full" aria:label="full-dlg">
                     <button aria:label="dlg-btn" on:click={move || upper_kind.set(2)}>"SwitchUpper"</button>
                 </view>
@@ -1197,7 +1207,14 @@ fn full_modal_keeps_background_inert_under_upper_pointer_or_trap_focus_modal() {
                 </Show>
                 <Show when={move || upper_kind.get() == 2}>
                     <view role="dialog" modal="Trap-Focus" aria:label="trap-upper">
-                        <button aria:label="trap-btn" on:click={|| {}}>"InTrap"</button>
+                        <button
+                            aria:label="trap-btn"
+                            on:pointerdown={
+                                let trap_p = Rc::clone(&trap_p);
+                                move |_: &mut PointerEvent| trap_p.set(trap_p.get() + 1)
+                            }
+                            on:click={|| {}}
+                        >"InTrap"</button>
                     </view>
                 </Show>
             </view>
@@ -1260,6 +1277,33 @@ fn full_modal_keeps_background_inert_under_upper_pointer_or_trap_focus_modal() {
         app.click_node(bg_btn),
         Err(DispatchError::Inert(_))
     ));
+    // Higher sibling `Trap-Focus` portal above `Full` modal MUST remain pointer-interactive!
+    let trap_btn = label_id(&app, "trap-btn");
+    let ptr_hit = |target: NodeId| {
+        PointerInput::new(
+            PointerEventKind::Down,
+            1,
+            PointerType::Mouse,
+            Point::new(10.0, 10.0),
+        )
+        .with_button(Some(MouseButton::Primary))
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![HitLevel::new(
+            target,
+            Rect::new(0.0, 0.0, 40.0, 24.0),
+        )])))
+    };
+    app.dispatch_pointer(ptr_hit(trap_btn))
+        .expect("pointer down on higher Trap-Focus portal must succeed");
+    assert_eq!(
+        trap_pointer_downs.get(),
+        1,
+        "pointer input on Trap-Focus portal above Full modal must not be dropped as pointer-inert"
+    );
+    app.dispatch_pointer(ptr_hit(bg_btn))
+        .expect("pointer down on inert background is silently dropped");
+    assert_eq!(bg_pointer_downs.get(), 0);
+    assert_eq!(bg_clicks.get(), 0);
 }
 
 #[test]

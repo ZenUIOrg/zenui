@@ -659,6 +659,15 @@ define_standard_properties! {
 }
 
 impl StandardProperty {
+    /// 判定两个标准属性在任意书写方向（LTR/RTL）展开为规范物理长手后是否可能重叠。
+    ///
+    /// 该判定严格对称，直接复用级联引擎的简写与逻辑映射单源表（含 `all`、`white-space`/`text-wrap`、
+    /// `font`/`line-height` 与遗留前缀别名），供内联声明重排与静态折叠保序使用。
+    #[must_use]
+    pub fn may_overlap(self, other: Self) -> bool {
+        super::shorthand::standard_properties_may_overlap(self, other)
+    }
+
     /// 判断该属性是否属于在标准 `FULL_CASCADE` 浏览器语义下整条拒绝的遗留供应商前缀属性。
     ///
     /// 这三个遗留供应商前缀属性保留在枚举中以便 `CapabilityMatrix::CURRENT` 返回定向 `Unsupported`
@@ -762,6 +771,19 @@ impl PropertyId {
         match self {
             Self::Standard(p) => p.is_logical(),
             Self::Custom(_) => false,
+        }
+    }
+
+    /// 判定两个属性在任意书写方向（LTR/RTL）下参与级联决胜时是否可能作用于同一目标槽位。
+    ///
+    /// 自定义属性（`--*`）仅与完全同名的自定义属性竞争，永不与标准属性（含 `all`）冲突；
+    /// 标准属性委托 [`StandardProperty::may_overlap`] 做对称判定。
+    #[must_use]
+    pub fn may_overlap(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Standard(a), Self::Standard(b)) => a.may_overlap(b),
+            (Self::Custom(a), Self::Custom(b)) => a == b,
+            (Self::Standard(_), Self::Custom(_)) | (Self::Custom(_), Self::Standard(_)) => false,
         }
     }
 }

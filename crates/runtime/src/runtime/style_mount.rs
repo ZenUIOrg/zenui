@@ -90,57 +90,35 @@ pub(crate) fn parse_css_inline_value(
         .map_err(sheet_parse_error_to_style_error)
 }
 
-/// 保守判定某条前置动态 `style:<dynamic_prop>` 在运行时求值时是否可能与静态声明 `decl_prop`
-/// 触及同一个最终物理长手；不重叠的静态声明可安全折叠进 `StyleSet` 的静态 `compose.inline` 槽，
-/// 重叠声明保留在动态内联序列中维持严格 CSS 源序。
-fn dynamic_property_may_overlap(dynamic_prop: &str, decl_prop: PropertyId) -> bool {
-    let decl_name = decl_prop.css_name();
-    if dynamic_prop == decl_name {
-        return true;
-    }
-    if dynamic_prop.starts_with("--") || decl_prop.is_custom() {
-        return false;
-    }
-    if decl_prop.is_logical() {
-        return true;
-    }
-    let Some(dyn_id) = PropertyId::lookup_existing(dynamic_prop) else {
-        return true;
-    };
-    if !dyn_id.is_shorthand() && !dyn_id.is_logical() {
-        return false;
-    }
-    match dynamic_prop {
-        "all" => true,
-        "background" => decl_name.starts_with("background-"),
-        "border" => decl_name.starts_with("border-"),
-        "border-color" => decl_name.starts_with("border-") && decl_name.ends_with("-color"),
-        "border-width" => decl_name.starts_with("border-") && decl_name.ends_with("-width"),
-        "border-style" => decl_name.starts_with("border-") && decl_name.ends_with("-style"),
-        "border-radius" => decl_name.starts_with("border-") && decl_name.ends_with("-radius"),
-        "padding"
-        | "padding-inline"
-        | "padding-block"
-        | "padding-inline-start"
-        | "padding-inline-end"
-        | "padding-block-start"
-        | "padding-block-end" => decl_name.starts_with("padding-"),
-        "margin"
-        | "margin-inline"
-        | "margin-block"
-        | "margin-inline-start"
-        | "margin-inline-end"
-        | "margin-block-start"
-        | "margin-block-end" => decl_name.starts_with("margin-"),
-        "inset" | "inset-inline" | "inset-block" | "inset-inline-start" | "inset-inline-end"
-        | "inset-block-start" | "inset-block-end" => {
-            matches!(decl_name, "top" | "right" | "bottom" | "left")
-                || decl_name.starts_with("inset-")
+/// 已延后到动态内联序列（`seeds`）中的前置声明属性屏障。
+///
+/// 后续静态声明只有在与全部已延后屏障（包括动态声明与此前因重叠而延后的静态声明）
+/// 均不重叠时，才能安全提前折叠进 `StyleSet` 的静态 `compose.inline` 槽；
+/// 否则必须保留在 `seeds` 中并登记为新屏障，防止传递性重排破坏 CSS 源序。
+#[derive(Clone, Copy)]
+enum DeferredProp {
+    Known(PropertyId),
+    UninternedCustom(&'static str),
+    UnknownStandard,
+}
+
+impl DeferredProp {
+    fn from_css_name(name: &'static str) -> Self {
+        if let Some(id) = PropertyId::lookup_existing(name) {
+            Self::Known(id)
+        } else if PropertyId::is_valid_custom_name(name) {
+            Self::UninternedCustom(name)
+        } else {
+            Self::UnknownStandard
         }
-        "inline-size" | "block-size" => matches!(decl_name, "width" | "height"),
-        "min-inline-size" | "min-block-size" => matches!(decl_name, "min-width" | "min-height"),
-        "max-inline-size" | "max-block-size" => matches!(decl_name, "max-width" | "max-height"),
-        _ => true,
+    }
+
+    fn may_overlap(self, prop: PropertyId) -> bool {
+        match self {
+            Self::Known(id) => id.may_overlap(prop),
+            Self::UninternedCustom(name) => prop.is_custom() && prop.css_name() == name,
+            Self::UnknownStandard => true,
+        }
     }
 }
 
@@ -157,46 +135,49 @@ pub(crate) fn split_and_fold_inline_styles(
     let element_static_inline = compose.take_inline();
     let mut leading_static: Vec<InlineDecl> = Vec::with_capacity(element_static_inline.len());
     let mut seeds: Vec<MountedCssStyleSeed> = Vec::new();
-    let mut dynamic_props: Vec<&'static str> = Vec::new();
+    let mut deferred_props: Vec<DeferredProp> = Vec::new();
 
     let push_static_decls = |decls: Vec<InlineDecl>,
-                             dynamic_props: &[&'static str],
+                             deferred_props: &mut Vec<DeferredProp>,
                              leading_static: &mut Vec<InlineDecl>,
                              seeds: &mut Vec<MountedCssStyleSeed>| {
         for decl in decls {
             let prop = decl.decl().property;
-            let overlaps = dynamic_props
+            let overlaps = deferred_props
                 .iter()
-                .any(|dyn_prop| dynamic_property_may_overlap(dyn_prop, prop));
+                .any(|barrier| barrier.may_overlap(prop));
             if !overlaps {
                 leading_static.push(decl);
-            } else if let Some(MountedCssStyleSeed::Static(last)) = seeds.last_mut() {
-                last.push(decl);
             } else {
-                seeds.push(MountedCssStyleSeed::Static(vec![decl]));
+                deferred_props.push(DeferredProp::Known(prop));
+                if let Some(MountedCssStyleSeed::Static(last)) = seeds.last_mut() {
+                    last.push(decl);
+                } else {
+                    seeds.push(MountedCssStyleSeed::Static(vec![decl]));
+                }
             }
         }
     };
 
     let process_css_style = |item: CssInlineStyle,
-                             dynamic_props: &mut Vec<&'static str>,
+                             deferred_props: &mut Vec<DeferredProp>,
                              leading_static: &mut Vec<InlineDecl>,
                              seeds: &mut Vec<MountedCssStyleSeed>|
      -> Result<(), StyleMountError> {
         match &item.value {
             CssStyleValue::Text(Read::Static(text)) => {
                 let decls = parse_css_inline_value(item.property, text)?;
-                push_static_decls(decls, dynamic_props, leading_static, seeds);
+                push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Text(Read::Once(once)) => {
                 let text = once.clone().into_inner();
                 let decls = parse_css_inline_value(item.property, &text)?;
-                push_static_decls(decls, dynamic_props, leading_static, seeds);
+                push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Text(Read::Dynamic(_)) => {
                 // 动态源不在挂载期提前 `read_once`：由紧随其后的值阶段绑定刷新求值一次，
                 // 避免双次求值及在回滚的拟议 `For`/`Show` 分支里泄漏 memo 计算。
-                dynamic_props.push(item.property);
+                deferred_props.push(DeferredProp::from_css_name(item.property));
                 seeds.push(MountedCssStyleSeed::Dynamic {
                     item,
                     kind: CssStyleKind::Text,
@@ -204,15 +185,15 @@ pub(crate) fn split_and_fold_inline_styles(
             }
             CssStyleValue::Length(Read::Static(v)) => {
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, dynamic_props, leading_static, seeds);
+                push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Length(Read::Once(once)) => {
                 let v = once.clone().into_inner();
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, dynamic_props, leading_static, seeds);
+                push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Length(Read::Dynamic(_)) => {
-                dynamic_props.push(item.property);
+                deferred_props.push(DeferredProp::from_css_name(item.property));
                 seeds.push(MountedCssStyleSeed::Dynamic {
                     item,
                     kind: CssStyleKind::Length,
@@ -220,15 +201,15 @@ pub(crate) fn split_and_fold_inline_styles(
             }
             CssStyleValue::Color(Read::Static(v)) => {
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, dynamic_props, leading_static, seeds);
+                push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Color(Read::Once(once)) => {
                 let v = once.clone().into_inner();
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, dynamic_props, leading_static, seeds);
+                push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Color(Read::Dynamic(_)) => {
-                dynamic_props.push(item.property);
+                deferred_props.push(DeferredProp::from_css_name(item.property));
                 seeds.push(MountedCssStyleSeed::Dynamic {
                     item,
                     kind: CssStyleKind::Color,
@@ -236,15 +217,15 @@ pub(crate) fn split_and_fold_inline_styles(
             }
             CssStyleValue::Opacity(Read::Static(v)) => {
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, dynamic_props, leading_static, seeds);
+                push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Opacity(Read::Once(once)) => {
                 let v = once.clone().into_inner();
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, dynamic_props, leading_static, seeds);
+                push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Opacity(Read::Dynamic(_)) => {
-                dynamic_props.push(item.property);
+                deferred_props.push(DeferredProp::from_css_name(item.property));
                 seeds.push(MountedCssStyleSeed::Dynamic {
                     item,
                     kind: CssStyleKind::Opacity,
@@ -257,16 +238,21 @@ pub(crate) fn split_and_fold_inline_styles(
     for part_item in part_inlines {
         match part_item {
             PartInline::Decl(decl) => {
-                push_static_decls(vec![decl], &dynamic_props, &mut leading_static, &mut seeds);
+                push_static_decls(
+                    vec![decl],
+                    &mut deferred_props,
+                    &mut leading_static,
+                    &mut seeds,
+                );
             }
             PartInline::Css(item) => {
-                process_css_style(item, &mut dynamic_props, &mut leading_static, &mut seeds)?;
+                process_css_style(item, &mut deferred_props, &mut leading_static, &mut seeds)?;
             }
         }
     }
     push_static_decls(
         element_static_inline,
-        &dynamic_props,
+        &mut deferred_props,
         &mut leading_static,
         &mut seeds,
     );
@@ -278,7 +264,7 @@ pub(crate) fn split_and_fold_inline_styles(
         deduped_css.push(item);
     }
     for item in deduped_css {
-        process_css_style(item, &mut dynamic_props, &mut leading_static, &mut seeds)?;
+        process_css_style(item, &mut deferred_props, &mut leading_static, &mut seeds)?;
     }
 
     for decl in leading_static {
@@ -1715,5 +1701,170 @@ mod tests {
         assert_eq!(st2.text.color, ColorRgba::new(4, 5, 6, 255));
         let row_st2 = resolve_el(snap2.find_label("row").expect("row"));
         assert!((pad_px(row_st2.layout.padding.top) - 24.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn inline_folding_preserves_shorthand_transitive_and_mixed_case_source_order() {
+        use crate::prelude::*;
+        use zenui_style::cascade::{
+            ColorRgba, Environment, Facts, Inherited, LengthPercentage, NodeFacts, Resolve,
+            StandardProperty,
+        };
+        use zenui_view::PartContext;
+
+        // 单源 `StandardProperty::may_overlap` 的对称性、别名与 `all` 语义检查。
+        assert!(StandardProperty::PaddingTop.may_overlap(StandardProperty::Padding));
+        assert!(StandardProperty::Padding.may_overlap(StandardProperty::PaddingTop));
+        assert!(StandardProperty::PaddingInline.may_overlap(StandardProperty::Padding));
+        assert!(StandardProperty::WhiteSpace.may_overlap(StandardProperty::TextWrap));
+        assert!(StandardProperty::WebkitUserSelect.may_overlap(StandardProperty::UserSelect));
+        assert!(StandardProperty::All.may_overlap(StandardProperty::Color));
+        assert!(!StandardProperty::All.may_overlap(StandardProperty::Direction));
+        assert!(!StandardProperty::Color.may_overlap(StandardProperty::PaddingLeft));
+
+        let mut rt = Runtime::with_clock(FakeClock::new());
+        rt.mount(|| {
+            let dyn_pt = signal(String::from("24px"));
+            let dyn_pi = signal(String::from("30px"));
+            let dyn_bw = signal(String::from("4px"));
+            let dyn_color = signal(String::from("rgb(255, 0, 0)"));
+
+            // 1) 动态长手 + 调用方静态简写 + 后续静态长手（传递屏障）+ 不相关静态属性（仍折叠进 StyleSet）。
+            let shorthand_node = PartContext::new()
+                .css_style("padding-top", dyn_pt)
+                .apply_to(
+                    element("view", vec![semantic_label("shorthand")], Vec::new())
+                        .with_inline_decls(
+                            InlineDecl::parse_css(
+                                "padding: 8px; padding-bottom: 18px; opacity: 0.5",
+                                CapabilityMatrix::CURRENT,
+                            )
+                            .expect("shorthand inline"),
+                        ),
+                )
+                .expect("apply shorthand");
+
+            // 2) 动态逻辑简写 `padding-inline` + 调用方静态简写 `padding: 10px`。
+            let logical_shorthand_node = PartContext::new()
+                .css_style("padding-inline", dyn_pi)
+                .apply_to(
+                    element("view", vec![semantic_label("logical-shorthand")], Vec::new())
+                        .with_inline_decls(
+                            InlineDecl::parse_css("padding: 10px", CapabilityMatrix::CURRENT)
+                                .expect("logical inline"),
+                        ),
+                )
+                .expect("apply logical shorthand");
+
+            // 3) 动态 `border-width` + 静态 `border-inline`（重叠）+ 静态 `border-left-color`（仅与前者传递重叠）。
+            let transitive_border_node = PartContext::new()
+                .css_style("border-width", dyn_bw)
+                .apply_to(
+                    element("view", vec![semantic_label("transitive-border")], Vec::new())
+                        .with_inline_decls(
+                            InlineDecl::parse_css(
+                                "border-inline: 2px solid rgb(200, 0, 0); border-left-color: rgb(0, 0, 200)",
+                                CapabilityMatrix::CURRENT,
+                            )
+                            .expect("border inline"),
+                        ),
+                )
+                .expect("apply transitive border");
+
+            // 4) 混合大小写动态 `Color` + 调用方静态 `color` 与 `padding-inline-start` → `padding-left` 顺序。
+            let mixed_case_node = PartContext::new()
+                .css_style("Color", dyn_color)
+                .apply_to(
+                    element("view", vec![semantic_label("mixed-case")], Vec::new())
+                        .with_inline_decls(
+                            InlineDecl::parse_css(
+                                "color: rgb(9, 8, 7); padding-inline-start: 10px; padding-left: 20px",
+                                CapabilityMatrix::CURRENT,
+                            )
+                            .expect("mixed case inline"),
+                        ),
+                )
+                .expect("apply mixed case");
+
+            // 5) 动态 `color` + 调用方 `all: unset` + 后续 `display`/`cursor`/`opacity`（全部受 `all` 屏障保序）。
+            let all_node = PartContext::new()
+                .css_style("color", dyn_color)
+                .apply_to(
+                    element("view", vec![semantic_label("all-reset")], Vec::new())
+                        .with_inline_decls(
+                            InlineDecl::parse_css(
+                                "all: unset; display: block; cursor: default; opacity: 0.25",
+                                CapabilityMatrix::CURRENT,
+                            )
+                            .expect("all inline"),
+                        ),
+                )
+                .expect("apply all");
+
+            Ok(MountPlan::new(vec![
+                shorthand_node,
+                logical_shorthand_node,
+                transitive_border_node,
+                mixed_case_node,
+                all_node,
+            ]))
+        })
+        .expect("mount");
+
+        let resolve_el = |el: &zenui_presentation::SnapshotElement| {
+            let env = Environment::new();
+            Resolve::run_with_extra_inline(
+                ResolveInput::new(
+                    el.style_set(),
+                    &Facts::standalone(NodeFacts::new("view")),
+                    &Inherited::root(&env),
+                    &env,
+                    ThemeGeneration::INITIAL,
+                ),
+                el.inline_decls(),
+            )
+            .expect("resolve")
+            .style
+        };
+        let pad_px = |lp: LengthPercentage| match lp {
+            LengthPercentage::Px(px) => px.to_f64_px(),
+            other => panic!("expected px padding, got {other:?}"),
+        };
+
+        let snap = rt.presentation().expect("snap");
+
+        // 1) `padding: 8px` 覆盖动态 `padding-top: 24px`，且后续 `padding-bottom: 18px` 胜过 `padding: 8px`；
+        //    不相关的 `opacity: 0.5` 安全折叠进 `StyleSet::inline`（不留在动态 `inline_decls` 里）。
+        let el1 = snap.find_label("shorthand").expect("shorthand");
+        let st1 = resolve_el(el1);
+        assert!((pad_px(st1.layout.padding.top) - 8.0).abs() < 0.1);
+        assert!((pad_px(st1.layout.padding.bottom) - 18.0).abs() < 0.1);
+        assert!((st1.paint.opacity.to_f64() - 0.5).abs() < 1e-3);
+        assert!(
+            el1.inline_decls()
+                .iter()
+                .all(|d| d.decl().property != PropertyId::Standard(StandardProperty::Opacity)),
+            "unrelated static opacity should fold into StyleSet inline"
+        );
+
+        // 2) `padding: 10px` 胜过前置动态 `padding-inline: 30px`。
+        let st2 = resolve_el(snap.find_label("logical-shorthand").expect("logical"));
+        assert!((pad_px(st2.layout.padding.left) - 10.0).abs() < 0.1);
+        assert!((pad_px(st2.layout.padding.right) - 10.0).abs() < 0.1);
+
+        // 3) `border-left-color` 胜过前置静态 `border-inline`（尽管它不与动态 `border-width` 直接重叠）。
+        let st3 = resolve_el(snap.find_label("transitive-border").expect("border"));
+        assert_eq!(st3.paint.border_color.left, ColorRgba::new(0, 0, 200, 255));
+        assert_eq!(st3.paint.border_color.right, ColorRgba::new(200, 0, 0, 255));
+
+        // 4) 混合大小写 `Color` 被后续 `color` 覆盖，且 `padding-inline-start` → `padding-left` 保持源序。
+        let st4 = resolve_el(snap.find_label("mixed-case").expect("mixed"));
+        assert_eq!(st4.text.color, ColorRgba::new(9, 8, 7, 255));
+        assert!((pad_px(st4.layout.padding.left) - 20.0).abs() < 0.1);
+
+        // 5) `all: unset` 覆盖动态 `color`，且后续 `opacity: 0.25` 不被 `all: unset` 反转覆盖。
+        let st5 = resolve_el(snap.find_label("all-reset").expect("all"));
+        assert_ne!(st5.text.color, ColorRgba::new(255, 0, 0, 255));
+        assert!((st5.paint.opacity.to_f64() - 0.25).abs() < 1e-3);
     }
 }

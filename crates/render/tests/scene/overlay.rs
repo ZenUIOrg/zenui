@@ -1787,6 +1787,17 @@ fn overlay_placement_feedback_never_leaks_value_pool_across_moving_frames() {
         )])
     };
 
+    // 正向控制：先确认池探针确实能观测到经 `InlineDecl::parse_css` 驻留的自定义属性原文。
+    let _sentinel = zenui_style::cascade::InlineDecl::parse_css(
+        "--zen-pool-probe-sentinel: 777.375px",
+        zenui_style::cascade::CapabilityMatrix::CURRENT,
+    )
+    .expect("sentinel decl");
+    assert!(
+        value_pool_contains_custom_raw("777.375px"),
+        "positive control: pool probe must detect an actually interned custom raw value"
+    );
+
     // 预热第一帧（完成基础静态 token 驻留与 6 个固定 CustomPropId 驻留）。
     let first = make_snap(10.0, 100.0);
     let s0 = Scene::build_cached(&first, vp, &env, &paths, &mut cache).expect("warmup");

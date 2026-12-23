@@ -80,13 +80,6 @@ pub enum SceneError {
     },
     /// 快照顶层直接包含裸文本；它没有 Node ID，不能成为场景元素。
     BareRootText,
-    /// 尺寸条件出现在无法解析的位置；不会静默当作不成立。
-    UnsupportedSizeCondition {
-        /// 携带该条件的元素。
-        node: NodeId,
-        /// 为什么不支持。
-        reason: &'static str,
-    },
     /// container 尺寸条件在第二次布局后仍未到达固定点。
     ///
     /// 这表示条件依赖它自己控制的尺寸（例如查询的容器宽度随条件结果变化），
@@ -189,9 +182,6 @@ impl fmt::Display for SceneError {
             }
             Self::BareRootText => {
                 f.write_str("a top-level text node has no Node ID and cannot enter a scene")
-            }
-            Self::UnsupportedSizeCondition { node, reason } => {
-                write!(f, "{node:?} has an unsupported size condition: {reason}")
             }
             Self::SizeConditionCycle { node, container } => match container {
                 Some(container) => write!(

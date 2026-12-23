@@ -1072,30 +1072,48 @@ pub(crate) fn parse_single_property_decls(
 
     let value_tokens =
         zenui_css::lexer::tokenize(trimmed).map_err(|e| SheetParseError::Parse(e.to_string()))?;
-    let mut depth: usize = 0;
+    let mut delims: Vec<u8> = Vec::new();
     let mut has_significant = false;
     for spanned in &value_tokens {
         match &spanned.token {
             zenui_css::lexer::CssToken::Whitespace => {}
-            zenui_css::lexer::CssToken::Function(_)
-            | zenui_css::lexer::CssToken::LeftParen
-            | zenui_css::lexer::CssToken::LeftBracket
-            | zenui_css::lexer::CssToken::LeftBrace => {
+            zenui_css::lexer::CssToken::Function(_) | zenui_css::lexer::CssToken::LeftParen => {
                 has_significant = true;
-                depth += 1;
+                delims.push(b')');
             }
-            zenui_css::lexer::CssToken::RightParen
-            | zenui_css::lexer::CssToken::RightBracket
-            | zenui_css::lexer::CssToken::RightBrace => {
+            zenui_css::lexer::CssToken::LeftBracket => {
                 has_significant = true;
-                let Some(next) = depth.checked_sub(1) else {
+                delims.push(b']');
+            }
+            zenui_css::lexer::CssToken::LeftBrace => {
+                has_significant = true;
+                delims.push(b'}');
+            }
+            zenui_css::lexer::CssToken::RightParen => {
+                has_significant = true;
+                if delims.pop() != Some(b')') {
                     return Err(SheetParseError::Parse(
                         "unbalanced closing delimiter in single-property CSS value".to_owned(),
                     ));
-                };
-                depth = next;
+                }
             }
-            zenui_css::lexer::CssToken::Semicolon if depth == 0 => {
+            zenui_css::lexer::CssToken::RightBracket => {
+                has_significant = true;
+                if delims.pop() != Some(b']') {
+                    return Err(SheetParseError::Parse(
+                        "unbalanced closing delimiter in single-property CSS value".to_owned(),
+                    ));
+                }
+            }
+            zenui_css::lexer::CssToken::RightBrace => {
+                has_significant = true;
+                if delims.pop() != Some(b'}') {
+                    return Err(SheetParseError::Parse(
+                        "unbalanced closing delimiter in single-property CSS value".to_owned(),
+                    ));
+                }
+            }
+            zenui_css::lexer::CssToken::Semicolon if delims.is_empty() => {
                 return Err(SheetParseError::Parse(
                     "single-property CSS value must not contain top-level `;`".to_owned(),
                 ));
@@ -1105,7 +1123,7 @@ pub(crate) fn parse_single_property_decls(
             }
         }
     }
-    if depth != 0 {
+    if !delims.is_empty() {
         return Err(SheetParseError::Parse(
             "unclosed delimiter in single-property CSS value".to_owned(),
         ));

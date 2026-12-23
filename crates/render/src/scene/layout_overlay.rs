@@ -1446,22 +1446,29 @@ fn relayout_overlay_root(
 }
 
 /// 进程级一次性驻留的 6 个浮层放置自定义属性句柄（固定名称，零每帧驻留增长）。
-fn overlay_feedback_prop_ids() -> &'static [CustomPropId; 6] {
-    static IDS: OnceLock<[CustomPropId; 6]> = OnceLock::new();
+///
+/// 若全局自定义属性驻留表已达容量上限，退化返回 `None`，避免渲染帧 panic。
+fn overlay_feedback_prop_ids() -> Option<&'static [CustomPropId; 6]> {
+    static IDS: OnceLock<Option<[CustomPropId; 6]>> = OnceLock::new();
     IDS.get_or_init(|| {
-        [
-            CustomPropId::intern("--anchor-width").expect("valid custom property"),
-            CustomPropId::intern("--anchor-height").expect("valid custom property"),
-            CustomPropId::intern("--available-width").expect("valid custom property"),
-            CustomPropId::intern("--available-height").expect("valid custom property"),
-            CustomPropId::intern("--transform-origin").expect("valid custom property"),
-            CustomPropId::intern("--arrow-offset").expect("valid custom property"),
-        ]
+        Some([
+            CustomPropId::intern("--anchor-width").ok()?,
+            CustomPropId::intern("--anchor-height").ok()?,
+            CustomPropId::intern("--available-width").ok()?,
+            CustomPropId::intern("--available-height").ok()?,
+            CustomPropId::intern("--transform-origin").ok()?,
+            CustomPropId::intern("--arrow-offset").ok()?,
+        ])
     })
+    .as_ref()
 }
 
 /// 构造浮层放置结果回填的 6 条临时自定义属性值（直接注入 `ResolveInput`，不触碰全局 `VALUE_POOL`）。
-fn overlay_feedback_props(placement: ResolvedPlacement, rect: Rect) -> [(CustomPropId, String); 6] {
+fn overlay_feedback_props(
+    placement: ResolvedPlacement,
+    rect: Rect,
+) -> Option<[(CustomPropId, String); 6]> {
+    let ids = overlay_feedback_prop_ids()?;
     let (anchor_w, anchor_h) = placement
         .anchor_rect()
         .map_or((0.0, 0.0), |r| (r.width, r.height));
@@ -1486,15 +1493,14 @@ fn overlay_feedback_props(placement: ResolvedPlacement, rect: Rect) -> [(CustomP
                 (pt.y - rect.y).max(0.0)
             }
         });
-    let ids = overlay_feedback_prop_ids();
-    [
+    Some([
         (ids[0], format!("{anchor_w}px")),
         (ids[1], format!("{anchor_h}px")),
         (ids[2], format!("{avail_w}px")),
         (ids[3], format!("{avail_h}px")),
         (ids[4], format!("{}px {}px", origin.x, origin.y)),
         (ids[5], format!("{arrow_offset}px")),
-    ]
+    ])
 }
 
 /// 自顶向下重解析单个 `<overlay>` 单元内的所有元素（在嵌套 `<overlay>` 根处停止）。

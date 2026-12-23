@@ -2260,7 +2260,7 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
     assert_eq!(scene.node(n(2)).unwrap().rect().width, 50.0);
 
     // 2. Same comma-separated rule with a matching descendant `<text>` inside `<overlay>` (matched by `view text`)
-    //    MUST reject with UnsupportedSizeCondition.
+    //    resolves cleanly after overlay placement via `resolve_overlay_size_conditions`.
     let comma_desc = zenui_style::cascade::CompiledSheet::parse_css(
         "@container (width >= 200px) { view, view text { width: 50px; } }",
         zenui_style::cascade::CapabilityMatrix::CURRENT,

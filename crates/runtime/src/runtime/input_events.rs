@@ -542,16 +542,37 @@ impl Runtime {
             let frames = CommittedFrameBaseline::capture();
             let initial_text = match (action, text) {
                 (_, Some(explicit)) => Some(explicit.to_owned()),
-                (ClipboardAction::Copy | ClipboardAction::Cut, None) => {
-                    with_state(|state| match state.element_local(element) {
+                (ClipboardAction::Copy, None) => with_state(|state| {
+                    let is_password = state
+                        .element_attr_bool(element, "password")
+                        .unwrap_or(false);
+                    if is_password {
+                        return None;
+                    }
+                    match state.element_local(element) {
                         LocalState::TextInput(editor) => editor.selection.and_then(|(s, e)| {
-                            (s < e).then(|| {
-                                editor.value.chars().skip(s).take(e - s).collect::<String>()
-                            })
+                            (s < e).then(|| editor.value.chars().skip(s).take(e - s).collect())
                         }),
                         _ => None,
-                    })
-                }
+                    }
+                }),
+                (ClipboardAction::Cut, None) => with_state(|state| {
+                    let is_password = state
+                        .element_attr_bool(element, "password")
+                        .unwrap_or(false);
+                    let editable = state
+                        .require_editable_text_input(node, element, NodeOperation::Backspace)
+                        .is_ok();
+                    if is_password || !editable {
+                        return None;
+                    }
+                    match state.element_local(element) {
+                        LocalState::TextInput(editor) => editor.selection.and_then(|(s, e)| {
+                            (s < e).then(|| editor.value.chars().skip(s).take(e - s).collect())
+                        }),
+                        _ => None,
+                    }
+                }),
                 (ClipboardAction::Paste, None) => None,
             };
             let kind = match action {
@@ -581,7 +602,7 @@ impl Runtime {
                 }
             }
             report.extend_outcome(payload.is_consumed(), payload.prevents_default());
-            let final_text = payload.text().map(ToOwned::to_owned);
+            let mut final_text = payload.text().map(ToOwned::to_owned);
             let mut nested_finalized = false;
             if !payload.is_consumed()
                 && !payload.prevents_default()
@@ -608,12 +629,24 @@ impl Runtime {
                         }
                     }
                     ClipboardAction::Cut => {
-                        let has_sel = with_state(|state| {
-                            state
-                                .element_text_selection(element)
-                                .is_some_and(|(s, e)| s < e)
+                        let cut_range = with_state(|state| {
+                            let editable = state
+                                .require_editable_text_input(
+                                    node,
+                                    element,
+                                    NodeOperation::Backspace,
+                                )
+                                .is_ok();
+                            let is_password = state
+                                .element_attr_bool(element, "password")
+                                .unwrap_or(false);
+                            if !editable || is_password {
+                                return None;
+                            }
+                            state.element_text_selection(element).filter(|(s, e)| s < e)
                         });
-                        if has_sel
+                        let mut cut_committed = false;
+                        if let Some((start, end)) = cut_range
                             && let Some(cut_text) = final_text.as_deref()
                             && !cut_text.is_empty()
                             && commit_write(cut_text)
@@ -621,13 +654,17 @@ impl Runtime {
                                 node,
                                 element,
                                 NodeOperation::Backspace,
-                                Edit::Backspace,
+                                Edit::DeleteRange(start, end),
                                 EventSource::Keyboard,
                                 false,
                             )
                         {
                             report.absorb(edit_report);
                             nested_finalized = finalized;
+                            cut_committed = true;
+                        }
+                        if !cut_committed {
+                            final_text = None;
                         }
                     }
                     ClipboardAction::Copy => {}

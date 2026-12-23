@@ -51,7 +51,7 @@ pub(super) struct CachedComputed {
 pub(super) struct OverlayFeedback {
     pub(super) side: String,
     pub(super) align: String,
-    pub(super) custom_props: [(CustomPropId, String); 6],
+    pub(super) custom_props: Option<[(CustomPropId, String); 6]>,
 }
 
 /// 保留在 `RetainedLayout` 中的级联元素树、依赖索引与样式缓存。
@@ -518,7 +518,9 @@ impl RetainedCascadeTree {
         &self,
         key: PresentationKey,
     ) -> Option<&[(CustomPropId, String); 6]> {
-        self.overlay_feedback.get(&key).map(|f| &f.custom_props)
+        self.overlay_feedback
+            .get(&key)
+            .and_then(|f| f.custom_props.as_ref())
     }
 
     /// 将浮层解析后的 `data-side`、`data-align` 属性与临时自定义属性（`--anchor-width`、
@@ -529,7 +531,7 @@ impl RetainedCascadeTree {
         key: PresentationKey,
         side: &str,
         align: &str,
-        custom_props: [(CustomPropId, String); 6],
+        custom_props: Option<[(CustomPropId, String); 6]>,
         cascade_env: &Environment,
         dirty: &mut BTreeSet<CascadeNodeId>,
     ) -> bool {
