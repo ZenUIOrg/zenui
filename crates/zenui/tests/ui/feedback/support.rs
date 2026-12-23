@@ -1,8 +1,8 @@
 //! 反馈与展示组件公共入口测试的快照辅助。
 
 use zenui::prelude::*;
-use zenui::style::cascade::{ComputedStyle, LengthPercentage};
-use zenui::style::{Length, LoopAnimation};
+use zenui::style::Length;
+use zenui::style::cascade::{BuiltinAnimationVal, ComputedStyle, LengthPercentage};
 
 pub(super) fn snapshot(runtime: &Runtime) -> PresentationSnapshot {
     runtime.presentation().expect("snapshot")
@@ -61,7 +61,7 @@ pub(super) fn radius_px(element: &SnapshotElement) -> f32 {
     }
 }
 
-pub(super) fn animation(element: &SnapshotElement) -> LoopAnimation {
+pub(super) fn animation(element: &SnapshotElement) -> BuiltinAnimationVal {
     crate::cascade_probe::loop_animation(element)
 }
 

@@ -11,16 +11,14 @@ use taffy::prelude::{
 use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    AspectRatioVal, BlendModeVal, BuiltinAnimationVal, CascadeDirection, ComputedLineHeight,
-    ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal,
-    GridAutoFlowVal, GridLinePlacement, Inherited, MatchDepRecorder, ObjectFitVal, PositionVal,
-    Resolve, ResolveError, ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal,
-    StandardProperty, ThemeGeneration, Transform2dOp, TransitionEasing, TransitionPropertyMask,
-    WebkitBoxOrientVal, WrittenProperties, ZIndexVal,
+    AspectRatioVal, BlendModeVal, CascadeDirection, ComputedLineHeight, ComputedStyle,
+    ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal, GridAutoFlowVal,
+    GridLinePlacement, Inherited, MatchDepRecorder, ObjectFitVal, PositionVal, Resolve,
+    ResolveError, ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty,
+    ThemeGeneration, Transform2dOp, TransitionEasing, TransitionPropertyMask, WebkitBoxOrientVal,
+    WrittenProperties, ZIndexVal,
 };
-use zenui_style::{
-    Color, ContainerType, Cursor, Direction, LoopAnimation, ObjectFit, PaintTransform,
-};
+use zenui_style::{Color, ContainerType, Cursor, Direction, ObjectFit, PaintTransform};
 
 use crate::SceneError;
 use crate::layout::calc_tree::CalcArena;
@@ -773,41 +771,6 @@ fn overlay_effects_and_misc(
             resolved.transition = Some(PaintTransition::from_cascade(duration_ms, easing, mask));
         } else {
             resolved.transition = None;
-        }
-    }
-    let apply_anim_name = should_apply(out, StandardProperty::AnimationName);
-    let apply_anim_dur = should_apply(out, StandardProperty::AnimationDuration);
-    let apply_anim_tf = should_apply(out, StandardProperty::AnimationTimingFunction);
-    if apply_anim_name {
-        resolved.animation =
-            match effects.map_or(BuiltinAnimationVal::None, |e| e.builtin_animation) {
-                BuiltinAnimationVal::None => LoopAnimation::None,
-                BuiltinAnimationVal::Spin => LoopAnimation::Spin,
-                BuiltinAnimationVal::Pulse => LoopAnimation::Pulse,
-            };
-        if !resolved.animation.is_running() {
-            resolved.loop_period_ms = None;
-            resolved.loop_easing = None;
-        }
-    }
-    if resolved.animation.is_running() {
-        if apply_anim_dur {
-            resolved.loop_period_ms =
-                Some(effects.map_or(0, |e| e.animation_duration.millis().max(0) as u32));
-            if !apply_anim_tf && resolved.loop_easing.is_none() {
-                resolved.loop_easing = Some(match resolved.animation {
-                    LoopAnimation::Spin => TransitionEasing::LINEAR,
-                    LoopAnimation::Pulse => TransitionEasing::EASE_IN_OUT,
-                    LoopAnimation::None => TransitionEasing::EASE,
-                });
-            }
-        }
-        if apply_anim_tf {
-            resolved.loop_easing = Some(
-                effects
-                    .and_then(|e| e.animation_easing)
-                    .unwrap_or(TransitionEasing::EASE),
-            );
         }
     }
     cascade_transform

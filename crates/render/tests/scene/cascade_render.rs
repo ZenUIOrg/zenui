@@ -635,8 +635,13 @@ fn cascade_resets_effects_grid_cursor_and_honors_css_direction_for_text_align() 
         .expect("fx node");
     assert_eq!(fx.cursor(), zenui::style::Cursor::Default);
     assert_eq!(
-        fx.resolved_style().animation(),
-        zenui::style::LoopAnimation::None
+        fx.computed_style()
+            .effects
+            .as_deref()
+            .map_or(zenui::style::cascade::BuiltinAnimationVal::None, |e| {
+                e.builtin_animation
+            }),
+        zenui::style::cascade::BuiltinAnimationVal::None
     );
     assert_eq!(
         fx.resolved_style().transform(),

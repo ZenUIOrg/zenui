@@ -44,6 +44,7 @@ pub(crate) mod cascade_probe {
     use std::sync::Arc;
 
     use zenui::presentation::SnapshotElement;
+    use zenui::style::Length;
     use zenui::style::cascade::{
         BuiltinAnimationVal, CascadeDirection, ComputedStyle, Environment, Facts, Inherited,
         LengthPercentage, NodeFacts, Resolve, ResolveInput, SizeValue, ThemeGeneration,
@@ -51,7 +52,6 @@ pub(crate) mod cascade_probe {
     };
     use zenui::style::theme::Theme;
     use zenui::style::token::ColorToken;
-    use zenui::style::{Length, LoopAnimation};
 
     pub(crate) fn resolve(element: &SnapshotElement) -> ComputedStyle {
         resolve_in_dir(element, CascadeDirection::Ltr)
@@ -155,16 +155,11 @@ pub(crate) mod cascade_probe {
         effects.transition_duration.millis().max(0) as u32
     }
 
-    pub(crate) fn loop_animation(element: &SnapshotElement) -> LoopAnimation {
-        let style = resolve(element);
-        let Some(effects) = style.effects.as_deref() else {
-            return LoopAnimation::None;
-        };
-        match effects.builtin_animation {
-            BuiltinAnimationVal::Spin => LoopAnimation::Spin,
-            BuiltinAnimationVal::Pulse => LoopAnimation::Pulse,
-            BuiltinAnimationVal::None => LoopAnimation::None,
-        }
+    pub(crate) fn loop_animation(element: &SnapshotElement) -> BuiltinAnimationVal {
+        resolve(element)
+            .effects
+            .as_deref()
+            .map_or(BuiltinAnimationVal::None, |e| e.builtin_animation)
     }
 }
 

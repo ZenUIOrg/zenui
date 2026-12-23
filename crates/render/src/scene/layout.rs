@@ -939,7 +939,6 @@ impl Emitter<'_> {
             IconElement::new(
                 shape,
                 content_box_rect(local_rect, layout),
-                resolved.mirrored(),
                 resolved.icon_stroke(),
             )
         });

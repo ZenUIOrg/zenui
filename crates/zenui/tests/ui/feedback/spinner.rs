@@ -1,7 +1,7 @@
 //! `Spinner` 的名称/装饰矩阵、尺寸、色调与旋转声明。
 
 use zenui::prelude::*;
-use zenui::style::LoopAnimation;
+use zenui::style::cascade::BuiltinAnimationVal;
 use zenui::style::token::ColorToken;
 use zenui::ui::{Spinner, SpinnerOptions, SpinnerSize, SpinnerTone};
 
@@ -28,7 +28,7 @@ fn a_labelled_spinner_is_a_named_progressbar_icon() {
     );
     assert_eq!(
         animation(spinner),
-        LoopAnimation::Spin,
+        BuiltinAnimationVal::Spin,
         "the loader glyph spins"
     );
     assert_eq!(
@@ -57,7 +57,7 @@ fn a_decorative_spinner_has_no_name_or_role() {
     assert_eq!(spinners.len(), 1);
     assert_eq!(spinners[0].semantics().role(), None);
     assert_eq!(spinners[0].label(), None);
-    assert_eq!(animation(spinners[0]), LoopAnimation::Spin);
+    assert_eq!(animation(spinners[0]), BuiltinAnimationVal::Spin);
 }
 
 #[test]

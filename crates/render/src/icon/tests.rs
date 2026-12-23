@@ -473,7 +473,7 @@ fn registries_prefer_custom_entries_and_replace_duplicates() {
 #[test]
 fn placement_fits_and_centers_the_design_box() {
     let shape = IconShape::new([super::IconPath::stroked([IconCommand::move_to(0.0, 0.0)])]);
-    let icon = IconElement::new(shape.clone(), Rect::new(10.0, 20.0, 48.0, 48.0), false, 2.0);
+    let icon = IconElement::new(shape.clone(), Rect::new(10.0, 20.0, 48.0, 48.0), 2.0);
     assert_eq!(icon.scale(), 2.0);
     assert_eq!(icon.point(IconPoint::new(0.0, 0.0)), Point::new(10.0, 20.0));
     assert_eq!(
@@ -486,7 +486,7 @@ fn placement_fits_and_centers_the_design_box() {
     );
     assert_eq!(icon.stroke_width(), 4.0);
 
-    let wide = IconElement::new(shape, Rect::new(0.0, 0.0, 48.0, 24.0), false, 1.0);
+    let wide = IconElement::new(shape, Rect::new(0.0, 0.0, 48.0, 24.0), 1.0);
     assert_eq!(wide.scale(), 1.0);
     assert_eq!(
         wide.point(IconPoint::new(0.0, 0.0)),
@@ -498,33 +498,9 @@ fn placement_fits_and_centers_the_design_box() {
 }
 
 #[test]
-fn mirroring_reflects_the_placed_point_around_the_content_box() {
-    let shape = IconShape::new([super::IconPath::stroked([IconCommand::move_to(0.0, 0.0)])]);
-    let rect = Rect::new(10.0, 20.0, 48.0, 48.0);
-    let plain = IconElement::new(shape.clone(), rect, false, 2.0);
-    let mirrored = IconElement::new(shape, rect, true, 2.0);
-    let left = IconPoint::new(0.0, 6.0);
-    let right = IconPoint::new(24.0, 6.0);
-    assert_eq!(plain.point(left).x, rect.x);
-    assert_eq!(mirrored.point(left).x, rect.right());
-    assert_eq!(plain.point(right).x, rect.right());
-    assert_eq!(mirrored.point(right).x, rect.x);
-    assert_eq!(
-        plain.point(IconPoint::new(12.0, 6.0)).x,
-        mirrored.point(IconPoint::new(12.0, 6.0)).x,
-        "mirroring keeps the horizontal center"
-    );
-    assert_eq!(
-        plain.point(left).y,
-        mirrored.point(left).y,
-        "mirroring is horizontal only"
-    );
-}
-
-#[test]
 fn scroll_offsets_translate_the_content_box() {
     let shape = IconShape::new([super::IconPath::stroked([IconCommand::move_to(0.0, 0.0)])]);
-    let icon = IconElement::new(shape, Rect::new(4.0, 30.0, 24.0, 24.0), false, 2.0);
+    let icon = IconElement::new(shape, Rect::new(4.0, 30.0, 24.0, 24.0), 2.0);
     let shifted = icon.clone().translated(Point::new(-3.0, -10.0));
     assert_eq!(shifted.rect(), Rect::new(1.0, 20.0, 24.0, 24.0));
     assert_eq!(

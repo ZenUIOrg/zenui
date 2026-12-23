@@ -601,14 +601,7 @@ pub(super) fn try_incremental_emit(
         let new_local_icon = css_visible
             .then_some(meta.icon.as_ref())
             .flatten()
-            .map(|s| {
-                IconElement::new(
-                    s.clone(),
-                    rec.content_box,
-                    resolved.mirrored(),
-                    resolved.icon_stroke(),
-                )
-            });
+            .map(|s| IconElement::new(s.clone(), rec.content_box, resolved.icon_stroke()));
         let new_scene_icon = new_local_icon
             .as_ref()
             .map(|ic| Arc::new(ic.clone().translated(rec.border_origin)));

@@ -1,7 +1,7 @@
 //! `Progress` 的夹取、RangeValue、百分比宽度、动态更新与挂载校验。
 
 use zenui::prelude::*;
-use zenui::style::LoopAnimation;
+use zenui::style::cascade::BuiltinAnimationVal;
 use zenui::style::token::ColorToken;
 use zenui::ui::{Progress, ProgressOptions, ProgressTone, ProgressValue};
 
@@ -75,7 +75,7 @@ fn determinate_progress_clamps_and_publishes_a_read_only_range() {
         );
         assert_eq!(
             animation(fill),
-            LoopAnimation::None,
+            BuiltinAnimationVal::None,
             "determinate fills do not pulse"
         );
     }
@@ -182,7 +182,7 @@ fn indeterminate_progress_has_no_range_value_and_pulses_a_partial_bar() {
     assert_eq!(width(fill), Some(Length::percent(35.0)));
     assert_eq!(
         animation(fill),
-        LoopAnimation::Pulse,
+        BuiltinAnimationVal::Pulse,
         "the partial bar breathes"
     );
     assert_eq!(

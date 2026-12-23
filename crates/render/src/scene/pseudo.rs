@@ -555,7 +555,6 @@ fn resolve_generated_box(
     let pseudo_logical_align = resolved.text.align;
     resolved.text.direction = resolved.direction();
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
-    resolved.mirrored &= resolved.direction().is_rtl();
     apply_effective_contain_and_overflow(&mut style, resolved);
     let pre_gutter_box = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
         &mut style,

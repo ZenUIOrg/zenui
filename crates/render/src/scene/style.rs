@@ -4,12 +4,11 @@ use zenui_style::cascade::{
     BlendModeVal, ContainFlags, FontFamilyId, FontFeatureSettingsId, FontSmoothingVal,
     FontVariantCapsVal, FontVariationSettingsId, HyphensVal, IsolationVal, LengthPercentage,
     PointerEventsVal, TextAlignVal, TextOverflowVal, TextTransformVal, TextWrapStyleVal,
-    TransitionEasing, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal, WillChangeFlags,
+    UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal, WillChangeFlags,
 };
 use zenui_style::{
-    BorderStyle, Color, ContainerType, Direction, ImageAlignX, ImageAlignY, LoopAnimation,
-    ObjectFit, Overflow, OverflowWrap, PaintTransform, TextAlign, TextDecoration, TextOverflow,
-    TextWrapMode, WordBreak,
+    BorderStyle, Color, ContainerType, Direction, ImageAlignX, ImageAlignY, ObjectFit, Overflow,
+    OverflowWrap, PaintTransform, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
 use crate::text;
@@ -72,10 +71,6 @@ pub struct ResolvedStyle {
     pub(super) outline_color: Option<Color>,
     /// 外轮廓与边框盒之间的间隙（逻辑点）。
     pub(super) outline_offset: f32,
-    /// 声明的外轮廓圆角（逻辑点）；`None` 表示跟随元素圆角外扩。
-    pub(super) outline_radius: Option<f32>,
-    /// 外轮廓圆角是否取环带较短边的一半；与 [`Self::outline_radius`] 互斥。
-    pub(super) outline_radius_full: bool,
     pub(super) radius: f32,
     pub(super) radius_full: bool,
     /// CSS 百分比或 `calc()`/`min()`/`max()`/`clamp()` 圆角；非 `None` 时在绘制阶段按边框盒宽高求值。
@@ -85,7 +80,6 @@ pub struct ResolvedStyle {
     pub(super) overflow_x: Overflow,
     pub(super) overflow_y: Overflow,
     pub(super) scrollbar_width: Option<f32>,
-    pub(super) mirrored: bool,
     /// 图标描边宽度；单位是图标 24 单位设计坐标。
     pub(super) icon_stroke: f32,
     /// 图像适配方式；只影响图像绘制。
@@ -100,12 +94,6 @@ pub struct ResolvedStyle {
     pub(super) transform: PaintTransform,
     /// 声明并解析后的 paint 过渡；`None` 表示直接跳到目标值。
     pub(super) transition: Option<PaintTransition>,
-    /// 声明的循环绘制动画；静止值表示不循环。
-    pub(super) animation: LoopAnimation,
-    /// 级联 `animation-duration` 覆盖的循环动画周期（毫秒）；`None` 沿用旧内建周期。
-    pub(super) loop_period_ms: Option<u32>,
-    /// 级联 `animation-timing-function` 覆盖的循环动画缓动；`None` 沿用旧内建曲线。
-    pub(super) loop_easing: Option<TransitionEasing>,
     /// 元素是否声明为尺寸条件的查询容器。
     pub(super) container: Option<ContainerType>,
     /// CSS `visibility` 计算值；`Hidden` / `Collapse` 保留布局盒但跳过绘制、命中与 UIA。
@@ -152,8 +140,6 @@ impl ResolvedStyle {
             outline_width: 0.0,
             outline_color: None,
             outline_offset: 0.0,
-            outline_radius: None,
-            outline_radius_full: false,
             radius: 0.0,
             radius_full: false,
             radius_lp: None,
@@ -162,7 +148,6 @@ impl ResolvedStyle {
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             scrollbar_width: None,
-            mirrored: false,
             icon_stroke: DEFAULT_ICON_STROKE,
             object_fit: ObjectFit::Contain,
             image_align_x: ImageAlignX::Center,
@@ -170,9 +155,6 @@ impl ResolvedStyle {
             shadow: None,
             transform: PaintTransform::IDENTITY,
             transition: None,
-            animation: LoopAnimation::None,
-            loop_period_ms: None,
-            loop_easing: None,
             container: None,
             visibility: VisibilityVal::Visible,
             isolation: IsolationVal::Auto,
@@ -244,16 +226,6 @@ impl ResolvedStyle {
     /// 外轮廓与边框盒之间的间隙（逻辑点）。
     pub const fn outline_offset(self) -> f32 {
         self.outline_offset
-    }
-
-    /// 声明的外轮廓圆角半径（逻辑点）；`None` 表示跟随元素圆角外扩。
-    pub const fn outline_radius(self) -> Option<f32> {
-        self.outline_radius
-    }
-
-    /// 外轮廓圆角是否取环带较短边的一半；与 [`Self::outline_radius`] 互斥。
-    pub const fn is_outline_radius_full(self) -> bool {
-        self.outline_radius_full
     }
 
     /// 圆角半径（逻辑点）；只影响绘制，不裁剪子节点或命中区域。
@@ -392,13 +364,6 @@ impl ResolvedStyle {
         self.transition
     }
 
-    /// 声明的循环绘制动画；静止值表示不循环。
-    ///
-    /// 是否实际采样由场景环境决定：减少动态与高对比度下直接使用静止值。
-    pub const fn animation(self) -> LoopAnimation {
-        self.animation
-    }
-
     /// 覆盖不透明度；overlay 进出场把整体透明度乘到每个元素上。
     pub(super) const fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
@@ -488,14 +453,6 @@ impl ResolvedStyle {
     /// 声明的覆盖式滚动条厚度（逻辑点）；`None` 表示使用默认厚度。
     pub const fn scrollbar_width(self) -> Option<f32> {
         self.scrollbar_width
-    }
-
-    /// 该元素声明的方向性图形是否在当前环境方向下镜像。
-    ///
-    /// 只有显式声明 `mirror-rtl` 的元素在 RTL 中为 `true`；普通图形不镜像。
-    /// 图标叶节点据此选择镜像后的绘制几何。
-    pub const fn mirrored(self) -> bool {
-        self.mirrored
     }
 
     /// 图标描边宽度，单位是 24 单位设计坐标；默认 2。

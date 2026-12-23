@@ -225,11 +225,10 @@ pub(super) fn element_layout(
         &mut declared_cursor,
         dep_recorder.as_deref_mut(),
     )?;
-    // 逻辑文本对齐与方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
+    // 逻辑文本对齐须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
     let owner_logical_align = resolved.text.align;
     resolved.text.direction = resolved.direction();
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
-    resolved.mirrored &= resolved.direction().is_rtl();
     let (
         cascade_computed,
         cascade_written,

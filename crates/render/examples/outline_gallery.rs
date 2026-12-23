@@ -56,15 +56,13 @@ fn report(snapshot: &PresentationSnapshot, scene: &Scene, label: &str) {
     let style = element.resolved_style();
     let rect = element.rect();
     println!(
-        "  {label}: rect={}x{}@({}, {}) width={} offset={} radius={:?} full={} color={:?}",
+        "  {label}: rect={}x{}@({}, {}) width={} offset={} color={:?}",
         rect.width,
         rect.height,
         rect.x,
         rect.y,
         style.outline_width(),
         style.outline_offset(),
-        style.outline_radius(),
-        style.is_outline_radius_full(),
         style.outline_color(),
     );
 }

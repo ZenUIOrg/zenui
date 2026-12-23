@@ -1,29 +1,15 @@
-//! 编译期 class 词表、类型化样式声明与类型化词汇登记。
+//! CSS 级联引擎、设计 token、主题、动态样式值与跨层词汇表。
 //!
-//! `view!` 在展开期把 `class="..."` 字面量解析成本模块的声明；运行时与渲染器
-//! 只消费已解析的字段，不解析 CSS 字符串。词表是封闭的：未登记的 token 是编译错误。
-//!
-//! 词表映射设计 token，而不是写死数值：间距、圆角、字号、字重、行高、边框宽度
-//! 与颜色声明都携带 [`token::TokenId`]，由消费方按当前 [`theme::Theme`] 解析。
-//! inline `style:` 的颜色可以引用颜色 token（[`Color::Token`]），由同一主题
-//! 解析；[`Color::Literal`] 是绕过主题的显式字面值。
-//!
-//! 尺寸条件把断点档位（[`Breakpoint`]）与查询来源（视口或声明容器）编成
-//! [`Layer`] 的变体；阈值是 `breakpoint.*` token，场景构建期按主题解析。
-//! container 条件只查询 [`ContainerType`] 祖先的内容盒，本 crate 不执行布局。
-//! [`Condition`] 按书写顺序叠加这些层。
+//! [`cascade`] 是全框架唯一的样式求解引擎，负责标准 CSS 属性、选择器、层叠、
+//! 主题变量、`@media` / `@container`、过渡与关键帧的确定性求值；Tailwind 4 前端
+//! 位于 `zenui-tailwind`。
 //!
 //! [`vocabulary`] 登记 intrinsic 标签、语义角色、属性键与事件键，供宏、呈现、
-//! 场景与辅助技术共用；宏按它校验展开，呈现快照把语义键投影成类型化状态，
-//! 场景与辅助功能树读取同一份状态。
+//! 场景与辅助技术共用。[`token`] 与 [`theme`] 提供 light / dark / 高对比度与
+//! 自定义主题契约，动态 `style:*` 属性通过 [`Color`]、[`Length`] 与 [`Opacity`]
+//! 序列化为标准 CSS 声明注入级联管线。
 //!
-//! [`token`] 登记颜色、间距、圆角、字体、阴影、动效、z 层级、不透明度与
-//! 绘制变换 token，[`theme`] 提供 light/dark/高对比度与自定义主题契约。
-//!
-//! 本 crate 是 Tier 1 公共面，依赖零依赖的 `zenui-css`；`zenui-macro` 与
-//! facade 都转发它的类型与构造函数。公开面包含属性、条件、长度、值与词汇、
-//! token 与主题登记，以及 [`cascade`] 的阶段、原点、紧凑声明与能力矩阵契约；
-//! 不含布局与绘制，Tailwind 前端留在 `zenui-tailwind`。
+//! 本 crate 是 Tier 1 公共面，仅依赖零依赖的 `zenui-css`；不含布局与绘制。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -36,22 +22,9 @@ pub mod token;
 pub mod vocabulary;
 
 pub use cursor::Cursor;
-pub use motion::{LoopAnimation, LoopFrame, PaintTransform, Transition};
+pub use motion::PaintTransform;
 
 use crate::token::ColorToken;
-
-/// 元素自身在父级交叉轴上的对齐方式。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AlignSelf {
-    /// 交叉轴起点。
-    Start,
-    /// 交叉轴居中。
-    Center,
-    /// 交叉轴末端。
-    End,
-    /// 拉伸填满交叉轴。
-    Stretch,
-}
 
 /// 图像内容在内容盒内的适配方式；对应 CSS `object-fit`。
 ///
@@ -102,22 +75,6 @@ pub enum ImageAlignY {
     End,
 }
 
-/// 元素的定位方式。
-///
-/// `Static` 是未声明时的默认值：元素留在正常流中，inset 不生效，也不建立
-/// 绝对定位包含块。`Relative` 留在正常流中，inset 作为相对偏移，并成为
-/// 绝对定位后代的包含块。`Absolute` 脱离正常流，按最近定位祖先的 inset
-/// 放置；没有定位祖先时包含块是合成根（视口初始包含块）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Position {
-    /// 正常流；不建立绝对定位包含块。
-    Static,
-    /// 正常流加 inset 相对偏移；建立绝对定位包含块。
-    Relative,
-    /// 脱离正常流，按包含块的 inset 放置。
-    Absolute,
-}
-
 /// 一个轴上的溢出处理方式。
 ///
 /// `Visible` 是未声明时的默认值：内容不裁剪，也不建立滚动容器。
@@ -150,147 +107,6 @@ impl Overflow {
     /// 该轴是否接受用户滚动（滚轮、键盘、滚动条与 UIA）。
     pub const fn is_scrollable(self) -> bool {
         matches!(self, Self::Scroll | Self::Auto)
-    }
-}
-
-/// 元素的子布局模式。
-///
-/// `Flex` 是未声明时的默认值；class 的 `flex` 与 `grid` 只替换布局算法，
-/// intrinsic 的内建间距、对齐与尺寸仍然生效。网格模式是 Taffy grid 的
-/// 封闭词汇映射，不引入 CSS 字符串、selector 或媒体查询。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Display {
-    /// 单轴 flexbox。
-    #[default]
-    Flex,
-    /// 二维网格。
-    Grid,
-}
-
-/// 网格自动放置的方向与密集程度。
-///
-/// `Row` 按行填满后换行，`Column` 按列填满后换列；`Dense` 变体允许自动
-/// 放置回填前面留下的空单元。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum GridAutoFlow {
-    /// 逐行填充；默认值。
-    #[default]
-    Row,
-    /// 逐列填充。
-    Column,
-    /// 逐行填充并回填空单元。
-    RowDense,
-    /// 逐列填充并回填空单元。
-    ColumnDense,
-}
-
-/// 一个网格轨道的尺寸函数。
-///
-/// 词表只包含固定逻辑点、弹性份额与三个内容关键字；百分比、`calc()` 与
-/// 任意字符串不进入布局词汇。`Fraction` 映射为 `minmax(0, Nfr)`，即轨道
-/// 最小为 0、按份额分配剩余空间。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GridTrack {
-    /// 由内容与可用空间自动决定。
-    Auto,
-    /// 最小内容尺寸。
-    MinContent,
-    /// 最大内容尺寸。
-    MaxContent,
-    /// 固定逻辑点。
-    Fixed(i32),
-    /// 弹性份额；正整数，`0` 在布局时按 1 处理。
-    Fraction(u16),
-}
-
-/// 显式网格模板：无模板、单个轨道或同一轨道的重复。
-///
-/// 模板只描述显式轨道；放不下的自动放置项进入由 [`GridAutoFlow`] 与
-/// [`StyleValue::GridTrack`] 描述的隐式轨道。重复次数来自封闭词表的
-/// 1–12；手工构造的 0 次重复按无模板处理。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GridTemplate {
-    /// 没有显式轨道。
-    None,
-    /// 一个显式轨道。
-    Single(GridTrack),
-    /// 同一轨道重复 `count` 次。
-    Repeat {
-        /// 重复次数。
-        count: u8,
-        /// 重复的轨道尺寸。
-        track: GridTrack,
-    },
-}
-
-impl GridTemplate {
-    /// 没有显式轨道。
-    pub const fn none() -> Self {
-        Self::None
-    }
-
-    /// 一个显式轨道。
-    pub const fn single(track: GridTrack) -> Self {
-        Self::Single(track)
-    }
-
-    /// 同一轨道重复 `count` 次；词表只产生 1–12。
-    pub const fn repeat(count: u8, track: GridTrack) -> Self {
-        Self::Repeat { count, track }
-    }
-}
-
-/// 元素在一个网格轴上跨越的轨道数。
-///
-/// `Tracks` 从自动放置的位置开始跨过指定数量；`Full` 跨过整个显式网格
-/// （CSS 的 `1 / -1` 线上跨度）。逻辑方向由场景环境决定：RTL 下起始边在
-/// 右侧，跨度语义不变。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GridSpan {
-    /// 跨过指定数量的轨道；`0` 在布局时按自动放置处理。
-    Tracks(u16),
-    /// 跨过整个显式网格。
-    Full,
-}
-
-/// 宽高比；宽度除以高度。
-///
-/// 分子与分母都是正整数，百分比与小数不进入词表。固定词表的 class
-/// utility 只有 `aspect-square`（1:1）与 `aspect-video`（16:9）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AspectRatio {
-    numerator: u16,
-    denominator: u16,
-}
-
-impl AspectRatio {
-    /// 由正整数分子与分母构造。
-    ///
-    /// # Panics
-    ///
-    /// 分子或分母为零时 panic；class 词表只发射固定的正数比例。
-    pub const fn new(numerator: u16, denominator: u16) -> Self {
-        assert!(numerator > 0, "an aspect ratio numerator is positive");
-        assert!(denominator > 0, "an aspect ratio denominator is positive");
-        Self {
-            numerator,
-            denominator,
-        }
-    }
-
-    /// 分子（宽）。
-    pub const fn numerator(self) -> u16 {
-        self.numerator
-    }
-
-    /// 分母（高）。
-    pub const fn denominator(self) -> u16 {
-        self.denominator
-    }
-
-    /// 宽度除以高度的浮点比值，供布局引擎使用。
-    pub fn ratio(self) -> f32 {
-        f32::from(self.numerator) / f32::from(self.denominator)
     }
 }
 

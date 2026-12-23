@@ -1,5 +1,5 @@
 use crate::token::ColorToken;
-use crate::{AspectRatio, Color, Direction, Length, LengthUnit, Opacity, em, px};
+use crate::{Color, Direction, Length, LengthUnit, Opacity, em, px};
 
 #[test]
 fn dynamic_lengths_are_fixed_point_and_resolve_against_the_font_size() {
@@ -37,12 +37,7 @@ fn color_and_opacity_serialize_to_standard_css_values() {
 }
 
 #[test]
-fn aspect_ratios_and_direction_helpers() {
-    let ratio = AspectRatio::new(16, 9);
-    assert_eq!(ratio.numerator(), 16);
-    assert_eq!(ratio.denominator(), 9);
-    assert!((ratio.ratio() - 16.0 / 9.0).abs() < 1e-6);
-
+fn direction_helpers() {
     assert!(Direction::Ltr.is_ltr());
     assert!(Direction::Ltr.inline_start_is_left());
     assert!(Direction::Rtl.is_rtl());

@@ -97,12 +97,6 @@ fn outline_utilities_resolve_width_offset_radius_and_theme_colors() {
         "outline-offset-2 is 2px in Tailwind 4"
     );
     assert_eq!(
-        style.outline_radius(),
-        None,
-        "outline follows element border-radius"
-    );
-    assert!(!style.is_outline_radius_full());
-    assert_eq!(
         style.outline_color(),
         Some(Color::Literal(
             Theme::light().color(ColorToken::Ring).expect("ring")
@@ -277,7 +271,6 @@ fn nested_rounded_elements_keep_their_own_outline_radius() {
     let outer_style = scene.node(node(2)).expect("outer").resolved_style();
     let inner_style = scene.node(node(3)).expect("inner").resolved_style();
     assert_eq!(outer_style.outline_width(), 2.0);
-    assert_eq!(outer_style.outline_radius(), None, "follows rounded-lg");
     assert_eq!(outer_style.radius(), 10.0);
     assert_eq!(inner_style.outline_width(), 1.0);
     assert_eq!(
@@ -286,7 +279,6 @@ fn nested_rounded_elements_keep_their_own_outline_radius() {
             Theme::light().color(ColorToken::Primary).expect("accent")
         ))
     );
-    assert_eq!(inner_style.outline_radius(), None, "follows rounded-md");
     assert_eq!(inner_style.radius(), 8.0);
 }
 

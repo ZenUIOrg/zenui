@@ -102,7 +102,6 @@ fn every_builtin_icon_emits_a_visible_glyph() {
         assert_eq!(placement.rect().width, 16.0, "{}", builtin.name());
         assert_eq!(placement.rect().height, 16.0, "{}", builtin.name());
         assert!(!placement.shape().is_empty(), "{}", builtin.name());
-        assert!(!placement.mirrored());
         assert!(
             scene.hit_test(ScenePoint::new(8.0, 8.0)) == Some(node(2)),
             "{} participates in hit testing",
