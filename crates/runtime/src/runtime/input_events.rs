@@ -505,6 +505,32 @@ impl Runtime {
         action: ClipboardAction,
         text: Option<&str>,
     ) -> Result<(TurnReport, Option<String>), DispatchError> {
+        self.dispatch_clipboard_node_inner(node, action, text, |_| true)
+    }
+
+    /// 沿祖先链冒泡派发 `cut` 事件，仅在未取消且 `commit_write` 确认成功写入宿主剪贴板后
+    /// 才删除当前选区，保证剪贴板写入失败或无提供者时不丢失用户文本。
+    pub fn dispatch_clipboard_cut_with_writer<F>(
+        &mut self,
+        node: NodeId,
+        commit_write: F,
+    ) -> Result<(TurnReport, Option<String>), DispatchError>
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        self.dispatch_clipboard_node_inner(node, ClipboardAction::Cut, None, commit_write)
+    }
+
+    fn dispatch_clipboard_node_inner<F>(
+        &mut self,
+        node: NodeId,
+        action: ClipboardAction,
+        text: Option<&str>,
+        commit_write: F,
+    ) -> Result<(TurnReport, Option<String>), DispatchError>
+    where
+        F: FnOnce(&str) -> bool,
+    {
         let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
@@ -588,6 +614,9 @@ impl Runtime {
                                 .is_some_and(|(s, e)| s < e)
                         });
                         if has_sel
+                            && let Some(cut_text) = final_text.as_deref()
+                            && !cut_text.is_empty()
+                            && commit_write(cut_text)
                             && let Ok((edit_report, finalized)) = self.apply_text_edit(
                                 node,
                                 element,

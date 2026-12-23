@@ -213,7 +213,14 @@ pub(crate) fn split_and_fold_inline_styles(
         &mut leading_static,
         &mut seeds,
     );
+    let mut deduped_css: Vec<CssInlineStyle> = Vec::with_capacity(css_styles.len());
     for item in css_styles {
+        if let Some(pos) = deduped_css.iter().position(|e| e.property == item.property) {
+            deduped_css.remove(pos);
+        }
+        deduped_css.push(item);
+    }
+    for item in deduped_css {
         process_css_style(item, &mut seen_dynamic, &mut leading_static, &mut seeds)?;
     }
 

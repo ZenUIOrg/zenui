@@ -98,10 +98,18 @@ impl State {
         let Some(key) = self.tree_for_element(element) else {
             return false;
         };
-        let Some((root, _, ModalMode::Full)) = self.modal_roots(key).last().copied() else {
+        let roots = self.modal_roots(key);
+        let Some(full_idx) = roots
+            .iter()
+            .rposition(|(_, _, mode)| *mode == ModalMode::Full)
+        else {
             return false;
         };
-        !self.element_is_in_subtree(element, root)
+        // 元素位于 topmost `Full` 模态根或其之上的更高层模态浮层（例如弹在 `Full` 对话框
+        // 之上的 `Pointer`/`TrapFocus` portal）内部时保持活跃，其余背景一律视为 inert。
+        !roots[full_idx..]
+            .iter()
+            .any(|(root, _, _)| self.element_is_in_subtree(element, *root))
     }
 
     /// 元素是否对指针与滚轮输入惰性（通用 `inert` 或位于 `Full` / `Pointer` 模态之外且非 `persistent`）。

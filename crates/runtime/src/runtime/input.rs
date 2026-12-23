@@ -1344,7 +1344,7 @@ impl Runtime {
                 let Some(element) = hit else {
                     return Ok(false);
                 };
-                self.text_caret_default(element, key, modifiers, hint)?;
+                self.text_caret_default(element, key, modifiers, hint, report)?;
             }
             _ => {}
         }

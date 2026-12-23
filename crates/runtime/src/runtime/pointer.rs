@@ -98,7 +98,7 @@ pub(crate) struct TextPress {
     pub(crate) dragged: bool,
 }
 
-/// 一次指针捕获；目标与捕获时的几何一起保存。
+/// 一次指针捕获；目标、捕获几何与来源指针元数据一起保存。
 pub(crate) struct PointerCapture {
     pub(crate) pointer_id: u32,
     pub(crate) node: NodeId,
@@ -106,6 +106,13 @@ pub(crate) struct PointerCapture {
     tree: TreeSlot,
     rect: ViewRect,
     level: Option<HitLevel>,
+    pointer_type: PointerType,
+    primary: bool,
+    position: Point,
+    local_position: Point,
+    buttons: zenui_view::PointerButtons,
+    pressure: f32,
+    modifiers: Modifiers,
 }
 
 /// 一次按下序列；松开时决定 click/dblclick 合成。
@@ -130,13 +137,19 @@ struct LastClick {
     tree: TreeSlot,
 }
 
-/// 正在派发的指针；用于校验捕获能力与登记捕获几何。
+/// 正在派发的指针；用于校验捕获能力与登记捕获几何及来源元数据。
 struct ActivePointer {
     id: u32,
     kind: PointerEventKind,
     tree: TreeSlot,
     rect: ViewRect,
     hit_path: HitPath,
+    pointer_type: PointerType,
+    primary: bool,
+    position: Point,
+    buttons: zenui_view::PointerButtons,
+    pressure: f32,
+    modifiers: Modifiers,
 }
 
 /// 派发结束时清除活动指针标记；提前返回与 unwind 也不能留下过期状态。
@@ -372,6 +385,7 @@ impl State {
         }
         let level = active.hit_path.level(node).copied();
         let rect = level.map_or(active.rect, HitLevel::rect);
+        let local_position = local_point(active.position, rect, level);
         self.pointer.capture = Some(PointerCapture {
             pointer_id: active.id,
             node,
@@ -379,6 +393,13 @@ impl State {
             tree: active.tree,
             rect,
             level,
+            pointer_type: active.pointer_type,
+            primary: active.primary,
+            position: active.position,
+            local_position,
+            buttons: active.buttons,
+            pressure: active.pressure,
+            modifiers: active.modifiers,
         });
         true
     }
@@ -485,14 +506,7 @@ impl Runtime {
             (released, lost)
         };
         if let Some(capture) = lost {
-            let state = self.state.clone();
-            context::install(&state, || {
-                let mut report = TurnReport::default();
-                let _phase = self.enter_event_phase();
-                let _ = self.fire_lost_pointer_capture(capture, &mut report);
-                with_state(|state| state.phase = Phase::Idle);
-                let _ = self.finish_turn_committed(&mut report);
-            });
+            let _ = self.dispatch_lost_pointer_capture_turn(capture);
         }
         released
     }
@@ -529,16 +543,36 @@ impl Runtime {
             lost
         };
         if let Some(capture) = lost {
-            let state = self.state.clone();
-            context::install(&state, || {
-                let mut report = TurnReport::default();
-                let _phase = self.enter_event_phase();
-                let _ = self.fire_lost_pointer_capture(capture, &mut report);
-                with_state(|state| state.phase = Phase::Idle);
-                let _ = self.finish_turn_committed(&mut report);
-            });
+            let _ = self.dispatch_lost_pointer_capture_turn(capture);
         }
         Ok(())
+    }
+
+    /// 在完整 turn 生命周期中向原捕获元素派发 `on:lostpointercapture`，
+    /// 负责 `begin_turn`、响应式提交、排队意图与 `TurnReport::changed` 汇总。
+    pub(super) fn dispatch_lost_pointer_capture_turn(
+        &mut self,
+        capture: PointerCapture,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let tree = Some(capture.tree);
+            let frames = CommittedFrameBaseline::capture();
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            let _phase = self.enter_event_phase();
+            self.fire_lost_pointer_capture(capture, &mut report)?;
+            with_state(|state| state.phase = Phase::Idle);
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
+            Ok(report)
+        })
     }
 
     /// 指定窗口当前的指针捕获目标；没有捕获、窗口已不再存活或捕获属于
@@ -632,7 +666,22 @@ impl Runtime {
                     tree,
                     rect,
                     hit_path,
+                    pointer_type: input.pointer_type(),
+                    primary: input.primary(),
+                    position,
+                    buttons: input.buttons(),
+                    pressure: input.pressure(),
+                    modifiers: input.modifiers(),
                 });
+                if let Some(cap) = state.pointer.capture.as_mut()
+                    && cap.pointer_id == input.pointer_id()
+                {
+                    cap.position = position;
+                    cap.local_position = local_point(position, cap.rect, cap.level);
+                    cap.buttons = input.buttons();
+                    cap.pressure = input.pressure();
+                    cap.modifiers = input.modifiers();
+                }
             });
             let _active = ActivePointerGuard;
 
@@ -1001,17 +1050,17 @@ impl Runtime {
         let mut event = PointerEvent::new(
             PointerEventKind::LostCapture,
             capture.node,
-            capture.rect.origin(),
-            Point::new(0.0, 0.0),
+            capture.position,
+            capture.local_position,
             capture.rect,
             HitPath::default(),
             capture.pointer_id,
-            PointerType::Mouse,
-            true,
+            capture.pointer_type,
+            capture.primary,
             None,
-            zenui_view::PointerButtons::NONE,
-            0.0,
-            Modifiers::default(),
+            capture.buttons,
+            capture.pressure,
+            capture.modifiers,
         )
         .with_timestamp_ms(now_ms);
         let _ = self.run_boundary_event(
