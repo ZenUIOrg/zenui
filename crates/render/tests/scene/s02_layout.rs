@@ -1435,26 +1435,24 @@ fn s02_container_query_cycle_and_overlay_reject_through_ancestor_utilities() {
         "expected SizeConditionCycle, got {err:?}"
     );
 
-    // 2. `@md:**:w-10` on ancestor outside `<overlay>` targeting overlay descendants must fail with UnsupportedSizeCondition.
+    // 2. `@md:**:w-10` on ancestor outside `<overlay>` targeting overlay descendants resolves cleanly after placement.
     let mut rt_ov = Runtime::new();
     rt_ov
         .mount(|| {
             view! {
-                <view class="@container @md:**:w-10">
+                <view class="@container @md:**:w-10" style="width: 500px">
                     <overlay open={true} anchor-x={10} anchor-y={10}>
-                        <view style="width: 50px; height: 20px" />
+                        <view aria:label="OvTarget" style="height: 20px" />
                     </overlay>
                 </view>
             }
         })
         .expect("mount ov");
     let snap_ov = rt_ov.presentation().expect("snap ov");
-    let err_ov = Scene::build(&snap_ov, vp(400.0, 300.0))
-        .expect_err("ancestor descendant-utility @container into overlay must be rejected");
-    assert!(
-        matches!(err_ov, SceneError::UnsupportedSizeCondition { .. }),
-        "expected UnsupportedSizeCondition, got {err_ov:?}"
-    );
+    let scene_ov = Scene::build(&snap_ov, vp(500.0, 300.0))
+        .expect("ancestor descendant-utility @container into overlay must resolve");
+    let target_id = snap_ov.find_label("OvTarget").unwrap().id();
+    assert_eq!(scene_ov.node(target_id).unwrap().rect().width, 40.0);
 }
 
 #[test]
@@ -1618,9 +1616,8 @@ fn s02_r2_overlay_cq_precision_and_no_false_rejections() {
             }
         })
         .expect("mount non-last");
-    let err = Scene::build(&rt_non_last.presentation().unwrap(), vp(500.0, 300.0))
-        .expect_err("non-last-child overlay matched by @md:space-x-4 must reject");
-    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+    Scene::build(&rt_non_last.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("non-last-child overlay matched by @md:space-x-4 resolves cleanly");
 }
 
 #[test]
@@ -2013,7 +2010,7 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
         "*:[&+view]:w-10 must propagate as descendant utility and size the following sibling child"
     );
 
-    // 2. `@md:*:[&+overlay]:w-10` targeting `<overlay>` must be rejected with UnsupportedSizeCondition.
+    // 2. `@md:*:[&+overlay]:w-10` targeting `<overlay>` resolves cleanly after placement.
     let mut rt_sib_ov = Runtime::new();
     rt_sib_ov
         .mount(|| {
@@ -2027,12 +2024,16 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
             }
         })
         .expect("mount sib overlay");
-    let err = Scene::build(&rt_sib_ov.presentation().unwrap(), vp(500.0, 300.0))
-        .expect_err("@md:*:[&+overlay]:w-10 must reject matched overlay");
-    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+    let scene_sib_ov = Scene::build(&rt_sib_ov.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("@md:*:[&+overlay]:w-10 resolves matched overlay");
+    let ov_el = scene_sib_ov
+        .elements()
+        .iter()
+        .find(|el| el.tag() == "overlay")
+        .expect("overlay element");
+    assert_eq!(ov_el.rect().width, 40.0);
 
-    // 3. `sm:@md:space-y-4` above `<overlay>`: inactive `sm:` (400px < 640px) must NOT falsely reject;
-    //    active `sm:` (800px >= 640px) MUST reject with UnsupportedSizeCondition.
+    // 3. `sm:@md:space-y-4` above `<overlay>`: resolves cleanly in both narrow and wide viewports.
     let mut rt_media = Runtime::new();
     rt_media
         .mount(|| {
@@ -2048,13 +2049,9 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
         .expect("mount media+container");
     let snap_media = rt_media.presentation().expect("snap_media");
     Scene::build(&snap_media, vp(400.0, 300.0))
-        .expect("inactive sm: media gate must not falsely reject overlay under sm:@md:space-y-4");
-    let err_wide = Scene::build(&snap_media, vp(800.0, 300.0))
-        .expect_err("active sm: media gate must reject matched overlay under sm:@md:space-y-4");
-    assert!(matches!(
-        err_wide,
-        SceneError::UnsupportedSizeCondition { .. }
-    ));
+        .expect("narrow viewport resolves overlay under sm:@md:space-y-4");
+    Scene::build(&snap_media, vp(800.0, 300.0))
+        .expect("wide viewport resolves overlay under sm:@md:space-y-4");
 
     // 4. Mixed caller CompiledSheet (`.host > view` + `@container { view { width: 50px } }`) on a parent
     //    above `<overlay><view/></overlay>` inside a 300px `@container`: must succeed AND not leak `width: 50px`
@@ -2335,9 +2332,9 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
         Vec::new(),
         1,
     );
-    let err = Scene::build(&snap2, vp(400.0, 300.0))
-        .expect_err("matching descendant branch `view text` inside overlay must reject");
-    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+    let scene2 = Scene::build(&snap2, vp(400.0, 300.0))
+        .expect("matching descendant branch `view text` inside overlay must resolve");
+    assert_eq!(scene2.node(n(14)).unwrap().rect().width, 50.0);
 
     // 3. Interleaved bare Text + pinned OOF (`position: absolute`) + `order: 1` promoted overlay roots:
     //    `build_paint_order` must keep `Abs` pinned at slot 1 while `Flow(order: 1)` moves past `Text(order: 0)` to slot 2.
@@ -2374,29 +2371,27 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
 
 #[test]
 fn s02_nb_own_sheet_container_query_gates_media_selector_and_hover_incrementally() {
-    // 1. Own-sheet `sm:@md:w-10` inside `<overlay>`: inactive `sm:` (400px < 640px) must NOT
-    //    falsely reject `<overlay>`; active `sm:` (800px >= 640px) MUST reject with UnsupportedSizeCondition.
+    // 1. Own-sheet `sm:@md:w-10` inside `<overlay>`: inactive `sm:` keeps 20px; active `sm:` resolves `w-10` (40px).
     let mut rt_ov = Runtime::new();
     rt_ov
         .mount(|| {
             view! {
                 <view class="@container" style="width: 500px">
                     <overlay open={true} anchor-x={10} anchor-y={10}>
-                        <view class="sm:@md:w-10" style="width: 20px; height: 20px" />
+                        <view aria:label="OvMediaBox" class="w-[20px] sm:@md:w-10" style="height: 20px" />
                     </overlay>
                 </view>
             }
         })
         .expect("mount own media+cq overlay");
     let snap_ov = rt_ov.presentation().expect("snap_ov");
-    Scene::build(&snap_ov, vp(400.0, 300.0))
-        .expect("inactive own sm: gate must not falsely reject overlay under sm:@md:w-10");
-    let err_ov = Scene::build(&snap_ov, vp(800.0, 300.0))
-        .expect_err("active own sm: gate must reject overlay under sm:@md:w-10");
-    assert!(matches!(
-        err_ov,
-        SceneError::UnsupportedSizeCondition { .. }
-    ));
+    let ov_box = snap_ov.find_label("OvMediaBox").unwrap().id();
+    let s_narrow = Scene::build(&snap_ov, vp(400.0, 300.0))
+        .expect("inactive own sm: gate resolves overlay cleanly");
+    assert_eq!(s_narrow.node(ov_box).unwrap().rect().width, 20.0);
+    let s_wide = Scene::build(&snap_ov, vp(800.0, 300.0))
+        .expect("active own sm: gate resolves sm:@md:w-10 inside overlay");
+    assert_eq!(s_wide.node(ov_box).unwrap().rect().width, 40.0);
 
     // 2. Own-sheet `sm:@md:w-10` outside `<overlay>`: zero spurious Pass 1/2 refresh when `sm:` is inactive,
     //    and applies `w-10` (40px) when `sm:` becomes active.
@@ -2477,12 +2472,8 @@ fn s02_nb_own_sheet_container_query_gates_media_selector_and_hover_incrementally
     rt_card
         .mount(|| view! { <OverlayScopedCard /> })
         .expect("mount scoped card");
-    let err_card = Scene::build(&rt_card.presentation().unwrap(), vp(400.0, 300.0))
-        .expect_err("matched `.card` @container rule in overlay child's own css! must reject");
-    assert!(matches!(
-        err_card,
-        SceneError::UnsupportedSizeCondition { .. }
-    ));
+    Scene::build(&rt_card.presentation().unwrap(), vp(400.0, 300.0))
+        .expect("matched `.card` @container rule in overlay child's own css! resolves cleanly");
 
     // 4. Incremental hover toggle on own `hover:@md:w-10` inside `@container` (500px):
     //    not hovered -> 500px, hovered -> 40px, unhovered -> 500px (zero full rebuilds).

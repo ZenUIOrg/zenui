@@ -536,6 +536,7 @@ impl Host {
             PointerEventKind::Move | PointerEventKind::Enter => self.pointer_move(window, sample),
             PointerEventKind::Up | PointerEventKind::Cancel => self.pointer_up(window, sample),
             PointerEventKind::Leave => self.pointer_left(window),
+            PointerEventKind::LostCapture => Ok(()),
         };
         result?;
         // 次键松开补发一次节点上下文菜单；键盘与鼠标回退路径仍由窗口过程

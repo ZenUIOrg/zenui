@@ -283,7 +283,7 @@ fn focus_loss_closes_only_when_the_option_is_enabled() {
 }
 
 #[test]
-fn an_arrow_reserves_the_requested_side_and_implies_clamp() {
+fn an_arrow_preserves_flip_collision_and_paints_the_chevron() {
     let (runtime, _) = mount_popover(PopoverOptions::default().arrow(true));
     let snapshot = runtime.presentation().expect("snapshot");
     let overlay = snapshot
@@ -292,7 +292,7 @@ fn an_arrow_reserves_the_requested_side_and_implies_clamp() {
         .expect("overlay");
     assert_eq!(
         overlay.attr("collision").and_then(SnapshotAttr::as_text),
-        Some("clamp")
+        Some("flip")
     );
     assert!(
         snapshot.elements().any(|element| {

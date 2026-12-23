@@ -586,6 +586,98 @@ impl RetainedLayout {
         Ok(styles_resolved)
     }
 
+    /// 浮层放置回填阶段的元素重解析：仅当目标样式/布局/绘制/伪元素真正发生变化时才覆写
+    /// `meta.style` / `meta.resolved` / `meta.paint_visuals` / `meta.computed`，避免无变化时
+    /// 覆盖 `pre_layout_motion` 已采样的在途过渡/Presence 中间态。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refresh_overlay_feedback_element(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        element: &SnapshotElement,
+        size: SizeContext,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        motion: &Motion,
+        index: &SnapshotIndex<'_>,
+        cascade_env: &Environment,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        let key = element.key();
+        let Some(&node) = self.nodes.get(&key) else {
+            return Ok(());
+        };
+        let Some(meta) = self.meta.get(&node) else {
+            return Ok(());
+        };
+        if meta.intrinsic
+            != Some(Intrinsic::from_tag(element.tag()).ok_or_else(|| {
+                SceneError::UnsupportedTag {
+                    node: element.id(),
+                    tag: element.tag(),
+                }
+            })?)
+        {
+            return Ok(());
+        }
+        let parent_computed = index.parent(key).and_then(|pk| self.cascade.computed(pk));
+        let mut dep_recorder = self.cascade.is_active().then(MatchDepRecorder::new);
+        let fresh = element_layout(
+            snapshot,
+            env,
+            paths,
+            element,
+            size,
+            &self.cascade,
+            cascade_env,
+            parent_computed,
+            self.tree.calcs_mut(),
+            dep_recorder.as_mut(),
+        )?;
+        if let Some((style, read_parent_non_inherited)) = fresh.cascade_computed {
+            self.cascade
+                .set_computed_cached(key, style, read_parent_non_inherited, dep_recorder);
+        }
+        let target_unchanged = meta.target_style.as_ref() == Some(&fresh.style)
+            && meta.target_order == fresh.order
+            && meta.target_resolved == Some(fresh.resolved)
+            && meta.target_cascade_transform == fresh.cascade_transform
+            && meta.target_paint_visuals == fresh.paint_visuals
+            && meta.target_text == fresh.display_text
+            && meta.cursor == fresh.cursor
+            && self.pseudo_box_matches(
+                node,
+                super::pseudo::PseudoSlot::Before,
+                fresh.pseudo_before.as_ref(),
+            )
+            && self.pseudo_box_matches(
+                node,
+                super::pseudo::PseudoSlot::After,
+                fresh.pseudo_after.as_ref(),
+            );
+        if target_unchanged {
+            let is_animating = meta.style != meta.target_style
+                || meta.resolved != meta.target_resolved
+                || meta.cascade_transform != meta.target_cascade_transform
+                || meta.paint_visuals != meta.target_paint_visuals;
+            if !is_animating && let Some(meta) = self.meta.get_mut(&node) {
+                meta.computed = self.cascade.cached(key).map(|c| Arc::clone(&c.style));
+            }
+            return Ok(());
+        }
+        // 目标样式确实因 `data-side`/`data-align`/`--anchor-*` 等发生变化：执行完整刷新。
+        self.refresh_element(
+            snapshot,
+            element,
+            size,
+            env,
+            paths,
+            motion,
+            index,
+            cascade_env,
+            invalidated,
+        )
+    }
+
     /// 重解析一个元素的样式；只有 Taffy 输入变化才失效几何。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn refresh_element(

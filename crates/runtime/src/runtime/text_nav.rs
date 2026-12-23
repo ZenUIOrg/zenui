@@ -193,6 +193,8 @@ impl Runtime {
             state.move_text_caret(element, key, modifiers.shift(), modifiers.control(), hint)
         }) {
             with_state(|state| state.mark_element_changed(element));
+            let mut sel_report = TurnReport::default();
+            self.fire_selection_change_slot(element, &mut sel_report);
         }
         Ok(())
     }

@@ -232,7 +232,9 @@ impl SplitAdapter {
                 self.gesture_changed = false;
                 true
             }
-            PointerEventKind::Enter | PointerEventKind::Leave => false,
+            PointerEventKind::Enter | PointerEventKind::Leave | PointerEventKind::LostCapture => {
+                false
+            }
         }
     }
 

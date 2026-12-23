@@ -544,7 +544,10 @@ fn pointer_handler(slot: ActionSlot) -> impl FnMut(&mut PointerEvent) + 'static 
             PointerEventKind::Cancel => PressableEvent::PointerCancel {
                 pointer_id: event.pointer_id(),
             },
-            PointerEventKind::Move | PointerEventKind::Enter | PointerEventKind::Leave => return,
+            PointerEventKind::Move
+            | PointerEventKind::Enter
+            | PointerEventKind::Leave
+            | PointerEventKind::LostCapture => return,
         };
         if let Ok(mut adapter) = slot.try_borrow_mut() {
             adapter.dispatch(press, Some(source));

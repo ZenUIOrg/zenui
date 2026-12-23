@@ -20,7 +20,7 @@ use zenui_runtime::{
     Children, ChildrenFactory, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent, Read,
     element_ref, mount_cx,
 };
-use zenui_style::vocabulary::{AttrKey, CollisionPolicy, Role};
+use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_blur,
     on_focus, on_keydown, on_keydown_bubble, on_pointer_enter, on_pointer_leave, on_window_closed,
@@ -315,13 +315,8 @@ fn build_overlay(
     open: Read<bool>,
     panel: SurfacePanel,
 ) -> PlanNode {
-    // 箭头不读取已解析的翻转结果；声明箭头时固定 clamp，让请求边保持稳定，
-    // 箭头因此总贴解析后的锚点侧。关闭箭头才使用配置的碰撞策略。
-    let collision = if options.has_arrow() {
-        CollisionPolicy::Clamp
-    } else {
-        options.collision_value()
-    };
+    // 场景放置后将最终边回填为 `data-side`，箭头自动随 `Flip` 翻转，保留配置的碰撞策略。
+    let collision = options.collision_value();
     // 进入与退出共用一个根过渡；两个方向都关闭时根不声明过渡。
     let overlay_styles = if options.has_enter_motion() || options.has_exit_motion() {
         *OVERLAY_STYLES

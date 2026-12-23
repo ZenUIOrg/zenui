@@ -54,6 +54,8 @@ const SUPPORTED_ATTRS: &[&str] = &[
     "value",
     "checked",
     "disabled",
+    "inert",
+    "persistent",
     "id",
     "dir",
     "type",

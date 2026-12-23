@@ -340,6 +340,7 @@ impl Runtime {
                         focused: None,
                         focused_id: None,
                         focused_tag: None,
+                        focus_visible: false,
                         focus_scopes: Vec::new(),
                         settle_before: None,
                         revision: 0,
@@ -827,11 +828,13 @@ impl Runtime {
                     } else {
                         None
                     };
-                    let submit = intrinsic == Some(Intrinsic::Button)
-                        && declares_submit("button", state.mounted_attr_text(tree, &attrs, "type"));
+                    let button_type = state.mounted_attr_text(tree, &attrs, "type");
+                    let submit_or_reset = intrinsic == Some(Intrinsic::Button)
+                        && (declares_submit("button", button_type)
+                            || declares_reset("button", button_type));
                     let semantics = SnapshotSemantics::new(
                         inherent_focusable(state, intrinsic, &events),
-                        actions_for_events(state, &events, submit),
+                        actions_for_events(state, &events, submit_or_reset),
                     );
                     let aux = state.nodes.reserve_element_aux(AuxSeed {
                         attrs,

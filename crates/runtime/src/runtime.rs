@@ -54,12 +54,13 @@ use zenui_presentation::{
     SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
 };
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BlurEvent, ChangeEvent,
-    ChildrenFactory, ClickEvent, Code, CompositionEvent, CompositionPhase, ElementRefId,
-    EnterFinishedEvent, ErasedRowView, ErasedStore, Event, ExitFinishedEvent, FactTree, FocusCause,
-    FocusEvent, FocusOrigin, ForDriver, ForRows, HandlerError, HandlerOutcome, InputEvent, Key,
-    KeyEvent, MountError, MountPlan, MountResult, PlanNode, Read, ReadFault, ReadValue,
-    SemanticsValue, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
+    AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BeforeInputEvent, BlurEvent,
+    ChangeEvent, ChildrenFactory, ClickEvent, ClipboardEvent, Code, CompositionEvent,
+    CompositionPhase, ElementRefId, EnterFinishedEvent, ErasedRowView, ErasedStore, Event,
+    ExitFinishedEvent, FactTree, FocusCause, FocusEvent, FocusOrigin, ForDriver, ForRows,
+    HandlerError, HandlerOutcome, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult,
+    PlanNode, Read, ReadFault, ReadValue, ResetEvent, ResizeEvent, ScrollEvent,
+    SelectionChangeEvent, SemanticsValue, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
@@ -165,11 +166,31 @@ pub enum IntentPayload {
         /// 几何的调用保持空提示，词级操作退回字素边界。
         hint: TextKeyHint,
     },
+    /// 一次键盘抬起；目标可以是节点或窗口根。
+    KeyUp {
+        /// 逻辑键。
+        key: Key,
+        /// 物理键码。
+        code: Code,
+        /// 本次抬起时的修饰键状态。
+        modifiers: Modifiers,
+    },
     /// 一次节点上下文菜单请求；位置缺失表示键盘调用。
     ContextMenu {
         /// 场景中的逻辑指针位置；键盘调用（Apps/Shift+F10）为 `None`。
         position: Option<zenui_view::Point>,
     },
+}
+
+/// 剪贴板动作类型，用于 [`Runtime::dispatch_clipboard_node`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClipboardAction {
+    /// 复制到剪贴板（`on:copy`）。
+    Copy,
+    /// 剪切到剪贴板（`on:cut`）。
+    Cut,
+    /// 从剪贴板粘贴（`on:paste`）。
+    Paste,
 }
 
 /// 一个路由型用户意图。
@@ -653,6 +674,8 @@ struct MountedTree {
     focused_id: Option<NodeId>,
     /// 焦点元素的 tag；元素卸载后仍用于同 tag 焦点接任。
     focused_tag: Option<&'static str>,
+    /// 当前树的 `:focus-visible` 模态标志（键盘/无障碍获焦为真，指针按压为假）。
+    focus_visible: bool,
     /// 活动焦点作用域栈，外层在前；最后一个是 topmost 模态 scope。
     ///
     /// 条目按已提交树的模态根身份同步；根消失时按保存的焦点恢复，
@@ -903,6 +926,8 @@ pub(crate) struct State {
     /// 宿主尚未取走的滚动请求，按树保存；同一目标只保留一次。
     pub(crate) pending_scroll_requests:
         BTreeMap<TreeSlot, Vec<(NodeId, crate::element_ref::ScrollRequestKind)>>,
+    /// 宿主/场景同步回运行时的最新元素布局与滚动几何；元素卸载时清理。
+    pub(crate) element_geometries: BTreeMap<NodeId, crate::element_ref::ElementGeometry>,
     /// 每棵树按已提交 revision 缓存的模态作用域根；焦点遍历、inert 与
     /// 作用域同步读同一份结果。
     modal_cache: RefCell<BTreeMap<TreeSlot, ModalRootCache>>,
@@ -1070,11 +1095,19 @@ struct FocusScopeEntry {
     saved_focus: Option<NodeId>,
 }
 
+/// 模态作用域模式：`Full` 同时锁焦点与指针，`TrapFocus` 只锁焦点，`Pointer` 只锁指针。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModalMode {
+    Full,
+    TrapFocus,
+    Pointer,
+}
+
 /// 一棵树按 revision 缓存的模态作用域根；`roots` 按前序排列，最后一个是
 /// topmost。缓存同时供焦点遍历与 inert 判定使用。
 struct ModalRootCache {
     revision: u64,
-    roots: Vec<(usize, NodeId)>,
+    roots: Vec<(usize, NodeId, ModalMode)>,
 }
 
 /// 旧焦点离开可见集合后的一次结算：旧目标（可选 blur）与接任目标。
@@ -1548,15 +1581,29 @@ enum EventKind {
     Input,
     Change,
     Submit,
+    Reset,
     KeyDown,
     KeyDownCapture,
     KeyDownBubble,
+    KeyUp,
+    KeyUpCapture,
+    KeyUpBubble,
     Focus,
     Blur,
+    FocusIn,
+    FocusOut,
     CompositionStart,
     CompositionUpdate,
     CompositionEnd,
     CompositionCancel,
+    BeforeInput,
+    Copy,
+    Paste,
+    Cut,
+    SelectionChange,
+    Scroll,
+    ScrollEnd,
+    Resize,
     PointerDown,
     PointerDownCapture,
     PointerDownBubble,
@@ -1571,6 +1618,7 @@ enum EventKind {
     PointerCancelBubble,
     PointerEnter,
     PointerLeave,
+    LostPointerCapture,
     GestureTap,
     GestureLongPress,
     GesturePanStart,

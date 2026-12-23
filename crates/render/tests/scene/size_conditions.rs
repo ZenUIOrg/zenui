@@ -698,28 +698,44 @@ fn a_grid_item_can_declare_the_query_container() {
     );
 }
 
-/// overlay 的尺寸由放置阶段独立测量，container 条件在那里无法有界解析。
+/// `<overlay>` 完成放置后，其子树内的 `@container` 条件可按已测量容器盒有界解析。
 #[test]
-fn container_conditions_inside_overlays_are_rejected() {
-    let overlay = SnapshotNode::Element(tw_fixture::element(
-        node(1),
-        "overlay",
-        "@container",
-        "",
-        Vec::new(),
-        None,
-        SnapshotSemantics::default(),
-        vec![element(2, "@sm:flex-row", Vec::new(), Vec::new())],
-    ));
-    let scene = snapshot(1, vec![overlay]);
-    let error = Scene::build(&scene, viewport(800.0, 400.0))
-        .expect_err("container conditions cannot resolve inside an overlay");
-    match error {
-        SceneError::UnsupportedSizeCondition {
-            node: offending, ..
-        } => {
-            assert_eq!(offending, node(2));
-        }
-        other => panic!("expected an unsupported size condition, got {other:?}"),
-    }
+fn container_conditions_inside_overlays_resolve_after_placement() {
+    let make_overlay = |width_class: &str| {
+        SnapshotNode::Element(tw_fixture::element(
+            node(1),
+            "overlay",
+            &format!("@container {width_class}"),
+            "",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            vec![element(
+                2,
+                "flex flex-col @sm:flex-row",
+                Vec::new(),
+                vec![
+                    element(3, "w-[40px] h-[20px]", Vec::new(), Vec::new()),
+                    element(4, "w-[40px] h-[20px]", Vec::new(), Vec::new()),
+                ],
+            )],
+        ))
+    };
+    let narrow = Scene::build(
+        &snapshot(1, vec![make_overlay("w-[200px]")]),
+        viewport(800.0, 400.0),
+    )
+    .expect("narrow overlay container query resolves");
+    assert_eq!(rect(&narrow, 3).x, rect(&narrow, 4).x);
+    assert!(rect(&narrow, 4).y > rect(&narrow, 3).y);
+
+    let wide = Scene::build(
+        &snapshot(2, vec![make_overlay("w-[420px]")]),
+        viewport(800.0, 400.0),
+    )
+    .expect("wide overlay container query resolves");
+    assert!(
+        rect(&wide, 4).x > rect(&wide, 3).x,
+        "@sm:flex-row inside a 420px @container overlay must lay out children horizontally"
+    );
 }

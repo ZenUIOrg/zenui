@@ -290,15 +290,11 @@ impl PopoverOptions {
 
     /// 是否在锚点一侧绘制方向指示箭头。
     ///
-    /// 箭头是面板内的装饰图标，指向请求的放置边；因为它不读取已解析的
-    /// 翻转结果，声明箭头时碰撞策略改为 `clamp`，避免面板翻转后箭头仍指向
-    /// 旧边。精确的锚点瞄准箭头由 renderer 的放置结果承担，组件不计算几何。
+    /// 场景放置后会将最终边投影为 `data-side`，箭头据此自动跟随 `CollisionPolicy::Flip`
+    /// 翻转，不再强制改写碰撞策略。
     #[must_use]
     pub fn arrow(mut self, arrow: bool) -> Self {
         self.arrow = arrow;
-        if arrow && self.collision == CollisionPolicy::Flip {
-            self.collision = CollisionPolicy::Clamp;
-        }
         self
     }
 

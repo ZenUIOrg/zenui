@@ -46,9 +46,13 @@ pub(crate) fn lower_attribute(
             }
             "change" => quote! { on_change },
             "submit" => quote! { on_submit },
+            "reset" => quote! { on_reset },
             "keydown" => quote! { on_keydown },
             "keydown_capture" => quote! { on_keydown_capture },
             "keydown_bubble" => quote! { on_keydown_bubble },
+            "keyup" => quote! { on_keyup },
+            "keyup_capture" => quote! { on_keyup_capture },
+            "keyup_bubble" => quote! { on_keyup_bubble },
             "focus" if matches!(&param, Some(Param::Value(name)) if name == "FocusEvent") => {
                 quote! { on_focus_value }
             }
@@ -57,6 +61,8 @@ pub(crate) fn lower_attribute(
                 quote! { on_blur_value }
             }
             "blur" => quote! { on_blur },
+            "focusin" => quote! { on_focusin },
+            "focusout" => quote! { on_focusout },
             "compositionstart" if matches!(&param, Some(Param::Value(name)) if name == "CompositionEvent") =>
             {
                 quote! { on_composition_start_value }
@@ -77,6 +83,15 @@ pub(crate) fn lower_attribute(
                 quote! { on_composition_cancel_value }
             }
             "compositioncancel" => quote! { on_composition_cancel },
+            "beforeinput" => quote! { on_beforeinput },
+            "copy" => quote! { on_copy },
+            "paste" => quote! { on_paste },
+            "cut" => quote! { on_cut },
+            "selectionchange" => quote! { on_selectionchange },
+            "scroll" => quote! { on_scroll },
+            "scrollend" => quote! { on_scrollend },
+            "resize" => quote! { on_resize },
+            "lostpointercapture" => quote! { on_lost_pointer_capture },
             "tap" => quote! { on_tap },
             "longpress" => quote! { on_long_press },
             "panstart" => quote! { on_pan_start },
@@ -710,12 +725,20 @@ fn event_payload(event: &str, root: &syn::Path) -> TokenStream {
         "input" => quote! { #root::view::InputEvent },
         "change" => quote! { #root::view::ChangeEvent },
         "submit" => quote! { #root::view::SubmitEvent },
-        "keydown" | "keydown_capture" | "keydown_bubble" => quote! { #root::view::KeyEvent },
-        "focus" => quote! { #root::view::FocusEvent },
-        "blur" => quote! { #root::view::BlurEvent },
+        "reset" => quote! { #root::view::ResetEvent },
+        "keydown" | "keydown_capture" | "keydown_bubble" | "keyup" | "keyup_capture"
+        | "keyup_bubble" => quote! { #root::view::KeyEvent },
+        "focus" | "focusin" => quote! { #root::view::FocusEvent },
+        "blur" | "focusout" => quote! { #root::view::BlurEvent },
         "compositionstart" | "compositionupdate" | "compositionend" | "compositioncancel" => {
             quote! { #root::view::CompositionEvent }
         }
+        "beforeinput" => quote! { #root::view::BeforeInputEvent },
+        "copy" | "paste" | "cut" => quote! { #root::view::ClipboardEvent },
+        "selectionchange" => quote! { #root::view::SelectionChangeEvent },
+        "scroll" | "scrollend" => quote! { #root::view::ScrollEvent },
+        "resize" => quote! { #root::view::ResizeEvent },
+        "lostpointercapture" => quote! { #root::view::PointerEvent },
         "tap" | "longpress" | "panstart" | "panmove" | "panend" | "pancancel" | "pinchstart"
         | "pinchmove" | "pinchend" | "pinchcancel" => {
             quote! { #root::view::GestureEvent }

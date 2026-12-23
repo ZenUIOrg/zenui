@@ -542,6 +542,11 @@ pub(super) fn declares_submit(tag: &str, type_attr: Option<&str>) -> bool {
     tag == "button" && type_attr == Some("submit")
 }
 
+/// 声明重置语义的按钮：`type="reset"`。
+pub(super) fn declares_reset(tag: &str, type_attr: Option<&str>) -> bool {
+    tag == "button" && type_attr == Some("reset")
+}
+
 /// 原生控件与显式 focus/blur 处理器决定元素的固有可聚焦性。
 pub(super) fn inherent_focusable(
     state: &State,
@@ -995,6 +1000,7 @@ impl State {
             capability_drain_active: false,
             settlement_capabilities: 0,
             pending_scroll_requests: BTreeMap::new(),
+            element_geometries: BTreeMap::new(),
             modal_cache: RefCell::new(BTreeMap::new()),
             anchor_receivers: BTreeMap::new(),
             window_receivers: BTreeMap::new(),
@@ -1149,6 +1155,7 @@ impl State {
         }
         // 事实订阅与动态 class 状态随元素卸载退订；槽位复用后旧登记不会命中新元素。
         self.remove_fact_receivers(id.node());
+        self.element_geometries.remove(&id);
         self.dynamic_classes.remove(&slot);
         self.dynamic_css_styles.remove(&slot);
         if let Some(element) = self.elements.get_mut(slot) {
@@ -1377,6 +1384,42 @@ impl State {
         )
     }
 
+    /// `type="reset"` 的按钮由 click/Enter 默认重置最近 form。
+    pub(super) fn is_reset_button(&self, element: usize) -> bool {
+        declares_reset(
+            self.element_tag(element),
+            self.element_attr_text(element, "type"),
+        )
+    }
+
+    /// 当前树的 `:focus-visible` 状态。
+    pub(crate) fn focus_visible_in(&self, key: TreeSlot) -> bool {
+        self.tree(key).is_some_and(|tree| tree.focus_visible)
+    }
+
+    /// 更新树的 `:focus-visible` 状态。
+    pub(crate) fn set_focus_visible_in(&mut self, key: TreeSlot, visible: bool) {
+        if let Some(tree) = self.tree_mut(key) {
+            tree.focus_visible = visible;
+        }
+    }
+
+    /// 读取 `<text-input>` 的归一化字符选区。
+    pub(crate) fn element_text_selection(&self, element: usize) -> Option<(usize, usize)> {
+        match self.element_local(element) {
+            LocalState::TextInput(editor) => editor.selection,
+            _ => None,
+        }
+    }
+
+    /// 读取 `<text-input>` 的当前光标字符偏移。
+    pub(crate) fn element_text_caret(&self, element: usize) -> Option<usize> {
+        match self.element_local(element) {
+            LocalState::TextInput(editor) => Some(editor.caret),
+            _ => None,
+        }
+    }
+
     /// 元素自己是否挂载了普通 click handler。
     pub(super) fn has_click_handler(&self, element: usize) -> bool {
         self.element_events(element).iter().any(|id| {
@@ -1408,6 +1451,7 @@ impl State {
         for payload in path.into_iter().rev() {
             if self.has_click_handler(payload)
                 || self.is_submit_button(payload)
+                || self.is_reset_button(payload)
                 || self.is_activation_control(payload)
             {
                 return Ok(Some(payload));
@@ -2490,9 +2534,11 @@ impl State {
         }
     }
 
-    /// 原生控件与显式挂接 focus/blur 的元素参与遍历；禁用元素不参与接任或 Tab 顺序。
+    /// 原生控件与显式挂接 focus/blur 的元素参与遍历；禁用与 `inert` 子树不参与接任或 Tab 顺序。
     pub(crate) fn is_focusable(&self, element: usize) -> bool {
-        !self.element_effectively_disabled(element) && self.element_is_inherently_focusable(element)
+        !self.element_effectively_disabled(element)
+            && !self.element_has_inert_ancestor(element)
+            && self.element_is_inherently_focusable(element)
     }
 
     /// 元素本身的键盘可聚焦语义；`disabled` 与可见性由调用方另行组合。

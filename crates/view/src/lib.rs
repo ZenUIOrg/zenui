@@ -30,19 +30,21 @@ pub use error::{
 // crate 内部使用；弃用提示只在调用点出现。
 #[allow(deprecated)]
 pub use event::{
-    ActivationId, AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, ChangeEvent, ChangeSubject,
-    ClickEvent, Code, CompositionEvent, CompositionPhase, ContextMenuEvent, EnterFinishedEvent,
-    Event, EventFlow, EventSource, EventTarget, ExitFinishedEvent, FactTree, FocusCause,
-    FocusEvent, FocusOrigin, InputEvent, Key, KeyEvent, Modifiers, MouseButton, Point, SubmitEvent,
-    WindowClosedEvent, WindowHiddenEvent, WindowTarget, chain_events, on_anchor_lost,
-    on_anchor_visibility, on_blur, on_blur_value, on_change, on_change_bool, on_click,
-    on_click_bubble, on_click_capture, on_click0, on_composition_cancel,
+    ActivationId, AnchorLostEvent, AnchorVisibilityEvent, BeforeInputEvent, BlurEvent, ChangeEvent,
+    ChangeSubject, ClickEvent, ClipboardEvent, Code, CompositionEvent, CompositionPhase,
+    ContextMenuEvent, EnterFinishedEvent, Event, EventFlow, EventSource, EventTarget,
+    ExitFinishedEvent, FactTree, FocusCause, FocusEvent, FocusOrigin, InputEvent, Key, KeyEvent,
+    Modifiers, MouseButton, Point, ResetEvent, ResizeEvent, ScrollEvent, SelectionChangeEvent,
+    SubmitEvent, WindowClosedEvent, WindowHiddenEvent, WindowTarget, chain_events, on_anchor_lost,
+    on_anchor_visibility, on_beforeinput, on_blur, on_blur_value, on_change, on_change_bool,
+    on_click, on_click_bubble, on_click_capture, on_click0, on_composition_cancel,
     on_composition_cancel_value, on_composition_end, on_composition_end_value,
     on_composition_start, on_composition_start_value, on_composition_update,
     on_composition_update_value, on_contextmenu, on_contextmenu_bubble, on_contextmenu_capture,
-    on_dblclick, on_enter_finished, on_exit_finished, on_focus, on_focus_value, on_input,
-    on_input_string, on_keydown, on_keydown_bubble, on_keydown_capture, on_submit,
-    on_window_closed, on_window_hidden,
+    on_copy, on_cut, on_dblclick, on_enter_finished, on_exit_finished, on_focus, on_focus_value,
+    on_focusin, on_focusout, on_input, on_input_string, on_keydown, on_keydown_bubble,
+    on_keydown_capture, on_keyup, on_keyup_bubble, on_keyup_capture, on_paste, on_reset, on_resize,
+    on_scroll, on_scrollend, on_selectionchange, on_submit, on_window_closed, on_window_hidden,
 };
 pub use gesture::{
     GestureEvent, GestureEventKind, on_long_press, on_pan_cancel, on_pan_end, on_pan_move,
@@ -62,11 +64,11 @@ pub use plan::{
 };
 pub use pointer::{
     HitLevel, HitPath, PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType,
-    Rect, WheelDelta, WheelEvent, WheelInput, on_pointer_cancel, on_pointer_cancel_bubble,
-    on_pointer_cancel_capture, on_pointer_down, on_pointer_down_bubble, on_pointer_down_capture,
-    on_pointer_enter, on_pointer_leave, on_pointer_move, on_pointer_move_bubble,
-    on_pointer_move_capture, on_pointer_up, on_pointer_up_bubble, on_pointer_up_capture, on_wheel,
-    on_wheel_bubble, on_wheel_capture,
+    Rect, WheelDelta, WheelEvent, WheelInput, on_lost_pointer_capture, on_pointer_cancel,
+    on_pointer_cancel_bubble, on_pointer_cancel_capture, on_pointer_down, on_pointer_down_bubble,
+    on_pointer_down_capture, on_pointer_enter, on_pointer_leave, on_pointer_move,
+    on_pointer_move_bubble, on_pointer_move_capture, on_pointer_up, on_pointer_up_bubble,
+    on_pointer_up_capture, on_wheel, on_wheel_bubble, on_wheel_capture,
 };
 pub use read::{
     FieldKey, IntoAttr, IntoText, OnceRead, Read, ReadFault, ReadIdentity, ReadSource, ReadValue,

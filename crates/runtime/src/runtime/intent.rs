@@ -277,6 +277,52 @@ impl Intent {
         )
     }
 
+    /// 一个节点 keyup；target 通常是焦点节点。
+    pub const fn keyup(target: NodeId, key: Key, modifiers: Modifiers) -> Self {
+        Self::keyup_with(target, key, Code::Other(0), modifiers)
+    }
+
+    /// 带物理键与修饰键的节点 keyup。
+    pub const fn keyup_with(target: NodeId, key: Key, code: Code, modifiers: Modifiers) -> Self {
+        Self::new(
+            EventSource::Keyboard,
+            EventTarget::Node(target),
+            IntentPayload::KeyUp {
+                key,
+                code,
+                modifiers,
+            },
+            modifiers,
+        )
+    }
+
+    /// 窗口级 keyup（自动路由到当前焦点节点）。
+    pub const fn keyup_window(window: WindowCtx, key: Key, modifiers: Modifiers) -> Self {
+        Self::keyup_window_with(window, key, Code::Other(0), modifiers)
+    }
+
+    /// 带物理键与修饰键的窗口级 keyup。
+    pub const fn keyup_window_with(
+        window: WindowCtx,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+    ) -> Self {
+        Self::new(
+            EventSource::Keyboard,
+            EventTarget::Window(WindowTarget::new(
+                window.runtime_id(),
+                window.activation_id(),
+            )),
+            IntentPayload::KeyUp {
+                key,
+                code,
+                modifiers,
+            },
+            modifiers,
+        )
+    }
+
     /// 意图来源：指针、键盘、窗口或辅助功能。
     pub const fn source(self) -> EventSource {
         self.source

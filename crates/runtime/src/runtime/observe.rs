@@ -1068,8 +1068,10 @@ pub(super) fn collect_focusable(state: &State, nodes: &[MountedNode], order: &mu
                 if state.is_focusable(*id) {
                     order.push(*id);
                 }
-                // 禁用元素的子树整体退出焦点顺序，不能只跳过元素本身。
-                if !state.element_is_disabled(*id) {
+                // 禁用或 `inert` 元素的子树整体退出焦点顺序，不能只跳过元素本身。
+                if !state.element_is_disabled(*id)
+                    && state.element_attr_bool(*id, "inert") != Some(true)
+                {
                     collect_focusable(state, &state.elements[*id].children, order);
                 }
             }
@@ -1321,15 +1323,29 @@ pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::Input => "input",
         EventKind::Change => "change",
         EventKind::Submit => "submit",
+        EventKind::Reset => "reset",
         EventKind::KeyDown => "keydown",
         EventKind::KeyDownCapture => "keydown_capture",
         EventKind::KeyDownBubble => "keydown_bubble",
+        EventKind::KeyUp => "keyup",
+        EventKind::KeyUpCapture => "keyup_capture",
+        EventKind::KeyUpBubble => "keyup_bubble",
         EventKind::Focus => "focus",
         EventKind::Blur => "blur",
+        EventKind::FocusIn => "focusin",
+        EventKind::FocusOut => "focusout",
         EventKind::CompositionStart => "compositionstart",
         EventKind::CompositionUpdate => "compositionupdate",
         EventKind::CompositionEnd => "compositionend",
         EventKind::CompositionCancel => "compositioncancel",
+        EventKind::BeforeInput => "beforeinput",
+        EventKind::Copy => "copy",
+        EventKind::Paste => "paste",
+        EventKind::Cut => "cut",
+        EventKind::SelectionChange => "selectionchange",
+        EventKind::Scroll => "scroll",
+        EventKind::ScrollEnd => "scrollend",
+        EventKind::Resize => "resize",
         EventKind::PointerDown => "pointerdown",
         EventKind::PointerDownCapture => "pointerdown_capture",
         EventKind::PointerDownBubble => "pointerdown_bubble",
@@ -1344,6 +1360,7 @@ pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::PointerCancelBubble => "pointercancel_bubble",
         EventKind::PointerEnter => "pointerenter",
         EventKind::PointerLeave => "pointerleave",
+        EventKind::LostPointerCapture => "lostpointercapture",
         EventKind::GestureTap => "tap",
         EventKind::GestureLongPress => "longpress",
         EventKind::GesturePanStart => "panstart",

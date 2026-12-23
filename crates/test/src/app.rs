@@ -1190,6 +1190,7 @@ impl TestApp {
                 state.pressed = None;
                 state.hover_convergence.reset();
             }
+            zenui::view::PointerEventKind::LostCapture => {}
         }
     }
 }

@@ -331,6 +331,50 @@ impl ElementRef {
         })
     }
 
+    /// 引用元素的最近一次同步布局几何（窗口逻辑坐标）。
+    ///
+    /// 几何由宿主或场景经 [`crate::Runtime::sync_element_geometries`] 写回；
+    /// 首次同步之前返回 `Ok(None)`。读取不会触发布局或重入。
+    pub fn geometry(self) -> Result<Option<ElementGeometry>, ElementRefError> {
+        self.with_element(|state, id| Ok(state.element_geometries.get(&id).copied()))
+    }
+
+    /// 引用元素在窗口逻辑坐标下的已提交外边框矩形。
+    pub fn rect(self) -> Result<Option<zenui_view::Rect>, ElementRefError> {
+        Ok(self.geometry()?.map(|g| g.rect))
+    }
+
+    /// 引用元素作为滚动容器时的当前滚动偏移 `(scroll_x, scroll_y)`。
+    pub fn scroll_offset(self) -> Result<Option<(f32, f32)>, ElementRefError> {
+        Ok(self.geometry()?.map(|g| g.scroll_offset))
+    }
+
+    /// 引用元素作为滚动容器时的内容总尺寸 `(scroll_width, scroll_height)`。
+    pub fn scroll_size(self) -> Result<Option<(f32, f32)>, ElementRefError> {
+        Ok(self.geometry()?.map(|g| g.scroll_size))
+    }
+
+    /// 引用元素作为滚动容器时的可视客户区尺寸 `(client_width, client_height)`。
+    pub fn client_size(self) -> Result<Option<(f32, f32)>, ElementRefError> {
+        Ok(self.geometry()?.map(|g| g.client_size))
+    }
+
+    /// 若引用绑定到 `<text-input>`，返回当前已提交的归一化字符选区 `(start, end)`。
+    pub fn selection_range(self) -> Result<Option<(usize, usize)>, ElementRefError> {
+        self.with_element(|state, id| {
+            let slot = state.element_slot(id).ok_or(ElementRefError::Stale)?;
+            Ok(state.element_text_selection(slot))
+        })
+    }
+
+    /// 若引用绑定到 `<text-input>`，返回当前光标字符偏移。
+    pub fn caret_offset(self) -> Result<Option<usize>, ElementRefError> {
+        self.with_element(|state, id| {
+            let slot = state.element_slot(id).ok_or(ElementRefError::Stale)?;
+            Ok(state.element_text_caret(slot))
+        })
+    }
+
     /// 引用元素的 opaque 锚点身份；供 overlay/popup 放置使用，不含几何。
     ///
     /// 锚点是当前已挂载元素的身份；元素卸载后调用返回 `Unbound`/`Stale`，
@@ -433,6 +477,21 @@ fn require_handler_phase(state: &crate::runtime::State) -> Result<(), ElementRef
     } else {
         Err(ElementRefError::Reentrant)
     }
+}
+
+/// 宿主或场景同步回运行时的元素几何快照（逻辑点）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElementGeometry {
+    /// 元素外边框盒在窗口逻辑坐标下的矩形。
+    pub rect: zenui_view::Rect,
+    /// 元素内容盒在窗口逻辑坐标下的矩形。
+    pub content_rect: zenui_view::Rect,
+    /// 滚动容器当前滚动偏移 `(scroll_x, scroll_y)`。
+    pub scroll_offset: (f32, f32),
+    /// 滚动容器内容总尺寸 `(scroll_width, scroll_height)`。
+    pub scroll_size: (f32, f32),
+    /// 滚动容器可视客户区尺寸 `(client_width, client_height)`。
+    pub client_size: (f32, f32),
 }
 
 /// 引用当前绑定元素的 opaque 锚点身份。

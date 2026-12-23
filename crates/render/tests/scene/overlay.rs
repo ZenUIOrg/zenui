@@ -1681,3 +1681,71 @@ fn cross_axis_shift_never_crosses_the_anchors_far_edge() {
     let rect_right = rect_of(&scene_right, 3);
     assert_eq!(rect_right.x, 430.0);
 }
+
+#[test]
+fn overlay_placement_feedback_populates_data_side_and_css_custom_properties() {
+    // 锚点宽 140、高 30，位于视口底部附近（y = 250），请求 `side="bottom"` 必然翻转到 `top`。
+    // 浮层使用 `w-[var(--anchor-width)]` 继承锚点宽度，并检查子元素响应 `[[data-side=top]_&]:opacity-50`。
+    let snap = snapshot(vec![element(
+        1,
+        "view",
+        "root",
+        "relative",
+        vec![width(400.0), height(300.0)],
+        Vec::new(),
+        vec![
+            boxed(5, "top-spacer", "", 10.0, 250.0, Vec::new()),
+            boxed(2, "trigger", "", 140.0, 30.0, Vec::new()),
+            overlay(
+                3,
+                Some(2),
+                placement_attrs("bottom", "start", 4.0),
+                vec![element(
+                    4,
+                    "view",
+                    "panel",
+                    "w-[var(--anchor-width)] h-[60px] [[data-side=top]_&]:opacity-50",
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )],
+            ),
+        ],
+    )]);
+    let scene = build(&snap);
+    let placement = placement_of(&scene, 3);
+    assert_eq!(placement.side(), PlacementSide::Top);
+    assert!(placement.flipped());
+
+    let panel_el = scene.node(node(4)).expect("panel");
+    assert_eq!(
+        panel_el.rect().width,
+        140.0,
+        "w-[var(--anchor-width)] must size the overlay panel to match the 140px anchor"
+    );
+    assert_eq!(
+        panel_el.resolved_style().opacity(),
+        0.5,
+        "[[data-side=top]_&]:opacity-50 must activate when the overlay flips to top"
+    );
+    let ov_computed = scene.node(node(3)).expect("overlay").computed_style();
+    let custom = &ov_computed
+        .custom
+        .as_deref()
+        .expect("overlay custom props")
+        .values;
+    let get_prop = |name: &str| {
+        zenui_style::cascade::CustomPropId::lookup_existing(name)
+            .and_then(|id| custom.get(&id))
+            .and_then(|v| match v {
+                zenui_style::cascade::CustomPropValue::Valid(s) => Some(s.as_str()),
+                zenui_style::cascade::CustomPropValue::GuaranteedInvalid => None,
+            })
+    };
+    assert_eq!(get_prop("--anchor-width"), Some("140px"));
+    assert_eq!(get_prop("--anchor-height"), Some("30px"));
+    assert!(get_prop("--available-width").is_some());
+    assert!(get_prop("--available-height").is_some());
+    assert!(get_prop("--transform-origin").is_some());
+    assert!(get_prop("--arrow-offset").is_some());
+}

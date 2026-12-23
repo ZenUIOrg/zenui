@@ -472,7 +472,7 @@ fn arrow_clamp_window(_: WindowCtx) -> MountResult<MountPlan> {
 }
 
 #[test]
-fn arrowed_tooltips_keep_the_requested_side_under_clamp_and_paint_on_the_anchor_edge() {
+fn arrowed_tooltips_flip_at_viewport_edges_and_follow_resolved_data_side() {
     use zenui::presentation::SnapshotAttr;
 
     let mut app = TestApp::new();
@@ -527,28 +527,25 @@ fn arrowed_tooltips_keep_the_requested_side_under_clamp_and_paint_on_the_anchor_
         win.tick().expect("open the tooltip");
         assert!(tooltip_visible(&mut win, name), "{name} is open");
 
+        let expected = requested.opposite();
         let overlay = placed_overlay(&mut win).expect("the tooltip is placed");
-        let (panel_rect, icon_rect, arrow_side, icon_id) = {
+        let (panel_rect, icon_rect, arrow_side, icon_id, has_rotate) = {
             let scene = win.scene().expect("scene");
             let placement = scene.placement(overlay).expect("resolved placement");
             assert_eq!(
                 placement.side(),
-                requested,
-                "{requested:?} keeps the requested side under clamp"
+                expected,
+                "{requested:?} flips to {expected:?} when clipped at the viewport edge"
             );
             assert!(
-                placement.clamped(),
-                "the oversized panel is clamped instead of flipping"
-            );
-            assert!(
-                !placement.flipped(),
-                "an arrowed tooltip never flips to the other side"
+                placement.flipped(),
+                "an arrowed tooltip flips cleanly now that data-side feeds back into cascade"
             );
             let arrow = scene.overlay_arrow(overlay, 8.0).expect("arrow geometry");
             assert_eq!(
                 arrow.side(),
-                requested,
-                "the scene arrow follows the same resolved side"
+                expected,
+                "the scene arrow follows the same flipped side"
             );
             let icons: Vec<_> = scene
                 .elements()
@@ -556,14 +553,26 @@ fn arrowed_tooltips_keep_the_requested_side_under_clamp_and_paint_on_the_anchor_
                 .filter(|element| element.tag() == "icon")
                 .collect();
             assert_eq!(icons.len(), 1, "the open panel paints exactly one chevron");
+            let rotated = icons[0]
+                .computed_style()
+                .effects
+                .as_deref()
+                .and_then(|e| e.rotate)
+                .is_some();
             (
                 scene.node(overlay).expect("panel").rect(),
                 icons[0].rect(),
                 arrow.side(),
                 icons[0].id(),
+                rotated,
             )
         };
-        assert_eq!(arrow_side, requested);
+        assert_eq!(arrow_side, expected);
+        assert!(
+            has_rotate,
+            "flipped {requested:?} -> {expected:?} arrow rotates 180deg via [data-side={}]",
+            expected.name()
+        );
         assert!(
             icon_rect.x >= panel_rect.x
                 && icon_rect.y >= panel_rect.y
@@ -571,25 +580,21 @@ fn arrowed_tooltips_keep_the_requested_side_under_clamp_and_paint_on_the_anchor_
                 && icon_rect.y + icon_rect.height <= panel_rect.y + panel_rect.height,
             "the chevron stays inside the panel: {icon_rect:?} in {panel_rect:?}"
         );
-        match requested {
-            PlacementSide::Left => assert!(
-                icon_rect.x - panel_rect.x < 32.0,
-                "a left placement puts the chevron on the physical left edge"
-            ),
+        match expected {
             PlacementSide::Right => assert!(
+                icon_rect.x - panel_rect.x < 32.0,
+                "a panel flipped to Right puts the chevron on its physical left (anchor-facing) edge"
+            ),
+            PlacementSide::Left => assert!(
                 panel_rect.x + panel_rect.width - (icon_rect.x + icon_rect.width) < 32.0,
-                "a right placement puts the chevron on the physical right edge"
+                "a panel flipped to Left puts the chevron on its physical right (anchor-facing) edge"
             ),
             PlacementSide::Top | PlacementSide::Bottom => {
                 let panel_center = panel_rect.x + panel_rect.width / 2.0;
                 let icon_center = icon_rect.x + icon_rect.width / 2.0;
                 assert!(
                     (panel_center - icon_center).abs() < 2.0,
-                    "the vertical chevron centers above the content"
-                );
-                assert!(
-                    icon_rect.y - panel_rect.y < 32.0,
-                    "the vertical chevron sits in the panel's leading edge"
+                    "the vertical chevron centers along the panel"
                 );
             }
             PlacementSide::Start
@@ -606,7 +611,7 @@ fn arrowed_tooltips_keep_the_requested_side_under_clamp_and_paint_on_the_anchor_
         assert_eq!(
             painted.attr("name").and_then(SnapshotAttr::as_text),
             Some(chevron),
-            "{requested:?} points at the anchor"
+            "{requested:?} keeps its base chevron glyph"
         );
 
         win.key(Key::Escape, Modifiers::default())

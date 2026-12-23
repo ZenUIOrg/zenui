@@ -107,6 +107,8 @@ pub enum PointerEventKind {
     Enter,
     /// 指针离开元素。
     Leave,
+    /// 指针捕获被释放或丢失。
+    LostCapture,
 }
 
 /// 当前按下的指针按键集合。
@@ -328,6 +330,7 @@ pub struct PointerEvent {
     buttons: PointerButtons,
     pressure: f32,
     modifiers: Modifiers,
+    timestamp_ms: u64,
     flow: EventFlow,
 }
 
@@ -364,8 +367,21 @@ impl PointerEvent {
             buttons,
             pressure,
             modifiers,
+            timestamp_ms: 0,
             flow: EventFlow::NONE,
         }
+    }
+
+    /// 设置宿主/运行时采样的单调时间戳（毫秒）。
+    #[doc(hidden)]
+    pub const fn with_timestamp_ms(mut self, timestamp_ms: u64) -> Self {
+        self.timestamp_ms = timestamp_ms;
+        self
+    }
+
+    /// 本次指针事件的单调时间戳（毫秒），供拖拽速度追踪与手势阈值计算。
+    pub const fn timestamp_ms(&self) -> u64 {
+        self.timestamp_ms
     }
 
     /// 本次事件的类别。
@@ -621,6 +637,7 @@ pub struct PointerInput {
     hit_path: Option<HitPath>,
     window: Option<crate::WindowTarget>,
     caret: Option<usize>,
+    timestamp_ms: u64,
 }
 
 impl PointerInput {
@@ -644,7 +661,19 @@ impl PointerInput {
             hit_path: None,
             window: None,
             caret: None,
+            timestamp_ms: 0,
         }
+    }
+
+    /// 设置宿主采样的单调时间戳（毫秒）；为 `0` 时 runtime 自动回退到自身时钟。
+    pub const fn with_timestamp_ms(mut self, timestamp_ms: u64) -> Self {
+        self.timestamp_ms = timestamp_ms;
+        self
+    }
+
+    /// 本次指针输入携带的单调时间戳（毫秒）。
+    pub const fn timestamp_ms(&self) -> u64 {
+        self.timestamp_ms
     }
 
     /// 设置本次变化的按键。
@@ -971,6 +1000,16 @@ where
     R: IntoHandlerOutcome,
 {
     pointer_attr(Event::PointerLeave(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册 lostpointercapture 处理器；在元素的指针捕获被释放或丢失时运行。
+pub fn on_lost_pointer_capture<R>(mut handler: impl FnMut(&mut PointerEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    pointer_attr(Event::LostPointerCapture(Box::new(move |event| {
         handler(event).into_handler_outcome()
     })))
 }

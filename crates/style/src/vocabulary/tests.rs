@@ -164,15 +164,29 @@ const CURRENT_EVENTS: &[&str] = &[
     "input",
     "change",
     "submit",
+    "reset",
     "keydown",
     "keydown_capture",
     "keydown_bubble",
+    "keyup",
+    "keyup_capture",
+    "keyup_bubble",
     "focus",
     "blur",
+    "focusin",
+    "focusout",
     "compositionstart",
     "compositionupdate",
     "compositionend",
     "compositioncancel",
+    "beforeinput",
+    "copy",
+    "paste",
+    "cut",
+    "selectionchange",
+    "scroll",
+    "scrollend",
+    "resize",
     "pointerdown",
     "pointerdown_capture",
     "pointerdown_bubble",
@@ -187,6 +201,7 @@ const CURRENT_EVENTS: &[&str] = &[
     "pointercancel_bubble",
     "pointerenter",
     "pointerleave",
+    "lostpointercapture",
     "tap",
     "longpress",
     "panstart",
@@ -440,7 +455,7 @@ fn event_names_are_closed_and_round_trip() {
         assert_eq!(entry.value().descriptor(), entry);
         assert!(entry.aliases().is_empty());
     }
-    assert!(EventKey::from_name("paste").is_err());
+    assert!(EventKey::from_name("touchforcechange").is_err());
     assert!(
         EventKey::from_name("on:click").is_err(),
         "the `on:` prefix belongs to attribute syntax"
@@ -467,8 +482,8 @@ fn unknown_names_report_their_domain_and_text() {
         ),
         (
             VocabularyKind::Event,
-            EventKey::from_name("paste").expect_err("unknown event"),
-            "unknown event `paste`",
+            EventKey::from_name("touchforcechange").expect_err("unknown event"),
+            "unknown event `touchforcechange`",
         ),
         (
             VocabularyKind::PlacementSide,

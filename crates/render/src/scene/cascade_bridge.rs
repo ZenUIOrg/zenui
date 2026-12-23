@@ -99,8 +99,18 @@ pub(super) fn apply_cascade_overlay(
     if let Some(parent) = parent_computed {
         input = input.with_parent_style(parent);
     }
-    let out = Resolve::run_with_extra_inline_and_deps(input, element.inline_decls(), dep_recorder)
-        .map_err(|err| map_resolve_error(element.id(), err))?;
+    let overlay_decls = cascade.overlay_inline_decls(element.key());
+    let out = if overlay_decls.is_empty() {
+        Resolve::run_with_extra_inline_and_deps(input, element.inline_decls(), dep_recorder)
+    } else if element.inline_decls().is_empty() {
+        Resolve::run_with_extra_inline_and_deps(input, overlay_decls, dep_recorder)
+    } else {
+        let mut merged = Vec::with_capacity(overlay_decls.len() + element.inline_decls().len());
+        merged.extend_from_slice(overlay_decls);
+        merged.extend_from_slice(element.inline_decls());
+        Resolve::run_with_extra_inline_and_deps(input, &merged, dep_recorder)
+    }
+    .map_err(|err| map_resolve_error(element.id(), err))?;
 
     let mut cascade_transform = None;
     let mut paint_visuals = None;

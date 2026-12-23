@@ -372,6 +372,12 @@ impl ResolvedPlacement {
             arrow_padding: 0.0,
         }
     }
+
+    /// 锁定边二次回填布局时保留首次碰撞解析记录的 `flipped` 标志。
+    pub(super) const fn with_flipped(mut self, flipped: bool) -> Self {
+        self.flipped = flipped;
+        self
+    }
 }
 
 /// 锚定 overlay 的箭头几何。

@@ -15,10 +15,10 @@ use zenui_style::cascade::motion_ir::collect_active_keyframes;
 use zenui_style::cascade::{
     CapabilityMatrix, CascadeDirection, ColorRgba, ColorSchemePref, ComputedStyle,
     ContainerTypeFact, ContainerTypeVal, ContrastPref, ElementTree, Environment, Facts,
-    FixedFactor, FixedPx, ForcedColorsPref, Inherited, KeyframesDef, LogicalSiblingPosition,
-    MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoElementMask, PseudoStateFlags,
-    ReducedMotionPref, RelationDeps, Resolve, ResolveInput, SheetRef, StyleLayers,
-    SystemColorPalette, ThemeGeneration, ThemeVars,
+    FixedFactor, FixedPx, ForcedColorsPref, Inherited, InlineDecl, KeyframesDef,
+    LogicalSiblingPosition, MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId,
+    PseudoElementMask, PseudoStateFlags, ReducedMotionPref, RelationDeps, Resolve, ResolveInput,
+    SheetRef, StyleLayers, SystemColorPalette, ThemeGeneration, ThemeVars,
 };
 use zenui_style::theme::ThemeMode;
 use zenui_style::token::ColorToken;
@@ -75,6 +75,8 @@ pub(super) struct RetainedCascadeTree {
     node_pseudo_mask: Vec<PseudoElementMask>,
     /// 已解析的级联计算样式缓存（按 `PresentationKey` 索引）。
     computed: HashMap<PresentationKey, CachedComputed>,
+    /// 浮层放置阶段回填到 `<overlay>` 根的自定义属性声明（`--anchor-width` 等）。
+    overlay_inline_decls: HashMap<PresentationKey, Vec<InlineDecl>>,
     /// 上一帧生效的交互成员列表（用于对称差增量失效，零全树扫描）。
     last_hover_members: Vec<NodeId>,
     last_press_members: Vec<NodeId>,
@@ -104,6 +106,7 @@ impl RetainedCascadeTree {
             node_own_pseudo_mask: Vec::new(),
             node_pseudo_mask: Vec::new(),
             computed: HashMap::new(),
+            overlay_inline_decls: HashMap::new(),
             last_hover_members: Vec::new(),
             last_press_members: Vec::new(),
             last_focus_members: Vec::new(),
@@ -229,6 +232,7 @@ impl RetainedCascadeTree {
             node_own_pseudo_mask,
             node_pseudo_mask,
             computed: HashMap::new(),
+            overlay_inline_decls: HashMap::new(),
             last_hover_members,
             last_press_members,
             last_focus_members,
@@ -490,6 +494,70 @@ impl RetainedCascadeTree {
             &mut ignored,
         );
         resolved
+    }
+
+    /// 读取浮层放置阶段注入的额外内联自定义属性声明。
+    pub(super) fn overlay_inline_decls(&self, key: PresentationKey) -> &[InlineDecl] {
+        self.overlay_inline_decls
+            .get(&key)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// 将浮层解析后的 `data-side`、`data-align` 属性与自定义属性（`--anchor-width`、
+    /// `--anchor-height`、`--available-width`、`--available-height`、`--transform-origin`、
+    /// `--arrow-offset`）回填到级联树与内联声明，返回是否存在任意变更。
+    pub(super) fn apply_overlay_placement_feedback(
+        &mut self,
+        key: PresentationKey,
+        side: &str,
+        align: &str,
+        decls: Vec<InlineDecl>,
+        cascade_env: &Environment,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        let Some(&nid) = self.key_to_node.get(&key) else {
+            return false;
+        };
+        let mut changed = false;
+        let attrs_differ = self.tree.node(nid).is_some_and(|facts| {
+            let cur_side = facts.attrs.get("data-side").map(String::as_str);
+            let cur_align = facts.attrs.get("data-align").map(String::as_str);
+            cur_side != Some(side) || cur_align != Some(align)
+        });
+        if attrs_differ {
+            let tree = Arc::make_mut(&mut self.tree);
+            if tree.set_node_attr(nid, "data-side", Some(side.to_owned()), cascade_env, dirty) {
+                dirty.insert(nid);
+            }
+            if tree.set_node_attr(
+                nid,
+                "data-align",
+                Some(align.to_owned()),
+                cascade_env,
+                dirty,
+            ) {
+                dirty.insert(nid);
+            }
+            changed = true;
+        }
+        let decls_differ = self.overlay_inline_decls.get(&key) != Some(&decls);
+        if decls_differ {
+            if decls.is_empty() {
+                self.overlay_inline_decls.remove(&key);
+            } else {
+                self.overlay_inline_decls.insert(key, decls);
+            }
+            dirty.insert(nid);
+            changed = true;
+        }
+        if changed {
+            self.push_structural_dependents(nid, dirty);
+            self.enqueue_subtree(nid, dirty);
+        }
+        changed
     }
 
     /// 构造指定元素的树内 [`Facts`]（主体派生容器类型/名称由本次 `Resolve` 单源产出）。

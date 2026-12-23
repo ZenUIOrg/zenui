@@ -930,6 +930,8 @@ pub enum Event {
     Change(Box<dyn FnMut(&mut ChangeEvent) -> HandlerOutcome>),
     /// form 提交处理器；`type="submit"` 按钮点击或输入框 Enter 触发。
     Submit(Box<dyn FnMut(&mut SubmitEvent) -> HandlerOutcome>),
+    /// form 重置处理器；`type="reset"` 按钮激活或显式派发触发。
+    Reset(Box<dyn FnMut(&mut ResetEvent) -> HandlerOutcome>),
     /// 节点 keydown 处理器；从派发目标节点向窗口根选择最近的处理器
     /// （closest-wins），只运行一个。
     KeyDown(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
@@ -938,10 +940,20 @@ pub enum Event {
     KeyDownCapture(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
     /// 冒泡阶段 keydown：目标节点的父节点到窗口根；晚于 `KeyDown`。
     KeyDownBubble(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
-    /// 焦点落到节点时运行；结算只读取 [`HandlerOutcome`]，不读取 flow。
+    /// 节点 keyup 处理器；按 closest-wins 派发。
+    KeyUp(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
+    /// 捕获阶段 keyup：窗口根到派发目标节点。
+    KeyUpCapture(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
+    /// 冒泡阶段 keyup：目标节点的父节点到窗口根。
+    KeyUpBubble(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
+    /// 焦点落到节点时运行；不冒泡。结算只读取 [`HandlerOutcome`]，不读取 flow。
     Focus(Box<dyn FnMut(&mut FocusEvent) -> HandlerOutcome>),
-    /// 焦点离开节点时运行；结算只读取 [`HandlerOutcome`]，不读取 flow。
+    /// 焦点离开节点时运行；不冒泡。结算只读取 [`HandlerOutcome`]，不读取 flow。
     Blur(Box<dyn FnMut(&mut BlurEvent) -> HandlerOutcome>),
+    /// 节点或其后代获得焦点时沿祖先链冒泡运行。
+    FocusIn(Box<dyn FnMut(&mut FocusEvent) -> HandlerOutcome>),
+    /// 节点或其后代失去焦点时沿祖先链冒泡运行。
+    FocusOut(Box<dyn FnMut(&mut BlurEvent) -> HandlerOutcome>),
     /// 本地组合开始；`text` 是空 preedit。
     CompositionStart(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
     /// 组合 preedit 更新；`text` 是新的 preedit 全文。
@@ -950,6 +962,22 @@ pub enum Event {
     CompositionEnd(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
     /// 组合取消；`text` 是被丢弃的 preedit，编辑器已恢复到组合前的位置。
     CompositionCancel(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
+    /// 文本编辑应用前的可取消事件；`consume`/`prevent_default` 阻止本次编辑。
+    BeforeInput(Box<dyn FnMut(&mut BeforeInputEvent) -> HandlerOutcome>),
+    /// 剪贴板复制事件；沿祖先链冒泡。
+    Copy(Box<dyn FnMut(&mut ClipboardEvent) -> HandlerOutcome>),
+    /// 剪贴板粘贴事件；沿祖先链冒泡。
+    Paste(Box<dyn FnMut(&mut ClipboardEvent) -> HandlerOutcome>),
+    /// 剪贴板剪切事件；沿祖先链冒泡。
+    Cut(Box<dyn FnMut(&mut ClipboardEvent) -> HandlerOutcome>),
+    /// 文本选区或光标位置变化事件。
+    SelectionChange(Box<dyn FnMut(&mut SelectionChangeEvent) -> HandlerOutcome>),
+    /// 滚动容器滚动事件。
+    Scroll(Box<dyn FnMut(&mut ScrollEvent) -> HandlerOutcome>),
+    /// 滚动容器滚动结束事件。
+    ScrollEnd(Box<dyn FnMut(&mut ScrollEvent) -> HandlerOutcome>),
+    /// 元素布局尺寸变化事件。
+    Resize(Box<dyn FnMut(&mut ResizeEvent) -> HandlerOutcome>),
     /// closest-wins 选出的 pointerdown 处理器（命中元素或其最近祖先），在
     /// 捕获之后、冒泡之前运行。
     PointerDown(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
@@ -979,6 +1007,8 @@ pub enum Event {
     PointerEnter(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
     /// 元素离开命中路径；只在该元素上运行一次，不冒泡。
     PointerLeave(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 指针捕获释放或丢失；只在原捕获元素上运行一次，不冒泡。
+    LostPointerCapture(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
     /// closest-wins 选出的 tap 处理器；笔/触控短按识别。
     GestureTap(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
     /// closest-wins 选出的 long-press 处理器；未消费时默认打开上下文菜单。
@@ -1076,6 +1106,454 @@ impl SubmitEvent {
 
     /// 是否跳过默认动作（与其余事件类型统一的命名）。
     pub const fn prevents_default(&self) -> bool {
+        self.flow.prevents_default()
+    }
+}
+
+/// 表单重置的 typed 载荷。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ResetEvent {
+    form: NodeId,
+    source: EventSource,
+    flow: EventFlow,
+}
+
+impl ResetEvent {
+    #[doc(hidden)]
+    pub fn new(form: NodeId, source: EventSource) -> Self {
+        Self {
+            form,
+            source,
+            flow: EventFlow::NONE,
+        }
+    }
+
+    /// 最近的 form 祖先。
+    pub const fn form(&self) -> NodeId {
+        self.form
+    }
+
+    /// 触发重置的来源：指针、键盘或辅助技术。
+    pub const fn source(&self) -> EventSource {
+        self.source
+    }
+
+    /// 停止后续处理并记录消费位。
+    pub fn consume(&mut self) {
+        self.flow.consume();
+    }
+
+    /// 跳过默认动作。
+    pub fn prevent_default(&mut self) {
+        self.flow.prevent_default();
+    }
+
+    /// 是否已消费。
+    pub const fn is_consumed(&self) -> bool {
+        self.flow.is_consumed()
+    }
+
+    /// 是否跳过默认动作。
+    pub const fn prevents_default(&self) -> bool {
+        self.flow.prevents_default()
+    }
+}
+
+/// 文本编辑应用前的可取消载荷（`on:beforeinput`）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BeforeInputEvent {
+    source: EventSource,
+    target: NodeId,
+    current_target: NodeId,
+    input_type: String,
+    data: Option<String>,
+    flow: EventFlow,
+}
+
+impl BeforeInputEvent {
+    #[doc(hidden)]
+    pub fn new(
+        source: EventSource,
+        target: NodeId,
+        input_type: impl Into<String>,
+        data: Option<String>,
+    ) -> Self {
+        Self {
+            source,
+            target,
+            current_target: target,
+            input_type: input_type.into(),
+            data,
+            flow: EventFlow::NONE,
+        }
+    }
+
+    /// 产生这次编辑的输入来源。
+    pub const fn source(&self) -> EventSource {
+        self.source
+    }
+
+    /// 目标输入节点。
+    pub const fn target(&self) -> NodeId {
+        self.target
+    }
+
+    /// 当前运行处理器的节点。
+    pub const fn current_target(&self) -> NodeId {
+        self.current_target
+    }
+
+    /// W3C Input Events 风格的编辑类型（如 `"insertText"`、`"deleteContentBackward"`）。
+    pub fn input_type(&self) -> &str {
+        &self.input_type
+    }
+
+    /// 本次待插入或替换的文本载荷；删除类编辑为 `None`。
+    pub fn data(&self) -> Option<&str> {
+        self.data.as_deref()
+    }
+
+    /// 消费并取消本次编辑。
+    pub fn consume(&mut self) {
+        self.flow.consume();
+    }
+
+    /// 阻止本次编辑应用到本地文本状态。
+    pub fn prevent_default(&mut self) {
+        self.flow.prevent_default();
+    }
+
+    /// 是否已消费。
+    pub const fn is_consumed(&self) -> bool {
+        self.flow.is_consumed()
+    }
+
+    /// 是否阻止默认编辑。
+    pub const fn prevents_default(&self) -> bool {
+        self.flow.prevents_default()
+    }
+}
+
+/// 剪贴板 `copy` / `paste` / `cut` 事件的 typed 载荷。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ClipboardEvent {
+    target: NodeId,
+    current_target: NodeId,
+    text: Option<String>,
+    flow: EventFlow,
+}
+
+impl ClipboardEvent {
+    #[doc(hidden)]
+    pub fn new(target: NodeId, text: Option<String>) -> Self {
+        Self {
+            target,
+            current_target: target,
+            text,
+            flow: EventFlow::NONE,
+        }
+    }
+
+    /// 最初命中/聚焦的目标节点。
+    pub const fn target(&self) -> NodeId {
+        self.target
+    }
+
+    /// 当前运行处理器的节点（随冒泡更新）。
+    pub const fn current_target(&self) -> NodeId {
+        self.current_target
+    }
+
+    /// 剪贴板文本载荷；`paste` 是待粘贴文本，`copy`/`cut` 是默认选区文本。
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
+    /// 覆盖本次剪贴板操作的文本载荷（例如 `copy`/`cut` 自定义写出文本或 `paste` 清洗文本）。
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.text = Some(text.into());
+    }
+
+    /// 停止冒泡并跳过默认剪贴板动作。
+    pub fn consume(&mut self) {
+        self.flow.consume();
+    }
+
+    /// 跳过默认剪贴板动作，冒泡继续。
+    pub fn prevent_default(&mut self) {
+        self.flow.prevent_default();
+    }
+
+    /// 是否已消费。
+    pub const fn is_consumed(&self) -> bool {
+        self.flow.is_consumed()
+    }
+
+    /// 是否跳过默认动作。
+    pub const fn prevents_default(&self) -> bool {
+        self.flow.prevents_default()
+    }
+
+    #[doc(hidden)]
+    pub fn set_current_target(&mut self, node: NodeId) {
+        self.current_target = node;
+    }
+}
+
+/// 文本选区或光标位置变化的载荷（`on:selectionchange`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SelectionChangeEvent {
+    target: NodeId,
+    current_target: NodeId,
+    caret: usize,
+    anchor: usize,
+    selection: Option<(usize, usize)>,
+    flow: EventFlow,
+}
+
+impl SelectionChangeEvent {
+    #[doc(hidden)]
+    pub const fn new(
+        target: NodeId,
+        caret: usize,
+        anchor: usize,
+        selection: Option<(usize, usize)>,
+    ) -> Self {
+        Self {
+            target,
+            current_target: target,
+            caret,
+            anchor,
+            selection,
+            flow: EventFlow::NONE,
+        }
+    }
+
+    /// 发生选区变化的输入节点。
+    pub const fn target(self) -> NodeId {
+        self.target
+    }
+
+    /// 当前运行处理器的节点。
+    pub const fn current_target(self) -> NodeId {
+        self.current_target
+    }
+
+    /// 光标字符偏移。
+    pub const fn caret(self) -> usize {
+        self.caret
+    }
+
+    /// 选区锚点字符偏移。
+    pub const fn anchor(self) -> usize {
+        self.anchor
+    }
+
+    /// 归一化选区区间 `(start, end)`；无选区时为 `None`。
+    pub const fn selection(self) -> Option<(usize, usize)> {
+        self.selection
+    }
+
+    /// 设置消费位。
+    pub fn consume(&mut self) {
+        self.flow.consume();
+    }
+
+    /// 设置默认跳过位。
+    pub fn prevent_default(&mut self) {
+        self.flow.prevent_default();
+    }
+
+    /// 是否已消费。
+    pub const fn is_consumed(self) -> bool {
+        self.flow.is_consumed()
+    }
+
+    /// 是否跳过默认动作。
+    pub const fn prevents_default(self) -> bool {
+        self.flow.prevents_default()
+    }
+}
+
+/// 滚动容器 `scroll` / `scrollend` 事件的载荷。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ScrollEvent {
+    target: NodeId,
+    current_target: NodeId,
+    scroll_x: f32,
+    scroll_y: f32,
+    scroll_width: f32,
+    scroll_height: f32,
+    client_width: f32,
+    client_height: f32,
+    flow: EventFlow,
+}
+
+impl ScrollEvent {
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        target: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        scroll_width: f32,
+        scroll_height: f32,
+        client_width: f32,
+        client_height: f32,
+    ) -> Self {
+        Self {
+            target,
+            current_target: target,
+            scroll_x,
+            scroll_y,
+            scroll_width,
+            scroll_height,
+            client_width,
+            client_height,
+            flow: EventFlow::NONE,
+        }
+    }
+
+    /// 滚动容器节点。
+    pub const fn target(self) -> NodeId {
+        self.target
+    }
+
+    /// 当前运行处理器的节点。
+    pub const fn current_target(self) -> NodeId {
+        self.current_target
+    }
+
+    /// 当前水平滚动偏移（逻辑点）。
+    pub const fn scroll_x(self) -> f32 {
+        self.scroll_x
+    }
+
+    /// 当前垂直滚动偏移（逻辑点）。
+    pub const fn scroll_y(self) -> f32 {
+        self.scroll_y
+    }
+
+    /// 内容总宽度（逻辑点）。
+    pub const fn scroll_width(self) -> f32 {
+        self.scroll_width
+    }
+
+    /// 内容总高度（逻辑点）。
+    pub const fn scroll_height(self) -> f32 {
+        self.scroll_height
+    }
+
+    /// 可视视口宽度（逻辑点）。
+    pub const fn client_width(self) -> f32 {
+        self.client_width
+    }
+
+    /// 可视视口高度（逻辑点）。
+    pub const fn client_height(self) -> f32 {
+        self.client_height
+    }
+
+    /// 设置消费位。
+    pub fn consume(&mut self) {
+        self.flow.consume();
+    }
+
+    /// 设置默认跳过位。
+    pub fn prevent_default(&mut self) {
+        self.flow.prevent_default();
+    }
+
+    /// 是否已消费。
+    pub const fn is_consumed(self) -> bool {
+        self.flow.is_consumed()
+    }
+
+    /// 是否跳过默认动作。
+    pub const fn prevents_default(self) -> bool {
+        self.flow.prevents_default()
+    }
+}
+
+/// 元素布局尺寸变化事件（`on:resize`）的载荷。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ResizeEvent {
+    target: NodeId,
+    current_target: NodeId,
+    width: f32,
+    height: f32,
+    content_width: f32,
+    content_height: f32,
+    flow: EventFlow,
+}
+
+impl ResizeEvent {
+    #[doc(hidden)]
+    pub const fn new(
+        target: NodeId,
+        width: f32,
+        height: f32,
+        content_width: f32,
+        content_height: f32,
+    ) -> Self {
+        Self {
+            target,
+            current_target: target,
+            width,
+            height,
+            content_width,
+            content_height,
+            flow: EventFlow::NONE,
+        }
+    }
+
+    /// 尺寸变化的元素节点。
+    pub const fn target(self) -> NodeId {
+        self.target
+    }
+
+    /// 当前运行处理器的节点。
+    pub const fn current_target(self) -> NodeId {
+        self.current_target
+    }
+
+    /// 元素外边框盒宽度（逻辑点）。
+    pub const fn width(self) -> f32 {
+        self.width
+    }
+
+    /// 元素外边框盒高度（逻辑点）。
+    pub const fn height(self) -> f32 {
+        self.height
+    }
+
+    /// 元素内容盒宽度（逻辑点）。
+    pub const fn content_width(self) -> f32 {
+        self.content_width
+    }
+
+    /// 元素内容盒高度（逻辑点）。
+    pub const fn content_height(self) -> f32 {
+        self.content_height
+    }
+
+    /// 设置消费位。
+    pub fn consume(&mut self) {
+        self.flow.consume();
+    }
+
+    /// 设置默认跳过位。
+    pub fn prevent_default(&mut self) {
+        self.flow.prevent_default();
+    }
+
+    /// 是否已消费。
+    pub const fn is_consumed(self) -> bool {
+        self.flow.is_consumed()
+    }
+
+    /// 是否跳过默认动作。
+    pub const fn prevents_default(self) -> bool {
         self.flow.prevents_default()
     }
 }
@@ -1266,13 +1744,14 @@ pub enum Code {
     Other(u32),
 }
 
-/// 一次 keydown 的载荷；处理器可消费事件或只跳过默认动作。
+/// 一次 keydown / keyup 的载荷；处理器可消费事件或只跳过默认动作。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct KeyEvent {
     key: Key,
     code: Code,
     modifiers: Modifiers,
     repeat: bool,
+    composing: bool,
     target: EventTarget,
     current_target: EventTarget,
     flow: EventFlow,
@@ -1288,6 +1767,7 @@ impl KeyEvent {
             code: Code::Other(0),
             modifiers: Modifiers::new(false, false, false, false),
             repeat: false,
+            composing: false,
             target: EventTarget::App,
             current_target: EventTarget::App,
             flow: EventFlow::NONE,
@@ -1307,10 +1787,18 @@ impl KeyEvent {
             code,
             modifiers,
             repeat,
+            composing: false,
             target,
             current_target: target,
             flow: EventFlow::NONE,
         }
+    }
+
+    /// 标记本次按键是否发生在 IME 组合过程中。
+    #[doc(hidden)]
+    pub const fn with_composing(mut self, composing: bool) -> Self {
+        self.composing = composing;
+        self
     }
 
     /// 宿主布局解析出的逻辑键。
@@ -1331,6 +1819,11 @@ impl KeyEvent {
     /// 是否为按住产生的自动重复事件；首次按下为 `false`。
     pub const fn repeat(self) -> bool {
         self.repeat
+    }
+
+    /// 本次按键是否发生在 IME 组合（preedit）期间。
+    pub const fn is_composing(self) -> bool {
+        self.composing
     }
 
     /// 事件的路由目标。
@@ -1630,6 +2123,148 @@ where
     })))
 }
 
+/// 注册 form 重置处理器；`type="reset"` 按钮激活或显式派发触发。
+pub fn on_reset<R>(mut handler: impl FnMut(&mut ResetEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::Reset(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册节点 keyup 处理器；按 closest-wins 运行。
+pub fn on_keyup<R>(mut handler: impl FnMut(&mut KeyEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::KeyUp(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册捕获阶段 keyup 处理器。
+pub fn on_keyup_capture<R>(mut handler: impl FnMut(&mut KeyEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::KeyUpCapture(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册冒泡阶段 keyup 处理器。
+pub fn on_keyup_bubble<R>(mut handler: impl FnMut(&mut KeyEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::KeyUpBubble(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册冒泡焦点进入处理器（`on:focusin`）。
+pub fn on_focusin<R>(mut handler: impl FnMut(&mut FocusEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::FocusIn(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册冒泡焦点离开处理器（`on:focusout`）。
+pub fn on_focusout<R>(mut handler: impl FnMut(&mut BlurEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::FocusOut(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册文本编辑应用前的可取消处理器（`on:beforeinput`）。
+pub fn on_beforeinput<R>(mut handler: impl FnMut(&mut BeforeInputEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::BeforeInput(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册剪贴板复制处理器（`on:copy`）。
+pub fn on_copy<R>(mut handler: impl FnMut(&mut ClipboardEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::Copy(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册剪贴板粘贴处理器（`on:paste`）。
+pub fn on_paste<R>(mut handler: impl FnMut(&mut ClipboardEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::Paste(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册剪贴板剪切处理器（`on:cut`）。
+pub fn on_cut<R>(mut handler: impl FnMut(&mut ClipboardEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::Cut(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册文本选区/光标变化处理器（`on:selectionchange`）。
+pub fn on_selectionchange<R>(
+    mut handler: impl FnMut(&mut SelectionChangeEvent) -> R + 'static,
+) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::SelectionChange(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册滚动事件处理器（`on:scroll`）。
+pub fn on_scroll<R>(mut handler: impl FnMut(&mut ScrollEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::Scroll(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册滚动结束事件处理器（`on:scrollend`）。
+pub fn on_scrollend<R>(mut handler: impl FnMut(&mut ScrollEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::ScrollEnd(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册元素布局尺寸变化处理器（`on:resize`）。
+pub fn on_resize<R>(mut handler: impl FnMut(&mut ResizeEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::Resize(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
 /// 注册节点 keydown 处理器；从派发目标节点向窗口根按 closest-wins 只运行
 /// 一个节点处理器。
 pub fn on_keydown<R>(mut handler: impl FnMut(&mut KeyEvent) -> R + 'static) -> Attr
@@ -1858,14 +2493,16 @@ pub fn chain_events(first: Event, second: Event) -> Result<Event, (Event, Event)
         first, second;
         flow: [
             Click, ClickCapture, ClickBubble, DblClick, ContextMenu, ContextMenuCapture,
-            ContextMenuBubble, Input, Change, Submit, KeyDown, KeyDownCapture, KeyDownBubble,
-            Focus, Blur, CompositionStart, CompositionUpdate, CompositionEnd, CompositionCancel,
-            PointerDown, PointerDownCapture, PointerDownBubble, PointerMove, PointerMoveCapture,
+            ContextMenuBubble, Input, Change, Submit, Reset, KeyDown, KeyDownCapture,
+            KeyDownBubble, KeyUp, KeyUpCapture, KeyUpBubble, Focus, Blur, FocusIn, FocusOut,
+            CompositionStart, CompositionUpdate, CompositionEnd, CompositionCancel, BeforeInput,
+            Copy, Paste, Cut, SelectionChange, Scroll, ScrollEnd, Resize, PointerDown,
+            PointerDownCapture, PointerDownBubble, PointerMove, PointerMoveCapture,
             PointerMoveBubble, PointerUp, PointerUpCapture, PointerUpBubble, PointerCancel,
-            PointerCancelCapture, PointerCancelBubble, PointerEnter, PointerLeave, GestureTap,
-            GestureLongPress, GesturePanStart, GesturePanMove, GesturePanEnd, GesturePanCancel,
-            GesturePinchStart, GesturePinchMove, GesturePinchEnd, GesturePinchCancel, Wheel,
-            WheelCapture, WheelBubble,
+            PointerCancelCapture, PointerCancelBubble, PointerEnter, PointerLeave,
+            LostPointerCapture, GestureTap, GestureLongPress, GesturePanStart, GesturePanMove,
+            GesturePanEnd, GesturePanCancel, GesturePinchStart, GesturePinchMove, GesturePinchEnd,
+            GesturePinchCancel, Wheel, WheelCapture, WheelBubble,
         ];
         fact: [
             AnchorVisibility, AnchorLost, WindowHidden, WindowClosed, EnterFinished, ExitFinished,

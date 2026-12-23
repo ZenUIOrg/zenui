@@ -180,10 +180,16 @@ fn pointer_event(
     target: NodeId,
     rect: ViewRect,
     fallback_level: Option<HitLevel>,
+    now_ms: u64,
 ) -> PointerEvent {
     let (position, _, path) = geometry(input);
     let level = path.level(target).copied().or(fallback_level);
     let local = local_point(position, rect, level);
+    let ts = if input.timestamp_ms() != 0 {
+        input.timestamp_ms()
+    } else {
+        now_ms
+    };
     PointerEvent::new(
         input.kind(),
         target,
@@ -199,6 +205,7 @@ fn pointer_event(
         input.pressure(),
         input.modifiers(),
     )
+    .with_timestamp_ms(ts)
 }
 
 fn boundary_event(
@@ -206,9 +213,15 @@ fn boundary_event(
     kind: PointerEventKind,
     target: NodeId,
     rect: ViewRect,
+    now_ms: u64,
 ) -> PointerEvent {
     let (position, _, path) = geometry(input);
     let local = local_point(position, rect, path.level(target).copied());
+    let ts = if input.timestamp_ms() != 0 {
+        input.timestamp_ms()
+    } else {
+        now_ms
+    };
     PointerEvent::new(
         kind,
         target,
@@ -224,6 +237,7 @@ fn boundary_event(
         input.pressure(),
         input.modifiers(),
     )
+    .with_timestamp_ms(ts)
 }
 
 fn wheel_event(input: &WheelInput, target: NodeId) -> WheelEvent {
@@ -369,15 +383,17 @@ impl State {
         true
     }
 
-    /// 释放指定节点的捕获；只影响当前捕获目标。
-    pub(crate) fn settle_release_pointer(&mut self, node: NodeId) {
+    /// 释放指定节点的捕获；只影响当前捕获目标，返回被释放的捕获记录以便派发 `lostpointercapture`。
+    pub(crate) fn settle_release_pointer(&mut self, node: NodeId) -> Option<PointerCapture> {
         if self
             .pointer
             .capture
             .as_ref()
             .is_some_and(|capture| capture.node == node)
         {
-            self.pointer.capture = None;
+            self.pointer.capture.take()
+        } else {
+            None
         }
     }
 }
@@ -451,19 +467,40 @@ impl Runtime {
 
     /// 清除 headless 根树的指针捕获、hover 与按压序列；返回是否清除了状态。
     ///
-    /// 可以直接在 turn 外调用；不要求调用方先安装 runtime 上下文。
+    /// 若存在已捕获元素，同时向其派发 `on:lostpointercapture`。
     pub fn release_pointer_capture(&mut self) -> bool {
-        let mut state = self.state.borrow_mut();
-        let released = state.pointer.capture.is_some()
-            || state.pointer.sequence.is_some()
-            || state.pointer.hover.contains_key(&TreeSlot::Root);
-        state.release_pointer_tree(TreeSlot::Root);
+        let (released, lost) = {
+            let mut state = self.state.borrow_mut();
+            let released = state.pointer.capture.is_some()
+                || state.pointer.sequence.is_some()
+                || state.pointer.hover.contains_key(&TreeSlot::Root);
+            let lost = state
+                .pointer
+                .capture
+                .as_ref()
+                .is_some_and(|c| c.tree == TreeSlot::Root)
+                .then(|| state.pointer.capture.take())
+                .flatten();
+            state.release_pointer_tree(TreeSlot::Root);
+            (released, lost)
+        };
+        if let Some(capture) = lost {
+            let state = self.state.clone();
+            context::install(&state, || {
+                let mut report = TurnReport::default();
+                let _phase = self.enter_event_phase();
+                let _ = self.fire_lost_pointer_capture(capture, &mut report);
+                with_state(|state| state.phase = Phase::Idle);
+                let _ = self.finish_turn_committed(&mut report);
+            });
+        }
         released
     }
 
     /// 清除指定窗口的指针捕获、hover 与按压序列。
     ///
-    /// 已经隐藏的窗口仍可清理（宿主在隐藏或失焦后调用）。
+    /// 已经隐藏的窗口仍可清理（宿主在隐藏或失焦后调用）；若存在已捕获元素，
+    /// 同步向其派发 `on:lostpointercapture`。
     ///
     /// # Errors
     ///
@@ -472,14 +509,35 @@ impl Runtime {
         &mut self,
         window: crate::window::WindowCtx,
     ) -> Result<(), crate::window::WindowError> {
-        let mut state = self.state.borrow_mut();
-        if window.runtime != state.id {
-            return Err(crate::window::WindowError::WrongRuntime);
+        let tree = TreeSlot::Window(window.key());
+        let lost = {
+            let mut state = self.state.borrow_mut();
+            if window.runtime != state.id {
+                return Err(crate::window::WindowError::WrongRuntime);
+            }
+            if !state.window_live_in_tree(window) {
+                return Err(crate::window::WindowError::Stale);
+            }
+            let lost = state
+                .pointer
+                .capture
+                .as_ref()
+                .is_some_and(|c| c.tree == tree)
+                .then(|| state.pointer.capture.take())
+                .flatten();
+            state.release_pointer_capture_tree(tree);
+            lost
+        };
+        if let Some(capture) = lost {
+            let state = self.state.clone();
+            context::install(&state, || {
+                let mut report = TurnReport::default();
+                let _phase = self.enter_event_phase();
+                let _ = self.fire_lost_pointer_capture(capture, &mut report);
+                with_state(|state| state.phase = Phase::Idle);
+                let _ = self.finish_turn_committed(&mut report);
+            });
         }
-        if !state.window_live_in_tree(window) {
-            return Err(crate::window::WindowError::Stale);
-        }
-        state.release_pointer_capture_tree(TreeSlot::Window(window.key()));
         Ok(())
     }
 
@@ -524,12 +582,15 @@ impl Runtime {
                     })
                 })
                 .unwrap_or(TreeSlot::Root);
-            let disabled = hit_element.is_some_and(|element| {
-                with_state(|state| state.element_effectively_disabled(element))
+            let disabled_or_inert = hit_element.is_some_and(|element| {
+                with_state(|state| {
+                    state.element_effectively_disabled(element)
+                        || state.element_is_inert_for_pointer(element)
+                })
             });
-            // 指针交互整次不进入禁用子树：down/move/up/cancel 都不派发，hover
+            // 指针交互整次不进入禁用或惰性子树：down/move/up/cancel 都不派发，hover
             // 路径按空处理，保证禁用元素仍会收到离开事件。
-            let target_element = hit_element.filter(|_| !disabled);
+            let target_element = hit_element.filter(|_| !disabled_or_inert);
             let kind = input.kind();
             // 捕获只匹配同一指针；目标在 turn 之间可能被卸载或复用，失效时释放。
             let capture = with_state(|state| {
@@ -539,7 +600,7 @@ impl Runtime {
                     }
                     if state.element_is_current(capture.element, capture.node)
                         && !state.element_effectively_disabled(capture.element)
-                        && !state.element_is_inert(capture.element)
+                        && !state.element_is_inert_for_pointer(capture.element)
                     {
                         Some((capture.element, capture.node, capture.rect, capture.level))
                     } else {
@@ -547,17 +608,18 @@ impl Runtime {
                     }
                 })
             });
-            if capture.is_none()
+            let stale_capture = if capture.is_none()
                 && with_state(|state| {
                     state
                         .pointer
                         .capture
                         .as_ref()
                         .is_some_and(|capture| capture.pointer_id == input.pointer_id())
-                })
-            {
-                with_state(|state| state.pointer.capture = None);
-            }
+                }) {
+                with_state(|state| state.pointer.capture.take())
+            } else {
+                None
+            };
 
             with_state(|state| {
                 let hit_path = input.hit_path().cloned().unwrap_or_default();
@@ -583,6 +645,10 @@ impl Runtime {
             let _phase = self.enter_event_phase();
             // 本 turn 全部分支共用入口采样；手势时长与多击计数都读它。
             let now = with_state(|state| state.runtime_now());
+            let now_ms = now.as_millis() as u64;
+            if let Some(lost) = stale_capture {
+                let _ = self.fire_lost_pointer_capture(lost, &mut report);
+            }
             // 手势识别只看按下时的目标与之后同一次交互的采样；pointerdown
             // 之外的类别由会话保存几何。tap 延后到 pointerup 路由之后派发。
             let gesture_node = (kind == PointerEventKind::Down)
@@ -615,12 +681,15 @@ impl Runtime {
                 } else {
                     target_element
                 };
-                self.update_pointer_hover(tree, hover_target, &input, &mut report)?;
+                self.update_pointer_hover(tree, hover_target, &input, now_ms, &mut report)?;
             }
 
             match kind {
-                PointerEventKind::Enter | PointerEventKind::Leave => {}
+                PointerEventKind::Enter
+                | PointerEventKind::Leave
+                | PointerEventKind::LostCapture => {}
                 PointerEventKind::Down => {
+                    with_state(|state| state.set_focus_visible_in(tree, false));
                     // 新的按下取代上一次的多击/拖选提示；Press intent 在
                     // 这次 down 之后重新写入。
                     with_state(|state| state.pointer.text_press = None);
@@ -633,12 +702,17 @@ impl Runtime {
                                     sequence.pointer_id == input.pointer_id()
                                 })
                             });
-                        with_state(|state| {
+                        let replaced_capture = with_state(|state| {
                             if same_sequence {
-                                state.pointer.capture = None;
                                 state.pointer.sequence = None;
+                                state.pointer.capture.take()
+                            } else {
+                                None
                             }
                         });
+                        if let Some(lost) = replaced_capture {
+                            let _ = self.fire_lost_pointer_capture(lost, &mut report);
+                        }
                         let click_target = with_state(|state| state.closest_click_target(node))
                             .ok()
                             .flatten()
@@ -662,7 +736,8 @@ impl Runtime {
                                 });
                             });
                         }
-                        let mut event = pointer_event(&input, node, geometry(&input).1, None);
+                        let mut event =
+                            pointer_event(&input, node, geometry(&input).1, None, now_ms);
                         self.route_pointer(
                             element,
                             EventKind::PointerDownCapture,
@@ -691,7 +766,7 @@ impl Runtime {
                                 (geometry(&input).1, node, None)
                             }
                         };
-                        let mut event = pointer_event(&input, node, rect, level);
+                        let mut event = pointer_event(&input, node, rect, level, now_ms);
                         self.route_pointer(
                             element,
                             EventKind::PointerMoveCapture,
@@ -731,7 +806,7 @@ impl Runtime {
                                 (geometry(&input).1, node, None)
                             }
                         };
-                        let mut event = pointer_event(&input, node, rect, level);
+                        let mut event = pointer_event(&input, node, rect, level, now_ms);
                         let (capture_kind, target_kind, bubble_kind) =
                             if kind == PointerEventKind::Up {
                                 (
@@ -766,16 +841,21 @@ impl Runtime {
                         suppressed |= self.dispatch_gesture_emit(tree, tap, &mut report)?;
                     }
                     suppressed |= gesture_outcome.suppress_click;
-                    with_state(|state| {
+                    let released_capture = with_state(|state| {
                         if state
                             .pointer
                             .capture
                             .as_ref()
                             .is_some_and(|capture| capture.pointer_id == input.pointer_id())
                         {
-                            state.pointer.capture = None;
+                            state.pointer.capture.take()
+                        } else {
+                            None
                         }
                     });
+                    if let Some(lost) = released_capture {
+                        let _ = self.fire_lost_pointer_capture(lost, &mut report);
+                    }
                     if kind == PointerEventKind::Up {
                         self.synthesize_pointer_click(
                             &input,
@@ -827,8 +907,11 @@ impl Runtime {
                 .hit_path()
                 .and_then(HitPath::target)
                 .and_then(|node| with_state(|state| state.element_for_node(node).ok()));
-            let disabled = hit_element.is_some_and(|element| {
-                with_state(|state| state.element_effectively_disabled(element))
+            let disabled_or_inert = hit_element.is_some_and(|element| {
+                with_state(|state| {
+                    state.element_effectively_disabled(element)
+                        || state.element_is_inert_for_pointer(element)
+                })
             });
             // 滚轮没有节点目标时用输入窗口定位树；headless 根回退到 Root。
             let tree = hit_element
@@ -844,8 +927,8 @@ impl Runtime {
                 .unwrap_or(TreeSlot::Root);
             // 模态作用域阻止背景滚动：命中 inert/空白或模态内的任何滚轮都
             // 阻止宿主默认动作。嵌套滚动容器接管内部滚动后由它消费。
-            let modal = with_state(|state| state.topmost_modal_root(tree).is_some());
-            let Some(element) = hit_element.filter(|_| !disabled) else {
+            let modal = with_state(|state| state.topmost_pointer_modal_root(tree).is_some());
+            let Some(element) = hit_element.filter(|_| !disabled_or_inert) else {
                 let mut report = TurnReport::default();
                 if modal {
                     report.extend_outcome(true, true);
@@ -905,12 +988,48 @@ impl Runtime {
         })
     }
 
+    /// 释放指针捕获后在原捕获元素上派发 `on:lostpointercapture`。
+    pub(super) fn fire_lost_pointer_capture(
+        &mut self,
+        capture: PointerCapture,
+        report: &mut TurnReport,
+    ) -> Result<(), DispatchError> {
+        if !with_state(|state| state.element_is_current(capture.element, capture.node)) {
+            return Ok(());
+        }
+        let now_ms = with_state(|state| state.runtime_now().as_millis() as u64);
+        let mut event = PointerEvent::new(
+            PointerEventKind::LostCapture,
+            capture.node,
+            capture.rect.origin(),
+            Point::new(0.0, 0.0),
+            capture.rect,
+            HitPath::default(),
+            capture.pointer_id,
+            PointerType::Mouse,
+            true,
+            None,
+            zenui_view::PointerButtons::NONE,
+            0.0,
+            Modifiers::default(),
+        )
+        .with_timestamp_ms(now_ms);
+        let _ = self.run_boundary_event(
+            capture.element,
+            EventKind::LostPointerCapture,
+            &mut event,
+            report,
+        )?;
+        Ok(())
+    }
+
     /// 更新树的 hover 路径并派发 enter/leave；事件不冒泡。
     fn update_pointer_hover(
         &mut self,
         tree: TreeSlot,
         target: Option<usize>,
         input: &PointerInput,
+        now_ms: u64,
         report: &mut TurnReport,
     ) -> Result<(), DispatchError> {
         let new_ids: Vec<NodeId> = target
@@ -952,7 +1071,13 @@ impl Runtime {
             let Some(element) = with_state(|state| state.element_for_node(*node).ok()) else {
                 continue;
             };
-            let mut event = boundary_event(input, PointerEventKind::Leave, *node, rect_for(*node));
+            let mut event = boundary_event(
+                input,
+                PointerEventKind::Leave,
+                *node,
+                rect_for(*node),
+                now_ms,
+            );
             if self
                 .run_boundary_event(element, EventKind::PointerLeave, &mut event, report)?
                 .unwrap_or(false)
@@ -967,7 +1092,13 @@ impl Runtime {
             let Some(element) = with_state(|state| state.element_for_node(*node).ok()) else {
                 continue;
             };
-            let mut event = boundary_event(input, PointerEventKind::Enter, *node, rect_for(*node));
+            let mut event = boundary_event(
+                input,
+                PointerEventKind::Enter,
+                *node,
+                rect_for(*node),
+                now_ms,
+            );
             if self
                 .run_boundary_event(element, EventKind::PointerEnter, &mut event, report)?
                 .unwrap_or(false)

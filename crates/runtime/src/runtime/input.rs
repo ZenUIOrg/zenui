@@ -82,15 +82,29 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::Input(_) => EventKind::Input,
         Event::Change(_) => EventKind::Change,
         Event::Submit(_) => EventKind::Submit,
+        Event::Reset(_) => EventKind::Reset,
         Event::KeyDown(_) => EventKind::KeyDown,
         Event::KeyDownCapture(_) => EventKind::KeyDownCapture,
         Event::KeyDownBubble(_) => EventKind::KeyDownBubble,
+        Event::KeyUp(_) => EventKind::KeyUp,
+        Event::KeyUpCapture(_) => EventKind::KeyUpCapture,
+        Event::KeyUpBubble(_) => EventKind::KeyUpBubble,
         Event::Focus(_) => EventKind::Focus,
         Event::Blur(_) => EventKind::Blur,
+        Event::FocusIn(_) => EventKind::FocusIn,
+        Event::FocusOut(_) => EventKind::FocusOut,
         Event::CompositionStart(_) => EventKind::CompositionStart,
         Event::CompositionUpdate(_) => EventKind::CompositionUpdate,
         Event::CompositionEnd(_) => EventKind::CompositionEnd,
         Event::CompositionCancel(_) => EventKind::CompositionCancel,
+        Event::BeforeInput(_) => EventKind::BeforeInput,
+        Event::Copy(_) => EventKind::Copy,
+        Event::Paste(_) => EventKind::Paste,
+        Event::Cut(_) => EventKind::Cut,
+        Event::SelectionChange(_) => EventKind::SelectionChange,
+        Event::Scroll(_) => EventKind::Scroll,
+        Event::ScrollEnd(_) => EventKind::ScrollEnd,
+        Event::Resize(_) => EventKind::Resize,
         Event::PointerDown(_) => EventKind::PointerDown,
         Event::PointerDownCapture(_) => EventKind::PointerDownCapture,
         Event::PointerDownBubble(_) => EventKind::PointerDownBubble,
@@ -105,6 +119,7 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::PointerCancelBubble(_) => EventKind::PointerCancelBubble,
         Event::PointerEnter(_) => EventKind::PointerEnter,
         Event::PointerLeave(_) => EventKind::PointerLeave,
+        Event::LostPointerCapture(_) => EventKind::LostPointerCapture,
         Event::GestureTap(_) => EventKind::GestureTap,
         Event::GestureLongPress(_) => EventKind::GestureLongPress,
         Event::GesturePanStart(_) => EventKind::GesturePanStart,
@@ -202,7 +217,63 @@ pub(super) fn invoke_pointer_event(
         | Event::PointerCancelCapture(handler)
         | Event::PointerCancelBubble(handler)
         | Event::PointerEnter(handler)
-        | Event::PointerLeave(handler) => handler(pointer),
+        | Event::PointerLeave(handler)
+        | Event::LostPointerCapture(handler) => handler(pointer),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_before_input_event(
+    event_id: usize,
+    event: Event,
+    before: &mut BeforeInputEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::BeforeInput(handler) => handler(before),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_clipboard_event(
+    event_id: usize,
+    event: Event,
+    clipboard: &mut ClipboardEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::Copy(handler) | Event::Paste(handler) | Event::Cut(handler) => handler(clipboard),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_selection_change_event(
+    event_id: usize,
+    event: Event,
+    selection: &mut SelectionChangeEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::SelectionChange(handler) => handler(selection),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_scroll_event(
+    event_id: usize,
+    event: Event,
+    scroll: &mut ScrollEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::Scroll(handler) | Event::ScrollEnd(handler) => handler(scroll),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_resize_event(
+    event_id: usize,
+    event: Event,
+    resize: &mut ResizeEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::Resize(handler) => handler(resize),
         _ => HandlerOutcome::Ok,
     })
 }
@@ -285,6 +356,7 @@ impl Runtime {
                 state.has_click_handler(element)
                     || state.element_tag(element) == "checkbox"
                     || state.is_submit_button(element)
+                    || state.is_reset_button(element)
             });
             if !handled {
                 return Err(DispatchError::WrongKind {
@@ -548,19 +620,34 @@ impl Runtime {
             report.absorb(changed);
             return Ok(finalized);
         }
-        if !allow_submit || !with_state(|state| state.is_submit_button(element)) {
+        if !allow_submit {
             return Ok(false);
         }
-        let Some(form) = with_state(|state| state.ancestor_form(element)) else {
-            return Ok(false);
-        };
-        if !with_state(|state| state.has_event(form, EventKind::Submit)) {
-            return Ok(false);
+        if with_state(|state| state.is_submit_button(element)) {
+            let Some(form) = with_state(|state| state.ancestor_form(element)) else {
+                return Ok(false);
+            };
+            if !with_state(|state| state.has_event(form, EventKind::Submit)) {
+                return Ok(false);
+            }
+            let form = with_state(|state| state.elements[form].id);
+            let (submitted, finalized) = self.submit_node_inner(form, source)?;
+            report.absorb(submitted);
+            return Ok(finalized);
         }
-        let form = with_state(|state| state.elements[form].id);
-        let (submitted, finalized) = self.submit_node_inner(form, source)?;
-        report.absorb(submitted);
-        Ok(finalized)
+        if with_state(|state| state.is_reset_button(element)) {
+            let Some(form) = with_state(|state| state.ancestor_form(element)) else {
+                return Ok(false);
+            };
+            if !with_state(|state| state.has_event(form, EventKind::Reset)) {
+                return Ok(false);
+            }
+            let form = with_state(|state| state.elements[form].id);
+            let (reset_report, finalized) = self.reset_node_inner(form, source)?;
+            report.absorb(reset_report);
+            return Ok(finalized);
+        }
+        Ok(false)
     }
 
     /// 路由一个 typed Intent；窗口/activation 目标先校验再询问处理器。
@@ -607,6 +694,13 @@ impl Runtime {
                     repeat,
                     hint,
                 );
+            }
+            IntentPayload::KeyUp {
+                key,
+                code,
+                modifiers,
+            } => {
+                return self.dispatch_keyup_intent(intent.target(), key, code, modifiers);
             }
             IntentPayload::Press { hint, pointer_type } => {
                 return self.dispatch_press_intent(
@@ -889,9 +983,15 @@ impl Runtime {
         // 提交过”。证据窗口覆盖到默认动作的收尾 flush 之后：memo 链的后续
         // 跳只在 flush 里重算，提前取样会漏掉它们；默认内部 handler 由各自
         // 的 turn 报告负责。
+        if let Some(tree) = routed_tree {
+            with_state(|state| state.set_focus_visible_in(tree, true));
+        }
         let writes_before = with_state(State::write_witness);
         let revision_before = with_state(|state| state.next_tree_revision);
-        let mut key_event = KeyEvent::with_details(key, code, modifiers, repeat, target);
+        let composing = hit
+            .is_some_and(|element| with_state(|state| state.element_local(element).is_composing()));
+        let mut key_event =
+            KeyEvent::with_details(key, code, modifiers, repeat, target).with_composing(composing);
         let mut report = TurnReport::default();
         let mut stopped = false;
 
@@ -1174,7 +1274,9 @@ impl Runtime {
                 match (key, tag) {
                     (Key::Enter | Key::Space, "button") => {
                         if with_state(|state| {
-                            state.has_click_handler(element) || state.is_submit_button(element)
+                            state.has_click_handler(element)
+                                || state.is_submit_button(element)
+                                || state.is_reset_button(element)
                         }) {
                             let (activated, done) =
                                 self.activate_element(element, EventSource::Keyboard)?;
@@ -1560,6 +1662,580 @@ impl Runtime {
             report.extend_outcome(submit_event.is_consumed(), submit_event.is_prevented());
             report.merge_reveal(diff.reveal);
             Ok((report, true))
+        })
+    }
+
+    /// 按 label 找到表单并派发一次 `reset`。
+    pub fn reset(&mut self, label: &str) -> Result<TurnReport, MountError> {
+        self.dispatch_label(
+            FindTarget::Label(label.to_owned()),
+            "reset target not found",
+            "reset target not found",
+            Self::reset_node,
+        )
+    }
+
+    /// 按 Node ID 派发一次表单 `reset`。
+    pub fn reset_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        self.reset_node_inner(node, EventSource::Accessibility)
+            .map(|(report, _)| report)
+    }
+
+    pub(super) fn reset_node_inner(
+        &mut self,
+        node: NodeId,
+        source: EventSource,
+    ) -> Result<(TurnReport, bool), DispatchError> {
+        let state = self.state.clone();
+        context::install(&state, || {
+            let element = with_state(|state| state.element_for_node(node))?;
+            if with_state(|state| state.element_effectively_disabled(element)) {
+                return Ok((TurnReport::default(), false));
+            }
+            let tree = with_state(|state| state.tree_for_element(element));
+            let frames = CommittedFrameBaseline::capture();
+            let (event_id, event) =
+                self.take_node_event(node, element, EventKind::Reset, NodeOperation::Reset)?;
+            let mut reset_event = ResetEvent::new(node, source);
+            let writes_before = with_state(State::write_witness);
+            let outcome = invoke_event(event_id, event, |event| match event {
+                Event::Reset(handler) => handler(&mut reset_event),
+                _ => HandlerOutcome::Ok,
+            });
+            let mut report = TurnReport::default();
+            record_handler_outcome(outcome, &mut report);
+            with_state(|state| state.phase = Phase::Idle);
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.extend_outcome(reset_event.is_consumed(), reset_event.prevents_default());
+            report.merge_reveal(diff.reveal);
+            Ok((report, true))
+        })
+    }
+
+    /// 按 Node ID 派发一次 `keyup`（capture → closest target → bubble）。
+    pub fn dispatch_keyup_node(
+        &mut self,
+        node: NodeId,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+    ) -> Result<TurnReport, DispatchError> {
+        self.dispatch_intent(Intent::keyup_with(node, key, code, modifiers))
+    }
+
+    pub(super) fn dispatch_keyup_intent(
+        &mut self,
+        target: EventTarget,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+    ) -> Result<TurnReport, DispatchError> {
+        let state = self.state.clone();
+        context::install(&state, || {
+            let (hit, event_target) = match target {
+                EventTarget::Node(node) => {
+                    let element = with_state(|state| state.element_for_node(node))?;
+                    (Some(element), EventTarget::Node(node))
+                }
+                EventTarget::Window(window_target) => {
+                    let window = with_state(|state| {
+                        state
+                            .window_ctx_for_target(window_target)
+                            .filter(|_| state.intent_window_usable(window_target))
+                    });
+                    let Some(window) = window else {
+                        return Err(DispatchError::TargetClosed);
+                    };
+                    let focused =
+                        with_state(|state| state.presented_focus_in(TreeSlot::Window(window.key)));
+                    let event_target = match focused {
+                        Some(element) => {
+                            EventTarget::Node(with_state(|state| state.elements[element].id))
+                        }
+                        None => target,
+                    };
+                    (focused, event_target)
+                }
+                EventTarget::App => return Ok(TurnReport::default()),
+            };
+            let Some(element) = hit else {
+                return Ok(TurnReport::default());
+            };
+            if with_state(|state| state.element_effectively_disabled(element)) {
+                return Ok(TurnReport::default());
+            }
+            let tree = with_state(|state| state.tree_for_element(element));
+            let frames = CommittedFrameBaseline::capture();
+            let path = with_state(|state| state.element_path(element));
+            let composing = with_state(|state| state.element_local(element).is_composing());
+            let mut key_event = KeyEvent::with_details(key, code, modifiers, false, event_target)
+                .with_composing(composing);
+            let writes_before = with_state(State::write_witness);
+            let _phase = self.enter_event_phase();
+            let mut report = TurnReport::default();
+            let mut stopped = false;
+
+            for slot in &path {
+                if let Some(stop) = self.run_keyup_event(
+                    *slot,
+                    EventKind::KeyUpCapture,
+                    &mut key_event,
+                    &mut report,
+                )? && stop
+                {
+                    stopped = true;
+                    break;
+                }
+            }
+            if !stopped {
+                for slot in path.iter().rev() {
+                    if let Some(stop) =
+                        self.run_keyup_event(*slot, EventKind::KeyUp, &mut key_event, &mut report)?
+                    {
+                        stopped = stop;
+                        break;
+                    }
+                }
+            }
+            if !stopped {
+                for slot in path.iter().rev().skip(1) {
+                    if let Some(stop) = self.run_keyup_event(
+                        *slot,
+                        EventKind::KeyUpBubble,
+                        &mut key_event,
+                        &mut report,
+                    )? && stop
+                    {
+                        break;
+                    }
+                }
+            }
+            report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
+            with_state(|state| state.phase = Phase::Idle);
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
+            Ok(report)
+        })
+    }
+
+    pub(super) fn run_keyup_event(
+        &mut self,
+        element: usize,
+        kind: EventKind,
+        key_event: &mut KeyEvent,
+        report: &mut TurnReport,
+    ) -> Result<Option<bool>, DispatchError> {
+        let Some((event_id, event)) = with_state(|state| state.take_element_event(element, kind))
+        else {
+            return Ok(None);
+        };
+        let node = with_state(|state| state.elements[element].id);
+        key_event.set_current_target(EventTarget::Node(node));
+        let result = invoke_event(event_id, event, |event| match event {
+            Event::KeyUp(handler) | Event::KeyUpCapture(handler) | Event::KeyUpBubble(handler) => {
+                handler(key_event)
+            }
+            _ => HandlerOutcome::Ok,
+        });
+        let stop = record_handler_stop(result, report)
+            || key_event.is_consumed()
+            || self.turn_budget_exceeded();
+        Ok(Some(stop))
+    }
+
+    /// 显式派发一次 `on:beforeinput` 可取消编辑事件。
+    pub fn dispatch_before_input_node(
+        &mut self,
+        node: NodeId,
+        input_type: &str,
+        data: Option<&str>,
+        source: EventSource,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let element = with_state(|state| state.element_for_node(node))?;
+            if with_state(|state| state.element_effectively_disabled(element)) {
+                return Ok(TurnReport::default());
+            }
+            let tree = with_state(|state| state.tree_for_element(element));
+            let frames = CommittedFrameBaseline::capture();
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            if let Some((event_id, event)) =
+                with_state(|state| state.take_element_event(element, EventKind::BeforeInput))
+            {
+                let mut payload =
+                    BeforeInputEvent::new(source, node, input_type, data.map(ToOwned::to_owned));
+                let _phase = self.enter_event_phase();
+                let outcome = invoke_before_input_event(event_id, event, &mut payload);
+                record_handler_outcome(outcome, &mut report);
+                report.extend_outcome(payload.is_consumed(), payload.prevents_default());
+                with_state(|state| state.phase = Phase::Idle);
+            }
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
+            Ok(report)
+        })
+    }
+
+    /// 沿祖先链冒泡派发 `copy` / `cut` / `paste` 剪贴板事件。
+    ///
+    /// 返回 `(TurnReport, Option<String>)`：`copy`/`cut` 返回最终应写入系统剪贴板的文本
+    /// （默认取 `<text-input>` 当前选区，处理器可经 [`ClipboardEvent::set_text`] 覆写）；
+    /// `paste` 若未被消费/阻止默认且目标为可编辑 `<text-input>`，则将最终文本插入编辑器。
+    pub fn dispatch_clipboard_node(
+        &mut self,
+        node: NodeId,
+        action: ClipboardAction,
+        text: Option<&str>,
+    ) -> Result<(TurnReport, Option<String>), DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let element = with_state(|state| state.element_for_node(node))?;
+            if with_state(|state| state.element_effectively_disabled(element)) {
+                return Ok((TurnReport::default(), None));
+            }
+            let tree = with_state(|state| state.tree_for_element(element));
+            let frames = CommittedFrameBaseline::capture();
+            let initial_text = match (action, text) {
+                (_, Some(explicit)) => Some(explicit.to_owned()),
+                (ClipboardAction::Copy | ClipboardAction::Cut, None) => {
+                    with_state(|state| match state.element_local(element) {
+                        LocalState::TextInput(editor) => editor.selection.and_then(|(s, e)| {
+                            (s < e).then(|| {
+                                editor.value.chars().skip(s).take(e - s).collect::<String>()
+                            })
+                        }),
+                        _ => None,
+                    })
+                }
+                (ClipboardAction::Paste, None) => None,
+            };
+            let kind = match action {
+                ClipboardAction::Copy => EventKind::Copy,
+                ClipboardAction::Cut => EventKind::Cut,
+                ClipboardAction::Paste => EventKind::Paste,
+            };
+            let path = with_state(|state| state.element_path(element));
+            let mut payload = ClipboardEvent::new(node, initial_text);
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            let _phase = self.enter_event_phase();
+            for slot in path.into_iter().rev() {
+                let Some((event_id, event)) =
+                    with_state(|state| state.take_element_event(slot, kind))
+                else {
+                    continue;
+                };
+                let current_node = with_state(|state| state.elements[slot].id);
+                payload.set_current_target(current_node);
+                let outcome = invoke_clipboard_event(event_id, event, &mut payload);
+                let stop = record_handler_stop(outcome, &mut report)
+                    || payload.is_consumed()
+                    || self.turn_budget_exceeded();
+                if stop {
+                    break;
+                }
+            }
+            report.extend_outcome(payload.is_consumed(), payload.prevents_default());
+            let final_text = payload.text().map(ToOwned::to_owned);
+            let mut nested_finalized = false;
+            if !payload.is_consumed()
+                && !payload.prevents_default()
+                && report.is_ok()
+                && with_state(|state| {
+                    matches!(state.element_local(element), LocalState::TextInput(_))
+                })
+            {
+                match action {
+                    ClipboardAction::Paste => {
+                        if let Some(paste_text) = final_text.as_deref()
+                            && !paste_text.is_empty()
+                            && let Ok((edit_report, finalized)) = self.apply_text_edit(
+                                node,
+                                element,
+                                NodeOperation::InsertText,
+                                Edit::Insert(paste_text),
+                                EventSource::Keyboard,
+                                false,
+                            )
+                        {
+                            report.absorb(edit_report);
+                            nested_finalized = finalized;
+                        }
+                    }
+                    ClipboardAction::Cut => {
+                        let has_sel = with_state(|state| {
+                            state
+                                .element_text_selection(element)
+                                .is_some_and(|(s, e)| s < e)
+                        });
+                        if has_sel
+                            && let Ok((edit_report, finalized)) = self.apply_text_edit(
+                                node,
+                                element,
+                                NodeOperation::Backspace,
+                                Edit::Backspace,
+                                EventSource::Keyboard,
+                                false,
+                            )
+                        {
+                            report.absorb(edit_report);
+                            nested_finalized = finalized;
+                        }
+                    }
+                    ClipboardAction::Copy => {}
+                }
+            }
+            with_state(|state| state.phase = Phase::Idle);
+            if nested_finalized {
+                self.drain_turn_state(&mut report);
+                self.drain_queued_intents(&mut report);
+            } else {
+                let committed = self.finish_turn_committed(&mut report);
+                let handler_wrote = with_state(State::write_witness) != writes_before;
+                let diff = frames.diff_since(tree);
+                if diff.moved || (committed && handler_wrote) {
+                    report.mark_changed();
+                }
+                report.merge_reveal(diff.reveal);
+            }
+            Ok((report, final_text))
+        })
+    }
+
+    /// 向节点派发 `on:selectionchange` 事件。
+    pub fn dispatch_selection_change_node(
+        &mut self,
+        node: NodeId,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let element = with_state(|state| state.element_for_node(node))?;
+            let tree = with_state(|state| state.tree_for_element(element));
+            let frames = CommittedFrameBaseline::capture();
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            let _phase = self.enter_event_phase();
+            self.fire_selection_change_slot(element, &mut report);
+            with_state(|state| state.phase = Phase::Idle);
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
+            Ok(report)
+        })
+    }
+
+    /// 内部助手：若元素挂载了 `on:selectionchange`，以当前光标/选区派发一次。
+    pub(super) fn fire_selection_change_slot(&mut self, element: usize, report: &mut TurnReport) {
+        let Some((event_id, event)) =
+            with_state(|state| state.take_element_event(element, EventKind::SelectionChange))
+        else {
+            return;
+        };
+        let (node, caret, anchor, selection) = with_state(|state| {
+            let node = state.elements[element].id;
+            match state.element_local(element) {
+                LocalState::TextInput(editor) => {
+                    (node, editor.caret, editor.anchor, editor.selection)
+                }
+                _ => (node, 0, 0, None),
+            }
+        });
+        let mut payload = SelectionChangeEvent::new(node, caret, anchor, selection);
+        let outcome = invoke_selection_change_event(event_id, event, &mut payload);
+        record_handler_outcome(outcome, report);
+        report.extend_outcome(payload.is_consumed(), payload.prevents_default());
+    }
+
+    /// 派发 `on:scroll` 或 `on:scrollend` 滚动事件。
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_scroll_node(
+        &mut self,
+        node: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        scroll_width: f32,
+        scroll_height: f32,
+        client_width: f32,
+        client_height: f32,
+        ended: bool,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let element = with_state(|state| state.element_for_node(node))?;
+            let tree = with_state(|state| state.tree_for_element(element));
+            let frames = CommittedFrameBaseline::capture();
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            let kind = if ended {
+                EventKind::ScrollEnd
+            } else {
+                EventKind::Scroll
+            };
+            if let Some((event_id, event)) =
+                with_state(|state| state.take_element_event(element, kind))
+            {
+                let mut payload = ScrollEvent::new(
+                    node,
+                    scroll_x,
+                    scroll_y,
+                    scroll_width,
+                    scroll_height,
+                    client_width,
+                    client_height,
+                );
+                let _phase = self.enter_event_phase();
+                let outcome = invoke_scroll_event(event_id, event, &mut payload);
+                record_handler_outcome(outcome, &mut report);
+                report.extend_outcome(payload.is_consumed(), payload.prevents_default());
+                with_state(|state| state.phase = Phase::Idle);
+            }
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
+            Ok(report)
+        })
+    }
+
+    /// 派发单元素的 `on:resize` 事件。
+    pub fn dispatch_resize_node(
+        &mut self,
+        node: NodeId,
+        width: f32,
+        height: f32,
+        content_width: f32,
+        content_height: f32,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let element = with_state(|state| state.element_for_node(node))?;
+            let tree = with_state(|state| state.tree_for_element(element));
+            let frames = CommittedFrameBaseline::capture();
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            if let Some((event_id, event)) =
+                with_state(|state| state.take_element_event(element, EventKind::Resize))
+            {
+                let mut payload =
+                    ResizeEvent::new(node, width, height, content_width, content_height);
+                let _phase = self.enter_event_phase();
+                let outcome = invoke_resize_event(event_id, event, &mut payload);
+                record_handler_outcome(outcome, &mut report);
+                report.extend_outcome(payload.is_consumed(), payload.prevents_default());
+                with_state(|state| state.phase = Phase::Idle);
+            }
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
+            Ok(report)
+        })
+    }
+
+    /// 将宿主或场景产出的最新布局与滚动几何同步回运行时，并为尺寸变化且注册了
+    /// `on:resize` 的存活元素派发 [`ResizeEvent`]。
+    ///
+    /// 同步完成后，组件可经 [`crate::ElementRef::rect`]、[`crate::ElementRef::geometry`]、
+    /// [`crate::ElementRef::scroll_offset`] 等方法读取最新几何。
+    pub fn sync_element_geometries(
+        &mut self,
+        entries: impl IntoIterator<Item = (NodeId, crate::element_ref::ElementGeometry)>,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let mut resized: Vec<(usize, NodeId, crate::element_ref::ElementGeometry)> = Vec::new();
+            with_state(|state| {
+                for (node, geom) in entries {
+                    let Some(element) = state.element_slot(node) else {
+                        continue;
+                    };
+                    if !state.element_is_mounted(element) {
+                        continue;
+                    }
+                    let prev = state.element_geometries.insert(node, geom);
+                    let size_changed = match prev {
+                        None => true,
+                        Some(old) => {
+                            old.rect.width() != geom.rect.width()
+                                || old.rect.height() != geom.rect.height()
+                                || old.content_rect.width() != geom.content_rect.width()
+                                || old.content_rect.height() != geom.content_rect.height()
+                        }
+                    };
+                    if size_changed && state.has_event(element, EventKind::Resize) {
+                        resized.push((element, node, geom));
+                    }
+                }
+            });
+            if resized.is_empty() {
+                return Ok(TurnReport::default());
+            }
+            let frames = CommittedFrameBaseline::capture();
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            let _phase = self.enter_event_phase();
+            for (element, node, geom) in resized {
+                if !with_state(|state| state.element_is_current(element, node)) {
+                    continue;
+                }
+                let Some((event_id, event)) =
+                    with_state(|state| state.take_element_event(element, EventKind::Resize))
+                else {
+                    continue;
+                };
+                let mut payload = ResizeEvent::new(
+                    node,
+                    geom.rect.width(),
+                    geom.rect.height(),
+                    geom.content_rect.width(),
+                    geom.content_rect.height(),
+                );
+                let outcome = invoke_resize_event(event_id, event, &mut payload);
+                record_handler_outcome(outcome, &mut report);
+            }
+            with_state(|state| state.phase = Phase::Idle);
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since_all();
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
+            Ok(report)
         })
     }
 

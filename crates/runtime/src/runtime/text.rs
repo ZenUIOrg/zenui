@@ -540,6 +540,19 @@ impl Runtime {
             let after = state.reveal_probe(key);
             report.set_reveal(RevealProbe::diff(&before, &after));
         }
+        let has_sel_handler = changed && state.has_event(element, EventKind::SelectionChange);
+        drop(state);
+        if has_sel_handler {
+            let state = self.state.clone();
+            context::install(&state, || {
+                let _phase = self.enter_event_phase();
+                self.fire_selection_change_slot(element, &mut report);
+                with_state(|state| state.phase = Phase::Idle);
+                if self.finish_turn_committed(&mut report) {
+                    report.mark_changed();
+                }
+            });
+        }
         Ok(report)
     }
 
@@ -604,6 +617,46 @@ impl Runtime {
             // 归约器没有可编辑内容：没有运行刷新，外层 turn 仍要收尾。
             return Ok((report, false));
         };
+        if let Some((before_id, before_event)) =
+            with_state(|state| state.take_element_event(element, EventKind::BeforeInput))
+        {
+            let (input_type, data) = match edit {
+                Edit::Insert(text) => ("insertText", Some(text.to_owned())),
+                Edit::Replace(text) => ("insertReplacementText", Some(text.to_owned())),
+                Edit::Backspace => ("deleteContentBackward", None),
+                Edit::DeleteForward => ("deleteContentForward", None),
+                Edit::DeleteRange(_, _) => ("deleteByCut", None),
+            };
+            let mut before_payload = BeforeInputEvent::new(source, node, input_type, data);
+            let mut report = TurnReport::default();
+            let writes_before = with_state(State::write_witness);
+            let _phase = self.enter_event_phase();
+            let before_outcome =
+                invoke_before_input_event(before_id, before_event, &mut before_payload);
+            let stopped = record_handler_stop(before_outcome, &mut report)
+                || before_payload.is_consumed()
+                || before_payload.prevents_default()
+                || self.turn_budget_exceeded();
+            if stopped {
+                report.set_outcome(
+                    before_payload.is_consumed(),
+                    before_payload.prevents_default(),
+                );
+                with_state(|state| state.phase = Phase::Idle);
+                let committed = self.finish_turn_committed(&mut report);
+                let handler_wrote = with_state(State::write_witness) != writes_before;
+                let diff = frames.diff_since(tree);
+                if diff.moved || (committed && handler_wrote) {
+                    report.mark_changed();
+                }
+                report.merge_reveal(diff.reveal);
+                if drain_intents {
+                    self.drain_queued_intents(&mut report);
+                }
+                return Ok((report, true));
+            }
+            with_state(|state| state.phase = Phase::Idle);
+        }
         let text_edit::EditOutcome {
             value: new_value,
             caret: next_caret,
@@ -624,6 +677,9 @@ impl Runtime {
         let outcome = invoke_input_event(event_id, event, &mut input);
         let mut report = TurnReport::default();
         let panicked = record_handler_outcome(outcome, &mut report);
+        if !panicked {
+            self.fire_selection_change_slot(element, &mut report);
+        }
         report.set_outcome(input.is_consumed(), input.prevents_default());
         with_state(|state| state.phase = Phase::Idle);
         if panicked {

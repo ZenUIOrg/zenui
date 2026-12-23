@@ -125,20 +125,60 @@ impl Runtime {
             state.write_error = None;
         });
         let mut panicked = false;
+        let old_node = settlement.old.and_then(|old| {
+            with_state(|state| {
+                state
+                    .element_is_mounted(old)
+                    .then(|| state.elements[old].id)
+            })
+        });
+        let new_node = keep_target
+            .then_some(settlement.target)
+            .flatten()
+            .map(|target| with_state(|state| state.elements[target].id));
         if settlement.blur_old
             && let Some(old) = settlement.old
         {
             with_state(|state| state.set_focused_in(key, None));
-            panicked = self.fire_blur(old, FocusCause::Settlement, FocusOrigin::Programmatic);
+            panicked = self.fire_blur(
+                old,
+                FocusCause::Settlement,
+                FocusOrigin::Programmatic,
+                new_node,
+            );
+            if !panicked {
+                panicked = self.fire_focusout(
+                    old,
+                    FocusCause::Settlement,
+                    FocusOrigin::Programmatic,
+                    new_node,
+                );
+            }
         }
         match (keep_target, settlement.target) {
             (true, Some(target)) => {
                 with_state(|state| state.set_focused_in(key, Some(target)));
                 if !panicked {
-                    self.fire_focus(target, FocusCause::Settlement, FocusOrigin::Programmatic);
+                    panicked = self.fire_focus(
+                        target,
+                        FocusCause::Settlement,
+                        FocusOrigin::Programmatic,
+                        old_node,
+                    );
+                }
+                if !panicked {
+                    self.fire_focusin(
+                        target,
+                        FocusCause::Settlement,
+                        FocusOrigin::Programmatic,
+                        old_node,
+                    );
                 }
             }
-            _ => with_state(|state| state.set_focused_in(key, None)),
+            _ => with_state(|state| {
+                state.set_focused_in(key, None);
+                state.set_focus_visible_in(key, false);
+            }),
         }
         // 焦点/blur 处理器同样可能记录创建拒绝、Context fault 与写入错误。
         // 三类都必须在这里取走：留下 Creation 会让之后无关的刷新/关闭请求
@@ -169,6 +209,28 @@ impl Runtime {
             return Err(MountError::Creation(error));
         }
         Ok(())
+    }
+
+    /// 当前活动树的 `:focus-visible` 模态标志。
+    ///
+    /// 键盘遍历或辅助技术获焦后为 `true`，指针按压落焦或失焦后为 `false`。
+    pub fn focus_visible(&self) -> bool {
+        let state = self.state.borrow();
+        state
+            .active_tree_key()
+            .is_some_and(|key| state.focus_visible_in(key))
+    }
+
+    /// 指定窗口的 `:focus-visible` 模态标志。
+    pub fn focus_visible_in(&self, window: WindowCtx) -> Result<bool, WindowError> {
+        let state = self.state.borrow();
+        if window.runtime != state.id {
+            return Err(WindowError::WrongRuntime);
+        }
+        if !state.window_is_live(window.key, window.activation, window.owner) {
+            return Err(WindowError::Stale);
+        }
+        Ok(state.focus_visible_in(TreeSlot::Window(window.key)))
     }
 
     /// 测试助手的 headless 焦点命令：按 label 解析到 Node ID，再走
@@ -501,6 +563,15 @@ impl Runtime {
             with_state(|state| state.focused_window = Some(key));
         }
         let current = with_state(|state| state.focused_in(tree));
+        let next_visible = match (target, origin) {
+            (None, _) => false,
+            (Some(_), FocusOrigin::Keyboard | FocusOrigin::Accessibility) => true,
+            (Some(_), FocusOrigin::Pointer(_)) => false,
+            (Some(_), FocusOrigin::Programmatic) => {
+                with_state(|state| state.focus_visible_in(tree))
+            }
+        };
+        with_state(|state| state.set_focus_visible_in(tree, next_visible));
         if current == target {
             return Ok(());
         }
@@ -509,17 +580,31 @@ impl Runtime {
             state.fault = None;
             state.write_error = None;
         });
+        let old_node = current.and_then(|old| {
+            with_state(|state| {
+                state
+                    .element_is_mounted(old)
+                    .then(|| state.elements[old].id)
+            })
+        });
+        let new_node = target.map(|slot| with_state(|state| state.elements[slot].id));
         let mut panicked = false;
         if let Some(old) = current {
             with_state(|state| state.set_focused_in(tree, None));
             if with_state(|state| state.element_is_mounted(old)) {
-                panicked = self.fire_blur(old, FocusCause::Command, origin);
+                panicked = self.fire_blur(old, FocusCause::Command, origin, new_node);
+                if !panicked {
+                    panicked = self.fire_focusout(old, FocusCause::Command, origin, new_node);
+                }
             }
         }
         if let Some(target) = target {
             with_state(|state| state.set_focused_in(tree, Some(target)));
             if !panicked {
-                self.fire_focus(target, FocusCause::Command, origin);
+                panicked = self.fire_focus(target, FocusCause::Command, origin, old_node);
+            }
+            if !panicked {
+                self.fire_focusin(target, FocusCause::Command, origin, old_node);
             }
         }
         with_state(|state| state.phase = Phase::Idle);
@@ -540,6 +625,7 @@ impl Runtime {
         element: usize,
         cause: FocusCause,
         origin: FocusOrigin,
+        related_target: Option<NodeId>,
     ) -> bool {
         let Some((id, mut event)) =
             with_state(|state| state.take_element_event(element, EventKind::Blur))
@@ -547,7 +633,7 @@ impl Runtime {
             return false;
         };
         let node = with_state(|state| state.elements[element].id);
-        let mut payload = BlurEvent::with_origin(node, cause, origin);
+        let mut payload = BlurEvent::with_origin_and_related(node, cause, origin, related_target);
         let outcome = if self.charge_handler() {
             Ok(HandlerOutcome::Ok)
         } else {
@@ -560,11 +646,64 @@ impl Runtime {
         self.record_pending_handler(outcome)
     }
 
+    /// 沿祖先链冒泡派发 `on:focusout`。
+    pub(super) fn fire_focusout(
+        &mut self,
+        element: usize,
+        cause: FocusCause,
+        origin: FocusOrigin,
+        related_target: Option<NodeId>,
+    ) -> bool {
+        let (target_node, path) = with_state(|state| {
+            if !state.element_is_mounted(element) {
+                return (None, Vec::new());
+            }
+            let node = state.elements[element].id;
+            let mut path = state.element_path(element);
+            path.reverse();
+            (Some(node), path)
+        });
+        let Some(target_node) = target_node else {
+            return false;
+        };
+        let mut payload =
+            BlurEvent::with_origin_and_related(target_node, cause, origin, related_target);
+        for slot in path {
+            let Some((id, mut event)) = with_state(|state| {
+                state
+                    .element_is_mounted(slot)
+                    .then(|| state.take_element_event(slot, EventKind::FocusOut))
+                    .flatten()
+            }) else {
+                continue;
+            };
+            let current_node = with_state(|state| state.elements[slot].id);
+            payload.set_current_target(current_node);
+            let outcome = if self.charge_handler() {
+                Ok(HandlerOutcome::Ok)
+            } else {
+                catch_panic(|| match &mut event {
+                    Event::FocusOut(handler) => handler(&mut payload),
+                    _ => HandlerOutcome::Ok,
+                })
+            };
+            with_state(|state| state.put_event(id, event));
+            if self.record_pending_handler(outcome) {
+                return true;
+            }
+            if payload.is_consumed() {
+                break;
+            }
+        }
+        false
+    }
+
     pub(super) fn fire_focus(
         &mut self,
         element: usize,
         cause: FocusCause,
         origin: FocusOrigin,
+        related_target: Option<NodeId>,
     ) -> bool {
         let Some((id, mut event)) =
             with_state(|state| state.take_element_event(element, EventKind::Focus))
@@ -572,7 +711,7 @@ impl Runtime {
             return false;
         };
         let node = with_state(|state| state.elements[element].id);
-        let mut payload = FocusEvent::with_origin(node, cause, origin);
+        let mut payload = FocusEvent::with_origin_and_related(node, cause, origin, related_target);
         let outcome = if self.charge_handler() {
             Ok(HandlerOutcome::Ok)
         } else {
@@ -583,6 +722,58 @@ impl Runtime {
         };
         with_state(|state| state.put_event(id, event));
         self.record_pending_handler(outcome)
+    }
+
+    /// 沿祖先链冒泡派发 `on:focusin`。
+    pub(super) fn fire_focusin(
+        &mut self,
+        element: usize,
+        cause: FocusCause,
+        origin: FocusOrigin,
+        related_target: Option<NodeId>,
+    ) -> bool {
+        let (target_node, path) = with_state(|state| {
+            if !state.element_is_mounted(element) {
+                return (None, Vec::new());
+            }
+            let node = state.elements[element].id;
+            let mut path = state.element_path(element);
+            path.reverse();
+            (Some(node), path)
+        });
+        let Some(target_node) = target_node else {
+            return false;
+        };
+        let mut payload =
+            FocusEvent::with_origin_and_related(target_node, cause, origin, related_target);
+        for slot in path {
+            let Some((id, mut event)) = with_state(|state| {
+                state
+                    .element_is_mounted(slot)
+                    .then(|| state.take_element_event(slot, EventKind::FocusIn))
+                    .flatten()
+            }) else {
+                continue;
+            };
+            let current_node = with_state(|state| state.elements[slot].id);
+            payload.set_current_target(current_node);
+            let outcome = if self.charge_handler() {
+                Ok(HandlerOutcome::Ok)
+            } else {
+                catch_panic(|| match &mut event {
+                    Event::FocusIn(handler) => handler(&mut payload),
+                    _ => HandlerOutcome::Ok,
+                })
+            };
+            with_state(|state| state.put_event(id, event));
+            if self.record_pending_handler(outcome) {
+                return true;
+            }
+            if payload.is_consumed() {
+                break;
+            }
+        }
+        false
     }
 
     /// 用一次焦点移动的收尾结果结束本 turn。

@@ -5,8 +5,8 @@ mod scope_tests;
 
 #[test]
 fn unsupported_events_are_rejected() {
-    let error = expand(quote! { <button on:paste={move || {}} /> }).unwrap_err();
-    assert_eq!(error.to_string(), "unknown event `paste`");
+    let error = expand(quote! { <button on:touchforcechange={move || {}} /> }).unwrap_err();
+    assert_eq!(error.to_string(), "unknown event `touchforcechange`");
 }
 
 #[test]

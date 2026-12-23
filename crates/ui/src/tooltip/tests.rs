@@ -537,13 +537,13 @@ fn placement_options_are_projected_to_the_overlay() {
 }
 
 #[test]
-fn the_default_arrow_paints_the_anchor_facing_chevron_and_keeps_the_requested_side() {
+fn the_default_arrow_paints_the_anchor_facing_chevron_and_keeps_flip_collision() {
     let fixture = mount(TooltipOptions::default());
     assert!(fixture.controller.options().has_arrow());
     assert_eq!(
         overlay_attr(&fixture.runtime, "collision").as_deref(),
-        Some("clamp"),
-        "an arrow cannot follow a flip, so the requested side stays stable"
+        Some("flip"),
+        "overlay placement feedback projects data-side so arrowed tooltips keep Flip collision"
     );
     let snapshot = fixture.runtime.presentation().expect("snapshot");
     let arrow = snapshot
@@ -600,7 +600,7 @@ fn each_side_paints_its_physical_chevron_on_the_panel() {
         let fixture = mount(TooltipOptions::default().side(side));
         assert_eq!(
             overlay_attr(&fixture.runtime, "collision").as_deref(),
-            Some("clamp")
+            Some("flip")
         );
         let snapshot = fixture.runtime.presentation().expect("snapshot");
         let arrow = snapshot
