@@ -16,8 +16,8 @@ use std::convert::Infallible;
 use zenui_presentation::{SnapshotAttr, SnapshotSemantics, SnapshotValue};
 use zenui_style::cascade::{
     CapabilityMatrix, Compose, ComposeInput, DeclInternError, Environment, Facts, Inherited,
-    InlineDecl, NodeFacts, OverflowVal, Resolve, ResolveInput, Sheet, SheetParseError, SheetRef,
-    StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration,
+    InlineDecl, NodeFacts, OverflowVal, PropertyId, Resolve, ResolveInput, Sheet, SheetParseError,
+    SheetRef, StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration,
 };
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
@@ -90,6 +90,60 @@ pub(crate) fn parse_css_inline_value(
         .map_err(sheet_parse_error_to_style_error)
 }
 
+/// 保守判定某条前置动态 `style:<dynamic_prop>` 在运行时求值时是否可能与静态声明 `decl_prop`
+/// 触及同一个最终物理长手；不重叠的静态声明可安全折叠进 `StyleSet` 的静态 `compose.inline` 槽，
+/// 重叠声明保留在动态内联序列中维持严格 CSS 源序。
+fn dynamic_property_may_overlap(dynamic_prop: &str, decl_prop: PropertyId) -> bool {
+    let decl_name = decl_prop.css_name();
+    if dynamic_prop == decl_name {
+        return true;
+    }
+    if dynamic_prop.starts_with("--") || decl_prop.is_custom() {
+        return false;
+    }
+    if decl_prop.is_logical() {
+        return true;
+    }
+    let Some(dyn_id) = PropertyId::lookup_existing(dynamic_prop) else {
+        return true;
+    };
+    if !dyn_id.is_shorthand() && !dyn_id.is_logical() {
+        return false;
+    }
+    match dynamic_prop {
+        "all" => true,
+        "background" => decl_name.starts_with("background-"),
+        "border" => decl_name.starts_with("border-"),
+        "border-color" => decl_name.starts_with("border-") && decl_name.ends_with("-color"),
+        "border-width" => decl_name.starts_with("border-") && decl_name.ends_with("-width"),
+        "border-style" => decl_name.starts_with("border-") && decl_name.ends_with("-style"),
+        "border-radius" => decl_name.starts_with("border-") && decl_name.ends_with("-radius"),
+        "padding"
+        | "padding-inline"
+        | "padding-block"
+        | "padding-inline-start"
+        | "padding-inline-end"
+        | "padding-block-start"
+        | "padding-block-end" => decl_name.starts_with("padding-"),
+        "margin"
+        | "margin-inline"
+        | "margin-block"
+        | "margin-inline-start"
+        | "margin-inline-end"
+        | "margin-block-start"
+        | "margin-block-end" => decl_name.starts_with("margin-"),
+        "inset" | "inset-inline" | "inset-block" | "inset-inline-start" | "inset-inline-end"
+        | "inset-block-start" | "inset-block-end" => {
+            matches!(decl_name, "top" | "right" | "bottom" | "left")
+                || decl_name.starts_with("inset-")
+        }
+        "inline-size" | "block-size" => matches!(decl_name, "width" | "height"),
+        "min-inline-size" | "min-block-size" => matches!(decl_name, "min-width" | "min-height"),
+        "max-inline-size" | "max-block-size" => matches!(decl_name, "max-width" | "max-height"),
+        _ => true,
+    }
+}
+
 /// 按严格级联源序（`part_inlines` < 元素静态 `compose.inline` < 元素 `css_styles`）折叠静态项进
 /// `compose.inline`，并返回需要保留在动态内联列表中的条目。
 pub(crate) fn split_and_fold_inline_styles(
@@ -103,43 +157,46 @@ pub(crate) fn split_and_fold_inline_styles(
     let element_static_inline = compose.take_inline();
     let mut leading_static: Vec<InlineDecl> = Vec::with_capacity(element_static_inline.len());
     let mut seeds: Vec<MountedCssStyleSeed> = Vec::new();
-    let mut seen_dynamic = false;
+    let mut dynamic_props: Vec<&'static str> = Vec::new();
 
     let push_static_decls = |decls: Vec<InlineDecl>,
-                             seen_dynamic: bool,
+                             dynamic_props: &[&'static str],
                              leading_static: &mut Vec<InlineDecl>,
                              seeds: &mut Vec<MountedCssStyleSeed>| {
-        if decls.is_empty() {
-            return;
-        }
-        if !seen_dynamic {
-            leading_static.extend(decls);
-        } else if let Some(MountedCssStyleSeed::Static(last)) = seeds.last_mut() {
-            last.extend(decls);
-        } else {
-            seeds.push(MountedCssStyleSeed::Static(decls));
+        for decl in decls {
+            let prop = decl.decl().property;
+            let overlaps = dynamic_props
+                .iter()
+                .any(|dyn_prop| dynamic_property_may_overlap(dyn_prop, prop));
+            if !overlaps {
+                leading_static.push(decl);
+            } else if let Some(MountedCssStyleSeed::Static(last)) = seeds.last_mut() {
+                last.push(decl);
+            } else {
+                seeds.push(MountedCssStyleSeed::Static(vec![decl]));
+            }
         }
     };
 
     let process_css_style = |item: CssInlineStyle,
-                             seen_dynamic: &mut bool,
+                             dynamic_props: &mut Vec<&'static str>,
                              leading_static: &mut Vec<InlineDecl>,
                              seeds: &mut Vec<MountedCssStyleSeed>|
      -> Result<(), StyleMountError> {
         match &item.value {
             CssStyleValue::Text(Read::Static(text)) => {
                 let decls = parse_css_inline_value(item.property, text)?;
-                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
+                push_static_decls(decls, dynamic_props, leading_static, seeds);
             }
             CssStyleValue::Text(Read::Once(once)) => {
                 let text = once.clone().into_inner();
                 let decls = parse_css_inline_value(item.property, &text)?;
-                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
+                push_static_decls(decls, dynamic_props, leading_static, seeds);
             }
             CssStyleValue::Text(Read::Dynamic(_)) => {
                 // 动态源不在挂载期提前 `read_once`：由紧随其后的值阶段绑定刷新求值一次，
                 // 避免双次求值及在回滚的拟议 `For`/`Show` 分支里泄漏 memo 计算。
-                *seen_dynamic = true;
+                dynamic_props.push(item.property);
                 seeds.push(MountedCssStyleSeed::Dynamic {
                     item,
                     kind: CssStyleKind::Text,
@@ -147,15 +204,15 @@ pub(crate) fn split_and_fold_inline_styles(
             }
             CssStyleValue::Length(Read::Static(v)) => {
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
+                push_static_decls(decls, dynamic_props, leading_static, seeds);
             }
             CssStyleValue::Length(Read::Once(once)) => {
                 let v = once.clone().into_inner();
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
+                push_static_decls(decls, dynamic_props, leading_static, seeds);
             }
             CssStyleValue::Length(Read::Dynamic(_)) => {
-                *seen_dynamic = true;
+                dynamic_props.push(item.property);
                 seeds.push(MountedCssStyleSeed::Dynamic {
                     item,
                     kind: CssStyleKind::Length,
@@ -163,15 +220,15 @@ pub(crate) fn split_and_fold_inline_styles(
             }
             CssStyleValue::Color(Read::Static(v)) => {
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
+                push_static_decls(decls, dynamic_props, leading_static, seeds);
             }
             CssStyleValue::Color(Read::Once(once)) => {
                 let v = once.clone().into_inner();
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
+                push_static_decls(decls, dynamic_props, leading_static, seeds);
             }
             CssStyleValue::Color(Read::Dynamic(_)) => {
-                *seen_dynamic = true;
+                dynamic_props.push(item.property);
                 seeds.push(MountedCssStyleSeed::Dynamic {
                     item,
                     kind: CssStyleKind::Color,
@@ -179,15 +236,15 @@ pub(crate) fn split_and_fold_inline_styles(
             }
             CssStyleValue::Opacity(Read::Static(v)) => {
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
+                push_static_decls(decls, dynamic_props, leading_static, seeds);
             }
             CssStyleValue::Opacity(Read::Once(once)) => {
                 let v = once.clone().into_inner();
                 let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
-                push_static_decls(decls, *seen_dynamic, leading_static, seeds);
+                push_static_decls(decls, dynamic_props, leading_static, seeds);
             }
             CssStyleValue::Opacity(Read::Dynamic(_)) => {
-                *seen_dynamic = true;
+                dynamic_props.push(item.property);
                 seeds.push(MountedCssStyleSeed::Dynamic {
                     item,
                     kind: CssStyleKind::Opacity,
@@ -200,16 +257,16 @@ pub(crate) fn split_and_fold_inline_styles(
     for part_item in part_inlines {
         match part_item {
             PartInline::Decl(decl) => {
-                push_static_decls(vec![decl], seen_dynamic, &mut leading_static, &mut seeds);
+                push_static_decls(vec![decl], &dynamic_props, &mut leading_static, &mut seeds);
             }
             PartInline::Css(item) => {
-                process_css_style(item, &mut seen_dynamic, &mut leading_static, &mut seeds)?;
+                process_css_style(item, &mut dynamic_props, &mut leading_static, &mut seeds)?;
             }
         }
     }
     push_static_decls(
         element_static_inline,
-        seen_dynamic,
+        &dynamic_props,
         &mut leading_static,
         &mut seeds,
     );
@@ -221,7 +278,7 @@ pub(crate) fn split_and_fold_inline_styles(
         deduped_css.push(item);
     }
     for item in deduped_css {
-        process_css_style(item, &mut seen_dynamic, &mut leading_static, &mut seeds)?;
+        process_css_style(item, &mut dynamic_props, &mut leading_static, &mut seeds)?;
     }
 
     for decl in leading_static {
