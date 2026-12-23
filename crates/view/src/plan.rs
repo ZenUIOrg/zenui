@@ -67,6 +67,28 @@ impl MountPlan {
         self.nodes
     }
 
+    /// 沿单根元素或延迟组件挂载路径检查并改写最终产出的根 [`ElementPlan`]。
+    ///
+    /// 用于无样式多态原语在挂载期精确感知调用方 `render` 实际产出的元素标签与声明属性
+    ///（例如区分原生 `<button>` 与多态 `<view>` / `<text role="link">`），无需手传布尔标志。
+    ///
+    /// # Errors
+    ///
+    /// 计划不是恰好包含一个根节点，或根节点不是元素/组件时返回 [`crate::MountError::PartApply`]。
+    pub fn map_root_element(
+        mut self,
+        f: impl FnOnce(&mut ElementPlan) -> MountResult<()> + 'static,
+    ) -> MountResult<Self> {
+        if self.nodes.len() != 1 {
+            return Err(crate::MountError::PartApply(
+                "map_root_element requires a MountPlan with exactly one root node",
+            ));
+        }
+        let root = self.nodes.pop().expect("checked len == 1");
+        let mapped = root.map_root_element(f)?;
+        Ok(Self::new(vec![mapped]))
+    }
+
     /// 给顶层节点加上一张表。
     fn with_sheet(
         self,
@@ -120,6 +142,33 @@ impl PlanNode {
     #[doc(hidden)]
     pub fn with_recipe_sheet(self, sheet: &'static Sheet) -> Self {
         self.with_sheet(SheetRef::new(sheet), ComposeInput::push_recipe, true)
+    }
+
+    /// 沿单根元素或嵌套组件挂载路径检查并改写最终产出的根 [`ElementPlan`]。
+    ///
+    /// # Errors
+    ///
+    /// 节点不是元素或组件时返回 [`crate::MountError::PartApply`]。
+    pub fn map_root_element(
+        self,
+        f: impl FnOnce(&mut ElementPlan) -> MountResult<()> + 'static,
+    ) -> MountResult<Self> {
+        match self {
+            Self::Element(mut element) => {
+                f(&mut element)?;
+                Ok(Self::Element(element))
+            }
+            Self::Component(component) => Ok(Self::Component(ComponentPlan {
+                label: component.label,
+                mount: Box::new(move || {
+                    let plan = (component.mount)()?;
+                    plan.map_root_element(f)
+                }),
+            })),
+            _ => Err(crate::MountError::PartApply(
+                "map_root_element requires an element or component node",
+            )),
+        }
     }
 
     /// 宏专用：按 [`IntoClass`] 挂载 `class={expr}`（支持 `&'static Sheet` 与动态 `Read<String>`）。
@@ -440,6 +489,10 @@ pub struct ElementPlan {
     #[doc(hidden)]
     #[allow(clippy::box_collection)]
     pub css_styles: Option<Box<Vec<CssInlineStyle>>>,
+    /// 调用点覆写内联声明（组件调用处写的 `style="..."` / `style:*`，严格位于元素自身 `style="..."` 与 `style:*` 之后，调用方后胜）。
+    #[doc(hidden)]
+    #[allow(clippy::box_collection)]
+    pub override_inlines: Option<Box<Vec<PartInline>>>,
     /// compose 阶段的输入：作用域表、部件配方、调用方 class 表与静态 inline 声明（按需装箱，无样式集时零堆分配）。
     #[doc(hidden)]
     pub compose: Option<Box<ComposeInput>>,
@@ -496,6 +549,36 @@ impl ElementPlan {
     #[doc(hidden)]
     pub fn take_css_styles(&mut self) -> Vec<CssInlineStyle> {
         self.css_styles.take().map_or_else(Vec::new, |b| *b)
+    }
+
+    /// 取出调用点后置覆写内联声明列表；未设置时返回空 `Vec`。
+    #[doc(hidden)]
+    pub fn take_override_inlines(&mut self) -> Vec<PartInline> {
+        self.override_inlines.take().map_or_else(Vec::new, |b| *b)
+    }
+
+    /// 元素是否已经声明指定名称的非事件属性（含语义键名，如 `"role"`、`"label"`、`"data-slot"`）。
+    pub fn has_attr(&self, name: &str) -> bool {
+        self.attrs.iter().any(|attr| match attr {
+            Attr::Value { name: n, .. } => *n == name,
+            Attr::Semantics { key, .. } => key.name() == name,
+            Attr::Event(_) => false,
+        })
+    }
+
+    /// 元素是否已声明指定静态文本语义角色（`role="..."`），供多态原语识别显式覆盖的角色（如 `Role::Link`）。
+    pub fn static_role(&self) -> Option<Role> {
+        self.attrs.iter().find_map(|attr| match attr {
+            Attr::Semantics {
+                key: AttrKey::Role,
+                value: crate::SemanticsValue::Role(Read::Static(role)),
+            } => Some(*role),
+            Attr::Semantics {
+                key: AttrKey::Role,
+                value: crate::SemanticsValue::Role(Read::Once(once)),
+            } => Some(once.clone().into_inner()),
+            _ => None,
+        })
     }
 
     /// 追加一条动态 `class={expr}` 绑定及其在静态 `compose.caller` 中的插入位置。
@@ -1584,6 +1667,7 @@ fn element_at(
         attrs,
         part_inlines: None,
         css_styles: None,
+        override_inlines: None,
         compose: None,
         dynamic_classes: None,
         inline_style_error: None,
@@ -1630,6 +1714,7 @@ fn intrinsic_element_at(
         attrs,
         part_inlines: None,
         css_styles: None,
+        override_inlines: None,
         compose: None,
         dynamic_classes: None,
         inline_style_error: None,

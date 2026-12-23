@@ -157,21 +157,26 @@ fn ref_binds_intrinsic_elements_through_the_typed_constructor() {
 }
 
 #[test]
-fn duplicate_refs_and_component_refs_are_rejected() {
+fn duplicate_refs_and_literal_refs_are_rejected_while_component_refs_forward() {
     let error = expand(quote! {
         <view ref={first} ref={second} />
     })
     .unwrap_err();
     assert_eq!(error.to_string(), "duplicate ref attribute");
 
-    let error = expand(quote! {
-        <Widget ref={handle} />
+    let dup_comp = expand(quote! {
+        <Widget ref={first} ref={second} />
     })
     .unwrap_err();
-    assert!(
-        error.to_string().contains("`ref` binds intrinsic elements"),
-        "{error}"
-    );
+    assert_eq!(dup_comp.to_string(), "duplicate ref attribute");
+
+    let comp_ref = expand(quote! {
+        <Widget ref={handle} />
+    })
+    .expect("component ref forwards via PartContext::apply_overrides_to");
+    let tokens = comp_ref.to_string();
+    assert!(tokens.contains("apply_overrides_to"), "{tokens}");
+    assert!(tokens.contains(". bind (handle)"), "{tokens}");
 
     let error = expand(quote! {
         <view ref="node-id" />

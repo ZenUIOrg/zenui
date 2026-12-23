@@ -122,14 +122,15 @@ impl DeferredProp {
     }
 }
 
-/// 按严格级联源序（`part_inlines` < 元素静态 `compose.inline` < 元素 `css_styles`）折叠静态项进
-/// `compose.inline`，并返回需要保留在动态内联列表中的条目。
+/// 按严格级联源序（`part_inlines` < 元素静态 `compose.inline` < 元素 `css_styles` < `override_inlines`）
+/// 折叠静态项进 `compose.inline`，并返回需要保留在动态内联列表中的条目。
 pub(crate) fn split_and_fold_inline_styles(
     part_inlines: Vec<PartInline>,
     compose: &mut ComposeInput,
     css_styles: Vec<CssInlineStyle>,
+    override_inlines: Vec<PartInline>,
 ) -> Result<Vec<MountedCssStyleSeed>, StyleMountError> {
-    if part_inlines.is_empty() && css_styles.is_empty() {
+    if part_inlines.is_empty() && css_styles.is_empty() && override_inlines.is_empty() {
         return Ok(Vec::new());
     }
     let element_static_inline = compose.take_inline();
@@ -265,6 +266,21 @@ pub(crate) fn split_and_fold_inline_styles(
     }
     for item in deduped_css {
         process_css_style(item, &mut deferred_props, &mut leading_static, &mut seeds)?;
+    }
+    for override_item in override_inlines {
+        match override_item {
+            PartInline::Decl(decl) => {
+                push_static_decls(
+                    vec![decl],
+                    &mut deferred_props,
+                    &mut leading_static,
+                    &mut seeds,
+                );
+            }
+            PartInline::Css(item) => {
+                process_css_style(item, &mut deferred_props, &mut leading_static, &mut seeds)?;
+            }
+        }
     }
 
     for decl in leading_static {
@@ -1866,5 +1882,79 @@ mod tests {
         let st5 = resolve_el(snap.find_label("all-reset").expect("all"));
         assert_ne!(st5.text.color, ColorRgba::new(255, 0, 0, 255));
         assert!((st5.paint.opacity.to_f64() - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn override_inlines_beat_component_dynamic_longhands_and_preserve_shorthand_order() {
+        use zenui_style::cascade::{
+            CapabilityMatrix, Environment, Facts, Inherited, InlineDecl, LengthPercentage,
+            NodeFacts, Resolve, ResolveInput, ThemeGeneration,
+        };
+        use zenui_view::{MountPlan, PartContext, element, on_click0, semantic_label};
+
+        let mut rt = Runtime::new();
+        rt.mount(move || {
+            let dyn_pt = crate::signal::signal(String::from("24px"));
+            let comp_el = element("view", vec![semantic_label("override-target")], Vec::new())
+                .with_css_style("padding-top", dyn_pt);
+            let overrides = PartContext::new()
+                .inline_decl(
+                    InlineDecl::parse_css("padding: 12px", CapabilityMatrix::CURRENT)
+                        .expect("override shorthand")[0],
+                )
+                .css_style("padding-bottom", "30px");
+            let node = overrides
+                .apply_overrides_to(comp_el)
+                .expect("apply overrides");
+            let bump = element(
+                "button",
+                vec![
+                    semantic_label("bump-top"),
+                    on_click0(move || dyn_pt.set(String::from("40px"))),
+                ],
+                Vec::new(),
+            );
+            Ok(MountPlan::new(vec![node, bump]))
+        })
+        .expect("mount");
+
+        let resolve_pad = |rt: &Runtime| {
+            let snap = rt.presentation().expect("snap");
+            let el = snap.find_label("override-target").expect("target");
+            let env = Environment::new();
+            let style = Resolve::run_with_extra_inline(
+                ResolveInput::new(
+                    el.style_set(),
+                    &Facts::standalone(NodeFacts::new("view")),
+                    &Inherited::root(&env),
+                    &env,
+                    ThemeGeneration::INITIAL,
+                ),
+                el.inline_decls(),
+            )
+            .expect("resolve")
+            .style;
+            let px = |lp: LengthPercentage| match lp {
+                LengthPercentage::Px(v) => v.to_f64_px(),
+                other => panic!("expected px, got {other:?}"),
+            };
+            (px(style.layout.padding.top), px(style.layout.padding.bottom))
+        };
+
+        let (top, bottom) = resolve_pad(&rt);
+        assert!(
+            (top - 12.0).abs() < 0.1,
+            "call-site shorthand padding: 12px must override component dynamic padding-top, got {top}"
+        );
+        assert!(
+            (bottom - 30.0).abs() < 0.1,
+            "call-site padding-bottom: 30px must override padding: 12px, got {bottom}"
+        );
+
+        // 动态长属性更新后，调用点简写仍必须保持严格后胜源序。
+        rt.click_label("bump-top").expect("update");
+        let (top_after, bottom_after) = resolve_pad(&rt);
+        assert!((top_after - 12.0).abs() < 0.1);
+        assert!((bottom_after - 30.0).abs() < 0.1);
     }
 }

@@ -776,19 +776,37 @@ fn lower_component(
     let mut class_seen = false;
     let mut part_ctx: Option<TokenStream> = None;
     let mut class = ClassLowering::default();
-    for attribute in element.attributes() {
-        let NodeAttribute::Attribute(attribute) = attribute else {
+    let mut override_ops: Vec<TokenStream> = Vec::new();
+    let mut ref_seen = false;
+    let mut raw_style_seen = false;
+    let mut style_names: Vec<String> = Vec::new();
+    let mut event_names: Vec<String> = Vec::new();
+    for raw_attribute in element.attributes() {
+        let NodeAttribute::Attribute(attribute) = raw_attribute else {
             return Err(syn::Error::new_spanned(
-                attribute,
+                raw_attribute,
                 "view! does not implement spread attributes",
             ));
         };
         let key_text = attribute.key.to_string();
         if key_text == "ref" {
-            return Err(syn::Error::new_spanned(
-                &attribute.key,
-                "`ref` binds intrinsic elements; a component exposes refs through its own props",
-            ));
+            if ref_seen {
+                return Err(syn::Error::new_spanned(
+                    &attribute.key,
+                    "duplicate ref attribute",
+                ));
+            }
+            ref_seen = true;
+            let expr = expression(attribute)?;
+            if let Some(kind) = literal_kind(unbraced(expr)) {
+                return Err(syn::Error::new_spanned(
+                    unbraced(expr),
+                    format!("ref expects an ElementRef created in component setup, not {kind}"),
+                ));
+            }
+            let inner = unbraced(expr);
+            override_ops.push(quote_spanned! {expr.span()=> .bind(#inner) });
+            continue;
         }
         if key_text == "part" {
             if part_ctx.is_some() {
@@ -823,15 +841,68 @@ fn lower_component(
             }
             continue;
         }
+        if key_text == "style" {
+            if raw_style_seen {
+                return Err(syn::Error::new_spanned(
+                    &attribute.key,
+                    "duplicate style attribute",
+                ));
+            }
+            raw_style_seen = true;
+            let inline_expr = inline_style::lower_raw_style(attribute, root)?;
+            override_ops.push(quote_spanned! {attribute.span()=>
+                .inline_decls_result(#inline_expr)
+            });
+            continue;
+        }
+        if let Some(prop_name) = key_text.strip_prefix("style:") {
+            if style_names.contains(&key_text) {
+                return Err(syn::Error::new_spanned(
+                    &attribute.key,
+                    format!("duplicate style attribute `{key_text}`"),
+                ));
+            }
+            style_names.push(key_text.clone());
+            let val = lower_general_css_style(prop_name, attribute, root)?;
+            override_ops.push(quote_spanned! {attribute.span()=>
+                .css_style(#prop_name, #val)
+            });
+            continue;
+        }
+        // 与 Rust prop 标识符语法完全正交的元素级属性（`aria:*`、`data:*`、`on:*`、
+        // `tab-index`、`access-key` 及连字符关系键）直接作为调用点覆写透传到组件根元素，
+        // 无需在每个组件上重复声明转发 props。
+        if key_text.starts_with("aria:")
+            || key_text.starts_with("data:")
+            || key_text.starts_with("on:")
+            || matches!(
+                key_text.as_str(),
+                "tab-index"
+                    | "access-key"
+                    | "labelled-by"
+                    | "described-by"
+                    | "error-message"
+                    | "active-descendant"
+            )
+        {
+            if key_text.starts_with("on:") {
+                if event_names.contains(&key_text) {
+                    return Err(syn::Error::new_spanned(
+                        &attribute.key,
+                        format!("duplicate event handler `{key_text}`"),
+                    ));
+                }
+                event_names.push(key_text.clone());
+            }
+            let attr_expr = lower_attribute(raw_attribute, root)?;
+            override_ops.push(quote_spanned! {attribute.span()=> .attr(#attr_expr) });
+            continue;
+        }
         let key = syn::parse_str::<syn::Ident>(&key_text).map_err(|_| {
-            let message = if key_text.contains(':') {
-                format!(
-                    "`{key_text}` binds intrinsic elements; PascalCase components accept typed Rust props rather than namespace attributes"
-                )
-            } else {
-                format!("`{key_text}` is not a valid Rust prop identifier on component `{tag}`")
-            };
-            syn::Error::new_spanned(&attribute.key, message)
+            syn::Error::new_spanned(
+                &attribute.key,
+                format!("`{key_text}` is not a valid Rust prop identifier on component `{tag}`"),
+            )
         })?;
         if matches!(attribute.possible_value, KeyedAttributeValue::None) {
             setters.push(quote_spanned! {attribute.span()=> .#key(true) });
@@ -871,6 +942,16 @@ fn lower_component(
     let node = scoped(&node, root, scope, &hook_only_class);
     let node = if let Some(part) = part_ctx {
         quote! { #root::view::PartContext::apply_to(#part, #node)? }
+    } else {
+        node
+    };
+    let node = if !override_ops.is_empty() {
+        quote! {
+            #root::view::PartContext::apply_overrides_to(
+                #root::view::PartContext::new() #(#override_ops)*,
+                #node,
+            )?
+        }
     } else {
         node
     };

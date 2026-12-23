@@ -516,6 +516,7 @@ impl Runtime {
                     plan.take_part_inlines(),
                     &mut compose,
                     plan.take_css_styles(),
+                    plan.take_override_inlines(),
                 )
                 .map_err(MountError::Style)?;
                 let raw_dynamic_classes = plan.take_dynamic_classes();
