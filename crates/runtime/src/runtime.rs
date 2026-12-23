@@ -928,6 +928,9 @@ pub(crate) struct State {
         BTreeMap<TreeSlot, Vec<(NodeId, crate::element_ref::ScrollRequestKind)>>,
     /// 宿主/场景同步回运行时的最新元素布局与滚动几何；元素卸载时清理。
     pub(crate) element_geometries: BTreeMap<NodeId, crate::element_ref::ElementGeometry>,
+    /// `<Show>` / `<For>` 卸载节点后暂存的 `on:exitfinished` 处理器；等待渲染器退场幽灵
+    /// 动画完成时经 `dispatch_overlay_motion` 交付（有界 FIFO，防止无动画卸载泄漏）。
+    pub(crate) pending_exit_finished: VecDeque<(NodeId, PendingExitFinished)>,
     /// 每棵树按已提交 revision 缓存的模态作用域根；焦点遍历、inert 与
     /// 作用域同步读同一份结果。
     modal_cache: RefCell<BTreeMap<TreeSlot, ModalRootCache>>,
@@ -1487,6 +1490,12 @@ enum HistoryDirection {
 enum LocalUpdate {
     Input(String),
     Change(bool),
+}
+
+/// 已卸载元素暂存的 `on:exitfinished` 回调载荷。
+pub(crate) struct PendingExitFinished {
+    pub(crate) tree: TreeSlot,
+    pub(crate) event: Event,
 }
 
 /// 一个已挂载组件：拥有其资源的 owner 与已提交子节点。

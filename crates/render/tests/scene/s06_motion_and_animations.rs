@@ -961,33 +961,37 @@ fn s06_reduced_motion_high_contrast_and_deterministic_clock_reproducibility() {
     let rm_id = snap0.find_label("RmTarget").unwrap().id();
     let paths = InteractionPaths::default();
 
-    // 1. `reduced_motion = true` 与 `high_contrast = true`：跳过过渡与无限循环，有限 `@keyframes` 直达终态且不调度动画帧。
-    for env in [
-        SceneEnv::default().with_reduced_motion(true),
-        SceneEnv::default().with_high_contrast(true),
-    ] {
-        let mut cache = SceneCache::new();
-        let s = Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s");
-        assert!(
-            !s.is_animating(),
-            "reduced_motion/high_contrast must report is_animating == false"
-        );
-        assert!(
-            (s.node(finite_id).unwrap().resolved_style().opacity() - 0.25).abs() < 0.01,
-            "finite @keyframes must snap to end-state under reduced_motion/high_contrast"
-        );
-        if env.reduced_motion() {
-            assert_eq!(
-                literal_rgba(s.node(rm_id).unwrap().resolved_style().background()),
-                [10, 200, 30, 255],
-                "@media (prefers-reduced-motion: reduce) must match"
-            );
-            assert!(
-                (s.node(rm_id).unwrap().resolved_style().opacity() - 0.5).abs() < 0.02,
-                "Tailwind motion-reduce: variant must match"
-            );
-        }
-    }
+    // 1. `reduced_motion = true`：跳过过渡与无限循环，有限 `@keyframes` 直达终态且不调度动画帧；
+    //    `high_contrast = true` 与减少动态正交，不跳过动画。
+    let rm_env = SceneEnv::default().with_reduced_motion(true);
+    let mut cache = SceneCache::new();
+    let s = Scene::build_cached(&snap0, vp(300.0, 300.0), &rm_env, &paths, &mut cache).expect("s");
+    assert!(
+        !s.is_animating(),
+        "reduced_motion must report is_animating == false"
+    );
+    assert!(
+        (s.node(finite_id).unwrap().resolved_style().opacity() - 0.25).abs() < 0.01,
+        "finite @keyframes must snap to end-state under reduced_motion"
+    );
+    assert_eq!(
+        literal_rgba(s.node(rm_id).unwrap().resolved_style().background()),
+        [10, 200, 30, 255],
+        "@media (prefers-reduced-motion: reduce) must match"
+    );
+    assert!(
+        (s.node(rm_id).unwrap().resolved_style().opacity() - 0.5).abs() < 0.02,
+        "Tailwind motion-reduce: variant must match"
+    );
+
+    let hc_env = SceneEnv::default().with_high_contrast(true);
+    let mut hc_cache = SceneCache::new();
+    let s_hc =
+        Scene::build_cached(&snap0, vp(300.0, 300.0), &hc_env, &paths, &mut hc_cache).expect("hc");
+    assert!(
+        s_hc.is_animating(),
+        "high_contrast alone must remain orthogonal to reduced_motion and preserve animations"
+    );
 
     // 2. 确定性时钟可复现性：两份独立缓存推进相同时钟步进产出逐位一致的布局与绘制结果。
     let env_norm = SceneEnv::default();

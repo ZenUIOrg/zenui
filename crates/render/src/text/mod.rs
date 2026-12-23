@@ -500,7 +500,15 @@ const PROBE_LIMIT: usize = 1024;
 
 impl TextShaper {
     pub(crate) fn new() -> Self {
-        Self::from_fonts(FontContext::new(), None, None, None, None)
+        #[cfg(windows)]
+        let default_family = Some(vec![
+            FontFamilyName::Named(Cow::Borrowed("Segoe UI")),
+            FontFamilyName::Named(Cow::Borrowed("Segoe UI Emoji")),
+            FontFamilyName::Generic(GenericFamily::SansSerif),
+        ]);
+        #[cfg(not(windows))]
+        let default_family = None;
+        Self::from_fonts(FontContext::new(), default_family, None, None, None)
     }
 
     /// 注册并校验应用资产；失败发生在构造期，不会推迟到绘制。

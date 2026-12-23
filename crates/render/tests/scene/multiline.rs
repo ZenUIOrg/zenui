@@ -291,11 +291,17 @@ fn caret_motion_moves_by_visual_lines_and_keeps_the_visual_x() {
         .expect("element")
         .caret_at_value(down)
         .expect("target caret");
-    assert!(down >= 10, "the target is on the third line");
-    assert!(
-        (down_rect.x - x).abs() <= 2.0,
-        "the visual x is preserved across lines"
-    );
+    assert!(down > 10, "the target is past the start of the third line");
+    let chosen_dist = (down_rect.x - x).abs();
+    let elem = scene.node(node(2)).expect("element");
+    for candidate in 10..=18 {
+        let cand_x = elem.caret_at_value(candidate).expect("candidate caret").x;
+        assert!(
+            chosen_dist <= (cand_x - x).abs() + 0.01,
+            "chosen caret {down} (x={}, dist={chosen_dist}) must be the closest to x={x} on line 3 (candidate {candidate} had x={cand_x})",
+            down_rect.x
+        );
+    }
 }
 
 #[test]

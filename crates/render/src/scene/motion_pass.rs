@@ -90,8 +90,8 @@ pub(super) fn apply_pre_layout_motion(
     layout_recomputed: bool,
     shaper: &mut TextShaper,
 ) -> Result<PreLayoutMotionSummary, SceneError> {
-    let now_ms = motion.ticker().now_millis() as f64;
-    let animations_enabled = !env.reduced_motion() && !env.high_contrast();
+    let now_ms = motion.ticker().now_millis_f64();
+    let animations_enabled = !env.reduced_motion();
     let cascade_env = layout.cascade_env_for(snapshot, viewport, env);
 
     // O(K) 增量动效快路径：无拓扑/布局变更、无覆盖层、无 Presence、无布局动画且所有脏/活跃节点均纯绘制动效时，

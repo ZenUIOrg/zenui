@@ -141,8 +141,10 @@ pub struct AccessibleNode {
     automation_id: String,
     access_key: Option<char>,
     enabled: bool,
+    aria_disabled: bool,
     focusable: bool,
     focused: bool,
+    active_descendant: Option<NodeId>,
     offscreen: bool,
     toggle_state: Option<bool>,
     indeterminate: Option<bool>,
@@ -357,6 +359,18 @@ impl AccessibilityTree {
         self.nodes
             .iter()
             .position(|node| node.focused && node.node_id.is_some())
+    }
+
+    /// 供 UIA `GetFocus`、`HasKeyboardFocus` 与焦点事件规划读取的有效焦点节点：
+    /// 若真实聚焦节点通过 `aria-activedescendant` 指向树内已挂载后代，则投射该活动后代。
+    pub(crate) fn effective_focused_index(&self) -> Option<usize> {
+        let focused = self.focused_index()?;
+        if let Some(ad_id) = self.nodes[focused].active_descendant
+            && let Some(&ad_index) = self.by_node.get(&ad_id)
+        {
+            return Some(ad_index);
+        }
+        Some(focused)
     }
 
     /// 表格中指定零基行列的已挂载单元格。
@@ -1409,11 +1423,16 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             return Ok(bool_variant(enabled));
         }
         if propertyid == UIA_IsKeyboardFocusablePropertyId {
-            return Ok(bool_variant(node.focusable && enabled));
+            return Ok(bool_variant(
+                node.focusable && (enabled || (self.live_enabled(&window) && node.aria_disabled)),
+            ));
         }
         if propertyid == UIA_HasKeyboardFocusPropertyId {
+            let effective_focus = tree.effective_focused_index() == Some(index);
             return Ok(bool_variant(
-                node.focused && enabled && window_is_foreground(window.hwnd()),
+                effective_focus
+                    && (enabled || (self.live_enabled(&window) && node.aria_disabled))
+                    && window_is_foreground(window.hwnd()),
             ));
         }
         if propertyid == UIA_IsOffscreenPropertyId {
@@ -1649,7 +1668,7 @@ impl IRawElementProviderFragment_Impl for ZenProvider_Impl {
         if index == 0 {
             return Err(not_supported());
         }
-        if !node_enabled(&window, node) {
+        if !node_enabled(&window, node) && !(self.live_enabled(&window) && node.aria_disabled) {
             return Err(element_not_available());
         }
         if !node.focusable {
@@ -1710,7 +1729,7 @@ impl IRawElementProviderFragmentRoot_Impl for ZenProvider_Impl {
         if !self.live_enabled(&window) || !window_is_foreground(window.hwnd()) {
             return Err(Error::empty());
         }
-        match tree.focused_index() {
+        match tree.effective_focused_index() {
             Some(index) => self.provider_for(&tree, index),
             None => Err(Error::empty()),
         }

@@ -1119,8 +1119,9 @@ impl Runtime {
         context::install(&state, || {
             let tree = resolve_fact_tree(&state.borrow(), window)?;
             let mut deliveries = Vec::new();
+            let mut parked_exits: Vec<(NodeId, Event)> = Vec::new();
             {
-                let borrowed = state.borrow();
+                let mut borrowed = state.borrow_mut();
                 for (kind, nodes) in [
                     (EventKind::EnterFinished, entered),
                     (EventKind::ExitFinished, exited),
@@ -1129,22 +1130,70 @@ impl Runtime {
                         if node.runtime_id() != borrowed.id {
                             continue;
                         }
-                        let Some(slot) = borrowed.element_slot_for_node(node.node()) else {
-                            continue;
-                        };
-                        if borrowed.tree_for_element(slot) != Some(tree) {
+                        if let Some(slot) = borrowed.element_slot_for_node(node.node()) {
+                            if borrowed.tree_for_element(slot) == Some(tree) {
+                                deliveries.push((slot, node, kind));
+                            }
                             continue;
                         }
-                        deliveries.push((slot, node, kind));
+                        if kind == EventKind::ExitFinished
+                            && let Some(pos) = borrowed
+                                .pending_exit_finished
+                                .iter()
+                                .position(|(id, entry)| *id == node && entry.tree == tree)
+                            && let Some((_, parked)) = borrowed.pending_exit_finished.remove(pos)
+                        {
+                            parked_exits.push((node, parked.event));
+                        }
                     }
                 }
             }
-            if deliveries.is_empty() {
+            if deliveries.is_empty() && parked_exits.is_empty() {
                 return Ok(TurnReport::default());
             }
             let tree_id = fact_tree(&state.borrow(), tree);
-            Ok(self.run_overlay_motion_turn(tree_id, deliveries))
+            let mut report = if deliveries.is_empty() {
+                TurnReport::default()
+            } else {
+                self.run_overlay_motion_turn(tree_id, deliveries)
+            };
+            if !parked_exits.is_empty() {
+                self.run_parked_exit_finished_turn(tree_id, parked_exits, &mut report);
+            }
+            Ok(report)
         })
+    }
+
+    /// 交付 `<Show>` / `<For>` 卸载后暂存的 `on:exitfinished` 处理器。
+    fn run_parked_exit_finished_turn(
+        &mut self,
+        tree: FactTree,
+        parked: Vec<(NodeId, Event)>,
+        report: &mut TurnReport,
+    ) {
+        let state = self.state.clone();
+        with_state(State::begin_turn);
+        let _turn = TurnScopeGuard::adopt(Rc::clone(&state));
+        let _phase = self.enter_event_phase();
+        let _owner_guard = OwnerGuard::enter(0);
+        for (node, mut event) in parked {
+            let mut payload = ExitFinishedEvent::new(tree, node);
+            let result = catch_panic(|| match &mut event {
+                Event::ExitFinished(handler) => handler(&mut payload),
+                _ => HandlerOutcome::Ok,
+            });
+            match result {
+                Ok(HandlerOutcome::Ok) => {}
+                Ok(HandlerOutcome::Err(error)) => {
+                    report.push_error(TurnError::HandlerFailed(error));
+                }
+                Err(panic) => report.push_error(TurnError::HandlerPanicked(panic)),
+            }
+            // 在 State 借用之外释放闭合事件句柄。
+            drop(event);
+        }
+        with_state(|state| state.phase = Phase::Idle);
+        self.finish_turn_committed(report);
     }
 
     /// 在独立 Event turn 中运行 overlay 动画完成槽。

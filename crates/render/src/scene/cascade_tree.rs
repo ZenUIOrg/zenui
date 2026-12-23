@@ -1116,14 +1116,19 @@ pub(super) fn build_cascade_environment_with_theme_vars(
     } else {
         ReducedMotionPref::NoPreference
     };
-    // 系统高对比度在 ZenUI 中由 `env.theme()`（高对比度调色板）映射到主题变量，
-    // 明确不改写作者字面色，因此仅映射为 `prefers-contrast: more`，不激活 `forced-colors` 覆写。
     let contrast = if env.high_contrast() {
         ContrastPref::More
     } else {
         ContrastPref::NoPreference
     };
-    let forced_colors = ForcedColorsPref::None;
+    let forced_colors = if env.forced_colors() {
+        ForcedColorsPref::Active
+    } else {
+        ForcedColorsPref::None
+    };
+    let system_colors = env
+        .system_colors()
+        .unwrap_or_else(SystemColorPalette::light);
     let text_scale = FixedFactor::from_f64(f64::from(env.text_scale_percent()) / 100.0);
     Environment {
         viewport_width: FixedPx::from_f64_px(f64::from(viewport.width())),
@@ -1135,7 +1140,7 @@ pub(super) fn build_cascade_environment_with_theme_vars(
         reduced_motion,
         contrast,
         forced_colors,
-        system_colors: SystemColorPalette::light(),
+        system_colors,
         default_root_color,
         theme_vars,
         capability: CapabilityMatrix::CURRENT,

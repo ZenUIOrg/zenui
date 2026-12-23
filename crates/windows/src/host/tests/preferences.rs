@@ -1399,7 +1399,11 @@ fn a_hover_path_styles_the_ancestor_without_a_snapshot_change() {
             .expect("row geometry")
             .resolved_style()
             .background(),
-        Some(Color::Literal([0, 0, 0, 255])),
+        Some(Color::Literal(
+            Theme::light()
+                .color(zenui_style::token::ColorToken::Accent)
+                .expect("accent")
+        )),
         "hover: applies to the ancestor in the path"
     );
     assert!(

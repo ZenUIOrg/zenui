@@ -1001,6 +1001,7 @@ impl State {
             settlement_capabilities: 0,
             pending_scroll_requests: BTreeMap::new(),
             element_geometries: BTreeMap::new(),
+            pending_exit_finished: VecDeque::new(),
             modal_cache: RefCell::new(BTreeMap::new()),
             anchor_receivers: BTreeMap::new(),
             window_receivers: BTreeMap::new(),
@@ -1152,6 +1153,20 @@ impl State {
         let element_refs = std::mem::take(&mut element.element_refs);
         for (reference_slot, generation) in element_refs {
             self.release_element_ref_binding(reference_slot, generation, id.node());
+        }
+        // `<Show>` / `<For>` 卸载带退场动画的节点时，元素槽位先于渲染器退场幽灵结束而回收；
+        // 暂存其 `on:exitfinished` 处理器，等待 `dispatch_overlay_motion` 交付后释放。
+        if let Some(tree) = self.tree_for_element(slot)
+            && let Some((_, event)) = self.take_element_event(slot, EventKind::ExitFinished)
+        {
+            const MAX_PENDING_EXIT_FINISHED: usize = 1024;
+            if self.pending_exit_finished.len() >= MAX_PENDING_EXIT_FINISHED
+                && let Some((_, evicted)) = self.pending_exit_finished.pop_front()
+            {
+                self.pending_value_drops.push(Box::new(evicted.event));
+            }
+            self.pending_exit_finished
+                .push_back((id, PendingExitFinished { tree, event }));
         }
         // 事实订阅与动态 class 状态随元素卸载退订；槽位复用后旧登记不会命中新元素。
         self.remove_fact_receivers(id.node());
@@ -2043,6 +2058,11 @@ impl State {
         }
         for slot in components {
             self.retire_component(slot);
+        }
+        if id == 0 {
+            for (_, parked) in self.pending_exit_finished.drain(..) {
+                self.pending_value_drops.push(Box::new(parked.event));
+            }
         }
         if id != 0 {
             if let Some(parent) = parent

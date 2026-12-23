@@ -408,6 +408,64 @@ fn overlay_motion_completion_reaches_the_root_slots() {
 }
 
 #[test]
+fn show_unmount_preserves_exitfinished_delivery_for_exiting_ghost() {
+    let exited = Rc::new(Cell::new(0_u32));
+    let exited_slot = Rc::clone(&exited);
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(move || {
+        let visible = signal(true);
+        let exited_inner = Rc::clone(&exited_slot);
+        view! {
+            <view>
+                <button aria:label="hide" on:click={move |_| visible.set(false)}>"Hide"</button>
+                <Show when={visible}>
+                    <view
+                        aria:label="ghost-target"
+                        on:exitfinished={{
+                            let exited_cb = Rc::clone(&exited_inner);
+                            move |_event: &mut ExitFinishedEvent| {
+                                exited_cb.set(exited_cb.get() + 1);
+                            }
+                        }}
+                    >
+                        <text>"Animated child"</text>
+                    </view>
+                </Show>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let ghost = labelled(&app.presentation().expect("snapshot"), "ghost-target");
+    app.click_label("hide").expect("hide show branch");
+    assert!(
+        app.presentation()
+            .expect("after hide")
+            .node(ghost)
+            .is_none(),
+        "Show branch unmounts the element immediately"
+    );
+
+    // 渲染器退场幽灵结束后通过 NodeId 回传 exitfinished，暂存的处理器仍须触发一次。
+    let report = app
+        .dispatch_overlay_motion(None, &[], &[ghost])
+        .expect("deliver parked exit completion");
+    assert!(report.is_ok());
+    assert_eq!(
+        exited.get(),
+        1,
+        "parked on:exitfinished must fire once after Show unmount"
+    );
+
+    // 再次回传同一 NodeId 不重复执行。
+    let dup = app
+        .dispatch_overlay_motion(None, &[], &[ghost])
+        .expect("duplicate exit completion is a no-op");
+    assert!(dup.is_ok());
+    assert_eq!(exited.get(), 1);
+}
+
+#[test]
 fn an_anchored_overlay_must_declare_both_anchor_fact_slots() {
     let error = mount_error(|| {
         let trigger = element_ref();

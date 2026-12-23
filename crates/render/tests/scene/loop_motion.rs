@@ -151,28 +151,39 @@ fn a_spinning_element_advances_paint_only_and_keeps_scheduling_frames() {
 }
 
 #[test]
-fn reduced_motion_and_high_contrast_render_the_static_frame() {
+fn reduced_motion_renders_static_frame_while_high_contrast_preserves_animation() {
     let snapshot = snapshot("animate-spin");
     let mut baseline = SceneCache::new();
     let upright = build(&mut baseline, &snapshot, &SceneEnv::default())
         .node(node(2))
         .expect("target")
         .paint_bounds();
-    for env in [
-        SceneEnv::default().with_reduced_motion(true),
-        SceneEnv::default().with_high_contrast(true),
-    ] {
-        let mut cache = SceneCache::new();
-        cache.advance(Duration::from_millis(250));
-        let scene = build(&mut cache, &snapshot, &env);
-        assert!(!scene.is_animating());
-        assert_eq!(scene.frame_delay(), None);
-        assert_eq!(
-            scene.node(node(2)).expect("target").paint_bounds(),
-            upright,
-            "the static frame keeps the unrotated box"
-        );
-    }
+
+    let mut reduced_cache = SceneCache::new();
+    reduced_cache.advance(Duration::from_millis(250));
+    let reduced = build(
+        &mut reduced_cache,
+        &snapshot,
+        &SceneEnv::default().with_reduced_motion(true),
+    );
+    assert!(!reduced.is_animating());
+    assert_eq!(reduced.frame_delay(), None);
+    assert_eq!(
+        reduced.node(node(2)).expect("target").paint_bounds(),
+        upright,
+        "reduced_motion keeps the unrotated static frame"
+    );
+
+    // 高对比度与减少动态正交：单独开启高对比度不杀死循环动画。
+    let mut hc_cache = SceneCache::new();
+    hc_cache.advance(Duration::from_millis(250));
+    let hc = build(
+        &mut hc_cache,
+        &snapshot,
+        &SceneEnv::default().with_high_contrast(true),
+    );
+    assert!(hc.is_animating());
+    assert!(hc.frame_delay().is_some());
 }
 
 #[test]

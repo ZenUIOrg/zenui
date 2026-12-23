@@ -317,6 +317,8 @@ pub(super) struct RetainedEmitBaseline {
     pub(super) direction: Direction,
     pub(super) palette: RenderPalette,
     pub(super) high_contrast: bool,
+    pub(super) forced_colors: bool,
+    pub(super) system_colors: Option<zenui_style::cascade::SystemColorPalette>,
     pub(super) reduced_motion: bool,
     pub(super) focus_visible: bool,
     pub(super) show_access_keys: bool,
@@ -379,6 +381,8 @@ impl RetainedEmitBaseline {
             direction: env.direction(),
             palette,
             high_contrast: env.high_contrast(),
+            forced_colors: env.forced_colors(),
+            system_colors: env.system_colors(),
             reduced_motion: env.reduced_motion(),
             focus_visible: env.focus_visible(),
             show_access_keys: env.access_keys_visible(),
@@ -455,6 +459,8 @@ pub(super) fn try_incremental_emit(
         || env.direction() != baseline.direction
         || palette != baseline.palette
         || env.high_contrast() != baseline.high_contrast
+        || env.forced_colors() != baseline.forced_colors
+        || env.system_colors() != baseline.system_colors
         || env.reduced_motion() != baseline.reduced_motion
         || env.focus_visible() != baseline.focus_visible
         || env.access_keys_visible() != baseline.show_access_keys

@@ -268,8 +268,12 @@ fn interrupting_and_reversing_a_transition_starts_from_the_current_frame() {
 }
 
 #[test]
-fn zero_duration_reduced_motion_and_high_contrast_skip_intermediate_frames() {
-    for modifier in ["", "with_reduced_motion", "with_high_contrast"] {
+fn zero_duration_and_reduced_motion_skip_intermediate_frames_while_high_contrast_animates() {
+    for (modifier, expects_animation) in [
+        ("", true),
+        ("with_reduced_motion", false),
+        ("with_high_contrast", true),
+    ] {
         let snapshot = snapshot(
             1,
             vec![page(vec![view(
@@ -290,9 +294,12 @@ fn zero_duration_reduced_motion_and_high_contrast_skip_intermediate_frames() {
         cache.advance(Duration::from_millis(30));
         let hovered = base.clone().with_hovered(Some(node(2)));
         let scene = build(&mut cache, &snapshot, &hovered);
-        if modifier.is_empty() {
+        if expects_animation {
             assert_eq!(background(&scene, 2), color(ColorToken::Primary));
-            assert!(scene.is_animating());
+            assert!(
+                scene.is_animating(),
+                "{modifier} preserves transition frames"
+            );
         } else {
             assert_eq!(
                 background(&scene, 2),
@@ -303,6 +310,14 @@ fn zero_duration_reduced_motion_and_high_contrast_skip_intermediate_frames() {
             assert_eq!(scene.frame_delay(), None);
         }
     }
+
+    // 亚毫秒步进累加不应被截断归零。
+    let mut ticker = zenui_render::Ticker::new();
+    for _ in 0..10 {
+        ticker.advance(Duration::from_micros(500));
+    }
+    assert_eq!(ticker.now(), Duration::from_millis(5));
+    assert_eq!(ticker.now_millis(), 5);
 
     // 零时长声明与减少动态一样直接完成。
     let snapshot = snapshot(

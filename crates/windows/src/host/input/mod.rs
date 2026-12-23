@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::host::accessibility::commit_scene;
-use crate::host::gpu::{PendingScene, request_repaint};
+use crate::host::gpu::{PendingScene, request_repaint, schedule_motion_frame};
 use crate::host::ime::{any_composition, focused_input, is_composing};
 
 use zenui_presentation::SnapshotElement;
@@ -36,6 +36,7 @@ impl Host {
         match result {
             Ok(scene) => {
                 let facts_changed = commit_scene(self, window, &snapshot, scene);
+                schedule_motion_frame(window);
                 if facts_changed {
                     // 事实处理器在输入前场景上提交了新状态；渲染路径不能
                     // 递归重入，只标记更新区域等下一次绘制。刚用的快照已经
@@ -181,14 +182,16 @@ impl Host {
         });
         let Some((node, visual, user_select, hint)) = hit else {
             window.hovered = None;
-            let report = self
-                .runtime
-                .blur_in_with_origin(
-                    window.ctx,
-                    zenui_runtime::FocusOrigin::Pointer(Some(sample.pointer_type)),
-                )
-                .map_err(HostError::WindowState)?;
-            self.surface_report(Some(window.ctx.key()), &report);
+            if focus {
+                let report = self
+                    .runtime
+                    .blur_in_with_origin(
+                        window.ctx,
+                        zenui_runtime::FocusOrigin::Pointer(Some(sample.pointer_type)),
+                    )
+                    .map_err(HostError::WindowState)?;
+                self.surface_report(Some(window.ctx.key()), &report);
+            }
             self.refresh_cursor(window);
             return Ok(());
         };
@@ -915,8 +918,9 @@ impl Host {
             // Alt 组合留给系统菜单与加速键预译；AltGr 的字符仍由 WM_CHAR 输入。
             return Ok(());
         }
+        let meta = current_meta_modifier();
         let repeat = lparam.0 & (1 << 30) != 0;
-        let report = self.key_down_full(window, key, shift, control, repeat)?;
+        let report = self.key_down_full_with_meta(window, key, shift, control, meta, repeat)?;
         if (report.outcome().consumed() || report.outcome().prevent_default())
             && let Ok(snapshot) = self.runtime.presentation_of(window.ctx)
             && let Some(focused) = focused_input(&snapshot)
@@ -932,10 +936,29 @@ impl Host {
         Ok(())
     }
 
-    /// 一次 `WM_SYSKEYDOWN`：Alt 瞬态、Alt 助记符与原生菜单的边界。
+    /// 一次 `WM_KEYUP`：将键抬起路由到 runtime（`on:keyup` 捕获/目标/冒泡）。
+    pub(super) fn key_up(
+        &mut self,
+        window: &mut WindowHost,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<(), HostError> {
+        let key = VIRTUAL_KEY(wparam.0 as u16);
+        if key == VK_PROCESSKEY {
+            return Ok(());
+        }
+        let modifiers = pointer_modifiers();
+        let report =
+            self.dispatch_keyup_intent(window, host_key(key), host_code(key), modifiers)?;
+        window.reveal_requested |= report.reveal().needs_reveal();
+        window.paint_requested = true;
+        Ok(())
+    }
+
+    /// 一次 `WM_SYSKEYDOWN`：Alt 瞬态、Alt+方向键（Combobox/Select）、Alt 助记符与原生菜单边界。
     ///
-    /// 有原生菜单的窗口把 Alt 组合留给系统菜单；没有菜单时 Alt 是窗口内
-    /// 助记符修饰键。Ctrl+Alt（AltGr）与 IME 组合期间不路由助记符。
+    /// 有原生菜单的窗口把 Alt+字母 留给系统菜单，但仍路由 `Alt+Arrow*` 供焦点控件处理；
+    /// 没有菜单时 Alt+字母 同样作为窗口内助记符进入 runtime。Ctrl+Alt（AltGr）与 IME 组合期间不路由。
     pub(super) fn system_key_down(
         &mut self,
         window: &mut WindowHost,
@@ -955,11 +978,27 @@ impl Host {
         Ok(())
     }
 
-    /// `WM_SYSKEYUP`：松开 Alt 时结束助记符显示；其余系统键不在这里处理。
-    pub(super) fn system_key_up(&mut self, window: &mut WindowHost, wparam: WPARAM) {
-        if VIRTUAL_KEY(wparam.0 as u16) == VK_MENU {
+    /// `WM_SYSKEYUP`：松开 Alt 时结束助记符显示，并路由 `KeyUp` 给 runtime。
+    pub(super) fn system_key_up(
+        &mut self,
+        window: &mut WindowHost,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<(), HostError> {
+        let key = VIRTUAL_KEY(wparam.0 as u16);
+        if key == VK_MENU {
             self.set_access_keys_visible(window, false);
+            return Ok(());
         }
+        if key == VK_PROCESSKEY {
+            return Ok(());
+        }
+        let modifiers = pointer_modifiers();
+        let report =
+            self.dispatch_keyup_intent(window, host_key(key), host_code(key), modifiers)?;
+        window.reveal_requested |= report.reveal().needs_reveal();
+        window.paint_requested = true;
+        Ok(())
     }
 
     /// 系统键映射本体；测试用它注入修饰键与 repeat 状态。
@@ -975,19 +1014,23 @@ impl Host {
             self.set_access_keys_visible(window, true);
             return Ok(None);
         }
-        // IME 已消费该键；有原生菜单的窗口由 `TranslateAccelerator` 与
-        // DefWindowProc 拥有 Alt 组合，窗口内助记符不参与。
-        if key == VK_PROCESSKEY || window.menu.is_some() {
+        if key == VK_PROCESSKEY {
             return Ok(None);
         }
         // AltGr 在 Windows 上表现为 Ctrl+Alt；它的字符由 WM_CHAR 输入。
         if control {
             return Ok(None);
         }
-        if !matches!(host_key(key), Key::Character(_)) {
+        let mapped = host_key(key);
+        let is_alt_arrow = matches!(
+            mapped,
+            Key::ArrowDown | Key::ArrowUp | Key::ArrowLeft | Key::ArrowRight
+        );
+        // 有原生菜单的窗口把 Alt+字母 留给系统菜单；`Alt+Arrow*` 始终交给焦点控件（Combobox/Select/DatePicker）。
+        if !is_alt_arrow && (window.menu.is_some() || !matches!(mapped, Key::Character(_))) {
             return Ok(None);
         }
-        // 组合期间按键归 IME；助记符在组合结束后恢复。
+        // 组合期间按键归 IME；助记符与 Alt 导航在组合结束后恢复。
         let snapshot = self
             .runtime
             .presentation_of(window.ctx)
@@ -995,9 +1038,8 @@ impl Host {
         if any_composition(&snapshot) {
             return Ok(None);
         }
-        let modifiers = Modifiers::new(shift, false, true, false);
-        let report =
-            self.dispatch_key_intent(window, host_key(key), host_code(key), repeat, modifiers)?;
+        let modifiers = Modifiers::new(shift, false, true, current_meta_modifier());
+        let report = self.dispatch_key_intent(window, mapped, host_code(key), repeat, modifiers)?;
         Ok(Some(report))
     }
 
@@ -1028,6 +1070,7 @@ impl Host {
         self.key_down_full(window, key, shift, control, false)
     }
 
+    #[cfg(test)]
     pub(super) fn key_down_full(
         &mut self,
         window: &mut WindowHost,
@@ -1036,7 +1079,19 @@ impl Host {
         control: bool,
         repeat: bool,
     ) -> Result<TurnReport, HostError> {
-        let modifiers = Modifiers::new(shift, control, false, false);
+        self.key_down_full_with_meta(window, key, shift, control, false, repeat)
+    }
+
+    pub(super) fn key_down_full_with_meta(
+        &mut self,
+        window: &mut WindowHost,
+        key: VIRTUAL_KEY,
+        shift: bool,
+        control: bool,
+        meta: bool,
+        repeat: bool,
+    ) -> Result<TurnReport, HostError> {
+        let modifiers = Modifiers::new(shift, control, false, meta);
         let code = host_code(key);
         if key == VK_TAB {
             self.cancel_compositions(window)?;
@@ -1164,7 +1219,16 @@ impl Host {
             window.paint_requested = true;
             return Ok(report);
         }
-        if let Some(action) = editor_shortcut(key, control, true, composing) {
+        if let Some(action) = editor_shortcut(key, control, shift, true, composing) {
+            // 先跑组件与用户的 `on:keydown`（L3），若未被 `consume()`/`prevent_default()` 拦截
+            // 再执行内置编辑快捷键默认动作（L4/L5），与 W3C UI Events 与桌面组件约定一致。
+            let key_report =
+                self.dispatch_key_intent(window, host_key(key), code, repeat, modifiers)?;
+            if key_default_blocked(&key_report) {
+                window.reveal_requested |= key_report.reveal().needs_reveal();
+                window.paint_requested = true;
+                return Ok(key_report);
+            }
             match action {
                 EditorAction::SelectAll => {
                     let blocked = window
@@ -1204,7 +1268,7 @@ impl Host {
                 EditorAction::Paste => self.paste_text(window, focused)?,
                 EditorAction::Cut => self.cut_selection(window, &snapshot, focused)?,
             }
-            return Ok(TurnReport::default());
+            return Ok(key_report);
         }
         // L3 用户 keydown → L4 控件默认全部在 runtime 内完成；宿主只保留
         // L1 快捷键、IME 与 L5 滚动/绘制。
@@ -1224,6 +1288,33 @@ impl Host {
         modifiers: Modifiers,
     ) -> Result<TurnReport, HostError> {
         self.dispatch_key_intent_with_caret(window, key, code, repeat, modifiers, None)
+    }
+
+    pub(super) fn dispatch_keyup_intent(
+        &mut self,
+        window: &WindowHost,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+    ) -> Result<TurnReport, HostError> {
+        match self
+            .runtime
+            .dispatch_intent(Intent::keyup_window_with(window.ctx, key, code, modifiers))
+        {
+            Ok(report) => {
+                self.surface_report(Some(window.ctx.key()), &report);
+                Ok(report)
+            }
+            Err(
+                DispatchError::WrongKind { .. }
+                | DispatchError::Rejected { .. }
+                | DispatchError::Suspended(_)
+                | DispatchError::StaleNode(_)
+                | DispatchError::Inert(_)
+                | DispatchError::TargetClosed,
+            ) => Ok(TurnReport::default()),
+            Err(error) => Err(HostError::Input(error)),
+        }
     }
 
     /// 带视觉行导航目标的 keydown；`caret` 只由多行输入的默认动作读取。
@@ -1674,13 +1765,19 @@ pub(super) fn ignore_expected_dispatch<T>(
     }
 }
 
+fn current_meta_modifier() -> bool {
+    // 安全：GetKeyState 只查询本线程最近一条消息的按键状态。
+    unsafe { GetKeyState(i32::from(VK_LWIN.0)) < 0 || GetKeyState(i32::from(VK_RWIN.0)) < 0 }
+}
+
 /// 指针激活时的修饰键快照；与 keydown 使用同一份 `GetKeyState` 语义。
 pub(super) fn pointer_modifiers() -> Modifiers {
     // 安全：GetKeyState 只查询本线程最近一条消息的修饰键状态。
     let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
     let control = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
     let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
-    Modifiers::new(shift, control, alt, false)
+    let meta = current_meta_modifier();
+    Modifiers::new(shift, control, alt, meta)
 }
 
 #[cfg(test)]
@@ -1882,6 +1979,25 @@ pub(super) const fn host_key(key: VIRTUAL_KEY) -> Key {
         0x2D => Key::Insert,
         0x30..=0x39 => Key::Character((b'0' + (key.0 - 0x30) as u8) as char),
         0x41..=0x5A => Key::Character((key.0 as u8 as char).to_ascii_lowercase()),
+        k if k >= VK_NUMPAD0.0 && k <= VK_NUMPAD9.0 => {
+            Key::Character((b'0' + (k - VK_NUMPAD0.0) as u8) as char)
+        }
+        k if k == VK_MULTIPLY.0 => Key::Character('*'),
+        k if k == VK_ADD.0 => Key::Character('+'),
+        k if k == VK_SUBTRACT.0 => Key::Character('-'),
+        k if k == VK_DECIMAL.0 => Key::Character('.'),
+        k if k == VK_DIVIDE.0 => Key::Character('/'),
+        k if k == VK_OEM_1.0 => Key::Character(';'),
+        k if k == VK_OEM_PLUS.0 => Key::Character('='),
+        k if k == VK_OEM_COMMA.0 => Key::Character(','),
+        k if k == VK_OEM_MINUS.0 => Key::Character('-'),
+        k if k == VK_OEM_PERIOD.0 => Key::Character('.'),
+        k if k == VK_OEM_2.0 => Key::Character('/'),
+        k if k == VK_OEM_3.0 => Key::Character('`'),
+        k if k == VK_OEM_4.0 => Key::Character('['),
+        k if k == VK_OEM_5.0 => Key::Character('\\'),
+        k if k == VK_OEM_6.0 => Key::Character(']'),
+        k if k == VK_OEM_7.0 => Key::Character('\''),
         0x70..=0x87 => Key::Function((key.0 - 0x6F) as u8),
         _ => Key::Other,
     }
@@ -1950,6 +2066,7 @@ pub(super) const fn host_code(key: VIRTUAL_KEY) -> Code {
         0x2D => Code::Insert,
         0x30..=0x39 => Code::Digit((key.0 - 0x30) as u8),
         0x41..=0x5A => Code::Key((key.0 as u8 as char).to_ascii_lowercase()),
+        k if k >= VK_NUMPAD0.0 && k <= VK_NUMPAD9.0 => Code::Digit((k - VK_NUMPAD0.0) as u8),
         0x70..=0x87 => Code::Function((key.0 - 0x6F) as u8),
         other => Code::Other(other as u32),
     }

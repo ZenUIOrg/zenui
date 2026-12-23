@@ -169,8 +169,10 @@ pub(super) struct RetainedLayout {
     pub(super) text_scale: u16,
     /// 界面方向是布局与文本对齐输入；变化走全量重建。
     pub(super) direction: zenui_style::Direction,
-    /// 高对比度与减少动态偏好驱动 `@media (prefers-contrast)` / `(prefers-reduced-motion)`。
+    /// 高对比度、强制颜色与减少动态偏好驱动 `@media (prefers-contrast)` / `(forced-colors)` / `(prefers-reduced-motion)`。
     high_contrast: bool,
+    forced_colors: bool,
+    system_colors: Option<zenui_style::cascade::SystemColorPalette>,
     reduced_motion: bool,
     /// 上次构建的焦点可见性、指针瞬态与交互路径，用于只重解析受影响的样式。
     focus_visible: bool,
@@ -337,6 +339,8 @@ impl RetainedLayout {
             text_scale: env.text_scale_percent(),
             direction: env.direction(),
             high_contrast: env.high_contrast(),
+            forced_colors: env.forced_colors(),
+            system_colors: env.system_colors(),
             reduced_motion: env.reduced_motion(),
             focus_visible: env.focus_visible(),
             hovered: env.hovered(),
@@ -428,6 +432,8 @@ impl RetainedLayout {
         self.snapshot = snapshot.clone();
         self.direction = env.direction();
         self.high_contrast = env.high_contrast();
+        self.forced_colors = env.forced_colors();
+        self.system_colors = env.system_colors();
         self.reduced_motion = env.reduced_motion();
         self.focus_visible = env.focus_visible();
         self.hovered = env.hovered();
@@ -464,6 +470,8 @@ impl RetainedLayout {
             || self.icons != *env.icons()
             || self.images != *env.images()
             || self.high_contrast != env.high_contrast()
+            || self.forced_colors != env.forced_colors()
+            || self.system_colors != env.system_colors()
             || self.reduced_motion != env.reduced_motion();
         let old_focus = self.snapshot.focus();
         let new_focus = snapshot.focus();
@@ -619,6 +627,8 @@ impl RetainedLayout {
             || self.icons != *env.icons()
             || self.images != *env.images()
             || self.high_contrast != env.high_contrast()
+            || self.forced_colors != env.forced_colors()
+            || self.system_colors != env.system_colors()
             || self.reduced_motion != env.reduced_motion();
         let child_order_changed = delta.changed().iter().any(|key| {
             let Some(SnapshotNode::Element(el)) = index.nodes.get(key).copied() else {
