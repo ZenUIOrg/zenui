@@ -1,6 +1,8 @@
-//! Lucide 图标可见交互页：搜索、分类筛选、尺寸/描边/RTL 实时切换与右侧检查器。
+//! Lucide 图标可见交互页：搜索、分类筛选、尺寸/描边/RTL 实时切换、右侧检查器与
+//! 与 `zenui::shadcn::Button` 联动的 "In Button" 实时预览。
 
 use zenui::prelude::*;
+use zenui::shadcn::{Button, ButtonSize, ButtonVariant};
 use zenui::view::component;
 use zenui_render::BuiltinIcon;
 
@@ -146,6 +148,12 @@ fn matches_query(icon: BuiltinIcon, query: &str, filter: IconFilter) -> bool {
     matches_normalized_query(icon, &needle.to_ascii_lowercase(), filter)
 }
 
+fn pressed_pill_sheet() -> &'static Sheet {
+    recipe!(
+        "aria-pressed:bg-primary aria-pressed:text-primary-foreground aria-pressed:border-primary"
+    )
+}
+
 /// 图标展示与实时交互检查页。
 #[component]
 pub fn IconsPage() -> MountResult<MountPlan> {
@@ -180,121 +188,148 @@ pub fn IconsPage() -> MountResult<MountPlan> {
 
     view! {
         <view class="w-full h-full flex flex-col gap-4 min-h-0 bg-transparent">
-            <view class="flex flex-col gap-3 shrink-0 p-4 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900">
+            <view class="flex flex-col gap-3 shrink-0 p-4 rounded-xl border border-border bg-card text-card-foreground">
                 <view class="flex flex-row flex-wrap items-center gap-3 bg-transparent">
-                    <view class="flex flex-row items-center gap-2 flex-1 min-w-[240px] px-3 h-9 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950">
-                        <icon name="search" class="size-4 stroke-2 text-zinc-400" />
+                    <view class="flex flex-row items-center gap-2 flex-1 min-w-[240px] px-3 h-9 rounded-lg border border-input bg-background">
+                        <icon name="search" class="size-4 stroke-2 text-muted-foreground" />
                         <text-input
                             aria:label="Filter icons"
                             placeholder="Filter icons by kebab-case name (e.g. chevron, loader, alert)..."
-                            class="border-0 p-0 bg-transparent text-sm text-zinc-950 dark:text-zinc-50 placeholder:text-zinc-400"
+                            class="border-0 p-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground"
                             value={query}
                             on:input={move |event: &mut InputEvent| query.set(event.value().to_owned())}
                         />
                         <Show when={has_query}>
-                            <button
+                            <Button
                                 aria:label="Clear search"
-                                class="border-0 p-1 min-h-0 rounded-sm bg-transparent text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                                variant={ButtonVariant::Ghost}
+                                size={ButtonSize::IconXs}
                                 on:click={move || query.set(String::new())}
                             >
-                                <icon name="x" class="size-4 stroke-2" />
-                            </button>
+                                <icon name="x" />
+                            </Button>
                         </Show>
                     </view>
 
                     <view class="flex flex-row items-center gap-1.5 bg-transparent">
-                        <button
+                        <Button
                             aria:label="Filter all icons"
-                            class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                            variant={ButtonVariant::Outline}
+                            size={ButtonSize::Xs}
+                            class={pressed_pill_sheet()}
                             aria:pressed={memo(move || filter.get() == IconFilter::All)}
                             on:click={move || filter.set(IconFilter::All)}
-                        ><text>{once(all_label)}</text></button>
-                        <button
+                        >
+                            <text>{once(all_label)}</text>
+                        </Button>
+                        <Button
                             aria:label="Filter shadcn core icons"
-                            class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                            variant={ButtonVariant::Outline}
+                            size={ButtonSize::Xs}
+                            class={pressed_pill_sheet()}
                             aria:pressed={memo(move || filter.get() == IconFilter::ShadcnCore)}
                             on:click={move || filter.set(IconFilter::ShadcnCore)}
-                        ><text>{once(core_label)}</text></button>
-                        <button
+                        >
+                            <text>{once(core_label)}</text>
+                        </Button>
+                        <Button
                             aria:label="Filter directional icons"
-                            class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                            variant={ButtonVariant::Outline}
+                            size={ButtonSize::Xs}
+                            class={pressed_pill_sheet()}
                             aria:pressed={memo(move || filter.get() == IconFilter::Directional)}
                             on:click={move || filter.set(IconFilter::Directional)}
-                        ><text>{once(directional_label)}</text></button>
+                        >
+                            <text>{once(directional_label)}</text>
+                        </Button>
                     </view>
                 </view>
 
                 <view class="flex flex-row flex-wrap items-center justify-between gap-3 bg-transparent">
                     <view class="flex flex-row flex-wrap items-center gap-4 bg-transparent">
                         <view class="flex flex-row items-center gap-1.5 bg-transparent">
-                            <text class="text-xs font-medium text-zinc-500 dark:text-zinc-400">"Size"</text>
-                            <button
+                            <text class="text-xs font-medium text-muted-foreground">"Size"</text>
+                            <Button
                                 aria:label="Size 16px"
-                                class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                                variant={ButtonVariant::Outline}
+                                size={ButtonSize::Xs}
+                                class={pressed_pill_sheet()}
                                 aria:pressed={memo(move || size.get() == IconSize::Px16)}
                                 on:click={move || size.set(IconSize::Px16)}
-                            >"16"</button>
-                            <button
+                            >"16"</Button>
+                            <Button
                                 aria:label="Size 20px"
-                                class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                                variant={ButtonVariant::Outline}
+                                size={ButtonSize::Xs}
+                                class={pressed_pill_sheet()}
                                 aria:pressed={memo(move || size.get() == IconSize::Px20)}
                                 on:click={move || size.set(IconSize::Px20)}
-                            >"20"</button>
-                            <button
+                            >"20"</Button>
+                            <Button
                                 aria:label="Size 24px"
-                                class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                                variant={ButtonVariant::Outline}
+                                size={ButtonSize::Xs}
+                                class={pressed_pill_sheet()}
                                 aria:pressed={memo(move || size.get() == IconSize::Px24)}
                                 on:click={move || size.set(IconSize::Px24)}
-                            >"24"</button>
-                            <button
+                            >"24"</Button>
+                            <Button
                                 aria:label="Size 32px"
-                                class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                                variant={ButtonVariant::Outline}
+                                size={ButtonSize::Xs}
+                                class={pressed_pill_sheet()}
                                 aria:pressed={memo(move || size.get() == IconSize::Px32)}
                                 on:click={move || size.set(IconSize::Px32)}
-                            >"32"</button>
+                            >"32"</Button>
                         </view>
 
                         <view class="flex flex-row items-center gap-1.5 bg-transparent">
-                            <text class="text-xs font-medium text-zinc-500 dark:text-zinc-400">"Stroke"</text>
-                            <button
+                            <text class="text-xs font-medium text-muted-foreground">"Stroke"</text>
+                            <Button
                                 aria:label="Stroke 1.5"
-                                class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                                variant={ButtonVariant::Outline}
+                                size={ButtonSize::Xs}
+                                class={pressed_pill_sheet()}
                                 aria:pressed={memo(move || stroke.get() == StrokePreset::Thin)}
                                 on:click={move || stroke.set(StrokePreset::Thin)}
-                            >"1.5"</button>
-                            <button
+                            >"1.5"</Button>
+                            <Button
                                 aria:label="Stroke 2.0"
-                                class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                                variant={ButtonVariant::Outline}
+                                size={ButtonSize::Xs}
+                                class={pressed_pill_sheet()}
                                 aria:pressed={memo(move || stroke.get() == StrokePreset::Regular)}
                                 on:click={move || stroke.set(StrokePreset::Regular)}
-                            >"2.0"</button>
-                            <button
+                            >"2.0"</Button>
+                            <Button
                                 aria:label="Stroke 2.5"
-                                class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                                variant={ButtonVariant::Outline}
+                                size={ButtonSize::Xs}
+                                class={pressed_pill_sheet()}
                                 aria:pressed={memo(move || stroke.get() == StrokePreset::Bold)}
                                 on:click={move || stroke.set(StrokePreset::Bold)}
-                            >"2.5"</button>
+                            >"2.5"</Button>
                         </view>
 
-                        <button
+                        <Button
                             aria:label="Toggle RTL mirror preview"
-                            class="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 aria-pressed:bg-zinc-900 aria-pressed:text-white aria-pressed:border-zinc-900 dark:aria-pressed:bg-zinc-100 dark:aria-pressed:text-zinc-950 dark:aria-pressed:border-zinc-100 cursor-pointer"
+                            variant={ButtonVariant::Outline}
+                            size={ButtonSize::Xs}
+                            class={pressed_pill_sheet()}
                             aria:pressed={rtl_preview}
                             on:click={move || rtl_preview.set(!rtl_preview.get())}
                         >
-                            <view class="flex flex-row items-center gap-1.5 bg-transparent">
-                                <icon name="arrow-left-right" class="size-3.5 stroke-2" />
-                                <text>{move || if rtl_preview.get() { "Mirror: Forced".to_owned() } else { "Mirror: Auto (RTL)".to_owned() }}</text>
-                            </view>
-                        </button>
+                            <icon name="arrow-left-right" data:icon="inline-start" />
+                            <text>{move || if rtl_preview.get() { "Mirror: Forced".to_owned() } else { "Mirror: Auto (:dir(rtl))".to_owned() }}</text>
+                        </Button>
                     </view>
 
-                    <text class="text-xs text-zinc-500 dark:text-zinc-400">{summary}</text>
+                    <text class="text-xs text-muted-foreground">{summary}</text>
                 </view>
             </view>
 
             <view class="flex-1 flex flex-row gap-4 min-h-0 bg-transparent">
-                <view class="flex-1 min-w-0 min-h-0 overflow-y-auto pr-2 bg-transparent">
+                <view class="flex-1 min-w-0 min-h-0 overflow-y-auto pe-2 bg-transparent">
                     <view class="flex flex-col gap-5 pb-4 bg-transparent">
                         <view class="flex flex-row flex-wrap gap-2.5 bg-transparent">
                             <BuiltinIconGrid
@@ -307,38 +342,38 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                             />
                         </view>
 
-                        <view class="flex flex-col gap-2.5 pt-3 border-t border-zinc-200 dark:border-zinc-800 bg-transparent">
-                            <text class="text-xs font-semibold text-zinc-500 dark:text-zinc-400">"Custom SVG Registry + Stroked Dot / Stroke-0 Check"</text>
+                        <view class="flex flex-col gap-2.5 pt-3 border-t border-border bg-transparent">
+                            <text class="text-xs font-semibold text-muted-foreground">"Custom SVG Registry + Stroked Dot / Stroke-0 Check"</text>
                             <view class="flex flex-row flex-wrap items-center gap-3 bg-transparent">
                                 <button
                                     aria:label="Select custom app-mark icon"
-                                    class="w-[152px] h-[88px] flex flex-col items-center justify-center gap-2 p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800 aria-pressed:border-zinc-900 dark:aria-pressed:border-zinc-100 aria-pressed:bg-zinc-100 dark:aria-pressed:bg-zinc-800 cursor-pointer"
+                                    class="w-[152px] h-[88px] flex flex-col items-center justify-center gap-2 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
                                     aria:pressed={memo(move || selected.get() == SelectedIcon::CustomMark)}
                                     on:click={move || selected.set(SelectedIcon::CustomMark)}
                                 >
                                     <icon
                                         name={CUSTOM_MARK_ICON}
-                                        class={memo(move || format!("{} {} fill-none stroke-current", size.get().class(), stroke.get().class()))}
+                                        class={memo(move || format!("{} {}", size.get().class(), stroke.get().class()))}
                                     />
-                                    <text class="text-xs font-mono text-zinc-600 dark:text-zinc-400">"app-mark (SVG)"</text>
+                                    <text class="text-xs font-mono text-muted-foreground">"app-mark (SVG)"</text>
                                 </button>
 
-                                <view class="flex flex-row items-center gap-4 px-4 h-[88px] rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900">
+                                <view class="flex flex-row items-center gap-4 px-4 h-[88px] rounded-lg border border-border bg-card">
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
-                                        <icon name="info" class="size-6 stroke-2 fill-none stroke-current text-blue-600 dark:text-blue-400" />
-                                        <text class="text-xs text-zinc-500 dark:text-zinc-400">"info dot"</text>
+                                        <icon name="info" class="size-6 stroke-2 text-info" />
+                                        <text class="text-xs text-muted-foreground">"info dot"</text>
                                     </view>
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
-                                        <icon name="triangle-alert" class="size-6 stroke-2 fill-none stroke-current text-amber-600 dark:text-amber-400" />
-                                        <text class="text-xs text-zinc-500 dark:text-zinc-400">"alert dot"</text>
+                                        <icon name="triangle-alert" class="size-6 stroke-2 text-warning" />
+                                        <text class="text-xs text-muted-foreground">"alert dot"</text>
                                     </view>
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
-                                        <icon name="circle-check" class="size-6 stroke-2 fill-none stroke-current text-emerald-600 dark:text-emerald-400" />
-                                        <text class="text-xs text-zinc-500 dark:text-zinc-400">"emerald"</text>
+                                        <icon name="circle-check" class="size-6 stroke-2 text-success" />
+                                        <text class="text-xs text-muted-foreground">"success"</text>
                                     </view>
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
-                                        <icon name="check" class="size-6 stroke-0 text-zinc-900 dark:text-zinc-100" />
-                                        <text class="text-xs text-zinc-500 dark:text-zinc-400">"stroke-0"</text>
+                                        <icon name="check" class="size-6 stroke-0 text-foreground" />
+                                        <text class="text-xs text-muted-foreground">"stroke-0"</text>
                                     </view>
                                 </view>
                             </view>
@@ -382,11 +417,7 @@ fn icon_card(
     let visible = memo(move || matches_query(icon, &query.get(), filter.get()));
     let is_selected = memo(move || selected.get() == SelectedIcon::Builtin(icon));
     let icon_class = memo(move || {
-        let mut cls = format!(
-            "{} {} fill-none stroke-current",
-            size.get().class(),
-            stroke.get().class()
-        );
+        let mut cls = format!("{} {}", size.get().class(), stroke.get().class());
         if icon.is_directional() {
             if rtl_preview.get() {
                 cls.push_str(" -scale-x-100");
@@ -403,16 +434,16 @@ fn icon_card(
         <Show when={visible}>
             <button
                 aria:label={name}
-                class="w-[120px] h-[96px] flex flex-col items-center justify-center gap-1.5 p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 aria-pressed:border-zinc-900 dark:aria-pressed:border-zinc-100 aria-pressed:bg-zinc-100 dark:aria-pressed:bg-zinc-800 cursor-pointer"
+                class="w-[120px] h-[96px] flex flex-col items-center justify-center gap-1.5 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
                 aria:pressed={is_selected}
                 on:click={move || selected.set(SelectedIcon::Builtin(icon))}
             >
                 <view class="h-8 flex items-center justify-center bg-transparent">
                     <icon name={name} class={icon_class} />
                 </view>
-                <text class="w-full text-center text-xs truncate text-zinc-600 dark:text-zinc-400">{name}</text>
+                <text class="w-full text-center text-xs truncate text-muted-foreground">{name}</text>
                 <Show when={once(directional)}>
-                    <text class="text-[10px] font-medium text-blue-600 dark:text-blue-400">"RTL"</text>
+                    <text class="text-[10px] font-medium text-primary">"RTL"</text>
                 </Show>
             </button>
         </Show>
@@ -455,84 +486,117 @@ fn IconInspector(
             format!("<icon name=\"{}\" class=\"{sz} {sw}\" />", item.name())
         }
     });
-    let hero_class =
-        memo(move || format!("size-12 {} fill-none stroke-current", stroke.get().class()));
+    let hero_class = memo(move || {
+        let mut cls = format!("size-12 {}", stroke.get().class());
+        if selected.get().is_directional() {
+            cls.push_str(" rtl:-scale-x-100");
+        }
+        cls
+    });
+    let button_icon_class = memo(move || {
+        if selected.get().is_directional() {
+            String::from("rtl:-scale-x-100")
+        } else {
+            String::new()
+        }
+    });
     let is_directional = memo(move || selected.get().is_directional());
 
     view! {
         <view
             aria:label="Icon inspector"
-            class="w-[300px] shrink-0 flex flex-col gap-3 p-4 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 overflow-y-auto"
+            class="w-[312px] shrink-0 flex flex-col gap-3 p-4 rounded-xl border border-border bg-card text-card-foreground overflow-y-auto"
         >
             <view class="flex flex-col gap-0.5 bg-transparent">
-                <text class="text-base font-semibold text-zinc-950 dark:text-zinc-50">{icon_name}</text>
-                <text class="text-xs text-zinc-500 dark:text-zinc-400">{meta}</text>
+                <text class="text-base font-semibold text-foreground">{icon_name}</text>
+                <text class="text-xs text-muted-foreground">{meta}</text>
             </view>
 
-            <view class="h-[88px] shrink-0 flex items-center justify-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-950 dark:text-zinc-50">
+            <view class="h-[88px] shrink-0 flex items-center justify-center rounded-lg border border-border bg-background text-foreground">
                 <icon name={icon_name} class={hero_class} />
             </view>
 
             <view class="flex flex-col gap-1.5 bg-transparent">
-                <text class="text-xs font-medium text-zinc-500 dark:text-zinc-400">"Scale ladder"</text>
-                <view class="flex flex-row items-end justify-between px-3 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
+                <text class="text-xs font-medium text-muted-foreground">"In shadcn::Button"</text>
+                <view class="flex flex-row flex-wrap items-center gap-2 p-3 rounded-lg border border-border bg-background">
+                    <Button size={ButtonSize::Sm}>
+                        <icon name={icon_name} data:icon="inline-start" class={button_icon_class} />
+                        "Action"
+                    </Button>
+                    <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>
+                        "Next"
+                        <icon name={icon_name} data:icon="inline-end" class={button_icon_class} />
+                    </Button>
+                    <Button
+                        variant={ButtonVariant::Secondary}
+                        size={ButtonSize::IconSm}
+                        aria:label="Selected icon button preview"
+                    >
+                        <icon name={icon_name} class={button_icon_class} />
+                    </Button>
+                </view>
+            </view>
+
+            <view class="flex flex-col gap-1.5 bg-transparent">
+                <text class="text-xs font-medium text-muted-foreground">"Scale ladder"</text>
+                <view class="flex flex-row items-end justify-between px-3 py-2.5 rounded-lg border border-border bg-background text-foreground">
                     <view class="flex flex-col items-center gap-1 bg-transparent">
                         <icon name={icon_name} class="size-4 stroke-2" />
-                        <text class="text-[10px] text-zinc-500">"16"</text>
+                        <text class="text-[10px] text-muted-foreground">"16"</text>
                     </view>
                     <view class="flex flex-col items-center gap-1 bg-transparent">
                         <icon name={icon_name} class="size-5 stroke-2" />
-                        <text class="text-[10px] text-zinc-500">"20"</text>
+                        <text class="text-[10px] text-muted-foreground">"20"</text>
                     </view>
                     <view class="flex flex-col items-center gap-1 bg-transparent">
                         <icon name={icon_name} class="size-6 stroke-2" />
-                        <text class="text-[10px] text-zinc-500">"24"</text>
+                        <text class="text-[10px] text-muted-foreground">"24"</text>
                     </view>
                     <view class="flex flex-col items-center gap-1 bg-transparent">
                         <icon name={icon_name} class="size-8 stroke-2" />
-                        <text class="text-[10px] text-zinc-500">"32"</text>
+                        <text class="text-[10px] text-muted-foreground">"32"</text>
                     </view>
                 </view>
             </view>
 
             <view class="flex flex-col gap-1.5 bg-transparent">
-                <text class="text-xs font-medium text-zinc-500 dark:text-zinc-400">"Stroke weight"</text>
-                <view class="flex flex-row items-center justify-around px-3 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
+                <text class="text-xs font-medium text-muted-foreground">"Stroke weight"</text>
+                <view class="flex flex-row items-center justify-around px-3 py-2.5 rounded-lg border border-border bg-background text-foreground">
                     <view class="flex flex-col items-center gap-1 bg-transparent">
                         <icon name={icon_name} class="size-6 stroke-[1.5]" />
-                        <text class="text-[10px] text-zinc-500">{StrokePreset::Thin.label()}</text>
+                        <text class="text-[10px] text-muted-foreground">{StrokePreset::Thin.label()}</text>
                     </view>
                     <view class="flex flex-col items-center gap-1 bg-transparent">
                         <icon name={icon_name} class="size-6 stroke-2" />
-                        <text class="text-[10px] text-zinc-500">{StrokePreset::Regular.label()}</text>
+                        <text class="text-[10px] text-muted-foreground">{StrokePreset::Regular.label()}</text>
                     </view>
                     <view class="flex flex-col items-center gap-1 bg-transparent">
                         <icon name={icon_name} class="size-6 stroke-[2.5]" />
-                        <text class="text-[10px] text-zinc-500">{StrokePreset::Bold.label()}</text>
+                        <text class="text-[10px] text-muted-foreground">{StrokePreset::Bold.label()}</text>
                     </view>
                 </view>
             </view>
 
             <Show when={is_directional}>
                 <view class="flex flex-col gap-1.5 bg-transparent">
-                    <text class="text-xs font-medium text-zinc-500 dark:text-zinc-400">"Directional RTL (rtl:-scale-x-100)"</text>
-                    <view class="flex flex-row items-center justify-around px-3 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
+                    <text class="text-xs font-medium text-muted-foreground">"Directional RTL (rtl:-scale-x-100)"</text>
+                    <view class="flex flex-row items-center justify-around px-3 py-2.5 rounded-lg border border-border bg-background text-foreground">
                         <view class="flex flex-col items-center gap-1 bg-transparent">
                             <icon name={icon_name} class="size-6 stroke-2" />
-                            <text class="text-[10px] text-zinc-500">"LTR"</text>
+                            <text class="text-[10px] text-muted-foreground">"LTR"</text>
                         </view>
                         <view class="flex flex-col items-center gap-1 bg-transparent">
                             <icon name={icon_name} class="size-6 stroke-2 -scale-x-100" />
-                            <text class="text-[10px] text-blue-600 dark:text-blue-400">"RTL"</text>
+                            <text class="text-[10px] text-primary">"RTL"</text>
                         </view>
                     </view>
                 </view>
             </Show>
 
             <view class="flex flex-col gap-1.5 bg-transparent">
-                <text class="text-xs font-medium text-zinc-500 dark:text-zinc-400">"Usage"</text>
-                <view class="p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950">
-                    <text class="text-xs font-mono text-zinc-800 dark:text-zinc-200 break-all">{snippet}</text>
+                <text class="text-xs font-medium text-muted-foreground">"Usage"</text>
+                <view class="p-2.5 rounded-lg border border-border bg-background">
+                    <text class="text-xs font-mono text-foreground break-all">{snippet}</text>
                 </view>
             </view>
         </view>
