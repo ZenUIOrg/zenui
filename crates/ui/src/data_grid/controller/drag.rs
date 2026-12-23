@@ -18,7 +18,7 @@ impl GridInner {
             PointerEventKind::Move => self.header_pointer_move(slot, event),
             PointerEventKind::Up => self.header_pointer_up(slot, event),
             PointerEventKind::Cancel => self.header_pointer_cancel(slot, event),
-            PointerEventKind::Enter | PointerEventKind::Leave => {}
+            PointerEventKind::Enter | PointerEventKind::Leave | PointerEventKind::LostCapture => {}
         }
     }
 
@@ -220,7 +220,7 @@ impl GridInner {
                 self.apply_commands(report);
             }
             PointerEventKind::Cancel => self.separator_pointer_cancel(slot, event),
-            PointerEventKind::Enter | PointerEventKind::Leave => {}
+            PointerEventKind::Enter | PointerEventKind::Leave | PointerEventKind::LostCapture => {}
         }
     }
 

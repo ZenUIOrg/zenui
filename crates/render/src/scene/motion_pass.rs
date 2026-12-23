@@ -4,7 +4,7 @@
 //! 1. 按快照前序（父严格先于子）求值所有活跃元素与 `::before`/`::after` 伪元素的计算值动效；
 //! 2. O(1) 门控执行 `@starting-style` / `[data-starting-style]` / `[data-entering]` 原子入场求值；
 //! 3. 将插值后的 [`ComputedStyle`] 经 `cascade_bridge::overlay_animated_computed_style` 单源投影回
-//!    Taffy `Style` / `ResolvedStyle` / `CascadeTransform` / `PaintVisuals`（纯旧通道经 `motion_legacy` 复用同一引擎）；
+//!    Taffy `Style` / `ResolvedStyle` / `CascadeTransform` / `PaintVisuals`；
 //! 4. 维护 L2 目标布局缓存（无布局动画时 O(0) 开销；有布局动画时仅在目标输入变化首帧求解并缓存 `target_layout_rects`，
 //!    后续时钟推进帧直接复用缓存供焦点显露与 overlay 锚点放置，而当前帧 Taffy 几何驱动命中/caret/IME/UIA）。
 
@@ -34,9 +34,6 @@ use super::display_text;
 use super::interaction::SceneEnv;
 use super::motion::{CascadeTransform, Motion};
 use super::motion_engine::{MotionEngine, MotionKey, NodeMotionInput};
-use super::motion_legacy::{
-    apply_legacy_animated_computed, legacy_needs_motion, legacy_resolved_to_computed,
-};
 use super::paint_visuals::PaintVisuals;
 use super::pseudo::{PseudoSlot, effective_input_text_style, refresh_animated_inline_pseudos};
 use super::retained::{
@@ -73,6 +70,7 @@ struct PendingNodeUpdate {
     element_id: NodeId,
     style: Style,
     order: i32,
+    computed: Arc<ComputedStyle>,
     resolved: ResolvedStyle,
     cascade_transform: Option<CascadeTransform>,
     paint_visuals: Option<Arc<PaintVisuals>>,
@@ -92,8 +90,8 @@ pub(super) fn apply_pre_layout_motion(
     layout_recomputed: bool,
     shaper: &mut TextShaper,
 ) -> Result<PreLayoutMotionSummary, SceneError> {
-    let now_ms = motion.ticker().now_millis() as f64;
-    let animations_enabled = !env.reduced_motion() && !env.high_contrast();
+    let now_ms = motion.ticker().now_millis_f64();
+    let animations_enabled = !env.reduced_motion();
     let cascade_env = layout.cascade_env_for(snapshot, viewport, env);
 
     // O(K) 增量动效快路径：无拓扑/布局变更、无覆盖层、无 Presence、无布局动画且所有脏/活跃节点均纯绘制动效时，
@@ -263,7 +261,7 @@ fn run_motion_pass_core(
         if layout.cascade.is_active()
             && let Some(cached) = layout.cascade.cached(el.key())
         {
-            let base_target = Arc::clone(&cached.primary);
+            let base_target = Arc::clone(&cached.style);
             let parent_pair = parent_key.and_then(|pk| animated_by_key.get(&pk));
             let parent_target_ref = parent_pair.map(|(pt, _)| pt.as_ref());
             let parent_delta = parent_pair.map(|(pt, pa)| (pt.as_ref(), pa.as_ref()));
@@ -453,15 +451,10 @@ fn run_motion_pass_core(
                 }
                 let mut res = target_resolved;
                 let mut cur = target_cursor;
-                let has_intrinsic_border = matches!(
-                    intrinsic_opt,
-                    Some(Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput)
-                );
                 let (tr, mut pv, ord) = overlay_animated_computed_style(
                     &anim_computed,
                     diff_written,
                     parent_dir,
-                    has_intrinsic_border,
                     intrinsic_aspect_ratio,
                     target_pv.as_deref(),
                     target_tr.as_ref(),
@@ -561,11 +554,13 @@ fn run_motion_pass_core(
                     text_refresh_elements.push((tnode, new_resolved, el.key()));
                 }
                 new_style.scrollbar_width = 0.0;
+                let updated_computed = Arc::clone(&anim_computed);
                 updates.push(PendingNodeUpdate {
                     tnode,
                     element_id: el.id(),
                     style: new_style,
                     order: new_order,
+                    computed: updated_computed,
                     resolved: new_resolved,
                     cascade_transform: new_tr,
                     paint_visuals: new_pv,
@@ -666,7 +661,6 @@ fn run_motion_pass_core(
                             &p_out.animated,
                             dw,
                             base_target.props.direction,
-                            false,
                             None,
                             p_target_pv.as_deref(),
                             p_target_tr.as_ref(),
@@ -737,11 +731,17 @@ fn run_motion_pass_core(
                                 TextContext::new(entry.text_content.clone(), p_res.text_style()),
                             ));
                         }
+                        let p_updated_computed = if !p_diff {
+                            Arc::clone(&p_target_c)
+                        } else {
+                            p_out.animated
+                        };
                         updates.push(PendingNodeUpdate {
                             tnode: pnode,
                             element_id: el.id(),
                             style: p_st,
                             order: p_ord,
+                            computed: p_updated_computed,
                             resolved: p_res,
                             cascade_transform: p_tr,
                             paint_visuals: p_pv,
@@ -751,52 +751,6 @@ fn run_motion_pass_core(
                         });
                     }
                 }
-            }
-        } else if legacy_needs_motion(target_resolved) || engine.contains_key(key) {
-            // 纯旧 `StyleList` 通道：经轻量适配投影复用同一 `MotionEngine`（零双动画引擎）。
-            let target_c = Arc::new(legacy_resolved_to_computed(
-                target_resolved,
-                target_tr.as_ref(),
-            ));
-            let outcome = engine.evaluate_node(NodeMotionInput {
-                key,
-                target: &target_c,
-                starting_before: None,
-                parent_delta: None,
-                written_explicit: WrittenProperties::EMPTY,
-                keyframes: &empty_kf,
-                env: cascade_env,
-                now_ms,
-                animations_enabled,
-            });
-            summary.merge(
-                outcome.has_running_finite,
-                outcome.has_running_infinite,
-                outcome.finite_deadline_ms,
-            );
-            let (new_resolved, new_tr) = if outcome.animated == target_c {
-                (target_resolved, target_tr.clone())
-            } else {
-                apply_legacy_animated_computed(
-                    target_resolved,
-                    target_tr.as_ref(),
-                    &target_c,
-                    &outcome.animated,
-                )
-            };
-            if cur_resolved_opt != Some(new_resolved) || cur_tr != new_tr {
-                updates.push(PendingNodeUpdate {
-                    tnode,
-                    element_id: el.id(),
-                    style: target_style,
-                    order: target_order,
-                    resolved: new_resolved,
-                    cascade_transform: new_tr,
-                    paint_visuals: target_pv,
-                    text_ctx: target_text,
-                    layout_roles: new_resolved.layout_containment_key(),
-                    layout_differs_from_target: false,
-                });
             }
         }
         // `display: none` 子树（非 `allow-discrete` 过渡保活）跳过后代评估，由 `finish_frame` 裁剪隐藏轨道并避免提前消费 `@starting-style`。
@@ -946,6 +900,7 @@ fn run_motion_pass_core(
         {
             invalidate(&layout.tree, layout.root, upd.tnode, &mut invalidated);
         }
+        meta.computed = Some(upd.computed);
         meta.resolved = Some(upd.resolved);
         meta.cascade_transform = upd.cascade_transform;
         meta.paint_visuals = upd.paint_visuals;
@@ -1119,7 +1074,7 @@ fn try_run_motion_pass_incremental(
         if is_closed_overlay(el) || is_hidden_by_ancestor(layout, snapshot, tnode) {
             continue;
         }
-        let (Some(target_style), Some(target_resolved)) =
+        let (Some(target_style), Some(_target_resolved)) =
             (meta.target_style.as_ref(), meta.target_resolved)
         else {
             continue;
@@ -1151,14 +1106,12 @@ fn try_run_motion_pass_incremental(
             let has_children = !meta.child_keys.is_empty();
             if !engine.is_paint_only_incremental_safe(
                 mkey,
-                &cached.primary,
+                &cached.style,
                 has_children,
                 animations_enabled,
             ) {
                 return Ok(None);
             }
-        } else if legacy_needs_motion(target_resolved) || engine.contains_key(mkey) {
-            return Ok(None);
         }
         visible_candidates.push((tnode, key, el.id()));
     }
@@ -1175,7 +1128,7 @@ fn try_run_motion_pass_incremental(
         if !layout.cascade.is_active() {
             continue;
         }
-        let Some(base_target) = layout.cascade.cached(pk).map(|c| Arc::clone(&c.primary)) else {
+        let Some(base_target) = layout.cascade.cached(pk).map(|c| Arc::clone(&c.style)) else {
             continue;
         };
         let Some(meta) = layout.meta.get(&tnode) else {
@@ -1224,16 +1177,11 @@ fn try_run_motion_pass_incremental(
             let parent_dir = meta
                 .logical_parent
                 .and_then(|parent_key| layout.cascade.cached(parent_key))
-                .map_or(cascade_env.direction, |p| p.primary.props.direction);
-            let has_intrinsic_border = matches!(
-                intrinsic_opt,
-                Some(Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput)
-            );
+                .map_or(cascade_env.direction, |p| p.style.props.direction);
             let (tr, mut pv, _ord) = overlay_animated_computed_style(
                 &outcome.animated,
                 diff_written,
                 parent_dir,
-                has_intrinsic_border,
                 meta.intrinsic_aspect_ratio,
                 target_pv.as_deref(),
                 target_tr.as_ref(),
@@ -1264,8 +1212,18 @@ fn try_run_motion_pass_incremental(
             (res, tr, pv)
         };
 
-        if cur_resolved != Some(new_resolved) || cur_tr != new_tr || cur_pv != new_pv {
+        let updated_computed = if outcome.animated == base_target {
+            Arc::clone(&base_target)
+        } else {
+            outcome.animated
+        };
+        if cur_resolved != Some(new_resolved)
+            || cur_tr != new_tr
+            || cur_pv != new_pv
+            || meta.computed.as_ref() != Some(&updated_computed)
+        {
             if let Some(meta_mut) = layout.meta.get_mut(&tnode) {
+                meta_mut.computed = Some(updated_computed);
                 meta_mut.resolved = Some(new_resolved);
                 meta_mut.cascade_transform = new_tr;
                 meta_mut.paint_visuals = new_pv;

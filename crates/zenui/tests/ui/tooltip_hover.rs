@@ -110,8 +110,8 @@ fn a_hover_card_uses_the_interactive_preset_through_the_public_path() {
     );
     assert_eq!(
         overlay.attr("collision").and_then(SnapshotAttr::as_text),
-        Some("clamp"),
-        "the default arrow reserves the requested side"
+        Some("flip"),
+        "the default arrow keeps flip collision and follows data-side"
     );
     assert!(
         snapshot.elements().any(|element| {

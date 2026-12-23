@@ -25,6 +25,22 @@ pub enum Cursor {
     ResizeHorizontal,
     /// 垂直调整大小；用于上下拖动分栏。
     ResizeVertical,
+    /// 东北-西南对角线调整大小。
+    ResizeNesw,
+    /// 西北-东南对角线调整大小。
+    ResizeNwse,
+    /// 移动/四向拖动。
+    Move,
+    /// 十字准星。
+    Crosshair,
+    /// 忙碌等待。
+    Wait,
+    /// 后台进行中。
+    Progress,
+    /// 帮助提示。
+    Help,
+    /// 隐藏光标。
+    None,
     /// 禁止操作。
     NotAllowed,
 }
@@ -40,23 +56,42 @@ impl Cursor {
             Self::Grabbing => "cursor-grabbing",
             Self::ResizeHorizontal => "cursor-col-resize",
             Self::ResizeVertical => "cursor-row-resize",
+            Self::ResizeNesw => "cursor-nesw-resize",
+            Self::ResizeNwse => "cursor-nwse-resize",
+            Self::Move => "cursor-move",
+            Self::Crosshair => "cursor-crosshair",
+            Self::Wait => "cursor-wait",
+            Self::Progress => "cursor-progress",
+            Self::Help => "cursor-help",
+            Self::None => "cursor-none",
             Self::NotAllowed => "cursor-not-allowed",
         }
     }
 
     /// 按 canonical class 名解析；不是光标 class 时返回 `None`。
     pub fn from_class_token(token: &str) -> Option<Self> {
-        let cursor = match token {
-            "cursor-default" => Self::Default,
-            "cursor-text" => Self::Text,
-            "cursor-pointer" => Self::Pointer,
-            "cursor-grab" => Self::Grab,
-            "cursor-grabbing" => Self::Grabbing,
-            "cursor-col-resize" => Self::ResizeHorizontal,
-            "cursor-row-resize" => Self::ResizeVertical,
-            "cursor-not-allowed" => Self::NotAllowed,
-            _ => return None,
-        };
+        let cursor =
+            match token {
+                "cursor-default" => Self::Default,
+                "cursor-text" => Self::Text,
+                "cursor-pointer" => Self::Pointer,
+                "cursor-grab" => Self::Grab,
+                "cursor-grabbing" => Self::Grabbing,
+                "cursor-col-resize" | "cursor-ew-resize" | "cursor-e-resize"
+                | "cursor-w-resize" => Self::ResizeHorizontal,
+                "cursor-row-resize" | "cursor-ns-resize" | "cursor-n-resize"
+                | "cursor-s-resize" => Self::ResizeVertical,
+                "cursor-nesw-resize" | "cursor-ne-resize" | "cursor-sw-resize" => Self::ResizeNesw,
+                "cursor-nwse-resize" | "cursor-nw-resize" | "cursor-se-resize" => Self::ResizeNwse,
+                "cursor-move" | "cursor-all-scroll" => Self::Move,
+                "cursor-crosshair" => Self::Crosshair,
+                "cursor-wait" => Self::Wait,
+                "cursor-progress" => Self::Progress,
+                "cursor-help" => Self::Help,
+                "cursor-none" => Self::None,
+                "cursor-not-allowed" | "cursor-no-drop" => Self::NotAllowed,
+                _ => return None,
+            };
         Some(cursor)
     }
 
@@ -151,12 +186,20 @@ mod tests {
             Cursor::Grabbing,
             Cursor::ResizeHorizontal,
             Cursor::ResizeVertical,
+            Cursor::ResizeNesw,
+            Cursor::ResizeNwse,
+            Cursor::Move,
+            Cursor::Crosshair,
+            Cursor::Wait,
+            Cursor::Progress,
+            Cursor::Help,
+            Cursor::None,
             Cursor::NotAllowed,
         ];
         for cursor in all {
             assert_eq!(Cursor::from_class_token(cursor.class_token()), Some(cursor));
         }
-        assert_eq!(Cursor::from_class_token("cursor-wait"), None);
+        assert_eq!(Cursor::from_class_token("cursor-bogus"), None);
         assert_eq!(Cursor::from_class_token("cursor"), None);
         assert_eq!(Cursor::default(), Cursor::Default);
     }

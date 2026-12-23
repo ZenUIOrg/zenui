@@ -961,33 +961,37 @@ fn s06_reduced_motion_high_contrast_and_deterministic_clock_reproducibility() {
     let rm_id = snap0.find_label("RmTarget").unwrap().id();
     let paths = InteractionPaths::default();
 
-    // 1. `reduced_motion = true` 与 `high_contrast = true`：跳过过渡与无限循环，有限 `@keyframes` 直达终态且不调度动画帧。
-    for env in [
-        SceneEnv::default().with_reduced_motion(true),
-        SceneEnv::default().with_high_contrast(true),
-    ] {
-        let mut cache = SceneCache::new();
-        let s = Scene::build_cached(&snap0, vp(300.0, 300.0), &env, &paths, &mut cache).expect("s");
-        assert!(
-            !s.is_animating(),
-            "reduced_motion/high_contrast must report is_animating == false"
-        );
-        assert!(
-            (s.node(finite_id).unwrap().resolved_style().opacity() - 0.25).abs() < 0.01,
-            "finite @keyframes must snap to end-state under reduced_motion/high_contrast"
-        );
-        if env.reduced_motion() {
-            assert_eq!(
-                literal_rgba(s.node(rm_id).unwrap().resolved_style().background()),
-                [10, 200, 30, 255],
-                "@media (prefers-reduced-motion: reduce) must match"
-            );
-            assert!(
-                (s.node(rm_id).unwrap().resolved_style().opacity() - 0.5).abs() < 0.02,
-                "Tailwind motion-reduce: variant must match"
-            );
-        }
-    }
+    // 1. `reduced_motion = true`：跳过过渡与无限循环，有限 `@keyframes` 直达终态且不调度动画帧；
+    //    `high_contrast = true` 与减少动态正交，不跳过动画。
+    let rm_env = SceneEnv::default().with_reduced_motion(true);
+    let mut cache = SceneCache::new();
+    let s = Scene::build_cached(&snap0, vp(300.0, 300.0), &rm_env, &paths, &mut cache).expect("s");
+    assert!(
+        !s.is_animating(),
+        "reduced_motion must report is_animating == false"
+    );
+    assert!(
+        (s.node(finite_id).unwrap().resolved_style().opacity() - 0.25).abs() < 0.01,
+        "finite @keyframes must snap to end-state under reduced_motion"
+    );
+    assert_eq!(
+        literal_rgba(s.node(rm_id).unwrap().resolved_style().background()),
+        [10, 200, 30, 255],
+        "@media (prefers-reduced-motion: reduce) must match"
+    );
+    assert!(
+        (s.node(rm_id).unwrap().resolved_style().opacity() - 0.5).abs() < 0.02,
+        "Tailwind motion-reduce: variant must match"
+    );
+
+    let hc_env = SceneEnv::default().with_high_contrast(true);
+    let mut hc_cache = SceneCache::new();
+    let s_hc =
+        Scene::build_cached(&snap0, vp(300.0, 300.0), &hc_env, &paths, &mut hc_cache).expect("hc");
+    assert!(
+        s_hc.is_animating(),
+        "high_contrast alone must remain orthogonal to reduced_motion and preserve animations"
+    );
 
     // 2. 确定性时钟可复现性：两份独立缓存推进相同时钟步进产出逐位一致的布局与绘制结果。
     let env_norm = SceneEnv::default();
@@ -2431,81 +2435,6 @@ fn s06_overlay_placement_key_closed_nested_ghost_legacy_color_and_border_style_z
         s2.node(side_ov_id).unwrap().target_visual_bounds().y,
         anchor_y
     );
-
-    // 2. 纯旧 `StyleList` 通道（无 `StyleSet`/级联表）过渡文本 `color` 时，
-    //    显式 `border-accent` 与 `outline-accent` 绝不被默认 `currentColor` 掩码覆盖。
-    {
-        use zenui_presentation::{
-            Appearance, NodeId as PresNodeId, NodeRef, PresentationSnapshot, SnapshotElement,
-            SnapshotNode, SnapshotSemantics,
-        };
-        let leg_id = PresNodeId::mint(1, NodeRef::new(901, 1).expect("nonzero gen"));
-        let styles = zenui_style::parse_class_literal(
-            "transition-fast text-muted hover:text-default border-2 border-accent outline-2 outline-accent",
-        )
-        .expect("parse legacy styles");
-        let el = SnapshotElement::new(
-            leg_id,
-            "view",
-            Vec::new(),
-            zenui_style::StyleList::from(styles),
-            None,
-            SnapshotSemantics::default(),
-            Vec::new(),
-        );
-        let leg_snap = PresentationSnapshot::new(
-            vec![SnapshotNode::Element(el)],
-            None,
-            Appearance::Light,
-            Vec::new(),
-            1,
-        );
-        let mut leg_cache = SceneCache::new();
-        let leg_s0 = Scene::build_cached(&leg_snap, vp(200.0, 100.0), &env, &paths, &mut leg_cache)
-            .expect("leg0");
-        let leg_rs0 = leg_s0.node(leg_id).unwrap().resolved_style();
-        let leg_border0 = leg_rs0.border_color();
-        let leg_outline0 = leg_rs0.outline_color();
-        let leg_text0 = leg_rs0.text_color();
-        assert!(leg_border0.is_some() && leg_outline0.is_some());
-
-        leg_cache.advance(Duration::from_millis(30));
-        let leg_env_hov = SceneEnv::default().with_hovered(Some(leg_id));
-        let leg_paths_hov = InteractionPaths::new(vec![leg_id], Vec::new(), Vec::new(), 1);
-        let _ = Scene::build_cached(
-            &leg_snap,
-            vp(200.0, 100.0),
-            &leg_env_hov,
-            &leg_paths_hov,
-            &mut leg_cache,
-        )
-        .expect("leg_hov0");
-        leg_cache.advance(Duration::from_millis(50));
-        let leg_s_mid = Scene::build_cached(
-            &leg_snap,
-            vp(200.0, 100.0),
-            &leg_env_hov,
-            &leg_paths_hov,
-            &mut leg_cache,
-        )
-        .expect("leg_hov50");
-        let leg_rs_mid = leg_s_mid.node(leg_id).unwrap().resolved_style();
-        assert_ne!(
-            leg_rs_mid.text_color(),
-            leg_text0,
-            "legacy text color must be mid-transition"
-        );
-        assert_eq!(
-            leg_rs_mid.border_color(),
-            leg_border0,
-            "pure legacy text color transition must not corrupt explicit border_color"
-        );
-        assert_eq!(
-            leg_rs_mid.outline_color(),
-            leg_outline0,
-            "pure legacy text color transition must not corrupt explicit outline_color"
-        );
-    }
 
     // 3. 离散 `border-top-style` / `outline-style` 跨越 `none` 双向在 t=25% 保持准确的 used width 与内容盒布局。
     runtime

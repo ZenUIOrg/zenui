@@ -10,7 +10,7 @@ use zenui_behavior::roving::RovingDirection;
 use zenui_presentation::{SnapshotAttr, SnapshotState};
 use zenui_runtime::{Code, Intent, Key, Modifiers, MountPlan, Runtime, Signal, signal};
 use zenui_style::vocabulary::Role;
-use zenui_view::{PlanNode, Read, on_click0, semantic_label, styled_element};
+use zenui_view::{PlanNode, Read, on_click0, semantic_label};
 
 use super::mount_calendar;
 use super::options::{CalendarHandler, CalendarMonth, CalendarOptions, CalendarValue};
@@ -359,13 +359,13 @@ fn a_controlled_selection_only_reports_until_the_parent_writes() {
                 CalendarOptions::new().week_start(Weekday::Sunday),
             )?
             .into_nodes();
-            nodes.push(styled_element(
+            nodes.push(crate::ui_element(
                 "button",
                 vec![
                     semantic_label("Write March 20"),
                     on_click0(move || selected.set(Some(date(2026, 3, 20)))),
                 ],
-                &[],
+                &zenui_style::cascade::Sheet::EMPTY,
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static("Write".to_owned()))],
             ));
@@ -421,7 +421,7 @@ fn a_controlled_month_proposes_and_converges_after_the_parent_writes() {
                     .on_month_change(month_handler.clone()),
             )?
             .into_nodes();
-            nodes.push(styled_element(
+            nodes.push(crate::ui_element(
                 "button",
                 vec![
                     semantic_label("Write April"),
@@ -432,7 +432,7 @@ fn a_controlled_month_proposes_and_converges_after_the_parent_writes() {
                         );
                     }),
                 ],
-                &[],
+                &zenui_style::cascade::Sheet::EMPTY,
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static("Write".to_owned()))],
             ));

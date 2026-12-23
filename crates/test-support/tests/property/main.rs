@@ -7,7 +7,6 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_braces)]
 
-mod class;
 mod hit;
 mod placement;
 mod scroll;

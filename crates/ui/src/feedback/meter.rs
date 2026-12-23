@@ -6,8 +6,6 @@
 //! 组件没有输入动作，UIA 的 RangeValue 因此只读；阈值本身不发布为 UIA
 //! 属性，只影响 token 化的填充色与文档化语义。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -17,16 +15,14 @@ use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{MountError, Read, memo};
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, Length, StyleDeclaration, token::ColorToken};
-use zenui_view::{
-    PlanNode, keyed_attr, semantic_label, semantic_role, semantic_text, style_background,
-    style_width, styled_element,
-};
+use zenui_style::{Color, Length, token::ColorToken};
+use zenui_view::{PlanNode, keyed_attr, semantic_label, semantic_role, semantic_text, style_css};
 
 use super::progress::{
-    FILL_COMMON, ProgressSize, container_styles, number_text, track_styles, value_text_styles,
+    ProgressSize, container_styles, fill_common_styles, number_text, track_styles,
+    value_text_styles,
 };
-use super::{NumberProp, parsed_classes, require_label};
+use super::{NumberProp, require_label};
 
 /// 可选阈值的三个边界；三个值必须同时提供。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -223,14 +219,17 @@ pub fn Meter(
         semantic_text(AttrKey::ValueMin, Read::Static(number_text(min))),
         semantic_text(AttrKey::ValueMax, Read::Static(number_text(max))),
     ];
-    let fill = styled_element(
+    let fill = crate::ui_element(
         "view",
         Vec::new(),
-        FILL_STYLES.as_slice(),
-        vec![style_width(fill_width), style_background(fill_color)],
+        fill_common_styles(),
+        vec![
+            style_css("width", fill_width),
+            style_css("background-color", fill_color),
+        ],
         Vec::new(),
     );
-    let track = styled_element(
+    let track = crate::ui_element(
         "view",
         track_attrs,
         track_styles(options.size),
@@ -240,14 +239,14 @@ pub fn Meter(
     if !options.show_value {
         return Ok(MountPlan::new(vec![track]));
     }
-    let text = styled_element(
+    let text = crate::ui_element(
         "text",
         Vec::new(),
         value_text_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::from(shown))],
     );
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         Vec::new(),
         container_styles(),
@@ -269,8 +268,6 @@ pub(super) fn clamp_meter(value: f64, min: f64, max: f64) -> f64 {
 pub(super) fn meter_percent(value: f64, min: f64, max: f64) -> f64 {
     (clamp_meter(value, min, max) - min) / (max - min) * 100.0
 }
-
-static FILL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed_classes(FILL_COMMON));
 
 #[cfg(test)]
 mod tests {

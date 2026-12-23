@@ -2,7 +2,7 @@
 
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
-use zenui::style::token::{ColorToken, SpacingToken, TokenId, TokenValue};
+use zenui::style::token::{ColorToken, TokenId};
 use zenui_demo::*;
 use zenui_render::{
     DecorationKind, InteractionPaths, Point, Rect, Scene, SceneCache, SceneElement, SceneEnv,
@@ -717,7 +717,7 @@ fn leaf_intrinsics_and_bare_root_text_are_explicit_errors() {
         "top-level text has no Node ID"
     );
 
-    for tag in ["text-input", "checkbox"] {
+    for tag in ["text-input", "icon", "image"] {
         let tag: &'static str = tag;
         let mut app = Runtime::new();
         app.open_window("main", move |_| {
@@ -906,8 +906,8 @@ fn paint_classes_resolve_colors_radius_and_opacity() {
     app.mount(|| {
         view! {
             <view class="bg-surface rounded-lg">
-                <button class="bg-accent text-inverse border border-accent rounded-md opacity-50">"Accent"</button>
-                <text class="text-muted">"Muted"</text>
+                <button class="bg-primary text-primary-foreground border border-primary rounded-md opacity-50">"Accent"</button>
+                <text class="text-muted-foreground">"Muted"</text>
             </view>
         }
     })
@@ -1006,22 +1006,9 @@ fn radius_affects_paint_only_not_geometry_or_hit_testing() {
 
 #[test]
 fn literal_colors_bypass_the_palette() {
-    const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
-        Property::Background,
-        StyleValue::Color(Color::Literal([12, 34, 56, 255])),
-        Condition::BASE,
-    )];
     let mut app = Runtime::new();
-    app.open_window("main", |_| {
-        Ok(MountPlan::new(vec![zenui::view::styled_element(
-            "view",
-            Vec::new(),
-            STYLE,
-            Vec::new(),
-            Vec::new(),
-        )]))
-    })
-    .expect("window");
+    app.mount(|| view! { <view style="background-color: rgb(12, 34, 56)" /> })
+        .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
     let scene = build_scene(&snapshot, 400.0);
     let root = scene
@@ -1040,10 +1027,10 @@ fn semantic_conditions_select_declarations_from_committed_state() {
     app.mount(|| {
         view! {
             <view>
-                <button aria:label="dead" disabled={true} class="bg-control disabled:bg-danger">"Dead"</button>
-                <button aria:label="toggle" aria:pressed={true} class="bg-control aria-pressed:bg-accent">"On"</button>
-                <checkbox aria:label="checked" checked={true} class="bg-control checked:bg-accent" />
-                <text-input aria:label="editor" class="bg-control focus:bg-accent" />
+                <button aria:label="dead" disabled={true} class="bg-muted disabled:bg-destructive">"Dead"</button>
+                <button aria:label="toggle" aria:pressed={true} class="bg-muted aria-pressed:bg-primary">"On"</button>
+                <checkbox aria:label="checked" checked={true} class="bg-muted checked:bg-primary" />
+                <text-input aria:label="editor" class="bg-muted focus:bg-primary" />
             </view>
         }
     })
@@ -1088,21 +1075,27 @@ fn semantic_conditions_select_declarations_from_committed_state() {
 }
 
 #[test]
-fn condition_rank_and_source_order_break_ties() {
+fn condition_specificity_and_source_order_break_ties() {
     let mut app = Runtime::new();
     app.mount(|| {
+        let base_disabled =
+            PartContext::new().class_input(crate::tw_fixture::tw_sheet("disabled:bg-destructive"));
+        let base_pressed =
+            PartContext::new().class_input(crate::tw_fixture::tw_sheet("aria-pressed:bg-muted"));
         view! {
             <view>
                 <button
-                    aria:label="ranked"
+                    aria:label="later-wins"
                     aria:pressed={true}
                     disabled={true}
-                    class="aria-pressed:bg-accent disabled:bg-danger"
-                >"Ranked"</button>
+                    part={base_disabled}
+                    class="aria-pressed:bg-primary"
+                >"Later"</button>
                 <button
                     aria:label="tied"
                     aria:pressed={true}
-                    class="aria-pressed:bg-control aria-pressed:bg-danger"
+                    part={base_pressed}
+                    class="aria-pressed:bg-destructive"
                 >"Tied"</button>
             </view>
         }
@@ -1112,14 +1105,14 @@ fn condition_rank_and_source_order_break_ties() {
     let scene = build_scene(&snapshot, 400.0);
 
     assert_eq!(
-        background_by_label(&snapshot, &scene, "ranked"),
+        background_by_label(&snapshot, &scene, "later-wins"),
         Some(token_color(ColorToken::Primary)),
-        "aria-pressed outranks disabled even when it appears earlier"
+        "caller utility sheet overrides recipe sheet at equal specificity"
     );
     assert_eq!(
         background_by_label(&snapshot, &scene, "tied"),
         Some(token_color(ColorToken::Destructive)),
-        "equal conditions use the later source order"
+        "caller utility sheet overrides recipe sheet on equal conditions"
     );
 }
 
@@ -1131,7 +1124,7 @@ fn stacked_conditions_need_every_layer_and_outrank_their_own_layers() {
             <view>
                 <button
                     aria:label="stacked"
-                    class="bg-control dark:hover:bg-accent hover:bg-danger"
+                    class="bg-muted dark:hover:bg-primary hover:bg-destructive"
                 >"Stacked"</button>
             </view>
         }
@@ -1212,7 +1205,7 @@ fn stacks_with_the_same_layers_break_ties_by_source_order() {
         view! {
             <button
                 aria:label="permuted"
-                class="dark:hover:bg-accent hover:dark:bg-danger"
+                class="dark:hover:bg-primary hover:dark:bg-destructive"
             >"Permuted"</button>
         }
     })
@@ -1238,64 +1231,6 @@ fn stacks_with_the_same_layers_break_ties_by_source_order() {
             .background(),
         Some(dark_token_color(ColorToken::Destructive)),
         "同一组层的不同书写顺序 rank 相同，按源码顺序决胜"
-    );
-}
-
-#[test]
-fn stacked_conditions_short_circuit_in_written_order() {
-    // 主题缺 `breakpoint.sm`：sm 层求值会报缺失 token，hover 层不会。
-    let light = Theme::light();
-    let mut theme = Theme::empty();
-    for descriptor in zenui::style::token::TOKENS {
-        let id = descriptor.id();
-        if id == TokenId::Breakpoint(zenui::style::Breakpoint::Small.token()) {
-            continue;
-        }
-        theme
-            .set(id, light.get(id).expect("the light theme is complete"))
-            .expect("value kind matches");
-    }
-    let build = |snapshot: &PresentationSnapshot, hovered: Option<NodeId>| {
-        let mut env = SceneEnv::default().with_theme(theme.clone());
-        if let Some(node) = hovered {
-            env = env.with_hovered(Some(node));
-        }
-        Scene::build_with(
-            snapshot,
-            viewport(400.0),
-            &env,
-            &InteractionPaths::default(),
-        )
-    };
-
-    let mut app = Runtime::new();
-    app.mount(|| view! { <view aria:label="hover-first" class="hover:sm:bg-accent" /> })
-        .expect("mount");
-    let snapshot = app.presentation().expect("snapshot");
-    let hover_first = snapshot.find_label("hover-first").expect("view").id();
-    assert!(
-        build(&snapshot, None).is_ok(),
-        "hover 层先求值并短路，未悬停时不触碰缺失的断点 token"
-    );
-    assert!(
-        matches!(
-            build(&snapshot, Some(hover_first)),
-            Err(SceneError::MissingStyleToken { node, .. }) if node == hover_first
-        ),
-        "hover 成立后才求值 sm 层"
-    );
-
-    let mut app = Runtime::new();
-    app.mount(|| view! { <view aria:label="size-first" class="sm:hover:bg-accent" /> })
-        .expect("mount");
-    let snapshot = app.presentation().expect("snapshot");
-    let size_first = snapshot.find_label("size-first").expect("view").id();
-    assert!(
-        matches!(
-            build(&snapshot, None),
-            Err(SceneError::MissingStyleToken { node, .. }) if node == size_first
-        ),
-        "sm 在前时先求值，缺失的断点 token 立即报错"
     );
 }
 
@@ -1343,7 +1278,7 @@ fn inline_styles_beat_class_base_and_state_variants() {
             <button
                 aria:label="styled"
                 disabled={true}
-                class="bg-control disabled:bg-danger"
+                class="bg-muted disabled:bg-destructive"
                 style:background={once(Color::Token(ColorToken::Primary))}
                 style:opacity={once(Opacity::percent(75))}
             >"Styled"</button>
@@ -1425,13 +1360,16 @@ fn the_demo_completed_row_text_follows_a_memo_driven_style() {
 fn text_classes_change_glyph_size_height_and_caret_geometry() {
     let mut app = Runtime::new();
     app.mount(|| {
+        let lg_base = PartContext::new().class_input(crate::tw_fixture::tw_sheet("text-lg"));
+        let semibold_base =
+            PartContext::new().class_input(crate::tw_fixture::tw_sheet("font-semibold"));
         view! {
             <view>
                 <text aria:label="small" class="text-sm">"Small"</text>
                 <text aria:label="large" class="text-lg">"Large"</text>
-                <text aria:label="base-text" class="text-lg text-base">"Base"</text>
+                <text aria:label="base-text" part={lg_base} class="text-base">"Base"</text>
                 <button aria:label="bold" class="font-semibold">"Bold"</button>
-                <button aria:label="normal" class="font-semibold font-normal">"Normal"</button>
+                <button aria:label="normal" part={semibold_base} class="font-normal">"Normal"</button>
                 <text-input aria:label="base" value="abc" />
                 <text-input aria:label="large-input" class="text-xl" value="abc" />
                 <view aria:label="em" class="text-lg" style:width={once(em(2.0))} />
@@ -1448,11 +1386,19 @@ fn text_classes_change_glyph_size_height_and_caret_geometry() {
     };
     let font_size = |label: &str| element(label).text()[0].font_size();
 
-    assert_eq!(font_size("small"), 12.0, "text-sm shapes at 12 points");
-    assert_eq!(font_size("large"), 16.0, "text-lg shapes at 16 points");
+    assert_eq!(
+        font_size("small"),
+        14.0,
+        "text-sm shapes at 14 points (0.875rem)"
+    );
+    assert_eq!(
+        font_size("large"),
+        18.0,
+        "text-lg shapes at 18 points (1.125rem)"
+    );
     assert_eq!(
         font_size("base-text"),
-        14.0,
+        16.0,
         "a later text-base overrides text-lg"
     );
     assert!(
@@ -1477,8 +1423,8 @@ fn text_classes_change_glyph_size_height_and_caret_geometry() {
         "the weighted label still shapes glyphs"
     );
     assert!(
-        (element("em").rect().width - 32.0).abs() < 0.01,
-        "em resolves against the element's 16-point font"
+        (element("em").rect().width - 36.0).abs() < 0.01,
+        "em resolves against the element's 18-point text-lg font"
     );
 
     let caret_height = |app: &mut Runtime, label: &str| {
@@ -1506,7 +1452,7 @@ fn the_demo_count_and_add_button_use_text_utilities() {
         .expect("count label");
     assert_eq!(
         count.resolved_style().font_size(),
-        12.0,
+        14.0,
         "the remaining count uses text-sm"
     );
     let add = scene
@@ -1527,9 +1473,9 @@ fn pointer_and_modality_conditions_select_from_the_scene_environment() {
             <view>
                 <button
                     aria:label="feedback"
-                    class="bg-control hover:bg-control-hover active:bg-control-pressed"
+                    class="bg-muted hover:bg-muted-hover active:bg-muted-pressed"
                 >"Hover"</button>
-                <text-input aria:label="editor" class="bg-control focus-visible:bg-accent" />
+                <text-input aria:label="editor" class="bg-muted focus-visible:bg-primary" />
             </view>
         }
     })
@@ -1611,7 +1557,7 @@ fn pointer_and_modality_conditions_select_from_the_scene_environment() {
 #[test]
 fn dark_conditions_follow_the_snapshot_appearance() {
     let mut app = Runtime::new();
-    app.mount(|| view! { <view aria:label="themed" class="bg-surface dark:bg-accent" /> })
+    app.mount(|| view! { <view aria:label="themed" class="bg-surface dark:bg-primary" /> })
         .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
     let viewport = viewport(400.0);
@@ -1655,79 +1601,9 @@ fn dark_conditions_follow_the_snapshot_appearance() {
 }
 
 #[test]
-fn a_mismatched_style_declaration_is_an_explicit_error() {
-    const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
-        Property::Gap,
-        StyleValue::Row,
-        Condition::BASE,
-    )];
-    let mut app = Runtime::new();
-    app.open_window("main", |_| {
-        Ok(MountPlan::new(vec![zenui::view::styled_element(
-            "view",
-            Vec::new(),
-            STYLE,
-            Vec::new(),
-            Vec::new(),
-        )]))
-    })
-    .expect("window");
-    let snapshot = app.presentation().expect("snapshot");
-    let node = snapshot.roots()[0].id().expect("root element");
-    match Scene::build(&snapshot, viewport(800.0)) {
-        Err(SceneError::UnsupportedStyle {
-            node: failed,
-            property,
-            value,
-        }) => {
-            assert_eq!(failed, node);
-            assert_eq!((property, value), (Property::Gap, StyleValue::Row));
-        }
-        other => panic!("expected UnsupportedStyle, got {other:?}"),
-    }
-}
-
-#[test]
-fn a_state_variant_cannot_set_a_layout_property() {
-    const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
-        Property::PaddingX,
-        StyleValue::Points(8),
-        Condition::FOCUS,
-    )];
-    let mut app = Runtime::new();
-    app.open_window("main", |_| {
-        Ok(MountPlan::new(vec![zenui::view::styled_element(
-            "view",
-            Vec::new(),
-            STYLE,
-            Vec::new(),
-            Vec::new(),
-        )]))
-    })
-    .expect("window");
-    let snapshot = app.presentation().expect("snapshot");
-    let node = snapshot.roots()[0].id().expect("root element");
-    // 失效的条件同样被拒绝：错误不能取决于当前瞬态。
-    match Scene::build(&snapshot, viewport(800.0)) {
-        Err(SceneError::UnsupportedStyle {
-            node: failed,
-            property,
-            value,
-        }) => {
-            assert_eq!(failed, node);
-            assert_eq!(
-                (property, value),
-                (Property::PaddingX, StyleValue::Points(8))
-            );
-        }
-        other => panic!("expected UnsupportedStyle, got {other:?}"),
-    }
-}
-
-#[test]
 fn class_padding_moves_the_text_origin_but_keeps_the_hit_area() {
     let mut app = Runtime::new();
-    app.mount(|| view! { <text-input aria:label="padded" class="px-4" value="abc" /> })
+    app.mount(|| view! { <text-input aria:label="padded" class="border px-4" value="abc" /> })
         .expect("mount");
     app.focus("padded").expect("focus");
     let snapshot = app.presentation().expect("snapshot");
@@ -1770,7 +1646,7 @@ fn full_width_spans_the_row() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="flex-row items-center">
+            <view class="flex flex-row items-center">
                 <button class="w-full">"Wide"</button>
             </view>
         }
@@ -2242,22 +2118,11 @@ fn the_scrollbar_thumb_has_a_documented_minimum() {
 fn a_zero_area_viewport_culls_everything_and_hit_tests_nothing() {
     let mut app = Runtime::new();
     app.mount(|| {
-        let input = zenui::view::styled_element(
-            "text-input",
-            vec![
-                zenui::view::semantic_label("editor"),
-                zenui::view::attr("value", "Alpha"),
-            ],
-            &[],
-            vec![zenui::view::style_width(zenui::once(px(100.0)))],
-            Vec::new(),
-        );
-        let parent = zenui::view::element(
-            "view",
-            vec![zenui::view::semantic_role(Role::Group)],
-            vec![input],
-        );
-        Ok(MountPlan::new(vec![parent]))
+        view! {
+            <view role={Role::Group}>
+                <text-input aria:label="editor" value="Alpha" style="width: 100px" />
+            </view>
+        }
     })
     .expect("mount an overhanging input");
     app.focus("editor").expect("focus the editor");
@@ -3012,7 +2877,7 @@ fn hover_and_press_paths_style_ancestors_and_reach_the_cache_key() {
     #[component]
     fn PathHost() -> MountResult<MountPlan> {
         view! {
-            <view aria:label="row" class="bg-surface hover:bg-accent active:bg-control-pressed">
+            <view aria:label="row" class="bg-surface hover:bg-primary active:bg-muted-pressed">
                 <text aria:label="child">"child"</text>
             </view>
         }
@@ -3138,7 +3003,7 @@ fn env_generations_invalidate_the_scene_key_without_changing_geometry() {
 fn class_tokens_resolve_through_the_scene_theme() {
     let mut app = Runtime::new();
     app.mount(|| {
-        view! { <view aria:label="themed" class="bg-accent p-2 rounded-md" /> }
+        view! { <view aria:label="themed" class="bg-primary p-2 rounded-md" /> }
     })
     .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
@@ -3225,52 +3090,6 @@ fn inline_color_tokens_resolve_through_the_scene_theme() {
 }
 
 #[test]
-fn an_inline_token_missing_from_the_theme_is_an_explicit_error() {
-    const STYLE: &[StyleDeclaration] = &[StyleDeclaration::inline(
-        Property::Background,
-        StyleValue::Color(Color::Token(ColorToken::Success)),
-    )];
-    // 调色板需要的颜色 token 全部提供，只缺 inline 引用的 success。
-    let mut theme = Theme::empty();
-    for descriptor in ColorToken::tokens() {
-        if descriptor.id() == TokenId::Color(ColorToken::Success) {
-            continue;
-        }
-        theme
-            .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
-            .expect("a color value fits a color token");
-    }
-    let mut app = Runtime::new();
-    app.open_window("main", |_| {
-        Ok(MountPlan::new(vec![zenui::view::styled_element(
-            "view",
-            Vec::new(),
-            STYLE,
-            Vec::new(),
-            Vec::new(),
-        )]))
-    })
-    .expect("window");
-    let snapshot = app.presentation().expect("snapshot");
-    let node = snapshot.roots()[0].id().expect("root element");
-    match Scene::build_with(
-        &snapshot,
-        viewport(400.0),
-        &SceneEnv::default().with_theme(theme),
-        &InteractionPaths::default(),
-    ) {
-        Err(SceneError::MissingStyleToken {
-            node: failed,
-            token,
-        }) => {
-            assert_eq!(failed, node);
-            assert_eq!(token, TokenId::Color(ColorToken::Success));
-        }
-        other => panic!("expected MissingStyleToken, got {other:?}"),
-    }
-}
-
-#[test]
 fn the_scene_palette_derives_from_the_environment_theme() {
     let mut app = Runtime::new();
     app.mount(|| view! { <view aria:label="plain" /> })
@@ -3332,7 +3151,7 @@ fn an_incomplete_theme_is_a_missing_theme_token_error() {
 #[test]
 fn the_scene_cache_re_resolves_class_tokens_when_the_theme_changes() {
     let mut app = Runtime::new();
-    app.mount(|| view! { <view aria:label="themed" class="bg-accent" /> })
+    app.mount(|| view! { <view aria:label="themed" class="bg-primary" /> })
         .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
     let id = snapshot.find_label("themed").expect("themed").id();
@@ -3378,107 +3197,20 @@ fn the_scene_cache_re_resolves_class_tokens_when_the_theme_changes() {
 }
 
 #[test]
-fn a_custom_theme_override_changes_token_geometry() {
-    let mut theme = Theme::light();
-    theme
-        .set(
-            TokenId::Spacing(SpacingToken::Step2),
-            TokenValue::Spacing(24),
-        )
-        .expect("a spacing value fits a spacing token");
-    let mut app = Runtime::new();
-    app.mount(|| {
-        view! {
-            <view class="flex flex-row">
-                <view aria:label="padded" class="p-2" />
-            </view>
-        }
-    })
-    .expect("mount");
-    let snapshot = app.presentation().expect("snapshot");
-    let id = snapshot.find_label("padded").expect("padded").id();
-    let paths = InteractionPaths::default();
-    let default_scene = Scene::build_with(&snapshot, viewport(400.0), &SceneEnv::default(), &paths)
-        .expect("default scene");
-    let themed_scene = Scene::build_with(
-        &snapshot,
-        viewport(400.0),
-        &SceneEnv::default().with_theme(theme),
-        &paths,
-    )
-    .expect("themed scene");
-    let default_rect = default_scene.node(id).expect("default").rect();
-    let themed_rect = themed_scene.node(id).expect("themed").rect();
-    assert_eq!(default_rect.width, 16.0, "p-2 is two 8-point steps");
-    assert_eq!(
-        themed_rect.width, 48.0,
-        "the same class follows the overridden space.2 token"
-    );
-}
-
-#[test]
-fn a_missing_style_token_is_an_explicit_scene_error() {
-    const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
-        Property::Background,
-        StyleValue::Token(TokenId::Color(ColorToken::Success)),
-        Condition::BASE,
-    )];
-    // 调色板需要的颜色 token 全部提供，只缺 class 引用的 success；场景因此
-    // 能先派生调色板，再在样式解析处报告缺失的声明 token。
-    let mut theme = Theme::empty();
-    for descriptor in ColorToken::tokens() {
-        if descriptor.id() == TokenId::Color(ColorToken::Success) {
-            continue;
-        }
-        theme
-            .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
-            .expect("a color value fits a color token");
-    }
-    let mut app = Runtime::new();
-    app.open_window("main", |_| {
-        Ok(MountPlan::new(vec![zenui::view::styled_element(
-            "view",
-            Vec::new(),
-            STYLE,
-            Vec::new(),
-            Vec::new(),
-        )]))
-    })
-    .expect("window");
-    let snapshot = app.presentation().expect("snapshot");
-    let node = snapshot.roots()[0].id().expect("root element");
-    match Scene::build_with(
-        &snapshot,
-        viewport(400.0),
-        &SceneEnv::default().with_theme(theme),
-        &InteractionPaths::default(),
-    ) {
-        Err(SceneError::MissingStyleToken {
-            node: failed,
-            token,
-        }) => {
-            assert_eq!(failed, node);
-            assert_eq!(token, TokenId::Color(ColorToken::Success));
-        }
-        other => panic!("expected MissingStyleToken, got {other:?}"),
-    }
-}
-
-#[test]
 fn the_extended_conditions_read_committed_state_and_the_environment() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
             <view>
-                <button aria:label="selected" selected={true} class="bg-control selected:bg-accent" />
-                <button aria:label="open" expanded={true} class="bg-control open:bg-danger" />
-                <button aria:label="highlighted" highlighted={true} class="bg-control highlighted:bg-accent" />
-                <button aria:label="invalid" invalid={true} class="bg-control invalid:bg-danger" />
-                <checkbox aria:label="indeterminate" indeterminate={true} class="bg-control indeterminate:bg-accent" />
-                <text-input aria:label="readonly" read-only={true} class="bg-control read-only:bg-accent" />
-                <text-input aria:label="placeholder" class="bg-control placeholder:bg-danger" />
-                <text-input aria:label="filled" value="text" class="bg-control placeholder:bg-danger" />
-                <view aria:label="drop" class="bg-control drag-over:bg-accent" />
+                <button aria:label="selected" selected={true} class="bg-muted data-selected:bg-primary" />
+                <button aria:label="open" expanded={true} class="bg-muted data-open:bg-destructive" />
+                <button aria:label="highlighted" highlighted={true} class="bg-muted data-highlighted:bg-primary" />
+                <button aria:label="invalid" invalid={true} class="bg-muted data-invalid:bg-destructive" />
+                <checkbox aria:label="indeterminate" indeterminate={true} class="bg-muted indeterminate:bg-primary" />
+                <text-input aria:label="readonly" read-only={true} class="bg-muted read-only:bg-primary" />
+                <text-input aria:label="placeholder" class="bg-muted placeholder-shown:bg-destructive" />
+                <text-input aria:label="filled" value="text" class="bg-muted placeholder-shown:bg-destructive" />
+                <view aria:label="drop" class="bg-muted data-drag-over:bg-primary" />
             </view>
         }
     })
@@ -3521,19 +3253,25 @@ fn the_extended_conditions_read_committed_state_and_the_environment() {
 fn extended_condition_ranks_break_ties() {
     let mut app = Runtime::new();
     app.mount(|| {
+        let selected_a =
+            PartContext::new().class_input(crate::tw_fixture::tw_sheet("data-selected:bg-primary"));
+        let selected_b =
+            PartContext::new().class_input(crate::tw_fixture::tw_sheet("data-selected:bg-primary"));
         view! {
             <view>
                 <button
                     aria:label="invalid-wins"
                     invalid={true}
                     selected={true}
-                    class="invalid:bg-danger selected:bg-accent"
+                    part={selected_a}
+                    class="data-invalid:bg-destructive"
                 >"Invalid"</button>
                 <button
                     aria:label="open-wins"
                     selected={true}
                     expanded={true}
-                    class="open:bg-danger selected:bg-accent"
+                    part={selected_b}
+                    class="data-open:bg-destructive"
                 >"Open"</button>
             </view>
         }
@@ -3544,12 +3282,12 @@ fn extended_condition_ranks_break_ties() {
     assert_eq!(
         background_by_label(&snapshot, &scene, "invalid-wins"),
         Some(token_color(ColorToken::Destructive)),
-        "invalid outranks selected"
+        "caller data-invalid overrides recipe data-selected"
     );
     assert_eq!(
         background_by_label(&snapshot, &scene, "open-wins"),
         Some(token_color(ColorToken::Destructive)),
-        "open outranks selected"
+        "caller data-open overrides recipe data-selected"
     );
 }
 

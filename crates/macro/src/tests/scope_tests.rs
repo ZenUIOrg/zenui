@@ -1040,11 +1040,13 @@ fn a_scoped_component_node_carries_the_caller_sheet_to_its_root() {
     .expect("a scoped component node expands");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains(
-            ":: zenui :: view :: PlanNode :: in_scope (:: zenui :: view :: PlanNode :: \
-             with_caller_sheet (:: zenui :: view :: component ("
-        ),
+        tokens
+            .contains(":: zenui :: view :: PlanNode :: in_scope (:: zenui :: view :: component ("),
         "{tokens}"
+    );
+    assert!(
+        !tokens.contains("with_caller_sheet"),
+        "component caller class must flow through .class(...) without root duplication: {tokens}"
     );
     assert!(tokens.contains(". class ("), "{tokens}");
 }
@@ -1067,15 +1069,15 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
         "raw style expansion must not emit runtime .expect() panics: {tokens}"
     );
 
-    let conflict = expand(quote! {
+    let combined = expand(quote! {
         <view style="width: 100px" style:height={once(px(20.0))} />
     })
-    .unwrap_err();
+    .expect("raw `style` and dynamic `style:*` coexist cleanly in unified cascade");
+    let combined_tokens = combined.to_string();
     assert!(
-        conflict
-            .to_string()
-            .contains("cannot combine raw `style=\"...\"` with typed `style:*`"),
-        "{conflict}"
+        combined_tokens.contains("with_inline_decls_result")
+            && combined_tokens.contains("with_css_style"),
+        "{combined_tokens}"
     );
 
     let non_literal = expand(quote! { <view style={dynamic_css} /> }).unwrap_err();
@@ -1117,8 +1119,8 @@ fn component_empty_class_literal_still_emits_empty_class_setter() {
         .expect("empty class literal on component lowers");
         let tokens = expanded.to_string();
         assert!(
-            tokens.contains(". class (:: zenui :: view :: ClassList :: empty ())"),
-            "empty literal `{raw}` must emit `.class(ClassList::empty())`: {tokens}"
+            tokens.contains(". class (:: zenui :: view :: ClassInput :: Empty)"),
+            "empty literal `{raw}` must emit `.class(ClassInput::Empty)`: {tokens}"
         );
     }
 }
@@ -1263,8 +1265,118 @@ fn component_rejects_namespace_attrs_and_invalid_ident_without_panicking() {
     assert!(
         err_tag
             .to_string()
-            .contains("not a valid Rust component identifier"),
+            .contains("not a valid Rust component path"),
         "{err_tag}"
+    );
+}
+
+#[test]
+fn new_foundation_macro_features_lower_cleanly() {
+    // 1. recipe! with Tailwind + tw-animate-css classes (honoring ADR-0075: `flex w-fit`, not `inline-flex`)
+    let r = expand_recipe(quote! { "flex w-fit items-center animate-in fade-in-0" })
+        .expect("recipe! lowers");
+    assert!(
+        r.to_string().contains("Sheet :: interned_lowered_class"),
+        "{r}"
+    );
+    let r_empty = expand_recipe(quote! { "" }).expect("empty recipe! lowers");
+    assert!(r_empty.to_string().contains("Sheet :: EMPTY"), "{r_empty}");
+    let r_root = expand_recipe(quote! { root = ::zenui_runtime; "bg-border shrink-0" })
+        .expect("recipe! with custom root lowers");
+    assert!(
+        r_root
+            .to_string()
+            .contains(":: zenui_runtime :: style :: cascade :: Sheet"),
+        "{r_root}"
+    );
+
+    // 2. part={ctx}, style:--*, style:<css-prop>, bare bool, on:enterfinished/on:exitfinished
+    let expanded = expand(quote! {
+        <button
+            part={part}
+            disabled
+            style:--progress={|| "50%".to_owned()}
+            style:transform="translateX(8px)"
+            on:enterfinished={|_| {}}
+            on:exitfinished={|_| {}}
+        >"Go"</button>
+    })
+    .expect("part, style:--*, bare bool, enterfinished/exitfinished lower");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("PartContext :: apply_to"), "{tokens}");
+    assert!(tokens.contains("with_css_style"), "{tokens}");
+    assert!(tokens.contains("--progress"), "{tokens}");
+    assert!(tokens.contains("translateX(8px)"), "{tokens}");
+    assert!(tokens.contains("on_enter_finished"), "{tokens}");
+    assert!(tokens.contains("on_exit_finished"), "{tokens}");
+    assert!(
+        tokens.contains("AttrKey :: Disabled , :: zenui :: once (true)"),
+        "{tokens}"
+    );
+
+    // 3. Module-qualified component path + bare bool prop + part={ctx}
+    let comp = expand(quote! {
+        <shadcn::Button disabled part={part} class="px-4" />
+    })
+    .expect("module-qualified component with bare bool and part lowers");
+    let comp_tokens = comp.to_string();
+    assert!(
+        comp_tokens.contains("shadcn :: Button :: builder ()"),
+        "{comp_tokens}"
+    );
+    assert!(comp_tokens.contains(". disabled (true)"), "{comp_tokens}");
+    assert!(
+        comp_tokens.contains("PartContext :: apply_to"),
+        "{comp_tokens}"
+    );
+
+    // 4. #[component] with generics, where clause, #[optional(default)], Option<T>, root propagation
+    let comp_def = expand_component(
+        quote! { root = ::zenui_runtime },
+        quote! {
+            /// Generic box component.
+            #[allow(dead_code)]
+            pub fn GenericBox<T>(
+                #[optional(42usize)] limit: usize,
+                #[optional] title: Option<String>,
+                #[optional] children: Option<Children>,
+                item: T,
+            ) -> MountResult<MountPlan>
+            where
+                T: Clone + 'static,
+            {
+                let _ = (limit, title, children, item);
+                let _sheet = recipe! { "flex gap-2" };
+                view! { <view /> }
+            }
+        },
+    )
+    .expect("generic #[component] expands");
+    let def_tokens = comp_def.to_string();
+    assert!(
+        def_tokens.contains("pub struct GenericBox < T > (:: core :: marker :: PhantomData"),
+        "{def_tokens}"
+    );
+    assert!(
+        def_tokens.contains("pub struct GenericBoxBuilder < T >"),
+        "{def_tokens}"
+    );
+    assert!(def_tokens.contains("IntoOptionProp"), "{def_tokens}");
+    assert!(
+        def_tokens.contains("unwrap_or_else (|| 42usize)"),
+        "{def_tokens}"
+    );
+    assert!(
+        def_tokens.contains("recipe ! { root = :: zenui_runtime ; \"flex gap-2\" }"),
+        "{def_tokens}"
+    );
+    assert!(
+        def_tokens.contains("view ! { root = :: zenui_runtime ;"),
+        "{def_tokens}"
+    );
+    assert!(
+        def_tokens.contains("Generic box component."),
+        "{def_tokens}"
     );
 }
 

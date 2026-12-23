@@ -7,11 +7,12 @@
 //! 局部差异完整时必须整客户区回退并计入计数。
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
 use zenui_presentation::{NodeRef, PresentationSnapshot};
 use zenui_render::{
     Damage, InteractionPaths, PaintCache, PaintStats, Rect, Scene, SceneCache, SceneEnv, Viewport,
 };
+
+use crate::tw_fixture;
 
 fn viewport(width: f32, height: f32) -> Viewport {
     Viewport::new(width, height, 1.0).expect("viewport")
@@ -31,14 +32,16 @@ fn text_node(slot: u32, value: &str) -> SnapshotNode {
 fn element(
     slot: u32,
     tag: &'static str,
-    styles: Vec<StyleDeclaration>,
+    classes: &str,
+    css: &str,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
+    SnapshotNode::Element(tw_fixture::element(
         node(slot),
         tag,
+        classes,
+        css,
         Vec::new(),
-        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         children,
@@ -46,7 +49,7 @@ fn element(
 }
 
 fn text_element(slot: u32, text_slot: u32, value: &str) -> SnapshotNode {
-    element(slot, "text", Vec::new(), vec![text_node(text_slot, value)])
+    element(slot, "text", "", "", vec![text_node(text_slot, value)])
 }
 
 fn snapshot(
@@ -56,14 +59,6 @@ fn snapshot(
     roots: Vec<SnapshotNode>,
 ) -> PresentationSnapshot {
     PresentationSnapshot::new(roots, focus, appearance, Vec::new(), revision)
-}
-
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
-}
-
-fn height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
 }
 
 /// 一列行；`id` 跨 revision 稳定，行与文本元素的槽位由它派生。
@@ -78,7 +73,8 @@ fn rows_snapshot_with(
             element(
                 1000 + id,
                 "view",
-                Vec::new(),
+                "",
+                "",
                 vec![text_element(2000 + id, 3000 + id, value)],
             )
         })
@@ -87,7 +83,7 @@ fn rows_snapshot_with(
         revision,
         appearance,
         None,
-        vec![element(1, "view", vec![width(300.0)], children)],
+        vec![element(1, "view", "", "width: 300px", children)],
     )
 }
 
@@ -260,14 +256,15 @@ fn painted_changes(before: &Scene, after: &Scene) -> PaintedChanges {
 fn a_text_edit_damages_the_old_and_new_editor_box() {
     let editing = |revision: u64, value: &str| {
         let chars = value.chars().count();
-        let text_input = SnapshotElement::new(
+        let text_input = tw_fixture::element(
             node(2),
             "text-input",
+            "",
+            "width: 200px",
             vec![SnapshotAttr::new(
                 "value",
                 SnapshotValue::Text(value.to_owned()),
             )],
-            StyleList::from_vec(vec![width(200.0)]),
             Some(TextEditState::new(chars, chars, None, None, None)),
             SnapshotSemantics::default().with_label("draft"),
             Vec::new(),
@@ -279,7 +276,8 @@ fn a_text_edit_damages_the_old_and_new_editor_box() {
             vec![element(
                 1,
                 "view",
-                vec![width(400.0)],
+                "",
+                "width: 400px",
                 vec![SnapshotNode::Element(text_input)],
             )],
         )
@@ -353,10 +351,11 @@ fn scrolling_damages_the_viewport_and_reuses_records() {
         vec![element(
             1,
             "view",
-            vec![width(300.0)],
+            "",
+            "width: 300px",
             vec![
                 text_element(10, 11, "header"),
-                element(12, "view", vec![width(300.0), height(800.0)], Vec::new()),
+                element(12, "view", "", "width: 300px; height: 800px", Vec::new()),
             ],
         )],
     );
@@ -384,14 +383,15 @@ fn scrolling_damages_the_viewport_and_reuses_records() {
 
 #[test]
 fn a_caret_blink_damages_only_the_caret() {
-    let text_input = SnapshotElement::new(
+    let text_input = tw_fixture::element(
         node(2),
         "text-input",
+        "",
+        "width: 200px",
         vec![SnapshotAttr::new(
             "value",
             SnapshotValue::Text(String::from("hello")),
         )],
-        StyleList::from_vec(vec![width(200.0)]),
         Some(TextEditState::new(5, 5, None, None, None)),
         SnapshotSemantics::default(),
         Vec::new(),
@@ -403,7 +403,8 @@ fn a_caret_blink_damages_only_the_caret() {
         vec![element(
             1,
             "view",
-            vec![width(400.0)],
+            "",
+            "width: 400px",
             vec![SnapshotNode::Element(text_input)],
         )],
     );
@@ -447,11 +448,12 @@ fn a_caret_blink_damages_only_the_caret() {
 
 #[test]
 fn focus_hover_and_press_damage_the_changed_control() {
-    let control = SnapshotElement::new(
+    let control = tw_fixture::element(
         node(2),
         "button",
+        "bg-muted hover:bg-muted-hover active:bg-muted-pressed",
+        "width: 120px; height: 32px",
         Vec::new(),
-        StyleList::from_vec(vec![width(120.0)]),
         None,
         SnapshotSemantics::default().with_label("go"),
         Vec::new(),
@@ -463,7 +465,8 @@ fn focus_hover_and_press_damage_the_changed_control() {
         vec![element(
             1,
             "view",
-            vec![width(400.0)],
+            "",
+            "width: 400px",
             vec![SnapshotNode::Element(control)],
         )],
     );
@@ -629,11 +632,12 @@ fn row_refs(rows: &[(u32, String)]) -> Vec<(u32, &str)> {
 #[test]
 fn a_checked_visual_change_damages_the_control() {
     let checkbox = |revision: u64, checked: bool| {
-        let control = SnapshotElement::new(
+        let control = tw_fixture::element(
             node(2),
             "checkbox",
+            "",
+            "",
             vec![SnapshotAttr::new("checked", SnapshotValue::Bool(checked))],
-            StyleList::from_vec(Vec::new()),
             None,
             SnapshotSemantics::default().with_label("done"),
             Vec::new(),
@@ -645,7 +649,8 @@ fn a_checked_visual_change_damages_the_control() {
             vec![element(
                 1,
                 "view",
-                vec![width(400.0)],
+                "",
+                "width: 400px",
                 vec![SnapshotNode::Element(control)],
             )],
         )
@@ -669,14 +674,15 @@ fn a_checked_visual_change_damages_the_control() {
 #[test]
 fn selection_and_preedit_changes_damage_the_editor() {
     let editing = |revision: u64, edit: TextEditState| {
-        let text_input = SnapshotElement::new(
+        let text_input = tw_fixture::element(
             node(2),
             "text-input",
+            "",
+            "width: 200px",
             vec![SnapshotAttr::new(
                 "value",
                 SnapshotValue::Text(String::from("hello")),
             )],
-            StyleList::from_vec(vec![width(200.0)]),
             Some(edit),
             SnapshotSemantics::default(),
             Vec::new(),
@@ -688,7 +694,8 @@ fn selection_and_preedit_changes_damage_the_editor() {
             vec![element(
                 1,
                 "view",
-                vec![width(400.0)],
+                "",
+                "width: 400px",
                 vec![SnapshotNode::Element(text_input)],
             )],
         )
@@ -730,20 +737,18 @@ fn a_scale_change_falls_back_to_the_whole_client() {
     assert_eq!(stats.damage_area(), 600 * 400);
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    zenui::style::parse_class_literal(text).expect("registered class tokens")
-}
-
 #[test]
 fn a_focus_ring_damages_its_expanded_band_and_moves_nothing() {
     let page = element(
         1,
         "view",
-        classes("p-4"),
+        "p-4",
+        "",
         vec![element(
             2,
             "button",
-            classes("focus-visible:ring focus-visible:outline-offset-2"),
+            "focus-visible:outline-1 focus-visible:outline-ring focus-visible:outline-offset-2",
+            "",
             Vec::new(),
         )],
     );
@@ -765,7 +770,7 @@ fn a_focus_ring_damages_its_expanded_band_and_moves_nothing() {
     let (ringed, stats) = fixture.present_env(&document);
     let style = ringed.node(node(2)).expect("button").resolved_style();
     assert_eq!(style.outline_width(), 1.0);
-    assert_eq!(style.outline_offset(), 8.0);
+    assert_eq!(style.outline_offset(), 2.0);
     assert_eq!(
         ringed.node(node(2)).expect("button").rect(),
         rect,

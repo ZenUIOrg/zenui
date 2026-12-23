@@ -71,18 +71,28 @@
 //! [`tooltip`] 是悬停提示与 hover card 行为：悬停/焦点打开延迟、跨间隙关闭
 //! 宽限、交互内容的悬停意图，以及指针离开、Escape、焦点离开与锚点失效的
 //! dismiss 组合。打开/关闭阶段与原因由弹层栈拥有；行为从不夺取焦点。
+//!
+//! [`carousel`]、[`drawer`]、[`menubar`]、[`navigation_menu`]、[`otp_input`] 与
+//! [`toggle_group`] 补齐 UI SDK 行为原语：轮播分页与暂停保时自动播放、多停靠点与
+//! 甩动关闭抽屉、顶层菜单栏悬停切换与跨菜单导航、热窗口导航菜单视口切换、
+//! 规范化粘贴 OTP 验证码输入，以及单/多选切换按钮组。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![doc(hidden)]
 
 pub mod announce;
+pub mod carousel;
 pub mod disclosure;
 pub mod drag;
+pub mod drawer;
 pub mod field;
 pub mod kernel;
 pub mod locale;
 pub mod menu;
+pub mod menubar;
+pub mod navigation_menu;
+pub mod otp_input;
 pub mod popup;
 pub mod pressable;
 pub mod radio;
@@ -92,6 +102,7 @@ pub mod shortcuts;
 pub mod tabs;
 pub mod toast;
 pub mod toggle;
+pub mod toggle_group;
 pub mod tooltip;
 
 #[cfg(test)]

@@ -1,40 +1,21 @@
-//! 场景样式：intrinsic 分类、class/inline 声明合并与解析后的绘制值。
+//! 场景样式：intrinsic 分类与解析后的绘制值。
 
-use std::collections::HashMap;
-
-use taffy::prelude::{
-    AlignItems, AlignSelf as TaffyAlignSelf, Display as TaffyDisplay, FlexDirection, FlexWrap,
-    GridAutoFlow as TaffyGridAutoFlow, JustifyContent, Position as TaffyPosition, Style, length,
-    percent,
-};
-use taffy::style::LengthPercentageAuto;
-use zenui_presentation::{NodeId, SnapshotAttr};
 use zenui_style::cascade::{
     BlendModeVal, ContainFlags, FontFamilyId, FontFeatureSettingsId, FontSmoothingVal,
-    FontVariantCapsVal, FontVariationSettingsId, HyphensVal, IsolationVal, LegacyCoexistence,
-    LengthPercentage, PointerEventsVal, TextAlignVal, TextOverflowVal, TextTransformVal,
-    TextWrapStyleVal, TransitionEasing, UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal,
-    WillChangeFlags,
+    FontVariantCapsVal, FontVariationSettingsId, HyphensVal, IsolationVal, LengthPercentage,
+    PointerEventsVal, TextAlignVal, TextOverflowVal, TextTransformVal, TextWrapStyleVal,
+    UserSelectVal, VisibilityVal, WhiteSpaceCollapseVal, WillChangeFlags,
 };
-use zenui_style::theme::Theme;
-use zenui_style::token::{RadiusValue, TokenId, TokenValue};
 use zenui_style::{
-    AlignSelf, BorderStyle, Breakpoint, Color, Condition, ContainerType, Cursor, Direction,
-    Display, GridAutoFlow, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, Layer, Length,
-    LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property,
-    StyleDeclaration, StyleOrigin, StyleValue, TextAlign, TextDecoration, TextOverflow,
-    TextWrapMode, WordBreak,
+    BorderStyle, Color, ContainerType, Direction, ImageAlignX, ImageAlignY, ObjectFit, Overflow,
+    OverflowWrap, PaintTransform, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
-use crate::SceneError;
 use crate::text;
 
+pub(crate) use super::style_interp::sample_cubic_bezier_f64;
 pub(super) use super::style_interp::visual;
-pub(crate) use super::style_interp::{LegacyWinners, sample_cubic_bezier_f64};
 pub use super::style_interp::{PaintTransition, Shadow};
-use super::style_interp::{
-    grid_line, grid_template, line_multiplier, taffy_direction, taffy_track,
-};
 
 /// 场景理解的 intrinsic；其他 tag 是显式错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,10 +48,7 @@ impl Intrinsic {
     }
 
     pub(super) const fn is_leaf(self) -> bool {
-        matches!(
-            self,
-            Self::Checkbox | Self::TextInput | Self::Icon | Self::Image
-        )
+        matches!(self, Self::TextInput | Self::Icon | Self::Image)
     }
 }
 
@@ -93,10 +71,6 @@ pub struct ResolvedStyle {
     pub(super) outline_color: Option<Color>,
     /// 外轮廓与边框盒之间的间隙（逻辑点）。
     pub(super) outline_offset: f32,
-    /// 声明的外轮廓圆角（逻辑点）；`None` 表示跟随元素圆角外扩。
-    pub(super) outline_radius: Option<f32>,
-    /// 外轮廓圆角是否取环带较短边的一半；与 [`Self::outline_radius`] 互斥。
-    pub(super) outline_radius_full: bool,
     pub(super) radius: f32,
     pub(super) radius_full: bool,
     /// CSS 百分比或 `calc()`/`min()`/`max()`/`clamp()` 圆角；非 `None` 时在绘制阶段按边框盒宽高求值。
@@ -106,7 +80,6 @@ pub struct ResolvedStyle {
     pub(super) overflow_x: Overflow,
     pub(super) overflow_y: Overflow,
     pub(super) scrollbar_width: Option<f32>,
-    pub(super) mirrored: bool,
     /// 图标描边宽度；单位是图标 24 单位设计坐标。
     pub(super) icon_stroke: f32,
     /// 图像适配方式；只影响图像绘制。
@@ -121,12 +94,6 @@ pub struct ResolvedStyle {
     pub(super) transform: PaintTransform,
     /// 声明并解析后的 paint 过渡；`None` 表示直接跳到目标值。
     pub(super) transition: Option<PaintTransition>,
-    /// 声明的循环绘制动画；静止值表示不循环。
-    pub(super) animation: LoopAnimation,
-    /// 级联 `animation-duration` 覆盖的循环动画周期（毫秒）；`None` 沿用旧内建周期。
-    pub(super) loop_period_ms: Option<u32>,
-    /// 级联 `animation-timing-function` 覆盖的循环动画缓动；`None` 沿用旧内建曲线。
-    pub(super) loop_easing: Option<TransitionEasing>,
     /// 元素是否声明为尺寸条件的查询容器。
     pub(super) container: Option<ContainerType>,
     /// CSS `visibility` 计算值；`Hidden` / `Collapse` 保留布局盒但跳过绘制、命中与 UIA。
@@ -173,8 +140,6 @@ impl ResolvedStyle {
             outline_width: 0.0,
             outline_color: None,
             outline_offset: 0.0,
-            outline_radius: None,
-            outline_radius_full: false,
             radius: 0.0,
             radius_full: false,
             radius_lp: None,
@@ -183,7 +148,6 @@ impl ResolvedStyle {
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             scrollbar_width: None,
-            mirrored: false,
             icon_stroke: DEFAULT_ICON_STROKE,
             object_fit: ObjectFit::Contain,
             image_align_x: ImageAlignX::Center,
@@ -191,9 +155,6 @@ impl ResolvedStyle {
             shadow: None,
             transform: PaintTransform::IDENTITY,
             transition: None,
-            animation: LoopAnimation::None,
-            loop_period_ms: None,
-            loop_easing: None,
             container: None,
             visibility: VisibilityVal::Visible,
             isolation: IsolationVal::Auto,
@@ -267,16 +228,6 @@ impl ResolvedStyle {
         self.outline_offset
     }
 
-    /// 声明的外轮廓圆角半径（逻辑点）；`None` 表示跟随元素圆角外扩。
-    pub const fn outline_radius(self) -> Option<f32> {
-        self.outline_radius
-    }
-
-    /// 外轮廓圆角是否取环带较短边的一半；与 [`Self::outline_radius`] 互斥。
-    pub const fn is_outline_radius_full(self) -> bool {
-        self.outline_radius_full
-    }
-
     /// 圆角半径（逻辑点）；只影响绘制，不裁剪子节点或命中区域。
     pub const fn radius(self) -> f32 {
         self.radius
@@ -285,21 +236,6 @@ impl ResolvedStyle {
     /// 圆角是否取较短边的一半；与 [`Self::radius`] 互斥。
     pub const fn is_radius_full(self) -> bool {
         self.radius_full
-    }
-
-    /// 百分比或 `calc()`/`min()`/`max()`/`clamp()` 延迟圆角；`None` 表示使用定长或胶囊圆角。
-    pub(crate) const fn radius_lp(self) -> Option<LengthPercentage> {
-        self.radius_lp
-    }
-
-    /// 级联 `animation-duration` 覆盖的循环动画周期（毫秒）。
-    pub(crate) const fn loop_period_ms(self) -> Option<u32> {
-        self.loop_period_ms
-    }
-
-    /// 级联 `animation-timing-function` 覆盖的循环动画缓动控制点。
-    pub(crate) const fn loop_easing(self) -> Option<TransitionEasing> {
-        self.loop_easing
     }
 
     /// 在给定逻辑边框盒宽高下求值有效的水平/垂直圆角半径 `(rx, ry)`（含 CSS 叠角缩减）。
@@ -428,13 +364,6 @@ impl ResolvedStyle {
         self.transition
     }
 
-    /// 声明的循环绘制动画；静止值表示不循环。
-    ///
-    /// 是否实际采样由场景环境决定：减少动态与高对比度下直接使用静止值。
-    pub const fn animation(self) -> LoopAnimation {
-        self.animation
-    }
-
     /// 覆盖不透明度；overlay 进出场把整体透明度乘到每个元素上。
     pub(super) const fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
@@ -524,14 +453,6 @@ impl ResolvedStyle {
     /// 声明的覆盖式滚动条厚度（逻辑点）；`None` 表示使用默认厚度。
     pub const fn scrollbar_width(self) -> Option<f32> {
         self.scrollbar_width
-    }
-
-    /// 该元素声明的方向性图形是否在当前环境方向下镜像。
-    ///
-    /// 只有显式声明 `mirror-rtl` 的元素在 RTL 中为 `true`；普通图形不镜像。
-    /// 图标叶节点据此选择镜像后的绘制几何。
-    pub const fn mirrored(self) -> bool {
-        self.mirrored
     }
 
     /// 图标描边宽度，单位是 24 单位设计坐标；默认 2。
@@ -711,781 +632,4 @@ impl SizeContext {
             container_height: None,
         }
     }
-}
-
-/// 一条声明在解析时能看到的控件状态：语义字段来自已提交的快照，
-/// hover/press/drag-over 来自宿主交互路径，placeholder 由控件类型与已提交
-/// 文本派生；尺寸条件读取 [`SizeContext`]。
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ElementState {
-    pub(super) dark: bool,
-    pub(super) hovered: bool,
-    pub(super) focus: bool,
-    pub(super) focus_visible: bool,
-    pub(super) pressed: bool,
-    pub(super) drag_over: bool,
-    pub(super) disabled: bool,
-    pub(super) checked: bool,
-    pub(super) aria_pressed: bool,
-    pub(super) selected: bool,
-    pub(super) open: bool,
-    pub(super) highlighted: bool,
-    pub(super) placeholder: bool,
-    pub(super) read_only: bool,
-    pub(super) indeterminate: bool,
-    pub(super) invalid: bool,
-    pub(super) size: SizeContext,
-}
-
-impl ElementState {
-    /// 条件是否成立。叠加条件要求每一层都成立，按书写顺序求值并在第一层不
-    /// 成立时短路；尺寸条件读取主题里的断点阈值，缺失 token 是显式错误。
-    ///
-    /// 数据属性条件读元素已提交的 `data-*` 属性：`data-[<键>]` 命中属性存在，
-    /// `data-[<键>=<值>]` 命中属性文本相等。
-    fn active(
-        self,
-        condition: Condition,
-        theme: &Theme,
-        node: NodeId,
-        attrs: &[SnapshotAttr],
-    ) -> Result<bool, SceneError> {
-        let at_least = |value: f32, breakpoint: Breakpoint| -> Result<bool, SceneError> {
-            let token = TokenId::Breakpoint(breakpoint.token());
-            let threshold = match theme
-                .get(token)
-                .map_err(|_| SceneError::MissingStyleToken { node, token })?
-            {
-                TokenValue::Breakpoint(points) => points as f32,
-                _ => unreachable!("theme values are kind-checked on insert"),
-            };
-            Ok(value >= threshold)
-        };
-        for layer in condition.layers() {
-            let active = match *layer {
-                Layer::Dark => self.dark,
-                Layer::Hover => self.hovered,
-                Layer::Focus => self.focus,
-                Layer::FocusVisible => self.focus_visible,
-                Layer::Active => self.pressed,
-                Layer::DragOver => self.drag_over,
-                Layer::Disabled => self.disabled,
-                Layer::Checked => self.checked,
-                Layer::AriaPressed => self.aria_pressed,
-                Layer::Selected => self.selected,
-                Layer::Open => self.open,
-                Layer::Highlighted => self.highlighted,
-                Layer::Placeholder => self.placeholder,
-                Layer::ReadOnly => self.read_only,
-                Layer::Indeterminate => self.indeterminate,
-                Layer::Invalid => self.invalid,
-                Layer::ViewportWidth(breakpoint) => at_least(self.size.viewport_width, breakpoint)?,
-                Layer::ViewportHeight(breakpoint) => {
-                    at_least(self.size.viewport_height, breakpoint)?
-                }
-                Layer::ContainerWidth(breakpoint) => match self.size.container_width {
-                    Some(width) => at_least(width, breakpoint)?,
-                    None => false,
-                },
-                Layer::ContainerHeight(breakpoint) => match self.size.container_height {
-                    Some(height) => at_least(height, breakpoint)?,
-                    None => false,
-                },
-                Layer::Attr { key, value } => attrs.iter().any(|attr| {
-                    attr.name() == key.name()
-                        && value.is_none_or(|expected| attr.as_text() == Some(expected))
-                }),
-                Layer::Closed => !self.open,
-                Layer::Unchecked => !self.checked && !self.indeterminate,
-            };
-            if !active {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-}
-
-#[derive(Default)]
-struct ExtentOverrides {
-    width: Option<Length>,
-    height: Option<Length>,
-    min_width: Option<Length>,
-    min_height: Option<Length>,
-    max_width: Option<Length>,
-    max_height: Option<Length>,
-}
-
-pub(super) type LegacyMissingTokens = Vec<(Property, SceneError)>;
-
-pub(super) type LegacyStyleOutput = (
-    Style,
-    ResolvedStyle,
-    Option<Cursor>,
-    LegacyWinners,
-    LegacyCoexistence,
-    LegacyMissingTokens,
-);
-
-/// 按条件优先级与源码顺序把活动声明合并到 intrinsic 默认样式上。
-///
-/// 高 rank 的条件胜出；相同 rank 时后出现的声明覆盖先出现的。class 的 token
-/// 引用与 inline [`Color::Token`] 都在这里按 `theme` 解析；主题缺少 token 是
-/// 显式错误，不回退默认值。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_style(
-    mut style: Style,
-    node: NodeId,
-    declarations: &[StyleDeclaration],
-    attrs: &[SnapshotAttr],
-    state: ElementState,
-    theme: &Theme,
-    text_scale_percent: u16,
-    direction: Direction,
-) -> Result<LegacyStyleOutput, SceneError> {
-    style.direction = taffy_direction(direction);
-    let mut resolved = ResolvedStyle::initial();
-    resolved.direction = direction;
-    let mut extents = ExtentOverrides::default();
-    let mut cursor = None;
-    let mut winners: HashMap<Property, (StyleOrigin, Condition)> = HashMap::new();
-    let mut deferred_missing: Vec<(Property, SceneError)> = Vec::new();
-    for declaration in declarations {
-        let condition = declaration.condition();
-        // 宏在展开期就拒绝状态变体里的布局属性；手工构造的快照必须由场景
-        // 守同一规则，否则一次 hover 会改变几何。容器声明决定后代条件的
-        // 查询目标，任何条件变体都会让拓扑随环境漂移，同样只允许基础声明。
-        if (condition.is_state_variant() && !declaration.property().is_paint())
-            || (declaration.property() == Property::Container && condition != Condition::BASE)
-        {
-            return Err(SceneError::UnsupportedStyle {
-                node,
-                property: declaration.property(),
-                value: declaration.value(),
-            });
-        }
-        if !state.active(condition, theme, node, attrs)? {
-            continue;
-        }
-        let origin = declaration.origin();
-        let beats = match winners.get(&declaration.property()) {
-            None => true,
-            Some((best_origin, best_condition)) => match (origin, best_origin) {
-                (StyleOrigin::Inline, StyleOrigin::Class) => true,
-                (StyleOrigin::Class, StyleOrigin::Inline) => false,
-                _ => condition.rank() >= best_condition.rank(),
-            },
-        };
-        if !beats {
-            continue;
-        }
-        let prop = declaration.property();
-        winners.insert(prop, (origin, condition));
-        deferred_missing.retain(|(p, _)| *p != prop);
-        let applied = resolve_token(prop, declaration.value(), theme, node)
-            .and_then(|value| resolve_color_token(value, theme, node))
-            .and_then(|value| {
-                apply_declaration(
-                    &mut style,
-                    &mut resolved,
-                    &mut extents,
-                    node,
-                    prop,
-                    value,
-                    theme,
-                )
-            });
-        match applied {
-            Ok(Some(value)) => cursor = Some(value),
-            Ok(None) => {}
-            Err(err @ SceneError::MissingStyleToken { .. }) => deferred_missing.push((prop, err)),
-            Err(err) => return Err(err),
-        }
-    }
-    // 逻辑文本对齐（`Start`/`End`）与方向性图形镜像标记暂保留逻辑声明，待 `build::element_layout`
-    // 在级联确定最终逐元素 `resolved.direction()` 后统一按方向收敛。
-    // 文本缩放放大最终字号；固定 px 长度保持逻辑像素，`em` 宽度与高度
-    // 因此要等这里缩放之后再解析。缩放前记录未缩放字号供级联并存投影（避免双重缩放）。
-    let unscaled_font_size = resolved.text.size;
-    resolved.text.size *= f32::from(text_scale_percent) / 100.0;
-    if let Some(width) = extents.width {
-        style.size.width = extent_dimension(width, resolved.text.size);
-    }
-    if let Some(height) = extents.height {
-        style.size.height = extent_dimension(height, resolved.text.size);
-    }
-    if let Some(min_width) = extents.min_width {
-        style.min_size.width = extent_limit(min_width, resolved.text.size);
-    }
-    if let Some(min_height) = extents.min_height {
-        style.min_size.height = extent_limit(min_height, resolved.text.size);
-    }
-    if let Some(max_width) = extents.max_width {
-        style.max_size.width = extent_limit(max_width, resolved.text.size);
-    }
-    if let Some(max_height) = extents.max_height {
-        style.max_size.height = extent_limit(max_height, resolved.text.size);
-    }
-    let mut active_winners = LegacyWinners::default();
-    for &property in winners.keys() {
-        active_winners.insert(property);
-    }
-    let resolved_winner =
-        |p| active_winners.contains(p) && !deferred_missing.iter().any(|(mp, _)| *mp == p);
-    let has_all_style = resolved_winner(Property::BorderStyle);
-    let side_props = [
-        Property::BorderTop,
-        Property::BorderRight,
-        Property::BorderBottom,
-        Property::BorderLeft,
-    ];
-    let mut border_styles_solid = [None; 4];
-    let mut border_widths = [None; 4];
-    let solid = resolved.border_style != BorderStyle::None;
-    for (i, side_prop) in side_props.into_iter().enumerate() {
-        if has_all_style
-            || active_winners.contains(Property::BorderWidth)
-            || active_winners.contains(side_prop)
-        {
-            border_styles_solid[i] = Some(solid);
-        }
-        if resolved_winner(Property::BorderWidth) || resolved_winner(side_prop) {
-            border_widths[i] = Some(resolved.border_widths[i].unwrap_or(0.0).max(0.0));
-        }
-    }
-    // ADR-0075：旧声明通道的边框宽度同样进入布局输入；`border-style: none` 时 used width 归零。
-    if !solid {
-        style.border = taffy::Rect::length(0.0);
-    } else {
-        if let Some(top) = border_widths[0] {
-            style.border.top = length(top);
-        }
-        if let Some(right) = border_widths[1] {
-            style.border.right = length(right);
-        }
-        if let Some(bottom) = border_widths[2] {
-            style.border.bottom = length(bottom);
-        }
-        if let Some(left) = border_widths[3] {
-            style.border.left = length(left);
-        }
-    }
-    let legacy_coexistence = LegacyCoexistence {
-        color: resolved_winner(Property::TextColor)
-            .then_some(resolved.text_color)
-            .flatten()
-            .and_then(|c| match c {
-                Color::Literal(rgba) => Some(rgba),
-                Color::Token(_) | Color::TokenAlpha(_, _) => None,
-            }),
-        font_size_unscaled: resolved_winner(Property::FontSize).then_some(unscaled_font_size),
-        line_height: resolved_winner(Property::LineHeight).then_some(resolved.text.line_height),
-        border_styles_solid,
-        border_widths,
-        outline_width: resolved_winner(Property::OutlineWidth).then_some(resolved.outline_width),
-        outline_style_solid: active_winners.contains(Property::OutlineWidth),
-        container_type: resolved.container.map(Into::into),
-        ..LegacyCoexistence::EMPTY
-    };
-    Ok((
-        style,
-        resolved,
-        cursor,
-        active_winners,
-        legacy_coexistence,
-        deferred_missing,
-    ))
-}
-
-/// 动态宽度/高度的 Taffy 尺寸：百分比相对包含块，其余单位解析成逻辑点。
-///
-/// `Length::resolve` 对百分比返回 0，因此百分比必须在布局入口单独映射，
-/// 不能先经过逻辑点换算。
-fn extent_dimension(extent: Length, font_size: f32) -> taffy::prelude::Dimension {
-    match extent.percent_value() {
-        Some(percent_value) => percent(percent_value / 100.0),
-        None => length(extent.resolve(font_size)),
-    }
-}
-
-/// 动态最小/最大尺寸的 Taffy 尺寸；百分比相对包含块，其余单位按文本缩放
-/// 后的字号解析成逻辑点。与 [`extent_dimension`] 的区别只是目标类型：
-/// 最小/最大尺寸接受 `auto` 之外的同一组长度。
-fn extent_limit(extent: Length, font_size: f32) -> LengthPercentageAuto {
-    match extent.percent_value() {
-        Some(percent_value) => percent(percent_value / 100.0),
-        None => length(extent.resolve(font_size)),
-    }
-}
-
-/// 把一条声明里的 token 引用换成主题给出的具体值。
-///
-/// 属性与 token 类别必须匹配；不匹配按不支持样式报告，不做单位猜测。
-fn resolve_token(
-    property: Property,
-    value: StyleValue,
-    theme: &Theme,
-    node: NodeId,
-) -> Result<StyleValue, SceneError> {
-    let StyleValue::Token(token) = value else {
-        return Ok(value);
-    };
-    let resolved = theme
-        .get(token)
-        .map_err(|_| SceneError::MissingStyleToken { node, token })?;
-    let value = match (property, resolved) {
-        (
-            Property::PaddingX
-            | Property::PaddingY
-            | Property::PaddingTop
-            | Property::PaddingRight
-            | Property::PaddingBottom
-            | Property::PaddingLeft
-            | Property::Gap
-            | Property::RowGap
-            | Property::ColumnGap
-            | Property::MinWidth
-            | Property::MinHeight
-            | Property::MaxWidth
-            | Property::MaxHeight
-            | Property::Width
-            | Property::Height
-            | Property::InsetTop
-            | Property::InsetRight
-            | Property::InsetBottom
-            | Property::InsetLeft
-            | Property::OutlineOffset,
-            TokenValue::Spacing(points),
-        ) => StyleValue::Points(points),
-        (
-            Property::GridTemplateColumns | Property::GridTemplateRows,
-            TokenValue::Spacing(points),
-        ) => StyleValue::GridTemplate(GridTemplate::single(GridTrack::Fixed(points))),
-        (Property::GridAutoColumns | Property::GridAutoRows, TokenValue::Spacing(points)) => {
-            StyleValue::GridTrack(GridTrack::Fixed(points))
-        }
-        (Property::Radius | Property::OutlineRadius, TokenValue::Radius(value)) => {
-            StyleValue::Radius(value)
-        }
-        (Property::ZIndex, TokenValue::ZLayer(layer)) => StyleValue::ZIndex(layer),
-        (Property::ScrollbarWidth, TokenValue::ScrollbarWidth(points)) => {
-            StyleValue::Points(points)
-        }
-        (Property::FontSize, TokenValue::FontSize(points)) => StyleValue::Points(points),
-        (Property::FontWeight, TokenValue::FontWeight(weight)) => StyleValue::Weight(weight),
-        (Property::LineHeight, TokenValue::LineHeight(value)) => StyleValue::LineHeight(value),
-        (Property::LetterSpacing, TokenValue::LetterSpacing(value)) => {
-            StyleValue::LetterSpacing(value)
-        }
-        (
-            Property::BorderWidth
-            | Property::BorderTop
-            | Property::BorderRight
-            | Property::BorderBottom
-            | Property::BorderLeft
-            | Property::IconStroke
-            | Property::OutlineWidth,
-            TokenValue::BorderWidth(points),
-        ) => StyleValue::Points(points),
-        (
-            Property::Background
-            | Property::TextColor
-            | Property::BorderColor
-            | Property::OutlineColor,
-            TokenValue::Color(color),
-        ) => StyleValue::Color(Color::Literal(color)),
-        (Property::Shadow, TokenValue::Shadow(shadow)) => StyleValue::Shadow(shadow),
-        (Property::Opacity, TokenValue::Opacity(percent)) => StyleValue::Opacity(percent),
-        (Property::Transform, TokenValue::Transform(transform)) => StyleValue::Transform(transform),
-        _ => {
-            return Err(SceneError::UnsupportedStyle {
-                node,
-                property,
-                value,
-            });
-        }
-    };
-    Ok(value)
-}
-
-/// 把 inline 声明里的 [`Color::Token`] 换成主题给出的 RGBA 字节。
-///
-/// class 颜色已经在 [`resolve_token`] 中成为字面值；这里覆盖 typed inline
-/// 颜色，两者使用同一份主题与同一个缺失错误。
-fn resolve_color_token(
-    value: StyleValue,
-    theme: &Theme,
-    node: NodeId,
-) -> Result<StyleValue, SceneError> {
-    let (token, alpha) = match value {
-        StyleValue::Color(Color::Token(token)) => (token, None),
-        StyleValue::Color(Color::TokenAlpha(token, percent)) => (token, Some(percent)),
-        _ => return Ok(value),
-    };
-    let mut rgba = theme
-        .color(token)
-        .map_err(|missing| SceneError::MissingStyleToken {
-            node,
-            token: missing.token(),
-        })?;
-    if let Some(percent) = alpha {
-        rgba[3] = scale_alpha(rgba[3], percent);
-    }
-    Ok(StyleValue::Color(Color::Literal(rgba)))
-}
-
-/// 把主题给出的 alpha 通道按百分比缩放；四舍五入，百分比是 0–100。
-fn scale_alpha(alpha: u8, percent: u8) -> u8 {
-    let scaled = (u32::from(alpha) * u32::from(percent) + 50) / 100;
-    u8::try_from(scaled).unwrap_or(u8::MAX)
-}
-
-fn apply_declaration(
-    style: &mut Style,
-    resolved: &mut ResolvedStyle,
-    extents: &mut ExtentOverrides,
-    node: NodeId,
-    property: Property,
-    value: StyleValue,
-    theme: &Theme,
-) -> Result<Option<Cursor>, SceneError> {
-    match (property, value) {
-        (Property::PaddingX, StyleValue::Points(points)) => {
-            let points = points as f32;
-            style.padding.left = length(points);
-            style.padding.right = length(points);
-        }
-        (Property::PaddingY, StyleValue::Points(points)) => {
-            let points = points as f32;
-            style.padding.top = length(points);
-            style.padding.bottom = length(points);
-        }
-        (Property::PaddingTop, StyleValue::Points(points)) => {
-            style.padding.top = length(points as f32);
-        }
-        (Property::PaddingRight, StyleValue::Points(points)) => {
-            style.padding.right = length(points as f32);
-        }
-        (Property::PaddingBottom, StyleValue::Points(points)) => {
-            style.padding.bottom = length(points as f32);
-        }
-        (Property::PaddingLeft, StyleValue::Points(points)) => {
-            style.padding.left = length(points as f32);
-        }
-        (Property::Gap, StyleValue::Points(points)) => {
-            let points = points as f32;
-            style.gap.width = length(points);
-            style.gap.height = length(points);
-        }
-        (Property::ColumnGap, StyleValue::Points(points)) => {
-            style.gap.width = length(points as f32);
-        }
-        (Property::RowGap, StyleValue::Points(points)) => {
-            style.gap.height = length(points as f32);
-        }
-        (Property::Display, StyleValue::Display(display)) => {
-            style.display = match display {
-                Display::Flex => TaffyDisplay::Flex,
-                Display::Grid => TaffyDisplay::Grid,
-            };
-        }
-        (Property::GridTemplateColumns, StyleValue::GridTemplate(template)) => {
-            style.grid_template_columns = grid_template(template);
-        }
-        (Property::GridTemplateRows, StyleValue::GridTemplate(template)) => {
-            style.grid_template_rows = grid_template(template);
-        }
-        (Property::GridAutoColumns, StyleValue::GridTrack(track)) => {
-            style.grid_auto_columns = vec![taffy_track(track)];
-        }
-        (Property::GridAutoRows, StyleValue::GridTrack(track)) => {
-            style.grid_auto_rows = vec![taffy_track(track)];
-        }
-        (Property::GridAutoFlow, StyleValue::GridAutoFlow(flow)) => {
-            style.grid_auto_flow = match flow {
-                GridAutoFlow::Row => TaffyGridAutoFlow::Row,
-                GridAutoFlow::Column => TaffyGridAutoFlow::Column,
-                GridAutoFlow::RowDense => TaffyGridAutoFlow::RowDense,
-                GridAutoFlow::ColumnDense => TaffyGridAutoFlow::ColumnDense,
-            };
-        }
-        (Property::GridColumn, StyleValue::GridSpan(span)) => {
-            style.grid_column = grid_line(span);
-        }
-        (Property::GridRow, StyleValue::GridSpan(span)) => {
-            style.grid_row = grid_line(span);
-        }
-        (Property::FlexDirection, StyleValue::Row) => style.flex_direction = FlexDirection::Row,
-        (Property::FlexDirection, StyleValue::Column) => {
-            style.flex_direction = FlexDirection::Column;
-        }
-        (Property::FlexWrap, StyleValue::Wrap) => style.flex_wrap = FlexWrap::Wrap,
-        (Property::AlignItems, StyleValue::CenterItems) => style.align_items = AlignItems::CENTER,
-        (Property::AlignSelf, StyleValue::AlignSelf(value)) => {
-            style.align_self = Some(match value {
-                AlignSelf::Start => TaffyAlignSelf::START,
-                AlignSelf::Center => TaffyAlignSelf::CENTER,
-                AlignSelf::End => TaffyAlignSelf::END,
-                AlignSelf::Stretch => TaffyAlignSelf::STRETCH,
-            });
-        }
-        (Property::JustifyContent, StyleValue::SpaceBetween) => {
-            style.justify_content = JustifyContent::SPACE_BETWEEN;
-        }
-        (Property::JustifyContent, StyleValue::Center) => {
-            style.justify_content = JustifyContent::CENTER;
-        }
-        (Property::Width, StyleValue::FullWidth) => {
-            style.size.width = percent(1.0);
-            extents.width = None;
-        }
-        (Property::Height, StyleValue::FullHeight) => {
-            style.size.height = percent(1.0);
-            extents.height = None;
-        }
-        (Property::Width, StyleValue::Points(points)) => {
-            style.size.width = length(points as f32);
-            extents.width = None;
-        }
-        (Property::Height, StyleValue::Points(points)) => {
-            style.size.height = length(points as f32);
-            extents.height = None;
-        }
-        (Property::Width, StyleValue::Length(extent)) => extents.width = Some(extent),
-        (Property::Height, StyleValue::Length(extent)) => extents.height = Some(extent),
-        (Property::MaxHeight, StyleValue::Length(extent)) => extents.max_height = Some(extent),
-        (Property::MinWidth, StyleValue::Points(points)) => {
-            style.min_size.width = length(points as f32);
-        }
-        (Property::MinHeight, StyleValue::Points(points)) => {
-            style.min_size.height = length(points as f32);
-        }
-        (Property::MinWidth, StyleValue::Length(extent)) => extents.min_width = Some(extent),
-        (Property::MinHeight, StyleValue::Length(extent)) => extents.min_height = Some(extent),
-        (Property::MaxWidth, StyleValue::Points(points)) => {
-            style.max_size.width = length(points as f32);
-        }
-        (Property::MaxHeight, StyleValue::Points(points)) => {
-            style.max_size.height = length(points as f32);
-            extents.max_height = None;
-        }
-        (Property::MaxWidth, StyleValue::Length(extent)) => extents.max_width = Some(extent),
-        (Property::Position, StyleValue::Position(position)) => {
-            style.position = match position {
-                Position::Static => TaffyPosition::Static,
-                Position::Relative => TaffyPosition::Relative,
-                Position::Absolute => TaffyPosition::Absolute,
-            };
-        }
-        (Property::InsetTop, StyleValue::Points(points)) => {
-            style.inset.top = length(points as f32);
-        }
-        (Property::InsetRight, StyleValue::Points(points)) => {
-            style.inset.right = length(points as f32);
-        }
-        (Property::InsetBottom, StyleValue::Points(points)) => {
-            style.inset.bottom = length(points as f32);
-        }
-        (Property::InsetLeft, StyleValue::Points(points)) => {
-            style.inset.left = length(points as f32);
-        }
-        (Property::ZIndex, StyleValue::ZIndex(layer)) => {
-            resolved.z_index = Some(i32::from(layer));
-        }
-        (Property::OverflowX, StyleValue::Overflow(overflow)) => {
-            resolved.overflow_x = overflow;
-        }
-        (Property::OverflowY, StyleValue::Overflow(overflow)) => {
-            resolved.overflow_y = overflow;
-        }
-        (Property::ScrollbarWidth, StyleValue::Points(points)) => {
-            resolved.scrollbar_width = Some(points as f32);
-        }
-        (Property::AspectRatio, StyleValue::AspectRatio(ratio)) => {
-            style.aspect_ratio = Some(ratio.ratio());
-        }
-        (Property::FlexGrow, StyleValue::Grow) => {
-            style.flex_grow = 1.0;
-            style.flex_shrink = 1.0;
-            style.flex_basis = length(0.0);
-        }
-        (Property::FlexShrink, StyleValue::Shrink) => style.flex_shrink = 0.0,
-        (Property::Background, StyleValue::Color(color)) => resolved.background = Some(color),
-        (Property::TextColor, StyleValue::Color(color)) => resolved.text_color = Some(color),
-        (Property::BorderColor, StyleValue::Color(color)) => resolved.border_color = Some(color),
-        (Property::BorderWidth, StyleValue::Points(points)) => {
-            resolved.border_widths = [Some(points as f32); 4];
-        }
-        (Property::BorderTop, StyleValue::Points(points)) => {
-            resolved.border_widths[0] = Some(points as f32);
-        }
-        (Property::BorderRight, StyleValue::Points(points)) => {
-            resolved.border_widths[1] = Some(points as f32);
-        }
-        (Property::BorderBottom, StyleValue::Points(points)) => {
-            resolved.border_widths[2] = Some(points as f32);
-        }
-        (Property::BorderLeft, StyleValue::Points(points)) => {
-            resolved.border_widths[3] = Some(points as f32);
-        }
-        (Property::BorderStyle, StyleValue::BorderStyle(style_value)) => {
-            resolved.border_style = style_value;
-        }
-        (Property::OutlineWidth, StyleValue::Points(points)) => {
-            resolved.outline_width = points as f32;
-        }
-        (Property::OutlineColor, StyleValue::Color(color)) => {
-            resolved.outline_color = Some(color);
-        }
-        (Property::OutlineOffset, StyleValue::Points(points)) => {
-            resolved.outline_offset = points as f32;
-        }
-        (Property::OutlineRadius, StyleValue::Points(points)) => {
-            resolved.outline_radius = Some(points as f32);
-            resolved.outline_radius_full = false;
-        }
-        (Property::OutlineRadius, StyleValue::Radius(RadiusValue::Points(points))) => {
-            resolved.outline_radius = Some(points as f32);
-            resolved.outline_radius_full = false;
-        }
-        (Property::OutlineRadius, StyleValue::Radius(RadiusValue::Full)) => {
-            resolved.outline_radius = None;
-            resolved.outline_radius_full = true;
-        }
-        (Property::Radius, StyleValue::Points(points)) => {
-            resolved.radius = points as f32;
-            resolved.radius_full = false;
-        }
-        (Property::Radius, StyleValue::Radius(RadiusValue::Points(points))) => {
-            resolved.radius = points as f32;
-            resolved.radius_full = false;
-        }
-        (Property::Radius, StyleValue::Radius(RadiusValue::Full)) => {
-            resolved.radius = 0.0;
-            resolved.radius_full = true;
-        }
-        (Property::Opacity, StyleValue::Opacity(percent)) => {
-            resolved.opacity = f32::from(percent) / 100.0;
-        }
-        (Property::FontSize, StyleValue::Points(points)) => {
-            resolved.text.size = points as f32;
-        }
-        (Property::FontWeight, StyleValue::Weight(weight)) => {
-            resolved.text.weight = weight;
-        }
-        (Property::LineHeight, StyleValue::LineHeight(line)) => {
-            resolved.text.line_height = line_multiplier(line);
-        }
-        (Property::TextAlign, StyleValue::TextAlign(align)) => {
-            resolved.text.align = match align {
-                TextAlign::Start => TextAlignVal::Start,
-                TextAlign::End => TextAlignVal::End,
-                TextAlign::Left => TextAlignVal::Left,
-                TextAlign::Right => TextAlignVal::Right,
-                TextAlign::Center => TextAlignVal::Center,
-            };
-        }
-        (Property::TextDecoration, StyleValue::TextDecoration(decoration)) => {
-            resolved.text.decoration = decoration;
-        }
-        (Property::TextOverflow, StyleValue::TextOverflow(overflow)) => {
-            resolved.text.text_overflow = match overflow {
-                TextOverflow::Clip => TextOverflowVal::Clip,
-                TextOverflow::Ellipsis => TextOverflowVal::Ellipsis,
-            };
-        }
-        (Property::LineClamp, StyleValue::LineClamp(lines)) => {
-            // 0 只可能来自手工构造的声明；按一行处理，避免退化成“无限制”。
-            resolved.text.line_clamp = Some(lines.max(1));
-        }
-        (Property::LetterSpacing, StyleValue::LetterSpacing(spacing)) => {
-            resolved.text.letter_spacing = spacing;
-        }
-        (Property::WordBreak, StyleValue::WordBreak(word_break)) => {
-            resolved.text.word_break = word_break;
-        }
-        (Property::TextWrap, StyleValue::TextWrap(text_wrap)) => {
-            resolved.text.text_wrap = text_wrap;
-        }
-        (Property::OverflowWrap, StyleValue::OverflowWrap(overflow_wrap)) => {
-            resolved.text.overflow_wrap = overflow_wrap;
-        }
-        (Property::MirrorInRtl, StyleValue::MirrorInRtl) => {
-            resolved.mirrored = true;
-        }
-        (Property::IconStroke, StyleValue::Points(points)) => {
-            resolved.icon_stroke = points as f32;
-        }
-        (Property::ObjectFit, StyleValue::ObjectFit(fit)) => {
-            resolved.object_fit = fit;
-        }
-        (Property::ObjectPositionX, StyleValue::ImageAlignX(align)) => {
-            resolved.image_align_x = align;
-        }
-        (Property::ObjectPositionY, StyleValue::ImageAlignY(align)) => {
-            resolved.image_align_y = align;
-        }
-        (Property::Shadow, StyleValue::Shadow(value)) => {
-            let color =
-                theme
-                    .color(value.color())
-                    .map_err(|missing| SceneError::MissingStyleToken {
-                        node,
-                        token: missing.token(),
-                    })?;
-            resolved.shadow = Some(Shadow::new(
-                value.offset_x() as f32,
-                value.offset_y() as f32,
-                value.blur() as f32,
-                value.spread() as f32,
-                color,
-            ));
-        }
-        (Property::Shadow, StyleValue::Token(_)) => {
-            // token 已在 `resolve_token` 中换成具体阴影；到这里说明类别不匹配。
-            return Err(SceneError::UnsupportedStyle {
-                node,
-                property,
-                value,
-            });
-        }
-        (Property::Transform, StyleValue::Transform(transform)) => {
-            resolved.transform = transform;
-            // 旧封闭词表的 `Property::Transform` 均为非 `none` 变换（含恒等 `scale-100`），按
-            // CSS Transforms 1 始终建立层叠上下文与 `position: fixed` 包含块。
-            resolved.has_declared_transform = true;
-        }
-        (Property::Transition, StyleValue::Transition(transition)) => {
-            let duration = theme
-                .motion_duration(transition.duration())
-                .map_err(|missing| SceneError::MissingStyleToken {
-                    node,
-                    token: missing.token(),
-                })?;
-            let easing = theme
-                .motion_easing(transition.easing())
-                .map_err(|missing| SceneError::MissingStyleToken {
-                    node,
-                    token: missing.token(),
-                })?;
-            resolved.transition = (duration > 0).then(|| PaintTransition::new(duration, easing));
-        }
-        (Property::Animation, StyleValue::Animation(animation)) => {
-            resolved.animation = animation;
-        }
-        (Property::Container, StyleValue::Container(container)) => {
-            resolved.container = Some(container);
-        }
-        // 光标不是绘制值：命中目标、角色默认与禁用/抓取瞬态由场景发射阶段
-        // 解析，绘制记录与 damage 不因光标变化而失效。
-        (Property::Cursor, StyleValue::Cursor(cursor)) => return Ok(Some(cursor)),
-        _ => {
-            return Err(SceneError::UnsupportedStyle {
-                node,
-                property,
-                value,
-            });
-        }
-    }
-    Ok(None)
 }

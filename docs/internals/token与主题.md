@@ -1,6 +1,6 @@
 # 设计 token 与主题
 
-`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、字距、边框宽度、滚动条宽度、不透明度、绘制变换与颜色声明发射为 token 引用，尺寸条件把断点档位发射为断点 token；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。决策见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)、[ADR-0067](../adr/0067-bounded-relation-conditions-and-skin-as-data.md) 与 [ADR-0070](../adr/0070-shadcn-theme-roles-and-oklch.md)。
+`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。Tailwind 4.3.5 工具类与 `css!` / `recipe!` 样式表通过 `var(--*)` 引用主题变量，尺寸条件在下沉期直接展开为字面 `@media` / `@container` 规则；场景构建时通过 `Theme::to_cascade_theme_vars` 把 `SceneEnv` 携带的 `Theme` 注入唯一 CSS 级联引擎，同时由 `RenderPalette::from_theme` 派生 intrinsic 视觉与宿主焦点环/选区使用的绘制调色板。决策见 [ADR-0073](../adr/0073-style-engine-is-a-css-cascade.md)（取代 [ADR-0045](../adr/0045-design-tokens-and-theming.md)、[ADR-0067](../adr/0067-bounded-relation-conditions-and-skin-as-data.md) 与 [ADR-0070](../adr/0070-shadcn-theme-roles-and-oklch.md)）。
 
 ## Token 登记
 
@@ -40,7 +40,7 @@
 - 动效：`motion.duration.instant`、`fast`、`normal`、`slow` 对应 0、100、200、300 毫秒；`motion.easing.standard`、`decelerate`、`accelerate` 是三条内建曲线。
 - z 层级：`z.base`、`z.raised`、`z.sticky`、`z.overlay`、`z.modal`、`z.toast`、`z.tooltip` 对应 0、10、20、30、40、50、60。
 - 滚动条宽度：`scrollbar.width.none`、`scrollbar.width.thin`、`scrollbar.width.default` 对应 0、4、8 逻辑点；`none` 只隐藏覆盖层，滚动仍可用。`scrollbar-none`、`scrollbar-thin`、`scrollbar-auto` 分别引用这三项。
-- 尺寸断点：`breakpoint.sm`、`breakpoint.md`、`breakpoint.lg`、`breakpoint.xl`、`breakpoint.3xl`、`breakpoint.4xl` 对应 640、768、1024、1280、1600、2000 逻辑点。纯旧封闭词表 `ClassList` 路径的 `sm:`…`4xl:`、`h-sm:`…`h-4xl:`、`@sm:`…`@4xl:` 与 `@h-sm:`…`@h-4xl:` 按这些阈值做最小尺寸比较并随主题覆盖；新 CSS 级联路径（Tailwind 4.3.5）使用钉住的 Tailwind `--breakpoint-*`（`sm`…`2xl`）与 `--container-*`（`@3xs`…`@7xl`）刻度，S01 不从 `Theme` 运行期重下沉断点。
+- 尺寸断点：`breakpoint.sm`、`breakpoint.md`、`breakpoint.lg`、`breakpoint.xl`、`breakpoint.3xl`、`breakpoint.4xl` 对应 640、768、1024、1280、1600、2000 逻辑点；CSS 级联与 Tailwind 4.3.5 使用钉住的 `--breakpoint-*`（`sm`…`2xl`）与 `--container-*`（`@3xs`…`@7xl`）刻度并在下沉期展开为字面长度查询（自定义阈值可用任意变体或 `css!`）。
 - 不透明度：`opacity.25`、`opacity.50`、`opacity.75`、`opacity.100` 对应 25、50、75、100 百分比；`opacity-25/50/75/100` 分别引用这四项。
 - 绘制变换：`transform.translate-x.1/2`、`transform.translate-y.1/2`、`transform.scale.95/100/105`、`transform.rotate.90/180/270` 以定点分量存储对应的平移、缩放与旋转；class 的 `translate-*`、`scale-*`、`rotate-*` 分别引用这些 token。
 
@@ -197,9 +197,9 @@ let accent = theme.color(ColorToken::Primary)?;
 
 调色板在场景构建时从 `SceneEnv` 的主题派生一次，存入 `Scene`：`Scene::palette()` 是绘制记录缓存、GPU 编码与清屏色共用的唯一来源。`PaintCache::prepare` 与 `GpuRenderer` 不再接受独立调色板参数；主题变化经场景进入绘制，调色板变化仍会触发整客户区回退。`RenderPalette` 没有内建构造器或 `Default`：`from_theme` 是唯一入口，调色板始终从主题派生，不落回内建调色板。
 
-## class 词表到 token
+## class 工具到主题变量
 
-class 词表是封闭的 token 名表，不是数值表：每条声明携带 `StyleValue::Token(TokenId)`，由场景按属性类别解析。
+全部 `class`、`recipe!`、`css!` 与 `style` 声明统一经 Tailwind 4.3.5 + CSS 级联引擎下沉；主题通过 `Theme::to_cascade_theme_vars` 注入 `--color-*`、圆角、字号、字重、行高、字距、间距、阴影与动效 CSS 变量，由场景按 `SceneEnv` 的主题求值。
 
 | class 族 | token | 解析结果 |
 | --- | --- | --- |
@@ -213,7 +213,6 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `outline`、`outline-0`、`outline-2`、`ring`、`ring-0`、`ring-2` | `border-width.*` | 外轮廓/焦点环宽度；`ring` 同时设置环色 |
 | `outline-default`、`outline-accent`、`outline-ring`、`outline-ring-border`、`ring-border` | `color.border`、`color.primary`、`color.ring`、`color.ring-border` | 外轮廓颜色；未声明时绘制回落到调色板 `ring` |
 | `outline-offset-*`、`ring-offset-*` | `space.*` | 外轮廓与边框盒之间的间隙 |
-| `outline-radius-none/sm/md/lg/xl/2xl/3xl/4xl/full` | `radius.*` | 外轮廓圆角；未声明时跟随元素圆角外扩 |
 | `rounded-none/sm/md/lg/xl/2xl/3xl/4xl/full` | `radius.*` | 圆角；`full` 取较短边的一半 |
 | `text-xs/sm/base/lg/xl/2xl` | `font.size.*` | 字号 |
 | `font-normal/medium/semibold/bold` | `font.weight.*` | 字重 |
@@ -229,9 +228,9 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `transition-none`、`transition-fast`、`transition`、`transition-slow` | `motion.duration.instant/fast/normal/slow` + `motion.easing.standard` | paint 过渡时长与曲线；零时长表示直接使用最终值 |
 | `stroke`、`stroke-0`、`stroke-2` | `border-width.*` | 图标描边宽度；单位是图标 24 单位设计坐标，随字形缩放 |
 
-`static`、`relative`、`absolute`、`flex-*`、`shrink-0`、`grid`、`grid-cols-<1..12>`、`grid-rows-<1..12>`、`grid-cols-auto|min|max|none`、`col-span-*`、`row-span-*`、`grid-flow-*`、`items-center`、`justify-between`、`justify-center`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-start/center/end/left/right`、`mirror-rtl`、`border-solid`、`border-none` 使用字面枚举值、百分比或固定比例，不是 token。循环动画 `animate-none`、`animate-spin`、`animate-pulse` 也是封闭字面档位，周期固定在 `LoopAnimation`，不读取主题 token。`truncate`、`line-clamp-*`、`text-ellipsis`、`text-clip`、`underline`、`line-through`、`no-underline`、`whitespace-*`、`break-*` 同样使用字面枚举值或整数；它们的整形与几何规则见[文本排版参考](../reference/文本排版参考.md)。
+`static`、`relative`、`absolute`、`flex-*`、`shrink-0`、`grid`、`grid-cols-*`、`grid-rows-*`、`col-span-*`、`row-span-*`、`grid-flow-*`、`items-center`、`justify-between`、`justify-center`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-start/center/end/left/right`、`rtl:-scale-x-100`、`border-solid`、`border-none` 与 `animate-none`/`animate-spin`/`animate-ping`/`animate-pulse`/`animate-bounce`、`truncate`、`line-clamp-*`、`text-ellipsis`、`text-clip`、`underline`、`line-through`、`no-underline`、`whitespace-*`、`break-*` 均由 Tailwind 4.3.5 与 CSS 级联引擎直接解析；排版整形与几何规则见[文本排版参考](../reference/文本排版参考.md)。
 
-外轮廓绘制在边框盒之外：环带内沿距边框盒 `outline-offset`，带宽 `outline-width`，圆角默认取元素圆角加间隙与半个带宽，也可由 `outline-radius-*` 覆盖。它不参与布局、命中测试或辅助功能边界，只受目标表面边界裁剪；`outline`/`ring` 系列是绘制属性，可以出现在 `focus-visible:` 等状态变体里。`ring`、`ring-2` 一次给出宽度与 `color.ring`，是 `focus-visible:ring` 的焦点环写法；`ring-0` 只清宽度。高对比度下 `color.ring` 与 `color.ring-border` 都映射到宿主高亮色，`dark` 主题使用深色取值。边框宽度可以逐边设置，边框颜色仍是一条声明、四条边共用；渲染器只绘制实线。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。状态变体不能设置 `z-*`：它虽是绘制输入，但与布局属性一样只允许基础声明。`text-start`/`text-end`、`mirror-rtl` 的环境方向规则见[方向与 RTL](../reference/方向与RTL.md)。
+外轮廓绘制在边框盒之外：环带内沿距边框盒 `outline-offset`，带宽 `outline-width`，圆角跟随元素圆角加间隙与半个带宽外扩。它不参与布局、命中测试或辅助功能边界，只受目标表面边界裁剪；`outline`/`ring` 系列可以出现在 `focus-visible:` 等状态变体里。`ring`、`ring-2` 一次给出宽度与 `color.ring`，是 `focus-visible:ring` 的焦点环写法；`ring-0` 只清宽度。高对比度下 `color.ring` 与 `color.ring-border` 都映射到宿主高亮色，`dark` 主题使用深色取值。边框宽度、样式与颜色均可逐边声明。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。`text-start`/`text-end`、`rtl:-scale-x-100` 的环境方向规则见[方向与 RTL](../reference/方向与RTL.md)。
 
 解析规则：
 
@@ -249,19 +248,19 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 
 ## 组件消费与覆盖
 
-组件层不保存颜色常量，也不接受用户传入的 class 字符串。每个组件的静态样式表在首次使用时由 `parse_class_literal` 解析成 token 引用；少量需要按变体选择 token 的视觉（例如 toast 的 info/success/warning/destructive 强调条）通过 inline `style_background(Color::Token(...))` 引用同一套颜色 token。两者都只在场景构建时按环境主题解析，高对比度与自定义主题因此自动生效。
+组件层不保存颜色常量，全部样式经 Tailwind 4.3.5 + CSS 级联引擎通过 `Theme::to_cascade_theme_vars` 注入实时 `--color-*` 变量求值；需要按动态变体选择颜色的少量 inline 声明通过 `style:background` 传入 `Color::Token(...)` 走同一主题解析路径。高对比度与自定义主题因此自动生效。
 
 | 组件族 | 主要 token 类别 | 说明 |
 | --- | --- | --- |
-| 动作组件（`Button`/`IconButton`/`ToggleButton`/`Link`） | 颜色、间距、圆角、字号、字重、焦点环 | 变体只选择封闭 token 组合；`Link` 的默认/已访问/禁用色分别读取 foreground/primary/muted/disabled 角色 |
-| 选择控件与列表（`Checkbox`/`Switch`/`RadioGroup`/`Listbox`/`Select`） | 颜色、间距、圆角、焦点环、z 层级 | 选中/部分选中只切换 token 组合，不写死指示器颜色 |
+| 动作组件（`Button`/`IconButton`/`ToggleButton`/`Link`） | 颜色、间距、圆角、字号、字重、焦点环 | 变体经 Tailwind 工具类与语义色变量组合；`Link` 的默认/已访问/禁用色分别读取 foreground/primary/muted/disabled 角色 |
+| 选择控件与列表（`Checkbox`/`Switch`/`RadioGroup`/`Listbox`/`Select`） | 颜色、间距、圆角、焦点环、z 层级 | 选中/部分选中只切换语义色变量，不写死指示器颜色 |
 | 文本字段族 | 颜色、间距、圆角、字号、边框宽度 | 标签、描述与错误文本读取 foreground/muted/destructive；无效边框使用 destructive token |
-| 导航与折叠（`Tabs`/`Accordion`/`Collapsible`/`SegmentedControl`/`Toolbar`/`Pagination`） | 颜色、间距、字号、动效 | 选中态与焦点环来自颜色 token；展开/切换声明 `transition-fast` |
-| 浮层与面板（`Popover`/`Popconfirm`/`ToastHost`/`Dialog`/`Sheet`/`Drawer`/`Menu`） | 颜色、间距、圆角、阴影、z 层级、动效 | 表面、边框与阴影全部来自 token；模态遮罩使用 `color.overlay`；进入/退出沿用 `motion.*` token |
-| 反馈与展示（`Progress`/`Spinner`/`Separator`/`Badge`/`Avatar`/`Skeleton`） | 颜色、间距、圆角、字号、尺寸 | 色调只选择 accent/destructive/中性或状态 token；循环动画只声明 `animate-*` |
+| 导航与折叠（`Tabs`/`Accordion`/`Collapsible`/`SegmentedControl`/`Toolbar`/`Pagination`） | 颜色、间距、字号、动效 | 选中态与焦点环来自颜色 token；展开/切换声明 CSS 过渡 |
+| 浮层与面板（`Popover`/`Popconfirm`/`ToastHost`/`Dialog`/`Sheet`/`Drawer`/`Menu`） | 颜色、间距、圆角、阴影、z 层级、动效 | 表面、边框与阴影全部来自主题变量；模态遮罩使用 `color.overlay`；进入/退出走同一 `MotionEngine` |
+| 反馈与展示（`Progress`/`Spinner`/`Separator`/`Badge`/`Avatar`/`Skeleton`） | 颜色、间距、圆角、字号、尺寸 | 色调只选择 accent/destructive/中性或状态 token；循环动画声明 Tailwind `animate-*` |
 | 表格、树与滑块 | 颜色、间距、圆角、字号、z 层级、动效 | 行状态（选中/禁用/斑马纹）来自 token；滑块轨道与 thumb 只使用控件/强调色 token |
 
-gallery 的 themes 页渲染 24 个既有颜色角色，数据表页、高对比度页与 RTL 页各自覆盖组件在不同主题与方向下的替换值；离屏黄金矩阵对每个页面渲染 light/dark/高对比度 × 100%/150% 组合。高对比度把每个颜色角色映射到宿主采样的系统颜色，组件不需要单独分支。
+Windows 高对比度同时映射为 `prefers-contrast: more` 与 `forced-colors: active`（携带实时 `GetSysColor` 系统调色板），组件不需要单独分支。
 
 ## 迁移边界
 
@@ -269,22 +268,19 @@ gallery 的 themes 页渲染 24 个既有颜色角色，数据表页、高对比
 - inline 颜色用 `Color::Token(ColorToken)` 引用主题 token，场景构建时解析成 `Color::Literal`；`ColorRole` 及其调色板分派已移除，原先的 `TextDefault`、`TextMuted`、`Accent` 等分别迁移到 `color.foreground`、`color.muted-foreground`、`color.primary` 等 token。
 - 显式 `Color::Literal` 不经过主题或调色板，也不会被高对比度重映射。
 - `dark:` 条件仍由应用 `Appearance` 驱动，`ThemeMode` 不参与条件解析。
-- intrinsic 内建视觉的尺寸常量（控件默认边框宽度、复选框内缩与滚动条几何）属于渲染器常量，不在 class/token 词表内；纯旧封闭词表 `ClassList` 的 `border-*`、`rounded-*`、间距、阴影与排版声明全部经过主题。
-- **S01 新 CSS 级联 / Tailwind 4.3.5 路径的主题桥接边界**：新引擎允许 Tailwind 4.3.5 任意值（如 `bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]`）与标准 Tailwind 调色板/间距/圆角/字号/阴影/断点默认刻度；全部 52 个 ZenUI 语义颜色令牌（`ZENUI_COLOR_TOKENS`，`--color-*`）始终只从运行期 `Theme`（或作者 CSS 覆写/`var(..., fallback)`）解析、不烘焙进编译样式表默认值，不完整自定义主题引用缺失语义色返回 `MissingStyleToken`（类型化 inline `Color::Token` 在缺失语义色时同样省略浅色回退并报错，仅完整主题或无主题直调保留 `light-dark(...)` 回退）。自定义或显式覆写的圆角、字号、字重、行高、字距、步进间距 `space.1`、标准过渡时长与缓动以及阴影（`--shadow-sm/md/lg` 供原始 `css!`/`style="..."` 的 `var(--shadow-*)` 消费）同样投影进级联 `ThemeVars`；`BreakpointToken`、`BorderWidthToken` 与 Tailwind 4.3.5 编译期多层 `shadow-*` 工具类沿用下沉期默认定义（完整 `theme!` 声明式主题桥留待后续阶段，见 [ADR-0076](../adr/0076-authoring-surfaces-and-css-text.md)）。
+- **CSS 级联 / Tailwind 4.3.5 主题桥接边界**：全部静态与动态 `class`、`recipe!`、`style:*`、原始 `style="..."` 与 `css!` 统一经唯一 CSS 级联引擎求值（旧 `ClassList`/`parse_class_literal` 已随 S10 退役）。全部 52 个 ZenUI 语义颜色令牌（`ZENUI_COLOR_TOKENS`，`--color-*`）始终只从运行期 `Theme`（或作者 CSS 覆写/`var(..., fallback)`）解析、不烘焙进编译样式表默认值，不完整自定义主题引用缺失语义色返回 `MissingStyleToken`（类型化 inline `Color::Token` 在缺失语义色时同样省略浅色回退并报错，仅完整主题或无主题直调保留 `light-dark(...)` 回退）。自定义或显式覆写的圆角、字号、字重、行高、字距、步进间距 `space.1`、标准过渡时长与缓动以及阴影（`--shadow-sm/md/lg`）同样投影进级联 `ThemeVars`。
 
 旧的 `ColorRole` 与颜色 token 的对应关系：`Surface` → `color.surface`；`Control`、`ControlHover`、`ControlPressed` → `color.muted`、`color.muted-hover`、`color.muted-pressed`；`Accent`、`AccentHover`、`AccentPressed` → `color.primary`、`color.primary-hover`、`color.primary-pressed`；`Danger`、`DangerHover` → `color.destructive`、`color.destructive-hover`；`TextDefault`、`TextMuted`、`TextInverse`、`TextDisabled` → `color.foreground`、`color.muted-foreground`、`color.primary-foreground`、`color.disabled-foreground`；`BorderDefault`、`BorderAccent` → `color.border`、`color.primary`。
 
-旧封闭词表 API（`parse_class_literal` / `ClassList`）仍是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]`、`text-[13px]` 这类字面值在该 API 下是未知 token；在 `view!` 中它们自动路由到新 Tailwind 4.3.5 级联路径。
-
 ## 验证
 
-单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增，字距刻度关于 `normal` 对称；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在旧 `parse_class_literal` 下报错；`z-*` 映射到 `z.*` token、旧封闭词表路径拒绝状态变体、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不属于旧 `parse_class_literal` 词表（在 `view!` 中走新 Tailwind 4.3.5 级联路径）；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误；新级联路径消费不完整自定义主题缺失语义色（`bg-success`、`bg-success/50`、`var(--color-success)`、类型化 inline `Color::Token` 与继承的 `var(--shadow-*)`）同样返回 `MissingStyleToken`。
+单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增，字距刻度关于 `normal` 对称；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；内建 light/dark 主题派生的调色板与自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误；CSS 级联路径消费不完整自定义主题缺失语义色（`bg-success`、`bg-success/50`、`var(--color-success)`、类型化 inline `Color::Token` 与继承的 `var(--shadow-*)`）返回 `MissingStyleToken`。
 
 主题测试另外固定：oklch 转换的读数（白、黑、无彩色、四个调色板读数、alpha 取整与超色域收敛）；shadcn 的 40 个颜色源值在浅色与深色主题下逐个转换成登记值；专有角色按派生规则复算；没有 shadcn 变量的角色保持原值；15 组正文角色与表面在浅色、深色与高对比度样本下达到 AA，三组低于 AA 的读数保持不变。
 
-场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，`opacity-*` 与绘制变换按主题 token 进入 `ResolvedStyle` 且不改变元素自身流内布局（经属性树同步作用于绘制组、命中与几何查询，非 `none` 变换建立 `position: fixed` 包含块）；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；新角色经 inline `Color::TokenAlpha` 先按主题解析再缩放 alpha；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。尺寸断点同样由主题提供：场景测试用覆盖后的 `breakpoint.*` 验证视口与 container 条件同时使用新阈值；缺失断点 token 是 `MissingStyleToken`。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
+场景与像素测试固定了主题的消费行为：同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距/圆角等变量会改变布局；调色板完整但不含引用语义色 token 的主题返回 `MissingStyleToken`；inline `Color::Token` 与 `Color::TokenAlpha` 走同一主题解析并在缺失时返回 `MissingStyleToken`；空主题缺少调色板颜色 token 返回 `MissingThemeToken`；高对比度主题同时映射 `prefers-contrast: more` 与 `forced-colors: active` 且不修改环境主题。外轮廓与焦点环走同一条级联路径，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
 
-gallery 的 themes 页渲染 24 个既有颜色角色并列出名称；13 个页面的离屏矩阵在 light/dark/高对比度 × 100%/150% 下解析同一套 token。组件样式表的颜色、间距、圆角、阴影与动效声明都来自 token 或 intrinsic 调色板，组件代码不包含 RGBA 字面值；`cargo test -p zenui-ui --locked` 与各组件入口测试固定变体到 token 的映射。
+组件样式表的颜色、间距、圆角、阴影与动效声明都来自主题变量，组件代码不包含硬编码 RGBA 字面值；`cargo test -p zenui-ui --locked` 与各组件入口测试固定变体到主题变量的映射，可见交互 gallery 可通过 `--dark` 与实机窗口验证浅色/深色主题切换。
 
 ```sh,ignore
 cargo test -p zenui-style --locked

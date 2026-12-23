@@ -267,7 +267,7 @@ pub fn FilterButton(
 
     view! {
         <button
-            class="px-3 py-1 rounded-sm bg-control hover:bg-control-hover active:bg-control-pressed aria-pressed:bg-accent aria-pressed:text-inverse"
+            class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed aria-pressed:bg-primary aria-pressed:text-primary-foreground"
             aria:pressed={selected}
             on:click={move || current.set(value)}
         >{label}</button>
@@ -295,6 +295,7 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
     view! {
         <view role="listitem" class="flex flex-row items-center gap-2">
             <checkbox
+                class="border border-input rounded-xs"
                 checked={completed}
                 aria:label={once(complete_label)}
                 on:change={move |event: &mut ChangeEvent| {
@@ -306,7 +307,7 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
             />
             <text style:color={tint}>{once(title.clone())}</text>
             <text-input
-                class="focus-visible:border-accent"
+                class="px-2 py-1 border border-input rounded-sm focus-visible:border-primary"
                 value={editing}
                 aria:label={once(edit_label)}
                 on:input={move |event: &mut InputEvent| {
@@ -316,7 +317,7 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
                 }}
             />
             <button
-                class="px-2 py-1 bg-danger text-inverse rounded-sm"
+                class="px-2 py-1 bg-destructive text-primary-foreground rounded-sm"
                 aria:label={once(delete_label)}
                 on:click={move || {
                     let _ = Transaction::new().write(todos.remove(todo)).finish();
@@ -565,7 +566,7 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
 
     view! {
         <view role="main" class="flex flex-col p-4 gap-2">
-            <text class="text-sm dark:text-muted">{remaining_txt}</text>
+            <text class="text-sm dark:text-muted-foreground">{remaining_txt}</text>
             <form
                 aria:label="Add task"
                 class="flex flex-row items-center gap-2"
@@ -575,13 +576,13 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                 }}
             >
                 <text-input
-                    class="focus-visible:border-accent"
+                    class="px-2 py-1 border border-input rounded-sm focus-visible:border-primary"
                     value={draft}
                     aria:label="What needs to be done?"
                     on:input={move |event: &mut InputEvent| draft.set(event.value().to_owned())}
                 />
                 <button
-                    class="px-4 py-2 bg-accent text-inverse rounded-md font-semibold"
+                    class="px-4 py-2 bg-primary text-primary-foreground rounded-md font-semibold"
                     type="submit"
                 >"Add"</button>
             </form>
@@ -603,13 +604,14 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                 />
             </view>
             <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
-                <button on:click={move || reverse()}>"Reverse"</button>
-                <button on:click={move || {
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || reverse()}>"Reverse"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || {
                     let _ = Transaction::new().write(todos.clear_completed()).finish();
                 }}>"Clear done"</button>
-                <button on:click={move || load_sample()}>"Load sample"</button>
-                <button on:click={move || import_file()}>"Import file"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || load_sample()}>"Load sample"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || import_file()}>"Import file"</button>
                 <button
+                    class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed"
                     aria:label="Toggle theme"
                     on:click={move || {
                         let next = if dark.get() { Appearance::Light } else { Appearance::Dark };
@@ -617,13 +619,14 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                     }}
                 >"Theme"</button>
                 <button
+                    class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed"
                     aria:label="Open details"
                     on:click={move || report(window.request_show(DETAILS_WINDOW), task_error)}
                 >"Details"</button>
             </view>
             <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
-                <button on:click={move || save_tasks()}>"Save tasks"</button>
-                <button on:click={move || choose_folder()}>"Choose folder"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || save_tasks()}>"Save tasks"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || choose_folder()}>"Choose folder"</button>
             </view>
             <Show when={has_error}>
                 <text aria:label="Error">{task_error}</text>
@@ -689,10 +692,10 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
 
     view! {
         <view role="main" class="flex flex-col p-4 gap-3">
-            <text class="text-sm dark:text-muted">{remaining_txt}</text>
+            <text class="text-sm dark:text-muted-foreground">{remaining_txt}</text>
             <text class="font-semibold" aria:label="Details filter">{filter_text}</text>
             <text-input
-                class="focus-visible:border-accent"
+                class="px-2 py-1 border border-input rounded-sm focus-visible:border-primary"
                 value={note}
                 aria:label="Details note"
                 on:input={move |event: &mut InputEvent| note.set(event.value().to_owned())}
@@ -718,12 +721,12 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
             </Show>
             <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
                 <button
-                    class="px-3 py-1 rounded-sm bg-control hover:bg-control-hover"
+                    class="px-3 py-1 rounded-sm bg-muted hover:bg-muted-hover"
                     aria:label="Hide details"
                     on:click={move || report(window.request_hide(), task_error)}
                 >"Hide"</button>
                 <button
-                    class="px-3 py-1 rounded-sm bg-danger text-inverse"
+                    class="px-3 py-1 rounded-sm bg-destructive text-primary-foreground"
                     aria:label="Close details"
                     on:click={move || report(window.request_close(), task_error)}
                 >"Close"</button>
@@ -753,15 +756,15 @@ fn CloseConfirmation(window: WindowCtx, state: TodoState) -> MountResult<MountPl
     view! {
         <view role="main" class="flex flex-col p-4 gap-3">
             <text class="text-lg font-semibold">"Discard the draft?"</text>
-            <text class="text-sm dark:text-muted">"The unsaved task draft will be lost."</text>
+            <text class="text-sm dark:text-muted-foreground">"The unsaved task draft will be lost."</text>
             <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
                 <button
-                    class="px-4 py-2 bg-accent text-inverse rounded-md font-semibold"
+                    class="px-4 py-2 bg-primary text-primary-foreground rounded-md font-semibold"
                     aria:label="Continue editing"
                     on:click={move || report(request.deny(), task_error)}
                 >"Continue editing"</button>
                 <button
-                    class="px-4 py-2 bg-danger text-inverse rounded-md"
+                    class="px-4 py-2 bg-destructive text-primary-foreground rounded-md"
                     aria:label="Discard draft"
                     on:click={move || {
                         let result = request.allow();

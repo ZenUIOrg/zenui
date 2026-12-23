@@ -1,7 +1,5 @@
 //! `Spinner`：进行中的旋转指示器。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -10,11 +8,11 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::Read;
-use zenui_style::StyleDeclaration;
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::Role;
-use zenui_view::{attr, semantic_label, semantic_role, styled_element};
+use zenui_view::{attr, semantic_label, semantic_role};
 
-use super::{parse_table, require_label};
+use super::require_label;
 
 /// 指示器的尺寸档位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -28,16 +26,6 @@ pub enum SpinnerSize {
     Large,
 }
 
-impl SpinnerSize {
-    const fn index(self) -> usize {
-        match self {
-            Self::Small => 0,
-            Self::Medium => 1,
-            Self::Large => 2,
-        }
-    }
-}
-
 /// 指示器的颜色。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SpinnerTone {
@@ -48,16 +36,6 @@ pub enum SpinnerTone {
     Muted,
     /// 强调底色上的反色。
     Inverse,
-}
-
-impl SpinnerTone {
-    const fn index(self) -> usize {
-        match self {
-            Self::Default => 0,
-            Self::Muted => 1,
-            Self::Inverse => 2,
-        }
-    }
 }
 
 /// `Spinner` 的尺寸、色调与装饰模式。
@@ -103,7 +81,7 @@ impl SpinnerOptions {
 /// 进行中的旋转指示器。
 ///
 /// 视觉是内建 `loader` 图标加 `animate-spin`：旋转由 renderer 的注入时钟
-/// 采样，组件不启动计时器；系统减少动态或高对比度下场景直接呈现静止图标。
+/// 采样，组件不启动计时器；系统减少动态（`reduced_motion`）下场景直接呈现静止图标（与高对比度正交）。
 /// 非装饰模式要求非空 `label`，并用 `progressbar` 角色发布名称；装饰模式
 /// 不建立可访问节点。
 #[component(root = ::zenui_runtime)]
@@ -117,7 +95,7 @@ pub fn Spinner(label: impl Into<String>, options: SpinnerOptions) -> MountResult
         attrs.push(semantic_role(Role::ProgressBar));
         attrs.push(semantic_label(Read::Static(label)));
     }
-    let element = styled_element(
+    let element = crate::ui_element(
         "icon",
         attrs,
         spinner_styles(options.size, options.tone),
@@ -127,30 +105,35 @@ pub fn Spinner(label: impl Into<String>, options: SpinnerOptions) -> MountResult
     Ok(MountPlan::new(vec![element]))
 }
 
-fn spinner_styles(size: SpinnerSize, tone: SpinnerTone) -> &'static [StyleDeclaration] {
-    SPINNER_STYLES[tone.index() * 3 + size.index()].as_slice()
+fn spinner_styles(size: SpinnerSize, tone: SpinnerTone) -> [&'static Sheet; 2] {
+    let specific = match (tone, size) {
+        (SpinnerTone::Default, SpinnerSize::Small) => {
+            crate::ui_recipe!("w-4 h-4 text-foreground")
+        }
+        (SpinnerTone::Default, SpinnerSize::Medium) => {
+            crate::ui_recipe!("w-6 h-6 text-foreground")
+        }
+        (SpinnerTone::Default, SpinnerSize::Large) => {
+            crate::ui_recipe!("w-8 h-8 text-foreground")
+        }
+        (SpinnerTone::Muted, SpinnerSize::Small) => {
+            crate::ui_recipe!("w-4 h-4 text-muted-foreground")
+        }
+        (SpinnerTone::Muted, SpinnerSize::Medium) => {
+            crate::ui_recipe!("w-6 h-6 text-muted-foreground")
+        }
+        (SpinnerTone::Muted, SpinnerSize::Large) => {
+            crate::ui_recipe!("w-8 h-8 text-muted-foreground")
+        }
+        (SpinnerTone::Inverse, SpinnerSize::Small) => {
+            crate::ui_recipe!("w-4 h-4 text-primary-foreground")
+        }
+        (SpinnerTone::Inverse, SpinnerSize::Medium) => {
+            crate::ui_recipe!("w-6 h-6 text-primary-foreground")
+        }
+        (SpinnerTone::Inverse, SpinnerSize::Large) => {
+            crate::ui_recipe!("w-8 h-8 text-primary-foreground")
+        }
+    };
+    [specific, crate::ui_recipe!("animate-spin")]
 }
-
-const SPINNER_COMMON: &str = "animate-spin";
-
-/// 行按 [`SpinnerTone`]，列按 [`SpinnerSize`]；`animate-spin` 对所有变体生效。
-const SPINNER_TABLE: [[&str; 3]; 3] = [
-    [
-        "w-4 h-4 text-default",
-        "w-6 h-6 text-default",
-        "w-8 h-8 text-default",
-    ],
-    [
-        "w-4 h-4 text-muted",
-        "w-6 h-6 text-muted",
-        "w-8 h-8 text-muted",
-    ],
-    [
-        "w-4 h-4 text-inverse",
-        "w-6 h-6 text-inverse",
-        "w-8 h-8 text-inverse",
-    ],
-];
-
-static SPINNER_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
-    LazyLock::new(|| parse_table(&SPINNER_TABLE, SPINNER_COMMON));

@@ -6,13 +6,12 @@
 
 use zenui_presentation::PresentationSnapshot;
 use zenui_render::{InteractionPaths, Scene, SceneEnv, ScrollAxis, ScrollOffset, Viewport};
-use zenui_style::{Condition, Overflow, StyleDeclaration, StyleValue};
+use zenui_style::Overflow;
 use zenui_test_support::fuzz::{Rng, corpus_lines};
 
 use crate::support::{
     Fields, boxed, cases_from_env, caught, check, check_case, close, element, finite_rect,
-    height_style, node, points_style, seed_from_env, smaller_i32, snapshot, view,
-    viewport_contains, width_style,
+    height_style, node, seed_from_env, smaller_i32, snapshot, view, viewport_contains, width_style,
 };
 
 const SUITE: &str = "scroll";
@@ -45,9 +44,9 @@ fn overflow_name(overflow: Overflow) -> &'static str {
     }
 }
 
-/// 一条溢出声明；用例直接按类型化取值构造，不经过 class 字面量。
-fn overflow_style(property: zenui_style::Property, overflow: Overflow) -> StyleDeclaration {
-    StyleDeclaration::new(property, StyleValue::Overflow(overflow), Condition::BASE)
+/// 一条溢出声明；用例直接按 CSS 字符串构造。
+fn overflow_style(axis: &str, overflow: Overflow) -> String {
+    format!("overflow-{axis}: {}", overflow_name(overflow))
 }
 
 fn overflow_from_name(name: &str) -> Result<Overflow, String> {
@@ -107,10 +106,8 @@ fn build_snapshot(case: &Case) -> PresentationSnapshot {
     let content = element(
         CONTENT_SLOT,
         "view",
-        "absolute left-0 top-0",
+        "position: absolute; left: 0px; top: 0px",
         vec![
-            points_style(zenui_style::Property::InsetLeft, 0),
-            points_style(zenui_style::Property::InsetTop, 0),
             width_style(case.content.0 as f32),
             height_style(case.content.1 as f32),
         ],
@@ -120,10 +117,10 @@ fn build_snapshot(case: &Case) -> PresentationSnapshot {
     let container = element(
         CONTAINER_SLOT,
         "view",
-        "absolute left-0 top-0",
+        "position: absolute; left: 0px; top: 0px",
         vec![
-            overflow_style(zenui_style::Property::OverflowX, case.overflow_x),
-            overflow_style(zenui_style::Property::OverflowY, case.overflow_y),
+            overflow_style("x", case.overflow_x),
+            overflow_style("y", case.overflow_y),
             width_style(case.container.0 as f32),
             height_style(case.container.1 as f32),
         ],
@@ -132,7 +129,7 @@ fn build_snapshot(case: &Case) -> PresentationSnapshot {
     );
     let root = view(
         ROOT_SLOT,
-        "relative",
+        "position: relative",
         vec![
             width_style(case.viewport.0 as f32),
             height_style(case.viewport.1 as f32),
@@ -481,7 +478,7 @@ fn the_window_root_clamps_its_requested_offset() {
     let seed = seed_from_env(SEED);
     let root = view(
         ROOT_SLOT,
-        "flex-col",
+        "display: flex; flex-direction: column",
         Vec::new(),
         vec![
             boxed(2, "", 200.0, 400.0, Vec::new()),

@@ -6,9 +6,13 @@ use super::super::{AccessibilityTree, AccessibleNode, ScrollGeometry};
 use super::{Event, PropertyChange};
 
 pub(super) fn focused_runtime(tree: &AccessibilityTree) -> Option<i32> {
-    tree.iter()
-        .find(|node| node.focused)
-        .and_then(|node| node.runtime_id)
+    let focused = tree.iter().find(|node| node.focused)?;
+    if let Some(ad_id) = focused.active_descendant
+        && let Some(ad_node) = tree.node(ad_id)
+    {
+        return ad_node.runtime_id;
+    }
+    focused.runtime_id
 }
 
 /// 规划滚动容器的可滚动性与百分比变化；翻转只投递可滚动性，`None` 表示该轴没有可滚动内容。

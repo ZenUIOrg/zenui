@@ -5,8 +5,8 @@
 //! 下一帧；没有活动动画时两者都表示空闲，不安排帧。
 //!
 //! 只有声明了 `transition-*` 的元素产生中间帧；overlay 的进出场沿用 overlay
-//! 根自己的过渡声明。没有声明、时长为零、系统减少动态或高对比度时直接使用
-//! 最终值。中间帧只改变绘制属性（颜色、不透明度、圆角、阴影与绘制变换）：
+//! 根自己的过渡声明。没有声明、时长为零或系统减少动态时直接使用最终值（高对比度仍保持动画，由系统色板驱动配色）。
+//! 中间帧只改变绘制属性（颜色、不透明度、圆角、阴影与绘制变换）：
 //! 元素布局矩形保持稳定几何，命中、caret 与 UIA 跟随当前帧变换，焦点显露与锚点放置使用目标帧变换（ADR-0077 / ADR-0079）。
 //!
 //! overlay 退出时子树已经不在新快照里，场景把上一帧的绘制记录保留到退出
@@ -49,28 +49,40 @@ pub const MOTION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// 真实帧或平台计时器。宿主可用真实经过时间推进它，但时钟本身不读取系统时间。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ticker {
-    now_ms: u64,
+    now: Duration,
 }
 
 impl Ticker {
     /// 从 0 开始的时钟。
     pub const fn new() -> Self {
-        Self { now_ms: 0 }
+        Self {
+            now: Duration::ZERO,
+        }
     }
 
-    /// 当前时间；从时钟创建起累计。
+    /// 当前时间；从时钟创建起累计（保留完整纳秒精度，避免亚毫秒累加漂移）。
     pub const fn now(self) -> Duration {
-        Duration::from_millis(self.now_ms)
+        self.now
     }
 
-    /// 当前时间（毫秒）。
+    /// 当前时间（向下取整毫秒）。
     pub const fn now_millis(self) -> u64 {
-        self.now_ms
+        let ms = self.now.as_millis();
+        if ms > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            ms as u64
+        }
     }
 
-    /// 推进时钟；亚毫秒部分按整毫秒截断，负向时间不存在。
+    /// 当前时间（浮点毫秒，保留亚毫秒精度供连续动效引擎采样）。
+    pub fn now_millis_f64(self) -> f64 {
+        self.now.as_secs_f64() * 1000.0
+    }
+
+    /// 推进时钟（饱和累加完整 `Duration`，不截断亚毫秒部分）。
     pub fn advance(&mut self, delta: Duration) {
-        self.now_ms = self.now_ms.saturating_add(delta.as_millis() as u64);
+        self.now = self.now.saturating_add(delta);
     }
 }
 
@@ -757,9 +769,9 @@ pub(super) fn graft_mini_scene_as_exit(
     }
 }
 
-/// 系统偏好是否允许动画：减少动态或高对比度都直接使用最终值。
+/// 系统偏好是否允许动画：仅由 `prefers-reduced-motion` 控制；高对比度与动效正交。
 fn animations_allowed(env: &SceneEnv) -> bool {
-    !env.reduced_motion() && !env.high_contrast()
+    !env.reduced_motion()
 }
 
 /// 从已组装场景中提取单个打开 overlay 根的属性树切片与共享绘制条目。

@@ -112,7 +112,7 @@ pub(super) struct UtilityRegistry {
 }
 
 impl UtilityRegistry {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut reg = Self {
             functional: HashMap::with_capacity(350),
         };
@@ -351,6 +351,7 @@ pub(crate) fn compile_utility_emissions(
     theme: &ThemeLookup,
     custom_utilities: &HashMap<String, Vec<AstNode>>,
     utility: &UtilityCandidate,
+    enable_zenui_extensions: bool,
 ) -> Vec<RawEmission> {
     let mut emissions = Vec::new();
     match utility {
@@ -413,35 +414,48 @@ pub(crate) fn compile_utility_emissions(
             } else {
                 std::borrow::Cow::Borrowed(stem.as_str())
             };
-            let pairs = find_functional_roots(reg, base_part.as_ref());
-            for (root, raw_val) in pairs {
-                let Some(handler) = reg.functional.get(root) else {
-                    continue;
-                };
-                let parsed_val = match raw_val {
-                    None => None,
-                    Some(raw) => match parse_functional_value(raw, modifier.as_ref()) {
-                        Some(v) => Some(v),
-                        None => continue,
-                    },
-                };
-                let arg = FunctionalArg {
-                    value: parsed_val,
-                    modifier: modifier.as_ref(),
-                };
-                if let Some(mut nodes) = handler(theme, &arg)
-                    && !nodes.is_empty()
-                    && expand_theme_functions_in_ast(theme, &mut nodes).is_some()
-                {
-                    emissions.push(RawEmission {
-                        root: root.to_owned(),
-                        nodes,
-                    });
-                }
-            }
+            collect_functional_emissions(reg, theme, base_part.as_ref(), modifier, &mut emissions);
         }
     }
+    if emissions.is_empty() && enable_zenui_extensions {
+        emissions = super::zenui_extensions::compile_zenui_extension_emissions(theme, utility);
+    }
     emissions
+}
+
+pub(super) fn collect_functional_emissions(
+    reg: &UtilityRegistry,
+    theme: &ThemeLookup,
+    base_part: &str,
+    modifier: &Option<CandidateModifier>,
+    emissions: &mut Vec<RawEmission>,
+) {
+    let pairs = find_functional_roots(reg, base_part);
+    for (root, raw_val) in pairs {
+        let Some(handler) = reg.functional.get(root) else {
+            continue;
+        };
+        let parsed_val = match raw_val {
+            None => None,
+            Some(raw) => match parse_functional_value(raw, modifier.as_ref()) {
+                Some(v) => Some(v),
+                None => continue,
+            },
+        };
+        let arg = FunctionalArg {
+            value: parsed_val,
+            modifier: modifier.as_ref(),
+        };
+        if let Some(mut nodes) = handler(theme, &arg)
+            && !nodes.is_empty()
+            && expand_theme_functions_in_ast(theme, &mut nodes).is_some()
+        {
+            emissions.push(RawEmission {
+                root: root.to_owned(),
+                nodes,
+            });
+        }
+    }
 }
 
 /// 对应 Tailwind 4.3.5 `fi()` + `pi()`：为功能候选切分全部已注册 `(root, raw_value)` 对。

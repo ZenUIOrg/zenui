@@ -2484,6 +2484,7 @@ name = "zenui-shadcn"
 version = "0.1.0"
 dependencies = [
  "zenui-macro",
+ "zenui-runtime",
  "zenui-style",
  "zenui-ui",
  "zenui-view",

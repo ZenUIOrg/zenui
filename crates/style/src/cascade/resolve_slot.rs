@@ -21,13 +21,11 @@ use super::resolve_custom::{
 };
 use super::resolve_format::{format_computed_property_default, format_computed_property_typed};
 use super::resolve_reset::{copy_property_from_parent, reset_property_to_initial};
-use super::resolve_var::reverts_utilities_layer;
 use super::sheet::CascadeKey;
 use super::shorthand::{ExpandedDecl, expand_shorthand_after_var, serialize_css_value_raw};
 use super::types::CascadeDirection;
 use super::value::{css_value_contains_attr, css_value_contains_var};
 use super::written::{PropertyTrace, SlotEvalOutcome};
-use super::{Importance, Origin};
 
 /// 单个元素求值期间的待代换简写展开缓存（键含 `CustomResolver::revision`，跨 Pass 5 变更自动失效，
 /// 避免 `all: var(--x)` 在每个物理槽位重复代换与展开）。
@@ -66,24 +64,14 @@ pub(super) fn eval_physical_slot(
     };
 
     let mut active: Vec<usize> = (0..cands.len()).collect();
-    active.sort_by_key(|&i| {
-        (
-            cands[i].key.origin_importance,
-            !cands[i].from_legacy_utility,
-            cands[i].key,
-        )
-    });
+    active.sort_by_key(|&i| cands[i].key);
 
-    let util_normal = Origin::Utilities.precedence(Importance::Normal);
     let mut chosen: Option<(usize, Option<CssValue>)> = None;
     let mut max_ll: Option<u32> = None;
     let mut rolled_back_kw: Option<CssWideKeyword> = None;
-    let mut reverted_legacy = false;
     while let Some(idx) = active.pop() {
         let cand = &cands[idx];
-        if max_ll.is_some_and(|lim| cand.logical_layer >= lim)
-            || (cand.from_legacy_utility && reverted_legacy)
-        {
+        if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
             continue;
         }
         if let ExpandedDecl::Direct {
@@ -93,18 +81,12 @@ pub(super) fn eval_physical_slot(
         {
             match kw {
                 CssWideKeyword::RevertLayer => {
-                    if reverts_utilities_layer(cand.key.origin_importance) {
-                        reverted_legacy = true;
-                    }
                     rolled_back_kw = Some(CssWideKeyword::RevertLayer);
                     max_ll = Some(cand.logical_layer);
                     continue;
                 }
                 CssWideKeyword::Revert => {
                     // 四档 Origin 均属 Author 原点：revert 回滚整组 Author 候选至继承/初始值。
-                    if cand.key.origin_importance >= util_normal {
-                        reverted_legacy = true;
-                    }
                     rolled_back_kw = Some(CssWideKeyword::Revert);
                     break;
                 }
@@ -217,17 +199,11 @@ pub(super) fn eval_physical_slot(
             }
         };
         if let Some(CssValue::Wide(CssWideKeyword::RevertLayer)) = resolved {
-            if reverts_utilities_layer(cand.key.origin_importance) {
-                reverted_legacy = true;
-            }
             rolled_back_kw = Some(CssWideKeyword::RevertLayer);
             max_ll = Some(cand.logical_layer);
             continue;
         }
         if let Some(CssValue::Wide(CssWideKeyword::Revert)) = resolved {
-            if cand.key.origin_importance >= util_normal {
-                reverted_legacy = true;
-            }
             rolled_back_kw = Some(CssWideKeyword::Revert);
             break;
         }
@@ -264,15 +240,11 @@ pub(super) fn eval_physical_slot(
         return Ok(SlotEvalOutcome::new(
             rolled_back_default,
             rolled_back_default,
-            reverted_legacy,
-            reverted_legacy,
-            false,
             false,
         ));
     };
 
     let winner = &cands[idx];
-    let winner_utilities_or_above = winner.key.origin_importance >= util_normal || reverted_legacy;
     let winner_label = winner.label.clone();
     let mut iacvt = false;
     let mut read_parent_non_inherited = false;
@@ -489,26 +461,9 @@ pub(super) fn eval_physical_slot(
             },
         );
     }
-    // 若胜出候选来自并存期旧 `StyleList` 投影，其计算值已落入 `style` 供同元素
-    // `currentColor`/`em`/`lh` 与边框归零消费，但不标记为级联写入以免破坏非继承旧类语义。
-    if cands[idx].from_legacy_utility {
-        return Ok(SlotEvalOutcome::new(
-            false,
-            false,
-            false,
-            false,
-            true,
-            read_parent_non_inherited,
-        ));
-    }
-    // `chosen` 为 `Some` 表示存在作者胜出候选；即使 IACVT 回退为 `unset` 也属于已写入属性，
-    // 确保并存渲染桥用 `unset` 覆盖旧声明并向后代传播继承复位。
     Ok(SlotEvalOutcome::new(
         true,
         !cands[idx].from_default_sheet,
-        winner_utilities_or_above,
-        reverted_legacy,
-        cands[idx].from_isolated_legacy_inline,
         read_parent_non_inherited,
     )
     .with_copied_from_parent(copied_from_parent))

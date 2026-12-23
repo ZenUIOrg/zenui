@@ -340,6 +340,7 @@ impl Runtime {
                         focused: None,
                         focused_id: None,
                         focused_tag: None,
+                        focus_visible: false,
                         focus_scopes: Vec::new(),
                         settle_before: None,
                         revision: 0,
@@ -511,33 +512,55 @@ impl Runtime {
                     ));
                 }
                 let mut compose = plan.take_compose();
-                style_mount::append_static_inline_to_compose(&plan.inline_styles, &mut compose)?;
-                let (style_set, dynamic_class_mount) = match plan.dynamic_class.take() {
-                    Some(dyn_box) => {
-                        let (read, caller_insert_idx) = *dyn_box;
-                        let base_compose = compose;
-                        let is_dynamic = matches!(read, Read::Dynamic(_));
-                        let initial_set = match read.clone().read_once() {
-                            Ok(initial_text) => style_mount::compile_dynamic_class_set(
-                                &initial_text,
-                                &base_compose,
-                                caller_insert_idx,
-                            )
-                            .map_err(MountError::Style)?,
-                            Err(_) => zenui_style::cascade::Compose::run(base_compose.clone())
-                                .map_err(|err| {
-                                    MountError::Style(style_mount::intern_error_to_style_error(err))
-                                })?,
-                        };
-                        let state = is_dynamic.then_some((read, base_compose, caller_insert_idx));
-                        (initial_set, state)
+                let dynamic_css_mount = style_mount::split_and_fold_inline_styles(
+                    plan.take_part_inlines(),
+                    &mut compose,
+                    plan.take_css_styles(),
+                )
+                .map_err(MountError::Style)?;
+                let raw_dynamic_classes = plan.take_dynamic_classes();
+                let (style_set, dynamic_class_mount) = if raw_dynamic_classes.is_empty() {
+                    let set = zenui_style::cascade::Compose::run(compose).map_err(|err| {
+                        MountError::Style(style_mount::intern_error_to_style_error(err))
+                    })?;
+                    (set, None)
+                } else {
+                    let mut static_inserted = 0usize;
+                    let mut dynamic_entries = Vec::new();
+                    for (read, insert_idx) in raw_dynamic_classes {
+                        let adjusted_idx = insert_idx + static_inserted;
+                        if matches!(read, Read::Dynamic(_)) {
+                            let initial_sheet = match read.clone().read_once() {
+                                Ok(initial_text) => style_mount::compile_dynamic_class_sheet(
+                                    &initial_text,
+                                    &compose,
+                                )
+                                .map_err(MountError::Style)?,
+                                Err(_) => None,
+                            };
+                            dynamic_entries.push((read, adjusted_idx, initial_sheet));
+                        } else {
+                            let static_text = read.read_once().unwrap_or_default();
+                            if let Some(sheet) =
+                                style_mount::compile_dynamic_class_sheet(&static_text, &compose)
+                                    .map_err(MountError::Style)?
+                            {
+                                compose.insert_caller(adjusted_idx, sheet);
+                                static_inserted += 1;
+                            }
+                        }
                     }
-                    None => {
-                        let set = zenui_style::cascade::Compose::run(compose).map_err(|err| {
-                            MountError::Style(style_mount::intern_error_to_style_error(err))
-                        })?;
-                        (set, None)
-                    }
+                    let initial_set = style_mount::compose_with_dynamic_sheets(
+                        &compose,
+                        dynamic_entries.iter().map(|(_, idx, sheet)| (*idx, *sheet)),
+                    )
+                    .map_err(MountError::Style)?;
+                    let mount_state = if dynamic_entries.is_empty() {
+                        None
+                    } else {
+                        Some((compose, dynamic_entries))
+                    };
+                    (initial_set, mount_state)
                 };
                 let owner = with_state(|state| state.create_owner(Some(parent)));
                 let element_node = with_state(|state| {
@@ -577,14 +600,16 @@ impl Runtime {
                         // 或绑定数超限的引用在挂载前显式拒绝；未绑定的活引用
                         // 允许挂载，目标稍后出现时按当前绑定解析。
                         Attr::Semantics {
-                            value: SemanticsValue::Relation(reference),
+                            value: SemanticsValue::Relations(references),
                             ..
                         } => {
-                            if let Err(message) =
-                                with_state(|state| state.element_ref_binding_check(*reference))
-                            {
-                                with_state(|state| state.dispose_owner(owner));
-                                return Err(MountError::ElementRef(message));
+                            for reference in references {
+                                if let Err(message) =
+                                    with_state(|state| state.element_ref_binding_check(*reference))
+                                {
+                                    with_state(|state| state.dispose_owner(owner));
+                                    return Err(MountError::ElementRef(message));
+                                }
                             }
                         }
                         _ => {}
@@ -629,7 +654,7 @@ impl Runtime {
                     matches!(
                         attr,
                         Attr::Semantics {
-                            value: SemanticsValue::Relation(_),
+                            value: SemanticsValue::Relations(_),
                             ..
                         }
                     )
@@ -647,6 +672,9 @@ impl Runtime {
                                     let part = table.part_id(BindingPart::Attr(name));
                                     let binding = match value {
                                         AttrValue::Text(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
+                                        AttrValue::OptionalText(read) => {
                                             crate::node::read_into_binding(read, table)
                                         }
                                         AttrValue::Bool(read) => {
@@ -672,7 +700,7 @@ impl Runtime {
                                 // 引用关系没有绑定槽：目标在每次快照构建时
                                 // 从引用当前绑定解析。
                                 let value = match value {
-                                    SemanticsValue::Relation(reference) => {
+                                    SemanticsValue::Relations(references) => {
                                         push_relation_attr(
                                             state,
                                             tree,
@@ -680,7 +708,7 @@ impl Runtime {
                                             &mut bindings,
                                             name,
                                             key,
-                                            reference,
+                                            references,
                                         );
                                         continue;
                                     }
@@ -699,7 +727,7 @@ impl Runtime {
                                         SemanticsValue::Bool(read) => {
                                             crate::node::read_into_binding(read, table)
                                         }
-                                        SemanticsValue::Relation(_) => {
+                                        SemanticsValue::Relations(_) => {
                                             unreachable!("relation targets have no binding")
                                         }
                                     };
@@ -744,50 +772,79 @@ impl Runtime {
                         Some(Intrinsic::Checkbox) => LocalState::Checkbox { checked: false },
                         _ => LocalState::None,
                     };
-                    let mut inline_styles: Vec<MountedInlineStyle> =
-                        Vec::with_capacity(plan.inline_styles.len());
-                    for InlineStyle { property, slot } in plan.inline_styles {
-                        let (part, binding) = {
-                            let table = state.nodes.binding_table_mut(tree);
-                            let part = table.part_id(BindingPart::Style(property));
-                            let binding = match slot {
-                                StyleSlot::Color(read) => {
-                                    crate::node::read_into_binding(read, table)
-                                }
-                                StyleSlot::Length(read) => {
-                                    crate::node::read_into_binding(read, table)
-                                }
-                                StyleSlot::Opacity(read) => {
-                                    crate::node::read_into_binding(read, table)
-                                }
-                            };
-                            (part, binding)
-                        };
-                        // 同一 property 重复声明时最后一个生效，被替换的槽立即归还。
-                        if let Some(index) = inline_styles
-                            .iter()
-                            .position(|style| style.property == property)
-                        {
-                            let replaced: MountedInlineStyle = inline_styles.remove(index);
-                            bindings.retain(|(item, _)| *item != part);
-                            state.nodes.release_binding(tree, replaced.binding);
+                    let mut mounted_css_styles: Vec<style_mount::MountedCssStyle> =
+                        Vec::with_capacity(dynamic_css_mount.len());
+                    let mut css_prop_counts: std::collections::HashMap<&'static str, u16> =
+                        std::collections::HashMap::new();
+                    for seed in dynamic_css_mount {
+                        match seed {
+                            style_mount::MountedCssStyleSeed::Dynamic { item, kind } => {
+                                let occ = {
+                                    let entry = css_prop_counts.entry(item.property).or_insert(0);
+                                    let cur = *entry;
+                                    *entry = cur.saturating_add(1);
+                                    cur
+                                };
+                                let (part, binding) = {
+                                    let table = state.nodes.binding_table_mut(tree);
+                                    let part =
+                                        table.part_id(BindingPart::CssStyle(item.property, occ));
+                                    let binding = match item.value {
+                                        zenui_view::CssStyleValue::Text(r) => {
+                                            crate::node::read_into_binding(r, table)
+                                        }
+                                        zenui_view::CssStyleValue::Length(r) => {
+                                            crate::node::read_into_binding(r, table)
+                                        }
+                                        zenui_view::CssStyleValue::Color(r) => {
+                                            crate::node::read_into_binding(r, table)
+                                        }
+                                        zenui_view::CssStyleValue::Opacity(r) => {
+                                            crate::node::read_into_binding(r, table)
+                                        }
+                                    };
+                                    (part, binding)
+                                };
+                                bindings.push((part, binding));
+                                mounted_css_styles.push(style_mount::MountedCssStyle {
+                                    property: item.property,
+                                    binding: Some(binding),
+                                    kind,
+                                    decls: Vec::new(),
+                                });
+                            }
+                            style_mount::MountedCssStyleSeed::Static(decls) => {
+                                mounted_css_styles.push(style_mount::MountedCssStyle {
+                                    property: "",
+                                    binding: None,
+                                    kind: style_mount::CssStyleKind::Text,
+                                    decls,
+                                });
+                            }
                         }
-                        bindings.push((part, binding));
-                        inline_styles.push(MountedInlineStyle { property, binding });
                     }
                     let dynamic_class_state =
-                        dynamic_class_mount.map(|(read, base_compose, caller_insert_idx)| {
-                            let (part, binding) = {
-                                let table = state.nodes.binding_table_mut(tree);
-                                let part = table.part_id(BindingPart::Class);
-                                let binding = crate::node::read_into_binding(read, table);
-                                (part, binding)
-                            };
-                            bindings.push((part, binding));
+                        dynamic_class_mount.map(|(base_compose, dynamic_entries)| {
+                            let mut entries = Vec::with_capacity(dynamic_entries.len());
+                            for (idx, (read, caller_insert_idx, sheet)) in
+                                dynamic_entries.into_iter().enumerate()
+                            {
+                                let (part, binding) = {
+                                    let table = state.nodes.binding_table_mut(tree);
+                                    let part = table.part_id(BindingPart::Class(idx as u16));
+                                    let binding = crate::node::read_into_binding(read, table);
+                                    (part, binding)
+                                };
+                                bindings.push((part, binding));
+                                entries.push(style_mount::DynamicClassEntry {
+                                    binding,
+                                    caller_insert_idx,
+                                    sheet,
+                                });
+                            }
                             style_mount::DynamicClassState {
-                                binding,
                                 base_compose,
-                                caller_insert_idx,
+                                entries,
                             }
                         });
                     // 文本输入的 value 绑定需要观察相等写入；其他绑定按值变化跳过。
@@ -821,16 +878,16 @@ impl Runtime {
                     } else {
                         None
                     };
-                    let submit = intrinsic == Some(Intrinsic::Button)
-                        && declares_submit("button", state.mounted_attr_text(tree, &attrs, "type"));
+                    let button_type = state.mounted_attr_text(tree, &attrs, "type");
+                    let submit_or_reset = intrinsic == Some(Intrinsic::Button)
+                        && (declares_submit("button", button_type)
+                            || declares_reset("button", button_type));
                     let semantics = SnapshotSemantics::new(
                         inherent_focusable(state, intrinsic, &events),
-                        actions_for_events(state, &events, submit),
+                        actions_for_events(state, &events, submit_or_reset),
                     );
                     let aux = state.nodes.reserve_element_aux(AuxSeed {
                         attrs,
-                        class_styles: plan.class_styles,
-                        inline_styles,
                         style_set,
                         events,
                         edit: local,
@@ -904,6 +961,9 @@ impl Runtime {
                     );
                     if let Some(dyn_class) = dynamic_class_state {
                         state.set_element_dynamic_class(slot, dyn_class);
+                    }
+                    if !mounted_css_styles.is_empty() {
+                        state.set_element_dynamic_css_styles(slot, mounted_css_styles);
                     }
                     let fact_tree = state.building_tree.unwrap_or(TreeSlot::Root);
                     if anchor_slot.is_some()

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use zenui_style::StyleList;
 
 use super::{
     Appearance, NodeId, NodeRef, PresentationKey, PresentationSnapshot, SnapshotAction,
@@ -16,7 +15,6 @@ fn element_with_attrs(semantics: SnapshotSemantics, attrs: Vec<SnapshotAttr>) ->
         NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
         "view",
         attrs,
-        StyleList::empty(),
         None,
         semantics,
         Vec::new(),
@@ -31,7 +29,6 @@ fn text_input(value: &str, selection: Option<(usize, usize)>) -> SnapshotElement
             name: "value",
             value: SnapshotValue::Text(value.to_owned()),
         }],
-        StyleList::empty(),
         Some(super::TextEditState::new(0, 0, selection, None, None)),
         SnapshotSemantics::default(),
         Vec::new(),
@@ -178,8 +175,8 @@ fn equal_revisions_still_compare_content_defensively() {
 fn snapshot_node_headers_stay_inside_the_layout_budget() {
     let header = std::mem::size_of::<SnapshotNode>();
     assert!(
-        (64..=104).contains(&header),
-        "snapshot node header must stay within 64–104 B, got {header}"
+        (64..=96).contains(&header),
+        "snapshot node header must stay within 64–96 B, got {header}"
     );
     assert!(
         std::mem::size_of::<SnapshotElement>() <= header,
@@ -199,7 +196,6 @@ fn child_sequences_iterate_in_order_and_count_every_node() {
             NodeId::mint(1, NodeRef::new(11, 1).expect("node")),
             "view",
             Vec::new(),
-            StyleList::empty(),
             None,
             SnapshotSemantics::default(),
             vec![SnapshotNode::Text(SnapshotText::new(
@@ -212,7 +208,6 @@ fn child_sequences_iterate_in_order_and_count_every_node() {
         NodeId::mint(1, NodeRef::new(13, 1).expect("node")),
         "view",
         Vec::new(),
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         children.clone(),
@@ -273,7 +268,6 @@ fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
             name: "role",
             value: SnapshotValue::Text(String::from("main")),
         }],
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         vec![text_node(2, "child")],
@@ -285,7 +279,6 @@ fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
             name: "role",
             value: SnapshotValue::Text(String::from("main")),
         }],
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
     );
@@ -296,7 +289,6 @@ fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
         old.id(),
         "view",
         Vec::new(),
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
     );
@@ -379,9 +371,58 @@ fn typed_semantics_project_registered_attributes() {
     );
     let relations = semantics.relations().expect("typed relations");
     assert_eq!(relations.labelled_by(), Some(title));
+    assert_eq!(relations.labelled_by_all(), &[title]);
     assert_eq!(relations.controls(), Some(body));
+    assert_eq!(relations.controls_all(), &[body]);
     assert_eq!(relations.described_by(), None);
     assert!(semantics.actions().is_empty());
+
+    // 扩展 WAI-ARIA 属性、多目标关系与 `<overlay open>` 的 data-open/data-closed 投影。
+    semantics.apply_attr(AttrKey::AriaDisabled, &SnapshotValue::Bool(true));
+    semantics.apply_attr(AttrKey::AriaHidden, &SnapshotValue::Bool(true));
+    semantics.apply_attr(AttrKey::Busy, &SnapshotValue::Bool(true));
+    semantics.apply_attr(AttrKey::Atomic, &SnapshotValue::Bool(true));
+    semantics.apply_attr(
+        AttrKey::HasPopup,
+        &SnapshotValue::Text(String::from("menu")),
+    );
+    semantics.apply_attr(AttrKey::Current, &SnapshotValue::Text(String::from("page")));
+    semantics.apply_attr(AttrKey::Live, &SnapshotValue::Text(String::from("polite")));
+    semantics.apply_attr(
+        AttrKey::Modal,
+        &SnapshotValue::Text(String::from("trap-focus")),
+    );
+    semantics.apply_attr(AttrKey::PosInSet, &SnapshotValue::Text(String::from("2")));
+    semantics.apply_attr(AttrKey::SetSize, &SnapshotValue::Text(String::from("-1")));
+    semantics.apply_relation_nodes(AttrKey::LabelledBy, &[title, body]);
+    semantics.apply_relation_node(AttrKey::ErrorMessage, body);
+    assert_eq!(semantics.has_popup(), Some("menu"));
+    assert_eq!(semantics.current(), Some("page"));
+    assert_eq!(semantics.live(), Some(super::SnapshotLive::Polite));
+    assert_eq!(
+        semantics.modal_mode(),
+        Some(super::SnapshotModalMode::TrapFocus)
+    );
+    assert_eq!(semantics.pos_in_set(), Some(2));
+    assert_eq!(semantics.set_size(), Some(-1));
+    assert_eq!(
+        semantics.relations().unwrap().labelled_by_all(),
+        &[title, body]
+    );
+    assert_eq!(semantics.relations().unwrap().error_message(), Some(body));
+
+    let open_overlay = SnapshotElement::new(
+        super::NodeId::mint(1, super::NodeRef::new(9, 1).expect("overlay node")),
+        "overlay",
+        vec![SnapshotAttr::new("open", SnapshotValue::Bool(true))],
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    );
+    let mut projected = Vec::new();
+    open_overlay.for_each_projected_css_attr(|k, v| projected.push((k, v.to_owned())));
+    assert!(projected.contains(&("data-open", String::new())));
+    assert!(projected.contains(&("data-state", String::from("open"))));
 }
 
 #[test]

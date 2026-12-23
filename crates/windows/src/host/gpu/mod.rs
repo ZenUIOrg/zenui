@@ -390,10 +390,24 @@ impl Host {
         self.ensure_surface(window)?;
         let (width, height) = client_size(window.hwnd())?;
         if width == 0 || height == 0 {
-            // 零尺寸没有可呈现的帧；保留 damage，尺寸恢复后再画。
+            // 零尺寸（如最小化）没有可呈现的帧；撤销动画定时器并清空同步时钟，
+            // 避免最小化期间空转或恢复后因陈旧时钟产生大幅跳帧。
+            if let Some(timer) = window.motion_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
+            window.motion_clock = None;
             window.paint_requested = true;
             window.accessibility.clear();
             return Ok(false);
+        }
+        // 同步 Win32 DWM 标题栏深浅色，避免深色主题窗口保留亮色标题栏。
+        let dark_bar = snapshot.appearance() == Appearance::Dark;
+        if window.last_dark_title_bar != Some(dark_bar) {
+            crate::host::preferences::apply_window_dark_title_bar(window.hwnd(), dark_bar);
+            window.last_dark_title_bar = Some(dark_bar);
         }
         let scene =
             self.build_scene_with_reveal(window, snapshot, delta, width, height, snapshot_changed)?;
@@ -465,11 +479,16 @@ impl Host {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                    // 没有拿到可呈现的帧：保留 damage 与未提交脏区，下一次绘制重试。
+                    // 没有拿到可呈现的帧：保留 damage 与未提交脏区，下一次绘制重试；
+                    // 若场景或平滑滚动正在动画中，重新安排定时器避免单次遮挡/超时后动画永久停摆。
                     window
                         .persistent_target
                         .note_uncommitted(stats.damage(), scene.viewport());
                     window.paint_requested = true;
+                    schedule_motion_frame_for(
+                        window,
+                        scene.is_animating().then(|| scene.frame_delay()).flatten(),
+                    );
                     return Ok(false);
                 }
                 wgpu::CurrentSurfaceTexture::Outdated => {
@@ -1090,6 +1109,8 @@ impl Host {
             let updates = window.smooth_scroll.advance(motion_delta);
             apply_smooth_scroll_updates(window, updates);
         }
+        // 同步 UIA 或编程聚焦触发的 `focus_visible` 跃迁，确保场景环境与悬停收敛签名一致。
+        Self::sync_runtime_focus_visible(&self.runtime, window);
         let preserve_press = window.preserve_press_on_next_rebuild;
         let requested_scroll = window.scroll_offset;
         let mut saw_full_rebuild = false;
@@ -1534,12 +1555,16 @@ fn sync_motion_clock(window: &mut WindowHost, now: Instant, delta: Duration) {
 ///
 /// 场景与平滑滚动各自报告 `frame_delay`：均空闲时撤销定时器并停止同步
 /// 时钟，窗口因此不产生持续重绘。
-fn schedule_motion_frame(window: &mut WindowHost) {
+pub(in crate::host) fn schedule_motion_frame(window: &mut WindowHost) {
     let scene_delay = window
         .scene
         .as_ref()
         .filter(|scene| scene.is_animating())
         .and_then(Scene::frame_delay);
+    schedule_motion_frame_for(window, scene_delay);
+}
+
+fn schedule_motion_frame_for(window: &mut WindowHost, scene_delay: Option<Duration>) {
     let smooth_delay = window.smooth_scroll.frame_delay();
     let delay = match (scene_delay, smooth_delay) {
         (Some(a), Some(b)) => Some(a.min(b)),

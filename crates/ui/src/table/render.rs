@@ -6,19 +6,17 @@
 //! 份已提交视图与行字段派生；斑马与状态层是跳过辅助功能树的装饰层。
 
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_runtime::{
     Field, Memo, MountError, MountPlan, MountResult, Read, RowField, RowView, element_ref, memo,
 };
 use zenui_style::token::ColorToken;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, Length, Property, StyleDeclaration, TextAlign, parse_class_literal};
+use zenui_style::{Color, Length, TextAlign};
 use zenui_view::{
-    BlurEvent, ChildrenFactory, ClickEvent, FocusEvent, InlineStyle, KeyEvent, PlanNode, StyleSlot,
-    for_each_windowed, keyed_attr, on_blur, on_change, on_click, on_focus, on_keydown,
-    semantic_label, semantic_role, semantic_state, show, style_color, style_height, styled_element,
-    styled_element_with_ref,
+    BlurEvent, ChildrenFactory, ClickEvent, FocusEvent, KeyEvent, PlanNode, for_each_windowed,
+    keyed_attr, on_blur, on_change, on_click, on_focus, on_keydown, semantic_label, semantic_role,
+    semantic_state, show,
 };
 
 use super::controller::{ColumnSpec, TableInner};
@@ -28,7 +26,7 @@ use super::entry::{AllTableRows, CELLS_FIELD, DISABLED_FIELD, TableColumnWidth, 
 pub(crate) fn plan(inner: &Rc<TableInner>) -> PlanNode {
     let header = header_row(inner);
     let body = body_view(inner);
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Table),
@@ -42,17 +40,20 @@ pub(crate) fn plan(inner: &Rc<TableInner>) -> PlanNode {
 
 fn header_row(inner: &Rc<TableInner>) -> PlanNode {
     let cells = inner.columns.iter().map(header_cell).collect::<Vec<_>>();
-    styled_element(
+    crate::ui_element(
         "view",
         vec![semantic_role(Role::Row)],
         header_row_styles(),
-        vec![style_height(Read::Static(inner.row_height))],
+        vec![zenui_view::style_css(
+            "height",
+            Read::Static(inner.row_height),
+        )],
         cells,
     )
 }
 
 fn header_cell(column: &ColumnSpec) -> PlanNode {
-    let text = styled_element(
+    let text = crate::ui_element(
         "text",
         Vec::new(),
         header_text_styles(column.align),
@@ -60,7 +61,7 @@ fn header_cell(column: &ColumnSpec) -> PlanNode {
         vec![PlanNode::Text(Read::Static(column.label.clone()))],
     );
     let (classes, inline) = cell_geometry(column.width);
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::ColumnHeader),
@@ -79,7 +80,7 @@ fn body_view(inner: &Rc<TableInner>) -> PlanNode {
         let inner = Rc::clone(inner);
         move |event: &mut KeyEvent| inner.body_key(event)
     };
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::ScrollView),
@@ -127,7 +128,7 @@ fn body_content(inner: &Rc<TableInner>) -> PlanNode {
     })
     .into();
     let rows = show(loading, loading_factory, Some(rows_factory));
-    styled_element("view", Vec::new(), content_styles(), Vec::new(), vec![rows])
+    crate::ui_element("view", Vec::new(), content_styles(), Vec::new(), vec![rows])
 }
 
 /// 一个窗口化正文行：选择/禁用/斑马/焦点从同一份行字段与视图派生。
@@ -174,7 +175,7 @@ fn row_plan(inner: &Rc<TableInner>, row: RowView<TableRow>) -> MountResult<Mount
         .enumerate()
         .map(|(index, column)| data_cell(column, index, cells_field, text_color))
         .collect::<Vec<_>>();
-    let state_wrapper = styled_element(
+    let state_wrapper = crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Spacer),
@@ -218,18 +219,21 @@ fn row_plan(inner: &Rc<TableInner>, row: RowView<TableRow>) -> MountResult<Mount
         on_focus(focus_handler),
         on_blur(blur_handler),
     ];
-    Ok(MountPlan::new(vec![styled_element_with_ref(
+    Ok(MountPlan::new(vec![crate::ui_element_with_ref(
         "view",
         reference,
         attrs,
         row_styles(),
-        vec![style_height(Read::Static(inner.row_height))],
+        vec![zenui_view::style_css(
+            "height",
+            Read::Static(inner.row_height),
+        )],
         vec![zebra, state_wrapper],
     )]))
 }
 
 fn zebra_layer() -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         zebra_styles(),
@@ -251,11 +255,11 @@ fn data_cell(
             .and_then(|cells| cells.get(index).cloned())
             .unwrap_or_default()
     }));
-    let content = styled_element(
+    let content = crate::ui_element(
         "text",
         Vec::new(),
         cell_text_styles(column.align),
-        vec![style_color(Read::from(text_color))],
+        vec![zenui_view::style_css("color", Read::from(text_color))],
         vec![PlanNode::Text(text.clone())],
     );
     let role = if column.row_header {
@@ -264,7 +268,7 @@ fn data_cell(
         Role::Cell
     };
     let (classes, inline) = cell_geometry(column.width);
-    styled_element(
+    crate::ui_element(
         "view",
         vec![semantic_role(role), semantic_label(text)],
         classes,
@@ -273,34 +277,30 @@ fn data_cell(
     )
 }
 
-fn cell_geometry(width: TableColumnWidth) -> (&'static [StyleDeclaration], Vec<InlineStyle>) {
+fn cell_geometry(
+    width: TableColumnWidth,
+) -> (
+    &'static ::zenui_style::cascade::Sheet,
+    Vec<zenui_view::CssInlineStyle>,
+) {
     match width {
         TableColumnWidth::Fill => (cell_fill(), Vec::new()),
         TableColumnWidth::Fixed(width) => (
             cell_fixed(),
             vec![
-                InlineStyle {
-                    property: Property::Width,
-                    slot: StyleSlot::Length(Read::Static(width)),
-                },
-                InlineStyle {
-                    property: Property::MinWidth,
-                    slot: StyleSlot::Length(Read::Static(width)),
-                },
+                zenui_view::style_css("width", width),
+                zenui_view::style_css("min-width", width),
             ],
         ),
     }
 }
 
-fn max_height(height: Length) -> InlineStyle {
-    InlineStyle {
-        property: Property::MaxHeight,
-        slot: StyleSlot::Length(Read::Static(height)),
-    }
+fn max_height(height: Length) -> zenui_view::CssInlineStyle {
+    zenui_view::style_css("max-height", height)
 }
 
-fn message(text: Read<String>, styles: &'static [StyleDeclaration]) -> PlanNode {
-    styled_element(
+fn message(text: Read<String>, styles: &'static ::zenui_style::cascade::Sheet) -> PlanNode {
+    crate::ui_element(
         "text",
         Vec::new(),
         styles,
@@ -309,66 +309,59 @@ fn message(text: Read<String>, styles: &'static [StyleDeclaration]) -> PlanNode 
     )
 }
 
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal table class literal {classes:?}: {errors:?}")
-    })
-}
-
 macro_rules! class_styles {
     ($name:ident, $literal:literal) => {
-        fn $name() -> &'static [StyleDeclaration] {
-            static PARSED: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed($literal));
-            PARSED.as_slice()
+        fn $name() -> &'static ::zenui_style::cascade::Sheet {
+            crate::ui_recipe!($literal)
         }
     };
 }
 
 class_styles!(
     table_styles,
-    "flex flex-col w-full bg-surface border border-default rounded-md overflow-hidden"
+    "flex flex-col w-full bg-surface border border-border rounded-md overflow-hidden"
 );
 class_styles!(
     header_row_styles,
-    "flex flex-row items-center shrink-0 overflow-hidden bg-control border-b border-default"
+    "flex flex-row items-center shrink-0 overflow-hidden bg-muted border-b border-border"
 );
 class_styles!(cell_fill, "flex flex-row items-center px-3 flex-1 min-w-0");
 class_styles!(cell_fixed, "flex flex-row items-center px-3");
 class_styles!(
     row_styles,
-    "relative flex flex-row shrink-0 overflow-hidden text-default focus-visible:ring disabled:opacity-50"
+    "relative flex flex-row shrink-0 overflow-hidden text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
 );
 class_styles!(
     state_wrapper_styles,
-    "relative flex flex-row items-center flex-1 min-w-0 self-stretch hover:bg-control-hover selected:bg-accent"
+    "relative flex flex-row items-center flex-1 min-w-0 self-stretch hover:bg-muted-hover data-selected:bg-primary"
 );
-class_styles!(zebra_styles, "absolute inset-0 bg-control");
+class_styles!(zebra_styles, "absolute inset-0 bg-muted");
 class_styles!(
     body_styles,
-    "flex flex-col overflow-y-auto overflow-x-hidden scrollbar-auto focus-visible:ring outline-offset-2"
+    "flex flex-col overflow-y-auto overflow-x-hidden scrollbar-auto focus-visible:outline-2 focus-visible:outline-ring outline-offset-2"
 );
 class_styles!(content_styles, "flex flex-col shrink-0 gap-0");
-class_styles!(empty_styles, "p-4 text-sm text-muted");
+class_styles!(empty_styles, "p-4 text-sm text-muted-foreground");
 
 class_styles!(
     header_text_start,
-    "w-full truncate text-sm font-semibold text-default text-start"
+    "w-full truncate text-sm font-semibold text-foreground text-start"
 );
 class_styles!(
     header_text_left,
-    "w-full truncate text-sm font-semibold text-default text-left"
+    "w-full truncate text-sm font-semibold text-foreground text-left"
 );
 class_styles!(
     header_text_center,
-    "w-full truncate text-sm font-semibold text-default text-center"
+    "w-full truncate text-sm font-semibold text-foreground text-center"
 );
 class_styles!(
     header_text_right,
-    "w-full truncate text-sm font-semibold text-default text-right"
+    "w-full truncate text-sm font-semibold text-foreground text-right"
 );
 class_styles!(
     header_text_end,
-    "w-full truncate text-sm font-semibold text-default text-end"
+    "w-full truncate text-sm font-semibold text-foreground text-end"
 );
 
 class_styles!(cell_text_start, "w-full truncate text-sm text-start");
@@ -377,7 +370,7 @@ class_styles!(cell_text_center, "w-full truncate text-sm text-center");
 class_styles!(cell_text_right, "w-full truncate text-sm text-right");
 class_styles!(cell_text_end, "w-full truncate text-sm text-end");
 
-fn header_text_styles(align: TextAlign) -> &'static [StyleDeclaration] {
+fn header_text_styles(align: TextAlign) -> &'static ::zenui_style::cascade::Sheet {
     match align {
         TextAlign::Start => header_text_start(),
         TextAlign::Left => header_text_left(),
@@ -387,7 +380,7 @@ fn header_text_styles(align: TextAlign) -> &'static [StyleDeclaration] {
     }
 }
 
-fn cell_text_styles(align: TextAlign) -> &'static [StyleDeclaration] {
+fn cell_text_styles(align: TextAlign) -> &'static ::zenui_style::cascade::Sheet {
     match align {
         TextAlign::Start => cell_text_start(),
         TextAlign::Left => cell_text_left(),
@@ -425,23 +418,23 @@ mod tests {
             cell_text_right(),
             cell_text_end(),
         ] {
-            assert!(!styles.is_empty());
+            assert!(!styles.tokens().unwrap_or(&[]).is_empty());
         }
     }
 
     #[test]
     fn fixed_cells_carry_width_and_minimum_width() {
         let (classes, inline) = cell_geometry(TableColumnWidth::Fixed(Length::px(80.0)));
-        assert_eq!(classes.len(), cell_fixed().len());
+        assert!(std::ptr::eq(classes, cell_fixed()));
         assert_eq!(inline.len(), 2);
-        assert_eq!(inline[0].property, Property::Width);
-        assert_eq!(inline[1].property, Property::MinWidth);
+        assert_eq!(inline[0].property, "width");
+        assert_eq!(inline[1].property, "min-width");
     }
 
     #[test]
     fn fill_cells_have_no_inline_width() {
         let (classes, inline) = cell_geometry(TableColumnWidth::Fill);
-        assert_eq!(classes.len(), cell_fill().len());
+        assert!(std::ptr::eq(classes, cell_fill()));
         assert!(inline.is_empty());
     }
 }

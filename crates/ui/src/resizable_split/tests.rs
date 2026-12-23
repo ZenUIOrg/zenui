@@ -5,7 +5,7 @@
 use zenui_presentation::{SnapshotAction, SnapshotNode, SnapshotOrientation};
 use zenui_runtime::{MountPlan, MountResult, Runtime};
 use zenui_style::vocabulary::Role;
-use zenui_style::{Direction, Length, Property, StyleValue, px};
+use zenui_style::{Direction, Length};
 use zenui_view::text_static;
 
 use super::{ResizableSplit, SplitOptions, SplitOrientation, SplitRatio};
@@ -73,15 +73,17 @@ fn a_vertical_split_reports_a_horizontal_divider() {
 
 #[test]
 fn the_start_pane_uses_a_percentage_extent() {
+    use zenui_style::cascade::{LengthPercentage, SizeValue};
     let runtime = split(0.25.into(), SplitOptions::new().direction(Direction::Ltr));
     let snapshot = runtime.presentation().expect("snapshot");
     let start = snapshot
         .elements()
         .find(|element| {
-            element.styles().iter().any(|style| {
-                style.property() == Property::Width
-                    && matches!(style.value(), StyleValue::Length(length) if length.percent_value() == Some(25.0))
-            })
+            let computed = crate::test_seam::resolve_snapshot_element(element);
+            matches!(
+                computed.layout.width,
+                SizeValue::Length(LengthPercentage::Percent(p)) if (p.to_f32_ratio() - 0.25).abs() < 0.01
+            )
         })
         .expect("the start pane width");
     assert!(start.children().next().is_some(), "the pane mounts content");
@@ -123,6 +125,7 @@ fn an_empty_label_is_rejected_at_mount() {
 
 #[test]
 fn the_fixed_root_size_is_declared_inline() {
+    use zenui_style::cascade::{FixedPx, LengthPercentage, SizeValue};
     let runtime = split(
         0.5.into(),
         SplitOptions::new()
@@ -134,7 +137,13 @@ fn the_fixed_root_size_is_declared_inline() {
     let SnapshotNode::Element(root) = root else {
         panic!("the split root is an element");
     };
-    assert!(root.styles().iter().any(|style| {
-        style.property() == Property::Width && style.value() == StyleValue::Length(px(320.0))
-    }));
+    let computed = crate::test_seam::resolve_snapshot_element(root);
+    assert_eq!(
+        computed.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(320)))
+    );
+    assert_eq!(
+        computed.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(200)))
+    );
 }

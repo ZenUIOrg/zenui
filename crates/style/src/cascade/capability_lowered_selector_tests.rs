@@ -455,36 +455,6 @@ fn transactional_batch_interning_prevents_global_leaks_on_error() {
         "uniq-tx-val-6"
     ));
 
-    // Legacy `InlineDecl` batch fails before interning any earlier legacy values.
-    let env = Environment::full_cascade();
-    let legacy_bad = [
-        InlineDecl::new(
-            crate::Property::GridColumn,
-            crate::StyleValue::GridSpan(crate::GridSpan::Tracks(9_876)),
-        ),
-        InlineDecl::new(
-            crate::Property::Width,
-            crate::StyleValue::Display(crate::Display::Flex),
-        ),
-    ];
-    assert!(
-        Resolve::resolve_layers(
-            &StyleLayers {
-                inline: &legacy_bad,
-                ..StyleLayers::EMPTY
-            },
-            &Facts::standalone(NodeFacts::new("view")),
-            &Inherited::root(&env),
-            None,
-            &env,
-        )
-        .is_err()
-    );
-    assert!(!value_pool_contains_decl(
-        "grid-column",
-        "span 9876 / span 9876"
-    ));
-
     // Positive controls verify the sentinel probes detect real interning (non-tautological).
     InlineDecl::parse_css(
         "--tx-leak-pos-ctrl: uniq-tx-val-pos;",
@@ -495,25 +465,6 @@ fn transactional_batch_interning_prevents_global_leaks_on_error() {
     assert!(value_pool_contains_decl(
         "--tx-leak-pos-ctrl",
         "uniq-tx-val-pos"
-    ));
-    let legacy_ok = [InlineDecl::new(
-        crate::Property::GridColumn,
-        crate::StyleValue::GridSpan(crate::GridSpan::Tracks(9_877)),
-    )];
-    Resolve::resolve_layers(
-        &StyleLayers {
-            inline: &legacy_ok,
-            ..StyleLayers::EMPTY
-        },
-        &Facts::standalone(NodeFacts::new("view")),
-        &Inherited::root(&env),
-        None,
-        &env,
-    )
-    .expect("legacy positive control must succeed");
-    assert!(value_pool_contains_decl(
-        "grid-column",
-        "span 9877 / span 9877"
     ));
 }
 

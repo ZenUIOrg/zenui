@@ -1,19 +1,13 @@
-//! 场景绘制样式的阴影、过渡与旧胜出位集类型。
+//! 场景绘制样式的阴影与过渡类型。
 
-use taffy::prelude::{
-    FromFr, FromLength, GridPlacement, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
-    TaffyAuto, TaffyMaxContent, TaffyMinContent, TaffyZero, TrackSizingFunction,
-};
-use taffy::style::{
-    Direction as TaffyDirection, GridTemplateComponent, GridTemplateRepetition, RepetitionCount,
-};
+use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
     FixedFactor, FontStyleVal, LengthPercentageOrAuto, TextAlignVal, TextDecorationLineFlags,
     TextDecorationThicknessVal, TransitionEasing, TransitionPropertyMask,
 };
-use zenui_style::token::{CubicBezier, LineHeight};
-use zenui_style::{Direction, GridSpan, GridTemplate, GridTrack, Property, TextDecoration};
+use zenui_style::token::CubicBezier;
+use zenui_style::{Direction, TextDecoration};
 
 use crate::icon::IconElement;
 use crate::layout::geometry::{Point, Rect};
@@ -216,87 +210,6 @@ impl PaintTransition {
     pub const fn properties(self) -> TransitionPropertyMask {
         self.properties
     }
-}
-
-/// 旧 `resolve_style` 在当前条件与状态环境下的实际胜出属性集合（零堆分配位集）。
-///
-/// 供并存期级联桥区分「当前激活的旧声明」与「未激活的条件变体声明（如未悬停的 `hover:*`）」。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LegacyWinners(u128);
-
-const _: () = assert!((Property::Animation as usize) < 128);
-
-impl LegacyWinners {
-    #[inline]
-    pub(crate) fn insert(&mut self, property: Property) {
-        self.0 |= 1u128 << (property as usize);
-    }
-
-    #[inline]
-    pub(crate) const fn contains(self, property: Property) -> bool {
-        (self.0 & (1u128 << (property as usize))) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-/// 显式网格模板到 Taffy 轨道组件。
-pub(super) fn grid_template<S: taffy::CheapCloneStr>(
-    template: GridTemplate,
-) -> Vec<GridTemplateComponent<S>> {
-    match template {
-        GridTemplate::None => Vec::new(),
-        GridTemplate::Single(track) => vec![GridTemplateComponent::Single(taffy_track(track))],
-        GridTemplate::Repeat { count, track } => {
-            if count == 0 {
-                return Vec::new();
-            }
-            vec![GridTemplateComponent::Repeat(GridTemplateRepetition {
-                count: RepetitionCount::Count(u16::from(count)),
-                tracks: vec![taffy_track(track)],
-                line_names: Vec::new(),
-            })]
-        }
-    }
-}
-
-/// 一个轨道尺寸到 Taffy 尺寸函数。
-pub(super) fn taffy_track(track: GridTrack) -> TrackSizingFunction {
-    match track {
-        GridTrack::Auto => TrackSizingFunction::AUTO,
-        GridTrack::MinContent => TrackSizingFunction::MIN_CONTENT,
-        GridTrack::MaxContent => TrackSizingFunction::MAX_CONTENT,
-        GridTrack::Fixed(points) => TrackSizingFunction::from_length(points.max(0) as f32),
-        GridTrack::Fraction(fraction) => TrackSizingFunction {
-            min: MinTrackSizingFunction::ZERO,
-            max: MaxTrackSizingFunction::from_fr(f64::from(fraction.max(1))),
-        },
-    }
-}
-
-/// 一个轴上的跨度到 Taffy 线放置。
-pub(super) fn grid_line<S: taffy::CheapCloneStr>(span: GridSpan) -> Line<GridPlacement<S>> {
-    match span {
-        GridSpan::Tracks(0) => Line {
-            start: GridPlacement::Auto,
-            end: GridPlacement::Auto,
-        },
-        GridSpan::Tracks(tracks) => Line {
-            start: GridPlacement::Span(tracks),
-            end: GridPlacement::Auto,
-        },
-        GridSpan::Full => Line {
-            start: taffy::style_helpers::line(1),
-            end: taffy::style_helpers::line(-1),
-        },
-    }
-}
-
-pub(super) fn line_multiplier(line: LineHeight) -> f32 {
-    line.fixed() as f32 / 64.0
 }
 
 /// 把环境或元素方向映射到 Taffy 的布局方向。

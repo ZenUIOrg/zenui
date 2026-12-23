@@ -21,7 +21,7 @@ fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
                 </text>
                 <text
                     aria:label="Chevron"
-                    class="mirror-rtl text-end"
+                    class="rtl:-scale-x-100 text-end"
                     style:width={once(px(40.0))}
                 >
                     ">"
@@ -61,11 +61,11 @@ fn main() {
                 .map(|glyph| glyph.x)
                 .fold(f32::MAX, f32::min);
             println!(
-                "  {label}: x={} text_align={:?} starts_at_right={} mirrored={}",
+                "  {label}: x={} text_align={:?} starts_at_right={} rtl_flipped={}",
                 element.rect().x,
                 element.resolved_style().text_align(),
                 element.rect().right() - first_glyph < 8.0,
-                element.resolved_style().mirrored(),
+                element.world_transform_components()[0] < 0.0,
             );
         }
     }

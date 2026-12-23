@@ -838,6 +838,7 @@ impl Runtime {
                         focused: None,
                         focused_id: None,
                         focused_tag: None,
+                        focus_visible: false,
                         focus_scopes: Vec::new(),
                         settle_before: None,
                         revision: 0,

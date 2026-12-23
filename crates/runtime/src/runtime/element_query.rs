@@ -49,21 +49,6 @@ impl State {
         self.nodes.attrs_mut(aux.attrs)
     }
 
-    pub(crate) fn element_class_styles(&self, element: usize) -> &[zenui_style::StyleDeclaration] {
-        self.nodes
-            .class_styles(self.element_aux(element).class_styles)
-    }
-
-    /// 元素 class 声明的存储句柄；快照与 arena 共享同一份列表，不复制内容。
-    pub(crate) fn element_class_styles_list(&self, element: usize) -> zenui_style::StyleList {
-        self.nodes
-            .aux
-            .class_styles
-            .get(self.element_aux(element).class_styles.raw())
-            .cloned()
-            .unwrap_or_default()
-    }
-
     /// 元素挂载时合成的样式集句柄；快照构建直接复制它。
     pub(crate) fn element_style_set(&self, element: usize) -> zenui_style::cascade::StyleSet {
         self.element_aux(element).style_set
@@ -99,17 +84,25 @@ impl State {
         self.dynamic_classes.insert(element, state);
     }
 
-    pub(crate) fn element_inline_styles(&self, element: usize) -> &[MountedInlineStyle] {
-        self.nodes
-            .inline_styles(self.element_aux(element).inline_styles)
+    pub(crate) fn element_dynamic_css_styles(
+        &self,
+        element: usize,
+    ) -> &[style_mount::MountedCssStyle] {
+        self.dynamic_css_styles
+            .get(&element)
+            .map_or(&[], Vec::as_slice)
     }
 
-    pub(crate) fn element_inline_styles_mut(
+    pub(crate) fn set_element_dynamic_css_styles(
         &mut self,
         element: usize,
-    ) -> &mut Vec<MountedInlineStyle> {
-        let aux = self.element_aux(element);
-        self.nodes.inline_styles_mut(aux.inline_styles)
+        styles: Vec<style_mount::MountedCssStyle>,
+    ) {
+        if styles.is_empty() {
+            self.dynamic_css_styles.remove(&element);
+        } else {
+            self.dynamic_css_styles.insert(element, styles);
+        }
     }
 
     pub(crate) fn element_events(&self, element: usize) -> &[usize] {
@@ -234,8 +227,6 @@ impl AuxArenas {
     pub(super) const fn new() -> Self {
         Self {
             attrs: Pool::new(),
-            class_styles: Pool::new(),
-            inline_styles: Pool::new(),
             events: Pool::new(),
             edits: Pool::new(),
             binding_lists: Pool::new(),
@@ -246,11 +237,6 @@ impl AuxArenas {
     pub(super) fn reserve(&mut self, seed: AuxSeed) -> AuxHandles {
         AuxHandles {
             attrs: AttrListId::from_raw(self.attrs.reserve(seed.attrs)),
-            class_styles: StyleListId::from_raw(
-                self.class_styles
-                    .reserve(seed.class_styles.into_style_list()),
-            ),
-            inline_styles: StyleListId::from_raw(self.inline_styles.reserve(seed.inline_styles)),
             style_set: seed.style_set,
             events: EventListId::from_raw(self.events.reserve(seed.events)),
             edit: EditStateId::from_raw(self.edits.reserve(seed.edit)),
@@ -261,8 +247,6 @@ impl AuxArenas {
 
     pub(super) fn release(&mut self, handles: AuxHandles) {
         self.attrs.release(handles.attrs.raw());
-        self.class_styles.release(handles.class_styles.raw());
-        self.inline_styles.release(handles.inline_styles.raw());
         self.events.release(handles.events.raw());
         self.edits.release(handles.edit.raw());
         self.binding_lists.release(handles.bindings.raw());
@@ -271,15 +255,13 @@ impl AuxArenas {
 
     pub(super) fn live(&self) -> usize {
         self.attrs.live()
-            + self.class_styles.live()
-            + self.inline_styles.live()
             + self.events.live()
             + self.edits.live()
             + self.binding_lists.live()
             + self.semantics.live()
     }
 
-    /// live 辅助列表的堆字节；class 样式切片是进程级静态数据，只计句柄。
+    /// live 辅助列表的堆字节。
     pub(super) fn memory_bytes(&self) -> usize {
         let attrs: usize = self
             .attrs
@@ -287,16 +269,6 @@ impl AuxArenas {
             .map(|list| {
                 std::mem::size_of::<Vec<MountedAttr>>()
                     + list.capacity() * std::mem::size_of::<MountedAttr>()
-            })
-            .sum();
-        let class_styles = self.class_styles.live()
-            * std::mem::size_of::<&'static [zenui_style::StyleDeclaration]>();
-        let inline_styles: usize = self
-            .inline_styles
-            .live_values()
-            .map(|list| {
-                std::mem::size_of::<Vec<MountedInlineStyle>>()
-                    + list.capacity() * std::mem::size_of::<MountedInlineStyle>()
             })
             .sum();
         let events: usize = self
@@ -327,13 +299,11 @@ impl AuxArenas {
             .map(crate::node::BindingList::heap_bytes)
             .sum();
         let semantics = self.semantics.live() * std::mem::size_of::<SnapshotSemantics>();
-        attrs + class_styles + inline_styles + events + edits + binding_lists + semantics
+        attrs + events + edits + binding_lists + semantics
     }
 
     pub(super) fn storage_slots(&self) -> usize {
         self.attrs.storage_len()
-            + self.class_styles.storage_len()
-            + self.inline_styles.storage_len()
             + self.events.storage_len()
             + self.edits.storage_len()
             + self.binding_lists.storage_len()

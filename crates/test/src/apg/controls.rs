@@ -31,6 +31,15 @@ fn checked_state(ctx: &Context<'_, '_>, id: NodeId) -> &'static str {
     }
 }
 
+/// 按下状态（切换按钮 `aria-pressed`）。
+fn pressed_state(ctx: &Context<'_, '_>, id: NodeId) -> &'static str {
+    match ctx.node(id).and_then(|node| node.pressed) {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "",
+    }
+}
+
 /// 展开状态。
 fn expanded_state(ctx: &Context<'_, '_>, id: NodeId) -> &'static str {
     match ctx.node(id).and_then(|node| node.expanded) {
@@ -246,9 +255,13 @@ pub(crate) fn accordion(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
             .tree()
             .node(button)
             .relations
-            .controls
-            .and_then(|target| ctx.tree().index_of(target))
-            .filter(|&panel| ctx.tree().is_shown(panel));
+            .controls_all
+            .iter()
+            .copied()
+            .find_map(|target| {
+                let panel = ctx.tree().index_of(target)?;
+                ctx.tree().is_shown(panel).then_some(panel)
+            });
         match panel {
             None => ctx.problem(
                 Some(id),
@@ -256,7 +269,7 @@ pub(crate) fn accordion(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
             ),
             Some(panel) => {
                 let node = ctx.tree().node(panel);
-                if node.role == Some(Role::Group) && node.relations.labelled_by != Some(id) {
+                if node.role == Some(Role::Group) && !node.relations.labelled_by_all.contains(&id) {
                     let panel = node.id;
                     ctx.problem(
                         Some(panel),
@@ -528,4 +541,284 @@ fn check_slider_keys(ctx: &mut Context<'_, '_>, id: NodeId) -> Checked {
         decrease
     };
     press_toward(ctx, id, start, step)
+}
+
+/// 按钮：名称、可聚焦，以及在启用时响应键盘聚焦（同时识别显式 `role="button"` 与原生 `<button>`）。
+pub(crate) fn button(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let buttons: Vec<usize> = ctx
+        .tree()
+        .scope(root)
+        .into_iter()
+        .filter(|&pos| {
+            let node = ctx.tree().node(pos);
+            node.role == Some(Role::Button) || (node.role.is_none() && node.tag == "button")
+        })
+        .collect();
+    if buttons.is_empty() {
+        let id = ctx.tree().node(root).id;
+        ctx.problem(
+            Some(id),
+            "has no element with role button, so it isn't a button (APG button).",
+        );
+        return Ok(());
+    }
+    let ids: Vec<NodeId> = buttons
+        .iter()
+        .map(|&position| ctx.tree().node(position).id)
+        .collect();
+    for &id in &ids {
+        require_name(ctx, id, "button")?;
+        if ctx
+            .node(id)
+            .is_some_and(|node| !node.disabled && !node.focusable)
+        {
+            ctx.problem(
+                Some(id),
+                "is enabled but not focusable; a button must take focus (APG button).",
+            );
+        }
+    }
+    for id in ids {
+        if ctx.node(id).is_some_and(|node| node.disabled) {
+            continue;
+        }
+        ctx.focus(id)?;
+        if ctx.tree().focus() != Some(id) {
+            ctx.problem(Some(id), "should receive keyboard focus (APG button).");
+            continue;
+        }
+        if ctx.node(id).is_some_and(|node| node.pressed.is_some()) {
+            for key in [Key::Space, Key::Enter] {
+                check_toggles(ctx, id, key, pressed_state, "pressed", "button", 2)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 链接：名称、Tab 可达性与键盘聚焦。
+pub(crate) fn link(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let links = controls(ctx, root, Role::Link);
+    if links.is_empty() {
+        let id = ctx.tree().node(root).id;
+        ctx.problem(
+            Some(id),
+            "has no element with role link, so it isn't a link (APG link).",
+        );
+        return Ok(());
+    }
+    let ids: Vec<NodeId> = links
+        .iter()
+        .map(|&position| ctx.tree().node(position).id)
+        .collect();
+    for &id in &ids {
+        require_name(ctx, id, "link")?;
+        if ctx.node(id).is_some_and(|node| {
+            !node.disabled && (!node.focusable || node.tab_index.is_some_and(|idx| idx < 0))
+        }) {
+            ctx.problem(
+                Some(id),
+                "is enabled but not reachable by Tab; a link must be focusable in Tab order (APG link).",
+            );
+        }
+    }
+    for id in ids {
+        if ctx.node(id).is_some_and(|node| node.disabled) {
+            continue;
+        }
+        ctx.focus(id)?;
+        if ctx.tree().focus() != Some(id) {
+            ctx.problem(Some(id), "should receive keyboard focus (APG link).");
+        }
+    }
+    Ok(())
+}
+
+/// 微调数字输入（SpinButton）：名称、数值与上下方向键步进。
+pub(crate) fn spin_button(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let spinners = controls(ctx, root, Role::SpinButton);
+    if spinners.is_empty() {
+        let id = ctx.tree().node(root).id;
+        ctx.problem(
+            Some(id),
+            "has no element with role spinbutton, so it isn't a spinbutton (APG spinbutton).",
+        );
+        return Ok(());
+    }
+    let ids: Vec<NodeId> = spinners
+        .iter()
+        .map(|&position| ctx.tree().node(position).id)
+        .collect();
+    for id in ids {
+        require_name(ctx, id, "spinbutton")?;
+        let Some(node) = ctx.node(id) else {
+            continue;
+        };
+        let Some(start) = node.value else {
+            ctx.problem(
+                Some(id),
+                "has no numeric value; a spinbutton exposes valuenow (APG spinbutton).",
+            );
+            continue;
+        };
+        let min = node.min;
+        let max = node.max;
+        if node.disabled {
+            continue;
+        }
+        ctx.focus(id)?;
+        if ctx.node(id).is_some_and(|n| n.read_only == Some(true)) {
+            ctx.press(Key::ArrowUp, Modifiers::default())?;
+            if value_of(ctx, id) != start {
+                ctx.problem(
+                    Some(id),
+                    "ArrowUp changed a read-only spinbutton value (ARIA: aria-readonly).",
+                );
+            }
+            continue;
+        }
+        let at_max = max.is_some_and(|m| start >= m);
+        let first = if at_max { Key::ArrowDown } else { Key::ArrowUp };
+        let back = if at_max { Key::ArrowUp } else { Key::ArrowDown };
+        expect_change(ctx, id, first, !at_max)?;
+        expect_change(ctx, id, back, at_max)?;
+        if let Some(min_v) = min {
+            ctx.press(Key::Home, Modifiers::default())?;
+            if value_of(ctx, id) != min_v {
+                ctx.problem(
+                    Some(id),
+                    format!(
+                        "Home should jump to minimum {min_v}, got {} (APG spinbutton).",
+                        value_of(ctx, id)
+                    ),
+                );
+            }
+        }
+        if let Some(max_v) = max {
+            ctx.press(Key::End, Modifiers::default())?;
+            if value_of(ctx, id) != max_v {
+                ctx.problem(
+                    Some(id),
+                    format!(
+                        "End should jump to maximum {max_v}, got {} (APG spinbutton).",
+                        value_of(ctx, id)
+                    ),
+                );
+            }
+        }
+        if min.is_some() || max.is_some() {
+            let step = if value_of(ctx, id) < start {
+                Key::ArrowUp
+            } else {
+                Key::ArrowDown
+            };
+            press_toward(ctx, id, start, step)?;
+        }
+    }
+    Ok(())
+}
+
+/// 窗口分栏手柄（Window Splitter）：可聚焦 `separator`、名称、数值范围与方向键调整。
+pub(crate) fn window_splitter(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let splitters: Vec<usize> = controls(ctx, root, Role::Separator)
+        .into_iter()
+        .filter(|&pos| ctx.tree().node(pos).focusable)
+        .collect();
+    if splitters.is_empty() {
+        let id = ctx.tree().node(root).id;
+        ctx.problem(
+            Some(id),
+            "has no focusable separator, so it isn't a window splitter (APG window splitter).",
+        );
+        return Ok(());
+    }
+    let ids: Vec<NodeId> = splitters
+        .iter()
+        .map(|&position| ctx.tree().node(position).id)
+        .collect();
+    for id in ids {
+        require_name(ctx, id, "window splitter")?;
+        let Some(node) = ctx.node(id) else {
+            continue;
+        };
+        let (Some(start), Some(min), Some(max)) = (node.value, node.min, node.max) else {
+            ctx.problem(
+                Some(id),
+                "needs valuenow, valuemin and valuemax (APG window splitter).",
+            );
+            continue;
+        };
+        if node.disabled || min >= max {
+            continue;
+        }
+        // WAI-ARIA Window Splitter：分隔条语义方向与移动轴正交。
+        // 竖向分隔条（vertical）左右拖动，横向分隔条（horizontal）上下拖动。
+        let vertical_bar = orientation_of(ctx, id) == Orientation::Vertical;
+        let (increase, decrease) = if vertical_bar {
+            if ctx.rtl() {
+                (Key::ArrowLeft, Key::ArrowRight)
+            } else {
+                (Key::ArrowRight, Key::ArrowLeft)
+            }
+        } else {
+            (Key::ArrowDown, Key::ArrowUp)
+        };
+        ctx.focus(id)?;
+        let at_max = start >= max;
+        expect_change(ctx, id, if at_max { decrease } else { increase }, !at_max)?;
+        expect_change(ctx, id, if at_max { increase } else { decrease }, at_max)?;
+    }
+    Ok(())
+}
+
+/// 轮播（Carousel）：具名区域与至少一个可用翻页控件。
+pub(crate) fn carousel(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let containers = ctx.tree().with_role(root, &[Role::Region, Role::Group]);
+    let container = containers.first().copied().unwrap_or(root);
+    let container_id = ctx.tree().node(container).id;
+    require_name(ctx, container_id, "carousel")?;
+    let controls_in: Vec<usize> = ctx
+        .tree()
+        .scope(container)
+        .into_iter()
+        .filter(|&pos| {
+            let node = ctx.tree().node(pos);
+            matches!(node.role, Some(Role::Button | Role::Tab))
+                || (node.role.is_none() && node.tag == "button")
+        })
+        .collect();
+    if controls_in.is_empty() {
+        ctx.problem(
+            Some(container_id),
+            "has no slide navigation controls (buttons or indicator tabs) (APG carousel).",
+        );
+    }
+    for pos in controls_in {
+        let id = ctx.tree().node(pos).id;
+        require_name(ctx, id, "carousel")?;
+    }
+    Ok(())
+}
+
+/// 短时通知（Toast）：至少一个 `status` 或 `alert` 实时区域，且可见时具备非空文本/名称。
+pub(crate) fn toast(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let regions = ctx.tree().with_role(root, &[Role::Status, Role::Alert]);
+    if regions.is_empty() {
+        let id = ctx.tree().node(root).id;
+        ctx.problem(
+            Some(id),
+            "has no status or alert live region, so it isn't a toast (ARIA live region).",
+        );
+        return Ok(());
+    }
+    for pos in regions {
+        let node = ctx.tree().node(pos);
+        if node.shown && node.name.trim().is_empty() {
+            ctx.problem(
+                Some(node.id),
+                "is an open live region with empty accessible text (ARIA live region).",
+            );
+        }
+    }
+    Ok(())
 }

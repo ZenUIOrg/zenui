@@ -480,7 +480,9 @@ impl GestureState {
             PointerEventKind::Move => self.moved(tree, sample),
             PointerEventKind::Up => self.up(tree, sample),
             PointerEventKind::Cancel => self.cancel(tree, sample),
-            PointerEventKind::Enter | PointerEventKind::Leave => GestureOutcome::default(),
+            PointerEventKind::Enter | PointerEventKind::Leave | PointerEventKind::LostCapture => {
+                GestureOutcome::default()
+            }
         }
     }
 

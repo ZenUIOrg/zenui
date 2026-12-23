@@ -6,7 +6,6 @@ use std::rc::Rc;
 use zenui::prelude::*;
 use zenui::style::token::ColorToken;
 use zenui::style::vocabulary::Role;
-use zenui::style::{Color, Property, StyleOrigin, StyleValue};
 use zenui::ui::{Button, ButtonOptions, Link, LinkOptions};
 
 use super::support::{alt_key, click_pointer, label_id, repeat_key, snapshot};
@@ -100,28 +99,20 @@ fn visited_and_disabled_links_use_only_theme_tokens() {
         let (runtime, _count, _node) = counting_link("Docs", options);
         let presenting = snapshot(&runtime);
         let link = presenting.find_label("Docs").expect("link");
-        link.styles()
-            .iter()
-            .find(|declaration| {
-                declaration.origin() == StyleOrigin::Inline
-                    && declaration.property() == Property::TextColor
-            })
-            .map(|declaration| declaration.value())
+        crate::cascade_probe::resolve(link).text.color.0
     };
 
     assert_eq!(
         color_of(LinkOptions::default()),
-        Some(StyleValue::Color(Color::Token(ColorToken::Primary)))
+        crate::cascade_probe::token_rgba(ColorToken::Primary)
     );
     assert_eq!(
         color_of(LinkOptions::default().visited(true)),
-        Some(StyleValue::Color(Color::Token(ColorToken::MutedForeground)))
+        crate::cascade_probe::token_rgba(ColorToken::MutedForeground)
     );
     assert_eq!(
         color_of(LinkOptions::default().visited(true).disabled(true)),
-        Some(StyleValue::Color(Color::Token(
-            ColorToken::DisabledForeground
-        ))),
+        crate::cascade_probe::token_rgba(ColorToken::DisabledForeground),
         "disabled wins over visited"
     );
 }

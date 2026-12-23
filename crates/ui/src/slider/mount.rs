@@ -8,7 +8,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use std::sync::LazyLock;
 use zenui_behavior::drag::{
     SliderBehavior, SliderConfig, SliderMode, SliderThumb, SliderValues, ValueRange,
 };
@@ -17,13 +16,12 @@ use zenui_runtime::{
     ElementRef, Memo, MountError, MountPlan, MountResult, Read, Signal, element_ref, memo,
     mount_cx, signal,
 };
+use zenui_style::Length;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Length, StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    Attr, InlineStyle, PlanNode, keyed_attr, on_blur, on_focus, on_input, on_keydown,
-    on_pointer_cancel, on_pointer_down, on_pointer_move, on_pointer_up, semantic_label,
-    semantic_relation, semantic_role, semantic_state, semantic_text, style_height, style_width,
-    styled_element, styled_element_with_ref,
+    Attr, PlanNode, keyed_attr, on_blur, on_focus, on_input, on_keydown, on_pointer_cancel,
+    on_pointer_down, on_pointer_move, on_pointer_up, semantic_label, semantic_relation,
+    semantic_role, semantic_state, semantic_text,
 };
 
 use super::adapter::{
@@ -421,7 +419,7 @@ fn build_plan(inputs: PlanInputs) -> PlanNode {
             row.push(ticks);
         }
         row.push(track_node);
-        outer_children.push(styled_element(
+        outer_children.push(crate::ui_element(
             "view",
             vec![semantic_role(Role::Spacer)],
             row_styles(),
@@ -450,9 +448,9 @@ fn build_plan(inputs: PlanInputs) -> PlanNode {
             semantic_role(Role::Group),
             semantic_label(Read::Static(label)),
         ];
-        styled_element("view", attrs, column_styles(), Vec::new(), outer_children)
+        crate::ui_element("view", attrs, column_styles(), Vec::new(), outer_children)
     } else {
-        styled_element(
+        crate::ui_element(
             "view",
             vec![semantic_role(Role::Spacer)],
             column_styles(),
@@ -485,17 +483,17 @@ fn single_track(
     let vertical = orientation == SliderOrientation::Vertical;
     let inline = if vertical {
         vec![
-            style_width(Read::Static(Length::px(TRACK_THICKNESS))),
-            style_height(Read::Static(Length::px(track_length))),
+            zenui_view::style_css("width", Read::Static(Length::px(TRACK_THICKNESS))),
+            zenui_view::style_css("height", Read::Static(Length::px(track_length))),
         ]
     } else {
         vec![
-            style_width(Read::Static(Length::px(track_length))),
-            style_height(Read::Static(Length::px(TRACK_THICKNESS))),
+            zenui_view::style_css("width", Read::Static(Length::px(track_length))),
+            zenui_view::style_css("height", Read::Static(Length::px(TRACK_THICKNESS))),
         ]
     };
 
-    let fill_node = styled_element(
+    let fill_node = crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         if vertical {
@@ -504,9 +502,9 @@ fn single_track(
             fill_styles()
         },
         vec![if vertical {
-            style_height(Read::from(fills[0]))
+            zenui_view::style_css("height", Read::from(fills[0]))
         } else {
-            style_width(Read::from(fills[0]))
+            zenui_view::style_css("width", Read::from(fills[0]))
         }],
         Vec::new(),
     );
@@ -522,7 +520,7 @@ fn single_track(
         read_only_read,
         Rc::clone(&slot),
     );
-    let rail = styled_element(
+    let rail = crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         if vertical {
@@ -537,7 +535,7 @@ fn single_track(
     if vertical {
         children.reverse();
     }
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "view",
         track,
         track_attrs(&slot, track_disabled),
@@ -601,17 +599,17 @@ fn range_track(
     let attrs = track_attrs(&slot, track_disabled);
     let track_inline = if vertical {
         vec![
-            style_width(Read::Static(Length::px(TRACK_THICKNESS))),
-            style_height(Read::Static(Length::px(track_length))),
+            zenui_view::style_css("width", Read::Static(Length::px(TRACK_THICKNESS))),
+            zenui_view::style_css("height", Read::Static(Length::px(track_length))),
         ]
     } else {
         vec![
-            style_width(Read::Static(Length::px(track_length))),
-            style_height(Read::Static(Length::px(TRACK_THICKNESS))),
+            zenui_view::style_css("width", Read::Static(Length::px(track_length))),
+            zenui_view::style_css("height", Read::Static(Length::px(TRACK_THICKNESS))),
         ]
     };
 
-    let lower_fill = styled_element(
+    let lower_fill = crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         if vertical {
@@ -620,13 +618,13 @@ fn range_track(
             muted_fill_styles()
         },
         vec![if vertical {
-            style_height(Read::from(fills[0]))
+            zenui_view::style_css("height", Read::from(fills[0]))
         } else {
-            style_width(Read::from(fills[0]))
+            zenui_view::style_css("width", Read::from(fills[0]))
         }],
         Vec::new(),
     );
-    let selected_fill = styled_element(
+    let selected_fill = crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         if vertical {
@@ -635,13 +633,13 @@ fn range_track(
             fill_styles()
         },
         vec![if vertical {
-            style_height(Read::from(*selected))
+            zenui_view::style_css("height", Read::from(*selected))
         } else {
-            style_width(Read::from(*selected))
+            zenui_view::style_css("width", Read::from(*selected))
         }],
         Vec::new(),
     );
-    let rail = styled_element(
+    let rail = crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         if vertical {
@@ -681,7 +679,7 @@ fn range_track(
     if vertical {
         children.reverse();
     }
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "view",
         track,
         attrs,
@@ -725,7 +723,7 @@ fn interactive_thumb(
     attrs.push(on_blur(blur_handler(Rc::clone(&slot))));
     attrs.push(on_keydown(key_handler(Rc::clone(&slot), thumb)));
     attrs.push(on_input(input_handler(Rc::clone(&slot), thumb)));
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "view",
         element,
         attrs,
@@ -793,16 +791,16 @@ fn ticks_node(count: u32, orientation: SliderOrientation, track_length: f32) -> 
     for _ in 0..count {
         let inline = if vertical {
             vec![
-                style_width(Read::Static(Length::px(RAIL_THICKNESS))),
-                style_height(Read::Static(Length::px(1.0))),
+                zenui_view::style_css("width", Read::Static(Length::px(RAIL_THICKNESS))),
+                zenui_view::style_css("height", Read::Static(Length::px(1.0))),
             ]
         } else {
             vec![
-                style_width(Read::Static(Length::px(1.0))),
-                style_height(Read::Static(Length::px(RAIL_THICKNESS))),
+                zenui_view::style_css("width", Read::Static(Length::px(1.0))),
+                zenui_view::style_css("height", Read::Static(Length::px(RAIL_THICKNESS))),
             ]
         };
-        ticks.push(styled_element(
+        ticks.push(crate::ui_element(
             "view",
             vec![semantic_role(Role::Spacer)],
             tick_styles(),
@@ -812,16 +810,16 @@ fn ticks_node(count: u32, orientation: SliderOrientation, track_length: f32) -> 
     }
     let inline = if vertical {
         vec![
-            style_width(Read::Static(Length::px(TICK_STRIP))),
-            style_height(Read::Static(Length::px(track_length))),
+            zenui_view::style_css("width", Read::Static(Length::px(TICK_STRIP))),
+            zenui_view::style_css("height", Read::Static(Length::px(track_length))),
         ]
     } else {
         vec![
-            style_width(Read::Static(Length::px(track_length))),
-            style_height(Read::Static(Length::px(TICK_STRIP))),
+            zenui_view::style_css("width", Read::Static(Length::px(track_length))),
+            zenui_view::style_css("height", Read::Static(Length::px(TICK_STRIP))),
         ]
     };
-    Some(styled_element(
+    Some(crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         if vertical {
@@ -835,7 +833,7 @@ fn ticks_node(count: u32, orientation: SliderOrientation, track_length: f32) -> 
 }
 
 fn single_value_text(value_text: ElementRef, text: &Memo<String>) -> PlanNode {
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "text",
         value_text,
         Vec::new(),
@@ -853,8 +851,11 @@ fn range_value_row(
 ) -> PlanNode {
     let lower = single_value_text(lower, &texts[0]);
     let upper = single_value_text(upper, &texts[1]);
-    let inline = vec![style_width(Read::Static(Length::px(track_length)))];
-    styled_element(
+    let inline = vec![zenui_view::style_css(
+        "width",
+        Read::Static(Length::px(track_length)),
+    )];
+    crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         value_row_styles(),
@@ -863,24 +864,17 @@ fn range_value_row(
     )
 }
 
-fn thumb_size_styles() -> Vec<InlineStyle> {
+fn thumb_size_styles() -> Vec<zenui_view::CssInlineStyle> {
     vec![
-        style_width(Read::Static(Length::px(THUMB_SIZE))),
-        style_height(Read::Static(Length::px(THUMB_SIZE))),
+        zenui_view::style_css("width", Read::Static(Length::px(THUMB_SIZE))),
+        zenui_view::style_css("height", Read::Static(Length::px(THUMB_SIZE))),
     ]
-}
-
-fn classes(literal: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(literal).unwrap_or_else(|errors| {
-        panic!("invalid internal slider class literal {literal:?}: {errors:?}")
-    })
 }
 
 macro_rules! class_styles {
     ($name:ident, $literal:literal) => {
-        fn $name() -> &'static [StyleDeclaration] {
-            static PARSED: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| classes($literal));
-            PARSED.as_slice()
+        fn $name() -> &'static ::zenui_style::cascade::Sheet {
+            crate::ui_recipe!($literal)
         }
     };
 }
@@ -897,21 +891,24 @@ class_styles!(
 );
 class_styles!(
     thumb_styles,
-    "rounded-full bg-accent cursor-grab focus-visible:ring focus-visible:outline-offset-2 disabled:opacity-50"
+    "rounded-full bg-primary cursor-grab focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50"
 );
-class_styles!(fill_styles, "h-1 rounded-full bg-accent");
-class_styles!(fill_vertical_styles, "w-1 rounded-full bg-accent");
-class_styles!(muted_fill_styles, "h-1 rounded-full bg-control");
-class_styles!(muted_fill_vertical_styles, "w-1 rounded-full bg-control");
-class_styles!(rail_styles, "flex-1 h-1 rounded-full bg-control");
-class_styles!(rail_vertical_styles, "flex-1 w-1 rounded-full bg-control");
-class_styles!(tick_styles, "bg-control");
+class_styles!(fill_styles, "h-1 rounded-full bg-primary");
+class_styles!(fill_vertical_styles, "w-1 rounded-full bg-primary");
+class_styles!(muted_fill_styles, "h-1 rounded-full bg-muted");
+class_styles!(muted_fill_vertical_styles, "w-1 rounded-full bg-muted");
+class_styles!(rail_styles, "flex-1 h-1 rounded-full bg-muted");
+class_styles!(rail_vertical_styles, "flex-1 w-1 rounded-full bg-muted");
+class_styles!(tick_styles, "bg-muted");
 class_styles!(ticks_styles, "flex flex-row items-center justify-between");
 class_styles!(
     ticks_vertical_styles,
     "flex flex-col items-center justify-between"
 );
-class_styles!(value_text_styles, "text-sm text-muted text-center");
+class_styles!(
+    value_text_styles,
+    "text-sm text-muted-foreground text-center"
+);
 class_styles!(
     value_row_styles,
     "flex flex-row items-center justify-between"

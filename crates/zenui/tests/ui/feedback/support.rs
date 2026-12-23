@@ -1,7 +1,8 @@
 //! 反馈与展示组件公共入口测试的快照辅助。
 
 use zenui::prelude::*;
-use zenui::style::{LoopAnimation, Property, StyleValue};
+use zenui::style::Length;
+use zenui::style::cascade::{BuiltinAnimationVal, ComputedStyle, LengthPercentage};
 
 pub(super) fn snapshot(runtime: &Runtime) -> PresentationSnapshot {
     runtime.presentation().expect("snapshot")
@@ -31,30 +32,37 @@ pub(super) fn direct_text(element: &SnapshotElement) -> Option<String> {
     })
 }
 
-/// 基础条件下的类型化样式值；后者（inline）覆盖前者。
-pub(super) fn style(element: &SnapshotElement, property: Property) -> Option<StyleValue> {
-    element
-        .styles()
-        .iter()
-        .rev()
-        .find(|declaration| {
-            declaration.property() == property && declaration.condition() == Condition::BASE
-        })
-        .map(|declaration| declaration.value())
+pub(super) fn resolved(element: &SnapshotElement) -> ComputedStyle {
+    crate::cascade_probe::resolve(element)
 }
 
 pub(super) fn width(element: &SnapshotElement) -> Option<Length> {
-    match style(element, Property::Width)? {
-        StyleValue::Length(length) => Some(length),
-        _ => None,
+    crate::cascade_probe::size_length(resolved(element).layout.width)
+}
+
+pub(super) fn height(element: &SnapshotElement) -> Option<Length> {
+    crate::cascade_probe::size_length(resolved(element).layout.height)
+}
+
+pub(super) fn bg(element: &SnapshotElement) -> [u8; 4] {
+    resolved(element).paint.background_color.0
+}
+
+pub(super) fn text_color(element: &SnapshotElement) -> [u8; 4] {
+    resolved(element).text.color.0
+}
+
+pub(super) fn radius_px(element: &SnapshotElement) -> f32 {
+    match resolved(element).paint.border_radius.top_left {
+        LengthPercentage::Px(px) => px.to_f32_px(),
+        LengthPercentage::Percent(p) => p.to_f64_percent() as f32,
+        LengthPercentage::Calc { px, .. } => px.to_f32_px(),
+        LengthPercentage::Math(_) => 0.0,
     }
 }
 
-pub(super) fn animation(element: &SnapshotElement) -> Option<LoopAnimation> {
-    match style(element, Property::Animation)? {
-        StyleValue::Animation(animation) => Some(animation),
-        _ => None,
-    }
+pub(super) fn animation(element: &SnapshotElement) -> BuiltinAnimationVal {
+    crate::cascade_probe::loop_animation(element)
 }
 
 pub(super) fn label_id(runtime: &Runtime, label: &str) -> NodeId {

@@ -1,10 +1,10 @@
 //! `Badge` 的计数上限、文本/点形状、名称与色调。
 
 use zenui::prelude::*;
-use zenui::style::token::{ColorToken, TokenId};
+use zenui::style::token::ColorToken;
 use zenui::ui::{Badge, BadgeContent, BadgeOptions, BadgeTone};
 
-use super::support::{children, direct_text, element, snapshot, style};
+use super::support::{bg, children, direct_text, element, snapshot, width};
 
 #[test]
 fn a_count_badge_caps_the_visible_text_and_keeps_a_short_name() {
@@ -75,22 +75,17 @@ fn a_text_badge_renders_its_text_and_a_dot_has_no_content() {
         .expect("text badge");
     assert_eq!(direct_text(text).as_deref(), Some("New"));
     assert_eq!(
-        style(text, Property::Background),
-        Some(StyleValue::Token(TokenId::Color(ColorToken::Primary)))
+        bg(text),
+        crate::cascade_probe::token_rgba(ColorToken::Primary)
     );
 
     let dot = element(&presenting, "3 notifications");
     assert!(children(dot).is_empty());
     assert_eq!(
-        style(dot, Property::Background),
-        Some(StyleValue::Token(TokenId::Color(ColorToken::Destructive)))
+        bg(dot),
+        crate::cascade_probe::token_rgba(ColorToken::Destructive)
     );
-    assert_eq!(
-        style(dot, Property::Width),
-        Some(StyleValue::Token(TokenId::Spacing(
-            zenui::style::token::SpacingToken::Step2
-        )))
-    );
+    assert_eq!(width(dot), Some(px(8.0)));
 }
 
 /// 组件内部持有计数 signal，并用按钮在 turn 内推进它。

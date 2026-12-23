@@ -1,11 +1,10 @@
 //! `Skeleton` 的形状、尺寸覆盖、脉冲与无障碍跳过。
 
 use zenui::prelude::*;
-use zenui::style::LoopAnimation;
-use zenui::style::token::TokenId;
+use zenui::style::cascade::BuiltinAnimationVal;
 use zenui::ui::{Skeleton, SkeletonOptions, SkeletonShape};
 
-use super::support::{animation, snapshot, style, width};
+use super::support::{animation, height, radius_px, snapshot, width};
 
 #[test]
 fn a_text_skeleton_is_a_skipped_pulsing_placeholder() {
@@ -21,19 +20,11 @@ fn a_text_skeleton_is_a_skipped_pulsing_placeholder() {
     assert_eq!(skeleton.semantics().role(), Some(Role::Spacer));
     assert_eq!(
         animation(skeleton),
-        Some(LoopAnimation::Pulse),
+        BuiltinAnimationVal::Pulse,
         "placeholders breathe by default"
     );
-    assert_eq!(
-        style(skeleton, Property::Width),
-        Some(StyleValue::FullWidth)
-    );
-    assert_eq!(
-        style(skeleton, Property::Height),
-        Some(StyleValue::Token(TokenId::Spacing(
-            zenui::style::token::SpacingToken::Step4
-        )))
-    );
+    assert_eq!(width(skeleton), Some(Length::percent(100.0)));
+    assert_eq!(height(skeleton), Some(px(16.0)));
     assert!(skeleton.semantics().actions().is_empty());
 }
 
@@ -49,7 +40,7 @@ fn the_view_macro_lowers_loop_animation_classes() {
         .expect("mount");
     let presenting = snapshot(&runtime);
     let root = presenting.elements().next().expect("view");
-    assert_eq!(animation(root), Some(LoopAnimation::Spin));
+    assert_eq!(animation(root), BuiltinAnimationVal::Spin);
 }
 
 #[test]
@@ -82,25 +73,12 @@ fn shape_and_static_mode_change_the_geometry_and_motion() {
     assert_eq!(skeletons.len(), 2);
     assert_eq!(
         animation(skeletons[0]),
-        Some(LoopAnimation::None),
+        BuiltinAnimationVal::None,
         "static placeholders opt out of the pulse"
     );
-    assert_eq!(
-        style(skeletons[0], Property::Width),
-        Some(StyleValue::Token(TokenId::Spacing(
-            zenui::style::token::SpacingToken::Step8
-        )))
-    );
-    assert_eq!(
-        style(skeletons[0], Property::Radius),
-        Some(StyleValue::Token(TokenId::Radius(
-            zenui::style::token::RadiusToken::Full
-        )))
-    );
+    assert_eq!(width(skeletons[0]), Some(px(32.0)));
+    assert!(radius_px(skeletons[0]) >= 9999.0);
     assert_eq!(width(skeletons[1]), Some(Length::percent(50.0)));
-    assert_eq!(
-        style(skeletons[1], Property::Height),
-        Some(StyleValue::Length(px(12.0)))
-    );
-    assert_eq!(animation(skeletons[1]), Some(LoopAnimation::Pulse));
+    assert_eq!(height(skeletons[1]), Some(px(12.0)));
+    assert_eq!(animation(skeletons[1]), BuiltinAnimationVal::Pulse);
 }

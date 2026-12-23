@@ -16,14 +16,20 @@ use zenui_render::AccessibilitySnapshot;
 use crate::{TestError, TestWindow};
 
 /// 元素的关系目标；目标只来自已提交的节点身份。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Relations {
-    /// 提供名称的目标。
+    /// 提供名称的首个目标。
     pub(crate) labelled_by: Option<NodeId>,
-    /// 提供描述的目标。
+    /// 提供名称的全部有序目标。
+    pub(crate) labelled_by_all: Vec<NodeId>,
+    /// 提供描述的首个目标。
     pub(crate) described_by: Option<NodeId>,
-    /// 被该控件操作的目标。
+    /// 提供描述的全部有序目标。
+    pub(crate) described_by_all: Vec<NodeId>,
+    /// 被该控件操作的首个目标。
     pub(crate) controls: Option<NodeId>,
+    /// 被该控件操作的全部有序目标。
+    pub(crate) controls_all: Vec<NodeId>,
     /// 焦点留在控件上时的活动项。
     pub(crate) active_descendant: Option<NodeId>,
 }
@@ -53,6 +59,7 @@ pub(crate) struct PatternNode {
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
     pub(crate) checked: Option<bool>,
+    pub(crate) pressed: Option<bool>,
     pub(crate) indeterminate: Option<bool>,
     pub(crate) read_only: Option<bool>,
     pub(crate) modal: Option<bool>,
@@ -151,6 +158,7 @@ impl PatternTree {
             selected: semantics.state(SnapshotState::Selected),
             expanded: semantics.state(SnapshotState::Expanded),
             checked: semantics.state(SnapshotState::Checked),
+            pressed: semantics.state(SnapshotState::Pressed),
             indeterminate: semantics.state(SnapshotState::Indeterminate),
             read_only: semantics.state(SnapshotState::ReadOnly),
             modal: semantics.state(SnapshotState::Modal),
@@ -166,8 +174,17 @@ impl PatternTree {
             max: range.map(|range| range.max()),
             relations: Relations {
                 labelled_by: relations.and_then(|relations| relations.labelled_by()),
+                labelled_by_all: relations
+                    .map(|relations| relations.labelled_by_all().to_vec())
+                    .unwrap_or_default(),
                 described_by: relations.and_then(|relations| relations.described_by()),
+                described_by_all: relations
+                    .map(|relations| relations.described_by_all().to_vec())
+                    .unwrap_or_default(),
                 controls: relations.and_then(|relations| relations.controls()),
+                controls_all: relations
+                    .map(|relations| relations.controls_all().to_vec())
+                    .unwrap_or_default(),
                 active_descendant: relations.and_then(|relations| relations.active_descendant()),
             },
             parent,
@@ -321,19 +338,25 @@ impl PatternTree {
             position != popup
                 && self.is_shown(position)
                 && !self.is_in_subtree(position, popup)
-                && self.nodes[position].relations.controls == Some(id)
+                && self.nodes[position].relations.controls_all.contains(&id)
         })
     }
 
     /// `element` 的 `controls` 指向的、带指定角色之一的已显示元素。
     pub(crate) fn popup_of(&self, element: usize, roles: &[Role]) -> Option<usize> {
-        let target = self.nodes[element].relations.controls?;
-        let position = self.index_of(target)?;
-        (self.is_shown(position)
-            && self.nodes[position]
-                .role
-                .is_some_and(|role| roles.contains(&role)))
-        .then_some(position)
+        self.nodes[element]
+            .relations
+            .controls_all
+            .iter()
+            .copied()
+            .find_map(|target| {
+                let position = self.index_of(target)?;
+                (self.is_shown(position)
+                    && self.nodes[position]
+                        .role
+                        .is_some_and(|role| roles.contains(&role)))
+                .then_some(position)
+            })
     }
 
     /// 失败信息里的元素描述：部件槽位、标签、角色、名称与结构路径。

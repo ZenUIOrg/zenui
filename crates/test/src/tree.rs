@@ -247,11 +247,16 @@ fn project_element(
             .iter()
             .map(|attr| (attr.name().to_owned(), value_text(attr.value())))
             .collect(),
-        styles: element
-            .styles()
-            .iter()
-            .map(|style| format!("{style:?}"))
-            .collect(),
+        styles: {
+            let mut styles = Vec::new();
+            if !element.style_set().is_empty() {
+                styles.push(format!("{:?}", element.style_set()));
+            }
+            for decl in element.inline_decls() {
+                styles.push(format!("{decl:?}"));
+            }
+            styles
+        },
         children: element
             .children()
             .enumerate()

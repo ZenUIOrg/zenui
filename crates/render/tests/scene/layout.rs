@@ -7,13 +7,13 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::parse_class_literal;
 use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotText};
 use zenui_render::{
     AnchorAlign, AnchorSide, Direction, InteractionPaths, PaintCache, PhysicalAlign, PhysicalSide,
     Point, Rect, Scene, SceneCache, SceneEnv, Viewport,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(600.0, 400.0, 1.0).expect("viewport")
@@ -27,41 +27,34 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+fn width(value: f32) -> String {
+    format!("width: {value}px")
 }
 
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+fn height(value: f32) -> String {
+    format!("height: {value}px")
 }
 
-fn height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
-}
-
-fn inline(property: Property, value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(property, StyleValue::Points(value as i32))
-}
-
-/// 一个 `view` 元素；class 声明在前，inline 声明在后。
+/// 一个 `view` 元素；Tailwind class 进 `StyleSet`，inline CSS 进 `inline_decls`。
 fn element(
     slot: u32,
     label: &'static str,
     class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    inline_styles: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        semantics(label),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "view",
+            Vec::new(),
+            None,
+            semantics(label),
+            children,
+        )
+        .with_style_set(tw_fixture::style_set(class))
+        .with_inline_decls(tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 fn snapshot(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
@@ -87,23 +80,24 @@ fn text_element(
     slot: u32,
     text_slot: u32,
     class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    inline_styles: Vec<String>,
     value: &str,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "text",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        semantics("text"),
-        vec![SnapshotNode::Text(SnapshotText::new(
-            node(text_slot).presentation_key(),
-            value.to_owned(),
-        ))],
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "text",
+            Vec::new(),
+            None,
+            semantics("text"),
+            vec![SnapshotNode::Text(SnapshotText::new(
+                node(text_slot).presentation_key(),
+                value.to_owned(),
+            ))],
+        )
+        .with_style_set(tw_fixture::style_set(class))
+        .with_inline_decls(tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 fn first_glyph_x(scene: &Scene, slot: u32) -> f32 {
@@ -136,9 +130,9 @@ fn assert_rect(scene: &Scene, slot: u32, expected: Rect) {
 fn parent_and_child(
     revision: u64,
     parent_class: &'static str,
-    parent_inline: Vec<StyleDeclaration>,
+    parent_inline: Vec<String>,
     child_class: &'static str,
-    child_inline: Vec<StyleDeclaration>,
+    child_inline: Vec<String>,
 ) -> PresentationSnapshot {
     snapshot(
         revision,
@@ -342,29 +336,21 @@ fn dynamic_inline_min_and_max_lengths_constrain_layout() {
         vec![element(
             1,
             "row",
-            "flex-row",
+            "flex flex-row",
             Vec::new(),
             vec![
                 element(
                     2,
                     "min-width",
                     "",
-                    vec![
-                        StyleDeclaration::inline(Property::MinWidth, StyleValue::Length(px(180.0))),
-                        width(40.0),
-                        height(10.0),
-                    ],
+                    vec![String::from("min-width: 180px"), width(40.0), height(10.0)],
                     Vec::new(),
                 ),
                 element(
                     3,
                     "max-height",
                     "",
-                    vec![
-                        StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(px(30.0))),
-                        width(50.0),
-                        height(100.0),
-                    ],
+                    vec![String::from("max-height: 30px"), width(50.0), height(100.0)],
                     Vec::new(),
                 ),
             ],
@@ -459,8 +445,6 @@ fn min_and_max_constraints_clamp_the_absolute_box() {
 
 #[test]
 fn a_dynamic_inline_max_height_clamps_the_box() {
-    let max_height =
-        |value: Length| StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(value));
     let snapshot = snapshot(
         1,
         vec![element(
@@ -478,14 +462,14 @@ fn a_dynamic_inline_max_height_clamps_the_box() {
                         3,
                         "pixel-cap",
                         "",
-                        vec![height(100.0), max_height(px(40.0))],
+                        vec![height(100.0), String::from("max-height: 40px")],
                         Vec::new(),
                     ),
                     element(
                         4,
                         "percent-cap",
                         "",
-                        vec![height(100.0), max_height(Length::percent(25.0))],
+                        vec![height(100.0), String::from("max-height: 25%")],
                         Vec::new(),
                     ),
                 ],
@@ -507,22 +491,15 @@ fn a_dynamic_inline_max_height_clamps_the_box() {
 
 #[test]
 fn an_inline_max_height_caps_an_auto_height_box_and_creates_overflow() {
-    use zenui::style::Overflow;
-
     let snapshot = snapshot(
         1,
         vec![element(
             1,
             "viewport",
             "",
-            vec![
-                StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(px(100.0))),
-                StyleDeclaration::inline(
-                    Property::OverflowX,
-                    StyleValue::Overflow(Overflow::Hidden),
-                ),
-                StyleDeclaration::inline(Property::OverflowY, StyleValue::Overflow(Overflow::Auto)),
-            ],
+            vec![String::from(
+                "max-height: 100px; overflow-x: hidden; overflow-y: auto",
+            )],
             vec![element(
                 2,
                 "content-view",
@@ -867,14 +844,15 @@ fn hit_damage_and_uia_share_the_absolute_geometry() {
 
 #[test]
 fn an_absolute_text_input_keeps_text_and_caret_inside_its_rect() {
-    let input = SnapshotElement::new(
+    let input = tw_fixture::element(
         node(3),
         "text-input",
+        "absolute top-4 left-4",
+        "",
         vec![SnapshotAttr::new(
             "value",
             SnapshotValue::Text(String::from("hello")),
         )],
-        StyleList::from_vec(classes("absolute top-4 left-4")),
         Some(TextEditState::new(2, 2, None, None, None)),
         semantics("draft"),
         Vec::new(),
@@ -999,14 +977,14 @@ fn overflow_and_negative_insets_keep_emitted_geometry_finite() {
                         4,
                         "negative",
                         "absolute top-2 left-2",
-                        vec![width(20.0), height(20.0), inline(Property::InsetLeft, -8.0)],
+                        vec![width(20.0), height(20.0), String::from("left: -8px")],
                         Vec::new(),
                     ),
                     element(
                         5,
                         "degenerate",
                         "absolute top-0 left-0",
-                        vec![width(-40.0), height(-40.0)],
+                        vec![width(0.0), height(0.0)],
                         Vec::new(),
                     ),
                 ],
@@ -1281,7 +1259,7 @@ fn directional_graphics_mirror_only_when_explicitly_marked() {
                 element(
                     2,
                     "chevron",
-                    "mirror-rtl",
+                    "rtl:-scale-x-100",
                     vec![width(16.0), height(16.0)],
                     Vec::new(),
                 ),
@@ -1292,36 +1270,36 @@ fn directional_graphics_mirror_only_when_explicitly_marked() {
     let ltr = build_directed(&snapshot, Direction::Ltr);
     let rtl = build_directed(&snapshot, Direction::Rtl);
     assert!(
-        !ltr.node(node(2))
+        ltr.node(node(2))
             .expect("chevron")
-            .resolved_style()
-            .mirrored()
+            .world_transform_components()[0]
+            > 0.0
     );
     assert!(
         rtl.node(node(2))
             .expect("chevron")
-            .resolved_style()
-            .mirrored()
+            .world_transform_components()[0]
+            < 0.0
     );
     for scene in [&ltr, &rtl] {
         assert!(
-            !scene
+            scene
                 .node(node(3))
                 .expect("badge")
-                .resolved_style()
-                .mirrored(),
-            "the marker is opt-in, not inherited"
+                .world_transform_components()[0]
+                > 0.0,
+            "the transform is opt-in, not inherited"
         );
     }
     assert_eq!(
         rect(&rtl, 2).width,
         rect(&ltr, 2).width,
-        "mirroring is a paint flag, not a size change"
+        "mirroring is a paint transform, not a size change"
     );
     assert_eq!(
         rect(&rtl, 2).height,
         rect(&ltr, 2).height,
-        "mirroring is a paint flag, not a size change"
+        "mirroring is a paint transform, not a size change"
     );
 }
 
@@ -1332,7 +1310,7 @@ fn direction_changes_force_a_full_retained_layout_rebuild() {
         vec![element(
             1,
             "wrapper",
-            "flex-row w-full",
+            "flex flex-row w-full",
             Vec::new(),
             vec![element(
                 2,
@@ -1415,10 +1393,7 @@ fn inline_length_max_constraints_resolve_like_explicit_sizes() {
             1,
             "bounded",
             "flex flex-col",
-            vec![
-                StyleDeclaration::inline(Property::MaxWidth, StyleValue::Length(px(50.0))),
-                StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(em(2.0))),
-            ],
+            vec![String::from("max-width: 50px; max-height: 2em")],
             vec![element(
                 2,
                 "content",

@@ -896,9 +896,21 @@ impl zenui_view::IntoText for Field<String> {
     }
 }
 
+impl zenui_view::IntoCssValue for Field<String> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::Read::from(self))
+    }
+}
+
 impl zenui_view::IntoClass for Field<String> {
     fn into_class(self) -> zenui_view::ClassInput {
         zenui_view::ClassInput::Dynamic(zenui_view::Read::from(self))
+    }
+}
+
+impl From<Field<String>> for zenui_view::ClassInput {
+    fn from(value: Field<String>) -> Self {
+        zenui_view::IntoClass::into_class(value)
     }
 }
 

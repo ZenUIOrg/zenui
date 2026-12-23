@@ -232,22 +232,23 @@ fn invalid_trails_and_limits_are_rejected_at_mount() {
 
 #[test]
 fn wrapping_is_the_default_and_can_be_turned_off_explicitly() {
+    use zenui::style::cascade::FlexWrapVal;
+
     let (items, _home, _projects) = counting_items();
     let runtime = mount(items, BreadcrumbOptions::default());
     let presenting = snapshot(&runtime);
     let root = presenting.find_label("Breadcrumb").expect("group");
-    assert!(declares(root, zenui::style::Property::FlexWrap));
+    assert_eq!(
+        crate::cascade_probe::resolve(root).layout.flex_wrap,
+        FlexWrapVal::Wrap
+    );
 
     let (items, _home, _projects) = counting_items();
     let runtime = mount(items, BreadcrumbOptions::new().wrap(false));
     let presenting = snapshot(&runtime);
     let root = presenting.find_label("Breadcrumb").expect("group");
-    assert!(!declares(root, zenui::style::Property::FlexWrap));
-}
-
-fn declares(element: &SnapshotElement, property: zenui::style::Property) -> bool {
-    element
-        .styles()
-        .iter()
-        .any(|declaration| declaration.property() == property)
+    assert_eq!(
+        crate::cascade_probe::resolve(root).layout.flex_wrap,
+        FlexWrapVal::Nowrap
+    );
 }

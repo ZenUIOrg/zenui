@@ -12,7 +12,7 @@ use zenui_macro::{component, view};
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{MountPlan, MountResult, mount_cx};
-use zenui_view::{ChildrenFactory, show, styled_element};
+use zenui_view::{ChildrenFactory, show};
 
 use crate::dialog::{AlertDialog, DialogController, DialogOpen, DialogOptions};
 use crate::toast::ToastHost;
@@ -74,10 +74,10 @@ pub fn OverlayHost(registry: OverlayRegistry) -> MountResult<MountPlan> {
     let confirm_a = confirm_slot_factory(registry.clone(), true);
     let confirm_b = confirm_slot_factory(registry, false);
 
-    let root = styled_element(
+    let root = crate::ui_element(
         "view",
         Vec::new(),
-        &[],
+        &zenui_style::cascade::Sheet::EMPTY,
         Vec::new(),
         vec![
             show(toaster_mounted, toast_branch, None),

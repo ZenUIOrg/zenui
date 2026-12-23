@@ -57,11 +57,14 @@ pub(crate) struct TreeHostState {
     pub(crate) container_offsets: BTreeMap<NodeId, ScrollOffset>,
     /// `scroll-behavior: smooth` 的确定性平滑滚动追踪器；随 `advance_motion` 推进。
     pub(crate) smooth_scroll: SmoothScrollTracker,
+    /// 本帧待在 `scene_for` 后派发给 runtime 的元素滚动事件 `(node, emit_scroll, emit_scrollend)`。
+    pub(crate) pending_scroll_events: Vec<(NodeId, bool, bool)>,
     /// 指针瞬态与交互路径（hover / press / focus），与真实窗口宿主保持同一契约。
     pub(crate) pointer: Option<Point>,
     pub(crate) hovered: Option<NodeId>,
     pub(crate) pressed: Option<NodeId>,
     pub(crate) interaction: InteractionPaths,
+    pub(crate) last_focus_visible: bool,
     pub(crate) hover_convergence: HoverConvergence,
     pub(crate) hover_diagnostics: Vec<HoverOscillationDiagnostic>,
     pub(crate) env_generation: u64,
@@ -94,6 +97,7 @@ impl TestHost {
             state.a11y = None;
             state.a11y_key = None;
             state.smooth_scroll.clear();
+            state.pending_scroll_events.clear();
             if let Some(cache) = state.scene_cache.as_mut() {
                 cache.clear_overlay_animations();
             }
@@ -121,6 +125,11 @@ impl TestHost {
         for state in self.trees.values_mut() {
             state.env_generation += 1;
         }
+    }
+
+    /// 便捷开关强制颜色模式（`@media (forced-colors: active)`），保留其余偏好不变。
+    pub fn set_forced_colors(&mut self, forced_colors: bool) {
+        self.set_preferences(self.preferences.with_forced_colors(forced_colors));
     }
 
     /// 当前测试宿主登记的自定义图标；默认没有。
@@ -180,10 +189,12 @@ impl TestHost {
             scroll: 0,
             container_offsets: BTreeMap::new(),
             smooth_scroll: SmoothScrollTracker::new(),
+            pending_scroll_events: Vec::new(),
             pointer: None,
             hovered: None,
             pressed: None,
             interaction: InteractionPaths::default(),
+            last_focus_visible: false,
             hover_convergence: HoverConvergence::new(),
             hover_diagnostics: Vec::new(),
             env_generation: 0,
@@ -205,10 +216,12 @@ impl TestHost {
             scroll: 0,
             container_offsets: BTreeMap::new(),
             smooth_scroll: SmoothScrollTracker::new(),
+            pending_scroll_events: Vec::new(),
             pointer: None,
             hovered: None,
             pressed: None,
             interaction: InteractionPaths::default(),
+            last_focus_visible: false,
             hover_convergence: HoverConvergence::new(),
             hover_diagnostics: Vec::new(),
             env_generation: 0,

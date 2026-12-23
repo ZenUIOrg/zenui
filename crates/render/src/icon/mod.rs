@@ -3,8 +3,7 @@
 //! 图标路径在 24×24 的设计坐标中声明，坐标以 1/64 单位定点存储，因此路径
 //! 数据可比较、可跨场景缓存复用，也不引入浮点误差。场景把图标按元素内容盒
 //! 等比缩放并居中；描边宽度同样按设计坐标解释，绘制裁剪到内容盒加半个描边
-//! 宽度。方向性图标在 Tailwind 4.3.5 中经 `rtl:-scale-x-100` 水平翻转，
-//! 并存期也继续兼容旧通道的 `mirror-rtl`（[`ResolvedStyle::mirrored`](crate::ResolvedStyle::mirrored)）。
+//! 宽度。方向性图标通过 Tailwind 4.3.5 的 `rtl:-scale-x-100` 水平翻转。
 //!
 //! 内建集合 [`BuiltinIcon`] 由 `data/lucide.tsv`（钉住官方 `lucide@0.474.0`）单源生成；
 //! 应用可以在 [`IconRegistry`] 中用稳定名称登记自定义路径（含 SVG 2 `d` 字符串）。
@@ -342,7 +341,7 @@ impl IconRegistry {
     }
 }
 
-/// 一个已放置的图标：字形、目标内容盒、镜像标记与描边宽度。
+/// 一个已放置的图标：字形、目标内容盒与描边宽度。
 ///
 /// 场景按内容盒的较短边等比缩放 `24` 单位设计坐标并居中；[`Self::point`]
 /// 给出设计坐标在场景逻辑坐标中的位置，[`Self::stroke_width`] 给出缩放后的
@@ -351,16 +350,14 @@ impl IconRegistry {
 pub struct IconElement {
     shape: IconShape,
     rect: Rect,
-    mirrored: bool,
     stroke: f32,
 }
 
 impl IconElement {
-    pub(crate) fn new(shape: IconShape, rect: Rect, mirrored: bool, stroke: f32) -> Self {
+    pub(crate) fn new(shape: IconShape, rect: Rect, stroke: f32) -> Self {
         Self {
             shape,
             rect,
-            mirrored,
             stroke,
         }
     }
@@ -373,11 +370,6 @@ impl IconElement {
     /// 图标内容盒：元素边框盒去掉边框与内边距，场景坐标。
     pub const fn rect(&self) -> Rect {
         self.rect
-    }
-
-    /// 是否在当前环境方向下水平镜像。
-    pub const fn mirrored(&self) -> bool {
-        self.mirrored
     }
 
     /// 声明或默认的描边宽度，单位是 24 单位设计坐标。
@@ -397,18 +389,13 @@ impl IconElement {
 
     /// 一个设计坐标点在场景逻辑坐标中的位置。
     ///
-    /// 非方形内容盒按较短边等比缩放并居中；镜像围绕内容盒的水平中线翻转。
+    /// 非方形内容盒按较短边等比缩放并居中。
     pub fn point(&self, point: IconPoint) -> Point {
         let scale = self.scale();
         let side = ICON_DESIGN_SIZE * scale;
         let origin_x = self.rect.x + (self.rect.width - side) / 2.0;
         let origin_y = self.rect.y + (self.rect.height - side) / 2.0;
         let x = origin_x + point.x() * scale;
-        let x = if self.mirrored {
-            self.rect.x + self.rect.right() - x
-        } else {
-            x
-        };
         Point::new(x, origin_y + point.y() * scale)
     }
 

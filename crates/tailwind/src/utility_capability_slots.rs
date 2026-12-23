@@ -27,14 +27,48 @@ pub(crate) fn check_tailwind_internal_prop(
     matrix: CapabilityMatrix,
 ) -> Result<bool, CapabilityError> {
     match property {
-        "--tw-translate-x" | "--tw-translate-y" => {
+        "--tw-translate-x"
+        | "--tw-translate-y"
+        | "--tw-enter-translate-x"
+        | "--tw-enter-translate-y"
+        | "--tw-exit-translate-x"
+        | "--tw-exit-translate-y" => {
             check_single_axis_tw_value(property, "translate", val, matrix)?;
             Ok(true)
         }
         // Tailwind 4 数值 `scale-*`（如 `scale-50`）在发出 2D `scale: var(--tw-scale-x) var(--tw-scale-y)` 时
         // 会伴随写入惰性槽位 `--tw-scale-z`，因此此处与 x/y 同步按单轴 `scale` 值校验，拒绝非法任意值同时放行 `scale-*`。
-        "--tw-scale-x" | "--tw-scale-y" | "--tw-scale-z" => {
+        "--tw-scale-x" | "--tw-scale-y" | "--tw-scale-z" | "--tw-enter-scale"
+        | "--tw-exit-scale" => {
             check_single_axis_tw_value(property, "scale", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-enter-opacity" | "--tw-exit-opacity" => {
+            check_tw_slot_as_property(property, "opacity", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-enter-rotate" | "--tw-exit-rotate" => {
+            check_tw_slot_as_property(property, "rotate", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-animation-duration" => {
+            check_tw_slot_as_property(property, "animation-duration", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-animation-delay" => {
+            check_tw_slot_as_property(property, "animation-delay", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-animation-direction" => {
+            check_tw_slot_as_property(property, "animation-direction", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-animation-fill-mode" => {
+            check_tw_slot_as_property(property, "animation-fill-mode", val, matrix)?;
+            Ok(true)
+        }
+        "--tw-animation-iteration-count" => {
+            check_tw_slot_as_property(property, "animation-iteration-count", val, matrix)?;
             Ok(true)
         }
         "--tw-border-style" | "--tw-outline-style" | "--tw-ease" | "--tw-duration"

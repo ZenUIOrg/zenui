@@ -57,6 +57,7 @@ use crate::host_id::to_hwnd;
 
 mod accessibility;
 mod cursor;
+mod foundation_events;
 mod gesture;
 mod gpu;
 mod ime;

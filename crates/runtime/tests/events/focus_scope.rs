@@ -1,6 +1,7 @@
 #![allow(unused_braces)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use zenui_macro::{component, view};
 use zenui_runtime::RuntimeDiagnostic;
@@ -729,5 +730,710 @@ fn same_turn_modal_handoff_preserves_original_trigger_even_when_focus_enters_new
         focused_label(&app).as_deref(),
         Some("trigger"),
         "modal-b must inherit trigger from modal-a even when focus was already inside modal-b"
+    );
+}
+
+#[test]
+fn focusin_focusout_related_target_and_focus_visible_track_focus_modality() {
+    let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut app = Runtime::new();
+    let log_root_in = Rc::clone(&log);
+    let log_root_out = Rc::clone(&log);
+    let log_a_blur = Rc::clone(&log);
+    let log_b_focus = Rc::clone(&log);
+    app.mount(move || {
+        let log_root_in = Rc::clone(&log_root_in);
+        let log_root_out = Rc::clone(&log_root_out);
+        let log_a_blur = Rc::clone(&log_a_blur);
+        let log_b_focus = Rc::clone(&log_b_focus);
+        view! {
+            <view
+                aria:label="root"
+                on:focusin={move |e: &mut FocusEvent| {
+                    log_root_in.borrow_mut().push(format!(
+                        "focusin:{:?}:{:?}",
+                        e.target().slot(),
+                        e.related_target().map(|n| n.slot())
+                    ));
+                }}
+                on:focusout={move |e: &mut BlurEvent| {
+                    log_root_out.borrow_mut().push(format!(
+                        "focusout:{:?}:{:?}",
+                        e.target().slot(),
+                        e.related_target().map(|n| n.slot())
+                    ));
+                }}
+            >
+                <button
+                    aria:label="a"
+                    on:blur={move |e: &mut BlurEvent| {
+                        log_a_blur.borrow_mut().push(format!(
+                            "blur:{:?}",
+                            e.related_target().map(|n| n.slot())
+                        ));
+                    }}
+                >"A"</button>
+                <button
+                    aria:label="b"
+                    on:focus={move |e: &mut FocusEvent| {
+                        log_b_focus.borrow_mut().push(format!(
+                            "focus:{:?}",
+                            e.related_target().map(|n| n.slot())
+                        ));
+                    }}
+                >"B"</button>
+            </view>
+        }
+    })
+    .expect("mount focusin/focusout");
+
+    let a = label_id(&app, "a");
+    let b = label_id(&app, "b");
+
+    assert!(!app.focus_visible());
+    app.focus_node_with_origin(a, FocusOrigin::Keyboard)
+        .expect("keyboard focus a");
+    assert!(app.focus_visible(), "keyboard focus enables focus-visible");
+
+    app.focus_node_with_origin(b, FocusOrigin::Pointer(Some(PointerType::Mouse)))
+        .expect("pointer focus b");
+    assert!(!app.focus_visible(), "pointer focus clears focus-visible");
+
+    let events = log.borrow().clone();
+    assert_eq!(
+        events,
+        vec![
+            format!("focusin:{}:None", a.slot()),
+            format!("blur:Some({})", b.slot()),
+            format!("focusout:{}:Some({})", a.slot(), b.slot()),
+            format!("focus:Some({})", a.slot()),
+            format!("focusin:{}:Some({})", b.slot(), a.slot()),
+        ]
+    );
+}
+
+#[test]
+fn inert_persistent_and_split_modal_modes_work_orthogonally() {
+    let outside_clicks = Rc::new(Cell::new(0usize));
+    let persistent_clicks = Rc::new(Cell::new(0usize));
+    let mut app = Runtime::new();
+    let mode = app.setup(|| signal(0u8)).expect("setup");
+
+    let oc = Rc::clone(&outside_clicks);
+    let pc = Rc::clone(&persistent_clicks);
+    app.declare_windows(move |catalog| {
+        let oc = Rc::clone(&oc);
+        let pc = Rc::clone(&pc);
+        catalog.window(WindowSpec::new("main").primary(), move |_win| {
+            let show_full = memo(move || mode.get() == 1);
+            let show_trap = memo(move || mode.get() == 2);
+            let show_ptr = memo(move || mode.get() == 3);
+            let oc = Rc::clone(&oc);
+            let pc = Rc::clone(&pc);
+            view! {
+                <view>
+                    <button aria:label="outside" on:click={move || oc.set(oc.get() + 1)}>"Outside"</button>
+                    <button aria:label="open-full" on:click={move || mode.set(1)}>"OpenFull"</button>
+                    <view inert>
+                        <button aria:label="inert-btn">"Inert"</button>
+                    </view>
+                    <button aria:label="aria-disabled-btn" aria:disabled={true}>"AriaDisabled"</button>
+                    <overlay open={show_full}>
+                        <view role="dialog" modal={true} aria:label="full-modal">
+                            <button aria:label="full-inside" on:click={move || mode.set(2)}>"FullInside"</button>
+                        </view>
+                    </overlay>
+                    <overlay open={show_trap}>
+                        <view role="dialog" modal="trap-focus" aria:label="trap-modal">
+                            <button aria:label="trap-inside" on:click={move || mode.set(3)}>"TrapInside"</button>
+                        </view>
+                    </overlay>
+                    <overlay open={show_ptr}>
+                        <view role="dialog" modal="pointer" aria:label="ptr-modal">
+                            <button aria:label="ptr-inside">"PtrInside"</button>
+                        </view>
+                    </overlay>
+                    <overlay open={true} persistent>
+                        <button aria:label="toast-undo" on:click={move || pc.set(pc.get() + 1)}>"Undo"</button>
+                    </overlay>
+                </view>
+            }
+        })
+    })
+    .expect("declare");
+    let win = app.show("main").expect("show");
+
+    // 1. General `inert` blocks focus & click; `aria:disabled` stays focusable.
+    let inert_btn = label_id(&app, "inert-btn");
+    assert!(matches!(
+        app.focus_node(inert_btn),
+        Err(DispatchError::Inert(_))
+    ));
+    let aria_dis = label_id(&app, "aria-disabled-btn");
+    app.focus_node(aria_dis)
+        .expect("aria-disabled preserves keyboard focusability");
+    assert_eq!(focused_label(&app).as_deref(), Some("aria-disabled-btn"));
+
+    // 2. Full modal makes outside inert, but `persistent` toast remains interactive.
+    let open_full = label_id(&app, "open-full");
+    app.click_node(open_full).expect("open full modal");
+    let outside = label_id(&app, "outside");
+    let toast = label_id(&app, "toast-undo");
+    assert!(matches!(
+        app.click_node(outside),
+        Err(DispatchError::Inert(_))
+    ));
+    app.click_node(toast)
+        .expect("persistent overlay stays clickable behind full modal");
+    assert_eq!(persistent_clicks.get(), 1);
+
+    // 3. `modal="trap-focus"` traps Tab inside dialog while allowing outside pointer clicks.
+    let full_inside = label_id(&app, "full-inside");
+    app.click_node(full_inside).expect("switch to trap-focus");
+    assert_eq!(focused_label(&app).as_deref(), Some("trap-inside"));
+    app.focus_next_in(win).expect("tab inside trap-focus");
+    assert_eq!(focused_label(&app).as_deref(), Some("trap-inside"));
+    app.click_node(outside)
+        .expect("outside click allowed under trap-focus modal");
+    assert_eq!(outside_clicks.get(), 1);
+
+    // 4. `modal="pointer"` blocks outside pointer/wheel without forcing focus trap.
+    let trap_inside = label_id(&app, "trap-inside");
+    app.click_node(trap_inside)
+        .expect("switch to pointer modal");
+    let down = PointerInput::new(
+        PointerEventKind::Down,
+        1,
+        PointerType::Mouse,
+        Point::new(5.0, 5.0),
+    )
+    .with_button(Some(MouseButton::Primary))
+    .with_buttons(PointerButtons::new(true, false, false))
+    .with_hit_path(Some(HitPath::new(vec![HitLevel::new(
+        outside,
+        Rect::new(0.0, 0.0, 40.0, 20.0),
+    )])));
+    app.dispatch_pointer(down).expect("pointer down outside");
+    let up = PointerInput::new(
+        PointerEventKind::Up,
+        1,
+        PointerType::Mouse,
+        Point::new(5.0, 5.0),
+    )
+    .with_button(Some(MouseButton::Primary))
+    .with_hit_path(Some(HitPath::new(vec![HitLevel::new(
+        outside,
+        Rect::new(0.0, 0.0, 40.0, 20.0),
+    )])));
+    app.dispatch_pointer(up).expect("pointer up outside");
+    assert_eq!(
+        outside_clicks.get(),
+        1,
+        "pointer modal blocks outside pointer synthesis"
+    );
+    app.focus_node(outside)
+        .expect("pointer modal does not trap programmatic focus");
+}
+
+#[test]
+fn new_events_reset_keyup_lostcapture_beforeinput_clipboard_selection_scroll_resize_and_geometry() {
+    let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let box_ref: Rc<Cell<Option<ElementRef>>> = Rc::new(Cell::new(None));
+    let input_ref: Rc<Cell<Option<ElementRef>>> = Rc::new(Cell::new(None));
+    let block_x = Rc::new(Cell::new(true));
+
+    let geom_ok = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+
+    let log_c = Rc::clone(&log);
+    let box_ref_c = Rc::clone(&box_ref);
+    let input_ref_c = Rc::clone(&input_ref);
+    let block_x_c = Rc::clone(&block_x);
+    let geom_ok_c = Rc::clone(&geom_ok);
+    app.mount(move || {
+        let text = signal(String::from("hello"));
+        let b_ref = element_ref();
+        let i_ref = element_ref();
+        box_ref_c.set(Some(b_ref));
+        input_ref_c.set(Some(i_ref));
+        let l1 = Rc::clone(&log_c);
+        let l2 = Rc::clone(&log_c);
+        let l3 = Rc::clone(&log_c);
+        let l4 = Rc::clone(&log_c);
+        let l5 = Rc::clone(&log_c);
+        let l6 = Rc::clone(&log_c);
+        let l7 = Rc::clone(&log_c);
+        let l8 = Rc::clone(&log_c);
+        let l9 = Rc::clone(&log_c);
+        let l10 = Rc::clone(&log_c);
+        let l11 = Rc::clone(&log_c);
+        let bx = Rc::clone(&block_x_c);
+        let gok = Rc::clone(&geom_ok_c);
+        view! {
+            <form
+                aria:label="my-form"
+                on:reset={move |e: &mut ResetEvent| {
+                    l1.borrow_mut().push(format!("reset:{:?}", e.source()));
+                }}
+                on:keyup_bubble={move |e: &mut KeyEvent| {
+                    l2.borrow_mut().push(format!("keyup_bubble:{:?}:comp={}", e.key(), e.is_composing()));
+                }}
+            >
+                <button type="reset" aria:label="reset-btn">"Reset"</button>
+                <button
+                    aria:label="read-geom"
+                    on:click={move || {
+                        assert_eq!(b_ref.rect().unwrap(), Some(Rect::new(10.0, 20.0, 120.0, 60.0)));
+                        assert_eq!(b_ref.scroll_offset().unwrap(), Some((0.0, 42.0)));
+                        assert_eq!(b_ref.scroll_size().unwrap(), Some((100.0, 500.0)));
+                        assert_eq!(b_ref.client_size().unwrap(), Some((116.0, 56.0)));
+                        assert_eq!(i_ref.caret_offset().unwrap(), Some(2));
+                        assert_eq!(i_ref.selection_range().unwrap(), None);
+                        gok.set(true);
+                    }}
+                >"ReadGeom"</button>
+                <view
+                    ref={b_ref}
+                    aria:label="box"
+                    on:pointerdown={move |e: &mut PointerEvent| {
+                        l3.borrow_mut().push(format!("pdown:ts={}", e.timestamp_ms()));
+                        let _ = b_ref.capture_pointer();
+                    }}
+                    on:lostpointercapture={move |e: &mut PointerEvent| {
+                        l4.borrow_mut().push(format!("lostcapture:{:?}", e.kind()));
+                    }}
+                    on:scroll={move |e: &mut ScrollEvent| {
+                        l5.borrow_mut().push(format!("scroll:{},{}", e.scroll_x(), e.scroll_y()));
+                    }}
+                    on:scrollend={move |e: &mut ScrollEvent| {
+                        l6.borrow_mut().push(format!("scrollend:{}", e.scroll_y()));
+                    }}
+                    on:resize={move |e: &mut ResizeEvent| {
+                        l7.borrow_mut().push(format!("resize:{}x{}", e.width(), e.height()));
+                    }}
+                />
+                <text-input
+                    ref={i_ref}
+                    aria:label="field"
+                    value={text}
+                    on:beforeinput={move |e: &mut BeforeInputEvent| {
+                        l8.borrow_mut().push(format!("beforeinput:{}:{:?}", e.input_type(), e.data()));
+                        if bx.get() && e.data() == Some("x") {
+                            e.prevent_default();
+                        }
+                    }}
+                    on:input={move |e: &mut InputEvent| text.set(e.value().to_owned())}
+                    on:selectionchange={move |e: &mut SelectionChangeEvent| {
+                        l9.borrow_mut().push(format!("sel:{}:{:?}", e.caret(), e.selection()));
+                    }}
+                    on:copy={move |e: &mut ClipboardEvent| {
+                        l10.borrow_mut().push(format!("copy:{:?}", e.text()));
+                    }}
+                    on:paste={move |e: &mut ClipboardEvent| {
+                        l11.borrow_mut().push(format!("paste:{:?}", e.text()));
+                        e.set_text("!");
+                    }}
+                    on:keyup={move |_e: &mut KeyEvent| {}}
+                />
+            </form>
+        }
+    })
+    .expect("mount events");
+
+    let reset_btn = label_id(&app, "reset-btn");
+    let box_id = label_id(&app, "box");
+    let field_id = label_id(&app, "field");
+
+    // 1. `<button type="reset">` triggers `<form on:reset>`.
+    app.click_node(reset_btn).expect("click reset button");
+
+    // 2. `keyup` bubbles with `is_composing`.
+    app.dispatch_keyup_node(
+        field_id,
+        Key::Character('a'),
+        Code::Key('a'),
+        Modifiers::default(),
+    )
+    .expect("keyup");
+
+    // 3. `PointerEvent::timestamp_ms` + `lostpointercapture` on PointerUp.
+    let hit_box = Some(HitPath::new(vec![HitLevel::new(
+        box_id,
+        Rect::new(0.0, 0.0, 100.0, 50.0),
+    )]));
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Down,
+            1,
+            PointerType::Mouse,
+            Point::new(10.0, 10.0),
+        )
+        .with_button(Some(MouseButton::Primary))
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(hit_box.clone())
+        .with_timestamp_ms(1234),
+    )
+    .expect("pdown");
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Up,
+            1,
+            PointerType::Mouse,
+            Point::new(10.0, 10.0),
+        )
+        .with_button(Some(MouseButton::Primary))
+        .with_hit_path(hit_box)
+        .with_timestamp_ms(1250),
+    )
+    .expect("pup");
+
+    // 4. `beforeinput` cancels "x", allows "y", and `selectionchange` fires.
+    app.set_selection_node(field_id, 1, 4).expect("select ell");
+    app.type_text_node(field_id, "x").expect("blocked x");
+    assert_eq!(
+        app.presentation()
+            .unwrap()
+            .find_label("field")
+            .unwrap()
+            .text_value(),
+        Some("hello"),
+        "beforeinput prevented x"
+    );
+
+    // 5. `copy` returns selected text ("ell"), `paste` modifies payload to "!" and inserts it.
+    let (_rep, copied) = app
+        .dispatch_clipboard_node(field_id, ClipboardAction::Copy, None)
+        .expect("copy");
+    assert_eq!(copied.as_deref(), Some("ell"));
+    let (_rep, pasted) = app
+        .dispatch_clipboard_node(field_id, ClipboardAction::Paste, Some("RAW"))
+        .expect("paste");
+    assert_eq!(pasted.as_deref(), Some("!"));
+    assert_eq!(
+        app.presentation()
+            .unwrap()
+            .find_label("field")
+            .unwrap()
+            .text_value(),
+        Some("h!o")
+    );
+
+    // 6. `scroll`, `scrollend`, `sync_element_geometries` (`on:resize`), and `ElementRef` readback!
+    app.dispatch_scroll_node(box_id, 0.0, 42.0, 100.0, 500.0, 100.0, 50.0, false)
+        .expect("scroll");
+    app.dispatch_scroll_node(box_id, 0.0, 42.0, 100.0, 500.0, 100.0, 50.0, true)
+        .expect("scrollend");
+    let geom = ElementGeometry {
+        rect: Rect::new(10.0, 20.0, 120.0, 60.0),
+        content_rect: Rect::new(12.0, 22.0, 116.0, 56.0),
+        scroll_offset: (0.0, 42.0),
+        scroll_size: (100.0, 500.0),
+        client_size: (116.0, 56.0),
+    };
+    app.sync_element_geometries([(box_id, geom)])
+        .expect("sync geometry");
+
+    // Verify `ElementRef` geometry + caret/selection readback inside a click handler.
+    let read_geom = label_id(&app, "read-geom");
+    app.click_node(read_geom).expect("read geometry");
+    assert!(
+        geom_ok.get(),
+        "ElementRef geometry & caret readback succeeded"
+    );
+    let _ = (box_ref.get(), input_ref.get());
+
+    let events = log.borrow().clone();
+    assert!(events.iter().any(|e| e == "reset:Accessibility"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "keyup_bubble:Character('a'):comp=false")
+    );
+    assert!(events.iter().any(|e| e == "pdown:ts=1234"));
+    assert!(events.iter().any(|e| e == "lostcapture:LostCapture"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "beforeinput:insertText:Some(\"x\")")
+    );
+    assert!(events.iter().any(|e| e == "copy:Some(\"ell\")"));
+    assert!(events.iter().any(|e| e == "paste:Some(\"RAW\")"));
+    assert!(events.iter().any(|e| e == "sel:4:Some((1, 4))"));
+    assert!(events.iter().any(|e| e == "scroll:0,42"));
+    assert!(events.iter().any(|e| e == "scrollend:42"));
+    assert!(events.iter().any(|e| e == "resize:120x60"));
+}
+
+#[test]
+fn full_modal_keeps_background_inert_under_upper_pointer_or_trap_focus_modal() {
+    use zenui_presentation::SnapshotModalMode;
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let bg_clicks = Rc::new(Cell::new(0usize));
+    let upper_clicks = Rc::new(Cell::new(0usize));
+    let trap_pointer_downs = Rc::new(Cell::new(0usize));
+    let bg_c = Rc::clone(&bg_clicks);
+    let bg_pointer_downs = Rc::new(Cell::new(0usize));
+    let bg_p = Rc::clone(&bg_pointer_downs);
+    let up_c = Rc::clone(&upper_clicks);
+    let trap_p = Rc::clone(&trap_pointer_downs);
+
+    app.mount(move || {
+        let upper_kind = signal(1u8); // 1 = pointer, 2 = Trap-Focus
+        let bg_c = Rc::clone(&bg_c);
+        let bg_p = Rc::clone(&bg_p);
+        let up_c = Rc::clone(&up_c);
+        let trap_p = Rc::clone(&trap_p);
+        view! {
+            <view>
+                <button
+                    aria:label="bg-btn"
+                    on:pointerdown={move |_: &mut PointerEvent| bg_p.set(bg_p.get() + 1)}
+                    on:click={move || bg_c.set(bg_c.get() + 1)}
+                >"BG"</button>
+                <view role="dialog" modal="full" aria:label="full-dlg">
+                    <button aria:label="dlg-btn" on:click={move || upper_kind.set(2)}>"SwitchUpper"</button>
+                </view>
+                <Show when={move || upper_kind.get() == 1}>
+                    <view role="dialog" modal="pointer" aria:label="pointer-upper">
+                        <button
+                            aria:label="pointer-btn"
+                            on:click={
+                                let up_c = Rc::clone(&up_c);
+                                move || up_c.set(up_c.get() + 1)
+                            }
+                        >"InPointer"</button>
+                    </view>
+                </Show>
+                <Show when={move || upper_kind.get() == 2}>
+                    <view role="dialog" modal="Trap-Focus" aria:label="trap-upper">
+                        <button
+                            aria:label="trap-btn"
+                            on:pointerdown={
+                                let trap_p = Rc::clone(&trap_p);
+                                move |_: &mut PointerEvent| trap_p.set(trap_p.get() + 1)
+                            }
+                            on:click={|| {}}
+                        >"InTrap"</button>
+                    </view>
+                </Show>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap = app.presentation().expect("snap");
+    assert_eq!(
+        snap.find_label("full-dlg")
+            .unwrap()
+            .semantics()
+            .modal_mode(),
+        Some(SnapshotModalMode::Full)
+    );
+    assert_eq!(
+        snap.find_label("pointer-upper")
+            .unwrap()
+            .semantics()
+            .modal_mode(),
+        Some(SnapshotModalMode::Pointer)
+    );
+
+    let bg_btn = label_id(&app, "bg-btn");
+    let dlg_btn = label_id(&app, "dlg-btn");
+    let pointer_btn = label_id(&app, "pointer-btn");
+
+    // 1. Background MUST stay inert when a `pointer` modal sits above a `full` modal!
+    assert!(matches!(
+        app.focus_node(bg_btn),
+        Err(DispatchError::Inert(_))
+    ));
+    assert!(matches!(
+        app.click_node(bg_btn),
+        Err(DispatchError::Inert(_))
+    ));
+    // Upper portal `pointer` modal button itself MUST stay live and interactive!
+    app.click_node(pointer_btn)
+        .expect("upper pointer portal button stays interactive");
+    assert_eq!(upper_clicks.get(), 1);
+    assert_eq!(bg_clicks.get(), 0);
+
+    // 2. Switch upper modal to `modal="Trap-Focus"` (mixed case): snapshot & runtime agree,
+    //    and background STILL stays inert!
+    app.click_node(dlg_btn).expect("switch upper to Trap-Focus");
+    let snap2 = app.presentation().expect("snap2");
+    assert_eq!(
+        snap2
+            .find_label("trap-upper")
+            .unwrap()
+            .semantics()
+            .modal_mode(),
+        Some(SnapshotModalMode::TrapFocus)
+    );
+    assert!(matches!(
+        app.focus_node(bg_btn),
+        Err(DispatchError::Inert(_))
+    ));
+    assert!(matches!(
+        app.click_node(bg_btn),
+        Err(DispatchError::Inert(_))
+    ));
+    // Higher sibling `Trap-Focus` portal above `Full` modal MUST remain pointer-interactive!
+    let trap_btn = label_id(&app, "trap-btn");
+    let ptr_hit = |target: NodeId| {
+        PointerInput::new(
+            PointerEventKind::Down,
+            1,
+            PointerType::Mouse,
+            Point::new(10.0, 10.0),
+        )
+        .with_button(Some(MouseButton::Primary))
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![HitLevel::new(
+            target,
+            Rect::new(0.0, 0.0, 40.0, 24.0),
+        )])))
+    };
+    app.dispatch_pointer(ptr_hit(trap_btn))
+        .expect("pointer down on higher Trap-Focus portal must succeed");
+    assert_eq!(
+        trap_pointer_downs.get(),
+        1,
+        "pointer input on Trap-Focus portal above Full modal must not be dropped as pointer-inert"
+    );
+    app.dispatch_pointer(ptr_hit(bg_btn))
+        .expect("pointer down on inert background is silently dropped");
+    assert_eq!(bg_pointer_downs.get(), 0);
+    assert_eq!(bg_clicks.get(), 0);
+}
+
+#[test]
+fn release_pointer_capability_commits_lostpointercapture_writes_and_preserves_metadata() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let observed = Rc::new(RefCell::new(None::<(PointerType, Point, bool)>));
+    let obs = Rc::clone(&observed);
+
+    app.mount(move || {
+        let status = signal(String::from("idle"));
+        let box_ref = element_ref();
+        let obs = Rc::clone(&obs);
+        view! {
+            <view>
+                <text aria:label="status">{status}</text>
+                <view
+                    ref={box_ref}
+                    aria:label="pad"
+                    on:pointerdown={move |_: &mut PointerEvent| {
+                        let _ = box_ref.capture_pointer();
+                    }}
+                    on:pointermove={move |_: &mut PointerEvent| {
+                        let _ = box_ref.release_pointer();
+                    }}
+                    on:lostpointercapture={move |e: &mut PointerEvent| {
+                        *obs.borrow_mut() = Some((
+                            e.pointer_type(),
+                            e.position(),
+                            e.modifiers().shift(),
+                        ));
+                        status.set(String::from("released"));
+                    }}
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let pad_id = label_id(&app, "pad");
+    let hit_pad = Some(HitPath::new(vec![HitLevel::new(
+        pad_id,
+        Rect::new(10.0, 20.0, 100.0, 80.0),
+    )]));
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Down,
+            7,
+            PointerType::Touch,
+            Point::new(30.0, 40.0),
+        )
+        .with_button(Some(MouseButton::Primary))
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_modifiers(Modifiers::new(true, false, false, false))
+        .with_hit_path(hit_pad.clone()),
+    )
+    .expect("pointerdown");
+
+    let move_report = app
+        .dispatch_pointer(
+            PointerInput::new(
+                PointerEventKind::Move,
+                7,
+                PointerType::Touch,
+                Point::new(55.0, 62.0),
+            )
+            .with_buttons(PointerButtons::new(true, false, false))
+            .with_modifiers(Modifiers::new(true, false, false, false))
+            .with_hit_path(hit_pad),
+        )
+        .expect("pointermove releases capture");
+
+    assert!(
+        move_report.changed(),
+        "ReleasePointer's on:lostpointercapture signal write must commit and set report.changed()"
+    );
+    assert_eq!(
+        *observed.borrow(),
+        Some((PointerType::Touch, Point::new(55.0, 62.0), true)),
+        "lostpointercapture must carry originating Touch type, coordinates, and modifiers"
+    );
+    let snap = app.presentation().expect("snap");
+    let status_el = snap.find_label("status").expect("status");
+    let text = match status_el.children().next() {
+        Some(zenui_presentation::SnapshotNode::Text(t)) => t.text(),
+        other => panic!("expected text child, got {other:?}"),
+    };
+    assert_eq!(
+        text, "released",
+        "signal write inside ReleasePointer's lostpointercapture must be committed immediately"
+    );
+}
+
+#[test]
+fn text_caret_arrow_key_propagates_selectionchange_handler_errors() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let val = signal(String::from("abc"));
+        view! {
+            <text-input
+                aria:label="editor"
+                value={val}
+                on:input={move |e: &mut InputEvent| val.set(e.value().to_owned())}
+                on:selectionchange={|_: &mut SelectionChangeEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("selection-boom"))
+                }}
+            />
+        }
+    })
+    .expect("mount");
+
+    let editor = label_id(&app, "editor");
+    app.focus_node(editor).expect("focus");
+    app.set_caret_node(editor, 0).expect("caret 0");
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            editor,
+            Key::ArrowRight,
+            Modifiers::default(),
+        ))
+        .expect("arrow right");
+    assert!(
+        !report.is_ok(),
+        "on:selectionchange handler error during caret ArrowRight must propagate into TurnReport"
+    );
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|e| e.to_string().contains("selection-boom")),
+        "expected selection-boom in {:?}",
+        report.errors()
     );
 }

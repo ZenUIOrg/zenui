@@ -216,16 +216,16 @@ fn s02_intrinsic_components_defaults_are_overridable_and_revertable() {
     #[component]
     fn OverrideProbe() -> MountResult<MountPlan> {
         css! {
-            button.custom { padding: 2px 6px; border-width: 0; min-height: 10px; }
+            button.custom { padding: 8px 16px; border: 1px solid currentColor; }
             button.reverted { padding: revert-layer; }
         }
         view! {
             <view>
                 <button aria:label="DefaultBtn">"A"</button>
                 <button aria:label="CustomBtn" class="custom">"A"</button>
-                <button aria:label="UtilityBtn" class="p-0 border-none" style="min-height: 10px">"A"</button>
-                <button aria:label="RevertBtn" class="reverted">"A"</button>
-                <button aria:label="RevertInlineBtn" style="padding: revert-layer">"A"</button>
+                <button aria:label="UtilityBtn" class="custom p-0 border-none">"A"</button>
+                <button aria:label="RevertBtn" class="custom reverted">"A"</button>
+                <button aria:label="RevertInlineBtn" class="custom" style="padding: 20px; padding: revert-layer">"A"</button>
             </view>
         }
     }
@@ -251,22 +251,29 @@ fn s02_intrinsic_components_defaults_are_overridable_and_revertable() {
         .node(snap.find_label("RevertInlineBtn").unwrap().id())
         .unwrap();
 
-    assert!(
-        def_btn.rect().height > custom_btn.rect().height,
-        "author css! overrides Origin::Components button padding/border"
+    // ADR-0075：裸 `<button>` 无默认内边距与边框，也不注入固定最小高度。
+    assert_eq!(
+        def_btn.computed_style().layout.padding.top,
+        zenui_style::cascade::LengthPercentage::Px(zenui_style::cascade::FixedPx::ZERO)
     );
+    assert_eq!(def_btn.resolved_style().border_width(), Some(0.0));
     assert!(
-        custom_btn.rect().height > util_btn.rect().height,
-        "utility p-0 border-none shrinks further"
+        custom_btn.rect().height > def_btn.rect().height,
+        "author css! adds padding/border above unstyled button"
+    );
+    assert_eq!(
+        util_btn.rect().height,
+        def_btn.rect().height,
+        "utility p-0 border-none restores unstyled button box height"
     );
     assert_eq!(util_btn.resolved_style().border_style(), BorderStyle::None);
     assert!(
-        rev_btn.rect().height < def_btn.rect().height,
+        rev_btn.rect().height < custom_btn.rect().height,
         "revert-layer in Components falls back to Base (padding: 0)"
     );
     assert_eq!(
         rev_inline.rect().height,
-        def_btn.rect().height,
+        custom_btn.rect().height,
         "revert-layer in Inline falls back to Origin::Components padding"
     );
 }
@@ -788,7 +795,7 @@ fn s02_font_family_validates_against_text_assets_and_color_scheme_flips_light_da
 }
 
 #[test]
-fn s02_intrinsic_defaults_override_revert_layer_and_preserve_checkbox_border() {
+fn s02_intrinsic_defaults_override_revert_layer_and_container_checkbox() {
     #[component]
     fn DefaultsProbe() -> MountResult<MountPlan> {
         css! {
@@ -798,7 +805,10 @@ fn s02_intrinsic_defaults_override_revert_layer_and_preserve_checkbox_border() {
         }
         view! {
             <view>
-                <checkbox aria:label="CascadeCheckbox" />
+                <checkbox aria:label="CascadeCheckbox" checked={true} class="border border-primary bg-primary text-primary-foreground">
+                    <icon aria:label="CheckIcon" name="check" class="size-3" />
+                </checkbox>
+                <checkbox aria:label="BareCheckbox" />
                 <button aria:label="OverriddenBtn">"A"</button>
                 <button aria:label="RevertedBtn" style="padding: 0; padding: revert-layer">"B"</button>
             </view>
@@ -810,15 +820,36 @@ fn s02_intrinsic_defaults_override_revert_layer_and_preserve_checkbox_border() {
     let snap = rt.presentation().expect("snap");
     let scene = Scene::build(&snap, vp(400.0, 200.0)).expect("scene");
 
-    // Checkbox on a cascade-active page keeps its 1px intrinsic border (not wiped by `* { border-width: 0 }`).
-    let cb = scene
+    // ADR-0075：裸 `<checkbox>` 为 16x16 无边框 flex 容器，支持挂载自定义指示器子节点（如 `<icon>`）。
+    let bare_cb = scene
+        .node(snap.find_label("BareCheckbox").unwrap().id())
+        .unwrap();
+    assert_eq!(bare_cb.rect().width, 16.0);
+    assert_eq!(bare_cb.rect().height, 16.0);
+    assert_eq!(bare_cb.resolved_style().border_width(), Some(0.0));
+    assert_eq!(
+        bare_cb.computed_style().layout.border_width.top.to_f32_px(),
+        0.0
+    );
+
+    let styled_cb = scene
         .node(snap.find_label("CascadeCheckbox").unwrap().id())
         .unwrap();
-    assert_eq!(cb.rect().width, 16.0);
-    assert_eq!(cb.rect().height, 16.0);
-    assert_eq!(cb.resolved_style().border_width(), Some(1.0));
+    let check_icon = scene
+        .node(snap.find_label("CheckIcon").unwrap().id())
+        .unwrap();
+    assert_eq!(styled_cb.resolved_style().border_width(), Some(1.0));
+    assert_eq!(check_icon.rect().width, 12.0);
+    assert_eq!(check_icon.rect().height, 12.0);
+    assert!(
+        check_icon.rect().x >= styled_cb.rect().x
+            && check_icon.rect().right() <= styled_cb.rect().right(),
+        "child icon centers inside the container checkbox: icon={:?} cb={:?}",
+        check_icon.rect(),
+        styled_cb.rect()
+    );
 
-    // Author `css!` (`Origin::Components`, sheet_idx > 0) beats built-in intrinsic defaults (`padding: 4px 12px`),
+    // Author `css!` (`Origin::Components`, sheet_idx > 0) overrides unstyled button defaults,
     // and inline `revert-layer` rolls back to `Origin::Components` (`padding: 10px 20px`).
     let overridden = scene
         .node(snap.find_label("OverriddenBtn").unwrap().id())
@@ -833,7 +864,7 @@ fn s02_intrinsic_defaults_override_revert_layer_and_preserve_checkbox_border() {
     );
     assert!(
         overridden.rect().height >= 40.0,
-        "author button padding (10px*2 + 24px line + 2px border) must override built-in 4px*2: {:?}",
+        "author button padding (10px*2 + 24px line) must apply cleanly: {:?}",
         overridden.rect()
     );
 }
@@ -1292,34 +1323,64 @@ fn s02_order_ignores_oof_children_and_orders_promoted_overlay_siblings() {
     );
 }
 
-#[test]
-fn s02_per_element_direction_drives_mirror_rtl_icons() {
-    let mut rt = Runtime::new();
-    rt.mount(|| {
-        view! {
-            <view>
-                <view style="direction: rtl">
-                    <icon aria:label="InheritedRtlIcon" name="chevron-right" class="mirror-rtl" />
-                    <view style="direction: ltr">
-                        <icon aria:label="OverrideLtrIcon" name="chevron-right" class="mirror-rtl" />
-                    </view>
+#[component]
+fn PerElementDirProbe() -> MountResult<MountPlan> {
+    css! {
+        .flip-rtl:dir(rtl) {
+            scale: -1 1;
+        }
+    }
+    view! {
+        <view>
+            <view dir="rtl">
+                <icon aria:label="InheritedRtlIcon" name="chevron-right" class="flip-rtl" />
+                <icon aria:label="TwRtlIcon" name="chevron-right" class="rtl:-scale-x-100" />
+                <view dir="ltr">
+                    <icon aria:label="OverrideLtrIcon" name="chevron-right" class="flip-rtl" />
                 </view>
             </view>
-        }
-    })
-    .expect("mount");
+            <view dir="ltr">
+                <icon aria:label="TwLtrIcon" name="chevron-right" class="rtl:-scale-x-100" />
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn s02_per_element_direction_drives_rtl_flipped_icons() {
+    let mut rt = Runtime::new();
+    rt.mount(|| view! { <PerElementDirProbe /> })
+        .expect("mount");
     let snap = rt.presentation().expect("snap");
     let rtl_id = snap.find_label("InheritedRtlIcon").unwrap().id();
+    let tw_rtl_id = snap.find_label("TwRtlIcon").unwrap().id();
     let ltr_id = snap.find_label("OverrideLtrIcon").unwrap().id();
+    let tw_ltr_id = snap.find_label("TwLtrIcon").unwrap().id();
 
     let scene_ltr = Scene::build(&snap, vp(200.0, 100.0)).expect("ltr env");
     assert!(
-        scene_ltr.node(rtl_id).unwrap().resolved_style().mirrored(),
-        "mirror-rtl under CSS direction: rtl must mirror even when SceneEnv is LTR"
+        scene_ltr.node(rtl_id).unwrap().world_transform_components()[0] < 0.0,
+        ":dir(rtl) under dir=\"rtl\" must flip horizontally even when SceneEnv is LTR"
     );
     assert!(
-        !scene_ltr.node(ltr_id).unwrap().resolved_style().mirrored(),
-        "mirror-rtl overridden back to direction: ltr must not mirror"
+        scene_ltr
+            .node(tw_rtl_id)
+            .unwrap()
+            .world_transform_components()[0]
+            < 0.0,
+        "rtl:-scale-x-100 under dir=\"rtl\" must flip horizontally even when SceneEnv is LTR"
+    );
+    assert!(
+        scene_ltr.node(ltr_id).unwrap().world_transform_components()[0] > 0.0,
+        ":dir(rtl) overridden back to nested dir=\"ltr\" must not flip"
+    );
+    assert!(
+        scene_ltr
+            .node(tw_ltr_id)
+            .unwrap()
+            .world_transform_components()[0]
+            > 0.0,
+        "rtl:-scale-x-100 under dir=\"ltr\" must not flip"
     );
 
     let scene_rtl = Scene::build_with(
@@ -1329,10 +1390,25 @@ fn s02_per_element_direction_drives_mirror_rtl_icons() {
         &InteractionPaths::default(),
     )
     .expect("rtl env");
-    assert!(scene_rtl.node(rtl_id).unwrap().resolved_style().mirrored());
+    assert!(scene_rtl.node(rtl_id).unwrap().world_transform_components()[0] < 0.0);
     assert!(
-        !scene_rtl.node(ltr_id).unwrap().resolved_style().mirrored(),
-        "CSS direction: ltr must disable mirror-rtl even when SceneEnv is RTL"
+        scene_rtl
+            .node(tw_rtl_id)
+            .unwrap()
+            .world_transform_components()[0]
+            < 0.0
+    );
+    assert!(
+        scene_rtl.node(ltr_id).unwrap().world_transform_components()[0] > 0.0,
+        "nested dir=\"ltr\" must disable :dir(rtl) even when SceneEnv is RTL"
+    );
+    assert!(
+        scene_rtl
+            .node(tw_ltr_id)
+            .unwrap()
+            .world_transform_components()[0]
+            > 0.0,
+        "dir=\"ltr\" must disable rtl:-scale-x-100 even when SceneEnv is RTL"
     );
 }
 
@@ -1359,26 +1435,24 @@ fn s02_container_query_cycle_and_overlay_reject_through_ancestor_utilities() {
         "expected SizeConditionCycle, got {err:?}"
     );
 
-    // 2. `@md:**:w-10` on ancestor outside `<overlay>` targeting overlay descendants must fail with UnsupportedSizeCondition.
+    // 2. `@md:**:w-10` on ancestor outside `<overlay>` targeting overlay descendants resolves cleanly after placement.
     let mut rt_ov = Runtime::new();
     rt_ov
         .mount(|| {
             view! {
-                <view class="@container @md:**:w-10">
+                <view class="@container @md:**:w-10" style="width: 500px">
                     <overlay open={true} anchor-x={10} anchor-y={10}>
-                        <view style="width: 50px; height: 20px" />
+                        <view aria:label="OvTarget" style="height: 20px" />
                     </overlay>
                 </view>
             }
         })
         .expect("mount ov");
     let snap_ov = rt_ov.presentation().expect("snap ov");
-    let err_ov = Scene::build(&snap_ov, vp(400.0, 300.0))
-        .expect_err("ancestor descendant-utility @container into overlay must be rejected");
-    assert!(
-        matches!(err_ov, SceneError::UnsupportedSizeCondition { .. }),
-        "expected UnsupportedSizeCondition, got {err_ov:?}"
-    );
+    let scene_ov = Scene::build(&snap_ov, vp(500.0, 300.0))
+        .expect("ancestor descendant-utility @container into overlay must resolve");
+    let target_id = snap_ov.find_label("OvTarget").unwrap().id();
+    assert_eq!(scene_ov.node(target_id).unwrap().rect().width, 40.0);
 }
 
 #[test]
@@ -1542,9 +1616,8 @@ fn s02_r2_overlay_cq_precision_and_no_false_rejections() {
             }
         })
         .expect("mount non-last");
-    let err = Scene::build(&rt_non_last.presentation().unwrap(), vp(500.0, 300.0))
-        .expect_err("non-last-child overlay matched by @md:space-x-4 must reject");
-    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+    Scene::build(&rt_non_last.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("non-last-child overlay matched by @md:space-x-4 resolves cleanly");
 }
 
 #[test]
@@ -1937,7 +2010,7 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
         "*:[&+view]:w-10 must propagate as descendant utility and size the following sibling child"
     );
 
-    // 2. `@md:*:[&+overlay]:w-10` targeting `<overlay>` must be rejected with UnsupportedSizeCondition.
+    // 2. `@md:*:[&+overlay]:w-10` targeting `<overlay>` resolves cleanly after placement.
     let mut rt_sib_ov = Runtime::new();
     rt_sib_ov
         .mount(|| {
@@ -1951,12 +2024,16 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
             }
         })
         .expect("mount sib overlay");
-    let err = Scene::build(&rt_sib_ov.presentation().unwrap(), vp(500.0, 300.0))
-        .expect_err("@md:*:[&+overlay]:w-10 must reject matched overlay");
-    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+    let scene_sib_ov = Scene::build(&rt_sib_ov.presentation().unwrap(), vp(500.0, 300.0))
+        .expect("@md:*:[&+overlay]:w-10 resolves matched overlay");
+    let ov_el = scene_sib_ov
+        .elements()
+        .iter()
+        .find(|el| el.tag() == "overlay")
+        .expect("overlay element");
+    assert_eq!(ov_el.rect().width, 40.0);
 
-    // 3. `sm:@md:space-y-4` above `<overlay>`: inactive `sm:` (400px < 640px) must NOT falsely reject;
-    //    active `sm:` (800px >= 640px) MUST reject with UnsupportedSizeCondition.
+    // 3. `sm:@md:space-y-4` above `<overlay>`: resolves cleanly in both narrow and wide viewports.
     let mut rt_media = Runtime::new();
     rt_media
         .mount(|| {
@@ -1972,13 +2049,9 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
         .expect("mount media+container");
     let snap_media = rt_media.presentation().expect("snap_media");
     Scene::build(&snap_media, vp(400.0, 300.0))
-        .expect("inactive sm: media gate must not falsely reject overlay under sm:@md:space-y-4");
-    let err_wide = Scene::build(&snap_media, vp(800.0, 300.0))
-        .expect_err("active sm: media gate must reject matched overlay under sm:@md:space-y-4");
-    assert!(matches!(
-        err_wide,
-        SceneError::UnsupportedSizeCondition { .. }
-    ));
+        .expect("narrow viewport resolves overlay under sm:@md:space-y-4");
+    Scene::build(&snap_media, vp(800.0, 300.0))
+        .expect("wide viewport resolves overlay under sm:@md:space-y-4");
 
     // 4. Mixed caller CompiledSheet (`.host > view` + `@container { view { width: 50px } }`) on a parent
     //    above `<overlay><view/></overlay>` inside a 300px `@container`: must succeed AND not leak `width: 50px`
@@ -2016,7 +2089,6 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
             n(4),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             Vec::new(),
@@ -2039,7 +2111,6 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
                     zenui_presentation::SnapshotValue::Text(String::from("10")),
                 ),
             ],
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![ov_child],
@@ -2049,7 +2120,6 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
             n(2),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![overlay],
@@ -2061,7 +2131,6 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
             n(1),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![host],
@@ -2129,7 +2198,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(4),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             Vec::new(),
@@ -2152,7 +2220,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
                     zenui_presentation::SnapshotValue::Text(String::from("10")),
                 ),
             ],
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![ov_view],
@@ -2162,7 +2229,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(2),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![overlay],
@@ -2174,7 +2240,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(1),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![host],
@@ -2195,7 +2260,7 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
     assert_eq!(scene.node(n(2)).unwrap().rect().width, 50.0);
 
     // 2. Same comma-separated rule with a matching descendant `<text>` inside `<overlay>` (matched by `view text`)
-    //    MUST reject with UnsupportedSizeCondition.
+    //    resolves cleanly after overlay placement via `resolve_overlay_size_conditions`.
     let comma_desc = zenui_style::cascade::CompiledSheet::parse_css(
         "@container (width >= 200px) { view, view text { width: 50px; } }",
         zenui_style::cascade::CapabilityMatrix::CURRENT,
@@ -2212,7 +2277,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(14),
             "text",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             Vec::new(),
@@ -2235,7 +2299,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
                     zenui_presentation::SnapshotValue::Text(String::from("10")),
                 ),
             ],
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![ov_text],
@@ -2245,7 +2308,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(12),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![overlay2],
@@ -2257,7 +2319,6 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
             n(11),
             "view",
             Vec::new(),
-            zenui_style::StyleList::empty(),
             None,
             zenui_presentation::SnapshotSemantics::default(),
             vec![host2],
@@ -2271,9 +2332,9 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
         Vec::new(),
         1,
     );
-    let err = Scene::build(&snap2, vp(400.0, 300.0))
-        .expect_err("matching descendant branch `view text` inside overlay must reject");
-    assert!(matches!(err, SceneError::UnsupportedSizeCondition { .. }));
+    let scene2 = Scene::build(&snap2, vp(400.0, 300.0))
+        .expect("matching descendant branch `view text` inside overlay must resolve");
+    assert_eq!(scene2.node(n(14)).unwrap().rect().width, 50.0);
 
     // 3. Interleaved bare Text + pinned OOF (`position: absolute`) + `order: 1` promoted overlay roots:
     //    `build_paint_order` must keep `Abs` pinned at slot 1 while `Flow(order: 1)` moves past `Text(order: 0)` to slot 2.
@@ -2310,29 +2371,27 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
 
 #[test]
 fn s02_nb_own_sheet_container_query_gates_media_selector_and_hover_incrementally() {
-    // 1. Own-sheet `sm:@md:w-10` inside `<overlay>`: inactive `sm:` (400px < 640px) must NOT
-    //    falsely reject `<overlay>`; active `sm:` (800px >= 640px) MUST reject with UnsupportedSizeCondition.
+    // 1. Own-sheet `sm:@md:w-10` inside `<overlay>`: inactive `sm:` keeps 20px; active `sm:` resolves `w-10` (40px).
     let mut rt_ov = Runtime::new();
     rt_ov
         .mount(|| {
             view! {
                 <view class="@container" style="width: 500px">
                     <overlay open={true} anchor-x={10} anchor-y={10}>
-                        <view class="sm:@md:w-10" style="width: 20px; height: 20px" />
+                        <view aria:label="OvMediaBox" class="w-[20px] sm:@md:w-10" style="height: 20px" />
                     </overlay>
                 </view>
             }
         })
         .expect("mount own media+cq overlay");
     let snap_ov = rt_ov.presentation().expect("snap_ov");
-    Scene::build(&snap_ov, vp(400.0, 300.0))
-        .expect("inactive own sm: gate must not falsely reject overlay under sm:@md:w-10");
-    let err_ov = Scene::build(&snap_ov, vp(800.0, 300.0))
-        .expect_err("active own sm: gate must reject overlay under sm:@md:w-10");
-    assert!(matches!(
-        err_ov,
-        SceneError::UnsupportedSizeCondition { .. }
-    ));
+    let ov_box = snap_ov.find_label("OvMediaBox").unwrap().id();
+    let s_narrow = Scene::build(&snap_ov, vp(400.0, 300.0))
+        .expect("inactive own sm: gate resolves overlay cleanly");
+    assert_eq!(s_narrow.node(ov_box).unwrap().rect().width, 20.0);
+    let s_wide = Scene::build(&snap_ov, vp(800.0, 300.0))
+        .expect("active own sm: gate resolves sm:@md:w-10 inside overlay");
+    assert_eq!(s_wide.node(ov_box).unwrap().rect().width, 40.0);
 
     // 2. Own-sheet `sm:@md:w-10` outside `<overlay>`: zero spurious Pass 1/2 refresh when `sm:` is inactive,
     //    and applies `w-10` (40px) when `sm:` becomes active.
@@ -2413,12 +2472,8 @@ fn s02_nb_own_sheet_container_query_gates_media_selector_and_hover_incrementally
     rt_card
         .mount(|| view! { <OverlayScopedCard /> })
         .expect("mount scoped card");
-    let err_card = Scene::build(&rt_card.presentation().unwrap(), vp(400.0, 300.0))
-        .expect_err("matched `.card` @container rule in overlay child's own css! must reject");
-    assert!(matches!(
-        err_card,
-        SceneError::UnsupportedSizeCondition { .. }
-    ));
+    Scene::build(&rt_card.presentation().unwrap(), vp(400.0, 300.0))
+        .expect("matched `.card` @container rule in overlay child's own css! resolves cleanly");
 
     // 4. Incremental hover toggle on own `hover:@md:w-10` inside `@container` (500px):
     //    not hovered -> 500px, hovered -> 40px, unhovered -> 500px (zero full rebuilds).

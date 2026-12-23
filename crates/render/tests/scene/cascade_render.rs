@@ -601,15 +601,6 @@ fn clearing_last_cascade_ancestor_during_removal_resets_descendant_inherited_sty
 
 #[test]
 fn cascade_resets_effects_grid_cursor_and_honors_css_direction_for_text_align() {
-    // 使用旧 `ClassList` 通道预置非默认 cursor/animation/transform/transition/grid，
-    // 再由同元素原始 `style="..."` 归零，验证 `effects`/`grid` 折叠回 `None` 时仍严格重置。
-    let legacy_fx = zenui::view::ClassList::from_vec(
-        zenui::style::parse_class_literal("cursor-pointer animate-spin scale-105 transition")
-            .expect("legacy fx"),
-    );
-    let legacy_grid = zenui::view::ClassList::from_vec(
-        zenui::style::parse_class_literal("grid grid-cols-2").expect("legacy grid"),
-    );
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
@@ -617,8 +608,8 @@ fn cascade_resets_effects_grid_cursor_and_honors_css_direction_for_text_align() 
                 <view>
                     <view
                         aria:label="ResetEffects"
-                        class={legacy_fx}
-                        style="cursor: default; animation: none; transform: none; transition: none"
+                        class="cursor-pointer animate-spin scale-105 transition"
+                        style="cursor: default; animation: none; scale: none; transform: none; transition: none"
                     />
                     <text
                         aria:label="RtlStart"
@@ -626,7 +617,7 @@ fn cascade_resets_effects_grid_cursor_and_honors_css_direction_for_text_align() 
                     >"RTL"</text>
                     <view
                         aria:label="ResetGrid"
-                        class={legacy_grid}
+                        class="grid grid-cols-2"
                         style="grid-template-columns: none; width: 200px"
                     >
                         <view aria:label="G1" style="height: 20px" />
@@ -644,8 +635,13 @@ fn cascade_resets_effects_grid_cursor_and_honors_css_direction_for_text_align() 
         .expect("fx node");
     assert_eq!(fx.cursor(), zenui::style::Cursor::Default);
     assert_eq!(
-        fx.resolved_style().animation(),
-        zenui::style::LoopAnimation::None
+        fx.computed_style()
+            .effects
+            .as_deref()
+            .map_or(zenui::style::cascade::BuiltinAnimationVal::None, |e| {
+                e.builtin_animation
+            }),
+        zenui::style::cascade::BuiltinAnimationVal::None
     );
     assert_eq!(
         fx.resolved_style().transform(),
@@ -837,11 +833,10 @@ fn cascade_transforms_preserve_percentage_order_unclamped_scale_and_transition()
 }
 
 #[test]
-fn transition_property_mask_gates_paint_interpolation_and_none_clears_legacy() {
+fn transition_property_mask_gates_paint_interpolation_and_none_clears_transition() {
     use std::time::Duration;
 
     let mut runtime = Runtime::with_clock(FakeClock::new());
-    let legacy_transition = zenui::style::parse_class_literal("transition").expect("legacy");
     runtime
         .mount(move || {
             let phase = signal(0u8);
@@ -857,7 +852,7 @@ fn transition_property_mask_gates_paint_interpolation_and_none_clears_legacy() {
                     />
                     <view
                         aria:label="ClearLegacy"
-                        class={legacy_transition.clone()}
+                        class="transition"
                         style="transition-property: none"
                     />
                     <button aria:label="bg-only" on:click={move || phase.set(1)}>"BgOnly"</button>
@@ -1067,105 +1062,6 @@ fn percentage_and_calc_border_radius_resolve_elliptically_against_box_size() {
 }
 
 #[test]
-fn legacy_coexistence_uses_active_winners_and_iacvt_resets_legacy_background() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    let hover_text = zenui::style::parse_class_literal("hover:text-default").expect("hover_text");
-    let flex_col = zenui::style::parse_class_literal("flex-col").expect("flex_col");
-    let bg_danger = zenui::style::parse_class_literal("bg-danger").expect("bg_danger");
-    let md_h24 = zenui::style::parse_class_literal("md:h-24").expect("md_h24");
-    let col_span_2 = zenui::style::parse_class_literal("col-span-2").expect("col_span_2");
-
-    runtime
-        .mount(move || {
-            view! {
-                <view style="color: rgb(255, 0, 0)">
-                    <text aria:label="HoverChild" class={hover_text.clone()}>"Hello"</text>
-                    <view aria:label="FlexColHybrid" class={flex_col.clone()} style="display: flex">
-                        <view aria:label="FC1" style="width: 20px; height: 20px" />
-                        <view aria:label="FC2" style="width: 20px; height: 20px" />
-                    </view>
-                    <view
-                        aria:label="IacvtBg"
-                        class={bg_danger.clone()}
-                        style="background-color: var(--missing-pr3-var)"
-                    />
-                    <text-input
-                        aria:label="MultiInput"
-                        multiline={true}
-                        rows={4}
-                        class={md_h24.clone()}
-                    />
-                    <view style="display: grid; grid-template-columns: 50px 50px 50px; width: 150px">
-                        <view
-                            aria:label="GridSpan"
-                            class={col_span_2.clone()}
-                            style="grid-column-end: 4; height: 20px"
-                        />
-                    </view>
-                </view>
-            }
-        })
-        .expect("mount");
-
-    let snap = runtime.presentation().expect("snap");
-    let scene = Scene::build(&snap, vp(400.0, 400.0)).expect("scene");
-
-    // 1. Inactive `hover:text-default` must NOT block inherited red color.
-    let hover_child_id = snap.find_label("HoverChild").expect("HoverChild").id();
-    assert_eq!(
-        scene
-            .node(hover_child_id)
-            .expect("hc")
-            .resolved_style()
-            .text_color(),
-        Some(Color::Literal([255, 0, 0, 255])),
-        "inactive hover:text-default must not suppress inherited cascade color"
-    );
-
-    // 2. Active legacy `flex-col` + cascade `display: flex` must remain Column.
-    let fc1 = scene
-        .node(snap.find_label("FC1").expect("FC1").id())
-        .expect("fc1");
-    let fc2 = scene
-        .node(snap.find_label("FC2").expect("FC2").id())
-        .expect("fc2");
-    assert!(
-        fc2.rect().y >= fc1.rect().bottom() - 0.5,
-        "legacy flex-col must not be overwritten by cascade display: flex default Row"
-    );
-
-    // 3. IACVT inline `background-color: var(--missing)` resets legacy `bg-danger` to transparent.
-    let iacvt = scene
-        .node(snap.find_label("IacvtBg").expect("IacvtBg").id())
-        .expect("iacvt");
-    assert_eq!(
-        iacvt.resolved_style().background(),
-        Some(Color::Literal([0, 0, 0, 0])),
-        "winning IACVT background-color must apply CSS unset (transparent) over legacy bg-danger"
-    );
-
-    // 4. Inactive `md:h-24` at 400px viewport must not disable multiline `rows=4` default height.
-    let multi = scene
-        .node(snap.find_label("MultiInput").expect("MultiInput").id())
-        .expect("multi");
-    assert!(
-        multi.rect().height >= 60.0,
-        "inactive md:h-24 must preserve 4-row multiline height, got {}",
-        multi.rect().height
-    );
-
-    // 5. `grid-column-end: 4` must preserve legacy `col-span-2` start (`span 2` -> columns 2..4, x=50 width=100).
-    let span = scene
-        .node(snap.find_label("GridSpan").expect("GridSpan").id())
-        .expect("span");
-    assert!(
-        (span.rect().x - 50.0).abs() < 0.5 && (span.rect().width - 100.0).abs() < 0.5,
-        "grid-column-end: 4 must preserve legacy col-span-2 start (width=100 at x=50), got {:?}",
-        span.rect()
-    );
-}
-
-#[test]
 fn overlay_with_windowed_for_under_display_none_succeeds_and_marks_anchor_hidden() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
@@ -1360,9 +1256,8 @@ fn CrossScopeCqChild() -> MountResult<MountPlan> {
 }
 
 #[test]
-fn cross_component_container_query_and_legacy_container_ancestor_work() {
+fn cross_component_container_query_and_tailwind_container_ancestor_work() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
-    let legacy_container = zenui::style::parse_class_literal("container").expect("container");
     runtime
         .mount(move || {
             let wide = signal(true);
@@ -1379,7 +1274,7 @@ fn cross_component_container_query_and_legacy_container_ancestor_work() {
                     >
                         <CrossScopeCqChild />
                     </view>
-                    <view class={legacy_container.clone()} style:width={once(px(400.0))}>
+                    <view class="@container" style:width={once(px(400.0))}>
                         <view
                             aria:label="LegacyCqChild"
                             class="w-[40px] h-[20px] @min-[300px]:w-[160px]"
@@ -1543,142 +1438,6 @@ fn pseudo_state_gating_and_semantic_data_state_projection() {
         custom.background(),
         Some(Color::Literal([0x65, 0x43, 0x21, 255])),
         "explicit data:state=\"custom\" must override semantic projection"
-    );
-}
-
-#[test]
-fn legacy_class_list_plus_raw_inline_color_propagates_to_descendant_text() {
-    let legacy = zenui_style::parse_class_literal("flex-col").expect("legacy");
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(move || {
-            view! {
-                <view class={legacy.clone()} style="color: rgb(255, 0, 0)">
-                    <text aria:label="ChildText">"child"</text>
-                </view>
-            }
-        })
-        .expect("mount");
-    let snap = runtime.presentation().expect("snap");
-    let scene = Scene::build(&snap, vp(300.0, 200.0)).expect("scene");
-    let child = scene
-        .node(snap.find_label("ChildText").expect("ChildText").id())
-        .expect("child");
-    assert_eq!(
-        child.resolved_style().text_color(),
-        Some(Color::Literal([255, 0, 0, 255])),
-        "raw inline `style=\"color: ...\"` on a legacy ClassList parent must propagate to descendants"
-    );
-}
-
-#[component]
-fn LegacyUtilityVsComponentTagCssProbe() -> MountResult<MountPlan> {
-    css! {
-        view[data-kind="normal"] { background-color: rgb(0, 0, 255); }
-        view[data-kind="imp"] { background-color: rgb(0, 255, 0) !important; }
-    }
-    let danger = zenui_style::parse_class_literal("bg-danger").expect("bg-danger");
-    view! {
-        <view>
-            <view aria:label="NormalComp" class={danger.clone()} data:kind="normal" />
-            <view aria:label="ImportantComp" class={danger} data:kind="imp" />
-        </view>
-    }
-}
-
-#[test]
-fn legacy_bg_utility_beats_component_origin_css_rule_while_important_component_wins() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| view! { <LegacyUtilityVsComponentTagCssProbe /> })
-        .expect("mount");
-    let snap = runtime.presentation().expect("snap");
-    let env = SceneEnv::default();
-    let expected_danger = env
-        .theme()
-        .color(zenui_style::token::ColorToken::Destructive)
-        .expect("danger");
-    let scene = Scene::build_with(&snap, vp(300.0, 200.0), &env, &InteractionPaths::default())
-        .expect("scene");
-
-    let normal = scene
-        .node(snap.find_label("NormalComp").expect("NormalComp").id())
-        .expect("normal");
-    assert_eq!(
-        normal.resolved_style().background(),
-        Some(Color::Literal(expected_danger)),
-        "legacy utility bg-danger must beat non-important `css!` (Origin::Components)"
-    );
-
-    let imp = scene
-        .node(
-            snap.find_label("ImportantComp")
-                .expect("ImportantComp")
-                .id(),
-        )
-        .expect("imp");
-    assert_eq!(
-        imp.resolved_style().background(),
-        Some(Color::Literal([0, 255, 0, 255])),
-        "`!important` in `css!` must still beat legacy utility"
-    );
-}
-
-#[test]
-fn partial_cascade_translate_merges_with_legacy_scale_and_partial_transition_merges_with_legacy_duration()
- {
-    let scaled = zenui_style::parse_class_literal("scale-105").expect("scale-105");
-    let fast = zenui_style::parse_class_literal("transition-fast").expect("transition-fast");
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(move || {
-            view! {
-                <view>
-                    <view
-                        aria:label="MergedTransform"
-                        class={scaled.clone()}
-                        style="width: 100px; height: 20px; translate: 10px 0px"
-                    />
-                    <view
-                        aria:label="MergedTransition"
-                        class={fast.clone()}
-                        style="transition-property: opacity"
-                    />
-                </view>
-            }
-        })
-        .expect("mount");
-    let snap = runtime.presentation().expect("snap");
-    let scene = Scene::build(&snap, vp(300.0, 200.0)).expect("scene");
-
-    let tr = scene
-        .node(
-            snap.find_label("MergedTransform")
-                .expect("MergedTransform")
-                .id(),
-        )
-        .expect("tr");
-    assert!(
-        (tr.resolved_style().transform().translate_x() - 10.0).abs() < 0.25
-            && (tr.resolved_style().transform().scale_x() - 1.05).abs() < 0.01,
-        "cascade `translate` must preserve legacy `scale-105`, got {:?}",
-        tr.resolved_style().transform()
-    );
-
-    let trans = scene
-        .node(
-            snap.find_label("MergedTransition")
-                .expect("MergedTransition")
-                .id(),
-        )
-        .expect("trans")
-        .resolved_style()
-        .transition()
-        .expect("legacy transition-fast duration must survive cascade transition-property");
-    assert_eq!(trans.duration_millis(), 100);
-    assert_eq!(
-        trans.properties(),
-        zenui_style::cascade::TransitionPropertyMask::OPACITY
     );
 }
 
@@ -2176,11 +1935,9 @@ fn in_range_form_gating_base_components_tokens_and_cascade_deactivation() {
     let mut rt_part = Runtime::with_clock(FakeClock::new());
     rt_part
         .mount(move || {
-            let node = zenui::view::styled_element(
+            let node = zenui::view::element(
                 "view",
                 vec![zenui::view::semantic_label("RecipeBox")],
-                Vec::new(),
-                Vec::new(),
                 Vec::new(),
             );
             let ctx = zenui::view::PartContext::new().sheet(recipe_sheet);
@@ -2295,181 +2052,6 @@ fn in_range_form_gating_base_components_tokens_and_cascade_deactivation() {
     );
     assert_eq!(dy_ws.background(), st_ws.background());
     assert!((st_ws.opacity() - 0.5).abs() < 0.01 && (dy_ws.opacity() - 0.5).abs() < 0.01);
-}
-
-fn legacy_class(text: &'static str) -> zenui::view::ClassList {
-    zenui::view::ClassList::from_vec(zenui_style::parse_class_literal(text).expect("legacy class"))
-}
-
-#[component]
-fn MixedLegacyBorderOutlineFlexRevertProbe() -> MountResult<MountPlan> {
-    css! {
-        .host-no-border > view {
-            border: none;
-        }
-        .host-flex-none > view {
-            flex: none;
-        }
-        .host-revert-bg > view {
-            background-color: revert;
-        }
-    }
-    view! {
-        <view style="width: 200px; height: 100px">
-            <view class="host-no-border">
-                <view class={legacy_class("border")} aria:label="LegacyBorderBeatsLowerNone" />
-                <view class={legacy_class("border-t")} aria:label="LegacyBorderTBeatsLowerNone" />
-            </view>
-            <view class={legacy_class("border-0")} style="border-style: solid" aria:label="LegacyBorder0StyleSolid" />
-            <view class={legacy_class("border-2")} style="border-style: solid" aria:label="LegacyBorder2StyleSolid" />
-            <view class={legacy_class("border-t")} style="border-style: solid; width: 20px; height: 20px" aria:label="LegacyBorderTopStyleSolid">
-                <view style="width: 10px; height: 10px" aria:label="LegacyBorderTopInner" />
-            </view>
-            <view class={legacy_class("border-2")} style="border-style: none" aria:label="LegacyBorder2StyleNone" />
-            <view class={legacy_class("outline-0")} style="outline-style: solid" aria:label="LegacyOutline0StyleSolid" />
-            <view class={legacy_class("outline-2")} style="outline-style: solid" aria:label="LegacyOutline2StyleSolid" />
-            <view class={legacy_class("outline-2")} style="outline-style: none" aria:label="LegacyOutline2StyleNone" />
-            <view class="host-flex-none" style="display: flex; flex-direction: row; width: 200px; height: 20px">
-                <view class={legacy_class("flex-1")} aria:label="LegacyFlex1BeatsLowerNone" />
-            </view>
-            <view class={legacy_class("bg-danger p-4")} style="background-color: revert; padding: revert" aria:label="InlineRevertBeatsLegacy" />
-            <view class="host-revert-bg">
-                <view class={legacy_class("bg-danger")} aria:label="LowerRevertLosesToLegacy" />
-            </view>
-            <view class={legacy_class("bg-danger")} style="background-color: revert-layer" aria:label="InlineRevertLayerPreservesLegacy" />
-        </view>
-    }
-}
-
-#[test]
-fn mixed_legacy_border_outline_flex_and_revert_precedence_invariants() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| view! { <MixedLegacyBorderOutlineFlexRevertProbe /> })
-        .expect("mount");
-    let snap = runtime.presentation().expect("snap");
-    let scene = Scene::build(&snap, vp(400.0, 400.0)).expect("scene");
-
-    let b_all = scene
-        .node(snap.find_label("LegacyBorderBeatsLowerNone").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(b_all.border_style(), zenui_style::BorderStyle::Solid);
-    assert_eq!(b_all.border_width(), Some(1.0));
-
-    let b_top = scene
-        .node(snap.find_label("LegacyBorderTBeatsLowerNone").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(b_top.border_style(), zenui_style::BorderStyle::Solid);
-
-    let b0 = scene
-        .node(snap.find_label("LegacyBorder0StyleSolid").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(b0.border_style(), zenui_style::BorderStyle::Solid);
-    assert_eq!(b0.border_width(), Some(0.0));
-
-    let b2 = scene
-        .node(snap.find_label("LegacyBorder2StyleSolid").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(b2.border_style(), zenui_style::BorderStyle::Solid);
-    assert_eq!(b2.border_width(), Some(2.0));
-
-    let b1_top_node = scene
-        .node(snap.find_label("LegacyBorderTopStyleSolid").unwrap().id())
-        .unwrap();
-    let b1_top = b1_top_node.resolved_style();
-    assert_eq!(b1_top.border_style(), zenui_style::BorderStyle::Solid);
-    assert_eq!(
-        b1_top.border_width(),
-        None,
-        "border-t with border-style: solid must keep asymmetric [1,0,0,0] borders instead of CSS initial 3px"
-    );
-    let b1_inner = scene
-        .node(snap.find_label("LegacyBorderTopInner").unwrap().id())
-        .unwrap();
-    assert!(
-        (b1_inner.rect().y - b1_top_node.rect().y - 1.0).abs() < 0.01,
-        "legacy border-t = 1px enters Taffy layout border (not overridden by CSS initial 3px)"
-    );
-    assert!(
-        (b1_inner.rect().x - b1_top_node.rect().x).abs() < 0.01,
-        "left border must stay 0px (not CSS initial 3px)"
-    );
-
-    let b2_none = scene
-        .node(snap.find_label("LegacyBorder2StyleNone").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(b2_none.border_style(), zenui_style::BorderStyle::None);
-    assert_eq!(b2_none.border_width(), Some(0.0));
-
-    let o0 = scene
-        .node(snap.find_label("LegacyOutline0StyleSolid").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(o0.outline_width(), 0.0);
-
-    let o2 = scene
-        .node(snap.find_label("LegacyOutline2StyleSolid").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(o2.outline_width(), 2.0);
-
-    let o2_none = scene
-        .node(snap.find_label("LegacyOutline2StyleNone").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(o2_none.outline_width(), 0.0);
-
-    let flex1 = scene
-        .node(snap.find_label("LegacyFlex1BeatsLowerNone").unwrap().id())
-        .unwrap();
-    assert!(
-        (flex1.rect().width - 200.0).abs() < 0.5,
-        "legacy flex-1 must beat components flex: none and grow to 200px, got {}",
-        flex1.rect().width
-    );
-
-    let inline_rev = scene
-        .node(snap.find_label("InlineRevertBeatsLegacy").unwrap().id())
-        .unwrap();
-    assert_eq!(
-        inline_rev.resolved_style().background(),
-        Some(Color::Literal([0, 0, 0, 0])),
-        "inline background-color: revert must override legacy bg-danger to CSS initial transparent"
-    );
-    assert!(
-        inline_rev.rect().height < 1.0,
-        "inline padding: revert must clear legacy p-4 padding, got height {}",
-        inline_rev.rect().height
-    );
-
-    let lower_rev = scene
-        .node(snap.find_label("LowerRevertLosesToLegacy").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert!(
-        lower_rev.background().is_some()
-            && lower_rev.background() != Some(Color::Literal([0, 0, 0, 0])),
-        "components-origin background-color: revert must not override legacy utility bg-danger"
-    );
-
-    let inline_rl = scene
-        .node(
-            snap.find_label("InlineRevertLayerPreservesLegacy")
-                .unwrap()
-                .id(),
-        )
-        .unwrap()
-        .resolved_style();
-    assert!(
-        inline_rl.background().is_some()
-            && inline_rl.background() != Some(Color::Literal([0, 0, 0, 0])),
-        "inline background-color: revert-layer rolls back inline only and preserves legacy utility bg-danger"
-    );
 }
 
 #[test]
@@ -3026,144 +2608,17 @@ fn incremental_cascade_delta_with_lifo_slot_reuse_resolves_parent_before_child_f
 }
 
 #[component]
-fn MixedCoexistenceProbe() -> MountResult<MountPlan> {
-    css! {
-        view[data-cc] {
-            color: rgb(255, 0, 0);
-            border-width: 4px;
-            border-style: solid;
-            border-color: currentColor;
-        }
-        view[data-em] {
-            font-size: 24px;
-        }
-    }
-    view! {
-        <view style="width: 300px; height: 300px">
-            <view aria:label="MixedCurrentColor" class={legacy_class("text-muted")} data:cc="" />
-            <view aria:label="MixedEm" class={legacy_class("text-lg")} data:em="" style="width: 2em; height: 10px" />
-            <view aria:label="MixedInlineEm" class={legacy_class("text-lg")} style="font-size: 2em; width: 1em; height: 10px" />
-            <view aria:label="WidthOverLegacySolid" class={legacy_class("border-solid")} style="border-width: 2px; width: 40px; height: 20px">
-                <view aria:label="WidthOverLegacySolidChild" style="width: 10px; height: 10px" />
-            </view>
-            <view aria:label="WidthOverLegacyBorder2" class={legacy_class("border-2")} style="border-width: 4px; border-color: #ff0000; width: 40px; height: 20px">
-                <view aria:label="WidthOverLegacyBorder2Child" style="width: 10px; height: 10px" />
-            </view>
-            <view aria:label="WidthOverLegacyOutline2" class={legacy_class("outline-2")} style="outline-width: 4px" />
-        </view>
-    }
-}
-
-#[test]
-fn mixed_legacy_coexistence_feeds_current_color_em_lh_and_width_only_borders() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| view! { <MixedCoexistenceProbe /> })
-        .expect("mount");
-    let snap = runtime.presentation().expect("snap");
-    let env = SceneEnv::default();
-    let paths = InteractionPaths::default();
-    let scene = Scene::build_with(&snap, vp(400.0, 400.0), &env, &paths).expect("scene");
-
-    let muted = env
-        .theme()
-        .color(zenui_style::token::ColorToken::MutedForeground)
-        .expect("muted");
-    let cc = scene
-        .node(snap.find_label("MixedCurrentColor").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(cc.text_color(), Some(Color::Literal(muted)));
-    assert_eq!(
-        cc.border_color(),
-        cc.text_color(),
-        "border-color: currentColor must resolve against winning legacy text-muted color"
-    );
-
-    let lg = env
-        .theme()
-        .font_size(zenui_style::token::FontSizeToken::Large)
-        .expect("lg") as f32;
-    let em_node = scene
-        .node(snap.find_label("MixedEm").unwrap().id())
-        .unwrap();
-    assert!((em_node.resolved_style().font_size() - lg).abs() < 0.01);
-    assert!(
-        (em_node.rect().width - 2.0 * lg).abs() < 0.01,
-        "width: 2em must resolve against winning legacy text-lg ({lg}pt), got {}",
-        em_node.rect().width
-    );
-
-    // 校验非 100% 文本缩放下 legacy font-size 只缩放一次。
-    let scaled_env = SceneEnv::default().with_text_scale_percent(150);
-    let scaled_scene =
-        Scene::build_with(&snap, vp(400.0, 400.0), &scaled_env, &paths).expect("scaled");
-    let scaled_em = scaled_scene
-        .node(snap.find_label("MixedEm").unwrap().id())
-        .unwrap();
-    assert!((scaled_em.resolved_style().font_size() - lg * 1.5).abs() < 0.01);
-    assert!((scaled_em.rect().width - 3.0 * lg).abs() < 0.01);
-
-    let inline_em = scene
-        .node(snap.find_label("MixedInlineEm").unwrap().id())
-        .unwrap();
-    assert!(
-        (inline_em.resolved_style().font_size() - 32.0).abs() < 0.01,
-        "inline font-size: 2em must resolve against default parent 16pt, not own legacy text-lg"
-    );
-    assert!((inline_em.rect().width - 32.0).abs() < 0.01);
-
-    let solid_outer = scene
-        .node(snap.find_label("WidthOverLegacySolid").unwrap().id())
-        .unwrap();
-    let solid_inner = scene
-        .node(snap.find_label("WidthOverLegacySolidChild").unwrap().id())
-        .unwrap();
-    assert_eq!(
-        solid_outer.resolved_style().border_style(),
-        zenui_style::BorderStyle::Solid
-    );
-    assert_eq!(solid_outer.resolved_style().border_width(), Some(2.0));
-    assert!((solid_inner.rect().x - solid_outer.rect().x - 2.0).abs() < 0.01);
-
-    let b2_outer = scene
-        .node(snap.find_label("WidthOverLegacyBorder2").unwrap().id())
-        .unwrap();
-    let b2_inner = scene
-        .node(snap.find_label("WidthOverLegacyBorder2Child").unwrap().id())
-        .unwrap();
-    assert_eq!(
-        b2_outer.resolved_style().border_style(),
-        zenui_style::BorderStyle::Solid
-    );
-    assert_eq!(b2_outer.resolved_style().border_width(), Some(4.0));
-    assert_eq!(
-        b2_outer.resolved_style().border_color(),
-        Some(Color::Literal([255, 0, 0, 255]))
-    );
-    assert!((b2_inner.rect().x - b2_outer.rect().x - 4.0).abs() < 0.01);
-
-    let outline2 = scene
-        .node(snap.find_label("WidthOverLegacyOutline2").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert!((outline2.outline_width() - 4.0).abs() < 0.01);
-}
-
-#[component]
 fn ImplicitCurrentColorProbe() -> MountResult<MountPlan> {
     view! {
         <view style="width: 200px; height: 200px">
             <view aria:label="TwBorder" class="text-red-500 border" />
             <view aria:label="CssOutline" style="outline-width: 1px; outline-style: solid; color: rgb(220, 38, 38)" />
-            <view aria:label="LegacyBareBorder" class={legacy_class("border")} />
-            <view aria:label="LegacyBareOutline" class={legacy_class("outline")} />
         </view>
     }
 }
 
 #[test]
-fn cascade_implicit_current_color_populates_border_and_outline_without_affecting_legacy_defaults() {
+fn cascade_implicit_current_color_populates_border_and_outline() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| view! { <ImplicitCurrentColorProbe /> })
@@ -3191,26 +2646,6 @@ fn cascade_implicit_current_color_populates_border_and_outline_without_affecting
         Some(Color::Literal([220, 38, 38, 255])),
         "cascade outline without explicit outline-color must resolve to currentColor"
     );
-
-    let legacy_border = scene
-        .node(snap.find_label("LegacyBareBorder").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(
-        legacy_border.border_color(),
-        None,
-        "pure legacy border without cascade color/border must keep palette.border default"
-    );
-
-    let legacy_outline = scene
-        .node(snap.find_label("LegacyBareOutline").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(
-        legacy_outline.outline_color(),
-        None,
-        "pure legacy outline without cascade color/outline must keep palette.ring default"
-    );
 }
 
 #[component]
@@ -3221,14 +2656,14 @@ fn RevertPropagationAndMultilineProbe() -> MountResult<MountPlan> {
         }
     }
     view! {
-        <view style="width: 300px; height: 300px">
-            <view aria:label="CompImpRevertBg" class={legacy_class("bg-danger")} data:rev-imp="" />
-            <view aria:label="RevertedColorParent" style="color: revert">
+        <view style="width: 300px; height: 300px; color: rgb(10, 20, 30)">
+            <view aria:label="CompImpRevertBg" class="bg-destructive" data:rev-imp="" />
+            <view aria:label="RevertedColorParent" class="text-destructive" style="color: revert">
                 <view aria:label="ImplicitColorChild" />
                 <view aria:label="ExplicitInheritColorChild" style="color: inherit" />
             </view>
             <text-input aria:label="PlainMultiline" multiline={true} rows={4} />
-            <text-input aria:label="RevertedHeightMultiline" multiline={true} rows={4} class={legacy_class("h-20")} style="height: revert" />
+            <text-input aria:label="RevertedHeightMultiline" multiline={true} rows={4} class="h-20" style="height: revert" />
         </view>
     }
 }
@@ -3249,8 +2684,8 @@ fn components_important_revert_layer_reverted_parent_color_and_multiline_revert_
         .resolved_style();
     assert_eq!(
         rev_bg.background(),
-        Some(Color::Literal([0, 0, 0, 0])),
-        "Components !important revert-layer must revert legacy bg-danger"
+        None,
+        "Components !important revert-layer must revert bg-destructive to transparent initial background"
     );
 
     let parent_c = scene
@@ -3342,7 +2777,6 @@ fn scene_cache_recovers_cleanly_after_try_apply_fallback_and_size_condition_erro
         NodeId, NodeRef, PresentationDelta, PresentationSnapshot, SnapshotAttr, SnapshotElement,
         SnapshotNode, SnapshotSemantics, SnapshotValue,
     };
-    use zenui_style::StyleList;
 
     let mk_id = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
 
@@ -3355,7 +2789,6 @@ fn scene_cache_recovers_cleanly_after_try_apply_fallback_and_size_condition_erro
         mk_id(2),
         "view",
         Vec::new(),
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         Vec::new(),
@@ -3364,7 +2797,6 @@ fn scene_cache_recovers_cleanly_after_try_apply_fallback_and_size_condition_erro
         mk_id(3),
         "view",
         Vec::new(),
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         Vec::new(),
@@ -3373,7 +2805,6 @@ fn scene_cache_recovers_cleanly_after_try_apply_fallback_and_size_condition_erro
         mk_id(1),
         "view",
         Vec::new(),
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         vec![SnapshotNode::Element(el_a), SnapshotNode::Element(el_b_v1)],
@@ -3398,7 +2829,6 @@ fn scene_cache_recovers_cleanly_after_try_apply_fallback_and_size_condition_erro
             "slide-from",
             SnapshotValue::Text(String::from("bogus")),
         )],
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         Vec::new(),
@@ -3407,7 +2837,6 @@ fn scene_cache_recovers_cleanly_after_try_apply_fallback_and_size_condition_erro
         mk_id(1),
         "view",
         Vec::new(),
-        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         vec![SnapshotNode::Element(el_b_v2_bad)],
@@ -3519,606 +2948,8 @@ fn cancelling_ancestor_transforms_preserve_non_transformed_descendant_and_text_v
     );
 }
 
-#[component]
-fn LegacyTypedStyleIsolationProbe() -> MountResult<MountPlan> {
-    view! {
-        <view style="color: rgb(0, 0, 255)">
-            <view class={legacy_class("p-2")} style:color={once(Color::Literal([255, 0, 0, 255]))}>
-                <view aria:label="IsolatedTypedGrandChild" />
-            </view>
-        </view>
-    }
-}
-
-#[component]
-fn LegacyIsolationPerSideAndIntrinsicBorderProbe() -> MountResult<MountPlan> {
-    css! {
-        view[data-right-border] {
-            border-right-width: 4px;
-            border-style: solid;
-            border-color: rgb(255, 0, 0);
-        }
-    }
-    view! {
-        <view style="width: 300px; height: 300px">
-            <view style="color: rgb(0, 0, 255); font-size: 20px; line-height: 2">
-                <view class={legacy_class("text-muted text-lg leading-tight")}>
-                    <text aria:label="GrandChildInherit">"Hi"</text>
-                </view>
-            </view>
-            <view class={legacy_class("text-muted leading-loose")}>
-                <view aria:label="ChildCurrentColor" style="border: 2px solid" />
-                <view aria:label="ChildExplicitInherit" style="color: inherit" />
-            </view>
-            <view aria:label="PerSideMix" class={legacy_class("border-t")} data:right-border="" style="width: 40px; height: 20px; display: flex; justify-content: flex-end">
-                <view aria:label="PerSideMixInner" style="width: 10px; height: 10px" />
-            </view>
-            <button aria:label="RedButton" style="color: rgb(220, 38, 38)">"Btn"</button>
-            <text-input aria:label="RedInput" style="color: rgb(220, 38, 38)" />
-            <button aria:label="PlainLegacyButton" class={legacy_class("px-4")}>"Legacy"</button>
-        </view>
-    }
-}
-
-#[test]
-fn legacy_coexistence_does_not_leak_to_descendants_preserves_other_border_sides_and_intrinsic_button_current_color()
- {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| view! { <LegacyIsolationPerSideAndIntrinsicBorderProbe /> })
-        .expect("mount");
-    let snap = runtime.presentation().expect("snap");
-    let env = SceneEnv::default();
-    let scene = Scene::build_with(&snap, vp(400.0, 400.0), &env, &InteractionPaths::default())
-        .expect("scene");
-
-    let muted = env
-        .theme()
-        .color(zenui_style::token::ColorToken::MutedForeground)
-        .expect("muted");
-
-    // 1. 祖父级联样式经中间非继承旧类透传给孙节点，不被中间节点的旧 `text-muted`/`text-lg`/`leading-tight` 劫持。
-    let grand = scene
-        .node(snap.find_label("GrandChildInherit").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(grand.text_color(), Some(Color::Literal([0, 0, 255, 255])));
-    assert!((grand.font_size() - 20.0).abs() < 0.01);
-    assert!((grand.line_height() - 2.0).abs() < 0.01);
-
-    // 2. 无 `css!` 作用域表的旧通道组件中，祖父级联色下中间节点的孤立 `style:color` 不覆盖孙节点继承色。
-    let mut iso_rt = Runtime::with_clock(FakeClock::new());
-    iso_rt
-        .mount(|| view! { <LegacyTypedStyleIsolationProbe /> })
-        .expect("mount iso");
-    let iso_snap = iso_rt.presentation().expect("iso snap");
-    let iso_scene = Scene::build_with(
-        &iso_snap,
-        vp(300.0, 200.0),
-        &env,
-        &InteractionPaths::default(),
-    )
-    .expect("iso scene");
-    let iso_grand = iso_scene
-        .node(iso_snap.find_label("IsolatedTypedGrandChild").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(
-        iso_grand.text_color(),
-        Some(Color::Literal([0, 0, 255, 255]))
-    );
-
-    // 3. 独立旧类父节点的 `text-muted` 不泄漏到后代隐式 `currentColor` 或显式 `color: inherit`。
-    let child_cc = scene
-        .node(snap.find_label("ChildCurrentColor").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_ne!(child_cc.border_color(), Some(Color::Literal(muted)));
-    assert_eq!(
-        child_cc.border_color(),
-        Some(Color::Literal([0, 0, 0, 255]))
-    );
-    let child_inherit = scene
-        .node(snap.find_label("ChildExplicitInherit").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_ne!(child_inherit.text_color(), Some(Color::Literal(muted)));
-    assert_eq!(
-        child_inherit.text_color(),
-        Some(Color::Literal([0, 0, 0, 255]))
-    );
-
-    // 4. 旧单边 `border-t` 不压制 `css!` 在右边声明的 `border-right: 4px solid rgb(255, 0, 0)`。
-    let mix_outer = scene
-        .node(snap.find_label("PerSideMix").unwrap().id())
-        .unwrap();
-    let mix_inner = scene
-        .node(snap.find_label("PerSideMixInner").unwrap().id())
-        .unwrap();
-    assert_eq!(
-        mix_outer.resolved_style().border_color(),
-        Some(Color::Literal([255, 0, 0, 255]))
-    );
-    assert!(
-        (mix_outer.rect().right() - mix_inner.rect().right() - 4.0).abs() < 0.01,
-        "css! border-right: 4px must survive alongside legacy border-t"
-    );
-
-    // 5. 级联前景 `color` 在带内建 1px 边框的控件上自动落盘 `currentColor`，纯旧类控件保持 `None`。
-    let red_btn = scene
-        .node(snap.find_label("RedButton").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(
-        red_btn.border_color(),
-        Some(Color::Literal([220, 38, 38, 255]))
-    );
-    let red_input = scene
-        .node(snap.find_label("RedInput").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(
-        red_input.border_color(),
-        Some(Color::Literal([220, 38, 38, 255]))
-    );
-    let plain_btn = scene
-        .node(snap.find_label("PlainLegacyButton").unwrap().id())
-        .unwrap()
-        .resolved_style();
-    assert_eq!(plain_btn.border_color(), None);
-}
-
-#[test]
-fn isolated_legacy_stroke_width_and_root_font_size_do_not_leak_and_manual_raw_inline_inherits() {
-    use zenui::style::StyleList;
-    use zenui_presentation::{
-        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
-    };
-    use zenui_style::cascade::{CapabilityMatrix, InlineDecl};
-    use zenui_style::{Property, StyleValue};
-
-    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
-    let legacy_p2 =
-        || StyleList::from_vec(zenui::style::parse_class_literal("p-2").expect("legacy p-2"));
-    let make_snap = |root: SnapshotElement| {
-        PresentationSnapshot::new(
-            vec![SnapshotNode::Element(root)],
-            None,
-            Appearance::Light,
-            Vec::new(),
-            1,
-        )
-    };
-    let env = SceneEnv::default();
-
-    // 1. 祖父 `stroke-width: 2px` -> 中间孤立旧通道（`p-2` + 类型化 `IconStroke(6)`）-> 子 `<icon>`：
-    //    `Resolve` 并存 `descendant_style` 必须抑制 `StrokeWidth`，使子图标继承 `2.0` 而非泄漏 `6.0`。
-    let gp_inline =
-        InlineDecl::parse_css("stroke-width: 2px", CapabilityMatrix::CURRENT).expect("gp stroke");
-    let icon_el = SnapshotElement::new(
-        nid(3),
-        "icon",
-        vec![SnapshotAttr::new(
-            "name",
-            SnapshotValue::Text("check".to_owned()),
-        )],
-        StyleList::default(),
-        None,
-        SnapshotSemantics::default(),
-        Vec::new(),
-    );
-    let mid_el = SnapshotElement::new(
-        nid(2),
-        "view",
-        Vec::new(),
-        legacy_p2(),
-        None,
-        SnapshotSemantics::default(),
-        vec![SnapshotNode::Element(icon_el)],
-    )
-    .with_inline_decls(vec![InlineDecl::new(
-        Property::IconStroke,
-        StyleValue::Points(6),
-    )]);
-    let gp_el = SnapshotElement::new(
-        nid(1),
-        "view",
-        Vec::new(),
-        StyleList::default(),
-        None,
-        SnapshotSemantics::default(),
-        vec![SnapshotNode::Element(mid_el)],
-    )
-    .with_inline_decls(gp_inline);
-    let stroke_snap = make_snap(gp_el);
-    let stroke_scene = Scene::build_with(
-        &stroke_snap,
-        vp(200.0, 200.0),
-        &env,
-        &InteractionPaths::default(),
-    )
-    .expect("stroke scene");
-    let mid_node = stroke_scene.node(nid(2)).expect("mid");
-    assert!(
-        (mid_node.resolved_style().icon_stroke() - 6.0).abs() < 0.01,
-        "isolated middle element itself keeps its typed IconStroke(6)"
-    );
-    let child_icon = stroke_scene.node(nid(3)).expect("icon");
-    assert!(
-        (child_icon.resolved_style().icon_stroke() - 2.0).abs() < 0.01,
-        "child icon must inherit grandparent stroke-width 2px, not isolated 6px"
-    );
-
-    // 2. 孤立旧通道根节点上的类型化 `FontSize(24)` 不得经 `root_font_size_px` 污染后代 `2rem`（保持 32px）。
-    let rem_child = SnapshotElement::new(
-        nid(2),
-        "view",
-        Vec::new(),
-        StyleList::default(),
-        None,
-        SnapshotSemantics::default(),
-        Vec::new(),
-    )
-    .with_inline_decls(
-        InlineDecl::parse_css("width: 2rem; height: 10px", CapabilityMatrix::CURRENT)
-            .expect("rem child"),
-    );
-    let iso_root = SnapshotElement::new(
-        nid(1),
-        "view",
-        Vec::new(),
-        legacy_p2(),
-        None,
-        SnapshotSemantics::default(),
-        vec![SnapshotNode::Element(rem_child)],
-    )
-    .with_inline_decls(vec![InlineDecl::new(
-        Property::FontSize,
-        StyleValue::Points(24),
-    )]);
-    let rem_snap = make_snap(iso_root);
-    let rem_scene = Scene::build_with(
-        &rem_snap,
-        vp(200.0, 200.0),
-        &env,
-        &InteractionPaths::default(),
-    )
-    .expect("rem scene");
-    let rem_node = rem_scene.node(nid(2)).expect("rem child node");
-    assert!(
-        (rem_node.rect().width - 32.0).abs() < 0.01,
-        "2rem must resolve against env default 16px (32px), not isolated root FontSize(24); got {}",
-        rem_node.rect().width
-    );
-
-    // 3. 手工快照同时携带旧 `styles` 与原始 `InlineDecl::parse_css("color: ...")` 时，原始 CSS 正常向后代继承。
-    let raw_child = SnapshotElement::new(
-        nid(2),
-        "view",
-        Vec::new(),
-        StyleList::default(),
-        None,
-        SnapshotSemantics::default(),
-        Vec::new(),
-    );
-    let raw_parent = SnapshotElement::new(
-        nid(1),
-        "view",
-        Vec::new(),
-        legacy_p2(),
-        None,
-        SnapshotSemantics::default(),
-        vec![SnapshotNode::Element(raw_child)],
-    )
-    .with_inline_decls(
-        InlineDecl::parse_css("color: rgb(255, 0, 0)", CapabilityMatrix::CURRENT)
-            .expect("raw color"),
-    );
-    let raw_snap = make_snap(raw_parent);
-    let raw_scene = Scene::build_with(
-        &raw_snap,
-        vp(200.0, 200.0),
-        &env,
-        &InteractionPaths::default(),
-    )
-    .expect("raw scene");
-    assert_eq!(
-        raw_scene
-            .node(nid(2))
-            .expect("raw child")
-            .resolved_style()
-            .text_color(),
-        Some(Color::Literal([255, 0, 0, 255]))
-    );
-}
-
-#[component]
-fn LegacyEmAndExplicitInheritProbe() -> MountResult<MountPlan> {
-    view! {
-        <view style="width: 400px; height: 300px">
-            <view
-                aria:label="LegacyEmParent"
-                class={legacy_class("text-2xl")}
-                style="width: 2em; stroke-width: 0.5em"
-            >
-                <view aria:label="InheritWidthChild" style="width: inherit; height: 10px" />
-                <icon aria:label="InheritStrokeIcon" name="check" />
-                <text aria:label="NoFontSizeLeak">"Hi"</text>
-            </view>
-        </view>
-    }
-}
-
-#[test]
-fn legacy_sized_parent_preserves_explicit_width_inherit_stroke_em_and_container_em_thresholds() {
-    use zenui::style::StyleList;
-    use zenui_presentation::{
-        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
-    };
-    use zenui_style::cascade::{
-        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef,
-    };
-
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| view! { <LegacyEmAndExplicitInheritProbe /> })
-        .expect("mount");
-    let snap = runtime.presentation().expect("snap");
-    let env = SceneEnv::default();
-    let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-        .expect("scene");
-
-    let fs_2xl = env
-        .theme()
-        .font_size(zenui_style::token::FontSizeToken::XXLarge)
-        .expect("2xl") as f32;
-    let child_w = scene
-        .node(snap.find_label("InheritWidthChild").unwrap().id())
-        .unwrap()
-        .rect()
-        .width;
-    assert!(
-        (child_w - fs_2xl * 2.0).abs() < 0.01,
-        "width: inherit must copy parent's 2em width ({}) rather than suppressed default; got {child_w}",
-        fs_2xl * 2.0
-    );
-    let icon_stroke = scene
-        .node(snap.find_label("InheritStrokeIcon").unwrap().id())
-        .unwrap()
-        .resolved_style()
-        .icon_stroke();
-    assert!(
-        (icon_stroke - fs_2xl * 0.5).abs() < 0.01,
-        "stroke-width: 0.5em on legacy-sized parent must inherit as {}px, got {icon_stroke}",
-        fs_2xl * 0.5
-    );
-    let no_leak_fs = scene
-        .node(snap.find_label("NoFontSizeLeak").unwrap().id())
-        .unwrap()
-        .resolved_style()
-        .font_size();
-    assert!(
-        (no_leak_fs - fs_2xl).abs() > 1.0,
-        "legacy text-2xl must still not leak font-size to child text; got {no_leak_fs}"
-    );
-
-    // 300px 旧容器（`container text-2xl`，字号 24px）：10em = 240px <= 300px（命中绿色），15em = 360px > 300px（不命中红色）。
-    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
-    let cq_sheet = CompiledSheet::parse_css(
-        "@container (min-width: 10em) { view[data-cq] { background-color: #00aa00; } }
-         @container (min-width: 15em) { view[data-cq] { background-color: #aa0000; } }",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("cq em sheet");
-    let cq_ref = SheetRef::new(Sheet::try_intern_compiled(cq_sheet).expect("intern cq"));
-    let mut compose = ComposeInput::new();
-    compose.push_scope(cq_ref);
-    let cq_style_set = Compose::run(compose).expect("compose cq");
-    let cq_child = SnapshotElement::new(
-        nid(2),
-        "view",
-        vec![SnapshotAttr::new(
-            "data-cq",
-            SnapshotValue::Text(String::new()),
-        )],
-        StyleList::default(),
-        None,
-        SnapshotSemantics::default(),
-        Vec::new(),
-    )
-    .with_style_set(cq_style_set)
-    .with_inline_decls(
-        InlineDecl::parse_css("width: 20px; height: 20px", CapabilityMatrix::CURRENT)
-            .expect("child size"),
-    );
-    let cq_parent = SnapshotElement::new(
-        nid(1),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(
-            zenui::style::parse_class_literal("container text-2xl").expect("container 2xl"),
-        ),
-        None,
-        SnapshotSemantics::default(),
-        vec![SnapshotNode::Element(cq_child)],
-    )
-    .with_inline_decls(
-        InlineDecl::parse_css("width: 300px; height: 60px", CapabilityMatrix::CURRENT)
-            .expect("parent size"),
-    );
-    let cq_snap = PresentationSnapshot::new(
-        vec![SnapshotNode::Element(cq_parent)],
-        None,
-        Appearance::Light,
-        Vec::new(),
-        1,
-    );
-    let cq_scene = Scene::build_with(
-        &cq_snap,
-        vp(400.0, 300.0),
-        &env,
-        &InteractionPaths::default(),
-    )
-    .expect("cq scene");
-    let cq_child_bg = cq_scene
-        .node(nid(2))
-        .expect("cq child")
-        .resolved_style()
-        .background();
-    assert_eq!(
-        cq_child_bg,
-        Some(Color::Literal([0x00, 0xaa, 0x00, 255])),
-        "@container em query must use legacy-sized container's actual 2xl font size"
-    );
-}
-
-#[test]
-fn legacy_container_beats_components_size_and_normal_across_frame2_refresh() {
-    use zenui::style::StyleList;
-    use zenui_presentation::{
-        NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
-    };
-    use zenui_style::cascade::{
-        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef,
-    };
-
-    let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
-    let make_ss = |css: &str| {
-        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("css");
-        let sref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern"));
-        let mut compose = ComposeInput::new();
-        compose.push_scope(sref);
-        Compose::run(compose).expect("compose")
-    };
-
-    // Case A：旧 `class="container"`（Utilities `inline-size`）胜出 `Components` `container-type: size`，
-    // `@container (min-height: 200px)` 在 Frame 1 与 Frame 2 增量刷新后均不得误命中。
-    // Case B：旧 `class="container"` 胜出 `Components` `container-type: var(--missing)` / `inherit`，
-    // `@container (min-width: 200px)` 在 Frame 1 与 Frame 2 增量刷新后必须持续命中。
-    let case_a_host = make_ss("view { container-type: size; }");
-    let case_a_child =
-        make_ss("@container (min-height: 200px) { view[data-cq] { opacity: 0.5; } }");
-    let case_b_host = make_ss("view { container-type: var(--missing-container); }");
-    let case_c_host = make_ss("view { container-type: inherit; }");
-    let case_b_child = make_ss("@container (min-width: 200px) { view[data-cq] { opacity: 0.5; } }");
-
-    for (host_ss, child_ss, expected_opacity, label) in [
-        (
-            case_a_host,
-            case_a_child,
-            1.0_f32,
-            "legacy InlineSize beats Components size",
-        ),
-        (
-            case_b_host,
-            case_b_child,
-            0.5_f32,
-            "legacy InlineSize beats Components var(--missing)",
-        ),
-        (
-            case_c_host,
-            case_b_child,
-            0.5_f32,
-            "legacy InlineSize beats Components inherit",
-        ),
-    ] {
-        let build_snap = |rev: u64, appearance: Appearance| {
-            let child = SnapshotElement::new(
-                nid(2),
-                "view",
-                vec![SnapshotAttr::new(
-                    "data-cq",
-                    SnapshotValue::Text(String::new()),
-                )],
-                StyleList::default(),
-                None,
-                SnapshotSemantics::default(),
-                Vec::new(),
-            )
-            .with_style_set(child_ss)
-            .with_inline_decls(
-                InlineDecl::parse_css("width: 20px; height: 20px", CapabilityMatrix::CURRENT)
-                    .expect("child size"),
-            );
-            let host = SnapshotElement::new(
-                nid(1),
-                "view",
-                vec![SnapshotAttr::new(
-                    "data-host",
-                    SnapshotValue::Text(String::new()),
-                )],
-                StyleList::from_vec(
-                    zenui::style::parse_class_literal("container").expect("container"),
-                ),
-                None,
-                SnapshotSemantics::default(),
-                vec![SnapshotNode::Element(child)],
-            )
-            .with_style_set(host_ss)
-            .with_inline_decls(
-                InlineDecl::parse_css("width: 400px; height: 400px", CapabilityMatrix::CURRENT)
-                    .expect("host size"),
-            );
-            PresentationSnapshot::new(
-                vec![SnapshotNode::Element(host)],
-                None,
-                appearance,
-                Vec::new(),
-                rev,
-            )
-        };
-
-        let mut cache = SceneCache::new();
-        let env = SceneEnv::default();
-        let snap1 = build_snap(1, Appearance::Light);
-        let scene1 = Scene::build_cached(
-            &snap1,
-            vp(500.0, 500.0),
-            &env,
-            &InteractionPaths::default(),
-            &mut cache,
-        )
-        .expect("frame 1");
-        assert_eq!(
-            scene1.node(nid(2)).unwrap().resolved_style().opacity(),
-            expected_opacity,
-            "{label}: frame 1"
-        );
-
-        let snap2 = build_snap(2, Appearance::Dark);
-        let delta = PresentationDelta::between(&snap1, &snap2).expect("appearance delta");
-        let scene2 = Scene::build_cached_with_delta(
-            &snap2,
-            Some(&delta),
-            vp(500.0, 500.0),
-            &env,
-            &InteractionPaths::default(),
-            &mut cache,
-        )
-        .expect("frame 2");
-        assert_eq!(
-            scene2.layout_stats().full_rebuilds(),
-            0,
-            "{label}: frame 2 must use retained refresh"
-        );
-        assert_eq!(
-            scene2.node(nid(2)).unwrap().resolved_style().opacity(),
-            expected_opacity,
-            "{label}: frame 2 retained refresh"
-        );
-        let fresh = Scene::build_with(&snap2, vp(500.0, 500.0), &env, &InteractionPaths::default())
-            .expect("frame 2 fresh");
-        assert_eq!(
-            scene2.node(nid(2)).unwrap().resolved_style().opacity(),
-            fresh.node(nid(2)).unwrap().resolved_style().opacity(),
-            "{label}: retained vs full build parity"
-        );
-    }
-}
-
 #[test]
 fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts() {
-    use zenui::style::StyleList;
     use zenui_presentation::{
         NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
     };
@@ -4146,7 +2977,6 @@ fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts
                 "data-cq",
                 SnapshotValue::Text(String::new()),
             )],
-            StyleList::default(),
             None,
             SnapshotSemantics::default(),
             Vec::new(),
@@ -4160,11 +2990,11 @@ fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts
             nid(1),
             "view",
             Vec::new(),
-            StyleList::from_vec(zenui::style::parse_class_literal(host_classes).expect("classes")),
             None,
             SnapshotSemantics::default(),
             vec![SnapshotNode::Element(child)],
         )
+        .with_style_set(crate::tw_fixture::style_set(host_classes))
         .with_inline_decls(
             InlineDecl::parse_css("width: 360px; height: 80px", CapabilityMatrix::CURRENT)
                 .expect("host size"),
@@ -4181,8 +3011,8 @@ fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts
     let mut cache = SceneCache::new();
     let env = SceneEnv::default();
 
-    // Frame 1: `container text-2xl` (24px) => `20em = 480px > 360px` -> 未命中 (`1.0`)。
-    let snap1 = build_snap(1, "container text-2xl");
+    // Frame 1: `@container text-2xl` (24px) => `20em = 480px > 360px` -> 未命中 (`1.0`)。
+    let snap1 = build_snap(1, "@container text-2xl");
     let scene1 = Scene::build_cached(
         &snap1,
         vp(400.0, 200.0),
@@ -4193,8 +3023,8 @@ fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts
     .expect("frame 1");
     assert_eq!(scene1.node(nid(2)).unwrap().resolved_style().opacity(), 1.0);
 
-    // Frame 2: 切至 `container text-sm` (13px/14px) => `20em <= 280px <= 360px` -> 立刻命中 (`0.5`)，无陈旧 24px 污染。
-    let snap2 = build_snap(2, "container text-sm");
+    // Frame 2: 切至 `@container text-sm` (14px) => `20em <= 280px <= 360px` -> 立刻命中 (`0.5`)，无陈旧 24px 污染。
+    let snap2 = build_snap(2, "@container text-sm");
     let delta12 = PresentationDelta::between(&snap1, &snap2).expect("font-size delta");
     let scene2 = Scene::build_cached_with_delta(
         &snap2,
@@ -4234,7 +3064,6 @@ fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts
 
 #[test]
 fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() {
-    use zenui::style::StyleList;
     use zenui_presentation::{
         NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
     };
@@ -4272,7 +3101,6 @@ fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() 
                 "data-in",
                 SnapshotValue::Text(String::new()),
             )],
-            StyleList::default(),
             None,
             SnapshotSemantics::default(),
             Vec::new(),
@@ -4289,7 +3117,6 @@ fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() 
                 "data-mid",
                 SnapshotValue::Text(String::new()),
             )],
-            StyleList::default(),
             None,
             SnapshotSemantics::default(),
             vec![SnapshotNode::Element(inner)],
@@ -4303,7 +3130,6 @@ fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() 
             nid(1),
             "view",
             Vec::new(),
-            StyleList::default(),
             None,
             SnapshotSemantics::default(),
             vec![SnapshotNode::Element(middle)],
@@ -4364,7 +3190,6 @@ fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() 
 
 #[test]
 fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh() {
-    use zenui::style::StyleList;
     use zenui_presentation::{
         NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotSemantics, SnapshotValue,
     };
@@ -4418,7 +3243,6 @@ fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh
                     "data-cq",
                     SnapshotValue::Text(String::new()),
                 )],
-                StyleList::default(),
                 None,
                 SnapshotSemantics::default(),
                 Vec::new(),
@@ -4432,7 +3256,6 @@ fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh
                 nid(1),
                 "view",
                 Vec::new(),
-                StyleList::default(),
                 None,
                 SnapshotSemantics::default(),
                 vec![SnapshotNode::Element(child)],
@@ -4711,43 +3534,6 @@ fn incomplete_custom_theme_reports_missing_style_token_for_new_engine_classes() 
             }
         );
     }
-    // 4b. 直接通过空 `StyleList` + `SnapshotElement::with_inline_decls` 命中 `legacy_inline.rs` 的缺失色路径
-    //     （绕过旧 `resolve_style`，确保 `Scene::build_with` 端到端走级联 `InlineDecl::new` 报错）。
-    {
-        use zenui::style::{Color, Property, StyleList, StyleValue};
-        use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotSemantics};
-        use zenui_style::cascade::InlineDecl;
-
-        let nid = NodeId::mint(1, NodeRef::new(1, 1).expect("nonzero gen"));
-        let el = SnapshotElement::new(
-            nid,
-            "view",
-            Vec::new(),
-            StyleList::default(),
-            None,
-            SnapshotSemantics::default(),
-            Vec::new(),
-        )
-        .with_inline_decls(vec![InlineDecl::new(
-            Property::Background,
-            StyleValue::Color(Color::Token(ColorToken::Success)),
-        )]);
-        let snap = PresentationSnapshot::new(
-            vec![SnapshotNode::Element(el)],
-            None,
-            Appearance::Light,
-            Vec::new(),
-            1,
-        );
-        assert_eq!(
-            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-                .unwrap_err(),
-            SceneError::MissingStyleToken {
-                node: nid,
-                token: TokenId::Color(ColorToken::Success),
-            }
-        );
-    }
     {
         let mut app = Runtime::new();
         app.mount(|| {
@@ -4940,354 +3726,5 @@ fn incomplete_custom_theme_reports_missing_style_token_for_new_engine_classes() 
                 .map(|s| s.color()),
             Some([70, 80, 90, 255])
         );
-    }
-
-    // 6. 并存期旧 `ClassList` 缺失主题令牌须延后至级联仲裁之后：
-    //    - 被 `style="..."`、`style:*`、`revert-layer` 或 `!important` 完全覆盖时，胜出级联生效且不报错；
-    //    - 仅被低优先级 `components`（无 `!important`）、无关属性或简写部分长手覆盖时，仍报 `MissingStyleToken`。
-    {
-        use zenui::style::token::SpacingToken;
-        use zenui::style::{Condition, Property, StyleDeclaration, StyleValue};
-        use zenui::view::ClassList;
-
-        let legacy_bg = ClassList::from_vec(vec![StyleDeclaration::new(
-            Property::Background,
-            StyleValue::Token(TokenId::Color(ColorToken::Success)),
-            Condition::BASE,
-        )]);
-
-        // 6a. `style="..."` 覆盖旧 `Background(Success)` → 胜出 `[1, 2, 3, 255]`。
-        let legacy_bg_inline = legacy_bg.clone();
-        let mut app = Runtime::new();
-        app.mount(move || {
-            view! {
-                <view aria:label="ov_inline" class={legacy_bg_inline.clone()} style="background-color: rgb(1, 2, 3)" />
-            }
-        })
-        .expect("mount");
-        let snap = app.presentation().expect("snap");
-        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-            .expect("inline cascade override must suppress losing legacy missing token");
-        let id = snap.find_label("ov_inline").unwrap().id();
-        assert_eq!(
-            scene.node(id).unwrap().resolved_style().background(),
-            Some(zenui::style::Color::Literal([1, 2, 3, 255]))
-        );
-
-        // 6b. `style="background-color: revert"` 回退全部作者原点（含旧 `utilities`）→ 透明初始值且不报错；
-        //     而 `style="background-color: revert-layer"` 仅回退 `inline` 层、落回旧 `utilities` → 仍报 `MissingStyleToken(Success)`。
-        let legacy_bg_rev = legacy_bg.clone();
-        let mut app = Runtime::new();
-        app.mount(move || {
-            view! {
-                <view aria:label="ov_rev" class={legacy_bg_rev.clone()} style="background-color: revert" />
-            }
-        })
-        .expect("mount");
-        let snap = app.presentation().expect("snap");
-        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-            .expect("inline revert must suppress reverted legacy missing token");
-        let id = snap.find_label("ov_rev").unwrap().id();
-        assert_eq!(
-            scene.node(id).unwrap().resolved_style().background(),
-            Some(zenui::style::Color::Literal([0, 0, 0, 0]))
-        );
-
-        let legacy_bg_rev_layer = legacy_bg.clone();
-        let mut app = Runtime::new();
-        app.mount(move || {
-            view! {
-                <view aria:label="ov_rev_layer" class={legacy_bg_rev_layer.clone()} style="background-color: revert-layer" />
-            }
-        })
-        .expect("mount");
-        let snap = app.presentation().expect("snap");
-        let id = snap.find_label("ov_rev_layer").unwrap().id();
-        assert_eq!(
-            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-                .unwrap_err(),
-            SceneError::MissingStyleToken {
-                node: id,
-                token: TokenId::Color(ColorToken::Success),
-            }
-        );
-
-        // 6c. `style:background` 覆盖旧 `Background(Success)` → 胜出 `[4, 5, 6, 255]`。
-        let legacy_bg_typed = legacy_bg.clone();
-        let mut app = Runtime::new();
-        app.mount(move || {
-            view! {
-                <view
-                    aria:label="ov_typed"
-                    class={legacy_bg_typed.clone()}
-                    style:background={once(zenui::style::Color::Literal([4, 5, 6, 255]))}
-                />
-            }
-        })
-        .expect("mount");
-        let snap = app.presentation().expect("snap");
-        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-            .expect("typed inline override must suppress losing legacy missing token");
-        let id = snap.find_label("ov_typed").unwrap().id();
-        assert_eq!(
-            scene.node(id).unwrap().resolved_style().background(),
-            Some(zenui::style::Color::Literal([4, 5, 6, 255]))
-        );
-
-        // 6d. 低优先级 `components`（无 `!important`）不压过旧 `ClassList`，仍报 `MissingStyleToken(Success)`；
-        //     `!important` 压过旧 `ClassList`，胜出 `[7, 8, 9, 255]`。
-        #[zenui::component]
-        fn CompNormal() -> zenui::MountResult<zenui::MountPlan> {
-            zenui::css! {
-                view { background-color: rgb(7, 8, 9); }
-            }
-            let legacy =
-                zenui::view::ClassList::from_vec(vec![zenui::style::StyleDeclaration::new(
-                    zenui::style::Property::Background,
-                    zenui::style::StyleValue::Token(zenui::style::token::TokenId::Color(
-                        zenui::style::token::ColorToken::Success,
-                    )),
-                    zenui::style::Condition::BASE,
-                )]);
-            view! { <view aria:label="comp_normal" class={legacy} /> }
-        }
-        #[zenui::component]
-        fn CompImportant() -> zenui::MountResult<zenui::MountPlan> {
-            zenui::css! {
-                view { background-color: rgb(7, 8, 9) !important; }
-            }
-            let legacy =
-                zenui::view::ClassList::from_vec(vec![zenui::style::StyleDeclaration::new(
-                    zenui::style::Property::Background,
-                    zenui::style::StyleValue::Token(zenui::style::token::TokenId::Color(
-                        zenui::style::token::ColorToken::Success,
-                    )),
-                    zenui::style::Condition::BASE,
-                )]);
-            view! { <view aria:label="comp_imp" class={legacy} /> }
-        }
-        let mut app = Runtime::new();
-        app.mount(|| view! { <CompNormal /> }).expect("mount");
-        let snap = app.presentation().expect("snap");
-        let id = snap.find_label("comp_normal").unwrap().id();
-        assert_eq!(
-            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-                .unwrap_err(),
-            SceneError::MissingStyleToken {
-                node: id,
-                token: TokenId::Color(ColorToken::Success),
-            }
-        );
-        let mut app = Runtime::new();
-        app.mount(|| view! { <CompImportant /> }).expect("mount");
-        let snap = app.presentation().expect("snap");
-        let scene = Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-            .expect("!important components rule must override losing legacy missing token");
-        let id = snap.find_label("comp_imp").unwrap().id();
-        assert_eq!(
-            scene.node(id).unwrap().resolved_style().background(),
-            Some(zenui::style::Color::Literal([7, 8, 9, 255]))
-        );
-
-        // 6e. 无关 inline 属性不得静默旧 `Background(Success)` 的缺失令牌错误。
-        let legacy_bg_unrel = legacy_bg.clone();
-        let mut app = Runtime::new();
-        app.mount(move || {
-            view! {
-                <view aria:label="unrel" class={legacy_bg_unrel.clone()} style="padding: 8px" />
-            }
-        })
-        .expect("mount");
-        let snap = app.presentation().expect("snap");
-        let id = snap.find_label("unrel").unwrap().id();
-        assert_eq!(
-            Scene::build_with(&snap, vp(400.0, 300.0), &env, &InteractionPaths::default())
-                .unwrap_err(),
-            SceneError::MissingStyleToken {
-                node: id,
-                token: TokenId::Color(ColorToken::Success),
-            }
-        );
-
-        // 6f. 简写部分覆盖：`gap-4`（`Property::Gap` 简写，缺失 `SpacingToken::Step4`）仅覆写 `row-gap` 仍须报错；
-        //     同时覆写 `row-gap` 与 `column-gap` 时完全覆盖并成功。
-        let mut no_s4_theme = Theme::empty();
-        for descriptor in ColorToken::tokens() {
-            no_s4_theme
-                .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
-                .expect("set color");
-        }
-        let no_s4_env = SceneEnv::default().with_theme(no_s4_theme);
-        let legacy_gap =
-            ClassList::from_vec(zenui::style::parse_class_literal("gap-4").expect("legacy gap-4"));
-
-        let legacy_gap_half = legacy_gap.clone();
-        let mut app = Runtime::new();
-        app.mount(move || {
-            view! {
-                <view aria:label="gap_half" class={legacy_gap_half.clone()} style="row-gap: 8px" />
-            }
-        })
-        .expect("mount");
-        let snap = app.presentation().expect("snap");
-        let id = snap.find_label("gap_half").unwrap().id();
-        assert_eq!(
-            Scene::build_with(
-                &snap,
-                vp(400.0, 300.0),
-                &no_s4_env,
-                &InteractionPaths::default()
-            )
-            .unwrap_err(),
-            SceneError::MissingStyleToken {
-                node: id,
-                token: TokenId::Spacing(SpacingToken::Step4),
-            }
-        );
-
-        let mut app = Runtime::new();
-        app.mount(move || {
-            view! {
-                <view aria:label="gap_full" class={legacy_gap.clone()} style="row-gap: 8px; column-gap: 12px" />
-            }
-        })
-        .expect("mount");
-        let snap = app.presentation().expect("snap");
-        Scene::build_with(
-            &snap,
-            vp(400.0, 300.0),
-            &no_s4_env,
-            &InteractionPaths::default(),
-        )
-        .expect("overriding both row-gap and column-gap must suppress legacy gap-4 missing token");
-
-        // 6g. 延后的旧边框/轮廓宽度缺失令牌被级联宽度覆写时，必须保留隐含实线样式，不得归零为 0px；
-        //     `transition-fast` 仅需 `transition-duration` + `transition-timing-function` 即完全覆写。
-        {
-            use zenui::style::token::BorderWidthToken;
-
-            let mut no_thick_theme = Theme::empty();
-            for descriptor in ColorToken::tokens() {
-                no_thick_theme
-                    .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
-                    .expect("set color");
-            }
-            no_thick_theme
-                .set(
-                    TokenId::BorderWidth(BorderWidthToken::Thin),
-                    TokenValue::BorderWidth(1),
-                )
-                .expect("set thin");
-            let no_thick_env = SceneEnv::default().with_theme(no_thick_theme);
-
-            let legacy_border2 = ClassList::from_vec(
-                zenui::style::parse_class_literal("border-2").expect("legacy border-2"),
-            );
-            let mut app = Runtime::new();
-            app.mount(move || {
-                view! {
-                    <view aria:label="b_ov" class={legacy_border2.clone()} style="border-width: 1px" />
-                }
-            })
-            .expect("mount");
-            let snap = app.presentation().expect("snap");
-            let scene = Scene::build_with(
-                &snap,
-                vp(400.0, 300.0),
-                &no_thick_env,
-                &InteractionPaths::default(),
-            )
-            .expect("border-width: 1px must supersede missing border-2 and keep solid border");
-            let id = snap.find_label("b_ov").unwrap().id();
-            assert_eq!(
-                scene.node(id).unwrap().resolved_style().border_width(),
-                Some(1.0)
-            );
-
-            let legacy_border_mix = ClassList::from_vec(
-                zenui::style::parse_class_literal("border-2 border-t")
-                    .expect("legacy border-2 border-t"),
-            );
-            let mut app = Runtime::new();
-            app.mount(move || {
-                view! {
-                    <view aria:label="b_mix" class={legacy_border_mix.clone()} style="border-width: 4px" />
-                }
-            })
-            .expect("mount");
-            let snap = app.presentation().expect("snap");
-            let scene = Scene::build_with(
-                &snap,
-                vp(400.0, 300.0),
-                &no_thick_env,
-                &InteractionPaths::default(),
-            )
-            .expect("border-width: 4px over border-2 + border-t must stay symmetric");
-            let id = snap.find_label("b_mix").unwrap().id();
-            assert_eq!(
-                scene.node(id).unwrap().resolved_style().border_width(),
-                Some(4.0)
-            );
-
-            let legacy_outline2 = ClassList::from_vec(
-                zenui::style::parse_class_literal("outline-2").expect("legacy outline-2"),
-            );
-            let mut app = Runtime::new();
-            app.mount(move || {
-                view! {
-                    <view aria:label="o_ov" class={legacy_outline2.clone()} style="outline-width: 1px" />
-                }
-            })
-            .expect("mount");
-            let snap = app.presentation().expect("snap");
-            let scene = Scene::build_with(
-                &snap,
-                vp(400.0, 300.0),
-                &no_thick_env,
-                &InteractionPaths::default(),
-            )
-            .expect("outline-width: 1px must supersede missing outline-2 and keep solid outline");
-            let id = snap.find_label("o_ov").unwrap().id();
-            assert_eq!(
-                scene.node(id).unwrap().resolved_style().outline_width(),
-                1.0
-            );
-
-            let legacy_tr = ClassList::from_vec(
-                zenui::style::parse_class_literal("transition-fast")
-                    .expect("legacy transition-fast"),
-            );
-            let mut app = Runtime::new();
-            app.mount(move || {
-                view! {
-                    <view
-                        aria:label="tr_ov"
-                        class={legacy_tr.clone()}
-                        style="transition-duration: 100ms; transition-timing-function: ease"
-                    />
-                }
-            })
-            .expect("mount");
-            let snap = app.presentation().expect("snap");
-            let scene = Scene::build_with(
-                &snap,
-                vp(400.0, 300.0),
-                &no_thick_env,
-                &InteractionPaths::default(),
-            )
-            .expect(
-                "transition-duration + transition-timing-function must supersede transition-fast",
-            );
-            let id = snap.find_label("tr_ov").unwrap().id();
-            assert_eq!(
-                scene
-                    .node(id)
-                    .unwrap()
-                    .resolved_style()
-                    .transition()
-                    .map(|t| t.duration_millis()),
-                Some(100)
-            );
-        }
     }
 }

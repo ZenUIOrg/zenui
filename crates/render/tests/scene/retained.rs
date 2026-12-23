@@ -6,14 +6,13 @@
 //! 视觉、解析样式、文本 run、装饰、行带、滚动条与命中测试必须一致。合成
 //! 快照覆盖 delta 边界；运行时夹具覆盖窗口化 `For` 与真实提交管线。
 
-use zenui::style::StyleList;
-
 use zenui::prelude::*;
-use zenui::style::token::ColorToken;
 use zenui_presentation::{NodeRef, PresentationSnapshot};
 use zenui_render::{
     InteractionPaths, LayoutStats, Point, Rect, Scene, SceneCache, SceneEnv, Viewport,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(600.0, 400.0, 1.0).expect("viewport")
@@ -29,10 +28,6 @@ fn semantics(label: Option<&str>) -> SnapshotSemantics {
     })
 }
 
-fn declarations(entries: Vec<StyleDeclaration>) -> StyleList {
-    StyleList::from_vec(entries)
-}
-
 fn text_node(slot: u32, value: &str) -> SnapshotNode {
     SnapshotNode::Text(SnapshotText::new(
         node(slot).presentation_key(),
@@ -44,14 +39,16 @@ fn element(
     slot: u32,
     tag: &'static str,
     label: Option<&str>,
-    styles: Vec<StyleDeclaration>,
+    classes: &str,
+    css: &str,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    SnapshotNode::Element(SnapshotElement::new(
+    SnapshotNode::Element(tw_fixture::element(
         node(slot),
         tag,
+        classes,
+        css,
         Vec::new(),
-        declarations(styles),
         None,
         semantics(label),
         children,
@@ -62,40 +59,8 @@ fn snapshot(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
     PresentationSnapshot::new(roots, None, Appearance::Light, Vec::new(), revision)
 }
 
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
-}
-
-fn hover_background(token: ColorToken) -> StyleDeclaration {
-    StyleDeclaration::new(
-        Property::Background,
-        StyleValue::Color(Color::Token(token)),
-        Condition::HOVER,
-    )
-}
-
-fn focus_background(token: ColorToken) -> StyleDeclaration {
-    StyleDeclaration::new(
-        Property::Background,
-        StyleValue::Color(Color::Token(token)),
-        Condition::FOCUS,
-    )
-}
-
-fn active_background(token: ColorToken) -> StyleDeclaration {
-    StyleDeclaration::new(
-        Property::Background,
-        StyleValue::Color(Color::Token(token)),
-        Condition::ACTIVE,
-    )
-}
-
-fn dark_background(token: ColorToken) -> StyleDeclaration {
-    StyleDeclaration::new(
-        Property::Background,
-        StyleValue::Color(Color::Token(token)),
-        Condition::DARK,
-    )
+fn width_css(value: f32) -> String {
+    format!("width: {value}px")
 }
 
 /// 两行文本 + checkbox + 按钮；行宽与文本可控，用于逐场景比较。
@@ -105,41 +70,33 @@ fn sample(revision: u64, first: &str, row_width: f32, extra: bool) -> Presentati
             5,
             "text",
             Some("middle"),
-            Vec::new(),
+            "",
+            "",
             vec![text_node(6, "middle")],
         ),
-        element(7, "checkbox", Some("check"), Vec::new(), Vec::new()),
+        element(7, "checkbox", Some("check"), "", "", Vec::new()),
     ];
     if extra {
         row.push(element(
             10,
             "text",
             Some("extra"),
-            Vec::new(),
+            "",
+            "",
             vec![text_node(11, "extra")],
         ));
     }
+    let row_w = width_css(row_width);
     let roots = vec![element(
         1,
         "view",
         Some("board"),
-        Vec::new(),
+        "",
+        "",
         vec![
-            element(
-                2,
-                "text",
-                Some("first"),
-                Vec::new(),
-                vec![text_node(3, first)],
-            ),
-            element(4, "view", Some("row"), vec![width(row_width)], row),
-            element(
-                8,
-                "button",
-                Some("go"),
-                Vec::new(),
-                vec![text_node(9, "Go")],
-            ),
+            element(2, "text", Some("first"), "", "", vec![text_node(3, first)]),
+            element(4, "view", Some("row"), "", &row_w, row),
+            element(8, "button", Some("go"), "", "", vec![text_node(9, "Go")]),
         ],
     )];
     snapshot(revision, roots)
@@ -516,10 +473,11 @@ fn a_child_reorder_updates_structure_and_matches_a_full_build() {
                 5,
                 "text",
                 Some("middle"),
-                Vec::new(),
+                "",
+                "",
                 vec![text_node(6, "middle")],
             ),
-            element(7, "checkbox", Some("check"), Vec::new(), Vec::new()),
+            element(7, "checkbox", Some("check"), "", "", Vec::new()),
         ];
         if swapped {
             row.reverse();
@@ -530,8 +488,9 @@ fn a_child_reorder_updates_structure_and_matches_a_full_build() {
                 1,
                 "view",
                 Some("board"),
-                Vec::new(),
-                vec![element(4, "view", Some("row"), Vec::new(), row)],
+                "",
+                "",
+                vec![element(4, "view", Some("row"), "", "", row)],
             )],
         )
     };
@@ -553,21 +512,24 @@ fn a_child_reorder_updates_structure_and_matches_a_full_build() {
 #[test]
 fn a_layout_style_change_with_a_theme_switch_dirties_only_that_node() {
     let themed = |revision: u64, appearance: Appearance, row_width: f32| {
+        let row_w = width_css(row_width);
         PresentationSnapshot::new(
             vec![element(
                 1,
                 "view",
                 Some("board"),
-                Vec::new(),
+                "",
+                "",
                 vec![
                     element(
                         8,
                         "button",
                         Some("go"),
-                        vec![dark_background(ColorToken::Primary)],
+                        "dark:bg-primary",
+                        "",
                         vec![text_node(9, "Go")],
                     ),
-                    element(4, "view", Some("row"), vec![width(row_width)], Vec::new()),
+                    element(4, "view", Some("row"), "", &row_w, Vec::new()),
                 ],
             )],
             None,
@@ -604,12 +566,14 @@ fn an_appearance_change_re_resolves_colors_without_relayout() {
                 1,
                 "view",
                 Some("board"),
-                Vec::new(),
+                "",
+                "",
                 vec![element(
                     8,
                     "button",
                     Some("go"),
-                    vec![dark_background(ColorToken::Primary)],
+                    "dark:bg-primary",
+                    "",
                     vec![text_node(9, "Go")],
                 )],
             )],
@@ -658,12 +622,13 @@ fn hover_and_focus_restyle_without_relayout() {
         8,
         "button",
         Some("go"),
-        vec![hover_background(ColorToken::PrimaryHover)],
+        "hover:bg-primary-hover",
+        "",
         vec![text_node(9, "Go")],
     );
     let hover_snapshot = snapshot(
         7,
-        vec![element(1, "view", Some("board"), Vec::new(), vec![hovered])],
+        vec![element(1, "view", Some("board"), "", "", vec![hovered])],
     );
     let button = hover_snapshot.find_label("go").expect("the button").id();
     let mut cache = SceneCache::new();
@@ -704,12 +669,13 @@ fn hover_and_focus_restyle_without_relayout() {
         8,
         "button",
         Some("go"),
-        vec![active_background(ColorToken::PrimaryPressed)],
+        "active:bg-primary-pressed",
+        "",
         vec![text_node(9, "Go")],
     );
     let pressed_snapshot = snapshot(
         7,
-        vec![element(1, "view", Some("board"), Vec::new(), vec![pressed])],
+        vec![element(1, "view", Some("board"), "", "", vec![pressed])],
     );
     let button = pressed_snapshot.find_label("go").expect("the button").id();
     let mut cache = SceneCache::new();
@@ -757,11 +723,12 @@ fn a_focus_change_restyles_without_relayout() {
             8,
             "button",
             Some("go"),
-            vec![focus_background(ColorToken::Primary)],
+            "focus:bg-primary",
+            "",
             vec![text_node(9, "Go")],
         );
         PresentationSnapshot::new(
-            vec![element(1, "view", Some("board"), Vec::new(), vec![button])],
+            vec![element(1, "view", Some("board"), "", "", vec![button])],
             focus.then(|| node(8)),
             Appearance::Light,
             Vec::new(),
@@ -879,8 +846,8 @@ fn a_root_sequence_change_rebuilds_fully() {
     let before = snapshot(
         7,
         vec![
-            element(1, "view", Some("a"), Vec::new(), Vec::new()),
-            element(2, "view", Some("b"), Vec::new(), Vec::new()),
+            element(1, "view", Some("a"), "", "", Vec::new()),
+            element(2, "view", Some("b"), "", "", Vec::new()),
         ],
     );
     let mut cache = SceneCache::new();
@@ -888,8 +855,8 @@ fn a_root_sequence_change_rebuilds_fully() {
     let after = snapshot(
         8,
         vec![
-            element(2, "view", Some("b"), Vec::new(), Vec::new()),
-            element(1, "view", Some("a"), Vec::new(), Vec::new()),
+            element(2, "view", Some("b"), "", "", Vec::new()),
+            element(1, "view", Some("a"), "", "", Vec::new()),
         ],
     );
     assert!(
@@ -911,8 +878,9 @@ fn a_delta_from_another_baseline_rebuilds_fully() {
             1,
             "view",
             Some("board"),
-            Vec::new(),
-            vec![element(4, "view", Some("row"), Vec::new(), Vec::new())],
+            "",
+            "",
+            vec![element(4, "view", Some("row"), "", "", Vec::new())],
         )],
     );
     let next = snapshot(
@@ -921,8 +889,9 @@ fn a_delta_from_another_baseline_rebuilds_fully() {
             1,
             "view",
             Some("board"),
-            Vec::new(),
-            vec![element(4, "view", Some("row"), Vec::new(), Vec::new())],
+            "",
+            "",
+            vec![element(4, "view", Some("row"), "", "", Vec::new())],
         )],
     );
     let delta = PresentationDelta::between(&other, &next).expect("the other baseline's delta");
@@ -957,7 +926,8 @@ fn a_delta_that_misses_an_inserted_node_rebuilds_fully() {
                 5,
                 "text",
                 Some("extra"),
-                Vec::new(),
+                "",
+                "",
                 vec![text_node(6, "extra")],
             ));
         }
@@ -966,8 +936,9 @@ fn a_delta_that_misses_an_inserted_node_rebuilds_fully() {
                 1,
                 "view",
                 Some("board"),
-                Vec::new(),
-                vec![element(4, "view", Some("row"), Vec::new(), row_children)],
+                "",
+                "",
+                vec![element(4, "view", Some("row"), "", "", row_children)],
             )],
             None,
             Appearance::Light,

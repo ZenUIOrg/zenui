@@ -36,20 +36,23 @@ fn id_of(ctx: &Context<'_, '_>, position: usize) -> NodeId {
 
 /// 列表框：选项的 `selected`、唯一 tab stop、方向键、Home/End、Space 与 typeahead。
 pub(crate) fn listbox(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
-    let Some(list) = find_widget(ctx, root, &[Role::List]) else {
-        return missing(ctx, root, "list", "listbox");
+    let Some(list) = find_widget(ctx, root, &[Role::Listbox, Role::List]) else {
+        return missing(ctx, root, "listbox", "listbox");
     };
     let list = id_of(ctx, list);
     require_name(ctx, list, "listbox")?;
-    check_owned(ctx, list, &[Role::ListItem], "listbox")?;
+    check_owned(ctx, list, &[Role::Option, Role::ListItem], "listbox")?;
     let multiple = ctx
         .node(list)
         .is_some_and(|node| node.multi_selectable == Some(true));
-    let options = items_of(ctx.tree(), list, Role::ListItem);
+    let options = ctx.tree().index_of(list).map_or_else(Vec::new, |position| {
+        ctx.tree()
+            .with_role(position, &[Role::Option, Role::ListItem])
+    });
     if options.is_empty() {
         ctx.problem(
             Some(list),
-            "owns no option; a listbox's items have role listitem (APG listbox).",
+            "owns no option; a listbox's items have role option or listitem (APG listbox).",
         );
     }
     for &option in &options {
@@ -73,7 +76,11 @@ pub(crate) fn listbox(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
     }
     let composite = Composite {
         container: list,
-        items: &|tree: &PatternTree, _| items_of(tree, list, Role::ListItem),
+        items: &|tree: &PatternTree, _| {
+            tree.index_of(list).map_or_else(Vec::new, |position| {
+                tree.with_role(position, &[Role::Option, Role::ListItem])
+            })
+        },
         noun: "option",
         source: "listbox",
     };
@@ -269,9 +276,13 @@ fn check_panels(ctx: &mut Context<'_, '_>, tabs: &[usize]) -> Checked {
         let id = node.id;
         let panel = node
             .relations
-            .controls
-            .and_then(|target| ctx.tree().index_of(target))
-            .filter(|&panel| ctx.tree().is_shown(panel));
+            .controls_all
+            .iter()
+            .copied()
+            .find_map(|target| {
+                let panel = ctx.tree().index_of(target)?;
+                ctx.tree().is_shown(panel).then_some(panel)
+            });
         if node.selected == Some(true) && panel.is_none() {
             ctx.problem(
                 Some(id),
@@ -292,7 +303,7 @@ fn check_panels(ctx: &mut Context<'_, '_>, tabs: &[usize]) -> Checked {
             );
             continue;
         }
-        if panel_node.relations.labelled_by != Some(id) {
+        if !panel_node.relations.labelled_by_all.contains(&id) {
             ctx.problem(
                 Some(panel_node.id),
                 format!(
@@ -638,6 +649,163 @@ fn check_branch(ctx: &mut Context<'_, '_>, composite: &Composite<'_>) -> Checked
         );
     } else if was_expanded {
         ctx.press(open, Modifiers::default())?;
+    }
+    Ok(())
+}
+
+/// 菜单栏（Menubar）：顶层菜单项的唯一 tab stop、沿方向箭头导航与 Home/End。
+pub(crate) fn menubar(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let Some(bar) = find_widget(ctx, root, &[Role::MenuBar]) else {
+        return missing(ctx, root, "menubar", "menubar");
+    };
+    let bar = id_of(ctx, bar);
+    let own_triggers = |tree: &PatternTree, container: usize| -> Vec<usize> {
+        tree.scope(container)
+            .into_iter()
+            .filter(|&pos| {
+                if !matches!(
+                    tree.node(pos).role,
+                    Some(Role::MenuItem | Role::MenuItemCheckbox | Role::MenuItemRadio)
+                ) {
+                    return false;
+                }
+                let mut parent = tree.node(pos).parent;
+                while let Some(ancestor) = parent {
+                    if matches!(tree.node(ancestor).role, Some(Role::MenuBar | Role::Menu)) {
+                        return ancestor == container;
+                    }
+                    parent = tree.node(ancestor).parent;
+                }
+                false
+            })
+            .collect()
+    };
+    let composite = Composite {
+        container: bar,
+        items: &own_triggers,
+        noun: "menuitem",
+        source: "menubar",
+    };
+    let items = composite.items(ctx);
+    if items.is_empty() {
+        ctx.problem(
+            Some(bar),
+            "owns no menuitem; a menubar's triggers have role menuitem (APG menubar).",
+        );
+        return Ok(());
+    }
+    for &pos in &items {
+        require_name(ctx, id_of(ctx, pos), "menubar")?;
+    }
+    check_tab_stop(ctx, &composite, true)?;
+    if items.len() < 2 {
+        return Ok(());
+    }
+    let (next, previous) = arrows_for(orientation_of(ctx, bar), ctx.rtl());
+    let start = enter(ctx, &composite)?;
+    check_navigation(
+        ctx,
+        &composite,
+        Moves {
+            next: &[next],
+            previous: &[previous],
+            wraps: None,
+            home_end: true,
+        },
+        |_, _, _| {},
+    )?;
+    return_to(ctx, &composite, start, next, previous)
+}
+
+/// 交互式二维网格（Grid）：名称、行与单元格角色、唯一 tab stop 及方向键移动。
+pub(crate) fn grid(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let Some(grid_pos) = find_widget(ctx, root, &[Role::Grid]) else {
+        return missing(ctx, root, "grid", "grid");
+    };
+    let grid = id_of(ctx, grid_pos);
+    require_name(ctx, grid, "grid")?;
+    let rows = ctx.tree().with_role(grid_pos, &[Role::Row]);
+    if rows.is_empty() {
+        ctx.problem(
+            Some(grid),
+            "owns no row; a grid organizes cells into elements with role row (APG grid).",
+        );
+        return Ok(());
+    }
+    let cells = ctx.tree().with_role(
+        grid_pos,
+        &[
+            Role::GridCell,
+            Role::Cell,
+            Role::ColumnHeader,
+            Role::RowHeader,
+        ],
+    );
+    if cells.is_empty() {
+        ctx.problem(
+            Some(grid),
+            "owns no gridcell/cell/header inside its rows (APG grid).",
+        );
+        return Ok(());
+    }
+    for &cell in &cells {
+        let inside_row = rows
+            .iter()
+            .any(|&row| row != cell && ctx.tree().is_in_subtree(cell, row));
+        if !inside_row {
+            ctx.problem(
+                Some(id_of(ctx, cell)),
+                "is a grid cell outside any row; every cell must sit inside a row (APG grid).",
+            );
+        }
+    }
+    let composite = Composite {
+        container: grid,
+        items: &|tree: &PatternTree, pos: usize| {
+            tree.with_role(
+                pos,
+                &[
+                    Role::GridCell,
+                    Role::Cell,
+                    Role::ColumnHeader,
+                    Role::RowHeader,
+                ],
+            )
+        },
+        noun: "cell",
+        source: "grid",
+    };
+    check_tab_stop(ctx, &composite, true)?;
+    let enabled_cells = cells
+        .iter()
+        .filter(|&&cell| ctx.tree().is_enabled(cell) && ctx.tree().node(cell).focusable)
+        .count();
+    if enabled_cells < 2 {
+        return Ok(());
+    }
+    let Some(start) = enter(ctx, &composite)? else {
+        return Ok(());
+    };
+    let mut moved = false;
+    for (forward, back) in [
+        (Key::ArrowRight, Key::ArrowLeft),
+        (Key::ArrowDown, Key::ArrowUp),
+        (Key::ArrowLeft, Key::ArrowRight),
+        (Key::ArrowUp, Key::ArrowDown),
+    ] {
+        ctx.press(forward, Modifiers::default())?;
+        let after = current_item(ctx, &composite).map(|pos| id_of(ctx, pos));
+        if after.is_some_and(|next| next != start) {
+            moved = true;
+            ctx.press(back, Modifiers::default())?;
+            break;
+        }
+    }
+    if !moved {
+        ctx.problem(
+            Some(grid),
+            "arrow keys should move focus across cells inside the grid (APG grid).",
+        );
     }
     Ok(())
 }

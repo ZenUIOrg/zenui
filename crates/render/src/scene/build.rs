@@ -13,14 +13,14 @@ use taffy::ResolveOrZero;
 use taffy::Size as TaffySize;
 use taffy::prelude::{AvailableSpace, Style, length};
 use zenui_presentation::{
-    Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
-    SnapshotNode, SnapshotOrientation, SnapshotState,
+    NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode,
+    SnapshotOrientation, SnapshotState,
 };
 use zenui_style::Cursor;
 use zenui_style::cascade::{
     ComputedStyle, Environment, MatchDepRecorder, StandardProperty, ThemeVars, WrittenProperties,
 };
-use zenui_style::vocabulary::{DataKey, Role};
+use zenui_style::vocabulary::Role;
 
 use crate::SceneError;
 use crate::icon::IconShape;
@@ -37,15 +37,15 @@ use super::cascade_bridge::apply_cascade_overlay;
 use super::cascade_bridge_conv::apply_effective_contain_and_overflow;
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
 use super::display_text;
-use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
+use super::interaction::{InteractionPaths, SceneEnv};
 use super::motion::{CascadeTransform, PaintMatrix, SlideSide};
 use super::pseudo::{
     PseudoNodeEntry, PseudoSlot, ResolvedPseudoBox, create_pseudo_taffy_node,
     effective_input_text_style, merge_pseudo_paint_visuals, resolve_pseudo_elements,
 };
 use super::retained::NodeMeta;
-use super::style::{ElementState, Intrinsic, ResolvedStyle, SizeContext, resolve_style};
-use super::style_interp::physical_text_align;
+use super::style::{Intrinsic, ResolvedStyle, SizeContext};
+use super::style_interp::{physical_text_align, taffy_direction};
 
 /// 快照发布的数据属性。class 与 style:* 不在其中：场景 seam 不理解它们，
 /// 因此显式报错而不是静默丢弃。角色、名称、状态、方向、层级、值范围与关系
@@ -54,7 +54,10 @@ const SUPPORTED_ATTRS: &[&str] = &[
     "value",
     "checked",
     "disabled",
+    "inert",
+    "persistent",
     "id",
+    "dir",
     "type",
     "name",
     "alt",
@@ -113,8 +116,8 @@ pub(super) struct ElementLayout {
     pub(super) slide: Option<SlideSide>,
     /// `hit-transparent`：元素矩形不参与指针命中，子元素仍然命中。
     pub(super) hit_transparent: bool,
-    /// 若本快照激活了新级联引擎，保存该元素的 `(主样式, 后代样式, 是否读取父级非继承属性)` 以供保留缓存。
-    pub(super) cascade_computed: Option<(Arc<ComputedStyle>, Arc<ComputedStyle>, bool)>,
+    /// 保存该元素的 `(计算样式, 是否读取父级非继承属性)` 以供保留缓存。
+    pub(super) cascade_computed: Option<(Arc<ComputedStyle>, bool)>,
     /// 保留声明顺序与百分比基数的级联 2D 变换（无级联变换时为 `None`）。
     pub(super) cascade_transform: Option<CascadeTransform>,
     /// 稀疏 S03 扩展绘制属性块（无 S03 扩展绘制时为 `None`）。
@@ -162,11 +165,8 @@ pub(super) fn element_layout(
         if intrinsic == Intrinsic::Overlay && OVERLAY_ATTRS.contains(&attr.name()) {
             continue;
         }
-        // `data-*` 属性支持开放命名空间（含旧封闭 `DataKey` 与新 `data:*` 开放属性），
-        // 供级联选择器 `[data-*]` 与 Tailwind `data-[...]:` 变体直接匹配。
-        if DataKey::from_name(attr.name()).is_ok()
-            || (attr.name().starts_with("data-") && attr.name().len() > 5)
-        {
+        // `data-*` 属性支持开放命名空间，供级联选择器 `[data-*]` 与 Tailwind `data-[...]:` 变体直接匹配。
+        if attr.name().starts_with("data-") && attr.name().len() > 5 {
             continue;
         }
         return Err(SceneError::UnsupportedAttribute {
@@ -203,52 +203,14 @@ pub(super) fn element_layout(
         Intrinsic::View | Intrinsic::Form => container_style(),
         Intrinsic::Overlay => overlay_style(),
     };
-    // 条件读取类型化三态语义，不重新解析属性字符串；手工快照没有类型化
-    // 状态时按缺省处理。
+    let _ = (snapshot, paths, size);
     let semantics = element.semantics();
-    let state_flag = |state| semantics.state(state) == Some(true);
-    let placeholder = intrinsic == Intrinsic::TextInput
-        && element.text_value().is_none_or(|value| value.is_empty());
-    let state = ElementState {
-        dark: snapshot.appearance() == Appearance::Dark,
-        hovered: hovered_path_contains(env, paths, element.id()),
-        focus: snapshot.focus() == Some(element.id()),
-        focus_visible: env.focus_visible() && snapshot.focus() == Some(element.id()),
-        pressed: press_path_contains(env, paths, element.id()),
-        drag_over: env.drag_over() == Some(element.id()),
-        disabled: element.disabled(),
-        checked: state_flag(SnapshotState::Checked),
-        aria_pressed: state_flag(SnapshotState::Pressed),
-        selected: state_flag(SnapshotState::Selected),
-        open: state_flag(SnapshotState::Expanded),
-        highlighted: state_flag(SnapshotState::Highlighted),
-        placeholder,
-        read_only: state_flag(SnapshotState::ReadOnly),
-        indeterminate: state_flag(SnapshotState::Indeterminate),
-        invalid: state_flag(SnapshotState::Invalid),
-        size,
-    };
-    let (
-        mut style,
-        mut resolved,
-        mut declared_cursor,
-        legacy_winners,
-        legacy_coexistence,
-        legacy_missing_tokens,
-    ) = resolve_style(
-        base,
-        element.id(),
-        element.styles(),
-        element.attrs(),
-        state,
-        env.theme(),
-        env.text_scale_percent(),
-        env.direction(),
-    )?;
-    let has_intrinsic_border = matches!(
-        intrinsic,
-        Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput
-    );
+    let mut style = base;
+    style.direction = taffy_direction(env.direction());
+    let mut resolved = ResolvedStyle::initial();
+    resolved.direction = env.direction();
+    resolved.text.size *= f32::from(env.text_scale_percent()) / 100.0;
+    let mut declared_cursor = None;
     let intrinsic_aspect_ratio = image
         .as_ref()
         .and_then(ResolvedImage::size)
@@ -258,61 +220,43 @@ pub(super) fn element_layout(
         cascade_env,
         element,
         parent_computed,
-        has_intrinsic_border,
         intrinsic_aspect_ratio,
-        legacy_winners,
-        legacy_coexistence,
-        legacy_missing_tokens,
         calcs,
         &mut style,
         &mut resolved,
         &mut declared_cursor,
         dep_recorder.as_deref_mut(),
     )?;
-    // 逻辑文本对齐与方向性图形镜像标记须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
+    // 逻辑文本对齐须按最终生效的逐元素/环境方向收敛（支持 `style="direction: rtl"` 覆盖 LTR 环境）。
     let owner_logical_align = resolved.text.align;
     resolved.text.direction = resolved.direction();
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
-    resolved.mirrored &= resolved.direction().is_rtl();
     let (
         cascade_computed,
         cascade_written,
         written_explicit,
-        cascade_reverted,
         cascade_transform,
         mut paint_visuals,
         order,
     ) = match cascade_overlay {
         Some(res) => (
-            Some((res.primary, res.descendant, res.read_parent_non_inherited)),
+            Some((res.style, res.read_parent_non_inherited)),
             res.written,
             res.written_explicit,
-            res.reverted_utilities_or_above,
             res.cascade_transform,
             res.paint_visuals,
             res.order,
         ),
-        None => {
-            let stop_vis = (legacy_winners.contains(zenui_style::Property::TextDecoration)
-                && resolved.text_decoration() == zenui_style::TextDecoration::None)
-                .then(|| {
-                    Arc::new(super::paint_visuals::PaintVisuals {
-                        text_decoration_stop: true,
-                        ..super::paint_visuals::PaintVisuals::default()
-                    })
-                });
-            (
-                None,
-                WrittenProperties::EMPTY,
-                WrittenProperties::EMPTY,
-                WrittenProperties::EMPTY,
-                None,
-                stop_vis,
-                0,
-            )
-        }
+        None => (
+            None,
+            WrittenProperties::EMPTY,
+            WrittenProperties::EMPTY,
+            None,
+            None,
+            0,
+        ),
     };
-    let (pseudo_before, pseudo_after) = if let Some((ref primary, ..)) = cascade_computed
+    let (pseudo_before, pseudo_after) = if let Some((ref primary, _)) = cascade_computed
         && let Some(pseudos) = resolve_pseudo_elements(
             cascade,
             cascade_env,
@@ -331,26 +275,19 @@ pub(super) fn element_layout(
     };
     // CSS Containment 2：替换元素 `<image>` 的 `size`/`inline-size` 隔离抑制对应轴固有像素尺寸与自然宽高比；
     // 多行 `<text-input>` 在 `contain: size` 下同样不注入由 `rows` 派生的默认内容高度。
-    let declared = |property, cascade_prop| {
-        cascade_written.contains(cascade_prop)
-            || (legacy_winners.contains(property) && !cascade_reverted.contains(cascade_prop))
-    };
+    let declared = |cascade_prop| cascade_written.contains(cascade_prop);
     if intrinsic == Intrinsic::Image {
         if (resolved.contain().size() || resolved.contain().inline_size())
-            && !declared(zenui_style::Property::Width, StandardProperty::Width)
+            && !declared(StandardProperty::Width)
         {
             style.size.width = taffy::prelude::auto();
         }
-        if resolved.contain().size()
-            && !declared(zenui_style::Property::Height, StandardProperty::Height)
-        {
+        if resolved.contain().size() && !declared(StandardProperty::Height) {
             style.size.height = taffy::prelude::auto();
         }
     }
     if intrinsic == Intrinsic::TextInput && element.multiline() {
-        if !resolved.contain().size()
-            && !declared(zenui_style::Property::Height, StandardProperty::Height)
-        {
+        if !resolved.contain().size() && !declared(StandardProperty::Height) {
             let resolve_calc = |val: *const (), basis: f32| calcs.resolve(val, basis);
             let padding = style.padding.resolve_or_zero(None, resolve_calc);
             let border = style.border.resolve_or_zero(None, resolve_calc);
@@ -360,10 +297,7 @@ pub(super) fn element_layout(
                 rows * line_height + padding.top + padding.bottom + border.top + border.bottom,
             );
         }
-        if !declared(
-            zenui_style::Property::OverflowY,
-            StandardProperty::OverflowY,
-        ) {
+        if !declared(StandardProperty::OverflowY) {
             resolved.set_overflow_y(zenui_style::Overflow::Auto);
         }
     }
@@ -576,6 +510,7 @@ pub(super) struct GhostFixedCb {
 pub(super) struct GhostRootContext<'a> {
     pub(super) detached: bool,
     pub(super) parent_computed: Option<Arc<zenui_style::cascade::ComputedStyle>>,
+    pub(super) ancestor_components: &'a [zenui_style::cascade::SheetRef],
     pub(super) ancestor_utilities: &'a [zenui_style::cascade::SheetRef],
     pub(super) root_sibling_position: Option<zenui_style::cascade::LogicalSiblingPosition>,
     /// 非 overlay 幽灵卸载前的父容器内容尺寸 `(pw, ph)`；仅约束合成根布局可用区，不替换真实视口。
@@ -627,28 +562,15 @@ impl<'a> Builder<'a> {
         viewport: Viewport,
         registered_fonts: Option<Arc<[String]>>,
     ) -> Self {
-        let uses_cascade = RetainedCascadeTree::snapshot_uses_cascade(snapshot);
-        let theme_vars = if uses_cascade {
-            Arc::new(env.theme().to_cascade_theme_vars())
-        } else {
-            Arc::new(ThemeVars::new())
-        };
-        let cascade_env = if uses_cascade {
-            build_cascade_environment_with_theme_vars(
-                snapshot,
-                viewport,
-                env,
-                Arc::clone(&theme_vars),
-                registered_fonts,
-            )
-        } else {
-            Environment::default()
-        };
-        let cascade = if uses_cascade {
-            RetainedCascadeTree::build(snapshot, env, paths, &cascade_env)
-        } else {
-            RetainedCascadeTree::empty()
-        };
+        let theme_vars = Arc::new(env.theme().to_cascade_theme_vars());
+        let cascade_env = build_cascade_environment_with_theme_vars(
+            snapshot,
+            viewport,
+            env,
+            Arc::clone(&theme_vars),
+            registered_fonts,
+        );
+        let cascade = RetainedCascadeTree::build(snapshot, env, paths, &cascade_env);
         Self {
             snapshot,
             env,
@@ -675,6 +597,8 @@ impl<'a> Builder<'a> {
                 .mark_detached_subtree(ctx.root_sibling_position);
         }
         self.root_parent_computed = ctx.parent_computed;
+        self.cascade
+            .prepend_ancestor_components(ctx.ancestor_components);
         self.cascade
             .prepend_ancestor_utilities(ctx.ancestor_utilities);
         self.ghost_container_size = ctx.container_size;
@@ -737,14 +661,10 @@ impl<'a> Builder<'a> {
         )?;
         self.styles_resolved += 1;
         let key = element.key();
-        if let Some((primary, descendant, read_parent_non_inherited)) = layout.cascade_computed {
-            self.cascade.set_computed_cached(
-                key,
-                primary,
-                descendant,
-                read_parent_non_inherited,
-                dep_recorder,
-            );
+        let computed = layout.cascade_computed.as_ref().map(|(c, _)| Arc::clone(c));
+        if let Some((style, read_parent_non_inherited)) = layout.cascade_computed {
+            self.cascade
+                .set_computed_cached(key, style, read_parent_non_inherited, dep_recorder);
         }
         let node = match layout.intrinsic {
             Intrinsic::TextInput => {
@@ -755,11 +675,12 @@ impl<'a> Builder<'a> {
                     .new_leaf_with_context(layout.style.clone(), context)
                     .map_err(layout_error)?
             }
-            Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => self
+            Intrinsic::Icon | Intrinsic::Image => self
                 .tree
                 .new_leaf(layout.style.clone())
                 .map_err(layout_error)?,
             Intrinsic::Button
+            | Intrinsic::Checkbox
             | Intrinsic::Text
             | Intrinsic::View
             | Intrinsic::Form
@@ -800,6 +721,7 @@ impl<'a> Builder<'a> {
                 resolved: Some(layout.resolved),
                 cascade_transform: layout.cascade_transform.clone(),
                 paint_visuals: layout.paint_visuals.clone(),
+                computed,
                 target_computed: None,
                 target_style: Some(layout.style),
                 pre_gutter_box: layout.pre_gutter_box,

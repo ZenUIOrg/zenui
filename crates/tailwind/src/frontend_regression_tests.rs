@@ -322,9 +322,9 @@ fn capability_matrix_gates_tailwind_utilities_honestly_for_s01() {
     let unsupported = [
         "inline-flex",
         "[background:url(https://example.com/a_b.png)]",
-        "cursor-wait",
-        "cursor-move",
-        "cursor-auto",
+        "cursor-cell",
+        "cursor-copy",
+        "cursor-context-menu",
         "[&::marker]:p-4",
         "[&:visited]:p-4",
         "[&:popover-open]:p-4",

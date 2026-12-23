@@ -30,7 +30,7 @@ host.set_direction(Direction::Rtl);
 
 ### 元素级 CSS `direction`
 
-任意元素可通过级联规则或 `style="direction: rtl"` / `style="direction: ltr"` 在局部子树内覆写方向；未声明时沿祖先链继承，根元素回退到 `SceneEnv::direction()`。元素级有效方向驱动该元素及其子树的布局流向、逻辑属性（`margin`/`padding`/`border`/`inset` 的行内起止边，以及按父级有效方向解析的 `float`/`clear`）、`text-start`/`text-end`、`object-start`/`object-end`、`mirror-rtl` 与 `slide-from`；`position: fixed` 的视口初始包含块仍保持窗口环境方向。元素级 `direction` 变化走保留级联的增量失效与局部重排，不触发整树全量重建。
+任意元素可通过级联规则或 `style="direction: rtl"` / `style="direction: ltr"` 在局部子树内覆写方向；未声明时沿祖先链继承，根元素回退到 `SceneEnv::direction()`。元素级有效方向驱动该元素及其子树的布局流向、逻辑属性（`margin`/`padding`/`border`/`inset` 的行内起止边，以及按父级有效方向解析的 `float`/`clear`）、`text-start`/`text-end`、`object-start`/`object-end`、`rtl:-scale-x-100` 与 `slide-from`；`position: fixed` 的视口初始包含块仍保持窗口环境方向。元素级 `direction` 变化走保留级联的增量失效与局部重排，不触发整树全量重建。
 
 ### 滑块方向
 
@@ -92,9 +92,9 @@ assert_eq!(
 | `Menu`/`DropdownMenu` | `MenuOptions`/`DropdownMenuOptions::direction` | 左右键打开/关闭子菜单的方向交换；子菜单贴物理行尾，方向性箭头镜像 |
 | `Tree` | `TreeOptions::direction` | `ArrowRight` 与 `ArrowLeft` 的展开/收起语义交换；行缩进是逻辑首子元素，方向性箭头镜像 |
 | `Calendar`/`DatePicker` | `CalendarOptions`/`DatePickerOptions::direction` | 左右键按天移动的方向交换；周/月布局由 locale 与布局方向决定 |
-| `Popover`/`Popconfirm` | 无方向选项；`side` 支持物理边与逻辑边（`start`/`end`/`inline-start`/`inline-end`），`align` 是逻辑对齐 | 物理 side 固定在声明物理侧，物理左右箭头用物理 inset 且不镜像；逻辑 side 与竖直边的 `align`（`start`/`end`）随环境方向翻转，逻辑行内边箭头用 `self-start`/`self-end` 与 `mirror-rtl` 自动翻转靠边侧与箭头朝向 |
+| `Popover`/`Popconfirm` | 无方向选项；`side` 支持物理边与逻辑边（`start`/`end`/`inline-start`/`inline-end`），`align` 是逻辑对齐 | 物理 side 固定在声明物理侧，物理左右箭头用物理 inset 且不镜像；逻辑 side 与竖直边的 `align`（`start`/`end`）随环境方向翻转，逻辑行内边箭头用 `self-start`/`self-end` 与 `rtl:-scale-x-100` 自动翻转靠边侧与箭头朝向 |
 | `ToastHost` | `ToastOptions::direction` | 角位名是物理方向；选项把左/右角映射到逻辑 `start`/`end`，RTL 下物理角不变 |
-| `Pagination` | 无方向选项 | 首/上一页/下一页/末页的方向性图标声明 `mirror-rtl`，RTL 下指向阅读方向 |
+| `Pagination` | 无方向选项 | 首/上一页/下一页/末页的方向性图标声明 `rtl:-scale-x-100`，RTL 下指向阅读方向 |
 | `Table` | 无方向选项 | 列的 `Start`/`End` 对齐随环境翻转；显式 `Left`/`Right` 保持物理边 |
 | `DataGrid` | `DataGridOptions::direction` | `Start`/`End` 对齐随环境翻转；方向键、列宽调整、固定列重排与水平列窗口推进在 RTL 下镜像 |
 
@@ -102,12 +102,12 @@ assert_eq!(
 
 ## 方向性图标
 
-图标镜像始终是显式 opt-in，不按字形名称自动推断：Tailwind 4.3.5 中使用 `rtl:-scale-x-100`（经 `:dir(rtl)` 与 2D `TransformTree` 沿元素水平中心翻转），并存期旧封闭词表仍兼容 `mirror-rtl`（解析为 `ResolvedStyle::mirrored()` 并围绕内容盒水平中线翻转路径点）。两种方式都不改变布局、测量或文本 run。方向性内建字形共 16 个（由 `BuiltinIcon::is_directional()` 标记：`arrow-left`/`arrow-right`/`arrow-up-right`、`chevron-left`/`chevron-right`、`chevrons-left`/`chevrons-right`、`circle-arrow-left`/`circle-arrow-right`、`external-link`、`log-in`/`log-out`、`panel-left`/`panel-right`/`panels-top-left`、`send`）。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
+图标镜像始终是显式 opt-in，不按字形名称自动推断：Tailwind 4.3.5 中使用 `rtl:-scale-x-100`（经 `:dir(rtl)` 与 2D `TransformTree` 沿元素水平中心翻转），不改变布局、测量或文本 run。方向性内建字形共 16 个（由 `BuiltinIcon::is_directional()` 标记：`arrow-left`/`arrow-right`/`arrow-up-right`、`chevron-left`/`chevron-right`、`chevrons-left`/`chevrons-right`、`circle-arrow-left`/`circle-arrow-right`、`external-link`、`log-in`/`log-out`、`panel-left`/`panel-right`/`panels-top-left`、`send`）。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
 
 ## 验收
 
-- `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、镜像标记、方向切换的全量重排、锚点六种 side 与对齐。
-- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 Tailwind `rtl:-scale-x-100` 与并存期 `mirror-rtl` 的代表性方向性图标（`chevron-left`、`arrow-right`、`panel-left`）翻转放置/变换与像素，未标记图标不镜像。
+- `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、方向切换的全量重排、锚点六种 side 与对齐。
+- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 Tailwind `rtl:-scale-x-100` 的代表性方向性图标（`chevron-left`、`chevron-right`、`arrow-right`、`panel-left`）翻转放置/变换与像素，未标记图标不镜像。
 - `crates/render/tests/scene/images.rs`：`object-start`/`object-end` 在 LTR/RTL 中落到相反物理边，`object-left`/`object-right` 不翻转。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。

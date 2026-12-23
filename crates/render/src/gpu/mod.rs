@@ -1060,17 +1060,26 @@ mod tests {
 
     #[test]
     fn the_light_theme_palette_follows_the_theme_roles() {
-        let palette =
-            RenderPalette::from_theme(&Theme::light()).expect("the light theme is complete");
-        assert_eq!(palette.background, [255, 255, 255, 255]);
-        assert_eq!(palette.surface, [248, 248, 248, 255]);
-        assert_eq!(palette.control, [245, 245, 245, 255]);
-        assert_eq!(palette.text, [0, 0, 0, 255]);
-        assert_eq!(palette.accent, [0, 0, 0, 255]);
-        assert_eq!(palette.selection, [0, 0, 0, 80]);
-        assert_eq!(palette.caret, [0, 0, 0, 255]);
-        assert_eq!(palette.scrollbar_track, [0, 0, 0, 28]);
-        assert_eq!(palette.scrollbar_thumb, [115, 115, 115, 190]);
+        let theme = Theme::light();
+        let palette = RenderPalette::from_theme(&theme).expect("the light theme is complete");
+        assert_eq!(
+            palette.background,
+            theme.color(ColorToken::Background).unwrap()
+        );
+        assert_eq!(palette.surface, theme.color(ColorToken::Surface).unwrap());
+        assert_eq!(palette.control, theme.color(ColorToken::Muted).unwrap());
+        assert_eq!(palette.text, theme.color(ColorToken::Foreground).unwrap());
+        assert_eq!(palette.accent, theme.color(ColorToken::Primary).unwrap());
+        let primary = theme.color(ColorToken::Primary).unwrap();
+        assert_eq!(palette.selection, [primary[0], primary[1], primary[2], 80]);
+        assert_eq!(palette.caret, theme.color(ColorToken::Foreground).unwrap());
+        let fg = theme.color(ColorToken::Foreground).unwrap();
+        let muted_fg = theme.color(ColorToken::MutedForeground).unwrap();
+        assert_eq!(palette.scrollbar_track, [fg[0], fg[1], fg[2], 28]);
+        assert_eq!(
+            palette.scrollbar_thumb,
+            [muted_fg[0], muted_fg[1], muted_fg[2], 190]
+        );
     }
 
     #[test]

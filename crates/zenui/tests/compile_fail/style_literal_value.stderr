@@ -1,17 +1,11 @@
-error: style:height expects a Length, not a string literal; use `px(12.0)` or `em(1.5)`
- --> tests/compile_fail/style_literal_value.rs:4:64
+error: invalid CSS value for `style:height`: `height: tall` is not supported by ZenUI: invalid CSS sizing value (hint: use a CSS length, percentage, `calc(...)`, `var(--...)`, or a supported sizing keyword)
+ --> tests/compile_fail/style_literal_value.rs:4:51
   |
 4 |     let _: MountResult<MountPlan> = view! { <view style:height="tall">"Add"</view> };
-  |                                                                ^^^^^^
+  |                                                   ^^^^^^^^^^^^^^^^^^^
 
-error: style:opacity expects an Opacity, not an integer literal; use `Opacity::percent(50)`
+error: style:opacity expects a CSS string literal or a typed value/read expression, not an integer literal
  --> tests/compile_fail/style_literal_value.rs:5:65
   |
 5 |     let _: MountResult<MountPlan> = view! { <view style:opacity=50>"Add"</view> };
   |                                                                 ^^
-
-error: style:color expects a Color, not a string literal; use `Color::Token(ColorToken::Primary)` or `Color::Literal([r, g, b, a])`
- --> tests/compile_fail/style_literal_value.rs:6:63
-  |
-6 |     let _: MountResult<MountPlan> = view! { <view style:color="red">"Add"</view> };
-  |                                                               ^^^^^

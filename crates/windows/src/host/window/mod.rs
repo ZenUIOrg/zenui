@@ -660,21 +660,34 @@ impl Host {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<(), HostError> {
-        if message == WM_SETTINGCHANGE {
+        if matches!(
+            message,
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE
+        ) {
             // 滚轮行数按 activation 缓存；系统广播设置变化时重新读取，
             // 值变化会丢弃未应用的 residue。
             window.wheel.set_lines(system_wheel_lines());
-            // 高对比度与文本缩放也随广播变化；当前窗口已从 map 取出，批量
-            // 刷新只覆盖其余窗口。接收窗口在这里补上同一组副作用：标记重绘、
-            // 推进环境代际，并保持偏好重绘前的行窗口，否则紧随其后的重绘会
-            // 按新行高重算窗口并卸载行（ADR-0022）。
+            // 高对比度、系统色板、深浅色与文本缩放随广播变化；当前窗口已从 map 取出，
+            // 批量刷新只覆盖其余窗口。接收窗口在这里补上同一组副作用：标记重绘、
+            // 推进环境代际，并保持偏好重绘前的行窗口（ADR-0022）。
             let preferences = self.current_system_preferences();
-            if self.refresh_system_preferences(preferences) {
+            if self.refresh_system_preferences(preferences) || message != WM_SETTINGCHANGE {
                 note_preference_change(window);
             }
             return Ok(());
         }
         if window.close_requested || !self.runtime.window_accepts_input(window.ctx) {
+            // 禁用、隐藏或关闭中的窗口收到动画定时器时必须主动撤销，避免 `WM_TIMER` 无限空转泄漏。
+            if message == WM_TIMER
+                && Some(wparam.0) == window.motion_timer
+                && let Some(timer) = window.motion_timer.take()
+            {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+                window.motion_clock = None;
+            }
             // 关闭、隐藏或等待关闭确认的窗口不接受输入；迟到的唤醒由宿主的
             // 窗口级路径丢弃结果。
             return Ok(());
@@ -776,11 +789,12 @@ impl Host {
             self.char_typed(window, wparam, lparam)
         } else if message == WM_KEYDOWN {
             self.key_down(window, wparam, lparam)
+        } else if message == WM_KEYUP {
+            self.key_up(window, wparam, lparam)
         } else if message == WM_SYSKEYDOWN {
             self.system_key_down(window, wparam, lparam)
         } else if message == WM_SYSKEYUP {
-            self.system_key_up(window, wparam);
-            Ok(())
+            self.system_key_up(window, wparam, lparam)
         } else if message == WM_IME_STARTCOMPOSITION {
             self.ime_start(window)
         } else if message == WM_IME_COMPOSITION {
@@ -1024,7 +1038,16 @@ impl Host {
                 continue;
             }
             let pressed = other.pressed.take().is_some();
-            let drag = other.scrollbar_drag.take().is_some();
+            let drag = if let Some(drag) = other.scrollbar_drag.take() {
+                if drag.scrolled
+                    && let Some(node) = drag.target
+                {
+                    queue_scroll_event(other, node, false, true);
+                }
+                true
+            } else {
+                false
+            };
             if pressed || drag {
                 other.paint_requested = true;
             }
@@ -1044,11 +1067,18 @@ impl Host {
         let Some(window) = self.key_for(hwnd).and_then(|key| self.windows.get(key)) else {
             return false;
         };
+        let key = VIRTUAL_KEY(wparam.0 as u16);
+        let mapped = host_key(key);
+        if matches!(
+            mapped,
+            Key::ArrowDown | Key::ArrowUp | Key::ArrowLeft | Key::ArrowRight
+        ) {
+            return true;
+        }
         if window.menu.is_some() {
             return false;
         }
-        let key = VIRTUAL_KEY(wparam.0 as u16);
-        key == VK_MENU || (message == WM_SYSKEYDOWN && matches!(host_key(key), Key::Character(_)))
+        key == VK_MENU || (message == WM_SYSKEYDOWN && matches!(mapped, Key::Character(_)))
     }
 
     pub(super) fn take_release_capture(&mut self, hwnd: HWND) -> bool {
@@ -1561,6 +1591,7 @@ impl WindowHost {
             release_capture: false,
             tracking_leave: false,
             keyboard_modality: false,
+            last_runtime_focus_visible: false,
             access_keys_visible: false,
             pending_high_surrogate: None,
             char_suppression: None,
@@ -1568,6 +1599,7 @@ impl WindowHost {
             blink_timer,
             motion_timer: None,
             motion_clock: None,
+            last_dark_title_bar: None,
             close_requested: false,
             enabled: true,
             scroll_offset: 0,
@@ -1580,6 +1612,7 @@ impl WindowHost {
             hover_convergence: HoverConvergence::new(),
             preserve_press_on_next_rebuild: false,
             scrollbar_drag: None,
+            pending_scroll_events: Vec::new(),
             reveal_requested: false,
             reveal_node: None,
             defer_row_window_sync: false,

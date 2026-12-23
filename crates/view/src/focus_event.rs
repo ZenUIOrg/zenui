@@ -39,6 +39,7 @@ pub enum FocusOrigin {
 pub struct FocusEvent {
     target: NodeId,
     current_target: NodeId,
+    related_target: Option<NodeId>,
     cause: FocusCause,
     origin: FocusOrigin,
     flow: EventFlow,
@@ -47,14 +48,25 @@ pub struct FocusEvent {
 impl FocusEvent {
     #[doc(hidden)]
     pub const fn new(target: NodeId, cause: FocusCause) -> Self {
-        Self::with_origin(target, cause, FocusOrigin::Programmatic)
+        Self::with_origin_and_related(target, cause, FocusOrigin::Programmatic, None)
     }
 
     #[doc(hidden)]
     pub const fn with_origin(target: NodeId, cause: FocusCause, origin: FocusOrigin) -> Self {
+        Self::with_origin_and_related(target, cause, origin, None)
+    }
+
+    #[doc(hidden)]
+    pub const fn with_origin_and_related(
+        target: NodeId,
+        cause: FocusCause,
+        origin: FocusOrigin,
+        related_target: Option<NodeId>,
+    ) -> Self {
         Self {
             target,
             current_target: target,
+            related_target,
             cause,
             origin,
             flow: EventFlow::NONE,
@@ -66,9 +78,19 @@ impl FocusEvent {
         self.target
     }
 
-    /// 正在运行处理器的节点；焦点处理只在该节点上运行，因而等于 `target`。
+    /// 正在运行处理器的节点；`focus` 只在该节点运行，`focusin` 冒泡时沿祖先路径更新。
     pub const fn current_target(self) -> NodeId {
         self.current_target
+    }
+
+    /// 本次焦点转移中失去焦点的上一个节点；此前无焦点或已失效时为 `None`。
+    pub const fn related_target(self) -> Option<NodeId> {
+        self.related_target
+    }
+
+    #[doc(hidden)]
+    pub fn set_current_target(&mut self, node: NodeId) {
+        self.current_target = node;
     }
 
     /// 这次焦点移动的原因。
@@ -111,6 +133,7 @@ impl FocusEvent {
 pub struct BlurEvent {
     target: NodeId,
     current_target: NodeId,
+    related_target: Option<NodeId>,
     cause: FocusCause,
     origin: FocusOrigin,
     flow: EventFlow,
@@ -119,14 +142,25 @@ pub struct BlurEvent {
 impl BlurEvent {
     #[doc(hidden)]
     pub const fn new(target: NodeId, cause: FocusCause) -> Self {
-        Self::with_origin(target, cause, FocusOrigin::Programmatic)
+        Self::with_origin_and_related(target, cause, FocusOrigin::Programmatic, None)
     }
 
     #[doc(hidden)]
     pub const fn with_origin(target: NodeId, cause: FocusCause, origin: FocusOrigin) -> Self {
+        Self::with_origin_and_related(target, cause, origin, None)
+    }
+
+    #[doc(hidden)]
+    pub const fn with_origin_and_related(
+        target: NodeId,
+        cause: FocusCause,
+        origin: FocusOrigin,
+        related_target: Option<NodeId>,
+    ) -> Self {
         Self {
             target,
             current_target: target,
+            related_target,
             cause,
             origin,
             flow: EventFlow::NONE,
@@ -138,9 +172,19 @@ impl BlurEvent {
         self.target
     }
 
-    /// 正在运行处理器的节点；blur 只在该节点上运行，因而等于 `target`。
+    /// 正在运行处理器的节点；`blur` 只在该节点运行，`focusout` 冒泡时沿祖先路径更新。
     pub const fn current_target(self) -> NodeId {
         self.current_target
+    }
+
+    /// 本次焦点转移中即将获得焦点的新节点；焦点清空时为 `None`。
+    pub const fn related_target(self) -> Option<NodeId> {
+        self.related_target
+    }
+
+    #[doc(hidden)]
+    pub fn set_current_target(&mut self, node: NodeId) {
+        self.current_target = node;
     }
 
     /// 这次焦点移动的原因。

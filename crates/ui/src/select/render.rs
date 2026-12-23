@@ -5,16 +5,15 @@
 //! 内联声明限制，超出部分在弹层内滚动。清空按钮只在有选择且可写时挂载。
 
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{MountPlan, Read, memo};
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
-use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
     PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_change, on_click,
     on_focus, on_keydown, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
-    semantic_role, semantic_state, show, styled_element, styled_element_with_ref,
+    semantic_role, semantic_state, show,
 };
 
 use super::controller::SelectInner;
@@ -27,10 +26,10 @@ pub(crate) fn root(
     label: Read<String>,
     placeholder: Read<String>,
 ) -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "view",
         Vec::new(),
-        WRAPPER_STYLES.as_slice(),
+        *WRAPPER_STYLES,
         Vec::new(),
         vec![trigger(inner, label, placeholder), overlay(inner)],
     )
@@ -113,10 +112,10 @@ fn trigger(inner: &Rc<SelectInner>, label: Read<String>, placeholder: Read<Strin
     let placeholder_text = show(
         empty,
         move || {
-            Ok(MountPlan::new(vec![styled_element(
+            Ok(MountPlan::new(vec![crate::ui_element(
                 "text",
                 Vec::new(),
-                PLACEHOLDER_STYLES.as_slice(),
+                *PLACEHOLDER_STYLES,
                 Vec::new(),
                 vec![PlanNode::Text(placeholder.clone())],
             )]))
@@ -131,18 +130,18 @@ fn trigger(inner: &Rc<SelectInner>, label: Read<String>, placeholder: Read<Strin
         None,
     );
     children.push(clear);
-    children.push(styled_element(
+    children.push(crate::ui_element(
         "icon",
         vec![attr("name", "chevron-down")],
-        ICON_STYLES.as_slice(),
+        *ICON_STYLES,
         Vec::new(),
         Vec::new(),
     ));
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "view",
         inner.trigger(),
         attrs,
-        TRIGGER_STYLES.as_slice(),
+        *TRIGGER_STYLES,
         Vec::new(),
         children,
     )
@@ -150,7 +149,7 @@ fn trigger(inner: &Rc<SelectInner>, label: Read<String>, placeholder: Read<Strin
 
 fn clear_button(inner: &Rc<SelectInner>) -> PlanNode {
     let click = Rc::clone(inner);
-    styled_element(
+    crate::ui_element(
         "button",
         vec![
             semantic_label("Clear selection"),
@@ -161,12 +160,12 @@ fn clear_button(inner: &Rc<SelectInner>) -> PlanNode {
                 click.clear_selection(Some(source));
             }),
         ],
-        CLEAR_STYLES.as_slice(),
+        *CLEAR_STYLES,
         Vec::new(),
-        vec![styled_element(
+        vec![crate::ui_element(
             "icon",
             vec![attr("name", "x")],
-            ICON_STYLES.as_slice(),
+            *ICON_STYLES,
             Vec::new(),
             Vec::new(),
         )],
@@ -195,19 +194,17 @@ fn overlay(inner: &Rc<SelectInner>) -> PlanNode {
     )
 }
 
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal select class literal {classes:?}: {errors:?}")
-    })
-}
-
-static WRAPPER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex flex-col"));
-static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed(
-        "flex flex-row items-center gap-2 px-3 py-2 rounded-sm bg-control text-default border border-default hover:bg-control-hover disabled:opacity-50 disabled:text-disabled focus-visible:ring focus-visible:outline-offset-2",
+static WRAPPER_STYLES: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col"));
+static TRIGGER_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!(
+        "flex flex-row items-center gap-2 px-3 py-2 rounded-sm bg-muted text-foreground border border-border hover:bg-muted-hover disabled:opacity-50 disabled:text-disabled-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
     )
 });
-static PLACEHOLDER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("text-muted"));
-static CLEAR_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("w-4 h-4 rounded-sm text-muted hover:bg-control"));
-static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("w-4 h-4"));
+static PLACEHOLDER_STYLES: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-muted-foreground"));
+static CLEAR_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!("w-4 h-4 rounded-sm text-muted-foreground hover:bg-muted")
+});
+static ICON_STYLES: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));

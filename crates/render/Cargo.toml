@@ -31,6 +31,7 @@ parley_engine.workspace = true
 vello_cpu.workspace = true
 zenui.workspace = true
 zenui-demo.workspace = true
+zenui-tailwind.workspace = true
 zenui-test-support.workspace = true
 
 [lints]

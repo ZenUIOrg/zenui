@@ -34,6 +34,8 @@ use zenui_ui::{
 };
 
 use zenui_render::{DecorationKind, FontAsset, Point, SceneElement, TextAssets, Visual};
+use zenui_style::theme::Theme;
+use zenui_style::token::ColorToken;
 use zenui_test_support::COLOR_EMOJI_COLR;
 use zenui_windows::accessibility::ControlType;
 use zenui_windows::{Host, HostConfig, HostError, SystemPreferences};
@@ -542,8 +544,12 @@ fn a_hidden_window_configures_a_surface_and_reads_back_a_frame() {
     );
     assert_eq!(
         frame.pixel(4, 4),
-        Some([248, 248, 248, 255]),
-        "the root surface paints the light surface role"
+        Some(
+            Theme::light()
+                .color(ColorToken::Background)
+                .expect("light background")
+        ),
+        "the root surface paints the light background role"
     );
     let distinct: BTreeSet<[u8; 4]> = frame.pixels().as_chunks::<4>().0.iter().copied().collect();
     assert!(
@@ -646,8 +652,12 @@ fn resizing_relayouts_and_reads_back_a_matching_frame() {
     );
     assert_eq!(
         frame.pixel(4, 4),
-        Some([248, 248, 248, 255]),
-        "the resized frame paints the root surface"
+        Some(
+            Theme::light()
+                .color(ColorToken::Background)
+                .expect("light background")
+        ),
+        "the resized frame paints the root background"
     );
 
     post_close(&host);
@@ -1755,6 +1765,13 @@ fn focus_visible_follows_keyboard_not_pointer_modality() {
     let id = input.id();
     let point = point_in_text(&host, id, 0.5);
     let scale = scene.viewport().scale();
+    let light = Theme::light();
+    let input_border = Some(Color::Literal(
+        light.color(ColorToken::Input).expect("input"),
+    ));
+    let primary_border = Some(Color::Literal(
+        light.color(ColorToken::Primary).expect("primary"),
+    ));
     post_click(&host, point, scale);
     host.pump().expect("focus the input with the pointer");
     assert_eq!(
@@ -1764,8 +1781,8 @@ fn focus_visible_follows_keyboard_not_pointer_modality() {
             .expect("input")
             .resolved_style()
             .border_color(),
-        None,
-        "pointer focus is not focus-visible"
+        input_border,
+        "pointer focus keeps the base input border instead of focus-visible"
     );
 
     post_key(&host, VK_RIGHT);
@@ -1777,7 +1794,7 @@ fn focus_visible_follows_keyboard_not_pointer_modality() {
             .expect("input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([0, 0, 0, 255])),
+        primary_border,
         "keyboard focus selects focus-visible"
     );
 
@@ -1790,7 +1807,7 @@ fn focus_visible_follows_keyboard_not_pointer_modality() {
             .expect("input")
             .resolved_style()
             .border_color(),
-        None,
+        input_border,
         "pointer input clears focus-visible"
     );
 
@@ -2371,6 +2388,9 @@ fn focus_visible_modality_stays_with_each_window() {
         matches!(element.visual(), Visual::TextInput)
     });
 
+    let accent_border = Some(Color::Literal(
+        Theme::light().color(ColorToken::Accent).expect("accent"),
+    ));
     post_click_in(&host, "main", main_point, main_scale);
     assert!(!host.pump().expect("focus the primary input"));
     post_char_in(&host, "main", 'K');
@@ -2382,7 +2402,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("primary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([0, 0, 0, 255])),
+        accent_border,
         "keyboard focus selects focus-visible in the primary"
     );
 
@@ -2397,7 +2417,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("secondary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([0, 0, 0, 255])),
+        accent_border,
         "the secondary has its own keyboard modality"
     );
     assert_eq!(
@@ -2407,7 +2427,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("primary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([0, 0, 0, 255])),
+        accent_border,
         "pointer input in another window does not clear the primary modality"
     );
 
@@ -2430,7 +2450,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("secondary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([0, 0, 0, 255])),
+        accent_border,
         "the secondary keeps its keyboard modality"
     );
 

@@ -22,6 +22,20 @@ pub enum NodeOperation {
     Change,
     /// 派发表单 submit。
     Submit,
+    /// 派发表单 reset。
+    Reset,
+    /// 向节点派发一次 keyup。
+    KeyUp,
+    /// 向节点派发一次可取消的 beforeinput。
+    BeforeInput,
+    /// 向节点派发一次剪贴板事件（copy/cut/paste）。
+    Clipboard,
+    /// 向节点派发一次选区变化事件。
+    SelectionChange,
+    /// 向节点派发一次滚动事件（scroll/scrollend）。
+    Scroll,
+    /// 向节点派发一次尺寸变化事件。
+    Resize,
     /// 把焦点移到一个可聚焦元素。
     Focus,
     /// 向当前焦点元素派发 blur 并清除焦点。
@@ -69,6 +83,13 @@ impl NodeOperation {
             Self::KeyDown => "keydown",
             Self::Change => "change",
             Self::Submit => "submit",
+            Self::Reset => "reset",
+            Self::KeyUp => "keyup",
+            Self::BeforeInput => "beforeinput",
+            Self::Clipboard => "clipboard",
+            Self::SelectionChange => "selectionchange",
+            Self::Scroll => "scroll",
+            Self::Resize => "resize",
             Self::Focus => "focus",
             Self::Blur => "blur",
             Self::CompositionStart => "composition start",

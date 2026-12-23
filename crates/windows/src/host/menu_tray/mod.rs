@@ -9,7 +9,6 @@ use super::*;
 
 use crate::host::input::pointer_modifiers;
 use crate::host_id::to_anchor;
-use zenui_presentation::SnapshotElement;
 use zenui_render::UserSelectVal;
 
 use self::menus::{MenuError, NativeAccelerator, NativeMenu};
@@ -636,40 +635,14 @@ impl Host {
         let mut reveal = false;
         let mut paint = false;
         match command {
-            TextMenuCommand::Copy => self.copy_selection(&snapshot, target),
+            TextMenuCommand::Copy => {
+                (reveal, paint) = self.copy_selection_node(window.key(), &snapshot, target)?;
+            }
             TextMenuCommand::Cut => {
-                if self.write_selection(&snapshot, target) {
-                    let report = self.runtime.backspace_node(target);
-                    reveal = report
-                        .as_ref()
-                        .is_ok_and(|report| report.reveal().needs_reveal());
-                    self.surface_turn_report(Some(window.key()), &report);
-                    ignore_expected_dispatch(report)?;
-                    paint = true;
-                }
+                (reveal, paint) = self.cut_selection_node(window.key(), &snapshot, target)?;
             }
             TextMenuCommand::Paste => {
-                let Some(text) = self.read_clipboard_text() else {
-                    return Ok(());
-                };
-                let multiline = snapshot
-                    .node(target)
-                    .is_some_and(SnapshotElement::multiline);
-                let filtered = if multiline {
-                    crate::host::clipboard::multiline_text(&text)
-                } else {
-                    crate::host::clipboard::single_line_text(&text)
-                };
-                if filtered.is_empty() {
-                    return Ok(());
-                }
-                let report = self.runtime.type_text_node(target, &filtered);
-                reveal = report
-                    .as_ref()
-                    .is_ok_and(|report| report.reveal().needs_reveal());
-                self.surface_turn_report(Some(window.key()), &report);
-                ignore_expected_dispatch(report)?;
-                paint = true;
+                (reveal, paint) = self.paste_text_node(window.key(), &snapshot, target)?;
             }
             TextMenuCommand::Undo | TextMenuCommand::Redo | TextMenuCommand::SelectAll => {
                 let blocked = command == TextMenuCommand::SelectAll
@@ -867,7 +840,16 @@ impl Host {
     /// 指针移动重新建立 hover。
     pub(super) fn menu_loop_entered(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         let pressed = window.pressed.take().is_some();
-        let dragging = window.scrollbar_drag.take().is_some();
+        let dragging = if let Some(drag) = window.scrollbar_drag.take() {
+            if drag.scrolled
+                && let Some(node) = drag.target
+            {
+                queue_scroll_event(window, node, false, true);
+            }
+            true
+        } else {
+            false
+        };
         let hovered = window.hovered.take().is_some();
         window.pointer = None;
         window.tracking_leave = false;

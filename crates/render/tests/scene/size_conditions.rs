@@ -8,15 +8,16 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::parse_class_literal;
-use zenui::style::theme::Theme;
-use zenui::style::token::{BreakpointToken, TokenId, TokenValue};
+use zenui::style::cascade::{
+    CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, StyleSet,
+};
 use zenui_presentation::{NodeRef, PresentationDelta, PresentationSnapshot, SnapshotSemantics};
 use zenui_render::{
     Direction, InteractionPaths, PaintCache, Rect, Scene, SceneCache, SceneEnv, SceneError,
     ScrollOffset, Viewport,
 };
+
+use crate::tw_fixture;
 
 fn viewport(width: f32, height: f32) -> Viewport {
     Viewport::new(width, height, 1.0).expect("viewport")
@@ -26,36 +27,60 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+fn width(value: f32) -> String {
+    format!("width: {value}px")
 }
 
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+fn height(value: f32) -> String {
+    format!("height: {value}px")
 }
 
-fn height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
+fn css_style_set(css: &str) -> StyleSet {
+    let compiled =
+        CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("valid css fixture");
+    let sheet = Sheet::try_intern_compiled(compiled).expect("intern css fixture");
+    Compose::run(ComposeInput::new().with_caller(sheet)).expect("compose css fixture")
 }
 
-/// 一个 `view` 元素；class 声明在前，inline 声明在后。
+/// 一个 `view` 元素；Tailwind class 进 `StyleSet`，inline CSS 进 `inline_decls`。
 fn element(
     slot: u32,
     class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    inline_styles: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        SnapshotSemantics::default(),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "view",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            children,
+        )
+        .with_style_set(tw_fixture::style_set(class))
+        .with_inline_decls(tw_fixture::join_css(&inline_styles)),
+    )
+}
+
+fn css_element(
+    slot: u32,
+    css_sheet: &str,
+    inline_styles: Vec<String>,
+    children: Vec<SnapshotNode>,
+) -> SnapshotNode {
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "view",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            children,
+        )
+        .with_style_set(css_style_set(css_sheet))
+        .with_inline_decls(tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 fn snapshot(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
@@ -77,11 +102,23 @@ fn rect(scene: &Scene, slot: u32) -> Rect {
 fn two_boxes(
     parent_slot: u32,
     parent_class: &'static str,
-    parent_inline: Vec<StyleDeclaration>,
+    parent_inline: Vec<String>,
 ) -> SnapshotNode {
     element(
         parent_slot,
         parent_class,
+        parent_inline,
+        vec![
+            element(2, "w-8 h-4", Vec::new(), Vec::new()),
+            element(3, "w-8 h-4", Vec::new(), Vec::new()),
+        ],
+    )
+}
+
+fn two_boxes_css(parent_slot: u32, css_sheet: &str, parent_inline: Vec<String>) -> SnapshotNode {
+    css_element(
+        parent_slot,
+        css_sheet,
         parent_inline,
         vec![
             element(2, "w-8 h-4", Vec::new(), Vec::new()),
@@ -117,12 +154,16 @@ fn viewport_width_breakpoints_select_layout() {
     assert_row(&wide);
 }
 
-/// 高度断点独立于宽度：宽 700 不动，视口高从 600 跨过默认 `sm`。
+/// 高度断点独立于宽度：宽 700 不动，视口高从 600 跨过 640px。
 #[test]
 fn viewport_height_breakpoints_select_layout() {
     let scene = snapshot(
         1,
-        vec![two_boxes(1, "flex flex-col h-sm:flex-row", Vec::new())],
+        vec![two_boxes_css(
+            1,
+            "view { display: flex; flex-direction: column; } @media (min-height: 640px) { view { flex-direction: row; } }",
+            Vec::new(),
+        )],
     );
     let short = build(&scene, viewport(700.0, 600.0));
     assert_column(&short);
@@ -130,33 +171,16 @@ fn viewport_height_breakpoints_select_layout() {
     assert_row(&tall);
 }
 
-/// `3xl` 与 `4xl` 按登记的阈值解析：1599 不成立，1600 与 2000 成立。
-#[test]
-fn the_wide_breakpoint_tiers_resolve_through_the_theme() {
-    let three = snapshot(
-        1,
-        vec![two_boxes(1, "flex flex-col 3xl:flex-row", Vec::new())],
-    );
-    assert_column(&build(&three, viewport(1599.0, 400.0)));
-    assert_row(&build(&three, viewport(1600.0, 400.0)));
-
-    let four = snapshot(
-        1,
-        vec![two_boxes(1, "flex flex-col 4xl:flex-row", Vec::new())],
-    );
-    assert_column(&build(&four, viewport(1999.0, 400.0)));
-    assert_row(&build(&four, viewport(2000.0, 400.0)));
-}
-
 /// container 条件查询声明容器的内容盒，而不是视口。
+/// Tailwind 4 `@sm:` 阈值为 24rem（384px）。
 #[test]
 fn container_width_breakpoints_use_the_declared_container() {
     let wide = snapshot(
         1,
         vec![element(
             1,
-            "container",
-            vec![width(700.0)],
+            "@container",
+            vec![width(500.0)],
             vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
@@ -165,8 +189,8 @@ fn container_width_breakpoints_use_the_declared_container() {
         1,
         vec![element(
             1,
-            "container",
-            vec![width(500.0)],
+            "@container",
+            vec![width(300.0)],
             vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
@@ -188,19 +212,19 @@ fn container_conditions_require_a_declared_container() {
     assert_column(&build(&scene, viewport(800.0, 400.0)));
 }
 
-/// 最近的合格容器胜出；更远的视口级容器不参与。
+/// 最近的合格容器胜出；更远的容器不参与。
 #[test]
 fn nested_containers_resolve_against_the_nearest_ancestor() {
     let scene = snapshot(
         1,
         vec![element(
             1,
-            "container",
+            "@container",
             vec![width(700.0)],
             vec![element(
                 4,
-                "container",
-                vec![width(400.0)],
+                "@container",
+                vec![width(300.0)],
                 vec![two_boxes(5, "flex flex-col @sm:flex-row", Vec::new())],
             )],
         )],
@@ -208,16 +232,17 @@ fn nested_containers_resolve_against_the_nearest_ancestor() {
     assert_column(&build(&scene, viewport(800.0, 400.0)));
 }
 
-/// 高度条件只接受 `container-size`；`container` 只响应宽度。
+/// 高度条件只接受 `container-type: size`；`inline-size` 只响应宽度。
 #[test]
 fn container_height_conditions_need_a_size_container() {
+    let cq_height_css = "view { display: flex; flex-direction: column; } @container (min-height: 640px) { view { flex-direction: row; } }";
     let inline_only = snapshot(
         1,
         vec![element(
             1,
-            "container",
+            "@container",
             vec![width(700.0), height(700.0)],
-            vec![two_boxes(4, "flex flex-col @h-sm:flex-row", Vec::new())],
+            vec![two_boxes_css(4, cq_height_css, Vec::new())],
         )],
     );
     assert_column(&build(&inline_only, viewport(800.0, 400.0)));
@@ -225,15 +250,19 @@ fn container_height_conditions_need_a_size_container() {
         1,
         vec![element(
             1,
-            "container-size",
-            vec![width(700.0), height(700.0)],
-            vec![two_boxes(4, "flex flex-col @h-sm:flex-row", Vec::new())],
+            "",
+            vec![
+                String::from("container-type: size"),
+                width(700.0),
+                height(700.0),
+            ],
+            vec![two_boxes_css(4, cq_height_css, Vec::new())],
         )],
     );
     assert_row(&build(&sized, viewport(800.0, 400.0)));
 }
 
-/// 断点是半开下界：恰好等于阈值成立，零尺寸不成立。
+/// 断点是半开下界：恰好等于阈值（`@sm` = 384px）成立，零尺寸不成立。
 #[test]
 fn breakpoint_boundaries_are_inclusive_min_sizes() {
     let s = |container_width: f32| {
@@ -241,14 +270,14 @@ fn breakpoint_boundaries_are_inclusive_min_sizes() {
             1,
             vec![element(
                 1,
-                "container",
+                "@container",
                 vec![width(container_width)],
                 vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
             )],
         )
     };
-    assert_column(&build(&s(639.0), viewport(800.0, 400.0)));
-    assert_row(&build(&s(640.0), viewport(800.0, 400.0)));
+    assert_column(&build(&s(383.0), viewport(800.0, 400.0)));
+    assert_row(&build(&s(384.0), viewport(800.0, 400.0)));
     assert_column(&build(&s(0.0), viewport(800.0, 400.0)));
 }
 
@@ -259,7 +288,7 @@ fn container_conditions_keep_rtl_mirroring() {
         1,
         vec![element(
             1,
-            "container",
+            "@container",
             vec![width(700.0)],
             vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
@@ -289,22 +318,6 @@ fn container_conditions_keep_rtl_mirroring() {
     );
 }
 
-/// 自定义断点使小尺寸容器也能跨档；主题阈值是唯一的解析来源。
-fn compact_theme() -> Theme {
-    let mut theme = Theme::light();
-    for (token, points) in [
-        (BreakpointToken::Small, 40),
-        (BreakpointToken::Medium, 80),
-        (BreakpointToken::Large, 120),
-        (BreakpointToken::XLarge, 160),
-    ] {
-        theme
-            .set(TokenId::Breakpoint(token), TokenValue::Breakpoint(points))
-            .expect("a breakpoint value fits a breakpoint token");
-    }
-    theme
-}
-
 /// 条件依赖自己被查询的容器尺寸时第二次布局不收敛：显式循环错误。
 #[test]
 fn a_container_condition_that_controls_its_own_size_is_a_cycle() {
@@ -316,13 +329,18 @@ fn a_container_condition_that_controls_its_own_size_is_a_cycle() {
             Vec::new(),
             vec![element(
                 4,
-                "container self-start",
+                "@container self-start",
                 Vec::new(),
-                vec![element(5, "w-24 @sm:w-4", Vec::new(), Vec::new())],
+                vec![css_element(
+                    5,
+                    "view { width: 96px; } @container (min-width: 40px) { view { width: 16px; } }",
+                    Vec::new(),
+                    Vec::new(),
+                )],
             )],
         )],
     );
-    let env = SceneEnv::default().with_theme(compact_theme());
+    let env = SceneEnv::default();
     let paths = InteractionPaths::default();
     let viewport = viewport(400.0, 300.0);
     let mut cache = SceneCache::new();
@@ -352,14 +370,14 @@ fn a_delta_that_resizes_a_container_updates_conditions_incrementally() {
             revision,
             vec![element(
                 1,
-                "container",
+                "@container",
                 vec![width(container_width)],
                 vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
             )],
         )
     }
-    let before = page(1, 400.0);
-    let after = page(2, 700.0);
+    let before = page(1, 300.0);
+    let after = page(2, 500.0);
     let delta = PresentationDelta::between(&before, &after).expect("a contiguous delta");
     let env = SceneEnv::default();
     let paths = InteractionPaths::default();
@@ -396,8 +414,8 @@ fn a_delta_can_introduce_the_first_container_condition() {
         1,
         vec![element(
             1,
-            "container",
-            vec![width(700.0)],
+            "@container",
+            vec![width(500.0)],
             vec![two_boxes(4, "flex flex-col", Vec::new())],
         )],
     );
@@ -405,8 +423,8 @@ fn a_delta_can_introduce_the_first_container_condition() {
         2,
         vec![element(
             1,
-            "container",
-            vec![width(700.0)],
+            "@container",
+            vec![width(500.0)],
             vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
@@ -423,53 +441,6 @@ fn a_delta_can_introduce_the_first_container_condition() {
     assert_row(&second);
 }
 
-/// 主题覆盖断点阈值后，同一容器尺寸得到不同结果；保留布局继续复用。
-#[test]
-fn breakpoint_token_overrides_re_resolve_conditions() {
-    let scene = snapshot(
-        1,
-        vec![element(
-            1,
-            "container",
-            vec![width(100.0)],
-            vec![element(5, "w-24 @sm:w-4", Vec::new(), Vec::new())],
-        )],
-    );
-    let viewport = viewport(400.0, 300.0);
-    let paths = InteractionPaths::default();
-    let mut cache = SceneCache::new();
-    let low = Scene::build_cached(
-        &scene,
-        viewport,
-        &SceneEnv::default().with_theme(compact_theme()),
-        &paths,
-        &mut cache,
-    )
-    .expect("low breakpoint");
-    assert_eq!(rect(&low, 5).width, 16.0, "@sm applies at 40 points");
-    let mut raised = compact_theme();
-    raised
-        .set(
-            TokenId::Breakpoint(BreakpointToken::Small),
-            TokenValue::Breakpoint(120),
-        )
-        .expect("a breakpoint value fits its token");
-    let high = Scene::build_cached(
-        &scene,
-        viewport,
-        &SceneEnv::default().with_theme(raised),
-        &paths,
-        &mut cache,
-    )
-    .expect("raised breakpoint");
-    assert_eq!(rect(&high, 5).width, 96.0, "@sm is inactive at 120 points");
-    assert_eq!(
-        high.layout_stats().full_rebuilds(),
-        0,
-        "a theme change re-resolves styles without discarding retained layout"
-    );
-}
-
 /// 同一快照重复构建时条件状态被缓存：没有变化就不重排，也不改变身份。
 #[test]
 fn resolved_conditions_are_cached_and_identities_are_stable() {
@@ -477,8 +448,8 @@ fn resolved_conditions_are_cached_and_identities_are_stable() {
         1,
         vec![element(
             1,
-            "container",
-            vec![width(700.0)],
+            "@container",
+            vec![width(500.0)],
             vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
         )],
     );
@@ -517,13 +488,14 @@ fn resolved_conditions_are_cached_and_identities_are_stable() {
 }
 
 /// resize 改变由视口驱动的容器宽度：条件重新解析，几何更新，身份不变。
+/// Tailwind 4 `@md:` = 28rem (448px)。
 #[test]
 fn resize_re_resolves_container_conditions_without_changing_identities() {
     let scene = snapshot(
         1,
         vec![element(
             1,
-            "container w-full",
+            "@container w-full",
             Vec::new(),
             vec![two_boxes(4, "flex flex-col @md:flex-row", Vec::new())],
         )],
@@ -531,7 +503,7 @@ fn resize_re_resolves_container_conditions_without_changing_identities() {
     let env = SceneEnv::default();
     let paths = InteractionPaths::default();
     let mut cache = SceneCache::new();
-    let wide = Scene::build_cached(&scene, viewport(800.0, 400.0), &env, &paths, &mut cache)
+    let wide = Scene::build_cached(&scene, viewport(500.0, 400.0), &env, &paths, &mut cache)
         .expect("wide");
     assert_row(&wide);
     let ids = wide
@@ -539,7 +511,7 @@ fn resize_re_resolves_container_conditions_without_changing_identities() {
         .iter()
         .map(|element| element.id())
         .collect::<Vec<_>>();
-    let narrow = Scene::build_cached(&scene, viewport(700.0, 400.0), &env, &paths, &mut cache)
+    let narrow = Scene::build_cached(&scene, viewport(400.0, 400.0), &env, &paths, &mut cache)
         .expect("narrow");
     assert_eq!(
         narrow.layout_stats().full_rebuilds(),
@@ -561,7 +533,7 @@ fn resize_re_resolves_container_conditions_without_changing_identities() {
         ids,
         "resize keeps Node identities"
     );
-    let revisit = Scene::build_cached(&scene, viewport(800.0, 400.0), &env, &paths, &mut cache)
+    let revisit = Scene::build_cached(&scene, viewport(500.0, 400.0), &env, &paths, &mut cache)
         .expect("wide again");
     assert_row(&revisit);
 }
@@ -573,7 +545,7 @@ fn resized_conditions_produce_damage_for_the_changed_subtree() {
         1,
         vec![element(
             1,
-            "container w-full",
+            "@container w-full",
             Vec::new(),
             vec![two_boxes(4, "flex flex-col @md:flex-row", Vec::new())],
         )],
@@ -582,11 +554,11 @@ fn resized_conditions_produce_damage_for_the_changed_subtree() {
     let paths = InteractionPaths::default();
     let mut cache = SceneCache::new();
     let mut paint = PaintCache::new();
-    let wide = Scene::build_cached(&scene, viewport(800.0, 400.0), &env, &paths, &mut cache)
+    let wide = Scene::build_cached(&scene, viewport(500.0, 400.0), &env, &paths, &mut cache)
         .expect("wide");
     paint.prepare(&wide);
     paint.commit();
-    let narrow = Scene::build_cached(&scene, viewport(700.0, 400.0), &env, &paths, &mut cache)
+    let narrow = Scene::build_cached(&scene, viewport(400.0, 400.0), &env, &paths, &mut cache)
         .expect("narrow");
     let stats = paint.prepare(&narrow);
     paint.commit();
@@ -613,39 +585,6 @@ fn resized_conditions_produce_damage_for_the_changed_subtree() {
     }
 }
 
-/// 尺寸条件引用断点 token；主题缺项是显式错误，不回退默认阈值。
-#[test]
-fn a_theme_without_breakpoints_reports_the_missing_token() {
-    let light = Theme::light();
-    let mut theme = Theme::empty();
-    for token in TokenId::all() {
-        if matches!(token, TokenId::Breakpoint(_)) {
-            continue;
-        }
-        theme
-            .set(
-                token,
-                light.get(token).expect("the light theme covers the token"),
-            )
-            .expect("the value keeps its category");
-    }
-    let scene = snapshot(1, vec![two_boxes(1, "sm:flex-row", Vec::new())]);
-    let error = Scene::build_with(
-        &scene,
-        viewport(800.0, 400.0),
-        &SceneEnv::default().with_theme(theme),
-        &InteractionPaths::default(),
-    )
-    .expect_err("a missing breakpoint token is explicit");
-    match error {
-        SceneError::MissingStyleToken {
-            token: TokenId::Breakpoint(BreakpointToken::Small),
-            ..
-        } => {}
-        other => panic!("expected a missing breakpoint token, got {other:?}"),
-    }
-}
-
 /// 零尺寸与超大视口都稳定：没有任何断点成立，或全部断点成立。
 #[test]
 fn zero_and_oversized_viewports_are_stable() {
@@ -665,20 +604,20 @@ fn container_queries_use_the_content_box_and_ignore_scroll() {
             1,
             vec![element(
                 1,
-                "container overflow-auto p-2 border",
+                "@container overflow-auto p-2 border",
                 vec![width(outer_width), height(100.0)],
                 vec![two_boxes(4, "flex flex-col @sm:flex-row", Vec::new())],
             )],
         )
     }
-    // 内容宽 = 边框盒 - 2 × 内边距(8) - 2 × 边框(1)。
-    assert_row(&build(&page(660.0), viewport(800.0, 400.0)));
-    assert_row(&build(&page(658.0), viewport(800.0, 400.0)));
-    assert_column(&build(&page(657.0), viewport(800.0, 400.0)));
-    assert_column(&build(&page(655.0), viewport(800.0, 400.0)));
+    // 内容宽 = 边框盒 - 2 × 内边距(8) - 2 × 边框(1) = outer_width - 18；@sm 阈值为 384px -> 边框盒 402px。
+    assert_row(&build(&page(404.0), viewport(800.0, 400.0)));
+    assert_row(&build(&page(402.0), viewport(800.0, 400.0)));
+    assert_column(&build(&page(401.0), viewport(800.0, 400.0)));
+    assert_column(&build(&page(399.0), viewport(800.0, 400.0)));
     let env = SceneEnv::default().with_scroll_offsets(vec![(node(1), ScrollOffset::new(0, 50))]);
     let scrolled = Scene::build_with(
-        &page(660.0),
+        &page(404.0),
         viewport(800.0, 400.0),
         &env,
         &InteractionPaths::default(),
@@ -695,7 +634,7 @@ fn container_conditions_span_grid_tracks() {
             1,
             vec![element(
                 1,
-                "container grid grid-cols-2 gap-0",
+                "@container grid grid-cols-2 gap-0",
                 vec![width(container_width)],
                 vec![
                     element(2, "h-4", Vec::new(), Vec::new()),
@@ -704,20 +643,20 @@ fn container_conditions_span_grid_tracks() {
             )],
         )
     }
-    let wide = build(&page(700.0), viewport(800.0, 400.0));
-    assert_eq!(rect(&wide, 2).width, 350.0);
+    let wide = build(&page(500.0), viewport(800.0, 400.0));
+    assert_eq!(rect(&wide, 2).width, 250.0);
     assert_eq!(
         rect(&wide, 3).width,
-        700.0,
+        500.0,
         "the conditional full span covers both tracks"
     );
     assert!(
         rect(&wide, 3).y > rect(&wide, 2).y,
         "the spanned item moves to the next grid row"
     );
-    let narrow = build(&page(500.0), viewport(800.0, 400.0));
-    assert_eq!(rect(&narrow, 2).width, 250.0);
-    assert_eq!(rect(&narrow, 3).width, 250.0);
+    let narrow = build(&page(300.0), viewport(800.0, 400.0));
+    assert_eq!(rect(&narrow, 2).width, 150.0);
+    assert_eq!(rect(&narrow, 3).width, 150.0);
     assert_eq!(
         rect(&narrow, 2).y,
         rect(&narrow, 3).y,
@@ -738,7 +677,7 @@ fn a_grid_item_can_declare_the_query_container() {
                 vec![
                     element(
                         2,
-                        "container",
+                        "@container",
                         Vec::new(),
                         vec![element(4, "h-4 @sm:h-8", Vec::new(), Vec::new())],
                     ),
@@ -750,8 +689,8 @@ fn a_grid_item_can_declare_the_query_container() {
     let narrow = build(&page(), viewport(600.0, 400.0));
     assert_eq!(rect(&narrow, 2).width, 300.0);
     assert_eq!(rect(&narrow, 4).height, 16.0);
-    let wide = build(&page(), viewport(1300.0, 400.0));
-    assert_eq!(rect(&wide, 2).width, 650.0);
+    let wide = build(&page(), viewport(800.0, 400.0));
+    assert_eq!(rect(&wide, 2).width, 400.0);
     assert_eq!(
         rect(&wide, 4).height,
         32.0,
@@ -759,27 +698,44 @@ fn a_grid_item_can_declare_the_query_container() {
     );
 }
 
-/// overlay 的尺寸由放置阶段独立测量，container 条件在那里无法有界解析。
+/// `<overlay>` 完成放置后，其子树内的 `@container` 条件可按已测量容器盒有界解析。
 #[test]
-fn container_conditions_inside_overlays_are_rejected() {
-    let overlay = SnapshotNode::Element(SnapshotElement::new(
-        node(1),
-        "overlay",
-        Vec::new(),
-        StyleList::from_vec(classes("container")),
-        None,
-        SnapshotSemantics::default(),
-        vec![element(2, "@sm:flex-row", Vec::new(), Vec::new())],
-    ));
-    let scene = snapshot(1, vec![overlay]);
-    let error = Scene::build(&scene, viewport(800.0, 400.0))
-        .expect_err("container conditions cannot resolve inside an overlay");
-    match error {
-        SceneError::UnsupportedSizeCondition {
-            node: offending, ..
-        } => {
-            assert_eq!(offending, node(2));
-        }
-        other => panic!("expected an unsupported size condition, got {other:?}"),
-    }
+fn container_conditions_inside_overlays_resolve_after_placement() {
+    let make_overlay = |width_class: &str| {
+        SnapshotNode::Element(tw_fixture::element(
+            node(1),
+            "overlay",
+            &format!("@container {width_class}"),
+            "",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            vec![element(
+                2,
+                "flex flex-col @sm:flex-row",
+                Vec::new(),
+                vec![
+                    element(3, "w-[40px] h-[20px]", Vec::new(), Vec::new()),
+                    element(4, "w-[40px] h-[20px]", Vec::new(), Vec::new()),
+                ],
+            )],
+        ))
+    };
+    let narrow = Scene::build(
+        &snapshot(1, vec![make_overlay("w-[200px]")]),
+        viewport(800.0, 400.0),
+    )
+    .expect("narrow overlay container query resolves");
+    assert_eq!(rect(&narrow, 3).x, rect(&narrow, 4).x);
+    assert!(rect(&narrow, 4).y > rect(&narrow, 3).y);
+
+    let wide = Scene::build(
+        &snapshot(2, vec![make_overlay("w-[420px]")]),
+        viewport(800.0, 400.0),
+    )
+    .expect("wide overlay container query resolves");
+    assert!(
+        rect(&wide, 4).x > rect(&wide, 3).x,
+        "@sm:flex-row inside a 420px @container overlay must lay out children horizontally"
+    );
 }

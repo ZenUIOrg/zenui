@@ -1202,10 +1202,8 @@ impl Inherited {
             let lh_px = lh_opt.map_or(fs.to_f64_px() * 1.2, FixedPx::to_f64_px);
             (fs, MathF64::from_f64(lh_px))
         });
-        let primary_font_metrics = p_prop.and_then(|p| p.primary_font_metrics);
-        let (entry_font_size, entry_line_height_px) = facts_font_metrics
-            .or(primary_font_metrics)
-            .unwrap_or((parent.text.font_size, MathF64::from_f64(parent_lh_px)));
+        let (entry_font_size, entry_line_height_px) =
+            facts_font_metrics.unwrap_or((parent.text.font_size, MathF64::from_f64(parent_lh_px)));
         let base_container_fonts = p_prop
             .map(|p| p.ancestor_container_fonts.clone())
             .unwrap_or_default();
@@ -1224,7 +1222,7 @@ impl Inherited {
         let is_current_profile = p_prop.is_some_and(|p| p.is_current_profile);
         let direct_parent_container_metrics = if !is_current_profile || parent_is_resolved_container
         {
-            facts_font_metrics.or(primary_font_metrics)
+            facts_font_metrics
         } else {
             None
         };

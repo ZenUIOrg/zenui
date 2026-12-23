@@ -22,7 +22,7 @@ fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
             />
             <button
                 aria:label="keyboard focus"
-                class="w-10 h-6 focus-visible:ring focus-visible:outline-offset-2"
+                class="w-10 h-6 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
             />
         </view>
     }
@@ -56,15 +56,13 @@ fn report(snapshot: &PresentationSnapshot, scene: &Scene, label: &str) {
     let style = element.resolved_style();
     let rect = element.rect();
     println!(
-        "  {label}: rect={}x{}@({}, {}) width={} offset={} radius={:?} full={} color={:?}",
+        "  {label}: rect={}x{}@({}, {}) width={} offset={} color={:?}",
         rect.width,
         rect.height,
         rect.x,
         rect.y,
         style.outline_width(),
         style.outline_offset(),
-        style.outline_radius(),
-        style.is_outline_radius_full(),
         style.outline_color(),
     );
 }

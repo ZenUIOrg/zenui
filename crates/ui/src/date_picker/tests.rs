@@ -9,7 +9,7 @@ use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::locale::CivilDate;
 use zenui_presentation::{SnapshotAttr, SnapshotState};
 use zenui_runtime::{Code, Intent, Key, Modifiers, MountError, MountPlan, Runtime, Signal, signal};
-use zenui_view::{PlanNode, Read, on_click0, semantic_label, styled_element};
+use zenui_view::{PlanNode, Read, on_click0, semantic_label};
 
 use super::mount::mount_date_picker;
 use super::options::{
@@ -326,13 +326,13 @@ fn a_controlled_date_waits_for_the_parent() {
                 DatePickerOptions::new(),
             )?
             .into_nodes();
-            nodes.push(styled_element(
+            nodes.push(crate::ui_element(
                 "button",
                 vec![
                     semantic_label("Write March 14"),
                     on_click0(move || selected.set(Some(date(2026, 3, 14)))),
                 ],
-                &[],
+                &zenui_style::cascade::Sheet::EMPTY,
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static("Write".to_owned()))],
             ));
@@ -378,13 +378,13 @@ fn a_controlled_open_only_reports_the_proposal() {
                     })),
             )?
             .into_nodes();
-            nodes.push(styled_element(
+            nodes.push(crate::ui_element(
                 "button",
                 vec![
                     semantic_label("Write open"),
                     on_click0(move || open.set(true)),
                 ],
-                &[],
+                &zenui_style::cascade::Sheet::EMPTY,
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static("Write".to_owned()))],
             ));

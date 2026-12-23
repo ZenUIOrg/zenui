@@ -8,17 +8,17 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::Color;
 use crate::cascade::{
     BuiltinAnimationVal, CapabilityMatrix, ColorRgba, CompiledSheet, Compose, ComposeInput,
     ComputedStyle, ElementTree, Environment, Facts, FixedDeg, FixedFactor, FixedPercent, FixedPx,
     GridLinePlacement, GridRepeatCount, GridTrackBreadth, GridTrackEntry, GridTrackSize, Inherited,
     InlineDecl, LengthPercentage, NodeFacts, ObjectPositionVal, Resolve, ResolveInput, Sheet,
     SheetRef, StandardProperty, StyleLayers, StyleSet, ThemeGeneration, Transform2dOp,
-    TransitionEasing, TransitionPropertyMask, WrittenProperties, lower_typed_inline_to_decls,
+    TransitionEasing, TransitionPropertyMask, WrittenProperties,
 };
 use crate::theme::Theme;
 use crate::token::{ColorToken, TokenId, TokenValue};
-use crate::{Color, Property, StyleValue};
 
 fn resolve_sheet_current(
     sheet: &CompiledSheet,
@@ -308,9 +308,8 @@ fn scope_css_inline_style_set_and_compiled_class_interner_invariants() {
     assert!(ok.is_compiled());
 
     // 额外动态 inline 覆盖静态 inline，零 StyleSet 驻留池占用。
-    let dyn_decls = lower_typed_inline_to_decls(Property::Opacity, StyleValue::Opacity(25), false)
-        .expect("lower typed");
-    let dyn_inline: Vec<InlineDecl> = dyn_decls.into_iter().map(InlineDecl::from_decl).collect();
+    let dyn_inline =
+        InlineDecl::parse_css("opacity: 0.25", CapabilityMatrix::CURRENT).expect("parse inline");
     let facts = Facts::standalone(NodeFacts::new("div"));
     let out = Resolve::run_with_extra_inline(
         ResolveInput::new(
@@ -377,14 +376,15 @@ fn theme_bridge_and_sheet_theme_defaults_priority() {
         ColorRgba::new(17, 138, 178, 255)
     );
 
-    // 3. 类型化 Color::Token 经 lower_typed_inline_to_decls 也读取实时 Theme 覆盖。
-    let decls = lower_typed_inline_to_decls(
-        Property::Background,
-        StyleValue::Color(Color::Token(ColorToken::Primary)),
-        false,
+    // 3. 类型化 Color::Token 经 to_css_value() + InlineDecl::parse_css 也读取实时 Theme 覆盖。
+    let extra = InlineDecl::parse_css(
+        &format!(
+            "background-color: {}",
+            Color::Token(ColorToken::Primary).to_css_value()
+        ),
+        CapabilityMatrix::CURRENT,
     )
-    .expect("lower color token");
-    let extra: Vec<InlineDecl> = decls.into_iter().map(InlineDecl::from_decl).collect();
+    .expect("parse color token");
     let out = Resolve::run_with_extra_inline(
         ResolveInput::new(
             StyleSet::EMPTY,
@@ -884,7 +884,9 @@ fn theme_explicit_overrides_project_into_cascade_theme_vars_without_altering_def
     }
     let light_vars = crate::theme::Theme::light().to_cascade_theme_vars();
     assert_eq!(lookup(&light_vars, "--spacing"), Some("0.25rem"));
-    assert_eq!(lookup(&light_vars, "--radius-md"), None);
+    assert_eq!(lookup(&light_vars, "--radius"), Some("10px"));
+    assert_eq!(lookup(&light_vars, "--radius-md"), Some("8px"));
+    assert_eq!(lookup(&light_vars, "--primary"), Some("rgb(23, 23, 23)"));
     assert_eq!(lookup(&light_vars, "--text-base"), None);
 
     let mut custom = crate::theme::Theme::light();
@@ -910,7 +912,7 @@ fn theme_explicit_overrides_project_into_cascade_theme_vars_without_altering_def
     assert_eq!(lookup(&custom_vars, "--radius-md"), Some("20px"));
     assert_eq!(lookup(&custom_vars, "--text-base"), Some("18px"));
     assert_eq!(lookup(&custom_vars, "--spacing"), Some("8px"));
-    assert_eq!(lookup(&custom_vars, "--radius-lg"), None);
+    assert_eq!(lookup(&custom_vars, "--radius-lg"), Some("10px"));
 
     let mut rad_override = crate::theme::Theme::light();
     rad_override
@@ -1068,160 +1070,7 @@ fn current_rejects_standalone_svg_or_decoration_transition_targets_while_allowin
 }
 
 #[test]
-fn components_and_base_important_revert_layer_sets_reverted_utilities_or_above_even_with_base_fallback()
- {
-    let env = Environment::new();
-    let base_green = CompiledSheet::parse_css(
-        ".box { background-color: rgb(0, 128, 0); }",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("base_green");
-    let comp_rev_imp = CompiledSheet::parse_css(
-        ".box { background-color: revert-layer !important; }",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("comp_rev_imp");
-    let comp_dir_rev_imp = CompiledSheet::parse_css(
-        ".box { direction: revert-layer !important; }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .expect("comp_dir_rev_imp");
-    let base_rev_imp = CompiledSheet::parse_css(
-        ".box { background-color: revert-layer !important; }",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("base_rev_imp");
-    let inline_rev_imp = InlineDecl::parse_css(
-        "background-color: revert-layer !important; color: revert-layer !important",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("inline_rev_imp");
-    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
-
-    // Components !important revert-layer without Base rule still marks reverted_utilities_or_above.
-    let out_comp_only = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[],
-            components: &[&comp_rev_imp],
-            utilities: &[],
-            inline: &[],
-        },
-        &facts,
-        &Inherited::default(),
-        None,
-        &env,
-    )
-    .expect("comp_only");
-    assert!(
-        out_comp_only
-            .reverted_utilities_or_above
-            .contains(StandardProperty::BackgroundColor)
-    );
-    let out_dir_rev = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[],
-            components: &[&comp_dir_rev_imp],
-            utilities: &[],
-            inline: &[],
-        },
-        &facts,
-        &Inherited::default(),
-        None,
-        &Environment::full_cascade(),
-    )
-    .expect("dir_rev");
-    assert!(
-        out_dir_rev
-            .reverted_utilities_or_above
-            .contains(StandardProperty::Direction)
-    );
-
-    // Components !important revert-layer with a lower Base fallback rule wins Base AND marks reverted_utilities_or_above.
-    let out_with_base = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[&base_green],
-            components: &[&comp_rev_imp],
-            utilities: &[],
-            inline: &[],
-        },
-        &facts,
-        &Inherited::default(),
-        None,
-        &env,
-    )
-    .expect("with_base");
-    assert_eq!(
-        out_with_base.style.paint.background_color.0,
-        [0, 128, 0, 255]
-    );
-    assert!(
-        out_with_base
-            .written
-            .contains(StandardProperty::BackgroundColor)
-    );
-    assert!(
-        out_with_base
-            .written_utilities_or_above
-            .contains(StandardProperty::BackgroundColor)
-    );
-    assert!(
-        out_with_base
-            .reverted_utilities_or_above
-            .contains(StandardProperty::BackgroundColor)
-    );
-
-    // Base !important revert-layer also reverts Utilities/legacy.
-    let out_base_imp = Resolve::resolve_layers_with_written(
-        &StyleLayers {
-            base: &[&base_rev_imp],
-            components: &[],
-            utilities: &[],
-            inline: &[],
-        },
-        &facts,
-        &Inherited::default(),
-        None,
-        &env,
-    )
-    .expect("base_imp");
-    assert!(
-        out_base_imp
-            .reverted_utilities_or_above
-            .contains(StandardProperty::BackgroundColor)
-    );
-
-    // Negative control: Inline !important revert-layer reverts only Inline, NOT Utilities/legacy.
-    let mut legacy = super::LegacyCoexistence::EMPTY;
-    legacy.color = Some([12, 34, 56, 255]);
-    let ss = StyleSet::EMPTY;
-    let out_inline_imp = Resolve::run_with_coexistence(
-        ResolveInput::new(
-            ss,
-            &facts,
-            &Inherited::default(),
-            &env,
-            ThemeGeneration::INITIAL,
-        ),
-        legacy,
-        &inline_rev_imp,
-    )
-    .expect("inline_imp");
-    assert!(
-        !out_inline_imp
-            .reverted_utilities_or_above
-            .contains(StandardProperty::BackgroundColor)
-    );
-    assert!(
-        !out_inline_imp
-            .reverted_utilities_or_above
-            .contains(StandardProperty::Color)
-    );
-    assert_eq!(out_inline_imp.style.text.color.0, [12, 34, 56, 255]);
-}
-
-#[test]
-fn current_transition_property_gradient_custom_props_are_case_sensitive_and_supports_typed_inline_matches_lowering()
- {
+fn current_transition_property_gradient_custom_props_are_case_sensitive() {
     // S06 已放行任意合法 CSS `<custom-ident>` 自定义属性过渡目标（保留大小写敏感语义）。
     assert!(
         CompiledSheet::parse_css(
@@ -1238,232 +1087,5 @@ fn current_transition_property_gradient_custom_props_are_case_sensitive_and_supp
         )
         .is_ok(),
         "standard CSS identifiers remain ASCII case-insensitive while lowercase --tw-gradient-from is accepted"
-    );
-
-    use crate::token::ShadowToken;
-    use crate::{Color, ContainerType, Length, Overflow, Property, StyleValue};
-    let samples = [
-        (Property::Opacity, StyleValue::Opacity(50)),
-        (Property::Width, StyleValue::Length(Length::px(24.0))),
-        (
-            Property::TextColor,
-            StyleValue::Color(Color::Literal([1, 2, 3, 255])),
-        ),
-        (Property::OverflowX, StyleValue::Overflow(Overflow::Hidden)),
-        (
-            Property::TextColor,
-            StyleValue::Color(Color::Token(crate::ColorToken::Foreground)),
-        ),
-        (
-            Property::Shadow,
-            StyleValue::Token(crate::TokenId::Shadow(ShadowToken::Medium)),
-        ),
-        (
-            Property::Container,
-            StyleValue::Container(ContainerType::InlineSize),
-        ),
-        (Property::Opacity, StyleValue::Opacity(80)),
-    ];
-    for (prop, val) in samples {
-        let supported = super::supports_typed_inline_decl(prop, val);
-        let lowered = !super::lower_typed_inline_to_decls(prop, val, false)
-            .expect("lower_typed_inline_to_decls must not fail on small sample")
-            .is_empty();
-        assert_eq!(
-            supported, lowered,
-            "supports_typed_inline_decl must agree with lower_typed_inline_to_decls for ({prop:?}, {val:?})"
-        );
-    }
-}
-
-#[test]
-fn reverted_inherited_color_propagates_to_descendants_via_written_inherited() {
-    let mut env = Environment::new();
-    env.color_scheme = super::ColorSchemePref::Dark;
-    let rev_inline =
-        InlineDecl::parse_css("color: revert", CapabilityMatrix::CURRENT).expect("rev");
-    let parent_out = Resolve::run_with_extra_inline(
-        ResolveInput::new(
-            StyleSet::EMPTY,
-            &Facts::standalone(NodeFacts::new("div")),
-            &Inherited::root(&env),
-            &env,
-            ThemeGeneration::INITIAL,
-        ),
-        &rev_inline,
-    )
-    .expect("parent");
-    assert!(
-        parent_out
-            .reverted_utilities_or_above
-            .contains(StandardProperty::Color)
-    );
-    assert!(
-        parent_out
-            .style
-            .written_inherited()
-            .contains(StandardProperty::Color),
-        "reverted inherited `color` must propagate via `written_inherited` to descendants"
-    );
-    let child_inherited = Inherited::from_parent(&parent_out.style);
-    let child_out = Resolve::run_with_written(
-        ResolveInput::new(
-            StyleSet::EMPTY,
-            &Facts::standalone(NodeFacts::new("span")),
-            &child_inherited,
-            &env,
-            ThemeGeneration::INITIAL,
-        )
-        .with_parent_style(&parent_out.style),
-    )
-    .expect("child");
-    assert!(child_out.written.contains(StandardProperty::Color));
-    assert_eq!(child_out.style.text.color, parent_out.style.text.color);
-}
-
-#[test]
-fn cyclic_font_size_and_line_height_after_revert_layer_preserve_reverted_utilities_or_above() {
-    let env = Environment::new();
-    let base_fs = CompiledSheet::parse_css(
-        "@property --cyc-fs { syntax: '<length>'; inherits: false; initial-value: 10px; } .box { --cyc-fs: 2em; font-size: var(--cyc-fs); }",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("base_fs");
-    let util_rev_fs = CompiledSheet::parse_css(
-        ".box { font-size: revert-layer; }",
-        CapabilityMatrix::CURRENT,
-    )
-    .expect("util_rev_fs");
-
-    let base_lh = CompiledSheet::parse_css(
-        "@property --cyc-lh { syntax: '<length>'; inherits: false; initial-value: 10px; } .box { --cyc-lh: 2lh; line-height: var(--cyc-lh); }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .expect("base_lh");
-    let util_rev_lh = CompiledSheet::parse_css(
-        ".box { line-height: revert-layer; }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .expect("util_rev_lh");
-
-    let facts = Facts::standalone(NodeFacts::new("div").with_class("box"));
-    let mut inherited = Inherited::root(&env);
-    inherited.font_size = super::FixedPx::from_px_i32(14);
-
-    let legacy_fs = super::LegacyCoexistence {
-        font_size_unscaled: Some(18.0),
-        ..super::LegacyCoexistence::EMPTY
-    };
-    let out_fs = super::resolve::resolve_layers_with_coexistence_inner(
-        &StyleLayers {
-            base: &[&base_fs],
-            components: &[],
-            utilities: &[&util_rev_fs],
-            inline: &[],
-        },
-        legacy_fs,
-        &facts,
-        &inherited,
-        None,
-        &env,
-        None,
-    )
-    .expect("resolve fs cycle");
-    assert!(
-        out_fs
-            .reverted_utilities_or_above
-            .contains(StandardProperty::FontSize),
-        "cyclic font-size after utilities revert-layer must retain reverted_utilities_or_above"
-    );
-    assert!(
-        out_fs
-            .written_utilities_or_above
-            .contains(StandardProperty::FontSize)
-    );
-    assert_eq!(out_fs.style.text.font_size, inherited.font_size);
-
-    let full_env = Environment::full_cascade();
-    let legacy_lh = super::LegacyCoexistence {
-        line_height: Some(1.75),
-        ..super::LegacyCoexistence::EMPTY
-    };
-    let out_lh = super::resolve::resolve_layers_with_coexistence_inner(
-        &StyleLayers {
-            base: &[&base_lh],
-            components: &[],
-            utilities: &[&util_rev_lh],
-            inline: &[],
-        },
-        legacy_lh,
-        &facts,
-        &inherited,
-        None,
-        &full_env,
-        None,
-    )
-    .expect("resolve lh cycle");
-    assert!(
-        out_lh
-            .reverted_utilities_or_above
-            .contains(StandardProperty::LineHeight),
-        "cyclic line-height after utilities revert-layer must retain reverted_utilities_or_above"
-    );
-    assert!(
-        out_lh
-            .written_utilities_or_above
-            .contains(StandardProperty::LineHeight)
-    );
-    assert_eq!(out_lh.style.text.line_height, inherited.line_height);
-
-    // 根节点仅命中非继承旧字号/行高时，本元素 `style` 消费旧值，而 `descendant_style()` 与干净根节点等价
-    // 且不得改写供后代 `rem`/`rlh` 使用的 `root_font_size_px`/`root_line_height_px`。
-    let mut root_tree = ElementTree::new();
-    let root_id = root_tree
-        .add_node(None, NodeFacts::new("view"))
-        .expect("root");
-    let root_facts = Facts::in_tree(Arc::new(root_tree), root_id);
-    let root_inherited = Inherited::root(&env);
-    let clean_root = super::resolve::resolve_layers_with_coexistence_inner(
-        &StyleLayers::default(),
-        super::LegacyCoexistence::EMPTY,
-        &root_facts,
-        &root_inherited,
-        None,
-        &env,
-        None,
-    )
-    .expect("clean root");
-    let root_out = super::resolve::resolve_layers_with_coexistence_inner(
-        &StyleLayers::default(),
-        super::LegacyCoexistence {
-            font_size_unscaled: Some(24.0),
-            line_height: Some(2.5),
-            ..super::LegacyCoexistence::EMPTY
-        },
-        &root_facts,
-        &root_inherited,
-        None,
-        &env,
-        None,
-    )
-    .expect("root legacy");
-    assert_eq!(root_out.style.text.font_size, FixedPx::from_px_i32(24));
-    assert!(!std::ptr::eq(root_out.descendant_style(), &root_out.style));
-    let child_inherited = Inherited::from_parent(root_out.descendant_style());
-    assert_eq!(
-        child_inherited,
-        Inherited::from_parent(clean_root.descendant_style())
-    );
-    assert_eq!(
-        child_inherited.root_font_size_px, None,
-        "non-inheriting legacy font-size on root must not pollute root_font_size_px"
-    );
-    assert_eq!(
-        child_inherited.root_line_height_px, None,
-        "non-inheriting legacy font-size/line-height on root must not pollute root_line_height_px"
-    );
-    assert_eq!(
-        child_inherited.written_inherited(),
-        WrittenProperties::EMPTY
     );
 }

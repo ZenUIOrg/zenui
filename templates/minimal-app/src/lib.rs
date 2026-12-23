@@ -141,11 +141,11 @@ pub fn Starter() -> MountResult<MountPlan> {
     let label = memo(move || format!("Count: {}", count.get()));
 
     view! {
-        <view role="main" class="p-6 gap-4">
+        <view role="main" class="flex flex-col p-6 gap-4">
             <text class="text-lg font-semibold">{label}</text>
-            <text class="text-sm text-muted">"中文示例：你好，世界"</text>
+            <text class="text-sm text-muted-foreground">"中文示例：你好，世界"</text>
             <button
-                class="px-4 py-2 bg-accent text-inverse rounded-md font-semibold hover:bg-accent-hover active:bg-accent-pressed"
+                class="px-4 py-2 bg-primary text-primary-foreground rounded-md font-semibold hover:bg-primary-hover active:bg-primary-pressed"
                 aria:label="Increment counter"
                 on:click={move || count.set(count.get() + 1)}
             >"Increment"</button>

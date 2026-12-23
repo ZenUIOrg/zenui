@@ -385,3 +385,18 @@ fn the_close_button_dismisses_the_toast() {
     assert!(fixture.queue.is_empty());
     assert_eq!(overlay_open(&fixture.runtime), Some(false));
 }
+
+#[test]
+fn toast_overlay_declares_persistent_layer_for_modal_exemption() {
+    let fixture = mount(3, ToastPlacement::BottomRight);
+    let snapshot = fixture.runtime.presentation().expect("snapshot");
+    let overlay = snapshot
+        .elements()
+        .find(|el| el.tag() == "overlay")
+        .expect("toast overlay");
+    assert_eq!(
+        overlay.attr("persistent").and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "ToastHost overlay must declare persistent=true so it stays interactive over modal dialogs"
+    );
+}

@@ -38,8 +38,8 @@ pub use clock::{FakeClock, RuntimeClock};
 pub use context::Phase;
 pub use dispatch::{DispatchError, NodeOperation};
 pub use element_ref::{
-    ElementAnchor, ElementRef, ElementRefError, ScrollRequest, ScrollRequestKind, element_ref,
-    element_ref_in,
+    ElementAnchor, ElementGeometry, ElementRef, ElementRefError, ScrollRequest, ScrollRequestKind,
+    element_ref, element_ref_in,
 };
 pub use file_dialog::{
     FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome, FileDialogRequest,
@@ -55,9 +55,9 @@ pub use roving::{
 };
 pub use runtime::facts::{AnchorFact, AnchorFactSubscription, OpenObservation};
 pub use runtime::{
-    ChangeSubject, ContextMenuError, ContextMenuReport, EventSource, EventTarget, FocusInfo,
-    GestureSettings, Intent, IntentPayload, LongPressMenuRequest, MemoryReport, Modifiers,
-    NON_WINDOWED_FOR_WARN_ROWS, NodeContextMenuRequest, PointerSettings, ReactiveError,
+    ChangeSubject, ClipboardAction, ContextMenuError, ContextMenuReport, EventSource, EventTarget,
+    FocusInfo, GestureSettings, Intent, IntentPayload, LongPressMenuRequest, MemoryReport,
+    Modifiers, NON_WINDOWED_FOR_WARN_ROWS, NodeContextMenuRequest, PointerSettings, ReactiveError,
     RefreshReport, RowWindow, Runtime, RuntimeDiagnostic, StorageReport, TextKeyHint,
     TextPressHint, TurnBudget, TurnError, TurnOutcome, TurnReport,
 };
@@ -89,14 +89,16 @@ pub use zenui_presentation::{NodeId, PresentationKey};
 pub use zenui_style as style;
 pub use zenui_view as view;
 pub use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, ChangeEvent, Children, ChildrenFactory,
-    ClickEvent, Code, CompositionEvent, CompositionPhase, ContextMenuEvent, EnterFinishedEvent,
-    EventFlow, ExitFinishedEvent, FactTree, FocusCause, FocusEvent, FocusOrigin, For, ForSource,
-    ForStore, GestureEvent, GestureEventKind, HandlerError, HandlerOutcome, HitLevel, HitPath,
-    InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan,
-    MountResult, MouseButton, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
-    PointerType, Read, ReadFault, ReadValue, Rect, RowView, StyleMountError, SubmitEvent,
-    WheelDelta, WheelEvent, WheelInput, WindowClosedEvent, WindowHiddenEvent, WindowTarget,
+    AnchorLostEvent, AnchorVisibilityEvent, BeforeInputEvent, BlurEvent, ChangeEvent, Children,
+    ChildrenFactory, ClickEvent, ClipboardEvent, Code, CompositionEvent, CompositionPhase,
+    ContextMenuEvent, EnterFinishedEvent, EventFlow, ExitFinishedEvent, FactTree, FocusCause,
+    FocusEvent, FocusOrigin, For, ForSource, ForStore, GestureEvent, GestureEventKind,
+    HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent, IntoForSource, IntoHandlerOutcome,
+    Key, KeyEvent, MountError, MountPlan, MountResult, MouseButton, Point, PointerButtons,
+    PointerEvent, PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue, Rect,
+    ResetEvent, ResizeEvent, RowView, ScrollEvent, SelectionChangeEvent, StyleMountError,
+    SubmitEvent, WheelDelta, WheelEvent, WheelInput, WindowClosedEvent, WindowHiddenEvent,
+    WindowTarget,
 };
 
 #[cfg(test)]
@@ -109,32 +111,33 @@ pub mod prelude {
     //! 也不承诺完整导出，稳定导入应使用 facade 的规范路径。
 
     pub use crate::{
-        ActivationId, BlurEvent, CatalogError, ChangeEvent, ChangeSubject, Children,
-        ChildrenFactory, ClickEvent, CloseError, CloseEvent, CloseOutcome, ClosePolicy,
-        CloseRequest, CloseSource, Code, CommandError, CommandEvent, CommandSource,
-        CompositionEvent, CompositionPhase, ContextMenuError, ContextMenuEvent, ContextMenuReport,
-        CreationError, DeadlineFault, DeadlineFaultKind, DeadlinePhase, DeadlineRegistration,
-        DeadlineSource, DeadlineSourceError, DeadlineSourceId, DeliveryReport, DispatchError,
-        DropError, DropEvent, ElementAnchor, ElementRef, ElementRefError, EventFlow, EventSource,
-        EventTarget, FakeClock, Field, FieldError, FileDialogError, FileDialogKind,
-        FileDialogOptions, FileDialogOutcome, FileDialogRequest, FileDialogRequestError,
-        FileFilter, FocusCause, FocusEvent, FocusInfo, FocusOrigin, For, ForSource, ForStore,
-        GestureEvent, GestureEventKind, GestureSettings, HandlerError, HandlerOutcome, HitLevel,
-        HitPath, InputEvent, Intent, IntentPayload, IntoForSource, IntoHandlerOutcome, Key,
-        KeyEvent, LongPressMenuRequest, Memo, MemoCompute, MemoryReport, MenuCommand,
-        MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountCx,
-        MountError, MountPlan, MountResult, MouseButton, NodeContextMenuRequest, NodeOperation,
-        Once, Owner, Phase, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
-        PointerSettings, PointerType, PreparedDeadlines, ReactiveError, ReactiveValue, Read,
-        ReadFault, ReadValue, Rect, RefreshReport, RowField, RowStoreField, RowView, RowWindow,
-        Runtime, RuntimeClock, ScheduleQuery, ScrollRequest, ScrollRequestKind, SessionCtx,
-        SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal, StorageReport, Store,
-        Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken, TextKeyHint,
-        TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction, TrayError, TraySpec,
-        TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta, WheelEvent, WheelInput,
-        WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget,
-        WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in, mount_cx, on_cleanup,
-        once, signal, signal_in,
+        ActivationId, BeforeInputEvent, BlurEvent, CatalogError, ChangeEvent, ChangeSubject,
+        Children, ChildrenFactory, ClickEvent, ClipboardAction, ClipboardEvent, CloseError,
+        CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource, Code, CommandError,
+        CommandEvent, CommandSource, CompositionEvent, CompositionPhase, ContextMenuError,
+        ContextMenuEvent, ContextMenuReport, CreationError, DeadlineFault, DeadlineFaultKind,
+        DeadlinePhase, DeadlineRegistration, DeadlineSource, DeadlineSourceError, DeadlineSourceId,
+        DeliveryReport, DispatchError, DropError, DropEvent, ElementAnchor, ElementGeometry,
+        ElementRef, ElementRefError, EventFlow, EventSource, EventTarget, FakeClock, Field,
+        FieldError, FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome,
+        FileDialogRequest, FileDialogRequestError, FileFilter, FocusCause, FocusEvent, FocusInfo,
+        FocusOrigin, For, ForSource, ForStore, GestureEvent, GestureEventKind, GestureSettings,
+        HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent, Intent, IntentPayload,
+        IntoForSource, IntoHandlerOutcome, Key, KeyEvent, LongPressMenuRequest, Memo, MemoCompute,
+        MemoryReport, MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec,
+        MenuStateError, Modifiers, MountCx, MountError, MountPlan, MountResult, MouseButton,
+        NodeContextMenuRequest, NodeOperation, Once, Owner, Phase, Point, PointerButtons,
+        PointerEvent, PointerEventKind, PointerInput, PointerSettings, PointerType,
+        PreparedDeadlines, ReactiveError, ReactiveValue, Read, ReadFault, ReadValue, Rect,
+        RefreshReport, ResetEvent, ResizeEvent, RowField, RowStoreField, RowView, RowWindow,
+        Runtime, RuntimeClock, ScheduleQuery, ScrollEvent, ScrollRequest, ScrollRequestKind,
+        SelectionChangeEvent, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey,
+        Signal, StorageReport, Store, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus,
+        TaskToken, TextKeyHint, TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction,
+        TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta,
+        WheelEvent, WheelInput, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
+        WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in,
+        mount_cx, on_cleanup, once, signal, signal_in,
     };
     #[cfg(test)]
     pub use crate::{component, view};
@@ -146,8 +149,5 @@ pub mod prelude {
         SnapshotMountedRow, SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotState,
         SnapshotText, SnapshotValue, TextEditState,
     };
-    pub use zenui_style::{
-        Color, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration, StyleOrigin,
-        StyleValue, em, px,
-    };
+    pub use zenui_style::{Color, Direction, Length, LengthUnit, Opacity, em, px};
 }

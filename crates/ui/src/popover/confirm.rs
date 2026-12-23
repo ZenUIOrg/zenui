@@ -7,7 +7,6 @@
 
 use std::fmt;
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::kernel::ChangeSource;
 use zenui_macro::component;
@@ -17,32 +16,33 @@ use zenui_macro::component;
 )]
 use zenui_runtime::{ChildrenFactory, ClickEvent, MountPlan, MountResult, Read, element_ref};
 use zenui_style::vocabulary::Role;
-use zenui_style::{StyleDeclaration, parse_class_literal};
-use zenui_view::{PlanNode, on_click, semantic_label, styled_element, styled_element_with_ref};
+use zenui_view::{PlanNode, on_click, semantic_label};
 
 use super::PopoverController;
 use super::mount::{PopoverSpec, mount_popover};
 
-const MESSAGE_CLASSES: &str = "text-sm text-default";
-const ACTIONS_CLASSES: &str = "flex flex-row justify-between gap-2";
-const CANCEL_CLASSES: &str = "px-2 py-1 rounded-sm bg-control text-default border-0 hover:bg-control-hover focus-visible:ring";
-const CONFIRM_CLASSES: &str =
-    "px-2 py-1 rounded-sm bg-accent text-inverse border-0 hover:bg-accent-hover focus-visible:ring";
-const CONFIRM_DANGER_CLASSES: &str =
-    "px-2 py-1 rounded-sm bg-danger text-inverse border-0 hover:bg-danger-hover focus-visible:ring";
-
-static MESSAGE_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(MESSAGE_CLASSES));
-static ACTIONS_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ACTIONS_CLASSES));
-static CANCEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(CANCEL_CLASSES));
-static CONFIRM_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(CONFIRM_CLASSES));
-static CONFIRM_DANGER_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(CONFIRM_DANGER_CLASSES));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal popconfirm class literal {classes:?}: {errors:?}")
-    })
-}
+static MESSAGE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-foreground"));
+static ACTIONS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row justify-between gap-2"));
+static CANCEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-2 py-1 rounded-sm bg-muted text-foreground border-0 hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring"
+        )
+    });
+static CONFIRM_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-2 py-1 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-ring"
+        )
+    });
+static CONFIRM_DANGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-2 py-1 rounded-sm bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover focus-visible:outline-2 focus-visible:outline-ring"
+        )
+    });
 
 /// 确认动作回调；确认按钮激活时调用一次。
 #[derive(Clone)]
@@ -170,9 +170,9 @@ pub fn Popconfirm(
         let controller = controller.clone();
         let on_confirm = on_confirm.clone();
         let confirm_styles = if options.is_danger() {
-            CONFIRM_DANGER_STYLES.as_slice()
+            *CONFIRM_DANGER_STYLES
         } else {
-            CONFIRM_STYLES.as_slice()
+            *CONFIRM_STYLES
         };
         zenui_runtime::Children::from(move || {
             let close = controller.clone();
@@ -192,7 +192,7 @@ pub fn Popconfirm(
                     controller.close_pressed_with_source(Some(source));
                 }
             };
-            let confirm = styled_element_with_ref(
+            let confirm = crate::ui_element_with_ref(
                 "button",
                 confirm_ref,
                 vec![
@@ -203,30 +203,30 @@ pub fn Popconfirm(
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static(confirm_label.clone()))],
             );
-            let cancel = styled_element_with_ref(
+            let cancel = crate::ui_element_with_ref(
                 "button",
                 cancel_ref,
                 vec![
                     semantic_label(Read::Static(cancel_label.clone())),
                     on_click(cancel_click),
                 ],
-                CANCEL_STYLES.as_slice(),
+                *CANCEL_STYLES,
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static(cancel_label.clone()))],
             );
             Ok(MountPlan::new(vec![
-                styled_element_with_ref(
+                crate::ui_element_with_ref(
                     "text",
                     message_ref,
                     Vec::new(),
-                    MESSAGE_STYLES.as_slice(),
+                    *MESSAGE_STYLES,
                     Vec::new(),
                     vec![PlanNode::Text(Read::Static(message.clone()))],
                 ),
-                styled_element(
+                crate::ui_element(
                     "view",
                     Vec::new(),
-                    ACTIONS_STYLES.as_slice(),
+                    *ACTIONS_STYLES,
                     Vec::new(),
                     vec![cancel, confirm],
                 ),

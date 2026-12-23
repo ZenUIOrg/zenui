@@ -240,9 +240,8 @@ fn a_handle_drag_previews_then_commits_one_order() {
     let indicator_heights = snapshot(&runtime)
         .elements()
         .filter(|element| {
-            element.styles().iter().any(|style| {
-                style.property() == Property::Height && style.value() == StyleValue::Length(px(2.0))
-            })
+            let resolved = crate::cascade_probe::resolve(element);
+            crate::cascade_probe::size_length(resolved.layout.height) == Some(px(2.0))
         })
         .count();
     assert_eq!(indicator_heights, 1, "exactly one drop indicator is open");

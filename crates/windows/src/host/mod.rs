@@ -13,11 +13,12 @@ use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, RECT, SIZE, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW, COLOR_GRAYTEXT,
-    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWFRAME, COLOR_WINDOWTEXT,
-    ClientToScreen, EndPaint, GetSysColor, InvalidateRect, PAINTSTRUCT, SYS_COLOR_INDEX,
-    ScreenToClient, ValidateRect,
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWFRAME,
+    COLOR_WINDOWTEXT, ClientToScreen, EndPaint, GetSysColor, InvalidateRect, PAINTSTRUCT,
+    SYS_COLOR_INDEX, ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -36,9 +37,12 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture,
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_PROCESSKEY, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CONTROL,
+    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9, VK_OEM_1, VK_OEM_2,
+    VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_PROCESSKEY, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Input::Pointer::{
     EnableMouseInPointer, GetPointerInfo, GetPointerPenInfo, GetPointerTouchInfo,
@@ -54,10 +58,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuItem, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, EnableMenuItem, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemID, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, HACCEL, HCURSOR, HICON, HMENU, HTCLIENT, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsIconic,
-    IsZoomed, KillTimer, LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED,
-    MF_UNCHECKED, MSG, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, RegisterClassExW,
+    GetSystemMetrics, GetWindowLongPtrW, HACCEL, HCURSOR, HICON, HMENU, HTCLIENT, IDC_APPSTARTING,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IDI_APPLICATION, IsIconic, IsZoomed, KillTimer,
+    LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_UNCHECKED, MSG,
+    PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, RegisterClassExW,
     RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETCLIENTAREAANIMATION,
     SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
@@ -65,12 +70,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_GETDPISCALEDSIZE,
     WM_GETOBJECT, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_INITMENU, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL,
-    WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_INITMENU, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER,
+    WM_POINTERHWHEEL, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use windows::core::{HSTRING, PCWSTR, w};
@@ -129,7 +135,9 @@ use crate::host::input::pointer_point;
 pub(crate) use crate::host::input::post_drop_drain;
 #[cfg(test)]
 use crate::host::preferences::{WHEEL_PAGESCROLL, sample_system_preferences, wheel_lines_from};
-use crate::host::scroll::{ScrollbarDrag, WheelLines, WheelScroll};
+use crate::host::scroll::{
+    PendingScrollEvent, ScrollbarDrag, WheelLines, WheelScroll, queue_scroll_event,
+};
 #[cfg(test)]
 use crate::host::scroll::{percent_offset, scrollbar_drag_offset};
 #[cfg(test)]
@@ -507,6 +515,9 @@ struct WindowHost {
     release_capture: bool,
     tracking_leave: bool,
     keyboard_modality: bool,
+    /// 最近一次从 runtime 同步的 `focus_visible`；仅在运行时真值跃迁时驱动宿主模态，
+    /// 既覆盖 UIA/编程焦点来源，又不破坏未派发到 runtime 的合成键盘消息。
+    last_runtime_focus_visible: bool,
     /// Alt 按住时的助记符显示瞬态；与键盘 modality 一样只存在于宿主。
     access_keys_visible: bool,
     pending_high_surrogate: Option<u16>,
@@ -518,6 +529,8 @@ struct WindowHost {
     motion_timer: Option<usize>,
     /// 上次同步场景动画时钟的时刻；空闲时为 `None`，避免空闲帧推进时钟。
     motion_clock: Option<Instant>,
+    /// 最近一次同步到 Win32 标题栏的深色状态；变化时再调用 `DwmSetWindowAttribute`。
+    last_dark_title_bar: Option<bool>,
     close_requested: bool,
     /// 原生 HWND 是否启用；待决关闭的父窗口保持禁用，直到 Deny。
     enabled: bool,
@@ -546,6 +559,8 @@ struct WindowHost {
     preserve_press_on_next_rebuild: bool,
     /// 滚动条 thumb 拖动的目标容器与抓取位置；捕获与它同生共死。
     scrollbar_drag: Option<ScrollbarDrag>,
+    /// 本帧待在 `commit_scene` 后派发给 runtime 的元素滚动事件（`on:scroll` / `on:scrollend`）。
+    pending_scroll_events: Vec<PendingScrollEvent>,
     /// 下一次构建前把聚焦元素或 caret 显露到视口内；显式滚动会清除它。
     reveal_requested: bool,
     /// 组件能力请求的显式滚动目标；优先于焦点显露，显式滚动会清除它。
@@ -984,6 +999,21 @@ impl Host {
                 attributed.or(window),
                 diagnostic,
             ));
+        }
+    }
+
+    /// 把运行时 `focus_visible` 跃迁同步到宿主模态，确保 UIA/编程聚焦即时驱动 `:focus-visible`。
+    fn sync_runtime_focus_visible(runtime: &Runtime, window: &mut WindowHost) {
+        let Ok(rt_fv) = runtime.focus_visible_in(window.ctx) else {
+            return;
+        };
+        if rt_fv != window.last_runtime_focus_visible {
+            window.last_runtime_focus_visible = rt_fv;
+            if window.keyboard_modality != rt_fv {
+                window.keyboard_modality = rt_fv;
+                window.paint_requested = true;
+                bump_env_generation(window);
+            }
         }
     }
 

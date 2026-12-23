@@ -11,8 +11,6 @@
 //! 普通容器里无法可靠观察子元素的获得/失去焦点。tooltip 不夺取、不困住
 //! 焦点，也不声明初始焦点；Escape 经触发器或面板子树的 keydown 路径关闭。
 
-use std::sync::LazyLock;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -22,40 +20,37 @@ use zenui_runtime::{
     Children, ChildrenFactory, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent, Read,
     element_ref, mount_cx,
 };
-use zenui_style::vocabulary::{AttrKey, CollisionPolicy, Role};
-use zenui_style::{StyleDeclaration, parse_class_literal};
+use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_blur,
     on_focus, on_keydown, on_keydown_bubble, on_pointer_enter, on_pointer_leave, on_window_closed,
-    on_window_hidden, semantic_label, semantic_relation, semantic_role, styled_element_with_ref,
+    on_window_hidden, semantic_label, semantic_relation, semantic_role,
 };
 
 use super::TooltipController;
 use crate::overlay_arrow::uses_absolute_placement;
 use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
-const TRIGGER_CLASSES: &str = "rounded-sm focus-visible:ring";
-const PANEL_CLASSES: &str = "flex flex-col gap-1 bg-surface text-default border border-default rounded-md shadow-md px-3 py-2";
-// 左右放置的箭头绝对定位在物理边，面板因此建立包含块并为箭头预留顶部
-// 内边距；上下放置的箭头是内容前的居中子节点，不需要额外内边距。
-const PANEL_ARROW_CLASSES: &str = "relative flex flex-col gap-1 bg-surface text-default border border-default rounded-md shadow-md px-3 py-2 pt-8";
-const OVERLAY_CLASSES: &str = "z-overlay transition-fast";
-// 两个方向都不声明动画时根不携带过渡，场景直接呈现最终状态。
-const OVERLAY_STILL_CLASSES: &str = "z-overlay transition-none";
-
-static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TRIGGER_CLASSES));
-static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_CLASSES));
-static PANEL_ARROW_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(PANEL_ARROW_CLASSES));
-static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(OVERLAY_CLASSES));
-static OVERLAY_STILL_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(OVERLAY_STILL_CLASSES));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal tooltip class literal {classes:?}: {errors:?}")
-    })
-}
+static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("rounded-sm focus-visible:outline-2 focus-visible:outline-ring")
+    });
+static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "flex flex-col gap-1 bg-surface text-foreground border border-border rounded-md shadow-md px-3 py-2"
+        )
+    });
+static PANEL_ARROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "relative flex flex-col gap-1 bg-surface text-foreground border border-border rounded-md shadow-md px-3 py-2 pt-8"
+        )
+    });
+static OVERLAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40 transition duration-150"));
+static OVERLAY_STILL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40 transition-none"));
 
 /// 一次挂载的输入；`Tooltip` 与 `HoverCard` 共用同一份结构。
 struct TooltipSpec {
@@ -240,11 +235,11 @@ fn build_trigger(
             move |_event: &mut WindowClosedEvent| controller.window_closed()
         }),
     ];
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "button",
         trigger_ref,
         attrs,
-        TRIGGER_STYLES.as_slice(),
+        *TRIGGER_STYLES,
         Vec::new(),
         vec![PlanNode::Factory(trigger)],
     )
@@ -258,9 +253,9 @@ fn build_panel(
     children: Children,
 ) -> SurfacePanel {
     let panel_styles = if options.has_arrow() && uses_absolute_placement(options.side_value()) {
-        PANEL_ARROW_STYLES.as_slice()
+        *PANEL_ARROW_STYLES
     } else {
-        PANEL_STYLES.as_slice()
+        *PANEL_STYLES
     };
     let panel = SurfacePanel::new(panel_styles)
         .with_ref(content_ref)
@@ -320,18 +315,13 @@ fn build_overlay(
     open: Read<bool>,
     panel: SurfacePanel,
 ) -> PlanNode {
-    // 箭头不读取已解析的翻转结果；声明箭头时固定 clamp，让请求边保持稳定，
-    // 箭头因此总贴解析后的锚点侧。关闭箭头才使用配置的碰撞策略。
-    let collision = if options.has_arrow() {
-        CollisionPolicy::Clamp
-    } else {
-        options.collision_value()
-    };
+    // 场景放置后将最终边回填为 `data-side`，箭头自动随 `Flip` 翻转，保留配置的碰撞策略。
+    let collision = options.collision_value();
     // 进入与退出共用一个根过渡；两个方向都关闭时根不声明过渡。
     let overlay_styles = if options.has_enter_motion() || options.has_exit_motion() {
-        OVERLAY_STYLES.as_slice()
+        *OVERLAY_STYLES
     } else {
-        OVERLAY_STILL_STYLES.as_slice()
+        *OVERLAY_STILL_STYLES
     };
     // 锚点事实槽挂在始终挂载的轻量 overlay 根上；关闭与等待打开时都要
     // 能收到几何事实并取消延迟。

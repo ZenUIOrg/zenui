@@ -957,10 +957,10 @@ fn current_blocks_full_cascade_length_units_in_runtime_property_and_attr_syntax(
         @property --ok { syntax: "<length>"; inherits: false; initial-value: 1px; }
         @property --list { syntax: "<length>+"; inherits: false; initial-value: 4px; }
         view {
-            --l: 10ch;
+            --l: 10ex;
             --lp: 5cqw;
             --ok: 2rem;
-            --list: 10px 2ch;
+            --list: 10px 2ex;
             --a: attr(data-w type(<length>), 7px);
             width: var(--l);
             height: var(--lp);
@@ -975,7 +975,7 @@ fn current_blocks_full_cascade_length_units_in_runtime_property_and_attr_syntax(
         utilities: &[&sheet],
         ..StyleLayers::EMPTY
     };
-    let facts = Facts::standalone(NodeFacts::new("view").with_attr("data-w", "10lh"));
+    let facts = Facts::standalone(NodeFacts::new("view").with_attr("data-w", "10cap"));
 
     let cur_env = Environment::new();
     let cur_trace = Resolve::resolve_layers_with_trace(
@@ -992,7 +992,7 @@ fn current_blocks_full_cascade_length_units_in_runtime_property_and_attr_syntax(
     assert_eq!(cur_trace.computed_value("max-width"), "7px");
     assert_eq!(cur_trace.computed_value("padding-left"), "4px");
 
-    // Same sheet under FULL_CASCADE accepts `ch`, `cqw`, `lh`, and `<length>+`.
+    // Same sheet under FULL_CASCADE accepts `ex`, `cqw`, `cap`, and `<length>+`.
     let full_env = Environment::full_cascade();
     let full_trace = Resolve::resolve_layers_with_trace(
         &layers,
@@ -1005,7 +1005,7 @@ fn current_blocks_full_cascade_length_units_in_runtime_property_and_attr_syntax(
     assert_eq!(full_trace.computed_value("width"), "80px");
     assert_eq!(full_trace.computed_value("height"), "51.2px");
     assert_eq!(full_trace.computed_value("min-width"), "32px");
-    assert_eq!(full_trace.computed_value("max-width"), "192px");
+    assert_eq!(full_trace.computed_value("max-width"), "112px");
 }
 
 #[test]
@@ -1074,19 +1074,12 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
             );
         }
     }
-    assert!(matches!(
-        CapabilityMatrix::CURRENT
-            .check_declaration_css("cursor", "initial")
-            .unwrap_err()
-            .status,
-        CapabilityStatus::Unsupported { .. }
-    ));
-    for ok_cursor in ["unset", "revert", "revert-layer"] {
+    for ok_cursor in ["initial", "unset", "revert", "revert-layer"] {
         assert!(
             CapabilityMatrix::CURRENT
                 .check_declaration_css("cursor", ok_cursor)
                 .is_ok(),
-            "inherited `cursor: {ok_cursor}` must pass parse-time CURRENT"
+            "supported `cursor: {ok_cursor}` must pass parse-time CURRENT"
         );
     }
 
@@ -1122,15 +1115,14 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
         &env,
     )
     .expect("resolve var() under CURRENT");
-    for prop in ["display", "cursor"] {
-        assert!(
-            trace
-                .properties
-                .get(prop)
-                .is_some_and(|t| t.invalid_at_computed_value_time),
-            "`{prop}` should be marked IACVT when substituted with blocked CSS-wide keyword"
-        );
-    }
+    assert!(
+        trace
+            .properties
+            .get("display")
+            .is_some_and(|t| t.invalid_at_computed_value_time),
+        "`display` should be marked IACVT when substituted with blocked CSS-wide keyword"
+    );
+    assert_eq!(trace.computed_value("cursor"), "auto");
     assert_eq!(trace.computed_value("container-type"), "normal");
     assert_eq!(trace.computed_value("flex-basis"), "auto");
     assert_eq!(trace.computed_value("transition-property"), "all");
@@ -1245,22 +1237,6 @@ fn current_blocks_css_wide_keywords_resetting_to_unsupported_or_deferred_initial
         ("view { display: inherit; }", None),
         (
             "view { display: flex; display: var(--missing, revert-layer); }",
-            None,
-        ),
-        ("view { cursor: pointer; cursor: unset; }", None),
-        ("view { cursor: pointer; cursor: revert; }", None),
-        ("view { cursor: pointer; cursor: revert-layer; }", None),
-        ("view { cursor: inherit; }", None),
-        (
-            "view { cursor: pointer; cursor: var(--missing, unset); }",
-            None,
-        ),
-        (
-            "view { cursor: pointer; cursor: var(--missing, revert); }",
-            None,
-        ),
-        (
-            "view { cursor: pointer; cursor: var(--missing, revert-layer); }",
             None,
         ),
     ] {

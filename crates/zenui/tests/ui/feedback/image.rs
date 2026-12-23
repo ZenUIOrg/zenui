@@ -1,11 +1,11 @@
 //! `Image` 的内容来源、fit/对齐/圆角、尺寸、占位/失败与替代文本。
 
 use zenui::prelude::*;
-use zenui::style::token::{RadiusToken, TokenId};
-use zenui::style::{ImageAlignX, ImageAlignY, ObjectFit, Property, StyleValue};
+use zenui::style::cascade::{CascadeDirection, LengthPercentage, ObjectFitVal};
+use zenui::style::{ImageAlignX, ImageAlignY, ObjectFit};
 use zenui::ui::{Image, ImageOptions, ImageRadius, ImageSource};
 
-use super::support::{snapshot, style, width};
+use super::support::{height, radius_px, resolved, snapshot, width};
 
 fn image_element(presenting: &PresentationSnapshot) -> &SnapshotElement {
     presenting
@@ -44,17 +44,15 @@ fn a_named_image_publishes_one_leaf_with_alt_and_intrinsic_size() {
         image.children().count() == 0,
         "image is a leaf with no children"
     );
+    let r = resolved(image);
+    assert_eq!(r.paint.object_fit, ObjectFitVal::Contain);
     assert_eq!(
-        style(image, Property::ObjectFit),
-        Some(StyleValue::ObjectFit(ObjectFit::Contain))
+        r.paint.object_position_val.x,
+        LengthPercentage::Percent(zenui::style::cascade::FixedPercent::from_raw(500_000))
     );
     assert_eq!(
-        style(image, Property::ObjectPositionX),
-        Some(StyleValue::ImageAlignX(ImageAlignX::Center))
-    );
-    assert_eq!(
-        style(image, Property::ObjectPositionY),
-        Some(StyleValue::ImageAlignY(ImageAlignY::Center))
+        r.paint.object_position_val.y,
+        LengthPercentage::Percent(zenui::style::cascade::FixedPercent::from_raw(500_000))
     );
     assert_eq!(
         width(image),
@@ -67,31 +65,38 @@ fn a_named_image_publishes_one_leaf_with_alt_and_intrinsic_size() {
 #[test]
 fn fit_alignment_and_radius_map_to_the_typed_style_vocabulary() {
     let fits = [
-        ObjectFit::Contain,
-        ObjectFit::Cover,
-        ObjectFit::Fill,
-        ObjectFit::None,
-        ObjectFit::ScaleDown,
+        (ObjectFit::Contain, ObjectFitVal::Contain),
+        (ObjectFit::Cover, ObjectFitVal::Cover),
+        (ObjectFit::Fill, ObjectFitVal::Fill),
+        (ObjectFit::None, ObjectFitVal::None),
+        (ObjectFit::ScaleDown, ObjectFitVal::ScaleDown),
     ];
+    let pct = |p: i32| {
+        LengthPercentage::Percent(zenui::style::cascade::FixedPercent::from_raw(p * 10_000))
+    };
     let aligns_x = [
-        ImageAlignX::Start,
-        ImageAlignX::Center,
-        ImageAlignX::End,
-        ImageAlignX::Left,
-        ImageAlignX::Right,
+        (ImageAlignX::Start, pct(0), pct(100)),
+        (ImageAlignX::Center, pct(50), pct(50)),
+        (ImageAlignX::End, pct(100), pct(0)),
+        (ImageAlignX::Left, pct(0), pct(0)),
+        (ImageAlignX::Right, pct(100), pct(100)),
     ];
-    let aligns_y = [ImageAlignY::Start, ImageAlignY::Center, ImageAlignY::End];
+    let aligns_y = [
+        (ImageAlignY::Start, pct(0)),
+        (ImageAlignY::Center, pct(50)),
+        (ImageAlignY::End, pct(100)),
+    ];
     let radii = [
-        (ImageRadius::None, RadiusToken::None),
-        (ImageRadius::Small, RadiusToken::Small),
-        (ImageRadius::Medium, RadiusToken::Medium),
-        (ImageRadius::Large, RadiusToken::Large),
-        (ImageRadius::Full, RadiusToken::Full),
+        (ImageRadius::None, 0.0_f32),
+        (ImageRadius::Small, 6.0),
+        (ImageRadius::Medium, 8.0),
+        (ImageRadius::Large, 10.0),
+        (ImageRadius::Full, 9999.0),
     ];
-    for fit in fits {
-        for align_x in aligns_x {
-            for align_y in aligns_y {
-                for (radius, token) in radii {
+    for (fit, expected_fit) in fits {
+        for (align_x, expected_ltr_x, expected_rtl_x) in aligns_x {
+            for (align_y, expected_y) in aligns_y {
+                for (radius, expected_radius) in radii {
                     let mut runtime = Runtime::with_clock(FakeClock::new());
                     runtime
                         .mount(move || {
@@ -110,24 +115,26 @@ fn fit_alignment_and_radius_map_to_the_typed_style_vocabulary() {
                         .expect("mount");
                     let presenting = snapshot(&runtime);
                     let image = image_element(&presenting);
+                    let ltr = resolved(image);
+                    let rtl = crate::cascade_probe::resolve_in_dir(image, CascadeDirection::Rtl);
+                    assert_eq!(ltr.paint.object_fit, expected_fit);
                     assert_eq!(
-                        style(image, Property::ObjectFit),
-                        Some(StyleValue::ObjectFit(fit))
+                        ltr.paint.object_position_val.x, expected_ltr_x,
+                        "LTR {fit:?}/{align_x:?}/{align_y:?}"
                     );
                     assert_eq!(
-                        style(image, Property::ObjectPositionX),
-                        Some(StyleValue::ImageAlignX(align_x)),
+                        rtl.paint.object_position_val.x, expected_rtl_x,
+                        "RTL {fit:?}/{align_x:?}/{align_y:?}"
+                    );
+                    assert_eq!(
+                        ltr.paint.object_position_val.y, expected_y,
                         "{fit:?}/{align_x:?}/{align_y:?}"
                     );
-                    assert_eq!(
-                        style(image, Property::ObjectPositionY),
-                        Some(StyleValue::ImageAlignY(align_y)),
-                        "{fit:?}/{align_x:?}/{align_y:?}"
-                    );
-                    assert_eq!(
-                        style(image, Property::Radius),
-                        Some(StyleValue::Token(TokenId::Radius(token)))
-                    );
+                    if radius == ImageRadius::Full {
+                        assert!(radius_px(image) >= 9999.0, "rounded-full is pill radius");
+                    } else {
+                        assert_eq!(radius_px(image), expected_radius, "{radius:?}");
+                    }
                 }
             }
         }
@@ -153,10 +160,7 @@ fn declared_width_and_height_override_the_intrinsic_size() {
     let presenting = snapshot(&runtime);
     let image = image_element(&presenting);
     assert_eq!(width(image), Some(px(96.0)));
-    assert_eq!(
-        style(image, Property::Height),
-        Some(StyleValue::Length(px(64.0)))
-    );
+    assert_eq!(height(image), Some(px(64.0)));
 }
 
 #[test]

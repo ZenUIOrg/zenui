@@ -14,13 +14,14 @@ pub(crate) fn rows_height(row_height: Length, rows: usize) -> Length {
 /// 为窗口化 For 创建上下两个零高 spacer；高度由每次刷新按窗口更新。
 ///
 /// spacer 是运行时自有的合成绑定：挂载时写入静态类型化角色 [`Role::Spacer`]
-/// 与高度，之后高度由 [`set_spacer_height`] 作为结构几何更新直接写回槽位。
+/// 与 CSS `height: 0px` 内联声明，之后高度由 [`set_spacer_height`] 直接写回级联通道。
 pub(crate) fn ensure_spacers(
     state: &mut State,
     owner: u32,
     parent: Option<NodeRef>,
 ) -> (usize, usize) {
     let tree = state.building_tree_key();
+    let initial_decls = style_mount::parse_css_inline_value("height", "0px").unwrap_or_default();
     let mut make = || {
         let slot = state.reserve_element(owner);
         let id = state.mint_element_node(slot, owner, parent);
@@ -29,7 +30,7 @@ pub(crate) fn ensure_spacers(
             (
                 table.part_id(BindingPart::Attr("role")),
                 table.insert::<Role>(ReadSlot::Static, Some(Role::Spacer), None),
-                table.part_id(BindingPart::Style(Property::Height)),
+                table.part_id(BindingPart::CssStyle("height", 0)),
                 table.insert::<Length>(ReadSlot::Static, Some(Length::px(0.0)), None),
             )
         };
@@ -38,12 +39,7 @@ pub(crate) fn ensure_spacers(
                 name: "role",
                 key: Some(AttrKey::Role),
                 binding: Some(role),
-                relation_ref: None,
-            }],
-            class_styles: zenui_view::ClassList::empty(),
-            inline_styles: vec![MountedInlineStyle {
-                property: Property::Height,
-                binding: height,
+                relation_refs: Vec::new(),
             }],
             style_set: zenui_style::cascade::StyleSet::EMPTY,
             events: Vec::new(),
@@ -76,6 +72,15 @@ pub(crate) fn ensure_spacers(
                 active_descendant_dynamic: false,
             },
         );
+        state.set_element_dynamic_css_styles(
+            slot,
+            vec![style_mount::MountedCssStyle {
+                property: "height",
+                binding: Some(height),
+                kind: style_mount::CssStyleKind::Length,
+                decls: initial_decls.clone(),
+            }],
+        );
         slot
     };
     (make(), make())
@@ -85,10 +90,10 @@ pub(crate) fn ensure_spacers(
 pub(crate) fn set_spacer_height(state: &mut State, spacer: usize, rows: usize, row_height: Length) {
     let height = rows_height(row_height, rows);
     let Some(binding) = state
-        .element_inline_styles(spacer)
+        .element_dynamic_css_styles(spacer)
         .iter()
-        .find(|style| style.property == Property::Height)
-        .map(|style| style.binding)
+        .find(|style| style.property == "height")
+        .and_then(|style| style.binding)
     else {
         return;
     };
@@ -110,11 +115,17 @@ pub(crate) fn set_spacer_height(state: &mut State, spacer: usize, rows: usize, r
         (changed, old)
     };
     if changed {
+        if let Ok(decls) = style_mount::parse_css_inline_value("height", &height.to_css_value())
+            && let Some(list) = state.dynamic_css_styles.get_mut(&spacer)
+            && let Some(entry) = list.iter_mut().find(|s| s.property == "height")
+        {
+            entry.decls = decls;
+        }
         let node = state.elements[spacer].id.node();
         state.record_binding_patch(
             tree,
             node,
-            BindingPart::Style(Property::Height),
+            BindingPart::CssStyle("height", 0),
             old,
             Some(height),
             None,

@@ -70,6 +70,7 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) parent_style: Option<&'a ComputedStyle>,
     pub(super) env: &'a Environment,
     pub(super) sheet_theme_defaults: &'a BTreeMap<CustomPropId, &'a str>,
+    pub(super) ephemeral_custom_props: &'a BTreeMap<CustomPropId, &'a str>,
     pub(super) sheet_default_only: BTreeSet<CustomPropId>,
     pub(super) states: BTreeMap<CustomPropId, SlotState>,
     total_state_bytes: usize,
@@ -103,10 +104,12 @@ pub(crate) struct CustomResolver<'a> {
 }
 
 impl<'a> CustomResolver<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         prop_defs: &'a BTreeMap<CustomPropId, RegisteredProperty>,
         raw_custom: &'a BTreeMap<CustomPropId, Vec<RawCandidate>>,
         sheet_theme_defaults: &'a BTreeMap<CustomPropId, &'a str>,
+        ephemeral_custom_props: &'a BTreeMap<CustomPropId, &'a str>,
         facts: &'a Facts,
         inherited: &'a Inherited,
         parent_style: Option<&'a ComputedStyle>,
@@ -116,6 +119,7 @@ impl<'a> CustomResolver<'a> {
             && inherited.from_parent
             && raw_custom.is_empty()
             && prop_defs.is_empty()
+            && ephemeral_custom_props.is_empty()
             && sheet_theme_defaults.keys().all(|id| {
                 inherited
                     .custom_props
@@ -135,6 +139,7 @@ impl<'a> CustomResolver<'a> {
             prop_defs,
             raw_custom,
             sheet_theme_defaults,
+            ephemeral_custom_props,
             sheet_default_only: BTreeSet::new(),
             facts,
             inherited,
@@ -222,6 +227,7 @@ impl<'a> CustomResolver<'a> {
             }
         }
         all_ids.extend(self.sheet_theme_defaults.keys().copied());
+        all_ids.extend(self.ephemeral_custom_props.keys().copied());
 
         // 1. 种子初始化：完成各自定义属性级联胜出选择、CSS-wide 关键字及不含 `var()` 的直接值。
         for id in all_ids {
@@ -695,6 +701,52 @@ impl<'a> CustomResolver<'a> {
                             return Ok(());
                         }
                     }
+                }
+            }
+        } else if !reverted_past_author
+            && let Some(&ephemeral_raw) = self.ephemeral_custom_props.get(&id)
+        {
+            self.winner_layers.remove(&id);
+            self.set_winner_trace(id, None, false);
+            if validate_declaration_value_str(ephemeral_raw, false, true).is_err() {
+                self.winning_source_raw.remove(&id);
+                iacvt = true;
+                let val = if !is_typed_registration(def.as_ref()) {
+                    self.font_size_custom_unscaled.remove(&id);
+                    self.attr_tainted.remove(&id);
+                    CustomPropValue::GuaranteedInvalid
+                } else {
+                    self.resolve_unset_value(id, def.as_ref(), override_calc, override_color)?
+                };
+                SlotState::Done(val)
+            } else {
+                self.winning_source_raw.insert(
+                    id,
+                    WinningSource {
+                        raw: ephemeral_raw.to_owned(),
+                        from_theme: false,
+                        base_attr_tainted: false,
+                    },
+                );
+                if has_real_var_or_attr_token(ephemeral_raw) {
+                    SlotState::Pending {
+                        raw: ephemeral_raw.to_owned(),
+                        def: def.clone(),
+                        steps: 0,
+                        from_theme: false,
+                        attr_tainted: false,
+                    }
+                } else {
+                    let _ = self.finish_substituted_custom(
+                        id,
+                        ephemeral_raw,
+                        def.as_ref(),
+                        override_calc,
+                        override_color,
+                        false,
+                        false,
+                    )?;
+                    return Ok(());
                 }
             }
         } else if self.facts.is_root() {

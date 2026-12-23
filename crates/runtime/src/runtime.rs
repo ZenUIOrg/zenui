@@ -20,8 +20,8 @@ use std::sync::{Arc, RwLock};
 use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreError, StoreId};
 use zenui_core::{Counters, PanicInfo, RowSet, catch_panic};
 use zenui_presentation::{NodeRef, PresentationKey};
+use zenui_style::Length;
 use zenui_style::vocabulary::{AttrKey, Role, access_key_character, access_key_matches};
-use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::context::{self, ContextFault, DepKey, Phase, with_state};
 use crate::dispatch::{DispatchError, NodeOperation};
@@ -33,7 +33,7 @@ use crate::node::{
     AttrListId, AuxHandles, BindingList, BindingListId, BindingPart, BindingPatchLog,
     BindingPatchMark, BindingRef, BindingTable, BindingType, BindingValue, EditStateId,
     ElementData, ElementFlags, EventListId, NO_PAYLOAD, NodeKindTag, PartId, Pool, ReadSlot,
-    SemanticsId, SlotArena, StyleListId, TagId, TreeKey,
+    SemanticsId, SlotArena, TagId, TreeKey,
 };
 use crate::owner::{CreationError, MountCx, Owner};
 use crate::session::{SessionAction, SessionCtx, SessionError, SessionPolicy};
@@ -54,12 +54,13 @@ use zenui_presentation::{
     SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
 };
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BlurEvent, ChangeEvent,
-    ChildrenFactory, ClickEvent, Code, CompositionEvent, CompositionPhase, ElementRefId,
-    EnterFinishedEvent, ErasedRowView, ErasedStore, Event, ExitFinishedEvent, FactTree, FocusCause,
-    FocusEvent, FocusOrigin, ForDriver, ForRows, HandlerError, HandlerOutcome, InlineStyle,
-    InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, PlanNode, Read, ReadFault,
-    ReadValue, SemanticsValue, StyleSlot, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
+    AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BeforeInputEvent, BlurEvent,
+    ChangeEvent, ChildrenFactory, ClickEvent, ClipboardEvent, Code, CompositionEvent,
+    CompositionPhase, ElementRefId, EnterFinishedEvent, ErasedRowView, ErasedStore, Event,
+    ExitFinishedEvent, FactTree, FocusCause, FocusEvent, FocusOrigin, ForDriver, ForRows,
+    HandlerError, HandlerOutcome, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult,
+    PlanNode, Read, ReadFault, ReadValue, ResetEvent, ResizeEvent, ScrollEvent,
+    SelectionChangeEvent, SemanticsValue, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
@@ -82,6 +83,7 @@ mod focus;
 mod focus_scope;
 mod gesture;
 mod input;
+mod input_events;
 mod intent;
 mod mount_attr;
 mod spacers;
@@ -165,11 +167,31 @@ pub enum IntentPayload {
         /// 几何的调用保持空提示，词级操作退回字素边界。
         hint: TextKeyHint,
     },
+    /// 一次键盘抬起；目标可以是节点或窗口根。
+    KeyUp {
+        /// 逻辑键。
+        key: Key,
+        /// 物理键码。
+        code: Code,
+        /// 本次抬起时的修饰键状态。
+        modifiers: Modifiers,
+    },
     /// 一次节点上下文菜单请求；位置缺失表示键盘调用。
     ContextMenu {
         /// 场景中的逻辑指针位置；键盘调用（Apps/Shift+F10）为 `None`。
         position: Option<zenui_view::Point>,
     },
+}
+
+/// 剪贴板动作类型，用于 [`Runtime::dispatch_clipboard_node`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClipboardAction {
+    /// 复制到剪贴板（`on:copy`）。
+    Copy,
+    /// 剪切到剪贴板（`on:cut`）。
+    Cut,
+    /// 从剪贴板粘贴（`on:paste`）。
+    Paste,
 }
 
 /// 一个路由型用户意图。
@@ -583,8 +605,6 @@ struct TextData {
 /// 元素挂载时一次性写入辅助 arena 的初始列表。
 struct AuxSeed {
     attrs: Vec<MountedAttr>,
-    class_styles: zenui_view::ClassList,
-    inline_styles: Vec<MountedInlineStyle>,
     style_set: zenui_style::cascade::StyleSet,
     events: Vec<usize>,
     edit: LocalState,
@@ -593,8 +613,6 @@ struct AuxSeed {
 
 struct AuxArenas {
     attrs: Pool<Vec<MountedAttr>>,
-    class_styles: Pool<zenui_style::StyleList>,
-    inline_styles: Pool<Vec<MountedInlineStyle>>,
     events: Pool<Vec<usize>>,
     edits: Pool<LocalState>,
     binding_lists: Pool<BindingList>,
@@ -657,6 +675,8 @@ struct MountedTree {
     focused_id: Option<NodeId>,
     /// 焦点元素的 tag；元素卸载后仍用于同 tag 焦点接任。
     focused_tag: Option<&'static str>,
+    /// 当前树的 `:focus-visible` 模态标志（键盘/无障碍获焦为真，指针按压为假）。
+    focus_visible: bool,
     /// 活动焦点作用域栈，外层在前；最后一个是 topmost 模态 scope。
     ///
     /// 条目按已提交树的模态根身份同步；根消失时按保存的焦点恢复，
@@ -793,6 +813,7 @@ pub(crate) struct State {
     nodes: NodeArena,
     /// 带动态 `class={expr}` 绑定的稀疏元素状态表（随元素卸载清理）。
     pub(super) dynamic_classes: BTreeMap<usize, style_mount::DynamicClassState>,
+    pub(super) dynamic_css_styles: BTreeMap<usize, Vec<style_mount::MountedCssStyle>>,
     /// runtime 树槽位到 arena 树键的映射。
     arena_trees: BTreeMap<TreeSlot, TreeKey>,
     /// 反向映射：从节点槽位的 TreeKey 解析回 runtime 树槽位。
@@ -906,6 +927,11 @@ pub(crate) struct State {
     /// 宿主尚未取走的滚动请求，按树保存；同一目标只保留一次。
     pub(crate) pending_scroll_requests:
         BTreeMap<TreeSlot, Vec<(NodeId, crate::element_ref::ScrollRequestKind)>>,
+    /// 宿主/场景同步回运行时的最新元素布局与滚动几何；元素卸载时清理。
+    pub(crate) element_geometries: BTreeMap<NodeId, crate::element_ref::ElementGeometry>,
+    /// `<Show>` / `<For>` 卸载节点后暂存的 `on:exitfinished` 处理器；等待渲染器退场幽灵
+    /// 动画完成时经 `dispatch_overlay_motion` 交付（有界 FIFO，防止无动画卸载泄漏）。
+    pub(crate) pending_exit_finished: VecDeque<(NodeId, PendingExitFinished)>,
     /// 每棵树按已提交 revision 缓存的模态作用域根；焦点遍历、inert 与
     /// 作用域同步读同一份结果。
     modal_cache: RefCell<BTreeMap<TreeSlot, ModalRootCache>>,
@@ -1073,11 +1099,19 @@ struct FocusScopeEntry {
     saved_focus: Option<NodeId>,
 }
 
+/// 模态作用域模式：`Full` 同时锁焦点与指针，`TrapFocus` 只锁焦点，`Pointer` 只锁指针。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModalMode {
+    Full,
+    TrapFocus,
+    Pointer,
+}
+
 /// 一棵树按 revision 缓存的模态作用域根；`roots` 按前序排列，最后一个是
 /// topmost。缓存同时供焦点遍历与 inert 判定使用。
 struct ModalRootCache {
     revision: u64,
-    roots: Vec<(usize, NodeId)>,
+    roots: Vec<(usize, NodeId, ModalMode)>,
 }
 
 /// 旧焦点离开可见集合后的一次结算：旧目标（可选 blur）与接任目标。
@@ -1203,11 +1237,6 @@ pub struct MountedElement {
     active_descendant_dynamic: bool,
 }
 
-pub(crate) struct MountedInlineStyle {
-    property: zenui_style::Property,
-    binding: BindingRef,
-}
-
 /// 一个已挂载属性：属性名、词汇登记键与其绑定槽。
 ///
 /// 已提交值只保存在绑定槽里；这里保存来源引用，值阶段按槽位求值。
@@ -1219,14 +1248,15 @@ pub struct MountedAttr {
     key: Option<AttrKey>,
     /// 属性值的绑定槽；引用关系目标没有绑定槽。
     binding: Option<BindingRef>,
-    /// 关系属性引用的元素；快照构建时解析为已提交节点身份。
-    relation_ref: Option<zenui_view::ElementRefId>,
+    /// 关系属性引用的一个或多个元素；快照构建时按顺序解析为已提交节点身份。
+    relation_refs: Vec<zenui_view::ElementRefId>,
 }
 
 /// 已提交属性值的比较用投影；值本身只在 `BindingSlot.current`。
 #[derive(Clone, PartialEq, Eq)]
 enum AttrCurrent {
     Text(String),
+    OptText(Option<String>),
     Bool(bool),
     Role(Role),
 }
@@ -1238,15 +1268,6 @@ struct AttrPlan {
     source: ReadSlot,
     value_type: BindingType,
     committed: Option<AttrCurrent>,
-}
-
-/// 一条 inline style 绑定的求值计划。
-struct StylePlan {
-    property: Property,
-    binding: BindingRef,
-    source: ReadSlot,
-    value_type: BindingType,
-    committed: Option<StyleValue>,
 }
 
 pub(crate) enum LocalState {
@@ -1472,6 +1493,12 @@ enum LocalUpdate {
     Change(bool),
 }
 
+/// 已卸载元素暂存的 `on:exitfinished` 回调载荷。
+pub(crate) struct PendingExitFinished {
+    pub(crate) tree: TreeSlot,
+    pub(crate) event: Event,
+}
+
 /// 一个已挂载组件：拥有其资源的 owner 与已提交子节点。
 ///
 /// 组件自己的 owner 随组件卸载释放；子树中的 `Show`/`For` 各有独立 owner。
@@ -1564,15 +1591,29 @@ enum EventKind {
     Input,
     Change,
     Submit,
+    Reset,
     KeyDown,
     KeyDownCapture,
     KeyDownBubble,
+    KeyUp,
+    KeyUpCapture,
+    KeyUpBubble,
     Focus,
     Blur,
+    FocusIn,
+    FocusOut,
     CompositionStart,
     CompositionUpdate,
     CompositionEnd,
     CompositionCancel,
+    BeforeInput,
+    Copy,
+    Paste,
+    Cut,
+    SelectionChange,
+    Scroll,
+    ScrollEnd,
+    Resize,
     PointerDown,
     PointerDownCapture,
     PointerDownBubble,
@@ -1587,6 +1628,7 @@ enum EventKind {
     PointerCancelBubble,
     PointerEnter,
     PointerLeave,
+    LostPointerCapture,
     GestureTap,
     GestureLongPress,
     GesturePanStart,
@@ -1754,12 +1796,11 @@ struct TreeRefreshGuard {
     previous_tree: Option<TreeSlot>,
 }
 
-/// 求值元素属性期间临时借出 attrs 与 inline styles；unwind 时原样放回。
+/// 求值元素属性期间临时借出 attrs；unwind 时原样放回。
 struct ElementScratchGuard {
     id: usize,
     aux: AuxHandles,
     attrs: Option<Vec<MountedAttr>>,
-    styles: Option<Vec<MountedInlineStyle>>,
 }
 
 /// 刷新期间临时借出 Show payload；返回或 unwind 时放回同一个槽位。

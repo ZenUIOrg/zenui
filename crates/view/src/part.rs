@@ -1,31 +1,40 @@
-//! 部件上下文：部件把属性、class 与引用交给调用方渲染的元素。
+//! 部件上下文：部件把属性、样式表、内联样式与引用交给调用方渲染的元素。
 //!
 //! 部件不拥有元素。root 部件创建显式的类型化上下文，部件组件把它作为参数
-//! 接收，再把算好的属性、class、引用与处理函数交给调用方；调用方渲染自己的
-//! 元素，用 [`PartContext::apply_to`] 合并。存在性仍由 root 用 children 或
-//! `Show` 表达，退出动画属于 renderer 的 presence，不在这里。
+//! 接收，再把算好的属性、配方表、动态 class、CSS 自定义属性、引用与处理函数
+//! 交给调用方；调用方渲染自己的元素或子组件，用 [`PartContext::apply_to`]、
+//! [`PartContext::apply_to_plan`] 或 `view!` 中的 `part={part}` 合并。
+//! 多个部件上下文可通过 [`PartContext::merge`] 叠加组合（例如
+//! `DialogTrigger` + `TooltipTrigger` + `Button`）。
 
-use zenui_style::cascade::{Sheet, SheetRef};
+use zenui_style::cascade::{InlineDecl, Sheet, SheetRef};
 use zenui_style::vocabulary::AttrKey;
 
 use crate::event::chain_events;
 use crate::{
-    Attr, ClassList, ElementRefId, IntoElementRef, MountError, MountPlan, MountResult, PlanNode,
+    Attr, ClassInput, ComponentPlan, CssInlineStyle, ElementRefId, IntoClass, IntoCssValue,
+    IntoElementRef, MountError, MountPlan, MountResult, PartInline, PlanNode,
 };
 
 /// 一个部件交给调用方的渲染上下文。
 ///
-/// 合并规则：
+/// 合并规则（全通道保持一致的「部件默认、调用方优先」）：
 ///
-/// - **属性**：部件属性是默认值；元素已经声明同名数据属性或同键语义时保留调用方的。
-/// - **事件**：同种事件链式合并，先运行调用方处理器，失败时停止，再运行部件处理器。
-/// - **class / sheet**：部件通过 [`PartContext::sheet`] 注入的样式表进入 `StyleSet` 的 `components` 原点，由调用方 `utilities` 与 `inline` 按 CSS 级联原点优先序覆盖；并存期的旧 `ClassList` 仍按部件在前、调用方在后合并。
+/// - **非事件属性**：同一 `PartContext` 内或 `merge` 时后写覆盖先写；合并进元素时
+///   部件属性是默认值，元素已经声明同名数据属性或同键语义时保留调用方的。
+/// - **事件**：同种事件链式合并，先运行调用方处理器；若调用方返回错误、或调用了
+///   `prevent_default()` / `consume()`，则跳过部件默认处理器。
+/// - **配方表（`sheet` / `sheets`）**：进入目标元素的 `components` 原点，低于调用方
+///   `utilities` 与 `inline`。
+/// - **class（`class_input` / `class`）**：部件 class 位于调用方 class 之前，调用方后胜。
+/// - **内联声明（`inline_decl` / `css_style`）**：位于调用方内联声明之前，调用方后胜。
 /// - **引用**：部件与调用方的引用全部绑定到同一个元素。
 #[derive(Default)]
 pub struct PartContext {
     attrs: Vec<Attr>,
-    class: ClassList,
     sheets: Vec<SheetRef>,
+    caller_classes: Vec<ClassInput>,
+    inlines: Vec<PartInline>,
     refs: Vec<ElementRefId>,
 }
 
@@ -35,24 +44,58 @@ impl PartContext {
         Self::default()
     }
 
-    /// 追加一条部件属性；它是默认值，调用方同名属性优先。
+    /// 追加一条部件属性。
+    ///
+    /// - 同名非事件属性采用后写覆盖（last-write-wins），使上层部件或后续配置可以
+    ///   替换下层默认值；
+    /// - 同种事件处理器链式合并（后追加的作为外层先运行，尊重 `prevent_default()` / `consume()`）。
     #[must_use]
     pub fn attr(mut self, attr: Attr) -> Self {
-        self.attrs.push(attr);
+        push_part_attr(&mut self.attrs, attr);
         self
     }
 
-    /// 追加部件 class；调用方 class 在合并后位于其后。
+    /// 追加统一 [`ClassInput`]（支持 `&'static Sheet`、动态 `Read<String>`、`Signal<String>` 等）；
+    /// 合并后位于目标元素调用方 class 之前。
     #[must_use]
-    pub fn class(mut self, class: impl Into<ClassList>) -> Self {
-        self.class.extend(class.into());
+    pub fn class_input(mut self, class: impl IntoClass) -> Self {
+        let input = class.into_class();
+        if !matches!(input, ClassInput::Empty) {
+            self.caller_classes.push(input);
+        }
         self
     }
 
-    /// 追加部件级联配方表；合并后落入目标元素的 `components` 原点，低于调用方 `utilities`。
+    /// 追加单张部件级联配方表；合并后落入目标元素的 `components` 原点，低于调用方 `utilities`。
     #[must_use]
     pub fn sheet(mut self, sheet: &'static Sheet) -> Self {
         self.sheets.push(SheetRef::new(sheet));
+        self
+    }
+
+    /// 批量追加多张部件级联配方表（按顺序落入 `components` 原点，后表同权重胜出）。
+    #[must_use]
+    pub fn with_sheets(mut self, sheets: impl IntoIterator<Item = &'static Sheet>) -> Self {
+        for sheet in sheets {
+            self.sheets.push(SheetRef::new(sheet));
+        }
+        self
+    }
+
+    /// 追加一条静态 CSS 内联声明（进入 `inline` 原点，位于元素自身内联声明之前）。
+    #[must_use]
+    pub fn inline_decl(mut self, decl: InlineDecl) -> Self {
+        self.inlines.push(PartInline::Decl(decl));
+        self
+    }
+
+    /// 追加一条静态或响应式 CSS 属性 / 自定义属性（如 `--anchor-width`、`width`），位于元素自身内联声明之前。
+    #[must_use]
+    pub fn css_style(mut self, property: &'static str, value: impl IntoCssValue) -> Self {
+        self.inlines.push(PartInline::Css(CssInlineStyle {
+            property,
+            value: value.into_css_value(),
+        }));
         self
     }
 
@@ -63,14 +106,29 @@ impl PartContext {
         self
     }
 
+    /// 把另一个部件上下文叠加到当前上下文之上（用于多层原语组合，如
+    /// `dialog_trigger_part.merge(tooltip_trigger_part)`）。
+    ///
+    /// `other` 处于外层：
+    /// - 同名非事件属性由 `other` 覆盖 `self`；
+    /// - 同种事件由 `other` 先运行，未 `prevent_default()`/`consume()` 时再运行 `self`；
+    /// - `sheets`、`caller_classes`、`inline_decls`、`css_styles` 与 `refs` 按 `self` 在前、
+    ///   `other` 在后拼接（同权重下 `other` 后胜）。
+    #[must_use]
+    pub fn merge(mut self, other: Self) -> Self {
+        for attr in other.attrs {
+            push_part_attr(&mut self.attrs, attr);
+        }
+        self.sheets.extend(other.sheets);
+        self.caller_classes.extend(other.caller_classes);
+        self.inlines.extend(other.inlines);
+        self.refs.extend(other.refs);
+        self
+    }
+
     /// 部件属性，按追加顺序。
     pub fn attrs(&self) -> &[Attr] {
         &self.attrs
-    }
-
-    /// 部件 class。
-    pub fn class_styles(&self) -> &ClassList {
-        &self.class
     }
 
     /// 部件级联配方表，按追加顺序。
@@ -83,79 +141,183 @@ impl PartContext {
         &self.refs
     }
 
-    /// 把部件的属性、class、引用与处理函数合并进调用方构建的元素节点。
+    /// 把部件上下文合并进一个单根 [`MountPlan`] 的根元素或根组件。
     ///
     /// # Errors
     ///
-    /// 节点不是元素时返回 [`MountError::PartApply`]；部件上下文只描述元素，
-    /// 组件与结构槽由调用方自己组合。
-    pub fn apply_to(self, node: PlanNode) -> Result<PlanNode, MountError> {
-        let PlanNode::Element(mut element) = node else {
+    /// 计划不是恰好包含一个根节点，或根节点无法接收部件上下文时返回 [`MountError::PartApply`]。
+    pub fn apply_to_plan(self, plan: MountPlan) -> Result<MountPlan, MountError> {
+        let mut nodes = plan.into_nodes();
+        if nodes.len() != 1 {
             return Err(MountError::PartApply(
-                "apply_to merges into an element node",
+                "apply_to_plan requires a MountPlan with exactly one root node",
             ));
-        };
-
-        let mut class = self.class;
-        class.extend(element.class_styles);
-        element.class_styles = class;
-
-        if !self.sheets.is_empty() {
-            let compose = element.compose_mut();
-            for sheet in self.sheets {
-                compose.push_recipe(sheet);
-            }
         }
+        let root = nodes.pop().expect("checked len == 1");
+        let merged = self.apply_to(root)?;
+        Ok(MountPlan::new(vec![merged]))
+    }
 
-        let mut refs = self.refs;
-        refs.extend(element.element_refs.iter().copied());
-        element.element_refs = refs;
+    /// 把部件的属性、配方表、class、内联样式、引用与事件处理器合并进调用方构建的节点。
+    ///
+    /// 支持 [`PlanNode::Element`] 与 [`PlanNode::Component`]（自动延后合并到组件产出的单根节点）。
+    ///
+    /// # Errors
+    ///
+    /// 节点不是元素或组件时返回 [`MountError::PartApply`]。
+    pub fn apply_to(self, node: PlanNode) -> Result<PlanNode, MountError> {
+        match node {
+            PlanNode::Element(mut element) => {
+                // 前置部件配方表，同时保留元素已有的 `base`、`scope`、`recipe`、`caller` 与 `inline`。
+                if !self.sheets.is_empty() {
+                    element.compose_mut().prepend_recipes(self.sheets);
+                }
 
-        let mut slots: Vec<Option<Attr>> = element.attrs.into_iter().map(Some).collect();
-        for part_attr in self.attrs {
-            match part_attr {
-                Attr::Event(part_event) => {
-                    let mut pending = Some(part_event);
-                    for slot in slots.iter_mut() {
-                        if !matches!(slot, Some(Attr::Event(_))) {
-                            continue;
-                        }
-                        let Some(Attr::Event(existing)) = slot.take() else {
-                            continue;
-                        };
-                        let part = pending
-                            .take()
-                            .expect("pending event is taken once per slot");
-                        match chain_events(existing, part) {
-                            Ok(merged) => {
-                                *slot = Some(Attr::Event(merged));
-                                break;
-                            }
-                            Err((existing, part)) => {
-                                *slot = Some(Attr::Event(existing));
-                                pending = Some(part);
+                // 部件 `caller_classes` 位于元素自身调用方 class 之前（元素调用方后胜），
+                // 完整保留静态与动态 class 交错顺序，不覆盖或丢弃任何动态源。
+                if !self.caller_classes.is_empty() {
+                    let mut pre_sheets = Vec::new();
+                    let mut pre_dynamics = Vec::new();
+                    for ci in self.caller_classes {
+                        match ci {
+                            ClassInput::Empty => {}
+                            ClassInput::Sheet(sheet) => pre_sheets.push(SheetRef::new(sheet)),
+                            ClassInput::Dynamic(read) => {
+                                pre_dynamics.push((read, pre_sheets.len()));
                             }
                         }
                     }
-                    if let Some(event) = pending {
-                        slots.push(Some(Attr::Event(event)));
+                    let shift = pre_sheets.len();
+                    if shift > 0 {
+                        element.compose_mut().prepend_callers(pre_sheets);
+                        if let Some(existing_dyn) = element.dynamic_classes.as_deref_mut() {
+                            for (_, idx) in existing_dyn.iter_mut() {
+                                *idx += shift;
+                            }
+                        }
+                    }
+                    if !pre_dynamics.is_empty() {
+                        let existing = element.take_dynamic_classes();
+                        pre_dynamics.extend(existing);
+                        element.dynamic_classes = Some(Box::new(pre_dynamics));
                     }
                 }
-                other => {
-                    let declared = attr_name(&other).is_some_and(|name| {
-                        slots
-                            .iter()
-                            .flatten()
-                            .any(|attr| attr_name(attr) == Some(name))
-                    });
-                    if !declared {
-                        slots.push(Some(other));
+
+                // 部件内联声明（静态 `InlineDecl` 与静态/响应式 `CssInlineStyle`）按原序前置，
+                // 严格排在元素自身 `style="..."` 与 `style:<prop>` 之前（元素调用方后胜）。
+                if !self.inlines.is_empty() {
+                    let mut merged_inlines = self.inlines;
+                    merged_inlines.extend(element.take_part_inlines());
+                    element.part_inlines = Some(Box::new(merged_inlines));
+                }
+
+                let mut refs = self.refs;
+                refs.extend(element.element_refs.iter().copied());
+                element.element_refs = refs;
+
+                let mut slots: Vec<Option<Attr>> = element.attrs.into_iter().map(Some).collect();
+                for part_attr in self.attrs {
+                    match part_attr {
+                        Attr::Event(part_event) => {
+                            let mut pending = Some(part_event);
+                            for slot in slots.iter_mut() {
+                                if !matches!(slot, Some(Attr::Event(_))) {
+                                    continue;
+                                }
+                                let Some(Attr::Event(existing)) = slot.take() else {
+                                    continue;
+                                };
+                                let part = pending
+                                    .take()
+                                    .expect("pending event is taken once per slot");
+                                match chain_events(existing, part) {
+                                    Ok(merged) => {
+                                        *slot = Some(Attr::Event(merged));
+                                        break;
+                                    }
+                                    Err((existing, part)) => {
+                                        *slot = Some(Attr::Event(existing));
+                                        pending = Some(part);
+                                    }
+                                }
+                            }
+                            if let Some(event) = pending {
+                                slots.push(Some(Attr::Event(event)));
+                            }
+                        }
+                        other => {
+                            let declared = attr_name(&other).is_some_and(|name| {
+                                slots
+                                    .iter()
+                                    .flatten()
+                                    .any(|attr| attr_name(attr) == Some(name))
+                            });
+                            if !declared {
+                                slots.push(Some(other));
+                            }
+                        }
+                    }
+                }
+                element.attrs = slots.into_iter().flatten().collect();
+                Ok(PlanNode::Element(element))
+            }
+            PlanNode::Component(component) => Ok(PlanNode::Component(ComponentPlan {
+                label: component.label,
+                mount: Box::new(move || {
+                    let plan = (component.mount)()?;
+                    self.apply_to_plan(plan)
+                }),
+            })),
+            _ => Err(MountError::PartApply(
+                "apply_to merges into an element or component node",
+            )),
+        }
+    }
+}
+
+/// 向部件属性列表写入属性：非事件同名属性后写覆盖，同种事件链式合并（外层先运行）。
+fn push_part_attr(attrs: &mut Vec<Attr>, incoming: Attr) {
+    match incoming {
+        Attr::Event(incoming_event) => {
+            let mut pending = Some(incoming_event);
+            for slot in attrs.iter_mut() {
+                if !matches!(slot, Attr::Event(_)) {
+                    continue;
+                }
+                let placeholder = Attr::Value {
+                    name: "",
+                    key: None,
+                    value: crate::AttrValue::Text(crate::Read::Static(String::new())),
+                };
+                let Attr::Event(existing) = std::mem::replace(slot, placeholder) else {
+                    unreachable!("checked Attr::Event above");
+                };
+                let incoming_ev = pending.take().expect("pending event present");
+                // 后追加（外层）先运行，若未 prevent_default/consume 再运行先追加（内层）。
+                match chain_events(incoming_ev, existing) {
+                    Ok(merged) => {
+                        *slot = Attr::Event(merged);
+                        return;
+                    }
+                    Err((incoming_ev, existing)) => {
+                        *slot = Attr::Event(existing);
+                        pending = Some(incoming_ev);
                     }
                 }
             }
+            if let Some(ev) = pending {
+                attrs.push(Attr::Event(ev));
+            }
         }
-        element.attrs = slots.into_iter().flatten().collect();
-        Ok(PlanNode::Element(element))
+        other => {
+            if let Some(name) = attr_name(&other)
+                && let Some(pos) = attrs.iter().position(|a| attr_name(a) == Some(name))
+            {
+                attrs[pos] = other;
+                return;
+            }
+            attrs.push(other);
+        }
     }
 }
 
@@ -171,7 +333,7 @@ fn attr_name(attr: &Attr) -> Option<&'static str> {
 /// 部件的渲染入口：调用方用部件上下文构建自己的元素。
 ///
 /// 部件组件把它作为参数接收，算好上下文后调用 [`PartRenderer::render`]；
-/// 调用方渲染元素并用 [`PartContext::apply_to`] 合并。
+/// 调用方渲染元素并用 [`PartContext::apply_to`] 或 `view!` 中的 `part={part}` 合并。
 pub struct PartRenderer(Box<dyn FnOnce(PartContext) -> MountResult<MountPlan>>);
 
 impl PartRenderer {
@@ -192,13 +354,18 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{attr, semantic_label, styled_element};
-    use zenui_style::{Condition, Property, StyleValue, parse_class_literal};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    fn styles(text: &'static str) -> ClassList {
-        ClassList::from_vec(parse_class_literal(text).expect("registered class tokens"))
-    }
+    use super::*;
+    use crate::{
+        ClickEvent, EventSource, Modifiers, MouseButton, attr, component, element as raw_element,
+        on_click, semantic_label,
+    };
+    use zenui_presentation::{NodeId, NodeRef};
+
+    static PART_SHEET: Sheet = Sheet::scope(&["part"]);
+    static CALLER_SHEET: Sheet = Sheet::scope(&["caller"]);
 
     fn reference(slot: u32) -> ElementRefId {
         ElementRefId {
@@ -208,8 +375,8 @@ mod tests {
         }
     }
 
-    fn element(attrs: Vec<Attr>, class: ClassList, refs: Vec<ElementRefId>) -> PlanNode {
-        let node = styled_element("button", attrs, class, Vec::new(), Vec::new());
+    fn element(attrs: Vec<Attr>, refs: Vec<ElementRefId>) -> PlanNode {
+        let node = raw_element("button", attrs, Vec::new());
         match node {
             PlanNode::Element(mut element) => {
                 element.element_refs = refs;
@@ -231,11 +398,7 @@ mod tests {
         let part = PartContext::new()
             .attr(attr("data-slot", "trigger"))
             .attr(semantic_label("part label"));
-        let caller = element(
-            vec![semantic_label("caller label")],
-            ClassList::empty(),
-            Vec::new(),
-        );
+        let caller = element(vec![semantic_label("caller label")], Vec::new());
 
         let merged = part.apply_to(caller).expect("element node");
         let attrs = attrs_of(&merged);
@@ -251,29 +414,109 @@ mod tests {
     }
 
     #[test]
-    fn part_class_precedes_the_caller_class() {
-        let part = PartContext::new().class(styles("bg-accent p-2"));
-        let caller = element(Vec::new(), styles("bg-surface"), Vec::new());
+    fn part_internal_attr_and_merge_are_last_write_wins() {
+        let base = PartContext::new()
+            .attr(attr("data-slot", "base"))
+            .bind(reference(1));
+        let top = PartContext::new()
+            .attr(attr("data-slot", "override"))
+            .attr(attr("data-state", "open"))
+            .bind(reference(2));
+        let merged = base.merge(top);
+        assert_eq!(merged.refs(), &[reference(1), reference(2)]);
+        assert_eq!(merged.attrs().len(), 2);
+        let slot_val = merged.attrs().iter().find_map(|a| match a {
+            Attr::Value {
+                name: "data-slot",
+                value: crate::AttrValue::Text(crate::Read::Static(s)),
+                ..
+            } => Some(s.as_str()),
+            _ => None,
+        });
+        assert_eq!(slot_val, Some("override"));
+    }
+
+    #[test]
+    fn chained_events_respect_prevent_default_and_consume() {
+        let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let log_part = Rc::clone(&log);
+        let log_caller = Rc::clone(&log);
+
+        let part = PartContext::new().attr(on_click(move |_e| {
+            log_part.borrow_mut().push("part");
+        }));
+        let caller = element(
+            vec![on_click(move |e| {
+                log_caller.borrow_mut().push("caller");
+                e.prevent_default();
+            })],
+            Vec::new(),
+        );
+
+        let merged = part.apply_to(caller).expect("element");
+        let PlanNode::Element(mut el) = merged else {
+            panic!("expected element");
+        };
+        let Some(Attr::Event(crate::Event::Click(mut handler))) = el.attrs.pop() else {
+            panic!("expected click event");
+        };
+        let mut ev = ClickEvent::new(
+            EventSource::Pointer,
+            NodeId::mint(1, NodeRef::new(1, 1).expect("node ref")),
+            None,
+            Some(MouseButton::Primary),
+            1,
+            None,
+            Modifiers::default(),
+        );
+        let outcome = handler(&mut ev);
+        assert!(!outcome.is_err());
+        assert_eq!(*log.borrow(), vec!["caller"]);
+    }
+
+    #[test]
+    fn part_applies_to_component_root_and_mount_plan() {
+        let comp = component("Inner", || {
+            Ok(MountPlan::new(vec![element(
+                Vec::new(),
+                vec![reference(2)],
+            )]))
+        });
+        let part = PartContext::new()
+            .attr(attr("data-slot", "button"))
+            .bind(reference(1));
+        let wrapped = part.apply_to(comp).expect("component node");
+        let PlanNode::Component(plan) = wrapped else {
+            panic!("expected wrapped component");
+        };
+        let mounted = (plan.mount)().expect("mount");
+        let nodes = mounted.into_nodes();
+        assert_eq!(nodes.len(), 1);
+        let PlanNode::Element(el) = &nodes[0] else {
+            panic!("expected root element");
+        };
+        assert_eq!(el.element_refs, vec![reference(1), reference(2)]);
+        assert!(el.attrs.iter().any(|a| attr_name(a) == Some("data-slot")));
+    }
+
+    #[test]
+    fn part_sheet_and_caller_sheet_keep_origin_separation() {
+        let part = PartContext::new().sheet(&PART_SHEET);
+        let caller = element(Vec::new(), Vec::new()).with_caller_sheet(&CALLER_SHEET);
 
         let merged = part.apply_to(caller).expect("element node");
         let PlanNode::Element(element) = merged else {
             panic!("expected an element");
         };
-        let declarations = element.class_styles.as_slice();
-        assert_eq!(declarations[0].property(), Property::Background);
-        assert_eq!(
-            declarations.last().map(|declaration| declaration.value()),
-            Some(StyleValue::Token(zenui_style::token::TokenId::Color(
-                zenui_style::token::ColorToken::Surface
-            ))),
-            "调用方 class 在后，同属性同条件按后来者胜"
-        );
+        let compose = element.compose.expect("compose present");
+        assert_eq!(compose.recipes(), &[SheetRef::new(&PART_SHEET)]);
+        assert_eq!(compose.callers(), &[SheetRef::new(&CALLER_SHEET)]);
     }
 
     #[test]
     fn part_and_caller_references_all_bind_to_the_element() {
         let part = PartContext::new().bind(reference(1));
-        let caller = element(Vec::new(), ClassList::empty(), vec![reference(2)]);
+        let caller = element(Vec::new(), vec![reference(2)]);
 
         let merged = part.apply_to(caller).expect("element node");
         let PlanNode::Element(element) = merged else {
@@ -294,14 +537,62 @@ mod tests {
     }
 
     #[test]
-    fn conditions_survive_the_class_merge() {
-        let part = PartContext::new().class(styles("hover:bg-accent"));
-        let caller = element(Vec::new(), ClassList::empty(), Vec::new());
+    fn part_apply_preserves_base_sheets_multiple_dynamic_classes_and_inline_order() {
+        use zenui_style::cascade::{CapabilityMatrix, InlineDecl};
 
-        let merged = part.apply_to(caller).expect("element node");
-        let PlanNode::Element(element) = merged else {
-            panic!("expected an element");
+        static BASE_SHEET: Sheet = Sheet::scope(&[]);
+        static S1: Sheet = Sheet::scope(&[]);
+        static S2: Sheet = Sheet::scope(&[]);
+
+        let d1 = crate::Read::Static(String::from("p-1"));
+        let d2 = crate::Read::Static(String::from("p-2"));
+        let d3 = crate::Read::Static(String::from("p-3"));
+
+        let part1 = PartContext::new()
+            .sheet(&PART_SHEET)
+            .class_input(&S1)
+            .class_input(d1)
+            .css_style("color", "red");
+        let part2 = PartContext::new()
+            .class_input(d2)
+            .class_input(&S2)
+            .inline_decl(
+                InlineDecl::parse_css("opacity: 0.5", CapabilityMatrix::CURRENT).expect("decl")[0],
+            );
+
+        let mut caller = element(Vec::new(), Vec::new())
+            .with_caller_sheet(&CALLER_SHEET)
+            .with_dynamic_class(d3)
+            .with_inline_decls(
+                InlineDecl::parse_css("color: blue", CapabilityMatrix::CURRENT).expect("decl"),
+            );
+        if let PlanNode::Element(ref mut el) = caller {
+            el.compose_mut().push_base(SheetRef::new(&BASE_SHEET));
+        }
+
+        let merged = part1.merge(part2).apply_to(caller).expect("merged");
+        let PlanNode::Element(el) = merged else {
+            panic!("expected element");
         };
-        assert_eq!(element.class_styles[0].condition(), Condition::HOVER);
+        let compose = el.compose.as_deref().expect("compose");
+        assert_eq!(compose.bases(), &[SheetRef::new(&BASE_SHEET)]);
+        assert_eq!(compose.recipes(), &[SheetRef::new(&PART_SHEET)]);
+        assert_eq!(
+            compose.callers(),
+            &[
+                SheetRef::new(&S1),
+                SheetRef::new(&S2),
+                SheetRef::new(&CALLER_SHEET)
+            ]
+        );
+        // 动态 class 保留全部三条及其相对静态 callers 的精确槽位：[S1, d1, d2, S2, CALLER_SHEET, d3]。
+        let dyn_classes = el.dynamic_classes.as_deref().expect("dynamic_classes");
+        assert_eq!(dyn_classes.len(), 3);
+        assert_eq!(dyn_classes[0].1, 1);
+        assert_eq!(dyn_classes[1].1, 1);
+        assert_eq!(dyn_classes[2].1, 3);
+        // part_inlines 严格位于元素自身 compose.inline 之前。
+        assert_eq!(el.part_inlines.as_deref().map(Vec::len), Some(2));
+        assert_eq!(compose.inline().len(), 1);
     }
 }

@@ -15,8 +15,7 @@ use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::view;
 use zenui_presentation::SnapshotAttr;
 use zenui_runtime::{FakeClock, Intent, Key, Modifiers, MountPlan, Runtime, signal};
-use zenui_style::Property;
-use zenui_style::token::MotionDurationToken;
+use zenui_style::cascade::StandardProperty;
 use zenui_view::PlanNode;
 
 use super::*;
@@ -538,13 +537,13 @@ fn placement_options_are_projected_to_the_overlay() {
 }
 
 #[test]
-fn the_default_arrow_paints_the_anchor_facing_chevron_and_keeps_the_requested_side() {
+fn the_default_arrow_paints_the_anchor_facing_chevron_and_keeps_flip_collision() {
     let fixture = mount(TooltipOptions::default());
     assert!(fixture.controller.options().has_arrow());
     assert_eq!(
         overlay_attr(&fixture.runtime, "collision").as_deref(),
-        Some("clamp"),
-        "an arrow cannot follow a flip, so the requested side stays stable"
+        Some("flip"),
+        "overlay placement feedback projects data-side so arrowed tooltips keep Flip collision"
     );
     let snapshot = fixture.runtime.presentation().expect("snapshot");
     let arrow = snapshot
@@ -583,7 +582,6 @@ fn disabling_the_arrow_restores_flip_and_removes_the_chevron() {
 #[test]
 fn each_side_paints_its_physical_chevron_on_the_panel() {
     use zenui_style::vocabulary::PlacementSide;
-    use zenui_style::{AlignSelf, Position, StyleValue};
 
     for (side, name, inset) in [
         (PlacementSide::Top, "chevron-down", None),
@@ -591,18 +589,18 @@ fn each_side_paints_its_physical_chevron_on_the_panel() {
         (
             PlacementSide::Left,
             "chevron-right",
-            Some(Property::InsetRight),
+            Some(StandardProperty::Right),
         ),
         (
             PlacementSide::Right,
             "chevron-left",
-            Some(Property::InsetLeft),
+            Some(StandardProperty::Left),
         ),
     ] {
         let fixture = mount(TooltipOptions::default().side(side));
         assert_eq!(
             overlay_attr(&fixture.runtime, "collision").as_deref(),
-            Some("clamp")
+            Some("flip")
         );
         let snapshot = fixture.runtime.presentation().expect("snapshot");
         let arrow = snapshot
@@ -616,37 +614,40 @@ fn each_side_paints_its_physical_chevron_on_the_panel() {
         );
         match inset {
             Some(edge) => {
+                let arrow_style = crate::test_seam::resolve_snapshot_element(arrow);
+                let has_edge = match edge {
+                    StandardProperty::Left => {
+                        arrow_style.layout.insets.left
+                            != zenui_style::cascade::LengthPercentageOrAuto::Auto
+                    }
+                    StandardProperty::Right => {
+                        arrow_style.layout.insets.right
+                            != zenui_style::cascade::LengthPercentageOrAuto::Auto
+                    }
+                    _ => false,
+                };
                 assert!(
-                    arrow
-                        .styles()
-                        .iter()
-                        .any(|declaration| declaration.property() == edge),
+                    has_edge,
                     "the {side:?} arrow sits on the physical anchor edge"
                 );
                 let panel = snapshot
                     .elements()
                     .find(|element| element.label() == Some("Saves the file"))
                     .expect("the panel");
-                assert!(
-                    panel.styles().iter().any(|declaration| {
-                        declaration.property() == Property::Position
-                            && matches!(
-                                declaration.value(),
-                                StyleValue::Position(Position::Relative)
-                            )
-                    }),
+                assert_eq!(
+                    crate::test_seam::resolve_snapshot_element(panel)
+                        .layout
+                        .position,
+                    zenui_style::cascade::PositionVal::Relative,
                     "the panel is the containing block for the absolute arrow"
                 );
             }
             None => {
-                assert!(
-                    arrow.styles().iter().any(|declaration| {
-                        declaration.property() == Property::AlignSelf
-                            && matches!(
-                                declaration.value(),
-                                StyleValue::AlignSelf(AlignSelf::Center)
-                            )
-                    }),
+                assert_eq!(
+                    crate::test_seam::resolve_snapshot_element(arrow)
+                        .layout
+                        .align_self,
+                    zenui_style::cascade::AlignVal::Center,
                     "the vertical arrow centers above the content"
                 );
             }
@@ -666,31 +667,9 @@ fn the_hover_card_preset_also_paints_an_arrow() {
 
 #[test]
 fn motion_options_switch_the_overlay_between_animated_and_still() {
-    fn overlay_transition(runtime: &Runtime) -> Option<MotionDurationToken> {
-        runtime
-            .presentation()
-            .expect("snapshot")
-            .elements()
-            .find(|element| element.tag() == "overlay")
-            .and_then(|element| {
-                element.styles().iter().find_map(|declaration| {
-                    if declaration.property() != Property::Transition {
-                        return None;
-                    }
-                    match declaration.value() {
-                        zenui_style::StyleValue::Transition(transition) => {
-                            Some(transition.duration())
-                        }
-                        _ => None,
-                    }
-                })
-            })
-    }
-
     let fixture = mount(TooltipOptions::default());
-    assert_eq!(
-        overlay_transition(&fixture.runtime),
-        Some(MotionDurationToken::Fast),
+    assert!(
+        crate::test_seam::overlay_transition_ms(&fixture.runtime) > 0,
         "the default tooltip root animates"
     );
     let fixture = mount(
@@ -699,8 +678,8 @@ fn motion_options_switch_the_overlay_between_animated_and_still() {
             .exit_motion(false),
     );
     assert_eq!(
-        overlay_transition(&fixture.runtime),
-        Some(MotionDurationToken::Instant),
+        crate::test_seam::overlay_transition_ms(&fixture.runtime),
+        0,
         "disabling both directions leaves no entrance or exit frame"
     );
 }

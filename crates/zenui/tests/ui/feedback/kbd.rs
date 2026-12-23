@@ -2,11 +2,10 @@
 
 use zenui::prelude::*;
 use zenui::presentation::{SnapshotElement, SnapshotNode};
-use zenui::style::token::{ColorToken, TokenId};
-use zenui::style::{Property, StyleValue};
+use zenui::style::token::ColorToken;
 use zenui::ui::{Kbd, KbdKeys};
 
-use super::support::{snapshot, style};
+use super::support::{bg, snapshot, text_color};
 
 fn key_texts(presenting: &zenui::presentation::PresentationSnapshot) -> Vec<String> {
     fn walk(node: &SnapshotNode, texts: &mut Vec<String>) {
@@ -54,12 +53,12 @@ fn a_combo_splits_into_keycaps_with_decorative_plus_separators() {
     let texts = key_texts(&presenting);
     assert_eq!(texts.iter().filter(|text| *text == "+").count(), 2);
     assert_eq!(
-        style(keys[0], Property::Background),
-        Some(StyleValue::Token(TokenId::Color(ColorToken::Muted)))
+        bg(keys[0]),
+        crate::cascade_probe::token_rgba(ColorToken::Muted)
     );
     assert_eq!(
-        style(keys[0], Property::TextColor),
-        Some(StyleValue::Token(TokenId::Color(ColorToken::Foreground)))
+        text_color(keys[0]),
+        crate::cascade_probe::token_rgba(ColorToken::Foreground)
     );
 }
 

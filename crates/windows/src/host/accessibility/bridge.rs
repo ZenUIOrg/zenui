@@ -69,11 +69,100 @@ pub(in crate::host) fn commit_scene(
     // 场景是光标语义的唯一来源；提交后就地刷新，禁用、命中路径或角色变化
     // 不需要等到下一次鼠标移动。
     host.refresh_cursor(window);
-    // 事实取样发生在成功提交之后、State 借用之外；处理器提交的新状态只
+    // 事实取样与元素几何回写发生在成功提交之后、State 借用之外；处理器提交的新状态只
     // 请求下一条宿主回合重绘，不从渲染路径递归重建。
+    let geom_changed = sync_scene_geometries(host, window);
+    let scroll_changed = dispatch_pending_scroll_events(host, window);
     let facts_changed = dispatch_anchor_facts(host, window);
     let motion_changed = dispatch_overlay_motion(host, window);
-    facts_changed || motion_changed
+    geom_changed || scroll_changed || facts_changed || motion_changed
+}
+
+/// 将本帧场景中所有已布局元素的几何与滚动尺寸回写至 runtime，供 `ElementRef::rect`/`geometry`
+/// 读取并在尺寸变化时触发 `on:resize`。
+fn sync_scene_geometries(host: &mut Host, window: &WindowHost) -> bool {
+    let Some(scene) = window.scene.as_ref() else {
+        return false;
+    };
+    let geometries: Vec<(zenui_presentation::NodeId, zenui_runtime::ElementGeometry)> = scene
+        .elements()
+        .iter()
+        .map(|el| {
+            let r = el.rect();
+            let rect = zenui_runtime::Rect::new(r.x, r.y, r.width, r.height);
+            let cr = el.css_content_rect();
+            let content_rect = zenui_runtime::Rect::new(cr.x, cr.y, cr.width, cr.height);
+            let geom = if let Some(sc) = scene.scroll_container(Some(el.id())) {
+                let pb = sc.padding_box();
+                zenui_runtime::ElementGeometry {
+                    rect,
+                    content_rect,
+                    scroll_offset: (sc.offset().x() as f32, sc.offset().y() as f32),
+                    scroll_size: (sc.content_width(), sc.content_height()),
+                    client_size: (pb.width, pb.height),
+                }
+            } else {
+                zenui_runtime::ElementGeometry {
+                    rect,
+                    content_rect,
+                    scroll_offset: (0.0, 0.0),
+                    scroll_size: (r.width, r.height),
+                    client_size: (r.width, r.height),
+                }
+            };
+            (el.id(), geom)
+        })
+        .collect();
+    let report = host.runtime.sync_element_geometries(geometries);
+    host.surface_turn_report(Some(window.ctx.key()), &report);
+    report.is_ok_and(|report| report.changed())
+}
+
+/// 派发本帧排队的元素滚动事件（`on:scroll` / `on:scrollend`），指标取自刚提交的场景。
+fn dispatch_pending_scroll_events(host: &mut Host, window: &mut WindowHost) -> bool {
+    let pending = std::mem::take(&mut window.pending_scroll_events);
+    if pending.is_empty() {
+        return false;
+    }
+    let metrics: Vec<_> = {
+        let Some(scene) = window.scene.as_ref() else {
+            return false;
+        };
+        pending
+            .into_iter()
+            .filter_map(|ev| {
+                let sc = scene.scroll_container(Some(ev.node))?;
+                let pb = sc.padding_box();
+                Some((
+                    ev,
+                    sc.offset().x() as f32,
+                    sc.offset().y() as f32,
+                    sc.content_width(),
+                    sc.content_height(),
+                    pb.width,
+                    pb.height,
+                ))
+            })
+            .collect()
+    };
+    let mut changed = false;
+    for (ev, sx, sy, sw, sh, cw, ch) in metrics {
+        if ev.emit_scroll {
+            let report = host
+                .runtime
+                .dispatch_scroll_node(ev.node, sx, sy, sw, sh, cw, ch, false);
+            host.surface_turn_report(Some(window.ctx.key()), &report);
+            changed |= report.is_ok_and(|report| report.changed());
+        }
+        if ev.emit_scrollend {
+            let report = host
+                .runtime
+                .dispatch_scroll_node(ev.node, sx, sy, sw, sh, cw, ch, true);
+            host.surface_turn_report(Some(window.ctx.key()), &report);
+            changed |= report.is_ok_and(|report| report.changed());
+        }
+    }
+    changed
 }
 
 /// 把场景本帧完成的 overlay 进入/退出读数交回 runtime。
@@ -296,6 +385,11 @@ impl Host {
                 if element.disabled() {
                     return Ok(());
                 }
+                // aria-disabled 元素保持可聚焦以供屏幕阅读器浏览，但拒绝执行交互写动作。
+                if element.aria_disabled() && !matches!(request.action, UiAction::SetFocus { .. }) {
+                    return Ok(());
+                }
+                let is_set_focus = matches!(request.action, UiAction::SetFocus { .. });
                 let dispatched = match request.action {
                     UiAction::Invoke { .. } => {
                         if !element.semantics().has_action(SnapshotAction::Click) {
@@ -340,9 +434,13 @@ impl Host {
                         self.runtime.set_selection_node(node, anchor, focus)
                     }
                     UiAction::SetFocus { .. } => {
-                        if !element.semantics().focusable()
-                            || !accessibility::window_is_foreground(window.hwnd())
-                        {
+                        #[cfg(test)]
+                        let foreground = window
+                            .foreground
+                            .unwrap_or_else(|| accessibility::window_is_foreground(window.hwnd()));
+                        #[cfg(not(test))]
+                        let foreground = accessibility::window_is_foreground(window.hwnd());
+                        if !element.semantics().focusable() || !foreground {
                             return Ok(());
                         }
                         self.runtime
@@ -391,6 +489,7 @@ impl Host {
                                     continue;
                                 };
                                 if child.disabled()
+                                    || child.aria_disabled()
                                     || child.semantics().state(SnapshotState::Selected)
                                         != Some(true)
                                     || !child.semantics().has_action(SnapshotAction::Change)
@@ -454,6 +553,15 @@ impl Host {
                 };
                 match dispatched {
                     Ok(report) => {
+                        if is_set_focus && let Ok(rt_fv) = self.runtime.focus_visible_in(window.ctx)
+                        {
+                            window.last_runtime_focus_visible = rt_fv;
+                            if window.keyboard_modality != rt_fv {
+                                window.keyboard_modality = rt_fv;
+                                window.paint_requested = true;
+                                super::super::bump_env_generation(window);
+                            }
+                        }
                         // 无障碍动作也是用户输入：处理器结算的焦点或 caret 与服务端点击
                         // 同样需要显露。
                         window.reveal_requested |= report.reveal().needs_reveal();

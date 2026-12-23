@@ -365,47 +365,7 @@ impl Runtime {
                 }
             })
             .collect();
-        let style_plans: Vec<StylePlan> = with_state(|state| {
-            let Some(table) = state.nodes.binding_table(tree) else {
-                return Vec::new();
-            };
-            scratch
-                .styles()
-                .iter()
-                .map(|style| StylePlan::describe(table, style.property, style.binding))
-                .collect()
-        });
-        let style_evaluate: Vec<bool> = with_state(|state| {
-            let Some(table) = state.nodes.binding_table(tree) else {
-                return style_plans.iter().map(|_| true).collect();
-            };
-            style_plans
-                .iter()
-                .map(|plan| {
-                    if plan.source.is_static() {
-                        return false;
-                    }
-                    plan.source.is_disposed(state)
-                        || table.has_fault(plan.binding)
-                        || table.last_epoch(plan.binding) != plan.source.change_epoch(state)
-                        || plan.source.is_dirty(state)
-                })
-                .collect()
-        });
-        let style_values: Vec<Option<ReadValue<StyleValue>>> = style_plans
-            .iter()
-            .zip(style_evaluate)
-            .map(|(plan, should_evaluate)| {
-                if should_evaluate {
-                    plan.evaluate()
-                } else {
-                    None
-                }
-            })
-            .collect();
-
         let mut attrs_changed = false;
-        let mut styles_changed = false;
         let mut had_fault = false;
         let mut faults = Vec::new();
         with_state(|state| {
@@ -443,35 +403,15 @@ impl Runtime {
                     }
                 }
             }
-            for (plan, next) in style_plans.iter().zip(style_values) {
-                if next.is_some() {
-                    state.binding_evaluations = state.binding_evaluations.saturating_add(1);
-                }
-                match next {
-                    None => {}
-                    Some(ReadValue::Value(next)) => {
-                        styles_changed |= plan.commit_value(state, tree, node, next);
-                        if let Some(epoch) = plan.source.change_epoch(state) {
-                            state
-                                .nodes
-                                .binding_table_mut(tree)
-                                .record_epoch(plan.binding, epoch);
-                        }
-                    }
-                    Some(ReadValue::Fault(fault)) => {
-                        plan.mark_fault(state, tree, fault.clone());
-                        faults.push(fault);
-                        had_fault = true;
-                    }
-                }
-            }
             for fault in faults {
                 state.record_read_fault(fault);
             }
         });
         let (class_changed, class_fault) =
             style_mount::refresh_element_dynamic_class(tree, node, id);
-        if had_fault || class_fault {
+        let (css_styles_changed, css_styles_fault) =
+            style_mount::refresh_element_dynamic_css_styles(tree, node, id);
+        if had_fault || class_fault || css_styles_fault {
             // 带 fault 的槽保留最后值，并在下一帧继续重试。
             with_state(|state| state.mark_value_node_dirty(tree, node));
         }
@@ -494,7 +434,6 @@ impl Runtime {
         let has_value_binding = value_binding.is_some();
         with_state(|state| {
             let attrs = scratch.take_attrs();
-            let styles = scratch.take_styles();
             let mut local_changed = false;
             // 已提交的 `checked` 绑定先读出来，避免同时借用本地编辑状态。
             let bound = attrs
@@ -515,7 +454,6 @@ impl Runtime {
                     local_changed = true;
                 }
                 *state.element_attrs_mut(id) = attrs;
-                *state.element_inline_styles_mut(id) = styles;
                 // 编辑配置跟随已提交属性；只读/多行/上限变化在下一帧生效。
                 let config = state.editor_config(id);
                 if let LocalState::TextInput(editor) = state.element_local_mut(id) {
@@ -543,7 +481,7 @@ impl Runtime {
                 );
                 state.push_text_trace(event);
             }
-            if attrs_changed || styles_changed || local_changed || class_changed {
+            if attrs_changed || local_changed || class_changed || css_styles_changed {
                 state.mark_element_changed(id);
             }
         });

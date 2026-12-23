@@ -408,7 +408,7 @@ fn current_color_transitions_partial_borders_pseudo_inherit_and_detached_nth_chi
     ));
     assert_eq!(cc300.caret_color, DynamicColorOverride::CurrentColor);
     assert_eq!(cc300.accent_color, DynamicColorOverride::CurrentColor);
-    assert_eq!(cc300.fill, IconPaint::InheritText);
+    assert_eq!(cc300.fill, IconPaint::CurrentColor);
     assert!(matches!(cc300.stroke, IconPaint::Expr(_)));
 
     // 触发 active 动画并在 50ms（25%，离散属性保持 `from`）与 100ms（50%）及 250ms（终态）核对真实插值与覆写。
@@ -444,7 +444,7 @@ fn current_color_transitions_partial_borders_pseudo_inherit_and_detached_nth_chi
         .and_then(|v| v.bg_layers.clone())
         .expect("grad mid");
 
-    // `<button>` 单边 `border-top-color` 动画保留其余三边显式绿；未设三边时保持 `None`（调色板边框）。
+    // `<button>` 单边 `border-top-color` 动画保留其余三边显式绿；未设三边按纯 CSS 默认遵循 `currentColor`。
     let btn_all_mid = find_paint(&s_mid, btn_all_id)
         .paint_visuals
         .as_deref()
@@ -463,9 +463,18 @@ fn current_color_transitions_partial_borders_pseudo_inherit_and_detached_nth_chi
         bt_mid[0],
         Some(Color::Literal([r, _, b, 255])) if r > 40 && r < 220 && b > 40 && b < 220
     ));
-    assert_eq!(bt_mid[1], None);
-    assert_eq!(bt_mid[2], None);
-    assert_eq!(bt_mid[3], None);
+    let fg_current = Some(Color::Literal(
+        s_mid
+            .node(btn_top_id)
+            .expect("btn top node")
+            .computed_style()
+            .text
+            .color
+            .0,
+    ));
+    assert_eq!(bt_mid[1], fg_current);
+    assert_eq!(bt_mid[2], fg_current);
+    assert_eq!(bt_mid[3], fg_current);
 
     // `::placeholder`/`::selection` `color: inherit` 保持 `None` 随动画动态跟随；
     // 部分排版覆写（`font-style: italic; font-weight: 700`）不得冻结源控件动画中的 `font-size`。
@@ -558,7 +567,6 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
         SnapshotSemantics, SnapshotValue,
     };
     use zenui_presentation::NodeRef;
-    use zenui_style::StyleList;
     use zenui_style::cascade::{
         CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
     };
@@ -859,7 +867,6 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
                 "data-kind",
                 SnapshotValue::Text("root-ghost".into()),
             )],
-            StyleList::default(),
             None,
             SnapshotSemantics::default(),
             Vec::new(),
@@ -982,7 +989,6 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
                 id,
                 "text-input",
                 attrs,
-                StyleList::default(),
                 None,
                 SnapshotSemantics::default(),
                 Vec::new(),
@@ -993,7 +999,6 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
             em_root_id,
             "view",
             Vec::new(),
-            StyleList::default(),
             None,
             SnapshotSemantics::default(),
             vec![

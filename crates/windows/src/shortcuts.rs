@@ -30,17 +30,24 @@ pub(crate) enum EditorAction {
 ///
 /// 调用方已确认存在聚焦输入或进行中的 IME 组合。组合消费所有按键；其余情况下，
 /// 聚焦输入的保留编辑键继续走编辑器路径，而不进入 `TranslateAccelerator`。
-pub(crate) fn accelerator_is_shadowed(key: VIRTUAL_KEY, control: bool, composing: bool) -> bool {
-    composing || editor_shortcut(key, control, true, false).is_some()
+pub(crate) fn accelerator_is_shadowed(
+    key: VIRTUAL_KEY,
+    control: bool,
+    shift: bool,
+    composing: bool,
+) -> bool {
+    composing || editor_shortcut(key, control, shift, true, false).is_some()
 }
 
 /// 决定一个按键是否属于聚焦编辑器的保留快捷键。
 ///
 /// 没有焦点、未按 Ctrl 或正在组合时返回 `None`，按键继续走原有路径：组合
-/// 优先让 IME 消费，没有焦点时不吞掉任何编辑快捷键。
+/// 优先让 IME 消费，没有焦点时不吞掉任何编辑快捷键。`Ctrl+Shift+Z` 映射到
+/// [`EditorAction::Redo`]，与 Windows/跨平台编辑器约定一致。
 pub(crate) fn editor_shortcut(
     key: VIRTUAL_KEY,
     control: bool,
+    shift: bool,
     focused: bool,
     composing: bool,
 ) -> Option<EditorAction> {
@@ -48,16 +55,20 @@ pub(crate) fn editor_shortcut(
         return None;
     }
     if key == VK_Z {
-        Some(EditorAction::Undo)
-    } else if key == VK_Y {
+        Some(if shift {
+            EditorAction::Redo
+        } else {
+            EditorAction::Undo
+        })
+    } else if key == VK_Y && !shift {
         Some(EditorAction::Redo)
-    } else if key == VK_X {
+    } else if key == VK_X && !shift {
         Some(EditorAction::Cut)
-    } else if key == VK_C {
+    } else if key == VK_C && !shift {
         Some(EditorAction::Copy)
-    } else if key == VK_V {
+    } else if key == VK_V && !shift {
         Some(EditorAction::Paste)
-    } else if key == VK_A {
+    } else if key == VK_A && !shift {
         Some(EditorAction::SelectAll)
     } else {
         None
@@ -72,30 +83,31 @@ mod tests {
 
     #[test]
     fn each_reserved_letter_maps_to_its_action() {
-        for (key, action) in [
-            (VK_Z, EditorAction::Undo),
-            (VK_Y, EditorAction::Redo),
-            (VK_X, EditorAction::Cut),
-            (VK_C, EditorAction::Copy),
-            (VK_V, EditorAction::Paste),
-            (VK_A, EditorAction::SelectAll),
+        for (key, shift, action) in [
+            (VK_Z, false, EditorAction::Undo),
+            (VK_Z, true, EditorAction::Redo),
+            (VK_Y, false, EditorAction::Redo),
+            (VK_X, false, EditorAction::Cut),
+            (VK_C, false, EditorAction::Copy),
+            (VK_V, false, EditorAction::Paste),
+            (VK_A, false, EditorAction::SelectAll),
         ] {
-            assert_eq!(editor_shortcut(key, true, true, false), Some(action));
+            assert_eq!(editor_shortcut(key, true, shift, true, false), Some(action));
         }
     }
 
     #[test]
     fn control_and_focus_are_both_required() {
-        assert_eq!(editor_shortcut(VK_C, false, true, false), None);
-        assert_eq!(editor_shortcut(VK_C, true, false, false), None);
-        assert_eq!(editor_shortcut(VK_C, false, false, false), None);
+        assert_eq!(editor_shortcut(VK_C, false, false, true, false), None);
+        assert_eq!(editor_shortcut(VK_C, true, false, false, false), None);
+        assert_eq!(editor_shortcut(VK_C, false, false, false, false), None);
     }
 
     #[test]
     fn a_composition_wins_over_every_reserved_key() {
         for key in [VK_Z, VK_Y, VK_X, VK_C, VK_V, VK_A] {
             assert_eq!(
-                editor_shortcut(key, true, true, true),
+                editor_shortcut(key, true, false, true, true),
                 None,
                 "the IME consumes the key during composition"
             );
@@ -104,15 +116,22 @@ mod tests {
 
     #[test]
     fn unrelated_keys_and_modified_navigation_are_not_shortcuts() {
-        assert_eq!(editor_shortcut(VK_LEFT, true, true, false), None);
+        assert_eq!(editor_shortcut(VK_LEFT, true, false, true, false), None);
     }
 
     #[test]
     fn accelerators_yield_to_a_composition_or_reserved_editor_key() {
-        assert!(accelerator_is_shadowed(VK_S, true, true));
-        assert!(accelerator_is_shadowed(VK_A, true, false));
-        assert!(accelerator_is_shadowed(VK_Z, true, false));
-        assert!(!accelerator_is_shadowed(VK_S, true, false));
-        assert!(!accelerator_is_shadowed(VK_A, false, false));
+        assert!(accelerator_is_shadowed(VK_S, true, false, true));
+        assert!(accelerator_is_shadowed(VK_A, true, false, false));
+        assert!(accelerator_is_shadowed(VK_Z, true, false, false));
+        assert!(accelerator_is_shadowed(VK_Z, true, true, false));
+        assert!(!accelerator_is_shadowed(VK_S, true, false, false));
+        assert!(!accelerator_is_shadowed(VK_A, false, false, false));
+        for key in [VK_C, VK_V, VK_X, VK_Y, VK_A] {
+            assert!(
+                !accelerator_is_shadowed(key, true, true, false),
+                "Ctrl+Shift+{key:?} is not an editor shortcut and must reach menu accelerators"
+            );
+        }
     }
 }

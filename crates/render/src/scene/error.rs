@@ -5,7 +5,6 @@ use std::fmt;
 
 use zenui_presentation::NodeId;
 use zenui_style::token::TokenId;
-use zenui_style::{Property, StyleValue};
 
 /// 从 presentation snapshot 构建场景时的显式失败。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,15 +27,6 @@ pub enum SceneError {
         node: NodeId,
         /// 未知的属性名。
         name: &'static str,
-    },
-    /// 快照中有场景 seam 不理解的样式声明；不会静默丢弃。
-    UnsupportedStyle {
-        /// 携带该声明的元素。
-        node: NodeId,
-        /// 声明影响的属性。
-        property: Property,
-        /// 声明给出的取值。
-        value: StyleValue,
     },
     /// 当前主题没有声明引用的 token 值；不会回退默认值。
     MissingStyleToken {
@@ -90,13 +80,6 @@ pub enum SceneError {
     },
     /// 快照顶层直接包含裸文本；它没有 Node ID，不能成为场景元素。
     BareRootText,
-    /// 尺寸条件出现在无法解析的位置；不会静默当作不成立。
-    UnsupportedSizeCondition {
-        /// 携带该条件的元素。
-        node: NodeId,
-        /// 为什么不支持。
-        reason: &'static str,
-    },
     /// container 尺寸条件在第二次布局后仍未到达固定点。
     ///
     /// 这表示条件依赖它自己控制的尺寸（例如查询的容器宽度随条件结果变化），
@@ -159,13 +142,6 @@ impl fmt::Display for SceneError {
             Self::UnsupportedAttribute { node, name } => {
                 write!(f, "{node:?} has unsupported attribute {name:?}")
             }
-            Self::UnsupportedStyle {
-                node,
-                property,
-                value,
-            } => {
-                write!(f, "{node:?} has unsupported style {property:?} = {value:?}")
-            }
             Self::MissingStyleToken { node, token } => {
                 write!(
                     f,
@@ -206,9 +182,6 @@ impl fmt::Display for SceneError {
             }
             Self::BareRootText => {
                 f.write_str("a top-level text node has no Node ID and cannot enter a scene")
-            }
-            Self::UnsupportedSizeCondition { node, reason } => {
-                write!(f, "{node:?} has an unsupported size condition: {reason}")
             }
             Self::SizeConditionCycle { node, container } => match container {
                 Some(container) => write!(

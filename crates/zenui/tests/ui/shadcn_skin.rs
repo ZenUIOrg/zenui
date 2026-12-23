@@ -1,26 +1,62 @@
 //! shadcn 皮肤路径：`zenui::shadcn` 的部件经 facade 的 `view!` 组件标签挂载。
 //!
-//! 皮肤部件只交出 `PartContext`，调用方渲染自己的元素并合并。这里验证
-//! 配方与调用方 class 的顺序、部件属性作为默认值的规则，以及类型化变体
-//! 写入的 data 属性。
+//! 皮肤部件既可直接挂载，也可经 `render={|part| ...}` 交出 `PartContext`，
+//! 由调用方渲染自己的元素并合并。这里验证：
+//! - 配方与调用方 `Sheet` 在真实 Cascade 引擎中的覆盖顺序（调用方覆盖配方）；
+//! - 部件属性作为默认值，调用方同名属性优先；
+//! - 类型化变体写入 `data-slot` 与 `data-orientation`。
 
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
 use zenui::shadcn::{Separator, SeparatorOrientation};
-use zenui::style::vocabulary::DataKey;
-use zenui::style::{Condition, Property, parse_class_literal};
-use zenui::view::{Attr, ClassList, PartContext, data_attr, semantic_label, styled_element};
+use zenui::style::cascade::{
+    ComputedStyle, Environment, Facts, FixedPx, Inherited, LengthPercentage,
+    LengthPercentageOrAuto, NodeFacts, Resolve, ResolveInput, SizeValue, ThemeGeneration,
+};
+use zenui::view::{Attr, PartContext, attr, semantic_label};
 
-fn caller_class(text: &'static str) -> ClassList {
-    ClassList::from_vec(parse_class_literal(text).expect("registered class tokens"))
+/// 把快照元素对应的 `style_set` 与 `data-*` 属性喂给真实 Cascade 引擎计算。
+fn resolve_element(element: &SnapshotElement) -> ComputedStyle {
+    let set = element.style_set();
+    let mut facts = set.with_parts(|parts| {
+        let mut facts = NodeFacts::new(element.tag());
+        for sheet in parts
+            .base()
+            .iter()
+            .chain(parts.components())
+            .chain(parts.utilities())
+        {
+            for &tok in sheet.sheet().tokens().unwrap_or(&[]) {
+                facts = facts.with_class(tok);
+            }
+        }
+        facts
+    });
+    for a in element.attrs() {
+        if let Some(text) = a.as_text() {
+            facts = facts.with_attr(a.name(), text);
+        }
+    }
+    let facts = Facts::standalone(facts);
+    let env = Environment::new();
+    let inherited = Inherited::root(&env);
+    let out = Resolve::run_with_written(ResolveInput::new(
+        set,
+        &facts,
+        &inherited,
+        &env,
+        ThemeGeneration::INITIAL,
+    ))
+    .expect("resolve style");
+    out.style
 }
 
-/// 挂载一个 `Separator` 部件；调用方元素带自己的名称、属性与 class。
-fn mount_separator(
+/// 通过 `render` 回调与 `part={part}` 挂载一个 `Separator` 部件。
+fn mount_separator_with_render(
     orientation: Option<SeparatorOrientation>,
     caller_attrs: Vec<Attr>,
-    caller_classes: &'static str,
+    caller_sheet: &'static Sheet,
 ) -> Runtime {
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
@@ -28,12 +64,9 @@ fn mount_separator(
             let mut attrs = vec![semantic_label("separator")];
             attrs.extend(caller_attrs);
             let part = move |part: PartContext| {
-                let node = styled_element(
-                    "view",
-                    attrs,
-                    caller_class(caller_classes),
-                    Vec::new(),
-                    Vec::new(),
+                let node = zenui::view::PlanNode::with_caller_sheet(
+                    zenui::view::element("view", attrs, Vec::new()),
+                    caller_sheet,
                 );
                 Ok(MountPlan::new(vec![part.apply_to(node)?]))
             };
@@ -52,7 +85,11 @@ fn mount_separator(
 
 #[test]
 fn the_skin_part_publishes_its_slot_and_orientation() {
-    let runtime = mount_separator(Some(SeparatorOrientation::Vertical), Vec::new(), "p-2");
+    let runtime = mount_separator_with_render(
+        Some(SeparatorOrientation::Vertical),
+        Vec::new(),
+        recipe! { "p-2" },
+    );
     let snapshot = runtime.presentation().expect("snapshot");
     let element = snapshot
         .find_label("separator")
@@ -71,12 +108,16 @@ fn the_skin_part_publishes_its_slot_and_orientation() {
 }
 
 #[test]
-fn the_orientation_defaults_to_horizontal() {
-    let runtime = mount_separator(None, Vec::new(), "p-2");
+fn the_orientation_defaults_to_horizontal_and_mounts_directly_without_render() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <Separator class="my-4" /> })
+        .expect("direct Separator mount without render");
     let snapshot = runtime.presentation().expect("snapshot");
     let element = snapshot
-        .find_label("separator")
-        .expect("the caller element");
+        .elements()
+        .find(|el| el.attr("data-slot").and_then(SnapshotAttr::as_text) == Some("separator"))
+        .expect("separator element");
 
     assert_eq!(
         element
@@ -84,64 +125,80 @@ fn the_orientation_defaults_to_horizontal() {
             .and_then(SnapshotAttr::as_text),
         Some("horizontal")
     );
+    assert!(
+        !element.style_set().is_empty(),
+        "recipe sheet and caller sheet should both attach to Separator"
+    );
+    let computed = resolve_element(element);
+    assert_eq!(
+        computed.layout.height,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(1))),
+        "horizontal separator recipe sets h-px"
+    );
+    assert_eq!(
+        computed.layout.margin.top,
+        LengthPercentageOrAuto::Value(LengthPercentage::Px(FixedPx::from_px_i32(16))),
+        "caller my-4 sets margin-top: 16px"
+    );
 }
 
 #[test]
-fn the_recipe_class_precedes_the_caller_class() {
-    let runtime = mount_separator(Some(SeparatorOrientation::Vertical), Vec::new(), "p-2");
+fn the_recipe_sheet_precedes_the_caller_sheet_in_cascade() {
+    let runtime = mount_separator_with_render(
+        Some(SeparatorOrientation::Vertical),
+        Vec::new(),
+        recipe! { "p-2" },
+    );
     let snapshot = runtime.presentation().expect("snapshot");
     let element = snapshot
         .find_label("separator")
         .expect("the caller element");
-    let declarations = element.styles();
+    element.style_set().with_parts(|parts| {
+        assert!(
+            !parts.components().is_empty() && !parts.utilities().is_empty(),
+            "recipe lands in components origin and caller lands in utilities origin"
+        );
+    });
 
+    let computed = resolve_element(element);
     assert_eq!(
-        declarations
-            .first()
-            .map(|declaration| (declaration.property(), declaration.condition())),
-        Some((Property::FlexShrink, Condition::BASE)),
-        "配方的基础声明在前"
+        computed.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(1))),
+        "vertical separator recipe sets w-px"
     );
     assert_eq!(
-        declarations
-            .last()
-            .map(|declaration| declaration.property()),
-        Some(Property::PaddingLeft),
-        "调用方 class 追加在配方之后"
+        computed.layout.padding.left,
+        LengthPercentage::Px(FixedPx::from_px_i32(8)),
+        "caller p-2 sets padding-left: 8px"
     );
 }
 
 #[test]
 fn the_caller_class_overrides_the_recipe_on_the_same_property_and_condition() {
-    let runtime = mount_separator(
+    let runtime = mount_separator_with_render(
         Some(SeparatorOrientation::Vertical),
         Vec::new(),
-        "data-[orientation=vertical]:self-start",
+        recipe! { "data-[orientation=vertical]:w-4" },
     );
     let snapshot = runtime.presentation().expect("snapshot");
     let element = snapshot
         .find_label("separator")
         .expect("the caller element");
-    let align_self: Vec<_> = element
-        .styles()
-        .iter()
-        .filter(|declaration| declaration.property() == Property::AlignSelf)
-        .collect();
+    let computed = resolve_element(element);
 
-    assert_eq!(align_self.len(), 2, "配方与调用方都声明了同属性同条件");
     assert_eq!(
-        align_self[1].value(),
-        zenui::style::StyleValue::AlignSelf(zenui::style::AlignSelf::Start),
-        "同属性同条件按后来者胜，调用方覆盖配方"
+        computed.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(16))),
+        "caller `data-[orientation=vertical]:w-4` (16px) must override recipe `w-px` (1px)"
     );
 }
 
 #[test]
 fn a_caller_attribute_wins_over_the_part_default() {
-    let runtime = mount_separator(
+    let runtime = mount_separator_with_render(
         Some(SeparatorOrientation::Horizontal),
-        vec![data_attr(DataKey::Slot, "toolbar-separator")],
-        "p-2",
+        vec![attr("data-slot", "toolbar-separator")],
+        recipe! { "p-2" },
     );
     let snapshot = runtime.presentation().expect("snapshot");
     let element = snapshot

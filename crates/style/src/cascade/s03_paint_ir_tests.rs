@@ -1382,7 +1382,6 @@ fn compound_current_color_zero_parse_lossless_channels_and_all_properties() {
 fn compound_current_color_lazy_template_text_is_deferred_and_legacy_scrollbar_auto_lowers_to_auto()
 {
     use super::resolve_current_color::CurrentColorTemplate;
-    use zenui_css::value::CssValue;
 
     // 1. 复合 `currentColor` 模板在 `CURRENT` 热路径 resolve 后保持惰性未物化，仅在显式调用 CSSOM
     //    `current_color_expr(prop)` 时才构造模板字符串。
@@ -1428,26 +1427,7 @@ fn compound_current_color_lazy_template_text_is_deferred_and_legacy_scrollbar_au
         );
     }
 
-    // 2. 旧通道 `ScrollbarWidth` 降级：0pt -> `none`，4pt（`thin`）-> `thin`，8pt（`default` / `auto`）-> `auto`。
-    use crate::cascade::legacy_inline::lower_typed_inline_to_decls;
-    use crate::{Property, StyleValue};
-    for (pts, expected) in [(0, "none"), (4, "thin"), (8, "auto")] {
-        let decls =
-            lower_typed_inline_to_decls(Property::ScrollbarWidth, StyleValue::Points(pts), false)
-                .expect("lower scrollbar-width");
-        assert_eq!(decls.len(), 1);
-        assert_eq!(
-            decls[0].property,
-            PropertyId::Standard(StandardProperty::ScrollbarWidth)
-        );
-        assert_eq!(
-            decls[0].value.to_css_value(),
-            CssValue::Ident(expected.to_owned()),
-            "legacy ScrollbarWidth({pts}pt) must lower to `{expected}`"
-        );
-    }
-
-    // 3. `CapabilityMatrix::CURRENT` 下 `content` 仅允许用于 `::before`/`::after` 规则，
+    // 2. `CapabilityMatrix::CURRENT` 下 `content` 仅允许用于 `::before`/`::after` 规则，
     //    拒绝普通元素规则、混合选择器、`::placeholder`/`::selection` 与内联声明；`FULL_CASCADE` 仍放行。
     for bad_rule in [
         ".card { content: \"x\"; }",

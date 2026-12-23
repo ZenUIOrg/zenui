@@ -278,27 +278,6 @@ impl NodeArena {
             .expect("element attr handles stay live until the element is retired")
     }
 
-    pub(super) fn class_styles(&self, id: StyleListId) -> &[zenui_style::StyleDeclaration] {
-        self.aux
-            .class_styles
-            .get(id.raw())
-            .map_or(&[], zenui_style::StyleList::as_slice)
-    }
-
-    pub(super) fn inline_styles(&self, id: StyleListId) -> &[MountedInlineStyle] {
-        self.aux
-            .inline_styles
-            .get(id.raw())
-            .map_or(&[], Vec::as_slice)
-    }
-
-    pub(super) fn inline_styles_mut(&mut self, id: StyleListId) -> &mut Vec<MountedInlineStyle> {
-        self.aux
-            .inline_styles
-            .get_mut(id.raw())
-            .expect("element inline-style handles stay live until the element is retired")
-    }
-
     pub(super) fn events(&self, id: EventListId) -> &[usize] {
         self.aux.events.get(id.raw()).map_or(&[], Vec::as_slice)
     }
@@ -561,6 +540,11 @@ pub(super) fn collect_slot_memo(slot: Option<ReadSlot>, live: &mut BTreeSet<u32>
 /// 挂载期与已挂载元素共用这一条判定，避免两处各写一遍。
 pub(super) fn declares_submit(tag: &str, type_attr: Option<&str>) -> bool {
     tag == "button" && type_attr == Some("submit")
+}
+
+/// 声明重置语义的按钮：`type="reset"`。
+pub(super) fn declares_reset(tag: &str, type_attr: Option<&str>) -> bool {
+    tag == "button" && type_attr == Some("reset")
 }
 
 /// 原生控件与显式 focus/blur 处理器决定元素的固有可聚焦性。
@@ -896,11 +880,17 @@ impl State {
                                 collect_slot_memo(table.read_slot(binding), live);
                             }
                         }
-                        for style in self.element_inline_styles(*id) {
-                            collect_slot_memo(table.read_slot(style.binding), live);
-                        }
                         if let Some(dyn_class) = self.dynamic_classes.get(id) {
-                            collect_slot_memo(table.read_slot(dyn_class.binding), live);
+                            for entry in &dyn_class.entries {
+                                collect_slot_memo(table.read_slot(entry.binding), live);
+                            }
+                        }
+                        if let Some(css_styles) = self.dynamic_css_styles.get(id) {
+                            for style in css_styles {
+                                if let Some(binding) = style.binding {
+                                    collect_slot_memo(table.read_slot(binding), live);
+                                }
+                            }
                         }
                     }
                     self.collect_node_memos(tree, &self.elements[*id].children, quarantined, live);
@@ -969,6 +959,7 @@ impl State {
             building_tree: None,
             nodes: NodeArena::new(),
             dynamic_classes: BTreeMap::new(),
+            dynamic_css_styles: BTreeMap::new(),
             arena_trees: BTreeMap::new(),
             arena_tree_slots: BTreeMap::new(),
             next_tree_revision: 1,
@@ -1013,6 +1004,8 @@ impl State {
             capability_drain_active: false,
             settlement_capabilities: 0,
             pending_scroll_requests: BTreeMap::new(),
+            element_geometries: BTreeMap::new(),
+            pending_exit_finished: VecDeque::new(),
             modal_cache: RefCell::new(BTreeMap::new()),
             anchor_receivers: BTreeMap::new(),
             window_receivers: BTreeMap::new(),
@@ -1165,9 +1158,25 @@ impl State {
         for (reference_slot, generation) in element_refs {
             self.release_element_ref_binding(reference_slot, generation, id.node());
         }
+        // `<Show>` / `<For>` 卸载带退场动画的节点时，元素槽位先于渲染器退场幽灵结束而回收；
+        // 暂存其 `on:exitfinished` 处理器，等待 `dispatch_overlay_motion` 交付后释放。
+        if let Some(tree) = self.tree_for_element(slot)
+            && let Some((_, event)) = self.take_element_event(slot, EventKind::ExitFinished)
+        {
+            const MAX_PENDING_EXIT_FINISHED: usize = 1024;
+            if self.pending_exit_finished.len() >= MAX_PENDING_EXIT_FINISHED
+                && let Some((_, evicted)) = self.pending_exit_finished.pop_front()
+            {
+                self.pending_value_drops.push(Box::new(evicted.event));
+            }
+            self.pending_exit_finished
+                .push_back((id, PendingExitFinished { tree, event }));
+        }
         // 事实订阅与动态 class 状态随元素卸载退订；槽位复用后旧登记不会命中新元素。
         self.remove_fact_receivers(id.node());
+        self.element_geometries.remove(&id);
         self.dynamic_classes.remove(&slot);
+        self.dynamic_css_styles.remove(&slot);
         if let Some(element) = self.elements.get_mut(slot) {
             *element = MountedElement {
                 id,
@@ -1367,8 +1376,8 @@ impl State {
         match part {
             BindingPart::Text
             | BindingPart::Attr(_)
-            | BindingPart::Style(_)
-            | BindingPart::Class => {
+            | BindingPart::CssStyle(_, _)
+            | BindingPart::Class(_) => {
                 self.mark_snapshot_node(node);
             }
             BindingPart::ShowWhen | BindingPart::ForEach => {
@@ -1392,6 +1401,42 @@ impl State {
             self.element_tag(element),
             self.element_attr_text(element, "type"),
         )
+    }
+
+    /// `type="reset"` 的按钮由 click/Enter 默认重置最近 form。
+    pub(super) fn is_reset_button(&self, element: usize) -> bool {
+        declares_reset(
+            self.element_tag(element),
+            self.element_attr_text(element, "type"),
+        )
+    }
+
+    /// 当前树的 `:focus-visible` 状态。
+    pub(crate) fn focus_visible_in(&self, key: TreeSlot) -> bool {
+        self.tree(key).is_some_and(|tree| tree.focus_visible)
+    }
+
+    /// 更新树的 `:focus-visible` 状态。
+    pub(crate) fn set_focus_visible_in(&mut self, key: TreeSlot, visible: bool) {
+        if let Some(tree) = self.tree_mut(key) {
+            tree.focus_visible = visible;
+        }
+    }
+
+    /// 读取 `<text-input>` 的归一化字符选区。
+    pub(crate) fn element_text_selection(&self, element: usize) -> Option<(usize, usize)> {
+        match self.element_local(element) {
+            LocalState::TextInput(editor) => editor.selection,
+            _ => None,
+        }
+    }
+
+    /// 读取 `<text-input>` 的当前光标字符偏移。
+    pub(crate) fn element_text_caret(&self, element: usize) -> Option<usize> {
+        match self.element_local(element) {
+            LocalState::TextInput(editor) => Some(editor.caret),
+            _ => None,
+        }
     }
 
     /// 元素自己是否挂载了普通 click handler。
@@ -1425,6 +1470,7 @@ impl State {
         for payload in path.into_iter().rev() {
             if self.has_click_handler(payload)
                 || self.is_submit_button(payload)
+                || self.is_reset_button(payload)
                 || self.is_activation_control(payload)
             {
                 return Ok(Some(payload));
@@ -2017,6 +2063,11 @@ impl State {
         for slot in components {
             self.retire_component(slot);
         }
+        if id == 0 {
+            for (_, parked) in self.pending_exit_finished.drain(..) {
+                self.pending_value_drops.push(Box::new(parked.event));
+            }
+        }
         if id != 0 {
             if let Some(parent) = parent
                 && let Some(record) = self.owners.get_mut(&parent)
@@ -2507,9 +2558,11 @@ impl State {
         }
     }
 
-    /// 原生控件与显式挂接 focus/blur 的元素参与遍历；禁用元素不参与接任或 Tab 顺序。
+    /// 原生控件与显式挂接 focus/blur 的元素参与遍历；禁用与 `inert` 子树不参与接任或 Tab 顺序。
     pub(crate) fn is_focusable(&self, element: usize) -> bool {
-        !self.element_effectively_disabled(element) && self.element_is_inherently_focusable(element)
+        !self.element_effectively_disabled(element)
+            && !self.element_has_inert_ancestor(element)
+            && self.element_is_inherently_focusable(element)
     }
 
     /// 元素本身的键盘可聚焦语义；`disabled` 与可见性由调用方另行组合。

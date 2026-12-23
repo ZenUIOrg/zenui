@@ -30,9 +30,9 @@ pub(super) fn dotted_stroke_params(w: f64) -> ([f64; 2], f64, f32) {
     ([0.01, gap], period, duty)
 }
 
-/// 解析四边有效边框宽度 `[top, right, bottom, left]`（含内建控件默认 1px）。
+/// 解析四边有效边框宽度 `[top, right, bottom, left]`（ADR-0075 无隐式控件边框，默认 0px）。
 pub(super) fn effective_border_widths(
-    visual: Visual,
+    _visual: Visual,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
 ) -> [f32; 4] {
@@ -40,11 +40,7 @@ pub(super) fn effective_border_widths(
     {
         return [0.0; 4];
     }
-    let default = match visual {
-        Visual::Button { .. } | Visual::Checkbox { .. } | Visual::TextInput => 1.0,
-        Visual::Container | Visual::Text | Visual::Icon | Visual::Image => 0.0,
-    };
-    let mut widths = style.border_widths().map(|w| w.unwrap_or(default).max(0.0));
+    let mut widths = style.border_widths().map(|w| w.unwrap_or(0.0).max(0.0));
     if let Some(styles) = visuals.and_then(|v| v.border_styles) {
         for i in 0..4 {
             if styles[i].suppresses_border_width() {
@@ -230,7 +226,7 @@ pub(super) fn paint_outline(
     if outer_rect.width() <= 0.0 || outer_rect.height() <= 0.0 {
         return;
     }
-    let outer_corners = outline_outer_corners(style, rect, outer_rect, corners, offset, w);
+    let outer_corners = outline_outer_corners(outer_rect, corners, offset, w);
     let widths = [width; 4];
 
     match outline_style {
@@ -303,22 +299,11 @@ pub(super) fn paint_outline(
 }
 
 fn outline_outer_corners(
-    style: ResolvedStyle,
-    border: KurboRect,
     outer: KurboRect,
     border_corners: CornerRadii,
     offset: f64,
     width: f64,
 ) -> CornerRadii {
-    let limit_min = outer.width().min(outer.height()) * 0.5;
-    if style.is_outline_radius_full() {
-        return CornerRadii::uniform(limit_min, limit_min);
-    }
-    if let Some(center_r) = style.outline_radius() {
-        let r = (f64::from(center_r) + width * 0.5).clamp(0.0, limit_min);
-        return CornerRadii::uniform(r, r);
-    }
-    let _ = border;
     border_corners
         .expand(offset + width)
         .clamp_overlap(outer.width(), outer.height())

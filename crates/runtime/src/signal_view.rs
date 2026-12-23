@@ -32,9 +32,21 @@ impl zenui_view::IntoClass for Once<String> {
     }
 }
 
+impl From<Once<String>> for zenui_view::ClassInput {
+    fn from(value: Once<String>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
 impl zenui_view::IntoClass for Once<&'static str> {
     fn into_class(self) -> zenui_view::ClassInput {
         zenui_view::ClassInput::Dynamic(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl From<Once<&'static str>> for zenui_view::ClassInput {
+    fn from(value: Once<&'static str>) -> Self {
+        zenui_view::IntoClass::into_class(value)
     }
 }
 
@@ -44,9 +56,21 @@ impl zenui_view::IntoClass for Signal<String> {
     }
 }
 
+impl From<Signal<String>> for zenui_view::ClassInput {
+    fn from(value: Signal<String>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
 impl zenui_view::IntoClass for Memo<String> {
     fn into_class(self) -> zenui_view::ClassInput {
         zenui_view::ClassInput::Dynamic(zenui_view::Read::from(self))
+    }
+}
+
+impl From<Memo<String>> for zenui_view::ClassInput {
+    fn from(value: Memo<String>) -> Self {
+        zenui_view::IntoClass::into_class(value)
     }
 }
 
@@ -91,6 +115,112 @@ impl zenui_view::IntoAttr for Signal<bool> {
 impl zenui_view::IntoAttr for Memo<bool> {
     fn into_attr(self) -> zenui_view::AttrValue {
         zenui_view::AttrValue::Bool(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<Option<String>> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::OptionalText(zenui_view::Read::Once(zenui_view::OnceRead::new(
+            self.into_inner(),
+        )))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<Option<&'static str>> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::OptionalText(zenui_view::Read::Once(zenui_view::OnceRead::new(
+            self.into_inner().map(str::to_owned),
+        )))
+    }
+}
+
+impl zenui_view::IntoAttr for Signal<Option<String>> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::OptionalText(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Memo<Option<String>> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::OptionalText(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<String> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<&'static str> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Signal<String> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Memo<String> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Text(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<zenui_style::Length> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Length(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Signal<zenui_style::Length> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Length(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Memo<zenui_style::Length> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Length(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<zenui_style::Color> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Color(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Signal<zenui_style::Color> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Color(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Memo<zenui_style::Color> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Color(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Once<zenui_style::Opacity> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Opacity(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Signal<zenui_style::Opacity> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Opacity(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoCssValue for Memo<zenui_style::Opacity> {
+    fn into_css_value(self) -> zenui_view::CssStyleValue {
+        zenui_view::CssStyleValue::Opacity(zenui_view::Read::from(self))
     }
 }
 

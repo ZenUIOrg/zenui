@@ -28,16 +28,28 @@ pub enum EventKey {
     Change,
     /// 表单提交；聚焦输入中的 Enter 也会触发最近的表单。
     Submit,
+    /// 表单重置；`<button type="reset">` 激活或显式派发触发最近的表单。
+    Reset,
     /// 键盘按下；在可聚焦元素上派发。
     KeyDown,
     /// 捕获阶段的键盘按下。
     KeyDownCapture,
     /// 冒泡阶段的键盘按下。
     KeyDownBubble,
-    /// 元素获得焦点。
+    /// 键盘抬起；在可聚焦元素上派发。
+    KeyUp,
+    /// 捕获阶段的键盘抬起。
+    KeyUpCapture,
+    /// 冒泡阶段的键盘抬起。
+    KeyUpBubble,
+    /// 元素获得焦点；不冒泡。
     Focus,
-    /// 元素失去焦点。
+    /// 元素失去焦点；不冒泡。
     Blur,
+    /// 元素或其后代获得焦点；沿祖先链冒泡。
+    FocusIn,
+    /// 元素或其后代失去焦点；沿祖先链冒泡。
+    FocusOut,
     /// 输入法组合开始。
     CompositionStart,
     /// 输入法组合更新。
@@ -46,6 +58,22 @@ pub enum EventKey {
     CompositionEnd,
     /// 输入法组合取消。
     CompositionCancel,
+    /// 文本编辑应用前的可取消输入事件。
+    BeforeInput,
+    /// 剪贴板复制请求；沿祖先链冒泡。
+    Copy,
+    /// 剪贴板粘贴请求；沿祖先链冒泡。
+    Paste,
+    /// 剪贴板剪切请求；沿祖先链冒泡。
+    Cut,
+    /// 文本选区或光标位置变化。
+    SelectionChange,
+    /// 滚动容器发生滚动。
+    Scroll,
+    /// 滚动容器滚动结束。
+    ScrollEnd,
+    /// 元素布局尺寸变化。
+    Resize,
     /// 指针按下；鼠标、笔与触控共享。
     PointerDown,
     /// 捕获阶段的指针按下。
@@ -74,6 +102,8 @@ pub enum EventKey {
     PointerEnter,
     /// 指针离开元素；不冒泡。
     PointerLeave,
+    /// 指针捕获释放或丢失；在原捕获元素上派发。
+    LostPointerCapture,
     /// 笔/触控短按；与 click 二选一。
     Tap,
     /// 长按；默认触发上下文菜单。
@@ -126,15 +156,29 @@ pub const EVENT_KEYS: &[VocabularyEntry<EventKey>] = &[
     VocabularyEntry::new(EventKey::Input, "input"),
     VocabularyEntry::new(EventKey::Change, "change"),
     VocabularyEntry::new(EventKey::Submit, "submit"),
+    VocabularyEntry::new(EventKey::Reset, "reset"),
     VocabularyEntry::new(EventKey::KeyDown, "keydown"),
     VocabularyEntry::new(EventKey::KeyDownCapture, "keydown_capture"),
     VocabularyEntry::new(EventKey::KeyDownBubble, "keydown_bubble"),
+    VocabularyEntry::new(EventKey::KeyUp, "keyup"),
+    VocabularyEntry::new(EventKey::KeyUpCapture, "keyup_capture"),
+    VocabularyEntry::new(EventKey::KeyUpBubble, "keyup_bubble"),
     VocabularyEntry::new(EventKey::Focus, "focus"),
     VocabularyEntry::new(EventKey::Blur, "blur"),
+    VocabularyEntry::new(EventKey::FocusIn, "focusin"),
+    VocabularyEntry::new(EventKey::FocusOut, "focusout"),
     VocabularyEntry::new(EventKey::CompositionStart, "compositionstart"),
     VocabularyEntry::new(EventKey::CompositionUpdate, "compositionupdate"),
     VocabularyEntry::new(EventKey::CompositionEnd, "compositionend"),
     VocabularyEntry::new(EventKey::CompositionCancel, "compositioncancel"),
+    VocabularyEntry::new(EventKey::BeforeInput, "beforeinput"),
+    VocabularyEntry::new(EventKey::Copy, "copy"),
+    VocabularyEntry::new(EventKey::Paste, "paste"),
+    VocabularyEntry::new(EventKey::Cut, "cut"),
+    VocabularyEntry::new(EventKey::SelectionChange, "selectionchange"),
+    VocabularyEntry::new(EventKey::Scroll, "scroll"),
+    VocabularyEntry::new(EventKey::ScrollEnd, "scrollend"),
+    VocabularyEntry::new(EventKey::Resize, "resize"),
     VocabularyEntry::new(EventKey::PointerDown, "pointerdown"),
     VocabularyEntry::new(EventKey::PointerDownCapture, "pointerdown_capture"),
     VocabularyEntry::new(EventKey::PointerDownBubble, "pointerdown_bubble"),
@@ -149,6 +193,7 @@ pub const EVENT_KEYS: &[VocabularyEntry<EventKey>] = &[
     VocabularyEntry::new(EventKey::PointerCancelBubble, "pointercancel_bubble"),
     VocabularyEntry::new(EventKey::PointerEnter, "pointerenter"),
     VocabularyEntry::new(EventKey::PointerLeave, "pointerleave"),
+    VocabularyEntry::new(EventKey::LostPointerCapture, "lostpointercapture"),
     VocabularyEntry::new(EventKey::Tap, "tap"),
     VocabularyEntry::new(EventKey::LongPress, "longpress"),
     VocabularyEntry::new(EventKey::PanStart, "panstart"),

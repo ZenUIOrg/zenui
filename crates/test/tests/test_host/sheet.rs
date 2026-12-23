@@ -583,47 +583,29 @@ fn a_controlled_sheet_converges_when_the_parent_writes_the_signal() {
 
 #[test]
 fn a_drawer_has_no_backdrop_and_the_modal_sheet_does() {
+    let overlay_color = zenui::style::Color::Literal(
+        zenui::style::theme::Theme::light()
+            .color(zenui::style::token::ColorToken::Overlay)
+            .expect("overlay token"),
+    );
+    let backdrop_count = |win: &mut zenui_test::TestWindow<'_>| {
+        let scene = win.scene().expect("scene");
+        scene
+            .elements()
+            .iter()
+            .filter(|element| element.resolved_style().background() == Some(overlay_color))
+            .count()
+    };
+
     let mut app = declare(sheet_window_for(SheetSide::End));
     let window = app.show("main").expect("show");
     let mut win = app.window(window).expect("view");
     win.click("Open sheet").expect("open");
-    let modal_backdrops = win
-        .snapshot()
-        .expect("snapshot")
-        .elements()
-        .filter(|element| {
-            element.styles().iter().any(|declaration| {
-                declaration.property() == zenui::style::Property::Background
-                    && matches!(
-                        declaration.value(),
-                        zenui::style::StyleValue::Color(zenui::style::Color::Token(
-                            zenui::style::token::ColorToken::Overlay
-                        ))
-                    )
-            })
-        })
-        .count();
-    assert_eq!(modal_backdrops, 1);
+    assert_eq!(backdrop_count(&mut win), 1);
 
     let mut app = declare(drawer_window);
     let window = app.show("main").expect("show");
     let mut win = app.window(window).expect("view");
     win.click("Open drawer").expect("open");
-    let drawer_backdrops = win
-        .snapshot()
-        .expect("snapshot")
-        .elements()
-        .filter(|element| {
-            element.styles().iter().any(|declaration| {
-                declaration.property() == zenui::style::Property::Background
-                    && matches!(
-                        declaration.value(),
-                        zenui::style::StyleValue::Color(zenui::style::Color::Token(
-                            zenui::style::token::ColorToken::Overlay
-                        ))
-                    )
-            })
-        })
-        .count();
-    assert_eq!(drawer_backdrops, 0);
+    assert_eq!(backdrop_count(&mut win), 0);
 }

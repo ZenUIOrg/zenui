@@ -43,31 +43,29 @@ button, text-input {\
   border-radius: 0;\
 }";
 
-/// `Origin::Components`：内建控件的固有几何基底（ADR-0075），与 `layout/mod.rs` 单源对齐，可被作者规则覆盖。
+/// `Origin::Components`：内建控件的最小无样式几何基底（ADR-0075），与 `layout/mod.rs` 单源对齐，
+/// 不注入隐式背景、边框或内边距，全部视觉皮肤由作者/配方层 CSS 与 Tailwind 声明。
 const INTRINSIC_COMPONENTS_CSS: &str = "\
 button {\
   display: flex;\
   flex-direction: row;\
   align-items: center;\
   justify-content: center;\
-  padding: 4px 12px;\
-  border-width: 1px;\
-  min-height: 24px;\
   flex-shrink: 0;\
 }\
 text-input {\
   min-width: 80px;\
   min-height: 24px;\
-  padding: 4px 6px;\
-  border-width: 1px;\
   flex-grow: 1;\
   flex-basis: auto;\
   white-space-collapse: preserve;\
 }\
 checkbox {\
+  display: flex;\
+  align-items: center;\
+  justify-content: center;\
   width: 16px;\
   height: 16px;\
-  border-width: 1px;\
   flex-shrink: 0;\
 }\
 icon {\

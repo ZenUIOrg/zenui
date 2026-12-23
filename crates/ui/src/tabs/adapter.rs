@@ -33,7 +33,7 @@ use zenui_view::{
     Attr, BlurEvent, ChangeEvent, ChangeSubject, ChildrenFactory, ClickEvent, FocusEvent, Key,
     KeyEvent, Modifiers, PlanNode, Read, keyed_attr, on_blur, on_change, on_click, on_focus,
     on_keydown, semantic_label, semantic_relation, semantic_role, semantic_state, semantic_text,
-    show, styled_element, styled_element_with_ref,
+    show,
 };
 
 use super::styles::{panel_styles, root_styles, tab_styles, tablist_styles};
@@ -470,7 +470,7 @@ pub(crate) fn mount_tabs(
             selected[index].read(),
         ));
     }
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         Vec::new(),
         root_styles(),
@@ -517,7 +517,7 @@ fn tablist_node(
                 Read::<String>::Static(key.to_string()),
             ));
         }
-        children.push(styled_element_with_ref(
+        children.push(crate::ui_element_with_ref(
             "view",
             tab_refs[index],
             attrs,
@@ -530,7 +530,7 @@ fn tablist_node(
         semantic_role(Role::TabList),
         semantic_text(AttrKey::Orientation, "horizontal"),
     ];
-    styled_element("view", attrs, tablist_styles(), Vec::new(), children)
+    crate::ui_element("view", attrs, tablist_styles(), Vec::new(), children)
 }
 
 /// 一个 tabpanel 的条件挂载。
@@ -561,7 +561,7 @@ fn panel_show(
                 }
                 None => Vec::new(),
             };
-            Ok(MountPlan::new(vec![styled_element_with_ref(
+            Ok(MountPlan::new(vec![crate::ui_element_with_ref(
                 "view",
                 panel_ref,
                 attrs,

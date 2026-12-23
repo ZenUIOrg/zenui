@@ -111,6 +111,16 @@ impl WindowCtx {
         })
     }
 
+    /// 当前窗口的 `:focus-visible` 状态；键盘/无障碍获焦为真，指针按压为假。
+    pub fn focus_visible(self) -> Result<bool, WindowError> {
+        crate::context::with_state_of(self.runtime, |state| {
+            if !state.window_is_live(self.key, self.activation, self.owner) {
+                return Err(WindowError::Stale);
+            }
+            Ok(state.focus_visible_in(crate::runtime::TreeSlot::Window(self.key)))
+        })
+    }
+
     /// 请求打开或聚焦目录窗口；宿主在本次事件/交付结算后执行。
     ///
     /// 只能在 `Event` 或 `Delivery` 处理器中调用。目标窗口已可见时只聚焦，

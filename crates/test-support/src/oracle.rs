@@ -1353,10 +1353,13 @@ fn project_node(node: &SnapshotNode, local: bool) -> Projected {
                     (attr.name().to_owned(), value)
                 })
                 .collect(),
-            styles: element
-                .styles()
-                .iter()
-                .map(|style| format!("{style:?}"))
+            styles: std::iter::once(format!("{:?}", element.style_set()))
+                .chain(
+                    element
+                        .inline_decls()
+                        .iter()
+                        .map(|decl| format!("{decl:?}")),
+                )
                 .collect(),
             // 语义投影（可聚焦性与已挂载动作）也是快照的一部分；参考视图与
             // 增量视图声明相同的处理器，因此两侧必须一致。

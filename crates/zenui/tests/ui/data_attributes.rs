@@ -1,31 +1,24 @@
-//! 部件写入的 `data-*` 属性进入快照，class 的数据属性条件读同一份属性。
-//!
-//! 键来自封闭词表；未登记的键在场景侧同样被拒绝。
+//! 部件写入的 `data-*` 属性进入快照，Tailwind `data-[…]:` 条件读同一份属性。
 
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::vocabulary::DataKey;
-use zenui::view::{data_attr, semantic_label, styled_element};
-use zenui::{component, view};
+use zenui::style::token::ColorToken;
+use zenui::view::{PartContext, attr, semantic_label};
+use zenui::{component, recipe, view};
 
 /// 发布两个 data 属性并声明一条读它们的数据属性条件。
 #[component]
 fn Probe(label: impl Into<String>) -> MountResult<MountPlan> {
     let label = label.into();
-    let classes = zenui::style::parse_class_literal("bg-accent data-[variant=outline]:bg-surface")
-        .expect("recipe");
-    Ok(MountPlan::new(vec![styled_element(
-        "view",
-        vec![
-            semantic_label(Read::Static(label)),
-            data_attr(DataKey::Variant, "outline"),
-            data_attr(DataKey::Slot, Read::Static(String::from("card-header"))),
-        ],
-        classes,
-        Vec::new(),
-        Vec::new(),
-    )]))
+    let part = PartContext::new()
+        .attr(semantic_label(Read::Static(label)))
+        .attr(attr("data-variant", "outline"))
+        .attr(attr("data-slot", Read::Static(String::from("card-header"))))
+        .sheet(recipe!("bg-primary data-[variant=outline]:bg-surface"));
+    view! {
+        <view part={part} />
+    }
 }
 
 #[test]
@@ -45,12 +38,10 @@ fn a_component_publishes_its_data_attributes() {
         element.attr("data-slot").and_then(SnapshotAttr::as_text),
         Some("card-header")
     );
-    assert!(
-        element
-            .styles()
-            .iter()
-            .any(|declaration| declaration.condition()
-                == zenui::style::Condition::attr(DataKey::Variant, Some("outline"))),
-        "class 的数据属性条件与属性同源"
+    let resolved = crate::cascade_probe::resolve(element);
+    assert_eq!(
+        resolved.paint.background_color.0,
+        crate::cascade_probe::token_rgba(ColorToken::Surface),
+        "class 的数据属性条件与属性同源并在真实 Cascade 引擎下生效"
     );
 }

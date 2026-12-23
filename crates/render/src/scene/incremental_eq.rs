@@ -116,10 +116,7 @@ pub(super) fn resolved_structural_equal(
         outline_width: _,
         outline_color: _,
         outline_offset: _,
-        outline_radius: _,
-        outline_radius_full: _,
         opacity: _,
-        mirrored: _,
         icon_stroke: _,
         object_fit: _,
         image_align_x: _,
@@ -139,9 +136,6 @@ pub(super) fn resolved_structural_equal(
         scrollbar_width: a_sw,
         transform: a_tr,
         transition: a_trans,
-        animation: a_anim,
-        loop_period_ms: a_lp,
-        loop_easing: a_le,
         container: a_ct,
         visibility: a_vis,
         isolation: a_iso,
@@ -162,10 +156,7 @@ pub(super) fn resolved_structural_equal(
         outline_width: _,
         outline_color: _,
         outline_offset: _,
-        outline_radius: _,
-        outline_radius_full: _,
         opacity: _,
-        mirrored: _,
         icon_stroke: _,
         object_fit: _,
         image_align_x: _,
@@ -184,9 +175,6 @@ pub(super) fn resolved_structural_equal(
         scrollbar_width: b_sw,
         transform: b_tr,
         transition: b_trans,
-        animation: b_anim,
-        loop_period_ms: b_lp,
-        loop_easing: b_le,
         container: b_ct,
         visibility: b_vis,
         isolation: b_iso,
@@ -210,9 +198,6 @@ pub(super) fn resolved_structural_equal(
         && a_sw == b_sw
         && a_tr == b_tr
         && a_trans == b_trans
-        && a_anim == b_anim
-        && a_lp == b_lp
-        && a_le == b_le
         && a_ct == b_ct
         && a_vis == b_vis
         && a_iso == b_iso

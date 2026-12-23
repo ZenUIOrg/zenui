@@ -7,7 +7,7 @@
 pub use zenui_presentation::{
     Appearance, NodeId, NodeStatus, PresentationDelta, PresentationKey, PresentationSnapshot,
     PresentationUpdate, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-    SnapshotMountedRow, SnapshotNode, SnapshotOrientation, SnapshotRelations, SnapshotRowBand,
-    SnapshotSemantics, SnapshotSortDirection, SnapshotState, SnapshotText, SnapshotValue,
-    SnapshotValueRange, TextEditState,
+    SnapshotLive, SnapshotModalMode, SnapshotMountedRow, SnapshotNode, SnapshotOrientation,
+    SnapshotRelations, SnapshotRowBand, SnapshotSemantics, SnapshotSortDirection, SnapshotState,
+    SnapshotText, SnapshotValue, SnapshotValueRange, TextEditState,
 };

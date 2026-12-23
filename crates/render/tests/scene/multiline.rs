@@ -3,16 +3,16 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::parse_class_literal;
 use zenui_presentation::{
-    Appearance, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode,
-    SnapshotSemantics, SnapshotValue, TextEditState,
+    Appearance, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotNode, SnapshotSemantics,
+    SnapshotValue, TextEditState,
 };
 use zenui_render::accessibility;
 use zenui_render::{
     CaretMotion, InteractionPaths, Point as ScenePoint, Scene, SceneEnv, ScrollOffset, Viewport,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(600.0, 400.0, 1.0).expect("viewport")
@@ -22,18 +22,10 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
-}
-
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
-}
-
 /// 一个 `text-input` 叶子；属性按数据键顺序给出。
 struct Input {
     attrs: Vec<(&'static str, SnapshotValue)>,
-    styles: Vec<StyleDeclaration>,
+    css: Vec<String>,
     value: &'static str,
     caret: usize,
     selection: Option<(usize, usize)>,
@@ -46,7 +38,7 @@ impl Input {
     fn new(value: &'static str) -> Self {
         Self {
             attrs: Vec::new(),
-            styles: Vec::new(),
+            css: Vec::new(),
             value,
             caret: 0,
             selection: None,
@@ -68,7 +60,7 @@ impl Input {
     }
 
     fn width(mut self, value: f32) -> Self {
-        self.styles.push(width(value));
+        self.css.push(format!("width: {value}px"));
         self
     }
 
@@ -97,25 +89,23 @@ impl Input {
                 .into_iter()
                 .map(|(name, value)| SnapshotAttr::new(name, value)),
         );
-        SnapshotNode::Element(SnapshotElement::new(
-            node(slot),
-            "text-input",
-            attrs,
-            StyleList::from_vec({
-                let mut styles = classes("");
-                styles.extend(self.styles);
-                styles
-            }),
-            Some(TextEditState::new(
-                self.caret,
-                self.caret,
-                self.selection,
-                self.preedit.map(str::to_owned),
-                self.composition,
-            )),
-            SnapshotSemantics::default().with_label("editor"),
-            Vec::new(),
-        ))
+        SnapshotNode::Element(
+            SnapshotElement::new(
+                node(slot),
+                "text-input",
+                attrs,
+                Some(TextEditState::new(
+                    self.caret,
+                    self.caret,
+                    self.selection,
+                    self.preedit.map(str::to_owned),
+                    self.composition,
+                )),
+                SnapshotSemantics::default().with_label("editor"),
+                Vec::new(),
+            )
+            .with_inline_decls(tw_fixture::join_css(&self.css)),
+        )
     }
 }
 
@@ -126,30 +116,28 @@ fn page(child: SnapshotNode) -> Vec<SnapshotNode> {
 fn page_with_height(child: SnapshotNode, height_value: Option<f32>) -> Vec<SnapshotNode> {
     // 顶层元素会随根 flex 增长（`with_grow`）；固定高度的盒子放在页面内部，
     // 输入才能在受限高度里用自己的内部滚动。
-    let mut box_styles = classes("flex-col");
-    box_styles.push(width(600.0));
+    let mut box_css = vec![String::from("width: 600px")];
     if let Some(height_value) = height_value {
-        box_styles.push(StyleDeclaration::inline(
-            Property::Height,
-            StyleValue::Length(px(height_value)),
-        ));
+        box_css.push(format!("height: {height_value}px"));
     }
-    let box_node = SnapshotNode::Element(SnapshotElement::new(
-        node(3),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(box_styles),
-        None,
-        SnapshotSemantics::default(),
-        vec![child],
-    ));
-    let mut page_styles = classes("flex-col");
-    page_styles.push(width(600.0));
-    vec![SnapshotNode::Element(SnapshotElement::new(
+    let box_node = SnapshotNode::Element(
+        SnapshotElement::new(
+            node(3),
+            "view",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            vec![child],
+        )
+        .with_style_set(tw_fixture::style_set("flex flex-col"))
+        .with_inline_decls(tw_fixture::join_css(&box_css)),
+    );
+    vec![SnapshotNode::Element(tw_fixture::element(
         node(1),
         "view",
+        "flex flex-col",
+        "width: 600px",
         Vec::new(),
-        StyleList::from_vec(page_styles),
         None,
         SnapshotSemantics::default(),
         vec![box_node],
@@ -303,11 +291,17 @@ fn caret_motion_moves_by_visual_lines_and_keeps_the_visual_x() {
         .expect("element")
         .caret_at_value(down)
         .expect("target caret");
-    assert!(down >= 10, "the target is on the third line");
-    assert!(
-        (down_rect.x - x).abs() <= 2.0,
-        "the visual x is preserved across lines"
-    );
+    assert!(down > 10, "the target is past the start of the third line");
+    let chosen_dist = (down_rect.x - x).abs();
+    let elem = scene.node(node(2)).expect("element");
+    for candidate in 10..=18 {
+        let cand_x = elem.caret_at_value(candidate).expect("candidate caret").x;
+        assert!(
+            chosen_dist <= (cand_x - x).abs() + 0.01,
+            "chosen caret {down} (x={}, dist={chosen_dist}) must be the closest to x={x} on line 3 (candidate {candidate} had x={cand_x})",
+            down_rect.x
+        );
+    }
 }
 
 #[test]

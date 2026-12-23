@@ -5,8 +5,8 @@ mod scope_tests;
 
 #[test]
 fn unsupported_events_are_rejected() {
-    let error = expand(quote! { <button on:paste={move || {}} /> }).unwrap_err();
-    assert_eq!(error.to_string(), "unknown event `paste`");
+    let error = expand(quote! { <button on:touchforcechange={move || {}} /> }).unwrap_err();
+    assert_eq!(error.to_string(), "unknown event `touchforcechange`");
 }
 
 #[test]
@@ -43,10 +43,7 @@ fn registered_roles_and_aliases_lower_to_typed_semantics() {
     assert!(tokens.contains("AttrKey :: Pressed"), "{tokens}");
     assert!(tokens.contains("AttrKey :: Selected"), "{tokens}");
     assert!(!tokens.contains("keyed_attr"), "no attribute data path");
-    assert!(
-        tokens.contains("intrinsic_element") || tokens.contains("intrinsic_styled_element"),
-        "{tokens}"
-    );
+    assert!(tokens.contains("intrinsic_element"), "{tokens}");
     assert!(tokens.contains("Intrinsic :: View"), "{tokens}");
 }
 
@@ -62,14 +59,14 @@ fn dynamic_role_keeps_the_expression_path() {
 
 #[test]
 fn unknown_aria_attributes_name_the_bad_token_and_the_migration() {
-    let error = expand(quote! { <view aria:modal="true" /> }).unwrap_err();
+    let error = expand(quote! { <view aria:bogus="true" /> }).unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("unknown aria attribute `aria:modal`"),
+        message.contains("unknown aria attribute `aria:bogus`"),
         "{message}"
     );
     assert!(message.contains("aria:label"), "{message}");
-    assert!(message.contains("selected"), "{message}");
+    assert!(message.contains("aria:disabled"), "{message}");
 }
 
 #[test]
@@ -153,12 +150,10 @@ fn ref_binds_intrinsic_elements_through_the_typed_constructor() {
     let expanded = expand(quote! {
         <view ref={handle} class="p-2" />
     })
-    .expect("a styled ref keeps the styled constructor");
+    .expect("a ref with Tailwind class uses intrinsic_element_with_ref + caller sheet");
     let tokens = expanded.to_string();
-    assert!(
-        tokens.contains("intrinsic_styled_element_with_ref"),
-        "{tokens}"
-    );
+    assert!(tokens.contains("intrinsic_element_with_ref"), "{tokens}");
+    assert!(tokens.contains("with_caller_sheet"), "{tokens}");
 }
 
 #[test]
@@ -337,123 +332,86 @@ fn data_position_closures_must_take_no_arguments() {
 }
 
 #[test]
-fn style_literals_name_the_expected_type_and_constructor() {
+fn style_literals_validate_css_and_reject_non_string_literals() {
     let error = expand(quote! { <view style:height="tall" /> }).unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("style:height expects a Length, not a string literal"),
+        message.contains("invalid CSS value for `style:height`"),
         "{message}"
     );
-    assert!(message.contains("px(12.0)"), "{message}");
+
+    let ok_css_height = expand(quote! { <view style:height="120px" /> })
+        .expect("valid CSS literal on style:height lowers");
+    assert!(
+        ok_css_height.to_string().contains("with_css_style"),
+        "{ok_css_height}"
+    );
 
     let error = expand(quote! { <view style:width=12 /> }).unwrap_err();
     let message = error.to_string();
-    assert!(
-        message.contains("style:width expects a Length, not an integer literal"),
-        "{message}"
-    );
+    assert!(message.contains("not an integer literal"), "{message}");
 
     let error = expand(quote! { <view style:opacity=-1.0 /> }).unwrap_err();
     let message = error.to_string();
-    assert!(
-        message.contains("style:opacity expects an Opacity, not a float literal"),
-        "{message}"
-    );
-    assert!(message.contains("Opacity::percent(50)"), "{message}");
+    assert!(message.contains("not a float literal"), "{message}");
 
-    let error = expand(quote! { <view style:color="red" /> }).unwrap_err();
-    let message = error.to_string();
+    let ok_css_color = expand(quote! { <view style:color="red" /> })
+        .expect("valid CSS literal on style:color lowers");
     assert!(
-        message.contains("style:color expects a Color, not a string literal"),
-        "{message}"
+        ok_css_color.to_string().contains("with_css_style"),
+        "{ok_css_color}"
     );
-    assert!(message.contains("Color::Token"), "{message}");
-    assert!(!message.contains("plan.rs"), "{message}");
 }
 
 #[test]
-fn max_size_styles_lower_to_typed_constructors() {
+fn max_size_styles_lower_to_css_style() {
     let expanded = expand(quote! {
         <view style:max-height={px(120.0)} style:max-width={px(240.0)} />
     })
     .expect("max-size styles lower");
     let tokens = expanded.to_string();
-    assert!(tokens.contains("style_max_height"), "{tokens}");
-    assert!(tokens.contains("style_max_width"), "{tokens}");
+    assert!(tokens.contains("with_css_style"), "{tokens}");
+    assert!(tokens.contains("\"max-height\""), "{tokens}");
+    assert!(tokens.contains("\"max-width\""), "{tokens}");
 
     let error = expand(quote! { <view style:max-height="tall" /> }).unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("style:max-height expects a Length, not a string literal"),
+        message.contains("invalid CSS value for `style:max-height`"),
         "{message}"
     );
 }
 
 #[test]
-fn stacking_classes_lower_to_z_layer_declarations() {
-    let expanded =
-        expand(quote! { <view class="absolute z-overlay" /> }).expect("stacking classes lower");
-    let tokens = expanded.to_string();
-    assert!(tokens.contains("ZIndex"), "{tokens}");
-    assert!(tokens.contains("ZLayerToken :: Overlay"), "{tokens}");
-}
-
-#[test]
-fn outline_and_ring_classes_lower_to_paint_declarations() {
+fn stacking_and_outline_classes_lower_through_tailwind_4() {
     let expanded = expand(quote! {
-        <view class="focus-visible:ring outline-offset-2 outline-radius-lg" />
+        <view class="absolute z-50 focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 rounded-lg" />
     })
-    .expect("outline classes lower");
-    let tokens = expanded.to_string();
-    for expected in [
-        "OutlineWidth",
-        "OutlineColor",
-        "ColorToken :: Ring",
-        "OutlineOffset",
-        "OutlineRadius",
-        "Condition :: single",
-        "Layer :: FocusVisible",
-    ] {
-        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
-    }
-}
-
-#[test]
-fn stacked_classes_lower_to_an_ordered_layer_list() {
-    let expanded =
-        expand(quote! { <view class="dark:hover:bg-accent" /> }).expect("stacked conditions lower");
+    .expect("Tailwind 4.3.5 stacking and outline classes lower");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Condition :: from_layers ([:: zenui :: style :: Layer :: Dark , :: zenui :: style :: Layer :: Hover])"),
+        tokens.contains("Sheet :: interned_lowered_class"),
         "{tokens}"
     );
+    assert!(tokens.contains("z-index"), "{tokens}");
+    assert!(tokens.contains("outline-offset"), "{tokens}");
+    assert!(tokens.contains(":focus-visible"), "{tokens}");
 }
 
 #[test]
-fn wide_breakpoint_conditions_lower_to_their_variants() {
-    let expanded = expand(quote! { <view class="3xl:flex-row @h-4xl:flex-col" /> })
-        .expect("wide breakpoint conditions lower");
+fn stacked_and_data_variant_classes_lower_through_tailwind_4() {
+    let expanded = expand(quote! {
+        <view class="dark:hover:bg-accent data-[size=lg]:w-4 data-open:opacity-100" />
+    })
+    .expect("stacked dark:hover and data-* conditions lower through Tailwind 4.3.5");
     let tokens = expanded.to_string();
-    for expected in [
-        "Layer :: ViewportWidth (:: zenui :: style :: Breakpoint :: ThreeXLarge)",
-        "Layer :: ContainerHeight (:: zenui :: style :: Breakpoint :: FourXLarge)",
-    ] {
-        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
-    }
-}
-
-#[test]
-fn data_attribute_conditions_lower_to_typed_keys() {
-    let expanded = expand(quote! { <view class="data-[size=lg]:w-4" /> })
-        .expect("data attribute conditions lower");
-    let tokens = expanded.to_string();
-    for expected in [
-        "Layer :: Attr",
-        "DataKey :: Size",
-        "value : :: core :: option :: Option :: Some (\"lg\")",
-    ] {
-        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
-    }
+    assert!(
+        tokens.contains("Sheet :: interned_lowered_class"),
+        "{tokens}"
+    );
+    assert!(tokens.contains("prefers-color-scheme: dark"), "{tokens}");
+    assert!(tokens.contains("data-size"), "{tokens}");
+    assert!(tokens.contains("data-open"), "{tokens}");
 }
 
 #[test]
@@ -470,22 +428,21 @@ fn colons_inside_brackets_do_not_stack() {
 }
 
 #[test]
-fn text_layout_classes_lower_to_typed_declarations() {
+fn text_layout_classes_lower_through_tailwind_4() {
     let expanded = expand(quote! {
         <text class="truncate line-clamp-2 underline tracking-wide break-words break-all whitespace-nowrap" />
     })
     .expect("text layout classes lower");
     let tokens = expanded.to_string();
     for expected in [
-        "TextWrap",
-        "TextOverflow",
-        "LineClamp",
-        "TextDecoration",
-        "LetterSpacing",
-        "LetterSpacingToken :: Wide",
-        "OverflowWrap",
-        "WordBreak",
-        "TextWrapMode :: NoWrap",
+        "Sheet :: interned_lowered_class",
+        "text-overflow",
+        "-webkit-line-clamp",
+        "text-decoration-line",
+        "letter-spacing",
+        "overflow-wrap",
+        "word-break",
+        "white-space",
     ] {
         assert!(tokens.contains(expected), "missing {expected}: {tokens}");
     }
@@ -554,7 +511,11 @@ fn an_explicit_view_root_rewrites_generated_paths() {
     .expect("an explicit root lowers");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains(":: zenui_runtime :: view :: intrinsic_styled_element"),
+        tokens.contains(":: zenui_runtime :: view :: intrinsic_element"),
+        "{tokens}"
+    );
+    assert!(
+        tokens.contains(":: zenui_runtime :: style :: cascade :: Sheet :: interned_lowered_class"),
         "{tokens}"
     );
     assert!(
@@ -694,11 +655,14 @@ fn component_docs_are_moved_to_the_generated_struct() {
 }
 
 #[test]
-fn a_component_class_lowers_to_a_static_class_list() {
+fn a_component_class_lowers_to_a_static_sheet() {
     let expanded = expand(quote! { <Probe class="bg-accent p-2" /> })
         .expect("a component class literal expands");
     let tokens = expanded.to_string();
-    assert!(tokens.contains("ClassList :: from_static"), "{tokens}");
+    assert!(
+        tokens.contains("Sheet :: interned_lowered_class"),
+        "{tokens}"
+    );
     assert!(tokens.contains(". class ("), "{tokens}");
 }
 
@@ -714,7 +678,7 @@ fn a_component_class_literal_is_validated_and_an_expression_passes_through() {
     let tokens = expanded.to_string();
     assert!(tokens.contains(". class ("), "{tokens}");
     assert!(tokens.contains("classes"), "{tokens}");
-    assert!(!tokens.contains("ClassList :: from_static"), "{tokens}");
+    assert!(!tokens.contains("ClassList"), "{tokens}");
 }
 
 #[test]
@@ -730,7 +694,7 @@ fn optional_parameters_default_and_required_parameters_still_report_missing_prop
         quote! {
             pub fn Probe(
                 label: String,
-                #[optional] class: ClassList,
+                #[optional] class: ClassInput,
             ) -> MountResult<MountPlan> {
                 view! { <text>{label}</text> }
             }
@@ -762,17 +726,6 @@ fn unknown_parameter_attributes_are_rejected() {
 }
 
 #[test]
-fn data_conditions_lower_to_typed_data_keys() {
-    let expanded = expand(quote! { <view class="data-[size=lg]:w-4 data-slot:w-2" /> })
-        .expect("data conditions expand");
-    let tokens = expanded.to_string();
-    assert!(tokens.contains("Layer :: Attr"), "{tokens}");
-    assert!(tokens.contains("DataKey :: Size"), "{tokens}");
-    assert!(tokens.contains("DataKey :: Slot"), "{tokens}");
-    assert!(tokens.contains("Some (\"lg\")"), "{tokens}");
-}
-
-#[test]
 fn open_data_conditions_lower_through_tailwind_4() {
     let expanded = expand(quote! { <view class="data-[nope]:w-4" /> })
         .expect("Tailwind 4.3.5 accepts arbitrary data-[...] variants");
@@ -782,4 +735,33 @@ fn open_data_conditions_lower_through_tailwind_4() {
         "{tokens}"
     );
     assert!(tokens.contains("[data-nope]"), "{tokens}");
+}
+
+#[test]
+fn modal_literal_is_validated_at_compile_time_and_style_prop_blocks_smuggling() {
+    for valid in [
+        "true",
+        "full",
+        "trap-focus",
+        "Trap-Focus",
+        "pointer",
+        "false",
+        "none",
+    ] {
+        expand(quote! { <view role="dialog" modal=#valid /> })
+            .unwrap_or_else(|e| panic!("valid modal={valid:?} must expand: {e}"));
+    }
+    let bad_modal = expand(quote! { <view role="dialog" modal="bogus" /> })
+        .expect_err("unknown modal literal must be rejected at compile time");
+    assert!(
+        bad_modal.to_string().contains("invalid modal mode"),
+        "{bad_modal}"
+    );
+
+    let smuggled = expand(quote! { <view style:width="10px; background-color: red" /> })
+        .expect_err("semicolon declaration smuggling in style:<prop> must be rejected");
+    assert!(
+        smuggled.to_string().contains("invalid CSS value"),
+        "{smuggled}"
+    );
 }

@@ -17,10 +17,10 @@ use taffy::prelude::Style;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::cascade::{
     CascadeDirection, CascadePseudoElement, ComputedStyle, ContentVal, DisplayVal, Environment,
-    Inherited, LegacyCoexistence, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask,
-    Resolve, ResolveInput, ResolveOutput, StandardProperty, TextAlignVal, TextDecorationLineFlags,
-    TextDecorationStyleVal, TextDecorationThicknessVal, TextOverflowVal, TextShadowLayer,
-    ThemeGeneration, WrittenProperties,
+    Inherited, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask, Resolve, ResolveInput,
+    ResolveOutput, StandardProperty, TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal,
+    TextDecorationThicknessVal, TextOverflowVal, TextShadowLayer, ThemeGeneration,
+    WrittenProperties,
 };
 use zenui_style::{Color, Direction, TextDecoration};
 
@@ -45,7 +45,7 @@ use super::paint_visuals::{
 use super::property_tree::{ClipId, ClipShape, EffectGroupKey, EffectId, TransformId};
 use super::retained::{NodeMeta, RetainedLayout, invalidate};
 use super::stacking::{CollectedNode, CollectedTree, SceneLayer, element_has_filter_op};
-use super::style::{Intrinsic, LegacyWinners, ResolvedStyle, SizeContext};
+use super::style::{Intrinsic, ResolvedStyle, SizeContext};
 use super::style_interp::{
     expand_for_text_overflow_effects, paint_bounds, physical_text_align, taffy_direction,
     text_decorations, translated_runs,
@@ -92,6 +92,7 @@ pub struct PseudoSceneElement {
     clip: Rect,
     content_rect: Rect,
     paint_bounds: Rect,
+    computed: Arc<ComputedStyle>,
     resolved: ResolvedStyle,
     layer: SceneLayer,
     text: Vec<TextRun>,
@@ -127,6 +128,11 @@ impl PseudoSceneElement {
     /// 变换、阴影与外轮廓扩展后的保守绘制边界（场景坐标）。
     pub const fn paint_bounds(&self) -> Rect {
         self.paint_bounds
+    }
+
+    /// 伪元素实时级联计算样式（含动效采样）。
+    pub fn computed_style(&self) -> &ComputedStyle {
+        &self.computed
     }
 
     /// 伪元素解析后的绘制样式。
@@ -279,6 +285,7 @@ pub(super) fn refresh_animated_inline_pseudos(
         base_facts: &base_facts,
         inherited: &inherited,
         primary_computed: anim_computed,
+        ancestor_comps: cascade.ancestor_components(element.key()),
         ancestor_utils: cascade.ancestor_utilities(element.key()),
         cascade_env,
     };
@@ -319,6 +326,7 @@ struct PseudoResolveCtx<'a> {
     base_facts: &'a zenui_style::cascade::Facts,
     inherited: &'a Inherited,
     primary_computed: &'a ComputedStyle,
+    ancestor_comps: &'a [zenui_style::cascade::SheetRef],
     ancestor_utils: &'a [zenui_style::cascade::SheetRef],
     cascade_env: &'a Environment,
 }
@@ -341,10 +349,11 @@ impl PseudoResolveCtx<'_> {
             Some(preflight_base_sheet()),
             Some(intrinsic_components_sheet()),
         )
+        .with_ancestor_components(self.ancestor_comps)
         .with_ancestor_utilities(self.ancestor_utils)
         .with_parent_style(self.primary_computed);
         // CSS 内联 `style="..."` 永不作用于伪元素，因此传入空内联声明切片。
-        Resolve::run_with_coexistence_and_deps(input, LegacyCoexistence::EMPTY, &[], dep_recorder)
+        Resolve::run_with_extra_inline_and_deps(input, &[], dep_recorder)
             .map_err(|err| map_resolve_error(self.element.id(), err))
     }
 }
@@ -428,6 +437,7 @@ pub(super) fn resolve_pseudo_elements(
         base_facts: &base_facts,
         inherited: &inherited,
         primary_computed,
+        ancestor_comps: cascade.ancestor_components(element.key()),
         ancestor_utils: cascade.ancestor_utilities(element.key()),
         cascade_env,
     };
@@ -536,9 +546,7 @@ fn resolve_generated_box(
     let (cascade_transform, paint_visuals, order) = overlay_computed_style(
         &out,
         ctx.primary_computed.props.direction,
-        false,
         None,
-        LegacyWinners::default(),
         calcs,
         &mut style,
         &mut resolved,
@@ -547,7 +555,6 @@ fn resolve_generated_box(
     let pseudo_logical_align = resolved.text.align;
     resolved.text.direction = resolved.direction();
     resolved.text.align = physical_text_align(resolved.text.align, resolved.direction());
-    resolved.mirrored &= resolved.direction().is_rtl();
     apply_effective_contain_and_overflow(&mut style, resolved);
     let pre_gutter_box = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
         &mut style,
@@ -672,7 +679,7 @@ fn resolve_placeholder_visual(
     let text_style = has_typo_override.then(|| {
         let mut r = owner_resolved;
         r.text.align = owner_logical_align;
-        overlay_typography(&out, LegacyWinners::default(), &mut r);
+        overlay_typography(&out, &mut r);
         if exp.contains(StandardProperty::Direction) {
             r.direction = match out.style.props.direction {
                 CascadeDirection::Ltr => Direction::Ltr,
@@ -785,6 +792,7 @@ pub(super) fn create_pseudo_taffy_node(
             resolved: Some(spec.resolved),
             cascade_transform: spec.cascade_transform.clone(),
             paint_visuals: spec.paint_visuals.clone(),
+            computed: Some(Arc::clone(&spec.computed)),
             target_computed: Some(spec.computed),
             target_style: Some(spec.style),
             pre_gutter_box: spec.pre_gutter_box,
@@ -1053,6 +1061,7 @@ impl RetainedLayout {
                     m.resolved = Some(spec.resolved);
                     m.cascade_transform = spec.cascade_transform.clone();
                     m.paint_visuals = spec.paint_visuals.clone();
+                    m.computed = Some(Arc::clone(&spec.computed));
                     m.target_computed = Some(spec.computed);
                     m.target_style = Some(spec.style);
                     m.pre_gutter_box = spec.pre_gutter_box;
@@ -1157,6 +1166,11 @@ pub(super) fn emit_pseudo_node(
     let resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
         message: String::from("a laid-out pseudo-element has no resolved style"),
     })?;
+    let computed = meta
+        .computed
+        .clone()
+        .or_else(|| meta.target_computed.clone())
+        .unwrap_or_else(|| Arc::new(ComputedStyle::default()));
     let target_resolved = meta.target_resolved.unwrap_or(resolved);
     let cascade_transform = meta.cascade_transform.clone();
     let target_cascade_transform = meta.target_cascade_transform.clone();
@@ -1386,6 +1400,7 @@ pub(super) fn emit_pseudo_node(
         clip,
         content_rect,
         paint_bounds: paint_bounds_world,
+        computed,
         resolved,
         layer,
         text: scene_runs,
@@ -1427,6 +1442,7 @@ pub(super) fn emit_pseudo_node(
             image: None,
             foreground_hit_rects: Vec::new(),
             window_frame_overlay: false,
+            checkbox_native_indicator: false,
         })
     });
     let has_filter_op = paint_element.as_deref().is_some_and(element_has_filter_op);

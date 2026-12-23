@@ -6,10 +6,9 @@ use std::rc::Rc;
 use zenui::prelude::*;
 use zenui::presentation::{NodeId, SnapshotElement, SnapshotNode};
 use zenui::style::token::ColorToken;
-use zenui::style::{Color, Property, StyleValue};
 use zenui::ui::{Alert, AlertOptions, AlertVariant};
 
-use super::support::{label_id, snapshot, style};
+use super::support::{bg, label_id, snapshot, text_color};
 
 fn subtree_text(element: &SnapshotElement) -> String {
     fn walk(node: &SnapshotNode, text: &mut String) {
@@ -69,23 +68,20 @@ fn variants_pick_the_live_region_role_and_the_accent_token() {
             "{variant:?}"
         );
 
+        let accent_colors = [
+            ColorToken::Info,
+            ColorToken::Success,
+            ColorToken::Warning,
+            ColorToken::Destructive,
+        ]
+        .map(crate::cascade_probe::token_rgba);
         let accent = presenting
             .elements()
-            .find(|element| {
-                matches!(
-                    style(element, Property::Background),
-                    Some(StyleValue::Color(Color::Token(
-                        ColorToken::Info
-                            | ColorToken::Success
-                            | ColorToken::Warning
-                            | ColorToken::Destructive
-                    )))
-                )
-            })
+            .find(|element| accent_colors.contains(&bg(element)))
             .expect("accent bar");
         assert_eq!(
-            style(accent, Property::Background),
-            Some(StyleValue::Color(Color::Token(token))),
+            bg(accent),
+            crate::cascade_probe::token_rgba(token),
             "{variant:?}"
         );
     }
@@ -189,8 +185,8 @@ fn an_optional_icon_is_decorative_and_tokenized() {
         .expect("icon");
     assert_eq!(icon.label(), None, "the icon is decorative");
     assert_eq!(
-        style(icon, Property::TextColor),
-        Some(StyleValue::Color(Color::Token(ColorToken::Warning)))
+        text_color(icon),
+        crate::cascade_probe::token_rgba(ColorToken::Warning)
     );
 }
 

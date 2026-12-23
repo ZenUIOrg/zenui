@@ -141,7 +141,7 @@ fn lower_candidates_with_defaults_resolves_palette_spacing_and_animation_standal
     assert!(style.paint.background_color.0[0] > 200);
     assert_eq!(
         style.paint.border_radius.top_left,
-        LengthPercentage::Px(FixedPx::from_px_i32(8))
+        LengthPercentage::Px(FixedPx::from_px_i32(10))
     );
     assert_eq!(style.text.font_size, FixedPx::from_px_i32(14));
     let fx = style.effects.as_ref().expect("effects");
@@ -873,5 +873,217 @@ fn lowered_keyframes_ast_blocks_smuggling_enforces_parity_and_budget() {
             }],
         },
         PropertyId::Standard(StandardProperty::Opacity),
+    );
+}
+
+#[test]
+fn zenui_tw_animate_and_shadcn_extensions_lower_under_current() {
+    let mut ds = DesignSystem::zenui();
+    let tokens = [
+        "animate-in",
+        "animate-out",
+        "fade-in",
+        "fade-in-0",
+        "fade-out-0",
+        "zoom-in-95",
+        "zoom-out-95",
+        "slide-in-from-top-2",
+        "slide-in-from-bottom-2",
+        "slide-in-from-left-2",
+        "slide-in-from-right-2",
+        "slide-in-from-start-2",
+        "slide-in-from-end-2",
+        "slide-out-to-top-2",
+        "slide-out-to-right-52",
+        "fill-mode-forwards",
+        "animate-accordion-down",
+        "animate-accordion-up",
+        "animate-caret-blink",
+        "no-scrollbar",
+        "shimmer",
+        "shimmer-none",
+        "scroll-fade-y",
+        "scroll-fade-x",
+        "scroll-fade-b",
+        "cursor-e-resize",
+        "cursor-w-resize",
+        "cursor-ew-resize",
+        "cursor-auto",
+        "min-h-lh",
+        "min-h-[1lh]",
+        "min-w-[14ch]",
+    ];
+    let lowered = ds
+        .lower_candidates_with_defaults(&tokens, CapabilityMatrix::CURRENT)
+        .expect("all shadcn / tw-animate-css / cursor / lh / ch tokens must pass CURRENT");
+    assert!(
+        lowered.unknown.is_empty(),
+        "expected zero unknown tokens, got {:?}",
+        lowered.unknown
+    );
+    let kf_names: Vec<&str> = lowered
+        .sheet
+        .keyframes()
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    for expected in [
+        "enter",
+        "exit",
+        "accordion-down",
+        "accordion-up",
+        "caret-blink",
+        "tw-shimmer",
+    ] {
+        assert!(
+            kf_names.contains(&expected),
+            "expected builtin keyframe `{expected}`, got {kf_names:?}"
+        );
+    }
+
+    // Pure upstream DesignSystem::new() must NOT expose ZenUI extensions.
+    let mut pure = DesignSystem::new();
+    let pure_lowered = pure
+        .lower_candidates_with_defaults(&["animate-in", "no-scrollbar"], CapabilityMatrix::CURRENT)
+        .expect("pure lower");
+    assert_eq!(
+        pure_lowered.unknown,
+        vec!["animate-in".to_owned(), "no-scrollbar".to_owned()]
+    );
+}
+
+#[test]
+fn shimmer_consumes_custom_var_knobs_and_logical_scroll_fade_flips_in_rtl() {
+    use zenui_style::cascade::{
+        BackgroundImageLayer, CascadeDirection, Environment, Facts, GradientStopItem,
+        GradientStopPos, Inherited, LengthPercentage, LinearGradientDirection, NodeFacts, Resolve,
+        StyleLayers,
+    };
+
+    let mut ds = DesignSystem::zenui();
+    let shimmer_lowered = ds
+        .lower_candidates_with_defaults(
+            &[
+                "shimmer",
+                "shimmer-angle-45",
+                "shimmer-color-red-500",
+                "shimmer-spread-[15%]",
+            ],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("shimmer with custom knobs must pass CURRENT");
+    assert!(shimmer_lowered.unknown.is_empty());
+
+    let node = NodeFacts::new("view")
+        .with_class("shimmer")
+        .with_class("shimmer-angle-45")
+        .with_class("shimmer-color-red-500")
+        .with_class("shimmer-spread-[15%]");
+    let facts = Facts::standalone(node);
+    let env = Environment::new();
+    let layers = StyleLayers {
+        base: &[],
+        components: &[],
+        utilities: &[&shimmer_lowered.sheet],
+        inline: &[],
+    };
+    let style = Resolve::resolve_layers(&layers, &facts, &Inherited::root(&env), None, &env)
+        .expect("resolve shimmer");
+    let bg = style.paint.background_layers().expect("background layers");
+    let Some(BackgroundImageLayer::LinearGradient {
+        direction, stops, ..
+    }) = bg.images.as_deref().and_then(|imgs| imgs.first())
+    else {
+        panic!("expected linear-gradient for shimmer, got {:?}", bg.images);
+    };
+    assert_eq!(
+        *direction,
+        LinearGradientDirection::Angle(zenui_style::cascade::FixedDeg::from_f64_deg(45.0)),
+        "shimmer-angle-45 must drive shimmer gradient angle"
+    );
+    assert_eq!(stops.len(), 3);
+    assert!(
+        matches!(
+            stops[0],
+            GradientStopItem::ColorStop {
+                position: Some(GradientStopPos::Length(LengthPercentage::Percent(p))),
+                ..
+            } if (p.to_f64_percent() - 35.0).abs() < 0.01
+        ),
+        "shimmer-spread-[15%] must shift leading stop to 35%, got {:?}",
+        stops[0]
+    );
+    assert!(
+        matches!(
+            stops[2],
+            GradientStopItem::ColorStop {
+                position: Some(GradientStopPos::Length(LengthPercentage::Percent(p))),
+                ..
+            } if (p.to_f64_percent() - 65.0).abs() < 0.01
+        ),
+        "shimmer-spread-[15%] must shift trailing stop to 65%, got {:?}",
+        stops[2]
+    );
+    // Middle stop color must reflect `shimmer-color-red-500` (non-transparent red channel dominant).
+    let GradientStopItem::ColorStop {
+        color: mid_color, ..
+    } = stops[1]
+    else {
+        panic!("expected middle ColorStop, got {:?}", stops[1]);
+    };
+    let rgba = mid_color.to_rgba8();
+    assert!(
+        rgba.0[0] > 200 && rgba.0[3] == 255,
+        "shimmer-color-red-500 must apply to middle shimmer stop, got {rgba:?}"
+    );
+
+    // Logical scroll-fade-s / scroll-fade-e must flip gradient direction in RTL while physical -l/-r stay fixed.
+    let fade_lowered = ds
+        .lower_candidates_with_defaults(
+            &["scroll-fade-s", "scroll-fade-e", "scroll-fade-l"],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("scroll-fade variants must pass CURRENT");
+    assert!(fade_lowered.unknown.is_empty());
+    let fade_layers = StyleLayers {
+        base: &[],
+        components: &[],
+        utilities: &[&fade_lowered.sheet],
+        inline: &[],
+    };
+    let resolve_mask_dir = |class: &str, dir: CascadeDirection| {
+        let mut e = Environment::new();
+        e.direction = dir;
+        let f = Facts::standalone(NodeFacts::new("view").with_class(class));
+        let st = Resolve::resolve_layers(&fade_layers, &f, &Inherited::root(&e), None, &e)
+            .expect("resolve scroll-fade");
+        match st
+            .mask_layers()
+            .and_then(|m| m.images.as_deref())
+            .and_then(|imgs| imgs.first())
+        {
+            Some(BackgroundImageLayer::LinearGradient { direction, .. }) => *direction,
+            other => panic!("expected linear-gradient mask for {class}, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        resolve_mask_dir("scroll-fade-s", CascadeDirection::Ltr),
+        LinearGradientDirection::ToRight
+    );
+    assert_eq!(
+        resolve_mask_dir("scroll-fade-s", CascadeDirection::Rtl),
+        LinearGradientDirection::ToLeft
+    );
+    assert_eq!(
+        resolve_mask_dir("scroll-fade-e", CascadeDirection::Ltr),
+        LinearGradientDirection::ToRight
+    );
+    assert_eq!(
+        resolve_mask_dir("scroll-fade-e", CascadeDirection::Rtl),
+        LinearGradientDirection::ToLeft
+    );
+    assert_eq!(
+        resolve_mask_dir("scroll-fade-l", CascadeDirection::Rtl),
+        LinearGradientDirection::ToRight
     );
 }

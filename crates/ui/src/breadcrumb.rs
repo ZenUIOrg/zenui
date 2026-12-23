@@ -19,8 +19,7 @@ use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{MountError, Read, element_ref};
 use zenui_style::vocabulary::Role;
-use zenui_style::{StyleDeclaration, parse_class_literal};
-use zenui_view::{PlanNode, semantic_label, semantic_role, styled_element};
+use zenui_view::{PlanNode, semantic_label, semantic_role};
 
 use crate::action::{ActivateHandler, LinkOptions, icon_node, link_node};
 
@@ -171,19 +170,19 @@ pub fn Breadcrumb(
                         on_click.clone(),
                         LinkOptions::default(),
                     )?,
-                    None => styled_element(
+                    None => crate::ui_element(
                         "text",
                         Vec::new(),
-                        CURRENT_STYLES.as_slice(),
+                        *CURRENT_STYLES,
                         Vec::new(),
                         vec![PlanNode::Text(Read::Static(item.label.clone()))],
                     ),
                 });
             }
-            Slot::Ellipsis => children.push(styled_element(
+            Slot::Ellipsis => children.push(crate::ui_element(
                 "text",
                 vec![semantic_label(Read::Static(options.overflow_label.clone()))],
-                OVERFLOW_STYLES.as_slice(),
+                *OVERFLOW_STYLES,
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static(String::from("…")))],
             )),
@@ -193,7 +192,7 @@ pub fn Breadcrumb(
         semantic_role(Role::Group),
         semantic_label(Read::Static(label)),
     ];
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         attrs,
         root_styles(options.wrap),
@@ -224,39 +223,18 @@ fn visible_slots(len: usize, max_items: Option<usize>) -> Vec<Slot> {
     slots
 }
 
-fn root_styles(wrap: bool) -> &'static [StyleDeclaration] {
-    if wrap {
-        WRAP_STYLES.as_slice()
-    } else {
-        NOWRAP_STYLES.as_slice()
-    }
+fn root_styles(wrap: bool) -> &'static ::zenui_style::cascade::Sheet {
+    if wrap { *WRAP_STYLES } else { *NOWRAP_STYLES }
 }
 
-const WRAP_CLASSES: &str = "flex flex-row flex-wrap items-center gap-1";
-const NOWRAP_CLASSES: &str = "flex flex-row items-center gap-1";
-const CURRENT_CLASSES: &str = "text-sm text-default font-medium";
-const OVERFLOW_CLASSES: &str = "text-sm text-muted";
-
-static WRAP_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> = std::sync::LazyLock::new(|| {
-    parse_class_literal(WRAP_CLASSES)
-        .unwrap_or_else(|errors| panic!("invalid internal Breadcrumb class literal: {errors:?}"))
-});
-static NOWRAP_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> = std::sync::LazyLock::new(|| {
-    parse_class_literal(NOWRAP_CLASSES)
-        .unwrap_or_else(|errors| panic!("invalid internal Breadcrumb class literal: {errors:?}"))
-});
-static CURRENT_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> =
-    std::sync::LazyLock::new(|| {
-        parse_class_literal(CURRENT_CLASSES).unwrap_or_else(|errors| {
-            panic!("invalid internal Breadcrumb class literal: {errors:?}")
-        })
-    });
-static OVERFLOW_STYLES: std::sync::LazyLock<Vec<StyleDeclaration>> =
-    std::sync::LazyLock::new(|| {
-        parse_class_literal(OVERFLOW_CLASSES).unwrap_or_else(|errors| {
-            panic!("invalid internal Breadcrumb class literal: {errors:?}")
-        })
-    });
+static WRAP_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row flex-wrap items-center gap-1"));
+static NOWRAP_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center gap-1"));
+static CURRENT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-foreground font-medium"));
+static OVERFLOW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
 
 #[cfg(test)]
 mod tests {

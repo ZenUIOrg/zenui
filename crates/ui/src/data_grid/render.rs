@@ -8,7 +8,6 @@
 //! 编辑不需要等下一次提交才创建焦点目标。
 
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{
@@ -16,15 +15,12 @@ use zenui_runtime::{
 };
 use zenui_style::token::ColorToken;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{
-    Color, Length, Opacity, Property, StyleDeclaration, TextAlign, parse_class_literal,
-};
+use zenui_style::{Color, Length, Opacity, TextAlign};
 use zenui_view::{
-    BlurEvent, ClickEvent, FocusEvent, InlineStyle, InputEvent, KeyEvent, PlanNode, PointerEvent,
-    StyleSlot, attr, for_each_windowed, keyed_attr, on_blur, on_change, on_click, on_focus,
-    on_input, on_keydown, on_pointer_cancel, on_pointer_down, on_pointer_move, on_pointer_up,
-    on_wheel, semantic_label, semantic_role, semantic_state, semantic_text, show, style_background,
-    style_height, style_opacity, style_width, styled_element, styled_element_with_ref,
+    BlurEvent, ClickEvent, FocusEvent, InputEvent, KeyEvent, PlanNode, PointerEvent, attr,
+    for_each_windowed, keyed_attr, on_blur, on_change, on_click, on_focus, on_input, on_keydown,
+    on_pointer_cancel, on_pointer_down, on_pointer_move, on_pointer_up, on_wheel, semantic_label,
+    semantic_role, semantic_state, semantic_text, show,
 };
 
 use crate::table::{AllTableRows, CELLS_FIELD, DISABLED_FIELD, TableRow};
@@ -36,7 +32,7 @@ use super::entry::DataGridSortDirection;
 pub(crate) fn plan(inner: &Rc<GridInner>) -> PlanNode {
     let header = header_row(inner);
     let body = body_view(inner);
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Table),
@@ -98,11 +94,11 @@ fn group_width(inner: &Rc<GridInner>, slots: &[usize]) -> Memo<Length> {
 }
 
 fn flow_spacer(width: Memo<Length>) -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         flow_spacer_styles(),
-        vec![style_width(Read::from(width))],
+        vec![zenui_view::style_css("width", Read::from(width))],
         Vec::new(),
     )
 }
@@ -119,11 +115,14 @@ fn pinned_overlay(
         (true, false) | (false, true) => pinned_left_styles(),
         (true, true) | (false, false) => pinned_right_styles(),
     };
-    styled_element(
+    crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         classes,
-        vec![style_width(Read::from(width)), style_background(background)],
+        vec![
+            zenui_view::style_css("width", Read::from(width)),
+            zenui_view::style_css("background-color", background),
+        ],
         cells,
     )
 }
@@ -146,7 +145,7 @@ fn header_row(inner: &Rc<GridInner>) -> PlanNode {
     if !end.is_empty() {
         flow.push(flow_spacer(end_width));
     }
-    let flow = styled_element(
+    let flow = crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         header_flow_styles(),
@@ -173,11 +172,14 @@ fn header_row(inner: &Rc<GridInner>) -> PlanNode {
             end_cells,
         ));
     }
-    styled_element(
+    crate::ui_element(
         "view",
         vec![semantic_role(Role::Row)],
         header_row_styles(),
-        vec![style_height(Read::Static(inner.row_height))],
+        vec![zenui_view::style_css(
+            "height",
+            Read::Static(inner.row_height),
+        )],
         children,
     )
 }
@@ -376,7 +378,7 @@ fn header_cell(inner: &Rc<GridInner>, slot: usize) -> PlanNode {
         on_pointer_up(pointer_up),
         on_pointer_cancel(pointer_cancel),
     ];
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "view",
         cell_ref,
         attrs,
@@ -409,7 +411,7 @@ fn separator_plan(
         move |event: &mut PointerEvent| inner.separator_pointer(slot, event)
     };
     let name = memo(move || format!("Resize {}", label.get()));
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "view",
         reference,
         vec![
@@ -427,7 +429,7 @@ fn separator_plan(
 }
 
 fn sort_icon(name: &'static str) -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "icon",
         vec![attr("name", name)],
         sort_icon_styles(),
@@ -449,7 +451,7 @@ fn body_view(inner: &Rc<GridInner>) -> PlanNode {
             let _ = inner.body_wheel(event);
         }
     };
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "view",
         inner.body_ref(),
         vec![
@@ -500,7 +502,7 @@ fn body_content(inner: &Rc<GridInner>) -> PlanNode {
     })
     .into();
     let rows = show(loading, loading_factory, Some(rows_factory));
-    styled_element("view", Vec::new(), content_styles(), Vec::new(), vec![rows])
+    crate::ui_element("view", Vec::new(), content_styles(), Vec::new(), vec![rows])
 }
 
 /// 一个窗口化正文行：选择/斑马/禁用从同一份视图与行字段派生。
@@ -570,7 +572,7 @@ fn row_plan(inner: &Rc<GridInner>, row: RowView<TableRow>, slots: usize) -> Moun
             Color::Token(ColorToken::Surface)
         }
     });
-    let state_wrapper = styled_element(
+    let state_wrapper = crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Spacer),
@@ -618,17 +620,20 @@ fn row_plan(inner: &Rc<GridInner>, row: RowView<TableRow>, slots: usize) -> Moun
         on_change(change),
     ];
     children.insert(0, zebra);
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         attrs,
         row_styles(),
-        vec![style_height(Read::Static(inner.row_height))],
+        vec![zenui_view::style_css(
+            "height",
+            Read::Static(inner.row_height),
+        )],
         children,
     )]))
 }
 
 fn zebra_layer() -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
         zebra_styles(),
@@ -808,8 +813,8 @@ fn body_cell(
         on_keydown(keydown),
     ];
     let mut inline = width_inline(&width);
-    inline.push(zenui_view::style_color(Read::from(text_color)));
-    styled_element_with_ref(
+    inline.push(zenui_view::style_css("color", Read::from(text_color)));
+    crate::ui_element_with_ref(
         "view",
         cell_ref,
         attrs,
@@ -838,14 +843,11 @@ fn cell_width(inner: &Rc<GridInner>, key: Memo<Option<String>>) -> Memo<Length> 
     })
 }
 
-fn width_inline(width: &Memo<Length>) -> Vec<InlineStyle> {
+fn width_inline(width: &Memo<Length>) -> Vec<zenui_view::CssInlineStyle> {
     let width = Read::from(*width);
     vec![
-        style_width(width.clone()),
-        InlineStyle {
-            property: Property::MinWidth,
-            slot: StyleSlot::Length(width),
-        },
+        zenui_view::style_css("width", width.clone()),
+        zenui_view::style_css("min-width", width),
     ]
 }
 
@@ -885,7 +887,7 @@ fn editor_plan(
             )
         }
     };
-    styled_element_with_ref(
+    crate::ui_element_with_ref(
         "text-input",
         reference,
         vec![
@@ -899,9 +901,9 @@ fn editor_plan(
         ],
         editor_styles(),
         vec![
-            style_width(Read::from(extent)),
-            style_height(Read::from(extent)),
-            style_opacity(Read::from(opacity)),
+            zenui_view::style_css("width", Read::from(extent)),
+            zenui_view::style_css("height", Read::from(extent)),
+            zenui_view::style_css("opacity", Read::from(opacity)),
         ],
         Vec::new(),
     )
@@ -911,13 +913,13 @@ fn aligned_text_node(
     align: TextAlign,
     text: &Read<String>,
     opacity: &Option<Read<Opacity>>,
-    styles: fn(TextAlign) -> &'static [StyleDeclaration],
+    styles: fn(TextAlign) -> &'static ::zenui_style::cascade::Sheet,
 ) -> PlanNode {
     let mut inline = Vec::new();
     if let Some(opacity) = opacity {
-        inline.push(style_opacity(opacity.clone()));
+        inline.push(zenui_view::style_css("opacity", opacity.clone()));
     }
-    styled_element(
+    crate::ui_element(
         "text",
         Vec::new(),
         styles(align),
@@ -930,7 +932,7 @@ fn aligned_text_node(
 fn aligned_text(
     text: Read<String>,
     align: Memo<TextAlign>,
-    styles: fn(TextAlign) -> &'static [StyleDeclaration],
+    styles: fn(TextAlign) -> &'static ::zenui_style::cascade::Sheet,
     opacity: Option<Read<Opacity>>,
 ) -> PlanNode {
     let candidates = [
@@ -955,7 +957,7 @@ fn aligned_text(
             None,
         ));
     }
-    styled_element(
+    crate::ui_element(
         "view",
         Vec::new(),
         text_branch_styles(),
@@ -964,15 +966,12 @@ fn aligned_text(
     )
 }
 
-fn max_height(height: Length) -> InlineStyle {
-    InlineStyle {
-        property: Property::MaxHeight,
-        slot: StyleSlot::Length(Read::Static(height)),
-    }
+fn max_height(height: Length) -> zenui_view::CssInlineStyle {
+    zenui_view::style_css("max-height", height)
 }
 
-fn message(text: Read<String>, styles: &'static [StyleDeclaration]) -> PlanNode {
-    styled_element(
+fn message(text: Read<String>, styles: &'static ::zenui_style::cascade::Sheet) -> PlanNode {
+    crate::ui_element(
         "text",
         Vec::new(),
         styles,
@@ -981,28 +980,21 @@ fn message(text: Read<String>, styles: &'static [StyleDeclaration]) -> PlanNode 
     )
 }
 
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal data grid class literal {classes:?}: {errors:?}")
-    })
-}
-
 macro_rules! class_styles {
     ($name:ident, $literal:literal) => {
-        fn $name() -> &'static [StyleDeclaration] {
-            static PARSED: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed($literal));
-            PARSED.as_slice()
+        fn $name() -> &'static ::zenui_style::cascade::Sheet {
+            crate::ui_recipe!($literal)
         }
     };
 }
 
 class_styles!(
     grid_styles,
-    "flex flex-col w-full bg-surface border border-default rounded-md overflow-hidden"
+    "flex flex-col w-full bg-surface border border-border rounded-md overflow-hidden"
 );
 class_styles!(
     header_row_styles,
-    "relative flex flex-row items-center shrink-0 overflow-hidden bg-control border-b border-default"
+    "relative flex flex-row items-center shrink-0 overflow-hidden bg-muted border-b border-border"
 );
 class_styles!(
     header_flow_styles,
@@ -1011,65 +1003,65 @@ class_styles!(
 class_styles!(flow_spacer_styles, "shrink-0 self-stretch");
 class_styles!(
     pinned_left_styles,
-    "absolute inset-y-0 left-0 flex flex-row items-center z-sticky overflow-hidden"
+    "absolute inset-y-0 left-0 flex flex-row items-center z-20 overflow-hidden"
 );
 class_styles!(
     pinned_right_styles,
-    "absolute inset-y-0 right-0 flex flex-row items-center z-sticky overflow-hidden"
+    "absolute inset-y-0 right-0 flex flex-row items-center z-20 overflow-hidden"
 );
 class_styles!(
     header_cell_styles,
-    "relative flex flex-row items-center px-3 shrink-0 self-stretch overflow-hidden cursor-pointer focus-visible:ring outline-offset-2"
+    "relative flex flex-row items-center px-3 shrink-0 self-stretch overflow-hidden cursor-pointer focus-visible:outline-2 focus-visible:outline-ring outline-offset-2"
 );
 class_styles!(
     separator_styles,
-    "w-2 self-stretch shrink-0 cursor-col-resize rounded-sm hover:bg-accent-pressed"
+    "w-2 self-stretch shrink-0 cursor-col-resize rounded-sm hover:bg-primary-pressed"
 );
-class_styles!(sort_icon_styles, "w-3 h-3 shrink-0 text-muted");
+class_styles!(sort_icon_styles, "w-3 h-3 shrink-0 text-muted-foreground");
 class_styles!(
     cell_styles,
-    "relative flex flex-row items-center px-3 shrink-0 self-stretch overflow-hidden focus-visible:ring outline-offset-2"
+    "relative flex flex-row items-center px-3 shrink-0 self-stretch overflow-hidden focus-visible:outline-2 focus-visible:outline-ring outline-offset-2"
 );
 class_styles!(
     row_styles,
-    "relative flex flex-row shrink-0 overflow-hidden text-default disabled:opacity-50"
+    "relative flex flex-row shrink-0 overflow-hidden text-foreground disabled:opacity-50"
 );
 class_styles!(
     state_wrapper_styles,
-    "relative flex flex-row items-center flex-1 min-w-0 self-stretch hover:bg-control-hover selected:bg-accent"
+    "relative flex flex-row items-center flex-1 min-w-0 self-stretch hover:bg-muted-hover data-selected:bg-primary"
 );
-class_styles!(zebra_styles, "absolute inset-0 bg-control");
+class_styles!(zebra_styles, "absolute inset-0 bg-muted");
 class_styles!(
     body_styles,
-    "flex flex-col overflow-y-auto overflow-x-hidden scrollbar-auto focus-visible:ring outline-offset-2"
+    "flex flex-col overflow-y-auto overflow-x-hidden scrollbar-auto focus-visible:outline-2 focus-visible:outline-ring outline-offset-2"
 );
 class_styles!(content_styles, "flex flex-col shrink-0 gap-0");
-class_styles!(empty_styles, "p-4 text-sm text-muted");
+class_styles!(empty_styles, "p-4 text-sm text-muted-foreground");
 class_styles!(text_branch_styles, "w-full min-w-0");
 class_styles!(
     editor_styles,
-    "absolute top-0 left-0 px-3 py-0 min-w-0 min-h-0 text-sm bg-surface border-0 rounded-none focus-visible:ring"
+    "absolute top-0 left-0 px-3 py-0 min-w-0 min-h-0 text-sm bg-surface border-0 rounded-none focus-visible:outline-2 focus-visible:outline-ring"
 );
 
 class_styles!(
     header_text_start,
-    "w-full truncate text-sm font-semibold text-default text-start"
+    "w-full truncate text-sm font-semibold text-foreground text-start"
 );
 class_styles!(
     header_text_left,
-    "w-full truncate text-sm font-semibold text-default text-left"
+    "w-full truncate text-sm font-semibold text-foreground text-left"
 );
 class_styles!(
     header_text_center,
-    "w-full truncate text-sm font-semibold text-default text-center"
+    "w-full truncate text-sm font-semibold text-foreground text-center"
 );
 class_styles!(
     header_text_right,
-    "w-full truncate text-sm font-semibold text-default text-right"
+    "w-full truncate text-sm font-semibold text-foreground text-right"
 );
 class_styles!(
     header_text_end,
-    "w-full truncate text-sm font-semibold text-default text-end"
+    "w-full truncate text-sm font-semibold text-foreground text-end"
 );
 
 class_styles!(cell_text_start, "w-full truncate text-sm text-start");
@@ -1078,7 +1070,7 @@ class_styles!(cell_text_center, "w-full truncate text-sm text-center");
 class_styles!(cell_text_right, "w-full truncate text-sm text-right");
 class_styles!(cell_text_end, "w-full truncate text-sm text-end");
 
-fn header_text_styles(align: TextAlign) -> &'static [StyleDeclaration] {
+fn header_text_styles(align: TextAlign) -> &'static ::zenui_style::cascade::Sheet {
     match align {
         TextAlign::Start => header_text_start(),
         TextAlign::Left => header_text_left(),
@@ -1088,7 +1080,7 @@ fn header_text_styles(align: TextAlign) -> &'static [StyleDeclaration] {
     }
 }
 
-fn cell_text_styles(align: TextAlign) -> &'static [StyleDeclaration] {
+fn cell_text_styles(align: TextAlign) -> &'static ::zenui_style::cascade::Sheet {
     match align {
         TextAlign::Start => cell_text_start(),
         TextAlign::Left => cell_text_left(),
@@ -1130,7 +1122,7 @@ mod tests {
             cell_text_right(),
             cell_text_end(),
         ] {
-            assert!(!styles.is_empty());
+            assert!(!styles.tokens().unwrap_or(&[]).is_empty());
         }
     }
 }

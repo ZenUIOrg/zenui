@@ -8,15 +8,13 @@
 //! 这份顺序，仍按快照先序发布并读取同一份几何。
 
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::theme::Theme;
-use zenui::style::token::{TokenId, TokenValue, ZLayerToken};
-use zenui::style::{Position, parse_class_literal};
 use zenui_presentation::{NodeRef, PresentationDelta, PresentationSnapshot};
 use zenui_render::{
-    InteractionPaths, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv, SceneError, SceneLayer,
-    Viewport, accessibility,
+    InteractionPaths, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv, SceneLayer, Viewport,
+    accessibility,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(400.0, 300.0, 1.0).expect("viewport")
@@ -30,41 +28,34 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+fn width(value: f32) -> String {
+    format!("width: {value}px")
 }
 
-fn width(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+fn height(value: f32) -> String {
+    format!("height: {value}px")
 }
 
-fn height(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
-}
-
-fn inline(property: Property, value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(property, StyleValue::Points(value as i32))
-}
-
-/// 一个 `view` 元素；class 声明在前，inline 声明在后。
+/// 一个 `view` 元素；Tailwind class 进 `StyleSet`，inline CSS 进 `inline_decls`。
 fn element(
     slot: u32,
     label: &'static str,
     class: &'static str,
-    inline_styles: Vec<StyleDeclaration>,
+    inline_styles: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = classes(class);
-    styles.extend(inline_styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(styles),
-        None,
-        semantics(label),
-        children,
-    ))
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "view",
+            Vec::new(),
+            None,
+            semantics(label),
+            children,
+        )
+        .with_style_set(tw_fixture::style_set(class))
+        .with_inline_decls(tw_fixture::join_css(&inline_styles)),
+    )
 }
 
 /// 一个 100×100、与兄弟重叠的盒子，class 决定绝对定位与层叠。
@@ -149,10 +140,10 @@ fn sibling_z_order_paints_and_hits_from_low_to_high() {
     let snapshot = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "modal", "absolute top-0 left-0 z-modal"),
-            box_at(3, "overlay", "absolute top-0 left-0 z-overlay"),
-            box_at(4, "raised", "absolute top-0 left-0 z-raised"),
-            box_at(5, "base", "absolute top-0 left-0 z-base"),
+            box_at(2, "modal", "absolute top-0 left-0 z-40"),
+            box_at(3, "overlay", "absolute top-0 left-0 z-30"),
+            box_at(4, "raised", "absolute top-0 left-0 z-10"),
+            box_at(5, "base", "absolute top-0 left-0 z-0"),
         ])],
     );
     let scene = build(&snapshot);
@@ -175,13 +166,13 @@ fn sibling_z_order_paints_and_hits_from_low_to_high() {
         Some(10)
     );
 
-    // 同值按声明顺序：未声明与显式 z-base 都是 0，后声明的在上。
+    // 同值按声明顺序：未声明与显式 z-0 都是 0，后声明的在上。
     let tied = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "base", "absolute top-0 left-0 z-base"),
+            box_at(2, "base", "absolute top-0 left-0 z-0"),
             box_at(3, "auto", "absolute top-0 left-0"),
-            box_at(4, "late-base", "absolute top-0 left-0 z-base"),
+            box_at(4, "late-base", "absolute top-0 left-0 z-0"),
         ])],
     );
     let scene = build(&tied);
@@ -199,49 +190,16 @@ fn sibling_z_order_paints_and_hits_from_low_to_high() {
 }
 
 #[test]
-fn a_state_variant_cannot_change_the_stacking_order() {
-    // class 解析会拒绝 hover:z-*；手工快照也必须由场景守同一规则。
-    let snapshot = scene_snapshot(
-        1,
-        vec![wrapper(vec![SnapshotNode::Element(SnapshotElement::new(
-            node(2),
-            "view",
-            Vec::new(),
-            StyleList::from_vec(vec![
-                StyleDeclaration::new(
-                    Property::Position,
-                    StyleValue::Position(Position::Absolute),
-                    Condition::BASE,
-                ),
-                StyleDeclaration::new(Property::ZIndex, StyleValue::ZIndex(30), Condition::HOVER),
-            ]),
-            None,
-            semantics("stateful z"),
-            Vec::new(),
-        ))])],
-    );
-    let error = Scene::build(&snapshot, viewport()).expect_err("stateful z-index");
-    assert!(
-        matches!(error, SceneError::UnsupportedStyle { .. }),
-        "unexpected error: {error:?}"
-    );
-}
-
-#[test]
-fn typed_inline_z_index_orders_like_a_class_token() {
+fn inline_z_index_orders_like_a_class_utility() {
     let snapshot = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "raised", "absolute top-0 left-0 z-raised"),
+            box_at(2, "raised", "absolute top-0 left-0 z-10"),
             element(
                 3,
                 "inline",
                 "absolute top-0 left-0",
-                vec![
-                    width(100.0),
-                    height(100.0),
-                    StyleDeclaration::inline(Property::ZIndex, StyleValue::ZIndex(50)),
-                ],
+                vec![width(100.0), height(100.0), String::from("z-index: 50")],
                 Vec::new(),
             ),
         ])],
@@ -261,19 +219,19 @@ fn typed_inline_z_index_orders_like_a_class_token() {
 
 #[test]
 fn nested_z_index_stays_inside_its_parent_group() {
-    // inner 的 z=z-tooltip 只与 group 内部比较，不能把 group 抬到
-    // 后声明的 blocker（z-raised）之上。
+    // inner 的 z-50 只与 group 内部比较，不能把 group 抬到
+    // 后声明的 blocker（z-10）之上。
     let snapshot = scene_snapshot(
         1,
         vec![wrapper(vec![
             element(
                 2,
                 "group",
-                "absolute top-0 left-0 z-base",
+                "absolute top-0 left-0 z-0",
                 vec![width(100.0), height(100.0)],
-                vec![box_at(3, "inner", "absolute top-0 left-0 z-tooltip")],
+                vec![box_at(3, "inner", "absolute top-0 left-0 z-50")],
             ),
-            box_at(4, "blocker", "absolute top-0 left-0 z-raised"),
+            box_at(4, "blocker", "absolute top-0 left-0 z-10"),
         ])],
     );
     let scene = build(&snapshot);
@@ -288,19 +246,14 @@ fn nested_z_index_stays_inside_its_parent_group() {
 
 #[test]
 fn negative_z_index_sorts_first_but_stays_after_its_parent() {
-    let mut theme = Theme::light();
-    theme
-        .set(TokenId::ZLayer(ZLayerToken::Raised), TokenValue::ZLayer(-5))
-        .expect("the z-layer value keeps its category");
-    let env = SceneEnv::default().with_theme(theme);
     let snapshot = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "base", "absolute top-0 left-0 z-base"),
-            box_at(3, "negative", "absolute top-0 left-0 z-raised"),
+            box_at(2, "base", "absolute top-0 left-0 z-0"),
+            box_at(3, "negative", "absolute top-0 left-0 -z-[5]"),
         ])],
     );
-    let scene = build_env(&snapshot, env.clone());
+    let scene = build(&snapshot);
     assert_eq!(
         scene
             .node(node(3))
@@ -310,7 +263,7 @@ fn negative_z_index_sorts_first_but_stays_after_its_parent() {
         Some(-5)
     );
     // CSS 2.2 Appendix E：非 SC 定位父容器（仅 `relative`、无 `z-index`）不拦截负 `z-index`
-    // 后代，负 z 子项排在父容器与同级 0 层之前；当父容器建立层叠上下文（如 `relative z-base`）
+    // 后代，负 z 子项排在父容器与同级 0 层之前；当父容器建立层叠上下文（如 `relative z-0`）
     // 时，负 z 后代被限制在父容器背景之后、同级 0 层之前。
     assert_eq!(among(&scene, &[2, 3]), vec![3, 2]);
     let order = paint_slots(&scene);
@@ -325,15 +278,15 @@ fn negative_z_index_sorts_first_but_stays_after_its_parent() {
         vec![element(
             1,
             "wrapper",
-            "relative z-base",
+            "relative z-0",
             vec![width(200.0), height(200.0)],
             vec![
-                box_at(2, "base", "absolute top-0 left-0 z-base"),
-                box_at(3, "negative", "absolute top-0 left-0 z-raised"),
+                box_at(2, "base", "absolute top-0 left-0 z-0"),
+                box_at(3, "negative", "absolute top-0 left-0 -z-[5]"),
             ],
         )],
     );
-    let sc_scene = build_env(&sc_snapshot, env);
+    let sc_scene = build(&sc_snapshot);
     assert_eq!(among(&sc_scene, &[2, 3]), vec![3, 2]);
     let sc_order = paint_slots(&sc_scene);
     assert!(
@@ -370,7 +323,7 @@ fn overlay_roots_paint_after_content_and_hit_first() {
             element(
                 2,
                 "overlay",
-                "absolute top-0 left-0 z-base",
+                "absolute top-0 left-0 z-0",
                 vec![width(100.0), height(100.0)],
                 vec![element(
                     3,
@@ -380,7 +333,7 @@ fn overlay_roots_paint_after_content_and_hit_first() {
                     Vec::new(),
                 )],
             ),
-            box_at(4, "content", "absolute top-0 left-0 z-tooltip"),
+            box_at(4, "content", "absolute top-0 left-0 z-50"),
         ])],
     );
     let promoted = build_env(
@@ -419,11 +372,11 @@ fn a_marked_root_inside_an_overlay_root_stays_in_its_unit() {
             element(
                 2,
                 "outer",
-                "absolute top-0 left-0 z-base",
+                "absolute top-0 left-0 z-0",
                 vec![width(100.0), height(100.0)],
-                vec![box_at(3, "inner", "absolute top-0 left-0 z-tooltip")],
+                vec![box_at(3, "inner", "absolute top-0 left-0 z-50")],
             ),
-            box_at(4, "sibling", "absolute top-0 left-0 z-raised"),
+            box_at(4, "sibling", "absolute top-0 left-0 z-10"),
         ])],
     );
     let promoted = build_env(
@@ -453,16 +406,16 @@ fn overlay_roots_sort_by_z_then_logical_order() {
     let snapshot = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "modal", "absolute top-0 left-0 z-modal"),
-            box_at(3, "base", "absolute top-0 left-0 z-base"),
-            box_at(4, "content", "absolute top-0 left-0 z-tooltip"),
+            box_at(2, "modal", "absolute top-0 left-0 z-40"),
+            box_at(3, "base", "absolute top-0 left-0 z-0"),
+            box_at(4, "content", "absolute top-0 left-0 z-50"),
         ])],
     );
     let promoted = build_env(
         &snapshot,
         SceneEnv::default().with_overlay_roots(vec![node(2), node(3)]),
     );
-    // overlay 层内部按 z 排序，页面内容层的 z-tooltip 不参与。
+    // overlay 层内部按 z 排序，页面内容层的 z-50 不参与。
     assert_eq!(among(&promoted, &[2, 3, 4]), vec![4, 3, 2]);
     assert_eq!(hit_slot(&promoted, overlap()), Some(2));
 
@@ -470,8 +423,8 @@ fn overlay_roots_sort_by_z_then_logical_order() {
     let tied = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "first", "absolute top-0 left-0 z-base"),
-            box_at(3, "second", "absolute top-0 left-0 z-base"),
+            box_at(2, "first", "absolute top-0 left-0 z-0"),
+            box_at(3, "second", "absolute top-0 left-0 z-0"),
         ])],
     );
     let promoted = build_env(
@@ -487,8 +440,8 @@ fn the_accessibility_tree_keeps_logical_order_and_final_rects() {
     let snapshot = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "first", "absolute top-0 left-0 z-base"),
-            box_at(3, "second", "absolute top-0 left-0 z-modal"),
+            box_at(2, "first", "absolute top-0 left-0 z-0"),
+            box_at(3, "second", "absolute top-0 left-0 z-40"),
         ])],
     );
     let scene = build_env(
@@ -520,15 +473,15 @@ fn a_z_change_is_local_damage_in_paint_order() {
     let before = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "a", "absolute top-0 left-0 z-base"),
-            box_at(3, "b", "absolute top-0 left-0 z-raised"),
+            box_at(2, "a", "absolute top-0 left-0 z-0"),
+            box_at(3, "b", "absolute top-0 left-0 z-10"),
         ])],
     );
     let after = scene_snapshot(
         2,
         vec![wrapper(vec![
-            box_at(2, "a", "absolute top-0 left-0 z-raised"),
-            box_at(3, "b", "absolute top-0 left-0 z-base"),
+            box_at(2, "a", "absolute top-0 left-0 z-10"),
+            box_at(3, "b", "absolute top-0 left-0 z-0"),
         ])],
     );
     let mut cache = SceneCache::new();
@@ -565,8 +518,8 @@ fn overlay_promotion_reorders_hit_and_damage_without_relayout() {
     let snapshot = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "overlay", "absolute top-0 left-0 z-base"),
-            box_at(3, "content", "absolute top-0 left-0 z-tooltip"),
+            box_at(2, "overlay", "absolute top-0 left-0 z-0"),
+            box_at(3, "content", "absolute top-0 left-0 z-50"),
         ])],
     );
     let mut cache = SceneCache::new();
@@ -603,19 +556,15 @@ fn culling_keeps_paint_order_and_offscreen_overlay_stays_queryable() {
     let snapshot = scene_snapshot(
         1,
         vec![wrapper(vec![
-            box_at(2, "visible-overlay", "absolute top-0 left-0 z-base"),
+            box_at(2, "visible-overlay", "absolute top-0 left-0 z-0"),
             element(
                 3,
                 "offscreen-overlay",
-                "absolute top-0 left-0 z-base",
-                vec![
-                    width(50.0),
-                    height(50.0),
-                    inline(Property::InsetLeft, 1000.0),
-                ],
+                "absolute top-0 left-0 z-0",
+                vec![width(50.0), height(50.0), String::from("left: 1000px")],
                 Vec::new(),
             ),
-            box_at(4, "content", "absolute top-0 left-0 z-tooltip"),
+            box_at(4, "content", "absolute top-0 left-0 z-50"),
         ])],
     );
     let scene = build_env(

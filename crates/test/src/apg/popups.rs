@@ -35,12 +35,15 @@ fn focus_is_inside(ctx: &Context<'_, '_>, container: NodeId) -> bool {
     })
 }
 
-/// `container` 自己的菜单项：最近的外层菜单是它的那些。
+/// `container` 自己的菜单项：最近的外层菜单是它的那些（含复选与单选菜单项）。
 fn own_items(tree: &PatternTree, container: usize) -> Vec<usize> {
     tree.scope(container)
         .into_iter()
         .filter(|&position| {
-            if tree.node(position).role != Some(Role::MenuItem) {
+            if !matches!(
+                tree.node(position).role,
+                Some(Role::MenuItem | Role::MenuItemCheckbox | Role::MenuItemRadio)
+            ) {
                 return false;
             }
             let mut owner = tree.node(position).parent;
@@ -155,7 +158,12 @@ pub(crate) fn menu(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
             "has expanded=\"true\" while its menu is open (APG menu button).",
         );
     }
-    check_owned(ctx, popup, &[Role::MenuItem], "menu")?;
+    check_owned(
+        ctx,
+        popup,
+        &[Role::MenuItem, Role::MenuItemCheckbox, Role::MenuItemRadio],
+        "menu",
+    )?;
     let composite = Composite {
         container: popup,
         items: &|tree: &PatternTree, position: usize| own_items(tree, position),
@@ -437,24 +445,31 @@ pub(crate) fn combobox(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
     let Some(popup) = ctx.index(combobox).and_then(|position| {
         ctx.tree().popup_of(
             position,
-            &[Role::List, Role::Tree, Role::Table, Role::Dialog],
+            &[
+                Role::Listbox,
+                Role::List,
+                Role::Tree,
+                Role::Table,
+                Role::Grid,
+                Role::Dialog,
+            ],
         )
     }) else {
         ctx.problem(
             Some(combobox),
-            "is expanded, but its controls names no open list, tree, table or dialog (APG combobox).",
+            "is expanded, but its controls names no open listbox, list, tree, table, grid or dialog (APG combobox).",
         );
         return Ok(());
     };
     let popup = id_of(ctx, popup);
     if ctx
         .node(popup)
-        .is_some_and(|node| node.role == Some(Role::List))
+        .is_some_and(|node| matches!(node.role, Some(Role::Listbox | Role::List)))
     {
         let composite = Composite {
             container: popup,
             items: &|tree: &PatternTree, position: usize| {
-                tree.with_role(position, &[Role::ListItem])
+                tree.with_role(position, &[Role::Option, Role::ListItem])
             },
             noun: "option",
             source: "combobox",
@@ -562,5 +577,68 @@ fn check_active_option(
     }
     expect_step(ctx, composite, Key::ArrowUp, false, None)?;
     stays(ctx, Key::ArrowUp);
+    Ok(())
+}
+
+/// 悬停提示（Tooltip）：打开的 `tooltip` 必须有可读文本且不得夺取焦点，须被某个触发器的
+/// `described-by` 关系引用；若位于打开的 `overlay` 内且触发器可聚焦，校验 `Escape` 关闭。
+pub(crate) fn tooltip(ctx: &mut Context<'_, '_>, root: usize) -> Checked {
+    let Some(tip_pos) =
+        find_widget(ctx, root, &[Role::Tooltip]).filter(|&pos| ctx.tree().is_shown(pos))
+    else {
+        ctx.problem(
+            Some(id_of(ctx, root)),
+            "has no open tooltip; open it before checking the tooltip pattern (APG tooltip).",
+        );
+        return Ok(());
+    };
+    let tip = id_of(ctx, tip_pos);
+    let in_overlay = ctx.tree().is_in_overlay(tip_pos);
+    if ctx
+        .node(tip)
+        .is_some_and(|node| node.name.trim().is_empty())
+    {
+        ctx.problem(
+            Some(tip),
+            "has empty accessible text; a tooltip must describe its trigger (APG tooltip).",
+        );
+    }
+    if focus_is_inside(ctx, tip) {
+        ctx.problem(
+            Some(tip),
+            "holds keyboard focus; a tooltip must never steal focus (APG tooltip).",
+        );
+    }
+    let trigger = (0..ctx.tree().len()).find(|&pos| {
+        ctx.tree()
+            .node(pos)
+            .relations
+            .described_by_all
+            .contains(&tip)
+    });
+    if trigger.is_none() {
+        ctx.problem(
+            Some(tip),
+            "is not referenced by any trigger's described-by relation (APG tooltip).",
+        );
+        return Ok(());
+    }
+    if in_overlay
+        && let Some(trigger_pos) = trigger
+        && ctx.tree().is_enabled(trigger_pos)
+        && ctx.tree().node(trigger_pos).focusable
+    {
+        let trigger_id = id_of(ctx, trigger_pos);
+        ctx.focus(trigger_id)?;
+        if ctx.index(tip).is_some_and(|pos| ctx.tree().is_shown(pos)) {
+            ctx.press(Key::Escape, Modifiers::default())?;
+            if ctx.index(tip).is_some_and(|pos| ctx.tree().is_shown(pos)) {
+                ctx.problem(
+                    Some(tip),
+                    "Escape should dismiss an open overlay tooltip (APG tooltip).",
+                );
+            }
+        }
+    }
     Ok(())
 }

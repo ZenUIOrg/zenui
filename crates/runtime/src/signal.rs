@@ -1314,6 +1314,7 @@ impl crate::runtime::State {
         let Some(dependents) = self.reverse.remove(&key) else {
             return;
         };
+        let mut downstream_stack: Vec<u32> = Vec::new();
         for memo in &dependents {
             let index = self.memo_index(*memo);
             if self.memos[index].word.disposed() || self.memos[index].word.computing() {
@@ -1329,8 +1330,35 @@ impl crate::runtime::State {
             // 读取该 memo 的绑定也要重新求值：即使 settle 后值相等，绑定
             // 读取本身也是 quarantined memo 的惰性结算路径。
             self.mark_consumers_dirty(DepKey::Memo(*memo));
+            downstream_stack.push(*memo);
         }
         self.reverse.insert(key, dependents);
+        // 沿 memo 反向边传递唤醒下游绑定消费者（不把下游 memo 本身标脏）：
+        // 若直接依赖处于 quarantined 行，worklist 跳过它后，多跳下游 memo
+        // （例如 Field -> done -> tint -> <text>）在保留行的值阶段仍须经
+        // `dirty_value_nodes` 唤醒并凭 `memo_deps_unsettled` 惰性结算；非
+        // quarantined 路径若上游重算相等，下游绑定凭 epoch + `!is_dirty` 零求值跳过。
+        if !downstream_stack.is_empty() {
+            let mut visited: BTreeSet<u32> = downstream_stack.iter().copied().collect();
+            while let Some(curr) = downstream_stack.pop() {
+                let next_memos: Vec<u32> = self
+                    .reverse
+                    .get(&DepKey::Memo(curr))
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+                for next in next_memos {
+                    if !visited.insert(next) {
+                        continue;
+                    }
+                    let idx = self.memo_index(next);
+                    if self.memos[idx].word.disposed() || self.memos[idx].word.computing() {
+                        continue;
+                    }
+                    self.mark_consumers_dirty(DepKey::Memo(next));
+                    downstream_stack.push(next);
+                }
+            }
+        }
     }
 
     /// 旧代际句柄命中复用槽位；读取已被拒绝。诊断按值与记录时的窗口键

@@ -12,6 +12,7 @@ use windows::Win32::System::SystemServices::{
 };
 use zenui_render::{IconRegistry, ImageRegistry};
 use zenui_style::Direction;
+use zenui_style::cascade::{ColorRgba, SystemColorPalette};
 use zenui_style::theme::Theme;
 
 use super::*;
@@ -122,8 +123,85 @@ pub(super) fn wheel_lines_from(lines: u32) -> WheelLines {
 
 /// 采样当前 Windows 偏好；读取失败或值缺失时使用默认值。
 pub(super) fn sample_system_preferences() -> SystemPreferences {
-    SystemPreferences::new(high_contrast_enabled(), text_scale_percent())
+    let high_contrast = high_contrast_enabled();
+    SystemPreferences::new(high_contrast, text_scale_percent())
+        .with_forced_colors(high_contrast)
         .with_reduced_motion(!client_area_animation_enabled())
+        .with_system_dark(system_apps_use_dark_theme())
+}
+
+/// 读取 Windows 应用明暗主题注册表键（`AppsUseLightTheme == 0` 表示深色）；缺失时返回 `None`。
+pub(super) fn system_apps_use_dark_theme() -> Option<bool> {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // 安全：键名与值名是静态字符串，输出缓冲区与长度匹配。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status == ERROR_SUCCESS && size == size_of::<u32>() as u32 {
+        Some(value == 0)
+    } else {
+        None
+    }
+}
+
+/// 将 Win32 原生标题栏深浅色属性同步到 `HWND`（Windows 10 20H1+ / Windows 11）。
+pub(super) fn apply_window_dark_title_bar(hwnd: HWND, dark: bool) {
+    let value = windows::core::BOOL::from(dark);
+    // 安全：`DWMWA_USE_IMMERSIVE_DARK_MODE` 接收 4 字节 `BOOL`；旧系统或无 DWM 时忽略返回错误。
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const value).cast::<c_void>(),
+            size_of::<windows::core::BOOL>() as u32,
+        );
+    }
+}
+
+/// 将 Windows `HighContrastColors` + `COLOR_HOTLIGHT` 投影为 CSS 级联 [`SystemColorPalette`]。
+pub(super) fn system_color_palette_from_high_contrast(
+    colors: HighContrastColors,
+    link_color: [u8; 4],
+) -> SystemColorPalette {
+    let rgba = |c: [u8; 4]| ColorRgba::new(c[0], c[1], c[2], c[3]);
+    let canvas = rgba(colors.window);
+    let canvas_text = rgba(colors.window_text);
+    let link = rgba(link_color);
+    let button_face = rgba(colors.button_face);
+    let button_border = rgba(colors.window_frame);
+    let highlight = rgba(colors.highlight);
+    let highlight_text = rgba(colors.highlight_text);
+    let gray_text = rgba(colors.gray_text);
+    SystemColorPalette {
+        canvas,
+        canvas_text,
+        link_text: link,
+        visited_text: link,
+        active_text: link,
+        button_face,
+        button_text: canvas_text,
+        button_border,
+        field: canvas,
+        field_text: canvas_text,
+        highlight,
+        highlight_text,
+        selected_item: highlight,
+        selected_item_text: highlight_text,
+        mark: highlight,
+        mark_text: highlight_text,
+        gray_text,
+        accent_color: highlight,
+        accent_color_text: highlight_text,
+    }
 }
 
 /// 系统的客户端区域动画开关；读取失败按开启处理（不减少动态）。
@@ -257,7 +335,28 @@ pub(super) fn scene_env(
     appearance: Appearance,
     colors: impl FnOnce() -> HighContrastColors,
 ) -> SceneEnv {
-    SceneEnv::default()
+    let (theme, system_colors) = if preferences.high_contrast() || preferences.forced_colors() {
+        let hc = colors();
+        let theme = if preferences.high_contrast() {
+            Theme::high_contrast(hc)
+        } else {
+            match appearance {
+                Appearance::Light => Theme::light(),
+                Appearance::Dark => Theme::dark(),
+            }
+        };
+        let palette = system_color_palette_from_high_contrast(hc, system_color(COLOR_HOTLIGHT));
+        (theme, Some(palette))
+    } else {
+        (
+            match appearance {
+                Appearance::Light => Theme::light(),
+                Appearance::Dark => Theme::dark(),
+            },
+            None,
+        )
+    };
+    let mut env = SceneEnv::default()
         .with_direction(direction)
         .with_icons(Arc::clone(icons))
         .with_images(Arc::clone(images))
@@ -276,9 +375,14 @@ pub(super) fn scene_env(
         )
         .with_text_scale_percent(preferences.text_scale_percent())
         .with_high_contrast(preferences.high_contrast())
+        .with_forced_colors(preferences.forced_colors())
         .with_reduced_motion(preferences.reduced_motion())
         .with_env_generation(window.env_generation)
-        .with_theme(theme_for(appearance, preferences, colors))
+        .with_theme(theme);
+    if let Some(palette) = system_colors {
+        env = env.with_system_colors(palette);
+    }
+    env
 }
 
 pub(super) fn bump_env_generation(window: &mut WindowHost) {
@@ -302,6 +406,7 @@ pub(super) fn note_preference_change(window: &mut WindowHost) {
 /// 场景把主题解析成绘制调色板，宿主不再单独选择调色板。高对比度需要宿主
 /// 采样的系统颜色；`colors` 只在高对比度分支调用，且覆盖应用明暗外观而不
 /// 改写应用主题状态。
+#[cfg(test)]
 pub(super) fn theme_for(
     appearance: Appearance,
     preferences: SystemPreferences,

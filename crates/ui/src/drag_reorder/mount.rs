@@ -6,19 +6,18 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::drag::{DragBehavior, DragSettings};
 use zenui_behavior::kernel::BehaviorHost;
 use zenui_runtime::{
     MountError, MountPlan, MountResult, Read, element_ref, memo, mount_cx, signal,
 };
+use zenui_style::Length;
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Length, Property, StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    InlineStyle, PlanNode, keyed_attr, on_blur, on_click, on_focus, on_keydown, on_pointer_cancel,
+    PlanNode, keyed_attr, on_blur, on_click, on_focus, on_keydown, on_pointer_cancel,
     on_pointer_down, on_pointer_move, on_pointer_up, semantic_label, semantic_role, semantic_state,
-    style_height, style_max_height, styled_element, styled_element_with_ref,
 };
 
 use super::adapter::{
@@ -133,14 +132,14 @@ pub(super) fn mount_reorder(
 
     let mut inline = Vec::new();
     if let Some(height) = max_height {
-        inline.push(style_max_height(Read::Static(height)));
+        inline.push(zenui_view::style_css("max-height", Read::Static(height)));
     }
     let classes = if max_height.is_some() {
-        SCROLLABLE_ROOT.as_slice()
+        *SCROLLABLE_ROOT
     } else {
-        ROOT.as_slice()
+        *ROOT
     };
-    let root_node = styled_element_with_ref("view", root, root_attrs, classes, inline, children);
+    let root_node = crate::ui_element_with_ref("view", root, root_attrs, classes, inline, children);
     Ok(MountPlan::new(vec![root_node]))
 }
 
@@ -219,18 +218,21 @@ fn row(
     }
     children.push(PlanNode::Text(Read::from(label)));
 
-    let inline = vec![style_height(Read::Static(Length::px(row_height)))];
-    styled_element_with_ref("view", *row_ref, attrs, ROW.as_slice(), inline, children)
+    let inline = vec![zenui_view::style_css(
+        "height",
+        Read::Static(Length::px(row_height)),
+    )];
+    crate::ui_element_with_ref("view", *row_ref, attrs, *ROW, inline, children)
 }
 
 fn grip(slot: usize, adapter: Rc<RefCell<ReorderAdapter>>) -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::Spacer),
             on_pointer_down(pointer_down_handler(slot, adapter)),
         ],
-        GRIP.as_slice(),
+        *GRIP,
         Vec::new(),
         Vec::new(),
     )
@@ -244,36 +246,27 @@ fn indicator(drop: zenui_runtime::Signal<Option<usize>>, slot: usize) -> PlanNod
             Length::px(0.0)
         }
     });
-    let inline = vec![InlineStyle {
-        property: Property::Height,
-        slot: zenui_view::StyleSlot::Length(Read::from(height)),
-    }];
-    styled_element(
+    let inline = vec![zenui_view::style_css("height", height)];
+    crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
-        INDICATOR.as_slice(),
+        *INDICATOR,
         inline,
         Vec::new(),
     )
 }
 
-fn parsed(literal: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(literal).unwrap_or_else(|errors| {
-        panic!("invalid internal DragReorder class literal {literal:?}: {errors:?}")
-    })
-}
-
-static ROOT: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("flex flex-col w-full"));
-static SCROLLABLE_ROOT: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex flex-col w-full overflow-y-auto"));
-static ROW: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed(
-        "flex flex-row items-center gap-2 px-2 rounded-sm text-sm text-default bg-surface \
-         hover:bg-control focus:bg-control selected:bg-accent selected:text-inverse \
-         highlighted:bg-control-hover disabled:opacity-50 disabled:text-disabled shrink-0",
+static ROOT: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col w-full"));
+static SCROLLABLE_ROOT: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col w-full overflow-y-auto"));
+static ROW: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!(
+        "flex flex-row items-center gap-2 px-2 rounded-sm text-sm text-foreground bg-surface hover:bg-muted focus:bg-muted data-selected:bg-primary data-selected:text-primary-foreground data-highlighted:bg-muted-hover disabled:opacity-50 disabled:text-disabled-foreground shrink-0"
     )
 });
-static GRIP: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("w-1 h-4 rounded-full bg-control-pressed shrink-0 cursor-grab"));
-static INDICATOR: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("w-full bg-accent rounded-full shrink-0"));
+static GRIP: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!("w-1 h-4 rounded-full bg-muted-pressed shrink-0 cursor-grab")
+});
+static INDICATOR: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-full bg-primary rounded-full shrink-0"));

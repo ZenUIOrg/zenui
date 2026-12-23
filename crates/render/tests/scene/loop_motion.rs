@@ -4,16 +4,15 @@
 #![allow(unused_braces)]
 
 use std::time::Duration;
-use zenui::style::StyleList;
 
 use zenui::prelude::*;
-use zenui_presentation::{
-    NodeRef, PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotSemantics,
-};
+use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotNode, SnapshotSemantics};
 use zenui_render::{
     InteractionPaths, MOTION_FRAME_INTERVAL, PaintCache, Point, Scene, SceneCache, SceneEnv,
     Viewport,
 };
+
+use crate::tw_fixture;
 
 fn viewport() -> Viewport {
     Viewport::new(400.0, 300.0, 1.0).expect("viewport")
@@ -30,20 +29,12 @@ fn view(
     height: f32,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut styles = zenui::style::parse_class_literal(class).expect("class");
-    styles.push(StyleDeclaration::inline(
-        Property::Width,
-        StyleValue::Length(px(width)),
-    ));
-    styles.push(StyleDeclaration::inline(
-        Property::Height,
-        StyleValue::Length(px(height)),
-    ));
-    SnapshotNode::Element(SnapshotElement::new(
+    SnapshotNode::Element(tw_fixture::element(
         node(slot),
         "view",
+        class,
+        &format!("width: {width}px; height: {height}px"),
         Vec::new(),
-        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         children,
@@ -160,28 +151,39 @@ fn a_spinning_element_advances_paint_only_and_keeps_scheduling_frames() {
 }
 
 #[test]
-fn reduced_motion_and_high_contrast_render_the_static_frame() {
+fn reduced_motion_renders_static_frame_while_high_contrast_preserves_animation() {
     let snapshot = snapshot("animate-spin");
     let mut baseline = SceneCache::new();
     let upright = build(&mut baseline, &snapshot, &SceneEnv::default())
         .node(node(2))
         .expect("target")
         .paint_bounds();
-    for env in [
-        SceneEnv::default().with_reduced_motion(true),
-        SceneEnv::default().with_high_contrast(true),
-    ] {
-        let mut cache = SceneCache::new();
-        cache.advance(Duration::from_millis(250));
-        let scene = build(&mut cache, &snapshot, &env);
-        assert!(!scene.is_animating());
-        assert_eq!(scene.frame_delay(), None);
-        assert_eq!(
-            scene.node(node(2)).expect("target").paint_bounds(),
-            upright,
-            "the static frame keeps the unrotated box"
-        );
-    }
+
+    let mut reduced_cache = SceneCache::new();
+    reduced_cache.advance(Duration::from_millis(250));
+    let reduced = build(
+        &mut reduced_cache,
+        &snapshot,
+        &SceneEnv::default().with_reduced_motion(true),
+    );
+    assert!(!reduced.is_animating());
+    assert_eq!(reduced.frame_delay(), None);
+    assert_eq!(
+        reduced.node(node(2)).expect("target").paint_bounds(),
+        upright,
+        "reduced_motion keeps the unrotated static frame"
+    );
+
+    // 高对比度与减少动态正交：单独开启高对比度不杀死循环动画。
+    let mut hc_cache = SceneCache::new();
+    hc_cache.advance(Duration::from_millis(250));
+    let hc = build(
+        &mut hc_cache,
+        &snapshot,
+        &SceneEnv::default().with_high_contrast(true),
+    );
+    assert!(hc.is_animating());
+    assert!(hc.frame_delay().is_some());
 }
 
 #[test]
@@ -204,7 +206,7 @@ fn a_pulsing_element_changes_opacity_without_moving_geometry() {
     paint.prepare(&start);
     paint.commit();
 
-    cache.advance(Duration::from_millis(800));
+    cache.advance(Duration::from_millis(1000));
     let dim = build(&mut cache, &snapshot, &env);
     let opacity = dim
         .node(node(2))
@@ -224,7 +226,7 @@ fn a_pulsing_element_changes_opacity_without_moving_geometry() {
     );
     paint.commit();
 
-    cache.advance(Duration::from_millis(800));
+    cache.advance(Duration::from_millis(1000));
     let back = build(&mut cache, &snapshot, &env);
     assert!(
         (back
@@ -262,14 +264,12 @@ fn animate_none_is_not_a_running_loop() {
 
 #[test]
 fn percent_widths_resolve_against_the_containing_block() {
-    let fill = SnapshotNode::Element(SnapshotElement::new(
+    let fill = SnapshotNode::Element(tw_fixture::element(
         node(2),
         "view",
+        "",
+        "width: 25%; height: 8px",
         Vec::new(),
-        StyleList::from_vec(vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(Length::percent(25.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(8.0))),
-        ]),
         None,
         SnapshotSemantics::default(),
         Vec::new(),

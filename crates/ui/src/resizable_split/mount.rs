@@ -7,20 +7,19 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use zenui_behavior::drag::DragBehavior;
 use zenui_behavior::kernel::BehaviorHost;
 use zenui_runtime::{
     ChildrenFactory, MountError, MountPlan, MountResult, Read, element_ref, memo, mount_cx, signal,
 };
+use zenui_style::Length;
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Length, StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    InlineStyle, PlanNode, keyed_attr, on_blur, on_dblclick, on_focus, on_input, on_keydown,
-    on_pointer_cancel, on_pointer_down, on_pointer_move, on_pointer_up, semantic_label,
-    semantic_role, semantic_state, semantic_text, style_height, style_width, styled_element,
-    styled_element_with_ref,
+    PlanNode, keyed_attr, on_blur, on_dblclick, on_focus, on_input, on_keydown, on_pointer_cancel,
+    on_pointer_down, on_pointer_move, on_pointer_up, semantic_label, semantic_role, semantic_state,
+    semantic_text,
 };
 
 use super::adapter::{
@@ -140,13 +139,19 @@ pub(super) fn mount_split(
 
     let divider_inline = match orientation {
         SplitOrientation::Horizontal => {
-            vec![style_width(Read::Static(Length::px(DIVIDER_THICKNESS)))]
+            vec![zenui_view::style_css(
+                "width",
+                Read::Static(Length::px(DIVIDER_THICKNESS)),
+            )]
         }
         SplitOrientation::Vertical => {
-            vec![style_height(Read::Static(Length::px(DIVIDER_THICKNESS)))]
+            vec![zenui_view::style_css(
+                "height",
+                Read::Static(Length::px(DIVIDER_THICKNESS)),
+            )]
         }
     };
-    let divider_node = styled_element_with_ref(
+    let divider_node = crate::ui_element_with_ref(
         "view",
         divider,
         divider_attrs,
@@ -156,17 +161,21 @@ pub(super) fn mount_split(
     );
 
     let start_pane_inline = match orientation {
-        SplitOrientation::Horizontal => vec![style_width(Read::from(pane_extent))],
-        SplitOrientation::Vertical => vec![style_height(Read::from(pane_extent))],
+        SplitOrientation::Horizontal => {
+            vec![zenui_view::style_css("width", Read::from(pane_extent))]
+        }
+        SplitOrientation::Vertical => {
+            vec![zenui_view::style_css("height", Read::from(pane_extent))]
+        }
     };
-    let start_pane = styled_element(
+    let start_pane = crate::ui_element(
         "view",
         Vec::new(),
         start_pane_styles(),
         start_pane_inline,
         vec![PlanNode::Factory(start)],
     );
-    let end_pane = styled_element(
+    let end_pane = crate::ui_element(
         "view",
         Vec::new(),
         end_pane_styles(),
@@ -175,7 +184,7 @@ pub(super) fn mount_split(
     );
 
     let root_inline = root_size_styles(&options);
-    let root = styled_element(
+    let root = crate::ui_element(
         "view",
         Vec::new(),
         root_styles(orientation),
@@ -207,60 +216,58 @@ fn format_number(value: f32) -> String {
     }
 }
 
-fn root_size_styles(options: &SplitOptions) -> Vec<InlineStyle> {
+fn root_size_styles(options: &SplitOptions) -> Vec<zenui_view::CssInlineStyle> {
     let mut styles = Vec::new();
     if let Some(width) = options.get_width() {
-        styles.push(style_width(Read::Static(width)));
+        styles.push(zenui_view::style_css("width", Read::Static(width)));
     }
     if let Some(height) = options.get_height() {
-        styles.push(style_height(Read::Static(height)));
+        styles.push(zenui_view::style_css("height", Read::Static(height)));
     }
     styles
 }
 
-fn root_styles(orientation: SplitOrientation) -> &'static [StyleDeclaration] {
+fn root_styles(orientation: SplitOrientation) -> &'static ::zenui_style::cascade::Sheet {
     match orientation {
-        SplitOrientation::Horizontal => HORIZONTAL_ROOT.as_slice(),
-        SplitOrientation::Vertical => VERTICAL_ROOT.as_slice(),
+        SplitOrientation::Horizontal => *HORIZONTAL_ROOT,
+        SplitOrientation::Vertical => *VERTICAL_ROOT,
     }
 }
 
-fn divider_styles(orientation: SplitOrientation) -> &'static [StyleDeclaration] {
+fn divider_styles(orientation: SplitOrientation) -> &'static ::zenui_style::cascade::Sheet {
     match orientation {
-        SplitOrientation::Horizontal => VERTICAL_DIVIDER.as_slice(),
-        SplitOrientation::Vertical => HORIZONTAL_DIVIDER.as_slice(),
+        SplitOrientation::Horizontal => *VERTICAL_DIVIDER,
+        SplitOrientation::Vertical => *HORIZONTAL_DIVIDER,
     }
 }
 
-fn start_pane_styles() -> &'static [StyleDeclaration] {
-    START_PANE.as_slice()
+fn start_pane_styles() -> &'static ::zenui_style::cascade::Sheet {
+    *START_PANE
 }
 
-fn end_pane_styles() -> &'static [StyleDeclaration] {
-    END_PANE.as_slice()
+fn end_pane_styles() -> &'static ::zenui_style::cascade::Sheet {
+    *END_PANE
 }
 
-fn parsed(literal: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(literal).unwrap_or_else(|errors| {
-        panic!("invalid internal ResizableSplit class literal {literal:?}: {errors:?}")
-    })
-}
-
-static HORIZONTAL_ROOT: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex flex-row w-full h-full min-w-0 min-h-0"));
-static VERTICAL_ROOT: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex flex-col w-full h-full min-w-0 min-h-0"));
-static START_PANE: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex flex-col min-w-0 min-h-0 overflow-hidden"));
-static END_PANE: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed("flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden"));
-static VERTICAL_DIVIDER: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed(
-        "h-full shrink-0 bg-control hover:bg-control-hover focus-visible:ring focus-visible:outline-offset-2 rounded-full",
+static HORIZONTAL_ROOT: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row w-full h-full min-w-0 min-h-0"));
+static VERTICAL_ROOT: ::std::sync::LazyLock<&'static Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col w-full h-full min-w-0 min-h-0"));
+static START_PANE: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!("flex flex-col min-w-0 min-h-0 overflow-hidden")
+});
+static END_PANE: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!("flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden")
+});
+static VERTICAL_DIVIDER: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+    crate::ui_recipe!(
+        "h-full shrink-0 bg-muted hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 rounded-full"
     )
 });
-static HORIZONTAL_DIVIDER: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
-    parsed(
-        "w-full shrink-0 bg-control hover:bg-control-hover focus-visible:ring focus-visible:outline-offset-2 rounded-full",
-    )
-});
+static HORIZONTAL_DIVIDER: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(
+    || {
+        crate::ui_recipe!(
+            "w-full shrink-0 bg-muted hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 rounded-full"
+        )
+    },
+);

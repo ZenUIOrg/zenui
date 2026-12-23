@@ -5,8 +5,6 @@
 //! 因此实时区域节点身份稳定。lane 的可见性、文本与礼貌级别都来自控制器
 //! 的 signal，组件不持有队列状态。
 
-use std::sync::LazyLock;
-
 use zenui_behavior::kernel::ChangeSource;
 use zenui_macro::component;
 #[allow(
@@ -18,58 +16,56 @@ use zenui_runtime::{
     memo,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
+use zenui_style::{Color, em, token::ColorToken};
 use zenui_view::{
     BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_blur, on_click,
     on_click0, on_focus, on_pointer_enter, on_pointer_leave, on_window_closed, on_window_hidden,
-    semantic_label, semantic_relation, semantic_role, show, style_background, style_width,
-    styled_element, styled_element_with_ref,
+    semantic_label, semantic_relation, semantic_role, show,
 };
 
 use super::ToastQueue;
 use super::controller::ToastSlot;
 
-const ANCHOR_TOP_LEFT: &str = "absolute top-2 left-2 w-0 h-0";
-const ANCHOR_TOP_RIGHT: &str = "absolute top-2 right-2 w-0 h-0";
-const ANCHOR_BOTTOM_LEFT: &str = "absolute bottom-2 left-2 w-0 h-0";
-const ANCHOR_BOTTOM_RIGHT: &str = "absolute bottom-2 right-2 w-0 h-0";
-const OVERLAY_CLASSES: &str = "z-toast transition-fast";
-const COLUMN_CLASSES: &str = "flex flex-col gap-2";
-const ITEM_CLASSES: &str = "flex flex-row items-center gap-2 bg-surface text-default border border-default rounded-md shadow-md p-3";
-const ACCENT_CLASSES: &str = "self-stretch rounded-full";
-const TEXT_CLASSES: &str = "flex flex-col gap-1 flex-1";
-const TITLE_CLASSES: &str = "text-sm font-semibold text-default";
-const DESCRIPTION_CLASSES: &str = "text-sm text-muted";
-const ACTION_CLASSES: &str = "px-2 py-1 rounded-sm bg-control text-default border-0 hover:bg-control-hover focus-visible:ring";
-const CLOSE_CLASSES: &str =
-    "p-1 rounded-sm bg-surface text-default border-0 hover:bg-control focus-visible:ring";
-const ICON_CLASSES: &str = "w-4 h-4";
-
-static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(OVERLAY_CLASSES));
-static COLUMN_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(COLUMN_CLASSES));
-static ITEM_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ITEM_CLASSES));
-static ACCENT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ACCENT_CLASSES));
-static TEXT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TEXT_CLASSES));
-static TITLE_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TITLE_CLASSES));
-static DESCRIPTION_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(DESCRIPTION_CLASSES));
-static ACTION_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ACTION_CLASSES));
-static CLOSE_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(CLOSE_CLASSES));
-static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ICON_CLASSES));
-static ANCHOR_TOP_LEFT_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ANCHOR_TOP_LEFT));
-static ANCHOR_TOP_RIGHT_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ANCHOR_TOP_RIGHT));
-static ANCHOR_BOTTOM_LEFT_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ANCHOR_BOTTOM_LEFT));
-static ANCHOR_BOTTOM_RIGHT_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ANCHOR_BOTTOM_RIGHT));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal toast class literal {classes:?}: {errors:?}")
-    })
-}
+static OVERLAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-50 transition duration-150"));
+static COLUMN_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-2"));
+static ITEM_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "flex flex-row items-center gap-2 bg-surface text-foreground border border-border rounded-md shadow-md p-3"
+        )
+    });
+static ACCENT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("self-stretch rounded-full"));
+static TEXT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-1 flex-1"));
+static TITLE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm font-semibold text-foreground"));
+static DESCRIPTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
+static ACTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "px-2 py-1 rounded-sm bg-muted text-foreground border-0 hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring"
+        )
+    });
+static CLOSE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "p-1 rounded-sm bg-surface text-foreground border-0 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+        )
+    });
+static ICON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));
+static ANCHOR_TOP_LEFT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute top-2 left-2 w-0 h-0"));
+static ANCHOR_TOP_RIGHT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute top-2 right-2 w-0 h-0"));
+static ANCHOR_BOTTOM_LEFT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute bottom-2 left-2 w-0 h-0"));
+static ANCHOR_BOTTOM_RIGHT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute bottom-2 right-2 w-0 h-0"));
 
 /// 角位堆叠的 toast 宿主。
 ///
@@ -88,7 +84,7 @@ pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
     // 同一个队列收束，不把 Toast 注册成 popup。
     let hidden_queue = controller.clone();
     let closed_queue = controller.clone();
-    nodes.push(styled_element_with_ref(
+    nodes.push(crate::ui_element_with_ref(
         "view",
         anchor_ref,
         vec![
@@ -105,17 +101,18 @@ pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
     for lane in lanes {
         items.push(lane_branch(controller.clone(), lane));
     }
-    let column = styled_element(
+    let column = crate::ui_element(
         "view",
         Vec::new(),
-        COLUMN_STYLES.as_slice(),
-        vec![style_width(Read::Static(em(20.0)))],
+        *COLUMN_STYLES,
+        vec![zenui_view::style_css("width", Read::Static(em(20.0)))],
         items,
     );
-    let overlay = styled_element(
+    let overlay = crate::ui_element(
         "overlay",
         vec![
             keyed_attr("open", AttrKey::Open, controller.any_visible_read()),
+            keyed_attr("persistent", AttrKey::Persistent, Read::Static(true)),
             keyed_attr(
                 "side",
                 AttrKey::Side,
@@ -136,7 +133,7 @@ pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
             // 自己取消计时，不需要锚点可见性或锚点丢失事实。
             keyed_attr("anchor-facts", AttrKey::AnchorFacts, "none"),
         ],
-        OVERLAY_STYLES.as_slice(),
+        *OVERLAY_STYLES,
         Vec::new(),
         vec![column],
     );
@@ -144,12 +141,12 @@ pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
     Ok(MountPlan::new(nodes))
 }
 
-fn anchor_styles(placement: super::ToastPlacement) -> &'static [StyleDeclaration] {
+fn anchor_styles(placement: super::ToastPlacement) -> &'static ::zenui_style::cascade::Sheet {
     match placement {
-        super::ToastPlacement::TopLeft => ANCHOR_TOP_LEFT_STYLES.as_slice(),
-        super::ToastPlacement::TopRight => ANCHOR_TOP_RIGHT_STYLES.as_slice(),
-        super::ToastPlacement::BottomLeft => ANCHOR_BOTTOM_LEFT_STYLES.as_slice(),
-        super::ToastPlacement::BottomRight => ANCHOR_BOTTOM_RIGHT_STYLES.as_slice(),
+        super::ToastPlacement::TopLeft => *ANCHOR_TOP_LEFT_STYLES,
+        super::ToastPlacement::TopRight => *ANCHOR_TOP_RIGHT_STYLES,
+        super::ToastPlacement::BottomLeft => *ANCHOR_BOTTOM_LEFT_STYLES,
+        super::ToastPlacement::BottomRight => *ANCHOR_BOTTOM_RIGHT_STYLES,
     }
 }
 
@@ -217,20 +214,20 @@ fn toast_item(queue: ToastQueue, lane: Signal<Option<ToastSlot>>) -> PlanNode {
     ];
     attrs.shrink_to_fit();
 
-    let accent_bar = styled_element(
+    let accent_bar = crate::ui_element(
         "view",
         Vec::new(),
-        ACCENT_STYLES.as_slice(),
+        *ACCENT_STYLES,
         vec![
-            style_background(accent),
-            style_width(Read::Static(zenui_style::px(3.0))),
+            zenui_view::style_css("background-color", accent),
+            zenui_view::style_css("width", Read::Static(zenui_style::px(3.0))),
         ],
         Vec::new(),
     );
-    let title_node = styled_element(
+    let title_node = crate::ui_element(
         "text",
         Vec::new(),
-        TITLE_STYLES.as_slice(),
+        *TITLE_STYLES,
         Vec::new(),
         vec![PlanNode::Text(Read::from(title))],
     );
@@ -238,10 +235,10 @@ fn toast_item(queue: ToastQueue, lane: Signal<Option<ToastSlot>>) -> PlanNode {
         has_description,
         {
             move || {
-                Ok(MountPlan::new(vec![styled_element(
+                Ok(MountPlan::new(vec![crate::ui_element(
                     "text",
                     Vec::new(),
-                    DESCRIPTION_STYLES.as_slice(),
+                    *DESCRIPTION_STYLES,
                     Vec::new(),
                     vec![PlanNode::Text(Read::from(description))],
                 )]))
@@ -249,10 +246,10 @@ fn toast_item(queue: ToastQueue, lane: Signal<Option<ToastSlot>>) -> PlanNode {
         },
         None,
     );
-    let text_column = styled_element(
+    let text_column = crate::ui_element(
         "view",
         Vec::new(),
-        TEXT_STYLES.as_slice(),
+        *TEXT_STYLES,
         Vec::new(),
         vec![title_node, description_node],
     );
@@ -271,10 +268,10 @@ fn toast_item(queue: ToastQueue, lane: Signal<Option<ToastSlot>>) -> PlanNode {
         None,
     );
     let close_button = close_button(queue, lane);
-    styled_element(
+    crate::ui_element(
         "view",
         attrs,
-        ITEM_STYLES.as_slice(),
+        *ITEM_STYLES,
         Vec::new(),
         vec![accent_bar, text_column, action_button, close_button],
     )
@@ -312,10 +309,10 @@ fn action_button(
             }
         }),
     ];
-    styled_element(
+    crate::ui_element(
         "button",
         attrs,
-        ACTION_STYLES.as_slice(),
+        *ACTION_STYLES,
         Vec::new(),
         vec![PlanNode::Text(Read::from(label))],
     )
@@ -349,15 +346,15 @@ fn close_button(queue: ToastQueue, lane: Signal<Option<ToastSlot>>) -> PlanNode 
             }
         }),
     ];
-    styled_element(
+    crate::ui_element(
         "button",
         attrs,
-        CLOSE_STYLES.as_slice(),
+        *CLOSE_STYLES,
         Vec::new(),
-        vec![styled_element(
+        vec![crate::ui_element(
             "icon",
             vec![attr("name", "x")],
-            ICON_STYLES.as_slice(),
+            *ICON_STYLES,
             Vec::new(),
             Vec::new(),
         )],

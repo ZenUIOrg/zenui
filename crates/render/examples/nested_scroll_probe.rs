@@ -3,46 +3,58 @@
 //! 运行：`cargo run -p zenui-render --example nested_scroll_probe`。
 //! 场景是手工快照，不需要窗口、GPU 或 runtime。
 
+use std::convert::Infallible;
+
 use zenui::prelude::*;
-use zenui::style::StyleList;
-use zenui::style::parse_class_literal;
+use zenui::style::cascade::{CapabilityMatrix, Compose, ComposeInput, InlineDecl, Sheet, StyleSet};
 use zenui_presentation::{Appearance, NodeRef, PresentationSnapshot};
 use zenui_render::{Direction, InteractionPaths, Point, Scene, SceneEnv, ScrollOffset, Viewport};
+use zenui_tailwind::utility::DesignSystem;
 
 fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn styles(class: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(class).unwrap_or_else(|errors| panic!("{class:?}: {errors:?}"))
+fn style_set(class: &str) -> StyleSet {
+    let trimmed = class.trim();
+    if trimmed.is_empty() {
+        return StyleSet::EMPTY;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let lowered = DesignSystem::zenui()
+        .lower_candidates_with_defaults(&tokens, CapabilityMatrix::CURRENT)
+        .unwrap_or_else(|err| panic!("{class:?}: {err}"));
+    let sheet =
+        Sheet::try_intern_lowered_class_with(&tokens, || Ok::<_, Infallible>(lowered.sheet))
+            .expect("infallible")
+            .expect("intern sheet");
+    Compose::run(ComposeInput::new().with_caller(sheet)).expect("compose style set")
 }
 
 fn element(
     slot: u32,
     label: &'static str,
     class: &'static str,
-    extra: Vec<StyleDeclaration>,
+    css: &str,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut declarations = styles(class);
-    declarations.extend(extra);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        "view",
-        Vec::new(),
-        StyleList::from_vec(declarations),
-        None,
-        SnapshotSemantics::default().with_label(label),
-        children,
-    ))
-}
-
-fn sized(property: Property, value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(property, StyleValue::Length(px(value)))
-}
-
-fn inset(property: Property, value: i32) -> StyleDeclaration {
-    StyleDeclaration::inline(property, StyleValue::Points(value))
+    let inline = if css.trim().is_empty() {
+        Vec::new()
+    } else {
+        InlineDecl::parse_css(css, CapabilityMatrix::CURRENT).expect("valid inline css")
+    };
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            "view",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default().with_label(label),
+            children,
+        )
+        .with_style_set(style_set(class))
+        .with_inline_decls(inline),
+    )
 }
 
 fn snapshot() -> PresentationSnapshot {
@@ -50,44 +62,30 @@ fn snapshot() -> PresentationSnapshot {
         1,
         "frame",
         "flex flex-col",
-        Vec::new(),
+        "",
         vec![element(
             2,
             "outer",
             "absolute left-0 top-0 overflow-y-auto",
-            vec![
-                sized(Property::Width, 240.0),
-                sized(Property::Height, 200.0),
-            ],
+            "width: 240px; height: 200px",
             vec![
                 element(
                     3,
                     "filler",
                     "absolute left-0 top-0",
-                    vec![
-                        sized(Property::Width, 200.0),
-                        sized(Property::Height, 600.0),
-                    ],
+                    "width: 200px; height: 600px",
                     Vec::new(),
                 ),
                 element(
                     4,
                     "inner",
                     "absolute overflow-y-auto",
-                    vec![
-                        inset(Property::InsetLeft, 20),
-                        inset(Property::InsetTop, 20),
-                        sized(Property::Width, 160.0),
-                        sized(Property::Height, 120.0),
-                    ],
+                    "left: 20px; top: 20px; width: 160px; height: 120px",
                     vec![element(
                         5,
                         "content",
                         "absolute left-0 top-24",
-                        vec![
-                            sized(Property::Width, 120.0),
-                            sized(Property::Height, 400.0),
-                        ],
+                        "width: 120px; height: 400px",
                         Vec::new(),
                     )],
                 ),

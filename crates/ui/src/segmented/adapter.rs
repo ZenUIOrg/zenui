@@ -24,7 +24,7 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     ChangeSubject, FocusEvent, keyed_attr, on_change, on_focus, semantic_label, semantic_role,
-    semantic_state, semantic_text, styled_element,
+    semantic_state, semantic_text,
 };
 
 use super::styles::{root_styles, segment_styles};
@@ -434,7 +434,7 @@ pub(crate) fn mount_segmented(
             Read::<bool>::Static(options.multiple),
         ),
     ];
-    Ok(MountPlan::new(vec![styled_element(
+    Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         attrs,
         root_styles(),

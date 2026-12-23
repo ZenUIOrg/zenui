@@ -328,12 +328,6 @@ impl CascadeTransform {
         Self::Ops(ops)
     }
 
-    pub(crate) fn ops(&self) -> Option<&[Transform2dOp]> {
-        match self {
-            Self::Ops(ops) => Some(ops),
-        }
-    }
-
     fn eval_local(&self, rect: Rect) -> PaintMatrix {
         match self {
             Self::Ops(ops) => {

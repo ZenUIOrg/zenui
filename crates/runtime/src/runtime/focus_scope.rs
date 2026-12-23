@@ -14,7 +14,7 @@ impl State {
     /// 缓存以树的已提交 revision 为键。`revision` 只在该树的可见呈现
     /// （结构、属性、语义或焦点）变化时推进；`take_tree` 在刷新期间移除
     /// 缓存，槽位复用不会让旧根命中新元素。
-    pub(super) fn modal_roots(&self, key: TreeSlot) -> Vec<(usize, NodeId)> {
+    pub(super) fn modal_roots(&self, key: TreeSlot) -> Vec<(usize, NodeId, ModalMode)> {
         let Some(revision) = self.tree(key).map(|tree| tree.revision) else {
             return Vec::new();
         };
@@ -34,7 +34,7 @@ impl State {
         roots
     }
 
-    fn compute_modal_roots(&self, key: TreeSlot) -> Vec<(usize, NodeId)> {
+    fn compute_modal_roots(&self, key: TreeSlot) -> Vec<(usize, NodeId, ModalMode)> {
         let Some(tree) = self.tree(key) else {
             return Vec::new();
         };
@@ -43,22 +43,98 @@ impl State {
         roots
     }
 
-    /// 当前 topmost 模态作用域根；没有活动作用域时为 `None`。
-    pub(super) fn topmost_modal_root(&self, key: TreeSlot) -> Option<(usize, NodeId)> {
-        self.modal_roots(key).last().copied()
+    /// 当前 topmost 焦点模态作用域根（`Full` 或 `TrapFocus`）；没有活动作用域时为 `None`。
+    pub(super) fn topmost_focus_modal_root(&self, key: TreeSlot) -> Option<(usize, NodeId)> {
+        self.modal_roots(key)
+            .into_iter()
+            .rev()
+            .find(|(_, _, mode)| matches!(mode, ModalMode::Full | ModalMode::TrapFocus))
+            .map(|(slot, id, _)| (slot, id))
     }
 
-    /// 元素是否位于当前 topmost 模态作用域之外。
+    /// 当前 topmost 指针模态作用域根（`Full` 或 `Pointer`）；没有活动作用域时为 `None`。
+    pub(super) fn topmost_pointer_modal_root(&self, key: TreeSlot) -> Option<(usize, NodeId)> {
+        self.modal_roots(key)
+            .into_iter()
+            .rev()
+            .find(|(_, _, mode)| matches!(mode, ModalMode::Full | ModalMode::Pointer))
+            .map(|(slot, id, _)| (slot, id))
+    }
+
+    /// 当前 topmost 模态作用域根（含 `Full`/`TrapFocus`/`Pointer`）；兼容现有查询入口。
+    pub(super) fn topmost_modal_root(&self, key: TreeSlot) -> Option<(usize, NodeId)> {
+        self.modal_roots(key)
+            .last()
+            .map(|(slot, id, _)| (*slot, *id))
+    }
+
+    /// 元素自身或任一祖先声明了通用 `inert` 属性。
+    pub(super) fn element_has_inert_ancestor(&self, element: usize) -> bool {
+        self.element_path(element)
+            .into_iter()
+            .any(|slot| self.element_attr_bool(slot, "inert") == Some(true))
+    }
+
+    /// 元素自身或任一祖先声明了 `persistent` 属性（豁免模态背景惰性，如 Toast 层）。
+    pub(super) fn element_has_persistent_ancestor(&self, element: usize) -> bool {
+        self.element_path(element)
+            .into_iter()
+            .any(|slot| self.element_attr_bool(slot, "persistent") == Some(true))
+    }
+
+    /// 元素是否处于惰性状态（通用 `inert` 或位于 `Full` 模态作用域之外且非 `persistent`）。
     ///
-    /// 作用域根自身与其子树不是 inert；没有活动作用域时所有元素都可用。
+    /// - 显式 `inert` 子树对所有交互（焦点、键盘、指针、UIA）一概阻断；
+    /// - `persistent` 子树（如持久提示层）豁免模态遮蔽；
+    /// - `modal="trap-focus"` 只锁焦点遍历，不阻断外部指针点击；
+    /// - `modal="pointer"` 只阻断外部指针/滚轮，由 [`Self::element_is_inert_for_pointer`] 执行。
     pub(super) fn element_is_inert(&self, element: usize) -> bool {
+        if self.element_has_inert_ancestor(element) {
+            return true;
+        }
+        if self.element_has_persistent_ancestor(element) {
+            return false;
+        }
         let Some(key) = self.tree_for_element(element) else {
             return false;
         };
-        let Some((root, _)) = self.topmost_modal_root(key) else {
+        let roots = self.modal_roots(key);
+        let Some(full_idx) = roots
+            .iter()
+            .rposition(|(_, _, mode)| *mode == ModalMode::Full)
+        else {
             return false;
         };
-        !self.element_is_in_subtree(element, root)
+        // 元素位于 topmost `Full` 模态根或其之上的更高层模态浮层（例如弹在 `Full` 对话框
+        // 之上的 `Pointer`/`TrapFocus` portal）内部时保持活跃，其余背景一律视为 inert。
+        !roots[full_idx..]
+            .iter()
+            .any(|(root, _, _)| self.element_is_in_subtree(element, *root))
+    }
+
+    /// 元素是否对指针与滚轮输入惰性（通用 `inert` 或位于 `Full` / `Pointer` 模态之外且非 `persistent`）。
+    pub(super) fn element_is_inert_for_pointer(&self, element: usize) -> bool {
+        if self.element_has_inert_ancestor(element) {
+            return true;
+        }
+        if self.element_has_persistent_ancestor(element) {
+            return false;
+        }
+        let Some(key) = self.tree_for_element(element) else {
+            return false;
+        };
+        let roots = self.modal_roots(key);
+        let Some(ptr_idx) = roots
+            .iter()
+            .rposition(|(_, _, mode)| matches!(mode, ModalMode::Full | ModalMode::Pointer))
+        else {
+            return false;
+        };
+        // 与 `element_is_inert` 对称：位于 topmost `Full`/`Pointer` 模态或其之上的更高层模态浮层
+        // （例如弹在 `Full`/`Pointer` 之上的 `TrapFocus` portal）内部时保持可交互。
+        !roots[ptr_idx..]
+            .iter()
+            .any(|(root, _, _)| self.element_is_in_subtree(element, *root))
     }
 
     /// `element` 是否等于 `root` 或在它的子树里；两者必须都已挂载。
@@ -91,7 +167,7 @@ impl State {
     /// 聚焦，只是不参与 Tab 遍历。
     pub(super) fn focus_candidates(&self, key: TreeSlot) -> Vec<usize> {
         let mut order = Vec::new();
-        match self.topmost_modal_root(key) {
+        match self.topmost_focus_modal_root(key) {
             Some((root, _)) => collect_focusable_from(self, root, &mut order),
             None => {
                 if let Some(tree) = self.tree(key) {
@@ -209,7 +285,12 @@ impl State {
     /// 只记录 [`RuntimeDiagnostic::FocusRestoreStale`]，不回退到相邻节点；
     /// 还有外层作用域时退回该作用域的 first focusable。
     pub(super) fn scope_settlement(&mut self, key: TreeSlot) -> Option<FocusSettlement> {
-        let active = self.modal_roots(key);
+        let active: Vec<(usize, NodeId)> = self
+            .modal_roots(key)
+            .into_iter()
+            .filter(|(_, _, mode)| matches!(mode, ModalMode::Full | ModalMode::TrapFocus))
+            .map(|(slot, id, _)| (slot, id))
+            .collect();
         // `current` 是仍有效的焦点；保存时用原始记录的身份：打开 dialog 的
         // 处理器可能同时卸载了触发元素，失效的身份必须在关闭时显式报告，
         // 而不是静默丢失恢复目标。
@@ -443,13 +524,17 @@ impl Runtime {
     }
 }
 
-fn collect_modal_roots(state: &State, nodes: &[MountedNode], roots: &mut Vec<(usize, NodeId)>) {
+fn collect_modal_roots(
+    state: &State,
+    nodes: &[MountedNode],
+    roots: &mut Vec<(usize, NodeId, ModalMode)>,
+) {
     for node in nodes {
         match node {
             MountedNode::Text(_) => {}
             MountedNode::Element(id) => {
-                if state.element_is_modal_root(*id) {
-                    roots.push((*id, state.elements[*id].id));
+                if let Some(mode) = state.element_modal_root_mode(*id) {
+                    roots.push((*id, state.elements[*id].id, mode));
                 }
                 // 嵌套模态 dialog 是祖先 dialog 的后代；继续下降。
                 collect_modal_roots(state, &state.elements[*id].children, roots);
@@ -478,31 +563,38 @@ fn collect_focusable_from(state: &State, element: usize, order: &mut Vec<usize>)
     if state.is_focusable(element) {
         order.push(element);
     }
-    // 禁用元素的子树整体退出焦点顺序，不能只跳过元素本身。
-    if !state.element_is_disabled(element) {
+    // 禁用或 `inert` 元素的子树整体退出焦点顺序，不能只跳过元素本身。
+    if !state.element_is_disabled(element)
+        && state.element_attr_bool(element, "inert") != Some(true)
+    {
         super::observe::collect_focusable(state, &state.elements[element].children, order);
     }
 }
 
 impl State {
-    /// 元素是否是当前活动的模态根：已提交角色与 `modal` 语义都成立，
-    /// 且自身和所有 `overlay` 祖先都处于打开状态。
-    fn element_is_modal_root(&self, element: usize) -> bool {
+    /// 元素是否是当前活动的模态根：返回已解析的 [`ModalMode`]。
+    ///
+    /// `modal={true}` 需配对 `role="dialog"` / `role="alertdialog"`；
+    /// `modal="trap-focus"` 与 `modal="pointer"` 支持在 dialog/alertdialog 或 `<overlay>` 上声明。
+    fn element_modal_root_mode(&self, element: usize) -> Option<ModalMode> {
         let (role, modal) = self.element_committed_role_and_modal(element);
-        if modal != Some(true) {
-            return false;
+        let mode = modal?;
+        let is_dialog = matches!(role, Some(Role::Dialog | Role::AlertDialog));
+        let is_overlay = self.element_tag(element) == "overlay";
+        if !is_dialog && !(is_overlay && mode != ModalMode::Full) {
+            return None;
         }
-        if !matches!(role, Some(Role::Dialog | Role::AlertDialog)) {
-            return false;
+        if !self.element_is_effectively_open(element) {
+            return None;
         }
-        self.element_is_effectively_open(element)
+        Some(mode)
     }
 
-    /// 只读取作用域判定所需的角色与 `modal` 状态。
-    ///
-    /// 不从完整快照投影复制属性列表：模态根在每个 revision 都参与扫描，
-    /// 轻量投影避免为每个元素分配快照属性向量。
-    fn element_committed_role_and_modal(&self, element: usize) -> (Option<Role>, Option<bool>) {
+    /// 只读取作用域判定所需的角色与 `modal` 模式。
+    fn element_committed_role_and_modal(
+        &self,
+        element: usize,
+    ) -> (Option<Role>, Option<ModalMode>) {
         let table = self.element_binding_table(element);
         let mut role = None;
         let mut modal = None;
@@ -518,7 +610,19 @@ impl State {
                     role = table.role_current(binding);
                 }
                 Some(AttrKey::Modal) if table.is_bool(binding) => {
-                    modal = table.bool_current(binding);
+                    modal = (table.bool_current(binding) == Some(true)).then_some(ModalMode::Full);
+                }
+                Some(AttrKey::Modal) if table.is_text(binding) => {
+                    modal = table.text_current(binding).and_then(|text| {
+                        match zenui_style::vocabulary::ModalMode::parse_attr(text)? {
+                            zenui_style::vocabulary::ModalMode::Full => Some(ModalMode::Full),
+                            zenui_style::vocabulary::ModalMode::TrapFocus => {
+                                Some(ModalMode::TrapFocus)
+                            }
+                            zenui_style::vocabulary::ModalMode::Pointer => Some(ModalMode::Pointer),
+                            zenui_style::vocabulary::ModalMode::None => None,
+                        }
+                    });
                 }
                 _ => {}
             }

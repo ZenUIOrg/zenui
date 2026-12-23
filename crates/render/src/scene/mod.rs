@@ -18,7 +18,6 @@ mod cascade_bands;
 mod cascade_bridge;
 mod cascade_bridge_conv;
 mod cascade_invalidation;
-mod cascade_legacy_project;
 mod cascade_tree;
 mod clip_path;
 mod conditions;
@@ -34,7 +33,6 @@ mod layout;
 mod layout_overlay;
 mod motion;
 mod motion_engine;
-mod motion_legacy;
 mod motion_pass;
 mod motion_presence;
 mod motion_transform;
@@ -71,7 +69,7 @@ pub(crate) use paint_record::{
     DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PagedItems,
     PaintChunk, PaintElement,
 };
-pub(crate) use paint_visuals::{DynamicColorOverride, PaintVisuals};
+pub(crate) use paint_visuals::{DynamicColorOverride, IconPaint, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub(crate) use property_tree::{
     ClipId, ClipShape, ClipTree, EffectGroupKey, EffectId, MaskEffectData, PropertyTrees,
@@ -517,7 +515,7 @@ impl Scene {
     /// 是否存在需要后续帧的动画。
     ///
     /// 为真时宿主应推进 [`SceneCache::advance`] 并按 [`Scene::frame_delay`]
-    /// 安排下一帧；动画完成、减少动态或高对比度下为假，宿主可以停止调度。
+    /// 安排下一帧；动画完成或系统减少动态（`reduced_motion`）下为假，宿主可以停止调度（与高对比度正交）。
     pub const fn is_animating(&self) -> bool {
         self.animating
     }

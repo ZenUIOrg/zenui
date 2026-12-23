@@ -14,7 +14,6 @@ use zenui_presentation::SnapshotAttr;
 )]
 use zenui_runtime::{MountPlan, MountResult, Runtime, Signal, WindowCtx, WindowSpec, signal};
 use zenui_style::vocabulary::Role;
-use zenui_style::{Condition, Property};
 
 use super::*;
 
@@ -226,20 +225,19 @@ fn an_all_rejected_drop_still_reports_once_to_the_application() {
 
 #[test]
 fn the_root_styles_carry_hover_and_drag_over_conditions() {
-    let styles = super::render::root_styles();
-    for condition in [Condition::HOVER, Condition::DRAG_OVER] {
-        assert!(
-            styles.iter().any(|declaration| {
-                declaration.condition() == condition
-                    && declaration.property() == Property::Background
-            }),
-            "the zone paints a {condition:?} background"
-        );
-    }
-    assert!(styles.iter().any(|declaration| {
-        declaration.condition() == Condition::DRAG_OVER
-            && declaration.property() == Property::BorderColor
-    }));
+    let tokens = super::render::root_styles().tokens().unwrap_or(&[]);
+    assert!(
+        tokens.contains(&"hover:bg-muted"),
+        "the zone paints a hover background: {tokens:?}"
+    );
+    assert!(
+        tokens.contains(&"data-drag-over:bg-muted"),
+        "the zone paints a drag-over background: {tokens:?}"
+    );
+    assert!(
+        tokens.contains(&"data-drag-over:border-primary"),
+        "the zone paints a drag-over border: {tokens:?}"
+    );
 }
 
 #[test]

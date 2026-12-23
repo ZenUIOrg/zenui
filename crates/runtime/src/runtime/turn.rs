@@ -1510,8 +1510,11 @@ impl Runtime {
                     Ok(TurnReport::default())
                 }
                 CapabilityCommand::ReleasePointer(node) => {
-                    with_state(|state| state.settle_release_pointer(node));
-                    Ok(TurnReport::default())
+                    let released = with_state(|state| state.settle_release_pointer(node));
+                    match released {
+                        Some(capture) => self.dispatch_lost_pointer_capture_turn(capture),
+                        None => Ok(TurnReport::default()),
+                    }
                 }
                 CapabilityCommand::SetActiveDescendant { owner, target } => {
                     self.set_active_descendant_node(owner, target)

@@ -1,6 +1,6 @@
 use zenui::prelude::*;
 
 fn main() {
-    let color = Color::Token(zenui::style::token::ColorToken::Primary);
-    let _: MountResult<MountPlan> = view! { <view style:width={color}>"Add"</view> };
+    let count = 42_i32;
+    let _: MountResult<MountPlan> = view! { <view style:width={count}>"Add"</view> };
 }

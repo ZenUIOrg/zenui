@@ -5,7 +5,6 @@ use std::rc::Rc;
 
 use zenui::prelude::*;
 use zenui::presentation::{PresentationSnapshot, SnapshotElement, SnapshotOrientation};
-use zenui::style::Property;
 use zenui::style::vocabulary::Role;
 use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{Pagination, PaginationCurrent, PaginationOptions};
@@ -349,12 +348,7 @@ fn directional_icons_mirror_in_rtl() {
     let mirrored = presenting
         .elements()
         .filter(|element| element.tag() == "icon")
-        .filter(|element| {
-            element
-                .styles()
-                .iter()
-                .any(|declaration| declaration.property() == Property::MirrorInRtl)
-        })
+        .filter(|element| crate::cascade_probe::mirrors_rtl(element))
         .count();
     assert_eq!(
         mirrored, 6,

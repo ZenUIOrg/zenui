@@ -18,12 +18,15 @@ const CURRENT_INTRINSICS: &[&str] = &[
 /// 本战役要求登记的角色。
 const REQUIRED_ROLES: &[&str] = &[
     "presentation",
+    "none",
     "button",
     "checkbox",
     "radio",
     "switch",
     "radiogroup",
     "combobox",
+    "listbox",
+    "option",
     "list",
     "listitem",
     "tablist",
@@ -35,10 +38,12 @@ const REQUIRED_ROLES: &[&str] = &[
     "progressbar",
     "meter",
     "slider",
+    "spinbutton",
     "separator",
     "group",
     "toolbar",
     "text",
+    "textbox",
     "kbd",
     "searchbox",
     "heading",
@@ -47,25 +52,34 @@ const REQUIRED_ROLES: &[&str] = &[
     "tree",
     "treeitem",
     "table",
+    "grid",
     "row",
     "cell",
+    "gridcell",
     "rowheader",
     "columnheader",
     "scrollview",
     "image",
     "link",
+    "menubar",
     "menu",
     "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "navigation",
+    "region",
 ];
 
-/// 渲染器当前读取的属性键；`aria:label` 与 `aria:pressed` 是 `label`、`pressed`
-/// 的旧名，单独断言。状态键由场景的 class 条件读取。
+/// 渲染器当前读取的属性键。
 const CURRENT_ATTRS: &[&str] = &[
     "value",
     "checked",
     "disabled",
+    "inert",
+    "persistent",
     "role",
     "id",
+    "dir",
     "type",
     "name",
     "alt",
@@ -88,9 +102,20 @@ const CURRENT_ATTRS: &[&str] = &[
     "invalid",
 ];
 
-/// 类型化语义预留的属性键。
+/// 类型化语义属性键。
 const SEMANTIC_ATTRS: &[&str] = &[
     "required",
+    "aria-disabled",
+    "aria-hidden",
+    "busy",
+    "atomic",
+    "has-popup",
+    "current",
+    "live",
+    "auto-complete",
+    "value-text",
+    "pos-in-set",
+    "set-size",
     "value-min",
     "value-max",
     "value-step",
@@ -98,7 +123,9 @@ const SEMANTIC_ATTRS: &[&str] = &[
     "orientation",
     "labelled-by",
     "described-by",
+    "error-message",
     "controls",
+    "owns",
     "active-descendant",
     "anchor",
     "modal",
@@ -137,15 +164,29 @@ const CURRENT_EVENTS: &[&str] = &[
     "input",
     "change",
     "submit",
+    "reset",
     "keydown",
     "keydown_capture",
     "keydown_bubble",
+    "keyup",
+    "keyup_capture",
+    "keyup_bubble",
     "focus",
     "blur",
+    "focusin",
+    "focusout",
     "compositionstart",
     "compositionupdate",
     "compositionend",
     "compositioncancel",
+    "beforeinput",
+    "copy",
+    "paste",
+    "cut",
+    "selectionchange",
+    "scroll",
+    "scrollend",
+    "resize",
     "pointerdown",
     "pointerdown_capture",
     "pointerdown_bubble",
@@ -160,6 +201,7 @@ const CURRENT_EVENTS: &[&str] = &[
     "pointercancel_bubble",
     "pointerenter",
     "pointerleave",
+    "lostpointercapture",
     "tap",
     "longpress",
     "panstart",
@@ -230,12 +272,7 @@ fn intrinsic_content_matches_the_scene_leaf_set() {
         .collect::<Vec<_>>();
     assert_eq!(
         leaves,
-        [
-            Intrinsic::Checkbox,
-            Intrinsic::TextInput,
-            Intrinsic::Icon,
-            Intrinsic::Image
-        ]
+        [Intrinsic::TextInput, Intrinsic::Icon, Intrinsic::Image]
     );
     for entry in INTRINSICS {
         let intrinsic = entry.intrinsic();
@@ -260,8 +297,11 @@ fn role_names_are_unique_and_round_trip() {
         assert_eq!(Role::from_name(entry.name()), Ok(entry.value()));
         assert_eq!(entry.value().name(), entry.name());
         assert_eq!(entry.value().descriptor(), entry);
-        assert!(entry.aliases().is_empty());
+        for &alias in entry.aliases() {
+            assert_eq!(Role::from_name(alias), Ok(entry.value()));
+        }
     }
+    assert_eq!(Role::from_name("img"), Ok(Role::Image));
 }
 
 #[test]
@@ -283,7 +323,10 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "value",
         "checked",
         "disabled",
+        "inert",
+        "persistent",
         "id",
+        "dir",
         "type",
         "name",
         "alt",
@@ -322,6 +365,17 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "read-only",
         "required",
         "invalid",
+        "aria-disabled",
+        "aria-hidden",
+        "busy",
+        "atomic",
+        "has-popup",
+        "current",
+        "live",
+        "auto-complete",
+        "value-text",
+        "pos-in-set",
+        "set-size",
         "value-min",
         "value-max",
         "value-step",
@@ -329,7 +383,9 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "orientation",
         "labelled-by",
         "described-by",
+        "error-message",
         "controls",
+        "owns",
         "active-descendant",
         "anchor",
         "modal",
@@ -355,14 +411,25 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
 }
 
 #[test]
-fn legacy_attribute_names_resolve_to_their_typed_key() {
+fn aria_attribute_aliases_resolve_to_their_typed_key() {
     assert_eq!(AttrKey::from_name("aria:label"), Ok(AttrKey::Label));
     assert_eq!(AttrKey::from_name("aria:pressed"), Ok(AttrKey::Pressed));
+    assert_eq!(
+        AttrKey::from_name("aria:disabled"),
+        Ok(AttrKey::AriaDisabled)
+    );
+    assert_eq!(AttrKey::from_name("aria:hidden"), Ok(AttrKey::AriaHidden));
+    assert_eq!(AttrKey::from_name("aria:haspopup"), Ok(AttrKey::HasPopup));
+    assert_eq!(AttrKey::from_name("aria:current"), Ok(AttrKey::Current));
+    assert_eq!(AttrKey::from_name("aria:live"), Ok(AttrKey::Live));
+    assert_eq!(AttrKey::from_name("aria:atomic"), Ok(AttrKey::Atomic));
+    assert_eq!(AttrKey::from_name("aria:busy"), Ok(AttrKey::Busy));
+    assert_eq!(AttrKey::from_name("aria:checked"), Ok(AttrKey::Checked));
+    assert_eq!(AttrKey::from_name("aria:expanded"), Ok(AttrKey::Expanded));
+    assert_eq!(AttrKey::from_name("aria:modal"), Ok(AttrKey::Modal));
     assert_eq!(AttrKey::Label.name(), "label");
     assert_eq!(AttrKey::Pressed.name(), "pressed");
-    assert_eq!(AttrKey::Label.aliases(), ["aria:label"].as_slice());
-    assert_eq!(AttrKey::Pressed.aliases(), ["aria:pressed"].as_slice());
-    assert!(AttrKey::from_name("aria:checked").is_err());
+    assert!(AttrKey::from_name("aria:bogus").is_err());
     assert!(AttrKey::from_name("aria:").is_err());
 }
 
@@ -388,7 +455,7 @@ fn event_names_are_closed_and_round_trip() {
         assert_eq!(entry.value().descriptor(), entry);
         assert!(entry.aliases().is_empty());
     }
-    assert!(EventKey::from_name("paste").is_err());
+    assert!(EventKey::from_name("touchforcechange").is_err());
     assert!(
         EventKey::from_name("on:click").is_err(),
         "the `on:` prefix belongs to attribute syntax"
@@ -415,8 +482,8 @@ fn unknown_names_report_their_domain_and_text() {
         ),
         (
             VocabularyKind::Event,
-            EventKey::from_name("paste").expect_err("unknown event"),
-            "unknown event `paste`",
+            EventKey::from_name("touchforcechange").expect_err("unknown event"),
+            "unknown event `touchforcechange`",
         ),
         (
             VocabularyKind::PlacementSide,
@@ -533,4 +600,26 @@ fn names_of_intrinsics_with_aliases() -> Vec<(&'static str, &'static [&'static s
         .iter()
         .map(|entry| (entry.name(), entry.aliases()))
         .collect()
+}
+
+#[test]
+fn modal_mode_parse_attr_handles_aliases_case_and_rejects_unknown() {
+    assert_eq!(ModalMode::parse_attr("true"), Some(ModalMode::Full));
+    assert_eq!(ModalMode::parse_attr("full"), Some(ModalMode::Full));
+    assert_eq!(ModalMode::parse_attr(" FULL "), Some(ModalMode::Full));
+    assert_eq!(
+        ModalMode::parse_attr("trap-focus"),
+        Some(ModalMode::TrapFocus)
+    );
+    assert_eq!(
+        ModalMode::parse_attr("Trap-Focus"),
+        Some(ModalMode::TrapFocus)
+    );
+    assert_eq!(ModalMode::parse_attr("pointer"), Some(ModalMode::Pointer));
+    assert_eq!(ModalMode::parse_attr(" POINTER "), Some(ModalMode::Pointer));
+    assert_eq!(ModalMode::parse_attr("false"), Some(ModalMode::None));
+    assert_eq!(ModalMode::parse_attr("none"), Some(ModalMode::None));
+    assert_eq!(ModalMode::parse_attr("NONE"), Some(ModalMode::None));
+    assert_eq!(ModalMode::parse_attr(""), None);
+    assert_eq!(ModalMode::parse_attr("bogus"), None);
 }

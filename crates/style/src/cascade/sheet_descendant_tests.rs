@@ -6,9 +6,8 @@ use super::facts::{Environment, Facts, NodeFacts};
 use super::sheet::CompiledSheet;
 use super::types::{FixedPx, LengthPercentage, SizeValue};
 use super::{
-    Compose, ComposeInput, ContainerTypeFact, ElementTree, LegacyCoexistence, MatchDepRecorder,
-    PseudoStateFlags, Resolve, ResolveInput, Sheet, SheetBuilder, SheetRef, StyleSet,
-    ThemeGeneration,
+    Compose, ComposeInput, ContainerTypeFact, ElementTree, MatchDepRecorder, PseudoStateFlags,
+    Resolve, ResolveInput, Sheet, SheetBuilder, SheetRef, StyleSet, ThemeGeneration,
 };
 
 #[test]
@@ -87,7 +86,12 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
     assert_eq!(ancestor_utils.len(), 1);
 
     let view_deps = StyleSet::EMPTY
-        .try_effective_deps_for_tree_node_with_ancestors(&ancestor_utils, &tree, child_hero_view)
+        .try_effective_deps_for_tree_node_with_ancestors(
+            &[],
+            &ancestor_utils,
+            &tree,
+            child_hero_view,
+        )
         .expect("hero view deps");
     assert!(!view_deps.has_container_queries);
     assert!(!view_deps.self_states.contains(PseudoStateFlags::HOVER));
@@ -224,7 +228,12 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
     let tree_lbl = Arc::new(tree_lbl);
 
     let deps_lbl = StyleSet::EMPTY
-        .try_effective_deps_for_tree_node_with_ancestors(&lbl_ancestors, &tree_lbl, child_under_cls)
+        .try_effective_deps_for_tree_node_with_ancestors(
+            &[],
+            &lbl_ancestors,
+            &tree_lbl,
+            child_under_cls,
+        )
         .expect("lbl deps");
     assert!(
         deps_lbl.has_structural_selectors,
@@ -244,7 +253,7 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
     .expect("resolve under a");
     assert_eq!(out_a.style.layout.width, SizeValue::Auto);
     let mut rec = MatchDepRecorder::new();
-    let out_cls = Resolve::run_with_coexistence_and_deps(
+    let out_cls = Resolve::run_with_extra_inline_and_deps(
         ResolveInput::new(
             StyleSet::EMPTY,
             &Facts::in_tree(Arc::clone(&tree_lbl), child_under_cls),
@@ -253,7 +262,6 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
             ThemeGeneration::INITIAL,
         )
         .with_ancestor_utilities(&lbl_ancestors),
-        LegacyCoexistence::EMPTY,
         &[],
         Some(&mut rec),
     )
@@ -733,5 +741,81 @@ fn s02_nb_inner_is_where_nth_descendant_pruning_specificity_and_own_cq_gate() {
         resolve_hc(&hc_mixed_ancestors, hc_root_zzz),
         SizeValue::Auto,
         "pruned `:is(:host-context(.cls), .cls > .x)` must not leak onto unrelated node"
+    );
+}
+
+#[test]
+fn ancestor_components_propagate_descendant_rules_with_default_components_sheet() {
+    use std::sync::OnceLock;
+
+    let default_comp = CompiledSheet::parse_css(
+        "button { display: flex; } icon { width: 12px; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("default components sheet");
+    static RECIPE_CACHE: OnceLock<CompiledSheet> = OnceLock::new();
+    static RECIPE_SHEET: Sheet = Sheet::scope_css(
+        &[],
+        "button { width: 80px; } button icon { width: 16px; }",
+        &RECIPE_CACHE,
+    );
+    let parent_set =
+        Compose::run(ComposeInput::new().with_recipe(&RECIPE_SHEET)).expect("compose recipe");
+    let desc_comps = parent_set.descendant_component_sheets();
+    assert_eq!(
+        desc_comps.len(),
+        1,
+        "recipe sheet targeting descendants must propagate"
+    );
+
+    let mut tree = ElementTree::new();
+    let btn = tree.add_node(None, NodeFacts::new("button")).expect("btn");
+    let icon = tree
+        .add_node(Some(btn), NodeFacts::new("icon"))
+        .expect("icon");
+    let tree = Arc::new(tree);
+    let env = Environment::new();
+
+    // Child icon with default_components + ancestor_components must apply `button icon { width: 16px }`
+    // and MUST NOT leak non-descendant `button { width: 80px }` onto the icon.
+    let icon_out = Resolve::run_with_written(
+        ResolveInput::new(
+            StyleSet::EMPTY,
+            &Facts::in_tree(Arc::clone(&tree), icon),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_default_sheets(None, Some(&default_comp))
+        .with_ancestor_components(&desc_comps),
+    )
+    .expect("resolve icon with ancestor_components");
+    assert_eq!(
+        icon_out.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(16))),
+        "ancestor Origin::Components descendant rule must override default_components"
+    );
+
+    // Child's own Origin::Utilities must still beat ancestor Origin::Components.
+    static UTIL_CACHE: OnceLock<CompiledSheet> = OnceLock::new();
+    static CHILD_UTIL: Sheet = Sheet::scope_css(&[], "icon { width: 24px; }", &UTIL_CACHE);
+    let child_set =
+        Compose::run(ComposeInput::new().with_caller(&CHILD_UTIL)).expect("compose util");
+    let icon_override = Resolve::run_with_written(
+        ResolveInput::new(
+            child_set,
+            &Facts::in_tree(Arc::clone(&tree), icon),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        )
+        .with_default_sheets(None, Some(&default_comp))
+        .with_ancestor_components(&desc_comps),
+    )
+    .expect("resolve icon with child utility override");
+    assert_eq!(
+        icon_override.style.layout.width,
+        SizeValue::Length(LengthPercentage::Px(FixedPx::from_px_i32(24))),
+        "child Origin::Utilities must beat ancestor Origin::Components"
     );
 }

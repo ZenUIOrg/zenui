@@ -37,6 +37,8 @@ pub struct SceneEnv {
     scroll_offsets: Arc<[(NodeId, ScrollOffset)]>,
     text_scale_percent: u16,
     high_contrast: bool,
+    forced_colors: bool,
+    system_colors: Option<zenui_style::cascade::SystemColorPalette>,
     reduced_motion: bool,
     env_generation: u64,
     overlay_roots: Arc<[NodeId]>,
@@ -60,6 +62,8 @@ impl Default for SceneEnv {
             scroll_offsets: Arc::default(),
             text_scale_percent: 100,
             high_contrast: false,
+            forced_colors: false,
+            system_colors: None,
             reduced_motion: false,
             env_generation: 0,
             overlay_roots: Arc::default(),
@@ -238,6 +242,31 @@ impl SceneEnv {
     /// 本窗口的系统高对比度状态。
     pub const fn high_contrast(&self) -> bool {
         self.high_contrast
+    }
+
+    /// 系统是否启用强制颜色模式（`@media (forced-colors: active)`）。
+    pub const fn with_forced_colors(mut self, forced_colors: bool) -> Self {
+        self.forced_colors = forced_colors;
+        self
+    }
+
+    /// 本窗口的强制颜色模式开关。
+    pub const fn forced_colors(&self) -> bool {
+        self.forced_colors
+    }
+
+    /// 覆盖级联系统色板（例如 Windows 高对比度下从 `GetSysColor` 采样的真实系统颜色）。
+    pub const fn with_system_colors(
+        mut self,
+        palette: zenui_style::cascade::SystemColorPalette,
+    ) -> Self {
+        self.system_colors = Some(palette);
+        self
+    }
+
+    /// 显式设置的系统色板；未设置时级联按外观选择亮/暗默认系统色板。
+    pub const fn system_colors(&self) -> Option<zenui_style::cascade::SystemColorPalette> {
+        self.system_colors
     }
 
     /// 系统是否要求减少动态效果（prefers-reduced-motion）。

@@ -28,7 +28,7 @@ pub(crate) fn push_mounted_attr(
         name,
         key,
         binding: Some(binding),
-        relation_ref: None,
+        relation_refs: Vec::new(),
     });
     bindings.push((part, binding));
 }
@@ -44,7 +44,7 @@ pub(crate) fn push_relation_attr(
     bindings: &mut Vec<(PartId, BindingRef)>,
     name: &'static str,
     key: AttrKey,
-    reference: zenui_view::ElementRefId,
+    references: Vec<zenui_view::ElementRefId>,
 ) {
     if let Some(index) = attrs.iter().position(|attr| attr.name == name) {
         let replaced = attrs.remove(index);
@@ -57,6 +57,6 @@ pub(crate) fn push_relation_attr(
         name,
         key: Some(key),
         binding: None,
-        relation_ref: Some(reference),
+        relation_refs: references,
     });
 }

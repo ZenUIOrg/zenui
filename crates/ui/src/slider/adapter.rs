@@ -314,7 +314,7 @@ impl SliderAdapter {
                 );
                 self.track_level = None;
             }
-            PointerEventKind::Enter | PointerEventKind::Leave => {}
+            PointerEventKind::Enter | PointerEventKind::Leave | PointerEventKind::LostCapture => {}
         }
     }
 

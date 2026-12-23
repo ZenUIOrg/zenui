@@ -3301,7 +3301,7 @@ fn DragOverTarget() -> MountResult<MountPlan> {
     view! {
         <view
             aria:label="zone"
-            class="bg-surface drag-over:bg-accent"
+            class="bg-surface data-drag-over:bg-primary"
             style:width={once(px(160.0))}
             style:height={once(px(80.0))}
         />
@@ -3397,7 +3397,7 @@ fn OverlaySettleProbe() -> MountResult<MountPlan> {
         <view>
             <button aria:label="Trigger" on:click={move || open.set(true)}>"Trigger"</button>
             <overlay
-                class="transition-fast"
+                class="transition duration-150"
                 side="bottom"
                 open={memo(move || open.get())}
             >

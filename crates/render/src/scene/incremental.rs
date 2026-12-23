@@ -317,6 +317,8 @@ pub(super) struct RetainedEmitBaseline {
     pub(super) direction: Direction,
     pub(super) palette: RenderPalette,
     pub(super) high_contrast: bool,
+    pub(super) forced_colors: bool,
+    pub(super) system_colors: Option<zenui_style::cascade::SystemColorPalette>,
     pub(super) reduced_motion: bool,
     pub(super) focus_visible: bool,
     pub(super) show_access_keys: bool,
@@ -379,6 +381,8 @@ impl RetainedEmitBaseline {
             direction: env.direction(),
             palette,
             high_contrast: env.high_contrast(),
+            forced_colors: env.forced_colors(),
+            system_colors: env.system_colors(),
             reduced_motion: env.reduced_motion(),
             focus_visible: env.focus_visible(),
             show_access_keys: env.access_keys_visible(),
@@ -397,9 +401,11 @@ impl RetainedEmitBaseline {
 struct PreparedNodePatch {
     tnode: TaffyNodeId,
     scene_element_idx: u32,
+    new_computed: Arc<zenui_style::cascade::ComputedStyle>,
     new_resolved: ResolvedStyle,
     new_paint_visuals: Option<Arc<PaintVisuals>>,
     new_visual: super::Visual,
+    new_checkbox_native_indicator: bool,
     new_hovered: bool,
     new_pointer_pressed: bool,
     new_focused: bool,
@@ -453,6 +459,8 @@ pub(super) fn try_incremental_emit(
         || env.direction() != baseline.direction
         || palette != baseline.palette
         || env.high_contrast() != baseline.high_contrast
+        || env.forced_colors() != baseline.forced_colors
+        || env.system_colors() != baseline.system_colors
         || env.reduced_motion() != baseline.reduced_motion
         || env.focus_visible() != baseline.focus_visible
         || env.access_keys_visible() != baseline.show_access_keys
@@ -599,14 +607,7 @@ pub(super) fn try_incremental_emit(
         let new_local_icon = css_visible
             .then_some(meta.icon.as_ref())
             .flatten()
-            .map(|s| {
-                IconElement::new(
-                    s.clone(),
-                    rec.content_box,
-                    resolved.mirrored(),
-                    resolved.icon_stroke(),
-                )
-            });
+            .map(|s| IconElement::new(s.clone(), rec.content_box, resolved.icon_stroke()));
         let new_scene_icon = new_local_icon
             .as_ref()
             .map(|ic| Arc::new(ic.clone().translated(rec.border_origin)));
@@ -687,6 +688,9 @@ pub(super) fn try_incremental_emit(
             return None;
         }
         // 前景内容有无变化可能改变层叠上下文根的 `Full` / `BackdropOnly + ForegroundOnly` 拆分状态。
+        let new_checkbox_native_indicator =
+            matches!(new_visual, super::Visual::Checkbox { checked: true })
+                && element.child_count() == 0;
         let new_has_foreground = !local_runs.is_empty()
             || !local_decs.is_empty()
             || !local_prop.is_empty()
@@ -694,7 +698,7 @@ pub(super) fn try_incremental_emit(
             || new_local_icon.is_some()
             || new_local_image.is_some()
             || resolved.outline_width() > 0.0
-            || matches!(new_visual, super::Visual::Checkbox { checked: true });
+            || new_checkbox_native_indicator;
         if new_has_foreground != rec.has_foreground {
             return None;
         }
@@ -721,12 +725,24 @@ pub(super) fn try_incremental_emit(
         let hit_transparent =
             meta.hit_transparent || resolved.pointer_events() == PointerEventsVal::None;
 
+        let new_computed = meta
+            .computed
+            .clone()
+            .or_else(|| {
+                layout
+                    .cascade
+                    .cached(element.key())
+                    .map(|c| Arc::clone(&c.style))
+            })
+            .unwrap_or_else(|| Arc::new(zenui_style::cascade::ComputedStyle::default()));
         prepared.push(PreparedNodePatch {
             tnode,
             scene_element_idx: rec.scene_element_idx,
+            new_computed,
             new_resolved: resolved,
             new_paint_visuals: meta.paint_visuals.clone(),
             new_visual,
+            new_checkbox_native_indicator,
             new_hovered: hovered,
             new_pointer_pressed: pointer_pressed,
             new_focused: focused,
@@ -798,6 +814,7 @@ pub(super) fn try_incremental_emit(
             let rec = &baseline.node_records[&patch.tnode];
             let el = &mut elements_mut[patch.scene_element_idx as usize];
             el.visual = patch.new_visual;
+            el.computed = patch.new_computed.clone();
             el.resolved = patch.new_resolved;
             el.hovered = patch.new_hovered;
             el.pointer_pressed = patch.new_pointer_pressed;
@@ -841,6 +858,7 @@ pub(super) fn try_incremental_emit(
                     image: patch.new_local_image.clone(),
                     foreground_hit_rects: prev_pe.foreground_hit_rects.clone(),
                     window_frame_overlay: prev_pe.window_frame_overlay,
+                    checkbox_native_indicator: patch.new_checkbox_native_indicator,
                 })
             };
             for slot in 0..(rec.item_count as usize) {

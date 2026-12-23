@@ -9,8 +9,6 @@ use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::view;
 use zenui_presentation::{SnapshotAttr, SnapshotState};
 use zenui_runtime::{Intent, Key, MountPlan, MountResult, Runtime, Signal, signal};
-use zenui_style::Property;
-use zenui_style::token::MotionDurationToken;
 
 use super::*;
 
@@ -85,44 +83,26 @@ fn overlay_open(runtime: &Runtime) -> Option<bool> {
         .and_then(SnapshotAttr::as_bool)
 }
 
-/// 根 overlay 声明的过渡时长；没有过渡声明时返回 `None`。
-fn overlay_transition(runtime: &Runtime) -> Option<MotionDurationToken> {
-    runtime
-        .presentation()
-        .expect("snapshot")
-        .elements()
-        .find(|element| element.tag() == "overlay")
-        .and_then(|element| {
-            element.styles().iter().find_map(|declaration| {
-                if declaration.property() != Property::Transition {
-                    return None;
-                }
-                match declaration.value() {
-                    zenui_style::StyleValue::Transition(transition) => Some(transition.duration()),
-                    _ => None,
-                }
-            })
-        })
-}
-
 #[test]
 fn horizontal_arrows_attach_to_the_physical_anchor_side() {
+    use zenui_style::cascade::{CascadeDirection, LengthPercentageOrAuto, PositionVal};
     use zenui_style::vocabulary::PlacementSide;
 
-    for (side, edge) in [
-        (PlacementSide::Right, Property::InsetLeft),
-        (PlacementSide::Left, Property::InsetRight),
-    ] {
+    for (side, expect_left) in [(PlacementSide::Right, true), (PlacementSide::Left, false)] {
         let (runtime, _) = mount_popover(PopoverOptions::default().side(side).arrow(true));
         let presenting = runtime.presentation().expect("snapshot");
         let arrow = presenting
             .elements()
             .find(|element| {
-                element.tag() == "icon"
-                    && element
-                        .styles()
-                        .iter()
-                        .any(|declaration| declaration.property() == edge)
+                if element.tag() != "icon" {
+                    return false;
+                }
+                let style = crate::test_seam::resolve_snapshot_element(element);
+                if expect_left {
+                    style.layout.insets.left != LengthPercentageOrAuto::Auto
+                } else {
+                    style.layout.insets.right != LengthPercentageOrAuto::Auto
+                }
             })
             .unwrap_or_else(|| panic!("the {side:?} arrow uses the physical anchor edge"));
         assert!(
@@ -133,21 +113,17 @@ fn horizontal_arrows_attach_to_the_physical_anchor_side() {
             .elements()
             .find(|element| element.label() == Some("Settings"))
             .expect("the panel");
-        assert!(
-            panel.styles().iter().any(|declaration| {
-                declaration.property() == Property::Position
-                    && matches!(
-                        declaration.value(),
-                        zenui_style::StyleValue::Position(zenui_style::Position::Relative)
-                    )
-            }),
+        assert_eq!(
+            crate::test_seam::resolve_snapshot_element(panel)
+                .layout
+                .position,
+            PositionVal::Relative,
             "the panel is the containing block for the physical arrow"
         );
+        let rtl_arrow =
+            crate::test_seam::resolve_snapshot_element_in_dir(arrow, CascadeDirection::Rtl);
         assert!(
-            !arrow
-                .styles()
-                .iter()
-                .any(|declaration| declaration.property() == Property::MirrorInRtl),
+            rtl_arrow.effects.as_deref().and_then(|e| e.scale).is_none(),
             "physical Left/Right arrows stay on their physical edge without RTL mirroring"
         );
     }
@@ -155,14 +131,22 @@ fn horizontal_arrows_attach_to_the_physical_anchor_side() {
 
 #[test]
 fn logical_inline_arrows_use_flow_alignment_and_mirror_in_rtl() {
+    use zenui_style::cascade::{AlignVal, CascadeDirection, PositionVal};
     use zenui_style::vocabulary::PlacementSide;
-    use zenui_style::{AlignSelf, StyleValue};
 
     for (side, expected_align, expected_icon) in [
-        (PlacementSide::End, AlignSelf::Start, "chevron-left"),
-        (PlacementSide::InlineEnd, AlignSelf::Start, "chevron-left"),
-        (PlacementSide::Start, AlignSelf::End, "chevron-right"),
-        (PlacementSide::InlineStart, AlignSelf::End, "chevron-right"),
+        (PlacementSide::End, AlignVal::FlexStart, "chevron-left"),
+        (
+            PlacementSide::InlineEnd,
+            AlignVal::FlexStart,
+            "chevron-left",
+        ),
+        (PlacementSide::Start, AlignVal::FlexEnd, "chevron-right"),
+        (
+            PlacementSide::InlineStart,
+            AlignVal::FlexEnd,
+            "chevron-right",
+        ),
     ] {
         let (runtime, _) = mount_popover(PopoverOptions::default().side(side).arrow(true));
         let presenting = runtime.presentation().expect("snapshot");
@@ -173,26 +157,27 @@ fn logical_inline_arrows_use_flow_alignment_and_mirror_in_rtl() {
                     && element.attr("name").and_then(|a| a.as_text()) == Some(expected_icon)
             })
             .unwrap_or_else(|| panic!("the {side:?} arrow should render {expected_icon}"));
-        assert!(
-            arrow.styles().iter().any(|declaration| {
-                declaration.property() == Property::AlignSelf
-                    && matches!(declaration.value(), StyleValue::AlignSelf(a) if a == expected_align)
-            }),
+        let style = crate::test_seam::resolve_snapshot_element(arrow);
+        assert_eq!(
+            style.layout.align_self, expected_align,
             "the {side:?} arrow uses logical self alignment"
         );
-        assert!(
-            arrow
-                .styles()
-                .iter()
-                .any(|declaration| declaration.property() == Property::MirrorInRtl),
-            "the {side:?} arrow mirrors horizontally in RTL"
-        );
-        assert!(
-            !arrow
-                .styles()
-                .iter()
-                .any(|declaration| declaration.property() == Property::Position),
+        assert_eq!(
+            style.layout.position,
+            PositionVal::Static,
             "logical inline arrows stay in normal column flow without physical absolute insets"
+        );
+        let rtl_style =
+            crate::test_seam::resolve_snapshot_element_in_dir(arrow, CascadeDirection::Rtl);
+        let sx = rtl_style
+            .effects
+            .as_deref()
+            .and_then(|e| e.scale)
+            .map(|(x, _)| x.to_f32())
+            .unwrap_or(1.0);
+        assert!(
+            sx < 0.0,
+            "the {side:?} arrow mirrors horizontally in RTL via rtl:-scale-x-100, got scale-x={sx}"
         );
     }
 }
@@ -216,9 +201,8 @@ fn an_initially_open_popover_is_registered_with_the_popup_stack() {
 #[test]
 fn motion_options_switch_the_overlay_between_animated_and_still() {
     let (runtime, _) = mount_popover(PopoverOptions::default());
-    assert_eq!(
-        overlay_transition(&runtime),
-        Some(MotionDurationToken::Fast),
+    assert!(
+        crate::test_seam::overlay_transition_ms(&runtime) > 0,
         "the default popover root animates"
     );
 
@@ -228,8 +212,8 @@ fn motion_options_switch_the_overlay_between_animated_and_still() {
             .exit_motion(false),
     );
     assert_eq!(
-        overlay_transition(&runtime),
-        Some(MotionDurationToken::Instant),
+        crate::test_seam::overlay_transition_ms(&runtime),
+        0,
         "disabling both directions leaves no entrance or exit frame"
     );
 }
@@ -299,7 +283,7 @@ fn focus_loss_closes_only_when_the_option_is_enabled() {
 }
 
 #[test]
-fn an_arrow_reserves_the_requested_side_and_implies_clamp() {
+fn an_arrow_preserves_flip_collision_and_paints_the_chevron() {
     let (runtime, _) = mount_popover(PopoverOptions::default().arrow(true));
     let snapshot = runtime.presentation().expect("snapshot");
     let overlay = snapshot
@@ -308,7 +292,7 @@ fn an_arrow_reserves_the_requested_side_and_implies_clamp() {
         .expect("overlay");
     assert_eq!(
         overlay.attr("collision").and_then(SnapshotAttr::as_text),
-        Some("clamp")
+        Some("flip")
     );
     assert!(
         snapshot.elements().any(|element| {

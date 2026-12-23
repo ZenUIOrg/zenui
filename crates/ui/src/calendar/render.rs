@@ -5,54 +5,59 @@
 //! 并暴露 SelectionItem；列头是表内第一行的 `columnheader`。所有可见文本
 //! 与名称都从同一份月份/选中/活动读源派生，不保存第二份渲染状态。
 
-use std::sync::LazyLock;
-
 use zenui_behavior::kernel::ChangeSource;
 use zenui_behavior::locale::calendar::MonthGrid;
 use zenui_behavior::locale::{CivilDate, LocaleProvider, Weekday};
 use zenui_runtime::{ClickEvent, FocusEvent, KeyEvent, MountPlan, Read, memo};
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
+use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
     ChangeEvent, ChangeSubject, PlanNode, attr, keyed_attr, on_change, on_click, on_focus,
-    on_keydown, semantic_label, semantic_role, semantic_state, semantic_text, show, style_color,
-    styled_element, styled_element_with_ref,
+    on_keydown, semantic_label, semantic_role, semantic_state, semantic_text, show,
 };
 
 use super::controller::{CalendarController, CalendarView, date_enabled, month_has_enabled};
 
-const ROOT_CLASSES: &str =
-    "flex flex-col gap-2 p-2 bg-surface text-default border border-default rounded-md";
-const HEADER_CLASSES: &str = "flex flex-row items-center justify-between gap-2";
-const TITLE_CLASSES: &str = "text-sm font-semibold text-default";
-const NAV_CLASSES: &str = "w-6 h-6 flex flex-row items-center justify-center rounded-sm bg-surface text-default hover:bg-control focus-visible:ring outline-offset-2 disabled:opacity-50 disabled:text-disabled";
-const TABLE_CLASSES: &str = "flex flex-col gap-1";
-const ROW_CLASSES: &str = "flex flex-row gap-1";
-const WEEKDAY_CLASSES: &str =
-    "w-8 h-6 flex flex-row items-center justify-center text-xs text-muted";
-const CELL_CLASSES: &str = "w-8 h-8 flex flex-col items-center justify-center rounded-sm text-sm bg-surface text-default cursor-pointer hover:bg-control focus-visible:ring outline-offset-2 selected:bg-accent selected:text-inverse disabled:opacity-50";
-const DAY_TEXT_CLASSES: &str = "text-sm";
-const DOT_CLASSES: &str = "w-1 h-1 rounded-full";
-const ICON_CLASSES: &str = "w-4 h-4 mirror-rtl";
-
-static ROOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROOT_CLASSES));
-static HEADER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(HEADER_CLASSES));
-static TITLE_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TITLE_CLASSES));
-static NAV_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(NAV_CLASSES));
-static TABLE_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TABLE_CLASSES));
-static ROW_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ROW_CLASSES));
-static WEEKDAY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(WEEKDAY_CLASSES));
-static CELL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(CELL_CLASSES));
-static DAY_TEXT_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(DAY_TEXT_CLASSES));
-static DOT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(DOT_CLASSES));
-static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ICON_CLASSES));
-
-fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
-    parse_class_literal(classes).unwrap_or_else(|errors| {
-        panic!("invalid internal calendar class literal {classes:?}: {errors:?}")
-    })
-}
+static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "flex flex-col gap-2 p-2 bg-surface text-foreground border border-border rounded-md"
+        )
+    });
+static HEADER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!("flex flex-row items-center justify-between gap-2")
+    });
+static TITLE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm font-semibold text-foreground"));
+static NAV_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "w-6 h-6 flex flex-row items-center justify-center rounded-sm bg-surface text-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+        )
+    });
+static TABLE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-1"));
+static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row gap-1"));
+static WEEKDAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "w-8 h-6 flex flex-row items-center justify-center text-xs text-muted-foreground"
+        )
+    });
+static CELL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| {
+        crate::ui_recipe!(
+            "w-8 h-8 flex flex-col items-center justify-center rounded-sm text-sm bg-surface text-foreground cursor-pointer hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 data-selected:bg-primary data-selected:text-primary-foreground disabled:opacity-50"
+        )
+    });
+static DAY_TEXT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));
+static DOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-1 h-1 rounded-full"));
+static ICON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4 rtl:-scale-x-100"));
 
 /// 构造日历的完整挂载计划。
 pub(crate) fn root(controller: &CalendarController) -> PlanNode {
@@ -113,15 +118,15 @@ pub(crate) fn root(controller: &CalendarController) -> PlanNode {
                 controller.page_by_button(-1, source);
             }
         },
-        ICON_STYLES.as_slice(),
+        *ICON_STYLES,
     ));
-    header_children.push(styled_element(
+    header_children.push(crate::ui_element(
         "text",
         vec![
             semantic_role(Role::Heading),
             semantic_text(AttrKey::Level, "2"),
         ],
-        TITLE_STYLES.as_slice(),
+        *TITLE_STYLES,
         Vec::new(),
         vec![PlanNode::Text(Read::from(title_memo))],
     ));
@@ -136,12 +141,12 @@ pub(crate) fn root(controller: &CalendarController) -> PlanNode {
                 controller.page_by_button(1, source);
             }
         },
-        ICON_STYLES.as_slice(),
+        *ICON_STYLES,
     ));
-    let header = styled_element(
+    let header = crate::ui_element(
         "view",
         Vec::new(),
-        HEADER_STYLES.as_slice(),
+        *HEADER_STYLES,
         Vec::new(),
         header_children,
     );
@@ -153,10 +158,10 @@ pub(crate) fn root(controller: &CalendarController) -> PlanNode {
         header_cells.push(weekday_header(&locale, weekday));
         weekday = weekday.next();
     }
-    rows.push(styled_element(
+    rows.push(crate::ui_element(
         "view",
         vec![semantic_role(Role::Row)],
-        ROW_STYLES.as_slice(),
+        *ROW_STYLES,
         Vec::new(),
         header_cells,
     ));
@@ -166,10 +171,10 @@ pub(crate) fn root(controller: &CalendarController) -> PlanNode {
             let index = row * MonthGrid::COLUMNS + column;
             cells.push(day_cell(controller, &view, grid_memo, active_memo, index));
         }
-        rows.push(styled_element(
+        rows.push(crate::ui_element(
             "view",
             vec![semantic_role(Role::Row)],
-            ROW_STYLES.as_slice(),
+            *ROW_STYLES,
             Vec::new(),
             cells,
         ));
@@ -177,7 +182,7 @@ pub(crate) fn root(controller: &CalendarController) -> PlanNode {
 
     let table = {
         let controller = controller.clone();
-        styled_element_with_ref(
+        crate::ui_element_with_ref(
             "view",
             view.grid,
             vec![
@@ -193,16 +198,16 @@ pub(crate) fn root(controller: &CalendarController) -> PlanNode {
                     }
                 }),
             ],
-            TABLE_STYLES.as_slice(),
+            *TABLE_STYLES,
             Vec::new(),
             rows,
         )
     };
 
-    styled_element(
+    crate::ui_element(
         "view",
         Vec::new(),
-        ROOT_STYLES.as_slice(),
+        *ROOT_STYLES,
         Vec::new(),
         vec![header, table],
     )
@@ -318,11 +323,11 @@ fn day_cell(
     attrs.shrink_to_fit();
 
     let mut children = Vec::with_capacity(2);
-    children.push(styled_element(
+    children.push(crate::ui_element(
         "text",
         Vec::new(),
-        DAY_TEXT_STYLES.as_slice(),
-        vec![style_color(Read::from(color_memo))],
+        *DAY_TEXT_STYLES,
+        vec![zenui_view::style_css("color", Read::from(color_memo))],
         vec![PlanNode::Text(Read::from(text_memo))],
     ));
     children.push(show(
@@ -336,11 +341,11 @@ fn day_cell(
                         Color::Token(ColorToken::Primary)
                     }
                 });
-                let dot = styled_element(
+                let dot = crate::ui_element(
                     "view",
                     vec![semantic_role(Role::Presentation)],
-                    DOT_STYLES.as_slice(),
-                    vec![zenui_view::style_background(Read::from(color))],
+                    *DOT_STYLES,
+                    vec![zenui_view::style_css("background-color", Read::from(color))],
                     Vec::new(),
                 );
                 Ok(MountPlan::new(vec![dot]))
@@ -349,14 +354,7 @@ fn day_cell(
         None,
     ));
 
-    styled_element_with_ref(
-        "view",
-        cell_ref,
-        attrs,
-        CELL_STYLES.as_slice(),
-        Vec::new(),
-        children,
-    )
+    crate::ui_element_with_ref("view", cell_ref, attrs, *CELL_STYLES, Vec::new(), children)
 }
 
 fn nav_button(
@@ -364,18 +362,18 @@ fn nav_button(
     icon: &'static str,
     disabled: Read<bool>,
     handler: impl FnMut(&mut ClickEvent) + 'static,
-    icon_styles: &'static [StyleDeclaration],
+    icon_styles: &'static ::zenui_style::cascade::Sheet,
 ) -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "button",
         vec![
             semantic_label(label),
             keyed_attr("disabled", AttrKey::Disabled, disabled),
             on_click(handler),
         ],
-        NAV_STYLES.as_slice(),
+        *NAV_STYLES,
         Vec::new(),
-        vec![styled_element(
+        vec![crate::ui_element(
             "icon",
             vec![attr("name", icon)],
             icon_styles,
@@ -386,18 +384,18 @@ fn nav_button(
 }
 
 fn weekday_header(locale: &LocaleProvider, weekday: Weekday) -> PlanNode {
-    styled_element(
+    crate::ui_element(
         "view",
         vec![
             semantic_role(Role::ColumnHeader),
             semantic_label(locale.weekday_name(weekday)),
         ],
-        WEEKDAY_STYLES.as_slice(),
+        *WEEKDAY_STYLES,
         Vec::new(),
-        vec![styled_element(
+        vec![crate::ui_element(
             "text",
             Vec::new(),
-            DAY_TEXT_STYLES.as_slice(),
+            *DAY_TEXT_STYLES,
             Vec::new(),
             vec![PlanNode::Text(Read::Static(
                 locale.weekday_narrow(weekday).to_owned(),

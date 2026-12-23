@@ -217,6 +217,7 @@ impl Host {
                 target: bar.container(),
                 axis: bar.axis(),
                 grab,
+                scrolled: false,
             });
             return Ok(());
         }
@@ -331,6 +332,7 @@ impl Host {
         let Some(drag) = window.scrollbar_drag.take() else {
             return false;
         };
+        let mut snapped = false;
         if let Some((container, current, dest)) = window.scene.as_ref().and_then(|scene| {
             let container = scene.scroll_container(drag.target).copied()?;
             if !container.scroll_snap_type().is_active() {
@@ -352,6 +354,13 @@ impl Host {
                 true,
                 reduced_motion,
             );
+            snapped = true;
+        }
+        if !snapped
+            && drag.scrolled
+            && let Some(node) = drag.target
+        {
+            queue_scroll_event(window, node, false, true);
         }
         window.release_capture = true;
         window.paint_requested = true;
@@ -589,6 +598,14 @@ impl Host {
             return;
         }
         window.container_offsets.insert(node, offset);
+        if let Some(drag) = window.scrollbar_drag.as_mut()
+            && drag.target == Some(node)
+        {
+            drag.scrolled = true;
+            queue_scroll_event(window, node, true, false);
+        } else {
+            queue_scroll_event(window, node, true, true);
+        }
         window.reveal_requested = false;
         window.reveal_node = None;
         if reset_wheel {
@@ -1062,6 +1079,7 @@ fn write_reveal_offset(window: &mut WindowHost, target: Option<NodeId>, offset: 
         Some(node) => {
             window.container_offsets.insert(node, offset);
             bump_env_generation(window);
+            queue_scroll_event(window, node, true, true);
         }
     }
 }
@@ -1086,10 +1104,15 @@ pub(super) fn apply_smooth_scroll_updates(
                     .get(&node)
                     .copied()
                     .unwrap_or(ScrollOffset::ZERO);
-                if current != offset {
+                let moved = current != offset;
+                if moved {
                     window.container_offsets.insert(node, offset);
                     bump_env_generation(window);
                     changed = true;
+                }
+                let finished = window.smooth_scroll.target_offset(Some(node)).is_none();
+                if moved || finished {
+                    queue_scroll_event(window, node, moved, finished);
                 }
             }
         }
@@ -1099,12 +1122,47 @@ pub(super) fn apply_smooth_scroll_updates(
     }
 }
 
-/// 一次滚动条拖动：目标容器、轴与沿轴抓取偏移。
+/// 待在 `commit_scene` 后派发的单容器滚动事件。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingScrollEvent {
+    pub(super) node: NodeId,
+    pub(super) emit_scroll: bool,
+    pub(super) emit_scrollend: bool,
+}
+
+/// 按节点合并排队一条元素滚动事件。
+pub(super) fn queue_scroll_event(
+    window: &mut WindowHost,
+    node: NodeId,
+    emit_scroll: bool,
+    emit_scrollend: bool,
+) {
+    if !emit_scroll && !emit_scrollend {
+        return;
+    }
+    if let Some(existing) = window
+        .pending_scroll_events
+        .iter_mut()
+        .find(|entry| entry.node == node)
+    {
+        existing.emit_scroll |= emit_scroll;
+        existing.emit_scrollend |= emit_scrollend;
+    } else {
+        window.pending_scroll_events.push(PendingScrollEvent {
+            node,
+            emit_scroll,
+            emit_scrollend,
+        });
+    }
+}
+
+/// 一次滚动条拖动：目标容器、轴、沿轴抓取偏移与是否产生过滚动。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ScrollbarDrag {
     pub(super) target: Option<NodeId>,
     pub(super) axis: ScrollAxis,
     pub(super) grab: f32,
+    pub(super) scrolled: bool,
 }
 
 /// 宿主当前保存的容器偏移；根只有垂直轴。

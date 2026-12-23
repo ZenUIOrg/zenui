@@ -338,9 +338,6 @@ pub(crate) struct PropagationState {
     pub(crate) facts_container_size: Option<(FixedPx, FixedPx)>,
     /// `NodeFacts` 显式提供的容器字体度量覆盖。
     pub(crate) facts_container_font: Option<(FixedPx, Option<FixedPx>)>,
-    /// Pass 2 后代传播样式与主求值实际渲染字号/行高不一致时保存的无损主渲染度量
-    /// （供容器查询 `em`/`lh` 与直接父级 `@container style(...)` 无损读取，避免量化漂移）。
-    pub(crate) primary_font_metrics: Option<(FixedPx, MathF64)>,
     /// 本元素在所属 `ElementTree` 中的节点标识。
     pub(crate) resolved_node_id: Option<NodeId>,
     /// 本条连续已解析祖先链在所属 `ElementTree` 中的最高已解析节点标识。
@@ -471,68 +468,9 @@ impl ComputedStyle {
         self.written_inherited.0 = CompactInheritedWritten::from_written(written);
     }
 
-    /// 清除指定物理属性上的 `currentColor` 模板、默认 `currentColor` 掩码、系统色标记与 CSSOM 文本覆写。
-    ///
-    /// 供宿主机将胜出的旧 `StyleList` 实色投影回 [`ComputedStyle`] 时调用，确保伪元素或子元素
-    /// 显式 `inherit` 读到旧通道的最终实色，而非陈旧的 `InitialCurrentColorMask` 或落败组件层表达式。
-    pub fn clear_legacy_projected_color_slot(&mut self, prop: StandardProperty) {
-        self.clear_current_color_expr(prop);
-        self.clear_text_override(prop);
-        self.clear_system_color_prop(prop);
-    }
-
-    /// 清除指定非颜色物理属性上落败组件/基础层残留的 CSSOM 文本覆写与精确值伴随缓存。
-    ///
-    /// `self.cssom` 为 `None` 时直接零分配返回。
-    pub fn clear_legacy_projected_slot(&mut self, prop: StandardProperty) {
-        if self.cssom.is_none() {
-            return;
-        }
-        self.clear_text_override(prop);
-        if let Some(cssom) = self.cssom.as_deref_mut() {
-            match prop {
-                StandardProperty::FontWeight => cssom.font_weight_exact = None,
-                StandardProperty::AnimationDuration => {
-                    cssom.animation_duration_explicit = false;
-                    cssom.animation_duration_unresolved = None;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// 标记由旧 `StyleList` 通道胜出并仅投影到源元素 `primary` 的可继承属性，
-    /// 使 `::before` / `::after` / `::placeholder` 隐式继承该值而不向普通子元素泄漏。
-    pub fn mark_legacy_projected_inherited(&mut self, prop: StandardProperty) {
-        let mut w = self.written_inherited();
-        w.insert(prop);
-        self.set_written_inherited(w);
-    }
-
     /// 将全默认值的稀疏块（`grid` / `effects` / `cssom`）折叠回 `None`，维持结构 `Eq` 规范态。
     pub fn canonicalize_sparse_blocks(&mut self) {
         super::resolve_reset::canonicalize_sparse_blocks(self);
-    }
-
-    /// 将指定圆角槽位的垂直椭圆半径同步为水平圆角（当旧 `StyleList` 等圆角在该角胜出时
-    /// 消除残留级联垂直半径，同时保留其他由更高优先级内联声明控制的椭圆角）。
-    pub fn sync_border_radius_y_corner(
-        &mut self,
-        prop: StandardProperty,
-        val: super::types::LengthPercentage,
-    ) {
-        if let Some(ref mut ry) = self.paint.border_radius_y {
-            match prop {
-                StandardProperty::BorderTopLeftRadius => ry.top_left = val,
-                StandardProperty::BorderTopRightRadius => ry.top_right = val,
-                StandardProperty::BorderBottomRightRadius => ry.bottom_right = val,
-                StandardProperty::BorderBottomLeftRadius => ry.bottom_left = val,
-                _ => return,
-            }
-            if **ry == self.paint.border_radius {
-                self.paint.border_radius_y = None;
-            }
-        }
     }
 
     pub(crate) fn collapse_default_cssom(&mut self) {
@@ -555,7 +493,6 @@ impl ComputedStyle {
         container_type_explicit: bool,
         container_name_explicit: bool,
         written_inherited: WrittenProperties,
-        primary_font_metrics: Option<(FixedPx, MathF64)>,
         is_current: bool,
     ) {
         self.written_inherited.0 = CompactInheritedWritten::from_written(written_inherited);
@@ -582,8 +519,6 @@ impl ComputedStyle {
         if !subject_needs_prop && !has_container_chain && self.propagation.0.is_none() {
             return;
         }
-        let self_fs = self.text.font_size;
-        let self_lh_exact = MathF64::from_f64(self.resolved_line_height_px());
         let p = self.prop_state_mut();
         p.is_current_profile = is_current;
         if facts.pseudo_element.is_none()
@@ -607,12 +542,6 @@ impl ComputedStyle {
             p.facts_container_font = subject
                 .container_font_size
                 .map(|fs| (fs, subject.container_line_height));
-            let is_container = self_is_container
-                || p.facts_container_type != ContainerTypeVal::Normal
-                || p.facts_container_names.is_some();
-            p.primary_font_metrics = primary_font_metrics.filter(|&(fs, lh)| {
-                (!is_current || is_container) && (fs != self_fs || lh != self_lh_exact)
-            });
             if !is_current && subject.has_effective_attrs() {
                 p.container_attrs = Some(Arc::new(subject.snapshot_attrs()));
             }

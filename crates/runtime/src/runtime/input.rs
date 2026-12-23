@@ -82,15 +82,29 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::Input(_) => EventKind::Input,
         Event::Change(_) => EventKind::Change,
         Event::Submit(_) => EventKind::Submit,
+        Event::Reset(_) => EventKind::Reset,
         Event::KeyDown(_) => EventKind::KeyDown,
         Event::KeyDownCapture(_) => EventKind::KeyDownCapture,
         Event::KeyDownBubble(_) => EventKind::KeyDownBubble,
+        Event::KeyUp(_) => EventKind::KeyUp,
+        Event::KeyUpCapture(_) => EventKind::KeyUpCapture,
+        Event::KeyUpBubble(_) => EventKind::KeyUpBubble,
         Event::Focus(_) => EventKind::Focus,
         Event::Blur(_) => EventKind::Blur,
+        Event::FocusIn(_) => EventKind::FocusIn,
+        Event::FocusOut(_) => EventKind::FocusOut,
         Event::CompositionStart(_) => EventKind::CompositionStart,
         Event::CompositionUpdate(_) => EventKind::CompositionUpdate,
         Event::CompositionEnd(_) => EventKind::CompositionEnd,
         Event::CompositionCancel(_) => EventKind::CompositionCancel,
+        Event::BeforeInput(_) => EventKind::BeforeInput,
+        Event::Copy(_) => EventKind::Copy,
+        Event::Paste(_) => EventKind::Paste,
+        Event::Cut(_) => EventKind::Cut,
+        Event::SelectionChange(_) => EventKind::SelectionChange,
+        Event::Scroll(_) => EventKind::Scroll,
+        Event::ScrollEnd(_) => EventKind::ScrollEnd,
+        Event::Resize(_) => EventKind::Resize,
         Event::PointerDown(_) => EventKind::PointerDown,
         Event::PointerDownCapture(_) => EventKind::PointerDownCapture,
         Event::PointerDownBubble(_) => EventKind::PointerDownBubble,
@@ -105,6 +119,7 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::PointerCancelBubble(_) => EventKind::PointerCancelBubble,
         Event::PointerEnter(_) => EventKind::PointerEnter,
         Event::PointerLeave(_) => EventKind::PointerLeave,
+        Event::LostPointerCapture(_) => EventKind::LostPointerCapture,
         Event::GestureTap(_) => EventKind::GestureTap,
         Event::GestureLongPress(_) => EventKind::GestureLongPress,
         Event::GesturePanStart(_) => EventKind::GesturePanStart,
@@ -202,7 +217,63 @@ pub(super) fn invoke_pointer_event(
         | Event::PointerCancelCapture(handler)
         | Event::PointerCancelBubble(handler)
         | Event::PointerEnter(handler)
-        | Event::PointerLeave(handler) => handler(pointer),
+        | Event::PointerLeave(handler)
+        | Event::LostPointerCapture(handler) => handler(pointer),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_before_input_event(
+    event_id: usize,
+    event: Event,
+    before: &mut BeforeInputEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::BeforeInput(handler) => handler(before),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_clipboard_event(
+    event_id: usize,
+    event: Event,
+    clipboard: &mut ClipboardEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::Copy(handler) | Event::Paste(handler) | Event::Cut(handler) => handler(clipboard),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_selection_change_event(
+    event_id: usize,
+    event: Event,
+    selection: &mut SelectionChangeEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::SelectionChange(handler) => handler(selection),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_scroll_event(
+    event_id: usize,
+    event: Event,
+    scroll: &mut ScrollEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::Scroll(handler) | Event::ScrollEnd(handler) => handler(scroll),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+pub(super) fn invoke_resize_event(
+    event_id: usize,
+    event: Event,
+    resize: &mut ResizeEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::Resize(handler) => handler(resize),
         _ => HandlerOutcome::Ok,
     })
 }
@@ -285,6 +356,7 @@ impl Runtime {
                 state.has_click_handler(element)
                     || state.element_tag(element) == "checkbox"
                     || state.is_submit_button(element)
+                    || state.is_reset_button(element)
             });
             if !handled {
                 return Err(DispatchError::WrongKind {
@@ -548,19 +620,34 @@ impl Runtime {
             report.absorb(changed);
             return Ok(finalized);
         }
-        if !allow_submit || !with_state(|state| state.is_submit_button(element)) {
+        if !allow_submit {
             return Ok(false);
         }
-        let Some(form) = with_state(|state| state.ancestor_form(element)) else {
-            return Ok(false);
-        };
-        if !with_state(|state| state.has_event(form, EventKind::Submit)) {
-            return Ok(false);
+        if with_state(|state| state.is_submit_button(element)) {
+            let Some(form) = with_state(|state| state.ancestor_form(element)) else {
+                return Ok(false);
+            };
+            if !with_state(|state| state.has_event(form, EventKind::Submit)) {
+                return Ok(false);
+            }
+            let form = with_state(|state| state.elements[form].id);
+            let (submitted, finalized) = self.submit_node_inner(form, source)?;
+            report.absorb(submitted);
+            return Ok(finalized);
         }
-        let form = with_state(|state| state.elements[form].id);
-        let (submitted, finalized) = self.submit_node_inner(form, source)?;
-        report.absorb(submitted);
-        Ok(finalized)
+        if with_state(|state| state.is_reset_button(element)) {
+            let Some(form) = with_state(|state| state.ancestor_form(element)) else {
+                return Ok(false);
+            };
+            if !with_state(|state| state.has_event(form, EventKind::Reset)) {
+                return Ok(false);
+            }
+            let form = with_state(|state| state.elements[form].id);
+            let (reset_report, finalized) = self.reset_node_inner(form, source)?;
+            report.absorb(reset_report);
+            return Ok(finalized);
+        }
+        Ok(false)
     }
 
     /// 路由一个 typed Intent；窗口/activation 目标先校验再询问处理器。
@@ -607,6 +694,13 @@ impl Runtime {
                     repeat,
                     hint,
                 );
+            }
+            IntentPayload::KeyUp {
+                key,
+                code,
+                modifiers,
+            } => {
+                return self.dispatch_keyup_intent(intent.target(), key, code, modifiers);
             }
             IntentPayload::Press { hint, pointer_type } => {
                 return self.dispatch_press_intent(
@@ -889,9 +983,15 @@ impl Runtime {
         // 提交过”。证据窗口覆盖到默认动作的收尾 flush 之后：memo 链的后续
         // 跳只在 flush 里重算，提前取样会漏掉它们；默认内部 handler 由各自
         // 的 turn 报告负责。
+        if let Some(tree) = routed_tree {
+            with_state(|state| state.set_focus_visible_in(tree, true));
+        }
         let writes_before = with_state(State::write_witness);
         let revision_before = with_state(|state| state.next_tree_revision);
-        let mut key_event = KeyEvent::with_details(key, code, modifiers, repeat, target);
+        let composing = hit
+            .is_some_and(|element| with_state(|state| state.element_local(element).is_composing()));
+        let mut key_event =
+            KeyEvent::with_details(key, code, modifiers, repeat, target).with_composing(composing);
         let mut report = TurnReport::default();
         let mut stopped = false;
 
@@ -1174,7 +1274,9 @@ impl Runtime {
                 match (key, tag) {
                     (Key::Enter | Key::Space, "button") => {
                         if with_state(|state| {
-                            state.has_click_handler(element) || state.is_submit_button(element)
+                            state.has_click_handler(element)
+                                || state.is_submit_button(element)
+                                || state.is_reset_button(element)
                         }) {
                             let (activated, done) =
                                 self.activate_element(element, EventSource::Keyboard)?;
@@ -1242,7 +1344,7 @@ impl Runtime {
                 let Some(element) = hit else {
                     return Ok(false);
                 };
-                self.text_caret_default(element, key, modifiers, hint)?;
+                self.text_caret_default(element, key, modifiers, hint, report)?;
             }
             _ => {}
         }
@@ -1304,404 +1406,5 @@ impl Runtime {
         let state = self.state.borrow();
         let element = state.find_element(target)?;
         Some(state.elements[element].id)
-    }
-
-    /// 按 label 找到复选框并派发一次 change；label 只是解析助手。
-    ///
-    /// 解析到 Node ID 后与原生派发共用同一条路径。handler 的 `Err`/panic
-    /// 进入返回的 [`TurnReport`]，已提交写入保留。
-    ///
-    /// # Errors
-    ///
-    /// 找不到 label 或目标不是复选框时返回 [`MountError::Component`]；
-    /// 隐藏/挂起窗口与预算超限同样以 `Component` 文本报告。
-    pub fn change(&mut self, label: &str, value: bool) -> Result<TurnReport, MountError> {
-        self.dispatch_label(
-            FindTarget::Label(label.to_owned()),
-            "change target not found",
-            "change target not found",
-            move |runtime, node| runtime.change_node(node, value),
-        )
-    }
-
-    /// 按 Node ID 派发一次布尔状态变化。
-    ///
-    /// `on:change` 先运行，本地值只在 handler 未 panic 后应用；受控 checkbox
-    /// 在 flush 后按 `checked` 绑定对齐，非受控的本地值由呈现层继续报告。
-    /// 非 checkbox 元素只要挂载了 `change` 处理器就同样派发，`proposed` 是
-    /// 目标布尔状态（例如 `selected` 或 `expanded`）；它没有本地默认。自身
-    /// 或祖先禁用时整次派发为空操作。
-    pub fn change_node(&mut self, node: NodeId, value: bool) -> Result<TurnReport, DispatchError> {
-        let _turn = self.begin_direct_turn()?;
-        self.change_node_inner(
-            node,
-            value,
-            ChangeSubject::Toggle,
-            EventSource::Accessibility,
-        )
-        .map(|(report, _)| report)
-    }
-
-    /// 按 Node ID 派发一次带目标状态的布尔变化。
-    ///
-    /// 与 [`Self::change_node`] 相同，但 `ChangeEvent::subject` 报告这次变化
-    /// 针对的类型化状态。辅助功能的选择与展开写动作使用本入口，同时声明
-    /// `selected` 与 `expanded` 的元素据此区分目标。
-    pub fn change_node_with_subject(
-        &mut self,
-        node: NodeId,
-        value: bool,
-        subject: ChangeSubject,
-    ) -> Result<TurnReport, DispatchError> {
-        let _turn = self.begin_direct_turn()?;
-        self.change_node_inner(node, value, subject, EventSource::Accessibility)
-            .map(|(report, _)| report)
-    }
-
-    /// 直接 change 的内部实现；click 默认在 Event 阶段复用，不再做重入门禁。
-    ///
-    /// 返回值附带本次 change 是否已经运行 turn 收尾（刷新）：禁用的目标
-    /// 提前返回、没有刷新；其余路径恰好收尾一次。外层 click/keydown 默认
-    /// 据此跳过自己的收尾。
-    pub(super) fn change_node_inner(
-        &mut self,
-        node: NodeId,
-        value: bool,
-        subject: ChangeSubject,
-        source: EventSource,
-    ) -> Result<(TurnReport, bool), DispatchError> {
-        let state = self.state.clone();
-        context::install(&state, || {
-            let element = with_state(|state| state.element_for_node(node))?;
-            if with_state(|state| state.element_effectively_disabled(element)) {
-                return Ok((TurnReport::default(), false));
-            }
-            let tree = with_state(|state| state.tree_for_element(element));
-            // 收尾 flush 可能发布早先失败 turn 保留的帧（例如同一棵树里
-            // 未绑定输入的文本编辑）；派发前的本地帧不是宿主看到的上一次
-            // 提交，changed/reveal 都与 turn 开始时的已提交影子比较。
-            let frames = CommittedFrameBaseline::capture();
-            // checkbox 自带本地默认；其他元素必须真的挂载了 change 处理器，
-            // 否则没有可派发的目标语义。
-            let is_checkbox = with_state(|state| {
-                matches!(state.element_local(element), LocalState::Checkbox { .. })
-            });
-            let event = with_state(|state| state.take_element_event(element, EventKind::Change));
-            if !is_checkbox && event.is_none() {
-                return Err(DispatchError::WrongKind {
-                    node,
-                    operation: NodeOperation::Change,
-                });
-            }
-            let mut change = ChangeEvent::new_with_subject(source, node, value, subject);
-            let mut report = TurnReport::default();
-            let mut writes_before = None;
-            if let Some((event_id, event)) = event {
-                // 事件槽与 Event 阶段必须在 handler panic 时也恢复；guard
-                // 只覆盖处理器调用，本地默认仍在回到 Idle 后按原顺序应用。
-                let outcome = {
-                    let _phase = self.enter_event_phase();
-                    // 处理器的可见写入与本地默认都会推进 revision：受控控件的
-                    // 本地切换即使被绑定重新对齐，`update_local` 也已把树标脏。
-                    // 在派发前取一次写入证据，收尾 flush 之后才能把“handler 写
-                    // 了可见状态”从“本地默认对齐”里分出来；memo 链的后续跳在
-                    // flush 里重算，只在 handler 返回时比较会漏掉它们。
-                    writes_before = Some(with_state(State::write_witness));
-                    invoke_change_event(event_id, event, &mut change)
-                };
-                let stop = record_handler_stop(outcome, &mut report) || self.turn_budget_exceeded();
-                with_state(|state| state.phase = Phase::Idle);
-                if !stop && !change.is_consumed() && !change.prevents_default() {
-                    with_state(|state| state.update_local(element, LocalUpdate::Change(value)));
-                }
-            } else if !change.is_consumed()
-                && !change.prevents_default()
-                && !self.turn_budget_exceeded()
-            {
-                with_state(|state| state.update_local(element, LocalUpdate::Change(value)));
-            }
-            report.set_outcome(change.is_consumed(), change.prevents_default());
-            let committed = self.finish_turn_committed(&mut report);
-            let handler_wrote =
-                writes_before.is_some_and(|before| with_state(State::write_witness) != before);
-            // 已提交影子是唯一的变化证据：本地默认切换被受控绑定重新对齐
-            // 时已提交呈现没有变化；处理器的可见写入即使没有消费事件、默认
-            // 切换也被对齐回去，仍然是呈现变化。收尾在同一 flush 里发布
-            // 的保留帧（包括别的树里的延迟模型写入）同样是呈现变化，即使
-            // 它不在被切换的复选元素上。reveal 只取已提交帧。
-            let diff = frames.diff_since(tree);
-            if diff.moved || (committed && handler_wrote) {
-                report.mark_changed();
-            }
-            report.merge_reveal(diff.reveal);
-            Ok((report, true))
-        })
-    }
-
-    /// 按 Node ID 派发一次外部值变更（UIA RangeValue 写入）。
-    ///
-    /// 只运行元素自己的 `input` 处理器，`value` 是已经量化并格式化的文本；
-    /// 不修改文本编辑器的本地值、caret 或撤销历史。`text-input` 使用
-    /// [`Self::replace_text_node`]，本命令拒绝它。目标必须挂载 `input`
-    /// 处理器，否则返回 [`DispatchError::WrongKind`]；自身或祖先禁用时整次
-    /// 派发为空操作。处理器的 `Err`/panic 进入返回的 [`TurnReport`]。
-    pub fn set_value_node(
-        &mut self,
-        node: NodeId,
-        value: &str,
-    ) -> Result<TurnReport, DispatchError> {
-        let _turn = self.begin_direct_turn()?;
-        let state = self.state.clone();
-        context::install(&state, || {
-            let element = with_state(|state| state.element_for_node(node))?;
-            if with_state(|state| state.element_effectively_disabled(element)) {
-                return Ok(TurnReport::default());
-            }
-            let tree = with_state(|state| state.tree_for_element(element));
-            let frames = CommittedFrameBaseline::capture();
-            // 文本输入有自己的整体替换原语；本命令只服务非文本的值表面，
-            // 避免派发 input 却不更新编辑器本地状态。
-            if with_state(|state| matches!(state.element_local(element), LocalState::TextInput(_)))
-            {
-                return Err(DispatchError::WrongKind {
-                    node,
-                    operation: NodeOperation::SetValue,
-                });
-            }
-            let event = with_state(|state| state.take_element_event(element, EventKind::Input));
-            let Some((event_id, event)) = event else {
-                return Err(DispatchError::WrongKind {
-                    node,
-                    operation: NodeOperation::SetValue,
-                });
-            };
-            let mut input = InputEvent::new(EventSource::Accessibility, node, value.to_owned());
-            let writes_before = with_state(State::write_witness);
-            let mut report = TurnReport::default();
-            let _phase = self.enter_event_phase();
-            let outcome = invoke_input_event(event_id, event, &mut input);
-            record_handler_stop(outcome, &mut report);
-            report.set_outcome(input.is_consumed(), input.prevents_default());
-            with_state(|state| state.phase = Phase::Idle);
-            let committed = self.finish_turn_committed(&mut report);
-            let handler_wrote = with_state(State::write_witness) != writes_before;
-            let diff = frames.diff_since(tree);
-            if diff.moved || (committed && handler_wrote) {
-                report.mark_changed();
-            }
-            report.merge_reveal(diff.reveal);
-            Ok(report)
-        })
-    }
-
-    /// 按 label 找到表单并派发一次 submit；label 只是解析助手。
-    ///
-    /// handler 的 `Err`/panic 进入返回的 [`TurnReport`]，已提交写入保留。
-    ///
-    /// # Errors
-    ///
-    /// 找不到 label 或目标没有 submit handler 时返回
-    /// [`MountError::Component`]；目标级拒绝（隐藏、挂起、预算）同样以
-    /// `Component` 文本报告。
-    pub fn submit(&mut self, label: &str) -> Result<TurnReport, MountError> {
-        self.dispatch_label(
-            FindTarget::Label(label.to_owned()),
-            "submit target not found",
-            "submit target not found",
-            Self::submit_node,
-        )
-    }
-
-    /// 按 Node ID 派发一次 submit；handler 的 `Err`/panic 进入 turn 报告。
-    pub fn submit_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        let _turn = self.begin_direct_turn()?;
-        self.submit_node_inner(node, EventSource::Accessibility)
-            .map(|(report, _)| report)
-    }
-
-    /// 直接 submit 的内部实现；click/keydown 默认在 Event 阶段复用。
-    ///
-    /// 返回值附带本次 submit 是否已经运行 turn 收尾（刷新）：禁用的目标
-    /// 提前返回、没有刷新；其余路径恰好收尾一次。外层 click/keydown 默认
-    /// 据此跳过自己的收尾。
-    pub(super) fn submit_node_inner(
-        &mut self,
-        node: NodeId,
-        source: EventSource,
-    ) -> Result<(TurnReport, bool), DispatchError> {
-        let state = self.state.clone();
-        context::install(&state, || {
-            let element = with_state(|state| state.element_for_node(node))?;
-            if with_state(|state| state.element_effectively_disabled(element)) {
-                return Ok((TurnReport::default(), false));
-            }
-            let tree = with_state(|state| state.tree_for_element(element));
-            // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
-            // 影子才是宿主看到的上一次提交，也是 changed/reveal 的基线。
-            // 处理器写入仍是等值提交的呈现变化证据。
-            let frames = CommittedFrameBaseline::capture();
-            let (event_id, event) =
-                self.take_node_event(node, element, EventKind::Submit, NodeOperation::Submit)?;
-            let mut submit_event = SubmitEvent::new(node, source);
-            let writes_before = with_state(State::write_witness);
-            let outcome = invoke_event(event_id, event, |event| match event {
-                Event::Submit(handler) => handler(&mut submit_event),
-                _ => HandlerOutcome::Ok,
-            });
-            let mut report = TurnReport::default();
-            record_handler_outcome(outcome, &mut report);
-            with_state(|state| state.phase = Phase::Idle);
-            let committed = self.finish_turn_committed(&mut report);
-            let handler_wrote = with_state(State::write_witness) != writes_before;
-            let diff = frames.diff_since(tree);
-            if diff.moved || (committed && handler_wrote) {
-                report.mark_changed();
-            }
-            report.extend_outcome(submit_event.is_consumed(), submit_event.is_prevented());
-            report.merge_reveal(diff.reveal);
-            Ok((report, true))
-        })
-    }
-
-    /// 组合中的候选 Enter 与取消 Escape 在用户 key handler 之前被消费；
-    /// 候选文本由 IME 随后通过 compositionend/`compose_commit` 确认。
-    /// 其他键仍按普通路由派发。未消费的 Enter 才是表单提交命令。
-    pub fn keydown(&mut self, label: &str, key: Key) -> Result<TurnReport, MountError> {
-        self.dispatch_label(
-            FindTarget::Label(label.to_owned()),
-            "keydown target not found",
-            "keydown target not found",
-            move |runtime, node| runtime.keydown_node(node, key),
-        )
-    }
-
-    /// 按 Node ID 派发 keydown；组合中的 Enter/Escape 仍然优先被编辑器消费。
-    /// 已解析目标的直接 keydown：只运行节点自己的普通 handler，不回溯祖先。
-    pub fn keydown_node(&mut self, node: NodeId, key: Key) -> Result<TurnReport, DispatchError> {
-        let _turn = self.begin_direct_turn()?;
-        self.keydown_node_inner(node, key)
-    }
-
-    /// keydown 的本地处理；路由默认与排队 Intent 在 turn 内复用。
-    pub(super) fn keydown_node_inner(
-        &mut self,
-        node: NodeId,
-        key: Key,
-    ) -> Result<TurnReport, DispatchError> {
-        let state = self.state.clone();
-        context::install(&state, || {
-            let element = with_state(|state| state.element_for_node(node))?;
-            if with_state(|state| state.element_effectively_disabled(element)) {
-                return Ok(TurnReport::default());
-            }
-            let tree = with_state(|state| state.tree_for_element(element));
-            // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
-            // 影子才是宿主看到的上一次提交，也是 changed/reveal 的基线。
-            let frames = CommittedFrameBaseline::capture();
-            let writes_before = with_state(State::write_witness);
-            if with_state(|state| state.element_local(element).is_composing()) {
-                let mut report = TurnReport::default();
-                if key == Key::Escape {
-                    let _phase = self.enter_event_phase();
-                    if let Err(error) = self.cancel_composition(node, element) {
-                        with_state(|state| state.phase = Phase::Idle);
-                        return Err(error);
-                    }
-                }
-                report.set_outcome(true, false);
-                with_state(|state| state.phase = Phase::Idle);
-                let any_committed = self.finish_turn_committed(&mut report);
-                // 取消组合的本地 preedit 移除只有在收尾提交后才进入呈现；
-                // 取消 handler 留下刷新前故障时没有新帧，不能请求显露。
-                let handler_wrote = with_state(State::write_witness) != writes_before;
-                let diff = frames.diff_since(tree);
-                if diff.moved || (any_committed && handler_wrote) {
-                    report.mark_changed();
-                }
-                report.merge_reveal(diff.reveal);
-                return Ok(report);
-            }
-            let (event_id, event) =
-                self.take_node_event(node, element, EventKind::KeyDown, NodeOperation::KeyDown)?;
-            // 直接原语的路由节点就是 handler 的 target；它与路由 keydown
-            // 的节点目标一致，不能沿用 `KeyEvent::new` 的 App 初始目标。
-            let mut key_event = KeyEvent::with_details(
-                key,
-                Code::Other(0),
-                Modifiers::new(false, false, false, false),
-                false,
-                EventTarget::Node(node),
-            );
-            let outcome = invoke_event(event_id, event, |event| match event {
-                Event::KeyDown(handler) => handler(&mut key_event),
-                _ => HandlerOutcome::Ok,
-            });
-            let mut report = TurnReport::default();
-            match outcome {
-                Ok(HandlerOutcome::Ok) => {}
-                Ok(HandlerOutcome::Err(error)) => {
-                    report.push_error(TurnError::HandlerFailed(error));
-                }
-                Err(panic) => report.push_error(TurnError::HandlerPanicked(panic)),
-            }
-            report.set_outcome(
-                key_event.is_consumed()
-                    || report
-                        .errors()
-                        .iter()
-                        .any(|error| matches!(error, TurnError::HandlerPanicked(_))),
-                key_event.prevents_default(),
-            );
-            with_state(|state| state.phase = Phase::Idle);
-            let any_committed = self.finish_turn_committed(&mut report);
-            // 直接 keydown 与路由 keydown 相同：变化与显露都只取已提交
-            // 影子；刷新之前失败的收尾没有新帧。空 handler 与恢复的相同
-            // 帧不推进已提交呈现，保持沉默；同一收尾发布的保留帧是呈现
-            // 变化，即使它在被路由元素之外。
-            let handler_wrote = with_state(State::write_witness) != writes_before;
-            let diff = frames.diff_since(tree);
-            if diff.moved || (any_committed && handler_wrote) {
-                report.mark_changed();
-            }
-            report.merge_reveal(diff.reveal);
-            Ok(report)
-        })
-    }
-
-    /// 取事件槽、运行 handler、无条件放回；handler 结果与 panic 一起返回。
-    ///
-    /// 预算耗尽时跳过 handler，由 turn 收尾报告 `BudgetExceeded`。
-    pub(super) fn invoke_element_outcome(
-        &mut self,
-        element: usize,
-        kind: EventKind,
-        invoke: impl FnOnce(&mut Event) -> HandlerOutcome,
-    ) -> Option<Result<HandlerOutcome, PanicInfo>> {
-        let (id, mut event) = with_state(|state| state.take_element_event(element, kind))?;
-        let outcome = if self.charge_handler() {
-            Ok(HandlerOutcome::Ok)
-        } else {
-            catch_panic(|| invoke(&mut event))
-        };
-        with_state(|state| state.put_event(id, event));
-        Some(outcome)
-    }
-
-    /// 进入 Event 阶段；返回的 guard 在退出（含提前返回与 unwind）时恢复
-    /// 进入前的阶段。
-    ///
-    /// 事件入口在进入阶段后仍可能因内建默认被拒绝而提前返回（例如没有
-    /// `on:input` 的文本输入上的 Backspace/Delete）。阶段必须与事件槽一起
-    /// 恢复，否则后续直接原语会一直看到 [`DispatchError::Reentrant`]，排队
-    /// Intent 也永远等不到 Idle。正常路径仍在 flush 前显式回到 Idle，guard
-    /// 只兜住没有走到收尾的出口。
-    #[must_use = "the guard restores the previous phase on drop"]
-    pub(super) fn enter_event_phase(&self) -> PhaseGuard {
-        let guard = PhaseGuard::enter(Phase::Event);
-        with_state(|state| {
-            state.fault = None;
-            state.write_error = None;
-        });
-        guard
     }
 }

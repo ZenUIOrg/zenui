@@ -10,7 +10,7 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 |---|---|---|
 | `zenui`（根） | runtime 发布的常用类型，以及它与契约共享的词汇 | `zenui-runtime`、`zenui-view`、`zenui-core` |
 | `zenui::model` | 行模型、字段与过滤身份、事务词汇、行集 | `zenui-core` |
-| `zenui::style` | 编译期样式词表：属性、颜色、条件、长度、值与 `cascade` 阶段/原点契约 | `zenui-style` |
+| `zenui::style` | CSS 级联引擎、设计 token、主题、动态样式值与类型化词汇登记 | `zenui-style` |
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
 | `zenui::presentation` | 呈现输出契约：节点身份、快照、增量、文本编辑状态与语义关系 | `zenui-presentation` |
 | `zenui::ui` | 组件层；行为层经 `zenui::ui::behavior` 暴露 | `zenui-ui`、`zenui-behavior` |
@@ -31,10 +31,10 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 ## 宏契约
 
-`view!`、`component` 与 `css!` 默认只生成 facade 路径：
+`view!`、`component`、`css!` 与 `recipe!` 默认只生成 facade 路径：
 
-- `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassList`、`ClassInput`、`IntoClass`、`MountPlan`、`MountError`、`StyleMountError`；`class` 属性按静态词表/新引擎下沉或动态表达式分别经 `ClassList`、`PlanNode::with_caller_sheet` / `in_scope` 或 `PlanNode::with_class_input` 挂到节点；原始 `style="..."` 字面量经 `PlanNode::with_inline_decls_result` 挂入 `StyleSet` 的 inline 原点；开放 `data:*` 属性降为 `attr("data-<suffix>", ...)`。`ref={handle}` 降为 `intrinsic_element_with_ref`/`intrinsic_styled_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
-- `::zenui::style::*`：样式声明、属性、条件、颜色与长度；`cascade` 下的 `Sheet`（含 `Sheet::interned_lowered_class`、`Sheet::scope_css`）、`InlineDecl::parse_css_cached` 与 `StyleSet`。
+- `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassInput`、`IntoClass`、`PartContext`、`PartRenderer`、`MountPlan`、`MountError`、`StyleMountError`；`class` 属性按静态字面量下沉或动态表达式分别经 `PlanNode::with_caller_sheet` / `in_scope` 或 `PlanNode::with_class_input` 挂到节点；原始 `style="..."` 字面量与类型化 `style:*` 均进入 `StyleSet` 的 inline 原点；开放 `data:*` 属性降为 `attr("data-<suffix>", ...)`。`ref={handle}` 降为 `intrinsic_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
+- `::zenui::style::*`：动态样式值（`Color`、`Length`、`Opacity`）、`token`/`theme` 与 `cascade` 下的 `Sheet`（含 `Sheet::interned_lowered_class`、`Sheet::scope_css`）、`InlineDecl::parse_css_cached` 与 `StyleSet`。
 - 根函数 `::zenui::memo`、`::zenui::once`。
 - 根类型 `::zenui::MountError`、`::zenui::MountResult`、`::zenui::MountPlan`。
 
@@ -46,7 +46,7 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 ## prelude
 
-`zenui::prelude` 汇总常用类型、`component`/`css`/`view` 宏与 `zenui::view` 模块，供 `use zenui::prelude::*;` 使用。它不承诺完整导出：新类型先进入规范路径，只有在高频且稳定后才加入 prelude。prelude 中的名字不定义规范路径，`RowStore` 是唯一改名导入。
+`zenui::prelude` 汇总常用类型、`component`/`css`/`recipe`/`view` 宏与 `zenui::view` 模块，供 `use zenui::prelude::*;` 使用。它不承诺完整导出：新类型先进入规范路径，只有在高频且稳定后才加入 prelude。prelude 中的名字不定义规范路径，`RowStore` 是唯一改名导入。
 
 ## 已移除的转发
 

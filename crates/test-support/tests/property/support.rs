@@ -4,14 +4,13 @@
 //! 命令在五个目标里各写一份。
 
 use std::fmt::Display;
-use zenui_style::StyleList;
 
 use zenui_presentation::{
     Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode,
     SnapshotSemantics, SnapshotValue,
 };
 use zenui_render::{Point, Rect};
-use zenui_style::{Length, Property, StyleDeclaration, StyleValue};
+use zenui_style::cascade::{CapabilityMatrix, InlineDecl};
 use zenui_test_support::fuzz::minimize;
 
 /// overlay 与 viewport 边缘的安全边距；与场景放置使用同一数值。
@@ -224,50 +223,65 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// 一个元素节点；attrs 只放场景已登记的数据属性。
+/// 一个元素节点；attrs 只放场景已登记的数据属性，样式通过纯 CSS Cascade 内联声明注入。
 pub fn element(
     slot: u32,
     tag: &'static str,
-    class: &'static str,
-    styles: Vec<StyleDeclaration>,
+    css: &str,
+    styles: Vec<String>,
     attrs: Vec<SnapshotAttr>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    let mut declarations = zenui_style::parse_class_literal(class)
-        .unwrap_or_else(|errors| panic!("fixture class {class:?}: {errors:?}"));
-    declarations.extend(styles);
-    SnapshotNode::Element(SnapshotElement::new(
-        node(slot),
-        tag,
-        attrs,
-        StyleList::from_vec(declarations),
-        None,
-        SnapshotSemantics::default(),
-        children,
-    ))
+    let mut parts: Vec<&str> = Vec::with_capacity(styles.len() + 1);
+    if !css.trim().is_empty() {
+        parts.push(css);
+    }
+    for s in &styles {
+        if !s.trim().is_empty() {
+            parts.push(s.as_str());
+        }
+    }
+    let combined = parts.join("; ");
+    let inline = if combined.is_empty() {
+        Vec::new()
+    } else {
+        InlineDecl::parse_css(&combined, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|err| panic!("fixture css {combined:?}: {err}"))
+    };
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            node(slot),
+            tag,
+            attrs,
+            None,
+            SnapshotSemantics::default(),
+            children,
+        )
+        .with_inline_decls(inline),
+    )
 }
 
 /// 一个没有属性的 `view`。
 pub fn view(
     slot: u32,
-    class: &'static str,
-    styles: Vec<StyleDeclaration>,
+    css: &str,
+    styles: Vec<String>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
-    element(slot, "view", class, styles, Vec::new(), children)
+    element(slot, "view", css, styles, Vec::new(), children)
 }
 
 /// 固定尺寸的 `view`。
 pub fn boxed(
     slot: u32,
-    class: &'static str,
+    css: &str,
     width: f32,
     height: f32,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
     view(
         slot,
-        class,
+        css,
         vec![width_style(width), height_style(height)],
         children,
     )
@@ -279,18 +293,23 @@ pub fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
 }
 
 /// 一条宽度声明。
-pub fn width_style(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Width, StyleValue::Length(Length::px(value)))
+pub fn width_style(value: f32) -> String {
+    format!("width: {value}px")
 }
 
 /// 一条高度声明。
-pub fn height_style(value: f32) -> StyleDeclaration {
-    StyleDeclaration::inline(Property::Height, StyleValue::Length(Length::px(value)))
+pub fn height_style(value: f32) -> String {
+    format!("height: {value}px")
 }
 
-/// 一条逻辑点声明；inset 与 padding 使用整数点。
-pub fn points_style(property: Property, value: i32) -> StyleDeclaration {
-    StyleDeclaration::inline(property, StyleValue::Points(value))
+/// 一条 `left` 偏移声明。
+pub fn left_style(value: i32) -> String {
+    format!("left: {value}px")
+}
+
+/// 一条 `top` 偏移声明。
+pub fn top_style(value: i32) -> String {
+    format!("top: {value}px")
 }
 
 /// 以一组根节点构造快照；revision 固定为 1，重复构建得到同一输入。

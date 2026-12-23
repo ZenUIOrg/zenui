@@ -40,6 +40,7 @@ pub(super) struct PresenceLiveRecord {
     pub(super) parent_id: Option<NodeId>,
     pub(super) detached: bool,
     pub(super) parent_computed: Option<Arc<ComputedStyle>>,
+    pub(super) ancestor_components: Vec<SheetRef>,
     pub(super) ancestor_utilities: Vec<SheetRef>,
     pub(super) sibling_position: Option<LogicalSiblingPosition>,
     pub(super) last_origin: Point,
@@ -61,6 +62,7 @@ struct ExitingPresenceGhost {
     parent_id: Option<NodeId>,
     detached: bool,
     parent_computed: Option<Arc<ComputedStyle>>,
+    ancestor_components: Vec<SheetRef>,
     ancestor_utilities: Vec<SheetRef>,
     sibling_position: Option<LogicalSiblingPosition>,
     last_origin: Point,
@@ -350,6 +352,7 @@ impl MotionPresence {
                 &exit_snapshot,
                 record.detached,
                 record.parent_computed.as_deref(),
+                &record.ancestor_components,
                 &record.ancestor_utilities,
                 record.sibling_position,
                 env,
@@ -368,6 +371,7 @@ impl MotionPresence {
                 parent_id: record.parent_id,
                 detached: record.detached,
                 parent_computed: record.parent_computed,
+                ancestor_components: record.ancestor_components,
                 ancestor_utilities: record.ancestor_utilities,
                 sibling_position: record.sibling_position,
                 last_origin: record.last_origin,
@@ -460,7 +464,8 @@ impl MotionPresence {
             let parent_computed = parent_key_map
                 .get(&id)
                 .and_then(|&pk| layout.cascade.cached(pk))
-                .map(|c| Arc::clone(&c.descendant));
+                .map(|c| Arc::clone(&c.style));
+            let ancestor_components = layout.cascade.ancestor_components(element.key()).to_vec();
             let ancestor_utilities = layout.cascade.ancestor_utilities(element.key()).to_vec();
             let sibling_position = layout.cascade.sibling_position(element.key());
             let ancestors = layout.logical_ancestors(id);
@@ -489,6 +494,7 @@ impl MotionPresence {
                     parent_id,
                     detached: parent_key_map.contains_key(&id),
                     parent_computed,
+                    ancestor_components,
                     ancestor_utilities,
                     sibling_position,
                     last_origin: Point::new(scene_el.rect().x, scene_el.rect().y),
@@ -546,6 +552,7 @@ impl MotionPresence {
                 Some(GhostRootContext {
                     detached: ghost.detached,
                     parent_computed: ghost.parent_computed.clone(),
+                    ancestor_components: &ghost.ancestor_components,
                     ancestor_utilities: &ghost.ancestor_utilities,
                     root_sibling_position: ghost.sibling_position,
                     container_size,
@@ -748,7 +755,6 @@ fn inject_exit_attrs_recursive(
             element.id(),
             element.tag(),
             stub_attrs,
-            zenui_style::StyleList::Shared(Arc::from(element.styles())),
             None,
             element.semantics(),
             Vec::new(),
@@ -797,7 +803,6 @@ fn inject_exit_attrs_recursive(
         element.id(),
         element.tag(),
         attrs,
-        zenui_style::StyleList::Shared(Arc::from(element.styles())),
         element.edit().cloned(),
         element.semantics(),
         children,
@@ -855,6 +860,7 @@ fn dry_run_ghost_has_finite_exit(
     exit_snapshot: &PresentationSnapshot,
     detached: bool,
     root_parent_computed: Option<&ComputedStyle>,
+    root_ancestor_components: &[SheetRef],
     root_ancestor_utilities: &[SheetRef],
     root_sibling_position: Option<LogicalSiblingPosition>,
     env: &SceneEnv,
@@ -869,6 +875,7 @@ fn dry_run_ghost_has_finite_exit(
     if detached || root_parent_computed.is_some() {
         cascade.mark_detached_subtree(root_sibling_position);
     }
+    cascade.prepend_ancestor_components(root_ancestor_components);
     cascade.prepend_ancestor_utilities(root_ancestor_utilities);
     let mut computed_by_key: HashMap<zenui_presentation::PresentationKey, Arc<ComputedStyle>> =
         HashMap::new();
@@ -886,6 +893,14 @@ fn dry_run_ghost_has_finite_exit(
             Some(p) => zenui_style::cascade::Inherited::from_parent(p),
             None => zenui_style::cascade::Inherited::root(cascade_env),
         };
+        let ephemeral_buf: [(zenui_style::cascade::CustomPropId, &str); 6];
+        let ephemeral_slice: &[(zenui_style::cascade::CustomPropId, &str)] =
+            if let Some(props) = cascade.overlay_ephemeral_props(el.key()) {
+                ephemeral_buf = std::array::from_fn(|i| (props[i].0, props[i].1.as_str()));
+                &ephemeral_buf
+            } else {
+                &[]
+            };
         let mut input = zenui_style::cascade::ResolveInput::new(
             el.style_set(),
             &facts,
@@ -897,13 +912,14 @@ fn dry_run_ghost_has_finite_exit(
             Some(super::defaults::preflight_base_sheet()),
             Some(super::defaults::intrinsic_components_sheet()),
         )
-        .with_ancestor_utilities(cascade.ancestor_utilities(el.key()));
+        .with_ancestor_components(cascade.ancestor_components(el.key()))
+        .with_ancestor_utilities(cascade.ancestor_utilities(el.key()))
+        .with_ephemeral_custom_props(ephemeral_slice);
         if let Some(p) = parent_c {
             input = input.with_parent_style(p);
         }
-        let Ok(out) = zenui_style::cascade::Resolve::run_with_coexistence_and_deps(
+        let Ok(out) = zenui_style::cascade::Resolve::run_with_extra_inline_and_deps(
             input,
-            zenui_style::cascade::LegacyCoexistence::EMPTY,
             el.inline_decls(),
             None,
         ) else {

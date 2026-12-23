@@ -14,9 +14,12 @@ impl AttrPlan {
             BindingType::Text => table
                 .text_current(binding)
                 .map(|value| AttrCurrent::Text(value.to_owned())),
+            BindingType::OptText => table
+                .opt_text_current(binding)
+                .map(|value| AttrCurrent::OptText(value.map(str::to_owned))),
             BindingType::Bool => table.bool_current(binding).map(AttrCurrent::Bool),
             BindingType::Role => table.role_current(binding).map(AttrCurrent::Role),
-            _ => unreachable!("an attribute binding is text, bool or role"),
+            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
         };
         Self {
             name,
@@ -37,6 +40,10 @@ impl AttrPlan {
                 ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Text(value)),
                 ReadValue::Fault(fault) => ReadValue::Fault(fault),
             },
+            BindingType::OptText => match self.source.evaluate::<Option<String>>() {
+                ReadValue::Value(value) => ReadValue::Value(AttrCurrent::OptText(value)),
+                ReadValue::Fault(fault) => ReadValue::Fault(fault),
+            },
             BindingType::Bool => match self.source.evaluate::<bool>() {
                 ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Bool(value)),
                 ReadValue::Fault(fault) => ReadValue::Fault(fault),
@@ -45,7 +52,7 @@ impl AttrPlan {
                 ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Role(value)),
                 ReadValue::Fault(fault) => ReadValue::Fault(fault),
             },
-            _ => unreachable!("an attribute binding is text, bool or role"),
+            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
         })
     }
 
@@ -56,6 +63,15 @@ impl AttrPlan {
                     .nodes
                     .binding_table_mut(tree)
                     .slot_mut::<String>(self.binding)
+                {
+                    slot.fault = Some(fault);
+                }
+            }
+            BindingType::OptText => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Option<String>>(self.binding)
                 {
                     slot.fault = Some(fault);
                 }
@@ -78,7 +94,7 @@ impl AttrPlan {
                     slot.fault = Some(fault);
                 }
             }
-            _ => unreachable!("an attribute binding is text, bool or role"),
+            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
         }
     }
 
@@ -119,6 +135,42 @@ impl AttrPlan {
                     slot.current = Some(value.clone());
                 }
                 state.record_binding_patch::<String>(tree, node, part, None, Some(value), None);
+                true
+            }
+            (Some(AttrCurrent::OptText(old)), AttrCurrent::OptText(value)) => {
+                let changed = old != value;
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Option<String>>(self.binding)
+                {
+                    slot.fault = None;
+                    if changed {
+                        slot.current = Some(value.clone());
+                    }
+                }
+                if changed {
+                    state.record_binding_patch(tree, node, part, Some(old), Some(value), None);
+                }
+                changed
+            }
+            (None, AttrCurrent::OptText(value)) => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Option<String>>(self.binding)
+                {
+                    slot.fault = None;
+                    slot.current = Some(value.clone());
+                }
+                state.record_binding_patch::<Option<String>>(
+                    tree,
+                    node,
+                    part,
+                    None,
+                    Some(value),
+                    None,
+                );
                 true
             }
             (Some(AttrCurrent::Bool(old)), AttrCurrent::Bool(value)) => {
@@ -180,157 +232,6 @@ impl AttrPlan {
                 true
             }
             _ => unreachable!("an attribute binding keeps one value type"),
-        }
-    }
-}
-
-impl StylePlan {
-    pub(super) fn describe(table: &BindingTable, property: Property, binding: BindingRef) -> Self {
-        let source = table
-            .read_slot(binding)
-            .expect("a mounted style binding is live");
-        let value_type = table
-            .kind(binding)
-            .expect("a mounted style binding has a value type");
-        let committed = table.inline_style(binding);
-        Self {
-            property,
-            binding,
-            source,
-            value_type,
-            committed,
-        }
-    }
-
-    pub(super) fn evaluate(&self) -> Option<ReadValue<StyleValue>> {
-        if self.source.is_static() {
-            return None;
-        }
-        Some(match self.value_type {
-            BindingType::Color => match self.source.evaluate::<Color>() {
-                ReadValue::Value(value) => ReadValue::Value(StyleValue::Color(value)),
-                ReadValue::Fault(fault) => ReadValue::Fault(fault),
-            },
-            BindingType::Length => match self.source.evaluate::<Length>() {
-                ReadValue::Value(value) => ReadValue::Value(StyleValue::Length(value)),
-                ReadValue::Fault(fault) => ReadValue::Fault(fault),
-            },
-            BindingType::Opacity => match self.source.evaluate::<Opacity>() {
-                ReadValue::Value(value) => ReadValue::Value(StyleValue::Opacity(value.value())),
-                ReadValue::Fault(fault) => ReadValue::Fault(fault),
-            },
-            _ => unreachable!("a style binding is color, length or opacity"),
-        })
-    }
-
-    pub(super) fn mark_fault(&self, state: &mut State, tree: TreeKey, fault: ReadFault) {
-        match self.value_type {
-            BindingType::Color => {
-                if let Some(slot) = state
-                    .nodes
-                    .binding_table_mut(tree)
-                    .slot_mut::<Color>(self.binding)
-                {
-                    slot.fault = Some(fault);
-                }
-            }
-            BindingType::Length => {
-                if let Some(slot) = state
-                    .nodes
-                    .binding_table_mut(tree)
-                    .slot_mut::<Length>(self.binding)
-                {
-                    slot.fault = Some(fault);
-                }
-            }
-            BindingType::Opacity => {
-                if let Some(slot) = state
-                    .nodes
-                    .binding_table_mut(tree)
-                    .slot_mut::<Opacity>(self.binding)
-                {
-                    slot.fault = Some(fault);
-                }
-            }
-            _ => unreachable!("a style binding is color, length or opacity"),
-        }
-    }
-
-    /// 写回求值结果；返回可见样式是否变化。
-    pub(super) fn commit_value(
-        &self,
-        state: &mut State,
-        tree: TreeKey,
-        node: NodeRef,
-        next: StyleValue,
-    ) -> bool {
-        let part = BindingPart::Style(self.property);
-        match next {
-            StyleValue::Color(value) => {
-                let old = match self.committed {
-                    Some(StyleValue::Color(old)) => Some(old),
-                    _ => None,
-                };
-                let changed = old != Some(value);
-                if let Some(slot) = state
-                    .nodes
-                    .binding_table_mut(tree)
-                    .slot_mut::<Color>(self.binding)
-                {
-                    slot.fault = None;
-                    slot.current = Some(value);
-                }
-                if changed {
-                    state.record_binding_patch(tree, node, part, old, Some(value), None);
-                }
-                changed
-            }
-            StyleValue::Length(value) => {
-                let old = match self.committed {
-                    Some(StyleValue::Length(old)) => Some(old),
-                    _ => None,
-                };
-                let changed = old != Some(value);
-                if let Some(slot) = state
-                    .nodes
-                    .binding_table_mut(tree)
-                    .slot_mut::<Length>(self.binding)
-                {
-                    slot.fault = None;
-                    slot.current = Some(value);
-                }
-                if changed {
-                    state.record_binding_patch(tree, node, part, old, Some(value), None);
-                }
-                changed
-            }
-            StyleValue::Opacity(value) => {
-                let old = match self.committed {
-                    Some(StyleValue::Opacity(old)) => Some(old),
-                    _ => None,
-                };
-                let changed = old != Some(value);
-                if let Some(slot) = state
-                    .nodes
-                    .binding_table_mut(tree)
-                    .slot_mut::<Opacity>(self.binding)
-                {
-                    slot.fault = None;
-                    slot.current = Some(Opacity::percent(value));
-                }
-                if changed {
-                    state.record_binding_patch(
-                        tree,
-                        node,
-                        part,
-                        old.map(Opacity::percent),
-                        Some(Opacity::percent(value)),
-                        None,
-                    );
-                }
-                changed
-            }
-            _ => unreachable!("a style binding keeps one value type"),
         }
     }
 }
@@ -450,17 +351,15 @@ impl Drop for TreeRefreshGuard {
 
 impl ElementScratchGuard {
     pub(super) fn take(id: usize) -> Self {
-        let (aux, attrs, styles) = with_state(|state| {
+        let (aux, attrs) = with_state(|state| {
             let aux = state.element_aux(id);
             let attrs = std::mem::take(state.nodes.attrs_mut(aux.attrs));
-            let styles = std::mem::take(state.nodes.inline_styles_mut(aux.inline_styles));
-            (aux, attrs, styles)
+            (aux, attrs)
         });
         Self {
             id,
             aux,
             attrs: Some(attrs),
-            styles: Some(styles),
         }
     }
 
@@ -468,34 +367,21 @@ impl ElementScratchGuard {
         self.attrs.as_deref().expect("element attrs are taken")
     }
 
-    pub(super) fn styles(&self) -> &[MountedInlineStyle] {
-        self.styles.as_deref().expect("element styles are taken")
-    }
-
     pub(super) fn take_attrs(&mut self) -> Vec<MountedAttr> {
         self.attrs.take().expect("element attrs are taken")
-    }
-
-    pub(super) fn take_styles(&mut self) -> Vec<MountedInlineStyle> {
-        self.styles.take().expect("element styles are taken")
     }
 }
 
 impl Drop for ElementScratchGuard {
     fn drop(&mut self) {
-        if self.attrs.is_none() && self.styles.is_none() {
+        let Some(attrs) = self.attrs.take() else {
             return;
-        }
+        };
         with_state(|state| {
             if state.element_aux_opt(self.id) != Some(self.aux) {
                 return;
             }
-            if let Some(attrs) = self.attrs.take() {
-                *state.nodes.attrs_mut(self.aux.attrs) = attrs;
-            }
-            if let Some(styles) = self.styles.take() {
-                *state.nodes.inline_styles_mut(self.aux.inline_styles) = styles;
-            }
+            *state.nodes.attrs_mut(self.aux.attrs) = attrs;
         });
     }
 }

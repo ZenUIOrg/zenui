@@ -24,11 +24,16 @@ fn is_widget(node: &PatternNode) -> bool {
                     | Role::Checkbox
                     | Role::Combobox
                     | Role::Cell
+                    | Role::GridCell
                     | Role::Link
                     | Role::MenuItem
+                    | Role::MenuItemCheckbox
+                    | Role::MenuItemRadio
                     | Role::ListItem
+                    | Role::Option
                     | Role::Radio
                     | Role::Slider
+                    | Role::SpinButton
                     | Role::Switch
                     | Role::Tab
                     | Role::TreeItem
@@ -79,8 +84,10 @@ pub(crate) fn orientation_of(ctx: &mut Context<'_, '_>, id: NodeId) -> Orientati
         return Orientation::Vertical;
     };
     let fallback = match node.role {
-        Some(Role::TabList | Role::Toolbar | Role::Slider) => Some(Orientation::Horizontal),
-        Some(Role::List | Role::Menu | Role::Tree) => Some(Orientation::Vertical),
+        Some(Role::TabList | Role::Toolbar | Role::Slider | Role::MenuBar | Role::Separator) => {
+            Some(Orientation::Horizontal)
+        }
+        Some(Role::List | Role::Listbox | Role::Menu | Role::Tree) => Some(Orientation::Vertical),
         _ => None,
     };
     let read = match node.orientation {

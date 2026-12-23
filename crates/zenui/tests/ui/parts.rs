@@ -10,18 +10,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use zenui::prelude::*;
-use zenui::style::vocabulary::DataKey;
+use zenui::style::token::ColorToken;
 use zenui::view::{
-    PartContext, PartRenderer, data_attr, on_click0, semantic_label, styled_element_with_ref,
+    PartContext, PartRenderer, PlanNode, attr, element_with_ref, on_click0, semantic_label,
 };
-use zenui::{component, view};
-
-/// 解析一段 class 字面量；部件配方与调用方 class 走同一条解析路径。
-fn class_list(text: &'static str) -> zenui::view::ClassList {
-    zenui::view::ClassList::from_vec(
-        zenui::style::parse_class_literal(text).expect("registered class tokens"),
-    )
-}
+use zenui::{component, recipe, view};
 
 /// root 部件创建的显式上下文：部件组件把它作为参数接收。
 #[derive(Clone)]
@@ -35,10 +28,10 @@ struct TriggerContext {
 fn Trigger(context: TriggerContext, render: PartRenderer) -> MountResult<MountPlan> {
     let log = Rc::clone(&context.log);
     let part = PartContext::new()
-        .attr(data_attr(DataKey::Slot, "trigger"))
+        .attr(attr("data-slot", "trigger"))
         .attr(semantic_label("part label"))
         .attr(on_click0(move || log.borrow_mut().push("part")))
-        .class(class_list("bg-accent p-2"))
+        .sheet(recipe!("bg-primary p-2"))
         .bind(context.part_ref);
     render.render(part)
 }
@@ -76,23 +69,24 @@ fn mount_trigger(
                 <Trigger
                     context={context}
                     render={move |part: PartContext| {
-                        let node = styled_element_with_ref(
-                            "button",
-                            caller_ref,
-                            vec![
-                                semantic_label("caller label"),
-                                on_click0(move || {
-                                    log_for_caller.borrow_mut().push("caller");
-                                    if caller_fails {
-                                        Err(zenui::view::HandlerError::new("caller failed"))
-                                    } else {
-                                        Ok(())
-                                    }
-                                }),
-                            ],
-                            class_list("bg-surface"),
-                            Vec::new(),
-                            Vec::new(),
+                        let node = PlanNode::with_caller_sheet(
+                            element_with_ref(
+                                "button",
+                                caller_ref,
+                                vec![
+                                    semantic_label("caller label"),
+                                    on_click0(move || {
+                                        log_for_caller.borrow_mut().push("caller");
+                                        if caller_fails {
+                                            Err(zenui::view::HandlerError::new("caller failed"))
+                                        } else {
+                                            Ok(())
+                                        }
+                                    }),
+                                ],
+                                Vec::new(),
+                            ),
+                            recipe!("bg-surface"),
                         );
                         Ok(MountPlan::new(vec![part.apply_to(node)?]))
                     }}
@@ -130,12 +124,17 @@ fn a_part_publishes_its_attributes_without_overriding_the_caller() {
         Some("trigger"),
         "部件属性补进调用方没有声明的位置"
     );
-    let backgrounds = element
-        .styles()
-        .iter()
-        .filter(|declaration| declaration.property() == zenui::style::Property::Background)
-        .count();
-    assert_eq!(backgrounds, 2, "部件 class 与调用方 class 都在声明列表里");
+    let resolved = crate::cascade_probe::resolve(element);
+    assert_eq!(
+        resolved.paint.background_color.0,
+        crate::cascade_probe::token_rgba(ColorToken::Surface),
+        "调用方 class 在级联中覆盖部件配方背景"
+    );
+    assert_eq!(
+        resolved.layout.padding.top,
+        zenui::style::cascade::LengthPercentage::Px(zenui::style::cascade::FixedPx::from_px_i32(8)),
+        "部件配方未冲突的 p-2 声明仍保留"
+    );
 }
 
 #[test]

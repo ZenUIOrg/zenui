@@ -301,33 +301,45 @@ pub(crate) enum LowerSink {
         conflict_rules: Vec<NormalizedConflictRule>,
         next_rule_order: u32,
         recorded: Option<Box<RecordedLowered>>,
-        builtin_keyframes_mask: u8,
-        explicit_keyframes_mask: u8,
+        builtin_keyframes_mask: u16,
+        explicit_keyframes_mask: u16,
     },
     Check {
         checker: LoweredSheetChecker,
-        builtin_keyframes_mask: u8,
-        explicit_keyframes_mask: u8,
+        builtin_keyframes_mask: u16,
+        explicit_keyframes_mask: u16,
     },
 }
 
-fn builtin_keyframe_bit_for_name(name: &str) -> u8 {
+fn builtin_keyframe_bit_for_name(name: &str) -> u16 {
     match name {
         "spin" => BUILTIN_KF_SPIN,
         "ping" => BUILTIN_KF_PING,
         "pulse" => BUILTIN_KF_PULSE,
         "bounce" => BUILTIN_KF_BOUNCE,
+        "enter" => BUILTIN_KF_ENTER,
+        "exit" => BUILTIN_KF_EXIT,
+        "accordion-down" => BUILTIN_KF_ACCORDION_DOWN,
+        "accordion-up" => BUILTIN_KF_ACCORDION_UP,
+        "caret-blink" => BUILTIN_KF_CARET_BLINK,
+        "tw-shimmer" => BUILTIN_KF_SHIMMER,
         _ => 0,
     }
 }
 
-const BUILTIN_KF_SPIN: u8 = 1 << 0;
-const BUILTIN_KF_PING: u8 = 1 << 1;
-const BUILTIN_KF_PULSE: u8 = 1 << 2;
-const BUILTIN_KF_BOUNCE: u8 = 1 << 3;
+const BUILTIN_KF_SPIN: u16 = 1 << 0;
+const BUILTIN_KF_PING: u16 = 1 << 1;
+const BUILTIN_KF_PULSE: u16 = 1 << 2;
+const BUILTIN_KF_BOUNCE: u16 = 1 << 3;
+const BUILTIN_KF_ENTER: u16 = 1 << 4;
+const BUILTIN_KF_EXIT: u16 = 1 << 5;
+const BUILTIN_KF_ACCORDION_DOWN: u16 = 1 << 6;
+const BUILTIN_KF_ACCORDION_UP: u16 = 1 << 7;
+const BUILTIN_KF_CARET_BLINK: u16 = 1 << 8;
+const BUILTIN_KF_SHIMMER: u16 = 1 << 9;
 
-fn scan_builtin_animate_var_mask(decls: &[(String, String, bool)]) -> u8 {
-    let mut mask = 0u8;
+fn scan_builtin_animate_var_mask(decls: &[(String, String, bool)]) -> u16 {
+    let mut mask = 0u16;
     for (prop, val, _) in decls {
         if !prop.eq_ignore_ascii_case("animation") && !prop.eq_ignore_ascii_case("animation-name") {
             continue;
@@ -337,22 +349,35 @@ fn scan_builtin_animate_var_mask(decls: &[(String, String, bool)]) -> u8 {
         };
         let mut i = 0;
         while i < tokens.len() {
-            if let CssToken::Function(ref fname) = tokens[i].token
-                && fname.eq_ignore_ascii_case("var")
-            {
-                let mut j = i + 1;
-                while j < tokens.len() && matches!(tokens[j].token, CssToken::Whitespace) {
-                    j += 1;
-                }
-                if let Some(CssToken::Ident(name)) = tokens.get(j).map(|t| &t.token) {
-                    match name.as_str() {
-                        "--animate-spin" => mask |= BUILTIN_KF_SPIN,
-                        "--animate-ping" => mask |= BUILTIN_KF_PING,
-                        "--animate-pulse" => mask |= BUILTIN_KF_PULSE,
-                        "--animate-bounce" => mask |= BUILTIN_KF_BOUNCE,
-                        _ => {}
+            match &tokens[i].token {
+                CssToken::Function(fname) if fname.eq_ignore_ascii_case("var") => {
+                    let mut j = i + 1;
+                    while j < tokens.len() && matches!(tokens[j].token, CssToken::Whitespace) {
+                        j += 1;
+                    }
+                    if let Some(CssToken::Ident(name)) = tokens.get(j).map(|t| &t.token) {
+                        match name.as_str() {
+                            "--animate-spin" => mask |= BUILTIN_KF_SPIN,
+                            "--animate-ping" => mask |= BUILTIN_KF_PING,
+                            "--animate-pulse" => mask |= BUILTIN_KF_PULSE,
+                            "--animate-bounce" => mask |= BUILTIN_KF_BOUNCE,
+                            "--animate-accordion-down" => mask |= BUILTIN_KF_ACCORDION_DOWN,
+                            "--animate-accordion-up" => mask |= BUILTIN_KF_ACCORDION_UP,
+                            "--animate-caret-blink" => mask |= BUILTIN_KF_CARET_BLINK,
+                            _ => {}
+                        }
                     }
                 }
+                CssToken::Ident(ident) => match ident.as_str() {
+                    "enter" => mask |= BUILTIN_KF_ENTER,
+                    "exit" => mask |= BUILTIN_KF_EXIT,
+                    "accordion-down" => mask |= BUILTIN_KF_ACCORDION_DOWN,
+                    "accordion-up" => mask |= BUILTIN_KF_ACCORDION_UP,
+                    "caret-blink" => mask |= BUILTIN_KF_CARET_BLINK,
+                    "tw-shimmer" => mask |= BUILTIN_KF_SHIMMER,
+                    _ => {}
+                },
+                _ => {}
             }
             i += 1;
         }
@@ -360,7 +385,7 @@ fn scan_builtin_animate_var_mask(decls: &[(String, String, bool)]) -> u8 {
     mask
 }
 
-fn builtin_tailwind_keyframe_def(bit: u8) -> Option<OwnedLoweredKeyframes> {
+fn builtin_tailwind_keyframe_def(bit: u16) -> Option<OwnedLoweredKeyframes> {
     let kf = match bit {
         BUILTIN_KF_SPIN => OwnedLoweredKeyframes {
             name: "spin".to_owned(),
@@ -408,6 +433,92 @@ fn builtin_tailwind_keyframe_def(bit: u8) -> Option<OwnedLoweredKeyframes> {
                             "cubic-bezier(0, 0, 0.2, 1)".to_owned(),
                         ),
                     ],
+                },
+            ],
+        },
+        BUILTIN_KF_ENTER => OwnedLoweredKeyframes {
+            name: "enter".to_owned(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![0],
+                decls: vec![
+                    ("opacity".to_owned(), "var(--tw-enter-opacity, 1)".to_owned()),
+                    (
+                        "transform".to_owned(),
+                        "translate(var(--tw-enter-translate-x, 0px), var(--tw-enter-translate-y, 0px)) scale(var(--tw-enter-scale, 1)) rotate(var(--tw-enter-rotate, 0deg))"
+                            .to_owned(),
+                    ),
+                ],
+            }],
+        },
+        BUILTIN_KF_EXIT => OwnedLoweredKeyframes {
+            name: "exit".to_owned(),
+            stops: vec![OwnedLoweredKeyframeStop {
+                offsets_bp: vec![1_000_000],
+                decls: vec![
+                    ("opacity".to_owned(), "var(--tw-exit-opacity, 1)".to_owned()),
+                    (
+                        "transform".to_owned(),
+                        "translate(var(--tw-exit-translate-x, 0px), var(--tw-exit-translate-y, 0px)) scale(var(--tw-exit-scale, 1)) rotate(var(--tw-exit-rotate, 0deg))"
+                            .to_owned(),
+                    ),
+                ],
+            }],
+        },
+        BUILTIN_KF_ACCORDION_DOWN => OwnedLoweredKeyframes {
+            name: "accordion-down".to_owned(),
+            stops: vec![
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![0],
+                    decls: vec![("height".to_owned(), "0px".to_owned())],
+                },
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![1_000_000],
+                    decls: vec![(
+                        "height".to_owned(),
+                        "var(--accordion-panel-height, auto)".to_owned(),
+                    )],
+                },
+            ],
+        },
+        BUILTIN_KF_ACCORDION_UP => OwnedLoweredKeyframes {
+            name: "accordion-up".to_owned(),
+            stops: vec![
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![0],
+                    decls: vec![(
+                        "height".to_owned(),
+                        "var(--accordion-panel-height, auto)".to_owned(),
+                    )],
+                },
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![1_000_000],
+                    decls: vec![("height".to_owned(), "0px".to_owned())],
+                },
+            ],
+        },
+        BUILTIN_KF_CARET_BLINK => OwnedLoweredKeyframes {
+            name: "caret-blink".to_owned(),
+            stops: vec![
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![0, 700_000, 1_000_000],
+                    decls: vec![("opacity".to_owned(), "1".to_owned())],
+                },
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![200_000, 500_000],
+                    decls: vec![("opacity".to_owned(), "0".to_owned())],
+                },
+            ],
+        },
+        BUILTIN_KF_SHIMMER => OwnedLoweredKeyframes {
+            name: "tw-shimmer".to_owned(),
+            stops: vec![
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![0],
+                    decls: vec![("background-position".to_owned(), "100% 0".to_owned())],
+                },
+                OwnedLoweredKeyframeStop {
+                    offsets_bp: vec![1_000_000],
+                    decls: vec![("background-position".to_owned(), "0 0".to_owned())],
                 },
             ],
         },
@@ -655,6 +766,12 @@ impl LowerSink {
             BUILTIN_KF_PING,
             BUILTIN_KF_PULSE,
             BUILTIN_KF_BOUNCE,
+            BUILTIN_KF_ENTER,
+            BUILTIN_KF_EXIT,
+            BUILTIN_KF_ACCORDION_DOWN,
+            BUILTIN_KF_ACCORDION_UP,
+            BUILTIN_KF_CARET_BLINK,
+            BUILTIN_KF_SHIMMER,
         ] {
             if (mask & bit) == 0 {
                 continue;

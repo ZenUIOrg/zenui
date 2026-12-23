@@ -81,12 +81,32 @@ fn zenui_semantic_color_pairs() -> &'static [(String, String)] {
                 out.push((var_name.to_owned(), css));
             }
         }
-        // 注册 `--radius-none` / `--radius-full` 使 `rounded-none` / `rounded-full` 下沉为 `var(--radius-*)`，
-        // 从而响应运行期 `Theme` 覆写并与未覆写时的 Tailwind 4.3.5 默认值（`0px` / `calc(infinity * 1px)`）等价。
+        // 注册 `--radius` 与 `--radius-*`（ZenUI / shadcn 基线 10px = 0.625rem），
+        // 以及 shadcn 常用动效变量，使工具类下沉为 `var(--...)` 并响应运行期 `Theme` 覆写。
+        out.push(("--radius".to_owned(), "10px".to_owned()));
         out.push(("--radius-none".to_owned(), "0px".to_owned()));
+        out.push(("--radius-sm".to_owned(), "6px".to_owned()));
+        out.push(("--radius-md".to_owned(), "8px".to_owned()));
+        out.push(("--radius-lg".to_owned(), "10px".to_owned()));
+        out.push(("--radius-xl".to_owned(), "14px".to_owned()));
+        out.push(("--radius-2xl".to_owned(), "18px".to_owned()));
+        out.push(("--radius-3xl".to_owned(), "22px".to_owned()));
+        out.push(("--radius-4xl".to_owned(), "26px".to_owned()));
         out.push((
             "--radius-full".to_owned(),
             "calc(infinity * 1px)".to_owned(),
+        ));
+        out.push((
+            "--animate-accordion-down".to_owned(),
+            "accordion-down 0.2s ease-out".to_owned(),
+        ));
+        out.push((
+            "--animate-accordion-up".to_owned(),
+            "accordion-up 0.2s ease-out".to_owned(),
+        ));
+        out.push((
+            "--animate-caret-blink".to_owned(),
+            "caret-blink 1.25s ease-out infinite".to_owned(),
         ));
         out
     })
@@ -134,6 +154,7 @@ impl DesignSystem {
         // ZenUI 语义色（`ZENUI_COLOR_TOKENS`）必须在运行期由 `Theme`（或作者声明）提供，
         // 绝不能把 `Theme::light()` 烘焙进 `CompiledSheet::theme_defaults` 掩盖不完整自定义主题的缺失令牌错误。
         ds.omit_zenui_color_defaults = true;
+        ds.enable_zenui_extensions = true;
         ds
     }
 

@@ -67,7 +67,10 @@ fn pointer_event(event: &PointerEvent) -> Option<PressableEvent> {
         PointerEventKind::Cancel => Some(PressableEvent::PointerCancel {
             pointer_id: event.pointer_id(),
         }),
-        PointerEventKind::Move | PointerEventKind::Enter | PointerEventKind::Leave => None,
+        PointerEventKind::Move
+        | PointerEventKind::Enter
+        | PointerEventKind::Leave
+        | PointerEventKind::LostCapture => None,
     }
 }
 

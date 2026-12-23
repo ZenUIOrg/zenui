@@ -57,7 +57,6 @@ mod deps;
 pub mod facts;
 mod facts_index;
 mod filter_ir;
-mod legacy_inline;
 mod matcher;
 mod matcher_attr;
 mod matcher_conditions;
@@ -137,7 +136,6 @@ pub use facts::{
     ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, LogicalSiblingPosition,
     NodeFacts, NodeId, PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
 };
-pub use legacy_inline::{lower_typed_inline_to_decls, supports_typed_inline_decl};
 pub use property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, PropertyInternError,
     StandardProperty,
@@ -146,9 +144,7 @@ pub use relation::{
     CompoundId, INLINE_RELATION_BITS, MAX_INTERNED_RELATION_COMPOUNDS, RelationBitset,
     RelationCapacityError,
 };
-pub use resolve::{
-    LegacyCoexistence, PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties,
-};
+pub use resolve::{PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties};
 pub use resolve_current_color::CompiledCurrentColorExpr;
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
@@ -172,6 +168,8 @@ pub use types::{
     MAX_INTERNED_FONT_FAMILY_BYTES, MAX_INTERNED_MATH_LENGTHS, MathLengthId, PointerPref,
     PseudoElementMask, ReducedMotionPref, SizeValue, TextDecorationThicknessVal,
 };
+#[doc(hidden)]
+pub use value::value_pool_contains_custom_raw;
 pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
     DeclParseError, F32Bits, MAX_INTERNED_VALUE_BYTES, NamedColorId, Value, ValuePoolId,
@@ -180,8 +178,6 @@ pub use value::{
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-
-use crate::{Property, StyleValue};
 
 /// 全局 [`StyleSet`] 驻留表的容量上限，避免动态样式组合导致无界内存增长或 `u32` 溢出 panic。
 pub const MAX_INTERNED_STYLE_SETS: usize = 65_536;
@@ -377,39 +373,16 @@ impl Parse {
     }
 }
 
-/// inline 原点的一条声明：兼容旧类型化声明与统一级联 [`Decl`]（支持 `!important`）。
+/// inline 原点的一条统一级联声明（天然携带 `!important` 标记）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InlineDecl {
-    kind: InlineDeclKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum InlineDeclKind {
-    Legacy {
-        property: Property,
-        value: StyleValue,
-        important: bool,
-    },
-    Cascade(Decl),
+    decl: Decl,
 }
 
 impl InlineDecl {
-    /// 构造一条旧类型化 inline 声明（并存迁移期接口）。
-    pub const fn new(property: Property, value: StyleValue) -> Self {
-        Self {
-            kind: InlineDeclKind::Legacy {
-                property,
-                value,
-                important: false,
-            },
-        }
-    }
-
-    /// 构造一条统一级联 [`Decl`] 形态的 inline 声明（天然携带 `important` 标记）。
+    /// 构造一条统一级联 [`Decl`] 形态的 inline 声明。
     pub const fn from_decl(decl: Decl) -> Self {
-        Self {
-            kind: InlineDeclKind::Cascade(decl),
-        }
+        Self { decl }
     }
 
     /// 解析 `style="…"` 内联 CSS 文本并按能力矩阵校验，产出带 `!important` 的 [`InlineDecl`] 列表。
@@ -419,6 +392,25 @@ impl InlineDecl {
     /// 声明语法错误、属性或值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
     pub fn parse_css(input: &str, matrix: CapabilityMatrix) -> Result<Vec<Self>, SheetParseError> {
         Ok(sheet::parse_inline_decls(input, matrix)?
+            .into_iter()
+            .map(Self::from_decl)
+            .collect())
+    }
+
+    /// 解析单属性 `style:<prop>` / `style:--<var>` 的值并按能力矩阵校验。
+    ///
+    /// 拒绝顶层 `;` 与多声明偷渡，确保单个属性通道只能产生该属性自身的声明（含合法速记展开）。
+    /// 空/纯空白值返回空列表。
+    ///
+    /// # Errors
+    ///
+    /// 属性名非法、值含顶层 `;` 或未闭合分组、属性/值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
+    pub fn parse_single_property(
+        property: &str,
+        value: &str,
+        matrix: CapabilityMatrix,
+    ) -> Result<Vec<Self>, SheetParseError> {
+        Ok(sheet::parse_single_property_decls(property, value, matrix)?
             .into_iter()
             .map(Self::from_decl)
             .collect())
@@ -447,56 +439,24 @@ impl InlineDecl {
 
     /// 是否携带 `!important`。
     pub const fn important(self) -> bool {
-        match self.kind {
-            InlineDeclKind::Legacy { important, .. } => important,
-            InlineDeclKind::Cascade(decl) => decl.important,
-        }
+        self.decl.important
     }
 
     /// 返回修改 `!important` 标志后的副本。
     #[must_use]
-    pub const fn with_important(self, important: bool) -> Self {
-        match self.kind {
-            InlineDeclKind::Legacy {
-                property, value, ..
-            } => Self {
-                kind: InlineDeclKind::Legacy {
-                    property,
-                    value,
-                    important,
-                },
-            },
-            InlineDeclKind::Cascade(mut decl) => {
-                decl.important = important;
-                Self {
-                    kind: InlineDeclKind::Cascade(decl),
-                }
-            }
-        }
+    pub const fn with_important(mut self, important: bool) -> Self {
+        self.decl.important = important;
+        self
     }
 
-    /// 旧类型化声明的属性；统一级联 [`Decl`] 形态返回 `None`（不 panic）。
-    pub const fn property(self) -> Option<Property> {
-        match self.kind {
-            InlineDeclKind::Legacy { property, .. } => Some(property),
-            InlineDeclKind::Cascade(_) => None,
-        }
+    /// 返回底层统一级联 [`Decl`]。
+    pub const fn decl(self) -> Decl {
+        self.decl
     }
 
-    /// 旧类型化声明的取值；统一级联 [`Decl`] 形态返回 `None`（不 panic）。
-    pub const fn value(self) -> Option<StyleValue> {
-        match self.kind {
-            InlineDeclKind::Legacy { value, .. } => Some(value),
-            InlineDeclKind::Cascade(_) => None,
-        }
-    }
-
-    /// 若本条声明是统一级联 [`Decl`] 形态，返回其 [`Decl`]。
+    /// 返回底层统一级联 [`Decl`]（便捷访问器）。
     pub const fn as_decl(self) -> Option<Decl> {
-        match self.kind {
-            InlineDeclKind::Cascade(decl) => Some(decl),
-            InlineDeclKind::Legacy { .. } => None,
-        }
+        Some(self.decl)
     }
 }
 
@@ -564,9 +524,21 @@ impl ComposeInput {
         self
     }
 
+    /// 追加一张 `base` 原点样式表。
+    pub fn push_base(&mut self, sheet: SheetRef) {
+        self.base
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(sheet);
+    }
+
     /// 追加一张部件配方；`PartContext` 合并时把部件配方放进 components 原点。
     pub fn push_recipe(&mut self, sheet: SheetRef) {
         self.recipe.push(sheet);
+    }
+
+    /// 在已有部件配方之前按顺序前置一批配方（保留 `base`/`scope`/`caller`/`inline`）。
+    pub fn prepend_recipes(&mut self, sheets: impl IntoIterator<Item = SheetRef>) {
+        self.recipe.splice(0..0, sheets);
     }
 
     /// 追加一张作用域表；作用域传播用它给已建好的元素补上外层作用域。
@@ -577,6 +549,11 @@ impl ComposeInput {
     /// 追加一张调用方 class 表。
     pub fn push_caller(&mut self, sheet: SheetRef) {
         self.caller.push(sheet);
+    }
+
+    /// 在已有调用方 class 表之前按顺序前置一批表（保留其余层）。
+    pub fn prepend_callers(&mut self, sheets: impl IntoIterator<Item = SheetRef>) {
+        self.caller.splice(0..0, sheets);
     }
 
     /// 在指定位置插入一张调用方 class 表（越界时钳位至末尾），用于保持组件根动态 class
@@ -594,6 +571,16 @@ impl ComposeInput {
     /// 追加一条静态 inline 声明。
     pub fn push_inline(&mut self, declaration: InlineDecl) {
         self.inline.push(declaration);
+    }
+
+    /// 在已有静态 inline 声明之前按顺序前置一批声明（保留其余层）。
+    pub fn prepend_inline(&mut self, declarations: impl IntoIterator<Item = InlineDecl>) {
+        self.inline.splice(0..0, declarations);
+    }
+
+    /// 取出并清空静态 inline 声明列表，用于动态前置内联样式需要与元素静态内联声明保持顺序的场景。
+    pub fn take_inline(&mut self) -> Vec<InlineDecl> {
+        std::mem::take(&mut self.inline)
     }
 
     /// base 原点样式表，按追加顺序。
@@ -956,26 +943,27 @@ impl StyleSet {
         })
     }
 
-    /// 按树内节点及其惰性排序 class 索引计算样式集（含祖先传播的后代工具类表）的有效 [`RelationDeps`]。
+    /// 按树内节点及其惰性排序 class 索引计算样式集（含祖先传播的后代组件/工具类表）的有效 [`RelationDeps`]。
     ///
     /// # Errors
     ///
     /// 任意 `scope_css` 样式表懒编译失败时返回 [`SheetParseError`]。
     pub fn try_effective_deps_for_tree_node_with_ancestors(
         self,
+        ancestor_components: &[SheetRef],
         ancestor_utilities: &[SheetRef],
         tree: &ElementTree,
         node_id: NodeId,
     ) -> Result<RelationDeps, SheetParseError> {
         let mut deps = self.try_effective_deps_for_tree_node(tree, node_id)?;
-        if ancestor_utilities.is_empty() {
+        if ancestor_components.is_empty() && ancestor_utilities.is_empty() {
             return Ok(deps);
         }
         let Some(node) = tree.node(node_id) else {
             return Ok(deps);
         };
         let class_idx = tree.tree_index().class_index(node_id);
-        for sheet in ancestor_utilities {
+        for sheet in ancestor_components.iter().chain(ancestor_utilities.iter()) {
             if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
                 deps.union_with(
                     &compiled.effective_deps_for_node_with_index(node, class_idx, true),
@@ -983,6 +971,29 @@ impl StyleSet {
             }
         }
         Ok(deps)
+    }
+
+    /// 收集本样式集 `components` 原点中包含后代/子元素规则（如 `[&_icon]:*`、`*:*`、`**:*`）的表引用；
+    /// 常规节点返回空 `Vec`（零堆分配）。
+    pub fn descendant_component_sheets(self) -> Vec<SheetRef> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        self.with_parts(|parts| {
+            let mut out = Vec::new();
+            for &sheet in parts.components() {
+                if sheet
+                    .sheet()
+                    .try_compiled_ref()
+                    .ok()
+                    .flatten()
+                    .is_some_and(CompiledSheet::targets_descendants)
+                {
+                    out.push(sheet);
+                }
+            }
+            out
+        })
     }
 
     /// 收集本样式集 `utilities` 原点中包含后代/子元素规则（如 `space-x-*`、`*:*`、`**:*`）的表引用；
@@ -1118,7 +1129,9 @@ pub struct ResolveInput<'a> {
     parent_style: Option<&'a ComputedStyle>,
     default_base: Option<&'a CompiledSheet>,
     default_components: Option<&'a CompiledSheet>,
+    ancestor_components: &'a [SheetRef],
     ancestor_utilities: &'a [SheetRef],
+    ephemeral_custom_props: &'a [(CustomPropId, &'a str)],
     environment: &'a Environment,
     theme: ThemeGeneration,
 }
@@ -1139,7 +1152,9 @@ impl<'a> ResolveInput<'a> {
             parent_style: None,
             default_base: None,
             default_components: None,
+            ancestor_components: &[],
             ancestor_utilities: &[],
+            ephemeral_custom_props: &[],
             environment,
             theme,
         }
@@ -1166,11 +1181,32 @@ impl<'a> ResolveInput<'a> {
         self
     }
 
+    /// 附带从祖先传播而来的后代/子元素组件表（如父级 `recipe!` 或 `PartContext::sheet` 中的 `[&_icon]:*`、`*:*`），
+    /// 前置到本元素 `Origin::Components`（默认基底之后、本元素组件表之前），使子元素自身组件规则与工具类在同权重时胜出。
+    #[must_use]
+    pub const fn with_ancestor_components(mut self, components: &'a [SheetRef]) -> Self {
+        self.ancestor_components = components;
+        self
+    }
+
     /// 附带从祖先传播而来的后代/子元素工具类表（如父级 `space-x-*`、`*:*`、`**:*`），
     /// 前置到本元素 `Origin::Utilities` 之前，使子元素自身工具类在同权重平手时胜出。
     #[must_use]
     pub const fn with_ancestor_utilities(mut self, utilities: &'a [SheetRef]) -> Self {
         self.ancestor_utilities = utilities;
+        self
+    }
+
+    /// 附带逐帧临时自定义属性（如浮层放置回填的 `--anchor-width`、`--arrow-offset` 等）。
+    ///
+    /// 这些值直接按借用送入本次求值的自定义属性表并经 [`Inherited`] 向下继承，不进入
+    /// 进程级 `VALUE_POOL` 驻留表，彻底避免高频动画/拖拽导致的全局池泄漏。
+    #[must_use]
+    pub const fn with_ephemeral_custom_props(
+        mut self,
+        props: &'a [(CustomPropId, &'a str)],
+    ) -> Self {
+        self.ephemeral_custom_props = props;
         self
     }
 
@@ -1237,32 +1273,17 @@ impl Resolve {
         input: ResolveInput<'_>,
         extra_inline: &[InlineDecl],
     ) -> Result<ResolveOutput, ResolveError> {
-        Self::run_with_coexistence(input, LegacyCoexistence::EMPTY, extra_inline)
+        Self::run_with_extra_inline_and_deps(input, extra_inline, None)
     }
 
-    /// 按 [`StyleSet`] 借用内容、并存期旧 `StyleList` 跨属性依赖胜出值与节点动态 `inline` 声明执行
-    /// resolve，使 `currentColor`、`em`/`lh`、边框归零与跨原点 `revert`/`revert-layer` 在求值期单源一致。
-    ///
-    /// # Errors
-    ///
-    /// 同 [`Self::run`]。
-    pub fn run_with_coexistence(
-        input: ResolveInput<'_>,
-        legacy_coexistence: LegacyCoexistence,
-        extra_inline: &[InlineDecl],
-    ) -> Result<ResolveOutput, ResolveError> {
-        Self::run_with_coexistence_and_deps(input, legacy_coexistence, extra_inline, None)
-    }
-
-    /// 在 [`Self::run_with_coexistence`] 基础上附加 [`MatchDepRecorder`]，供保留场景引擎收集
+    /// 在 [`Self::run_with_extra_inline`] 基础上附加 [`MatchDepRecorder`]，供保留场景引擎收集
     /// 多组合符链、`:nth-*`、复杂 `:has(...)` 与 `@container` 的精确反向依赖边。
     ///
     /// # Errors
     ///
     /// 同 [`Self::run`]。
-    pub fn run_with_coexistence_and_deps(
+    pub fn run_with_extra_inline_and_deps(
         input: ResolveInput<'_>,
-        legacy_coexistence: LegacyCoexistence,
         extra_inline: &[InlineDecl],
         dep_recorder: Option<&mut MatchDepRecorder>,
     ) -> Result<ResolveOutput, ResolveError> {
@@ -1283,11 +1304,22 @@ impl Resolve {
                 }
             }
             let default_comp_count = usize::from(input.default_components.is_some());
-            let mut comp_refs: Vec<&CompiledSheet> =
-                Vec::with_capacity(default_comp_count + parts.components().len());
+            let mut comp_refs: Vec<&CompiledSheet> = Vec::with_capacity(
+                default_comp_count + input.ancestor_components.len() + parts.components().len(),
+            );
             if let Some(sheet) = input.default_components {
                 comp_refs.push(sheet);
             }
+            for s in input.ancestor_components {
+                if let Some(compiled) = s
+                    .sheet()
+                    .try_compiled_ref()
+                    .map_err(ResolveError::SheetCompile)?
+                {
+                    comp_refs.push(compiled);
+                }
+            }
+            let ancestor_comp_count = comp_refs.len() - default_comp_count;
             for s in parts.components() {
                 if let Some(compiled) = s
                     .sheet()
@@ -1334,11 +1366,11 @@ impl Resolve {
                 utilities: &util_refs,
                 inline: &combined_inline,
             };
-            resolve::resolve_layers_with_coexistence_and_defaults_inner(
+            resolve::resolve_layers_with_defaults_inner(
                 &layers,
                 (default_base_count, default_comp_count),
-                ancestor_utility_count,
-                legacy_coexistence,
+                (ancestor_comp_count, ancestor_utility_count),
+                input.ephemeral_custom_props,
                 input.facts,
                 input.inherited,
                 input.parent_style,
@@ -1413,10 +1445,6 @@ mod capability_lowered_selector_tests;
 mod capability_tests;
 #[cfg(test)]
 mod containment_capability_tests;
-#[cfg(test)]
-mod phase1_pr3_pass2_tests;
-#[cfg(test)]
-mod phase1_pr3_restore_tests;
 #[cfg(test)]
 mod phase1_pr3_tests;
 #[cfg(test)]
