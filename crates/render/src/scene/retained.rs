@@ -52,6 +52,8 @@ pub(super) struct NodeMeta {
     pub(super) resolved: Option<ResolvedStyle>,
     pub(super) cascade_transform: Option<crate::scene::motion::CascadeTransform>,
     pub(super) paint_visuals: Option<Arc<super::PaintVisuals>>,
+    /// 当前帧实时级联计算样式（动效激活时指向采样态，否则共享目标态 `Arc`）。
+    pub(super) computed: Option<Arc<ComputedStyle>>,
     /// 伪元素目标级联计算样式（元素直接读 `cascade.cached`）。
     pub(super) target_computed: Option<Arc<ComputedStyle>>,
     /// 动效叠加前的目标 Taffy 样式、槽位前快照、排序、文本与绘制样式。
@@ -102,6 +104,7 @@ impl NodeMeta {
             resolved: None,
             cascade_transform: None,
             paint_visuals: None,
+            computed: None,
             target_computed: None,
             target_style: None,
             pre_gutter_box: None,
@@ -1029,10 +1032,11 @@ impl RetainedLayout {
                             .new_leaf_with_context(style, context)
                             .map_err(layout_error)?
                     }
-                    Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => {
+                    Intrinsic::Icon | Intrinsic::Image => {
                         self.tree.new_leaf(style).map_err(layout_error)?
                     }
                     Intrinsic::Button
+                    | Intrinsic::Checkbox
                     | Intrinsic::Text
                     | Intrinsic::View
                     | Intrinsic::Form
@@ -1094,6 +1098,7 @@ impl RetainedLayout {
                             resolved: Some(layout.resolved),
                             cascade_transform: layout.cascade_transform.clone(),
                             paint_visuals: layout.paint_visuals.clone(),
+                            computed: layout.cascade_computed.as_ref().map(|(c, _)| Arc::clone(c)),
                             target_computed: None,
                             target_style: Some(layout.style),
                             pre_gutter_box: layout.pre_gutter_box,

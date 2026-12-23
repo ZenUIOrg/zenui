@@ -267,7 +267,7 @@ pub fn FilterButton(
 
     view! {
         <button
-            class="px-3 py-1 rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed aria-pressed:bg-primary aria-pressed:text-primary-foreground"
+            class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed aria-pressed:bg-primary aria-pressed:text-primary-foreground"
             aria:pressed={selected}
             on:click={move || current.set(value)}
         >{label}</button>
@@ -295,6 +295,7 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
     view! {
         <view role="listitem" class="flex flex-row items-center gap-2">
             <checkbox
+                class="border border-input rounded-xs"
                 checked={completed}
                 aria:label={once(complete_label)}
                 on:change={move |event: &mut ChangeEvent| {
@@ -306,7 +307,7 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
             />
             <text style:color={tint}>{once(title.clone())}</text>
             <text-input
-                class="focus-visible:border-primary"
+                class="px-2 py-1 border border-input rounded-sm focus-visible:border-primary"
                 value={editing}
                 aria:label={once(edit_label)}
                 on:input={move |event: &mut InputEvent| {
@@ -575,7 +576,7 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                 }}
             >
                 <text-input
-                    class="focus-visible:border-primary"
+                    class="px-2 py-1 border border-input rounded-sm focus-visible:border-primary"
                     value={draft}
                     aria:label="What needs to be done?"
                     on:input={move |event: &mut InputEvent| draft.set(event.value().to_owned())}
@@ -603,13 +604,14 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                 />
             </view>
             <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
-                <button on:click={move || reverse()}>"Reverse"</button>
-                <button on:click={move || {
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || reverse()}>"Reverse"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || {
                     let _ = Transaction::new().write(todos.clear_completed()).finish();
                 }}>"Clear done"</button>
-                <button on:click={move || load_sample()}>"Load sample"</button>
-                <button on:click={move || import_file()}>"Import file"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || load_sample()}>"Load sample"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || import_file()}>"Import file"</button>
                 <button
+                    class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed"
                     aria:label="Toggle theme"
                     on:click={move || {
                         let next = if dark.get() { Appearance::Light } else { Appearance::Dark };
@@ -617,13 +619,14 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                     }}
                 >"Theme"</button>
                 <button
+                    class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed"
                     aria:label="Open details"
                     on:click={move || report(window.request_show(DETAILS_WINDOW), task_error)}
                 >"Details"</button>
             </view>
             <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
-                <button on:click={move || save_tasks()}>"Save tasks"</button>
-                <button on:click={move || choose_folder()}>"Choose folder"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || save_tasks()}>"Save tasks"</button>
+                <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || choose_folder()}>"Choose folder"</button>
             </view>
             <Show when={has_error}>
                 <text aria:label="Error">{task_error}</text>
@@ -692,7 +695,7 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
             <text class="text-sm dark:text-muted-foreground">{remaining_txt}</text>
             <text class="font-semibold" aria:label="Details filter">{filter_text}</text>
             <text-input
-                class="focus-visible:border-primary"
+                class="px-2 py-1 border border-input rounded-sm focus-visible:border-primary"
                 value={note}
                 aria:label="Details note"
                 on:input={move |event: &mut InputEvent| note.set(event.value().to_owned())}

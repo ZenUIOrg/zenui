@@ -444,7 +444,7 @@ fn current_color_transitions_partial_borders_pseudo_inherit_and_detached_nth_chi
         .and_then(|v| v.bg_layers.clone())
         .expect("grad mid");
 
-    // `<button>` 单边 `border-top-color` 动画保留其余三边显式绿；未设三边时保持 `None`（调色板边框）。
+    // `<button>` 单边 `border-top-color` 动画保留其余三边显式绿；未设三边按纯 CSS 默认遵循 `currentColor`。
     let btn_all_mid = find_paint(&s_mid, btn_all_id)
         .paint_visuals
         .as_deref()
@@ -463,9 +463,18 @@ fn current_color_transitions_partial_borders_pseudo_inherit_and_detached_nth_chi
         bt_mid[0],
         Some(Color::Literal([r, _, b, 255])) if r > 40 && r < 220 && b > 40 && b < 220
     ));
-    assert_eq!(bt_mid[1], None);
-    assert_eq!(bt_mid[2], None);
-    assert_eq!(bt_mid[3], None);
+    let fg_current = Some(Color::Literal(
+        s_mid
+            .node(btn_top_id)
+            .expect("btn top node")
+            .computed_style()
+            .text
+            .color
+            .0,
+    ));
+    assert_eq!(bt_mid[1], fg_current);
+    assert_eq!(bt_mid[2], fg_current);
+    assert_eq!(bt_mid[3], fg_current);
 
     // `::placeholder`/`::selection` `color: inherit` 保持 `None` 随动画动态跟随；
     // 部分排版覆写（`font-style: italic; font-weight: 700`）不得冻结源控件动画中的 `font-size`。

@@ -16,7 +16,7 @@ pub enum Intrinsic {
     Text,
     /// 按钮；指针点击与键盘激活派发点击事件。
     Button,
-    /// 复选框叶子；`checked` 表示勾选状态。
+    /// 复选框容器；`checked` 表示勾选状态，可托管自定义勾选图标或作为空控件使用原生 `accent-color` 指示。
     Checkbox,
     /// 单行文本输入叶子；`value` 是受控文本值。
     TextInput,
@@ -88,7 +88,7 @@ pub const INTRINSICS: &[IntrinsicDescriptor] = &[
     IntrinsicDescriptor::new(Intrinsic::Form, "form", IntrinsicContent::Container),
     IntrinsicDescriptor::new(Intrinsic::Text, "text", IntrinsicContent::Container),
     IntrinsicDescriptor::new(Intrinsic::Button, "button", IntrinsicContent::Container),
-    IntrinsicDescriptor::new(Intrinsic::Checkbox, "checkbox", IntrinsicContent::Leaf),
+    IntrinsicDescriptor::new(Intrinsic::Checkbox, "checkbox", IntrinsicContent::Container),
     IntrinsicDescriptor::new(Intrinsic::TextInput, "text-input", IntrinsicContent::Leaf),
     IntrinsicDescriptor::new(Intrinsic::Overlay, "overlay", IntrinsicContent::Container),
     IntrinsicDescriptor::new(Intrinsic::Icon, "icon", IntrinsicContent::Leaf),

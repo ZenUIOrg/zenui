@@ -68,7 +68,6 @@ pub(super) fn apply_cascade_overlay(
     cascade_env: &Environment,
     element: &SnapshotElement,
     parent_computed: Option<&ComputedStyle>,
-    has_intrinsic_border: bool,
     intrinsic_aspect_ratio: Option<f32>,
     calcs: &mut CalcArena,
     style: &mut Style,
@@ -113,7 +112,6 @@ pub(super) fn apply_cascade_overlay(
         let (tr, pv, ord) = overlay_computed_style(
             &out,
             parent_dir,
-            has_intrinsic_border,
             intrinsic_aspect_ratio,
             calcs,
             style,
@@ -172,7 +170,6 @@ pub(super) fn map_resolve_error(node: zenui_presentation::NodeId, err: ResolveEr
 pub(super) fn overlay_computed_style(
     out: &ResolveOutput,
     parent_dir: CascadeDirection,
-    has_intrinsic_border: bool,
     intrinsic_aspect_ratio: Option<f32>,
     calcs: &mut CalcArena,
     style: &mut Style,
@@ -191,7 +188,7 @@ pub(super) fn overlay_computed_style(
         resolved,
     );
     let mut vis = PaintVisuals::default();
-    overlay_borders_and_paint(out, has_intrinsic_border, false, style, resolved, &mut vis);
+    overlay_borders_and_paint(out, false, style, resolved, &mut vis);
     overlay_typography(out, resolved);
     let cascade_transform = overlay_effects_and_misc(out, resolved, declared_cursor);
     overlay_remaining_paint_visuals(out, &mut vis);
@@ -215,7 +212,6 @@ pub(super) fn overlay_animated_computed_style(
     animated: &ComputedStyle,
     mut diff_written: WrittenProperties,
     parent_dir: CascadeDirection,
-    has_intrinsic_border: bool,
     intrinsic_aspect_ratio: Option<f32>,
     base_paint_visuals: Option<&PaintVisuals>,
     base_cascade_transform: Option<&CascadeTransform>,
@@ -275,7 +271,7 @@ pub(super) fn overlay_animated_computed_style(
         base_order
     };
     let mut vis = base_paint_visuals.cloned().unwrap_or_default();
-    overlay_borders_and_paint(&out, has_intrinsic_border, true, style, resolved, &mut vis);
+    overlay_borders_and_paint(&out, true, style, resolved, &mut vis);
     overlay_typography(&out, resolved);
     let new_tr = overlay_effects_and_misc(&out, resolved, declared_cursor);
     overlay_remaining_paint_visuals(&out, &mut vis);
@@ -587,7 +583,6 @@ fn overlay_layout(
 
 fn overlay_borders_and_paint(
     out: &ResolveOutput,
-    has_intrinsic_border: bool,
     is_animation_overlay: bool,
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -606,7 +601,6 @@ fn overlay_borders_and_paint(
 
     overlay_borders_and_radii(
         out,
-        has_intrinsic_border,
         is_animation_overlay,
         color_applies,
         style,

@@ -451,8 +451,8 @@ fn focus_hover_and_press_damage_the_changed_control() {
     let control = tw_fixture::element(
         node(2),
         "button",
-        "",
-        "width: 120px",
+        "bg-muted hover:bg-muted-hover active:bg-muted-pressed",
+        "width: 120px; height: 32px",
         Vec::new(),
         None,
         SnapshotSemantics::default().with_label("go"),

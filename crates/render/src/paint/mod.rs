@@ -52,7 +52,7 @@ use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
     DecorationKind, DisplayItem, DisplayPayload, EffectGroupKey, EffectId, ElementPart,
-    PaintElement, PaintMatrix, PaintVisuals, ResolvedStyle, TextRun, Visual,
+    PaintElement, PaintMatrix, PaintVisuals, ResolvedStyle, TextRun,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
@@ -773,8 +773,8 @@ fn paint_item(
         return Ok(());
     }
 
-    // 5. Checkbox 勾选块（遵循显式 `accent-color` 或主题 `palette.accent`）
-    if let Visual::Checkbox { checked: true } = element.visual {
+    // 5. 空 `<checkbox checked />` 的原生 `accent-color` 勾选指示块（携带子元素时由子元素自行渲染）。
+    if element.checkbox_native_indicator {
         let accent = visuals.map_or(palette.accent, |v| {
             v.accent_color.resolve_with_current(
                 text_paint(element, style, palette),
@@ -1140,65 +1140,30 @@ fn paint_scrollbar_local(target: &mut vello_gpu::Scene, bar: Scrollbar, palette:
     }
 }
 
-/// 文本、文本装饰线与图标共用的绘制颜色：显式文本色优先，否则按 intrinsic
-/// 状态取调色板。装饰线与字形同色，禁用与按下状态保持一致。
-fn text_paint(element: &PaintElement, style: ResolvedStyle, palette: RenderPalette) -> [u8; 4] {
-    let intrinsic = if element.disabled {
-        palette.text_disabled
-    } else if matches!(element.visual, Visual::Button { pressed: true }) {
-        palette.text_inverse
-    } else {
-        palette.text
-    };
-    style.text_color().map_or(intrinsic, resolve_color)
+/// 文本、文本装饰线与图标共用的绘制颜色：显式/级联文本色优先，否则回落调色板默认前景色。
+fn text_paint(_element: &PaintElement, style: ResolvedStyle, palette: RenderPalette) -> [u8; 4] {
+    style.text_color().map_or(palette.text, resolve_color)
 }
 
-/// 解析元素生效的背景底色：显式 `background-color` 优先，否则沿用 intrinsic 视觉角色。
+/// 解析元素生效的背景底色（ADR-0075 无样式透明默认：仅当 CSS 声明了非透明 `background-color` 时绘制）。
 fn resolve_background_color(
-    element: &PaintElement,
+    _element: &PaintElement,
     style: ResolvedStyle,
-    palette: RenderPalette,
+    _palette: RenderPalette,
 ) -> Option<[u8; 4]> {
-    let control = if element.pointer_pressed {
-        palette.control_pressed
-    } else if element.hovered {
-        palette.control_hover
-    } else {
-        palette.control
-    };
-    let intrinsic = match element.visual {
-        Visual::Container if element.window_frame_overlay => None,
-        Visual::Container => Some(palette.surface),
-        Visual::Text | Visual::Icon | Visual::Image => None,
-        Visual::Button { pressed: true } => Some(if element.pointer_pressed {
-            palette.accent_pressed
-        } else if element.hovered {
-            palette.accent_hover
-        } else {
-            palette.accent
-        }),
-        Visual::Button { pressed: false } | Visual::Checkbox { .. } | Visual::TextInput => {
-            Some(control)
-        }
-    };
-    style.background().map(resolve_color).or(intrinsic)
+    style.background().map(resolve_color)
 }
 
 /// 绘制一个图标叶节点：路径按内容盒等比放置，支持显式 `fill`/`stroke` 覆盖，默认继承文本色。
 fn paint_icon(
     target: &mut vello_gpu::Scene,
     icon: &IconElement,
-    element: &PaintElement,
+    _element: &PaintElement,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     palette: RenderPalette,
 ) {
-    let intrinsic = if element.disabled {
-        palette.text_disabled
-    } else {
-        palette.text
-    };
-    let base_color = style.text_color().map_or(intrinsic, resolve_color);
+    let base_color = style.text_color().map_or(palette.text, resolve_color);
     let fill_override = visuals.map_or(&super::scene::IconPaint::Unset, |v| &v.fill);
     let stroke_override = visuals.map_or(&super::scene::IconPaint::Unset, |v| &v.stroke);
     let fill_paint = fill_override.resolve_with_current(base_color, resolve_color);

@@ -717,7 +717,7 @@ fn leaf_intrinsics_and_bare_root_text_are_explicit_errors() {
         "top-level text has no Node ID"
     );
 
-    for tag in ["text-input", "checkbox"] {
+    for tag in ["text-input", "icon", "image"] {
         let tag: &'static str = tag;
         let mut app = Runtime::new();
         app.open_window("main", move |_| {
@@ -1603,7 +1603,7 @@ fn dark_conditions_follow_the_snapshot_appearance() {
 #[test]
 fn class_padding_moves_the_text_origin_but_keeps_the_hit_area() {
     let mut app = Runtime::new();
-    app.mount(|| view! { <text-input aria:label="padded" class="px-4" value="abc" /> })
+    app.mount(|| view! { <text-input aria:label="padded" class="border px-4" value="abc" /> })
         .expect("mount");
     app.focus("padded").expect("focus");
     let snapshot = app.presentation().expect("snapshot");

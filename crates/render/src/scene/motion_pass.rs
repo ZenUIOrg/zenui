@@ -70,6 +70,7 @@ struct PendingNodeUpdate {
     element_id: NodeId,
     style: Style,
     order: i32,
+    computed: Arc<ComputedStyle>,
     resolved: ResolvedStyle,
     cascade_transform: Option<CascadeTransform>,
     paint_visuals: Option<Arc<PaintVisuals>>,
@@ -450,15 +451,10 @@ fn run_motion_pass_core(
                 }
                 let mut res = target_resolved;
                 let mut cur = target_cursor;
-                let has_intrinsic_border = matches!(
-                    intrinsic_opt,
-                    Some(Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput)
-                );
                 let (tr, mut pv, ord) = overlay_animated_computed_style(
                     &anim_computed,
                     diff_written,
                     parent_dir,
-                    has_intrinsic_border,
                     intrinsic_aspect_ratio,
                     target_pv.as_deref(),
                     target_tr.as_ref(),
@@ -558,11 +554,13 @@ fn run_motion_pass_core(
                     text_refresh_elements.push((tnode, new_resolved, el.key()));
                 }
                 new_style.scrollbar_width = 0.0;
+                let updated_computed = Arc::clone(&anim_computed);
                 updates.push(PendingNodeUpdate {
                     tnode,
                     element_id: el.id(),
                     style: new_style,
                     order: new_order,
+                    computed: updated_computed,
                     resolved: new_resolved,
                     cascade_transform: new_tr,
                     paint_visuals: new_pv,
@@ -663,7 +661,6 @@ fn run_motion_pass_core(
                             &p_out.animated,
                             dw,
                             base_target.props.direction,
-                            false,
                             None,
                             p_target_pv.as_deref(),
                             p_target_tr.as_ref(),
@@ -734,11 +731,17 @@ fn run_motion_pass_core(
                                 TextContext::new(entry.text_content.clone(), p_res.text_style()),
                             ));
                         }
+                        let p_updated_computed = if !p_diff {
+                            Arc::clone(&p_target_c)
+                        } else {
+                            p_out.animated
+                        };
                         updates.push(PendingNodeUpdate {
                             tnode: pnode,
                             element_id: el.id(),
                             style: p_st,
                             order: p_ord,
+                            computed: p_updated_computed,
                             resolved: p_res,
                             cascade_transform: p_tr,
                             paint_visuals: p_pv,
@@ -897,6 +900,7 @@ fn run_motion_pass_core(
         {
             invalidate(&layout.tree, layout.root, upd.tnode, &mut invalidated);
         }
+        meta.computed = Some(upd.computed);
         meta.resolved = Some(upd.resolved);
         meta.cascade_transform = upd.cascade_transform;
         meta.paint_visuals = upd.paint_visuals;
@@ -1174,15 +1178,10 @@ fn try_run_motion_pass_incremental(
                 .logical_parent
                 .and_then(|parent_key| layout.cascade.cached(parent_key))
                 .map_or(cascade_env.direction, |p| p.style.props.direction);
-            let has_intrinsic_border = matches!(
-                intrinsic_opt,
-                Some(Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput)
-            );
             let (tr, mut pv, _ord) = overlay_animated_computed_style(
                 &outcome.animated,
                 diff_written,
                 parent_dir,
-                has_intrinsic_border,
                 meta.intrinsic_aspect_ratio,
                 target_pv.as_deref(),
                 target_tr.as_ref(),
@@ -1213,8 +1212,18 @@ fn try_run_motion_pass_incremental(
             (res, tr, pv)
         };
 
-        if cur_resolved != Some(new_resolved) || cur_tr != new_tr || cur_pv != new_pv {
+        let updated_computed = if outcome.animated == base_target {
+            Arc::clone(&base_target)
+        } else {
+            outcome.animated
+        };
+        if cur_resolved != Some(new_resolved)
+            || cur_tr != new_tr
+            || cur_pv != new_pv
+            || meta.computed.as_ref() != Some(&updated_computed)
+        {
             if let Some(meta_mut) = layout.meta.get_mut(&tnode) {
+                meta_mut.computed = Some(updated_computed);
                 meta_mut.resolved = Some(new_resolved);
                 meta_mut.cascade_transform = new_tr;
                 meta_mut.paint_visuals = new_pv;

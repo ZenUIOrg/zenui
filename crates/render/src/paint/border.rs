@@ -30,9 +30,9 @@ pub(super) fn dotted_stroke_params(w: f64) -> ([f64; 2], f64, f32) {
     ([0.01, gap], period, duty)
 }
 
-/// 解析四边有效边框宽度 `[top, right, bottom, left]`（含内建控件默认 1px）。
+/// 解析四边有效边框宽度 `[top, right, bottom, left]`（ADR-0075 无隐式控件边框，默认 0px）。
 pub(super) fn effective_border_widths(
-    visual: Visual,
+    _visual: Visual,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
 ) -> [f32; 4] {
@@ -40,11 +40,7 @@ pub(super) fn effective_border_widths(
     {
         return [0.0; 4];
     }
-    let default = match visual {
-        Visual::Button { .. } | Visual::Checkbox { .. } | Visual::TextInput => 1.0,
-        Visual::Container | Visual::Text | Visual::Icon | Visual::Image => 0.0,
-    };
-    let mut widths = style.border_widths().map(|w| w.unwrap_or(default).max(0.0));
+    let mut widths = style.border_widths().map(|w| w.unwrap_or(0.0).max(0.0));
     if let Some(styles) = visuals.and_then(|v| v.border_styles) {
         for i in 0..4 {
             if styles[i].suppresses_border_width() {

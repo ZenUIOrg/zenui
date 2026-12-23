@@ -321,6 +321,8 @@ pub(crate) struct PaintElement {
     pub(crate) foreground_hit_rects: Vec<Rect>,
     /// `frame="window"` 的 overlay 根：铺满客户区的定位层。
     pub(crate) window_frame_overlay: bool,
+    /// 空 `<checkbox checked />` 使用原生 `accent-color` 勾选指示块（携带子节点时为 `false`）。
+    pub(crate) checkbox_native_indicator: bool,
 }
 
 /// 元素在 CSS 2.2 Appendix E 层叠发射中的分段角色。

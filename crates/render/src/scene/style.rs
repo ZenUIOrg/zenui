@@ -49,10 +49,7 @@ impl Intrinsic {
     }
 
     pub(super) const fn is_leaf(self) -> bool {
-        matches!(
-            self,
-            Self::Checkbox | Self::TextInput | Self::Icon | Self::Image
-        )
+        matches!(self, Self::TextInput | Self::Icon | Self::Image)
     }
 }
 

@@ -209,10 +209,6 @@ pub(super) fn element_layout(
     resolved.direction = env.direction();
     resolved.text.size *= f32::from(env.text_scale_percent()) / 100.0;
     let mut declared_cursor = None;
-    let has_intrinsic_border = matches!(
-        intrinsic,
-        Intrinsic::Button | Intrinsic::Checkbox | Intrinsic::TextInput
-    );
     let intrinsic_aspect_ratio = image
         .as_ref()
         .and_then(ResolvedImage::size)
@@ -222,7 +218,6 @@ pub(super) fn element_layout(
         cascade_env,
         element,
         parent_computed,
-        has_intrinsic_border,
         intrinsic_aspect_ratio,
         calcs,
         &mut style,
@@ -665,6 +660,7 @@ impl<'a> Builder<'a> {
         )?;
         self.styles_resolved += 1;
         let key = element.key();
+        let computed = layout.cascade_computed.as_ref().map(|(c, _)| Arc::clone(c));
         if let Some((style, read_parent_non_inherited)) = layout.cascade_computed {
             self.cascade
                 .set_computed_cached(key, style, read_parent_non_inherited, dep_recorder);
@@ -678,11 +674,12 @@ impl<'a> Builder<'a> {
                     .new_leaf_with_context(layout.style.clone(), context)
                     .map_err(layout_error)?
             }
-            Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => self
+            Intrinsic::Icon | Intrinsic::Image => self
                 .tree
                 .new_leaf(layout.style.clone())
                 .map_err(layout_error)?,
             Intrinsic::Button
+            | Intrinsic::Checkbox
             | Intrinsic::Text
             | Intrinsic::View
             | Intrinsic::Form
@@ -723,6 +720,7 @@ impl<'a> Builder<'a> {
                 resolved: Some(layout.resolved),
                 cascade_transform: layout.cascade_transform.clone(),
                 paint_visuals: layout.paint_visuals.clone(),
+                computed,
                 target_computed: None,
                 target_style: Some(layout.style),
                 pre_gutter_box: layout.pre_gutter_box,

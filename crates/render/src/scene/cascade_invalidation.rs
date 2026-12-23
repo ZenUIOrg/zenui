@@ -484,6 +484,7 @@ impl RetainedLayout {
                 meta.resolved = Some(fresh.resolved);
                 meta.cascade_transform = fresh.cascade_transform.clone();
                 meta.paint_visuals = fresh.paint_visuals.clone();
+                meta.computed = self.cascade.cached(key).map(|c| Arc::clone(&c.style));
                 meta.target_style = Some(new_style);
                 meta.pre_gutter_box = fresh.pre_gutter_box;
                 meta.target_order = fresh.order;
@@ -715,6 +716,7 @@ impl RetainedLayout {
             meta.resolved = Some(fresh.resolved);
             meta.cascade_transform = fresh.cascade_transform.clone();
             meta.paint_visuals = fresh.paint_visuals.clone();
+            meta.computed = self.cascade.cached(key).map(|c| Arc::clone(&c.style));
             meta.target_style = Some(new_style);
             meta.pre_gutter_box = fresh.pre_gutter_box;
             meta.target_order = fresh.order;

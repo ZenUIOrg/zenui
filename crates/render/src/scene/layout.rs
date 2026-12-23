@@ -962,9 +962,11 @@ impl Emitter<'_> {
         let scene_image = local_image
             .as_ref()
             .map(|image| image.clone().translated(border_origin));
+        let checkbox_native_indicator = matches!(visual, super::Visual::Checkbox { checked: true })
+            && element.child_count() == 0;
         if local_icon.is_some() || local_image.is_some() {
             local_foreground_hit_rects.push(content_box_rect(local_rect, layout));
-        } else if matches!(visual, super::Visual::Checkbox { checked: true }) {
+        } else if checkbox_native_indicator {
             local_foreground_hit_rects.push(local_rect);
         }
         let hovered = hovered_self(self.env, self.paths, id);
@@ -1051,7 +1053,7 @@ impl Emitter<'_> {
             || local_icon.is_some()
             || local_image.is_some()
             || resolved.outline_width() > 0.0
-            || matches!(visual, super::Visual::Checkbox { checked: true });
+            || checkbox_native_indicator;
         let content_box_local = content_box_rect(local_rect, layout);
         let padding_arr = [
             layout.padding.top,
@@ -1059,6 +1061,16 @@ impl Emitter<'_> {
             layout.padding.bottom,
             layout.padding.left,
         ];
+        let computed = meta
+            .computed
+            .clone()
+            .or_else(|| {
+                self.layout
+                    .cascade
+                    .cached(element.key())
+                    .map(|c| Arc::clone(&c.style))
+            })
+            .unwrap_or_else(|| Arc::new(zenui_style::cascade::ComputedStyle::default()));
         let paint_element = paint_visible.then(|| {
             Arc::new(PaintElement {
                 paint_key: PaintKey::Node(id),
@@ -1081,6 +1093,7 @@ impl Emitter<'_> {
                 image: local_image,
                 foreground_hit_rects: local_foreground_hit_rects,
                 window_frame_overlay: false,
+                checkbox_native_indicator,
             })
         });
         let has_filter_op = paint_element.as_deref().is_some_and(element_has_filter_op);
@@ -1094,6 +1107,7 @@ impl Emitter<'_> {
             clip,
             content_rect,
             visual,
+            computed,
             resolved,
             layer,
             disabled: element.disabled(),

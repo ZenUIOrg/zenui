@@ -342,7 +342,6 @@ impl PaintVisuals {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn overlay_borders_and_radii(
     out: &ResolveOutput,
-    has_intrinsic_border: bool,
     is_animation_overlay: bool,
     color_applies: bool,
     style: &mut Style,
@@ -352,8 +351,7 @@ pub(super) fn overlay_borders_and_radii(
     use StandardProperty as P;
     let l = &out.style.layout;
     let p = &out.style.paint;
-    let prev_visible =
-        is_animation_overlay.then(|| border_sides_visible(*resolved, vis, has_intrinsic_border));
+    let prev_visible = is_animation_overlay.then(|| border_sides_visible(*resolved, vis));
 
     // 1. 逐边边框宽度与样式
     let bt_w = should_apply(out, P::BorderTopWidth);
@@ -449,7 +447,6 @@ pub(super) fn overlay_borders_and_radii(
     .any(|(applied, prop)| applied && out.written_non_default.contains(prop));
     overlay_border_colors(
         out,
-        has_intrinsic_border,
         is_animation_overlay,
         color_applies,
         any_author_border,

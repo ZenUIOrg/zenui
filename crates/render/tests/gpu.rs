@@ -449,8 +449,8 @@ fn resizing_the_renderer_draws_the_new_target_size() {
         let pixels = render_into(&context, &mut renderer, &scene, format, width, height);
         assert_eq!(
             pixels.at(4, 4),
-            GREEN_BGRA,
-            "the resized renderer fills {width}x{height}"
+            BLUE_BGRA,
+            "the resized renderer fills {width}x{height} with the window canvas background"
         );
     }
 }
@@ -472,8 +472,8 @@ fn a_known_color_scene_renders_expected_pixels() {
 
     assert_eq!(
         pixels.at(4, 4),
-        GREEN_BGRA,
-        "root surface fills the viewport"
+        BLUE_BGRA,
+        "transparent root view shows the window canvas background"
     );
 
     let all = scene
@@ -709,8 +709,8 @@ fn side_borders_border_style_and_full_radius_paint() {
     let pill = rect("pill");
     assert_eq!(
         pixels.at((pill.x + 1.0) as u32, (pill.y + 1.0) as u32),
-        GREEN_BGRA,
-        "rounded-full clips the box corner back to the container surface"
+        BLUE_BGRA,
+        "rounded-full clips the box corner back to the transparent canvas"
     );
     assert_eq!(
         pixels.at((pill.x + 40.0) as u32, (pill.y + 20.0) as u32),
@@ -749,7 +749,7 @@ fn text_classes_render_at_both_scales_without_clipping() {
         let text = scene
             .node(snapshot.find_label("large").expect("text").id())
             .expect("text");
-        assert_eq!(text.text()[0].font_size(), 16.0, "layout stays logical");
+        assert_eq!(text.text()[0].font_size(), 18.0, "layout stays logical");
         let rect = text.rect();
         let physical = RectLike {
             x: rect.x * scale,
@@ -910,8 +910,8 @@ fn both_bgra_formats_render_the_same_primary_colors() {
     ] {
         assert_eq!(unorm.at(x, y), srgb.at(x, y), "pixel {x},{y}");
     }
-    assert_eq!(unorm.at(4, 4), GREEN_BGRA);
-    assert_eq!(srgb.at(4, 4), GREEN_BGRA);
+    assert_eq!(unorm.at(4, 4), BLUE_BGRA);
+    assert_eq!(srgb.at(4, 4), BLUE_BGRA);
 }
 
 #[test]
@@ -940,14 +940,14 @@ fn window_scale_changes_physical_pixels_not_layout() {
         128,
     );
     let two = render(&context, &scaled, wgpu::TextureFormat::Bgra8Unorm, 256, 256);
-    assert_eq!(one.at(4, 4), GREEN_BGRA);
-    assert_eq!(two.at(8, 8), GREEN_BGRA);
+    assert_eq!(one.at(4, 4), BLUE_BGRA);
+    assert_eq!(two.at(8, 8), BLUE_BGRA);
     assert_eq!(
         two.at(8, 240),
-        GREEN_BGRA,
+        BLUE_BGRA,
         "logical (4, 120) lands on physical (8, 240)"
     );
-    assert_eq!(one.at(4, 120), GREEN_BGRA);
+    assert_eq!(one.at(4, 120), BLUE_BGRA);
     assert_eq!(one.at(4, 120), two.at(8, 240));
     assert_eq!(scaled.viewport().scale(), 2.0);
     assert_eq!(logical.viewport().scale(), 1.0);
@@ -1043,11 +1043,11 @@ fn fitting_content_paints_no_scrollbar() {
     let scene = Scene::build(&snapshot, viewport).expect("scene");
     assert_eq!(scene.scrollbar(), None);
     let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 900, 700);
-    let surface_bgra = bgra(scene.palette().surface);
+    let canvas_bgra = bgra(scene.palette().background);
     assert!(
         !pixels.any_in(
             zenui_render::Rect::new(880.0, 0.0, 20.0, 700.0).into(),
-            |pixel| pixel != surface_bgra
+            |pixel| pixel != canvas_bgra
         ),
         "content that fits neither paints a thumb nor a track"
     );
@@ -1078,7 +1078,7 @@ fn non_srgb_targets_keep_palette_bytes_and_srgb_targets_encode_them() {
     let mut theme = test_theme();
     theme
         .set(
-            TokenId::Color(ColorToken::Surface),
+            TokenId::Color(ColorToken::Background),
             TokenValue::Color([128, 128, 128, 255]),
         )
         .expect("a color value fits a color token");
@@ -1668,7 +1668,7 @@ fn an_outline_paints_width_offset_radius_and_scale_outside_the_border_box() {
             <view class="p-8">
                 <view
                     aria:label="ringed"
-                    class="w-10 h-10 rounded-lg outline-2 outline-ring outline-offset-1"
+                    class="w-10 h-10 rounded-lg outline-2 outline-ring outline-offset-4"
                 />
             </view>
         }
@@ -1685,17 +1685,17 @@ fn an_outline_paints_width_offset_radius_and_scale_outside_the_border_box() {
     );
     let pixels = render(&context, &plain, wgpu::TextureFormat::Bgra8Unorm, 100, 100);
     let ring = bgra(TEST_PALETTE.ring);
-    let surface = bgra(TEST_PALETTE.surface);
+    let canvas = bgra(TEST_PALETTE.background);
     assert_eq!(
         pixels.at(27, 52),
         ring,
         "the 2pt band sits in the 4pt offset gap"
     );
-    assert_eq!(pixels.at(30, 52), surface, "the gap shows the page");
-    assert_eq!(pixels.at(34, 52), surface, "the border box is not inset");
+    assert_eq!(pixels.at(30, 52), canvas, "the gap shows the page");
+    assert_eq!(pixels.at(34, 52), canvas, "the border box is not inset");
     assert_eq!(
         pixels.at(27, 27),
-        surface,
+        canvas,
         "the outline follows rounded-lg instead of a square corner"
     );
 
@@ -1703,7 +1703,7 @@ fn an_outline_paints_width_offset_radius_and_scale_outside_the_border_box() {
     let scaled = scene(&snapshot, 100.0, 100.0, 2.0);
     let pixels = render(&context, &scaled, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
     assert_eq!(pixels.at(54, 104), ring, "the band doubles with scale");
-    assert_eq!(pixels.at(60, 104), surface, "the gap doubles with scale");
+    assert_eq!(pixels.at(60, 104), canvas, "the gap doubles with scale");
 }
 
 #[test]
@@ -1717,7 +1717,7 @@ fn a_focus_visible_ring_paints_only_for_keyboard_modality() {
             <view class="p-8">
                 <button
                     aria:label="ringed"
-                    class="w-10 h-10 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-1"
+                    class="w-10 h-10 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-4"
                 />
             </view>
         }
@@ -1760,7 +1760,7 @@ fn a_focus_visible_ring_paints_only_for_keyboard_modality() {
     );
     assert_eq!(
         pointer_pixels.at(27, 52),
-        bgra(TEST_PALETTE.surface),
+        bgra(TEST_PALETTE.background),
         "pointer focus leaves the ring area untouched"
     );
     assert_eq!(
@@ -1781,7 +1781,7 @@ fn the_outline_follows_light_dark_and_high_contrast_themes() {
             <view class="p-8">
                 <view
                     aria:label="ringed"
-                    class="w-10 h-10 outline-2 outline-offset-1"
+                    class="w-10 h-10 outline-2 outline-ring outline-offset-4"
                 />
             </view>
         }
@@ -1814,13 +1814,13 @@ fn the_outline_follows_light_dark_and_high_contrast_themes() {
             "the band uses the {} theme's ring token",
             theme.mode()
         );
-        let surface = theme
-            .color(ColorToken::Surface)
-            .expect("the theme covers the surface token");
+        let background = theme
+            .color(ColorToken::Background)
+            .expect("the theme covers the background token");
         assert_eq!(
             pixels.at(30, 52),
-            bgra(surface),
-            "the gap shows the {} theme's surface",
+            bgra(background),
+            "the gap shows the {} theme's background",
             theme.mode()
         );
     }
@@ -1905,14 +1905,14 @@ fn images_render_fit_modes_and_rounded_clipping() {
             (contain.x + 70.0) as u32,
             (contain.y + contain.height / 2.0) as u32
         ),
-        GREEN_BGRA,
-        "contain leaves the uncovered half showing the surface"
+        BLUE_BGRA,
+        "contain leaves the uncovered half showing the canvas"
     );
 
     let round = images[2].rect();
     assert_eq!(
         pixels.at(round.x as u32, round.y as u32),
-        GREEN_BGRA,
+        BLUE_BGRA,
         "rounded-full clips the image corner"
     );
     assert_eq!(
@@ -1970,7 +1970,7 @@ fn translucent_images_blend_and_honor_opacity() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="flex-col">
+            <view class="flex-col bg-surface">
                 <image aria:label="full" name="ghost" class="w-20 h-10 object-fill" />
                 <image aria:label="faded" name="ghost" class="w-20 h-10 object-fill opacity-50" />
                 <image aria:label="clear" name="clear" class="w-20 h-10 object-fill" />
@@ -2160,8 +2160,8 @@ fn images_scale_with_the_viewport_dpi() {
     );
     assert_eq!(
         pixels.at(170, 10),
-        GREEN_BGRA,
-        "the surface outside the image stays background"
+        BLUE_BGRA,
+        "the canvas outside the image stays background"
     );
 }
 
@@ -2173,8 +2173,8 @@ fn a_box_shadow_paints_outside_the_box() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view class="p-8">
-                <view aria:label="card" class="w-10 h-10 shadow-lg bg-accent" />
+            <view class="p-8 bg-surface">
+                <view aria:label="card" class="w-10 h-10 shadow-lg bg-primary" />
             </view>
         }
     })
@@ -2250,7 +2250,7 @@ fn a_paint_transform_moves_pixels_without_moving_geometry() {
     let x = (rect.x + rect.width / 2.0) as u32;
     assert_eq!(
         pixels.at(x, (rect.y + 2.0) as u32),
-        GREEN_BGRA,
+        BLUE_BGRA,
         "the stable box top is no longer painted"
     );
     assert_eq!(
@@ -3727,7 +3727,7 @@ fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_
                     />
                 </view>
                 <view style="display: flex; flex-direction: row; gap: 6px; background-color: #ffffff">
-                    <button aria:label="TopRedBtn" style="width: 60px; height: 30px; background-color: #ffffff; border-top-color: #ff0000">"B"</button>
+                    <button aria:label="TopRedBtn" class="border" style="width: 60px; height: 30px; background-color: #ffffff; border-top-color: #ff0000">"B"</button>
                     <view
                         aria:label="MixedDashedNotch"
                         style="width: 100px; height: 40px; background-color: #ffffff; border-top: 8px dashed #ff0000; border-left: 40px solid #0000ff; border-right: 40px solid #0000ff; border-bottom: 8px solid #00ff00"
@@ -9390,7 +9390,7 @@ fn s04_clip_path_shapes_evenodd_hole_and_sr_only_pixels() {
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view style="position: relative; width: 260px; height: 120px">
+            <view class="bg-surface" style="position: relative; width: 260px; height: 120px">
                 <view style="position: absolute; left: 10px; top: 10px; width: 80px; height: 80px; background-color: #ff0000; clip-path: circle(30px at 40px 40px)" />
                 <view style="position: absolute; left: 110px; top: 10px; width: 80px; height: 80px; background-color: #0000ff; clip-path: polygon(evenodd, 0px 0px, 80px 0px, 80px 80px, 0px 80px, 0px 0px, 20px 20px, 60px 20px, 60px 60px, 20px 60px, 20px 20px)" />
                 <view style="position: absolute; left: 220px; top: 40px; width: 1px; height: 1px; overflow: hidden; background-color: #ff0000; clip-path: inset(50%)" />
@@ -9430,7 +9430,7 @@ fn s04_negative_z_index_paints_between_sc_backdrop_and_foreground_and_clip_barri
     let mut app = Runtime::new();
     app.mount(|| {
         view! {
-            <view style="position: relative; width: 260px; height: 140px">
+            <view class="bg-surface" style="position: relative; width: 260px; height: 140px">
                 // 1. 负 z-index 绘于 SC 根蓝底之上、同级黄块之下。
                 <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 100px; isolation: isolate; background-color: #0000ff">
                     <view style="position: absolute; left: 10px; top: 10px; width: 70px; height: 70px; z-index: -1; background-color: #ff0000" />
@@ -9474,6 +9474,75 @@ fn s04_negative_z_index_paints_between_sc_backdrop_and_foreground_and_clip_barri
         px.at(132, 12),
         GREEN_BGRA,
         "outer rounded overflow clip survives ClipBarrier un-nest/re-push"
+    );
+}
+
+#[test]
+fn container_checkbox_renders_child_icon_without_native_fallback_square() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex flex-row gap-4 p-4 bg-surface">
+                <checkbox
+                    aria:label="NativeCb"
+                    checked={true}
+                    style="width: 24px; height: 24px; background-color: #ffffff; accent-color: #00ff00"
+                />
+                <checkbox
+                    aria:label="IconCb"
+                    checked={true}
+                    style="width: 24px; height: 24px; background-color: #ffffff; accent-color: #00ff00; color: #ff0000"
+                >
+                    <icon aria:label="CheckGlyph" name="check" class="size-4" />
+                </checkbox>
+            </view>
+        }
+    })
+    .expect("mount container checkbox fixture");
+    let snap = app.presentation().expect("snapshot");
+    let sc = scene(&snap, 120.0, 60.0, 1.0);
+    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 120, 60);
+
+    let native_rect = sc
+        .node(snap.find_label("NativeCb").unwrap().id())
+        .unwrap()
+        .rect();
+    assert_eq!(
+        px.at(
+            (native_rect.x + native_rect.width / 2.0) as u32,
+            (native_rect.y + native_rect.height / 2.0) as u32,
+        ),
+        GREEN_BGRA,
+        "childless checked checkbox still draws its native accent-color indicator"
+    );
+
+    let icon_cb_rect = sc
+        .node(snap.find_label("IconCb").unwrap().id())
+        .unwrap()
+        .rect();
+    let mut saw_red_icon = false;
+    let mut saw_green_fallback = false;
+    for y in (icon_cb_rect.y as u32)..(icon_cb_rect.bottom() as u32) {
+        for x in (icon_cb_rect.x as u32)..(icon_cb_rect.right() as u32) {
+            let p = px.at(x, y);
+            if p[2] > 180 && p[1] < 80 && p[0] < 80 {
+                saw_red_icon = true;
+            }
+            if p[1] > 180 && p[2] < 80 && p[0] < 80 {
+                saw_green_fallback = true;
+            }
+        }
+    }
+    assert!(
+        saw_red_icon,
+        "container checkbox must paint its child <icon name=\"check\">"
+    );
+    assert!(
+        !saw_green_fallback,
+        "container checkbox with children must not draw the native accent-color fallback square"
     );
 }
 

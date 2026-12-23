@@ -13,8 +13,7 @@ use taffy::prelude::{
 };
 use taffy::style::Direction as TaffyDirection;
 use taffy::{
-    Baselines, LayoutInput, LayoutOutput, Rect as TaffyRect, ResolveOrZero, Size as TaffySize,
-    compute_leaf_layout,
+    Baselines, LayoutInput, LayoutOutput, ResolveOrZero, Size as TaffySize, compute_leaf_layout,
 };
 use zenui_style::Direction;
 
@@ -161,7 +160,7 @@ pub(crate) fn text_leaf_style() -> Style {
     }
 }
 
-/// `button` 的默认样式（ADR-0075 `Origin::Components` 固有基底）。
+/// `button` 的默认样式（ADR-0075 无样式几何基底，无隐式边框、内边距或最小高度）。
 pub(crate) fn button_style() -> Style {
     Style {
         display: Display::Flex,
@@ -169,32 +168,22 @@ pub(crate) fn button_style() -> Style {
         flex_direction: FlexDirection::Row,
         align_items: AlignItems::CENTER,
         justify_content: JustifyContent::CENTER,
-        padding: TaffyRect {
-            left: length(12.0),
-            right: length(12.0),
-            top: length(4.0),
-            bottom: length(4.0),
-        },
-        border: TaffyRect::length(1.0),
-        min_size: TaffySize {
-            width: auto(),
-            height: length(24.0),
-        },
         flex_shrink: 0.0,
         ..Style::default()
     }
 }
 
-/// `checkbox` 的默认样式（ADR-0075 `Origin::Components` 固有基底）。
+/// `checkbox` 的默认样式（ADR-0075 无样式容器基底，可托管自定义勾选图标，无隐式边框）。
 pub(crate) fn checkbox_style() -> Style {
     Style {
-        display: Display::Block,
+        display: Display::Flex,
         box_sizing: BoxSizing::BorderBox,
+        align_items: AlignItems::CENTER,
+        justify_content: JustifyContent::CENTER,
         size: TaffySize {
             width: length(16.0),
             height: length(16.0),
         },
-        border: TaffyRect::length(1.0),
         flex_shrink: 0.0,
         ..Style::default()
     }
@@ -242,7 +231,7 @@ pub(crate) fn image_style(width: f32, height: f32) -> Style {
     }
 }
 
-/// `text-input` 的默认样式（ADR-0075 `Origin::Components` 固有基底）。
+/// `text-input` 的默认样式（ADR-0075 无样式基底，无隐式边框或内边距）。
 pub(crate) fn input_style() -> Style {
     Style {
         display: Display::Block,
@@ -251,13 +240,6 @@ pub(crate) fn input_style() -> Style {
             width: length(80.0),
             height: length(24.0),
         },
-        padding: TaffyRect {
-            left: length(6.0),
-            right: length(6.0),
-            top: length(4.0),
-            bottom: length(4.0),
-        },
-        border: TaffyRect::length(1.0),
         flex_grow: 1.0,
         flex_basis: auto(),
         ..Style::default()

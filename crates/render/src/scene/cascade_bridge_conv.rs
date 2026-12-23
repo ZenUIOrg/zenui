@@ -558,12 +558,7 @@ pub(super) fn cursor_to_zenui(v: CursorVal) -> Option<Cursor> {
 
 /// 计算四条边当前是否处于可见绘制状态（样式非 `none`/`hidden` 且有效宽度大于 0），
 /// 用于在动画叠加期区分目标态已被抑制的边与固有主题边框控件的未触及边。
-pub(super) fn border_sides_visible(
-    resolved: ResolvedStyle,
-    vis: &PaintVisuals,
-    has_intrinsic_border: bool,
-) -> [bool; 4] {
-    let default_w = if has_intrinsic_border { 1.0 } else { 0.0 };
+pub(super) fn border_sides_visible(resolved: ResolvedStyle, vis: &PaintVisuals) -> [bool; 4] {
     let fallback_style = if resolved.border_style == BorderStyle::None {
         BorderStyleVal::None
     } else {
@@ -572,15 +567,14 @@ pub(super) fn border_sides_visible(
     let styles = vis.border_styles.unwrap_or([fallback_style; 4]);
     std::array::from_fn(|i| {
         !matches!(styles[i], BorderStyleVal::None | BorderStyleVal::Hidden)
-            && resolved.border_widths[i].unwrap_or(default_w) > 0.0
+            && resolved.border_widths[i].unwrap_or(0.0) > 0.0
     })
 }
 
-/// 叠加四边边框颜色与 CSS 初始 `currentColor` 回落（同时保护固有主题边框控件的未触及边）。
+/// 叠加四边边框颜色与 CSS 初始 `currentColor` 回落。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn overlay_border_colors(
     out: &ResolveOutput,
-    has_intrinsic_border: bool,
     is_animation_overlay: bool,
     color_applies: bool,
     any_author_border: bool,
@@ -595,15 +589,13 @@ pub(super) fn overlay_border_colors(
     let c_b = should_apply(out, P::BorderBottomColor);
     let c_l = should_apply(out, P::BorderLeftColor);
     let became_visible = prev_visible.map(|pv| {
-        let cur = border_sides_visible(*resolved, vis, has_intrinsic_border);
+        let cur = border_sides_visible(*resolved, vis);
         std::array::from_fn::<bool, 4, _>(|i| !pv[i] && cur[i])
     });
     let any_became_visible = became_visible.is_some_and(|b| b.iter().any(|&v| v));
     if c_t || c_r || c_b || c_l || any_became_visible {
         let prev_colors =
             is_animation_overlay.then(|| vis.border_colors.unwrap_or([resolved.border_color; 4]));
-        let cascade_default_for_unwritten =
-            any_author_border || color_applies || !has_intrinsic_border;
         let pick_c = |applied: bool, prop: P, rgba: [u8; 4], side: usize| {
             if let Some(prev) = prev_colors {
                 let pv = prev_visible.unwrap_or([true; 4]);
@@ -624,11 +616,7 @@ pub(super) fn overlay_border_colors(
                 }
                 return Some(Color::Literal(rgba));
             }
-            if applied || cascade_default_for_unwritten {
-                Some(Color::Literal(rgba))
-            } else {
-                None
-            }
+            Some(Color::Literal(rgba))
         };
         let colors = [
             pick_c(c_t, P::BorderTopColor, p.border_color.top.0, 0),
@@ -643,17 +631,15 @@ pub(super) fn overlay_border_colors(
         } else {
             vis.border_colors = Some(colors);
         }
-    } else if !is_animation_overlay {
-        let default_border_w = if has_intrinsic_border { 1.0 } else { 0.0 };
-        if resolved.border_style != BorderStyle::None
-            && resolved
-                .border_widths
-                .iter()
-                .any(|w| w.unwrap_or(default_border_w) > 0.0)
-            && (any_author_border || color_applies)
-        {
-            resolved.border_color = Some(Color::Literal(p.border_color.top.0));
-        }
+    } else if !is_animation_overlay
+        && resolved.border_style != BorderStyle::None
+        && resolved
+            .border_widths
+            .iter()
+            .any(|w| w.unwrap_or(0.0) > 0.0)
+        && (any_author_border || color_applies)
+    {
+        resolved.border_color = Some(Color::Literal(p.border_color.top.0));
     }
 }
 

@@ -22,9 +22,9 @@ pub(crate) fn error_styles() -> &'static Sheet {
     crate::ui_recipe!("text-sm")
 }
 
-/// 输入控件：占满字段宽度，保留焦点环与禁用外观。
+/// 输入控件：占满字段宽度，保留边框、背景、焦点环与禁用外观。
 pub(crate) fn control_styles() -> &'static Sheet {
     crate::ui_recipe!(
-        "w-full px-3 py-2 rounded-sm text-sm focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50"
+        "w-full px-3 py-2 rounded-sm border bg-background text-sm focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50"
     )
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use zenui_presentation::NodeId;
 use zenui_style::Cursor;
-use zenui_style::cascade::{PointerEventsVal, UserSelectVal};
+use zenui_style::cascade::{ComputedStyle, PointerEventsVal, UserSelectVal};
 
 use crate::icon::IconElement;
 use crate::image::ImageElement;
@@ -76,6 +76,7 @@ pub struct SceneElement {
     /// 未平移的内容坐标边框盒；绘制记录与行带几何使用。
     pub(super) content_rect: Rect,
     pub(super) visual: Visual,
+    pub(super) computed: Arc<ComputedStyle>,
     pub(super) resolved: ResolvedStyle,
     pub(super) layer: SceneLayer,
     pub(super) disabled: bool,
@@ -259,6 +260,11 @@ impl SceneElement {
     /// 后端应绘制的内建视觉。
     pub const fn visual(&self) -> Visual {
         self.visual
+    }
+
+    /// 级联引擎产出的实时 [`ComputedStyle`]（含动效采样与自定义属性）。
+    pub fn computed_style(&self) -> &ComputedStyle {
+        &self.computed
     }
 
     /// class 声明解析后的绘制值。

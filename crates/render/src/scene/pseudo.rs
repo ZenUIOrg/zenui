@@ -92,6 +92,7 @@ pub struct PseudoSceneElement {
     clip: Rect,
     content_rect: Rect,
     paint_bounds: Rect,
+    computed: Arc<ComputedStyle>,
     resolved: ResolvedStyle,
     layer: SceneLayer,
     text: Vec<TextRun>,
@@ -127,6 +128,11 @@ impl PseudoSceneElement {
     /// 变换、阴影与外轮廓扩展后的保守绘制边界（场景坐标）。
     pub const fn paint_bounds(&self) -> Rect {
         self.paint_bounds
+    }
+
+    /// 伪元素实时级联计算样式（含动效采样）。
+    pub fn computed_style(&self) -> &ComputedStyle {
+        &self.computed
     }
 
     /// 伪元素解析后的绘制样式。
@@ -540,7 +546,6 @@ fn resolve_generated_box(
     let (cascade_transform, paint_visuals, order) = overlay_computed_style(
         &out,
         ctx.primary_computed.props.direction,
-        false,
         None,
         calcs,
         &mut style,
@@ -788,6 +793,7 @@ pub(super) fn create_pseudo_taffy_node(
             resolved: Some(spec.resolved),
             cascade_transform: spec.cascade_transform.clone(),
             paint_visuals: spec.paint_visuals.clone(),
+            computed: Some(Arc::clone(&spec.computed)),
             target_computed: Some(spec.computed),
             target_style: Some(spec.style),
             pre_gutter_box: spec.pre_gutter_box,
@@ -1056,6 +1062,7 @@ impl RetainedLayout {
                     m.resolved = Some(spec.resolved);
                     m.cascade_transform = spec.cascade_transform.clone();
                     m.paint_visuals = spec.paint_visuals.clone();
+                    m.computed = Some(Arc::clone(&spec.computed));
                     m.target_computed = Some(spec.computed);
                     m.target_style = Some(spec.style);
                     m.pre_gutter_box = spec.pre_gutter_box;
@@ -1160,6 +1167,11 @@ pub(super) fn emit_pseudo_node(
     let resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
         message: String::from("a laid-out pseudo-element has no resolved style"),
     })?;
+    let computed = meta
+        .computed
+        .clone()
+        .or_else(|| meta.target_computed.clone())
+        .unwrap_or_else(|| Arc::new(ComputedStyle::default()));
     let target_resolved = meta.target_resolved.unwrap_or(resolved);
     let cascade_transform = meta.cascade_transform.clone();
     let target_cascade_transform = meta.target_cascade_transform.clone();
@@ -1389,6 +1401,7 @@ pub(super) fn emit_pseudo_node(
         clip,
         content_rect,
         paint_bounds: paint_bounds_world,
+        computed,
         resolved,
         layer,
         text: scene_runs,
@@ -1430,6 +1443,7 @@ pub(super) fn emit_pseudo_node(
             image: None,
             foreground_hit_rects: Vec::new(),
             window_frame_overlay: false,
+            checkbox_native_indicator: false,
         })
     });
     let has_filter_op = paint_element.as_deref().is_some_and(element_has_filter_op);

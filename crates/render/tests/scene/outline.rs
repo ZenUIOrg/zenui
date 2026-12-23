@@ -217,7 +217,7 @@ fn a_focus_visible_ring_appears_only_under_keyboard_modality() {
 #[test]
 fn a_focus_ring_does_not_change_layout_hit_testing_or_uia_bounds() {
     let snapshot = focused_button_snapshot(
-        "focus-visible:outline-1 focus-visible:outline-ring focus-visible:outline-offset-2",
+        "w-24 h-8 focus-visible:outline-1 focus-visible:outline-ring focus-visible:outline-offset-2",
     );
     let button = scene_button(&snapshot);
     let without = build(&snapshot, &SceneEnv::default());

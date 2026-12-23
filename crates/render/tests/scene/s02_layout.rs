@@ -216,16 +216,16 @@ fn s02_intrinsic_components_defaults_are_overridable_and_revertable() {
     #[component]
     fn OverrideProbe() -> MountResult<MountPlan> {
         css! {
-            button.custom { padding: 2px 6px; border-width: 0; min-height: 10px; }
+            button.custom { padding: 8px 16px; border: 1px solid currentColor; }
             button.reverted { padding: revert-layer; }
         }
         view! {
             <view>
                 <button aria:label="DefaultBtn">"A"</button>
                 <button aria:label="CustomBtn" class="custom">"A"</button>
-                <button aria:label="UtilityBtn" class="p-0 border-none" style="min-height: 10px">"A"</button>
-                <button aria:label="RevertBtn" class="reverted">"A"</button>
-                <button aria:label="RevertInlineBtn" style="padding: revert-layer">"A"</button>
+                <button aria:label="UtilityBtn" class="custom p-0 border-none">"A"</button>
+                <button aria:label="RevertBtn" class="custom reverted">"A"</button>
+                <button aria:label="RevertInlineBtn" class="custom" style="padding: 20px; padding: revert-layer">"A"</button>
             </view>
         }
     }
@@ -251,22 +251,29 @@ fn s02_intrinsic_components_defaults_are_overridable_and_revertable() {
         .node(snap.find_label("RevertInlineBtn").unwrap().id())
         .unwrap();
 
-    assert!(
-        def_btn.rect().height > custom_btn.rect().height,
-        "author css! overrides Origin::Components button padding/border"
+    // ADR-0075：裸 `<button>` 无默认内边距与边框，也不注入固定最小高度。
+    assert_eq!(
+        def_btn.computed_style().layout.padding.top,
+        zenui_style::cascade::LengthPercentage::Px(zenui_style::cascade::FixedPx::ZERO)
     );
+    assert_eq!(def_btn.resolved_style().border_width(), Some(0.0));
     assert!(
-        custom_btn.rect().height > util_btn.rect().height,
-        "utility p-0 border-none shrinks further"
+        custom_btn.rect().height > def_btn.rect().height,
+        "author css! adds padding/border above unstyled button"
+    );
+    assert_eq!(
+        util_btn.rect().height,
+        def_btn.rect().height,
+        "utility p-0 border-none restores unstyled button box height"
     );
     assert_eq!(util_btn.resolved_style().border_style(), BorderStyle::None);
     assert!(
-        rev_btn.rect().height < def_btn.rect().height,
+        rev_btn.rect().height < custom_btn.rect().height,
         "revert-layer in Components falls back to Base (padding: 0)"
     );
     assert_eq!(
         rev_inline.rect().height,
-        def_btn.rect().height,
+        custom_btn.rect().height,
         "revert-layer in Inline falls back to Origin::Components padding"
     );
 }
@@ -788,7 +795,7 @@ fn s02_font_family_validates_against_text_assets_and_color_scheme_flips_light_da
 }
 
 #[test]
-fn s02_intrinsic_defaults_override_revert_layer_and_preserve_checkbox_border() {
+fn s02_intrinsic_defaults_override_revert_layer_and_container_checkbox() {
     #[component]
     fn DefaultsProbe() -> MountResult<MountPlan> {
         css! {
@@ -798,7 +805,10 @@ fn s02_intrinsic_defaults_override_revert_layer_and_preserve_checkbox_border() {
         }
         view! {
             <view>
-                <checkbox aria:label="CascadeCheckbox" />
+                <checkbox aria:label="CascadeCheckbox" checked={true} class="border border-primary bg-primary text-primary-foreground">
+                    <icon aria:label="CheckIcon" name="check" class="size-3" />
+                </checkbox>
+                <checkbox aria:label="BareCheckbox" />
                 <button aria:label="OverriddenBtn">"A"</button>
                 <button aria:label="RevertedBtn" style="padding: 0; padding: revert-layer">"B"</button>
             </view>
@@ -810,15 +820,36 @@ fn s02_intrinsic_defaults_override_revert_layer_and_preserve_checkbox_border() {
     let snap = rt.presentation().expect("snap");
     let scene = Scene::build(&snap, vp(400.0, 200.0)).expect("scene");
 
-    // Checkbox on a cascade-active page keeps its 1px intrinsic border (not wiped by `* { border-width: 0 }`).
-    let cb = scene
+    // ADR-0075：裸 `<checkbox>` 为 16x16 无边框 flex 容器，支持挂载自定义指示器子节点（如 `<icon>`）。
+    let bare_cb = scene
+        .node(snap.find_label("BareCheckbox").unwrap().id())
+        .unwrap();
+    assert_eq!(bare_cb.rect().width, 16.0);
+    assert_eq!(bare_cb.rect().height, 16.0);
+    assert_eq!(bare_cb.resolved_style().border_width(), Some(0.0));
+    assert_eq!(
+        bare_cb.computed_style().layout.border_width.top.to_f32_px(),
+        0.0
+    );
+
+    let styled_cb = scene
         .node(snap.find_label("CascadeCheckbox").unwrap().id())
         .unwrap();
-    assert_eq!(cb.rect().width, 16.0);
-    assert_eq!(cb.rect().height, 16.0);
-    assert_eq!(cb.resolved_style().border_width(), Some(1.0));
+    let check_icon = scene
+        .node(snap.find_label("CheckIcon").unwrap().id())
+        .unwrap();
+    assert_eq!(styled_cb.resolved_style().border_width(), Some(1.0));
+    assert_eq!(check_icon.rect().width, 12.0);
+    assert_eq!(check_icon.rect().height, 12.0);
+    assert!(
+        check_icon.rect().x >= styled_cb.rect().x
+            && check_icon.rect().right() <= styled_cb.rect().right(),
+        "child icon centers inside the container checkbox: icon={:?} cb={:?}",
+        check_icon.rect(),
+        styled_cb.rect()
+    );
 
-    // Author `css!` (`Origin::Components`, sheet_idx > 0) beats built-in intrinsic defaults (`padding: 4px 12px`),
+    // Author `css!` (`Origin::Components`, sheet_idx > 0) overrides unstyled button defaults,
     // and inline `revert-layer` rolls back to `Origin::Components` (`padding: 10px 20px`).
     let overridden = scene
         .node(snap.find_label("OverriddenBtn").unwrap().id())
@@ -833,7 +864,7 @@ fn s02_intrinsic_defaults_override_revert_layer_and_preserve_checkbox_border() {
     );
     assert!(
         overridden.rect().height >= 40.0,
-        "author button padding (10px*2 + 24px line + 2px border) must override built-in 4px*2: {:?}",
+        "author button padding (10px*2 + 24px line) must apply cleanly: {:?}",
         overridden.rect()
     );
 }

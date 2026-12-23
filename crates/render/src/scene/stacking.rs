@@ -29,7 +29,7 @@ use super::interaction::SceneEnv;
 use super::overlay::OverlaySpec;
 use super::paint_record::{
     DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PaintChunk,
-    PaintElement, Visual,
+    PaintElement,
 };
 use super::property_tree::{ClipId, EffectId, PropertyTrees, TransformId, union_non_empty};
 use super::pseudo::PaintKey;
@@ -731,7 +731,7 @@ pub(super) fn element_has_filter_op(el: &PaintElement) -> bool {
 }
 
 fn has_foreground_content(el: &PaintElement) -> bool {
-    matches!(el.visual, Visual::Checkbox { checked: true })
+    el.checkbox_native_indicator
         || el.icon.is_some()
         || el.image.is_some()
         || !el.text.is_empty()

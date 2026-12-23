@@ -231,12 +231,7 @@ fn intrinsic_content_matches_the_scene_leaf_set() {
         .collect::<Vec<_>>();
     assert_eq!(
         leaves,
-        [
-            Intrinsic::Checkbox,
-            Intrinsic::TextInput,
-            Intrinsic::Icon,
-            Intrinsic::Image
-        ]
+        [Intrinsic::TextInput, Intrinsic::Icon, Intrinsic::Image]
     );
     for entry in INTRINSICS {
         let intrinsic = entry.intrinsic();
