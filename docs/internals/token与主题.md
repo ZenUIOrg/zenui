@@ -1,6 +1,6 @@
 # 设计 token 与主题
 
-`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、字距、边框宽度、滚动条宽度、不透明度、绘制变换与颜色声明发射为 token 引用，尺寸条件把断点档位发射为断点 token；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。决策见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)、[ADR-0067](../adr/0067-bounded-relation-conditions-and-skin-as-data.md) 与 [ADR-0070](../adr/0070-shadcn-theme-roles-and-oklch.md)。
+`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。Tailwind 4.3.5 工具类与 `css!` / `recipe!` 样式表通过 `var(--*)` 引用主题变量，尺寸条件在下沉期直接展开为字面 `@media` / `@container` 规则；场景构建时通过 `Theme::to_cascade_theme_vars` 把 `SceneEnv` 携带的 `Theme` 注入唯一 CSS 级联引擎，同时由 `RenderPalette::from_theme` 派生 intrinsic 视觉与宿主焦点环/选区使用的绘制调色板。决策见 [ADR-0073](../adr/0073-style-engine-is-a-css-cascade.md)（取代 [ADR-0045](../adr/0045-design-tokens-and-theming.md)、[ADR-0067](../adr/0067-bounded-relation-conditions-and-skin-as-data.md) 与 [ADR-0070](../adr/0070-shadcn-theme-roles-and-oklch.md)）。
 
 ## Token 登记
 
