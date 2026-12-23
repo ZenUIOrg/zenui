@@ -197,9 +197,9 @@ let accent = theme.color(ColorToken::Primary)?;
 
 调色板在场景构建时从 `SceneEnv` 的主题派生一次，存入 `Scene`：`Scene::palette()` 是绘制记录缓存、GPU 编码与清屏色共用的唯一来源。`PaintCache::prepare` 与 `GpuRenderer` 不再接受独立调色板参数；主题变化经场景进入绘制，调色板变化仍会触发整客户区回退。`RenderPalette` 没有内建构造器或 `Default`：`from_theme` 是唯一入口，调色板始终从主题派生，不落回内建调色板。
 
-## class 词表到 token
+## class 工具到主题变量
 
-class 词表是封闭的 token 名表，不是数值表：每条声明携带 `StyleValue::Token(TokenId)`，由场景按属性类别解析。
+全部 `class`、`recipe!`、`css!` 与 `style` 声明统一经 Tailwind 4.3.5 + CSS 级联引擎下沉；主题通过 `Theme::to_cascade_theme_vars` 注入 `--color-*`、圆角、字号、字重、行高、字距、间距、阴影与动效 CSS 变量，由场景按 `SceneEnv` 的主题求值。
 
 | class 族 | token | 解析结果 |
 | --- | --- | --- |
@@ -213,7 +213,6 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `outline`、`outline-0`、`outline-2`、`ring`、`ring-0`、`ring-2` | `border-width.*` | 外轮廓/焦点环宽度；`ring` 同时设置环色 |
 | `outline-default`、`outline-accent`、`outline-ring`、`outline-ring-border`、`ring-border` | `color.border`、`color.primary`、`color.ring`、`color.ring-border` | 外轮廓颜色；未声明时绘制回落到调色板 `ring` |
 | `outline-offset-*`、`ring-offset-*` | `space.*` | 外轮廓与边框盒之间的间隙 |
-| `outline-radius-none/sm/md/lg/xl/2xl/3xl/4xl/full` | `radius.*` | 外轮廓圆角；未声明时跟随元素圆角外扩 |
 | `rounded-none/sm/md/lg/xl/2xl/3xl/4xl/full` | `radius.*` | 圆角；`full` 取较短边的一半 |
 | `text-xs/sm/base/lg/xl/2xl` | `font.size.*` | 字号 |
 | `font-normal/medium/semibold/bold` | `font.weight.*` | 字重 |
@@ -231,7 +230,7 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 
 `static`、`relative`、`absolute`、`flex-*`、`shrink-0`、`grid`、`grid-cols-*`、`grid-rows-*`、`col-span-*`、`row-span-*`、`grid-flow-*`、`items-center`、`justify-between`、`justify-center`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-start/center/end/left/right`、`rtl:-scale-x-100`、`border-solid`、`border-none` 与 `animate-none`/`animate-spin`/`animate-ping`/`animate-pulse`/`animate-bounce`、`truncate`、`line-clamp-*`、`text-ellipsis`、`text-clip`、`underline`、`line-through`、`no-underline`、`whitespace-*`、`break-*` 均由 Tailwind 4.3.5 与 CSS 级联引擎直接解析；排版整形与几何规则见[文本排版参考](../reference/文本排版参考.md)。
 
-外轮廓绘制在边框盒之外：环带内沿距边框盒 `outline-offset`，带宽 `outline-width`，圆角默认取元素圆角加间隙与半个带宽，也可由 `outline-radius-*` 覆盖。它不参与布局、命中测试或辅助功能边界，只受目标表面边界裁剪；`outline`/`ring` 系列可以出现在 `focus-visible:` 等状态变体里。`ring`、`ring-2` 一次给出宽度与 `color.ring`，是 `focus-visible:ring` 的焦点环写法；`ring-0` 只清宽度。高对比度下 `color.ring` 与 `color.ring-border` 都映射到宿主高亮色，`dark` 主题使用深色取值。边框宽度、样式与颜色均可逐边声明。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。`text-start`/`text-end`、`rtl:-scale-x-100` 的环境方向规则见[方向与 RTL](../reference/方向与RTL.md)。
+外轮廓绘制在边框盒之外：环带内沿距边框盒 `outline-offset`，带宽 `outline-width`，圆角跟随元素圆角加间隙与半个带宽外扩。它不参与布局、命中测试或辅助功能边界，只受目标表面边界裁剪；`outline`/`ring` 系列可以出现在 `focus-visible:` 等状态变体里。`ring`、`ring-2` 一次给出宽度与 `color.ring`，是 `focus-visible:ring` 的焦点环写法；`ring-0` 只清宽度。高对比度下 `color.ring` 与 `color.ring-border` 都映射到宿主高亮色，`dark` 主题使用深色取值。边框宽度、样式与颜色均可逐边声明。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。`text-start`/`text-end`、`rtl:-scale-x-100` 的环境方向规则见[方向与 RTL](../reference/方向与RTL.md)。
 
 解析规则：
 

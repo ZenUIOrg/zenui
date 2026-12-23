@@ -72,7 +72,7 @@ pub const TEST_LAYERS: &[TestLayer] = &[
     TestLayer {
         name: "property",
         limit: 1,
-        rationale: "确定性 fuzz/property harness 用固定种子与语料覆盖 class 词表、语义词汇、overlay 放置、滚动几何与命中路径；CPU-only，失败可最小化复现。",
+        rationale: "确定性 fuzz/property harness 用固定种子与语料覆盖语义词汇、overlay 放置、滚动几何与命中路径；CPU-only，失败可最小化复现。",
     },
     TestLayer {
         name: "ui",

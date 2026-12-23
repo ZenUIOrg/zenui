@@ -1,12 +1,11 @@
 //! 原始 `style="..."`、开放 `data:*` 属性与 Tailwind 4.3.5 静态 `class="..."` 的编译期降级。
 //!
 //! - `style="..."` 在宏展开期经 [`InlineDecl::parse_css`]（[`CapabilityMatrix::CURRENT`]）校验，
-//!   与同元素上的类型化 `style:*` 编译期互斥；
+//!   与同元素上的 `style:*` 属性共存于 `inline` 原点（`style:*` 按声明顺序追加在后）；
 //! - `data:*` 接受任意合法小写连字符/下划线后缀（如 `data:state="open"`、`data:row-id={sig}`），
 //!   展开为 `attr("data-<suffix>", ...)`；
-//! - 静态 `class="..."` 触及 `css!` 作用域、`style="..."`、内置标记或新 Tailwind 4.3.5 语法时，
-//!   整条 `class` 经 [`DesignSystem::zenui`] 统一校验并生成 [`Sheet::interned_lowered_class`]
-//!   调用（单元素单引擎，绝不半旧半新分裂）。
+//! - 静态 `class="..."` 统一经 [`DesignSystem::zenui`] 校验并生成
+//!   [`Sheet::interned_lowered_class`] 调用，全部进入唯一 CSS 级联引擎。
 
 use std::cell::RefCell;
 
