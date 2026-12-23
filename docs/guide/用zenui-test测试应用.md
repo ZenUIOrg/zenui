@@ -113,7 +113,7 @@ headless 根树与窗口不能同时挂载；这是 runtime 的既有约束，�
 #[component]
 fn NamelessCheckbox(render: PartRenderer) -> MountResult<MountPlan> {
     let part = PartContext::new()
-        .attr(data_attr("slot", "nameless-checkbox"))
+        .attr(attr("data-slot", "nameless-checkbox"))
         .attr(semantic_role(Role::Checkbox));
     render.render(part)
 }

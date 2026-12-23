@@ -515,7 +515,7 @@ impl Scene {
     /// 是否存在需要后续帧的动画。
     ///
     /// 为真时宿主应推进 [`SceneCache::advance`] 并按 [`Scene::frame_delay`]
-    /// 安排下一帧；动画完成、减少动态或高对比度下为假，宿主可以停止调度。
+    /// 安排下一帧；动画完成或系统减少动态（`reduced_motion`）下为假，宿主可以停止调度（与高对比度正交）。
     pub const fn is_animating(&self) -> bool {
         self.animating
     }

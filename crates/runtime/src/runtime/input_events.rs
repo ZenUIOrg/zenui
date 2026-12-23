@@ -562,7 +562,8 @@ impl Runtime {
                         .unwrap_or(false);
                     let editable = state
                         .require_editable_text_input(node, element, NodeOperation::Backspace)
-                        .is_ok();
+                        .is_ok()
+                        && state.has_event(element, EventKind::Input);
                     if is_password || !editable {
                         return None;
                     }
@@ -636,7 +637,8 @@ impl Runtime {
                                     element,
                                     NodeOperation::Backspace,
                                 )
-                                .is_ok();
+                                .is_ok()
+                                && state.has_event(element, EventKind::Input);
                             let is_password = state
                                 .element_attr_bool(element, "password")
                                 .unwrap_or(false);

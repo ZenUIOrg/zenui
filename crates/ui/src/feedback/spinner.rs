@@ -81,7 +81,7 @@ impl SpinnerOptions {
 /// 进行中的旋转指示器。
 ///
 /// 视觉是内建 `loader` 图标加 `animate-spin`：旋转由 renderer 的注入时钟
-/// 采样，组件不启动计时器；系统减少动态或高对比度下场景直接呈现静止图标。
+/// 采样，组件不启动计时器；系统减少动态（`reduced_motion`）下场景直接呈现静止图标（与高对比度正交）。
 /// 非装饰模式要求非空 `label`，并用 `progressbar` 角色发布名称；装饰模式
 /// 不建立可访问节点。
 #[component(root = ::zenui_runtime)]

@@ -364,7 +364,7 @@ fn icon_node(name: &'static str) -> PlanNode {
 }
 
 // 菜单根与子菜单共用的 overlay 根过渡：进入/退出沿用 `motion.duration.fast`
-// 与标准曲线；场景在 reduced motion 或高对比度下直接使用最终值。
+// 与标准曲线；场景在 `reduced_motion` 下直接使用最终值（与高对比度正交）。
 static OVERLAY_STYLES: ::std::sync::LazyLock<&'static Sheet> =
     ::std::sync::LazyLock::new(|| crate::ui_recipe!("transition duration-150"));
 static PANEL_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {

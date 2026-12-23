@@ -85,7 +85,7 @@ impl SkeletonOptions {
 /// 用类型化长度覆盖默认尺寸，百分比相对包含块解析。
 ///
 /// 动画是 `animate-pulse`：不透明度由 renderer 的注入时钟采样，组件不写
-/// Signal；系统减少动态或高对比度下场景直接呈现静止块。没有内容真正加载
+/// Signal；系统减少动态（`reduced_motion`）下场景直接呈现静止块（与高对比度正交）。没有内容真正加载
 /// 完成时，由应用用真实内容替换占位块。
 #[component(root = ::zenui_runtime)]
 pub fn Skeleton(options: SkeletonOptions) -> MountResult<MountPlan> {
