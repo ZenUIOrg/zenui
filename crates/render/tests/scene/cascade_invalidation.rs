@@ -2115,3 +2115,154 @@ fn container_fixed_point_verification_commits_settled_match_deps() {
         "settled-deps-reset",
     );
 }
+
+#[test]
+fn topology_delta_slot_reuse_preserves_reverse_deps_and_relation_rebuild_on_new_axis() {
+    use zenui::prelude::*;
+
+    #[component]
+    fn AbaAndNewRelAxisView() -> MountResult<MountPlan> {
+        css! {
+            .a:hover + .b { background-color: #cc2222; }
+            .b { background-color: #222222; }
+            .group[data-open="true"] .label { color: #00aa44; }
+            .label { color: #111111; }
+            .pop > .arrow { background-color: #445566; }
+        }
+        let swap = signal(false);
+        let open = signal(false);
+        let show_pop = signal(false);
+        view! {
+            <view>
+                <button aria:label="swap_a" on:click={move || swap.set(true)}>"Swap"</button>
+                <button aria:label="open_and_pop" on:click={move || {
+                    open.set(true);
+                    show_pop.set(true);
+                }}>"OpenPop"</button>
+                <view>
+                    <Show when={move || !swap.get()}>
+                        <view aria:label="a1" class="a" />
+                    </Show>
+                    <Show when={move || swap.get()}>
+                        <view aria:label="a2" class="a" />
+                    </Show>
+                    <view aria:label="b" class="b" />
+                </view>
+                <view
+                    aria:label="grp"
+                    class="group"
+                    data:open={move || if open.get() { "true".to_owned() } else { "false".to_owned() }}
+                >
+                    <text aria:label="lbl" class="label">"Hello"</text>
+                </view>
+                <Show when={move || show_pop.get()}>
+                    <view class="pop">
+                        <view class="arrow" />
+                    </view>
+                </Show>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <AbaAndNewRelAxisView /> })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+    let u1 = app.presentation_update().expect("u1");
+    let _s1 = Scene::build_cached(u1.snapshot(), vp(300.0, 200.0), &env, &idle, &mut cache)
+        .expect("s1");
+
+    // 同一 delta 内移除 a1 并插入 a2（触发 LIFO 槽位复用）：b 仍须保留对 a2 的 reverse_deps。
+    app.click_label("swap_a").expect("swap_a");
+    let u2 = app.presentation_update().expect("u2");
+    let a2_id = u2.snapshot().find_label("a2").expect("a2").id();
+    let b_id = u2.snapshot().find_label("b").expect("b").id();
+    let _s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s2");
+
+    let hover_a2 = InteractionPaths::new(vec![a2_id], vec![], vec![], 1);
+    let s3 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        None,
+        vp(300.0, 200.0),
+        &env,
+        &hover_a2,
+        &mut cache,
+    )
+    .expect("s3");
+    assert_eq!(
+        s3.node(b_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0xcc, 0x22, 0x22, 255])),
+        "surviving sibling must retain reverse_deps after ABA slot reuse"
+    );
+    assert_scene_matches_fresh(&s3, u2.snapshot(), vp(300.0, 200.0), &env, &hover_a2, "aba-hover");
+
+    // 同一 delta 内：幸存父元素改 `data-open="true"` 同时新挂载引入 `.pop > .arrow` 新关系轴。
+    app.click_label("open_and_pop").expect("open_and_pop");
+    let u4 = app.presentation_update().expect("u4");
+    let lbl_id = u4.snapshot().find_label("lbl").expect("lbl").id();
+    let s4 = Scene::build_cached_with_delta(
+        u4.snapshot(),
+        u4.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s4");
+    assert_eq!(
+        s4.node(lbl_id).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255])),
+        "introducing a new relation axis in the same delta must still invalidate surviving descendants"
+    );
+    assert_scene_matches_fresh(&s4, u4.snapshot(), vp(300.0, 200.0), &env, &idle, "new-rel-axis");
+}
+
+#[test]
+fn paint_cache_prepare_honors_set_caret_visible_before_commit() {
+    use zenui::prelude::*;
+    use zenui_render::PaintCache;
+
+    let mut app = Runtime::new();
+    app.mount(|| {
+        let val = signal(String::from("abc"));
+        view! {
+            <text-input aria:label="ed" value={val} on:input={move |e| val.set(e.value().to_owned())} />
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let ed = snap.find_label("ed").expect("ed").id();
+    app.focus_node(ed).expect("focus");
+    let snap = app.presentation().expect("snap2");
+    let mut scene = Scene::build(&snap, vp(200.0, 80.0)).expect("scene");
+    let mut paint = PaintCache::new();
+    let _ = paint.prepare(&scene);
+    paint.commit();
+
+    // 模拟呈现跳过（未调用 commit）：先设 caret=false 准备，再设 caret=true 准备，不得返回过期帧。
+    scene.set_caret_visible(false);
+    let _ = paint.prepare(&scene);
+    scene.set_caret_visible(true);
+    let stats = paint.prepare(&scene);
+    assert!(
+        stats.damage().is_empty(),
+        "reverting caret back to committed visible=true before commit must yield empty damage"
+    );
+    scene.set_caret_visible(false);
+    let stats2 = paint.prepare(&scene);
+    assert!(
+        !stats2.damage().is_empty(),
+        "flipping caret from committed visible=true to false without commit must produce caret damage"
+    );
+}

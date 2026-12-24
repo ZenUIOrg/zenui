@@ -30,6 +30,7 @@ impl RetainedCascadeTree {
     pub(in super::super) fn apply_topology_delta<'a>(
         &mut self,
         snapshot: &'a PresentationSnapshot,
+        had_row_bands: bool,
         removed_keys: &[PresentationKey],
         inserted_elements: &[(
             PresentationKey,
@@ -124,6 +125,7 @@ impl RetainedCascadeTree {
             || self.sibling_rel_count > 0
             || self.complex_has_count > 0
             || !self.budget_fallback_nodes.is_empty()
+            || had_row_bands
             || !snapshot.row_bands().is_empty();
         let mut surviving_before: Vec<SurvivingSnapshot> = Vec::new();
         if need_surviving_snapshot {
@@ -168,7 +170,14 @@ impl RetainedCascadeTree {
                 }
             }
             if let Some(dependents) = self.reverse_deps.remove(&nid) {
-                dirty.extend(dependents);
+                // 同步从幸存依赖方的 `node_consulted` 剔除已删槽位，防止同一 delta 内
+                // LIFO 复用该槽位时 `record_match_deps` 误判依赖未变而永久丢失 `reverse_deps`。
+                for dep in dependents {
+                    if let Some(consulted) = self.node_consulted.get_mut(dep.index()) {
+                        consulted.retain(|&d| d != nid);
+                    }
+                    dirty.insert(dep);
+                }
             }
             if self.node_has_container_queries[idx] {
                 self.container_query_count = self.container_query_count.saturating_sub(1);
@@ -338,7 +347,12 @@ impl RetainedCascadeTree {
                 cascade_env,
                 dirty,
             );
-        let mut need_relation_rebuild = !rel_ok;
+        // spacer 身份翻转或新引入未追踪关系位时，直接退回整树级联重建：
+        // 避免在 `relation_facts` 未扩容或已被置 `None` 的状态下进入第 10 步导致越界或漏标脏。
+        if !rel_ok {
+            return false;
+        }
+        let mut need_relation_rebuild = false;
 
         // 9. 标脏受影响父节点、带复杂 `:has()` 的祖先链与受影响幸存兄弟节点。
         for &(pnid, _) in &modified_parent_nids {
@@ -346,7 +360,7 @@ impl RetainedCascadeTree {
             self.push_complex_has_dependents(pnid, dirty);
             let mut ancestor = self.tree.parent(pnid);
             while let Some(a) = ancestor {
-                if !rel_ok || self.node_has_complex_has[a.index()] {
+                if self.node_has_complex_has[a.index()] {
                     dirty.insert(a);
                 }
                 self.push_complex_has_dependents(a, dirty);

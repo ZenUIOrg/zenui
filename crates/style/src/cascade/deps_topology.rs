@@ -327,6 +327,19 @@ impl TreeRelationFacts {
         if idx < self.descendant_counts.len() {
             self.descendant_counts[idx].clear();
         }
+        // 清理已卸载父节点对应的全部兄弟分段追踪桶，避免跨复用周期泄漏。
+        if let Some(old_segs) = self.parent_tracked_segments.remove(&id) {
+            for seg in old_segs {
+                if let Some(bits) = self.segment_tracked_bits.remove(&(Some(id), seg)) {
+                    for bit in bits.iter_ones() {
+                        let key = (Some(id), seg, bit);
+                        self.sibling_bit_indices.remove(&key);
+                        self.preceding_subscribers.remove(&key);
+                        self.following_subscribers.remove(&key);
+                    }
+                }
+            }
+        }
     }
 
     /// 尝试在 O(K * depth + sum deg(p)) 内增量同步拓扑变更；

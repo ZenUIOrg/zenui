@@ -4,8 +4,8 @@
 //! - 交互路径刷新（悬停/按下/焦点/拖放）：经 `NodeMeta.{logical_parent, child_index}` 与
 //!   [`SnapshotElement::child`] 在 O(depth) 内定位受影响元素，不构建 `SnapshotIndex`，
 //!   不遍历全树元素，不重建 `TreeIndex`；
-//! - 确定性单遍自顶向下工作集：使用 `BTreeSet<CascadeNodeId>` 按前序下标升序弹出，
-//!   保证父节点恒先于子节点求值；
+//! - 确定性单遍自顶向下工作集：使用 `BTreeSet<(u32, CascadeNodeId)>` 按 `(depth, CascadeNodeId)`
+//!   升序弹出，即使槽位回收破坏前序单调性也严格保证父节点恒先于子节点求值；
 //! - 精确继承边剪枝：仅当 `Inherited::from_parent(&old_desc) != Inherited::from_parent(&new_desc)`
 //!   或容器元数据变化时向全部直接子节点传播；当仅非继承属性变化时，只向显式读取过父级
 //!   非继承属性（`read_parent_non_inherited`）的直接子节点传播。

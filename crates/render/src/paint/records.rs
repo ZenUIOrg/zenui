@@ -129,7 +129,7 @@ pub struct PaintCache {
     applied: Option<Applied>,
     frame: Option<PaintFrame>,
     stats: PaintStats,
-    prepared: Option<(u64, RenderPalette)>,
+    prepared: Option<(u64, RenderPalette, bool)>,
 }
 
 impl PaintCache {
@@ -161,14 +161,16 @@ impl PaintCache {
     /// 客户区回退。
     pub fn prepare(&mut self, scene: &Scene) -> PaintStats {
         let palette = scene.palette();
-        if let Some((id, prepared_palette)) = self.prepared
+        let caret_visible = scene.caret_visible();
+        if let Some((id, prepared_palette, prepared_caret)) = self.prepared
             && id == scene.build_id()
             && prepared_palette == palette
+            && prepared_caret == caret_visible
         {
             return self.stats.clone();
         }
         let stats = self.prepare_inner(scene, palette);
-        self.prepared = Some((scene.build_id(), palette));
+        self.prepared = Some((scene.build_id(), palette, caret_visible));
         self.stats = stats.clone();
         stats
     }

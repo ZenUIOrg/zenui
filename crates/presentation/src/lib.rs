@@ -961,23 +961,6 @@ impl SnapshotElement {
         self.children.shares_with(&other.children)
     }
 
-    /// 比较两个快照元素除 `children` 以外的全部载荷字段是否完全相等（O(1) 级浅层比较，不递归子树）。
-    pub fn equal_excluding_children(&self, other: &Self) -> bool {
-        self.node == other.node
-            && self.runtime == other.runtime
-            && self.focusable == other.focusable
-            && self.actions == other.actions
-            && self.tag == other.tag
-            && self.style_set == other.style_set
-            && self.attrs == other.attrs
-            && self.extras == other.extras
-            && match (&self.semantics, &other.semantics) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-                _ => false,
-            }
-    }
-
     /// 等长子序列上的块级共享剪枝差分：以 `Arc::ptr_eq` 跳过未变化整块与未变化子节点句柄，
     /// 仅对句柄地址不同的配对调用 `f(child_index, old_child, new_child)`。
     pub fn diff_matching_children<'a, 'b>(

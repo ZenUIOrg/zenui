@@ -1310,3 +1310,17 @@ fn s08_clamp_shape_never_splits_1_to_n_transform_expansion() {
         "hidden 'ß' source range (4..5) must have empty selection geometry"
     );
 }
+
+#[test]
+fn two_level_cache_take_prunes_empty_outer_buckets() {
+    let mut cache: TwoLevelCache<u32, u32> = TwoLevelCache::new();
+    for key in 0..1000u32 {
+        cache.insert(key, "sample", key);
+        assert_eq!(cache.take(&key, "sample"), Some(key));
+    }
+    assert_eq!(cache.len(), 0);
+    assert!(
+        cache.buckets.is_empty(),
+        "TwoLevelCache::take must remove empty outer buckets to prevent unbounded leak"
+    );
+}

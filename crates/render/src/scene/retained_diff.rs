@@ -376,50 +376,7 @@ impl RetainedLayout {
             }
         }
 
-        // 2. 收集全部受影响的父容器（子序变更父容器 ∪ 行带变更涉及的幸存父容器）。
-        let mut modified_parents = diff.child_order_parents;
-        let mut seen_mod_parents: HashSet<PresentationKey> =
-            modified_parents.iter().map(|&(k, _)| k).collect();
-        let mut has_root_row_band = false;
-        if row_bands_changed {
-            let mut band_tops: Vec<PresentationKey> = Vec::new();
-            for band in self.snapshot.row_bands().iter().chain(snapshot.row_bands()) {
-                band_tops.push(band.top().presentation_key());
-            }
-            for top_key in band_tops {
-                let parent_key = if let Some(&tnode) = self.nodes.get(&top_key) {
-                    self.meta.get(&tnode).and_then(|m| m.logical_parent)
-                } else if let Some(&(pk, _)) = diff.visited.get(&top_key) {
-                    pk
-                } else {
-                    continue;
-                };
-                match parent_key {
-                    None => has_root_row_band = true,
-                    Some(pk) => {
-                        if diff.removed_set.contains(&pk)
-                            || inserted_keys.contains(&pk)
-                            || !seen_mod_parents.insert(pk)
-                        {
-                            continue;
-                        }
-                        let pel = diff
-                            .visited
-                            .get(&pk)
-                            .and_then(|(_, n)| match n {
-                                SnapshotNode::Element(el) => Some(el),
-                                SnapshotNode::Text(_) => None,
-                            })
-                            .or_else(|| self.lookup_snapshot_element(snapshot, pk));
-                        if let Some(el) = pel {
-                            modified_parents.push((pk, el));
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. 删除已移除的 Taffy 节点并记录幸存祖先失效集合。
+        // 2. 删除已移除的 Taffy 节点并记录幸存祖先失效集合。
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
         let mut removed_nodes: HashSet<TaffyNodeId> = HashSet::new();
         for key in delta.removed() {
@@ -443,9 +400,57 @@ impl RetainedLayout {
         self.overlays
             .retain(|overlay| self.nodes.contains_key(&overlay.key));
 
-        // 4. 更新变更父容器的 Taffy 子序列与新建骨架节点（新节点直接并入 `invalidated`，绝不重复计数）。
+        // 3. 更新变更父容器的 Taffy 子序列与新建骨架节点，确保所有平移后幸存子树的 `meta.child_index`
+        //    已刷新，再解析行带变更涉及的幸存父容器。
+        let mut modified_parents = diff.child_order_parents;
         for &(pkey, pel) in &modified_parents {
             self.sync_element_skeleton(viewport, pkey, pel, &mut invalidated)?;
+        }
+
+        // 4. 收集行带变更涉及的幸存父容器（此时 `meta.child_index` 已与新快照对齐）。
+        let mut seen_mod_parents: HashSet<PresentationKey> =
+            modified_parents.iter().map(|&(k, _)| k).collect();
+        let mut has_root_or_unresolved_row_band = false;
+        let had_row_bands = !self.snapshot.row_bands().is_empty();
+        if row_bands_changed {
+            let mut band_tops: Vec<PresentationKey> = Vec::new();
+            for band in self.snapshot.row_bands().iter().chain(snapshot.row_bands()) {
+                band_tops.push(band.top().presentation_key());
+            }
+            for top_key in band_tops {
+                let parent_key = if let Some(&tnode) = self.nodes.get(&top_key) {
+                    self.meta.get(&tnode).and_then(|m| m.logical_parent)
+                } else if let Some(&(pk, _)) = diff.visited.get(&top_key) {
+                    pk
+                } else {
+                    continue;
+                };
+                match parent_key {
+                    None => has_root_or_unresolved_row_band = true,
+                    Some(pk) => {
+                        if diff.removed_set.contains(&pk)
+                            || inserted_keys.contains(&pk)
+                            || seen_mod_parents.contains(&pk)
+                        {
+                            continue;
+                        }
+                        let pel = diff
+                            .visited
+                            .get(&pk)
+                            .and_then(|(_, n)| match n {
+                                SnapshotNode::Element(el) => Some(el),
+                                SnapshotNode::Text(_) => None,
+                            })
+                            .or_else(|| self.lookup_snapshot_element(snapshot, pk));
+                        if let Some(el) = pel {
+                            seen_mod_parents.insert(pk);
+                            modified_parents.push((pk, el));
+                        } else {
+                            has_root_or_unresolved_row_band = true;
+                        }
+                    }
+                }
+            }
         }
 
         // 5. 更新幸存文本节点内容，并将其父元素并入 `changed_elements` 以保持 `:empty` / `has_text_content` 同步。
@@ -500,9 +505,10 @@ impl RetainedLayout {
                 })
                 .collect();
         let mut dirty: BTreeSet<zenui_style::cascade::NodeId> = BTreeSet::new();
-        let incremental_ok = !has_root_row_band
+        let incremental_ok = !has_root_or_unresolved_row_band
             && self.cascade.apply_topology_delta(
                 snapshot,
+                had_row_bands,
                 delta.removed(),
                 &inserted_elements,
                 &changed_elements,

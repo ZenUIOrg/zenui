@@ -401,8 +401,14 @@ impl<K: Eq + Hash, V> TwoLevelCache<K, V> {
     }
 
     fn take(&mut self, key: &K, text: &str) -> Option<V> {
-        let inner = self.buckets.get_mut(key)?;
-        let value = inner.remove(text)?;
+        let (value, empty) = {
+            let inner = self.buckets.get_mut(key)?;
+            let value = inner.remove(text)?;
+            (value, inner.is_empty())
+        };
+        if empty {
+            self.buckets.remove(key);
+        }
         self.len -= 1;
         Some(value)
     }
