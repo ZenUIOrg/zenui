@@ -7,10 +7,11 @@
 //!   `p-4 flex` 命中同一 `&'static Sheet` 指针），同时保留 `tokens()` 与零锁 `compiled_ref()`；
 //! - `compiled_ref()` 在所有已编译变体上返回 `&'static CompiledSheet`，消除每节点 `Vec` 克隆与锁抖动。
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 
 use super::InlineDecl;
 use super::capability::CapabilityMatrix;
@@ -232,7 +233,7 @@ impl Sheet {
         tokens: &[&str],
         compile: impl FnOnce() -> Result<CompiledSheet, E>,
     ) -> Result<Result<&'static Sheet, SheetInternError>, E> {
-        Self::try_intern_class_in_pool(lowered_class_sheet_interner, tokens, compile)
+        Self::try_intern_class_in_pool(lowered_class_sheet_pool(), tokens, compile)
     }
 
     /// 按规范化（排序去重）token 集合查找或编译并驻留已编译 class 样式表。
@@ -252,21 +253,35 @@ impl Sheet {
         tokens: &[&str],
         compile: impl FnOnce() -> Result<CompiledSheet, E>,
     ) -> Result<Result<&'static Sheet, SheetInternError>, E> {
-        Self::try_intern_class_in_pool(compiled_class_sheet_interner, tokens, compile)
+        Self::try_intern_class_in_pool(compiled_class_sheet_pool(), tokens, compile)
     }
 
     fn try_intern_class_in_pool<E>(
-        lock_pool: fn() -> std::sync::MutexGuard<'static, HashMap<Vec<String>, &'static Sheet>>,
+        pool: &'static RwLock<HashMap<InternedTokens, &'static Sheet>>,
         tokens: &[&str],
         compile: impl FnOnce() -> Result<CompiledSheet, E>,
     ) -> Result<Result<&'static Sheet, SheetInternError>, E> {
-        let mut canonical: Vec<String> = tokens.iter().map(|s| (*s).to_owned()).collect();
-        canonical.sort_unstable();
-        canonical.dedup();
+        let mut stack_buf = [""; 32];
+        let mut heap_buf: Vec<&str> = Vec::new();
+        let canonical: &[&str] = if tokens.len() <= stack_buf.len() {
+            let n = tokens.len();
+            stack_buf[..n].copy_from_slice(tokens);
+            let slice = &mut stack_buf[..n];
+            slice.sort_unstable();
+            let dedup_len = dedup_sorted_str_slice(slice);
+            &stack_buf[..dedup_len]
+        } else {
+            heap_buf.extend_from_slice(tokens);
+            heap_buf.sort_unstable();
+            heap_buf.dedup();
+            heap_buf.as_slice()
+        };
+        let lookup_wrapped = BorrowedTokens(canonical);
+        let lookup_key: &dyn TokenSliceKey = &lookup_wrapped;
 
         {
-            let sheets = lock_pool();
-            if let Some(&sheet) = sheets.get(&canonical) {
+            let sheets = pool.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&sheet) = sheets.get(lookup_key) {
                 return Ok(Ok(sheet));
             }
             if sheets.len() >= MAX_INTERNED_CLASS_SHEETS {
@@ -278,8 +293,8 @@ impl Sheet {
 
         let compiled = compile()?;
 
-        let mut sheets = lock_pool();
-        if let Some(&existing) = sheets.get(&canonical) {
+        let mut sheets = pool.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&existing) = sheets.get(lookup_key) {
             return Ok(Ok(existing));
         }
         if sheets.len() >= MAX_INTERNED_CLASS_SHEETS {
@@ -289,7 +304,7 @@ impl Sheet {
         }
         let leaked_strs: Vec<&'static str> = canonical
             .iter()
-            .map(|s| Box::leak(s.clone().into_boxed_str()) as &'static str)
+            .map(|s| Box::leak((*s).to_owned().into_boxed_str()) as &'static str)
             .collect();
         let leaked_tokens: &'static [&'static str] = Box::leak(leaked_strs.into_boxed_slice());
         let leaked_compiled: &'static CompiledSheet = Box::leak(Box::new(compiled));
@@ -300,7 +315,7 @@ impl Sheet {
             },
             hooks: &[],
         }));
-        sheets.insert(canonical, static_sheet);
+        sheets.insert(InternedTokens(leaked_tokens), static_sheet);
         Ok(Ok(static_sheet))
     }
 
@@ -593,26 +608,94 @@ fn class_sheet_interner()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-static LOWERED_CLASS_SHEETS: OnceLock<Mutex<HashMap<Vec<String>, &'static Sheet>>> =
-    OnceLock::new();
-
-fn lowered_class_sheet_interner()
--> std::sync::MutexGuard<'static, HashMap<Vec<String>, &'static Sheet>> {
-    LOWERED_CLASS_SHEETS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+trait TokenSliceKey {
+    fn as_slice(&self) -> &[&str];
 }
 
-static COMPILED_CLASS_SHEETS: OnceLock<Mutex<HashMap<Vec<String>, &'static Sheet>>> =
+struct BorrowedTokens<'a>(&'a [&'a str]);
+
+impl TokenSliceKey for BorrowedTokens<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[&str] {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InternedTokens(&'static [&'static str]);
+
+impl TokenSliceKey for InternedTokens {
+    #[inline]
+    fn as_slice(&self) -> &[&str] {
+        self.0
+    }
+}
+
+impl<'a> Borrow<dyn TokenSliceKey + 'a> for InternedTokens {
+    #[inline]
+    fn borrow(&self) -> &(dyn TokenSliceKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn TokenSliceKey + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for dyn TokenSliceKey + '_ {}
+
+impl Hash for dyn TokenSliceKey + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl PartialEq for InternedTokens {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for InternedTokens {}
+
+impl Hash for InternedTokens {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+fn dedup_sorted_str_slice(slice: &mut [&str]) -> usize {
+    if slice.is_empty() {
+        return 0;
+    }
+    let mut write = 1;
+    for read in 1..slice.len() {
+        if slice[read] != slice[write - 1] {
+            slice[write] = slice[read];
+            write += 1;
+        }
+    }
+    write
+}
+
+static LOWERED_CLASS_SHEETS: OnceLock<RwLock<HashMap<InternedTokens, &'static Sheet>>> =
     OnceLock::new();
 
-fn compiled_class_sheet_interner()
--> std::sync::MutexGuard<'static, HashMap<Vec<String>, &'static Sheet>> {
-    COMPILED_CLASS_SHEETS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+fn lowered_class_sheet_pool() -> &'static RwLock<HashMap<InternedTokens, &'static Sheet>> {
+    LOWERED_CLASS_SHEETS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+static COMPILED_CLASS_SHEETS: OnceLock<RwLock<HashMap<InternedTokens, &'static Sheet>>> =
+    OnceLock::new();
+
+fn compiled_class_sheet_pool() -> &'static RwLock<HashMap<InternedTokens, &'static Sheet>> {
+    COMPILED_CLASS_SHEETS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 struct DirectCompiledClassPool {

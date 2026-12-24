@@ -289,8 +289,9 @@ fn roots_of_one_template_reference_the_same_scope_and_interned_token_sheets() {
     .expect("two roots expand");
     let tokens = expanded.to_string();
     assert!(
-        !tokens.contains("static __ZENUI"),
-        "节点块里不再声明 static：{tokens}"
+        tokens.matches("static __ZENUI_CLASS_SHEET").count() == 2
+            && tokens.matches("OnceLock :: new").count() == 2,
+        "静态 class 应在调用点以 OnceLock 缓存 &'static Sheet：{tokens}"
     );
     assert_eq!(tokens.matches("& SHEET").count(), 2, "{tokens}");
     assert_eq!(

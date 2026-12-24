@@ -572,7 +572,13 @@ fn scoped(
         quote! {
             #root::view::PlanNode::with_caller_sheet(
                 #node,
-                #sheet::interned_class_tokens(&[#(#tokens),*]),
+                {
+                    static __ZENUI_CLASS_TOKENS_SHEET: ::std::sync::OnceLock<&'static #sheet> =
+                        ::std::sync::OnceLock::new();
+                    *__ZENUI_CLASS_TOKENS_SHEET.get_or_init(|| {
+                        #sheet::interned_class_tokens(&[#(#tokens),*])
+                    })
+                },
             )
         }
     };
