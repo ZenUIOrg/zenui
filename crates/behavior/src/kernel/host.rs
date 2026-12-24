@@ -570,21 +570,20 @@ impl<C, Clk: Clock> BehaviorHost<C, Clk> {
             return Err(HostError::Stopped);
         }
         let now = self.clock.now();
-        let mut due: Vec<&TimerEntry> = self
-            .timers
-            .iter()
-            .filter(|entry| entry.deadline <= now)
-            .collect();
-        due.sort_by_key(|entry| (entry.deadline, entry.sequence));
-        Ok(due
-            .into_iter()
-            .map(|entry| TimerTicket {
+        // `self.timers` 始终按 `(deadline, sequence)` 升序维护，遇到首个未到期项即止。
+        let mut due = Vec::new();
+        for entry in &self.timers {
+            if entry.deadline > now {
+                break;
+            }
+            due.push(TimerTicket {
                 slot: entry.slot,
                 generation: entry.generation,
                 id: entry.id,
                 sequence: entry.sequence,
-            })
-            .collect())
+            });
+        }
+        Ok(due)
     }
 
     /// 按冻结身份重验并派发一个到期的计时器。
@@ -661,11 +660,8 @@ impl<C, Clk: Clock> BehaviorHost<C, Clk> {
         if self.is_stopped() {
             return None;
         }
-        let now = self.clock.now();
-        self.timers
-            .iter()
-            .map(|entry| entry.deadline.saturating_sub(now))
-            .min()
+        let earliest = self.timers.first()?;
+        Some(earliest.deadline.saturating_sub(self.clock.now()))
     }
 
     /// 停止全部实例并清空计时器；host 本身仍可继续启动新实例。
@@ -699,14 +695,21 @@ impl<C, Clk: Clock> BehaviorHost<C, Clk> {
                     !(entry.slot == slot && entry.generation == generation && entry.id == id)
                 });
                 self.sequence = self.sequence.wrapping_add(1);
-                self.timers.push(TimerEntry {
-                    slot,
-                    generation,
-                    id,
-                    deadline,
-                    sequence: self.sequence,
-                    event,
-                });
+                let key = (deadline, self.sequence);
+                let pos = self
+                    .timers
+                    .partition_point(|entry| (entry.deadline, entry.sequence) <= key);
+                self.timers.insert(
+                    pos,
+                    TimerEntry {
+                        slot,
+                        generation,
+                        id,
+                        deadline,
+                        sequence: self.sequence,
+                        event,
+                    },
+                );
                 true
             }
             ErasedTimerCommand::Cancel { id } => {

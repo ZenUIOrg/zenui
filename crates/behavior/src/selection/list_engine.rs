@@ -184,7 +184,10 @@ type BlockedPredicate<K> = Box<dyn Fn(&K) -> bool>;
 pub struct ListEngine<K> {
     config: ListEngineConfig,
     items: Vec<ListEngineItem<K>>,
+    /// 与 `items` 一一对应的预小写标签与关键词缓存，消除按键过滤时的逐项 `to_lowercase()` 分配。
+    lower_cache: Vec<(String, Vec<String>)>,
     visible_indices: Vec<usize>,
+    visible_by_key: HashMap<K, usize>,
     known_labels: HashMap<K, String>,
     query: String,
     /// 当前高亮/活动键，独立保存以支持 `skip_disabled(false)` 停留在禁用项上。
@@ -217,7 +220,9 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
             typeahead: Typeahead::new(config.typeahead_timeout),
             config,
             items: Vec::new(),
+            lower_cache: Vec::new(),
             visible_indices: Vec::new(),
+            visible_by_key: HashMap::new(),
             known_labels: HashMap::new(),
             query: String::new(),
             active: None,
@@ -246,14 +251,19 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
     pub fn set_items(&mut self, items: impl IntoIterator<Item = ListEngineItem<K>>) {
         let mut seen = HashSet::new();
         let mut deduped = Vec::new();
+        let mut lower_cache = Vec::new();
         for item in items {
             if seen.insert(item.key.clone()) {
                 self.known_labels
                     .insert(item.key.clone(), item.label.clone());
+                let lower_label = item.label.to_lowercase();
+                let lower_keywords = item.keywords.iter().map(|kw| kw.to_lowercase()).collect();
+                lower_cache.push((lower_label, lower_keywords));
                 deduped.push(item);
             }
         }
         self.items = deduped;
+        self.lower_cache = lower_cache;
         self.recompute_visible();
     }
 
@@ -789,10 +799,7 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
     }
 
     fn find_visible(&self, key: &K) -> Option<&ListEngineItem<K>> {
-        self.visible_indices
-            .iter()
-            .map(|&idx| &self.items[idx])
-            .find(|item| &item.key == key)
+        self.visible_by_key.get(key).map(|&idx| &self.items[idx])
     }
 
     fn is_blocked_key(&self, key: &K) -> bool {
@@ -813,7 +820,10 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
                 matched.push((0, idx));
                 continue;
             }
-            if let Some(score) = match_score(item, &query, self.config.filter) {
+            let (lower_label, lower_keywords) = &self.lower_cache[idx];
+            if let Some(score) =
+                match_score_cached(lower_label, lower_keywords, &query, self.config.filter)
+            {
                 matched.push((score, idx));
             }
         }
@@ -831,7 +841,14 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
                     .then_with(|| idx_a.cmp(idx_b))
             });
         }
-        self.visible_indices = matched.into_iter().map(|(_, idx)| idx).collect();
+        self.visible_indices.clear();
+        self.visible_indices.reserve(matched.len());
+        self.visible_by_key.clear();
+        self.visible_by_key.reserve(matched.len());
+        for (_, idx) in matched {
+            self.visible_indices.push(idx);
+            self.visible_by_key.insert(self.items[idx].key.clone(), idx);
+        }
         self.sync_selection_items();
         let active_still_valid = self.active.as_ref().is_some_and(|key| {
             self.find_visible(key)
@@ -843,40 +860,36 @@ impl<K: Clone + Eq + Hash> ListEngine<K> {
     }
 }
 
-/// 计算单条项对小写查询的匹配分值；不匹配返回 `None`。
+/// 计算单条项对小写查询的匹配分值；直接消费预小写缓存，零临时字符串分配。
 ///
 /// 分值越大越靠前：标签完全匹配（4）> 标签前缀匹配（3）> 标签子串匹配（2）> 关键词匹配（1）。
-fn match_score<K>(item: &ListEngineItem<K>, query_lower: &str, mode: ListFilterMode) -> Option<u8> {
-    let label = item.label.to_lowercase();
+fn match_score_cached(
+    label_lower: &str,
+    keywords_lower: &[String],
+    query_lower: &str,
+    mode: ListFilterMode,
+) -> Option<u8> {
     match mode {
         ListFilterMode::None => Some(1),
         ListFilterMode::StartsWith => {
-            if label == query_lower {
+            if label_lower == query_lower {
                 Some(4)
-            } else if label.starts_with(query_lower) {
+            } else if label_lower.starts_with(query_lower) {
                 Some(3)
-            } else if item
-                .keywords
-                .iter()
-                .any(|kw| kw.to_lowercase().starts_with(query_lower))
-            {
+            } else if keywords_lower.iter().any(|kw| kw.starts_with(query_lower)) {
                 Some(1)
             } else {
                 None
             }
         }
         ListFilterMode::Contains => {
-            if label == query_lower {
+            if label_lower == query_lower {
                 Some(4)
-            } else if label.starts_with(query_lower) {
+            } else if label_lower.starts_with(query_lower) {
                 Some(3)
-            } else if label.contains(query_lower) {
+            } else if label_lower.contains(query_lower) {
                 Some(2)
-            } else if item
-                .keywords
-                .iter()
-                .any(|kw| kw.to_lowercase().contains(query_lower))
-            {
+            } else if keywords_lower.iter().any(|kw| kw.contains(query_lower)) {
                 Some(1)
             } else {
                 None

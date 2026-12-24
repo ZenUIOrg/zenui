@@ -1046,7 +1046,11 @@ impl<R: Row> Tx<'_, R> {
                 .copied()
                 .filter(|id| !inserted_ids.contains(id));
             let order_changed = !surviving_before.eq(surviving_after);
-            (order_moved, order_changed, order_moved.then_some(final_order))
+            (
+                order_moved,
+                order_changed,
+                order_moved.then_some(final_order),
+            )
         };
 
         let mut fields = BTreeSet::new();

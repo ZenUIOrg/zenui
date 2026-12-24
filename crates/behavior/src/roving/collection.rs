@@ -132,6 +132,14 @@ impl RovingCandidate {
 /// 解析组内唯一 tab stop：优先可聚焦的 `remembered`，其次首个启用的 `preferred`，
 /// 再其次首个启用项，最后回退到首个可聚焦项。
 pub fn roving_stop<'a>(items: &'a [RovingCandidate], remembered: Option<&str>) -> Option<&'a str> {
+    roving_stop_iter(items.iter(), remembered)
+}
+
+/// 按引用迭代器解析组内唯一 tab stop，避免调用方为匹配切片签名而克隆候选列表。
+pub(crate) fn roving_stop_iter<'a>(
+    items: impl IntoIterator<Item = &'a RovingCandidate>,
+    remembered: Option<&str>,
+) -> Option<&'a str> {
     let mut first_focusable: Option<&'a str> = None;
     let mut first_enabled: Option<&'a str> = None;
     let mut first_preferred: Option<&'a str> = None;
