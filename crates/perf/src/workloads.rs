@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use zenui_macro::{component, view};
-use zenui_render::ScrollOffset;
+use zenui_render::{ScrollOffset, Viewport};
 use zenui_ui::{
     DataGrid, DataGridOptions, TableColumn, TableRow, TableRowKey, TableSelection, TableStore,
     Tree, TreeExpansion, TreeNode, TreeOptions, TreeSelection,
@@ -128,6 +128,10 @@ pub const WORKLOADS: &[Workload] = &[
     Workload {
         name: "hover_1k",
         run: hover_1k,
+    },
+    Workload {
+        name: "resize_60f",
+        run: resize_60f,
     },
     Workload {
         name: "memory_soak",
@@ -1465,6 +1469,132 @@ fn hover_1k() -> PerfResult<Measurement> {
         clock_ns: samples.clock_ns,
         notes: vec![String::from(
             "alternating leaf hover and 5-node group-hover across a 1,000-node cascade surface",
+        )],
+    })
+}
+
+/// 约 540 元素的典型响应布局在 60 帧连续拖拽 resize 下的增量路径测量。
+///
+/// 布局由 25 项定宽侧栏、2 个 `vw` 依赖块、2 个 `lg:` 媒体查询块、1 个 `position: fixed`
+/// 浮标、1 段多行折行正文与 50 张 `flex-wrap` 卡片组成。60 步连续横跨 `820..=1115`（跨越
+/// `lg:` 1024px 断点一次），验证每帧均走零全量重建的增量视口级联、布局与文本整形缓存路径。
+fn resize_60f() -> PerfResult<Measurement> {
+    const NAV_ITEMS: usize = 25;
+    const CARDS: usize = 50;
+    const STEPS: usize = 60;
+
+    let mut app = Runtime::new();
+    let (nav_store, card_store) = app
+        .setup(|| (Store::new(), Store::new()))
+        .map_err(|error| fail(error.to_string()))?;
+    let window = app
+        .open_window("main", move |_| {
+            let nav_rows = memo(move || nav_store.rows(Filter::All));
+            let card_rows = memo(move || card_store.rows(Filter::All));
+            view! {
+                <view class="flex flex-row w-full h-full bg-[#101010] text-[#e5e5e5]">
+                    <view class="w-[220px] shrink-0 flex flex-col gap-1 p-3 bg-[#181818]">
+                        <button
+                            aria:label="seed"
+                            class="h-[28px] px-2 rounded bg-[#242424]"
+                            on:click={move || {
+                                let mut nav_tx = Transaction::new();
+                                for index in 0..NAV_ITEMS {
+                                    nav_tx = nav_tx.write(nav_store.insert(format!("Section {index:02}")));
+                                }
+                                let _ = nav_tx.finish();
+                                let mut card_tx = Transaction::new();
+                                for index in 0..CARDS {
+                                    card_tx = card_tx.write(card_store.insert(format!("Action {index:02}")));
+                                }
+                                let _ = card_tx.finish();
+                            }}
+                        >"Seed"</button>
+                        <For each={nav_rows} store={nav_store} key={|row: &TodoRow| row.id}>
+                            {move |row: RowView<TodoRow>| {
+                                let label = row.get().title.clone();
+                                view! {
+                                    <view class="h-[24px] px-2 rounded flex flex-row items-center bg-[#202020]">
+                                        <text>{once(label)}</text>
+                                    </view>
+                                }
+                            }}
+                        </For>
+                    </view>
+                    <view class="flex-1 flex flex-col gap-3 p-4 overflow-y-auto">
+                        <view class="flex flex-col lg:flex-row gap-2 justify-between bg-[#181818] p-3 rounded">
+                            <view class="w-[25vw] h-[32px] rounded bg-[#242424] flex flex-row items-center px-2">
+                                <text>"Viewport Banner"</text>
+                            </view>
+                            <view class="max-w-[50vw] lg:px-4 px-2 h-[32px] rounded bg-[#242424] flex flex-row items-center">
+                                <text>"Responsive Toolbar"</text>
+                            </view>
+                        </view>
+                        <view class="p-3 rounded bg-[#181818]">
+                            <text>
+                                "Incremental viewport cascade, retained Taffy relayout, and layered text shaping keep live desktop window resizing smooth at 240Hz without rebuilding unchanged subtrees."
+                            </text>
+                        </view>
+                        <view class="flex flex-row flex-wrap gap-2">
+                            <For each={card_rows} store={card_store} key={|row: &TodoRow| row.id}>
+                                {move |row: RowView<TodoRow>| {
+                                    let title = row.get().title.clone();
+                                    view! {
+                                        <view class="w-[120px] h-[52px] p-2 rounded border border-[#333333] bg-[#1e1e1e] flex flex-col justify-between">
+                                            <text>{once(title)}</text>
+                                            <view class="flex flex-row justify-between">
+                                                <text>"Ready"</text>
+                                                <text>"240Hz"</text>
+                                            </view>
+                                        </view>
+                                    }
+                                }}
+                            </For>
+                        </view>
+                    </view>
+                    <view class="fixed top-2 right-4 px-2 h-[24px] rounded bg-[#2d5a88] flex flex-row items-center">
+                        <text>"Live"</text>
+                    </view>
+                </view>
+            }
+        })
+        .map_err(|error| fail(error.to_string()))?;
+    app.click_label("seed")
+        .map_err(|error| fail(error.to_string()))?;
+    let mut harness = WindowHarness::new(app, window, true)?;
+    let mut step = 0usize;
+    let samples = SampleSet::run(|| {
+        repeat(STEPS, || {
+            let width = 820.0 + (step % STEPS) as f32 * 5.0;
+            step = step.wrapping_add(1);
+            let viewport =
+                Viewport::new(width, 700.0, 1.0).map_err(|error| fail(error.to_string()))?;
+            harness.set_viewport(viewport);
+            harness.measure_scene()
+        })
+    })?;
+    Ok(Measurement {
+        counters: samples.max,
+        limits: limits(&[
+            ("changed_turns", 0),
+            ("snapshot_roots_built", 0),
+            ("snapshot_nodes_rebuilt", 0),
+            ("snapshot_nodes_copied", 0),
+            ("bindings_evaluated", 0),
+            ("memo_recomputed", 0),
+            ("scene_builds", 1),
+            ("scene_elements", 600),
+            // 增量视口路径全程零全量重建，仅极少数依赖视口单位、跨越断点或 fixed ICB 的元素重求值与重排。
+            ("layout_full_rebuilds", 0),
+            ("layout_nodes_recomputed", 16),
+            ("styles_resolved", 8),
+            ("allocations", 4_000),
+        ]),
+        times_ns: samples.times_ns,
+        repeats: STEPS,
+        clock_ns: samples.clock_ns,
+        notes: vec![String::from(
+            "60 continuous width steps (820..=1115 px, crossing lg: 1024px once) on a ~540-element responsive layout with fixed sidebar, vw blocks, fixed badge, wrapping prose, and flex-wrap cards",
         )],
     })
 }

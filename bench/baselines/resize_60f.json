@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "bench": "resize_60f",
+  "runner": "dev",
+  "fingerprint": {
+    "os": "windows",
+    "arch": "x86_64",
+    "cpu": "Intel64 Family 6 Model 183 Stepping 1, GenuineIntel",
+    "logical_cores": 24,
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "profile": "release",
+    "fonts": "system-default"
+  },
+  "git": "baee40847144-dirty",
+  "recorded_unix_seconds": 1798131101,
+  "noise": {
+    "warn": 0.1,
+    "fail": 0.15
+  },
+  "limits": {
+    "allocations": 4000,
+    "bindings_evaluated": 0,
+    "changed_turns": 0,
+    "layout_full_rebuilds": 0,
+    "layout_nodes_recomputed": 16,
+    "memo_recomputed": 0,
+    "scene_builds": 1,
+    "scene_elements": 600,
+    "snapshot_nodes_copied": 0,
+    "snapshot_nodes_rebuilt": 0,
+    "snapshot_roots_built": 0,
+    "styles_resolved": 8
+  },
+  "measured": {
+    "allocations": 2113,
+    "bindings_evaluated": 0,
+    "changed_turns": 0,
+    "damage_area": 780500,
+    "damage_elements": 332,
+    "layout_full_rebuilds": 0,
+    "layout_nodes_recomputed": 5,
+    "memo_recomputed": 0,
+    "nodes_emitted": 539,
+    "ops_encoded": 333,
+    "paint_elements_rebuilt": 333,
+    "records_compared": 333,
+    "scene_builds": 1,
+    "scene_elements": 539,
+    "snapshot_nodes_copied": 0,
+    "snapshot_nodes_rebuilt": 0,
+    "snapshot_roots_built": 0,
+    "snapshot_subtrees_reused": 0,
+    "styles_resolved": 3,
+    "uia_nodes_built": 0
+  },
+  "timing_ns": {
+    "samples": 51,
+    "median_ns": 78311500,
+    "p50_ns": 78311500,
+    "p95_ns": 85622900,
+    "min_ns": 72753100,
+    "fast_ns": 73518320,
+    "repeats": 60
+  },
+  "clock_ns": 1574800
+}

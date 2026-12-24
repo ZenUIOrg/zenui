@@ -294,6 +294,11 @@ impl WindowHarness {
         self.env = self.env.clone().with_scroll_offset(offset);
     }
 
+    /// 设置窗口逻辑视口；不触发运行时 turn，供增量 resize 负载使用。
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+    }
+
     /// 设置悬停目标与对应到根的命中路径；不触发运行时 turn，供增量悬停负载使用。
     pub fn set_hovered_path(&mut self, hovered: Option<NodeId>, hover_path: Vec<NodeId>) {
         self.env = self.env.clone().with_hovered(hovered);
