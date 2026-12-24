@@ -114,10 +114,11 @@ impl RetainedCascadeTree {
         }
 
         // 3. 变更前快照：仅当树内存在兄弟位置/兄弟关系/复杂 `:has()`/步数回退或行带时，
-        //    记录受影响父节点下幸存直接子节点的相邻兄弟、逻辑兄弟位与 spacer 标志（常规无位置选择器树零扫描）。
+        //    记录受影响父节点下幸存直接子节点的相邻兄弟身份（按单调 `PresentationKey` 而非可复用
+        //    `CascadeNodeId`，杜绝同 delta 删插 LIFO 槽位复用导致的 ABA 漏标脏）、逻辑兄弟位与 spacer 标志。
         type SurvivingSnapshot = (
             CascadeNodeId,
-            (Option<CascadeNodeId>, Option<CascadeNodeId>),
+            (Option<PresentationKey>, Option<PresentationKey>),
             Option<LogicalSiblingPosition>,
             bool,
         );
@@ -134,9 +135,13 @@ impl RetainedCascadeTree {
                     if let Some(ckey) = self.key_of(cnid)
                         && !removed_key_set.contains(&ckey)
                     {
+                        let (prev_sib, next_sib) = self.tree.adjacent_siblings(cnid);
                         surviving_before.push((
                             cnid,
-                            self.tree.adjacent_siblings(cnid),
+                            (
+                                prev_sib.and_then(|n| self.key_of(n)),
+                                next_sib.and_then(|n| self.key_of(n)),
+                            ),
                             self.tree.effective_sibling_position(cnid),
                             self.tree.is_synthetic_spacer(cnid),
                         ));
@@ -369,7 +374,12 @@ impl RetainedCascadeTree {
         }
         for (cnid, old_adj, old_pos, _) in surviving_before {
             let ci = cnid.index();
-            let adj_changed = old_adj != self.tree.adjacent_siblings(cnid);
+            let (cur_prev, cur_next) = self.tree.adjacent_siblings(cnid);
+            let cur_adj = (
+                cur_prev.and_then(|n| self.key_of(n)),
+                cur_next.and_then(|n| self.key_of(n)),
+            );
+            let adj_changed = old_adj != cur_adj;
             let pos_changed = old_pos != self.tree.effective_sibling_position(cnid);
             if pos_changed {
                 if self.node_has_sibling_pos[ci] {

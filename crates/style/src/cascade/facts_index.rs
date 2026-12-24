@@ -390,6 +390,10 @@ impl TreeIndex {
             if is_disabled_fieldset(&node.facts) {
                 return false;
             }
+            // 先重置位置槽为 `(1, 1)`，与全量 `TreeIndex::build` 保持一致；
+            // `recompute_children_positions` 会跳过合成 spacer，若不重置将残留前任槽位的位置缓存。
+            self.author_child_pos[i] = (1, 1);
+            self.type_pos[i] = (1, 1);
             let parent_idx = node.parent.map(NodeId::index);
             self.class_indices[i] = build_class_index_for_node(&node.facts);
             let own_scope = node.facts.states.contains(PseudoStateFlags::SCOPE);
@@ -1173,5 +1177,46 @@ impl ElementTree {
             .get(id.index())
             .filter(|n| n.alive)
             .and_then(|n| n.logical_position)
+    }
+}
+
+#[cfg(test)]
+mod topology_index_tests {
+    use super::*;
+
+    #[test]
+    fn reused_slot_synthetic_spacer_resets_tree_index_positions_to_fresh_parity() {
+        let mut tree = ElementTree::new();
+        let root = tree.add_node(None, NodeFacts::new("view")).expect("root");
+        let a = tree.add_node(Some(root), NodeFacts::new("view")).expect("a");
+        let b = tree.add_node(Some(root), NodeFacts::new("view")).expect("b");
+        let c = tree.add_node(Some(root), NodeFacts::new("view")).expect("c");
+
+        // 先构建初始 TreeIndex：c 为第 3/3 个子节点。
+        assert_eq!(tree.tree_index().author_child_position(c), Some((3, 3)));
+        assert_eq!(tree.tree_index().type_position(c), Some((3, 3)));
+
+        // 同 delta 移除 c 并插入复用该槽位的合成 spacer。
+        tree.remove_node_in_topology(c, &mut BTreeSet::new());
+        let spacer = tree.alloc_node_in_topology(Some(root), NodeFacts::new("view"));
+        assert_eq!(spacer, c, "LIFO free_slots must reuse slot c");
+        tree.set_children_order_in_topology(root, vec![a, b, spacer]);
+        tree.set_synthetic_spacer_in_topology(spacer);
+        tree.sync_tree_index_after_topology(&[root], &[spacer], &[c], false);
+
+        // 与全量 `TreeIndex::build` 对比：spacer 槽位必须归零到 `(1, 1)`，绝不残留前任 `(3, 3)`。
+        let fresh = TreeIndex::build(&tree.nodes);
+        assert_eq!(
+            tree.tree_index().author_child_position(spacer),
+            fresh.author_child_position(spacer),
+        );
+        assert_eq!(tree.tree_index().author_child_position(spacer), Some((1, 1)));
+        assert_eq!(
+            tree.tree_index().type_position(spacer),
+            fresh.type_position(spacer),
+        );
+        assert_eq!(tree.tree_index().type_position(spacer), Some((1, 1)));
+        assert_eq!(tree.tree_index().author_child_position(a), Some((1, 2)));
+        assert_eq!(tree.tree_index().author_child_position(b), Some((2, 2)));
     }
 }
