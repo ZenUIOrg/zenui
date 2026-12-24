@@ -4,13 +4,13 @@
 //! 所有公开错误枚举标记 `#[non_exhaustive]`，不暴露 `zenui-css` 内部 AST 类型。
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use zenui_css::parser::{ParsedRule, parse_stylesheet};
 use zenui_css::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
-use zenui_css::value::CssWideKeyword;
+use zenui_css::value::{CssValue, CssWideKeyword};
 
 use super::Importance;
 use super::capability::{CapabilityError, CapabilityMatrix};
@@ -948,17 +948,47 @@ impl SystemColorPalette {
 
 /// 根主题自定义属性表（有序 `BTreeMap`，确定性遍历）。
 ///
+#[derive(Debug)]
+struct CompiledThemeCache {
+    is_pure_literal: bool,
+    root_custom_props: Option<Arc<super::computed::CustomProps>>,
+    parsed_values: HashMap<CustomPropId, OnceLock<Option<CssValue>>>,
+}
+
 /// 语义等价于位于作者级联最低层的 `@layer theme { :root, :host { --a: …; } }`：
 /// - 在文档根节点（`:root`）上作为最低优先级主题声明生效，作者声明（含 `unset`/`inherit`/`revert`）覆盖之，`revert-layer` 可回退至主题层；
 /// - 在经 [`super::Inherited::from_parent`] 传入的真实后代节点上不重复注入，完全沿父级计算结果继承；
 /// - 在以 [`super::Inherited::root`] 独立解析的非根节点上代表自虚拟 `:root` 继承的可继承主题输出（`inherits: false` 仅作用于 `:root` 及同层别名，不穿透至后代）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ThemeVars {
     vars: BTreeMap<CustomPropId, String>,
     revert_fallbacks: BTreeMap<CustomPropId, Vec<String>>,
     /// 不完整自定义主题缺失的必选语义令牌名（`--color-*`）；完整主题为空，热路径零开销。
     missing_required: BTreeSet<String>,
+    /// 懒计算的纯主题快表缓存（预验证纯字面量、共享 `:root` `Arc<CustomProps>` 与按需 `CssValue` 解析槽）。
+    compiled: OnceLock<CompiledThemeCache>,
 }
+
+impl Clone for ThemeVars {
+    fn clone(&self) -> Self {
+        Self {
+            vars: self.vars.clone(),
+            revert_fallbacks: self.revert_fallbacks.clone(),
+            missing_required: self.missing_required.clone(),
+            compiled: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for ThemeVars {
+    fn eq(&self, other: &Self) -> bool {
+        self.vars == other.vars
+            && self.revert_fallbacks == other.revert_fallbacks
+            && self.missing_required == other.missing_required
+    }
+}
+
+impl Eq for ThemeVars {}
 
 struct ThemeDeclCand {
     important: bool,
@@ -1028,6 +1058,7 @@ impl ThemeVars {
         self.vars.insert(id, val);
         self.revert_fallbacks.remove(&id);
         self.missing_required.remove(name);
+        let _ = self.compiled.take();
         Ok(())
     }
 
@@ -1037,6 +1068,7 @@ impl ThemeVars {
             return;
         }
         self.missing_required.insert(name.to_owned());
+        let _ = self.compiled.take();
     }
 
     pub(crate) fn has_missing_required(&self) -> bool {
@@ -1153,6 +1185,75 @@ impl ThemeVars {
     /// 按自定义属性句柄读取原始主题值。
     pub fn get(&self, id: CustomPropId) -> Option<&str> {
         self.vars.get(&id).map(String::as_str)
+    }
+
+    fn compiled_cache(&self) -> &CompiledThemeCache {
+        self.compiled.get_or_init(|| {
+            let mut is_pure = self.revert_fallbacks.is_empty() && self.missing_required.is_empty();
+            let mut total_bytes = 0usize;
+            if is_pure {
+                for raw in self.vars.values() {
+                    total_bytes = total_bytes.saturating_add(raw.len());
+                    if total_bytes > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES
+                        || raw.contains('\0')
+                        || has_real_var_or_attr_token(raw)
+                        || parse_single_wide_keyword(raw).is_some()
+                        || zenui_css::value::validate_declaration_value_str(raw, false, true)
+                            .is_err()
+                    {
+                        is_pure = false;
+                        break;
+                    }
+                }
+            }
+            let (root_custom_props, parsed_values) = if is_pure {
+                let mut map = BTreeMap::new();
+                let mut parsed = HashMap::with_capacity(self.vars.len());
+                for (&id, raw) in &self.vars {
+                    map.insert(id, super::computed::CustomPropValue::Valid(raw.clone()));
+                    parsed.insert(id, OnceLock::new());
+                }
+                let arc = (!map.is_empty())
+                    .then(|| Arc::new(super::computed::CustomProps { values: map }));
+                (arc, parsed)
+            } else {
+                (None, HashMap::new())
+            };
+            CompiledThemeCache {
+                is_pure_literal: is_pure,
+                root_custom_props,
+                parsed_values,
+            }
+        })
+    }
+
+    /// 主题表内全部条目是否均为已校验、无 `var()`/`attr()` 且在元素字节预算内的纯字面量。
+    #[inline]
+    pub(crate) fn is_pure_literal(&self) -> bool {
+        self.compiled_cache().is_pure_literal
+    }
+
+    /// 当主题表为纯字面量时，返回预构建的 `:root` 共享 `Arc<CustomProps>`（空表返回 `None`）。
+    #[inline]
+    pub(crate) fn root_custom_props(&self) -> Option<&Arc<super::computed::CustomProps>> {
+        self.compiled_cache().root_custom_props.as_ref()
+    }
+
+    /// 对纯字面量主题变量执行一次惰性 `CssValue` 解析并缓存，后续所有元素与窗口零词法化、零分配直接借用。
+    #[inline]
+    pub(crate) fn cached_parsed_value(
+        &self,
+        id: CustomPropId,
+    ) -> Option<(&str, Option<&CssValue>)> {
+        let cache = self.compiled_cache();
+        if !cache.is_pure_literal {
+            return None;
+        }
+        let raw = self.vars.get(&id)?.as_str();
+        let slot = cache.parsed_values.get(&id)?;
+        let parsed =
+            slot.get_or_init(|| super::resolve_var::reparse_substituted_value("color", raw));
+        Some((raw, parsed.as_ref()))
     }
 
     pub(crate) fn revert_layer_fallback(&self, id: CustomPropId, depth: usize) -> Option<&str> {

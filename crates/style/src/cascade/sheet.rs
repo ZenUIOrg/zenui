@@ -425,7 +425,35 @@ pub(crate) struct OriginLayerTable {
 }
 
 impl OriginLayerTable {
+    const EMPTY: Self = Self {
+        tables: [
+            LayerRankTable {
+                normal_ranks: BTreeMap::new(),
+                layer_count: 0,
+            },
+            LayerRankTable {
+                normal_ranks: BTreeMap::new(),
+                layer_count: 0,
+            },
+            LayerRankTable {
+                normal_ranks: BTreeMap::new(),
+                layer_count: 0,
+            },
+        ],
+        offsets: [0, 1, 2],
+        inline_logical_layer: 3,
+    };
+
     pub(crate) fn build(layers: &StyleLayers<'_>, env: &Environment) -> Self {
+        let has_any_layers = layers
+            .base
+            .iter()
+            .chain(layers.components)
+            .chain(layers.utilities)
+            .any(|sheet| !sheet.data.layer_order.is_empty());
+        if !has_any_layers {
+            return Self::EMPTY;
+        }
         let origin_slices = [layers.base, layers.components, layers.utilities];
         let mut tables = [
             LayerRankTable::default(),
@@ -433,6 +461,9 @@ impl OriginLayerTable {
             LayerRankTable::default(),
         ];
         for (origin_idx, sheets) in origin_slices.iter().enumerate() {
+            if sheets.iter().all(|s| s.data.layer_order.is_empty()) {
+                continue;
+            }
             let mut merged_order = Vec::new();
             let mut seen_layers: HashSet<String> = HashSet::new();
             for (sheet_idx, sheet) in sheets.iter().enumerate() {
@@ -644,7 +675,11 @@ impl OriginLayerTable {
                         key,
                         logical_layer,
                         decl,
-                        label: rule.label.clone(),
+                        label: if record_trace {
+                            rule.label.clone()
+                        } else {
+                            None
+                        },
                         from_default_sheet: sheet_idx < default_sheet_count,
                     };
                     match decl.property {

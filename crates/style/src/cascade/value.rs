@@ -536,6 +536,27 @@ impl ValuePoolId {
             } => *has_var_or_attr,
         }
     }
+
+    /// 若该驻留值为无回退的单一 `var(--name)` 调用，返回其自定义属性名与已缓存的 [`CustomPropId`]
+    /// （未曾驻留的名称绝不写入全局表，仅在命中已驻留句柄后写入只读缓存）。
+    #[inline]
+    pub(crate) fn direct_var(self) -> Option<(&'static str, Option<CustomPropId>)> {
+        let PoolEntry::Css {
+            direct_var: Some((name, cached_id)),
+            ..
+        } = self.entry()
+        else {
+            return None;
+        };
+        if let Some(&id) = cached_id.get() {
+            return Some((name.as_ref(), Some(id)));
+        }
+        if let Some(id) = CustomPropId::lookup_existing(name) {
+            let _ = cached_id.set(id);
+            return Some((name.as_ref(), Some(id)));
+        }
+        Some((name.as_ref(), None))
+    }
 }
 
 impl fmt::Debug for ValuePoolId {
@@ -656,6 +677,15 @@ impl Value {
             Self::Var(_) => true,
             Self::Calc(id) | Self::Complex(id) | Self::CustomRaw(id) => id.has_var_or_attr(),
             _ => false,
+        }
+    }
+
+    /// 若该值为无回退的单一 `var(--name)`，返回属性名与可选已驻留句柄（零锁零分配）。
+    #[inline]
+    pub(crate) fn direct_var(self) -> Option<(&'static str, Option<CustomPropId>)> {
+        match self {
+            Self::Var(id) => id.direct_var(),
+            _ => None,
         }
     }
 
@@ -962,6 +992,7 @@ enum PoolEntry {
         value: CssValue,
         raw: Option<String>,
         has_var_or_attr: bool,
+        direct_var: Option<(Box<str>, OnceLock<CustomPropId>)>,
     },
     Custom {
         value: CssValue,
@@ -1084,6 +1115,18 @@ impl PreparedValue {
     ) -> Result<Self, DeclInternError> {
         let (key, canon_raw) = build_css_value_pool_key(css, raw_value)?;
         let has_var_or_attr = css_value_contains_var(css) || css_value_contains_attr(css);
+        let direct_var = match css {
+            CssValue::Var {
+                name,
+                fallback: None,
+                fallback_raw: None,
+            } if PropertyId::is_valid_custom_name(name)
+                && canon_raw.as_deref().is_none_or(|r| !r.contains('\\')) =>
+            {
+                Some((name.clone().into_boxed_str(), OnceLock::new()))
+            }
+            _ => None,
+        };
         Ok(Self::Pool {
             tag,
             key,
@@ -1091,6 +1134,7 @@ impl PreparedValue {
                 value: css.clone(),
                 raw: canon_raw,
                 has_var_or_attr,
+                direct_var,
             },
         })
     }

@@ -29,7 +29,7 @@ use super::resolve_attr::{
 use super::resolve_custom::{CustomLookup, CustomResolver, VarLookup};
 use super::shorthand::{ExpandedDecl, expand_shorthand_after_var, serialize_css_value_raw};
 use super::types::CascadeDirection;
-use super::value::{Value, css_value_contains_attr, css_value_contains_var};
+use super::value::Value;
 
 pub(crate) fn contains_var_call_ascii(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -1317,27 +1317,27 @@ pub(super) fn winning_candidate_var_raw(
             continue;
         }
         match &cand.expanded {
-            ExpandedDecl::Direct {
-                value: CssValue::Wide(CssWideKeyword::RevertLayer),
-                ..
-            } => {
+            ExpandedDecl::Direct { value, .. }
+                if matches!(value.as_ref(), CssValue::Wide(CssWideKeyword::RevertLayer)) =>
+            {
                 max_ll = Some(cand.logical_layer);
                 continue;
             }
-            ExpandedDecl::Direct {
-                value: CssValue::Wide(CssWideKeyword::Revert),
-                ..
-            } => {
+            ExpandedDecl::Direct { value, .. }
+                if matches!(value.as_ref(), CssValue::Wide(CssWideKeyword::Revert)) =>
+            {
                 return Ok(None);
             }
             ExpandedDecl::Direct {
                 value,
                 raw_var_text,
+                has_var_or_attr,
                 ..
-            } if css_value_contains_var(value) || css_value_contains_attr(value) => {
+            } if *has_var_or_attr => {
                 let raw = raw_var_text
-                    .clone()
-                    .unwrap_or_else(|| serialize_css_value_raw(value));
+                    .as_deref()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| serialize_css_value_raw(value.as_ref()));
                 if custom.references_deferred_for(&raw, include_font_rel) {
                     return Ok(Some((raw, Vec::new(), None, cand.key)));
                 }

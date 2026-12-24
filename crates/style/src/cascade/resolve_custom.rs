@@ -99,6 +99,8 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) line_height_finalized: bool,
     pub(super) resolved_theme: Option<BTreeMap<CustomPropId, ThemeResolved>>,
     pub(super) fast_inherited_only: bool,
+    pub(super) fast_root_theme_only: bool,
+    pub(super) delta_inherited_base: bool,
     /// 单调递增的状态变更版本号，供 `PendingShorthandCache` 跨 Pass 5 延迟求值/破环自动失效。
     pub(super) revision: u64,
 }
@@ -115,6 +117,10 @@ impl<'a> CustomResolver<'a> {
         parent_style: Option<&'a ComputedStyle>,
         env: &'a Environment,
     ) -> Self {
+        let text_scale_active = {
+            let s = env.text_scale.to_f64();
+            s.is_finite() && s > 0.0 && (s - 1.0).abs() > 1e-9
+        };
         let fast_inherited_only = !facts.is_root()
             && inherited.from_parent
             && raw_custom.is_empty()
@@ -126,7 +132,33 @@ impl<'a> CustomResolver<'a> {
                     .as_ref()
                     .is_some_and(|c| c.values.contains_key(id))
             });
-        let font_size_custom_unscaled = if fast_inherited_only {
+        let fast_root_theme_only = facts.is_root()
+            && !text_scale_active
+            && raw_custom.is_empty()
+            && prop_defs.is_empty()
+            && ephemeral_custom_props.is_empty()
+            && env.theme_vars.is_pure_literal()
+            && sheet_theme_defaults
+                .keys()
+                .all(|id| env.theme_vars.get(*id).is_some());
+        let delta_inherited_base = !fast_inherited_only
+            && !fast_root_theme_only
+            && !facts.is_root()
+            && inherited.from_parent
+            && prop_defs.is_empty()
+            && !text_scale_active
+            && inherited.custom_props.is_some();
+        let total_state_bytes = if delta_inherited_base {
+            inherited.custom_props.as_ref().map_or(0, |c| {
+                c.values.values().fold(0usize, |acc, v| match v {
+                    CustomPropValue::Valid(s) => acc.saturating_add(s.len()),
+                    CustomPropValue::GuaranteedInvalid => acc,
+                })
+            })
+        } else {
+            0
+        };
+        let font_size_custom_unscaled = if fast_inherited_only || fast_root_theme_only {
             BTreeMap::new()
         } else {
             inherited
@@ -146,7 +178,7 @@ impl<'a> CustomResolver<'a> {
             parent_style,
             env,
             states: BTreeMap::new(),
-            total_state_bytes: 0,
+            total_state_bytes,
             winners: BTreeMap::new(),
             winner_layers: BTreeMap::new(),
             sorted_custom_order: BTreeMap::new(),
@@ -164,8 +196,16 @@ impl<'a> CustomResolver<'a> {
             line_height_finalized: false,
             resolved_theme: None,
             fast_inherited_only,
+            fast_root_theme_only,
+            delta_inherited_base,
             revision: 0,
         }
+    }
+
+    /// 是否存在任何可能与 `font-size` / `line-height` 成环的延迟已注册自定义属性。
+    #[inline]
+    pub(crate) fn has_deferred_cycle_targets(&self, include_font_rel: bool) -> bool {
+        !self.deferred_lh_rel.is_empty() || (include_font_rel && !self.deferred_font_rel.is_empty())
     }
 
     /// 返回当前自定义属性求值状态的版本号（任何槽位、主题层或污点变更都会递增）。
@@ -188,7 +228,19 @@ impl<'a> CustomResolver<'a> {
         state: SlotState,
     ) -> Result<(), ResolveError> {
         let added = Self::slot_byte_len(&state);
-        let removed = self.states.get(&id).map_or(0, Self::slot_byte_len);
+        let removed = match self.states.get(&id) {
+            Some(prev) => Self::slot_byte_len(prev),
+            None if self.delta_inherited_base => self
+                .inherited
+                .custom_props
+                .as_ref()
+                .and_then(|c| c.values.get(&id))
+                .map_or(0, |v| match v {
+                    CustomPropValue::Valid(s) => s.len(),
+                    CustomPropValue::GuaranteedInvalid => 0,
+                }),
+            None => 0,
+        };
         let next_total = self
             .total_state_bytes
             .saturating_sub(removed)
@@ -212,13 +264,15 @@ impl<'a> CustomResolver<'a> {
     /// 以迭代活跃依赖图归约 + Tarjan 强连通分量检测解析全部自定义属性，
     /// 保证循环失效结果完全不依赖全局 `CustomPropId` 驻留次序且回退不会破坏循环判定。
     pub(crate) fn resolve_all(&mut self) -> Result<(), ResolveError> {
-        if self.fast_inherited_only {
+        if self.fast_inherited_only || self.fast_root_theme_only {
             return Ok(());
         }
         let mut all_ids: BTreeSet<CustomPropId> = BTreeSet::new();
         all_ids.extend(self.raw_custom.keys().copied());
         all_ids.extend(self.prop_defs.keys().copied());
-        if let Some(ref inherited_props) = self.inherited.custom_props {
+        if !self.delta_inherited_base
+            && let Some(ref inherited_props) = self.inherited.custom_props
+        {
             all_ids.extend(inherited_props.values.keys().copied());
         }
         if self.facts.is_root() || !self.inherited.from_parent {
@@ -226,7 +280,16 @@ impl<'a> CustomResolver<'a> {
                 all_ids.insert(id);
             }
         }
-        all_ids.extend(self.sheet_theme_defaults.keys().copied());
+        if self.delta_inherited_base {
+            let inherited_props = self.inherited.custom_props.as_ref();
+            for &id in self.sheet_theme_defaults.keys() {
+                if !inherited_props.is_some_and(|c| c.values.contains_key(&id)) {
+                    all_ids.insert(id);
+                }
+            }
+        } else {
+            all_ids.extend(self.sheet_theme_defaults.keys().copied());
+        }
         all_ids.extend(self.ephemeral_custom_props.keys().copied());
 
         // 1. 种子初始化：完成各自定义属性级联胜出选择、CSS-wide 关键字及不含 `var()` 的直接值。
@@ -1339,6 +1402,34 @@ impl<'a> CustomResolver<'a> {
             },
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid)) => {
                 CustomLookup::GuaranteedInvalid
+            }
+            None if self.delta_inherited_base => {
+                if let Some(missing) = self
+                    .inherited
+                    .missing_theme_causes
+                    .as_ref()
+                    .and_then(|m| m.get(&cid))
+                    && self.env.is_strict_missing_var(missing)
+                {
+                    return CustomLookup::Missing(missing.clone());
+                }
+                match self
+                    .inherited
+                    .custom_props
+                    .as_ref()
+                    .and_then(|c| c.values.get(&cid))
+                {
+                    Some(CustomPropValue::Valid(s)) => CustomLookup::Valid {
+                        value: s.clone(),
+                        attr_tainted: self
+                            .inherited
+                            .attr_tainted_custom
+                            .as_ref()
+                            .is_some_and(|set| set.contains(&cid)),
+                    },
+                    Some(CustomPropValue::GuaranteedInvalid) => CustomLookup::GuaranteedInvalid,
+                    None => CustomLookup::Missing(name.to_owned()),
+                }
             }
             None => CustomLookup::Missing(name.to_owned()),
         }

@@ -1,5 +1,6 @@
 //! 单个物理长手属性槽位的级联决胜、`var()`/`attr()` 替换、`revert`/`revert-layer` 与 IACVT 求值。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -63,10 +64,30 @@ pub(super) fn eval_physical_slot(
         Vec::new()
     };
 
-    let mut active: Vec<usize> = (0..cands.len()).collect();
-    active.sort_by_key(|&i| cands[i].key);
+    enum CandPopper {
+        Single(Option<usize>),
+        Sorted(Vec<usize>),
+    }
+    impl CandPopper {
+        #[inline]
+        fn pop(&mut self) -> Option<usize> {
+            match self {
+                Self::Single(idx) => idx.take(),
+                Self::Sorted(v) => v.pop(),
+            }
+        }
+    }
+    let mut active = match cands.len() {
+        0 => CandPopper::Single(None),
+        1 => CandPopper::Single(Some(0)),
+        n => {
+            let mut v: Vec<usize> = (0..n).collect();
+            v.sort_by_key(|&i| cands[i].key);
+            CandPopper::Sorted(v)
+        }
+    };
 
-    let mut chosen: Option<(usize, Option<CssValue>)> = None;
+    let mut chosen: Option<(usize, Option<Cow<'_, CssValue>>)> = None;
     let mut max_ll: Option<u32> = None;
     let mut rolled_back_kw: Option<CssWideKeyword> = None;
     while let Some(idx) = active.pop() {
@@ -74,10 +95,8 @@ pub(super) fn eval_physical_slot(
         if max_ll.is_some_and(|lim| cand.logical_layer >= lim) {
             continue;
         }
-        if let ExpandedDecl::Direct {
-            value: CssValue::Wide(kw),
-            ..
-        } = &cand.expanded
+        if let ExpandedDecl::Direct { value, .. } = &cand.expanded
+            && let CssValue::Wide(kw) = value.as_ref()
         {
             match kw {
                 CssWideKeyword::RevertLayer => {
@@ -91,39 +110,26 @@ pub(super) fn eval_physical_slot(
                     break;
                 }
                 _ => {
-                    chosen = Some((idx, Some(CssValue::Wide(*kw))));
+                    chosen = Some((idx, Some(Cow::Borrowed(value.as_ref()))));
                     break;
                 }
             }
         }
-        let resolved: Option<CssValue> = match &cand.expanded {
+        let resolved: Option<Cow<'_, CssValue>> = match &cand.expanded {
             ExpandedDecl::Direct {
                 value,
                 raw_var_text,
+                direct_var_id,
+                has_var_or_attr,
                 ..
             } => {
-                if css_value_contains_var(value) || css_value_contains_attr(value) {
-                    let raw = raw_var_text
-                        .clone()
-                        .unwrap_or_else(|| serialize_css_value_raw(value));
-                    let strict_missing = StrictMissing::from_env(env);
-                    let substituted = if prop == StandardProperty::FontSize {
-                        substitute_resolved_vars_for_font_size(
-                            &raw,
-                            custom,
-                            facts,
-                            strict_missing,
-                            0,
-                        )?
-                    } else {
-                        substitute_resolved_vars_checked(&raw, custom, facts, strict_missing, 0)?
-                    };
-                    match substituted {
-                        Some(sub)
-                            if sub.tainted_spans.is_empty()
-                                || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
-                        {
-                            reparse_substituted_value(prop.css_name(), &sub.text).filter(|v| {
+                if *has_var_or_attr {
+                    if let Some(var_id) = *direct_var_id
+                        && let Some((theme_raw, parsed_opt)) = custom
+                            .lookup_direct_theme_var(var_id, prop == StandardProperty::FontSize)
+                    {
+                        parsed_opt
+                            .filter(|v| {
                                 !prop.is_rejected_in_full_cascade()
                                     && (matches!(v, CssValue::Wide(_))
                                         || (!css_value_contains_var(v)
@@ -131,18 +137,65 @@ pub(super) fn eval_physical_slot(
                                             && is_valid_physical_longhand(
                                                 prop,
                                                 v,
-                                                Some(&sub.text),
+                                                Some(theme_raw),
                                             )))
                                     && env
                                         .capability
-                                        .check_substituted_property_value(prop, v, &sub.text)
+                                        .check_substituted_property_value(prop, v, theme_raw)
                                         .is_ok()
                             })
+                            .map(Cow::Borrowed)
+                    } else {
+                        let raw_owned;
+                        let raw = match raw_var_text.as_deref() {
+                            Some(r) => r,
+                            None => {
+                                raw_owned = serialize_css_value_raw(value.as_ref());
+                                raw_owned.as_str()
+                            }
+                        };
+                        let strict_missing = StrictMissing::from_env(env);
+                        let substituted = if prop == StandardProperty::FontSize {
+                            substitute_resolved_vars_for_font_size(
+                                raw,
+                                custom,
+                                facts,
+                                strict_missing,
+                                0,
+                            )?
+                        } else {
+                            substitute_resolved_vars_checked(raw, custom, facts, strict_missing, 0)?
+                        };
+                        match substituted {
+                            Some(sub)
+                                if sub.tainted_spans.is_empty()
+                                    || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
+                            {
+                                reparse_substituted_value(prop.css_name(), &sub.text)
+                                    .filter(|v| {
+                                        !prop.is_rejected_in_full_cascade()
+                                            && (matches!(v, CssValue::Wide(_))
+                                                || (!css_value_contains_var(v)
+                                                    && !css_value_contains_attr(v)
+                                                    && is_valid_physical_longhand(
+                                                        prop,
+                                                        v,
+                                                        Some(&sub.text),
+                                                    )))
+                                            && env
+                                                .capability
+                                                .check_substituted_property_value(
+                                                    prop, v, &sub.text,
+                                                )
+                                                .is_ok()
+                                    })
+                                    .map(Cow::Owned)
+                            }
+                            _ => None,
                         }
-                        _ => None,
                     }
                 } else {
-                    Some(value.clone())
+                    Some(Cow::Borrowed(value.as_ref()))
                 }
             }
             ExpandedDecl::PendingShorthand {
@@ -194,18 +247,22 @@ pub(super) fn eval_physical_slot(
                             vac.insert(entry)
                         }
                     };
-                    entry_ref.as_ref().and_then(|map| map.get(&prop).cloned())
+                    entry_ref
+                        .as_ref()
+                        .and_then(|map| map.get(&prop).cloned().map(Cow::Owned))
                 }
             }
         };
-        if let Some(CssValue::Wide(CssWideKeyword::RevertLayer)) = resolved {
-            rolled_back_kw = Some(CssWideKeyword::RevertLayer);
-            max_ll = Some(cand.logical_layer);
-            continue;
-        }
-        if let Some(CssValue::Wide(CssWideKeyword::Revert)) = resolved {
-            rolled_back_kw = Some(CssWideKeyword::Revert);
-            break;
+        if let Some(val) = resolved.as_deref() {
+            if matches!(val, CssValue::Wide(CssWideKeyword::RevertLayer)) {
+                rolled_back_kw = Some(CssWideKeyword::RevertLayer);
+                max_ll = Some(cand.logical_layer);
+                continue;
+            }
+            if matches!(val, CssValue::Wide(CssWideKeyword::Revert)) {
+                rolled_back_kw = Some(CssWideKeyword::Revert);
+                break;
+            }
         }
         chosen = Some((idx, resolved));
         break;
@@ -245,19 +302,23 @@ pub(super) fn eval_physical_slot(
     };
 
     let winner = &cands[idx];
-    let winner_label = winner.label.clone();
+    let winner_label = if record_trace {
+        winner.label.clone()
+    } else {
+        None
+    };
     let mut iacvt = false;
     let mut read_parent_non_inherited = false;
     let mut copied_from_parent = false;
 
-    let applied_wide_kw = match &resolved_css_val {
+    let applied_wide_kw = match resolved_css_val.as_deref() {
         Some(CssValue::Wide(
             kw @ (CssWideKeyword::Initial | CssWideKeyword::Inherit | CssWideKeyword::Unset),
         )) => Some(*kw),
         _ => None,
     };
     let mut applied_text: Option<String> = None;
-    match resolved_css_val {
+    match resolved_css_val.as_deref() {
         Some(CssValue::Wide(CssWideKeyword::Initial)) => {
             reset_property_to_initial(
                 prop,
@@ -269,11 +330,13 @@ pub(super) fn eval_physical_slot(
                 exact_colors,
                 current_color_props,
             );
-            applied_text = Some(format_computed_property_default(
-                prop,
-                style,
-                exact_colors.get(&prop).copied(),
-            ));
+            if record_trace {
+                applied_text = Some(format_computed_property_default(
+                    prop,
+                    style,
+                    exact_colors.get(&prop).copied(),
+                ));
+            }
         }
         Some(CssValue::Wide(CssWideKeyword::Inherit)) => {
             if !prop.is_inherited() {
@@ -292,11 +355,13 @@ pub(super) fn eval_physical_slot(
                 exact_colors,
                 current_color_props,
             );
-            applied_text = Some(format_computed_property_default(
-                prop,
-                style,
-                exact_colors.get(&prop).copied(),
-            ));
+            if record_trace {
+                applied_text = Some(format_computed_property_default(
+                    prop,
+                    style,
+                    exact_colors.get(&prop).copied(),
+                ));
+            }
         }
         Some(CssValue::Wide(CssWideKeyword::Unset)) => {
             if prop.is_inherited() {
@@ -325,28 +390,32 @@ pub(super) fn eval_physical_slot(
                     current_color_props,
                 );
             }
-            applied_text = Some(format_computed_property_default(
-                prop,
-                style,
-                exact_colors.get(&prop).copied(),
-            ));
+            if record_trace {
+                applied_text = Some(format_computed_property_default(
+                    prop,
+                    style,
+                    exact_colors.get(&prop).copied(),
+                ));
+            }
         }
         Some(val) => {
             if prop == StandardProperty::FontSize {
-                if let Some((px, txt)) = eval_font_size(&val, calc_ctx) {
+                if let Some((px, txt)) = eval_font_size(val, calc_ctx) {
                     style.text.font_size = px;
-                    applied_text = Some(txt);
+                    if record_trace {
+                        applied_text = Some(txt);
+                    }
                 } else {
                     iacvt = true;
                 }
             } else if let Some(outcome) = apply_standard_longhand(
-                prop, &val, style, calc_ctx, color_ctx, facts, inherited, env,
+                prop, val, style, calc_ctx, color_ctx, facts, inherited, env,
             )? {
                 if prop == StandardProperty::Color {
                     let is_direct_current_color = matches!(
                         val,
                         CssValue::Color(CssColor::CurrentColor(_))
-                    ) || matches!(val, CssValue::Ident(ref s) if s.eq_ignore_ascii_case("currentcolor"));
+                    ) || matches!(val, CssValue::Ident(s) if s.eq_ignore_ascii_case("currentcolor"));
                     if is_direct_current_color {
                         copied_from_parent = true;
                         current_color_props.insert(prop);
@@ -388,7 +457,9 @@ pub(super) fn eval_physical_slot(
                         style.clear_text_override(prop);
                     }
                 }
-                applied_text = Some(outcome.css_text);
+                if record_trace {
+                    applied_text = Some(outcome.css_text);
+                }
             } else {
                 iacvt = true;
             }
@@ -439,11 +510,13 @@ pub(super) fn eval_physical_slot(
                 current_color_props,
             );
         }
-        applied_text = Some(format_computed_property_default(
-            prop,
-            style,
-            exact_colors.get(&prop).copied(),
-        ));
+        if record_trace {
+            applied_text = Some(format_computed_property_default(
+                prop,
+                style,
+                exact_colors.get(&prop).copied(),
+            ));
+        }
     }
 
     if record_trace {

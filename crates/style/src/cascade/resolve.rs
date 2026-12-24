@@ -10,6 +10,7 @@
 //! 6. `color` 求值（自身 `currentColor` 取父级计算色）与其余全部物理长手求值；
 //! 7. used-value 修正（`border-style: none|hidden` 边框宽度归零与 `forced-colors` 强制配色）。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -35,7 +36,7 @@ use super::resolve_var::winning_candidate_var_raw;
 use super::sheet::{
     CascadeKey, CascadeSpecificity, OriginLayerTable, RegisteredProperty, StyleLayers,
 };
-use super::shorthand::{ExpandedDecl, expand_to_physical};
+use super::shorthand::{ExpandedDecl, canonical_physical_prop, expand_to_physical};
 use super::types::{ColorRgba, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::Decl;
 use super::written::{CoreResolveResult, SlotEvalOutcome, WrittenTracker};
@@ -252,19 +253,31 @@ fn resolve_layers_core(
     // 阶段 1a：跨全部原点预收集活动 `@property` 注册，确保 `@container style(--typed: ...)` 在规则匹配期
     // 无论 `@property` 声明位于前后样式表都能按最终注册语法求值。
     let layer_table = OriginLayerTable::build(layers, env);
-    let mut prop_defs_ranked: BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)> =
-        BTreeMap::new();
-    for (origin, sheets) in [
-        (Origin::Base, layers.base),
-        (Origin::Components, layers.components),
-        (Origin::Utilities, layers.utilities),
-    ] {
-        layer_table.collect_origin_properties(origin, sheets, env, &mut prop_defs_ranked);
-    }
-    let prop_defs: BTreeMap<CustomPropId, RegisteredProperty> = prop_defs_ranked
-        .into_iter()
-        .map(|(k, (_, v))| (k, v))
-        .collect();
+    let has_any_props = layers
+        .base
+        .iter()
+        .chain(layers.components)
+        .chain(layers.utilities)
+        .any(|s| !s.data.properties.is_empty());
+    let prop_defs: BTreeMap<CustomPropId, RegisteredProperty> = if has_any_props {
+        let mut prop_defs_ranked: BTreeMap<
+            CustomPropId,
+            ((u32, usize, usize), RegisteredProperty),
+        > = BTreeMap::new();
+        for (origin, sheets) in [
+            (Origin::Base, layers.base),
+            (Origin::Components, layers.components),
+            (Origin::Utilities, layers.utilities),
+        ] {
+            layer_table.collect_origin_properties(origin, sheets, env, &mut prop_defs_ranked);
+        }
+        prop_defs_ranked
+            .into_iter()
+            .map(|(k, (_, v))| (k, v))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
 
     // 阶段 1b：跨样式表收集全部命中规则声明。
     let mut raw_custom: BTreeMap<CustomPropId, Vec<RawCandidate>> = BTreeMap::new();
@@ -370,6 +383,30 @@ fn resolve_layers_core(
             continue;
         };
         if std_prop == StandardProperty::Direction {
+            continue;
+        }
+        if !std_prop.is_shorthand() {
+            let target = canonical_physical_prop(std_prop, resolved_dir);
+            let value = cand.decl.value.to_css_value_cow();
+            let raw_var_text = cand.decl.value.raw_var_text_ref().map(Cow::Borrowed);
+            let direct_var_id = cand.decl.value.direct_var().and_then(|(_, id)| id);
+            let has_var_or_attr = cand.decl.value.has_var_or_attr();
+            physical_slots
+                .entry(target)
+                .or_default()
+                .push(PhysicalCandidate {
+                    key: cand.key,
+                    logical_layer: cand.logical_layer,
+                    expanded: ExpandedDecl::Direct {
+                        target,
+                        value,
+                        raw_var_text,
+                        direct_var_id,
+                        has_var_or_attr,
+                    },
+                    label: cand.label.clone(),
+                    from_default_sheet: cand.from_default_sheet,
+                });
             continue;
         }
         let css_val = cand.decl.value.to_css_value_cow();
@@ -529,15 +566,16 @@ fn resolve_layers_core(
     if let Some(cands) = physical_slots.get(&StandardProperty::FontSize) {
         let mut font_size_cyclic = false;
         let mut fs_cyclic_key: Option<CascadeKey> = None;
-        if let Some((raw_fs, wrappers_fs, fs_shorthand_key, fs_win_key)) =
-            winning_candidate_var_raw(
-                cands,
-                StandardProperty::FontSize,
-                &custom_state,
-                facts,
-                resolved_dir,
-                env,
-            )?
+        if custom_state.has_deferred_cycle_targets(true)
+            && let Some((raw_fs, wrappers_fs, fs_shorthand_key, fs_win_key)) =
+                winning_candidate_var_raw(
+                    cands,
+                    StandardProperty::FontSize,
+                    &custom_state,
+                    facts,
+                    resolved_dir,
+                    env,
+                )?
         {
             if custom_state.detect_and_break_deferred_cycle(
                 &raw_fs,
@@ -677,14 +715,16 @@ fn resolve_layers_core(
     if let Some(cands) = physical_slots.get(&StandardProperty::LineHeight) {
         let mut line_height_cyclic = false;
         let mut lh_cyclic_key: Option<CascadeKey> = None;
-        if let Some((raw_lh, wrappers, lh_key, lh_win_key)) = winning_candidate_var_raw(
-            cands,
-            StandardProperty::LineHeight,
-            &custom_state,
-            facts,
-            resolved_dir,
-            env,
-        )? {
+        if (custom_state.has_deferred_cycle_targets(false) || !cyclic_shorthand_keys.is_empty())
+            && let Some((raw_lh, wrappers, lh_key, lh_win_key)) = winning_candidate_var_raw(
+                cands,
+                StandardProperty::LineHeight,
+                &custom_state,
+                facts,
+                resolved_dir,
+                env,
+            )?
+        {
             if lh_key.is_some_and(|k| cyclic_shorthand_keys.contains(&k)) {
                 line_height_cyclic = true;
                 lh_cyclic_key = Some(lh_win_key);

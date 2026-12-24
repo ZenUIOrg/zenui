@@ -261,11 +261,11 @@ impl CompiledKeyframeTimeline {
                         ) {
                             continue;
                         }
-                        let raw_val = decl.value.to_css_value();
+                        let raw_val = decl.value.to_css_value_cow();
                         let expanded = expand_to_physical(
                             prop,
                             &raw_val,
-                            decl.value.raw_var_text().as_deref(),
+                            decl.value.raw_var_text_ref(),
                             dir,
                             env.capability,
                         );
@@ -275,12 +275,22 @@ impl CompiledKeyframeTimeline {
                                     target,
                                     value,
                                     raw_var_text,
+                                    has_var_or_attr,
+                                    ..
                                 } => {
-                                    let effective = if css_value_contains_var(&value) {
-                                        let raw = raw_var_text
-                                            .unwrap_or_else(|| serialize_css_value_raw(&value));
+                                    let effective = if has_var_or_attr
+                                        && css_value_contains_var(value.as_ref())
+                                    {
+                                        let raw_owned;
+                                        let raw = match raw_var_text.as_deref() {
+                                            Some(r) => r,
+                                            None => {
+                                                raw_owned = serialize_css_value_raw(value.as_ref());
+                                                raw_owned.as_str()
+                                            }
+                                        };
                                         let Some(sub) =
-                                            substitute_keyframe_vars(&raw, base_style, env)
+                                            substitute_keyframe_vars(raw, base_style, env)
                                         else {
                                             continue;
                                         };
@@ -300,7 +310,7 @@ impl CompiledKeyframeTimeline {
                                         }
                                         reparsed
                                     } else {
-                                        value
+                                        value.into_owned()
                                     };
                                     resolved_standard.insert(target, effective);
                                 }

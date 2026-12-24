@@ -7,6 +7,8 @@
 //!   携带原始 [`CascadeKey`] 参与级联决胜，胜出后再在计算值阶段代换 `var()` 并展开；
 //! - `all` 简写按 CSS Cascade 5 严格排除 `direction` 与全部自定义属性。
 
+use std::borrow::Cow;
+
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityMatrix, CapabilityProfile};
@@ -16,7 +18,7 @@ use super::decl_validate_fn::{
     repeat_counts_have_strict_ints, steps_args_have_strict_ints,
     top_level_non_zero_numbers_are_ints,
 };
-use super::property::StandardProperty;
+use super::property::{CustomPropId, StandardProperty};
 use super::resolve_custom::reparse_substituted_value;
 use super::shorthand_bg_font::{
     expand_background_position, expand_background_shorthand, expand_font_shorthand,
@@ -38,11 +40,13 @@ use super::value::css_value_contains_var;
 /// 展开后参与物理长手级联的单项声明。
 #[derive(Clone, Debug)]
 pub(crate) enum ExpandedDecl {
-    /// 已确定的物理长手与值。
+    /// 已确定的物理长手与值（驻留池值直接以 `Cow::Borrowed` 借用，零堆拷贝）。
     Direct {
         target: StandardProperty,
-        value: CssValue,
-        raw_var_text: Option<String>,
+        value: Cow<'static, CssValue>,
+        raw_var_text: Option<Cow<'static, str>>,
+        direct_var_id: Option<CustomPropId>,
+        has_var_or_attr: bool,
     },
     /// 含 `var()` 的简写：待 `var()` 代换后按原简写语法重新解析并提取 `target` 分量。
     PendingShorthand {
@@ -312,10 +316,14 @@ pub(crate) fn expand_to_physical(
     capability: CapabilityMatrix,
 ) -> Vec<ExpandedDecl> {
     if !prop.is_shorthand() {
+        let has_var_or_attr =
+            css_value_contains_var(value) || super::value::css_value_contains_attr(value);
         return vec![ExpandedDecl::Direct {
             target: canonical_physical_prop(prop, dir),
-            value: value.clone(),
-            raw_var_text: raw_var_text.map(str::to_owned),
+            value: Cow::Owned(value.clone()),
+            raw_var_text: raw_var_text.map(|s| Cow::Owned(s.to_owned())),
+            direct_var_id: None,
+            has_var_or_attr,
         }];
     }
     if let CssValue::Wide(kw) = value {
@@ -323,8 +331,10 @@ pub(crate) fn expand_to_physical(
             .into_iter()
             .map(|target| ExpandedDecl::Direct {
                 target,
-                value: CssValue::Wide(*kw),
+                value: Cow::Owned(CssValue::Wide(*kw)),
                 raw_var_text: None,
+                direct_var_id: None,
+                has_var_or_attr: false,
             })
             .collect();
     }
@@ -346,8 +356,10 @@ pub(crate) fn expand_to_physical(
         .into_iter()
         .map(|(target, v)| ExpandedDecl::Direct {
             target,
-            value: v,
+            value: Cow::Owned(v),
             raw_var_text: None,
+            direct_var_id: None,
+            has_var_or_attr: false,
         })
         .collect()
 }
