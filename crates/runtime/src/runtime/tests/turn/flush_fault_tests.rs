@@ -748,7 +748,9 @@ fn settle_focus_generic_row_store_delete_unmounts_before_post_quarantine_selecto
         "surviving row r1 must update its selector in same turn: {texts:?}"
     );
     assert!(
-        texts.iter().all(|t| t != "hit-2" && !t.starts_with("row-2:")),
+        texts
+            .iter()
+            .all(|t| t != "hit-2" && !t.starts_with("row-2:")),
         "removed row r2 must not mount <Show> or remain visible: {texts:?}"
     );
     assert_eq!(

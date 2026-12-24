@@ -756,7 +756,10 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
     let snap_c = app_contained.presentation().expect("snap_c");
     let sc_c = scene(&snap_c, 160.0, 120.0, 1.0);
     let (px_c, c_counts) = render_sdf(&sc_c, 160, 120);
-    assert!(c_counts.1 >= 1, "contained sharp shadow must run on SDF pipeline");
+    assert!(
+        c_counts.1 >= 1,
+        "contained sharp shadow must run on SDF pipeline"
+    );
     // shadow=[22,21,120,79] r=19 完全包含于 cutout=[20,20,120,80] r=20：全画布任意像素必须为纯白！
     for y in 18..85 {
         for x in 18..125 {
@@ -840,7 +843,12 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
                 }
             })
             .expect("mount r100 ox=20");
-        let sc_c20 = scene(&app_cross20.presentation().expect("snap"), 260.0, 240.0, 1.0);
+        let sc_c20 = scene(
+            &app_cross20.presentation().expect("snap"),
+            260.0,
+            240.0,
+            1.0,
+        );
         let (px_c20, counts20) = render_sdf(&sc_c20, 260, 240);
         assert!(counts20.1 >= 1, "r100 ox=20 must execute on SDF pipeline");
         // 解析精确覆盖率 0.100506 -> 255 * (1 - 0.100506) = 229.37（未切分 GL4 会完全丢像素得 255）。
@@ -899,7 +907,10 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
     let snap_a = app_arch.presentation().expect("snap_a");
     let sc_a = scene(&snap_a, 240.0, 140.0, 1.0);
     let (px_a, arch_counts) = render_sdf(&sc_a, 240, 140);
-    assert!(arch_counts.0 >= 2, "large arch must execute on SDF pipeline");
+    assert!(
+        arch_counts.0 >= 2,
+        "large arch must execute on SDF pipeline"
+    );
     // 像素 (105, 10) 上半左圆弧解析覆盖率 = 0.898281，蓝色 rgb(0, 68, 255) 叠白底：
     // R = 255*(1-0.898281) ≈ 26, G = 68*0.898281 + 255*0.101719 ≈ 87, B = 255 (BGRA = [255, 87, 26, 255])。
     let tangent_px = px_a.at(105, 10);
@@ -930,7 +941,10 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
         .expect("mount leaf and dot");
     let sc_leaf = scene(&app_leaf.presentation().expect("snap"), 140.0, 140.0, 1.0);
     let (px_leaf, leaf_counts) = render_sdf(&sc_leaf, 140, 140);
-    assert!(leaf_counts.0 >= 3, "leaf and 5x5 dot must execute on SDF pipeline");
+    assert!(
+        leaf_counts.0 >= 3,
+        "leaf and 5x5 dot must execute on SDF pipeline"
+    );
     // 叶形 (102, 10) 精确覆盖率 0.717933 -> R ≈ 72；(101, 10) 精确覆盖率 0.637674 -> R ≈ 92。
     let leaf_102 = px_leaf.at(102, 10);
     let leaf_101 = px_leaf.at(101, 10);

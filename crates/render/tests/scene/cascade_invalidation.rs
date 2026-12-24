@@ -2553,7 +2553,8 @@ fn windowed_for_empty_transitions_invalidate_non_has_structural_dependents() {
     }
 
     let mut app = Runtime::new();
-    app.mount(|| view! { <WindowedEmptyView /> }).expect("mount");
+    app.mount(|| view! { <WindowedEmptyView /> })
+        .expect("mount");
 
     let mut cache = SceneCache::new();
     let env = SceneEnv::default();
