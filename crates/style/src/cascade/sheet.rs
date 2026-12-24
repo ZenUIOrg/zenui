@@ -780,15 +780,25 @@ fn split_unescaped_dots(name: &str) -> Vec<String> {
 
 static NEXT_SHEET_IDENTITY_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 单调递增的无 ABA 样式表身份号；`Debug` 输出不依赖进程全局分配顺序，保持调试快照确定性。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SheetIdentityId(pub(crate) u64);
+
+impl std::fmt::Debug for SheetIdentityId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SheetIdentityId")
+    }
+}
+
 #[inline]
-pub(crate) fn next_sheet_identity_id() -> u64 {
-    NEXT_SHEET_IDENTITY_ID.fetch_add(1, Ordering::Relaxed)
+pub(crate) fn next_sheet_identity_id() -> SheetIdentityId {
+    SheetIdentityId(NEXT_SHEET_IDENTITY_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 #[derive(Debug)]
 pub(crate) struct CompiledSheetData {
     /// 单调递增的无 ABA 样式表身份号（避免跨 drop 地址复用碰撞）。
-    pub(crate) identity_id: u64,
+    pub(crate) identity_id: SheetIdentityId,
     pub(crate) rules: Vec<CompiledRule>,
     pub(crate) properties: Vec<CompiledPropertyRule>,
     pub(crate) keyframes: Vec<KeyframesDef>,
@@ -855,7 +865,7 @@ impl CompiledSheet {
     /// 本样式表共享存储的单调无 ABA 稳定身份键（用于渲染树按唯一表去重索引 `@media` 断点）。
     #[must_use]
     pub fn identity_key(&self) -> u64 {
-        self.data.identity_id
+        self.data.identity_id.0
     }
 
     /// 是否包含任何视口或 DPR 相关的 `@media` 规则（含文档级 `@layer`/`@property`/`@keyframes`）。
@@ -1087,6 +1097,7 @@ impl CompiledSheet {
                 descendant_viewport_media: shared.descendant_viewport_media.clone(),
             },
         };
+        data.identity_id = next_sheet_identity_id();
         data.theme_defaults = defaults;
         Ok(Self {
             data: Arc::new(data),
