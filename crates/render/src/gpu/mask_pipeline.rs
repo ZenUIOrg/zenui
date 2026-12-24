@@ -14,7 +14,9 @@ use wgpu::{
 };
 use zenui_style::cascade::{MaskCompositeVal, MaskModeVal};
 
-use super::filter_pipeline::{AtlasSlot, EdgeMode, PooledTexture, UniformStaging, WGSL_COMMON};
+use super::filter_pipeline::{
+    AtlasSlot, BindGroupCache, EdgeMode, PooledTexture, UniformStaging, WGSL_COMMON,
+};
 
 /// 连续闲置输出页修剪阈值（与 `filter_pipeline::IDLE_RECLAIM_FRAMES` 对齐）。
 const IDLE_TRIM_FRAMES: u32 = 60;
@@ -498,12 +500,21 @@ impl S09Pipelines {
         self.bd_surface_trim_frames = 0;
     }
 
-    pub(super) fn ensure_mask_layer_tex(&mut self, device: &Device, w: u32, h: u32) {
+    pub(super) fn ensure_mask_layer_tex(
+        &mut self,
+        device: &Device,
+        bg_cache: &mut BindGroupCache,
+        w: u32,
+        h: u32,
+    ) {
         let reuse = self
             .mask_layer_tex
             .as_ref()
             .is_some_and(|t| t.matches_at_least(self.format, w, h));
         if !reuse {
+            if let Some(old) = self.mask_layer_tex.take() {
+                bg_cache.evict(old.id);
+            }
             self.mask_layer_tex = Some(PooledTexture::create(
                 device,
                 self.format,
@@ -514,12 +525,21 @@ impl S09Pipelines {
         }
     }
 
-    pub(super) fn ensure_mask_accum_a(&mut self, device: &Device, w: u32, h: u32) {
+    pub(super) fn ensure_mask_accum_a(
+        &mut self,
+        device: &Device,
+        bg_cache: &mut BindGroupCache,
+        w: u32,
+        h: u32,
+    ) {
         let reuse = self
             .mask_accum_a
             .as_ref()
             .is_some_and(|t| t.matches_at_least(self.format, w, h));
         if !reuse {
+            if let Some(old) = self.mask_accum_a.take() {
+                bg_cache.evict(old.id);
+            }
             self.mask_accum_a = Some(PooledTexture::create(
                 device,
                 self.format,
@@ -530,12 +550,21 @@ impl S09Pipelines {
         }
     }
 
-    pub(super) fn ensure_mask_accum_b(&mut self, device: &Device, w: u32, h: u32) {
+    pub(super) fn ensure_mask_accum_b(
+        &mut self,
+        device: &Device,
+        bg_cache: &mut BindGroupCache,
+        w: u32,
+        h: u32,
+    ) {
         let reuse = self
             .mask_accum_b
             .as_ref()
             .is_some_and(|t| t.matches_at_least(self.format, w, h));
         if !reuse {
+            if let Some(old) = self.mask_accum_b.take() {
+                bg_cache.evict(old.id);
+            }
             self.mask_accum_b = Some(PooledTexture::create(
                 device,
                 self.format,
@@ -549,12 +578,15 @@ impl S09Pipelines {
     pub(super) fn ensure_backdrop_surface(
         &mut self,
         device: &Device,
+        bg_cache: &mut BindGroupCache,
         index: usize,
         w: u32,
         h: u32,
     ) {
         if index < self.backdrop_surfaces.len() {
             if !self.backdrop_surfaces[index].matches_at_least(self.format, w, h) {
+                let old_id = self.backdrop_surfaces[index].id;
+                bg_cache.evict(old_id);
                 self.backdrop_surfaces[index] =
                     PooledTexture::create(device, self.format, w, h, "zenui backdrop surface");
             }
@@ -571,9 +603,18 @@ impl S09Pipelines {
         }
     }
 
-    pub(super) fn ensure_backdrop_output(&mut self, device: &Device, index: usize, w: u32, h: u32) {
+    pub(super) fn ensure_backdrop_output(
+        &mut self,
+        device: &Device,
+        bg_cache: &mut BindGroupCache,
+        index: usize,
+        w: u32,
+        h: u32,
+    ) {
         if index < self.backdrop_outputs.len() {
             if !self.backdrop_outputs[index].matches_at_least(self.format, w, h) {
+                let old_id = self.backdrop_outputs[index].id;
+                bg_cache.evict(old_id);
                 self.backdrop_outputs[index] =
                     PooledTexture::create(device, self.format, w, h, "zenui backdrop output");
             }
@@ -592,6 +633,7 @@ impl S09Pipelines {
 
     pub(super) fn note_used_backdrop_resources(
         &mut self,
+        bg_cache: &mut BindGroupCache,
         used_surfaces: usize,
         used_outputs: usize,
     ) {
@@ -599,7 +641,9 @@ impl S09Pipelines {
             self.recent_peak_bd_outputs = self.recent_peak_bd_outputs.max(used_outputs);
             self.bd_output_trim_frames = self.bd_output_trim_frames.saturating_add(1);
             if self.bd_output_trim_frames >= IDLE_TRIM_FRAMES {
-                self.backdrop_outputs.truncate(self.recent_peak_bd_outputs);
+                for dropped in self.backdrop_outputs.drain(self.recent_peak_bd_outputs..) {
+                    bg_cache.evict(dropped.id);
+                }
                 self.recent_peak_bd_outputs = 0;
                 self.bd_output_trim_frames = 0;
             }
@@ -611,8 +655,9 @@ impl S09Pipelines {
             self.recent_peak_bd_surfaces = self.recent_peak_bd_surfaces.max(used_surfaces);
             self.bd_surface_trim_frames = self.bd_surface_trim_frames.saturating_add(1);
             if self.bd_surface_trim_frames >= IDLE_TRIM_FRAMES {
-                self.backdrop_surfaces
-                    .truncate(self.recent_peak_bd_surfaces);
+                for dropped in self.backdrop_surfaces.drain(self.recent_peak_bd_surfaces..) {
+                    bg_cache.evict(dropped.id);
+                }
                 self.recent_peak_bd_surfaces = 0;
                 self.bd_surface_trim_frames = 0;
             }
@@ -622,31 +667,25 @@ impl S09Pipelines {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn encode_pass(
+    /// 在单次 `RenderPass` 中合批绘制多个同目标 S09 pass（支持同 pass 内切换管线/绑定组与动态偏移）。
+    pub(super) fn encode_pass_batch<'a>(
         &self,
         encoder: &mut CommandEncoder,
-        kind: S09PassKind,
         dst_view: &TextureView,
         clear_target: bool,
-        tex_bg: &BindGroup,
-        uniform_offset: u32,
+        draws: impl IntoIterator<Item = (S09PassKind, &'a BindGroup, u32)>,
     ) {
-        let (pipeline, u_bg) = match kind {
-            S09PassKind::MaskComposite => (&self.mask_comp_pipeline, &self.uniform_bg_mask_comp),
-            S09PassKind::ApplyMask => (&self.apply_mask_pipeline, &self.uniform_bg_apply_mask),
-            S09PassKind::AffineSample => (&self.affine_pipeline, &self.uniform_bg_affine),
-            S09PassKind::AffineSampleSrcOver => {
-                (&self.affine_src_over_pipeline, &self.uniform_bg_affine)
-            }
-        };
+        let mut iter = draws.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
         let load = if clear_target {
             LoadOp::Clear(Color::TRANSPARENT)
         } else {
             LoadOp::Load
         };
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("zenui s09 pass"),
+            label: Some("zenui s09 coalesced pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
                 view: dst_view,
                 depth_slice: None,
@@ -661,13 +700,47 @@ impl S09Pipelines {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, u_bg, &[uniform_offset]);
-        pass.set_bind_group(1, tex_bg, &[]);
-        pass.draw(0..4, 0..1);
+        let mut bound_kind: Option<S09PassKind> = None;
+        for (kind, tex_bg, uniform_offset) in iter {
+            let (pipeline, u_bg) = match kind {
+                S09PassKind::MaskComposite => {
+                    (&self.mask_comp_pipeline, &self.uniform_bg_mask_comp)
+                }
+                S09PassKind::ApplyMask => (&self.apply_mask_pipeline, &self.uniform_bg_apply_mask),
+                S09PassKind::AffineSample => (&self.affine_pipeline, &self.uniform_bg_affine),
+                S09PassKind::AffineSampleSrcOver => {
+                    (&self.affine_src_over_pipeline, &self.uniform_bg_affine)
+                }
+            };
+            if bound_kind != Some(kind) {
+                pass.set_pipeline(pipeline);
+                bound_kind = Some(kind);
+            }
+            pass.set_bind_group(0, u_bg, &[uniform_offset]);
+            pass.set_bind_group(1, tex_bg, &[]);
+            pass.draw(0..4, 0..1);
+        }
     }
 
-    /// 将最终合成的根 Backdrop 表面 1:1 拷屏至调用方 `target` 渲染目标（使用独占静态 Uniform 缓冲）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_pass(
+        &self,
+        encoder: &mut CommandEncoder,
+        kind: S09PassKind,
+        dst_view: &TextureView,
+        clear_target: bool,
+        tex_bg: &BindGroup,
+        uniform_offset: u32,
+    ) {
+        self.encode_pass_batch(
+            encoder,
+            dst_view,
+            clear_target,
+            std::iter::once((kind, tex_bg, uniform_offset)),
+        );
+    }
+
+    /// 将最终合成的根 Backdrop 表面 1:1 拷屏至调用方 `target` 渲染目标（零堆分配独占静态 Uniform 缓冲）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_final_blit(
         &self,
@@ -679,21 +752,48 @@ impl S09Pipelines {
         height: u32,
         dst_size: (u32, u32),
     ) {
-        let mut staging = UniformStaging::new(32);
-        let full = AtlasSlot {
-            x0: 0,
-            y0: 0,
-            width,
-            height,
+        let mut bytes = [0_u8; 96];
+        let mut off = 0usize;
+        let mut write_f32 = |v: f32| {
+            bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
         };
-        staging.push_affine_sample(
-            full,
-            dst_size,
-            full,
-            vello_gpu::kurbo::Affine::IDENTITY,
-            EdgeMode::Clamp,
-        );
-        queue.write_buffer(&self.blit_uniform_buffer, 0, staging.as_bytes());
+        let w = width as f32;
+        let h = height as f32;
+        let inv_dw = 1.0 / dst_size.0.max(1) as f32;
+        let inv_dh = 1.0 / dst_size.1.max(1) as f32;
+        // SlotHeader: dst_rect, dst_inv_size, src_rect, params
+        for v in [
+            0.0,
+            0.0,
+            w,
+            h,
+            inv_dw,
+            inv_dh,
+            dst_size.0 as f32,
+            dst_size.1 as f32,
+            0.0,
+            0.0,
+            w,
+            h,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            // mat_ab_cd (IDENTITY)
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            // trans_edge (0, 0, EdgeMode::Clamp, 0)
+            0.0,
+            0.0,
+            EdgeMode::Clamp.as_f32(),
+            0.0,
+        ] {
+            write_f32(v);
+        }
+        queue.write_buffer(&self.blit_uniform_buffer, 0, &bytes);
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("zenui backdrop final blit"),
             color_attachments: &[Some(RenderPassColorAttachment {

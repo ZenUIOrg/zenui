@@ -15,7 +15,7 @@ mod persistent;
 
 pub use persistent::PersistentTarget;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -267,12 +267,16 @@ impl GpuContext {
     }
 }
 
+/// 图像纹理常驻缓存上限；超出时按最近最少使用驱逐非本帧纹理，避免长生命周期图片流泄漏显存。
+const MAX_RESIDENT_IMAGE_TEXTURES: usize = 512;
+
 /// 一份图像内容上传到当前设备后的纹理。
 ///
 /// 纹理与 `epoch` 绑定：渲染器实例拥有唯一的设备代际，条目只在同一代际内
 /// 复用；设备丢失后宿主重建渲染器与 device，旧纹理随之失效。
 struct CachedImageTexture {
     epoch: u64,
+    last_used_frame: u64,
     view: TextureView,
 }
 
@@ -322,6 +326,8 @@ pub struct GpuRenderer {
     /// 本实例的设备代际；纹理缓存条目必须与它相同才可复用。
     epoch: u64,
     images: HashMap<u64, CachedImageTexture>,
+    seen_images: HashSet<u64>,
+    image_frame_seq: u64,
     image_uploads: u64,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
@@ -353,6 +359,8 @@ impl GpuRenderer {
             queue: queue.clone(),
             epoch: NEXT_DEVICE_EPOCH.fetch_add(1, Ordering::Relaxed),
             images: HashMap::new(),
+            seen_images: HashSet::new(),
+            image_frame_seq: 0,
             image_uploads: 0,
             filter_pipelines: None,
         }
@@ -846,7 +854,9 @@ impl GpuRenderer {
         if frame.display_list.image_item_indices.is_empty() {
             return Ok(bindings);
         }
-        let mut seen: Vec<u64> = Vec::new();
+        self.image_frame_seq = self.image_frame_seq.saturating_add(1);
+        let cur_seq = self.image_frame_seq;
+        self.seen_images.clear();
         for &item_idx in frame.display_list.image_item_indices.iter() {
             let item = &frame.display_list.items[item_idx as usize];
             let crate::scene::DisplayPayload::Element { element, .. } = &item.payload else {
@@ -862,14 +872,35 @@ impl GpuRenderer {
                 continue;
             };
             let handle = asset.handle();
-            if seen.contains(&handle.id()) {
+            if !self.seen_images.insert(handle.id()) {
                 continue;
             }
-            seen.push(handle.id());
-            let view = self.image_view(handle, asset)?;
+            let view = self.image_view(handle, asset, cur_seq)?;
             bindings.insert(TextureId(handle.id()), view);
         }
+        self.evict_stale_images(cur_seq);
         Ok(bindings)
+    }
+
+    /// 驱逐超过常驻上限且本帧未被引用的最旧图像纹理，绝不驱逐本帧活跃纹理。
+    fn evict_stale_images(&mut self, cur_seq: u64) {
+        if self.images.len() <= MAX_RESIDENT_IMAGE_TEXTURES {
+            return;
+        }
+        let excess = self.images.len() - MAX_RESIDENT_IMAGE_TEXTURES;
+        let mut candidates: Vec<(u64, u64)> = self
+            .images
+            .iter()
+            .filter(|(_, entry)| entry.last_used_frame < cur_seq)
+            .map(|(&id, entry)| (entry.last_used_frame, id))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_unstable_by_key(|&(seq, _)| seq);
+        for &(_, id) in candidates.iter().take(excess) {
+            self.images.remove(&id);
+        }
     }
 
     /// 取当前代际内的图像纹理；缺失或代际过期时上传。
@@ -877,21 +908,24 @@ impl GpuRenderer {
         &mut self,
         handle: ImageHandle,
         asset: &ImageAsset,
+        cur_seq: u64,
     ) -> Result<TextureView, RenderError> {
-        if let Some(cached) = self.images.get(&handle.id())
+        if let Some(cached) = self.images.get_mut(&handle.id())
             && cached.epoch == self.epoch
         {
+            cached.last_used_frame = cur_seq;
             return Ok(cached.view.clone());
         }
         // 代际过期或从未上传：旧条目属于已废弃的设备对象，先移除再重建。
         self.images.remove(&handle.id());
-        self.upload_image(handle, asset)
+        self.upload_image(handle, asset, cur_seq)
     }
 
     fn upload_image(
         &mut self,
         handle: ImageHandle,
         asset: &ImageAsset,
+        cur_seq: u64,
     ) -> Result<TextureView, RenderError> {
         let limit = self.device.limits().max_texture_dimension_2d;
         if handle.width() > limit || handle.height() > limit {
@@ -932,6 +966,7 @@ impl GpuRenderer {
             handle.id(),
             CachedImageTexture {
                 epoch: self.epoch,
+                last_used_frame: cur_seq,
                 view: view.clone(),
             },
         );

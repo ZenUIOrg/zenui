@@ -31,11 +31,11 @@ use super::backdrop_plan::{
 };
 use super::filter_graph::{
     FILTER_ATLAS_TEXTURE_ID_BASE, FilterTask, PackedTask, PoolSizes, ScheduledPass, SpanTreeBounds,
-    TexRole, build_span_tree_and_bounds, execute_filter_graph_into, plan_filter_task,
-    pool_sizes_for, schedule_slot_passes_with_edge, shelf_pack_pages, task_needs_scratch_c,
-    view_of_role,
+    TexRole, build_span_tree_and_bounds, coalesce_independent_slot_passes,
+    execute_filter_graph_into, plan_filter_task, pool_sizes_for, schedule_slot_passes_with_edge,
+    shelf_pack_pages, task_needs_scratch_c,
 };
-use super::filter_pipeline::{AtlasSlot, EdgeMode, FilterPipelines, UniformStaging};
+use super::filter_pipeline::{AtlasSlot, EdgeMode, FilterPipelines};
 use super::mask_pipeline::{MaskCompositeOp, S09PassKind};
 
 /// `backdrop-filter` 离屏图集输出页专用 `TextureId` 高位保留段。
@@ -61,7 +61,6 @@ pub(super) fn execute_mask_page(
     resources: &mut vello_gpu::Resources,
     pipes: &mut FilterPipelines,
     bindings: &TextureBindings,
-    staging: &mut UniformStaging,
     tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
     let dl = &frame.display_list;
@@ -83,10 +82,16 @@ pub(super) fn execute_mask_page(
         return Ok(());
     }
 
-    pipes.s09.ensure_mask_layer_tex(device, atlas_w, atlas_h);
-    pipes.s09.ensure_mask_accum_a(device, atlas_w, atlas_h);
+    pipes
+        .s09
+        .ensure_mask_layer_tex(device, &mut pipes.bg_cache, atlas_w, atlas_h);
+    pipes
+        .s09
+        .ensure_mask_accum_a(device, &mut pipes.bg_cache, atlas_w, atlas_h);
     if max_layers > 1 {
-        pipes.s09.ensure_mask_accum_b(device, atlas_w, atlas_h);
+        pipes
+            .s09
+            .ensure_mask_accum_b(device, &mut pipes.bg_cache, atlas_w, atlas_h);
     }
 
     let (ml_w, ml_h) = {
@@ -192,7 +197,7 @@ pub(super) fn execute_mask_page(
         }
 
         // 2. Phase A：记录本步 `MaskComposite`（以及最后一步的全部 `ApplyMask`）Uniform。
-        staging.clear();
+        pipes.staging.clear();
         let mut comp_offsets: Vec<(usize, u32)> = Vec::with_capacity(active_indices.len());
         for &(ti, layer_idx) in &active_indices {
             let pt_task = &packed_tasks[ti];
@@ -212,8 +217,13 @@ pub(super) fn execute_mask_page(
                 let css_op = comps[layer_idx % comps.len()];
                 MaskCompositeOp::from_css(css_op)
             };
-            let u_off =
-                staging.push_mask_composite(pt_task.slot, dst_accum_size, pt_task.slot, mode, op);
+            let u_off = pipes.staging.push_mask_composite(
+                pt_task.slot,
+                dst_accum_size,
+                pt_task.slot,
+                mode,
+                op,
+            );
             comp_offsets.push((ti, u_off));
         }
 
@@ -224,68 +234,80 @@ pub(super) fn execute_mask_page(
                 let Some(content_role) = content_roles[ti] else {
                     continue;
                 };
-                let u_off =
-                    staging.push_apply_mask(pt_task.slot, out_size, pt_task.slot, pt_task.slot);
+                let u_off = pipes.staging.push_apply_mask(
+                    pt_task.slot,
+                    out_size,
+                    pt_task.slot,
+                    pt_task.slot,
+                );
                 apply_offsets.push((ti, content_role, final_accum_is_a[ti], u_off));
             }
         }
 
         // 3. Phase B：上传本步 Uniform。
-        pipes.upload_uniforms(device, queue, staging.as_bytes());
+        pipes.upload_staged_uniforms(device, queue);
 
-        // 4. Phase C：录制 `MaskComposite` 与末步 `ApplyMask`。
+        // 4. Phase C：合并单次 `RenderPass` 录制全部 `MaskComposite` 与末步 `ApplyMask`（复用 `bg_cache`）。
         {
-            let ml_view = &pipes
-                .s09
-                .mask_layer_tex
-                .as_ref()
-                .expect("mask layer tex")
-                .view;
-            let (dst_accum_view, src_accum_view) = if dst_is_a {
-                let a = &pipes.s09.mask_accum_a.as_ref().expect("mask accum A").view;
-                let b = pipes.s09.mask_accum_b.as_ref().map_or(ml_view, |t| &t.view);
-                (a, b)
+            let ml_tex = pipes.s09.mask_layer_tex.as_ref().expect("mask layer tex");
+            let src_accum_tex = if dst_is_a {
+                pipes.s09.mask_accum_b.as_ref().unwrap_or(ml_tex)
             } else {
-                let a = &pipes.s09.mask_accum_a.as_ref().expect("mask accum A").view;
-                let b = &pipes.s09.mask_accum_b.as_ref().expect("mask accum B").view;
-                (b, a)
+                pipes.s09.mask_accum_a.as_ref().expect("mask accum A")
             };
-            let comp_bg = pipes.make_tex2_bg(device, ml_view, src_accum_view);
-            for &(_, u_off) in &comp_offsets {
-                pipes.s09.encode_pass(
-                    &mut sub_encoder,
-                    S09PassKind::MaskComposite,
-                    dst_accum_view,
-                    false,
-                    &comp_bg,
-                    u_off,
-                );
-            }
+            let comp_key =
+                pipes
+                    .bg_cache
+                    .ensure_tex2(device, &pipes.tex2_bgl, ml_tex, src_accum_tex);
+            let dst_accum_view = if dst_is_a {
+                &pipes.s09.mask_accum_a.as_ref().expect("mask accum A").view
+            } else {
+                &pipes.s09.mask_accum_b.as_ref().expect("mask accum B").view
+            };
+            let comp_bg = pipes.bg_cache.get_tex2(comp_key);
+            pipes.s09.encode_pass_batch(
+                &mut sub_encoder,
+                dst_accum_view,
+                false,
+                comp_offsets
+                    .iter()
+                    .map(|&(_, u_off)| (S09PassKind::MaskComposite, comp_bg, u_off)),
+            );
         }
 
-        if is_final_step {
-            let out_view = &pipes.level_outputs[output_page_idx].view;
+        if is_final_step && !apply_offsets.is_empty() {
+            let mut apply_keys: Vec<((u64, u64), u32)> = Vec::with_capacity(apply_offsets.len());
             for &(_, content_role, mask_is_a, u_off) in &apply_offsets {
-                let content_view = view_of_role(pipes, output_page_idx, content_role);
-                let mask_view = if mask_is_a {
-                    &pipes.s09.mask_accum_a.as_ref().expect("mask accum A").view
-                } else {
-                    &pipes.s09.mask_accum_b.as_ref().expect("mask accum B").view
+                let content_tex = match content_role {
+                    TexRole::ScratchA => pipes.scratch_a.as_ref().expect("scratch A"),
+                    TexRole::ScratchB => pipes.scratch_b.as_ref().expect("scratch B"),
+                    TexRole::ScratchC => pipes.scratch_c.as_ref().expect("scratch C"),
+                    TexRole::LevelOutput => &pipes.level_outputs[output_page_idx],
                 };
-                let apply_bg = pipes.make_tex2_bg(device, content_view, mask_view);
-                let clear_dst = !*cleared_output;
-                if clear_dst {
-                    *cleared_output = true;
-                }
-                pipes.s09.encode_pass(
-                    &mut sub_encoder,
-                    S09PassKind::ApplyMask,
-                    out_view,
-                    clear_dst,
-                    &apply_bg,
-                    u_off,
-                );
+                let mask_tex = if mask_is_a {
+                    pipes.s09.mask_accum_a.as_ref().expect("mask accum A")
+                } else {
+                    pipes.s09.mask_accum_b.as_ref().expect("mask accum B")
+                };
+                let key =
+                    pipes
+                        .bg_cache
+                        .ensure_tex2(device, &pipes.tex2_bgl, content_tex, mask_tex);
+                apply_keys.push((key, u_off));
             }
+            let out_view = &pipes.level_outputs[output_page_idx].view;
+            let clear_dst = !*cleared_output;
+            if clear_dst {
+                *cleared_output = true;
+            }
+            pipes.s09.encode_pass_batch(
+                &mut sub_encoder,
+                out_view,
+                clear_dst,
+                apply_keys.iter().map(|&(key, u_off)| {
+                    (S09PassKind::ApplyMask, pipes.bg_cache.get_tex2(key), u_off)
+                }),
+            );
         }
 
         queue.submit(Some(sub_encoder.finish()));
@@ -394,7 +416,9 @@ pub(super) fn render_frame_with_backdrops(
         let gf = ctx.glyph_fallbacks;
         if let Some(pipes) = ctx.pipelines.as_mut() {
             pipes.note_used_level_outputs(out_pages);
-            pipes.s09.note_used_backdrop_resources(max_surfs, bd_pages);
+            pipes
+                .s09
+                .note_used_backdrop_resources(&mut pipes.bg_cache, max_surfs, bd_pages);
         }
         return Ok(EncodeStats {
             glyph_fallbacks: gf,
@@ -420,12 +444,14 @@ pub(super) fn render_frame_with_backdrops(
     let max_surfs = ctx.max_surfaces_used;
     let gf = ctx.glyph_fallbacks;
     let pipes = ctx.pipelines.as_mut().expect("pipelines initialized");
-    let src_view = &pipes.s09.backdrop_surfaces[final_surf_idx].view;
-    let src_tex = src_view.texture();
     let dst_tex = target.texture();
-    if dst_tex.usage().contains(wgpu::TextureUsages::COPY_DST)
-        && src_tex.format() == dst_tex.format()
-    {
+    let can_direct_copy = {
+        let src_tex = pipes.s09.backdrop_surfaces[final_surf_idx].view.texture();
+        dst_tex.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && src_tex.format() == dst_tex.format()
+    };
+    if can_direct_copy {
+        let src_tex = pipes.s09.backdrop_surfaces[final_surf_idx].view.texture();
         encoder.copy_texture_to_texture(
             src_tex.as_image_copy(),
             dst_tex.as_image_copy(),
@@ -436,19 +462,26 @@ pub(super) fn render_frame_with_backdrops(
             },
         );
     } else {
-        let src_bg = pipes.make_tex1_bg(device, src_view);
+        let src_id = pipes.bg_cache.ensure_tex1(
+            device,
+            &pipes.tex1_bgl,
+            &pipes.s09.backdrop_surfaces[final_surf_idx],
+        );
+        let src_bg = pipes.bg_cache.get_tex1(src_id);
         pipes.s09.encode_final_blit(
             queue,
             encoder,
             target,
-            &src_bg,
+            src_bg,
             u32::from(viewport_phys.0),
             u32::from(viewport_phys.1),
             (dst_tex.width(), dst_tex.height()),
         );
     }
     pipes.note_used_level_outputs(out_pages);
-    pipes.s09.note_used_backdrop_resources(max_surfs, bd_pages);
+    pipes
+        .s09
+        .note_used_backdrop_resources(&mut pipes.bg_cache, max_surfs, bd_pages);
 
     Ok(EncodeStats {
         glyph_fallbacks: gf,
@@ -506,9 +539,13 @@ impl BackdropGraphCtx<'_> {
         let snap_surf = depth * 3 + 2;
         {
             let pipes = self.pipelines.as_mut().expect("pipelines");
-            pipes
-                .s09
-                .ensure_backdrop_surface(self.device, surf_a, surface_w, surface_h);
+            pipes.s09.ensure_backdrop_surface(
+                self.device,
+                &mut pipes.bg_cache,
+                surf_a,
+                surface_w,
+                surface_h,
+            );
         }
         self.max_surfaces_used = self.max_surfaces_used.max(surf_a + 1);
         let mut cur_surf = surf_a;
@@ -663,9 +700,13 @@ impl BackdropGraphCtx<'_> {
         let target_surf = if needs_blend_pingpong {
             let other = if *cur_surf == surf_a { surf_b } else { surf_a };
             let pipes = self.pipelines.as_mut().expect("pipelines");
-            pipes
-                .s09
-                .ensure_backdrop_surface(self.device, other, surface_w, surface_h);
+            pipes.s09.ensure_backdrop_surface(
+                self.device,
+                &mut pipes.bg_cache,
+                other,
+                surface_w,
+                surface_h,
+            );
             self.max_surfaces_used = self.max_surfaces_used.max(other + 1);
             other
         } else {
@@ -781,12 +822,14 @@ impl BackdropGraphCtx<'_> {
         let Some(outer_surf) = outer_backdrop_surf else {
             return cur_surf;
         };
-        let min_align = self.device.limits().min_uniform_buffer_offset_alignment;
-        let mut staging = UniformStaging::new(min_align);
         let pipes = self.pipelines.as_mut().expect("pipelines");
-        pipes
-            .s09
-            .ensure_backdrop_surface(self.device, snap_surf, surface_w, surface_h);
+        pipes.s09.ensure_backdrop_surface(
+            self.device,
+            &mut pipes.bg_cache,
+            snap_surf,
+            surface_w,
+            surface_h,
+        );
         self.max_surfaces_used = self.max_surfaces_used.max(snap_surf + 1);
 
         let dst_size = {
@@ -799,36 +842,55 @@ impl BackdropGraphCtx<'_> {
             width: surface_w,
             height: surface_h,
         };
-        let copy_off =
-            staging.push_affine_sample(full, dst_size, full, Affine::IDENTITY, EdgeMode::Clamp);
-        let over_off =
-            staging.push_affine_sample(full, dst_size, full, Affine::IDENTITY, EdgeMode::Clamp);
-        pipes.upload_uniforms(self.device, self.queue, staging.as_bytes());
+        pipes.staging.clear();
+        let copy_off = pipes.staging.push_affine_sample(
+            full,
+            dst_size,
+            full,
+            Affine::IDENTITY,
+            EdgeMode::Clamp,
+        );
+        let over_off = pipes.staging.push_affine_sample(
+            full,
+            dst_size,
+            full,
+            Affine::IDENTITY,
+            EdgeMode::Clamp,
+        );
+        pipes.upload_staged_uniforms(self.device, self.queue);
 
+        let outer_id = pipes.bg_cache.ensure_tex1(
+            self.device,
+            &pipes.tex1_bgl,
+            &pipes.s09.backdrop_surfaces[outer_surf],
+        );
+        let cur_id = pipes.bg_cache.ensure_tex1(
+            self.device,
+            &pipes.tex1_bgl,
+            &pipes.s09.backdrop_surfaces[cur_surf],
+        );
         let mut sub_encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("zenui backdrop passthrough snapshot encoder"),
             });
-        let outer_bg =
-            pipes.make_tex1_bg(self.device, &pipes.s09.backdrop_surfaces[outer_surf].view);
-        let cur_bg = pipes.make_tex1_bg(self.device, &pipes.s09.backdrop_surfaces[cur_surf].view);
         let dst_view = &pipes.s09.backdrop_surfaces[snap_surf].view;
-        pipes.s09.encode_pass(
+        pipes.s09.encode_pass_batch(
             &mut sub_encoder,
-            S09PassKind::AffineSample,
             dst_view,
             true,
-            &outer_bg,
-            copy_off,
-        );
-        pipes.s09.encode_pass(
-            &mut sub_encoder,
-            S09PassKind::AffineSampleSrcOver,
-            dst_view,
-            false,
-            &cur_bg,
-            over_off,
+            [
+                (
+                    S09PassKind::AffineSample,
+                    pipes.bg_cache.get_tex1(outer_id),
+                    copy_off,
+                ),
+                (
+                    S09PassKind::AffineSampleSrcOver,
+                    pipes.bg_cache.get_tex1(cur_id),
+                    over_off,
+                ),
+            ],
         );
         self.queue.submit(Some(sub_encoder.finish()));
         snap_surf
@@ -842,8 +904,6 @@ impl BackdropGraphCtx<'_> {
         surface_w: u32,
         surface_h: u32,
     ) {
-        let min_align = self.device.limits().min_uniform_buffer_offset_alignment;
-        let mut staging = UniformStaging::new(min_align);
         let pipes = self.pipelines.as_mut().expect("pipelines");
         let dst_size = {
             let t = &pipes.s09.backdrop_surfaces[dst_surf];
@@ -855,23 +915,33 @@ impl BackdropGraphCtx<'_> {
             width: surface_w,
             height: surface_h,
         };
-        let over_off =
-            staging.push_affine_sample(full, dst_size, full, Affine::IDENTITY, EdgeMode::Clamp);
-        pipes.upload_uniforms(self.device, self.queue, staging.as_bytes());
+        pipes.staging.clear();
+        let over_off = pipes.staging.push_affine_sample(
+            full,
+            dst_size,
+            full,
+            Affine::IDENTITY,
+            EdgeMode::Clamp,
+        );
+        pipes.upload_staged_uniforms(self.device, self.queue);
 
+        let src_id = pipes.bg_cache.ensure_tex1(
+            self.device,
+            &pipes.tex1_bgl,
+            &pipes.s09.backdrop_surfaces[src_surf],
+        );
         let mut sub_encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("zenui backdrop passthrough composite encoder"),
             });
-        let src_bg = pipes.make_tex1_bg(self.device, &pipes.s09.backdrop_surfaces[src_surf].view);
         let dst_view = &pipes.s09.backdrop_surfaces[dst_surf].view;
         pipes.s09.encode_pass(
             &mut sub_encoder,
             S09PassKind::AffineSampleSrcOver,
             dst_view,
             false,
-            &src_bg,
+            pipes.bg_cache.get_tex1(src_id),
             over_off,
         );
         self.queue.submit(Some(sub_encoder.finish()));
@@ -1021,8 +1091,6 @@ impl BackdropGraphCtx<'_> {
             height: task.slot_h,
         };
         let needs_c = task_needs_scratch_c(&task);
-        let min_align = self.device.limits().min_uniform_buffer_offset_alignment;
-        let mut staging = UniformStaging::new(min_align);
 
         if task.ops.is_empty() && !task.has_mask {
             // 纯隔离 Backdrop Root（如 `opacity < 1` / `clip-path` / `mix-blend-mode` / 外层 `backdrop-filter`）：
@@ -1033,27 +1101,31 @@ impl BackdropGraphCtx<'_> {
                 let t = &pipes.level_outputs[page_idx];
                 (t.width, t.height)
             };
-            let u_off = staging.push_affine_sample(
+            pipes.staging.clear();
+            let u_off = pipes.staging.push_affine_sample(
                 slot,
                 out_size,
                 slot,
                 Affine::IDENTITY,
                 EdgeMode::Transparent,
             );
-            pipes.upload_uniforms(self.device, self.queue, staging.as_bytes());
+            pipes.upload_staged_uniforms(self.device, self.queue);
+            let src_id = pipes.bg_cache.ensure_tex1(
+                self.device,
+                &pipes.tex1_bgl,
+                &pipes.s09.backdrop_surfaces[surf_idx],
+            );
             let mut sub_encoder = self
                 .device
                 .create_command_encoder(&CommandEncoderDescriptor {
                     label: Some("zenui nested backdrop copy encoder"),
                 });
-            let tex_bg =
-                pipes.make_tex1_bg(self.device, &pipes.s09.backdrop_surfaces[surf_idx].view);
             pipes.s09.encode_pass(
                 &mut sub_encoder,
                 S09PassKind::AffineSample,
                 &pipes.level_outputs[page_idx].view,
                 true,
-                &tex_bg,
+                pipes.bg_cache.get_tex1(src_id),
                 u_off,
             );
             self.queue.submit(Some(sub_encoder.finish()));
@@ -1072,7 +1144,8 @@ impl BackdropGraphCtx<'_> {
                 pipes.ensure_level_output(self.device, page_idx, task.slot_w, task.slot_h);
 
                 let tex_sizes = pool_sizes_for(pipes, page_idx, needs_c);
-                let copy_off = staging.push_affine_sample(
+                pipes.staging.clear();
+                let copy_off = pipes.staging.push_affine_sample(
                     slot,
                     tex_sizes.a,
                     slot,
@@ -1094,7 +1167,7 @@ impl BackdropGraphCtx<'_> {
                             None,
                             EdgeMode::Transparent,
                             tex_sizes,
-                            &mut staging,
+                            &mut pipes.staging,
                             &mut scheduled,
                         )
                     }
@@ -1109,50 +1182,37 @@ impl BackdropGraphCtx<'_> {
                         Some(TexRole::LevelOutput),
                         EdgeMode::Transparent,
                         tex_sizes,
-                        &mut staging,
+                        &mut pipes.staging,
                         &mut scheduled,
                     )
                 };
-                pipes.upload_uniforms(self.device, self.queue, staging.as_bytes());
+                pipes.upload_staged_uniforms(self.device, self.queue);
+                let copy_id = pipes.bg_cache.ensure_tex1(
+                    self.device,
+                    &pipes.tex1_bgl,
+                    &pipes.s09.backdrop_surfaces[surf_idx],
+                );
                 let mut sub_encoder =
                     self.device
                         .create_command_encoder(&CommandEncoderDescriptor {
                             label: Some("zenui nested backdrop filter encoder"),
                         });
-                let copy_bg =
-                    pipes.make_tex1_bg(self.device, &pipes.s09.backdrop_surfaces[surf_idx].view);
                 pipes.s09.encode_pass(
                     &mut sub_encoder,
                     S09PassKind::AffineSample,
                     &pipes.scratch_a.as_ref().expect("scratch A").view,
                     true,
-                    &copy_bg,
+                    pipes.bg_cache.get_tex1(copy_id),
                     copy_off,
                 );
-                for pass in &scheduled {
-                    let dst_view = view_of_role(pipes, page_idx, pass.dst);
-                    let clear_dst = pass.dst == TexRole::LevelOutput && !cleared_output;
-                    if clear_dst {
-                        cleared_output = true;
-                    }
-                    let tex_bg = match pass.src1 {
-                        Some(src1) => pipes.make_tex2_bg(
-                            self.device,
-                            view_of_role(pipes, page_idx, pass.src0),
-                            view_of_role(pipes, page_idx, src1),
-                        ),
-                        None => pipes
-                            .make_tex1_bg(self.device, view_of_role(pipes, page_idx, pass.src0)),
-                    };
-                    pipes.encode_pass(
-                        &mut sub_encoder,
-                        pass.kind,
-                        dst_view,
-                        clear_dst,
-                        &tex_bg,
-                        pass.uniform_offset,
-                    );
-                }
+                pipes.encode_scheduled_passes(
+                    self.device,
+                    &mut sub_encoder,
+                    &scheduled,
+                    false,
+                    page_idx,
+                    &mut cleared_output,
+                );
                 self.queue.submit(Some(sub_encoder.finish()));
                 role
             };
@@ -1181,7 +1241,6 @@ impl BackdropGraphCtx<'_> {
                     self.resources,
                     pipes,
                     self.bindings,
-                    &mut staging,
                     self.tile_budget,
                 )?;
             }
@@ -1248,8 +1307,6 @@ impl BackdropGraphCtx<'_> {
         }
 
         let pages = shelf_pack_pages(tasks, self.max_dim);
-        let min_align = self.device.limits().min_uniform_buffer_offset_alignment;
-        let mut staging = UniformStaging::new(min_align);
         let src_rect = AtlasSlot {
             x0: 0,
             y0: 0,
@@ -1268,9 +1325,13 @@ impl BackdropGraphCtx<'_> {
             if needs_c {
                 pipes.ensure_scratch_c(self.device, atlas_w, atlas_h);
             }
-            pipes
-                .s09
-                .ensure_backdrop_output(self.device, bd_page, atlas_w, atlas_h);
+            pipes.s09.ensure_backdrop_output(
+                self.device,
+                &mut pipes.bg_cache,
+                bd_page,
+                atlas_w,
+                atlas_h,
+            );
 
             let tex_sizes = {
                 let a = pipes.scratch_a.as_ref().expect("scratch A");
@@ -1290,12 +1351,12 @@ impl BackdropGraphCtx<'_> {
                 }
             };
 
-            staging.clear();
+            pipes.staging.clear();
             let mut extract_offsets: Vec<u32> = Vec::with_capacity(packed_tasks.len());
-            let mut scheduled: Vec<ScheduledPass> = Vec::new();
+            let mut slot_queues: Vec<Vec<ScheduledPass>> = Vec::with_capacity(packed_tasks.len());
             for pt in &packed_tasks {
                 let local_to_src = root_base_transform * pt.task.composite_transform;
-                let u_off = staging.push_affine_sample(
+                let u_off = pipes.staging.push_affine_sample(
                     pt.slot,
                     tex_sizes.a,
                     src_rect,
@@ -1304,6 +1365,7 @@ impl BackdropGraphCtx<'_> {
                 );
                 extract_offsets.push(u_off);
 
+                let mut q = Vec::new();
                 schedule_slot_passes_with_edge(
                     &pt.task.ops,
                     pt.task.scale_x,
@@ -1314,66 +1376,51 @@ impl BackdropGraphCtx<'_> {
                     Some(TexRole::LevelOutput),
                     EdgeMode::Clamp,
                     tex_sizes,
-                    &mut staging,
-                    &mut scheduled,
+                    &mut pipes.staging,
+                    &mut q,
                 );
+                if !q.is_empty() {
+                    slot_queues.push(q);
+                }
             }
+            let scheduled = coalesce_independent_slot_passes(&slot_queues);
 
-            pipes.upload_uniforms(self.device, self.queue, staging.as_bytes());
+            pipes.upload_staged_uniforms(self.device, self.queue);
             let mut sub_encoder = self
                 .device
                 .create_command_encoder(&CommandEncoderDescriptor {
                     label: Some("zenui backdrop wave encoder"),
                 });
 
-            // 1. 从当前 Backdrop 表面按 `EdgeMode::Clamp` 抽取各槽位至 `ScratchA`。
+            // 1. 单次 `RenderPass` 从当前 Backdrop 表面按 `EdgeMode::Clamp` 批量抽取全部槽位至 `ScratchA`。
             {
-                let src_view = &pipes.s09.backdrop_surfaces[src_surf_idx].view;
+                let extract_id = pipes.bg_cache.ensure_tex1(
+                    self.device,
+                    &pipes.tex1_bgl,
+                    &pipes.s09.backdrop_surfaces[src_surf_idx],
+                );
                 let scratch_a_view = &pipes.scratch_a.as_ref().expect("scratch A").view;
-                let extract_bg = pipes.make_tex1_bg(self.device, src_view);
-                for (idx, &u_off) in extract_offsets.iter().enumerate() {
-                    pipes.s09.encode_pass(
-                        &mut sub_encoder,
-                        S09PassKind::AffineSample,
-                        scratch_a_view,
-                        idx == 0,
-                        &extract_bg,
-                        u_off,
-                    );
-                }
-            }
-
-            // 2. 执行全部 `EdgeMode::Clamp` WGSL 滤波链并写入 `backdrop_outputs[bd_page]`。
-            let view_of = |role: TexRole| -> &TextureView {
-                match role {
-                    TexRole::ScratchA => &pipes.scratch_a.as_ref().expect("scratch A").view,
-                    TexRole::ScratchB => &pipes.scratch_b.as_ref().expect("scratch B").view,
-                    TexRole::ScratchC => &pipes.scratch_c.as_ref().expect("scratch C").view,
-                    TexRole::LevelOutput => &pipes.s09.backdrop_outputs[bd_page].view,
-                }
-            };
-            let mut cleared_output = false;
-            for pass in &scheduled {
-                let dst_view = view_of(pass.dst);
-                let clear_dst = pass.dst == TexRole::LevelOutput && !cleared_output;
-                if clear_dst {
-                    cleared_output = true;
-                }
-                let tex_bg = match pass.src1 {
-                    Some(src1) => {
-                        pipes.make_tex2_bg(self.device, view_of(pass.src0), view_of(src1))
-                    }
-                    None => pipes.make_tex1_bg(self.device, view_of(pass.src0)),
-                };
-                pipes.encode_pass(
+                let extract_bg = pipes.bg_cache.get_tex1(extract_id);
+                pipes.s09.encode_pass_batch(
                     &mut sub_encoder,
-                    pass.kind,
-                    dst_view,
-                    clear_dst,
-                    &tex_bg,
-                    pass.uniform_offset,
+                    scratch_a_view,
+                    true,
+                    extract_offsets
+                        .iter()
+                        .map(|&u_off| (S09PassKind::AffineSample, extract_bg, u_off)),
                 );
             }
+
+            // 2. 按同目标合批执行全部 `EdgeMode::Clamp` WGSL 滤波链并写入 `backdrop_outputs[bd_page]`。
+            let mut cleared_output = false;
+            pipes.encode_scheduled_passes(
+                self.device,
+                &mut sub_encoder,
+                &scheduled,
+                true,
+                bd_page,
+                &mut cleared_output,
+            );
 
             self.queue.submit(Some(sub_encoder.finish()));
             self.bindings

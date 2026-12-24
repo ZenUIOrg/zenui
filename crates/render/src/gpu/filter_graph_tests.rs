@@ -167,3 +167,62 @@ fn compute_chain_slot_bounds_preserves_intermediate_offscreen_shadow_for_downstr
     assert_eq!(passes[1].src0, TexRole::ScratchB);
     assert_eq!(passes[1].dst, TexRole::LevelOutput);
 }
+
+#[test]
+fn precomputed_gaussian_weights_are_normalized_and_monotonic() {
+    for (sigma, radius) in [(0.5_f32, 2), (2.5, 8), (6.0, 18), (12.0, 36), (16.0, 48)] {
+        let weights = compute_gaussian_weights(sigma, radius);
+        let mut sum = f64::from(weights[0]);
+        for k in 1..=(radius as usize) {
+            assert!(
+                weights[k] > 0.0 && weights[k] <= weights[k - 1] + 1e-7,
+                "weights must decrease monotonically at k={k} for sigma={sigma}"
+            );
+            sum += 2.0 * f64::from(weights[k]);
+        }
+        assert!(
+            (sum - 1.0).abs() < 1e-5,
+            "symmetric Gaussian kernel sum must equal 1.0, got {sum} for sigma={sigma}, radius={radius}"
+        );
+        for &tail in &weights[(radius as usize + 1)..] {
+            assert_eq!(tail, 0.0, "unused tail weight slots must stay zero");
+        }
+    }
+}
+
+#[test]
+fn coalesce_independent_slot_passes_groups_by_dst_and_preserves_per_slot_fifo() {
+    let mk = |src0: TexRole, dst: TexRole, off: u32| ScheduledPass {
+        kind: FilterPassKind::Blur,
+        src0,
+        src1: None,
+        dst,
+        uniform_offset: off,
+    };
+    // 4 independent blurred slots: each has ScratchA->ScratchB followed by ScratchB->LevelOutput.
+    let queues: Vec<Vec<ScheduledPass>> = (0..4_u32)
+        .map(|i| {
+            vec![
+                mk(TexRole::ScratchA, TexRole::ScratchB, i * 2),
+                mk(TexRole::ScratchB, TexRole::LevelOutput, i * 2 + 1),
+            ]
+        })
+        .collect();
+    let merged = coalesce_independent_slot_passes(&queues);
+    assert_eq!(merged.len(), 8);
+    // All 4 ScratchB passes collapse into run 0, then all 4 LevelOutput passes into run 1.
+    assert!(merged[..4].iter().all(|p| p.dst == TexRole::ScratchB));
+    assert!(merged[4..].iter().all(|p| p.dst == TexRole::LevelOutput));
+    // Verify per-slot FIFO order strictly preserved: (i*2) precedes (i*2+1).
+    for i in 0..4_u32 {
+        let p0 = merged
+            .iter()
+            .position(|p| p.uniform_offset == i * 2)
+            .unwrap();
+        let p1 = merged
+            .iter()
+            .position(|p| p.uniform_offset == i * 2 + 1)
+            .unwrap();
+        assert!(p0 < p1, "slot {i} pass order violated");
+    }
+}

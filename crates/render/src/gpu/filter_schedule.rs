@@ -455,3 +455,60 @@ fn schedule_direct_separable_blur(
         push_axis(src, dst, (0.0, 1.0), sigma_y);
     }
 }
+
+/// 将同图集页上互不重叠的多槽位独立 pass 队列按同目标 `TexRole` 贪心合批：
+/// - 单个槽位内部严格保持 FIFO 依赖顺序；
+/// - 每次批选出就绪队头数量最多的目标 `TexRole`（平局按 `ScratchB -> ScratchC -> ScratchA -> LevelOutput`），
+///   每槽位本批最多推进 1 步，确保无写后读与同纹理读写冲突，最大化单次 `RenderPass` 合并度。
+pub(super) fn coalesce_independent_slot_passes(
+    slot_queues: &[Vec<ScheduledPass>],
+) -> Vec<ScheduledPass> {
+    let total: usize = slot_queues.iter().map(Vec::len).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    if slot_queues.len() == 1 {
+        return slot_queues[0].clone();
+    }
+    let mut merged = Vec::with_capacity(total);
+    let mut heads = vec![0usize; slot_queues.len()];
+    const ORDER: [TexRole; 4] = [
+        TexRole::ScratchB,
+        TexRole::ScratchC,
+        TexRole::ScratchA,
+        TexRole::LevelOutput,
+    ];
+    let role_idx = |r: TexRole| match r {
+        TexRole::ScratchB => 0,
+        TexRole::ScratchC => 1,
+        TexRole::ScratchA => 2,
+        TexRole::LevelOutput => 3,
+    };
+    while merged.len() < total {
+        let mut counts = [0usize; 4];
+        for (q, &h) in slot_queues.iter().zip(heads.iter()) {
+            if let Some(p) = q.get(h) {
+                counts[role_idx(p.dst)] += 1;
+            }
+        }
+        let mut best_i = 0usize;
+        for i in 1..4 {
+            if counts[i] > counts[best_i] {
+                best_i = i;
+            }
+        }
+        if counts[best_i] == 0 {
+            break;
+        }
+        let target_role = ORDER[best_i];
+        for (q, h) in slot_queues.iter().zip(heads.iter_mut()) {
+            if let Some(&p) = q.get(*h)
+                && p.dst == target_role
+            {
+                merged.push(p);
+                *h += 1;
+            }
+        }
+    }
+    merged
+}
