@@ -2890,8 +2890,8 @@ fn pure_static_page_resize_resolves_zero_styles_and_dpr_only_skips_layout() {
 }
 
 #[test]
-fn incremental_viewport_resize_handles_non_root_cb_oof_replaced_image_container_hysteresis_and_cqw()
-{
+fn incremental_viewport_resize_handles_non_root_cb_oof_replaced_image_container_hysteresis_and_drag_over()
+ {
     use zenui::prelude::*;
 
     // 1. 非根包含块托管 OOF 后代 + 无缓存 `<image>` 替换叶（fixed 与 vw）+ `@media (aspect-ratio)` 零视口。
@@ -3039,7 +3039,7 @@ fn incremental_viewport_resize_handles_non_root_cb_oof_replaced_image_container_
         Some(Color::Literal([0x00, 0xff, 0x00, 255]))
     );
 
-    // 缩回 400×600（driver = 25vw = 100px < 150px）：不得滞回在 200px/#00ff00，且同表无关兄弟跳过重求值。
+    // 缩回 400×600（driver = 25vw = 100px < 150px）：不得滞回在 200px 绿色态，且同表无关兄弟跳过重求值。
     let s_narrow =
         Scene::build_cached(snap2, vp(400.0, 600.0), &env, &idle, &mut cache2).expect("narrow");
     assert_eq!(s_narrow.layout_stats().full_rebuilds(), 0);
@@ -3093,5 +3093,90 @@ fn incremental_viewport_resize_handles_non_root_cb_oof_replaced_image_container_
             .resolved_style()
             .background(),
         Some(Color::Literal([0x00, 0xff, 0x00, 255]))
+    );
+
+    // 4. 运行时动态注入属性 `[data-drag-over]` 门控的 `@container` 规则在建树时属性尚未存在，
+    //    随后经 `sync_interaction_incremental` 注入并缩放视口时不得滞回在旧容器宽度。
+    #[component]
+    fn DragOverContainerHysteresisView() -> MountResult<MountPlan> {
+        css! {
+            .outer { display: flex; flex-direction: column; }
+            .cq-box { container-type: inline-size; align-self: flex-start; }
+            .driver { width: 25vw; height: 10px; }
+            .drop-zone { width: 100px; height: 20px; background-color: #111111; }
+            @container (min-width: 150px) {
+                .drop-zone[data-drag-over] { width: 200px; background-color: #00ff00; }
+            }
+        }
+        view! {
+            <view class="outer">
+                <view aria:label="cq-box" class="cq-box">
+                    <view aria:label="driver" class="driver" />
+                    <view aria:label="drop-zone" class="drop-zone" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app3 = Runtime::new();
+    app3.mount(|| view! { <DragOverContainerHysteresisView /> })
+        .expect("mount3");
+    let u3 = app3.presentation_update().expect("u3");
+    let snap3 = u3.snapshot();
+    let drop_id = snap3.find_label("drop-zone").expect("drop").id();
+    let cq3_id = snap3.find_label("cq-box").expect("cq3").id();
+    let drag_env = SceneEnv::default().with_drag_over(Some(drop_id));
+
+    let mut cache3 = SceneCache::new();
+    // 帧 1：无拖拽态建树（此时 `data-drag-over` 缺席）。
+    let d1 = Scene::build_cached(snap3, vp(800.0, 600.0), &env, &idle, &mut cache3).expect("d1");
+    assert!((d1.node(drop_id).unwrap().rect().width - 100.0).abs() < 1.0);
+    // 帧 2：拖拽进入，原地注入 `data-drag-over` 并命中 `@container (min-width: 150px)`。
+    let d2 =
+        Scene::build_cached(snap3, vp(800.0, 600.0), &drag_env, &idle, &mut cache3).expect("d2");
+    assert_eq!(d2.layout_stats().full_rebuilds(), 0);
+    assert!((d2.node(drop_id).unwrap().rect().width - 200.0).abs() < 1.0);
+    assert_eq!(
+        d2.node(drop_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xff, 0x00, 255]))
+    );
+    assert_scene_matches_fresh(
+        &d2,
+        snap3,
+        vp(800.0, 600.0),
+        &drag_env,
+        &idle,
+        "drag-cq-wide",
+    );
+    // 帧 3：保持拖拽态并将视口缩至 400×600（driver = 100px < 150px），必须退回 100px 基准态。
+    let d3 =
+        Scene::build_cached(snap3, vp(400.0, 600.0), &drag_env, &idle, &mut cache3).expect("d3");
+    assert_eq!(d3.layout_stats().full_rebuilds(), 0);
+    assert!((d3.node(cq3_id).unwrap().rect().width - 100.0).abs() < 1.0);
+    assert!((d3.node(drop_id).unwrap().rect().width - 100.0).abs() < 1.0);
+    assert_eq!(
+        d3.node(drop_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255]))
+    );
+    assert_scene_matches_fresh(
+        &d3,
+        snap3,
+        vp(400.0, 600.0),
+        &drag_env,
+        &idle,
+        "drag-cq-narrow",
+    );
+    // 帧 4：再放大回 800×600，重新激活 200px 绿色态并与预言机一致。
+    let d4 =
+        Scene::build_cached(snap3, vp(800.0, 600.0), &drag_env, &idle, &mut cache3).expect("d4");
+    assert_eq!(d4.layout_stats().full_rebuilds(), 0);
+    assert!((d4.node(drop_id).unwrap().rect().width - 200.0).abs() < 1.0);
+    assert_scene_matches_fresh(
+        &d4,
+        snap3,
+        vp(800.0, 600.0),
+        &drag_env,
+        &idle,
+        "drag-cq-wide-again",
     );
 }

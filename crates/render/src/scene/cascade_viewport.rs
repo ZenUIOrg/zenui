@@ -286,29 +286,13 @@ impl TreeViewportIndex {
         }
         self.global_summary_dirty = false;
         let mut merged = EvaluatedViewportMedia::default();
-        let merge_one = |dst: &mut EvaluatedViewportMedia, src: &EvaluatedViewportMedia| {
-            dst.width_breakpoints
-                .extend_from_slice(&src.width_breakpoints);
-            dst.height_breakpoints
-                .extend_from_slice(&src.height_breakpoints);
-            dst.dpr_breakpoints.extend_from_slice(&src.dpr_breakpoints);
-            dst.has_dynamic_width_media |= src.has_dynamic_width_media;
-            dst.has_dynamic_height_media |= src.has_dynamic_height_media;
-            dst.has_dynamic_dpr_media |= src.has_dynamic_dpr_media;
-            dst.has_orientation_media |= src.has_orientation_media;
-            dst.has_aspect_ratio_media |= src.has_aspect_ratio_media;
-            dst.affects_doc_rules |= src.affects_doc_rules;
-            dst.affects_keyframes |= src.affects_keyframes;
-        };
         for entry in self.media_sheets.values() {
-            merge_one(&mut merged, &entry.eval);
+            merged.merge_from(&entry.eval);
             if let Some(desc) = &entry.desc_eval {
-                merge_one(&mut merged, desc);
+                merged.merge_from(desc);
             }
         }
-        sort_dedup_f64(&mut merged.width_breakpoints);
-        sort_dedup_f64(&mut merged.height_breakpoints);
-        sort_dedup_f64(&mut merged.dpr_breakpoints);
+        merged.finalize_sorted();
         self.global_eval = merged;
     }
 
@@ -405,12 +389,6 @@ impl TreeViewportIndex {
             keyframes_media_crossed,
         }
     }
-}
-
-fn sort_dedup_f64(values: &mut Vec<f64>) {
-    values.retain(|v| v.is_finite());
-    values.sort_by(f64::total_cmp);
-    values.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
 }
 
 #[cfg(test)]

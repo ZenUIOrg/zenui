@@ -1563,3 +1563,59 @@ fn element_tree_set_node_attr_bumps_instance_id_under_full_cascade() {
         "set_node_attr must bump instance_id under FullCascade so attr()/match caches invalidate"
     );
 }
+
+#[test]
+fn effective_deps_exempts_runtime_injected_attrs_for_cq_and_hover_while_pruning_static_attrs() {
+    let sheet = CompiledSheet::parse_css(
+        r#"
+        @container (min-width: 150px) {
+            .drop[data-drag-over] { width: 200px; }
+            .pop-side[data-side="top"] { width: 200px; }
+            .pop-align[data-align="end"] { height: 80px; }
+            .static-only[data-kind="rare"] { width: 200px; }
+        }
+        .drop[data-drag-over]:hover { opacity: 0.5; }
+        "#,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("compile sheet");
+
+    let mut drop_facts = NodeFacts::new("view");
+    drop_facts.classes.push("drop".to_owned());
+    let drop_deps = sheet.effective_deps_for_node(&drop_facts);
+    assert!(
+        drop_deps.has_container_queries,
+        "[data-drag-over] must not be statically pruned from @container deps before drag entry"
+    );
+    assert!(
+        drop_deps.self_states.contains(PseudoStateFlags::HOVER),
+        "[data-drag-over]:hover must preserve HOVER self-state dep before drag entry"
+    );
+
+    let mut side_facts = NodeFacts::new("view");
+    side_facts.classes.push("pop-side".to_owned());
+    assert!(
+        sheet
+            .effective_deps_for_node(&side_facts)
+            .has_container_queries,
+        "[data-side] must not be statically pruned before overlay placement feedback"
+    );
+
+    let mut align_facts = NodeFacts::new("view");
+    align_facts.classes.push("pop-align".to_owned());
+    assert!(
+        sheet
+            .effective_deps_for_node(&align_facts)
+            .has_container_queries,
+        "[data-align] must not be statically pruned before overlay placement feedback"
+    );
+
+    let mut static_facts = NodeFacts::new("view");
+    static_facts.classes.push("static-only".to_owned());
+    assert!(
+        !sheet
+            .effective_deps_for_node(&static_facts)
+            .has_container_queries,
+        "unrelated static attribute selectors must still be pruned when absent"
+    );
+}

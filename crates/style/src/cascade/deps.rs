@@ -491,6 +491,16 @@ fn presence_attr_state_flag(name: &str) -> PseudoStateFlags {
     }
 }
 
+/// 宿主或渲染器可在快照外就地注入的属性：不得按建树初值做静态剪枝，
+/// 否则后续经 `ElementTree::set_node_attr` 写入后将漏掉 `@container` 重置与交互状态依赖。
+#[inline]
+fn is_runtime_injected_attr(name: &str) -> bool {
+    !presence_attr_state_flag(name).is_empty()
+        || name.eq_ignore_ascii_case("data-drag-over")
+        || name.eq_ignore_ascii_case("data-side")
+        || name.eq_ignore_ascii_case("data-align")
+}
+
 fn analyze_selector_list_core(
     selector: &SelectorList,
     conditions: &[std::sync::Arc<RuleCondition>],
@@ -921,7 +931,7 @@ fn compound_static_may_match(
                 }
             }
             SimpleSelector::Attribute(attr) => {
-                if !presence_attr_state_flag(&attr.name).is_empty() {
+                if is_runtime_injected_attr(&attr.name) {
                     continue;
                 }
                 if !attr_matches_node(attr, node) {
