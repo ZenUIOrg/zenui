@@ -68,7 +68,7 @@ pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
 pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Visual};
 pub(crate) use paint_record::{
     DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PagedItems,
-    PaintChunk, PaintElement,
+    PaintChunk, PaintElement, empty_text_runs_arc,
 };
 pub(crate) use paint_visuals::{DynamicColorOverride, IconPaint, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};

@@ -5,6 +5,9 @@
 //! [`ColorGlyphFormat::Monochrome`] 处理：单色轮廓是最后一种绘制方式，
 //! 具体缺字形时由绘制层给出显式替换。
 
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
 use parley::FontData;
 use skrifa::bitmap::BitmapData;
 use skrifa::instance::Size;
@@ -29,12 +32,33 @@ pub enum ColorGlyphFormat {
     Bitmap,
 }
 
-/// 识别字体声明的彩色表示。
+const COLOR_FORMAT_CACHE_LIMIT: usize = 4096;
+
+/// 识别字体声明的彩色表示（按 `Blob::id() + face index` 缓存，避免逐 `TextRun` 重复扫描 sfnt 表目录）。
 ///
 /// COLR 需要同时存在 CPAL 才算可着色；缺少调色板的容器按损坏处理并回退
 /// 单色。位图只在 CBDT 与 CBLC 成对出现，或 sbix 存在时报告；单字形是否
 /// 自带可绘制位图由绘制阶段逐字形决定。
 pub(crate) fn classify(font: &FontData) -> ColorGlyphFormat {
+    static CACHE: OnceLock<RwLock<HashMap<(u64, u32), ColorGlyphFormat>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (font.data.id(), font.index);
+    if let Ok(guard) = cache.read()
+        && let Some(&fmt) = guard.get(&key)
+    {
+        return fmt;
+    }
+    let fmt = classify_uncached(font);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= COLOR_FORMAT_CACHE_LIMIT {
+            guard.clear();
+        }
+        guard.insert(key, fmt);
+    }
+    fmt
+}
+
+fn classify_uncached(font: &FontData) -> ColorGlyphFormat {
     let bytes = font.data.data();
     let Some(face) = face_offset(bytes, font.index) else {
         return ColorGlyphFormat::Monochrome;

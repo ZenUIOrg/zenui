@@ -1,6 +1,6 @@
 //! 已整形文本结果（[`ShapedText`]）、行视觉几何与绝对坐标 glyph run 发射。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parley::layout::PositionedLayoutItem;
 use parley::{Affinity, Cursor, Layout, Selection};
@@ -32,6 +32,8 @@ pub(crate) struct ShapedText {
     visible: usize,
     /// 源文本字符总数。
     source: usize,
+    /// 原点为 `(0, 0)` 时的已物化字形 run 懒缓存（跨帧零分配共享）。
+    zero_runs: Arc<OnceLock<(FontSmoothingVal, Arc<[TextRun]>)>>,
 }
 
 impl ShapedText {
@@ -51,6 +53,7 @@ impl ShapedText {
             inserted_hyphen_bytes: inserted_hyphen_bytes.into_boxed_slice(),
             visible: source,
             source,
+            zero_runs: Arc::new(OnceLock::new()),
         }
     }
 
@@ -71,7 +74,13 @@ impl ShapedText {
             inserted_hyphen_bytes: inserted_hyphen_bytes.into_boxed_slice(),
             visible: visible_source_chars.min(source),
             source,
+            zero_runs: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// 是否以省略号、自定义串或裁剪丢弃了源文本后缀。
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.visible < self.source
     }
 
     /// 已接受布局。
@@ -100,12 +109,6 @@ impl ShapedText {
     #[cfg(test)]
     pub(crate) fn visible_display_byte(&self) -> usize {
         self.visible_display_byte
-    }
-
-    /// 是否以省略号、自定义串或裁剪丢弃了源文本后缀。
-    #[cfg(test)]
-    pub(crate) fn is_truncated(&self) -> bool {
-        self.visible < self.source
     }
 
     /// 源字符偏移处的整形文本字节偏移（隐藏后缀折叠至可见前缀末尾）。
@@ -338,6 +341,26 @@ pub(crate) fn line_geometry(layout: &Layout<()>, origin: Point) -> Vec<LineGeome
     lines
 }
 
+/// 返回原点 `origin` 处的不可变共享字形 run 切片；`origin == Point::ZERO` 时经 `OnceLock` 零分配复用。
+pub(crate) fn runs_arc(
+    shaped: &ShapedText,
+    origin: Point,
+    font_smoothing: FontSmoothingVal,
+) -> Arc<[TextRun]> {
+    if origin.x == 0.0 && origin.y == 0.0 {
+        let (cached_smoothing, cached_runs) = shaped.zero_runs.get_or_init(|| {
+            (
+                font_smoothing,
+                build_runs_arc(shaped, Point::ZERO, font_smoothing),
+            )
+        });
+        if *cached_smoothing == font_smoothing {
+            return Arc::clone(cached_runs);
+        }
+    }
+    build_runs_arc(shaped, origin, font_smoothing)
+}
+
 /// 把已断行的显示文本转换成绝对坐标的 glyph run（附带 `-webkit-font-smoothing` 渲染提示）。
 pub(crate) fn runs(
     shaped: &ShapedText,
@@ -357,7 +380,16 @@ pub(crate) fn runs(
             } else {
                 0.0
             };
-            runs.push(TextRun::new(
+            let glyphs: Arc<[PositionedGlyph]> = glyph_run
+                .positioned_glyphs()
+                .map(|glyph| PositionedGlyph {
+                    id: glyph.id,
+                    x: origin.x + glyph.x,
+                    y: origin.y + glyph.y,
+                    advance: glyph.advance,
+                })
+                .collect();
+            runs.push(TextRun::from_glyphs_arc(
                 run.font().clone(),
                 run.font_size(),
                 run.normalized_coords()
@@ -365,15 +397,7 @@ pub(crate) fn runs(
                     .map(|coord| coord.to_bits())
                     .collect(),
                 origin.y + glyph_run.baseline(),
-                glyph_run
-                    .positioned_glyphs()
-                    .map(|glyph| PositionedGlyph {
-                        id: glyph.id,
-                        x: origin.x + glyph.x,
-                        y: origin.y + glyph.y,
-                        advance: glyph.advance,
-                    })
-                    .collect(),
+                glyphs,
                 skew_degrees,
                 run.font_metrics().underline_size,
                 font_smoothing,
@@ -381,6 +405,19 @@ pub(crate) fn runs(
         }
     }
     runs
+}
+
+fn build_runs_arc(
+    shaped: &ShapedText,
+    origin: Point,
+    font_smoothing: FontSmoothingVal,
+) -> Arc<[TextRun]> {
+    let built = runs(shaped, origin, font_smoothing);
+    if built.is_empty() {
+        crate::scene::empty_text_runs_arc()
+    } else {
+        Arc::from(built)
+    }
 }
 
 fn caret_at_byte(layout: &Layout<()>, origin: Point, byte: usize) -> Rect {

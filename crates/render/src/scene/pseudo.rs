@@ -1436,7 +1436,7 @@ pub(super) fn emit_pseudo_node(
             is_placeholder_text: false,
             decorations: local_decorations,
             propagated_decorations: local_propagated,
-            text: local_runs,
+            text: super::paint_record::text_runs_arc(local_runs),
             caret: None,
             icon: None,
             image: None,

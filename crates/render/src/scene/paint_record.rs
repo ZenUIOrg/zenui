@@ -52,10 +52,14 @@ fn empty_effect_spans_arc() -> Arc<Vec<EffectSpan>> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
 }
 
+pub(crate) fn empty_text_runs_arc() -> Arc<[TextRun]> {
+    static EMPTY: OnceLock<Arc<[TextRun]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [TextRun; 0])))
+}
+
 pub(crate) fn text_runs_arc(runs: Vec<TextRun>) -> Arc<[TextRun]> {
     if runs.is_empty() {
-        static EMPTY: OnceLock<Arc<[TextRun]>> = OnceLock::new();
-        Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [TextRun; 0])))
+        empty_text_runs_arc()
     } else {
         Arc::from(runs)
     }
@@ -133,6 +137,7 @@ pub struct TextRun {
 }
 
 impl TextRun {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         font: parley::FontData,
@@ -140,6 +145,29 @@ impl TextRun {
         normalized_coords: Vec<i16>,
         baseline: f32,
         glyphs: Vec<PositionedGlyph>,
+        skew_degrees: f32,
+        underline_thickness: f32,
+        font_smoothing: FontSmoothingVal,
+    ) -> Self {
+        Self::from_glyphs_arc(
+            font,
+            font_size,
+            normalized_coords,
+            baseline,
+            Arc::from(glyphs),
+            skew_degrees,
+            underline_thickness,
+            font_smoothing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_glyphs_arc(
+        font: parley::FontData,
+        font_size: f32,
+        normalized_coords: Vec<i16>,
+        baseline: f32,
+        glyphs: Arc<[PositionedGlyph]>,
         skew_degrees: f32,
         underline_thickness: f32,
         font_smoothing: FontSmoothingVal,
@@ -167,11 +195,39 @@ impl TextRun {
                 Arc::from(normalized_coords)
             },
             baseline,
-            glyphs: Arc::from(glyphs),
+            glyphs,
             skew_degrees,
             underline_thickness,
             font_smoothing,
             color_format,
+        }
+    }
+
+    /// 按固定偏移生成平移后的 run（共享 `normalized_coords` 与已缓存 `color_format`，单次分配字形切片）。
+    pub(crate) fn translated_by(&self, translation: Point) -> Self {
+        if translation.x == 0.0 && translation.y == 0.0 {
+            return self.clone();
+        }
+        let glyphs: Arc<[PositionedGlyph]> = self
+            .glyphs
+            .iter()
+            .map(|glyph| PositionedGlyph {
+                id: glyph.id,
+                x: glyph.x + translation.x,
+                y: glyph.y + translation.y,
+                advance: glyph.advance,
+            })
+            .collect();
+        Self {
+            font: self.font.clone(),
+            font_size: self.font_size,
+            normalized_coords: Arc::clone(&self.normalized_coords),
+            baseline: self.baseline + translation.y,
+            glyphs,
+            skew_degrees: self.skew_degrees,
+            underline_thickness: self.underline_thickness,
+            font_smoothing: self.font_smoothing,
+            color_format: self.color_format,
         }
     }
 
@@ -312,7 +368,7 @@ pub(crate) struct PaintElement {
     /// 由祖先元素沿流内后代传播并按本节点行几何物化的文本装饰；元素本地坐标。
     pub(crate) propagated_decorations: Vec<PropagatedDecorationDraw>,
     /// 该元素盒内的字形 run；元素本地坐标。
-    pub(crate) text: Vec<TextRun>,
+    pub(crate) text: Arc<[TextRun]>,
     /// 聚焦输入的 caret；是否绘制由场景级可见性在编码时决定，元素本地坐标。
     pub(crate) caret: Option<Rect>,
     /// 图标字形与放置；元素本地坐标。

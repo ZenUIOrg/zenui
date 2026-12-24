@@ -51,8 +51,8 @@ use super::stacking::{
 };
 use super::style::{Intrinsic, visual};
 use super::style_interp::{
-    content_clip, expand_for_text_overflow_effects, paint_bounds, placeholder_text_decorations,
-    text_decorations, translated_runs,
+    LocalRuns, content_clip, expand_for_text_overflow_effects, paint_bounds,
+    placeholder_text_decorations, text_decorations, translated_runs_arc,
 };
 use super::text_decoration::{
     PropagatedDecorationDraw, PropagatedDecorationSpec, add_edit_decorations,
@@ -60,7 +60,7 @@ use super::text_decoration::{
 };
 use super::{
     CaretStop, Decoration, DecorationKind, DisplayList, LayoutStats, PaintElement, PaintKey, Scene,
-    SceneElement, SceneKey, TextRun, display_text, next_scene_id, value_index,
+    SceneElement, SceneKey, display_text, next_scene_id, value_index,
 };
 
 /// 一个文本输入的已整形显示状态，供 run 与装饰共用。
@@ -732,7 +732,7 @@ impl Emitter<'_> {
             propagated_decorations
         };
         let children = self.layout.tree.children(node).map_err(layout_error)?;
-        let mut local_runs: Vec<TextRun> = Vec::new();
+        let mut local_runs = LocalRuns::Empty;
         let mut local_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
         let mut local_propagated: Vec<PropagatedDecorationDraw> = Vec::new();
         let mut local_foreground_hit_rects: Vec<Rect> = Vec::new();
@@ -779,7 +779,7 @@ impl Emitter<'_> {
                 local_foreground_hit_rects.push(child_local);
                 let shaped = shaper.shape(&context.text, child_local.width, context.style);
                 let text_origin = Point::new(child_local.x, child_local.y);
-                local_runs.extend(crate::text::runs(
+                local_runs.push_arc(crate::text::runs_arc(
                     &shaped,
                     text_origin,
                     context.style.font_smoothing,
@@ -872,7 +872,7 @@ impl Emitter<'_> {
                     shaped,
                     origin: text_origin,
                 };
-                local_runs.extend(crate::text::runs(
+                local_runs.push_arc(crate::text::runs_arc(
                     &view.shaped,
                     view.origin,
                     input_text_style.font_smoothing,
@@ -977,7 +977,8 @@ impl Emitter<'_> {
         if cursor_disabled && (cursor_control || inherited_cursor == Cursor::NotAllowed) {
             cursor = Cursor::NotAllowed;
         }
-        let scene_runs = translated_runs(&local_runs, border_origin);
+        let local_runs = local_runs.into_arc();
+        let scene_runs = translated_runs_arc(&local_runs, border_origin);
         let has_scene_decorations =
             !local_propagated.is_empty() || !local_decorations.is_empty() || caret.is_some();
         if has_scene_decorations {
@@ -1123,7 +1124,7 @@ impl Emitter<'_> {
             pointer_pressed,
             focused,
             cursor,
-            text: super::paint_record::text_runs_arc(scene_runs),
+            text: scene_runs,
             caret_stops: caret_stops.map(Arc::from),
             word_ranges: word_ranges.map(Arc::from),
             placement: None,

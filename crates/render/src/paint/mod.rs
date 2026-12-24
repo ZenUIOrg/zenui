@@ -728,7 +728,7 @@ fn paint_item(
             tile_budget,
             |mask_scene| {
                 mask_scene.set_paint(AlphaColor::<Srgb>::WHITE);
-                for run in &element.text {
+                for run in element.text.iter() {
                     glyphs_offset(
                         mask_scene,
                         resources,
@@ -991,7 +991,7 @@ fn paint_item(
             }
             if text_rgba[3] > 0 {
                 target.set_paint(color(text_rgba));
-                for run in &element.text {
+                for run in element.text.iter() {
                     glyphs_offset(
                         target,
                         resources,
@@ -1013,7 +1013,7 @@ fn paint_item(
                 if sel_rgba[3] > 0 {
                     target.push_clip_path(&sel_union);
                     target.set_paint(color(sel_rgba));
-                    for run in &element.text {
+                    for run in element.text.iter() {
                         glyphs_offset(
                             target,
                             resources,
