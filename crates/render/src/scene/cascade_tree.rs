@@ -87,6 +87,9 @@ pub(super) struct RetainedCascadeTree {
     node_has_general_sib_bits: Vec<bool>,
     /// 每节点是否含 `@container` 查询（配合 `container_query_count` 做 O(1) 判定）。
     node_has_container_queries: Vec<bool>,
+    /// 每节点按静态主体过滤后的有效 `@container` 依赖（独立于可选 `TreeRelationFacts`，
+    /// 确保无关系选择器树在视口/DPR 增量重置时同样精确唤醒容器查询节点且不误醒无关兄弟）。
+    node_effective_has_cq: Vec<bool>,
     /// 每节点是否含 Presence 入场/退场依赖（配合 `presence_node_count` 做 O(1) 判定）。
     node_has_presence: Vec<bool>,
     container_query_count: usize,
@@ -145,6 +148,7 @@ impl RetainedCascadeTree {
             node_has_adjacent_sib_bits: Vec::new(),
             node_has_general_sib_bits: Vec::new(),
             node_has_container_queries: Vec::new(),
+            node_effective_has_cq: Vec::new(),
             node_has_presence: Vec::new(),
             container_query_count: 0,
             presence_node_count: 0,
@@ -261,6 +265,7 @@ impl RetainedCascadeTree {
         let mut node_has_adjacent_sib_bits: Vec<bool> = Vec::with_capacity(len);
         let mut node_has_general_sib_bits: Vec<bool> = Vec::with_capacity(len);
         let mut node_has_container_queries: Vec<bool> = Vec::with_capacity(len);
+        let mut node_effective_has_cq: Vec<bool> = Vec::with_capacity(len);
         let mut node_has_presence: Vec<bool> = Vec::with_capacity(len);
         let mut container_query_count = 0usize;
         let mut presence_node_count = 0usize;
@@ -274,16 +279,14 @@ impl RetainedCascadeTree {
                 None => 0,
             };
             node_depth.push(depth);
-            let deps = element
-                .style_set()
-                .try_effective_deps_for_tree_node_with_ancestors(
-                    &node_ancestor_comps[i],
-                    &node_ancestor_utils[i],
-                    &tree,
-                    nid,
-                )
-                .unwrap_or_default();
-            let has_cq = deps.has_container_queries || element.style_set().has_container_queries();
+            let (deps, effective_cq) = Self::effective_deps_and_cq(
+                element,
+                &node_ancestor_comps[i],
+                &node_ancestor_utils[i],
+                &tree,
+                nid,
+            );
+            let has_cq = effective_cq || element.style_set().has_container_queries();
             let has_pres = self_states_has_presence(deps.self_states);
             container_query_count += usize::from(has_cq);
             presence_node_count += usize::from(has_pres);
@@ -300,6 +303,7 @@ impl RetainedCascadeTree {
             node_has_general_sib_bits
                 .push(!deps.preceding_bits.is_empty() || !deps.following_bits.is_empty());
             node_has_container_queries.push(has_cq);
+            node_effective_has_cq.push(effective_cq);
             node_has_presence.push(has_pres);
             node_deps.push(deps);
         }
@@ -324,6 +328,7 @@ impl RetainedCascadeTree {
             node_has_adjacent_sib_bits,
             node_has_general_sib_bits,
             node_has_container_queries,
+            node_effective_has_cq,
             node_has_presence,
             container_query_count,
             presence_node_count,
@@ -1229,17 +1234,15 @@ impl RetainedCascadeTree {
                 stack.extend_from_slice(self.tree.children(child_id));
             }
         }
-        let new_deps = element
-            .style_set()
-            .try_effective_deps_for_tree_node_with_ancestors(
-                &self.node_ancestor_comps[node_id.index()],
-                &self.node_ancestor_utils[node_id.index()],
-                &self.tree,
-                node_id,
-            )
-            .unwrap_or_default();
         let idx = node_id.index();
-        self.update_node_dep_flags(idx, element, &new_deps);
+        let (new_deps, effective_cq) = Self::effective_deps_and_cq(
+            element,
+            &self.node_ancestor_comps[idx],
+            &self.node_ancestor_utils[idx],
+            &self.tree,
+            node_id,
+        );
+        self.update_node_dep_flags(idx, element, &new_deps, effective_cq);
         let deps_changed = match self.tree.node_relation_deps(node_id) {
             Some(old) => *old != new_deps,
             None => !new_deps.all_relation_compounds().is_empty(),
@@ -1247,13 +1250,37 @@ impl RetainedCascadeTree {
         deps_changed || desc_comps_changed || desc_utils_changed
     }
 
-    fn update_node_dep_flags(
+    pub(super) fn effective_deps_and_cq(
+        element: &SnapshotElement,
+        ancestor_comps: &[SheetRef],
+        ancestor_utils: &[SheetRef],
+        tree: &ElementTree,
+        nid: CascadeNodeId,
+    ) -> (RelationDeps, bool) {
+        match element
+            .style_set()
+            .try_effective_deps_for_tree_node_with_ancestors(
+                ancestor_comps,
+                ancestor_utils,
+                tree,
+                nid,
+            ) {
+            Ok(deps) => {
+                let cq = deps.has_container_queries;
+                (deps, cq)
+            }
+            Err(_) => (RelationDeps::default(), true),
+        }
+    }
+
+    pub(super) fn update_node_dep_flags(
         &mut self,
         idx: usize,
         element: &SnapshotElement,
         deps: &RelationDeps,
+        effective_cq: bool,
     ) {
-        let has_cq = deps.has_container_queries || element.style_set().has_container_queries();
+        let has_cq = effective_cq || element.style_set().has_container_queries();
         let has_pres = self_states_has_presence(deps.self_states);
         if self.node_has_container_queries[idx] != has_cq {
             if has_cq {
@@ -1263,6 +1290,7 @@ impl RetainedCascadeTree {
             }
             self.node_has_container_queries[idx] = has_cq;
         }
+        self.node_effective_has_cq[idx] = effective_cq;
         if self.node_has_presence[idx] != has_pres {
             if has_pres {
                 self.presence_node_count += 1;
@@ -1317,16 +1345,14 @@ impl RetainedCascadeTree {
         for element in snapshot.elements() {
             if let Some(&nid) = self.key_to_node.get(&element.key()) {
                 let idx = nid.index();
-                let deps = element
-                    .style_set()
-                    .try_effective_deps_for_tree_node_with_ancestors(
-                        &self.node_ancestor_comps[idx],
-                        &self.node_ancestor_utils[idx],
-                        &self.tree,
-                        nid,
-                    )
-                    .unwrap_or_default();
-                self.update_node_dep_flags(idx, element, &deps);
+                let (deps, effective_cq) = Self::effective_deps_and_cq(
+                    element,
+                    &self.node_ancestor_comps[idx],
+                    &self.node_ancestor_utils[idx],
+                    &self.tree,
+                    nid,
+                );
+                self.update_node_dep_flags(idx, element, &deps, effective_cq);
                 node_deps[idx] = deps;
             }
         }
@@ -1413,9 +1439,10 @@ impl RetainedCascadeTree {
         }
         for &nid in self.id_to_node.values() {
             if self
-                .tree
-                .node_relation_deps(nid)
-                .is_some_and(|d| d.has_container_queries)
+                .node_effective_has_cq
+                .get(nid.index())
+                .copied()
+                .unwrap_or(false)
             {
                 dirty.insert(nid);
                 self.enqueue_subtree(nid, dirty);

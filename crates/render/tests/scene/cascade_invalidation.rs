@@ -2994,56 +2994,69 @@ fn incremental_viewport_resize_handles_non_root_cb_oof_replaced_image_container_
         Some(Color::Literal([0x33, 0x33, 0x33, 255]))
     );
 
-    // 2. 内容定宽 `@container` 滞回与无 `@container` 规则的 `50cqw`（含悬停后缩放）对拍。
+    // 2. 无关系选择器、无 `@media` 的纯 `vw` 驱动内容定宽 `@container` 滞回对拍
+    //    （直接覆盖 `TreeRelationFacts == None` 路径，且验证同表无关兄弟不被唤醒）。
     #[component]
-    fn ContainerHysteresisView() -> MountResult<MountPlan> {
+    fn RelationFreeVwContainerHysteresisView() -> MountResult<MountPlan> {
         css! {
             .outer { display: flex; flex-direction: column; }
             .cq-box { container-type: inline-size; align-self: flex-start; }
+            .driver { width: 25vw; height: 10px; }
             .hyst-child { width: 100px; height: 20px; background-color: #111111; }
-            .cq-unit-child { --w: 50cqw; width: var(--w); height: 20px; background-color: #444444; }
-            @media (min-width: 800px) { .hyst-child { width: 200px; } }
+            .unrelated-a { width: 40px; height: 10px; }
+            .unrelated-b { width: 40px; height: 10px; }
+            .unrelated-c { width: 40px; height: 10px; }
             @container (min-width: 150px) { .hyst-child { width: 200px; background-color: #00ff00; } }
         }
         view! {
             <view class="outer">
                 <view aria:label="cq-box" class="cq-box">
+                    <view aria:label="driver" class="driver" />
                     <view aria:label="hyst-child" class="hyst-child" />
-                    <view aria:label="cq-unit-child" class="cq-unit-child" />
                 </view>
+                <view class="unrelated-a" />
+                <view class="unrelated-b" />
+                <view class="unrelated-c" />
             </view>
         }
     }
 
     let mut app2 = Runtime::new();
-    app2.mount(|| view! { <ContainerHysteresisView /> })
+    app2.mount(|| view! { <RelationFreeVwContainerHysteresisView /> })
         .expect("mount2");
     let u2 = app2.presentation_update().expect("u2");
     let snap2 = u2.snapshot();
     let hyst_id = snap2.find_label("hyst-child").expect("hyst").id();
-    let cq_unit_id = snap2.find_label("cq-unit-child").expect("cq-unit").id();
+    let cq_box_id = snap2.find_label("cq-box").expect("cq-box").id();
 
     let mut cache2 = SceneCache::new();
     let s_wide =
-        Scene::build_cached(snap2, vp(900.0, 600.0), &env, &idle, &mut cache2).expect("wide");
-    assert_scene_matches_fresh(&s_wide, snap2, vp(900.0, 600.0), &env, &idle, "hyst-wide");
+        Scene::build_cached(snap2, vp(800.0, 600.0), &env, &idle, &mut cache2).expect("wide");
+    assert_scene_matches_fresh(&s_wide, snap2, vp(800.0, 600.0), &env, &idle, "hyst-wide");
+    assert!((s_wide.node(hyst_id).unwrap().rect().width - 200.0).abs() < 1.0);
     assert_eq!(
         s_wide.node(hyst_id).unwrap().resolved_style().background(),
         Some(Color::Literal([0x00, 0xff, 0x00, 255]))
     );
 
-    // 缩回 600×600：不得滞回在 200px/#00ff00，且 `50cqw` 节点与全量预言机严格一致。
-    for (w, h, tag) in [
-        (600.0, 600.0, "hyst-narrow-600"),
-        (900.0, 640.0, "hyst-wide-900"),
-        (700.0, 600.0, "hyst-mid-700"),
-    ] {
-        let sc = Scene::build_cached(snap2, vp(w, h), &env, &idle, &mut cache2).expect(tag);
-        assert_eq!(sc.layout_stats().full_rebuilds(), 0, "{tag}");
-        assert_scene_matches_fresh(&sc, snap2, vp(w, h), &env, &idle, tag);
-    }
+    // 缩回 400×600（driver = 25vw = 100px < 150px）：不得滞回在 200px/#00ff00，且同表无关兄弟跳过重求值。
     let s_narrow =
-        Scene::build_cached(snap2, vp(600.0, 600.0), &env, &idle, &mut cache2).expect("narrow");
+        Scene::build_cached(snap2, vp(400.0, 600.0), &env, &idle, &mut cache2).expect("narrow");
+    assert_eq!(s_narrow.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s_narrow.layout_stats().styles_resolved() < snap2.elements().count() as u64,
+        "unrelated siblings in same css! sheet must not be woken on container resize, saw {}",
+        s_narrow.layout_stats().styles_resolved()
+    );
+    assert_scene_matches_fresh(
+        &s_narrow,
+        snap2,
+        vp(400.0, 600.0),
+        &env,
+        &idle,
+        "hyst-narrow-400",
+    );
+    assert!((s_narrow.node(cq_box_id).unwrap().rect().width - 100.0).abs() < 1.0);
     assert!((s_narrow.node(hyst_id).unwrap().rect().width - 100.0).abs() < 1.0);
     assert_eq!(
         s_narrow
@@ -3053,56 +3066,32 @@ fn incremental_viewport_resize_handles_non_root_cb_oof_replaced_image_container_
             .background(),
         Some(Color::Literal([0x11, 0x11, 0x11, 255]))
     );
-    assert!(s_narrow.node(cq_unit_id).unwrap().rect().width > 0.0);
 
-    // 3. 完全无 `@container` 规则、仅含容器与 `50cqw` 子节点（含悬停重解析后再缩放）：
-    #[component]
-    fn CqUnitOnlyNoAtContainerView() -> MountResult<MountPlan> {
-        css! {
-            .cq-wrap { container-type: inline-size; width: 100%; height: 60px; }
-            .cq-leaf { --w: 50cqw; width: var(--w); height: 20px; background-color: #222222; }
-            .cq-leaf:hover { background-color: #555555; }
-        }
-        view! {
-            <view aria:label="cq-wrap" class="cq-wrap">
-                <view aria:label="cq-leaf" class="cq-leaf" />
-            </view>
-        }
-    }
+    // 3. 同一无关系选择器树在纯 DPR 变化与重新放大回 800×600 时仍保持零全量重建与预言机等价。
+    let vp_400_2x = Viewport::new(400.0, 600.0, 2.0).expect("400-2x");
+    let s_dpr = Scene::build_cached(snap2, vp_400_2x, &env, &idle, &mut cache2).expect("dpr-2x");
+    assert_eq!(s_dpr.layout_stats().full_rebuilds(), 0);
+    assert_eq!(s_dpr.layout_stats().styles_resolved(), 0);
+    assert_scene_matches_fresh(&s_dpr, snap2, vp_400_2x, &env, &idle, "hyst-dpr-2x");
 
-    let mut app3 = Runtime::new();
-    app3.mount(|| view! { <CqUnitOnlyNoAtContainerView /> })
-        .expect("mount3");
-    let u3 = app3.presentation_update().expect("u3");
-    let snap3 = u3.snapshot();
-    let leaf3_id = snap3.find_label("cq-leaf").expect("cq-leaf").id();
-    let mut cache3 = SceneCache::new();
-    let _ = Scene::build_cached(snap3, vp(800.0, 600.0), &env, &idle, &mut cache3).expect("800");
-    let hover_env = SceneEnv::default().with_hovered(Some(leaf3_id));
-    let hover_paths = InteractionPaths::new(path_to_root(snap3, Some(leaf3_id)), vec![], vec![], 1);
-    let _ = Scene::build_cached(
-        snap3,
-        vp(800.0, 600.0),
-        &hover_env,
-        &hover_paths,
-        &mut cache3,
-    )
-    .expect("hover-800");
-    let s1000 = Scene::build_cached(
-        snap3,
-        vp(1000.0, 600.0),
-        &hover_env,
-        &hover_paths,
-        &mut cache3,
-    )
-    .expect("resize-1000");
-    assert_eq!(s1000.layout_stats().full_rebuilds(), 0);
+    let s_wide_again =
+        Scene::build_cached(snap2, vp(800.0, 600.0), &env, &idle, &mut cache2).expect("wide-2");
+    assert_eq!(s_wide_again.layout_stats().full_rebuilds(), 0);
     assert_scene_matches_fresh(
-        &s1000,
-        snap3,
-        vp(1000.0, 600.0),
-        &hover_env,
-        &hover_paths,
-        "cqw-only-hover-then-1000",
+        &s_wide_again,
+        snap2,
+        vp(800.0, 600.0),
+        &env,
+        &idle,
+        "hyst-wide-again",
+    );
+    assert!((s_wide_again.node(hyst_id).unwrap().rect().width - 200.0).abs() < 1.0);
+    assert_eq!(
+        s_wide_again
+            .node(hyst_id)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x00, 0xff, 0x00, 255]))
     );
 }

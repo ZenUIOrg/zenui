@@ -689,6 +689,9 @@ fn compute_greedy_width_interval(
             return None;
         }
         let m = line.metrics();
+        if m.hanging_advance > 0.0 {
+            return None;
+        }
         let full_adv = (m.advance + m.indent.max(0.0)).max(m.advance);
         let needed = max_ext.max(full_adv);
         if needed <= width + WIDTH_EPSILON {
@@ -697,7 +700,7 @@ fn compute_greedy_width_interval(
         return None;
     }
     let display = shaped.shaped_text_str();
-    let w_min = max_ext + 0.1;
+    let mut w_min = max_ext + 0.1;
     let mut w_max = f32::INFINITY;
     for i in 0..line_count {
         let line = layout.get(i)?;
@@ -715,7 +718,18 @@ fn compute_greedy_width_interval(
                 let upper = mi.advance + mi.indent + next_unit_adv - safety;
                 w_max = w_max.min(upper);
             }
-            BreakReason::Explicit | BreakReason::None => {}
+            BreakReason::Explicit | BreakReason::None => {
+                // 显式换行或末行上的保留尾随空白按 `overflow` 条件挂起，随容器宽度变化；
+                // 已挂起时拒绝缓存，未挂起时抬升 `w_min` 至 `advance + indent` 之上保证区间内零挂起。
+                let mi = line.metrics();
+                if mi.hanging_advance > 0.0 {
+                    return None;
+                }
+                if mi.advance > 0.0 {
+                    let full_adv = (mi.advance + mi.indent.max(0.0)).max(mi.advance);
+                    w_min = w_min.max(full_adv + 0.1);
+                }
+            }
         }
     }
     (w_min.is_finite() && w_min <= width && width <= w_max && w_min <= w_max)

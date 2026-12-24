@@ -1569,9 +1569,13 @@ fn resize_sweep_interval_and_single_line_caches_match_fresh_shaper_bit_for_bit()
     );
     assert_eq!(drag_shaper.prebreak.len(), 2);
 
-    // 负 letter-spacing 与 RTL + text-align:left 必须禁用贪心区间复用，避免 w_max 高估或方向偏移。
+    // 负 letter-spacing、负 word-spacing、RTL + text-align:left 与 SMP RTL 码点必须禁用贪心区间复用。
     let neg_tracking = TextStyle {
         letter_spacing: StyleLetterSpacing::from_fixed(-24),
+        ..TextStyle::DEFAULT
+    };
+    let neg_word_spacing = TextStyle {
+        word_spacing: SpacingVal::Px(FixedPx::from_px_i32(-4)),
         ..TextStyle::DEFAULT
     };
     let rtl_left_break = TextStyle {
@@ -1583,7 +1587,22 @@ fn resize_sweep_interval_and_single_line_caches_match_fresh_shaper_bit_for_bit()
     let mut edge_shaper = TextShaper::new();
     for (label, text, style) in [
         ("neg-tracking", "hello WWii", neg_tracking),
+        (
+            "neg-word-spacing",
+            "alpha beta gamma delta",
+            neg_word_spacing,
+        ),
         ("rtl-left-break", "hello world 12345", rtl_left_break),
+        (
+            "smp-rtl-adlam",
+            "hello \u{1E900}\u{1E901} world",
+            TextStyle::DEFAULT,
+        ),
+        (
+            "smp-rtl-phoenician",
+            "hello \u{10900}\u{10901} world",
+            TextStyle::DEFAULT,
+        ),
     ] {
         for w_int in 20..=140 {
             let w = w_int as f32;
@@ -1604,6 +1623,73 @@ fn resize_sweep_interval_and_single_line_caches_match_fresh_shaper_bit_for_bit()
     }
     assert!(
         edge_shaper.interval_shaped.buckets.is_empty(),
-        "negative letter-spacing and RTL text must not populate interval_shaped"
+        "negative letter/word spacing, RTL, and SMP RTL text must not populate interval_shaped"
     );
+
+    // 显式换行 + 保留空白 + 正/悬挂缩进与条件挂起空格：连续宽度扫描必须与全新 shaper 逐项一致。
+    let indent_preserve = TextStyle {
+        text_indent: LengthPercentage::Px(FixedPx::from_px_i32(40)),
+        white_space_collapse: WhiteSpaceCollapseVal::Preserve,
+        ..TextStyle::DEFAULT
+    };
+    let indent_hanging_preserve = TextStyle {
+        text_indent: LengthPercentage::Px(FixedPx::from_px_i32(40)),
+        text_indent_flags: TextIndentFlags::HANGING,
+        white_space_collapse: WhiteSpaceCollapseVal::Preserve,
+        ..TextStyle::DEFAULT
+    };
+    let break_spaces_style = TextStyle {
+        white_space_collapse: WhiteSpaceCollapseVal::BreakSpaces,
+        ..TextStyle::DEFAULT
+    };
+    let mut ws_shaper = TextShaper::new();
+    for (label, text, style) in [
+        ("indent-ws-newline", "   \nhi", indent_preserve),
+        ("indent-ws-paragraph", "   \nhello world", indent_preserve),
+        ("hanging-ws-newline", "hi\n   ", indent_hanging_preserve),
+        ("preserve-multi-spaces", "a     b", TextStyle::DEFAULT),
+        ("break-spaces", "a     b  c", break_spaces_style),
+    ] {
+        for w_int in 15..=90 {
+            let w = w_int as f32;
+            let cached = ws_shaper.shape(text, w, style);
+            let cached_m = ws_shaper.measure(
+                text,
+                TaffySize::NONE,
+                TaffySize {
+                    width: AvailableSpace::Definite(w),
+                    height: AvailableSpace::MaxContent,
+                },
+                style,
+            );
+            let mut fresh_shaper = TextShaper::new();
+            let fresh = fresh_shaper.shape(text, w, style);
+            let fresh_m = fresh_shaper.measure(
+                text,
+                TaffySize::NONE,
+                TaffySize {
+                    width: AvailableSpace::Definite(w),
+                    height: AvailableSpace::MaxContent,
+                },
+                style,
+            );
+            assert_eq!(
+                cached.layout().len(),
+                fresh.layout().len(),
+                "{label}: line count diverged at width={w}"
+            );
+            assert!(
+                (cached.layout().width() - fresh.layout().width()).abs() < 1e-3
+                    && (cached.layout().height() - fresh.layout().height()).abs() < 1e-3
+                    && (cached_m.0.width - fresh_m.0.width).abs() < 1e-3
+                    && (cached_m.0.height - fresh_m.0.height).abs() < 1e-3
+                    && (cached_m.1 - fresh_m.1).abs() < 1e-3,
+                "{label}: width={w} shape=({},{}) vs ({},{}), measure={cached_m:?} vs {fresh_m:?}",
+                cached.layout().width(),
+                cached.layout().height(),
+                fresh.layout().width(),
+                fresh.layout().height(),
+            );
+        }
+    }
 }

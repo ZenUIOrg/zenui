@@ -412,3 +412,61 @@ fn sort_dedup_f64(values: &mut Vec<f64>) {
     values.sort_by(f64::total_cmp);
     values.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use super::*;
+    use zenui_style::cascade::{
+        CapabilityMatrix, Compose, ComposeInput, ElementTree, NodeFacts, Sheet,
+    };
+
+    #[test]
+    fn container_unit_flag_and_dpr_media_tracking_work_independently_of_size() {
+        let mut tree = ElementTree::new();
+        let n1 = tree.add_node(None, NodeFacts::new("view")).expect("n1");
+        let n2 = tree.add_node(None, NodeFacts::new("view")).expect("n2");
+
+        let mut idx = TreeViewportIndex::new(FixedPx::from_px_i32(16), 4);
+        idx.record_dynamic_flags(n1, ViewportUseFlags::CONTAINER_UNIT);
+        idx.record_dynamic_flags(
+            n2,
+            ViewportUseFlags::WIDTH | ViewportUseFlags::CONTAINER_UNIT,
+        );
+
+        let mut dirty = BTreeSet::new();
+        idx.enqueue_container_unit_nodes(&mut dirty);
+        assert_eq!(dirty, BTreeSet::from([n1, n2]));
+
+        // 移除节点与清零标志后必须同步清理容器单位集合。
+        idx.remove_node(n1);
+        idx.record_dynamic_flags(n2, ViewportUseFlags::WIDTH);
+        dirty.clear();
+        idx.enqueue_container_unit_nodes(&mut dirty);
+        assert!(dirty.is_empty());
+
+        // 纯 DPR 变化跨越 `@media (max-resolution: 1dppx)` 断点时，`size_changed == false` 仍必须标脏节点。
+        const DPR_CSS: &str = "@media (max-resolution: 1dppx) { .dpr-driver { width: 200px; } }";
+        static DPR_COMPILED: OnceLock<CompiledSheet> = OnceLock::new();
+        static DPR_SHEET: Sheet = Sheet::scope_css(&[], DPR_CSS, &DPR_COMPILED);
+        let _ = DPR_COMPILED.get_or_init(|| {
+            CompiledSheet::parse_css(DPR_CSS, CapabilityMatrix::FULL_CASCADE)
+                .expect("full cascade resolution media")
+        });
+        let mut input = ComposeInput::default();
+        input.push_scope(SheetRef::new(&DPR_SHEET));
+        let style_set = Compose::run(input).expect("intern style set");
+        idx.register_node_sheets(n2, style_set, &[], &[]);
+        dirty.clear();
+        let vp_1x = Viewport::new(900.0, 600.0, 1.0).expect("1x");
+        let vp_2x = Viewport::new(900.0, 600.0, 2.0).expect("2x");
+        let outcome =
+            idx.collect_dirty_on_viewport_change(vp_1x, vp_2x, |_, _| {}, |_| {}, &mut dirty);
+        assert!(!outcome.size_changed && outcome.dpr_changed);
+        assert!(
+            dirty.contains(&n2),
+            "pure DPR breakpoint crossing must dirty subscribed node so retained layout resets container measures"
+        );
+    }
+}

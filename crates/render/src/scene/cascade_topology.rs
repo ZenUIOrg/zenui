@@ -194,6 +194,7 @@ impl RetainedCascadeTree {
                 self.container_query_count = self.container_query_count.saturating_sub(1);
                 self.node_has_container_queries[idx] = false;
             }
+            self.node_effective_has_cq[idx] = false;
             if self.node_has_presence[idx] {
                 self.presence_node_count = self.presence_node_count.saturating_sub(1);
                 self.node_has_presence[idx] = false;
@@ -341,16 +342,14 @@ impl RetainedCascadeTree {
             Vec::with_capacity(inserted_nids.len());
         for (&nid, &(_, _, element)) in inserted_nids.iter().zip(inserted_elements.iter()) {
             let idx = nid.index();
-            let deps = element
-                .style_set()
-                .try_effective_deps_for_tree_node_with_ancestors(
-                    &self.node_ancestor_comps[idx],
-                    &self.node_ancestor_utils[idx],
-                    &self.tree,
-                    nid,
-                )
-                .unwrap_or_default();
-            self.update_node_dep_flags(idx, element, &deps);
+            let (deps, effective_cq) = Self::effective_deps_and_cq(
+                element,
+                &self.node_ancestor_comps[idx],
+                &self.node_ancestor_utils[idx],
+                &self.tree,
+                nid,
+            );
+            self.update_node_dep_flags(idx, element, &deps, effective_cq);
             updated_deps.push((nid, deps));
             dirty.insert(nid);
         }
@@ -478,6 +477,7 @@ impl RetainedCascadeTree {
             self.node_has_adjacent_sib_bits.resize(min_len, false);
             self.node_has_general_sib_bits.resize(min_len, false);
             self.node_has_container_queries.resize(min_len, false);
+            self.node_effective_has_cq.resize(min_len, false);
             self.node_has_presence.resize(min_len, false);
             self.node_consulted.resize_with(min_len, Vec::new);
             self.node_own_desc_comps.resize_with(min_len, Vec::new);

@@ -460,16 +460,20 @@ impl RetainedLayout {
                 .set_style(self.root, style)
                 .map_err(layout_error)?;
             self.target_layout_dirty = true;
+        }
+        if size_changed || !dirty.is_empty() {
             let has_containers =
                 self.cascade.has_any_container_queries() || !self.measures.is_empty();
-            self.size_conditions = has_containers;
             if has_containers {
+                self.size_conditions = true;
                 // 保持与全量 `Scene::build_with` 两阶段 `@container` 语义严格一致：
-                // 视口尺寸变化时先清空上一帧缓存的容器实测尺寸并唤醒容器查询节点，
+                // 视口尺寸或跨越 DPR `@media` 断点前先清空上一帧缓存的容器实测尺寸并唤醒容器查询节点，
                 // 杜绝 Phase 1 沿用陈旧 `container_size` 造成内容定宽容器滞回或 `cq*` 基准漂移。
                 self.measures.clear();
                 self.cascade.clear_container_measures();
                 self.cascade.enqueue_container_query_nodes(dirty);
+            } else if size_changed {
+                self.size_conditions = false;
             }
         }
         Ok(size_changed)
