@@ -896,7 +896,12 @@ pub(super) fn finalize_full_emit(
             idx_map.insert(el.id(), idx as u32);
         }
     }
-    scene.snap_targets = Arc::new(super::scroll_snap::collect_snap_targets(scene));
+    let snap_targets = super::scroll_snap::collect_snap_targets(scene);
+    scene.snap_targets = if snap_targets.is_empty() {
+        super::paint_record::empty_snap_targets_arc()
+    } else {
+        Arc::new(snap_targets)
+    };
     scene.hidden_overlay_nodes = if hidden_overlay_nodes.is_empty() {
         super::paint_record::empty_hidden_nodes_arc()
     } else {
@@ -1062,7 +1067,7 @@ pub(super) fn emit_ghost_scene(
         max_scroll_offset: 0,
         scroll_containers: Arc::new(Vec::new()),
         scroll_container_index: super::paint_record::empty_scroll_container_index_arc(),
-        snap_targets: Arc::new(HashMap::new()),
+        snap_targets: super::paint_record::empty_snap_targets_arc(),
         scrollbars: Arc::new(Vec::new()),
         elements: Arc::new(Vec::new()),
         node_index: Arc::new(HashMap::new()),

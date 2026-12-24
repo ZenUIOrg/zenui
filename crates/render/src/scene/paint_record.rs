@@ -75,6 +75,14 @@ pub(crate) fn empty_scroll_container_index_arc() -> Arc<std::collections::HashMa
     Arc::clone(EMPTY.get_or_init(|| Arc::new(std::collections::HashMap::new())))
 }
 
+pub(crate) fn empty_snap_targets_arc()
+-> Arc<std::collections::HashMap<Option<NodeId>, Vec<super::scroll_snap::ScrollSnapTarget>>> {
+    static EMPTY: OnceLock<
+        Arc<std::collections::HashMap<Option<NodeId>, Vec<super::scroll_snap::ScrollSnapTarget>>>,
+    > = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(std::collections::HashMap::new())))
+}
+
 use zenui_presentation::NodeId;
 use zenui_style::cascade::FontSmoothingVal;
 

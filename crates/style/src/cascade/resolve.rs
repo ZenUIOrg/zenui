@@ -38,7 +38,7 @@ use super::resolve_var::winning_candidate_var_raw;
 use super::sheet::{
     CascadeKey, CascadeSpecificity, OriginLayerTable, RegisteredProperty, StyleLayers,
 };
-use super::shorthand::{ExpandedDecl, canonical_physical_prop, expand_to_physical};
+use super::shorthand::{ExpandedDecl, canonical_physical_prop, expand_to_physical_into};
 use super::types::{ColorRgba, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64};
 use super::value::Decl;
 use super::written::{CoreResolveResult, SlotEvalOutcome, WrittenTracker};
@@ -135,6 +135,7 @@ struct CascadeScratch {
     raw_standard: Vec<RawCandidate>,
     direction_cands: Vec<RawCandidate>,
     physical_slots: PhysicalSlotTable,
+    expanded_decls: Vec<ExpandedDecl>,
 }
 
 impl CascadeScratch {
@@ -143,6 +144,7 @@ impl CascadeScratch {
             raw_standard: Vec::with_capacity(64),
             direction_cands: Vec::with_capacity(4),
             physical_slots: PhysicalSlotTable::new(),
+            expanded_decls: Vec::with_capacity(8),
         }
     }
 
@@ -156,6 +158,10 @@ impl CascadeScratch {
             self.direction_cands.shrink_to(8);
         }
         self.physical_slots.clear();
+        self.expanded_decls.clear();
+        if self.expanded_decls.capacity() > 64 {
+            self.expanded_decls.shrink_to(16);
+        }
     }
 }
 
@@ -549,6 +555,7 @@ fn resolve_layers_core_with_scratch(
 
     // 阶段 4：按已解析的 `direction` 统一展开简写并映射逻辑属性到物理长手。
     let physical_slots = &mut scratch.physical_slots;
+    let expanded_buf = &mut scratch.expanded_decls;
     for cand in raw_standard.iter() {
         let PropertyId::Standard(std_prop) = cand.decl.property else {
             continue;
@@ -582,9 +589,15 @@ fn resolve_layers_core_with_scratch(
         }
         let css_val = cand.decl.value.to_css_value_cow();
         let raw_var = cand.decl.value.raw_var_text_ref();
-        let expanded_list =
-            expand_to_physical(std_prop, &css_val, raw_var, resolved_dir, env.capability);
-        for expanded in expanded_list {
+        expand_to_physical_into(
+            std_prop,
+            css_val,
+            raw_var,
+            resolved_dir,
+            env.capability,
+            expanded_buf,
+        );
+        for expanded in expanded_buf.drain(..) {
             let target = match &expanded {
                 ExpandedDecl::Direct { target, .. } => *target,
                 ExpandedDecl::PendingShorthand { target, .. } => *target,

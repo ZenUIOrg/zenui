@@ -47,7 +47,7 @@ use vello_gpu::{ImageSource, TextureId, TextureRegion};
 use zenui_style::cascade::{FontSmoothingVal, ImageRenderingVal, TextDecorationStyleVal};
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
-use crate::icon::{IconCommand, IconElement};
+use crate::icon::IconElement;
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
@@ -797,7 +797,15 @@ fn paint_item(
 
     // 6. 图标与图像叶节点
     if let Some(icon) = &element.icon {
-        paint_icon(target, icon, element, style, visuals, palette);
+        paint_icon(
+            target,
+            item_transform,
+            icon,
+            element,
+            style,
+            visuals,
+            palette,
+        );
     }
     if let Some(image) = &element.image {
         paint_image(target, image, style, visuals, palette);
@@ -1157,12 +1165,17 @@ fn resolve_background_color(
 /// 绘制一个图标叶节点：路径按内容盒等比放置，支持显式 `fill`/`stroke` 覆盖，默认继承文本色。
 fn paint_icon(
     target: &mut vello_gpu::Scene,
+    item_transform: Affine,
     icon: &IconElement,
     _element: &PaintElement,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     palette: RenderPalette,
 ) {
+    let scale = icon.scale();
+    if !(scale.is_finite() && scale > 0.0) {
+        return;
+    }
     let base_color = style.text_color().map_or(palette.text, resolve_color);
     let fill_override = visuals.map_or(&super::scene::IconPaint::Unset, |v| &v.fill);
     let stroke_override = visuals.map_or(&super::scene::IconPaint::Unset, |v| &v.stroke);
@@ -1171,15 +1184,17 @@ fn paint_icon(
     let fill_explicit = !matches!(fill_override, super::scene::IconPaint::Unset);
     let stroke_explicit = !matches!(stroke_override, super::scene::IconPaint::Unset);
     let stroke_width = icon.stroke_width();
-    let stroke = f64::from(stroke_width);
-    let stroke_style = Stroke::new(stroke)
+    let design_stroke = f64::from(icon.stroke());
+    let stroke_style = Stroke::new(design_stroke)
         .with_caps(Cap::Round)
         .with_join(Join::Round);
-    let device = |point: crate::icon::IconPoint| {
-        let placed = icon.point(point);
-        KurboPoint::new(f64::from(placed.x), f64::from(placed.y))
-    };
     let rect = icon.rect();
+    let side = crate::icon::ICON_DESIGN_SIZE * scale;
+    let origin_x = rect.x + (rect.width - side) / 2.0;
+    let origin_y = rect.y + (rect.height - side) / 2.0;
+    let icon_transform = item_transform
+        * Affine::translate((f64::from(origin_x), f64::from(origin_y)))
+        * Affine::scale(f64::from(scale));
     let half = stroke_width / 2.0;
     target.push_clip_rect(&logical_rect(Rect::new(
         rect.x - half,
@@ -1187,30 +1202,9 @@ fn paint_icon(
         rect.width + half * 2.0,
         rect.height + half * 2.0,
     )));
+    target.set_transform(icon_transform);
     for path in icon.shape().paths() {
-        let mut bezier = BezPath::new();
-        let mut started = false;
-        for command in path.commands() {
-            match *command {
-                IconCommand::MoveTo(point) => {
-                    bezier.move_to(device(point));
-                    started = true;
-                }
-                IconCommand::LineTo(point) if started => bezier.line_to(device(point)),
-                IconCommand::QuadTo { control, to } if started => {
-                    bezier.quad_to(device(control), device(to));
-                }
-                IconCommand::CubicTo {
-                    control1,
-                    control2,
-                    to,
-                } if started => {
-                    bezier.curve_to(device(control1), device(control2), device(to));
-                }
-                IconCommand::Close if started => bezier.close_path(),
-                _ => {}
-            }
-        }
+        let bezier = path.design_bez_path();
         let should_fill = path.is_filled() || fill_explicit;
         let should_stroke = !path.is_filled() || stroke_explicit;
         if should_fill
@@ -1218,18 +1212,19 @@ fn paint_icon(
             && fp[3] > 0
         {
             target.set_paint(color(fp));
-            target.fill_path(&bezier);
+            target.fill_path(bezier);
         }
         if should_stroke
-            && stroke > 0.0
+            && design_stroke > 0.0
             && let Some(sp) = stroke_paint
             && sp[3] > 0
         {
             target.set_paint(color(sp));
             target.set_stroke(stroke_style.clone());
-            target.stroke_path(&bezier);
+            target.stroke_path(bezier);
         }
     }
+    target.set_transform(item_transform);
     target.pop_clip();
 }
 

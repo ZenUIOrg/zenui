@@ -16,7 +16,10 @@ mod svg;
 pub use builtin::BuiltinIcon;
 pub use svg::SvgPathError;
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use vello_gpu::kurbo::{BezPath, Point as KurboPoint};
 
 use crate::layout::geometry::{Point, Rect};
 
@@ -136,13 +139,37 @@ impl IconCommand {
     }
 }
 
+#[derive(Debug)]
+struct IconPathInner {
+    commands: Arc<[IconCommand]>,
+    fill: bool,
+    design_path: OnceLock<BezPath>,
+}
+
 /// 一条图标子路径：描边轮廓或填充区域。
 ///
 /// 内建 Lucide 图标统一使用描边路径；自定义图标可按需选择描边或填充。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct IconPath {
-    commands: Arc<[IconCommand]>,
-    fill: bool,
+    inner: Arc<IconPathInner>,
+}
+
+impl PartialEq for IconPath {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.inner.fill == other.inner.fill && self.inner.commands == other.inner.commands)
+    }
+}
+
+impl Eq for IconPath {}
+
+impl fmt::Debug for IconPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IconPath")
+            .field("commands", &self.inner.commands)
+            .field("fill", &self.inner.fill)
+            .finish()
+    }
 }
 
 impl IconPath {
@@ -180,19 +207,61 @@ impl IconPath {
 
     fn new(commands: impl IntoIterator<Item = IconCommand>, fill: bool) -> Self {
         Self {
-            commands: commands.into_iter().collect::<Vec<_>>().into(),
-            fill,
+            inner: Arc::new(IconPathInner {
+                commands: commands.into_iter().collect::<Vec<_>>().into(),
+                fill,
+                design_path: OnceLock::new(),
+            }),
         }
     }
 
     /// 路径命令，按声明顺序。
     pub fn commands(&self) -> &[IconCommand] {
-        &self.commands
+        &self.inner.commands
     }
 
     /// 是填充路径还是描边路径。
-    pub const fn is_filled(&self) -> bool {
-        self.fill
+    pub fn is_filled(&self) -> bool {
+        self.inner.fill
+    }
+
+    /// 惰性缓存的 24×24 设计坐标 `BezPath`，供每帧绘制零分配复用。
+    pub(crate) fn design_bez_path(&self) -> &BezPath {
+        self.inner.design_path.get_or_init(|| {
+            let mut bezier = BezPath::new();
+            let mut started = false;
+            for command in self.inner.commands.iter() {
+                match *command {
+                    IconCommand::MoveTo(point) => {
+                        bezier.move_to(KurboPoint::new(f64::from(point.x()), f64::from(point.y())));
+                        started = true;
+                    }
+                    IconCommand::LineTo(point) if started => {
+                        bezier.line_to(KurboPoint::new(f64::from(point.x()), f64::from(point.y())));
+                    }
+                    IconCommand::QuadTo { control, to } if started => {
+                        bezier.quad_to(
+                            KurboPoint::new(f64::from(control.x()), f64::from(control.y())),
+                            KurboPoint::new(f64::from(to.x()), f64::from(to.y())),
+                        );
+                    }
+                    IconCommand::CubicTo {
+                        control1,
+                        control2,
+                        to,
+                    } if started => {
+                        bezier.curve_to(
+                            KurboPoint::new(f64::from(control1.x()), f64::from(control1.y())),
+                            KurboPoint::new(f64::from(control2.x()), f64::from(control2.y())),
+                            KurboPoint::new(f64::from(to.x()), f64::from(to.y())),
+                        );
+                    }
+                    IconCommand::Close if started => bezier.close_path(),
+                    _ => {}
+                }
+            }
+            bezier
+        })
     }
 }
 

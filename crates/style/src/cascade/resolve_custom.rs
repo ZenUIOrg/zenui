@@ -1,13 +1,14 @@
 //! 自定义属性（`--*`）求值、确定性活跃依赖图 + Tarjan SCC 循环检测、`var()`/`attr()` 代换与 `direction` 优先求值。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
 
 use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
-use super::computed::{ComputedStyle, CustomPropValue, Inherited};
+use super::computed::{ComputedStyle, CustomPropValue, CustomProps, Inherited};
 use super::facts::{Environment, Facts, ResolveError, StrictMissing};
 use super::property::CustomPropId;
 use super::property_syntax::{
@@ -100,7 +101,10 @@ pub(crate) struct CustomResolver<'a> {
     pub(super) resolved_theme: Option<BTreeMap<CustomPropId, ThemeResolved>>,
     pub(super) fast_inherited_only: bool,
     pub(super) fast_root_theme_only: bool,
-    pub(super) delta_inherited_base: bool,
+    /// 增量自定义属性基线（源自父级继承表或 `:root` 纯字面量主题表），跳过未覆写条目的逐项克隆。
+    pub(super) delta_base: Option<&'a Arc<CustomProps>>,
+    /// `delta_base` 是否源自父级 `inherited.custom_props`（`false` 表示源自 `:root` 纯字面量 `env.theme_vars`）。
+    pub(super) delta_from_inherited: bool,
     /// 单调递增的状态变更版本号，供 `PendingShorthandCache` 跨 Pass 5 延迟求值/破环自动失效。
     pub(super) revision: u64,
 }
@@ -141,19 +145,20 @@ impl<'a> CustomResolver<'a> {
             && sheet_theme_defaults
                 .keys()
                 .all(|id| env.theme_vars.get(*id).is_some());
-        let delta_inherited_base = !fast_inherited_only
-            && !fast_root_theme_only
-            && !facts.is_root()
-            && inherited.from_parent
-            && prop_defs.is_empty()
-            && !text_scale_active
-            && inherited.custom_props.is_some();
-        let total_state_bytes = if delta_inherited_base {
-            inherited.custom_props.as_ref().map_or(0, |c| {
-                c.values.values().fold(0usize, |acc, v| match v {
-                    CustomPropValue::Valid(s) => acc.saturating_add(s.len()),
-                    CustomPropValue::GuaranteedInvalid => acc,
-                })
+        let (delta_base, delta_from_inherited) =
+            if fast_inherited_only || fast_root_theme_only || text_scale_active {
+                (None, false)
+            } else if !facts.is_root() && inherited.from_parent {
+                (inherited.custom_props.as_ref(), true)
+            } else if facts.is_root() && env.theme_vars.is_pure_literal() {
+                (env.theme_vars.root_custom_props(), false)
+            } else {
+                (None, false)
+            };
+        let total_state_bytes = if let Some(base) = delta_base {
+            base.values.values().fold(0usize, |acc, v| match v {
+                CustomPropValue::Valid(s) => acc.saturating_add(s.len()),
+                CustomPropValue::GuaranteedInvalid => acc,
             })
         } else {
             0
@@ -197,7 +202,8 @@ impl<'a> CustomResolver<'a> {
             resolved_theme: None,
             fast_inherited_only,
             fast_root_theme_only,
-            delta_inherited_base,
+            delta_base,
+            delta_from_inherited,
             revision: 0,
         }
     }
@@ -230,16 +236,13 @@ impl<'a> CustomResolver<'a> {
         let added = Self::slot_byte_len(&state);
         let removed = match self.states.get(&id) {
             Some(prev) => Self::slot_byte_len(prev),
-            None if self.delta_inherited_base => self
-                .inherited
-                .custom_props
-                .as_ref()
+            None => self
+                .delta_base
                 .and_then(|c| c.values.get(&id))
                 .map_or(0, |v| match v {
                     CustomPropValue::Valid(s) => s.len(),
                     CustomPropValue::GuaranteedInvalid => 0,
                 }),
-            None => 0,
         };
         let next_total = self
             .total_state_bytes
@@ -270,20 +273,19 @@ impl<'a> CustomResolver<'a> {
         let mut all_ids: BTreeSet<CustomPropId> = BTreeSet::new();
         all_ids.extend(self.raw_custom.keys().copied());
         all_ids.extend(self.prop_defs.keys().copied());
-        if !self.delta_inherited_base
+        if self.delta_base.is_none()
             && let Some(ref inherited_props) = self.inherited.custom_props
         {
             all_ids.extend(inherited_props.values.keys().copied());
         }
-        if self.facts.is_root() || !self.inherited.from_parent {
+        if self.delta_base.is_none() && (self.facts.is_root() || !self.inherited.from_parent) {
             for (id, _) in self.env.theme_vars.iter() {
                 all_ids.insert(id);
             }
         }
-        if self.delta_inherited_base {
-            let inherited_props = self.inherited.custom_props.as_ref();
+        if let Some(base) = self.delta_base {
             for &id in self.sheet_theme_defaults.keys() {
-                if !inherited_props.is_some_and(|c| c.values.contains_key(&id)) {
+                if !base.values.contains_key(&id) {
                     all_ids.insert(id);
                 }
             }
@@ -1403,29 +1405,26 @@ impl<'a> CustomResolver<'a> {
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid)) => {
                 CustomLookup::GuaranteedInvalid
             }
-            None if self.delta_inherited_base => {
-                if let Some(missing) = self
-                    .inherited
-                    .missing_theme_causes
-                    .as_ref()
-                    .and_then(|m| m.get(&cid))
+            None if let Some(base) = self.delta_base => {
+                if self.delta_from_inherited
+                    && let Some(missing) = self
+                        .inherited
+                        .missing_theme_causes
+                        .as_ref()
+                        .and_then(|m| m.get(&cid))
                     && self.env.is_strict_missing_var(missing)
                 {
                     return CustomLookup::Missing(missing.clone());
                 }
-                match self
-                    .inherited
-                    .custom_props
-                    .as_ref()
-                    .and_then(|c| c.values.get(&cid))
-                {
+                match base.values.get(&cid) {
                     Some(CustomPropValue::Valid(s)) => CustomLookup::Valid {
                         value: s.clone(),
-                        attr_tainted: self
-                            .inherited
-                            .attr_tainted_custom
-                            .as_ref()
-                            .is_some_and(|set| set.contains(&cid)),
+                        attr_tainted: self.delta_from_inherited
+                            && self
+                                .inherited
+                                .attr_tainted_custom
+                                .as_ref()
+                                .is_some_and(|set| set.contains(&cid)),
                     },
                     Some(CustomPropValue::GuaranteedInvalid) => CustomLookup::GuaranteedInvalid,
                     None => CustomLookup::Missing(name.to_owned()),

@@ -263,7 +263,7 @@ impl TableColumn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableRow {
     key: TableRowKey,
-    cells: Vec<String>,
+    cells: std::sync::Arc<[String]>,
     disabled: bool,
 }
 
@@ -275,7 +275,7 @@ impl TableRow {
     ) -> Self {
         Self {
             key: key.into(),
-            cells: cells.into_iter().map(Into::into).collect(),
+            cells: cells.into_iter().map(Into::into).collect::<Vec<_>>().into(),
             disabled: false,
         }
     }
@@ -299,7 +299,7 @@ impl TableRow {
 
     /// 替换单元格文本；经 Store 事务调用时推进单元格字段的变更。
     pub fn set_cells(&mut self, cells: impl IntoIterator<Item = impl Into<String>>) {
-        self.cells = cells.into_iter().map(Into::into).collect();
+        self.cells = cells.into_iter().map(Into::into).collect::<Vec<_>>().into();
     }
 
     /// 行是否禁用。

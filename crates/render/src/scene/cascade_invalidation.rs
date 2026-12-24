@@ -879,6 +879,7 @@ impl RetainedLayout {
         update_target: bool,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
+        let style = resolved.text_style();
         for child in element.children() {
             let SnapshotNode::Text(text) = child else {
                 continue;
@@ -886,12 +887,28 @@ impl RetainedLayout {
             let Some(&node) = self.nodes.get(&text.key()) else {
                 continue;
             };
-            let desired = TextContext::new(text.text().to_owned(), resolved.text_style());
-            let current = self.tree.get_node_context(node);
-            let equal = current.is_some_and(|context| {
-                context.text == desired.text && context.style == desired.style
+            let text_str = text.text();
+            let tree_equal = self
+                .tree
+                .get_node_context(node)
+                .is_some_and(|context| context.text == text_str && context.style == style);
+            let meta_equal = self.meta.get(&node).is_some_and(|meta| {
+                let text_ok = meta
+                    .text
+                    .as_ref()
+                    .is_some_and(|c| c.text == text_str && c.style == style);
+                let target_ok = !update_target
+                    || meta
+                        .target_text
+                        .as_ref()
+                        .is_some_and(|c| c.text == text_str && c.style == style);
+                text_ok && target_ok
             });
-            if !equal {
+            if tree_equal && meta_equal {
+                continue;
+            }
+            let desired = TextContext::new(text_str.to_owned(), style);
+            if !tree_equal {
                 self.tree
                     .set_node_context(node, Some(desired.clone()))
                     .map_err(layout_error)?;

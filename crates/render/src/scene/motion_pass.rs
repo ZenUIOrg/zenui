@@ -42,6 +42,38 @@ use super::retained::{
 use super::style::{Intrinsic, ResolvedStyle};
 use super::style_interp::physical_text_align;
 
+/// 将动效采样态中建立 `position: fixed` 包含块的属性标志同步到 `ResolvedStyle`。
+fn apply_fixed_cb_flags(anim_computed: &ComputedStyle, resolved: &mut ResolvedStyle) {
+    if anim_computed
+        .effects
+        .as_deref()
+        .and_then(|e| e.transform_ops.as_deref())
+        .is_some_and(|ops| !ops.is_empty())
+        || anim_computed
+            .effects
+            .as_deref()
+            .is_some_and(|e| e.translate.is_some() || e.scale.is_some() || e.rotate.is_some())
+    {
+        resolved.has_declared_transform = true;
+    }
+    if anim_computed
+        .effects
+        .as_deref()
+        .and_then(|e| e.filter_ops.as_deref())
+        .is_some_and(|ops| !ops.is_empty())
+    {
+        resolved.has_declared_filter = true;
+    }
+    if anim_computed
+        .effects
+        .as_deref()
+        .and_then(|e| e.backdrop_filter_ops.as_deref())
+        .is_some_and(|ops| !ops.is_empty())
+    {
+        resolved.has_declared_backdrop_filter = true;
+    }
+}
+
 /// 预布局动效遍汇总（驱动 `Scene::is_animating`、`frame_delay`、退出幽灵存活与 S07 增量发射脏集）。
 #[derive(Clone, Debug, Default)]
 pub(super) struct PreLayoutMotionSummary {
@@ -208,55 +240,41 @@ fn run_motion_pass_core(
         let Some(&tnode) = layout.nodes.get(&el.key()) else {
             continue;
         };
-        let Some(meta_snapshot) = layout.meta.get(&tnode).map(|m| {
-            (
-                m.intrinsic,
-                m.target_style.clone(),
-                m.pre_gutter_box,
-                m.target_order,
-                m.target_resolved,
-                m.target_cascade_transform.clone(),
-                m.target_paint_visuals.clone(),
-                m.target_text.clone(),
-                m.cursor,
-                m.written_explicit,
-                m.intrinsic_aspect_ratio,
-                m.owner_logical_align,
-                m.style.clone(),
-                m.order,
-                m.resolved,
-                m.cascade_transform.clone(),
-                m.paint_visuals.clone(),
-            )
-        }) else {
-            continue;
-        };
-        let (
+        let Some((
             intrinsic_opt,
-            target_style_opt,
+            target_display_none,
             target_pre_gutter,
             target_order,
-            target_resolved_opt,
-            target_tr,
-            target_pv,
-            target_text,
+            target_resolved,
             target_cursor,
             written_explicit,
             intrinsic_aspect_ratio,
             owner_logical_align,
-            cur_style_opt,
             cur_order,
             cur_resolved_opt,
-            cur_tr,
-            cur_pv,
-        ) = meta_snapshot;
-        let (Some(target_style), Some(target_resolved)) = (target_style_opt, target_resolved_opt)
+        )) = layout.meta.get(&tnode).and_then(|m| {
+            let target_style = m.target_style.as_ref()?;
+            let target_resolved = m.target_resolved?;
+            Some((
+                m.intrinsic,
+                target_style.display == taffy::prelude::Display::None,
+                m.pre_gutter_box,
+                m.target_order,
+                target_resolved,
+                m.cursor,
+                m.written_explicit,
+                m.intrinsic_aspect_ratio,
+                m.owner_logical_align,
+                m.order,
+                m.resolved,
+            ))
+        })
         else {
             continue;
         };
 
         let key = MotionKey::Element(el.id());
-        let mut descend_children = target_style.display != taffy::prelude::Display::None;
+        let mut descend_children = !target_display_none;
 
         if layout.cascade.is_active()
             && let Some(cached) = layout.cascade.cached(el.key())
@@ -424,53 +442,85 @@ fn run_motion_pass_core(
             );
 
             let diff_from_target = anim_computed != base_target;
-            let (
-                mut new_style,
-                new_order,
-                mut new_resolved,
-                new_tr,
-                new_pv,
-                new_text_ctx,
-                base_layout_diff,
-            ) = if !diff_from_target {
-                (
-                    target_style.clone(),
-                    target_order,
-                    target_resolved,
-                    target_tr.clone(),
-                    target_pv.clone(),
-                    target_text.clone(),
-                    false,
-                )
+            if !diff_from_target {
+                let mut new_resolved = target_resolved;
+                if outcome
+                    .categories
+                    .contains(AnimCategoryFlags::AFFECTS_FIXED_CB)
+                {
+                    apply_fixed_cb_flags(&anim_computed, &mut new_resolved);
+                }
+                let layout_roles = new_resolved.layout_containment_key();
+                let layout_differs = layout_roles != target_resolved.layout_containment_key();
+                if layout_differs {
+                    layout_animated_nodes.insert(tnode);
+                }
+                let m = &layout.meta[&tnode];
+                let cur_diff = m.style != m.target_style
+                    || cur_order != target_order
+                    || cur_resolved_opt != Some(new_resolved)
+                    || m.cascade_transform != m.target_cascade_transform
+                    || m.paint_visuals != m.target_paint_visuals;
+                if cur_diff || layout_differs {
+                    if cur_resolved_opt.map(ResolvedStyle::text_style)
+                        != Some(new_resolved.text_style())
+                    {
+                        text_refresh_elements.push((tnode, new_resolved, el.key()));
+                    }
+                    let mut new_style = m
+                        .target_style
+                        .clone()
+                        .expect("target_style checked before motion pass");
+                    new_style.scrollbar_width = 0.0;
+                    updates.push(PendingNodeUpdate {
+                        tnode,
+                        element_id: el.id(),
+                        style: new_style,
+                        order: target_order,
+                        computed: Arc::clone(&anim_computed),
+                        resolved: new_resolved,
+                        cascade_transform: m.target_cascade_transform.clone(),
+                        paint_visuals: m.target_paint_visuals.clone(),
+                        text_ctx: m.target_text.clone(),
+                        layout_roles,
+                        layout_differs_from_target: layout_differs,
+                    });
+                }
             } else {
+                let m = &layout.meta[&tnode];
+                let target_style_ref = m
+                    .target_style
+                    .as_ref()
+                    .expect("target_style checked before motion pass");
                 let diff_written = compute_diff_written(&base_target, &anim_computed);
-                let mut st = target_style.clone();
+                let mut new_style = target_style_ref.clone();
                 // 还原应用 `scrollbar-gutter` 前的原始内边距与宽度，防止动效帧重复叠加或离散过渡残留槽宽。
                 if let Some(pg) = target_pre_gutter {
-                    pg.restore(&mut st);
+                    pg.restore(&mut new_style);
                 }
-                let mut res = target_resolved;
+                let mut new_resolved = target_resolved;
                 let mut cur = target_cursor;
-                let (tr, mut pv, ord) = overlay_animated_computed_style(
+                let (new_tr, mut new_pv, new_order) = overlay_animated_computed_style(
                     &anim_computed,
                     diff_written,
                     parent_dir,
                     intrinsic_aspect_ratio,
-                    target_pv.as_deref(),
-                    target_tr.as_ref(),
+                    m.target_paint_visuals.as_deref(),
+                    m.target_cascade_transform.as_ref(),
                     target_order,
                     layout.tree.calcs_mut(),
-                    &mut st,
-                    &mut res,
+                    &mut new_style,
+                    &mut new_resolved,
                     &mut cur,
                 );
                 let live_logical_align = if diff_written.contains(StandardProperty::TextAlign) {
-                    res.text.align
+                    new_resolved.text.align
                 } else {
                     owner_logical_align
                 };
-                res.text.direction = res.direction();
-                res.text.align = physical_text_align(live_logical_align, res.direction());
+                new_resolved.text.direction = new_resolved.direction();
+                new_resolved.text.align =
+                    physical_text_align(live_logical_align, new_resolved.direction());
                 if let Some(intrinsic) = intrinsic_opt {
                     refresh_animated_inline_pseudos(
                         &layout.cascade,
@@ -480,94 +530,69 @@ fn run_motion_pass_core(
                         &anim_computed,
                         diff_written,
                         base_target.slots != anim_computed.slots,
-                        res,
+                        new_resolved,
                         live_logical_align,
-                        &mut pv,
+                        &mut new_pv,
                     )?;
                 }
-                apply_effective_contain_and_overflow(&mut st, res);
+                apply_effective_contain_and_overflow(&mut new_style, new_resolved);
                 let _ = super::scroll_snap::apply_scrollbar_gutter_to_taffy(
-                    &mut st,
-                    res,
-                    pv.as_deref(),
+                    &mut new_style,
+                    new_resolved,
+                    new_pv.as_deref(),
                     layout.tree.calcs_mut(),
                 );
-                let new_text = (intrinsic_opt == Some(Intrinsic::TextInput)).then(|| {
+                let new_text_ctx = (intrinsic_opt == Some(Intrinsic::TextInput)).then(|| {
                     let disp = display_text(el);
-                    let ts = effective_input_text_style(disp.placeholder, res, pv.as_deref());
+                    let ts = effective_input_text_style(
+                        disp.placeholder,
+                        new_resolved,
+                        new_pv.as_deref(),
+                    );
                     TextContext::new(disp.text, ts)
                 });
-                let layout_diff = st != target_style
-                    || ord != target_order
-                    || res.text_style() != target_resolved.text_style()
-                    || new_text != target_text;
-                (st, ord, res, tr, pv, new_text, layout_diff)
-            };
-
-            if outcome
-                .categories
-                .contains(AnimCategoryFlags::AFFECTS_FIXED_CB)
-            {
-                if anim_computed
-                    .effects
-                    .as_deref()
-                    .and_then(|e| e.transform_ops.as_deref())
-                    .is_some_and(|ops| !ops.is_empty())
-                    || anim_computed.effects.as_deref().is_some_and(|e| {
-                        e.translate.is_some() || e.scale.is_some() || e.rotate.is_some()
-                    })
+                let base_layout_diff = new_style != *target_style_ref
+                    || new_order != target_order
+                    || new_resolved.text_style() != target_resolved.text_style()
+                    || new_text_ctx != m.target_text;
+                if outcome
+                    .categories
+                    .contains(AnimCategoryFlags::AFFECTS_FIXED_CB)
                 {
-                    new_resolved.has_declared_transform = true;
+                    apply_fixed_cb_flags(&anim_computed, &mut new_resolved);
                 }
-                if anim_computed
-                    .effects
-                    .as_deref()
-                    .and_then(|e| e.filter_ops.as_deref())
-                    .is_some_and(|ops| !ops.is_empty())
-                {
-                    new_resolved.has_declared_filter = true;
+                let layout_roles = new_resolved.layout_containment_key();
+                let layout_differs =
+                    base_layout_diff || layout_roles != target_resolved.layout_containment_key();
+                if layout_differs {
+                    layout_animated_nodes.insert(tnode);
                 }
-                if anim_computed
-                    .effects
-                    .as_deref()
-                    .and_then(|e| e.backdrop_filter_ops.as_deref())
-                    .is_some_and(|ops| !ops.is_empty())
-                {
-                    new_resolved.has_declared_backdrop_filter = true;
+                let cur_diff = m.style.as_ref() != Some(&new_style)
+                    || cur_order != new_order
+                    || cur_resolved_opt != Some(new_resolved)
+                    || m.cascade_transform != new_tr
+                    || m.paint_visuals != new_pv;
+                if cur_diff || layout_differs {
+                    if cur_resolved_opt.map(ResolvedStyle::text_style)
+                        != Some(new_resolved.text_style())
+                    {
+                        text_refresh_elements.push((tnode, new_resolved, el.key()));
+                    }
+                    new_style.scrollbar_width = 0.0;
+                    updates.push(PendingNodeUpdate {
+                        tnode,
+                        element_id: el.id(),
+                        style: new_style,
+                        order: new_order,
+                        computed: Arc::clone(&anim_computed),
+                        resolved: new_resolved,
+                        cascade_transform: new_tr,
+                        paint_visuals: new_pv,
+                        text_ctx: new_text_ctx,
+                        layout_roles,
+                        layout_differs_from_target: layout_differs,
+                    });
                 }
-            }
-            let layout_roles = new_resolved.layout_containment_key();
-            let layout_differs =
-                base_layout_diff || layout_roles != target_resolved.layout_containment_key();
-            if layout_differs {
-                layout_animated_nodes.insert(tnode);
-            }
-            let cur_diff = cur_style_opt.as_ref() != Some(&new_style)
-                || cur_order != new_order
-                || cur_resolved_opt != Some(new_resolved)
-                || cur_tr != new_tr
-                || cur_pv != new_pv;
-            if cur_diff || layout_differs {
-                if cur_resolved_opt.map(ResolvedStyle::text_style)
-                    != Some(new_resolved.text_style())
-                {
-                    text_refresh_elements.push((tnode, new_resolved, el.key()));
-                }
-                new_style.scrollbar_width = 0.0;
-                let updated_computed = Arc::clone(&anim_computed);
-                updates.push(PendingNodeUpdate {
-                    tnode,
-                    element_id: el.id(),
-                    style: new_style,
-                    order: new_order,
-                    computed: updated_computed,
-                    resolved: new_resolved,
-                    cascade_transform: new_tr,
-                    paint_visuals: new_pv,
-                    text_ctx: new_text_ctx,
-                    layout_roles,
-                    layout_differs_from_target: layout_differs,
-                });
             }
 
             // 仅当源元素当前未处于 `display: none` 时同步评估 `::before` / `::after` 合成伪元素盒动效。
@@ -755,14 +780,15 @@ fn run_motion_pass_core(
         }
         // `display: none` 子树（非 `allow-discrete` 过渡保活）跳过后代评估，由 `finish_frame` 裁剪隐藏轨道并避免提前消费 `@starting-style`。
         if descend_children {
-            let children: Vec<&SnapshotNode> = el.children().collect();
-            for child in children.into_iter().rev() {
+            let base = stack.len();
+            for child in el.children() {
                 if let SnapshotNode::Element(ce) = child
                     && !is_closed_overlay(ce)
                 {
                     stack.push((ce, Some(el.key())));
                 }
             }
+            stack[base..].reverse();
         }
     }
 

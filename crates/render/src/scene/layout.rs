@@ -161,7 +161,7 @@ pub(super) fn emit(
         max_scroll_offset,
         scroll_containers: Arc::new(Vec::with_capacity(1)),
         scroll_container_index: super::paint_record::empty_scroll_container_index_arc(),
-        snap_targets: Arc::new(HashMap::new()),
+        snap_targets: super::paint_record::empty_snap_targets_arc(),
         scrollbars: super::paint_record::empty_scrollbars_arc(),
         elements: Arc::new(Vec::with_capacity(est_nodes)),
         node_index: Arc::new(HashMap::with_capacity(est_nodes)),
@@ -731,7 +731,11 @@ impl Emitter<'_> {
         } else {
             propagated_decorations
         };
-        let children = self.layout.tree.children(node).map_err(layout_error)?;
+        let children = self
+            .layout
+            .tree
+            .children_slice(node)
+            .map_err(layout_error)?;
         let mut local_runs = LocalRuns::Empty;
         let mut local_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
         let mut local_propagated: Vec<PropagatedDecorationDraw> = Vec::new();
@@ -746,7 +750,7 @@ impl Emitter<'_> {
             && !paint_clip_empty
             && (has_filter_outset || !scene.property_trees.clips.get(child_content_clip).is_empty)
         {
-            for child in &children {
+            for child in children {
                 if self.layout.meta.get(child).map(|meta| meta.kind) != Some(Kind::Text) {
                     continue;
                 }

@@ -269,7 +269,7 @@ fn extract_line_names(block: &CssValue) -> Vec<CssValue> {
     if matches!(inner.as_ref(), CssValue::Empty) {
         return Vec::new();
     }
-    space_items(inner)
+    space_items(inner).into_owned()
 }
 
 fn build_line_names_block(names: Vec<CssValue>) -> Option<CssValue> {

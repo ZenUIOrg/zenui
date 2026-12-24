@@ -375,7 +375,8 @@ pub(super) fn plan(
     shaper: &mut TextShaper,
 ) -> ScrollPlan {
     let requested = env.scroll_offset_map();
-    let mut origins = HashMap::new();
+    let est = layout.nodes.len() + 1;
+    let mut origins = HashMap::with_capacity(est);
     assign_origins(
         layout,
         layout.root,
@@ -384,7 +385,7 @@ pub(super) fn plan(
         false,
         &mut origins,
     );
-    let mut extents = HashMap::new();
+    let mut extents = HashMap::with_capacity(est);
     measure(
         layout,
         layout.root,
@@ -573,10 +574,10 @@ fn assign_origins(
         return;
     }
     origins.insert(node, origin);
-    let Ok(children) = layout.tree.children(node) else {
+    let Ok(children) = layout.tree.children_slice(node) else {
         return;
     };
-    for child in children {
+    for &child in children {
         let rect = node_layout_rect(layout, child, use_target);
         let child_origin = match bases.get(&child) {
             Some(base) => {
@@ -720,12 +721,8 @@ fn measure(
     let (overflow, contains_layout) =
         resolved_overflow_and_layout_contain(layout, node, use_target);
     let mut combined = own_extent;
-    let children: Vec<TaffyNodeId> = layout
-        .tree
-        .children(node)
-        .map(|children| children.to_vec())
-        .unwrap_or_default();
-    for child in children {
+    let children = layout.tree.children_slice(node).unwrap_or(&[]);
+    for &child in children {
         if is_hidden_for_scroll(layout, child, use_target) {
             continue;
         }
@@ -900,12 +897,8 @@ fn collect_containers(
             );
             let mut child_right = padding_box.right();
             let mut child_bottom = padding_box.bottom();
-            let children: Vec<TaffyNodeId> = layout
-                .tree
-                .children(node)
-                .map(|children| children.to_vec())
-                .unwrap_or_default();
-            for child in children {
+            let children = layout.tree.children_slice(node).unwrap_or(&[]);
+            for &child in children {
                 if bases.get(&child).is_some_and(|base| *base != node)
                     || is_viewport_fixed(layout, child, icb_root, bases, false)
                 {
@@ -980,12 +973,8 @@ fn collect_containers(
             );
         }
     }
-    let children: Vec<TaffyNodeId> = layout
-        .tree
-        .children(node)
-        .map(|children| children.to_vec())
-        .unwrap_or_default();
-    for child in children {
+    let children = layout.tree.children_slice(node).unwrap_or(&[]);
+    for &child in children {
         collect_containers(
             layout, child, icb_root, bases, origins, extents, requested, shaper, containers,
         );
@@ -1046,12 +1035,8 @@ fn collect_target_reveal(
         );
         let mut child_right = padding_box.right();
         let mut child_bottom = padding_box.bottom();
-        let children: Vec<TaffyNodeId> = layout
-            .tree
-            .children(node)
-            .map(|children| children.to_vec())
-            .unwrap_or_default();
-        for child in children {
+        let children = layout.tree.children_slice(node).unwrap_or(&[]);
+        for &child in children {
             if bases.get(&child).is_some_and(|base| *base != node)
                 || is_viewport_fixed(layout, child, icb_root, bases, true)
             {
@@ -1109,12 +1094,8 @@ fn collect_target_reveal(
         );
         plan.target_max_offset = ScrollOffset::new(max_x, max_y);
     }
-    let children: Vec<TaffyNodeId> = layout
-        .tree
-        .children(node)
-        .map(|children| children.to_vec())
-        .unwrap_or_default();
-    for child in children {
+    let children = layout.tree.children_slice(node).unwrap_or(&[]);
+    for &child in children {
         collect_target_reveal(
             layout, child, icb_root, bases, origins, extents, shaper, containers,
         );

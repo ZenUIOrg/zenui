@@ -1328,8 +1328,15 @@ pub(crate) fn canonical_display_value(
     v: &CssValue,
 ) -> Option<(super::computed::DisplayVal, &'static str)> {
     use super::computed::DisplayVal;
-    if let Some(single) = as_ident_lower(v) {
-        return Some(match single.as_str() {
+    if let CssValue::Ident(raw) = v {
+        let lower_buf;
+        let single = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower_buf = raw.to_ascii_lowercase();
+            lower_buf.as_str()
+        } else {
+            raw.as_str()
+        };
+        return Some(match single {
             "block" | "flow" => (DisplayVal::Block, "block"),
             "inline" => (DisplayVal::Inline, "inline"),
             "inline-block" => (DisplayVal::InlineBlock, "inline-block"),

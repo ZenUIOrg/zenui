@@ -8,6 +8,7 @@
 //! 编辑不需要等下一次提交才创建焦点目标。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{
@@ -596,7 +597,7 @@ fn row_plan(
     row: RowView<TableRow>,
 ) -> MountResult<MountPlan> {
     let key = row.key();
-    let cells_field: Field<Vec<String>> = row.field(CELLS_FIELD);
+    let cells_field: Field<Arc<[String]>> = row.field(CELLS_FIELD);
     let disabled_field: Field<bool> = row.field(DISABLED_FIELD);
     let selected = inner.selected_selector.watch(key);
     let order_pos = inner.order_pos_signal;
@@ -765,7 +766,7 @@ fn body_cell(
     row: crate::table::TableRowKey,
     slot: usize,
     slot_memos: &SlotMemos,
-    cells: Field<Vec<String>>,
+    cells: Field<Arc<[String]>>,
     text_color: Memo<Color>,
 ) -> PlanNode {
     let index = slot_memos.index;

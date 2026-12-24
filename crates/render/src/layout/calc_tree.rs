@@ -706,6 +706,11 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(self.slot(node)?.children.clone())
     }
 
+    /// 借用节点直接子列表切片（只读遍历零堆分配）。
+    pub(crate) fn children_slice(&self, node: NodeId) -> TaffyResult<&[NodeId]> {
+        Ok(&self.slot(node)?.children)
+    }
+
     /// 读取该包含块托管的绝对定位后代列表。
     pub(crate) fn hoisted_children(&self, node: NodeId) -> TaffyResult<&[NodeId]> {
         Ok(&self.slot(node)?.hoisted_children)

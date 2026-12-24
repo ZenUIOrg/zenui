@@ -50,9 +50,9 @@ impl<'a> CustomResolver<'a> {
         }
         let pure_theme_hit = self.fast_root_theme_only
             || (self.fast_inherited_only && self.inherited_is_pure_theme())
-            || (self.delta_inherited_base
+            || (self.delta_base.is_some()
                 && !self.states.contains_key(&id)
-                && self.inherited_is_pure_theme());
+                && (!self.delta_from_inherited || self.inherited_is_pure_theme()));
         if !pure_theme_hit {
             return None;
         }
@@ -73,6 +73,62 @@ impl<'a> CustomResolver<'a> {
                 .map(String::as_str);
         }
         self.font_size_custom_unscaled.get(&id).map(String::as_str)
+    }
+
+    /// 零分配快速判定：`name` 在当前作用域是否确定缺失或为 guaranteed-invalid（用于静态 `var(--x, fallback)` 快路径）。
+    #[inline]
+    pub(crate) fn is_var_missing_or_invalid(&self, name: &str, for_font_size: bool) -> bool {
+        let Some(id) = CustomPropId::lookup_existing(name) else {
+            return true;
+        };
+        if for_font_size && self.lookup_font_size_unscaled(name).is_some() {
+            return false;
+        }
+        if self.fast_root_theme_only {
+            return self.env.theme_vars.get(id).is_none();
+        }
+        if self.fast_inherited_only {
+            if let Some(missing) = self
+                .inherited
+                .missing_theme_causes
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                && self.env.is_strict_missing_var(missing)
+            {
+                return true;
+            }
+            return !matches!(
+                self.inherited
+                    .custom_props
+                    .as_ref()
+                    .and_then(|c| c.values.get(&id)),
+                Some(CustomPropValue::Valid(_))
+            );
+        }
+        if let Some(missing) = self.missing_theme_causes.get(&id)
+            && self.env.is_strict_missing_var(missing)
+        {
+            return true;
+        }
+        match self.states.get(&id) {
+            Some(SlotState::Done(CustomPropValue::Valid(_))) => false,
+            Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
+            | Some(SlotState::Pending { .. }) => true,
+            None if let Some(base) = self.delta_base => {
+                if self.delta_from_inherited
+                    && let Some(missing) = self
+                        .inherited
+                        .missing_theme_causes
+                        .as_ref()
+                        .and_then(|m| m.get(&id))
+                    && self.env.is_strict_missing_var(missing)
+                {
+                    return true;
+                }
+                !matches!(base.values.get(&id), Some(CustomPropValue::Valid(_)))
+            }
+            None => true,
+        }
     }
 
     /// 供标准属性 `var()` 代换查表：区分已定义合法值、已定义但 GI 与完全缺失（含嵌套缺失主题令牌）。
@@ -129,29 +185,26 @@ impl<'a> CustomResolver<'a> {
             },
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
             | Some(SlotState::Pending { .. }) => VarLookup::GuaranteedInvalid,
-            None if self.delta_inherited_base => {
-                if let Some(missing) = self
-                    .inherited
-                    .missing_theme_causes
-                    .as_ref()
-                    .and_then(|m| m.get(&id))
+            None if let Some(base) = self.delta_base => {
+                if self.delta_from_inherited
+                    && let Some(missing) = self
+                        .inherited
+                        .missing_theme_causes
+                        .as_ref()
+                        .and_then(|m| m.get(&id))
                     && self.env.is_strict_missing_var(missing)
                 {
                     return VarLookup::Missing(missing.clone());
                 }
-                match self
-                    .inherited
-                    .custom_props
-                    .as_ref()
-                    .and_then(|c| c.values.get(&id))
-                {
+                match base.values.get(&id) {
                     Some(CustomPropValue::Valid(s)) => VarLookup::Valid {
                         value: s.clone(),
-                        attr_tainted: self
-                            .inherited
-                            .attr_tainted_custom
-                            .as_ref()
-                            .is_some_and(|set| set.contains(&id)),
+                        attr_tainted: self.delta_from_inherited
+                            && self
+                                .inherited
+                                .attr_tainted_custom
+                                .as_ref()
+                                .is_some_and(|set| set.contains(&id)),
                     },
                     Some(CustomPropValue::GuaranteedInvalid) => VarLookup::GuaranteedInvalid,
                     None => VarLookup::Missing(name.to_owned()),
@@ -209,18 +262,23 @@ impl<'a> CustomResolver<'a> {
             }
             return;
         }
-        if self.delta_inherited_base {
-            let base_custom = self
-                .inherited
-                .custom_props
-                .as_ref()
-                .expect("delta_inherited_base requires inherited.custom_props");
+        if let Some(base_custom) = self.delta_base {
+            let mut reg_map = BTreeMap::new();
+            let mut inherited_reg_map = BTreeMap::new();
             let mut custom_changed = false;
             for (&id, state) in &self.states {
                 let SlotState::Done(val) = state else {
                     continue;
                 };
-                if !self.sheet_default_only.contains(&id)
+                if let Some(def) = self.prop_defs.get(&id) {
+                    reg_map.insert(id, val.clone());
+                    if def.inherits {
+                        inherited_reg_map.insert(id, val.clone());
+                    }
+                    if base_custom.values.contains_key(&id) {
+                        custom_changed = true;
+                    }
+                } else if !self.sheet_default_only.contains(&id)
                     && base_custom.values.get(&id) != Some(val)
                 {
                     custom_changed = true;
@@ -237,12 +295,21 @@ impl<'a> CustomResolver<'a> {
                     );
                 }
             }
+            if !reg_map.is_empty() {
+                style.slots = Some(Arc::new(RegisteredProps { values: reg_map }));
+            }
+            if !inherited_reg_map.is_empty() {
+                style.cssom_mut().inherited_registered = Some(Arc::new(inherited_reg_map));
+            }
             if custom_changed {
                 let mut merged = base_custom.values.clone();
                 for (&id, state) in &self.states {
-                    if let SlotState::Done(val) = state
-                        && !self.sheet_default_only.contains(&id)
-                    {
+                    let SlotState::Done(val) = state else {
+                        continue;
+                    };
+                    if self.prop_defs.contains_key(&id) {
+                        merged.remove(&id);
+                    } else if !self.sheet_default_only.contains(&id) {
                         merged.insert(id, val.clone());
                     }
                 }
@@ -256,7 +323,10 @@ impl<'a> CustomResolver<'a> {
                 style.cssom_mut().font_size_custom_unscaled =
                     Some(Arc::new(self.font_size_custom_unscaled.clone()));
             }
-            let base_tainted = self.inherited.attr_tainted_custom.as_ref();
+            let base_tainted = self
+                .delta_from_inherited
+                .then_some(self.inherited.attr_tainted_custom.as_ref())
+                .flatten();
             let mut tainted_changed = false;
             for (&id, state) in &self.states {
                 if let SlotState::Done(val) = state {
@@ -290,7 +360,10 @@ impl<'a> CustomResolver<'a> {
             {
                 style.cssom_mut().attr_tainted_custom = Some(Arc::clone(bt));
             }
-            let base_missing = self.inherited.missing_theme_causes.as_ref();
+            let base_missing = self
+                .delta_from_inherited
+                .then_some(self.inherited.missing_theme_causes.as_ref())
+                .flatten();
             let has_delta_missing = self.states.keys().any(|id| {
                 self.missing_theme_causes.contains_key(id)
                     || base_missing.is_some_and(|m| m.contains_key(id))
@@ -328,7 +401,8 @@ impl<'a> CustomResolver<'a> {
                     missing_map.remove(&id);
                     if let Some(cause) = self.missing_theme_causes.get(&id)
                         && self.env.is_strict_missing_var(cause)
-                        && !self.sheet_default_only.contains(&id)
+                        && (self.prop_defs.contains_key(&id)
+                            || !self.sheet_default_only.contains(&id))
                     {
                         missing_map.insert(id, cause.clone());
                     }

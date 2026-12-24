@@ -1368,8 +1368,7 @@ impl Resolve {
     ) -> Result<ResolveOutput, ResolveError> {
         input.style_set.with_parts(|parts| {
             let default_base_count = usize::from(input.default_base.is_some());
-            let mut base_refs: Vec<&CompiledSheet> =
-                Vec::with_capacity(default_base_count + parts.base().len());
+            let mut base_refs = StackSheetRefs::Empty;
             if let Some(sheet) = input.default_base {
                 base_refs.push(sheet);
             }
@@ -1383,9 +1382,7 @@ impl Resolve {
                 }
             }
             let default_comp_count = usize::from(input.default_components.is_some());
-            let mut comp_refs: Vec<&CompiledSheet> = Vec::with_capacity(
-                default_comp_count + input.ancestor_components.len() + parts.components().len(),
-            );
+            let mut comp_refs = StackSheetRefs::Empty;
             if let Some(sheet) = input.default_components {
                 comp_refs.push(sheet);
             }
@@ -1408,8 +1405,7 @@ impl Resolve {
                     comp_refs.push(compiled);
                 }
             }
-            let mut util_refs: Vec<&CompiledSheet> =
-                Vec::with_capacity(input.ancestor_utilities.len() + parts.utilities().len());
+            let mut util_refs = StackSheetRefs::Empty;
             for s in input.ancestor_utilities {
                 if let Some(compiled) = s
                     .sheet()
@@ -1440,9 +1436,9 @@ impl Resolve {
                 std::borrow::Cow::Owned(merged)
             };
             let layers = StyleLayers {
-                base: &base_refs,
-                components: &comp_refs,
-                utilities: &util_refs,
+                base: base_refs.as_slice(),
+                components: comp_refs.as_slice(),
+                utilities: util_refs.as_slice(),
                 inline: &combined_inline,
             };
             resolve::resolve_layers_with_defaults_inner(
@@ -1458,7 +1454,63 @@ impl Resolve {
             )
         })
     }
+}
 
+/// 零堆分配栈上样式表引用缓冲（绝大多数元素每层样式表 ≤ 8 份，超过时平滑溢出至 `Vec`）。
+enum StackSheetRefs<'a> {
+    Empty,
+    Inline {
+        buf: [&'a CompiledSheet; 8],
+        len: usize,
+    },
+    Heap(Vec<&'a CompiledSheet>),
+}
+
+impl<'a> StackSheetRefs<'a> {
+    #[inline]
+    fn push(&mut self, sheet: &'a CompiledSheet) {
+        match self {
+            Self::Empty => {
+                *self = Self::Inline {
+                    buf: [sheet; 8],
+                    len: 1,
+                };
+            }
+            Self::Inline { buf, len } => {
+                if *len < buf.len() {
+                    buf[*len] = sheet;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(16);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(sheet);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(sheet),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[&'a CompiledSheet] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Resolve {
     /// 直接对借用 [`StyleLayers`] 执行 resolve，无需把临时样式表写入全局驻留池。
     ///
     /// # Errors

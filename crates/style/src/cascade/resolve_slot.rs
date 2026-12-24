@@ -145,6 +145,27 @@ pub(super) fn eval_physical_slot(
                                         .is_ok()
                             })
                             .map(Cow::Borrowed)
+                    } else if let CssValue::Var {
+                        name,
+                        fallback: Some(fb),
+                        fallback_raw: Some(fb_raw),
+                    } = value.as_ref()
+                        && !matches!(fb.as_ref(), CssValue::RawTokens(_) | CssValue::Empty)
+                        && !fb_raw.contains('!')
+                        && !css_value_contains_var(fb.as_ref())
+                        && !css_value_contains_attr(fb.as_ref())
+                        && custom
+                            .is_var_missing_or_invalid(name, prop == StandardProperty::FontSize)
+                    {
+                        let fb_ref = fb.as_ref();
+                        let fb_valid = !prop.is_rejected_in_full_cascade()
+                            && (matches!(fb_ref, CssValue::Wide(_))
+                                || is_valid_physical_longhand(prop, fb_ref, Some(fb_raw.as_str())))
+                            && env
+                                .capability
+                                .check_substituted_property_value(prop, fb_ref, fb_raw.as_str())
+                                .is_ok();
+                        fb_valid.then_some(Cow::Borrowed(fb_ref))
                     } else {
                         let raw_owned;
                         let raw = match raw_var_text.as_deref() {

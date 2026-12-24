@@ -78,16 +78,56 @@ pub(crate) enum MountedCssStyleSeed {
     Static(Vec<InlineDecl>),
 }
 
+const MAX_INLINE_DECL_CACHE_ENTRIES: usize = 1024;
+const MAX_INLINE_DECL_CACHE_PROP_BYTES: usize = 64;
+const MAX_INLINE_DECL_CACHE_VAL_BYTES: usize = 128;
+
+#[derive(Default)]
+struct InlineDeclCache {
+    by_prop: HashMap<Box<str>, HashMap<Box<str>, Vec<InlineDecl>>>,
+    total_entries: usize,
+}
+
+thread_local! {
+    static INLINE_DECL_CACHE: RefCell<InlineDeclCache> = RefCell::new(InlineDeclCache::default());
+}
+
 /// 将单条 CSS `property: value` 文本解析为级联 [`InlineDecl`]（空值表示移除/不发射）。
 ///
 /// 通过 [`InlineDecl::parse_single_property`] 拒绝顶层 `;` 声明偷渡，确保单个属性通道
-/// 只能发射该属性自身对应的声明。
+/// 只能发射该属性自身对应的声明；成功解析的短声明在线程内有界复用，免去重复词法/语法解析。
 pub(crate) fn parse_css_inline_value(
     property: &str,
     value: &str,
 ) -> Result<Vec<InlineDecl>, StyleMountError> {
-    InlineDecl::parse_single_property(property, value, CapabilityMatrix::CURRENT)
-        .map_err(sheet_parse_error_to_style_error)
+    let cacheable = property.len() <= MAX_INLINE_DECL_CACHE_PROP_BYTES
+        && value.len() <= MAX_INLINE_DECL_CACHE_VAL_BYTES;
+    if cacheable
+        && let Some(hit) = INLINE_DECL_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .by_prop
+                .get(property)
+                .and_then(|vals| vals.get(value))
+                .cloned()
+        })
+    {
+        return Ok(hit);
+    }
+    let parsed = InlineDecl::parse_single_property(property, value, CapabilityMatrix::CURRENT)
+        .map_err(sheet_parse_error_to_style_error)?;
+    if cacheable {
+        INLINE_DECL_CACHE.with(|cache| {
+            let mut guard = cache.borrow_mut();
+            if guard.total_entries < MAX_INLINE_DECL_CACHE_ENTRIES {
+                let inner = guard.by_prop.entry(property.into()).or_default();
+                if inner.insert(value.into(), parsed.clone()).is_none() {
+                    guard.total_entries += 1;
+                }
+            }
+        });
+    }
+    Ok(parsed)
 }
 
 /// 已延后到动态内联序列（`seeds`）中的前置声明属性屏障。
