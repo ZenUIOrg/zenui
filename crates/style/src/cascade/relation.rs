@@ -12,7 +12,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
+
+use super::slab::ChunkedSlab;
 
 use zenui_css::selector::{
     AttrCaseSensitivity, AttrMatcher, AttrNamespace, ComplexSelector, CompoundSelector,
@@ -811,7 +813,7 @@ pub(crate) struct InternedCompoundEntry {
 #[derive(Debug)]
 pub(crate) struct CompoundPool {
     by_selector: HashMap<CompoundSelector, CompoundId>,
-    entries: Vec<InternedCompoundEntry>,
+    len: usize,
     limit: usize,
 }
 
@@ -819,7 +821,7 @@ impl CompoundPool {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             by_selector: HashMap::new(),
-            entries: Vec::new(),
+            len: 0,
             limit: limit.min(MAX_INTERNED_RELATION_COMPOUNDS),
         }
     }
@@ -835,8 +837,7 @@ impl CompoundPool {
             }
         }
         if self
-            .entries
-            .len()
+            .len
             .checked_add(new_unique.len())
             .is_none_or(|total| total > self.limit)
         {
@@ -845,11 +846,14 @@ impl CompoundPool {
         Ok(())
     }
 
-    pub(crate) fn intern_infallible(&mut self, comp: CompoundSelector) -> CompoundId {
+    pub(crate) fn intern_infallible(
+        &mut self,
+        comp: CompoundSelector,
+    ) -> (CompoundId, Option<InternedCompoundEntry>) {
         if let Some(&id) = self.by_selector.get(&comp) {
-            return id;
+            return (id, None);
         }
-        let idx = self.entries.len();
+        let idx = self.len;
         let id = CompoundId::from_index(idx)
             .expect("compound pool capacity was pre-checked before infallible intern");
         let state_deps = compound_local_state_deps(&comp);
@@ -857,9 +861,9 @@ impl CompoundPool {
             selector: Arc::new(comp.clone()),
             state_deps,
         };
-        self.entries.push(entry);
+        self.len += 1;
         self.by_selector.insert(comp, id);
-        id
+        (id, Some(entry))
     }
 
     #[cfg(test)]
@@ -871,22 +875,27 @@ impl CompoundPool {
         Ok(compounds
             .iter()
             .cloned()
-            .map(|c| self.intern_infallible(c))
+            .map(|c| self.intern_infallible(c).0)
             .collect())
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 }
 
-static RELATION_POOL: OnceLock<Mutex<CompoundPool>> = OnceLock::new();
+const _: () = assert!(128 * 32 == MAX_INTERNED_RELATION_COMPOUNDS);
+static RELATION_SLAB: ChunkedSlab<InternedCompoundEntry, 128, 32> = ChunkedSlab::new();
+static RELATION_POOL: OnceLock<RwLock<CompoundPool>> = OnceLock::new();
 
-fn lock_relation_pool() -> MutexGuard<'static, CompoundPool> {
-    RELATION_POOL
-        .get_or_init(|| Mutex::new(CompoundPool::new(MAX_INTERNED_RELATION_COMPOUNDS)))
-        .lock()
+fn relation_pool_lock() -> &'static RwLock<CompoundPool> {
+    RELATION_POOL.get_or_init(|| RwLock::new(CompoundPool::new(MAX_INTERNED_RELATION_COMPOUNDS)))
+}
+
+fn lock_relation_pool_write() -> RwLockWriteGuard<'static, CompoundPool> {
+    relation_pool_lock()
+        .write()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -895,13 +904,13 @@ fn lock_relation_pool() -> MutexGuard<'static, CompoundPool> {
 /// 固定锁序恒为 `PROP_INTERNER -> VALUE_POOL -> RELATION_POOL`：所有容量校验在写入前完成，
 /// 任一池超限时直接释放全部锁且零写入。
 pub(crate) struct RelationPoolBatchGuard {
-    guard: MutexGuard<'static, CompoundPool>,
+    guard: RwLockWriteGuard<'static, CompoundPool>,
 }
 
 impl RelationPoolBatchGuard {
     pub(crate) fn lock() -> Self {
         Self {
-            guard: lock_relation_pool(),
+            guard: lock_relation_pool_write(),
         }
     }
 
@@ -913,22 +922,25 @@ impl RelationPoolBatchGuard {
     }
 
     pub(crate) fn intern_infallible(&mut self, comp: CompoundSelector) -> CompoundId {
-        self.guard.intern_infallible(comp)
+        let (id, inserted) = self.guard.intern_infallible(comp);
+        if let Some(entry) = inserted {
+            RELATION_SLAB.set(id.index(), entry);
+        }
+        id
     }
 }
 
-/// 一次性为树内激活的 [`CompoundId`] 集合快照只读选择器表，使帧路径悬停更新完全无锁。
+/// 一次性为树内激活的 [`CompoundId`] 集合快照只读选择器表，读路径完全无锁。
 pub(crate) fn snapshot_active_compounds(
     active: &RelationBitset,
 ) -> Vec<(CompoundId, InternedCompoundEntry)> {
     if active.is_empty() {
         return Vec::new();
     }
-    let pool = lock_relation_pool();
     active
         .iter_ones()
         .filter_map(|id| {
-            pool.entries
+            RELATION_SLAB
                 .get(id.index())
                 .cloned()
                 .map(|entry| (id, entry))
@@ -940,6 +952,8 @@ pub(crate) fn snapshot_active_compounds(
 #[cfg(test)]
 pub(crate) fn lookup_existing_compound(comp: &CompoundSelector) -> Option<CompoundId> {
     let canonical = try_canonicalize_local_compound(comp)?;
-    let pool = lock_relation_pool();
+    let pool = relation_pool_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     pool.by_selector.get(&canonical).copied()
 }

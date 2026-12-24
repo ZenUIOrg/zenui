@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::c_void;
@@ -6,14 +7,17 @@ use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::num::NonZeroIsize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, RECT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW, COLOR_GRAYTEXT,
     COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWFRAME,
@@ -23,7 +27,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Accessibility::{
-    HCF_HIGHCONTRASTON, HIGHCONTRASTW, UiaReturnRawElementProvider, UiaRootObjectId,
+    HCF_HIGHCONTRASTON, HIGHCONTRASTW, UiaClientsAreListening, UiaReturnRawElementProvider,
+    UiaRootObjectId,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
@@ -55,27 +60,28 @@ use windows::Win32::UI::Input::Pointer::{
 };
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuItem, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, EnableMenuItem, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemID, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, HACCEL, HCURSOR, HICON, HMENU, HTCLIENT, IDC_APPSTARTING,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IDI_APPLICATION, IsIconic, IsZoomed, KillTimer,
+    CS_DBLCLKS, CW_USEDEFAULT, CheckMenuItem, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EnableMenuItem, GWLP_USERDATA, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemID, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HACCEL, HCURSOR, HICON, HMENU, HTCLIENT, IDC_APPSTARTING, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IDI_APPLICATION, IsIconic, IsZoomed, KillTimer,
     LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_UNCHECKED, MSG,
-    PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETCLIENTAREAANIMATION,
+    PM_NOREMOVE, PM_QS_INPUT, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETCLIENTAREAANIMATION,
     SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_GETDPISCALEDSIZE,
-    WM_GETOBJECT, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_INITMENU, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER,
-    WM_POINTERHWHEEL, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETDPISCALEDSIZE, WM_GETOBJECT,
+    WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITMENU,
+    WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL,
+    WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
     WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
@@ -161,10 +167,12 @@ mod host_message {
     pub(super) const REDRIVE: u32 = WM_APP + 6;
     /// 调度修订号变化；宿主重新核对唯一截止唤醒并重设定时器。
     pub(super) const SCHEDULE: u32 = WM_APP + 7;
+    /// DWM VBlank 节拍唤醒；可见窗口存在活动动画或平滑滚动时按真实刷新率驱动帧推进。
+    pub(super) const VBLANK: u32 = WM_APP + 8;
 
     /// 注册表全集；窗口过程与 `handle_message` 显式认领它们，保留值不会落入
     /// 窗口输入路由。
-    pub(super) const ALL: [u32; 7] = [
+    pub(super) const ALL: [u32; 8] = [
         WAKE,
         DEVICE_LOSS,
         UIA_ACTION,
@@ -172,6 +180,7 @@ mod host_message {
         DROP,
         REDRIVE,
         SCHEDULE,
+        VBLANK,
     ];
 }
 
@@ -476,11 +485,228 @@ impl WakeState {
     }
 }
 
+/// 面向 60–360Hz 高刷显示器的懒启动 DWM VBlank 节拍器。
+///
+/// 仅在可见宿主存在活动动画或平滑滚动时唤醒后台线程调用 `DwmFlush()` 并向主消息循环
+/// 投递合并后的 [`host_message::VBLANK`]；空闲时线程完全睡眠在条件变量上（0% CPU），
+/// 隐藏测试宿主（`show_windows == false`）永不拉起后台线程。
+struct VBlankShared {
+    state: Mutex<VBlankState>,
+    condvar: Condvar,
+}
+
+struct VBlankState {
+    active: bool,
+    closed: bool,
+    pending: bool,
+    target: isize,
+}
+
+struct VBlankPacer {
+    shared: Arc<VBlankShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl VBlankPacer {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new(VBlankShared {
+                state: Mutex::new(VBlankState {
+                    active: false,
+                    closed: false,
+                    pending: false,
+                    target: 0,
+                }),
+                condvar: Condvar::new(),
+            }),
+            thread: None,
+        }
+    }
+
+    fn ensure_started(&mut self) -> bool {
+        if self.thread.is_some() {
+            return true;
+        }
+        let shared = Arc::clone(&self.shared);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name(String::from("zenui-dwm-vblank"))
+            .spawn(move || {
+                let mut fast_returns: u8 = 0;
+                loop {
+                    {
+                        let mut guard = shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        while !guard.closed && (!guard.active || guard.pending || guard.target == 0)
+                        {
+                            guard = shared
+                                .condvar
+                                .wait(guard)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                        if guard.closed {
+                            return;
+                        }
+                    }
+                    // 安全：`DwmFlush` 阻塞至下一次 DWM 垂直同步；无 DWM 环境（如远程/锁屏/容器）
+                    // 返回错误或连续瞬时返回（< 500µs）时退回 4ms 休眠，既不拖慢高刷合法同步，也防止空转。
+                    let started = Instant::now();
+                    let ok = unsafe { DwmFlush() }.is_ok();
+                    let elapsed = started.elapsed();
+                    if ok && elapsed >= Duration::from_micros(500) {
+                        fast_returns = 0;
+                    } else if ok {
+                        fast_returns = fast_returns.saturating_add(1);
+                    }
+                    if !ok || fast_returns >= 2 {
+                        let remain = Duration::from_millis(4).saturating_sub(elapsed);
+                        if !remain.is_zero() {
+                            std::thread::sleep(remain);
+                        }
+                    }
+                    let post_hwnd = {
+                        let mut guard = shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if guard.closed {
+                            return;
+                        }
+                        if guard.active && !guard.pending && guard.target != 0 {
+                            guard.pending = true;
+                            Some(HWND(guard.target as *mut c_void))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(hwnd) = post_hwnd
+                        // 安全：HWND 由主线程宿主条目持有且在关闭前经 `stop()` 排空，仅异步排队通知。
+                        && unsafe {
+                            PostMessageW(Some(hwnd), host_message::VBLANK, WPARAM(0), LPARAM(0))
+                        }
+                        .is_err()
+                    {
+                        let mut guard = shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.pending = false;
+                    }
+                }
+            })
+        {
+            self.thread = Some(handle);
+        }
+        self.thread.is_some()
+    }
+
+    fn set_target(&self, hwnd: Option<HWND>) {
+        let raw = hwnd.map_or(0, |h| h.0 as isize);
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.target != raw {
+            guard.target = raw;
+            guard.pending = false;
+            if guard.active && raw != 0 {
+                self.shared.condvar.notify_one();
+            }
+        }
+    }
+
+    /// 启停 VBlank 节拍器；请求启用但后台线程创建失败时返回 `false`，由调用方回退 `WM_TIMER`。
+    fn set_active(&mut self, active: bool) -> bool {
+        if active && !self.ensure_started() {
+            return false;
+        }
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.active != active {
+            guard.active = active;
+            if active {
+                self.shared.condvar.notify_one();
+            }
+        }
+        !active || self.thread.is_some()
+    }
+
+    fn observed(&self) {
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.pending {
+            guard.pending = false;
+            if guard.active && guard.target != 0 {
+                self.shared.condvar.notify_one();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn set_pending_for_test(&self, pending: bool) {
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending = pending;
+    }
+
+    #[cfg(test)]
+    fn is_pending_for_test(&self) -> bool {
+        let guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending
+    }
+
+    fn stop(&mut self) {
+        {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.closed = true;
+            guard.active = false;
+            self.shared.condvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for VBlankPacer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// `add_window` 的结果；设备在重建期间又丢失时把请求留到下一次同步。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowAdd {
     Added,
     Deferred,
+}
+
+/// 交互路径缓存键：快照版本与悬停/按压/焦点输入未变时跳过 O(depth) 路径构建。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct InteractionKey {
+    pub(super) revision: u64,
+    pub(super) hovered: Option<NodeId>,
+    pub(super) pressed: Option<NodeId>,
+    pub(super) focus: Option<NodeId>,
 }
 
 /// 一个窗口的全部宿主状态；`Host` 为每个存活窗口持有一个条目。
@@ -527,6 +753,16 @@ struct WindowHost {
     blink_timer: Option<usize>,
     /// 下一动画帧的定时器；场景报告没有活动动画时为 `None`。
     motion_timer: Option<usize>,
+    /// 本窗口是否正由宿主 DWM VBlank 节拍器按显示器原生刷新率驱动。
+    vblank_active: bool,
+    /// 窗口正处于系统 `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` 模态缩放/拖动循环中。
+    in_size_move: bool,
+    /// 最近一次同步到系统 IME 的候选窗物理锚点；未变化时跳过 `ImmSet*Window`。
+    last_ime_point: Option<POINT>,
+    /// 最近一次同步交互路径的输入键 `(snapshot_rev, hovered, pressed, focus)`。
+    last_interaction_key: Option<InteractionKey>,
+    /// 最近一次成功回写元素几何时的场景状态 `(snapshot_rev, env_gen, interaction_gen, viewport, scroll_offset, container_hash)`。
+    last_geom_sync: Option<(u64, u64, u64, Viewport, i32, u64)>,
     /// 上次同步场景动画时钟的时刻；空闲时为 `None`，避免空闲帧推进时钟。
     motion_clock: Option<Instant>,
     /// 最近一次同步到 Win32 标题栏的深色状态；变化时再调用 `DwmSetWindowAttribute`。
@@ -594,17 +830,25 @@ struct WindowHost {
     /// 场景构建发生在获取 surface 图像之前，所以跳过的帧可能让这里比屏幕上
     /// 的帧更新；只有成功呈现才提交 `scene`。
     last_snapshot: Option<PresentationSnapshot>,
+    /// 与 `scene` 成对提交的不可变呈现快照（`Arc` 浅克隆），专供惰性 UIA 按需派生与
+    /// `WM_EXITSIZEMOVE` 补发，避免 `last_snapshot` 清空或前瞻构建导致版本失配。
+    committed_snapshot: Option<PresentationSnapshot>,
     /// `last_snapshot` 对应的运行时呈现版本；只在同步快照缓存时前进。
     snapshot_revision: u64,
     /// 目录标题；UIA 根节点的名称。
     title: String,
     /// 当前发布的可访问性树；provider 通过弱引用解析，随窗口条目一起释放。
     accessibility: Arc<WindowAccessibility>,
-    /// UIA 运行时 ID 分配器；与发布树一起更新。
-    accessibility_ids: AccessibilityIds,
-    /// 最近一次发布无障碍树时的 `(scene.a11y_generation, window.enabled, window.title)`；
+    /// 是否已有 UIA 客户端（经 `WM_GETOBJECT`）激活本窗口的无障碍树持续发布；
+    /// 生产默认 `false`，无辅助技术监听时每帧提交零 UIA 构建与 COM 事件成本。
+    uia_active: bool,
+    /// 当前窗口因零尺寸（如最小化）显式撤回无障碍发布；下一次非零场景提交时复位。
+    a11y_suppressed: bool,
+    /// UIA 运行时 ID 分配器；与发布树一起更新（`RefCell` 供按需读取懒构建）。
+    accessibility_ids: RefCell<AccessibilityIds>,
+    /// 最近一次发布无障碍树时的 `(scene.build_id, generation, window.enabled, window.title)`；
     /// 全部一致且发布槽非空时直接跳过无障碍树重建与 UIA 发布。
-    a11y_published_meta: Option<(u64, bool, String)>,
+    a11y_published_meta: RefCell<Option<(u64, u64, bool, String)>>,
     /// 测试注入的 OS 组合状态；真实宿主读取 HIMC 的组合串长度。
     #[cfg(test)]
     os_composition: Option<bool>,
@@ -636,6 +880,17 @@ impl WindowHost {
     const fn hwnd(&self) -> HWND {
         self.native.hwnd
     }
+
+    pub(super) const fn is_motion_scheduled(&self) -> bool {
+        self.motion_timer.is_some() || self.vblank_active
+    }
+}
+
+/// 查询当前系统是否存在活跃的 UIA 客户端监听；无客户端时跳过无障碍树构建与 COM 事件风暴。
+#[inline]
+pub(in crate::host) fn uia_clients_listening() -> bool {
+    // 安全：只查询系统 UIA 监听状态标志，不解引用外部指针。
+    unsafe { UiaClientsAreListening().as_bool() }
 }
 
 /// 为悬停收敛锁计算窗口级确定性非指针环境签名（刻意排除 `window.hovered`）。
@@ -736,8 +991,10 @@ pub struct Host {
     settings_sample: Option<SystemPreferences>,
     /// 仅在 `run`/`pump` 派发期间指向 self；窗口过程通过 GWLP_USERDATA 取回宿主。
     dispatching: Option<*mut Host>,
-    /// 宿主正在执行借出动作；此时的同步窗口消息不得再次进入窗口过程。
-    routing_suppressed: bool,
+    /// 正在主消息循环的批处理排空期内：由 `after_dispatch` 在批次末尾统一呈现一次。
+    in_message_batch: bool,
+    /// 可见窗口活动动画 / 平滑滚动使用的 DWM VBlank 节拍器（空闲时零开销）。
+    vblank: VBlankPacer,
     /// 有一次 turn 结算排队了元素引用的滚动请求，等待窗口回到映射后处理。
     scroll_requests_pending: bool,
     /// 设备丢失后的一次恢复正在进行，避免递归重建。
@@ -1064,8 +1321,9 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        // Drop 不能返回错误；先移除通知区域图标，再阻断 worker 唤醒并释放
+        // Drop 不能返回错误；先停止 VBlank 后台线程并移除通知区域图标，再阻断 worker 唤醒并释放
         // 每个窗口的 activation。
+        self.vblank.stop();
         self.remove_tray_icon();
         self.wake.close();
         self.stop_deadline_timer();
@@ -1295,13 +1553,43 @@ impl Drop for HostPointer {
     }
 }
 
-/// 取回窗口过程对应的宿主裸指针；未安装时返回 `None`。
+thread_local! {
+    /// UI 线程本地的窗口过程重入抑制标志；替代每次 `with_window` 往返内核改写 `GWLP_USERDATA`。
+    static ROUTING_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 异常安全的重入抑制守卫；析构时自动恢复进入前状态。
+pub(super) struct RoutingSuppressGuard {
+    previous: bool,
+}
+
+impl RoutingSuppressGuard {
+    pub(super) fn enter() -> Self {
+        let previous = ROUTING_SUPPRESSED.with(|flag| {
+            let prev = flag.get();
+            flag.set(true);
+            prev
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for RoutingSuppressGuard {
+    fn drop(&mut self) {
+        ROUTING_SUPPRESSED.with(|flag| flag.set(self.previous));
+    }
+}
+
+/// 取回窗口过程对应的宿主裸指针；未安装或处于重入抑制区间时返回 `None`。
 ///
 /// # Safety
 ///
 /// 指针由 `HostPointer` 安装在 `run`/`pump` 期间，指向不会移动的 `Host`；
 /// 通过它访问宿主时必须保证同一时刻没有其它引用。
 unsafe fn host_pointer(hwnd: HWND) -> Option<*mut Host> {
+    if ROUTING_SUPPRESSED.with(Cell::get) {
+        return None;
+    }
     // 安全：读取窗口的 user data 槽；未安装时为零。
     let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Host;
     (!pointer.is_null()).then_some(pointer)

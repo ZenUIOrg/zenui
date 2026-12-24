@@ -32,10 +32,11 @@ use crate::text::{TextContext, TextShaper, TextStyle};
 use super::build::{Builder, GhostFixedCb, Kind, OverlayRoot, element_layout, is_overlay_element};
 pub(super) use super::build::{compute_layout, compute_layout_with_ghost_bounds, count_nodes};
 use super::cascade_tree::{RetainedCascadeTree, build_cascade_environment_with_theme_vars};
-use super::conditions::{ContainerMeasure, has_container_conditions};
+use super::conditions::ContainerMeasure;
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::motion::Motion;
 use super::pseudo::{PseudoNodeEntry, PseudoSlot};
+use super::retained_diff::{DiffOutcome, diff_snapshots};
 use super::style::{Intrinsic, ResolvedStyle, SizeContext};
 
 /// 一个保留节点的布局输入与上次解析结果。
@@ -129,7 +130,7 @@ impl NodeMeta {
         }
     }
 
-    fn element_skeleton(
+    pub(super) fn element_skeleton(
         id: NodeId,
         snapshot_key: PresentationKey,
         intrinsic: Intrinsic,
@@ -331,8 +332,8 @@ impl RetainedLayout {
         let nodes_recomputed = (builder.meta.len() as u64).saturating_sub(overlay_nodes);
         let styles_resolved = builder.styles_resolved;
         let overlays = std::mem::take(&mut builder.overlays);
-        let any_presence_nodes =
-            super::incremental::snapshot_has_presence(&builder.cascade, snapshot);
+        let any_presence_nodes = builder.cascade.has_any_presence();
+        let size_conditions = builder.cascade.has_any_container_queries();
         let state = Self {
             snapshot: snapshot.clone(),
             viewport,
@@ -355,7 +356,7 @@ impl RetainedLayout {
             hover_path: paths.hover_path().to_vec(),
             press_path: paths.press_path().to_vec(),
             measures: HashMap::new(),
-            size_conditions: has_container_conditions(snapshot),
+            size_conditions,
             root_keys: snapshot.roots().iter().map(SnapshotNode::key).collect(),
             root,
             tree: builder.tree,
@@ -386,7 +387,7 @@ impl RetainedLayout {
         env: &SceneEnv,
     ) -> Environment {
         if self.theme != *env.theme() || self.theme_vars.is_empty() {
-            self.theme_vars = Arc::new(env.theme().to_cascade_theme_vars());
+            self.theme_vars = env.theme().to_cascade_theme_vars_cached();
         }
         build_cascade_environment_with_theme_vars(
             snapshot,
@@ -423,7 +424,7 @@ impl RetainedLayout {
     }
 
     /// 记录本次构建的样式环境，供下一次构建只重解析真正变化的节点。
-    fn record_inputs(
+    pub(super) fn record_inputs(
         &mut self,
         snapshot: &PresentationSnapshot,
         env: &SceneEnv,
@@ -507,14 +508,12 @@ impl RetainedLayout {
                 &cascade_env,
                 &mut ignored_dirty,
             );
-            let index = SnapshotIndex::new(snapshot);
             return self.refresh_all_top_down(
                 snapshot,
                 viewport,
                 env,
                 paths,
                 motion,
-                &index,
                 &cascade_env,
                 invalidated,
             );
@@ -553,6 +552,45 @@ impl RetainedLayout {
         if self.calc_arena_oversized() {
             return Ok(None);
         }
+
+        let was_cascade_active = self.cascade.is_active();
+        let snapshot_has_cascade = !snapshot.roots().is_empty();
+        let global_changed = self.snapshot.appearance() != snapshot.appearance()
+            || self.theme != *env.theme()
+            || self.icons != *env.icons()
+            || self.images != *env.images()
+            || self.high_contrast != env.high_contrast()
+            || self.forced_colors != env.forced_colors()
+            || self.system_colors != env.system_colors()
+            || self.reduced_motion != env.reduced_motion();
+
+        if was_cascade_active && snapshot_has_cascade && !global_changed {
+            match diff_snapshots(&self.snapshot, snapshot, delta, &self.nodes) {
+                DiffOutcome::Mismatch => return Ok(None),
+                DiffOutcome::Fast(diff) => {
+                    return self.try_apply_fast_diff(
+                        snapshot, delta, diff, viewport, env, paths, motion, shaper,
+                    );
+                }
+                DiffOutcome::FallbackToIndex => {}
+            }
+        }
+
+        self.try_apply_with_index(snapshot, delta, viewport, env, paths, motion, shaper)
+    }
+
+    /// 传统 `SnapshotIndex` 兜底路径（仅用于跨父重挂载、全局主题与拓扑同时变更或非标准测试 delta）。
+    #[allow(clippy::too_many_arguments)]
+    fn try_apply_with_index(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        delta: &PresentationDelta,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        motion: &Motion,
+        shaper: &mut TextShaper,
+    ) -> Result<Option<(u64, u64)>, SceneError> {
         let index = SnapshotIndex::new(snapshot);
         let removed: HashSet<PresentationKey> = delta.removed().iter().copied().collect();
         let inserted: HashSet<PresentationKey> = delta.inserted().iter().copied().collect();
@@ -660,7 +698,9 @@ impl RetainedLayout {
             let cascade_env = self.cascade_env_for(snapshot, viewport, env);
             self.last_style_dirty_nodes.clear();
             self.last_layout_was_full = false;
-            self.size_conditions = has_container_conditions(snapshot);
+            self.size_conditions =
+                self.cascade.has_any_container_queries() || !self.measures.is_empty();
+            self.any_presence_nodes = self.cascade.has_any_presence();
             let Some(styles_resolved) = self.try_apply_cascade_non_topology(
                 snapshot,
                 delta,
@@ -849,7 +889,6 @@ impl RetainedLayout {
                 env,
                 paths,
                 motion,
-                &index,
                 &cascade_env,
                 &mut invalidated,
             )?;
@@ -860,11 +899,11 @@ impl RetainedLayout {
         }
         self.last_style_dirty_nodes.clear();
         self.last_layout_was_full = true;
-        self.any_presence_nodes =
-            super::incremental::snapshot_has_presence(&self.cascade, snapshot);
-        self.size_conditions = has_container_conditions(snapshot);
+        self.any_presence_nodes = self.cascade.has_any_presence();
+        self.size_conditions =
+            self.cascade.has_any_container_queries() || !self.measures.is_empty();
         self.record_inputs(snapshot, env, paths);
-        Ok(Some((invalidated.len() as u64 + created, styles_resolved)))
+        Ok(Some((invalidated.len() as u64, styles_resolved)))
     }
 
     /// 把脏元素的节点骨架与子序写回 Taffy 树（完整样式与文本上下文由随后的 `refresh_all_top_down` 统一写入）。
@@ -911,6 +950,7 @@ impl RetainedLayout {
                     child,
                     idx,
                     text_style,
+                    invalidated,
                     created,
                     styles_resolved,
                 )?,
@@ -979,6 +1019,7 @@ impl RetainedLayout {
         node: &SnapshotNode,
         child_index: usize,
         parent_text: TextStyle,
+        invalidated: &mut HashSet<TaffyNodeId>,
         created: &mut u64,
         styles_resolved: &mut u64,
     ) -> Result<TaffyNodeId, SceneError> {
@@ -1063,6 +1104,7 @@ impl RetainedLayout {
                                 child,
                                 c_idx,
                                 child_text_style,
+                                invalidated,
                                 created,
                                 styles_resolved,
                             )?;
@@ -1078,6 +1120,9 @@ impl RetainedLayout {
                     }
                 };
                 *created += 1;
+                if intrinsic != Intrinsic::Overlay {
+                    invalidated.insert(made);
+                }
                 let key = element.key();
                 if intrinsic == Intrinsic::Overlay {
                     self.overlays.push(OverlayRoot { key, node: made });
@@ -1160,6 +1205,7 @@ impl RetainedLayout {
                     .new_leaf_with_context(text_leaf_style(), context.clone())
                     .map_err(layout_error)?;
                 *created += 1;
+                invalidated.insert(made);
                 let key = text.key();
                 self.nodes.insert(key, made);
                 self.meta.insert(

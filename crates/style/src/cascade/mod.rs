@@ -96,6 +96,7 @@ mod shorthand;
 mod shorthand_bg_font;
 mod shorthand_expand;
 mod shorthand_grid_flex;
+mod slab;
 mod text_types;
 pub mod types;
 pub mod value;
@@ -177,7 +178,9 @@ pub use value::{
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
+use slab::ChunkedSlab;
 
 /// 全局 [`StyleSet`] 驻留表的容量上限，避免动态样式组合导致无界内存增长或 `u32` 溢出 panic。
 pub const MAX_INTERNED_STYLE_SETS: usize = 65_536;
@@ -374,15 +377,48 @@ impl Parse {
 }
 
 /// inline 原点的一条统一级联声明（天然携带 `!important` 标记）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct InlineDecl {
     decl: Decl,
+    /// 已在构造入口通过 [`CapabilityMatrix::CURRENT`] 校验（`PartialEq`/`Eq`/`Hash` 忽略此位）。
+    checked_current: bool,
+}
+
+impl PartialEq for InlineDecl {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.decl == other.decl
+    }
+}
+
+impl Eq for InlineDecl {}
+
+impl std::hash::Hash for InlineDecl {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.decl.hash(state);
+    }
 }
 
 impl InlineDecl {
     /// 构造一条统一级联 [`Decl`] 形态的 inline 声明。
     pub const fn from_decl(decl: Decl) -> Self {
-        Self { decl }
+        Self {
+            decl,
+            checked_current: false,
+        }
+    }
+
+    const fn from_checked_decl(decl: Decl, checked_current: bool) -> Self {
+        Self {
+            decl,
+            checked_current,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_checked_current(self) -> bool {
+        self.checked_current
     }
 
     /// 解析 `style="…"` 内联 CSS 文本并按能力矩阵校验，产出带 `!important` 的 [`InlineDecl`] 列表。
@@ -391,9 +427,10 @@ impl InlineDecl {
     ///
     /// 声明语法错误、属性或值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
     pub fn parse_css(input: &str, matrix: CapabilityMatrix) -> Result<Vec<Self>, SheetParseError> {
+        let checked = matrix.profile() == CapabilityProfile::Current;
         Ok(sheet::parse_inline_decls(input, matrix)?
             .into_iter()
-            .map(Self::from_decl)
+            .map(|decl| Self::from_checked_decl(decl, checked))
             .collect())
     }
 
@@ -410,9 +447,10 @@ impl InlineDecl {
         value: &str,
         matrix: CapabilityMatrix,
     ) -> Result<Vec<Self>, SheetParseError> {
+        let checked = matrix.profile() == CapabilityProfile::Current;
         Ok(sheet::parse_single_property_decls(property, value, matrix)?
             .into_iter()
-            .map(Self::from_decl)
+            .map(|decl| Self::from_checked_decl(decl, checked))
             .collect())
     }
 
@@ -736,40 +774,65 @@ impl StyleSet {
             });
         }
         let parts = parts.normalized();
-        let mut registry = registry();
+        {
+            let registry = registry_read();
+            if let Some(&id) = registry.ids.get(&parts) {
+                return Ok(Self(id));
+            }
+            if registry.len >= MAX_INTERNED_STYLE_SETS {
+                return Err(StyleSetInternError::Capacity {
+                    limit: MAX_INTERNED_STYLE_SETS,
+                });
+            }
+        }
+        let mut registry = registry_write();
         if let Some(&id) = registry.ids.get(&parts) {
             return Ok(Self(id));
         }
-        if registry.parts.len() >= MAX_INTERNED_STYLE_SETS {
+        if registry.len >= MAX_INTERNED_STYLE_SETS {
             return Err(StyleSetInternError::Capacity {
                 limit: MAX_INTERNED_STYLE_SETS,
             });
         }
         let arc = Arc::new(parts);
-        let id = registry.parts.len() as u32;
-        registry.parts.push(Arc::clone(&arc));
+        let id = registry.len as u32;
+        STYLE_SET_SLAB.set(id as usize, Arc::clone(&arc));
+        registry.len += 1;
         registry.ids.insert(arc, id);
         Ok(Self(id))
     }
 
-    /// 借用访问句柄指向的 [`StyleSetParts`]（零 `Vec` 克隆；释放锁后再执行闭包，避免重入死锁）。
-    pub fn with_parts<R>(self, f: impl FnOnce(&StyleSetParts) -> R) -> R {
-        let arc = self.parts_arc();
-        f(&arc)
+    /// 无锁只读借用句柄指向的 [`StyleSetParts`]（零锁、零 `Arc` 计数抖动、零 `Vec` 克隆）。
+    #[inline]
+    pub fn parts_ref(self) -> &'static StyleSetParts {
+        self.parts_arc_ref().as_ref()
     }
 
-    /// 返回共享所有权的 `Arc<StyleSetParts>`（只增引用计数，不克隆底层表）。
-    pub fn parts_arc(self) -> Arc<StyleSetParts> {
-        let reg = registry();
-        reg.parts
+    #[inline]
+    fn parts_arc_ref(self) -> &'static Arc<StyleSetParts> {
+        if self.0 == 0 {
+            return empty_style_set_parts();
+        }
+        STYLE_SET_SLAB
             .get(self.0 as usize)
-            .cloned()
-            .unwrap_or_else(|| Arc::clone(&reg.parts[0]))
+            .unwrap_or_else(|| empty_style_set_parts())
+    }
+
+    /// 借用访问句柄指向的 [`StyleSetParts`]（无锁、零 `Vec` 克隆、零引用计数抖动）。
+    #[inline]
+    pub fn with_parts<R>(self, f: impl FnOnce(&StyleSetParts) -> R) -> R {
+        f(self.parts_ref())
+    }
+
+    /// 返回共享所有权的 `Arc<StyleSetParts>`（读路径无锁，只增引用计数，不克隆底层表）。
+    #[inline]
+    pub fn parts_arc(self) -> Arc<StyleSetParts> {
+        Arc::clone(self.parts_arc_ref())
     }
 
     /// 克隆一份 [`StyleSetParts`] 副本（仅调试与兼容断言使用；热路径应使用 [`Self::with_parts`]）。
     pub fn parts(self) -> StyleSetParts {
-        (*self.parts_arc()).clone()
+        self.parts_ref().clone()
     }
 
     /// 是否等于 [`StyleSet::EMPTY`]。
@@ -1067,21 +1130,37 @@ impl fmt::Debug for StyleSet {
 
 struct Registry {
     ids: HashMap<Arc<StyleSetParts>, u32>,
-    parts: Vec<Arc<StyleSetParts>>,
+    len: usize,
 }
 
-static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+const _: () = assert!(256 * 256 == MAX_INTERNED_STYLE_SETS);
+static EMPTY_STYLE_SET_PARTS: OnceLock<Arc<StyleSetParts>> = OnceLock::new();
+static STYLE_SET_SLAB: ChunkedSlab<Arc<StyleSetParts>, 256, 256> = ChunkedSlab::new();
+static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
 
-fn registry() -> std::sync::MutexGuard<'static, Registry> {
-    REGISTRY
-        .get_or_init(|| {
-            let empty = Arc::new(StyleSetParts::new());
-            Mutex::new(Registry {
-                ids: HashMap::from([(Arc::clone(&empty), 0)]),
-                parts: vec![empty],
-            })
+fn empty_style_set_parts() -> &'static Arc<StyleSetParts> {
+    EMPTY_STYLE_SET_PARTS.get_or_init(|| Arc::new(StyleSetParts::new()))
+}
+
+fn registry_lock() -> &'static RwLock<Registry> {
+    REGISTRY.get_or_init(|| {
+        let empty = Arc::clone(empty_style_set_parts());
+        RwLock::new(Registry {
+            ids: HashMap::from([(empty, 0)]),
+            len: 1,
         })
-        .lock()
+    })
+}
+
+fn registry_read() -> std::sync::RwLockReadGuard<'static, Registry> {
+    registry_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn registry_write() -> std::sync::RwLockWriteGuard<'static, Registry> {
+    registry_lock()
+        .write()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1289,8 +1368,7 @@ impl Resolve {
     ) -> Result<ResolveOutput, ResolveError> {
         input.style_set.with_parts(|parts| {
             let default_base_count = usize::from(input.default_base.is_some());
-            let mut base_refs: Vec<&CompiledSheet> =
-                Vec::with_capacity(default_base_count + parts.base().len());
+            let mut base_refs = StackSheetRefs::Empty;
             if let Some(sheet) = input.default_base {
                 base_refs.push(sheet);
             }
@@ -1304,9 +1382,7 @@ impl Resolve {
                 }
             }
             let default_comp_count = usize::from(input.default_components.is_some());
-            let mut comp_refs: Vec<&CompiledSheet> = Vec::with_capacity(
-                default_comp_count + input.ancestor_components.len() + parts.components().len(),
-            );
+            let mut comp_refs = StackSheetRefs::Empty;
             if let Some(sheet) = input.default_components {
                 comp_refs.push(sheet);
             }
@@ -1329,8 +1405,7 @@ impl Resolve {
                     comp_refs.push(compiled);
                 }
             }
-            let mut util_refs: Vec<&CompiledSheet> =
-                Vec::with_capacity(input.ancestor_utilities.len() + parts.utilities().len());
+            let mut util_refs = StackSheetRefs::Empty;
             for s in input.ancestor_utilities {
                 if let Some(compiled) = s
                     .sheet()
@@ -1361,9 +1436,9 @@ impl Resolve {
                 std::borrow::Cow::Owned(merged)
             };
             let layers = StyleLayers {
-                base: &base_refs,
-                components: &comp_refs,
-                utilities: &util_refs,
+                base: base_refs.as_slice(),
+                components: comp_refs.as_slice(),
+                utilities: util_refs.as_slice(),
                 inline: &combined_inline,
             };
             resolve::resolve_layers_with_defaults_inner(
@@ -1379,7 +1454,63 @@ impl Resolve {
             )
         })
     }
+}
 
+/// 零堆分配栈上样式表引用缓冲（绝大多数元素每层样式表 ≤ 8 份，超过时平滑溢出至 `Vec`）。
+enum StackSheetRefs<'a> {
+    Empty,
+    Inline {
+        buf: [&'a CompiledSheet; 8],
+        len: usize,
+    },
+    Heap(Vec<&'a CompiledSheet>),
+}
+
+impl<'a> StackSheetRefs<'a> {
+    #[inline]
+    fn push(&mut self, sheet: &'a CompiledSheet) {
+        match self {
+            Self::Empty => {
+                *self = Self::Inline {
+                    buf: [sheet; 8],
+                    len: 1,
+                };
+            }
+            Self::Inline { buf, len } => {
+                if *len < buf.len() {
+                    buf[*len] = sheet;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(16);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(sheet);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(sheet),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[&'a CompiledSheet] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Resolve {
     /// 直接对借用 [`StyleLayers`] 执行 resolve，无需把临时样式表写入全局驻留池。
     ///
     /// # Errors

@@ -25,10 +25,60 @@ pub(crate) fn post_uia_action(hwnd: HWND) -> bool {
     unsafe { PostMessageW(Some(hwnd), host_message::UIA_ACTION, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
-/// 提交场景并整体替换窗口的可访问性树。
+fn publish_accessibility_for(window: &WindowHost, snapshot: &PresentationSnapshot, scene: &Scene) {
+    let generation = scene.a11y_generation();
+    let build_id = scene.build_id();
+    let unchanged = window.accessibility.tree().is_some()
+        && window.a11y_published_meta.borrow().as_ref().is_some_and(
+            |(prev_build_id, prev_gen, enabled, title)| {
+                let geom_same = if generation != 0 {
+                    *prev_gen == generation
+                        && window.accessibility.published_generation() == Some(generation)
+                } else {
+                    *prev_build_id == build_id
+                };
+                geom_same && *enabled == window.enabled && title == &window.title
+            },
+        );
+    if unchanged {
+        return;
+    }
+    let mut ids = window.accessibility_ids.borrow_mut();
+    let tree = accessibility::build_tree(snapshot, scene, &window.title, window.enabled, &mut ids);
+    drop(ids);
+    window
+        .accessibility
+        .publish_with_generation(tree, snapshot.revision(), generation);
+    *window.a11y_published_meta.borrow_mut() =
+        Some((build_id, generation, window.enabled, window.title.clone()));
+}
+
+/// 退出 `WM_EXITSIZEMOVE` 模态缩放循环后补发被延后的无障碍树发布。
+pub(in crate::host) fn flush_deferred_accessibility(
+    runtime: &zenui_runtime::Runtime,
+    window: &WindowHost,
+) {
+    if window.a11y_suppressed
+        || window.close_requested
+        || !runtime.window_visible(window.ctx)
+        || !(window.uia_active || crate::host::uia_clients_listening())
+    {
+        return;
+    }
+    if let (Some(snapshot), Some(scene)) =
+        (window.committed_snapshot.as_ref(), window.scene.as_ref())
+        && snapshot.revision() == scene.cache_key().snapshot_revision()
+    {
+        publish_accessibility_for(window, snapshot, scene);
+    }
+}
+
+/// 提交场景并在无障碍已激活时更新窗口的可访问性树。
 ///
 /// 树与场景来自同一份快照，因此名称、状态和边界始终对应屏幕上这一帧。
-/// 所有呈现路径都经这里提交，避免新增路径只更新其中一个发布物。
+/// 当无 UIA 客户端监听且窗口尚未收到 `WM_GETOBJECT` 时，提交路径完全跳过
+/// 无障碍树构建与 COM 事件投递，收到 `WM_GETOBJECT` 或诊断读取时再按需派生；
+/// 窗口处于模态缩放（`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`）期间延后至缩放结束发布。
 pub(in crate::host) fn commit_scene(
     host: &mut Host,
     window: &mut WindowHost,
@@ -39,54 +89,88 @@ pub(in crate::host) fn commit_scene(
     // 这里，缓存重绘等路径不会在清除之后重新发布。
     if window.close_requested || !host.runtime.window_visible(window.ctx) {
         window.accessibility.clear();
-        window.a11y_published_meta = None;
+        *window.a11y_published_meta.borrow_mut() = None;
     } else {
-        let generation = scene.a11y_generation();
-        let unchanged = generation != 0
-            && window.accessibility.published_generation() == Some(generation)
-            && window
-                .a11y_published_meta
-                .as_ref()
-                .is_some_and(|(gen_id, enabled, title)| {
-                    *gen_id == generation && *enabled == window.enabled && title == &window.title
-                });
-        if !unchanged {
-            let tree = accessibility::build_tree(
-                snapshot,
-                &scene,
-                &window.title,
-                window.enabled,
-                &mut window.accessibility_ids,
-            );
-            window
-                .accessibility
-                .publish_with_generation(tree, snapshot.revision(), generation);
-            window.a11y_published_meta =
-                (generation != 0).then(|| (generation, window.enabled, window.title.clone()));
+        window.a11y_suppressed = false;
+        if !window.in_size_move && (window.uia_active || crate::host::uia_clients_listening()) {
+            publish_accessibility_for(window, snapshot, &scene);
         }
     }
+    window.committed_snapshot = Some(snapshot.clone());
     window.scene = Some(scene);
     // 场景是光标语义的唯一来源；提交后就地刷新，禁用、命中路径或角色变化
     // 不需要等到下一次鼠标移动。
     host.refresh_cursor(window);
     // 事实取样与元素几何回写发生在成功提交之后、State 借用之外；处理器提交的新状态只
     // 请求下一条宿主回合重绘，不从渲染路径递归重建。
-    let geom_changed = sync_scene_geometries(host, window);
+    let geom_changed = sync_scene_geometries(host, window, snapshot.revision());
     let scroll_changed = dispatch_pending_scroll_events(host, window);
     let facts_changed = dispatch_anchor_facts(host, window);
     let motion_changed = dispatch_overlay_motion(host, window);
     geom_changed || scroll_changed || facts_changed || motion_changed
 }
 
+fn container_offsets_hash(
+    offsets: &std::collections::BTreeMap<zenui_presentation::NodeId, zenui_render::ScrollOffset>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    struct Fnv1a(u64);
+    impl Hasher for Fnv1a {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    let mut hasher = Fnv1a(0xcbf2_9ce4_8422_2325);
+    for (node, off) in offsets {
+        node.hash(&mut hasher);
+        off.x().hash(&mut hasher);
+        off.y().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// 将本帧场景中所有已布局元素的几何与滚动尺寸回写至 runtime，供 `ElementRef::rect`/`geometry`
 /// 读取并在尺寸变化时触发 `on:resize`。
-fn sync_scene_geometries(host: &mut Host, window: &WindowHost) -> bool {
+///
+/// 若快照版本、视口、滚动偏移均未变且本帧未发生重排或动画，几何严格未变，直接零分配跳过。
+fn sync_scene_geometries(host: &mut Host, window: &mut WindowHost, snapshot_rev: u64) -> bool {
     let Some(scene) = window.scene.as_ref() else {
         return false;
+    };
+    let stats = scene.layout_stats();
+    let key = scene.cache_key();
+    let geom_key = (
+        snapshot_rev,
+        key.env_generation(),
+        key.interaction_generation(),
+        scene.viewport(),
+        scene.scroll_offset(),
+        container_offsets_hash(&window.container_offsets),
+    );
+    if window.last_geom_sync == Some(geom_key)
+        && stats.nodes_recomputed() == 0
+        && stats.full_rebuilds() == 0
+        && !scene.is_animating()
+    {
+        return false;
+    }
+    // 动画仍在推进时不缓存最终静止键，确保动画结束后的首帧静止态（`is_animating: true -> false`）
+    // 仍能把最终几何回写至 runtime。
+    window.last_geom_sync = if scene.is_animating() {
+        None
+    } else {
+        Some(geom_key)
     };
     let geometries: Vec<(zenui_presentation::NodeId, zenui_runtime::ElementGeometry)> = scene
         .elements()
         .iter()
+        .filter(|el| host.runtime.is_geometry_observed(el.id()))
         .map(|el| {
             let r = el.rect();
             let rect = zenui_runtime::Rect::new(r.x, r.y, r.width, r.height);
@@ -113,6 +197,9 @@ fn sync_scene_geometries(host: &mut Host, window: &WindowHost) -> bool {
             (el.id(), geom)
         })
         .collect();
+    if geometries.is_empty() {
+        return false;
+    }
     let report = host.runtime.sync_element_geometries(geometries);
     host.surface_turn_report(Some(window.ctx.key()), &report);
     report.is_ok_and(|report| report.changed())
@@ -247,44 +334,65 @@ fn dispatch_anchor_facts(host: &mut Host, window: &mut WindowHost) -> bool {
 }
 
 impl Host {
-    /// 返回窗口当前发布的只读辅助功能树。
+    /// 返回窗口当前发布的只读辅助功能树（惰性模式下按需由最新提交场景派生）。
     ///
     /// 隐藏窗口、关闭中的窗口以及尚未提交场景的窗口没有发布树，返回
     /// `None`。该入口供隐藏 smoke 与测试检查树形状；可见窗口的 UIA 结果以
     /// Inspect 为准。
     pub fn accessibility_tree(&self, key: &str) -> Option<Arc<AccessibilityTree>> {
-        self.windows
-            .get(key)
-            .and_then(|window| window.accessibility.tree())
+        let window = self.windows.get(key)?;
+        if window.a11y_suppressed
+            || window.close_requested
+            || !self.runtime.window_visible(window.ctx)
+        {
+            return None;
+        }
+        if let (Some(snapshot), Some(scene)) =
+            (window.committed_snapshot.as_ref(), window.scene.as_ref())
+            && snapshot.revision() == scene.cache_key().snapshot_revision()
+        {
+            publish_accessibility_for(window, snapshot, scene);
+        }
+        window.accessibility.tree()
     }
 
-    /// `WM_GETOBJECT` 的 provider 交付；只有已发布树的窗口应答根对象。
+    /// `WM_GETOBJECT` 的 provider 交付；首次收到时激活窗口无障碍持续发布并按需派生当前树。
     pub(in crate::host) fn accessibility_provider(
         &mut self,
         hwnd: HWND,
     ) -> Option<IRawElementProviderSimple> {
         self.ensure_ole().ok()?;
         let key = self.key_for(hwnd)?;
-        let window = self.windows.get(key)?;
+        let visible = self.windows.get(key).is_some_and(|w| {
+            !w.a11y_suppressed && !w.close_requested && self.runtime.window_visible(w.ctx)
+        });
+        if !visible {
+            return None;
+        }
+        let window = self.windows.get_mut(key)?;
+        window.uia_active = true;
+        if let (Some(snapshot), Some(scene)) =
+            (window.committed_snapshot.as_ref(), window.scene.as_ref())
+            && snapshot.revision() == scene.cache_key().snapshot_revision()
+        {
+            publish_accessibility_for(window, snapshot, scene);
+        }
         window.accessibility.tree()?;
         Some(accessibility::fragment_root(&window.accessibility))
     }
 
     /// 隐藏与关闭中的窗口不发布可访问性树；缓存的 provider 解析失败。
+    ///
+    /// 稳态无变化时直接原位检查，零堆分配。
     pub(in crate::host) fn sync_accessibility(&mut self) {
-        let states: Vec<(&'static str, bool)> = self
-            .windows
-            .iter()
-            .map(|(key, window)| {
-                (
-                    *key,
-                    !window.close_requested && self.runtime.window_visible(window.ctx),
-                )
-            })
-            .collect();
-        for (key, live) in states {
-            if !live && let Some(window) = self.windows.get_mut(key) {
+        for window in self.windows.values_mut() {
+            let live = !window.close_requested && self.runtime.window_visible(window.ctx);
+            if !live
+                && (window.accessibility.tree().is_some()
+                    || window.a11y_published_meta.borrow().is_some())
+            {
                 window.accessibility.clear();
+                *window.a11y_published_meta.borrow_mut() = None;
             }
         }
     }

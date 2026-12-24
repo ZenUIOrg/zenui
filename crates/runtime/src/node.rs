@@ -6,6 +6,7 @@
 //! payload 与辅助列表由 runtime 的 `NodeArena`/`AuxArenas` 按
 //! [`NodeSlot::payload`] 和 [`AuxHandles`] 存放。
 
+#[cfg(test)]
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -49,13 +50,32 @@ pub(crate) enum NodeKindTag {
     For,
 }
 
-/// 位标志留给后续的脏路径；本切片只建立稳定布局。
+/// 节点子树脏位标志：沿父链向上传播并在已置位祖先处短路，供刷新阶段跳过干净子树。
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct DirtyFlags(u8);
 
 impl DirtyFlags {
     pub(crate) const NONE: Self = Self(0);
+    /// 自身或后代存在待求值的 `Show` / `For` 结构触发。
+    pub(crate) const SUBTREE_STRUCTURE: Self = Self(1 << 0);
+    /// 自身或后代存在待求值的文本/属性/样式值绑定。
+    pub(crate) const SUBTREE_VALUE: Self = Self(1 << 1);
+
+    #[inline]
+    pub(crate) const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, flag: Self) {
+        self.0 |= flag.0;
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, flag: Self) {
+        self.0 &= !flag.0;
+    }
 }
 
 /// 一个已分配 UI 节点；payload 指向该 kind 自己的密集 arena。
@@ -300,6 +320,30 @@ impl SlotArena {
     pub(crate) fn set_payload(&mut self, node: NodeRef, payload: u32) -> Result<(), NodeError> {
         self.get_mut(node)?.payload = payload;
         Ok(())
+    }
+
+    /// 沿父链无条件向上置位脏标志直至根节点，保证即使子树内存在初始挂载或跳过刷新
+    /// 遗留的旧标志位，祖先链也始终完整覆盖全部脏叶节点（UI 树深度恒为常数级）。
+    pub(crate) fn propagate_dirty(&mut self, mut node: NodeRef, flag: DirtyFlags) {
+        while let Ok(slot) = self.get_mut(node) {
+            slot.dirty.insert(flag);
+            let Some(parent) = slot.parent else {
+                break;
+            };
+            node = parent;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_dirty(&self, node: NodeRef, flag: DirtyFlags) -> bool {
+        self.get(node).is_ok_and(|slot| slot.dirty.contains(flag))
+    }
+
+    #[inline]
+    pub(crate) fn clear_dirty(&mut self, node: NodeRef, flag: DirtyFlags) {
+        if let Ok(slot) = self.get_mut(node) {
+            slot.dirty.remove(flag);
+        }
     }
 
     /// 释放节点并解除它与父/兄弟的链接；重复释放无操作。
@@ -1438,11 +1482,11 @@ impl BindingList {
     }
 }
 
-/// 一个 part 在本 turn 的已提交变化。
+/// 一个 part 在本 turn 的已提交变化（仅测试期检查补丁去重与顺序不变量）。
 ///
-/// `old` 是补丁在该 turn 第一次应用前的最后值，`new` 是最终值；同一
-/// `(tree, node, part)` 在一个 turn 内只保留一条记录。结构 part（`ShowWhen`/
-/// `ForEach`）排在值 part 之前，供快照与 delta 复用，不在构建快照时重新读取源。
+/// 生产构建不消费补丁日志，因此在非测试配置下 [`BindingPatchLog`] 退化为零大小空实现，
+/// 消除每次绑定提交时的双份 `Box<dyn Any>`、`BTreeMap` 维护与丢弃前排序开销。
+#[cfg(test)]
 pub(crate) struct BindingPatch {
     pub(crate) tree: TreeKey,
     pub(crate) node: NodeRef,
@@ -1456,19 +1500,63 @@ pub(crate) struct BindingPatch {
 
 /// 补丁日志在某个时刻的标记；拟议结构失败时回滚到它。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BindingPatchMark(usize);
+pub(crate) struct BindingPatchMark(#[cfg(test)] usize);
 
-/// 一个 turn 内按 `(tree, node, part)` 去重的补丁记录。
-///
-/// 值已经是 `BindingSlot.current` 的权威结果；这里只保留“本 turn 变过什么”。
-/// 同一 part 再次变化时保留首次 `old`、更新 `new`；净变化为零时撤销记录。
+/// 一个 turn 内按 `(tree, node, part)` 去重的补丁记录（生产构建为零开销空操作）。
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct BindingPatchLog {
     patches: Vec<BindingPatch>,
     index: BTreeMap<(TreeKey, NodeRef, BindingPart), usize>,
 }
 
+#[cfg(not(test))]
+pub(crate) struct BindingPatchLog;
+
+#[cfg(not(test))]
 impl BindingPatchLog {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark(&self) -> BindingPatchMark {
+        BindingPatchMark()
+    }
+
+    #[inline(always)]
+    pub(crate) fn rollback(&mut self, _mark: BindingPatchMark) {}
+
+    #[inline(always)]
+    pub(crate) fn remove_node(&mut self, _tree: TreeKey, _node: NodeRef) {}
+
+    #[inline(always)]
+    pub(crate) fn record<T: BindingValue>(
+        &mut self,
+        _tree: TreeKey,
+        _node: NodeRef,
+        _part: BindingPart,
+        _old: Option<T>,
+        _new: Option<T>,
+        _fault: Option<ReadFault>,
+    ) {
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {}
+}
+
+#[cfg(test)]
+impl BindingPatchLog {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.patches.clear();
+    }
     /// 记录当前日志位置；只有拟议结构预刷新会产生需要回滚的补丁。
     pub(crate) fn mark(&self) -> BindingPatchMark {
         BindingPatchMark(self.patches.len())
@@ -1646,315 +1734,5 @@ pub(crate) fn read_into_binding<T: BindingValue>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use zenui_presentation::PresentationKey;
-
-    #[test]
-    fn fixed_layouts_match_the_arena_contract() {
-        assert_eq!(std::mem::size_of::<NodeSlot>(), 64);
-        assert!(std::mem::size_of::<ElementData>() <= 96);
-        assert_eq!(std::mem::size_of::<ConsumerRef>(), 16);
-        assert_eq!(std::mem::size_of::<Option<NodeRef>>(), 8);
-        assert_eq!(std::mem::size_of::<PresentationKey>(), 8);
-        assert_eq!(std::mem::size_of::<crate::signal::MemoCell>(), 48);
-    }
-
-    /// 与 [`BindingSlot`] 相同的字段，去掉跳过求值的源代数。
-    // 字段只用于布局对照，测试不读取它们。
-    #[allow(dead_code)]
-    #[derive(Clone)]
-    struct SlotWithoutEpoch<T> {
-        source: ReadSlot,
-        current: Option<T>,
-        fault: Option<ReadFault>,
-        generation: u32,
-    }
-
-    #[test]
-    fn binding_slots_record_the_accepted_skip_evaluation_budget() {
-        // 跳过求值的源代数固定多占 8 B；不同值类型下都不触发额外的
-        // 对齐填充，说明它是唯一的有意增量。
-        fn delta<T>() -> usize {
-            std::mem::size_of::<BindingSlot<T>>() - std::mem::size_of::<SlotWithoutEpoch<T>>()
-        }
-        assert_eq!(std::mem::size_of::<BindingSlot<()>>(), 72);
-        assert_eq!(delta::<()>(), 8);
-        assert_eq!(delta::<bool>(), 8);
-        assert_eq!(delta::<f32>(), 8);
-        assert_eq!(delta::<String>(), 8);
-    }
-
-    #[test]
-    fn binding_refs_round_trip_and_reject_stale_generations() {
-        let reference = BindingRef::new(TEXT_TABLE, 7, 3).expect("encodable");
-        assert_eq!(reference.table(), TEXT_TABLE);
-        assert_eq!(reference.slot(), 7);
-        assert_eq!(reference.generation(), 3);
-        assert_eq!(BindingRef::from_raw(reference.raw()), reference);
-        assert!(BindingRef::new(TEXT_TABLE, 7, 0).is_none());
-        assert!(BindingRef::new(TEXT_TABLE, 1 << 24, 1).is_none());
-        assert_eq!(std::mem::size_of::<(PartId, BindingRef)>(), 16);
-    }
-
-    #[test]
-    fn a_released_binding_slot_rejects_the_old_reference() {
-        let mut table = BindingTable::new();
-        let reference = table.insert::<String>(ReadSlot::Static, Some(String::from("first")), None);
-        assert_eq!(
-            table
-                .slot::<String>(reference)
-                .and_then(|slot| slot.current.clone()),
-            Some(String::from("first"))
-        );
-        assert!(table.release(reference));
-        assert!(table.slot::<String>(reference).is_none());
-        assert!(!table.release(reference));
-
-        let reused = table.insert::<String>(ReadSlot::Static, Some(String::from("second")), None);
-        assert_eq!(reused.slot(), reference.slot());
-        assert_ne!(reused.generation(), reference.generation());
-        assert!(table.slot::<String>(reference).is_none());
-        assert_eq!(
-            table
-                .slot::<String>(reused)
-                .and_then(|slot| slot.current.clone()),
-            Some(String::from("second"))
-        );
-        assert_eq!(table.live(), 1);
-        assert!(table.release(reused));
-        assert_eq!(table.live(), 0);
-    }
-
-    #[test]
-    fn binding_parts_register_once_and_sort_structure_first() {
-        let mut table = BindingTable::new();
-        let when = table.part_id(BindingPart::ShowWhen);
-        let text = table.part_id(BindingPart::Text);
-        let attr = table.part_id(BindingPart::Attr("label"));
-        assert_eq!(table.part_id(BindingPart::ShowWhen), when);
-        assert_eq!(table.part_id(BindingPart::Text), text);
-        assert_eq!(table.part(when), Some(BindingPart::ShowWhen));
-        assert!(when < text);
-        assert!(text < attr);
-
-        let mut list = BindingList::default();
-        assert!(
-            list.insert(text, BindingRef::new(TEXT_TABLE, 0, 1).expect("ref"))
-                .is_none()
-        );
-        assert!(
-            list.insert(when, BindingRef::new(BOOL_TABLE, 0, 1).expect("ref"))
-                .is_none()
-        );
-        let parts: Vec<PartId> = list.iter().map(|(part, _)| part).collect();
-        assert_eq!(parts, vec![when, text]);
-        assert_eq!(std::mem::size_of::<(PartId, BindingRef)>(), 16);
-    }
-
-    #[test]
-    fn binding_types_stay_in_their_typed_tables() {
-        let mut table = BindingTable::new();
-        let text = table.insert::<String>(ReadSlot::Static, None, None);
-        let flag = table.insert::<bool>(ReadSlot::Static, Some(true), None);
-        assert!(table.slot::<bool>(text).is_none());
-        assert!(table.slot::<String>(flag).is_none());
-        assert!(table.slot::<bool>(flag).is_some());
-        assert!(table.release(text));
-        assert!(table.release(flag));
-    }
-
-    #[test]
-    fn binding_patches_dedupe_by_node_part_and_apply_structure_first() {
-        let tree = TreeKey::from_raw(3);
-        let node = NodeRef::new(1, 1).expect("node ref");
-        let mut log = BindingPatchLog::default();
-        log.record(
-            tree,
-            node,
-            BindingPart::Text,
-            Some(String::from("a")),
-            Some(String::from("b")),
-            None,
-        );
-        log.record(
-            tree,
-            node,
-            BindingPart::ShowWhen,
-            Some(false),
-            Some(true),
-            None,
-        );
-        assert_eq!(log.len(), 2);
-        // 同一 part 的第二次变化只更新最终值，保留首次 old。
-        log.record(
-            tree,
-            node,
-            BindingPart::Text,
-            Some(String::from("b")),
-            Some(String::from("c")),
-            None,
-        );
-        assert_eq!(log.len(), 2);
-
-        let patches = log.take();
-        assert!(log.parts().is_empty(), "taking the log empties it");
-        assert_eq!(patches.len(), 2);
-        assert_eq!(patches[0].part, BindingPart::ShowWhen);
-        assert_eq!(patches[1].part, BindingPart::Text);
-        let old = patches[1]
-            .old
-            .as_ref()
-            .and_then(|value| value.downcast_ref::<String>())
-            .map(String::as_str);
-        let new = patches[1]
-            .new
-            .as_ref()
-            .and_then(|value| value.downcast_ref::<String>())
-            .map(String::as_str);
-        assert_eq!(old, Some("a"));
-        assert_eq!(new, Some("c"));
-    }
-
-    #[test]
-    fn a_patch_that_returns_to_its_first_value_is_dropped() {
-        let tree = TreeKey::from_raw(4);
-        let node = NodeRef::new(2, 1).expect("node ref");
-        let mut log = BindingPatchLog::default();
-        log.record(
-            tree,
-            node,
-            BindingPart::Text,
-            Some(String::from("a")),
-            Some(String::from("b")),
-            None,
-        );
-        log.record(
-            tree,
-            node,
-            BindingPart::Text,
-            Some(String::from("b")),
-            Some(String::from("a")),
-            None,
-        );
-        assert_eq!(log.len(), 0, "the net change over the turn is zero");
-        assert!(log.take().is_empty());
-    }
-
-    #[test]
-    fn removing_a_released_node_drops_its_patches_and_rebuilds_the_index() {
-        let tree = TreeKey::from_raw(5);
-        let released = NodeRef::new(2, 1).expect("node ref");
-        let live = NodeRef::new(3, 1).expect("node ref");
-        let mut log = BindingPatchLog::default();
-        log.record(
-            tree,
-            released,
-            BindingPart::Text,
-            Some(String::from("a")),
-            Some(String::from("b")),
-            None,
-        );
-        log.record(
-            tree,
-            released,
-            BindingPart::ShowWhen,
-            Some(false),
-            Some(true),
-            None,
-        );
-        log.record(
-            tree,
-            live,
-            BindingPart::Text,
-            Some(String::from("x")),
-            Some(String::from("y")),
-            None,
-        );
-
-        log.remove_node(tree, released);
-        assert_eq!(
-            log.parts(),
-            vec![(tree, live, BindingPart::Text)],
-            "only the live node's patch remains"
-        );
-        // 索引已重建：再次记录同一节点会新增一条记录，而不是命中旧位置。
-        log.record(
-            tree,
-            released,
-            BindingPart::Text,
-            None,
-            Some(String::from("c")),
-            None,
-        );
-        assert_eq!(log.len(), 2);
-    }
-
-    #[test]
-    fn a_recycled_slot_rejects_the_old_generation() {
-        let mut arena = SlotArena::new();
-        let tree = TreeKey::from_raw(0);
-        let first = arena
-            .insert(NodeKindTag::Text, NO_PAYLOAD, tree, None)
-            .expect("insert");
-        arena.release(first);
-        assert!(matches!(
-            arena.get(first),
-            Err(NodeError::StaleGeneration { .. })
-        ));
-
-        let second = arena
-            .insert(NodeKindTag::Text, NO_PAYLOAD, tree, None)
-            .expect("insert");
-        assert_eq!(first.slot(), second.slot());
-        assert_ne!(first.generation(), second.generation());
-        assert!(matches!(
-            arena.get(first),
-            Err(NodeError::StaleGeneration { .. })
-        ));
-        assert!(arena.get(second).is_ok());
-        assert!(arena.require_kind(second, NodeKindTag::Element).is_err());
-        assert!(arena.require_kind(second, NodeKindTag::Text).is_ok());
-    }
-
-    #[test]
-    fn parent_and_sibling_links_are_maintained() {
-        let mut arena = SlotArena::new();
-        let tree = TreeKey::from_raw(0);
-        let parent = arena
-            .insert(NodeKindTag::Element, 0, tree, None)
-            .expect("parent");
-        let first = arena
-            .insert(NodeKindTag::Text, NO_PAYLOAD, tree, Some(parent))
-            .expect("first");
-        let second = arena
-            .insert(NodeKindTag::Text, NO_PAYLOAD, tree, Some(parent))
-            .expect("second");
-
-        let parent_slot = arena.get(parent).expect("parent");
-        assert_eq!(parent_slot.first_child, Some(first));
-        assert_eq!(parent_slot.last_child, Some(second));
-        assert_eq!(arena.get(first).expect("first").next_sibling, Some(second));
-        assert_eq!(arena.get(second).expect("second").prev_sibling, Some(first));
-
-        arena.release(first);
-        let parent_slot = arena.get(parent).expect("parent");
-        assert_eq!(parent_slot.first_child, Some(second));
-        assert_eq!(arena.get(second).expect("second").prev_sibling, None);
-    }
-
-    #[test]
-    fn payload_pool_recycles_a_slot_without_reusing_a_live_handle() {
-        let mut pool = Pool::new();
-        let first = pool.reserve(String::from("first"));
-        assert_eq!(pool.get(first).map(String::as_str), Some("first"));
-        assert_eq!(pool.release(first).as_deref(), Some("first"));
-        assert!(pool.get(first).is_none());
-        assert_eq!(pool.live(), 0);
-
-        let second = pool.reserve(String::from("second"));
-        assert_eq!(first, second, "the payload slot is reused");
-        assert_eq!(pool.get(second).map(String::as_str), Some("second"));
-        assert_eq!(pool.storage_len(), 1);
-    }
-}
+#[path = "node_tests.rs"]
+mod tests;

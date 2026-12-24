@@ -129,7 +129,7 @@ pub struct PaintCache {
     applied: Option<Applied>,
     frame: Option<PaintFrame>,
     stats: PaintStats,
-    prepared: Option<(u64, RenderPalette)>,
+    prepared: Option<(u64, RenderPalette, bool)>,
 }
 
 impl PaintCache {
@@ -161,14 +161,16 @@ impl PaintCache {
     /// 客户区回退。
     pub fn prepare(&mut self, scene: &Scene) -> PaintStats {
         let palette = scene.palette();
-        if let Some((id, prepared_palette)) = self.prepared
+        let caret_visible = scene.caret_visible();
+        if let Some((id, prepared_palette, prepared_caret)) = self.prepared
             && id == scene.build_id()
             && prepared_palette == palette
+            && prepared_caret == caret_visible
         {
             return self.stats.clone();
         }
         let stats = self.prepare_inner(scene, palette);
-        self.prepared = Some((scene.build_id(), palette));
+        self.prepared = Some((scene.build_id(), palette, caret_visible));
         self.stats = stats.clone();
         stats
     }
@@ -258,14 +260,32 @@ impl PaintCache {
         let dl = scene.display_list();
         let revision = scene.cache_key().snapshot_revision();
 
-        // 同一份已提交场景的重复准备（如 WM_PAINT 暴露）：仅当 caret 可见性等均未变化时 O(1) 复用。
+        // 同一份已提交场景的重复准备（如 WM_PAINT 暴露或纯 caret 闪烁）：
+        // 复用既有属性树、展示列表与 `by_key`/`order` 索引，纯闪烁仅计算 caret 脏区。
         if let Some(applied) = &self.applied
             && applied.scene_id == scene.build_id()
             && applied.viewport == viewport
             && applied.palette == palette
             && applied.offset == offset
-            && applied.caret_visible == caret_visible
         {
+            let mut damage = Damage::none();
+            if applied.caret_visible != caret_visible {
+                for rect in caret_rects(
+                    &applied.display_list.items,
+                    applied.property_trees.as_ref(),
+                    true,
+                ) {
+                    damage.push(&rect, viewport);
+                }
+                expand_backdrop_damage(
+                    applied.property_trees.as_ref(),
+                    &applied.display_list,
+                    viewport,
+                    &mut damage,
+                );
+            }
+            let damaged = damaged_elements_via_grid(scene, &damage);
+            let damage_area = damage.area();
             self.frame = Some(PaintFrame {
                 property_trees: Arc::clone(&applied.property_trees),
                 display_list: applied.display_list.clone(),
@@ -278,13 +298,13 @@ impl PaintCache {
                 preserved_key_order: true,
             });
             return PaintStats {
-                damage: Damage::none(),
+                damage,
                 elements_rebuilt: 0,
                 records_compared: 0,
                 ops_encoded: 0,
                 partial_encode: false,
-                damaged_elements: 0,
-                damage_area: 0,
+                damaged_elements: damaged,
+                damage_area,
                 full_rebuild: false,
                 glyph_fallbacks: 0,
             };
@@ -502,6 +522,8 @@ impl PaintCache {
         let mut items = PagedItems::new();
         let mut rebuilt = 0_u64;
         let mut current_keys: HashSet<DisplayItemKey> = HashSet::with_capacity(next_dl.items.len());
+        let mut clip_eq_memo: HashMap<(ClipId, ClipId), bool> = HashMap::new();
+        let mut effect_eq_memo: HashMap<(EffectId, EffectId), bool> = HashMap::new();
 
         for next in next_dl.items.iter() {
             current_keys.insert(next.key);
@@ -525,7 +547,7 @@ impl PaintCache {
                 (DisplayPayload::Scrollbar(nb), Some(DisplayPayload::Scrollbar(pb)))
                     if nb == pb =>
                 {
-                    (DisplayPayload::Scrollbar(*nb), false)
+                    (DisplayPayload::Scrollbar(pb.clone()), false)
                 }
                 _ => {
                     rebuilt += 1;
@@ -558,10 +580,16 @@ impl PaintCache {
                             != next_pt
                                 .transforms
                                 .world_with_offset(next.transform_id, next.local_offset);
-                        let clip_changed =
-                            !clip_chain_eq(prev_pt, prev.clip_id, next_pt, next.clip_id);
-                        let effect_changed =
-                            !effect_chain_eq(prev_pt, prev.effect_id, next_pt, next.effect_id);
+                        let clip_changed = !*clip_eq_memo
+                            .entry((prev.clip_id, next.clip_id))
+                            .or_insert_with(|| {
+                                clip_chain_eq(prev_pt, prev.clip_id, next_pt, next.clip_id)
+                            });
+                        let effect_changed = !*effect_eq_memo
+                            .entry((prev.effect_id, next.effect_id))
+                            .or_insert_with(|| {
+                                effect_chain_eq(prev_pt, prev.effect_id, next_pt, next.effect_id)
+                            });
                         if content_changed || transform_changed || clip_changed || effect_changed {
                             damage.push(&effective_paint_bounds(prev_pt, prev), viewport);
                             damage.push(&effective_paint_bounds(next_pt, next), viewport);

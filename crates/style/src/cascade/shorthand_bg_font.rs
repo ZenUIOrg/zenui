@@ -615,19 +615,20 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
     use StandardProperty as P;
     // 逗号在外层优先级解析：`font: 16px/1.5 "Inter", sans-serif` 的首项携带前置修饰、字号、行高与首字体，
     // 后续逗号项均为回退字体族。
-    let (first_items, fallback_families): (Vec<CssValue>, &[CssValue]) = match value {
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items,
-        } => {
-            if items.is_empty() {
-                return None;
+    let (first_items, fallback_families): (std::borrow::Cow<'_, [CssValue]>, &[CssValue]) =
+        match value {
+            CssValue::List {
+                separator: ListSeparator::Comma,
+                items,
+            } => {
+                if items.is_empty() {
+                    return None;
+                }
+                (space_items(&items[0]), &items[1..])
             }
-            (space_items(&items[0]), &items[1..])
-        }
-        CssValue::Empty => return None,
-        other => (space_items(other), &[]),
-    };
+            CssValue::Empty => return None,
+            other => (space_items(other), &[]),
+        };
     if first_items.is_empty() {
         return None;
     }

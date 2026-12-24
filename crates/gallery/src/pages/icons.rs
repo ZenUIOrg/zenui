@@ -94,7 +94,7 @@ impl StrokePreset {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SelectedIcon {
     Builtin(BuiltinIcon),
     CustomMark,
@@ -138,14 +138,6 @@ fn matches_normalized_query(icon: BuiltinIcon, needle_lower: &str, filter: IconF
         return true;
     }
     icon.name().contains(needle_lower)
-}
-
-fn matches_query(icon: BuiltinIcon, query: &str, filter: IconFilter) -> bool {
-    let needle = query.trim();
-    if needle.is_empty() {
-        return filter.matches(icon);
-    }
-    matches_normalized_query(icon, &needle.to_ascii_lowercase(), filter)
 }
 
 fn pressed_pill_sheet() -> &'static Sheet {
@@ -396,10 +388,36 @@ fn BuiltinIconGrid(
     rtl_preview: Signal<bool>,
     selected: Signal<SelectedIcon>,
 ) -> MountResult<MountPlan> {
+    let normalized_query = memo(move || query.get().trim().to_ascii_lowercase());
+    let symmetric_icon_class =
+        memo(move || format!("{} {}", size.get().class(), stroke.get().class()));
+    let directional_icon_class = memo(move || {
+        let suffix = if rtl_preview.get() {
+            "-scale-x-100"
+        } else {
+            "rtl:-scale-x-100"
+        };
+        format!("{} {} {suffix}", size.get().class(), stroke.get().class())
+    });
+    let selected_memo = memo(move || Some(selected.get()));
+    let selected_selector = zenui::key_selector(selected_memo);
     let mut nodes = Vec::with_capacity(BuiltinIcon::ALL.len());
     for &icon in BuiltinIcon::ALL {
+        let icon_class = if icon.is_directional() {
+            directional_icon_class
+        } else {
+            symmetric_icon_class
+        };
+        let is_selected = selected_selector.watch(SelectedIcon::Builtin(icon));
         nodes.push(component("IconCard", move || {
-            icon_card(icon, query, filter, size, stroke, rtl_preview, selected)
+            icon_card(
+                icon,
+                normalized_query,
+                filter,
+                icon_class,
+                is_selected,
+                selected,
+            )
         }));
     }
     Ok(MountPlan::new(nodes))
@@ -407,26 +425,14 @@ fn BuiltinIconGrid(
 
 fn icon_card(
     icon: BuiltinIcon,
-    query: Signal<String>,
+    normalized_query: Memo<String>,
     filter: Signal<IconFilter>,
-    size: Signal<IconSize>,
-    stroke: Signal<StrokePreset>,
-    rtl_preview: Signal<bool>,
+    icon_class: Memo<String>,
+    is_selected: Signal<bool>,
     selected: Signal<SelectedIcon>,
 ) -> MountResult<MountPlan> {
-    let visible = memo(move || matches_query(icon, &query.get(), filter.get()));
-    let is_selected = memo(move || selected.get() == SelectedIcon::Builtin(icon));
-    let icon_class = memo(move || {
-        let mut cls = format!("{} {}", size.get().class(), stroke.get().class());
-        if icon.is_directional() {
-            if rtl_preview.get() {
-                cls.push_str(" -scale-x-100");
-            } else {
-                cls.push_str(" rtl:-scale-x-100");
-            }
-        }
-        cls
-    });
+    let visible =
+        memo(move || matches_normalized_query(icon, &normalized_query.get(), filter.get()));
     let name = icon.name();
     let directional = icon.is_directional();
 

@@ -167,7 +167,10 @@ impl Runtime {
             });
             if let Some(MountedTree { mut nodes, .. }) = root {
                 self.release_nodes(&mut nodes);
-                with_state(|state| state.drop_tree_binding_table(TreeSlot::Root));
+                with_state(|state| {
+                    state.drop_tree_binding_table(TreeSlot::Root);
+                    state.reset_committed_cache(TreeSlot::Root);
+                });
             }
             // 显式 quit 取消全部任务：窗口关闭已经取消窗口所有权任务，
             // 这里收走跨窗口存活的 app 任务与延迟任务；运行中的 worker 只

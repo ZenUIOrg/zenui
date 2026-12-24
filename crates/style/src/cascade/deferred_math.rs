@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
+use super::slab::ChunkedSlab;
 
 use super::types::{FixedPercent, FixedPx, LengthPercentage, MAX_CSS_PX_VALUE, RoundStrategy};
 
@@ -1313,21 +1315,32 @@ pub struct MathLengthId(u32);
 struct MathLengthTable {
     by_node: HashMap<Arc<DeferredMathNode>, u32>,
     by_canon: HashMap<(bool, super::math_canonical::CanonMathNode), u32>,
-    nodes: Vec<Arc<DeferredMathNode>>,
+    len: usize,
 }
 
-static MATH_LENGTHS: OnceLock<Mutex<MathLengthTable>> = OnceLock::new();
+const _: () = assert!(256 * 64 == MAX_INTERNED_MATH_LENGTHS);
+static MATH_LENGTH_SLAB: ChunkedSlab<Arc<DeferredMathNode>, 256, 64> = ChunkedSlab::new();
+static MATH_LENGTHS: OnceLock<RwLock<MathLengthTable>> = OnceLock::new();
 
-fn math_length_table() -> std::sync::MutexGuard<'static, MathLengthTable> {
-    MATH_LENGTHS
-        .get_or_init(|| {
-            Mutex::new(MathLengthTable {
-                by_node: HashMap::new(),
-                by_canon: HashMap::new(),
-                nodes: Vec::new(),
-            })
+fn math_length_lock() -> &'static RwLock<MathLengthTable> {
+    MATH_LENGTHS.get_or_init(|| {
+        RwLock::new(MathLengthTable {
+            by_node: HashMap::new(),
+            by_canon: HashMap::new(),
+            len: 0,
         })
-        .lock()
+    })
+}
+
+fn math_length_read() -> std::sync::RwLockReadGuard<'static, MathLengthTable> {
+    math_length_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn math_length_write() -> std::sync::RwLockWriteGuard<'static, MathLengthTable> {
+    math_length_lock()
+        .write()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1340,8 +1353,22 @@ impl MathLengthId {
         let is_clamped = matches!(node, DeferredMathNode::ClampNonNegative(_));
         let canon_key =
             super::math_canonical::CanonMathNode::from_deferred(&node).map(|c| (is_clamped, c));
+        {
+            let table = math_length_read();
+            if let Some(&id) = table.by_node.get(&node) {
+                return Some(Self(id));
+            }
+            if let Some(ref key) = canon_key
+                && let Some(&id) = table.by_canon.get(key)
+            {
+                return Some(Self(id));
+            }
+            if table.len >= MAX_INTERNED_MATH_LENGTHS {
+                return None;
+            }
+        }
         let arc = Arc::new(node);
-        let mut table = math_length_table();
+        let mut table = math_length_write();
         if let Some(&id) = table.by_node.get(&arc) {
             return Some(Self(id));
         }
@@ -1350,11 +1377,12 @@ impl MathLengthId {
         {
             return Some(Self(id));
         }
-        if table.nodes.len() >= MAX_INTERNED_MATH_LENGTHS {
+        if table.len >= MAX_INTERNED_MATH_LENGTHS {
             return None;
         }
-        let id = table.nodes.len() as u32;
-        table.nodes.push(Arc::clone(&arc));
+        let id = table.len as u32;
+        MATH_LENGTH_SLAB.set(id as usize, Arc::clone(&arc));
+        table.len += 1;
         table.by_node.insert(arc, id);
         if let Some(key) = canon_key {
             table.by_canon.insert(key, id);
@@ -1364,17 +1392,17 @@ impl MathLengthId {
 
     #[cfg(test)]
     pub(crate) fn contains_node(node: &DeferredMathNode) -> bool {
-        let table = math_length_table();
-        table.nodes.iter().any(|existing| existing.as_ref() == node)
+        let table = math_length_read();
+        (0..table.len).any(|idx| {
+            MATH_LENGTH_SLAB
+                .get(idx)
+                .is_some_and(|existing| existing.as_ref() == node)
+        })
     }
 
-    /// 按给定的百分比参照基数（像素）以全 `f64` 精度求值该数学表达式（按 CSS Values 4 将非有限结果钳制至有限像素范围）。
+    /// 按给定的百分比参照基数（像素）以全 `f64` 精度求值该数学表达式（按 CSS Values 4 将非有限结果钳制至有限像素范围；读路径无锁）。
     pub fn resolve_px_f64(self, percent_basis_px: f64) -> f64 {
-        let node = {
-            let table = math_length_table();
-            table.nodes.get(self.0 as usize).cloned()
-        };
-        node.map_or(0.0, |n| {
+        MATH_LENGTH_SLAB.get(self.0 as usize).map_or(0.0, |n| {
             let raw = n.evaluate_px(percent_basis_px);
             if raw.is_nan() {
                 0.0
@@ -1391,20 +1419,14 @@ impl MathLengthId {
     }
 
     pub(crate) fn clone_node(self) -> Option<DeferredMathNode> {
-        let node = {
-            let table = math_length_table();
-            table.nodes.get(self.0 as usize).cloned()
-        };
-        node.map(|n| (*n).clone())
+        MATH_LENGTH_SLAB.get(self.0 as usize).map(|n| (**n).clone())
     }
 
     /// 格式化为标准 CSS `min(...)` / `max(...)` / `clamp(...)` 串。
     pub fn to_css_string(self) -> String {
-        let node = {
-            let table = math_length_table();
-            table.nodes.get(self.0 as usize).cloned()
-        };
-        node.map_or_else(|| "0px".to_owned(), |n| n.to_css_string())
+        MATH_LENGTH_SLAB
+            .get(self.0 as usize)
+            .map_or_else(|| "0px".to_owned(), |n| n.to_css_string())
     }
 }
 

@@ -9660,6 +9660,8 @@ fn shadcn_button_renders_all_six_variants_across_light_dark_high_contrast_and_ri
 
 #[path = "gpu_suites/containment_and_will_change.rs"]
 mod containment_and_will_change;
+#[path = "gpu_suites/hybrid_sdf_and_render_graph.rs"]
+mod hybrid_sdf_and_render_graph;
 #[path = "gpu_suites/s05_filters_and_blending.rs"]
 mod s05_filters_and_blending;
 #[path = "gpu_suites/s06_motion_and_animations.rs"]

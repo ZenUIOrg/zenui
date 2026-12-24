@@ -22,10 +22,11 @@ mod tests;
 pub use color::ColorGlyphFormat;
 pub(crate) use color::{ColorGlyphCapabilities, classify as classify_color_glyphs};
 pub use hyphen::HyphenationProvider;
-pub(crate) use shaped::{ShapedText, line_geometry, runs};
+pub(crate) use shaped::{ShapedText, line_geometry, runs, runs_arc};
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -362,6 +363,62 @@ struct FontProbeCache {
     primary_font: Option<FontData>,
 }
 
+/// 两级零分配查询缓存：外层按纯 `Copy` 样式/宽度键分桶，内层按 `&str` 零堆分配查询 `Box<str>`。
+struct TwoLevelCache<K, V> {
+    buckets: HashMap<K, HashMap<Box<str>, V>>,
+    len: usize,
+}
+
+impl<K: Eq + Hash, V> TwoLevelCache<K, V> {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.len = 0;
+    }
+
+    fn get(&self, key: &K, text: &str) -> Option<&V> {
+        self.buckets.get(key)?.get(text)
+    }
+
+    fn insert(&mut self, key: K, text: &str, value: V) {
+        let inner = self.buckets.entry(key).or_default();
+        if let Some(existing) = inner.get_mut(text) {
+            *existing = value;
+        } else {
+            inner.insert(Box::from(text), value);
+            self.len += 1;
+        }
+    }
+
+    fn take(&mut self, key: &K, text: &str) -> Option<V> {
+        let (value, empty) = {
+            let inner = self.buckets.get_mut(key)?;
+            let value = inner.remove(text)?;
+            (value, inner.is_empty())
+        };
+        if empty {
+            self.buckets.remove(key);
+        }
+        self.len -= 1;
+        Some(value)
+    }
+}
+
+struct PrebreakEntry {
+    prepared: PreparedText,
+    layout: Layout<()>,
+}
+
 pub(crate) struct TextShaper {
     fonts: FontContext,
     layouts: LayoutContext<()>,
@@ -377,17 +434,20 @@ pub(crate) struct TextShaper {
     hyphenator: Option<Arc<dyn HyphenationProvider>>,
     /// 字体探针缓存（空格宽、连字符宽、首可用字体 GSUB 检测）。
     probes: HashMap<FontProbeKey, FontProbeCache>,
-    /// 未断行内容宽度缓存。
-    metrics: HashMap<TextKey, ContentWidths>,
+    /// 未断行内容宽度缓存（命中零堆分配）。
+    metrics: TwoLevelCache<TextStyleKey, ContentWidths>,
+    /// 预断行未提交 Parley 布局暂存池：衔接 `content_widths` 与紧随其后的 `shape`，避免重复 HarfRust 整形。
+    prebreak: TwoLevelCache<TextStyleKey, PrebreakEntry>,
     /// 已按宽度断行并应用行数限制的 layout；重复场景构建经 `Arc` 零拷贝复用。
-    shaped: HashMap<ShapedKey, ShapedText>,
-    /// Taffy 重复测量缓存。
-    measured: HashMap<MeasureKey, MeasureResult>,
+    shaped: TwoLevelCache<(TextStyleKey, u32), ShapedText>,
+    /// 左锚定单行未换行布局宽容复用缓存：避免 `measure` 与 `emit` 间因 `ceil` 宽差触发二次整形。
+    single_line_unwrapped: TwoLevelCache<TextStyleKey, (f32, ShapedText)>,
+    /// Taffy 重复测量缓存（命中零堆分配）。
+    measured: TwoLevelCache<(TextStyleKey, Option<u32>, AvailableKey), MeasureResult>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct TextKey {
-    text: String,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TextStyleKey {
     size_bits: u32,
     weight: u16,
     line_height_bits: u32,
@@ -419,10 +479,9 @@ struct TextKey {
     direction: Direction,
 }
 
-impl TextKey {
-    fn new(text: &str, style: TextStyle) -> Self {
+impl TextStyleKey {
+    fn from_style(style: TextStyle) -> Self {
         Self {
-            text: text.to_owned(),
             size_bits: style.size.to_bits(),
             weight: style.weight,
             line_height_bits: style.line_height.to_bits(),
@@ -456,12 +515,6 @@ impl TextKey {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ShapedKey {
-    text: TextKey,
-    width_bits: u32,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum AvailableKey {
     MinContent,
@@ -479,13 +532,6 @@ impl AvailableKey {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct MeasureKey {
-    text: TextKey,
-    width_bits: Option<u32>,
-    available: AvailableKey,
-}
-
 #[derive(Clone, Copy)]
 struct MeasureResult {
     size: TaffySize<f32>,
@@ -494,9 +540,37 @@ struct MeasureResult {
 
 /// 每个缓存达到上限时整体清空，避免无界增长。
 const METRICS_LIMIT: usize = 8192;
+const PREBREAK_LIMIT: usize = 512;
 const SHAPED_LIMIT: usize = 16384;
+const SINGLE_LINE_LIMIT: usize = 4096;
 const MEASURE_LIMIT: usize = 65536;
 const PROBE_LIMIT: usize = 1024;
+
+fn is_width_independent_single_line(style: TextStyle, text: &str) -> bool {
+    let left_anchored = matches!(style.align, TextAlignVal::Left)
+        || (matches!(style.align, TextAlignVal::Start) && style.direction == Direction::Ltr);
+    if !left_anchored
+        || matches!(
+            style.text_indent,
+            LengthPercentage::Percent(_) | LengthPercentage::Calc { .. }
+        )
+    {
+        return false;
+    }
+    if text.is_ascii() {
+        return !text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r');
+    }
+    !text.chars().any(|c| {
+        matches!(
+            c,
+            '\n' | '\r'
+                | '\u{0590}'..='\u{08FF}'
+                | '\u{200F}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FB1D}'..='\u{FEFF}'
+        )
+    })
+}
 
 impl TextShaper {
     pub(crate) fn new() -> Self {
@@ -572,9 +646,11 @@ impl TextShaper {
             dictionary,
             hyphenator,
             probes: HashMap::new(),
-            metrics: HashMap::new(),
-            shaped: HashMap::new(),
-            measured: HashMap::new(),
+            metrics: TwoLevelCache::new(),
+            prebreak: TwoLevelCache::new(),
+            shaped: TwoLevelCache::new(),
+            single_line_unwrapped: TwoLevelCache::new(),
+            measured: TwoLevelCache::new(),
         }
     }
 
@@ -890,6 +966,7 @@ impl TextShaper {
         style: TextStyle,
         wrap_style: TextWrapStyleVal,
         allow_hyphens: bool,
+        reused_layout: Option<Layout<()>>,
     ) -> LaidOutText {
         let indent = IndentSpec {
             amount_px: style.resolved_indent_px(width),
@@ -925,22 +1002,27 @@ impl TextShaper {
             s
         };
 
-        let base_tab_boxes = self.compute_tab_boxes(
-            &base_display,
-            &base_tabs,
-            &base_caps,
-            style,
-            word_spacing_px,
-            primary_font.as_ref(),
-        );
-        let mut layout = self.build_raw(
-            &base_display,
-            style,
-            &base_caps,
-            &base_tab_boxes,
-            word_spacing_px,
-            primary_font.as_ref(),
-        );
+        let mut layout = match reused_layout {
+            Some(existing) if prefix_end == prepared.display.len() && suffix.is_empty() => existing,
+            _ => {
+                let base_tab_boxes = self.compute_tab_boxes(
+                    &base_display,
+                    &base_tabs,
+                    &base_caps,
+                    style,
+                    word_spacing_px,
+                    primary_font.as_ref(),
+                );
+                self.build_raw(
+                    &base_display,
+                    style,
+                    &base_caps,
+                    &base_tab_boxes,
+                    word_spacing_px,
+                    primary_font.as_ref(),
+                )
+            }
+        };
 
         let base_hyphen_points: Vec<usize> = if allow_hyphens && wrap_enabled {
             let prefix_last_vis = last_visible_byte(prefix);
@@ -1065,8 +1147,8 @@ impl TextShaper {
     }
 
     fn content_widths(&mut self, text: &str, style: TextStyle) -> ContentWidths {
-        let key = TextKey::new(text, style);
-        if let Some(&content) = self.metrics.get(&key) {
+        let style_key = TextStyleKey::from_style(style);
+        if let Some(&content) = self.metrics.get(&style_key, text) {
             return content;
         }
         let prepared = self.prepare(text, style);
@@ -1080,29 +1162,65 @@ impl TextShaper {
         if self.metrics.len() >= METRICS_LIMIT {
             self.metrics.clear();
         }
-        self.metrics.insert(key, content);
+        self.metrics.insert(style_key, text, content);
+        if indent.amount_px == 0.0 {
+            if self.prebreak.len() >= PREBREAK_LIMIT {
+                self.prebreak.clear();
+            }
+            self.prebreak
+                .insert(style_key, text, PrebreakEntry { prepared, layout });
+        }
         content
     }
 
-    fn remember_shaped(&mut self, key: ShapedKey, shaped: &ShapedText) {
+    fn remember_shaped(
+        &mut self,
+        style_key: TextStyleKey,
+        width_bits: u32,
+        text: &str,
+        shaped: &ShapedText,
+    ) {
         if self.shaped.len() >= SHAPED_LIMIT {
             self.shaped.clear();
         }
-        self.shaped.insert(key, shaped.clone());
+        self.shaped
+            .insert((style_key, width_bits), text, shaped.clone());
     }
 
     /// 按宽度断行并应用行数限制；返回与 caret/selection 共用的显示映射。
     pub(crate) fn shape(&mut self, text: &str, max_width: f32, style: TextStyle) -> ShapedText {
         let width = max_width.max(0.0);
-        let key = ShapedKey {
-            text: TextKey::new(text, style),
-            width_bits: width.to_bits(),
-        };
-        if let Some(shaped) = self.shaped.get(&key) {
+        let style_key = TextStyleKey::from_style(style);
+        let width_bits = width.to_bits();
+        if let Some(shaped) = self.shaped.get(&(style_key, width_bits), text) {
             return shaped.clone();
         }
-        let shaped = self.clamp_shape(text, width, style);
-        self.remember_shaped(key, &shaped);
+        let width_independent = is_width_independent_single_line(style, text);
+        if width_independent
+            && let Some((needed_width, cached)) = self.single_line_unwrapped.get(&style_key, text)
+            && width >= *needed_width + WIDTH_EPSILON
+        {
+            let reused = cached.clone();
+            self.remember_shaped(style_key, width_bits, text, &reused);
+            return reused;
+        }
+        let shaped = self.clamp_shape(text, width, style, style_key);
+        if width_independent && shaped.layout().len() <= 1 && !shaped.is_truncated() {
+            let end_extent = layout_end_extent(shaped.layout());
+            let full_advance = shaped.layout().lines().next().map_or(0.0, |line| {
+                let m = line.metrics();
+                (m.advance + m.indent.max(0.0)).max(m.advance)
+            });
+            let needed_width = end_extent.max(full_advance);
+            if needed_width <= width + WIDTH_EPSILON {
+                if self.single_line_unwrapped.len() >= SINGLE_LINE_LIMIT {
+                    self.single_line_unwrapped.clear();
+                }
+                self.single_line_unwrapped
+                    .insert(style_key, text, (needed_width, shaped.clone()));
+            }
+        }
+        self.remember_shaped(style_key, width_bits, text, &shaped);
         shaped
     }
 
@@ -1110,8 +1228,17 @@ impl TextShaper {
     ///
     /// 截断二分与回退全部直接基于不可变的 `prepared`（连字符注入前）并复用 [`Self::layout_prepared_prefix`]，
     /// 彻底消除连字符残留、1-to-N 切分、`balance`/`pretty` 欠填充及有符号 `text-indent` 溢出误判。
-    fn clamp_shape(&mut self, text: &str, width: f32, style: TextStyle) -> ShapedText {
-        let prepared = self.prepare(text, style);
+    fn clamp_shape(
+        &mut self,
+        text: &str,
+        width: f32,
+        style: TextStyle,
+        style_key: TextStyleKey,
+    ) -> ShapedText {
+        let (prepared, reused_layout) = match self.prebreak.take(&style_key, text) {
+            Some(entry) => (entry.prepared, Some(entry.layout)),
+            None => (self.prepare(text, style), None),
+        };
         let full_len = prepared.display.len();
         let Some(max_lines) = style.line_limit() else {
             let out = self.layout_prepared_prefix(
@@ -1122,6 +1249,7 @@ impl TextShaper {
                 style,
                 style.text_wrap_style,
                 true,
+                reused_layout,
             );
             return ShapedText::whole(out.layout, out.display, out.map, out.inserted_hyphens);
         };
@@ -1134,6 +1262,7 @@ impl TextShaper {
             style,
             style.text_wrap_style,
             true,
+            reused_layout,
         );
         if layout_fits(&initial.layout, width, max_lines) {
             return ShapedText::whole(
@@ -1159,6 +1288,7 @@ impl TextShaper {
                 style,
                 TextWrapStyleVal::Auto,
                 true,
+                None,
             );
             if layout_fits(&g.layout, width, max_lines) {
                 return ShapedText::whole(g.layout, g.display, g.map, g.inserted_hyphens);
@@ -1238,6 +1368,7 @@ impl TextShaper {
                 style,
                 TextWrapStyleVal::Auto,
                 allow_hyphens,
+                None,
             );
             if layout_fits(&cand.layout, width, max_lines) {
                 best = Some((prep_end, cand));
@@ -1274,6 +1405,7 @@ impl TextShaper {
             style,
             TextWrapStyleVal::Auto,
             allow_hyphens,
+            None,
         );
         let visible = prepared.map.display_byte_to_source_char(
             &prepared.display,
@@ -1301,12 +1433,12 @@ impl TextShaper {
         available: TaffySize<AvailableSpace>,
         style: TextStyle,
     ) -> (TaffySize<f32>, f32) {
-        let key = MeasureKey {
-            text: TextKey::new(text, style),
-            width_bits: dimensions.width.map(f32::to_bits),
-            available: AvailableKey::new(available.width),
-        };
-        if let Some(result) = self.measured.get(&key) {
+        let key = (
+            TextStyleKey::from_style(style),
+            dimensions.width.map(f32::to_bits),
+            AvailableKey::new(available.width),
+        );
+        if let Some(result) = self.measured.get(&key, text) {
             return (result.size, result.baseline);
         }
         let content = self.content_widths(text, style);
@@ -1350,7 +1482,7 @@ impl TextShaper {
         if self.measured.len() >= MEASURE_LIMIT {
             self.measured.clear();
         }
-        self.measured.insert(key, result);
+        self.measured.insert(key, text, result);
         (result.size, result.baseline)
     }
 }

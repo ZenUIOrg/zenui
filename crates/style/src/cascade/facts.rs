@@ -4,13 +4,13 @@
 //! 所有公开错误枚举标记 `#[non_exhaustive]`，不暴露 `zenui-css` 内部 AST 类型。
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use zenui_css::parser::{ParsedRule, parse_stylesheet};
 use zenui_css::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
-use zenui_css::value::CssWideKeyword;
+use zenui_css::value::{CssValue, CssWideKeyword};
 
 use super::Importance;
 use super::capability::{CapabilityError, CapabilityMatrix};
@@ -425,6 +425,7 @@ pub(crate) struct TreeNode {
     pub(crate) logical_position: Option<LogicalSiblingPosition>,
     pub(crate) sibling_segment: u32,
     pub(crate) synthetic_spacer: bool,
+    pub(crate) alive: bool,
 }
 
 static NEXT_TREE_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -436,6 +437,7 @@ pub(super) fn next_tree_instance_id() -> u64 {
 /// 轻量 arena 元素树，支持全部 CSS 结构组合符、`:nth-*`、`:has()` 与最近容器查询。
 pub struct ElementTree {
     pub(crate) nodes: Vec<TreeNode>,
+    pub(super) free_slots: Vec<usize>,
     pub(super) index: OnceLock<TreeIndex>,
     pub(super) relation_facts: Option<TreeRelationFacts>,
     pub(super) instance_id: u64,
@@ -446,6 +448,7 @@ impl Default for ElementTree {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
+            free_slots: Vec::new(),
             index: OnceLock::new(),
             relation_facts: None,
             instance_id: next_tree_instance_id(),
@@ -458,6 +461,7 @@ impl Clone for ElementTree {
     fn clone(&self) -> Self {
         Self {
             nodes: self.nodes.clone(),
+            free_slots: self.free_slots.clone(),
             index: OnceLock::new(),
             relation_facts: None,
             instance_id: next_tree_instance_id(),
@@ -517,87 +521,6 @@ impl ElementTree {
         Self::default()
     }
 
-    /// 添加一个节点，可选挂接到父节点末尾并维护兄弟链表。
-    ///
-    /// # Errors
-    ///
-    /// 当 `parent` 为 `Some(id)` 且 `id` 不属于当前元素树（越界）时返回
-    /// [`ElementTreeError::ParentOutOfBounds`]，不修改树状态且绝不 panic。
-    pub fn add_node(
-        &mut self,
-        parent: Option<NodeId>,
-        facts: NodeFacts,
-    ) -> Result<NodeId, ElementTreeError> {
-        if let Some(p) = parent
-            && p.0 >= self.nodes.len()
-        {
-            return Err(ElementTreeError::ParentOutOfBounds {
-                parent: p,
-                len: self.nodes.len(),
-            });
-        }
-        let id = NodeId(self.nodes.len());
-        let (prev_sibling, child_index, sibling_segment) = match parent {
-            Some(p) => {
-                let siblings = &self.nodes[p.0].children;
-                let segment = siblings
-                    .last()
-                    .map_or(0, |&last| self.nodes[last.0].sibling_segment);
-                let prev = siblings
-                    .iter()
-                    .rev()
-                    .copied()
-                    .take_while(|&sib| self.nodes[sib.0].sibling_segment == segment)
-                    .find(|&sib| !self.nodes[sib.0].synthetic_spacer);
-                (prev, siblings.len(), segment)
-            }
-            None => (None, 0, 0),
-        };
-        let _ = self.index.take();
-        self.relation_facts = None;
-        self.instance_id = next_tree_instance_id();
-        self.nodes.push(TreeNode {
-            facts,
-            parent,
-            children: Vec::new(),
-            child_index,
-            prev_sibling,
-            next_sibling: None,
-            logical_position: None,
-            sibling_segment,
-            synthetic_spacer: false,
-        });
-        if let Some(prev) = prev_sibling
-            && let Some(prev_node) = self.nodes.get_mut(prev.0)
-        {
-            prev_node.next_sibling = Some(id);
-        }
-        if let Some(p) = parent
-            && let Some(parent_node) = self.nodes.get_mut(p.0)
-        {
-            parent_node.children.push(id);
-        }
-        Ok(id)
-    }
-
-    /// 标记本元素树为脱离原父节点的独立子树（如 Presence 退出幽灵微场景）。
-    ///
-    /// 开启后，顶层无父节点的元素不再匹配 `:root`，避免 UA `:root` 默认字号/行高覆盖卸载前父级继承值。
-    pub fn set_detached_subtree(&mut self, detached: bool) {
-        self.detached_subtree = detached;
-        if detached {
-            for node in &mut self.nodes {
-                if node.parent.is_none() {
-                    node.facts.states =
-                        PseudoStateFlags(node.facts.states.0 & !PseudoStateFlags::ROOT.0);
-                }
-            }
-        }
-        let _ = self.index.take();
-        self.relation_facts = None;
-        self.instance_id = next_tree_instance_id();
-    }
-
     /// 本元素树是否为脱离原父节点的独立子树。
     #[must_use]
     pub const fn is_detached_subtree(&self) -> bool {
@@ -606,7 +529,7 @@ impl ElementTree {
 
     /// 按 [`NodeId`] 读取节点事实。
     pub fn node(&self, id: NodeId) -> Option<&NodeFacts> {
-        self.nodes.get(id.0).map(|n| &n.facts)
+        self.nodes.get(id.0).filter(|n| n.alive).map(|n| &n.facts)
     }
 
     /// 按 [`NodeId`] 可变修改节点事实（例如附加强制伪类或更新容器尺寸）。
@@ -614,11 +537,17 @@ impl ElementTree {
         let _ = self.index.take();
         self.relation_facts = None;
         self.instance_id = next_tree_instance_id();
-        self.nodes.get_mut(id.0).map(|n| &mut n.facts)
+        self.nodes
+            .get_mut(id.0)
+            .filter(|n| n.alive)
+            .map(|n| &mut n.facts)
     }
 
-    pub(crate) fn is_synthetic_spacer(&self, id: NodeId) -> bool {
-        self.nodes.get(id.0).is_some_and(|n| n.synthetic_spacer)
+    /// 判断指定节点是否为窗口化 `For` 合成占位 spacer。
+    pub fn is_synthetic_spacer(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(id.0)
+            .is_some_and(|n| n.alive && n.synthetic_spacer)
     }
 
     pub(crate) fn relation_facts(&self) -> Option<&TreeRelationFacts> {
@@ -632,26 +561,37 @@ impl ElementTree {
 
     /// 读取节点的父节点。
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes.get(id.0).and_then(|n| n.parent)
+        self.nodes
+            .get(id.0)
+            .filter(|n| n.alive)
+            .and_then(|n| n.parent)
     }
 
     /// 读取节点的直接子节点列表。
     pub fn children(&self, id: NodeId) -> &[NodeId] {
-        self.nodes.get(id.0).map_or(&[], |n| n.children.as_slice())
+        self.nodes
+            .get(id.0)
+            .filter(|n| n.alive)
+            .map_or(&[], |n| n.children.as_slice())
     }
 
-    /// 树内节点总数。
+    /// 树内槽位总数（含已回收空槽，与 `NodeId::index()` 上界一致）。
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
+    /// 已回收的空槽数量。
+    pub fn dead_slot_count(&self) -> usize {
+        self.free_slots.len()
+    }
+
     /// 树是否为空。
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.nodes.len() == self.free_slots.len()
     }
 
     pub(crate) fn tree_node(&self, id: NodeId) -> Option<&TreeNode> {
-        self.nodes.get(id.0)
+        self.nodes.get(id.0).filter(|n| n.alive)
     }
 
     pub(crate) fn tree_index(&self) -> &TreeIndex {
@@ -948,17 +888,47 @@ impl SystemColorPalette {
 
 /// 根主题自定义属性表（有序 `BTreeMap`，确定性遍历）。
 ///
+#[derive(Debug)]
+struct CompiledThemeCache {
+    is_pure_literal: bool,
+    root_custom_props: Option<Arc<super::computed::CustomProps>>,
+    parsed_values: HashMap<CustomPropId, OnceLock<Option<CssValue>>>,
+}
+
 /// 语义等价于位于作者级联最低层的 `@layer theme { :root, :host { --a: …; } }`：
 /// - 在文档根节点（`:root`）上作为最低优先级主题声明生效，作者声明（含 `unset`/`inherit`/`revert`）覆盖之，`revert-layer` 可回退至主题层；
 /// - 在经 [`super::Inherited::from_parent`] 传入的真实后代节点上不重复注入，完全沿父级计算结果继承；
 /// - 在以 [`super::Inherited::root`] 独立解析的非根节点上代表自虚拟 `:root` 继承的可继承主题输出（`inherits: false` 仅作用于 `:root` 及同层别名，不穿透至后代）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct ThemeVars {
     vars: BTreeMap<CustomPropId, String>,
     revert_fallbacks: BTreeMap<CustomPropId, Vec<String>>,
     /// 不完整自定义主题缺失的必选语义令牌名（`--color-*`）；完整主题为空，热路径零开销。
     missing_required: BTreeSet<String>,
+    /// 懒计算的纯主题快表缓存（预验证纯字面量、共享 `:root` `Arc<CustomProps>` 与按需 `CssValue` 解析槽）。
+    compiled: OnceLock<CompiledThemeCache>,
 }
+
+impl Clone for ThemeVars {
+    fn clone(&self) -> Self {
+        Self {
+            vars: self.vars.clone(),
+            revert_fallbacks: self.revert_fallbacks.clone(),
+            missing_required: self.missing_required.clone(),
+            compiled: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for ThemeVars {
+    fn eq(&self, other: &Self) -> bool {
+        self.vars == other.vars
+            && self.revert_fallbacks == other.revert_fallbacks
+            && self.missing_required == other.missing_required
+    }
+}
+
+impl Eq for ThemeVars {}
 
 struct ThemeDeclCand {
     important: bool,
@@ -1028,6 +998,7 @@ impl ThemeVars {
         self.vars.insert(id, val);
         self.revert_fallbacks.remove(&id);
         self.missing_required.remove(name);
+        let _ = self.compiled.take();
         Ok(())
     }
 
@@ -1037,6 +1008,7 @@ impl ThemeVars {
             return;
         }
         self.missing_required.insert(name.to_owned());
+        let _ = self.compiled.take();
     }
 
     pub(crate) fn has_missing_required(&self) -> bool {
@@ -1153,6 +1125,76 @@ impl ThemeVars {
     /// 按自定义属性句柄读取原始主题值。
     pub fn get(&self, id: CustomPropId) -> Option<&str> {
         self.vars.get(&id).map(String::as_str)
+    }
+
+    fn compiled_cache(&self) -> &CompiledThemeCache {
+        self.compiled.get_or_init(|| {
+            let mut is_pure = self.revert_fallbacks.is_empty() && self.missing_required.is_empty();
+            let mut total_bytes = 0usize;
+            if is_pure {
+                for raw in self.vars.values() {
+                    total_bytes = total_bytes.saturating_add(raw.len());
+                    if total_bytes > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES
+                        || raw.len() > super::resolve::MAX_VAR_EXPANDED_BYTES
+                        || raw.contains('\0')
+                        || has_real_var_or_attr_token(raw)
+                        || parse_single_wide_keyword(raw).is_some()
+                        || zenui_css::value::validate_declaration_value_str(raw, false, true)
+                            .is_err()
+                    {
+                        is_pure = false;
+                        break;
+                    }
+                }
+            }
+            let (root_custom_props, parsed_values) = if is_pure {
+                let mut map = BTreeMap::new();
+                let mut parsed = HashMap::with_capacity(self.vars.len());
+                for (&id, raw) in &self.vars {
+                    map.insert(id, super::computed::CustomPropValue::Valid(raw.clone()));
+                    parsed.insert(id, OnceLock::new());
+                }
+                let arc = (!map.is_empty())
+                    .then(|| Arc::new(super::computed::CustomProps { values: map }));
+                (arc, parsed)
+            } else {
+                (None, HashMap::new())
+            };
+            CompiledThemeCache {
+                is_pure_literal: is_pure,
+                root_custom_props,
+                parsed_values,
+            }
+        })
+    }
+
+    /// 主题表内全部条目是否均为已校验、无 `var()`/`attr()` 且在元素字节预算内的纯字面量。
+    #[inline]
+    pub(crate) fn is_pure_literal(&self) -> bool {
+        self.compiled_cache().is_pure_literal
+    }
+
+    /// 当主题表为纯字面量时，返回预构建的 `:root` 共享 `Arc<CustomProps>`（空表返回 `None`）。
+    #[inline]
+    pub(crate) fn root_custom_props(&self) -> Option<&Arc<super::computed::CustomProps>> {
+        self.compiled_cache().root_custom_props.as_ref()
+    }
+
+    /// 对纯字面量主题变量执行一次惰性 `CssValue` 解析并缓存，后续所有元素与窗口零词法化、零分配直接借用。
+    #[inline]
+    pub(crate) fn cached_parsed_value(
+        &self,
+        id: CustomPropId,
+    ) -> Option<(&str, Option<&CssValue>)> {
+        let cache = self.compiled_cache();
+        if !cache.is_pure_literal {
+            return None;
+        }
+        let raw = self.vars.get(&id)?.as_str();
+        let slot = cache.parsed_values.get(&id)?;
+        let parsed =
+            slot.get_or_init(|| super::resolve_var::reparse_substituted_value("color", raw));
+        Some((raw, parsed.as_ref()))
     }
 
     pub(crate) fn revert_layer_fallback(&self, id: CustomPropId, depth: usize) -> Option<&str> {

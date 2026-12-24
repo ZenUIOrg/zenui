@@ -15,8 +15,9 @@
 //!   提交不会反过来抢走新焦点。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use zenui_behavior::drag::{DragBehavior, DragEvent};
@@ -31,8 +32,9 @@ use zenui_behavior::selection::{
 };
 use zenui_core::model::RowId;
 use zenui_runtime::{
-    ClickEvent, ElementRef, EventSource, Key, KeyEvent, MountError, PointerEvent, PointerEventKind,
-    Read, Signal, WheelEvent, element_ref, mount_cx, on_cleanup, signal,
+    ClickEvent, ElementRef, EventSource, Key, KeyEvent, KeySelector, MountError, PointerEvent,
+    PointerEventKind, Read, SetSelector, Signal, WheelEvent, element_ref, hash_set_selector,
+    key_selector, memo, mount_cx, on_cleanup, signal,
 };
 use zenui_style::{Direction, Length};
 use zenui_view::{HitLevel, Modifiers, MouseButton, PointerType};
@@ -63,25 +65,21 @@ pub(crate) struct CellAddr {
     pub(crate) column: String,
 }
 
-/// 渲染读取的轻量视图。
-#[derive(Clone, Debug, PartialEq)]
+/// 渲染读取的共享只读视图：选择集合与行序位置表均按 `Arc` 共享，避免万行级克隆。
+#[derive(Clone, Debug)]
 pub(crate) struct GridView {
     pub(crate) active: Option<CellAddr>,
-    pub(crate) selected: Vec<TableRowKey>,
+    pub(crate) selected: Arc<HashSet<TableRowKey>>,
     pub(crate) editing: Option<CellAddr>,
-    pub(crate) order: Vec<TableRowKey>,
+    pub(crate) order_pos: Arc<HashMap<TableRowKey, usize>>,
 }
 
-impl GridView {
-    pub(crate) fn is_selected(&self, key: TableRowKey) -> bool {
-        self.selected.contains(&key)
-    }
-
-    pub(crate) fn is_odd(&self, key: TableRowKey) -> bool {
-        self.order
-            .iter()
-            .position(|candidate| *candidate == key)
-            .is_some_and(|index| index % 2 == 1)
+impl PartialEq for GridView {
+    fn eq(&self, other: &Self) -> bool {
+        self.active == other.active
+            && self.editing == other.editing
+            && (Arc::ptr_eq(&self.selected, &other.selected) || self.selected == other.selected)
+            && (Arc::ptr_eq(&self.order_pos, &other.order_pos) || self.order_pos == other.order_pos)
     }
 }
 
@@ -123,15 +121,20 @@ struct ResizeSession {
 
 /// 数据网格的组合根。
 pub(crate) struct GridInner {
-    pub(crate) view: Signal<GridView>,
-    snapshot: RefCell<GridView>,
+    pub(crate) view: Signal<Arc<GridView>>,
+    snapshot: RefCell<Arc<GridView>>,
+    pub(crate) order_pos_signal: Signal<Arc<HashMap<TableRowKey, usize>>>,
+    pub(crate) selected_selector: SetSelector<TableRowKey>,
+    pub(crate) active_slot_selector: KeySelector<(TableRowKey, usize)>,
+    pub(crate) editing_slot_selector: KeySelector<(TableRowKey, usize)>,
+    last_store_revision: Cell<u64>,
     model: RefCell<SelectionModel<TableRowKey>>,
     roving_host: RefCell<BehaviorHost<Command<TableRowKey>, RuntimeClock>>,
     roving_key: BehaviorKey<RovingBehavior<TableRowKey>>,
     pub(crate) store: TableStore,
     info: RefCell<Vec<RowInfo>>,
     membership: RefCell<Vec<(RowId, TableRowKey, bool)>>,
-    key_index: RefCell<HashMap<TableRowKey, usize>>,
+    key_index: RefCell<Arc<HashMap<TableRowKey, usize>>>,
     order_book: RefCell<OrderBook>,
     selected_source: TableSelection,
     on_select: TableSelectionChange,
@@ -142,7 +145,7 @@ pub(crate) struct GridInner {
     loading: crate::control::BoolProp,
     page_size: usize,
     pub(crate) specs: Rc<Vec<ColumnSpec>>,
-    pub(crate) slot_layout: Signal<SlotLayout>,
+    pub(crate) slot_layout: Signal<Arc<SlotLayout>>,
     pub(crate) widths: Signal<DataGridColumnWidths>,
     pub(crate) sort: Signal<Vec<DataGridSortKey>>,
     order: Signal<Vec<String>>,
@@ -311,11 +314,12 @@ pub(crate) fn mount(
             order_book.record_applied(desired);
         }
     }
-    let key_index: HashMap<TableRowKey, usize> = info
-        .iter()
-        .enumerate()
-        .map(|(index, row)| (row.key, index))
-        .collect();
+    let key_index: Arc<HashMap<TableRowKey, usize>> = Arc::new(
+        info.iter()
+            .enumerate()
+            .map(|(index, row)| (row.key, index))
+            .collect(),
+    );
     let initial_active = initial_selection
         .iter()
         .find_map(|key| {
@@ -387,15 +391,32 @@ pub(crate) fn mount(
         .clone()
         .zip(model.active().copied())
         .map(|(column, row)| CellAddr { row, column });
-    let captured = GridView {
+    let captured = Arc::new(GridView {
         active,
-        selected: model.selected().to_vec(),
+        selected: Arc::new(model.selected().iter().copied().collect()),
         editing: None,
-        order: info.iter().map(|row| row.key).collect(),
-    };
-    let view = signal(captured.clone());
+        order_pos: Arc::clone(&key_index),
+    });
+    let view = signal(Arc::clone(&captured));
+    let order_pos_signal = signal(Arc::clone(&key_index));
+    let slot_layout_sig = signal(Arc::new(layout));
+    let selected_memo = memo(move || Arc::clone(&view.get().selected));
+    let selected_selector = hash_set_selector(selected_memo);
+    let active_slot_memo = memo(move || {
+        let addr = view.get().active.clone()?;
+        let slot = slot_layout_sig.get().slot_of(&addr.column)?;
+        Some((addr.row, slot))
+    });
+    let active_slot_selector = key_selector(active_slot_memo);
+    let editing_slot_memo = memo(move || {
+        let addr = view.get().editing.clone()?;
+        let slot = slot_layout_sig.get().slot_of(&addr.column)?;
+        Some((addr.row, slot))
+    });
+    let editing_slot_selector = key_selector(editing_slot_memo);
     let empty_at_mount = info.is_empty();
-    let header_count = layout.slots.len();
+    let header_count = slot_layout_sig.get().slots.len();
+    let last_store_revision = Cell::new(store.data_revision());
     let headers: Vec<ElementRef> = (0..header_count).map(|_| element_ref()).collect();
     let separators: Vec<ElementRef> = (0..header_count).map(|_| element_ref()).collect();
     let body = element_ref();
@@ -421,6 +442,11 @@ pub(crate) fn mount(
     Ok(Rc::new(GridInner {
         view,
         snapshot: RefCell::new(captured),
+        order_pos_signal,
+        selected_selector,
+        active_slot_selector,
+        editing_slot_selector,
+        last_store_revision,
         model: RefCell::new(model),
         roving_host: RefCell::new(roving_host),
         roving_key,
@@ -438,7 +464,7 @@ pub(crate) fn mount(
         loading: options.loading,
         page_size: options.page_size.max(1),
         specs,
-        slot_layout: signal(layout),
+        slot_layout: slot_layout_sig,
         widths: signal(widths),
         sort: signal(initial_sort),
         order: signal(order),
@@ -491,6 +517,10 @@ impl GridInner {
 
     pub(crate) fn is_read_only(&self) -> bool {
         self.read_only.current_or(true)
+    }
+
+    pub(crate) const fn can_edit(&self) -> bool {
+        self.can_edit
     }
 
     /// 网格当前是否允许进入单元格编辑：编辑模式已启用，且网格不处于
@@ -581,7 +611,7 @@ impl GridInner {
     }
 
     pub(crate) fn refresh(&self) {
-        let (active_row, selected) = {
+        let (active_row, selected_keys) = {
             let model = self.model.borrow();
             (model.active().copied(), model.selected().to_vec())
         };
@@ -589,23 +619,30 @@ impl GridInner {
             .zip(self.active_column())
             .map(|(row, column)| CellAddr { row, column });
         let editing = self.editing_addr();
-        let order = self
-            .info
-            .borrow()
-            .iter()
-            .map(|row| row.key)
-            .collect::<Vec<_>>();
-        let next = GridView {
+        let order_pos = Arc::clone(&*self.key_index.borrow());
+        let mut snapshot = self.snapshot.borrow_mut();
+        let selected_same = selected_keys.len() == snapshot.selected.len()
+            && selected_keys.iter().all(|k| snapshot.selected.contains(k));
+        if snapshot.active == active
+            && snapshot.editing == editing
+            && selected_same
+            && Arc::ptr_eq(&snapshot.order_pos, &order_pos)
+        {
+            return;
+        }
+        let selected = if selected_same {
+            Arc::clone(&snapshot.selected)
+        } else {
+            Arc::new(selected_keys.into_iter().collect())
+        };
+        let next = Arc::new(GridView {
             active,
             selected,
             editing,
-            order,
-        };
-        let mut snapshot = self.snapshot.borrow_mut();
-        if *snapshot != next {
-            *snapshot = next.clone();
-            self.view.set(next);
-        }
+            order_pos,
+        });
+        *snapshot = Arc::clone(&next);
+        self.view.set(next);
     }
 
     fn window_count(&self) -> Option<usize> {
@@ -640,9 +677,9 @@ impl GridInner {
         {
             *self.active_column.borrow_mut() = Some(nearest);
         }
-        let layout_changed = self.slot_layout.get() != layout;
+        let layout_changed = *self.slot_layout.get() != layout;
         if layout_changed {
-            self.slot_layout.set(layout.clone());
+            self.slot_layout.set(Arc::new(layout.clone()));
         }
         if refocus {
             self.refocus_focused(&layout);
@@ -730,8 +767,8 @@ impl GridInner {
     }
 
     fn focus_active_cell(&self) {
-        if let Some(addr) = self.view.get().active {
-            self.focus_cell(&addr);
+        if let Some(addr) = self.view.get().active.as_ref() {
+            self.focus_cell(addr);
         }
     }
 
@@ -754,6 +791,10 @@ impl GridInner {
 
     /// 从 Store 重新读取成员、禁用标记与顺序，必要时写回排序顺序。
     fn sync_membership(&self) {
+        let rev = self.store.data_revision();
+        if self.last_store_revision.get() == rev {
+            return;
+        }
         let mut current = Vec::new();
         for id in self.store.ids() {
             let Some(key) = self.store.key_of(id) else {
@@ -766,6 +807,7 @@ impl GridInner {
             current.push((id, key, disabled));
         }
         if *self.membership.borrow() == current {
+            self.last_store_revision.set(rev);
             return;
         }
         let current_keys: Vec<TableRowKey> = current.iter().map(|(_, key, _)| *key).collect();
@@ -823,8 +865,11 @@ impl GridInner {
                 disabled: *disabled,
             });
         }
+        let key_index = Arc::new(key_index);
         *self.membership.borrow_mut() = rows;
-        *self.key_index.borrow_mut() = key_index;
+        *self.key_index.borrow_mut() = Arc::clone(&key_index);
+        self.order_pos_signal.set(key_index);
+        self.last_store_revision.set(self.store.data_revision());
         let model_items = info
             .iter()
             .map(|row| SelectionItem::with_disabled(row.key, row.disabled))

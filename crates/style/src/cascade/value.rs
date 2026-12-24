@@ -8,9 +8,10 @@
 //! `Decl: Copy + Eq + Hash`，也保持解析阶段不折叠符号值的不变量，供 resolve 阶段
 //! 无损取回完整 [`CssValue`]。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
 use zenui_css::parser::{ParsedDeclaration, parse_inline_style};
 use zenui_css::value::{
@@ -22,6 +23,7 @@ use super::property::{
     CustomPropId, InternCapacityError, PropInternerBatchGuard, PropertyId, PropertyInternError,
     StandardProperty,
 };
+use super::slab::ChunkedSlab;
 use super::value_encode::encode_css_value;
 
 /// 复杂值驻留池的容量上限，防止动态样式输入造成无界内存增长。
@@ -483,53 +485,77 @@ impl ValuePoolId {
         self.0
     }
 
-    /// 取回驻留的完整 [`CssValue`]（供 crate 内部 resolve 与诊断使用）。
-    pub(crate) fn to_css_value(self) -> CssValue {
-        let pool = value_pool();
-        pool.values
+    #[inline]
+    fn entry(self) -> &'static PoolEntry {
+        VALUE_SLAB
             .get(self.0 as usize)
             .expect("ValuePoolId is always minted by the pool")
-            .css_value()
-            .clone()
     }
 
-    /// 若本槽位保存了用于 `var()` 记号级代换的规范化原始文本，取回该文本。
-    pub(crate) fn raw_var_text(self) -> Option<String> {
-        let pool = value_pool();
-        match pool
-            .values
-            .get(self.0 as usize)
-            .expect("ValuePoolId is always minted by the pool")
-        {
-            PoolEntry::Css { raw, .. } => raw.clone(),
-            PoolEntry::Custom { raw, .. } => Some(raw.clone()),
+    /// 无锁只读借用驻留的完整 [`CssValue`]（零克隆、零锁）。
+    #[inline]
+    pub(crate) fn css_value_ref(self) -> &'static CssValue {
+        self.entry().css_value()
+    }
+
+    /// 无锁借用用于 `var()` 记号级代换的规范化原始文本（零分配）。
+    #[inline]
+    pub(crate) fn raw_var_text_ref(self) -> Option<&'static str> {
+        match self.entry() {
+            PoolEntry::Css { raw, .. } => raw.as_deref(),
+            PoolEntry::Custom { raw, .. } => Some(raw.as_str()),
         }
     }
 
-    /// 若本槽位保存了自定义属性，取回保留原始引号边界的作者原文（供 `CustomResolver` 遵循 CSS Custom Properties 1）。
-    pub(crate) fn author_custom_text(self) -> Option<String> {
-        let pool = value_pool();
-        match pool
-            .values
-            .get(self.0 as usize)
-            .expect("ValuePoolId is always minted by the pool")
-        {
+    /// 无锁借用保留原始引号边界的自定义属性作者原文（零分配）。
+    #[inline]
+    pub(crate) fn author_custom_text_ref(self) -> Option<&'static str> {
+        match self.entry() {
             PoolEntry::Css { .. } => None,
-            PoolEntry::Custom { author_raw, .. } => Some(author_raw.clone()),
+            PoolEntry::Custom { author_raw, .. } => Some(author_raw.as_str()),
         }
     }
 
     /// 若本槽位驻留的是带记号保真文本的自定义属性值，取回规范化后的原始记号串。
     pub fn raw_custom_text(self) -> Option<String> {
-        let pool = value_pool();
-        match pool
-            .values
-            .get(self.0 as usize)
-            .expect("ValuePoolId is always minted by the pool")
-        {
+        match self.entry() {
             PoolEntry::Css { .. } => None,
             PoolEntry::Custom { raw, .. } => Some(raw.clone()),
         }
+    }
+
+    /// 该驻留值是否包含 `var(...)` 或 `attr(...)`（驻留时预计算，读路径 O(1) 无锁）。
+    #[inline]
+    pub(crate) fn has_var_or_attr(self) -> bool {
+        match self.entry() {
+            PoolEntry::Css {
+                has_var_or_attr, ..
+            } => *has_var_or_attr,
+            PoolEntry::Custom {
+                has_var_or_attr, ..
+            } => *has_var_or_attr,
+        }
+    }
+
+    /// 若该驻留值为无回退的单一 `var(--name)` 调用，返回其自定义属性名与已缓存的 [`CustomPropId`]
+    /// （未曾驻留的名称绝不写入全局表，仅在命中已驻留句柄后写入只读缓存）。
+    #[inline]
+    pub(crate) fn direct_var(self) -> Option<(&'static str, Option<CustomPropId>)> {
+        let PoolEntry::Css {
+            direct_var: Some((name, cached_id)),
+            ..
+        } = self.entry()
+        else {
+            return None;
+        };
+        if let Some(&id) = cached_id.get() {
+            return Some((name.as_ref(), Some(id)));
+        }
+        if let Some(id) = CustomPropId::lookup_existing(name) {
+            let _ = cached_id.set(id);
+            return Some((name.as_ref(), Some(id)));
+        }
+        Some((name.as_ref(), None))
     }
 }
 
@@ -614,20 +640,51 @@ impl Value {
         PreparedValue::prepare_css(css)?.commit_single()
     }
 
-    /// 若本值是含 `var()` 的驻留声明值或自定义属性值，取回记号保真文本以支持记号级 `var()` 代换。
-    pub(crate) fn raw_var_text(self) -> Option<String> {
+    /// 无锁借用含 `var()`/`attr()` 的规范化原始文本（零堆分配）。
+    #[inline]
+    pub(crate) fn raw_var_text_ref(self) -> Option<&'static str> {
         match self {
             Self::Var(id) | Self::Calc(id) | Self::Complex(id) | Self::CustomRaw(id) => {
-                id.raw_var_text()
+                id.raw_var_text_ref()
             }
+            _ => None,
+        }
+    }
+
+    /// 若本值是含 `var()` 的驻留声明值或自定义属性值，取回记号保真文本以支持记号级 `var()` 代换。
+    pub(crate) fn raw_var_text(self) -> Option<String> {
+        self.raw_var_text_ref().map(str::to_owned)
+    }
+
+    /// 无锁借用自定义属性保留原始引号边界的作者原文（零堆分配）。
+    #[inline]
+    pub(crate) fn author_custom_text_ref(self) -> Option<&'static str> {
+        match self {
+            Self::CustomRaw(id) => id.author_custom_text_ref(),
             _ => None,
         }
     }
 
     /// 若本值是自定义属性值，取回保留原始引号边界的作者原文（供 `CustomResolver` 遵循 CSS Custom Properties 1）。
     pub(crate) fn author_custom_text(self) -> Option<String> {
+        self.author_custom_text_ref().map(str::to_owned)
+    }
+
+    /// O(1) 无锁检查该声明值是否含 `var(...)` 或 `attr(...)`。
+    #[inline]
+    pub(crate) fn has_var_or_attr(self) -> bool {
         match self {
-            Self::CustomRaw(id) => id.author_custom_text(),
+            Self::Var(_) => true,
+            Self::Calc(id) | Self::Complex(id) | Self::CustomRaw(id) => id.has_var_or_attr(),
+            _ => false,
+        }
+    }
+
+    /// 若该值为无回退的单一 `var(--name)`，返回属性名与可选已驻留句柄（零锁零分配）。
+    #[inline]
+    pub(crate) fn direct_var(self) -> Option<(&'static str, Option<CustomPropId>)> {
+        match self {
+            Self::Var(id) => id.direct_var(),
             _ => None,
         }
     }
@@ -641,40 +698,50 @@ impl Value {
         }
     }
 
-    /// 还原为符号保留的 [`CssValue`]，供 crate 内部 resolve 阶段求值。
-    pub(crate) fn to_css_value(self) -> CssValue {
+    /// 借用或构造符号保留的 [`CssValue`]：所有驻留值直接返回 `Cow::Borrowed(&'static CssValue)`，零克隆零锁。
+    #[inline]
+    pub(crate) fn to_css_value_cow(self) -> Cow<'static, CssValue> {
         match self {
-            Self::Empty => CssValue::Empty,
-            Self::Wide(kw) => CssValue::Wide(kw.to_css()),
-            Self::Number(v) => CssValue::Number(f64::from(v.to_f32())),
-            Self::Percentage(v) => CssValue::Percentage(f64::from(v.to_f32())),
-            Self::Dimension(v, u) => CssValue::Dimension {
+            Self::Empty => Cow::Owned(CssValue::Empty),
+            Self::Wide(kw) => Cow::Owned(CssValue::Wide(kw.to_css())),
+            Self::Number(v) => Cow::Owned(CssValue::Number(f64::from(v.to_f32()))),
+            Self::Percentage(v) => Cow::Owned(CssValue::Percentage(f64::from(v.to_f32()))),
+            Self::Dimension(v, u) => Cow::Owned(CssValue::Dimension {
                 value: f64::from(v.to_f32()),
                 unit: u.to_css(),
-            },
-            Self::Color(CompactColor::Srgba(rgba)) => CssValue::Color(CssColor::Hex(rgba)),
-            Self::Color(CompactColor::Named(id)) => CssValue::Color(CssColor::Named {
+            }),
+            Self::Color(CompactColor::Srgba(rgba)) => {
+                Cow::Owned(CssValue::Color(CssColor::Hex(rgba)))
+            }
+            Self::Color(CompactColor::Named(id)) => Cow::Owned(CssValue::Color(CssColor::Named {
                 name: id.as_str(),
                 rgba: id.rgba(),
                 raw: None,
-            }),
+            })),
             Self::Color(CompactColor::CurrentColor) => {
-                CssValue::Color(CssColor::CurrentColor(None))
+                Cow::Owned(CssValue::Color(CssColor::CurrentColor(None)))
             }
-            Self::Color(CompactColor::System(sys)) => CssValue::Color(CssColor::System {
-                color: sys.to_css(),
-                raw: None,
-            }),
-            Self::Ratio(n, d) => CssValue::Ratio {
+            Self::Color(CompactColor::System(sys)) => {
+                Cow::Owned(CssValue::Color(CssColor::System {
+                    color: sys.to_css(),
+                    raw: None,
+                }))
+            }
+            Self::Ratio(n, d) => Cow::Owned(CssValue::Ratio {
                 numerator: f64::from(n.to_f32()),
                 denominator: f64::from(d.to_f32()),
-            },
+            }),
             Self::Ident(id)
             | Self::Var(id)
             | Self::Calc(id)
             | Self::Complex(id)
-            | Self::CustomRaw(id) => id.to_css_value(),
+            | Self::CustomRaw(id) => Cow::Borrowed(id.css_value_ref()),
         }
+    }
+
+    /// 还原为符号保留的 [`CssValue`]，供 crate 内部 resolve 阶段求值。
+    pub(crate) fn to_css_value(self) -> CssValue {
+        self.to_css_value_cow().into_owned()
     }
 }
 
@@ -822,7 +889,7 @@ impl Decl {
                 .map_err(|e| super::sheet::SheetParseError::Intern(e.into()))?;
         }
 
-        let mut pool_guard = needs_pool_lock.then(value_pool);
+        let mut pool_guard = needs_pool_lock.then(value_pool_write);
         if let Some(ref pool) = pool_guard {
             let mut new_keys = HashSet::new();
             for decl in &prepared {
@@ -833,8 +900,7 @@ impl Decl {
                 }
             }
             if pool
-                .values
-                .len()
+                .len
                 .checked_add(new_keys.len())
                 .is_none_or(|total| total > MAX_INTERNED_VALUES)
             {
@@ -925,11 +991,14 @@ enum PoolEntry {
     Css {
         value: CssValue,
         raw: Option<String>,
+        has_var_or_attr: bool,
+        direct_var: Option<(Box<str>, OnceLock<CustomPropId>)>,
     },
     Custom {
         value: CssValue,
         raw: String,
         author_raw: String,
+        has_var_or_attr: bool,
     },
 }
 
@@ -948,35 +1017,49 @@ pub(crate) use super::value_helpers::{
 
 struct ValuePool {
     by_key: HashMap<String, u32>,
-    values: Vec<PoolEntry>,
+    len: usize,
 }
 
-static VALUE_POOL: OnceLock<Mutex<ValuePool>> = OnceLock::new();
+const _: () = assert!(256 * 512 == MAX_INTERNED_VALUES);
+static VALUE_SLAB: ChunkedSlab<PoolEntry, 256, 512> = ChunkedSlab::new();
+static VALUE_POOL: OnceLock<RwLock<ValuePool>> = OnceLock::new();
 
 /// 只读检查全局 `VALUE_POOL` 是否已驻留含指定子串的自定义属性值（并行安全，供零泄漏回归测试使用）。
 #[doc(hidden)]
 pub fn value_pool_contains_custom_raw(needle: &str) -> bool {
     VALUE_POOL.get().is_some_and(|pool| {
-        let guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.values.iter().any(|entry| {
-            matches!(
-                entry,
-                PoolEntry::Custom { raw, author_raw, .. }
-                    if raw.contains(needle) || author_raw.contains(needle)
-            )
+        let len = pool.read().unwrap_or_else(PoisonError::into_inner).len;
+        (0..len).any(|idx| {
+            VALUE_SLAB.get(idx).is_some_and(|entry| {
+                matches!(
+                    entry,
+                    PoolEntry::Custom { raw, author_raw, .. }
+                        if raw.contains(needle) || author_raw.contains(needle)
+                )
+            })
         })
     })
 }
 
-fn value_pool() -> std::sync::MutexGuard<'static, ValuePool> {
-    VALUE_POOL
-        .get_or_init(|| {
-            Mutex::new(ValuePool {
-                by_key: HashMap::new(),
-                values: Vec::new(),
-            })
+fn value_pool_lock() -> &'static RwLock<ValuePool> {
+    VALUE_POOL.get_or_init(|| {
+        RwLock::new(ValuePool {
+            by_key: HashMap::new(),
+            len: 0,
         })
-        .lock()
+    })
+}
+
+#[cfg(test)]
+fn value_pool_read() -> std::sync::RwLockReadGuard<'static, ValuePool> {
+    value_pool_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn value_pool_write() -> RwLockWriteGuard<'static, ValuePool> {
+    value_pool_lock()
+        .write()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1031,12 +1114,27 @@ impl PreparedValue {
         raw_value: Option<&str>,
     ) -> Result<Self, DeclInternError> {
         let (key, canon_raw) = build_css_value_pool_key(css, raw_value)?;
+        let has_var_or_attr = css_value_contains_var(css) || css_value_contains_attr(css);
+        let direct_var = match css {
+            CssValue::Var {
+                name,
+                fallback: None,
+                fallback_raw: None,
+            } if PropertyId::is_valid_custom_name(name)
+                && canon_raw.as_deref().is_none_or(|r| !r.contains('\\')) =>
+            {
+                Some((name.clone().into_boxed_str(), OnceLock::new()))
+            }
+            _ => None,
+        };
         Ok(Self::Pool {
             tag,
             key,
             entry: PoolEntry::Css {
                 value: css.clone(),
                 raw: canon_raw,
+                has_var_or_attr,
+                direct_var,
             },
         })
     }
@@ -1206,6 +1304,9 @@ impl PreparedValue {
             return Ok(Self::Inline(Value::Empty));
         }
         let (key, canonical_raw, author_raw) = build_custom_value_pool_key(css, raw_value)?;
+        let has_var_or_attr = css_value_contains_var(css)
+            || css_value_contains_attr(css)
+            || super::resolve_var::has_real_var_or_attr_token(&author_raw);
         Ok(Self::Pool {
             tag: PoolValueTag::CustomRaw,
             key,
@@ -1213,6 +1314,7 @@ impl PreparedValue {
                 value: css.clone(),
                 raw: canonical_raw,
                 author_raw,
+                has_var_or_attr,
             },
         })
     }
@@ -1222,11 +1324,11 @@ impl PreparedValue {
         match self {
             Self::Inline(v) => Ok(v),
             Self::Pool { tag, key, entry } => {
-                let mut pool = value_pool();
+                let mut pool = value_pool_write();
                 if let Some(&id) = pool.by_key.get(&key) {
                     return Ok(tag.wrap(ValuePoolId(id)));
                 }
-                if pool.values.len() >= MAX_INTERNED_VALUES {
+                if pool.len >= MAX_INTERNED_VALUES {
                     return Err(DeclInternError::ValueCapacity);
                 }
                 Ok(tag.wrap(intern_pool_entry_infallible(&mut pool, key, entry)))
@@ -1243,8 +1345,9 @@ fn intern_pool_entry_infallible(
     if let Some(&id) = pool.by_key.get(&key) {
         return ValuePoolId(id);
     }
-    let id = pool.values.len() as u32;
-    pool.values.push(entry);
+    let id = pool.len as u32;
+    VALUE_SLAB.set(id as usize, entry);
+    pool.len += 1;
     pool.by_key.insert(key, id);
     ValuePoolId(id)
 }
@@ -1260,12 +1363,12 @@ pub(crate) fn value_pool_contains_decl(property: &str, raw_value: &str) -> bool 
     let PreparedValue::Pool { key, .. } = prepared.value else {
         panic!("probe declaration `{property}: {raw_value}` must encode to a pooled value");
     };
-    value_pool().by_key.contains_key(&key)
+    value_pool_read().by_key.contains_key(&key)
 }
 
 #[cfg(test)]
 pub(crate) fn value_pool_contains_key_substring(needle: &str) -> bool {
-    value_pool().by_key.keys().any(|k| k.contains(needle))
+    value_pool_read().by_key.keys().any(|k| k.contains(needle))
 }
 
 const fn decimal_digits(mut n: usize) -> usize {

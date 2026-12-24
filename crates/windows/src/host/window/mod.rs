@@ -25,7 +25,10 @@ use crate::host::scroll::WheelScroll;
 mod class;
 mod proc;
 
+pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
+#[cfg(test)]
+pub(super) use proc::{DeferredVBlankGuard, try_coalesce_message};
 use proc::{pump_loop, run_loop};
 
 impl Host {
@@ -219,7 +222,8 @@ impl Host {
             #[cfg(test)]
             settings_sample: None,
             dispatching: None,
-            routing_suppressed: false,
+            in_message_batch: false,
+            vblank: VBlankPacer::new(),
             scroll_requests_pending: false,
             recovering: false,
             loss,
@@ -350,9 +354,13 @@ impl Host {
         if let Some(window) = self.windows.get_mut(ctx.key()) {
             window.scene_cache.clear_overlay_animations();
             window.smooth_scroll.clear();
+            window.vblank_active = false;
             window.last_snapshot = None;
+            window.last_geom_sync = None;
+            window.last_interaction_key = None;
             window.paint_requested = true;
         }
+        self.sync_vblank_state();
         self.redrive_deferred_deliveries()?;
         self.sync_windows()?;
         self.focus_native_focused_window()?;
@@ -493,6 +501,8 @@ impl Host {
                 && let Err(error) = self.sync_deadline_timer()
             {
                 self.deferred_error.get_or_insert(error);
+            } else if message == host_message::VBLANK {
+                self.handle_vblank_tick();
             }
             return;
         }
@@ -515,7 +525,11 @@ impl Host {
         {
             self.deferred_error.get_or_insert(error);
         }
-        if let Err(error) = self.repaint_changed_windows() {
+        // 主消息循环批处理排空期间跳过单条消息的同步呈现，留给 `after_dispatch`
+        // 在整批合并输入结束时统一呈现一帧；模态循环与直接 `SendMessageW` 仍即时重绘。
+        if !self.in_message_batch
+            && let Err(error) = self.repaint_changed_windows()
+        {
             self.deferred_error.get_or_insert(error);
         }
     }
@@ -686,7 +700,13 @@ impl Host {
                 unsafe {
                     let _ = KillTimer(Some(window.hwnd()), timer);
                 }
+                window.vblank_active = false;
                 window.motion_clock = None;
+            }
+            if window.vblank_active {
+                window.vblank_active = false;
+                window.motion_clock = None;
+                self.sync_vblank_state();
             }
             // 关闭、隐藏或等待关闭确认的窗口不接受输入；迟到的唤醒由宿主的
             // 窗口级路径丢弃结果。
@@ -840,7 +860,77 @@ impl Host {
                 let _ = KillTimer(Some(window.hwnd()), timer);
             }
         }
+        window.vblank_active = false;
         self.render_current(window)
+    }
+
+    /// 收到 DWM VBlank 节拍：推进所有处于 VBlank 驱动状态的可见且可接受输入的动画窗口。
+    ///
+    /// 先完成本轮所有活跃窗口的渲染与 `sync_vblank_state()`，最后才调用 `vblank.observed()` 释放
+    /// 合并位，确保后台 `VBlankPacer` 绝不在本帧尚未返回前提前投递下一条 `host_message::VBLANK`
+    /// 而压制 Win32 硬件输入队列。
+    pub(super) fn handle_vblank_tick(&mut self) {
+        let keys: Vec<&'static str> = self
+            .windows
+            .iter()
+            .filter_map(|(key, window)| window.vblank_active.then_some(*key))
+            .collect();
+        for key in keys {
+            let result = self.with_window(key, |host, window| {
+                if window.close_requested
+                    || !window.enabled
+                    || !host.runtime.window_visible(window.ctx)
+                    || !host.runtime.window_accepts_input(window.ctx)
+                {
+                    if let Some(timer) = window.motion_timer.take() {
+                        // 安全：定时器属于本窗口；重复销毁安全。
+                        unsafe {
+                            let _ = KillTimer(Some(window.hwnd()), timer);
+                        }
+                    }
+                    window.vblank_active = false;
+                    window.motion_clock = None;
+                    return Ok(());
+                }
+                host.motion_frame(window)
+            });
+            if let Err(error) = result {
+                self.deferred_error.get_or_insert(error);
+            }
+        }
+        self.sync_vblank_state();
+        self.vblank.observed();
+    }
+
+    /// 按当前存活且可接受输入窗口的 VBlank 订阅汇总启停 DWM VBlank 节拍器。
+    pub(super) fn sync_vblank_state(&mut self) {
+        let active = self.show_windows
+            && self.windows.values().any(|window| {
+                window.vblank_active
+                    && !window.close_requested
+                    && window.enabled
+                    && self.runtime.window_visible(window.ctx)
+                    && self.runtime.window_accepts_input(window.ctx)
+            });
+        let _ = self.vblank.set_active(active);
+    }
+
+    /// 切换窗口的 `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` 模态缩放标志；进入模态循环时解除批处理
+    /// 重绘抑制，退出缩放时补发延后的无障碍发布。
+    pub(super) fn set_in_size_move(&mut self, hwnd: HWND, active: bool) {
+        if active {
+            self.in_message_batch = false;
+        }
+        let Some(key) = self.key_for(hwnd) else {
+            return;
+        };
+        if let Some(window) = self.windows.get_mut(key) {
+            let was_active = window.in_size_move;
+            window.in_size_move = active;
+            if was_active && !active {
+                crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+            }
+        }
     }
 
     /// `WM_PAINT` 的宿主处理；错误留给消息循环返回。
@@ -979,38 +1069,17 @@ impl Host {
         result
     }
 
-    /// 在会同步派发窗口消息的 Win32 调用期间清除所有窗口过程的宿主地址。
+    /// 在会同步派发窗口消息的 Win32 调用期间抑制所有窗口过程的宿主重入。
     ///
-    /// `extra` 用于 `with_window` 已从映射取出的当前窗口。`remove_window`
-    /// 销毁窗口时使用自己的清除/恢复路径，不经过这里。可以嵌套：内层动作
-    /// 不提前恢复路由，否则外层动作仍持有 `&mut Host` 时会重新开放重入。
+    /// 使用线程本地 RAII 守卫在 `host_pointer` 入口零分配、零系统调用地阻断重入，
+    /// 支持任意嵌套与 panic 展开恢复，不再往返内核修改每个 HWND 的 `GWLP_USERDATA`。
     pub(super) fn without_routing<R>(
         &mut self,
-        extra: Option<HWND>,
+        _extra: Option<HWND>,
         action: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let pointer = self.dispatching.filter(|_| !self.routing_suppressed);
-        let Some(pointer) = pointer else {
-            return action(self);
-        };
-        self.routing_suppressed = true;
-        for hwnd in self.routing_hwnds(extra) {
-            // 安全：只清除窗口过程的宿主地址槽。
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            }
-        }
-        let result = action(self);
-        // `extra` 是已从映射取出的当前窗口；调用方保证它在动作后仍存活
-        // （销毁窗口走 `remove_window` 的专用路径）。
-        for hwnd in self.routing_hwnds(extra) {
-            // 安全：恢复派发期间的宿主地址。
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
-            }
-        }
-        self.routing_suppressed = false;
-        result
+        let _guard = RoutingSuppressGuard::enter();
+        action(self)
     }
 
     pub(super) fn routing_hwnds(&self, extra: Option<HWND>) -> Vec<HWND> {
@@ -1102,8 +1171,8 @@ impl Host {
     pub(super) fn insert_window(&mut self, window: WindowHost) {
         let key = window.ctx.key();
         let hwnd = window.hwnd();
-        if let Some(pointer) = self.dispatching.filter(|_| !self.routing_suppressed) {
-            // 安全：窗口过程只在派发期间读取这个槽。
+        if let Some(pointer) = self.dispatching {
+            // 安全：窗口过程只在派发期间读取这个槽；重入抑制由线程本地标志动态门控。
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
             }
@@ -1169,13 +1238,12 @@ impl Host {
         };
         self.hwnds.remove(&(window.hwnd().0 as isize));
         // DestroyWindow 会同步派发 WM_DESTROY 并可能激活其它窗口；整个销毁
-        // 期间清除所有窗口过程的宿主地址。外层已抑制路由时不要提前恢复。
-        let pointer = self.dispatching.filter(|_| !self.routing_suppressed);
-        if pointer.is_some() {
-            for hwnd in self.routing_hwnds(Some(window.hwnd())) {
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                }
+        // 期间通过线程本地守卫抑制窗口过程重入，同时清零该窗口的槽位。
+        let _guard = RoutingSuppressGuard::enter();
+        if self.dispatching.is_some() {
+            // 安全：窗口正在关闭且处于重入抑制期内，清零该 HWND 的宿主指针槽位。
+            unsafe {
+                SetWindowLongPtrW(window.hwnd(), GWLP_USERDATA, 0);
             }
         }
         // 关闭窗口即清空它的 action 队列；已经克隆发布单元的 provider 也
@@ -1184,13 +1252,8 @@ impl Host {
         window.kill_timer();
         self.update_wake_target();
         drop(window);
-        if let Some(pointer) = pointer {
-            for hwnd in self.routing_hwnds(None) {
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
-                }
-            }
-        }
+        drop(_guard);
+        self.sync_vblank_state();
         // 销毁期间的激活/重绘消息被跳过；让存活窗口在下一帧重绘。
         self.mark_all_windows_dirty();
     }
@@ -1234,26 +1297,30 @@ impl Host {
     }
 
     /// 运行时可见性与 native `ShowWindow` 状态对齐；隐藏模式从不显示窗口。
+    ///
+    /// 稳态无变化时直接原位检查，零堆分配。
     pub(super) fn sync_visibility(&mut self) {
-        for (key, show) in self.desired_visibility() {
+        let mut updates: Vec<(&'static str, bool)> = Vec::new();
+        for (&key, window) in &self.windows {
+            let show = self.show_windows && self.runtime.window_visible(window.ctx);
+            if window.native.shown != show {
+                updates.push((key, show));
+            }
+        }
+        for (key, show) in updates {
             self.set_native_visible(key, show);
         }
     }
 
     /// 每个原生窗口应有的可见性；隐藏的运行时窗口与 CI 隐藏模式都是 false。
+    #[cfg(test)]
     pub(super) fn desired_visibility(&self) -> Vec<(&'static str, bool)> {
-        let visible: BTreeMap<&'static str, bool> = self
-            .runtime
-            .windows()
-            .into_iter()
-            .map(|info| (info.spec.key(), info.visible))
-            .collect();
         self.windows
-            .keys()
-            .map(|key| {
+            .iter()
+            .map(|(&key, window)| {
                 (
-                    *key,
-                    self.show_windows && visible.get(key).copied().unwrap_or(false),
+                    key,
+                    self.show_windows && self.runtime.window_visible(window.ctx),
                 )
             })
             .collect()
@@ -1301,20 +1368,27 @@ impl Host {
             window.paint_region = false;
         }
         if !show {
+            window.vblank_active = false;
+            window.in_size_move = false;
             window.clear_pointer_transients();
+            self.sync_vblank_state();
         }
         // 路由关闭期间其它窗口可能收到但跳过了重绘消息；统一标记后重绘。
         self.mark_all_windows_dirty();
     }
 
     /// 把原生启用状态对齐到运行时输入仲裁；待决关闭的父窗口被禁用。
+    ///
+    /// 稳态无变化时直接原位检查，零堆分配。
     pub(super) fn sync_enabled(&mut self) -> Result<(), HostError> {
-        let states: Vec<(&'static str, bool)> = self
-            .windows
-            .iter()
-            .map(|(key, window)| (*key, self.runtime.window_accepts_input(window.ctx)))
-            .collect();
-        for (key, enabled) in states {
+        let mut updates: Vec<(&'static str, bool)> = Vec::new();
+        for (&key, window) in &self.windows {
+            let enabled = self.runtime.window_accepts_input(window.ctx);
+            if window.enabled != enabled {
+                updates.push((key, enabled));
+            }
+        }
+        for (key, enabled) in updates {
             self.set_native_enabled(key, enabled)?;
         }
         Ok(())
@@ -1347,7 +1421,22 @@ impl Host {
         };
         window.enabled = enabled;
         if !enabled {
+            let was_size_move = std::mem::replace(&mut window.in_size_move, false);
+            if let Some(timer) = window.motion_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
+            let was_vblank = std::mem::replace(&mut window.vblank_active, false);
+            window.motion_clock = None;
             window.clear_pointer_transients();
+            if was_size_move {
+                crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+            }
+            if was_vblank {
+                self.sync_vblank_state();
+            }
         }
         self.mark_all_windows_dirty();
         Ok(())
@@ -1361,6 +1450,7 @@ impl Host {
             .map(WindowHost::hwnd)
             // 常驻会话在零窗口时仍要交付应用任务；托盘 HWND 是唯一的消息入口。
             .or_else(|| self.tray.as_ref().map(|tray| tray.window.hwnd));
+        self.vblank.set_target(target);
         let changed = self.wake.set_target(target);
         // 有唤醒在途而目标被销毁时，把那条唤醒转投到仍存活的窗口；
         // 否则 pending 会永远为 true，后续完成不再投递。
@@ -1598,6 +1688,11 @@ impl WindowHost {
             caret_visible: true,
             blink_timer,
             motion_timer: None,
+            vblank_active: false,
+            in_size_move: false,
+            last_ime_point: None,
+            last_interaction_key: None,
+            last_geom_sync: None,
             motion_clock: None,
             last_dark_title_bar: None,
             close_requested: false,
@@ -1618,11 +1713,14 @@ impl WindowHost {
             defer_row_window_sync: false,
             paint_requested: true,
             last_snapshot: None,
+            committed_snapshot: None,
             snapshot_revision: 0,
             title,
             accessibility,
-            accessibility_ids: AccessibilityIds::new(),
-            a11y_published_meta: None,
+            uia_active: cfg!(test),
+            a11y_suppressed: false,
+            accessibility_ids: RefCell::new(AccessibilityIds::new()),
+            a11y_published_meta: RefCell::new(None),
             #[cfg(test)]
             os_composition: None,
             #[cfg(test)]

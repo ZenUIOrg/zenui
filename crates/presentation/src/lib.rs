@@ -956,6 +956,24 @@ impl SnapshotElement {
         self.tag
     }
 
+    /// 本元素与另一快照元素的子节点持久序列是否共享全部底层 `Arc` 块（O(chunks) 零递归）。
+    pub fn children_shared_with(&self, other: &Self) -> bool {
+        self.children.shares_with(&other.children)
+    }
+
+    /// 等长子序列上的块级共享剪枝差分：以 `Arc::ptr_eq` 跳过未变化整块与未变化子节点句柄，
+    /// 仅对句柄地址不同的配对调用 `f(child_index, old_child, new_child)`。
+    pub fn diff_matching_children<'a, 'b>(
+        &'a self,
+        other: &'b Self,
+        f: impl FnMut(usize, &'a SnapshotNode, &'b SnapshotNode) -> bool,
+    ) -> bool {
+        if self.children.len() != other.children.len() {
+            return false;
+        }
+        self.children.diff_unshared_pairs(&other.children, f)
+    }
+
     /// 已解析的数据属性，保持声明顺序。
     ///
     /// 这里只有 `value`、`checked`、`disabled`、`id`、`type` 与未登记的原始

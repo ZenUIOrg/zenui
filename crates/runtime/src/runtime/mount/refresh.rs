@@ -29,9 +29,34 @@ impl Runtime {
     /// 求值一个节点列表的结构触发。一个失败的分支/行只影响它自己：
     /// 后续兄弟仍在本轮求值，错误在遍历结束后统一报告。
     fn refresh_structure_nodes(&mut self, nodes: &mut [MountedNode]) -> Result<(), MountError> {
+        let dirty_indices: Vec<usize> = with_state(|state| {
+            if state.dirty_structure_nodes.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for (index, node) in nodes.iter().enumerate() {
+                if matches!(node, MountedNode::Text(_)) {
+                    continue;
+                }
+                if let Some(node_ref) = state.mounted_node_ref(node)
+                    && state
+                        .nodes
+                        .has_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_STRUCTURE)
+                {
+                    state
+                        .nodes
+                        .clear_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+                    out.push(index);
+                }
+            }
+            out
+        });
+        if dirty_indices.is_empty() {
+            return Ok(());
+        }
         let mut first_error = None;
-        for node in nodes {
-            let result = match node {
+        for index in dirty_indices {
+            let result = match &mut nodes[index] {
                 MountedNode::Text(_) => Ok(()),
                 MountedNode::Element(id) => {
                     let mut guard = ChildrenGuard::take(ChildrenOwner::Element(*id));
@@ -48,12 +73,13 @@ impl Runtime {
                 MountedNode::Show(payload) => {
                     // 只有来源写入/刚挂载的触发需要重跑；分支里的值绑定由
                     // 自己的消费者边驱动，值阶段单独处理。
-                    let node = with_state(|state| state.nodes.show(*payload).node);
-                    let dirty = with_state(|state| {
-                        state
+                    let (node, dirty) = with_state(|state| {
+                        let node = state.nodes.show(*payload).node;
+                        let dirty = state
                             .nodes
                             .tree_of(node)
-                            .is_some_and(|tree| state.take_structure_dirty(tree, node))
+                            .is_some_and(|tree| state.take_structure_dirty(tree, node));
+                        (node, dirty)
                     });
                     if dirty {
                         let result = self.refresh_show(*payload);
@@ -69,12 +95,13 @@ impl Runtime {
                     }
                 }
                 MountedNode::For(payload) => {
-                    let node = with_state(|state| state.nodes.for_node(*payload).node);
-                    let dirty = with_state(|state| {
-                        state
+                    let (node, dirty) = with_state(|state| {
+                        let node = state.nodes.for_node(*payload).node;
+                        let dirty = state
                             .nodes
                             .tree_of(node)
-                            .is_some_and(|tree| state.take_structure_dirty(tree, node))
+                            .is_some_and(|tree| state.take_structure_dirty(tree, node));
+                        (node, dirty)
                     });
                     if dirty {
                         let result = self.refresh_for(*payload);
@@ -143,8 +170,33 @@ impl Runtime {
         &mut self,
         nodes: &mut [MountedNode],
     ) -> Result<(), MountError> {
-        for node in nodes {
-            match node {
+        let dirty_indices: Vec<usize> = with_state(|state| {
+            if state.dirty_value_nodes.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for (index, node) in nodes.iter().enumerate() {
+                if let Some(node_ref) = state.mounted_node_ref(node)
+                    && state
+                        .nodes
+                        .has_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE)
+                {
+                    // Show 节点可能因本轮预刷新跳过，不在外层提前清除其标志，交给 `refresh_show_values`。
+                    if !matches!(node, MountedNode::Show(_)) {
+                        state
+                            .nodes
+                            .clear_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE);
+                    }
+                    out.push(index);
+                }
+            }
+            out
+        });
+        if dirty_indices.is_empty() {
+            return Ok(());
+        }
+        for index in dirty_indices {
+            match &mut nodes[index] {
                 MountedNode::Text(payload) => {
                     // 只有登记过的来源写入才会标脏；静态/once 文本永不重算。
                     let dirty = with_state(|state| {
@@ -156,15 +208,13 @@ impl Runtime {
                     }
                 }
                 MountedNode::Element(id) => {
-                    let (tree, element_node) = with_state(|state| {
-                        (
-                            state.element_tree(*id),
-                            state.elements.get(*id).map(|element| element.id.node()),
-                        )
-                    });
-                    if let (Some(tree), Some(element_node)) = (tree, element_node)
-                        && with_state(|state| state.take_value_dirty(tree, element_node))
-                    {
+                    let elem_dirty = with_state(|state| {
+                        let tree = state.element_tree(*id)?;
+                        let element_node = state.elements.get(*id)?.id.node();
+                        Some(state.take_value_dirty(tree, element_node))
+                    })
+                    .unwrap_or(false);
+                    if elem_dirty {
                         self.refresh_element(*id);
                     }
                     let mut guard = ChildrenGuard::take(ChildrenOwner::Element(*id));
@@ -240,7 +290,7 @@ impl Runtime {
             }
             if let Some((old, value)) = value_patch {
                 state.record_binding_patch(tree, node, BindingPart::Text, old, Some(value), None);
-                state.mark_building_tree_changed();
+                state.mark_text_changed(payload);
             }
             if let Some(fault) = fault {
                 state.record_read_fault(fault);
@@ -268,10 +318,22 @@ impl Runtime {
         };
         let round = with_state(|state| state.refresh_round);
         let show = guard.data_mut();
-        // 结构阶段刚预刷新过这个分支时，值阶段不再把同一批 binding 求值一次。
+        let show_node = show.node;
+        // 结构阶段刚预刷新过这个分支时，值阶段不再把同一批 binding 求值一次，
+        // 但必须清除节点自身的 `SUBTREE_VALUE` 脏位，避免下拍继续进入空值刷新。
         if show.values_round == round {
+            with_state(|state| {
+                state
+                    .nodes
+                    .clear_dirty(show_node, crate::node::DirtyFlags::SUBTREE_VALUE);
+            });
             return Ok(());
         }
+        with_state(|state| {
+            state
+                .nodes
+                .clear_dirty(show_node, crate::node::DirtyFlags::SUBTREE_VALUE);
+        });
         if let Some(branch) = &mut show.active {
             self.refresh_value_nodes(&mut branch.children)?;
         }

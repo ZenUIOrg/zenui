@@ -566,6 +566,9 @@ fn overlay_kind(node: &AccessibleNode) -> Option<OverlayKind> {
 /// 目标是本次刚发布的树中的节点；`tree` 与计划和发布在同一线程上产生，
 /// 中间不会插入另一次发布。
 pub(super) fn raise(window: &Arc<WindowAccessibility>, tree: &AccessibilityTree, plan: &EventPlan) {
+    if plan.0.is_empty() || !crate::host::uia_clients_listening() {
+        return;
+    }
     for event in &plan.0 {
         match event {
             // 关闭事件目标已经离开本次发布，由 `raise_closed` 在替换树之前
@@ -791,6 +794,9 @@ pub(super) fn raise_closed(
     tree: &AccessibilityTree,
     plan: &EventPlan,
 ) {
+    if plan.0.is_empty() || !crate::host::uia_clients_listening() {
+        return;
+    }
     for event in &plan.0 {
         let (node, event_id) = match event {
             Event::WindowClosed { node } => (*node, UIA_Window_WindowClosedEventId),

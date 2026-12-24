@@ -1127,6 +1127,21 @@ impl Runtime {
         now_ms: u64,
         report: &mut TurnReport,
     ) -> Result<(), DispatchError> {
+        // 零分配快路径：已挂载节点的父链在生命周期内不可变，因此最深命中 `NodeId`
+        // 相同即等价于整条 hover 路径完全相同。
+        let unchanged = with_state(|state| {
+            let old = state.pointer.hover.get(&tree);
+            match target {
+                None => old.is_none_or(Vec::is_empty),
+                Some(element) => {
+                    let id = state.elements[element].id;
+                    old.and_then(|ids| ids.first().copied()) == Some(id)
+                }
+            }
+        });
+        if unchanged {
+            return Ok(());
+        }
         let new_ids: Vec<NodeId> = target
             .map(|element| {
                 with_state(|state| {

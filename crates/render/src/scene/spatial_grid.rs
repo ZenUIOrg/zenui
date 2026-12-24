@@ -248,9 +248,13 @@ impl SpatialGrid {
             return;
         }
         let mut any_valid = false;
-        let use_bitset = self.cells.len() <= 512;
+        let use_stack_bitset = self.cells.len() <= 512;
         let mut visited_bits = [0_u64; 8];
-        let mut visited_fallback: Vec<usize> = Vec::new();
+        let mut visited_heap: Vec<u64> = if use_stack_bitset {
+            Vec::new()
+        } else {
+            vec![0_u64; self.cells.len().div_ceil(64)]
+        };
         for &rect in rects {
             let clipped = intersect_rect(rect, Rect::new(0.0, 0.0, self.width, self.height));
             if clipped.width <= 0.0 || clipped.height <= 0.0 {
@@ -267,18 +271,14 @@ impl SpatialGrid {
                 let row_off = (cy * self.cols) as usize;
                 for cx in x0..=x1 {
                     let cell_idx = row_off + cx as usize;
-                    let already = if use_bitset {
-                        let word = &mut visited_bits[cell_idx >> 6];
-                        let mask = 1_u64 << (cell_idx & 63);
-                        let was = (*word & mask) != 0;
-                        *word |= mask;
-                        was
-                    } else if visited_fallback.contains(&cell_idx) {
-                        true
+                    let word = if use_stack_bitset {
+                        &mut visited_bits[cell_idx >> 6]
                     } else {
-                        visited_fallback.push(cell_idx);
-                        false
+                        &mut visited_heap[cell_idx >> 6]
                     };
+                    let mask = 1_u64 << (cell_idx & 63);
+                    let already = (*word & mask) != 0;
+                    *word |= mask;
                     if !already && let Some(cell) = self.cells[cell_idx].as_deref() {
                         out.extend(cell.iter().copied().filter(|&i| i < max_u32));
                     }
@@ -291,6 +291,94 @@ impl SpatialGrid {
             }
             out.sort_unstable();
             out.dedup();
+        }
+    }
+
+    /// 零分配按绘制顺序逆序遍历覆盖 `point` 所在网格单元及 `overflow` 的全部活跃展示项下标。
+    pub(crate) fn query_point_rev(
+        &self,
+        point: crate::layout::geometry::Point,
+        max_item: usize,
+    ) -> PointItemsRev<'_> {
+        let max_u32 = max_item as u32;
+        if max_u32 == 0
+            || !point.x.is_finite()
+            || !point.y.is_finite()
+            || point.x < 0.0
+            || point.y < 0.0
+            || point.x >= self.width
+            || point.y >= self.height
+        {
+            return PointItemsRev::Empty;
+        }
+        if self.linear_small {
+            return PointItemsRev::Linear { next: max_u32 };
+        }
+        if self.cells.is_empty() {
+            return PointItemsRev::Empty;
+        }
+        let cx = ((point.x / GRID_CELL_SIZE).floor().max(0.0) as u32).min(self.cols - 1);
+        let cy = ((point.y / GRID_CELL_SIZE).floor().max(0.0) as u32).min(self.rows - 1);
+        let cell_idx = (cy * self.cols + cx) as usize;
+        let cell = self.cells[cell_idx].as_deref().map_or(&[][..], |v| {
+            let end = v.partition_point(|&i| i < max_u32);
+            &v[..end]
+        });
+        let overflow = self.overflow.as_deref().map_or(&[][..], |v| {
+            let end = v.partition_point(|&i| i < max_u32);
+            &v[..end]
+        });
+        PointItemsRev::Merge { cell, overflow }
+    }
+}
+
+/// 零分配逆序点查询迭代器（将单元格与 overflow 两个互不相交的升序切片归并为严格降序）。
+pub(crate) enum PointItemsRev<'a> {
+    Empty,
+    Linear {
+        next: u32,
+    },
+    Merge {
+        cell: &'a [u32],
+        overflow: &'a [u32],
+    },
+}
+
+impl Iterator for PointItemsRev<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::Linear { next } => {
+                if *next == 0 {
+                    None
+                } else {
+                    *next -= 1;
+                    Some(*next)
+                }
+            }
+            Self::Merge { cell, overflow } => match (cell.last(), overflow.last()) {
+                (Some(&c), Some(&o)) => {
+                    if c > o {
+                        *cell = &cell[..cell.len() - 1];
+                        Some(c)
+                    } else {
+                        *overflow = &overflow[..overflow.len() - 1];
+                        Some(o)
+                    }
+                }
+                (Some(&c), None) => {
+                    *cell = &cell[..cell.len() - 1];
+                    Some(c)
+                }
+                (None, Some(&o)) => {
+                    *overflow = &overflow[..overflow.len() - 1];
+                    Some(o)
+                }
+                (None, None) => None,
+            },
         }
     }
 }

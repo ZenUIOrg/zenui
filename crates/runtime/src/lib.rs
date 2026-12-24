@@ -23,6 +23,7 @@ mod node;
 pub mod owner;
 pub mod roving;
 pub mod runtime;
+pub mod selector;
 pub mod session;
 pub mod signal;
 pub mod store;
@@ -64,6 +65,10 @@ pub use runtime::{
 pub use runtime::{
     DeadlineFault, DeadlineFaultKind, DeadlinePhase, DeadlineRegistration, DeadlineSource,
     DeadlineSourceError, DeadlineSourceId, FactFailure, PreparedDeadlines, ScheduleQuery,
+};
+pub use selector::{
+    BitsetSelector, KeySelector, SetSelector, bitset_selector, hash_set_selector, key_selector,
+    set_selector,
 };
 pub use session::{SessionCtx, SessionError, SessionPolicy};
 pub use signal::{
@@ -111,33 +116,34 @@ pub mod prelude {
     //! 也不承诺完整导出，稳定导入应使用 facade 的规范路径。
 
     pub use crate::{
-        ActivationId, BeforeInputEvent, BlurEvent, CatalogError, ChangeEvent, ChangeSubject,
-        Children, ChildrenFactory, ClickEvent, ClipboardAction, ClipboardEvent, CloseError,
-        CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource, Code, CommandError,
-        CommandEvent, CommandSource, CompositionEvent, CompositionPhase, ContextMenuError,
-        ContextMenuEvent, ContextMenuReport, CreationError, DeadlineFault, DeadlineFaultKind,
-        DeadlinePhase, DeadlineRegistration, DeadlineSource, DeadlineSourceError, DeadlineSourceId,
-        DeliveryReport, DispatchError, DropError, DropEvent, ElementAnchor, ElementGeometry,
-        ElementRef, ElementRefError, EventFlow, EventSource, EventTarget, FakeClock, Field,
-        FieldError, FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome,
-        FileDialogRequest, FileDialogRequestError, FileFilter, FocusCause, FocusEvent, FocusInfo,
-        FocusOrigin, For, ForSource, ForStore, GestureEvent, GestureEventKind, GestureSettings,
-        HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent, Intent, IntentPayload,
-        IntoForSource, IntoHandlerOutcome, Key, KeyEvent, LongPressMenuRequest, Memo, MemoCompute,
-        MemoryReport, MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec,
-        MenuStateError, Modifiers, MountCx, MountError, MountPlan, MountResult, MouseButton,
-        NodeContextMenuRequest, NodeOperation, Once, Owner, Phase, Point, PointerButtons,
-        PointerEvent, PointerEventKind, PointerInput, PointerSettings, PointerType,
-        PreparedDeadlines, ReactiveError, ReactiveValue, Read, ReadFault, ReadValue, Rect,
-        RefreshReport, ResetEvent, ResizeEvent, RowField, RowStoreField, RowView, RowWindow,
-        Runtime, RuntimeClock, ScheduleQuery, ScrollEvent, ScrollRequest, ScrollRequestKind,
-        SelectionChangeEvent, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey,
-        Signal, StorageReport, Store, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus,
-        TaskToken, TextKeyHint, TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction,
-        TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta,
-        WheelEvent, WheelInput, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
-        WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in,
-        mount_cx, on_cleanup, once, signal, signal_in,
+        ActivationId, BeforeInputEvent, BitsetSelector, BlurEvent, CatalogError, ChangeEvent,
+        ChangeSubject, Children, ChildrenFactory, ClickEvent, ClipboardAction, ClipboardEvent,
+        CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource, Code,
+        CommandError, CommandEvent, CommandSource, CompositionEvent, CompositionPhase,
+        ContextMenuError, ContextMenuEvent, ContextMenuReport, CreationError, DeadlineFault,
+        DeadlineFaultKind, DeadlinePhase, DeadlineRegistration, DeadlineSource,
+        DeadlineSourceError, DeadlineSourceId, DeliveryReport, DispatchError, DropError, DropEvent,
+        ElementAnchor, ElementGeometry, ElementRef, ElementRefError, EventFlow, EventSource,
+        EventTarget, FakeClock, Field, FieldError, FileDialogError, FileDialogKind,
+        FileDialogOptions, FileDialogOutcome, FileDialogRequest, FileDialogRequestError,
+        FileFilter, FocusCause, FocusEvent, FocusInfo, FocusOrigin, For, ForSource, ForStore,
+        GestureEvent, GestureEventKind, GestureSettings, HandlerError, HandlerOutcome, HitLevel,
+        HitPath, InputEvent, Intent, IntentPayload, IntoForSource, IntoHandlerOutcome, Key,
+        KeyEvent, KeySelector, LongPressMenuRequest, Memo, MemoCompute, MemoryReport, MenuCommand,
+        MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountCx,
+        MountError, MountPlan, MountResult, MouseButton, NodeContextMenuRequest, NodeOperation,
+        Once, Owner, Phase, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
+        PointerSettings, PointerType, PreparedDeadlines, ReactiveError, ReactiveValue, Read,
+        ReadFault, ReadValue, Rect, RefreshReport, ResetEvent, ResizeEvent, RowField,
+        RowStoreField, RowView, RowWindow, Runtime, RuntimeClock, ScheduleQuery, ScrollEvent,
+        ScrollRequest, ScrollRequestKind, SelectionChangeEvent, SessionCtx, SessionError,
+        SessionPolicy, SetSelector, ShortcutError, ShortcutKey, Signal, StorageReport, Store,
+        Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken, TextKeyHint,
+        TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction, TrayError, TraySpec,
+        TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta, WheelEvent, WheelInput,
+        WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget,
+        WriteError, WriteOp, bitset_selector, element_ref, element_ref_in, hash_set_selector,
+        key_selector, memo, memo_in, mount_cx, on_cleanup, once, set_selector, signal, signal_in,
     };
     #[cfg(test)]
     pub use crate::{component, view};

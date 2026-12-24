@@ -18,7 +18,21 @@ zenui-windows = { path = "../../crates/windows" }
 [profile.dev.package."*"]
 opt-level = 3
 
+[profile.dev.package.zenui-core]
+opt-level = 2
+[profile.dev.package.zenui-css]
+opt-level = 2
+[profile.dev.package.zenui-style]
+opt-level = 2
+[profile.dev.package.zenui-tailwind]
+opt-level = 2
+[profile.dev.package.zenui-presentation]
+opt-level = 2
+[profile.dev.package.zenui-runtime]
+opt-level = 2
 [profile.dev.package.zenui-render]
+opt-level = 2
+[profile.dev.package.zenui-windows]
 opt-level = 2
 
 [profile.release]

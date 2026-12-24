@@ -92,27 +92,37 @@ pub(crate) fn current_state() -> Option<Rc<RefCell<State>>> {
 pub(crate) fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let state = CURRENT.with(|current| current.borrow().last().cloned());
     let state = state.expect("state access requires an installed ZenUI runtime");
-    let result = {
+    let (result, needs_drain) = {
         let mut borrowed = state.borrow_mut();
-        f(&mut borrowed)
+        let result = f(&mut borrowed);
+        let needs_drain =
+            !borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty();
+        (result, needs_drain)
     };
     // owner 释放把用户 cleanup 推迟到这里：借用已释放，回调可以再进 runtime。
-    crate::runtime::drain_disposals(&state);
+    if needs_drain {
+        crate::runtime::drain_disposals(&state);
+    }
     result
 }
 
 pub(crate) fn with_state_of<R>(runtime: u32, f: impl FnOnce(&mut State) -> R) -> R {
     let state = CURRENT.with(|current| current.borrow().last().cloned());
     let state = state.expect("state access requires an installed ZenUI runtime");
-    let result = {
+    let (result, needs_drain) = {
         let mut borrowed = state.borrow_mut();
         assert_eq!(
             borrowed.id, runtime,
             "a handle from another ZenUI Runtime must not access this one"
         );
-        f(&mut borrowed)
+        let result = f(&mut borrowed);
+        let needs_drain =
+            !borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty();
+        (result, needs_drain)
     };
-    crate::runtime::drain_disposals(&state);
+    if needs_drain {
+        crate::runtime::drain_disposals(&state);
+    }
     result
 }
 

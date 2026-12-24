@@ -117,23 +117,272 @@ pub(super) unsafe fn settle_idle(host: *mut Host) -> Result<bool, HostError> {
     Ok(!unsafe { &*host }.session_running())
 }
 
+/// 单轮批处理最多连续排空的 Win32 消息数，防止高频指针流无限饿死绘制结算。
+const MAX_MESSAGE_BATCH: usize = 64;
+
+/// 异常安全的批处理标志守卫：在 `run_loop` 排空一批输入消息期间抑制每条消息内的
+/// 同步呈现，统一在批次结束由 `after_dispatch` 呈现一次。
+struct MessageBatchGuard {
+    host: *mut Host,
+}
+
+impl MessageBatchGuard {
+    /// 进入批处理重绘抑制区间，退出作用域自动复位 `in_message_batch`。
+    ///
+    /// # Safety
+    ///
+    /// `host` 必须指向本线程在守卫存活期间不移动的 `Host`，且调用前后不存在并发的 `&mut Host` 借用。
+    unsafe fn enter(host: *mut Host) -> Self {
+        // 安全：调用方在派发消息前短暂写入标志，此时没有其它宿主引用。
+        unsafe {
+            (*host).in_message_batch = true;
+        }
+        Self { host }
+    }
+}
+
+impl Drop for MessageBatchGuard {
+    fn drop(&mut self) {
+        // 安全：退出批次时复原标志，此时没有其它宿主引用。
+        unsafe {
+            (*self.host).in_message_batch = false;
+        }
+    }
+}
+
+/// 仅相邻高频指针移动/滚轮消息支持在派发前合并；键盘、点击与系统消息严禁预取越序。
+const fn is_coalescable_message(message: u32) -> bool {
+    matches!(
+        message,
+        WM_MOUSEMOVE | WM_POINTERUPDATE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+    )
+}
+
+/// 仅连续高频指针/滚轮流参与批处理排空；键盘、点击、菜单、缩放与定时器保持逐条结算，
+/// 杜绝 `WM_KEYDOWN`/`WM_CHAR` 乱序、文件对话框延迟或模态循环内误抑重绘。
+const fn is_batchable_stream_message(message: u32) -> bool {
+    matches!(
+        message,
+        WM_MOUSEMOVE
+            | WM_POINTERUPDATE
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_POINTERWHEEL
+            | WM_POINTERHWHEEL
+    )
+}
+
+/// 判断相邻两条消息是否可合并为一条（保留最新坐标或累加滚轮增量）。
+pub(crate) fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
+    if pending.hwnd != incoming.hwnd || pending.message != incoming.message {
+        return false;
+    }
+    match pending.message {
+        WM_MOUSEMOVE => {
+            *pending = *incoming;
+            true
+        }
+        WM_POINTERUPDATE => {
+            // `WM_POINTERUPDATE` 的 `HIWORD(wParam)` 携带 `POINTER_MESSAGE_FLAG_CANCELED`（0x8000）及
+            // 接触/按键位变化：必须要求完整 `wParam` 一致且未置位 CANCELED，严禁吞掉取消或按键跃迁。
+            const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
+            if pending.wParam == incoming.wParam
+                && (pending.wParam.0 & POINTER_MSG_FLAG_CANCELED) == 0
+            {
+                *pending = *incoming;
+                true
+            } else {
+                false
+            }
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let pending_keys = pending.wParam.0 & 0xFFFF;
+            let incoming_keys = incoming.wParam.0 & 0xFFFF;
+            if pending_keys != incoming_keys || pending.lParam != incoming.lParam {
+                return false;
+            }
+            let d1 = ((pending.wParam.0 >> 16) as u16) as i16;
+            let d2 = ((incoming.wParam.0 >> 16) as u16) as i16;
+            if (d1 >= 0) != (d2 >= 0) {
+                return false;
+            }
+            let Some(sum) = d1.checked_add(d2) else {
+                return false;
+            };
+            pending.wParam = WPARAM((usize::from(sum as u16) << 16) | pending_keys);
+            pending.time = incoming.time;
+            pending.pt = incoming.pt;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 异常与早退安全的延迟 `VBLANK` 守卫：当 `run_loop` 因 `PM_QS_INPUT` 优先派发硬件输入而暂存
+/// 已取出的 `host_message::VBLANK` 时，若 `after_dispatch` 早退（例如返回 `Err` 或会话结束）或 panic，
+/// 析构阶段自动补调 `vblank.observed()` 释放 `pending` 合并位，绝不让后台 `VBlankPacer` 永久挂死。
+pub(crate) struct DeferredVBlankGuard {
+    host: *mut Host,
+    pending: Option<MSG>,
+}
+
+impl DeferredVBlankGuard {
+    pub(crate) const fn new(host: *mut Host) -> Self {
+        Self {
+            host,
+            pending: None,
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<MSG> {
+        self.pending.take()
+    }
+
+    pub(crate) fn park(&mut self, msg: MSG) {
+        self.pending = Some(msg);
+    }
+}
+
+impl Drop for DeferredVBlankGuard {
+    fn drop(&mut self) {
+        if self.pending.take().is_some() {
+            // 安全：守卫生命周期严格短于 `run_loop` 的 `host` 有效区间，析构时不在任何
+            // `&mut Host` 借用内；`vblank.observed()` 仅经内部 `Mutex` 清除 `pending` 并唤醒条件变量。
+            unsafe {
+                (*self.host).vblank.observed();
+            }
+        }
+    }
+}
+
 /// `run` 的消息循环；返回关闭或处理错误。
+///
+/// 采用“阻塞等待首条消息 + `PeekMessageW` 批量排空 + 相邻高频输入合并 + 每帧统一呈现一次”的
+/// 现代合成器调度模型：1000Hz 鼠标移动与连续滚轮不再每条消息触发一次 VSync 阻塞重绘。
 ///
 /// # Safety
 ///
 /// `host` 指向在循环期间不会移动的 `Host`；循环在派发消息时不持有它的引用。
 pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
+    let mut deferred_vblank = DeferredVBlankGuard::new(host);
     loop {
-        let mut message = MSG::default();
-        // 安全：标准 Win32 消息循环；窗口由 Host 持有。
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0).0 };
-        if result == -1 {
-            return Err(HostError::MessageLoop);
+        let mut current = MSG::default();
+        if let Some(vblank_msg) = deferred_vblank.take() {
+            current = vblank_msg;
+        } else {
+            // 安全：标准 Win32 消息循环；窗口由 Host 持有。
+            let result = unsafe { GetMessageW(&mut current, None, 0, 0).0 };
+            if result == -1 {
+                return Err(HostError::MessageLoop);
+            }
+            if result == 0 {
+                return Ok(());
+            }
+            // Win32 `GetMessageW` 中投递消息（`PostMessageW(VBLANK)`）优先级高于硬件输入；
+            // 若此刻队列已有待处理硬件输入，先派发该输入（流式消息走合并批），下一轮立刻执行 `VBLANK`，
+            // 既防止持续动画饿死鼠标/键盘输入，又确保本帧呈现立即反映最新输入。
+            if current.message == host_message::VBLANK {
+                let mut input = MSG::default();
+                // 安全：仅取出本线程队列中的硬件输入消息，窗口由 Host 持有。
+                if unsafe { PeekMessageW(&mut input, None, 0, 0, PM_REMOVE | PM_QS_INPUT).0 != 0 } {
+                    deferred_vblank.park(current);
+                    current = input;
+                }
+            }
         }
-        if result == 0 {
-            return Ok(());
+        if !is_batchable_stream_message(current.message) {
+            // 安全：host 在消息循环期间不移动，且此时不持有它的引用。
+            unsafe { dispatch_message(host, &current) };
+            // 安全：派发已返回，统一结算窗口与重绘。
+            if unsafe { after_dispatch(host)? } {
+                return Ok(());
+            }
+            continue;
         }
-        unsafe { dispatch_message(host, &message) };
+        {
+            // 安全：仅包裹高频流式输入批处理，守卫析构时复位标志。
+            let _batch = unsafe { MessageBatchGuard::enter(host) };
+            let mut dispatched = 0usize;
+            loop {
+                let mut deferred_next: Option<MSG> = None;
+                if is_coalescable_message(current.message) {
+                    let mut coalesced = 0usize;
+                    while coalesced < MAX_MESSAGE_BATCH {
+                        let mut peek = MSG::default();
+                        // 安全：PM_NOREMOVE 仅预览本线程队列首条消息，不越序移除其它消息。
+                        if unsafe { PeekMessageW(&mut peek, None, 0, 0, PM_NOREMOVE).0 == 0 } {
+                            break;
+                        }
+                        let mut merged = current;
+                        if !try_coalesce_message(&mut merged, &peek) {
+                            break;
+                        }
+                        let mut removed = MSG::default();
+                        // 安全：按精确 `(hwnd, message)` 移除刚预览的同类型队首消息。
+                        if unsafe {
+                            PeekMessageW(
+                                &mut removed,
+                                Some(peek.hwnd),
+                                peek.message,
+                                peek.message,
+                                PM_REMOVE,
+                            )
+                            .0 == 0
+                        } {
+                            break;
+                        }
+                        if !try_coalesce_message(&mut current, &removed) {
+                            // 若 `PM_REMOVE` 期间嵌套重入改变了队首消息使之不再可合并，保留并顺次派发。
+                            deferred_next = Some(removed);
+                            break;
+                        }
+                        coalesced += 1;
+                    }
+                }
+                // 安全：host 在消息循环期间不移动且不持有引用。
+                unsafe { dispatch_message(host, &current) };
+                dispatched += 1;
+                if let Some(next_msg) = deferred_next {
+                    // 安全：host 在消息循环期间不移动且不持有引用；刚取出的消息必须保序派发不丢弃。
+                    unsafe { dispatch_message(host, &next_msg) };
+                    dispatched += 1;
+                }
+                // 安全：dispatch_message 已返回，短暂只读宿主状态决定是否继续排空同批流式输入。
+                let can_continue = dispatched < MAX_MESSAGE_BATCH
+                    && unsafe {
+                        let h = &*host;
+                        h.in_message_batch
+                            && h.deferred_error.is_none()
+                            && h.session_running()
+                            && !h.focus_after_sync
+                            && h.runtime.window_revision() == h.revision
+                    };
+                if !can_continue {
+                    break;
+                }
+                let mut peek = MSG::default();
+                // 安全：PM_NOREMOVE 仅预览下一条队首消息，遇非流式输入或 WM_QUIT 立即停批。
+                if unsafe { PeekMessageW(&mut peek, None, 0, 0, PM_NOREMOVE).0 == 0 }
+                    || !is_batchable_stream_message(peek.message)
+                {
+                    break;
+                }
+                // 安全：按精确 `(hwnd, message)` 取出下一条队首流式输入消息。
+                if unsafe {
+                    PeekMessageW(
+                        &mut current,
+                        Some(peek.hwnd),
+                        peek.message,
+                        peek.message,
+                        PM_REMOVE,
+                    )
+                    .0 == 0
+                } {
+                    break;
+                }
+            }
+        }
+        // 安全：批次已结束，统一结算窗口同步与单次重绘。
         if unsafe { after_dispatch(host)? } {
             return Ok(());
         }
@@ -170,6 +419,11 @@ pub(super) unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == host_message::TRAY_CALLBACK {
+        // 进入托盘模态菜单前先解除批处理重绘抑制，确保菜单期间到达的重绘照常呈现。
+        // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+        unsafe {
+            with_host(hwnd, |host| host.in_message_batch = false);
+        }
         // 托盘菜单自己的模态循环在窗口过程内运行；展示期间不持有宿主引用，
         // 与上下文菜单走同一条重入安全路径。
         unsafe { handle_tray_callback(hwnd, wparam, lparam) };
@@ -195,6 +449,24 @@ pub(super) unsafe extern "system" fn wndproc(
                 })
             };
             LRESULT(0)
+        }
+        // 禁用 GDI 背景擦除：DirectComposition 交换链全帧覆盖客户区，擦背景只会引起闪烁。
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ENTERSIZEMOVE => {
+            // 安全：派发期间不持有宿主引用，标记进入模态缩放并解除批处理重绘抑制。
+            unsafe {
+                with_host(hwnd, |host| host.set_in_size_move(hwnd, true));
+            }
+            // 安全：默认窗口过程管理原生缩放/拖动模态循环。
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_EXITSIZEMOVE | WM_CANCELMODE => {
+            // 安全：派发期间不持有宿主引用，退出模态缩放或系统取消模式时复位标志并补发无障碍树。
+            unsafe {
+                with_host(hwnd, |host| host.set_in_size_move(hwnd, false));
+            }
+            // 安全：默认窗口过程完成模式退出或取消。
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
@@ -260,8 +532,12 @@ pub(super) unsafe extern "system" fn wndproc(
             let Some(pointer) = (unsafe { host_pointer(hwnd) }) else {
                 return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
             };
-            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
-            let work = unsafe { (&mut *pointer).begin_context_menu(hwnd, lparam) };
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次；进入上下文菜单模态循环前解除批处理抑制。
+            let work = unsafe {
+                let host = &mut *pointer;
+                host.in_message_batch = false;
+                host.begin_context_menu(hwnd, lparam)
+            };
             match work {
                 Ok(Some(ContextMenuWork {
                     mut presenter,
@@ -367,7 +643,7 @@ pub(super) unsafe extern "system" fn wndproc(
                     &mut outer,
                     WS_OVERLAPPEDWINDOW,
                     has_menu,
-                    WINDOW_EX_STYLE::default(),
+                    super::class::host_window_ex_style(has_menu),
                     new_dpi,
                 )
             }

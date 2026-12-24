@@ -52,10 +52,14 @@ fn empty_effect_spans_arc() -> Arc<Vec<EffectSpan>> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
 }
 
+pub(crate) fn empty_text_runs_arc() -> Arc<[TextRun]> {
+    static EMPTY: OnceLock<Arc<[TextRun]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [TextRun; 0])))
+}
+
 pub(crate) fn text_runs_arc(runs: Vec<TextRun>) -> Arc<[TextRun]> {
     if runs.is_empty() {
-        static EMPTY: OnceLock<Arc<[TextRun]>> = OnceLock::new();
-        Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [TextRun; 0])))
+        empty_text_runs_arc()
     } else {
         Arc::from(runs)
     }
@@ -64,6 +68,19 @@ pub(crate) fn text_runs_arc(runs: Vec<TextRun>) -> Arc<[TextRun]> {
 pub(crate) fn empty_spatial_grid_arc() -> Arc<super::spatial_grid::SpatialGrid> {
     static EMPTY: OnceLock<Arc<super::spatial_grid::SpatialGrid>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(super::spatial_grid::SpatialGrid::default())))
+}
+
+pub(crate) fn empty_scroll_container_index_arc() -> Arc<std::collections::HashMap<NodeId, u32>> {
+    static EMPTY: OnceLock<Arc<std::collections::HashMap<NodeId, u32>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(std::collections::HashMap::new())))
+}
+
+pub(crate) fn empty_snap_targets_arc()
+-> Arc<std::collections::HashMap<Option<NodeId>, Vec<super::scroll_snap::ScrollSnapTarget>>> {
+    static EMPTY: OnceLock<
+        Arc<std::collections::HashMap<Option<NodeId>, Vec<super::scroll_snap::ScrollSnapTarget>>>,
+    > = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(std::collections::HashMap::new())))
 }
 
 use zenui_presentation::NodeId;
@@ -128,6 +145,7 @@ pub struct TextRun {
 }
 
 impl TextRun {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         font: parley::FontData,
@@ -135,6 +153,29 @@ impl TextRun {
         normalized_coords: Vec<i16>,
         baseline: f32,
         glyphs: Vec<PositionedGlyph>,
+        skew_degrees: f32,
+        underline_thickness: f32,
+        font_smoothing: FontSmoothingVal,
+    ) -> Self {
+        Self::from_glyphs_arc(
+            font,
+            font_size,
+            normalized_coords,
+            baseline,
+            Arc::from(glyphs),
+            skew_degrees,
+            underline_thickness,
+            font_smoothing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_glyphs_arc(
+        font: parley::FontData,
+        font_size: f32,
+        normalized_coords: Vec<i16>,
+        baseline: f32,
+        glyphs: Arc<[PositionedGlyph]>,
         skew_degrees: f32,
         underline_thickness: f32,
         font_smoothing: FontSmoothingVal,
@@ -162,11 +203,39 @@ impl TextRun {
                 Arc::from(normalized_coords)
             },
             baseline,
-            glyphs: Arc::from(glyphs),
+            glyphs,
             skew_degrees,
             underline_thickness,
             font_smoothing,
             color_format,
+        }
+    }
+
+    /// 按固定偏移生成平移后的 run（共享 `normalized_coords` 与已缓存 `color_format`，单次分配字形切片）。
+    pub(crate) fn translated_by(&self, translation: Point) -> Self {
+        if translation.x == 0.0 && translation.y == 0.0 {
+            return self.clone();
+        }
+        let glyphs: Arc<[PositionedGlyph]> = self
+            .glyphs
+            .iter()
+            .map(|glyph| PositionedGlyph {
+                id: glyph.id,
+                x: glyph.x + translation.x,
+                y: glyph.y + translation.y,
+                advance: glyph.advance,
+            })
+            .collect();
+        Self {
+            font: self.font.clone(),
+            font_size: self.font_size,
+            normalized_coords: Arc::clone(&self.normalized_coords),
+            baseline: self.baseline + translation.y,
+            glyphs,
+            skew_degrees: self.skew_degrees,
+            underline_thickness: self.underline_thickness,
+            font_smoothing: self.font_smoothing,
+            color_format: self.color_format,
         }
     }
 
@@ -307,7 +376,7 @@ pub(crate) struct PaintElement {
     /// 由祖先元素沿流内后代传播并按本节点行几何物化的文本装饰；元素本地坐标。
     pub(crate) propagated_decorations: Vec<PropagatedDecorationDraw>,
     /// 该元素盒内的字形 run；元素本地坐标。
-    pub(crate) text: Vec<TextRun>,
+    pub(crate) text: Arc<[TextRun]>,
     /// 聚焦输入的 caret；是否绘制由场景级可见性在编码时决定，元素本地坐标。
     pub(crate) caret: Option<Rect>,
     /// 图标字形与放置；元素本地坐标。
@@ -359,7 +428,8 @@ pub(crate) enum DisplayPayload {
         part: ElementPart,
     },
     /// 内联滚动条（位于所属容器非滚动边框坐标系；窗口根滚动条位于视口坐标系）。
-    Scrollbar(Scrollbar),
+    /// 装箱使 [`DisplayPayload`] 与元素变体保持紧凑（避免所有展示项因滚动条尺寸膨胀两倍）。
+    Scrollbar(Box<Scrollbar>),
 }
 
 /// 按最终 CSS 2.2 Appendix E 绘制顺序排列的一条展示列表项。
@@ -473,21 +543,6 @@ impl PagedItems {
             .flat_map(move |(pi, page)| {
                 let end = if pi < full_pages { page.len() } else { rem };
                 page[..end].iter()
-            })
-    }
-
-    pub(crate) fn iter_rev_prefix(&self, count: usize) -> impl Iterator<Item = &DisplayItem> {
-        let limit = count.min(self.len);
-        let full_pages = limit >> ITEM_PAGE_SHIFT;
-        let rem = limit & ITEM_PAGE_MASK;
-        let total_pages = full_pages + usize::from(rem > 0);
-        self.pages[..total_pages]
-            .iter()
-            .enumerate()
-            .rev()
-            .flat_map(move |(pi, page)| {
-                let end = if pi < full_pages { page.len() } else { rem };
-                page[..end].iter().rev()
             })
     }
 }

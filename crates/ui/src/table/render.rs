@@ -6,6 +6,7 @@
 //! 份已提交视图与行字段派生；斑马与状态层是跳过辅助功能树的装饰层。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use zenui_runtime::{
     Field, Memo, MountError, MountPlan, MountResult, Read, RowField, RowView, element_ref, memo,
@@ -134,14 +135,19 @@ fn body_content(inner: &Rc<TableInner>) -> PlanNode {
 /// 一个窗口化正文行：选择/禁用/斑马/焦点从同一份行字段与视图派生。
 fn row_plan(inner: &Rc<TableInner>, row: RowView<TableRow>) -> MountResult<MountPlan> {
     let key = row.key();
-    let cells_field: Field<Vec<String>> = row.field(CELLS_FIELD);
+    let cells_field: Field<Arc<[String]>> = row.field(CELLS_FIELD);
     let disabled_field: Field<bool> = row.field(DISABLED_FIELD);
     let reference = element_ref();
     inner.register_mounted(key, reference);
 
-    let view = inner.view;
-    let selected: Memo<bool> = memo(move || view.get().is_selected(key));
-    let odd: Memo<bool> = memo(move || view.get().is_odd(key));
+    let selected = inner.selected_selector.watch(key);
+    let order_pos = inner.order_pos_signal;
+    let odd: Memo<bool> = memo(move || {
+        order_pos
+            .get()
+            .get(&key)
+            .is_some_and(|index| index % 2 == 1)
+    });
     let disabled: Memo<bool> = {
         let inner = Rc::clone(inner);
         memo(move || disabled_field.get().unwrap_or(false) || inner.is_disabled())
@@ -245,7 +251,7 @@ fn zebra_layer() -> PlanNode {
 fn data_cell(
     column: &ColumnSpec,
     index: usize,
-    cells: Field<Vec<String>>,
+    cells: Field<Arc<[String]>>,
     text_color: Memo<Color>,
 ) -> PlanNode {
     let text: Read<String> = Read::from(memo(move || {

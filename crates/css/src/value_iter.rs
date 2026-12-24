@@ -160,25 +160,74 @@ fn drain_drop_stack(mut stack: Vec<DropItem>) {
 
 impl Drop for CssValue {
     fn drop(&mut self) {
-        let mut stack = Vec::new();
-        push_drop_value(&mut stack, self);
-        drain_drop_stack(stack);
+        match self {
+            Self::Color(
+                CssColor::Hex(_)
+                | CssColor::Named { .. }
+                | CssColor::CurrentColor(_)
+                | CssColor::System { .. }
+                | CssColor::WebkitLink { .. },
+            )
+            | Self::Calc(
+                CalcExpr::Number(_)
+                | CalcExpr::Const(_)
+                | CalcExpr::Percentage(_)
+                | CalcExpr::Dimension { .. }
+                | CalcExpr::SizeKeyword,
+            )
+            | Self::Var { fallback: None, .. }
+            | Self::Empty
+            | Self::Wide(_)
+            | Self::Ident(_)
+            | Self::String(_)
+            | Self::Number(_)
+            | Self::Percentage(_)
+            | Self::Dimension { .. }
+            | Self::Ratio { .. }
+            | Self::Delim(_)
+            | Self::Hash(_)
+            | Self::RawTokens(_) => {}
+            _ => {
+                let mut stack = Vec::new();
+                push_drop_value(&mut stack, self);
+                drain_drop_stack(stack);
+            }
+        }
     }
 }
 
 impl Drop for CalcExpr {
     fn drop(&mut self) {
-        let mut stack = Vec::new();
-        push_drop_calc(&mut stack, self);
-        drain_drop_stack(stack);
+        match self {
+            Self::Number(_)
+            | Self::Const(_)
+            | Self::Percentage(_)
+            | Self::Dimension { .. }
+            | Self::SizeKeyword
+            | Self::Var { fallback: None, .. } => {}
+            _ => {
+                let mut stack = Vec::new();
+                push_drop_calc(&mut stack, self);
+                drain_drop_stack(stack);
+            }
+        }
     }
 }
 
 impl Drop for CssColor {
     fn drop(&mut self) {
-        let mut stack = Vec::new();
-        push_drop_color(&mut stack, self);
-        drain_drop_stack(stack);
+        match self {
+            Self::Hex(_)
+            | Self::Named { .. }
+            | Self::CurrentColor(_)
+            | Self::System { .. }
+            | Self::WebkitLink { .. } => {}
+            _ => {
+                let mut stack = Vec::new();
+                push_drop_color(&mut stack, self);
+                drain_drop_stack(stack);
+            }
+        }
     }
 }
 
@@ -625,28 +674,110 @@ fn run_clone(initial: CloneFrame<'_>) -> (Vec<CssValue>, Vec<CalcExpr>, Vec<CssC
 
 impl Clone for CssValue {
     fn clone(&self) -> Self {
-        run_clone(CloneFrame::Val(self))
-            .0
-            .pop()
-            .unwrap_or(CssValue::Empty)
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Wide(w) => Self::Wide(*w),
+            Self::Ident(s) => Self::Ident(s.clone()),
+            Self::String(s) => Self::String(s.clone()),
+            Self::Number(n) => Self::Number(*n),
+            Self::Percentage(p) => Self::Percentage(*p),
+            Self::Dimension { value, unit } => Self::Dimension {
+                value: *value,
+                unit: unit.clone(),
+            },
+            Self::Ratio {
+                numerator,
+                denominator,
+            } => Self::Ratio {
+                numerator: *numerator,
+                denominator: *denominator,
+            },
+            Self::Delim(ch) => Self::Delim(*ch),
+            Self::Hash(s) => Self::Hash(s.clone()),
+            Self::RawTokens(s) => Self::RawTokens(s.clone()),
+            Self::Color(
+                c @ (CssColor::Hex(_)
+                | CssColor::Named { .. }
+                | CssColor::CurrentColor(_)
+                | CssColor::System { .. }
+                | CssColor::WebkitLink { .. }),
+            ) => Self::Color(c.clone()),
+            Self::Calc(
+                e @ (CalcExpr::Number(_)
+                | CalcExpr::Const(_)
+                | CalcExpr::Percentage(_)
+                | CalcExpr::Dimension { .. }
+                | CalcExpr::SizeKeyword
+                | CalcExpr::Var { fallback: None, .. }),
+            ) => Self::Calc(e.clone()),
+            Self::Var {
+                name,
+                fallback: None,
+                fallback_raw,
+            } => Self::Var {
+                name: name.clone(),
+                fallback: None,
+                fallback_raw: fallback_raw.clone(),
+            },
+            _ => run_clone(CloneFrame::Val(self))
+                .0
+                .pop()
+                .unwrap_or(CssValue::Empty),
+        }
     }
 }
 
 impl Clone for CalcExpr {
     fn clone(&self) -> Self {
-        run_clone(CloneFrame::Calc(self))
-            .1
-            .pop()
-            .unwrap_or(CalcExpr::Number(0.0))
+        match self {
+            Self::Number(n) => Self::Number(*n),
+            Self::Const(c) => Self::Const(*c),
+            Self::Percentage(p) => Self::Percentage(*p),
+            Self::Dimension { value, unit } => Self::Dimension {
+                value: *value,
+                unit: unit.clone(),
+            },
+            Self::SizeKeyword => Self::SizeKeyword,
+            Self::Var {
+                name,
+                fallback: None,
+                fallback_raw,
+            } => Self::Var {
+                name: name.clone(),
+                fallback: None,
+                fallback_raw: fallback_raw.clone(),
+            },
+            _ => run_clone(CloneFrame::Calc(self))
+                .1
+                .pop()
+                .unwrap_or(CalcExpr::Number(0.0)),
+        }
     }
 }
 
 impl Clone for CssColor {
     fn clone(&self) -> Self {
-        run_clone(CloneFrame::Color(self))
-            .2
-            .pop()
-            .unwrap_or(CssColor::Hex([0, 0, 0, 0]))
+        match self {
+            Self::Hex(rgba) => Self::Hex(*rgba),
+            Self::Named { name, rgba, raw } => Self::Named {
+                name,
+                rgba: *rgba,
+                raw: raw.clone(),
+            },
+            Self::CurrentColor(raw) => Self::CurrentColor(raw.clone()),
+            Self::System { color, raw } => Self::System {
+                color: *color,
+                raw: raw.clone(),
+            },
+            Self::WebkitLink { active, raw } => Self::WebkitLink {
+                active: *active,
+                raw: raw.clone(),
+            },
+            _ => run_clone(CloneFrame::Color(self))
+                .2
+                .pop()
+                .unwrap_or(CssColor::Hex([0, 0, 0, 0])),
+        }
     }
 }
 

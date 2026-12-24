@@ -112,6 +112,9 @@ impl State {
             return;
         }
         cell.disposed = true;
+        if !cell.bindings.is_empty() {
+            self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
+        }
         cell.bindings.clear();
         let retired = cell.generation == u32::MAX;
         if !retired {
@@ -219,6 +222,7 @@ impl State {
         let cell = &mut self.element_refs[id.slot as usize];
         if !cell.bindings.contains(&node) {
             cell.bindings.push(node);
+            self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
         }
         Ok(())
     }
@@ -236,7 +240,11 @@ impl State {
         if cell.generation != generation || cell.disposed {
             return;
         }
+        let before = cell.bindings.len();
         cell.bindings.retain(|binding| *binding != node);
+        if cell.bindings.len() != before {
+            self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
+        }
     }
 
     /// 排队一条能力命令；只在事件或交付处理器中允许。

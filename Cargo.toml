@@ -147,9 +147,23 @@ unimplemented = "warn"
 [profile.dev.package."*"]
 opt-level = 3
 
-# 场景 builder、文本缓存与绘制入口也在热路径上。完整 opt-level 3 会拖慢
-# 增量编译，2 足以让 500 行列表在 debug 构建中保持可交互。
+# 场景 builder、级联引擎、运行时与宿主热路径在 debug 下同样需要基础优化，
+# 否则 gallery 与大型交互页面会被未优化的热循环额外放大一个数量级。
+[profile.dev.package.zenui-core]
+opt-level = 2
+[profile.dev.package.zenui-css]
+opt-level = 2
+[profile.dev.package.zenui-style]
+opt-level = 2
+[profile.dev.package.zenui-tailwind]
+opt-level = 2
+[profile.dev.package.zenui-presentation]
+opt-level = 2
+[profile.dev.package.zenui-runtime]
+opt-level = 2
 [profile.dev.package.zenui-render]
+opt-level = 2
+[profile.dev.package.zenui-windows]
 opt-level = 2
 
 # release 产物统一优化：thin LTO 兼顾链接时间，单 codegen unit 换取更快的

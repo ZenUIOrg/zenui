@@ -43,6 +43,7 @@ impl MemoSlotWord {
     const DISPOSED: u32 = 1 << (LIST_BITS + 2);
     const CYCLE: u32 = 1 << (LIST_BITS + 3);
     const POISONED: u32 = 1 << (LIST_BITS + 4);
+    const IN_DIRTY_QUEUE: u32 = 1 << (LIST_BITS + 5);
 
     /// 新槽位：绑定列表句柄并标脏；首次读取触发重算。
     pub(crate) fn new(list: u32) -> Self {
@@ -102,6 +103,15 @@ impl MemoSlotWord {
 
     pub(crate) fn set_poisoned(&mut self, value: bool) {
         self.set_flag(Self::POISONED, value);
+    }
+
+    /// 该 memo ID 当前是否已入队 `State::dirty_memos`，用于杜绝重复入队。
+    pub(crate) const fn in_dirty_queue(self) -> bool {
+        self.0 & Self::IN_DIRTY_QUEUE != 0
+    }
+
+    pub(crate) fn set_in_dirty_queue(&mut self, value: bool) {
+        self.set_flag(Self::IN_DIRTY_QUEUE, value);
     }
 
     fn set_flag(&mut self, mask: u32, value: bool) {

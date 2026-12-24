@@ -205,12 +205,19 @@ pub(crate) fn lower_tailwind_class_sheet(
 
     let sheet_expr = if spec.keyframes.is_empty() {
         quote! {
-            #root::style::cascade::Sheet::interned_lowered_class(
-                &[#(#tokens),*],
-                &[#(#rule_tokens),*],
-                &[#(#prop_tokens),*],
-                &[#(#default_tokens),*],
-            )
+            {
+                static __ZENUI_CLASS_SHEET: ::std::sync::OnceLock<
+                    &'static #root::style::cascade::Sheet,
+                > = ::std::sync::OnceLock::new();
+                *__ZENUI_CLASS_SHEET.get_or_init(|| {
+                    #root::style::cascade::Sheet::interned_lowered_class(
+                        &[#(#tokens),*],
+                        &[#(#rule_tokens),*],
+                        &[#(#prop_tokens),*],
+                        &[#(#default_tokens),*],
+                    )
+                })
+            }
         }
     } else {
         let keyframe_tokens: Vec<TokenStream> = spec
@@ -245,13 +252,20 @@ pub(crate) fn lower_tailwind_class_sheet(
             })
             .collect();
         quote! {
-            #root::style::cascade::Sheet::interned_lowered_class_with_keyframes(
-                &[#(#tokens),*],
-                &[#(#rule_tokens),*],
-                &[#(#prop_tokens),*],
-                &[#(#keyframe_tokens),*],
-                &[#(#default_tokens),*],
-            )
+            {
+                static __ZENUI_CLASS_SHEET: ::std::sync::OnceLock<
+                    &'static #root::style::cascade::Sheet,
+                > = ::std::sync::OnceLock::new();
+                *__ZENUI_CLASS_SHEET.get_or_init(|| {
+                    #root::style::cascade::Sheet::interned_lowered_class_with_keyframes(
+                        &[#(#tokens),*],
+                        &[#(#rule_tokens),*],
+                        &[#(#prop_tokens),*],
+                        &[#(#keyframe_tokens),*],
+                        &[#(#default_tokens),*],
+                    )
+                })
+            }
         }
     };
     Ok(TailwindClassLowering { sheet_expr, hooks })

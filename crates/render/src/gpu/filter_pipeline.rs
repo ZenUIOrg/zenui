@@ -6,6 +6,9 @@
 //! - 单帧多个同深度滤镜 slot 共享一张动态偏移 Uniform 缓冲与 1 次 `queue.write_buffer` 上传；
 //! - 所有浮点/整数均通过 `to_le_bytes` 显式打包，无需 `unsafe` 或额外 `bytemuck` 依赖。
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType,
@@ -18,6 +21,8 @@ use wgpu::{
     VertexState,
 };
 use zenui_style::cascade::FilterOp;
+
+use super::filter_graph::{ScheduledPass, TexRole};
 
 /// 单次色彩滤镜 pass 最多合并执行的连续色彩算子个数（与 WGSL `array<ColorOp, 16>` 对齐）。
 pub(super) const MAX_COLOR_OPS_PER_PASS: usize = 16;
@@ -186,8 +191,12 @@ impl PackedColorOp {
     }
 }
 
+/// 池化离屏纹理的单调唯一编号，用于持久化纹理绑定组缓存及精确驱逐。
+static NEXT_POOLED_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// 池化离屏渲染纹理（支持 `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC | COPY_DST`）。
 pub(super) struct PooledTexture {
+    pub(super) id: u64,
     pub(super) view: TextureView,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -223,6 +232,7 @@ impl PooledTexture {
         });
         let view = texture.create_view(&TextureViewDescriptor::default());
         Self {
+            id: NEXT_POOLED_TEXTURE_ID.fetch_add(1, Ordering::Relaxed),
             view,
             width,
             height,
@@ -237,6 +247,80 @@ impl PooledTexture {
             // 避免窗口缩小后长期持有远超需求的超大纹理。
             && self.width <= min_w.saturating_mul(2).max(256)
             && self.height <= min_h.saturating_mul(2).max(256)
+    }
+}
+
+/// 按池化纹理代际编号缓存的单/双纹理 `BindGroup`，稳态帧零 `create_bind_group` 驱动开销。
+#[derive(Default)]
+pub(super) struct BindGroupCache {
+    tex1: HashMap<u64, BindGroup>,
+    tex2: HashMap<(u64, u64), BindGroup>,
+}
+
+impl BindGroupCache {
+    pub(super) fn ensure_tex1(
+        &mut self,
+        device: &Device,
+        layout: &BindGroupLayout,
+        tex: &PooledTexture,
+    ) -> u64 {
+        let id = tex.id;
+        self.tex1.entry(id).or_insert_with(|| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("zenui filter tex1 bg"),
+                layout,
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&tex.view),
+                }],
+            })
+        });
+        id
+    }
+
+    pub(super) fn ensure_tex2(
+        &mut self,
+        device: &Device,
+        layout: &BindGroupLayout,
+        tex0: &PooledTexture,
+        tex1: &PooledTexture,
+    ) -> (u64, u64) {
+        let key = (tex0.id, tex1.id);
+        self.tex2.entry(key).or_insert_with(|| {
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("zenui filter tex2 bg"),
+                layout,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&tex0.view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(&tex1.view),
+                    },
+                ],
+            })
+        });
+        key
+    }
+
+    pub(super) fn get_tex1(&self, id: u64) -> &BindGroup {
+        self.tex1.get(&id).expect("tex1 bind group cached")
+    }
+
+    pub(super) fn get_tex2(&self, key: (u64, u64)) -> &BindGroup {
+        self.tex2.get(&key).expect("tex2 bind group cached")
+    }
+
+    pub(super) fn evict(&mut self, id: u64) {
+        self.tex1.remove(&id);
+        self.tex2.retain(|&(a, b), _| a != id && b != id);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.tex1.clear();
+        self.tex2.clear();
     }
 }
 
@@ -295,6 +379,7 @@ struct BlurUniform {
     header: SlotHeader,
     dir_sigma_edge: vec4<f32>,
     radius_pad: vec4<i32>,
+    weights: array<vec4<f32>, 13>,
 };
 
 @group(0) @binding(0)
@@ -314,21 +399,21 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let off = vec2<i32>(round(u_blur.header.params.xy));
     let base_xy = dst_xy + off;
     let dir = vec2<i32>(i32(round(u_blur.dir_sigma_edge.x)), i32(round(u_blur.dir_sigma_edge.y)));
-    let sigma = max(u_blur.dir_sigma_edge.z, 1e-4);
     let edge_mode = u_blur.dir_sigma_edge.w;
     let radius = clamp(u_blur.radius_pad.x, 1, 48);
-    let inv_2s2 = -0.5 / (sigma * sigma);
 
-    var acc = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    for (var k: i32 = -radius; k <= radius; k = k + 1) {
-        let kf = f32(k);
-        let w = exp(kf * kf * inv_2s2);
-        let c = load_texel(src_tex, base_xy + dir * k, u_blur.header.src_rect, edge_mode);
-        acc = acc + c * w;
-        weight_sum = weight_sum + w;
+    // 对称预归一化高斯核（CPU 侧以 f64 预计算）：零 GPU exp() 调用，循环减半且免除逐像素除法。
+    var acc = load_texel(src_tex, base_xy, u_blur.header.src_rect, edge_mode) * u_blur.weights[0].x;
+    for (var k: i32 = 1; k <= radius; k = k + 1) {
+        let uk = u32(k);
+        let packed = u_blur.weights[uk >> 2u];
+        let w = packed[uk & 3u];
+        let delta = dir * k;
+        let cp = load_texel(src_tex, base_xy + delta, u_blur.header.src_rect, edge_mode);
+        let cm = load_texel(src_tex, base_xy - delta, u_blur.header.src_rect, edge_mode);
+        acc = acc + (cp + cm) * w;
     }
-    return acc / max(weight_sum, 1e-6);
+    return acc;
 }
 "#;
 
@@ -404,9 +489,31 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 /// Uniform 字节大小（各管线动态绑定最小可见窗口大小）。
 const COLOR_UNIFORM_SIZE: u64 = 1104;
-const BLUR_UNIFORM_SIZE: u64 = 96;
+const BLUR_UNIFORM_SIZE: u64 = 304;
 const SCALE_UNIFORM_SIZE: u64 = 80;
 const SHADOW_UNIFORM_SIZE: u64 = 112;
+
+/// 计算长度为 `radius + 1`（`radius <= 48`）的对称预归一化 1D 高斯核权重（`w[0] + 2 * sum(w[1..=radius]) == 1`）。
+pub(super) fn compute_gaussian_weights(sigma: f32, radius: i32) -> [f32; 52] {
+    let r = radius.clamp(1, 48) as usize;
+    let s = f64::from(sigma.max(1e-4));
+    let inv_2s2 = -0.5 / (s * s);
+    let mut raw = [0.0_f64; 49];
+    raw[0] = 1.0;
+    let mut sum = 1.0_f64;
+    for (k, slot) in raw.iter_mut().enumerate().skip(1).take(r) {
+        let kf = k as f64;
+        let w = (kf * kf * inv_2s2).exp();
+        *slot = w;
+        sum += 2.0 * w;
+    }
+    let inv_sum = 1.0 / sum.max(1e-12);
+    let mut packed = [0.0_f32; 52];
+    for k in 0..=r {
+        packed[k] = (raw[k] * inv_sum) as f32;
+    }
+    packed
+}
 
 /// 单深度批次内的动态 Uniform 暂存切片（录制阶段追加，提交前一次性上传至 GPU）。
 pub(super) struct UniformStaging {
@@ -525,12 +632,17 @@ impl UniformStaging {
         edge: EdgeMode,
     ) -> u32 {
         let off = self.align_offset();
+        let clamped_radius = radius.clamp(1, 48);
         self.push_header(dst_slot, dst_tex_size, src_slot, [0.0, 0.0]);
         self.push_vec4([dir.0, dir.1, sigma, edge.as_f32()]);
-        self.push_i32(radius.clamp(1, 48));
+        self.push_i32(clamped_radius);
         self.push_i32(0);
         self.push_i32(0);
         self.push_i32(0);
+        let weights = compute_gaussian_weights(sigma, clamped_radius);
+        for w in weights {
+            self.push_f32(w);
+        }
         off
     }
 
@@ -596,8 +708,8 @@ pub(super) struct FilterPipelines {
     uniform_bgl_blur: BindGroupLayout,
     uniform_bgl_scale: BindGroupLayout,
     uniform_bgl_shadow: BindGroupLayout,
-    tex1_bgl: BindGroupLayout,
-    tex2_bgl: BindGroupLayout,
+    pub(super) tex1_bgl: BindGroupLayout,
+    pub(super) tex2_bgl: BindGroupLayout,
     color_pipeline: RenderPipeline,
     blur_pipeline: RenderPipeline,
     scale_pipeline: RenderPipeline,
@@ -608,11 +720,15 @@ pub(super) struct FilterPipelines {
     uniform_bg_blur: BindGroup,
     uniform_bg_scale: BindGroup,
     uniform_bg_shadow: BindGroup,
+    pub(super) bg_cache: BindGroupCache,
+    pub(super) staging: UniformStaging,
     pub(super) scratch_a: Option<PooledTexture>,
     pub(super) scratch_b: Option<PooledTexture>,
     pub(super) scratch_c: Option<PooledTexture>,
     pub(super) level_outputs: Vec<PooledTexture>,
     pub(super) s09: super::mask_pipeline::S09Pipelines,
+    /// 跨帧复用的离屏滤波/蒙版/背景编码缓冲，避免每张图集页新建 `vello_gpu::Scene`。
+    pub(super) offscreen_scene: vello_gpu::Scene,
     idle_frames: u32,
     recent_peak_outputs: usize,
     output_trim_frames: u32,
@@ -752,6 +868,7 @@ impl FilterPipelines {
             &tex2_bgl,
         );
 
+        let min_align = device.limits().min_uniform_buffer_offset_alignment;
         Self {
             format,
             uniform_bgl_color,
@@ -770,11 +887,14 @@ impl FilterPipelines {
             uniform_bg_blur,
             uniform_bg_scale,
             uniform_bg_shadow,
+            bg_cache: BindGroupCache::default(),
+            staging: UniformStaging::new(min_align),
             scratch_a: None,
             scratch_b: None,
             scratch_c: None,
             level_outputs: Vec::new(),
             s09,
+            offscreen_scene: vello_gpu::Scene::new(1, 1),
             idle_frames: 0,
             recent_peak_outputs: 0,
             output_trim_frames: 0,
@@ -838,7 +958,9 @@ impl FilterPipelines {
             self.recent_peak_outputs = self.recent_peak_outputs.max(used_count);
             self.output_trim_frames = self.output_trim_frames.saturating_add(1);
             if self.output_trim_frames >= IDLE_RECLAIM_FRAMES {
-                self.level_outputs.truncate(self.recent_peak_outputs);
+                for dropped in self.level_outputs.drain(self.recent_peak_outputs..) {
+                    self.bg_cache.evict(dropped.id);
+                }
                 self.recent_peak_outputs = 0;
                 self.output_trim_frames = 0;
             }
@@ -855,18 +977,18 @@ impl FilterPipelines {
         self.scratch_c = None;
         self.level_outputs.clear();
         self.s09.release_textures();
+        self.bg_cache.clear();
         self.idle_frames = 0;
         self.recent_peak_outputs = 0;
         self.output_trim_frames = 0;
     }
 
-    /// 确保动态 Uniform 缓冲足够容纳 `bytes`，并在本批次提交前一次性写入 GPU。
-    pub(super) fn upload_uniforms(&mut self, device: &Device, queue: &Queue, bytes: &[u8]) {
-        if bytes.is_empty() {
+    /// 将内部复用 `staging` 缓冲一次性上传至 GPU 动态 Uniform 缓冲。
+    pub(super) fn upload_staged_uniforms(&mut self, device: &Device, queue: &Queue) {
+        if self.staging.as_bytes().is_empty() {
             return;
         }
-        // 为最后一个条目预留最大结构体尺寸，确保动态偏移窗口不越界。
-        let needed = (bytes.len() as u64).saturating_add(COLOR_UNIFORM_SIZE);
+        let needed = (self.staging.as_bytes().len() as u64).saturating_add(COLOR_UNIFORM_SIZE);
         if needed > self.uniform_capacity {
             let new_cap = needed.next_power_of_two().max(16_384);
             self.uniform_buffer = device.create_buffer(&BufferDescriptor {
@@ -890,7 +1012,7 @@ impl FilterPipelines {
             self.uniform_bg_shadow = bg_d;
             self.s09.rebind_uniform_buffer(device, &self.uniform_buffer);
         }
-        queue.write_buffer(&self.uniform_buffer, 0, bytes);
+        queue.write_buffer(&self.uniform_buffer, 0, self.staging.as_bytes());
     }
 
     pub(super) fn ensure_scratch_a(&mut self, device: &Device, w: u32, h: u32) {
@@ -899,6 +1021,9 @@ impl FilterPipelines {
             .as_ref()
             .is_some_and(|t| t.matches_at_least(self.format, w, h));
         if !reuse {
+            if let Some(old) = self.scratch_a.take() {
+                self.bg_cache.evict(old.id);
+            }
             self.scratch_a = Some(PooledTexture::create(
                 device,
                 self.format,
@@ -915,6 +1040,9 @@ impl FilterPipelines {
             .as_ref()
             .is_some_and(|t| t.matches_at_least(self.format, w, h));
         if !reuse {
+            if let Some(old) = self.scratch_b.take() {
+                self.bg_cache.evict(old.id);
+            }
             self.scratch_b = Some(PooledTexture::create(
                 device,
                 self.format,
@@ -931,6 +1059,9 @@ impl FilterPipelines {
             .as_ref()
             .is_some_and(|t| t.matches_at_least(self.format, w, h));
         if !reuse {
+            if let Some(old) = self.scratch_c.take() {
+                self.bg_cache.evict(old.id);
+            }
             self.scratch_c = Some(PooledTexture::create(
                 device,
                 self.format,
@@ -944,6 +1075,8 @@ impl FilterPipelines {
     pub(super) fn ensure_level_output(&mut self, device: &Device, index: usize, w: u32, h: u32) {
         if index < self.level_outputs.len() {
             if !self.level_outputs[index].matches_at_least(self.format, w, h) {
+                let old_id = self.level_outputs[index].id;
+                self.bg_cache.evict(old_id);
                 self.level_outputs[index] =
                     PooledTexture::create(device, self.format, w, h, "zenui filter level output");
             }
@@ -960,81 +1093,159 @@ impl FilterPipelines {
         }
     }
 
-    pub(super) fn make_tex1_bg(&self, device: &Device, src: &TextureView) -> BindGroup {
-        device.create_bind_group(&BindGroupDescriptor {
-            label: Some("zenui filter tex1 bg"),
-            layout: &self.tex1_bgl,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(src),
-            }],
-        })
-    }
-
-    pub(super) fn make_tex2_bg(
-        &self,
+    /// 合并执行已调度的滤镜 pass 序列：相邻共享相同 `dst` 的安全 pass 共用单次 `RenderPass`，
+    /// 并从 `bg_cache` 零分配复用纹理绑定组，仅在管线或绑定组切换时发出状态变更。
+    pub(super) fn encode_scheduled_passes(
+        &mut self,
         device: &Device,
-        src0: &TextureView,
-        src1: &TextureView,
-    ) -> BindGroup {
-        device.create_bind_group(&BindGroupDescriptor {
-            label: Some("zenui filter tex2 bg"),
-            layout: &self.tex2_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(src0),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(src1),
-                },
-            ],
-        })
-    }
-
-    /// 执行单次色彩链/模糊/缩放/阴影绘制 pass（`clear_target == true` 时清空目标纹理）。
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn encode_pass(
-        &self,
         encoder: &mut CommandEncoder,
-        kind: FilterPassKind,
-        dst_view: &TextureView,
-        clear_target: bool,
-        tex_bg: &BindGroup,
-        uniform_offset: u32,
+        passes: &[ScheduledPass],
+        use_backdrop_output: bool,
+        output_page_idx: usize,
+        cleared_output: &mut bool,
     ) {
-        let (pipeline, u_bg) = match kind {
-            FilterPassKind::Color => (&self.color_pipeline, &self.uniform_bg_color),
-            FilterPassKind::Blur => (&self.blur_pipeline, &self.uniform_bg_blur),
-            FilterPassKind::Scale => (&self.scale_pipeline, &self.uniform_bg_scale),
-            FilterPassKind::DropShadow => (&self.shadow_pipeline, &self.uniform_bg_shadow),
-        };
-        let load = if clear_target {
-            LoadOp::Clear(Color::TRANSPARENT)
+        if passes.is_empty() {
+            return;
+        }
+        // 1. 先预热全部涉及的池化纹理 BindGroup，避免 RenderPass 录制期间发生可变借用冲突。
+        let output_tex = if use_backdrop_output {
+            &self.s09.backdrop_outputs[output_page_idx]
         } else {
-            LoadOp::Load
+            &self.level_outputs[output_page_idx]
         };
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("zenui filter pass"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: dst_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load,
-                    store: StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, u_bg, &[uniform_offset]);
-        pass.set_bind_group(1, tex_bg, &[]);
-        pass.draw(0..4, 0..1);
+        fn resolve_tex<'a>(
+            role: TexRole,
+            scratch_a: &'a Option<PooledTexture>,
+            scratch_b: &'a Option<PooledTexture>,
+            scratch_c: &'a Option<PooledTexture>,
+            output_tex: &'a PooledTexture,
+        ) -> &'a PooledTexture {
+            match role {
+                TexRole::ScratchA => scratch_a.as_ref().expect("scratch A"),
+                TexRole::ScratchB => scratch_b.as_ref().expect("scratch B"),
+                TexRole::ScratchC => scratch_c.as_ref().expect("scratch C"),
+                TexRole::LevelOutput => output_tex,
+            }
+        }
+        for pass in passes {
+            let t0 = resolve_tex(
+                pass.src0,
+                &self.scratch_a,
+                &self.scratch_b,
+                &self.scratch_c,
+                output_tex,
+            );
+            if let Some(src1) = pass.src1 {
+                let t1 = resolve_tex(
+                    src1,
+                    &self.scratch_a,
+                    &self.scratch_b,
+                    &self.scratch_c,
+                    output_tex,
+                );
+                self.bg_cache.ensure_tex2(device, &self.tex2_bgl, t0, t1);
+            } else {
+                self.bg_cache.ensure_tex1(device, &self.tex1_bgl, t0);
+            }
+        }
+
+        // 2. 按连续同目标 `dst` 合并开启单次 `RenderPass`。
+        let mut idx = 0usize;
+        while idx < passes.len() {
+            let first = &passes[idx];
+            let run_dst = first.dst;
+            debug_assert!(
+                first.src0 != run_dst && first.src1 != Some(run_dst),
+                "filter scheduler must never emit a self-aliasing pass"
+            );
+            if first.src0 == run_dst || first.src1 == Some(run_dst) {
+                idx += 1;
+                continue;
+            }
+            let clear_first = run_dst == TexRole::LevelOutput && !*cleared_output;
+            if clear_first {
+                *cleared_output = true;
+            }
+            let dst_view = &resolve_tex(
+                run_dst,
+                &self.scratch_a,
+                &self.scratch_b,
+                &self.scratch_c,
+                output_tex,
+            )
+            .view;
+            let load = if clear_first {
+                LoadOp::Clear(Color::TRANSPARENT)
+            } else {
+                LoadOp::Load
+            };
+            let mut rp = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("zenui filter coalesced pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load,
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut bound_kind: Option<FilterPassKind> = None;
+            let mut bound_tex: Option<(u64, Option<u64>)> = None;
+            while idx < passes.len() {
+                let pass = &passes[idx];
+                if pass.dst != run_dst || pass.src0 == run_dst || pass.src1 == Some(run_dst) {
+                    break;
+                }
+                let (pipeline, u_bg) = match pass.kind {
+                    FilterPassKind::Color => (&self.color_pipeline, &self.uniform_bg_color),
+                    FilterPassKind::Blur => (&self.blur_pipeline, &self.uniform_bg_blur),
+                    FilterPassKind::Scale => (&self.scale_pipeline, &self.uniform_bg_scale),
+                    FilterPassKind::DropShadow => (&self.shadow_pipeline, &self.uniform_bg_shadow),
+                };
+                if bound_kind != Some(pass.kind) {
+                    rp.set_pipeline(pipeline);
+                    bound_kind = Some(pass.kind);
+                }
+                rp.set_bind_group(0, u_bg, &[pass.uniform_offset]);
+                let id0 = resolve_tex(
+                    pass.src0,
+                    &self.scratch_a,
+                    &self.scratch_b,
+                    &self.scratch_c,
+                    output_tex,
+                )
+                .id;
+                let tex_key = (
+                    id0,
+                    pass.src1.map(|s1| {
+                        resolve_tex(
+                            s1,
+                            &self.scratch_a,
+                            &self.scratch_b,
+                            &self.scratch_c,
+                            output_tex,
+                        )
+                        .id
+                    }),
+                );
+                if bound_tex != Some(tex_key) {
+                    let bg = match tex_key.1 {
+                        Some(id1) => self.bg_cache.get_tex2((id0, id1)),
+                        None => self.bg_cache.get_tex1(id0),
+                    };
+                    rp.set_bind_group(1, bg, &[]);
+                    bound_tex = Some(tex_key);
+                }
+                rp.draw(0..4, 0..1);
+                idx += 1;
+            }
+        }
     }
 }
 

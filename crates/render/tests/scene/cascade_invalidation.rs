@@ -2115,3 +2115,511 @@ fn container_fixed_point_verification_commits_settled_match_deps() {
         "settled-deps-reset",
     );
 }
+
+#[test]
+fn topology_delta_slot_reuse_preserves_reverse_deps_and_relation_rebuild_on_new_axis() {
+    use zenui::prelude::*;
+
+    #[component]
+    fn AbaAndNewRelAxisView() -> MountResult<MountPlan> {
+        css! {
+            .a:hover + .b { background-color: #cc2222; }
+            .b { background-color: #222222; }
+            .group[data-open="true"] .label { color: #00aa44; }
+            .label { color: #111111; }
+            .pop > .arrow { background-color: #445566; }
+        }
+        let swap = signal(false);
+        let open = signal(false);
+        let show_pop = signal(false);
+        view! {
+            <view>
+                <button aria:label="swap_a" on:click={move || swap.set(true)}>"Swap"</button>
+                <button aria:label="open_and_pop" on:click={move || {
+                    open.set(true);
+                    show_pop.set(true);
+                }}>"OpenPop"</button>
+                <view>
+                    <Show when={move || !swap.get()}>
+                        <view aria:label="a1" class="a" />
+                    </Show>
+                    <Show when={move || swap.get()}>
+                        <view aria:label="a2" class="a" />
+                    </Show>
+                    <view aria:label="b" class="b" />
+                </view>
+                <view
+                    aria:label="grp"
+                    class="group"
+                    data:open={move || if open.get() { "true".to_owned() } else { "false".to_owned() }}
+                >
+                    <text aria:label="lbl" class="label">"Hello"</text>
+                </view>
+                <Show when={move || show_pop.get()}>
+                    <view class="pop">
+                        <view class="arrow" />
+                    </view>
+                </Show>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <AbaAndNewRelAxisView /> })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+    let u1 = app.presentation_update().expect("u1");
+    let _s1 =
+        Scene::build_cached(u1.snapshot(), vp(300.0, 200.0), &env, &idle, &mut cache).expect("s1");
+
+    // 同一 delta 内移除 a1 并插入 a2（触发 LIFO 槽位复用）：b 仍须保留对 a2 的 reverse_deps。
+    app.click_label("swap_a").expect("swap_a");
+    let u2 = app.presentation_update().expect("u2");
+    let a2_id = u2.snapshot().find_label("a2").expect("a2").id();
+    let b_id = u2.snapshot().find_label("b").expect("b").id();
+    let _s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s2");
+
+    let hover_a2 = InteractionPaths::new(vec![a2_id], vec![], vec![], 1);
+    let s3 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        None,
+        vp(300.0, 200.0),
+        &env,
+        &hover_a2,
+        &mut cache,
+    )
+    .expect("s3");
+    assert_eq!(
+        s3.node(b_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0xcc, 0x22, 0x22, 255])),
+        "surviving sibling must retain reverse_deps after ABA slot reuse"
+    );
+    assert_scene_matches_fresh(
+        &s3,
+        u2.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &hover_a2,
+        "aba-hover",
+    );
+
+    // 同一 delta 内：幸存父元素改 `data-open="true"` 同时新挂载引入 `.pop > .arrow` 新关系轴。
+    app.click_label("open_and_pop").expect("open_and_pop");
+    let u4 = app.presentation_update().expect("u4");
+    let lbl_id = u4.snapshot().find_label("lbl").expect("lbl").id();
+    let s4 = Scene::build_cached_with_delta(
+        u4.snapshot(),
+        u4.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s4");
+    assert_eq!(
+        s4.node(lbl_id).unwrap().resolved_style().text_color(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255])),
+        "introducing a new relation axis in the same delta must still invalidate surviving descendants"
+    );
+    assert_scene_matches_fresh(
+        &s4,
+        u4.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "new-rel-axis",
+    );
+}
+
+#[test]
+fn paint_cache_prepare_honors_set_caret_visible_before_commit() {
+    use zenui::prelude::*;
+    use zenui_render::PaintCache;
+
+    let mut app = Runtime::new();
+    app.mount(|| {
+        let val = signal(String::from("abc"));
+        view! {
+            <text-input aria:label="ed" value={val} on:input={move |e| val.set(e.value().to_owned())} />
+        }
+    })
+    .expect("mount");
+    let snap = app.presentation().expect("snap");
+    let ed = snap.find_label("ed").expect("ed").id();
+    app.focus_node(ed).expect("focus");
+    let snap = app.presentation().expect("snap2");
+    let mut scene = Scene::build(&snap, vp(200.0, 80.0)).expect("scene");
+    let mut paint = PaintCache::new();
+    let _ = paint.prepare(&scene);
+    paint.commit();
+
+    // 模拟呈现跳过（未调用 commit）：先设 caret=false 准备，再设 caret=true 准备，不得返回过期帧。
+    scene.set_caret_visible(false);
+    let _ = paint.prepare(&scene);
+    scene.set_caret_visible(true);
+    let stats = paint.prepare(&scene);
+    assert!(
+        stats.damage().is_empty(),
+        "reverting caret back to committed visible=true before commit must yield empty damage"
+    );
+    scene.set_caret_visible(false);
+    let stats2 = paint.prepare(&scene);
+    assert!(
+        !stats2.damage().is_empty(),
+        "flipping caret from committed visible=true to false without commit must produce caret damage"
+    );
+}
+
+#[test]
+fn topology_delta_adjacent_sibling_aba_invalidates_plus_and_has_plus() {
+    use zenui::prelude::*;
+
+    #[component]
+    fn AdjacentAbaView() -> MountResult<MountPlan> {
+        css! {
+            .a + .b { background-color: #cc2222; }
+            .b { background-color: #222222; }
+            .c:has(+ .a) { background-color: #00aa44; }
+            .c { background-color: #111111; }
+            .other { opacity: 1; }
+        }
+        let swap = signal(false);
+        view! {
+            <view>
+                <button aria:label="toggle" on:click={move || swap.set(!swap.get())}>"Toggle"</button>
+                <view>
+                    <view aria:label="c" class="c" />
+                    <Show when={move || !swap.get()}>
+                        <view aria:label="a_node" class="a" />
+                    </Show>
+                    <Show when={move || swap.get()}>
+                        <view aria:label="other_node" class="other" />
+                    </Show>
+                    <view aria:label="b" class="b" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <AdjacentAbaView /> }).expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+    let u1 = app.presentation_update().expect("u1");
+    let c_id = u1.snapshot().find_label("c").expect("c").id();
+    let b_id = u1.snapshot().find_label("b").expect("b").id();
+    let s1 =
+        Scene::build_cached(u1.snapshot(), vp(300.0, 200.0), &env, &idle, &mut cache).expect("s1");
+    assert_eq!(
+        s1.node(b_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0xcc, 0x22, 0x22, 255]))
+    );
+    assert_eq!(
+        s1.node(c_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255]))
+    );
+
+    // 同 delta 移除 `.a` 并插入 `.other`（LIFO 复用同一 CascadeNodeId）：
+    // `.b`（受 `.a + .b` 控制）与 `.c`（受 `.c:has(+ .a)` 控制）必须全部按 PresentationKey 变化标脏。
+    app.click_label("toggle").expect("toggle to other");
+    let u2 = app.presentation_update().expect("u2");
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s2");
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s2.layout_stats().styles_resolved() < s2.elements().len() as u64,
+        "adjacent ABA topology delta must stay incremental (resolved={} / total={})",
+        s2.layout_stats().styles_resolved(),
+        s2.elements().len()
+    );
+    assert_eq!(
+        s2.node(b_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x22, 0x22, 0x22, 255])),
+        ".a + .b must invalidate when adjacent sibling is replaced in the same CascadeNodeId slot"
+    );
+    assert_eq!(
+        s2.node(c_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255])),
+        ".c:has(+ .a) must invalidate when adjacent sibling is replaced in the same CascadeNodeId slot"
+    );
+    assert_scene_matches_fresh(
+        &s2,
+        u2.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "adj-aba-off",
+    );
+
+    // 同 delta 切回 `.a`：两边再次恢复激活色。
+    app.click_label("toggle").expect("toggle back to a");
+    let u3 = app.presentation_update().expect("u3");
+    let s3 = Scene::build_cached_with_delta(
+        u3.snapshot(),
+        u3.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s3");
+    assert_eq!(s3.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s3.node(b_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0xcc, 0x22, 0x22, 255]))
+    );
+    assert_eq!(
+        s3.node(c_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255]))
+    );
+    assert_scene_matches_fresh(
+        &s3,
+        u3.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "adj-aba-on",
+    );
+}
+
+#[test]
+fn topology_delta_multi_combinator_reverse_deps_survive_slot_reuse() {
+    use zenui::prelude::*;
+
+    #[component]
+    fn MultiCombAbaView() -> MountResult<MountPlan> {
+        css! {
+            .a:hover + .b .inner { background-color: #dd3333; }
+            .inner { background-color: #333333; }
+        }
+        let swap = signal(false);
+        view! {
+            <view>
+                <button aria:label="swap" on:click={move || swap.set(true)}>"Swap"</button>
+                <view>
+                    <Show when={move || !swap.get()}>
+                        <view aria:label="a1" class="a" />
+                    </Show>
+                    <Show when={move || swap.get()}>
+                        <view aria:label="a2" class="a" />
+                    </Show>
+                    <view class="b">
+                        <view aria:label="inner" class="inner" />
+                    </view>
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <MultiCombAbaView /> }).expect("mount");
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+    let u1 = app.presentation_update().expect("u1");
+    let a1_id = u1.snapshot().find_label("a1").expect("a1").id();
+    let inner_id = u1.snapshot().find_label("inner").expect("inner").id();
+    let _s1 =
+        Scene::build_cached(u1.snapshot(), vp(300.0, 200.0), &env, &idle, &mut cache).expect("s1");
+
+    // 先悬停 a1 确认多组合子反向依赖边生效，再移开。
+    let hover_a1 = InteractionPaths::new(vec![a1_id], vec![], vec![], 1);
+    let s_hov1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        None,
+        vp(300.0, 200.0),
+        &env,
+        &hover_a1,
+        &mut cache,
+    )
+    .expect("hover a1");
+    assert_eq!(
+        s_hov1.node(inner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0xdd, 0x33, 0x33, 255]))
+    );
+    let _ = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        None,
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("idle");
+
+    // 同一 delta 移除 a1 并插入 a2（复用 slot）：悬停 a2 后 .inner 仍必须命中反向依赖更新。
+    app.click_label("swap").expect("swap");
+    let u2 = app.presentation_update().expect("u2");
+    let a2_id = u2.snapshot().find_label("a2").expect("a2").id();
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s2");
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s2.layout_stats().styles_resolved() < s2.elements().len() as u64,
+        "multi-combinator topology delta must stay incremental (resolved={} / total={})",
+        s2.layout_stats().styles_resolved(),
+        s2.elements().len()
+    );
+    let hover_a2 = InteractionPaths::new(vec![a2_id], vec![], vec![], 2);
+    let s3 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        None,
+        vp(300.0, 200.0),
+        &env,
+        &hover_a2,
+        &mut cache,
+    )
+    .expect("hover a2");
+    assert_eq!(s3.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s3.node(inner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0xdd, 0x33, 0x33, 255])),
+        "multi-combinator reverse_deps must survive LIFO slot reuse"
+    );
+    assert!(
+        s3.layout_stats().styles_resolved() < s3.elements().len() as u64,
+        "hover after slot reuse must stay incremental (resolved={} / total={})",
+        s3.layout_stats().styles_resolved(),
+        s3.elements().len()
+    );
+    assert_scene_matches_fresh(
+        &s3,
+        u2.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &hover_a2,
+        "multi-comb-aba",
+    );
+}
+
+#[test]
+fn windowed_for_empty_transitions_invalidate_non_has_structural_dependents() {
+    use zenui::prelude::*;
+
+    #[component]
+    fn WindowedEmptyView() -> MountResult<MountPlan> {
+        css! {
+            .list:empty + .banner { background-color: #00aa44; }
+            .banner { background-color: #111111; }
+        }
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view>
+                <button aria:label="add" on:click={move || -> Result<(), WriteError> {
+                    Transaction::new().write(store.insert("item-1")).finish()
+                }}>"Add"</button>
+                <button aria:label="clear" on:click={move || -> Result<(), WriteError> {
+                    if let Some(first) = store.keys(Filter::All).into_iter().next() {
+                        Transaction::new().write(store.remove(first)).finish()?;
+                    }
+                    Ok(())
+                }}>"Clear"</button>
+                <view aria:label="list" class="list">
+                    <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                        {move |_row: RowView<TodoRow>| view! { <text>"row"</text> }}
+                    </For>
+                </view>
+                <view aria:label="banner" class="banner" />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <WindowedEmptyView /> })
+        .expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+    let u0 = app.presentation_update().expect("u0");
+    let banner_id = u0.snapshot().find_label("banner").expect("banner").id();
+    let s0 =
+        Scene::build_cached(u0.snapshot(), vp(300.0, 200.0), &env, &idle, &mut cache).expect("s0");
+    assert_eq!(
+        s0.node(banner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255])),
+        "0-row windowed For with synthetic spacers must match .list:empty + .banner"
+    );
+
+    // 0 -> 1 行：合成 spacer 仍存在，但非 spacer 子元素从 0 变为 1，必须唤醒 `.list:empty + .banner`。
+    app.click_label("add").expect("add row");
+    let u1 = app.presentation_update().expect("u1");
+    let s1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s1");
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s1.node(banner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255])),
+        "0 -> 1 windowed For row must invalidate .list:empty + .banner"
+    );
+    assert_scene_matches_fresh(
+        &s1,
+        u1.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "win-empty-0-to-1",
+    );
+
+    // 1 -> 0 行：删除最后一行回到仅剩合成 spacer，`.list:empty + .banner` 必须重新生效。
+    app.click_label("clear").expect("clear row");
+    let u2 = app.presentation_update().expect("u2");
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s2");
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s2.node(banner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255])),
+        "1 -> 0 windowed For row must re-activate .list:empty + .banner"
+    );
+    assert_scene_matches_fresh(
+        &s2,
+        u2.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "win-empty-1-to-0",
+    );
+}

@@ -1197,9 +1197,73 @@ fn collect_hooks_iter(initial: HookItem<'_>, out: &mut Vec<String>, seen: &mut H
     }
 }
 
+/// 零堆分配快路径：计算不含嵌套选择器列表的复合选择器特异性；若遇到 `:is()`/`:not()`/`:has()`/
+/// `:nth-child(... of ...)`/`:host(...)`/`::slotted(...)`/`::a::b` 则返回 `None` 回落迭代栈。
+#[inline]
+fn try_compound_specificity_fast(comp: &CompoundSelector) -> Option<Specificity> {
+    let mut total = match &comp.element {
+        Some(
+            ElementSelector::Tag(_)
+            | ElementSelector::AnyNamespaceTag(_)
+            | ElementSelector::NoNamespaceTag(_),
+        ) => Specificity::ELEMENT,
+        Some(
+            ElementSelector::Universal
+            | ElementSelector::AnyNamespaceUniversal
+            | ElementSelector::NoNamespaceUniversal,
+        )
+        | None => Specificity::ZERO,
+    };
+    for simple in &comp.simples {
+        match simple {
+            SimpleSelector::Nesting => {}
+            SimpleSelector::Id(_) => total = total + Specificity::ID,
+            SimpleSelector::Class(_) | SimpleSelector::Attribute(_) => {
+                total = total + Specificity::CLASS;
+            }
+            SimpleSelector::PseudoClass(p) => match p {
+                PseudoClass::Where(_) => {}
+                PseudoClass::Not(_)
+                | PseudoClass::Is(_)
+                | PseudoClass::NthChildOf(_, _)
+                | PseudoClass::NthLastChildOf(_, _)
+                | PseudoClass::Has(_)
+                | PseudoClass::HostSelector(_)
+                | PseudoClass::HostContext(_) => return None,
+                _ => total = total + Specificity::CLASS,
+            },
+        }
+    }
+    if let Some(pe) = &comp.pseudo_element {
+        match pe {
+            PseudoElement::Before
+            | PseudoElement::After
+            | PseudoElement::Placeholder
+            | PseudoElement::Selection
+            | PseudoElement::Other(_) => total = total + Specificity::ELEMENT,
+            PseudoElement::Slotted(_) | PseudoElement::Chained(_, _) => return None,
+        }
+    }
+    Some(total)
+}
+
 impl ComplexSelector {
-    /// 按 W3C Selectors Level 4 / ADR-0074 规则计算特异性（迭代实现，免疫深树栈溢出）。
+    /// 按 W3C Selectors Level 4 / ADR-0074 规则计算特异性（常规选择器零分配，深树自动回落迭代栈）。
     pub fn specificity(&self) -> Specificity {
+        if let Some(mut total) = try_compound_specificity_fast(&self.head) {
+            let mut all_fast = true;
+            for (_, comp) in &self.tail {
+                if let Some(s) = try_compound_specificity_fast(comp) {
+                    total = total + s;
+                } else {
+                    all_fast = false;
+                    break;
+                }
+            }
+            if all_fast {
+                return total;
+            }
+        }
         eval_specificity(SpecFrame::Complex(self))
     }
 
@@ -1213,9 +1277,10 @@ impl ComplexSelector {
 }
 
 impl CompoundSelector {
-    /// 计算复合选择器的特异性（迭代实现，免疫深树栈溢出）。
+    /// 计算复合选择器的特异性（常规选择器零分配，深树自动回落迭代栈）。
     pub fn specificity(&self) -> Specificity {
-        eval_specificity(SpecFrame::Compound(self))
+        try_compound_specificity_fast(self)
+            .unwrap_or_else(|| eval_specificity(SpecFrame::Compound(self)))
     }
 
     pub(crate) fn collect_class_hooks_into(

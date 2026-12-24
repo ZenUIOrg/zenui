@@ -15,6 +15,9 @@ impl State {
     /// （结构、属性、语义或焦点）变化时推进；`take_tree` 在刷新期间移除
     /// 缓存，槽位复用不会让旧根命中新元素。
     pub(super) fn modal_roots(&self, key: TreeSlot) -> Vec<(usize, NodeId, ModalMode)> {
+        if self.modal_elements.is_empty() {
+            return Vec::new();
+        }
         let Some(revision) = self.tree(key).map(|tree| tree.revision) else {
             return Vec::new();
         };
@@ -23,7 +26,15 @@ impl State {
         {
             return cached.roots.clone();
         }
-        let roots = self.compute_modal_roots(key);
+        let has_in_tree = self
+            .modal_elements
+            .iter()
+            .any(|slot| self.tree_for_element(*slot) == Some(key));
+        let roots = if has_in_tree {
+            self.compute_modal_roots(key)
+        } else {
+            Vec::new()
+        };
         self.modal_cache.borrow_mut().insert(
             key,
             ModalRootCache {
@@ -68,18 +79,41 @@ impl State {
             .map(|(slot, id, _)| (*slot, *id))
     }
 
-    /// 元素自身或任一祖先声明了通用 `inert` 属性。
+    /// 元素自身或任一祖先声明了通用 `inert` 属性（沿父链零堆分配直走）。
     pub(super) fn element_has_inert_ancestor(&self, element: usize) -> bool {
-        self.element_path(element)
-            .into_iter()
-            .any(|slot| self.element_attr_bool(slot, "inert") == Some(true))
+        self.element_or_ancestor_has_bool_attr(element, "inert")
     }
 
     /// 元素自身或任一祖先声明了 `persistent` 属性（豁免模态背景惰性，如 Toast 层）。
     pub(super) fn element_has_persistent_ancestor(&self, element: usize) -> bool {
-        self.element_path(element)
-            .into_iter()
-            .any(|slot| self.element_attr_bool(slot, "persistent") == Some(true))
+        self.element_or_ancestor_has_bool_attr(element, "persistent")
+    }
+
+    fn element_or_ancestor_has_bool_attr(&self, element: usize, attr: &'static str) -> bool {
+        let Some(held) = self.elements.get(element) else {
+            return false;
+        };
+        let mut node = held.id.node();
+        loop {
+            let Ok(slot) = self.nodes.get(node) else {
+                return false;
+            };
+            if slot.kind == Some(NodeKindTag::Element) {
+                let elem_slot = slot.payload as usize;
+                if self
+                    .elements
+                    .get(elem_slot)
+                    .is_some_and(|e| e.id.node() == node)
+                    && self.element_attr_bool(elem_slot, attr) == Some(true)
+                {
+                    return true;
+                }
+            }
+            let Some(parent) = slot.parent else {
+                return false;
+            };
+            node = parent;
+        }
     }
 
     /// 元素是否处于惰性状态（通用 `inert` 或位于 `Full` 模态作用域之外且非 `persistent`）。
@@ -348,6 +382,14 @@ impl State {
         let changed = !held.active_descendant_dynamic || held.active_descendant != target;
         held.active_descendant = target;
         held.active_descendant_dynamic = true;
+        if target.is_some() {
+            if !self.active_descendant_owners.contains(&element) {
+                self.active_descendant_owners.push(element);
+            }
+        } else {
+            self.active_descendant_owners
+                .retain(|&owner| owner != element);
+        }
         changed
     }
 

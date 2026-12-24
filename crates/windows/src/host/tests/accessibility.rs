@@ -4419,3 +4419,181 @@ fn s07_paint_only_hover_skips_uia_rebuild_while_title_enabled_clear_and_scroll_r
     assert_ne!(gen6, gen1, "scroll must advance a11y_generation");
     assert!(!Arc::ptr_eq(&tree5, &tree6));
 }
+
+#[test]
+fn lazy_uia_materializes_from_committed_snapshot_and_cancelmode_flushes_size_move() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    // 清空发布槽与 `last_snapshot`，模拟惰性未发布状态叠加 `facts_changed` 清空前瞻快照，
+    // 验证按需派生仅依赖与 `scene` 成对的 `committed_snapshot`（不受宿主机全局 UIA 监听态干扰）。
+    with_main(&mut host, |_host, window| {
+        window.uia_active = false;
+        window.accessibility.clear();
+        *window.a11y_published_meta.borrow_mut() = None;
+        window.last_snapshot = None;
+        Ok(())
+    });
+    assert!(host.windows[MAIN].accessibility.tree().is_none());
+    let materialized = host
+        .accessibility_tree(MAIN)
+        .expect("lazy accessibility_tree must materialize from committed_snapshot");
+    assert!(
+        materialized.root().name().contains("Todo") || !materialized.root().name().is_empty(),
+        "materialized root should have valid title"
+    );
+
+    // 验证 WM_GETOBJECT 路径在 last_snapshot 为 None 时同样能成功激活并交付 provider。
+    let hwnd = host.windows[MAIN].hwnd();
+    with_main(&mut host, |_host, window| {
+        window.uia_active = false;
+        window.accessibility.clear();
+        *window.a11y_published_meta.borrow_mut() = None;
+        window.last_snapshot = None;
+        Ok(())
+    });
+    assert!(
+        host.accessibility_provider(hwnd).is_some(),
+        "WM_GETOBJECT must activate UIA and return provider even when last_snapshot is None"
+    );
+    assert!(host.windows[MAIN].uia_active);
+
+    // 验证模态缩放期间延后发布，且退出/WM_CANCELMODE 时即便 `last_snapshot` 为 None 也由 `committed_snapshot` 补发。
+    host.set_in_size_move(hwnd, true);
+    with_main(&mut host, |_host, window| {
+        window.accessibility.clear();
+        *window.a11y_published_meta.borrow_mut() = None;
+        window.paint_requested = true;
+        Ok(())
+    });
+    host.render().expect("render during size-move");
+    assert!(
+        host.windows[MAIN].accessibility.tree().is_none(),
+        "in_size_move must defer accessibility publication during modal resize"
+    );
+    with_main(&mut host, |_host, window| {
+        window.last_snapshot = None;
+        Ok(())
+    });
+    host.set_in_size_move(hwnd, false);
+    assert!(!host.windows[MAIN].in_size_move);
+    assert!(
+        host.windows[MAIN].accessibility.tree().is_some(),
+        "exiting size-move (including WM_CANCELMODE) must flush deferred accessibility tree"
+    );
+}
+
+#[test]
+fn ensure_scene_zero_size_suppresses_lazy_uia_resurrection() {
+    use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+
+    let mut host = open_host();
+    host.render().expect("initial render");
+    assert!(
+        host.accessibility_tree(MAIN).is_some(),
+        "initial render publishes accessibility tree"
+    );
+
+    // 将原生 HWND 最小化使真实 `client_size` 变为 0×0，直接走 `ensure_scene` 0×0 撤回分支：
+    // 验证 `ensure_scene` 返回 `Ok(None)` 并同步设置 `a11y_suppressed = true`、清空
+    // `a11y_published_meta`，防止后续惰性查询从 `committed_snapshot` 复活旧树。
+    let hwnd = host.windows[MAIN].hwnd();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+    assert_eq!(
+        client_size(hwnd).expect("minimized client size"),
+        (0, 0),
+        "minimized HWND must report 0x0 client rect"
+    );
+    let ensured = with_main(&mut host, |host, window| {
+        window.scene = None;
+        host.ensure_scene(window).map(|s| s.is_some())
+    });
+    assert!(!ensured, "ensure_scene must return None on 0x0 client rect");
+    assert!(
+        host.windows[MAIN].a11y_suppressed,
+        "ensure_scene 0x0 branch must set a11y_suppressed"
+    );
+    assert!(
+        host.windows[MAIN].a11y_published_meta.borrow().is_none(),
+        "ensure_scene 0x0 branch must clear a11y_published_meta"
+    );
+    assert!(
+        host.accessibility_tree(MAIN).is_none(),
+        "suppressed zero-size window must not lazily resurrect stale accessibility tree"
+    );
+    assert!(
+        host.accessibility_provider(hwnd).is_none(),
+        "WM_GETOBJECT must refuse provider delivery while a11y_suppressed is true"
+    );
+    assert!(
+        host.windows[MAIN].accessibility.tree().is_none(),
+        "WM_GETOBJECT must not resurrect accessibility tree while a11y_suppressed is true"
+    );
+}
+
+#[test]
+fn geometry_sync_retries_after_uncommitted_build_scene() {
+    let mut runtime = Runtime::new();
+    let observed_width = Rc::new(Cell::new(0.0f32));
+    let observed_width_cb = Rc::clone(&observed_width);
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(300, 200), move |_| {
+                let observed = Rc::clone(&observed_width_cb);
+                view! {
+                    <view class="p-[8px] bg-[#ffffff]">
+                        <view
+                            aria:label="HoverCard"
+                            class="w-[100px] h-[40px] hover:w-[200px] bg-[#224488]"
+                            on:resize={move |ev: &mut zenui_runtime::ResizeEvent| {
+                                observed.set(ev.width());
+                            }}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare geometry window");
+
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open geometry host");
+    host.render().expect("frame 1");
+    assert!(
+        (observed_width.get() - 100.0).abs() < 1.0,
+        "initial resize should report 100px, got {}",
+        observed_width.get()
+    );
+
+    // 模拟悬停触发 `build_scene` 更新了 RetainedLayout（nodes_recomputed > 0），但本帧呈现因
+    // `Timeout` / `Occluded` 提前返回未提交 `sync_scene_geometries`；
+    // 下一帧重试时 `nodes_recomputed == 0`，仍必须将新几何（width=200）回写并派发 `on:resize`。
+    let card_id = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snapshot")
+        .find_label("HoverCard")
+        .expect("HoverCard")
+        .id();
+    with_main(&mut host, |host, window| {
+        window.hovered = Some(card_id);
+        let snapshot = host
+            .runtime
+            .presentation_of(window.ctx)
+            .expect("presentation snapshot");
+        let (w, h) = client_size(window.hwnd())?;
+        let _uncommitted = host.build_scene(window, &snapshot, None, w, h, false)?;
+        assert!(
+            window.last_geom_sync.is_none(),
+            "build_scene with recomputed layout must invalidate last_geom_sync"
+        );
+        window.paint_requested = true;
+        Ok(())
+    });
+    host.render().expect("retry commit frame");
+    assert!(
+        (observed_width.get() - 200.0).abs() < 1.0,
+        "retried commit after uncommitted build_scene must deliver on:resize width 200, got {}",
+        observed_width.get()
+    );
+}

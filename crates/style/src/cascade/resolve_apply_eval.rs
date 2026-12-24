@@ -1,5 +1,6 @@
 //! 标准长手属性的细粒度求值辅助与计算值规范格式化。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator, Unit};
@@ -7,8 +8,8 @@ use zenui_css::value::{CssValue, ListSeparator, Unit};
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_clamp_f64,
     css_clamp_non_neg_unbounded, css_saturate_i32, eval_angle_deg_f64, eval_css_qty,
-    eval_length_px, eval_px_percent_lp, format_css_number, format_css_px, format_length_percentage,
-    format_px_percent_text, make_percent_lp,
+    eval_length_px, eval_px_percent_lp_opt_text, format_css_number, format_css_px,
+    format_length_percentage, format_px_percent_text, make_percent_lp_opt_text,
 };
 use super::color_eval::ColorEvalCtx;
 use super::computed::{
@@ -56,11 +57,12 @@ pub(crate) fn eval_integer(value: &CssValue, ctx: &CalcContext) -> Option<i32> {
     }
 }
 
-pub(crate) fn eval_lp(
+pub(crate) fn eval_lp_opt_text(
     value: &CssValue,
     ctx: &CalcContext,
     non_negative: bool,
-) -> Option<(LengthPercentage, String)> {
+    need_text: bool,
+) -> Option<(LengthPercentage, Cow<'static, str>)> {
     let is_calc = matches!(value, CssValue::Calc(_));
     let q = eval_css_qty(value, ctx)?;
     match q {
@@ -70,18 +72,28 @@ pub(crate) fn eval_lp(
             }
             let v = if non_negative { px.max(0.0) } else { px };
             let lp = LengthPercentage::Px(FixedPx::from_f64_px(v));
-            Some((lp, format_css_px(v)))
+            let txt = if need_text {
+                Cow::Owned(format_css_px(v))
+            } else {
+                Cow::Borrowed("")
+            };
+            Some((lp, txt))
         }
         EvalQty::Number(0.0) if !is_calc => {
-            Some((LengthPercentage::Px(FixedPx::ZERO), "0px".to_owned()))
+            Some((LengthPercentage::Px(FixedPx::ZERO), Cow::Borrowed("0px")))
         }
         EvalQty::Percent(pct) => {
             if non_negative && pct < 0.0 && !is_calc {
                 return None;
             }
-            Some(make_percent_lp(pct, non_negative))
+            Some(make_percent_lp_opt_text(pct, non_negative, need_text))
         }
-        EvalQty::PxPercent { px, pct } => Some(eval_px_percent_lp(px, pct, non_negative)),
+        EvalQty::PxPercent { px, pct } => Some(eval_px_percent_lp_opt_text(
+            px,
+            pct,
+            non_negative,
+            need_text,
+        )),
         EvalQty::DeferredMath(node) => {
             let final_node = if non_negative {
                 DeferredMathNode::ClampNonNegative(Box::new(node))
@@ -89,10 +101,24 @@ pub(crate) fn eval_lp(
                 node
             };
             let lp = MathLengthId::try_intern(final_node).map(LengthPercentage::Math)?;
-            Some((lp, format_length_percentage(lp)))
+            let txt = if need_text {
+                Cow::Owned(format_length_percentage(lp))
+            } else {
+                Cow::Borrowed("")
+            };
+            Some((lp, txt))
         }
         _ => None,
     }
+}
+
+pub(crate) fn eval_lp(
+    value: &CssValue,
+    ctx: &CalcContext,
+    non_negative: bool,
+) -> Option<(LengthPercentage, String)> {
+    let (lp, txt) = eval_lp_opt_text(value, ctx, non_negative, true)?;
+    Some((lp, txt.into_owned()))
 }
 
 /// 零驻留格式化 `<length-percentage>`（与 [`eval_lp`] 文本完全一致，但不向 `MATH_LENGTHS` 驻留句柄）。
@@ -134,51 +160,69 @@ pub(crate) fn format_lp_text(
     }
 }
 
+pub(crate) fn eval_lp_or_auto_opt_text(
+    value: &CssValue,
+    ctx: &CalcContext,
+    non_negative: bool,
+    need_text: bool,
+) -> Option<(LengthPercentageOrAuto, Cow<'static, str>)> {
+    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
+        return Some((LengthPercentageOrAuto::Auto, Cow::Borrowed("auto")));
+    }
+    let (lp, txt) = eval_lp_opt_text(value, ctx, non_negative, need_text)?;
+    Some((LengthPercentageOrAuto::Value(lp), txt))
+}
+
 pub(crate) fn eval_lp_or_auto(
     value: &CssValue,
     ctx: &CalcContext,
     non_negative: bool,
 ) -> Option<(LengthPercentageOrAuto, String)> {
-    if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
-        return Some((LengthPercentageOrAuto::Auto, "auto".to_owned()));
-    }
-    let (lp, txt) = eval_lp(value, ctx, non_negative)?;
-    Some((LengthPercentageOrAuto::Value(lp), txt))
+    let (v, txt) = eval_lp_or_auto_opt_text(value, ctx, non_negative, true)?;
+    Some((v, txt.into_owned()))
 }
 
-pub(crate) fn eval_size(
+pub(crate) fn eval_size_opt_text(
     value: &CssValue,
     ctx: &CalcContext,
     is_max: bool,
     allow_content: bool,
     allow_webkit_fill_available: bool,
-) -> Option<(SizeValue, String)> {
+    need_text: bool,
+) -> Option<(SizeValue, Cow<'static, str>)> {
     if let CssValue::Ident(s) = value {
-        let lower = s.to_ascii_lowercase();
-        return match lower.as_str() {
-            "auto" if !is_max => Some((SizeValue::Auto, lower)),
-            "none" if is_max => Some((SizeValue::None, lower)),
-            "content" if allow_content => Some((SizeValue::Content, lower)),
-            "min-content" => Some((SizeValue::MinContent, lower)),
-            "max-content" => Some((SizeValue::MaxContent, lower)),
-            "fit-content" => Some((SizeValue::FitContent, lower)),
-            "stretch" => Some((SizeValue::Stretch, lower)),
-            "-webkit-fill-available" if allow_webkit_fill_available => {
-                Some((SizeValue::Stretch, "stretch".to_owned()))
-            }
-            _ => None,
+        let matched = if !is_max && s.eq_ignore_ascii_case("auto") {
+            Some((SizeValue::Auto, "auto"))
+        } else if is_max && s.eq_ignore_ascii_case("none") {
+            Some((SizeValue::None, "none"))
+        } else if allow_content && s.eq_ignore_ascii_case("content") {
+            Some((SizeValue::Content, "content"))
+        } else if s.eq_ignore_ascii_case("min-content") {
+            Some((SizeValue::MinContent, "min-content"))
+        } else if s.eq_ignore_ascii_case("max-content") {
+            Some((SizeValue::MaxContent, "max-content"))
+        } else if s.eq_ignore_ascii_case("fit-content") {
+            Some((SizeValue::FitContent, "fit-content"))
+        } else if s.eq_ignore_ascii_case("stretch")
+            || (allow_webkit_fill_available && s.eq_ignore_ascii_case("-webkit-fill-available"))
+        {
+            Some((SizeValue::Stretch, "stretch"))
+        } else {
+            None
         };
+        return matched.map(|(v, kw)| (v, Cow::Borrowed(kw)));
     }
     if matches!(value, CssValue::Function { name, .. } if name.eq_ignore_ascii_case("calc-size")) {
-        return super::calc_size::eval_calc_size(
+        let (v, txt) = super::calc_size::eval_calc_size(
             value,
             ctx,
             !is_max,
             allow_content,
             allow_webkit_fill_available,
-        );
+        )?;
+        return Some((v, Cow::Owned(txt)));
     }
-    let (lp, txt) = eval_lp(value, ctx, true)?;
+    let (lp, txt) = eval_lp_opt_text(value, ctx, true, need_text)?;
     Some((SizeValue::Length(lp), txt))
 }
 
@@ -264,15 +308,22 @@ pub(crate) fn eval_aspect_ratio(
     }
 }
 
-pub(crate) fn eval_border_width(value: &CssValue, ctx: &CalcContext) -> Option<(FixedPx, String)> {
+pub(crate) fn eval_border_width_opt_text(
+    value: &CssValue,
+    ctx: &CalcContext,
+    need_text: bool,
+) -> Option<(FixedPx, Cow<'static, str>)> {
     if let CssValue::Ident(s) = value {
-        let px = match s.to_ascii_lowercase().as_str() {
-            "thin" => 1.0,
-            "medium" => 3.0,
-            "thick" => 5.0,
-            _ => return None,
+        let (px, kw) = if s.eq_ignore_ascii_case("thin") {
+            (1.0, "1px")
+        } else if s.eq_ignore_ascii_case("medium") {
+            (3.0, "3px")
+        } else if s.eq_ignore_ascii_case("thick") {
+            (5.0, "5px")
+        } else {
+            return None;
         };
-        return Some((FixedPx::from_f64_px(px), format_css_px(px)));
+        return Some((FixedPx::from_f64_px(px), Cow::Borrowed(kw)));
     }
     let is_calc = matches!(value, CssValue::Calc(_));
     let px = eval_length_px(value, ctx)?;
@@ -280,39 +331,54 @@ pub(crate) fn eval_border_width(value: &CssValue, ctx: &CalcContext) -> Option<(
         return None;
     }
     let clamped = px.max(0.0);
-    Some((FixedPx::from_f64_px(clamped), format_css_px(clamped)))
+    let txt = if need_text {
+        Cow::Owned(format_css_px(clamped))
+    } else {
+        Cow::Borrowed("")
+    };
+    Some((FixedPx::from_f64_px(clamped), txt))
 }
 
-pub(crate) fn eval_border_style(
+pub(crate) fn eval_border_style_opt_text(
     value: &CssValue,
     is_outline: bool,
-) -> Option<(BorderStyleVal, String)> {
+) -> Option<(BorderStyleVal, Cow<'static, str>)> {
     let CssValue::Ident(s) = value else {
         return None;
     };
-    let lower = s.to_ascii_lowercase();
-    let v = match lower.as_str() {
-        "none" => BorderStyleVal::None,
-        "hidden" if !is_outline => BorderStyleVal::Hidden,
-        "solid" => BorderStyleVal::Solid,
-        "dashed" => BorderStyleVal::Dashed,
-        "dotted" => BorderStyleVal::Dotted,
-        "double" => BorderStyleVal::Double,
-        "groove" => BorderStyleVal::Groove,
-        "ridge" => BorderStyleVal::Ridge,
-        "inset" => BorderStyleVal::Inset,
-        "outset" => BorderStyleVal::Outset,
-        "auto" if is_outline => BorderStyleVal::Auto,
-        _ => return None,
+    let (v, kw) = if s.eq_ignore_ascii_case("none") {
+        (BorderStyleVal::None, "none")
+    } else if !is_outline && s.eq_ignore_ascii_case("hidden") {
+        (BorderStyleVal::Hidden, "hidden")
+    } else if s.eq_ignore_ascii_case("solid") {
+        (BorderStyleVal::Solid, "solid")
+    } else if s.eq_ignore_ascii_case("dashed") {
+        (BorderStyleVal::Dashed, "dashed")
+    } else if s.eq_ignore_ascii_case("dotted") {
+        (BorderStyleVal::Dotted, "dotted")
+    } else if s.eq_ignore_ascii_case("double") {
+        (BorderStyleVal::Double, "double")
+    } else if s.eq_ignore_ascii_case("groove") {
+        (BorderStyleVal::Groove, "groove")
+    } else if s.eq_ignore_ascii_case("ridge") {
+        (BorderStyleVal::Ridge, "ridge")
+    } else if s.eq_ignore_ascii_case("inset") {
+        (BorderStyleVal::Inset, "inset")
+    } else if s.eq_ignore_ascii_case("outset") {
+        (BorderStyleVal::Outset, "outset")
+    } else if is_outline && s.eq_ignore_ascii_case("auto") {
+        (BorderStyleVal::Auto, "auto")
+    } else {
+        return None;
     };
-    Some((v, lower))
+    Some((v, Cow::Borrowed(kw)))
 }
 
 /// 单一真源对齐属性解析器（供 `decl_validate`、`place-*` 简写与 `resolve_apply` 共同复用）。
-pub(crate) fn eval_align_for_prop(
+pub(crate) fn eval_align_for_prop_cow(
     prop: StandardProperty,
     value: &CssValue,
-) -> Option<(AlignVal, String)> {
+) -> Option<(AlignVal, Cow<'static, str>)> {
     use StandardProperty as P;
     let (
         allow_auto,
@@ -340,28 +406,38 @@ pub(crate) fn eval_align_for_prop(
         CssValue::List { .. } | CssValue::Empty => return None,
         other => std::slice::from_ref(other),
     };
-    if items.is_empty() || items.len() > 2 {
-        return None;
-    }
-    let mut parts: Vec<String> = Vec::with_capacity(items.len());
-    for item in items {
+    fn to_lower_cow(item: &CssValue) -> Option<Cow<'_, str>> {
         let CssValue::Ident(s) = item else {
             return None;
         };
-        parts.push(s.to_ascii_lowercase());
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Some(Cow::Owned(s.to_ascii_lowercase()))
+        } else {
+            Some(Cow::Borrowed(s.as_str()))
+        }
     }
-    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let (p0, p1): (Cow<'_, str>, Option<Cow<'_, str>>) = match items {
+        [a] => (to_lower_cow(a)?, None),
+        [a, b] => (to_lower_cow(a)?, Some(to_lower_cow(b)?)),
+        _ => return None,
+    };
+    let refs_buf: [&str; 2] = [p0.as_ref(), p1.as_deref().unwrap_or("")];
+    let refs: &[&str] = if p1.is_some() {
+        &refs_buf[..2]
+    } else {
+        &refs_buf[..1]
+    };
     if allow_legacy {
-        match refs.as_slice() {
-            ["legacy"] => return Some((AlignVal::Normal, "legacy".to_owned())),
-            ["legacy", dir @ ("left" | "right" | "center")]
-            | [dir @ ("left" | "right" | "center"), "legacy"] => {
-                let v = match *dir {
-                    "left" => AlignVal::Left,
-                    "right" => AlignVal::Right,
-                    _ => AlignVal::Center,
-                };
-                return Some((v, format!("legacy {dir}")));
+        match refs {
+            ["legacy"] => return Some((AlignVal::Normal, Cow::Borrowed("legacy"))),
+            ["legacy", "left"] | ["left", "legacy"] => {
+                return Some((AlignVal::Left, Cow::Borrowed("legacy left")));
+            }
+            ["legacy", "right"] | ["right", "legacy"] => {
+                return Some((AlignVal::Right, Cow::Borrowed("legacy right")));
+            }
+            ["legacy", "center"] | ["center", "legacy"] => {
+                return Some((AlignVal::Center, Cow::Borrowed("legacy center")));
             }
             _ => {}
         }
@@ -374,7 +450,7 @@ pub(crate) fn eval_align_for_prop(
         has_overflow_mod = true;
         &refs[1..]
     } else {
-        refs.as_slice()
+        refs
     };
     let val = match tail {
         ["normal"] if !has_overflow_mod => AlignVal::Normal,
@@ -399,40 +475,69 @@ pub(crate) fn eval_align_for_prop(
         _ => return None,
     };
     let canonical = if has_overflow_mod {
-        format!("{} {}", refs[0], val.as_css_str())
+        Cow::Owned(format!("{} {}", refs[0], val.as_css_str()))
     } else {
-        val.as_css_str().to_owned()
+        Cow::Borrowed(val.as_css_str())
     };
     Some((val, canonical))
 }
 
-pub(crate) fn eval_font_size(value: &CssValue, ctx: &CalcContext) -> Option<(FixedPx, String)> {
+pub(crate) fn eval_align_for_prop(
+    prop: StandardProperty,
+    value: &CssValue,
+) -> Option<(AlignVal, String)> {
+    let (v, txt) = eval_align_for_prop_cow(prop, value)?;
+    Some((v, txt.into_owned()))
+}
+
+pub(crate) fn eval_font_size_opt_text(
+    value: &CssValue,
+    ctx: &CalcContext,
+    need_text: bool,
+) -> Option<(FixedPx, Cow<'static, str>)> {
     if let CssValue::Ident(s) = value {
-        let base = match s.to_ascii_lowercase().as_str() {
-            "xx-small" => 9.0,
-            "x-small" => 10.0,
-            "small" => 13.0,
-            "medium" => 16.0,
-            "large" => 18.0,
-            "x-large" => 24.0,
-            "xx-large" => 32.0,
-            "xxx-large" => 48.0,
-            "smaller" => {
-                return Some((
-                    FixedPx::from_f64_px(ctx.elem_font_size_px / 1.2),
-                    format_css_px(ctx.elem_font_size_px / 1.2),
-                ));
-            }
-            "larger" => {
-                return Some((
-                    FixedPx::from_f64_px(ctx.elem_font_size_px * 1.2),
-                    format_css_px(ctx.elem_font_size_px * 1.2),
-                ));
-            }
-            _ => return None,
+        let base = if s.eq_ignore_ascii_case("xx-small") {
+            9.0
+        } else if s.eq_ignore_ascii_case("x-small") {
+            10.0
+        } else if s.eq_ignore_ascii_case("small") {
+            13.0
+        } else if s.eq_ignore_ascii_case("medium") {
+            16.0
+        } else if s.eq_ignore_ascii_case("large") {
+            18.0
+        } else if s.eq_ignore_ascii_case("x-large") {
+            24.0
+        } else if s.eq_ignore_ascii_case("xx-large") {
+            32.0
+        } else if s.eq_ignore_ascii_case("xxx-large") {
+            48.0
+        } else if s.eq_ignore_ascii_case("smaller") {
+            let px = ctx.elem_font_size_px / 1.2;
+            let txt = if need_text {
+                Cow::Owned(format_css_px(px))
+            } else {
+                Cow::Borrowed("")
+            };
+            return Some((FixedPx::from_f64_px(px), txt));
+        } else if s.eq_ignore_ascii_case("larger") {
+            let px = ctx.elem_font_size_px * 1.2;
+            let txt = if need_text {
+                Cow::Owned(format_css_px(px))
+            } else {
+                Cow::Borrowed("")
+            };
+            return Some((FixedPx::from_f64_px(px), txt));
+        } else {
+            return None;
         };
         let scaled = base * ctx.text_scale;
-        return Some((FixedPx::from_f64_px(scaled), format_css_px(scaled)));
+        let txt = if need_text {
+            Cow::Owned(format_css_px(scaled))
+        } else {
+            Cow::Borrowed("")
+        };
+        return Some((FixedPx::from_f64_px(scaled), txt));
     }
     let is_calc = matches!(value, CssValue::Calc(_));
     match eval_css_qty(value, ctx)? {
@@ -441,16 +546,26 @@ pub(crate) fn eval_font_size(value: &CssValue, ctx: &CalcContext) -> Option<(Fix
                 return None;
             }
             let clamped = px.max(0.0);
-            Some((FixedPx::from_f64_px(clamped), format_css_px(clamped)))
+            let txt = if need_text {
+                Cow::Owned(format_css_px(clamped))
+            } else {
+                Cow::Borrowed("")
+            };
+            Some((FixedPx::from_f64_px(clamped), txt))
         }
         EvalQty::Percent(pct) => {
             if pct < 0.0 && !is_calc {
                 return None;
             }
             let clamped = (ctx.elem_font_size_px * (pct.max(0.0) / 100.0)).max(0.0);
-            Some((FixedPx::from_f64_px(clamped), format_css_px(clamped)))
+            let txt = if need_text {
+                Cow::Owned(format_css_px(clamped))
+            } else {
+                Cow::Borrowed("")
+            };
+            Some((FixedPx::from_f64_px(clamped), txt))
         }
-        EvalQty::Number(0.0) if !is_calc => Some((FixedPx::ZERO, "0px".to_owned())),
+        EvalQty::Number(0.0) if !is_calc => Some((FixedPx::ZERO, Cow::Borrowed("0px"))),
         _ => None,
     }
 }
@@ -461,24 +576,28 @@ pub(crate) fn eval_font_weight(
     parent_weight: f64,
 ) -> Option<f64> {
     if let CssValue::Ident(s) = value {
-        return match s.to_ascii_lowercase().as_str() {
-            "normal" => Some(400.0),
-            "bold" => Some(700.0),
-            "bolder" => Some(if parent_weight < 350.0 {
+        return if s.eq_ignore_ascii_case("normal") {
+            Some(400.0)
+        } else if s.eq_ignore_ascii_case("bold") {
+            Some(700.0)
+        } else if s.eq_ignore_ascii_case("bolder") {
+            Some(if parent_weight < 350.0 {
                 400.0
             } else if parent_weight < 550.0 {
                 700.0
             } else {
                 parent_weight.max(900.0)
-            }),
-            "lighter" => Some(if parent_weight < 550.0 {
+            })
+        } else if s.eq_ignore_ascii_case("lighter") {
+            Some(if parent_weight < 550.0 {
                 parent_weight.min(100.0)
             } else if parent_weight < 750.0 {
                 400.0
             } else {
                 700.0
-            }),
-            _ => None,
+            })
+        } else {
+            None
         };
     }
     let is_calc = matches!(value, CssValue::Calc(_));
@@ -555,12 +674,17 @@ pub(crate) fn eval_font_variant_numeric(
     ))
 }
 
-pub(crate) fn eval_line_height(
+pub(crate) fn eval_line_height_opt_text(
     value: &CssValue,
     ctx: &CalcContext,
-) -> Option<(ComputedLineHeight, Option<LineHeightExact>, String)> {
+    need_text: bool,
+) -> Option<(
+    ComputedLineHeight,
+    Option<LineHeightExact>,
+    Cow<'static, str>,
+)> {
     if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal")) {
-        return Some((ComputedLineHeight::Normal, None, "normal".to_owned()));
+        return Some((ComputedLineHeight::Normal, None, Cow::Borrowed("normal")));
     }
     let is_calc = matches!(value, CssValue::Calc(_));
     let no_pct_ctx = CalcContext {
@@ -578,15 +702,16 @@ pub(crate) fn eval_line_height(
             }
             let clamped = css_clamp_non_neg_unbounded(n);
             let factor = FixedFactor::from_f64(clamped);
-            let used_px = (clamped * ctx.elem_font_size_px).min(f64::from(f32::MAX));
             // 仅当定点 `FixedFactor` 无法无损承载原始倍数时才稀疏装箱 `LineHeightExact`，避免常见 `line-height: 1.5` 触发 `Box<CssomExtras>` 分配。
             let exact = ((factor.to_f64() - clamped).abs() > 1e-12 || clamped > 2000.0)
                 .then(|| LineHeightExact::Number(MathF64::from_f64(clamped)));
-            Some((
-                ComputedLineHeight::Number(factor),
-                exact,
-                format!("{}px", format_css_number(used_px)),
-            ))
+            let txt = if need_text {
+                let used_px = (clamped * ctx.elem_font_size_px).min(f64::from(f32::MAX));
+                Cow::Owned(format!("{}px", format_css_number(used_px)))
+            } else {
+                Cow::Borrowed("")
+            };
+            Some((ComputedLineHeight::Number(factor), exact, txt))
         }
         EvalQty::Px(px) => {
             if px < 0.0 && !is_calc {
@@ -597,10 +722,15 @@ pub(crate) fn eval_line_height(
             } else {
                 px.min(f64::from(super::types::MAX_CSS_PX_VALUE))
             };
+            let txt = if need_text {
+                Cow::Owned(format_css_px(clamped))
+            } else {
+                Cow::Borrowed("")
+            };
             Some((
                 ComputedLineHeight::Px(FixedPx::from_f64_px(clamped)),
                 None,
-                format_css_px(clamped),
+                txt,
             ))
         }
         EvalQty::Percent(pct) => {
@@ -615,11 +745,12 @@ pub(crate) fn eval_line_height(
             let px = (ctx.elem_font_size_px * (pct_clamped / 100.0)).max(0.0);
             let exact = (px > f64::from(super::types::MAX_CSS_PX_VALUE))
                 .then(|| LineHeightExact::Px(MathF64::from_f64(px)));
-            Some((
-                ComputedLineHeight::Px(FixedPx::from_f64_px(px)),
-                exact,
-                format!("{}px", format_css_number(px)),
-            ))
+            let txt = if need_text {
+                Cow::Owned(format!("{}px", format_css_number(px)))
+            } else {
+                Cow::Borrowed("")
+            };
+            Some((ComputedLineHeight::Px(FixedPx::from_f64_px(px)), exact, txt))
         }
         _ => None,
     }

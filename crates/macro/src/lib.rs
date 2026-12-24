@@ -8,8 +8,9 @@
 //! `extern crate … as zenui` 别名。宏不依赖 runtime、view、render、host 或
 //! facade，也不在展开期执行用户代码；语法错误经 `syn::Error` 变成编译错误。
 //! 展开产物里带进程级状态的地方只有 `zenui-style` 的驻留表调用
-//! （`Sheet::interned_lowered_class` / `Sheet::interned_class_tokens`），以及
-//! `#[component]` 声明的组件级作用域表与懒编译缓存 `static`。
+//! （`Sheet::interned_lowered_class` / `Sheet::interned_class_tokens`）、
+//! `#[component]` 声明的组件级作用域表与懒编译缓存 `static`，以及 `view!` / `recipe!`
+//! 调用点为静态类、内联样式与块级样式表生成的 `OnceLock` 缓存 `static`。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -536,8 +537,8 @@ fn lower_intrinsic(
 /// 把节点包进作用域块。
 ///
 /// 块里生成非工具类 token 的 const 断言，并给节点挂上作用域表与 class token
-/// 表：作用域表引用 `#[component]` 声明的组件级 `static`，class token 表按内容
-/// 驻留，节点块里不再声明任何 `static`。作用域表落在 components 原点，class
+/// 表：作用域表引用 `#[component]` 声明的组件级 `static`，静态 class token 表经
+/// 调用点 `OnceLock` 缓存并按内容驻留。作用域表落在 components 原点，class
 /// token 表落在 utilities 原点；组件与结构节点把两张表传给它们产出的顶层节点。
 fn scoped(
     node: &TokenStream,
@@ -572,7 +573,13 @@ fn scoped(
         quote! {
             #root::view::PlanNode::with_caller_sheet(
                 #node,
-                #sheet::interned_class_tokens(&[#(#tokens),*]),
+                {
+                    static __ZENUI_CLASS_TOKENS_SHEET: ::std::sync::OnceLock<&'static #sheet> =
+                        ::std::sync::OnceLock::new();
+                    *__ZENUI_CLASS_TOKENS_SHEET.get_or_init(|| {
+                        #sheet::interned_class_tokens(&[#(#tokens),*])
+                    })
+                },
             )
         }
     };

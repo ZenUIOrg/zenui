@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockWriteGuard};
+
+use super::slab::ChunkedSlab;
 
 /// 自定义属性驻留表的容量上限，避免动态输入导致无界内存增长。
 pub const MAX_INTERNED_PROPERTIES: usize = 65_536;
@@ -79,18 +81,23 @@ impl CustomPropId {
         if name.len() > MAX_INTERNED_NAME_BYTES {
             return Err(InternCapacityError);
         }
-        let mut table = prop_interner();
+        {
+            let table = prop_interner_read();
+            if let Some(&id) = table.by_name.get(name) {
+                return Ok(Self(id));
+            }
+            if table.len >= MAX_INTERNED_PROPERTIES {
+                return Err(InternCapacityError);
+            }
+        }
+        let mut table = prop_interner_write();
         if let Some(&id) = table.by_name.get(name) {
             return Ok(Self(id));
         }
-        if table.names.len() >= MAX_INTERNED_PROPERTIES {
+        if table.len >= MAX_INTERNED_PROPERTIES {
             return Err(InternCapacityError);
         }
-        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
-        let id = table.names.len() as u32;
-        table.names.push(leaked);
-        table.by_name.insert(leaked, id);
-        Ok(Self(id))
+        Ok(intern_prop_infallible(&mut table, name))
     }
 
     /// 检查当前驻留表是否可接纳 `name`（不写入驻留表），供两阶段事务性转换使用。
@@ -98,8 +105,8 @@ impl CustomPropId {
         if name.len() > MAX_INTERNED_NAME_BYTES {
             return Err(InternCapacityError);
         }
-        let table = prop_interner();
-        if table.by_name.contains_key(name) || table.names.len() < MAX_INTERNED_PROPERTIES {
+        let table = prop_interner_read();
+        if table.by_name.contains_key(name) || table.len < MAX_INTERNED_PROPERTIES {
             Ok(())
         } else {
             Err(InternCapacityError)
@@ -125,15 +132,14 @@ impl CustomPropId {
         if name.len() > MAX_INTERNED_NAME_BYTES || !PropertyId::is_valid_custom_name(name) {
             return None;
         }
-        let table = prop_interner();
+        let table = prop_interner_read();
         table.by_name.get(name).copied().map(Self)
     }
 
-    /// 驻留后的原始名称（自定义属性保留原大小写）。
+    /// 驻留后的原始名称（自定义属性保留原大小写；读路径完全无锁）。
+    #[inline]
     pub fn as_str(self) -> &'static str {
-        let table = prop_interner();
-        table
-            .names
+        PROP_NAMES
             .get(self.0 as usize)
             .copied()
             .expect("CustomPropId is always minted by the interner")
@@ -153,17 +159,32 @@ impl fmt::Debug for CustomPropId {
 
 struct PropInterner {
     by_name: HashMap<&'static str, u32>,
-    names: Vec<&'static str>,
+    len: usize,
+}
+
+const _: () = assert!(256 * 256 == MAX_INTERNED_PROPERTIES);
+static PROP_NAMES: ChunkedSlab<&'static str, 256, 256> = ChunkedSlab::new();
+
+fn intern_prop_infallible(table: &mut PropInterner, name: &str) -> CustomPropId {
+    if let Some(&id) = table.by_name.get(name) {
+        return CustomPropId(id);
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    let id = table.len as u32;
+    PROP_NAMES.set(id as usize, leaked);
+    table.len += 1;
+    table.by_name.insert(leaked, id);
+    CustomPropId(id)
 }
 
 /// 全局自定义属性驻留表的批处理锁守卫：先校验整批新增数与字节上限，再不可失败地写入。
 ///
 /// 与值池联合提交时，调用方必须始终按 `PROP_INTERNER -> VALUE_POOL` 的固定顺序加锁。
-pub(crate) struct PropInternerBatchGuard(std::sync::MutexGuard<'static, PropInterner>);
+pub(crate) struct PropInternerBatchGuard(RwLockWriteGuard<'static, PropInterner>);
 
 impl PropInternerBatchGuard {
     pub(crate) fn lock() -> Self {
-        Self(prop_interner())
+        Self(prop_interner_write())
     }
 
     pub(crate) fn check_batch<'a>(
@@ -181,8 +202,7 @@ impl PropInternerBatchGuard {
         }
         if self
             .0
-            .names
-            .len()
+            .len
             .checked_add(new_names.len())
             .is_none_or(|total| total > MAX_INTERNED_PROPERTIES)
         {
@@ -192,34 +212,36 @@ impl PropInternerBatchGuard {
     }
 
     pub(crate) fn intern_infallible(&mut self, name: &str) -> CustomPropId {
-        if let Some(&id) = self.0.by_name.get(name) {
-            return CustomPropId(id);
-        }
-        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
-        let id = self.0.names.len() as u32;
-        self.0.names.push(leaked);
-        self.0.by_name.insert(leaked, id);
-        CustomPropId(id)
+        intern_prop_infallible(&mut self.0, name)
     }
 }
 
-static PROP_INTERNER: OnceLock<Mutex<PropInterner>> = OnceLock::new();
+static PROP_INTERNER: OnceLock<RwLock<PropInterner>> = OnceLock::new();
 
-fn prop_interner() -> std::sync::MutexGuard<'static, PropInterner> {
-    PROP_INTERNER
-        .get_or_init(|| {
-            Mutex::new(PropInterner {
-                by_name: HashMap::new(),
-                names: Vec::new(),
-            })
+fn prop_interner_lock() -> &'static RwLock<PropInterner> {
+    PROP_INTERNER.get_or_init(|| {
+        RwLock::new(PropInterner {
+            by_name: HashMap::new(),
+            len: 0,
         })
-        .lock()
+    })
+}
+
+fn prop_interner_read() -> std::sync::RwLockReadGuard<'static, PropInterner> {
+    prop_interner_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn prop_interner_write() -> RwLockWriteGuard<'static, PropInterner> {
+    prop_interner_lock()
+        .write()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 pub(crate) fn is_custom_interned(name: &str) -> bool {
-    prop_interner().by_name.contains_key(name)
+    prop_interner_read().by_name.contains_key(name)
 }
 
 /// 声明标准属性枚举及其元数据的内部宏，避免在多处平行维护 250+ 条属性清单。

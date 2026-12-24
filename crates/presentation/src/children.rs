@@ -143,6 +143,43 @@ impl SnapshotChildren {
             _ => false,
         }
     }
+
+    /// 等长序列的块级共享剪枝差分：按 16 条块用 `Arc::ptr_eq` 跳过未变化整块与未变化子节点句柄，
+    /// 仅对句柄地址不同的配对调用 `f(index, old_node, new_node)`；`f` 返回 `false` 时立即提前终止。
+    pub(crate) fn diff_unshared_pairs<'a, 'b>(
+        &'a self,
+        other: &'b Self,
+        mut f: impl FnMut(usize, &'a SnapshotNode, &'b SnapshotNode) -> bool,
+    ) -> bool {
+        debug_assert_eq!(self.len(), other.len());
+        match (self.chunks.as_ref(), other.chunks.as_ref()) {
+            (None, None) => true,
+            (Some(l_arc), Some(r_arc)) => {
+                if Arc::ptr_eq(l_arc, r_arc) {
+                    return true;
+                }
+                let l_chunks = l_arc.as_slice();
+                let r_chunks = r_arc.as_slice();
+                debug_assert_eq!(l_chunks.len(), r_chunks.len());
+                for (chunk_idx, (lc, rc)) in l_chunks.iter().zip(r_chunks.iter()).enumerate() {
+                    if Arc::ptr_eq(lc, rc) {
+                        continue;
+                    }
+                    let base = chunk_idx * CHILD_CHUNK;
+                    for (slot, (ln, rn)) in lc.iter().zip(rc.iter()).enumerate() {
+                        if Arc::ptr_eq(ln, rn) {
+                            continue;
+                        }
+                        if !f(base + slot, ln.as_ref(), rn.as_ref()) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// 按块顺序遍历子节点；不分配中间集合。

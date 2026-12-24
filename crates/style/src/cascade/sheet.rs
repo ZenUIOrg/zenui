@@ -5,6 +5,7 @@
 //! [`SheetBuilder`] 承载统一解析器产出的已排序规则、`@property` 登记与层次化 `@layer`
 //! 顺序表，避免测试或临时解析污染全局驻留池。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -425,7 +426,35 @@ pub(crate) struct OriginLayerTable {
 }
 
 impl OriginLayerTable {
+    const EMPTY: Self = Self {
+        tables: [
+            LayerRankTable {
+                normal_ranks: BTreeMap::new(),
+                layer_count: 0,
+            },
+            LayerRankTable {
+                normal_ranks: BTreeMap::new(),
+                layer_count: 0,
+            },
+            LayerRankTable {
+                normal_ranks: BTreeMap::new(),
+                layer_count: 0,
+            },
+        ],
+        offsets: [0, 1, 2],
+        inline_logical_layer: 3,
+    };
+
     pub(crate) fn build(layers: &StyleLayers<'_>, env: &Environment) -> Self {
+        let has_any_layers = layers
+            .base
+            .iter()
+            .chain(layers.components)
+            .chain(layers.utilities)
+            .any(|sheet| !sheet.data.layer_order.is_empty());
+        if !has_any_layers {
+            return Self::EMPTY;
+        }
         let origin_slices = [layers.base, layers.components, layers.utilities];
         let mut tables = [
             LayerRankTable::default(),
@@ -433,6 +462,9 @@ impl OriginLayerTable {
             LayerRankTable::default(),
         ];
         for (origin_idx, sheets) in origin_slices.iter().enumerate() {
+            if sheets.iter().all(|s| s.data.layer_order.is_empty()) {
+                continue;
+            }
             let mut merged_order = Vec::new();
             let mut seen_layers: HashSet<String> = HashSet::new();
             for (sheet_idx, sheet) in sheets.iter().enumerate() {
@@ -440,7 +472,8 @@ impl OriginLayerTable {
                     if !document_conditions_active(&decl.conditions, env) {
                         continue;
                     }
-                    let qualified = qualify_layer_for_sheet(origin_idx, sheet_idx, &decl.name);
+                    let qualified =
+                        qualify_layer_for_sheet(origin_idx, sheet_idx, &decl.name).into_owned();
                     if seen_layers.insert(qualified.clone()) {
                         merged_order.push(qualified);
                     }
@@ -479,9 +512,16 @@ impl OriginLayerTable {
         let Some(oi) = Self::origin_index(origin) else {
             return (0, self.inline_logical_layer);
         };
+        let table = &self.tables[oi];
+        if table.layer_count == 0 {
+            return (0, self.offsets[oi]);
+        }
         let qualified = layer.map(|raw| qualify_layer_for_sheet(oi, sheet_index, raw));
-        let normal = self.tables[oi].normal_rank_for(qualified.as_deref());
-        let cascade_rank = self.tables[oi].rank_for(qualified.as_deref(), importance);
+        let normal = table.normal_rank_for(qualified.as_deref());
+        let cascade_rank = match importance {
+            Importance::Normal => normal,
+            Importance::Important => table.layer_count.saturating_sub(normal),
+        };
         let logical = self.offsets[oi].saturating_add(normal);
         (cascade_rank, logical)
     }
@@ -623,14 +663,30 @@ impl OriginLayerTable {
                         })
                         .or_insert(spec);
                 }
+                let (normal_rank, important_rank, logical_layer) = match Self::origin_index(origin)
+                {
+                    Some(oi) if self.tables[oi].layer_count == 0 => (0, 0, self.offsets[oi]),
+                    Some(oi) => {
+                        let table = &self.tables[oi];
+                        let qualified = rule
+                            .layer
+                            .as_deref()
+                            .map(|raw| qualify_layer_for_sheet(oi, sheet_idx, raw));
+                        let normal = table.normal_rank_for(qualified.as_deref());
+                        (
+                            normal,
+                            table.layer_count.saturating_sub(normal),
+                            self.offsets[oi].saturating_add(normal),
+                        )
+                    }
+                    None => (0, 0, self.inline_logical_layer),
+                };
                 for (decl_idx, &decl) in rule.decls.iter().enumerate() {
-                    let importance = if decl.important {
-                        Importance::Important
+                    let (importance, layer_rank) = if decl.important {
+                        (Importance::Important, important_rank)
                     } else {
-                        Importance::Normal
+                        (Importance::Normal, normal_rank)
                     };
-                    let (layer_rank, logical_layer) =
-                        self.resolve_rank(origin, sheet_idx, rule.layer.as_deref(), importance);
                     let key = CascadeKey::new(
                         origin,
                         importance,
@@ -644,7 +700,11 @@ impl OriginLayerTable {
                         key,
                         logical_layer,
                         decl,
-                        label: rule.label.clone(),
+                        label: if record_trace {
+                            rule.label.clone()
+                        } else {
+                            None
+                        },
                         from_default_sheet: sheet_idx < default_sheet_count,
                     };
                     match decl.property {
@@ -676,21 +736,23 @@ fn qualify_builder_anon_layer(full: &str, batch_id: u32) -> String {
 
 /// 将匿名 `@layer` 段 `(anonymous#N)` 限定到所属 `(origin, sheet)`，确保不同样式表中的
 /// 匿名层绝不会发生名称碰撞，而具名层段保持原名以便跨表按 CSS Cascade 5 合并。
-fn qualify_layer_for_sheet(origin_idx: usize, sheet_idx: usize, raw: &str) -> String {
+fn qualify_layer_for_sheet(origin_idx: usize, sheet_idx: usize, raw: &str) -> Cow<'_, str> {
     if !raw.contains("(anonymous#") {
-        return raw.to_owned();
+        return Cow::Borrowed(raw);
     }
-    split_unescaped_dots(raw)
-        .into_iter()
-        .map(|seg| {
-            if let Some(rest) = seg.strip_prefix("(anonymous#") {
-                format!("(anon#o{origin_idx}#s{sheet_idx}#{rest}")
-            } else {
-                seg
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+    Cow::Owned(
+        split_unescaped_dots(raw)
+            .into_iter()
+            .map(|seg| {
+                if let Some(rest) = seg.strip_prefix("(anonymous#") {
+                    format!("(anon#o{origin_idx}#s{sheet_idx}#{rest}")
+                } else {
+                    seg
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("."),
+    )
 }
 
 fn split_unescaped_dots(name: &str) -> Vec<String> {

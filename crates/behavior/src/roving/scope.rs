@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use zenui_view::Key;
 
-use super::collection::{CollectionStep, RovingCandidate, move_index, roving_stop, step_for};
+use super::collection::{CollectionStep, RovingCandidate, move_index, roving_stop_iter, step_for};
 use super::{RovingAxis, RovingDirection};
 
 /// 跨原语加入 [`RovingScope`] 的成员描述。
@@ -52,12 +52,11 @@ struct ScopeInner {
 impl ScopeInner {
     fn recompute_stop(&mut self) -> (Option<String>, Option<String>) {
         let previous = self.stop.clone();
-        let candidates: Vec<RovingMember> = self
-            .members
-            .iter()
-            .map(|entry| entry.member.clone())
-            .collect();
-        let next = roving_stop(&candidates, self.remembered.as_deref()).map(str::to_owned);
+        let next = roving_stop_iter(
+            self.members.iter().map(|entry| &entry.member),
+            self.remembered.as_deref(),
+        )
+        .map(str::to_owned);
         self.stop = next.clone();
         if self.stop.is_some() {
             self.claimed = None;

@@ -32,8 +32,8 @@ pub(crate) use partial::{
 };
 pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
-pub(crate) use scrollbar::INSET as SCROLLBAR_INSET;
 pub use scrollbar::Scrollbar;
+pub(crate) use scrollbar::{INSET as SCROLLBAR_INSET, RADIUS as SCROLLBAR_RADIUS};
 
 use std::collections::HashMap;
 
@@ -47,7 +47,7 @@ use vello_gpu::{ImageSource, TextureId, TextureRegion};
 use zenui_style::cascade::{FontSmoothingVal, ImageRenderingVal, TextDecorationStyleVal};
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
-use crate::icon::{IconCommand, IconElement};
+use crate::icon::IconElement;
 use crate::image::ImageElement;
 use crate::layout::geometry::Rect;
 use crate::scene::{
@@ -56,8 +56,9 @@ use crate::scene::{
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
-pub(crate) use self::blend::ResolvedFilterSlot;
 use self::blend::{FilterBlurCtx, clamp_filter_blur_sigma};
+pub(crate) use self::blend::{ResolvedFilterSlot, resolve_bg_box};
+pub(crate) use self::border::effective_border_widths;
 use self::clip_stack::{ActiveClipStack, RawClipKind};
 pub(crate) use self::gradient::MAX_FRAME_BG_TILES;
 pub(crate) use self::records::PaintFrame;
@@ -84,6 +85,7 @@ pub(crate) fn encode(
     max_filter_dims: (u32, u32),
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
+    hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -125,6 +127,7 @@ pub(crate) fn encode(
         frame,
         Some(&child_spans),
         None,
+        hybrid_actions,
         scale,
         palette,
         scene_w,
@@ -195,6 +198,7 @@ pub(crate) fn encode_filtered_span_offscreen(
         frame,
         Some(child_spans),
         None,
+        None,
         scale,
         palette,
         scene_w,
@@ -226,6 +230,7 @@ pub(super) fn encode_span(
     frame: &PaintFrame,
     child_spans: Option<&[Vec<u32>]>,
     partial: Option<&PartialEncodePlan>,
+    hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     scale: f32,
     palette: RenderPalette,
     scene_w: u32,
@@ -363,6 +368,7 @@ pub(super) fn encode_span(
         frame,
         child_spans,
         partial,
+        hybrid_actions,
         scale,
         palette,
         scene_w,
@@ -396,6 +402,7 @@ fn encode_span_body(
     frame: &PaintFrame,
     child_spans: Option<&[Vec<u32>]>,
     partial: Option<&PartialEncodePlan>,
+    hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     scale: f32,
     palette: RenderPalette,
     scene_w: u32,
@@ -427,6 +434,7 @@ fn encode_span_body(
             child.item_start,
             frame,
             partial,
+            hybrid_actions,
             scale,
             palette,
             scene_w,
@@ -447,6 +455,7 @@ fn encode_span_body(
             frame,
             child_spans,
             partial,
+            hybrid_actions,
             scale,
             palette,
             scene_w,
@@ -470,6 +479,7 @@ fn encode_span_body(
         span.item_end,
         frame,
         partial,
+        hybrid_actions,
         scale,
         palette,
         scene_w,
@@ -490,6 +500,7 @@ fn encode_span_body(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_item(
     item: &DisplayItem,
+    force_foreground_only: bool,
     frame: &PaintFrame,
     scale: f32,
     palette: RenderPalette,
@@ -542,18 +553,26 @@ pub(super) fn encode_item(
                     local_visible_clip_from_components(world.components(), clip_node.world_aabb)
                 }
             };
-            let backdrop_slot = matches!(part, ElementPart::Full | ElementPart::BackdropOnly)
-                .then(|| {
-                    (pt.effects.get(item.effect_id).group_key
-                        == EffectGroupKey::Element(element.paint_key))
-                    .then(|| resolved_backdrops.get(&item.effect_id))
-                    .flatten()
-                })
-                .flatten();
+            let effective_part = if force_foreground_only {
+                ElementPart::ForegroundOnly
+            } else {
+                *part
+            };
+            let backdrop_slot = matches!(
+                effective_part,
+                ElementPart::Full | ElementPart::BackdropOnly
+            )
+            .then(|| {
+                (pt.effects.get(item.effect_id).group_key
+                    == EffectGroupKey::Element(element.paint_key))
+                .then(|| resolved_backdrops.get(&item.effect_id))
+                .flatten()
+            })
+            .flatten();
             paint_item(
                 target,
                 element,
-                *part,
+                effective_part,
                 frame.caret_visible,
                 palette,
                 resources,
@@ -569,7 +588,7 @@ pub(super) fn encode_item(
             )?;
         }
         DisplayPayload::Scrollbar(bar) => {
-            paint_scrollbar_local(target, *bar, palette);
+            paint_scrollbar_local(target, **bar, palette);
         }
     }
     target.reset_transform();
@@ -728,7 +747,7 @@ fn paint_item(
             tile_budget,
             |mask_scene| {
                 mask_scene.set_paint(AlphaColor::<Srgb>::WHITE);
-                for run in &element.text {
+                for run in element.text.iter() {
                     glyphs_offset(
                         mask_scene,
                         resources,
@@ -737,6 +756,7 @@ fn paint_item(
                         0.0,
                         glyph_fallbacks,
                         glyph_scale,
+                        item_transform,
                     );
                 }
             },
@@ -765,6 +785,7 @@ fn paint_item(
             visuals,
             visible_local_clip,
             paint_scale,
+            item_transform,
             palette,
         );
     }
@@ -797,7 +818,15 @@ fn paint_item(
 
     // 6. 图标与图像叶节点
     if let Some(icon) = &element.icon {
-        paint_icon(target, icon, element, style, visuals, palette);
+        paint_icon(
+            target,
+            item_transform,
+            icon,
+            element,
+            style,
+            visuals,
+            palette,
+        );
     }
     if let Some(image) = &element.image {
         paint_image(target, image, style, visuals, palette);
@@ -991,7 +1020,7 @@ fn paint_item(
             }
             if text_rgba[3] > 0 {
                 target.set_paint(color(text_rgba));
-                for run in &element.text {
+                for run in element.text.iter() {
                     glyphs_offset(
                         target,
                         resources,
@@ -1000,6 +1029,7 @@ fn paint_item(
                         0.0,
                         glyph_fallbacks,
                         glyph_scale,
+                        item_transform,
                     );
                 }
             }
@@ -1013,7 +1043,7 @@ fn paint_item(
                 if sel_rgba[3] > 0 {
                     target.push_clip_path(&sel_union);
                     target.set_paint(color(sel_rgba));
-                    for run in &element.text {
+                    for run in element.text.iter() {
                         glyphs_offset(
                             target,
                             resources,
@@ -1022,6 +1052,7 @@ fn paint_item(
                             0.0,
                             glyph_fallbacks,
                             glyph_scale,
+                            item_transform,
                         );
                     }
                     target.pop_clip();
@@ -1058,6 +1089,7 @@ fn paint_item(
         visuals,
         visible_local_clip,
         paint_scale,
+        item_transform,
         palette,
     );
     Ok(())
@@ -1107,45 +1139,33 @@ fn local_visible_clip_from_components(
     }
 }
 
-/// 计算条目本地坐标到物理像素的完整仿射变换。
 fn world_physical_transform(world: PaintMatrix, scale: f32) -> Affine {
     if world.is_identity() && (scale - 1.0).abs() < f32::EPSILON {
         return Affine::IDENTITY;
     }
-    let [a, b, c, d, tx, ty] = world.components();
-    Affine::new([
-        f64::from(a) * f64::from(scale),
-        f64::from(b) * f64::from(scale),
-        f64::from(c) * f64::from(scale),
-        f64::from(d) * f64::from(scale),
-        f64::from(tx) * f64::from(scale),
-        f64::from(ty) * f64::from(scale),
-    ])
+    let [a, b, c, d, tx, ty] = world.components().map(f64::from);
+    let s = f64::from(scale);
+    Affine::new([a * s, b * s, c * s, d * s, tx * s, ty * s])
 }
 
-/// 内联覆盖式滚动条（坐标位于所属容器本地边框盒或视口，已挂入容器变换、裁剪与效果组）。
 fn paint_scrollbar_local(target: &mut vello_gpu::Scene, bar: Scrollbar, palette: RenderPalette) {
     let (thumb_rgba, track_rgba) = bar
         .colors()
         .unwrap_or((palette.scrollbar_thumb, palette.scrollbar_track));
     if track_rgba[3] > 0 {
-        let track = logical_rect(bar.track());
         target.set_paint(color(track_rgba));
-        target.fill_path(&rounded_path(track, RADIUS));
+        target.fill_path(&rounded_path(logical_rect(bar.track()), RADIUS));
     }
     if thumb_rgba[3] > 0 {
-        let thumb = logical_rect(bar.thumb());
         target.set_paint(color(thumb_rgba));
-        target.fill_path(&rounded_path(thumb, RADIUS));
+        target.fill_path(&rounded_path(logical_rect(bar.thumb()), RADIUS));
     }
 }
 
-/// 文本、文本装饰线与图标共用的绘制颜色：显式/级联文本色优先，否则回落调色板默认前景色。
 fn text_paint(_element: &PaintElement, style: ResolvedStyle, palette: RenderPalette) -> [u8; 4] {
     style.text_color().map_or(palette.text, resolve_color)
 }
 
-/// 解析元素生效的背景底色（ADR-0075 无样式透明默认：仅当 CSS 声明了非透明 `background-color` 时绘制）。
 fn resolve_background_color(
     _element: &PaintElement,
     style: ResolvedStyle,
@@ -1157,12 +1177,17 @@ fn resolve_background_color(
 /// 绘制一个图标叶节点：路径按内容盒等比放置，支持显式 `fill`/`stroke` 覆盖，默认继承文本色。
 fn paint_icon(
     target: &mut vello_gpu::Scene,
+    item_transform: Affine,
     icon: &IconElement,
     _element: &PaintElement,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     palette: RenderPalette,
 ) {
+    let scale = icon.scale();
+    if !(scale.is_finite() && scale > 0.0) {
+        return;
+    }
     let base_color = style.text_color().map_or(palette.text, resolve_color);
     let fill_override = visuals.map_or(&super::scene::IconPaint::Unset, |v| &v.fill);
     let stroke_override = visuals.map_or(&super::scene::IconPaint::Unset, |v| &v.stroke);
@@ -1171,15 +1196,17 @@ fn paint_icon(
     let fill_explicit = !matches!(fill_override, super::scene::IconPaint::Unset);
     let stroke_explicit = !matches!(stroke_override, super::scene::IconPaint::Unset);
     let stroke_width = icon.stroke_width();
-    let stroke = f64::from(stroke_width);
-    let stroke_style = Stroke::new(stroke)
+    let design_stroke = f64::from(icon.stroke());
+    let stroke_style = Stroke::new(design_stroke)
         .with_caps(Cap::Round)
         .with_join(Join::Round);
-    let device = |point: crate::icon::IconPoint| {
-        let placed = icon.point(point);
-        KurboPoint::new(f64::from(placed.x), f64::from(placed.y))
-    };
     let rect = icon.rect();
+    let side = crate::icon::ICON_DESIGN_SIZE * scale;
+    let origin_x = rect.x + (rect.width - side) / 2.0;
+    let origin_y = rect.y + (rect.height - side) / 2.0;
+    let icon_transform = item_transform
+        * Affine::translate((f64::from(origin_x), f64::from(origin_y)))
+        * Affine::scale(f64::from(scale));
     let half = stroke_width / 2.0;
     target.push_clip_rect(&logical_rect(Rect::new(
         rect.x - half,
@@ -1187,30 +1214,9 @@ fn paint_icon(
         rect.width + half * 2.0,
         rect.height + half * 2.0,
     )));
+    target.set_transform(icon_transform);
     for path in icon.shape().paths() {
-        let mut bezier = BezPath::new();
-        let mut started = false;
-        for command in path.commands() {
-            match *command {
-                IconCommand::MoveTo(point) => {
-                    bezier.move_to(device(point));
-                    started = true;
-                }
-                IconCommand::LineTo(point) if started => bezier.line_to(device(point)),
-                IconCommand::QuadTo { control, to } if started => {
-                    bezier.quad_to(device(control), device(to));
-                }
-                IconCommand::CubicTo {
-                    control1,
-                    control2,
-                    to,
-                } if started => {
-                    bezier.curve_to(device(control1), device(control2), device(to));
-                }
-                IconCommand::Close if started => bezier.close_path(),
-                _ => {}
-            }
-        }
+        let bezier = path.design_bez_path();
         let should_fill = path.is_filled() || fill_explicit;
         let should_stroke = !path.is_filled() || stroke_explicit;
         if should_fill
@@ -1218,18 +1224,19 @@ fn paint_icon(
             && fp[3] > 0
         {
             target.set_paint(color(fp));
-            target.fill_path(&bezier);
+            target.fill_path(bezier);
         }
         if should_stroke
-            && stroke > 0.0
+            && design_stroke > 0.0
             && let Some(sp) = stroke_paint
             && sp[3] > 0
         {
             target.set_paint(color(sp));
             target.set_stroke(stroke_style.clone());
-            target.stroke_path(&bezier);
+            target.stroke_path(bezier);
         }
     }
+    target.set_transform(item_transform);
     target.pop_clip();
 }
 
@@ -1310,7 +1317,62 @@ fn intersect_rect(left: Rect, right: Rect) -> Rect {
     Rect::new(x, y, (right_edge - x).max(0.0), (bottom - y).max(0.0))
 }
 
+/// `glifo` 字形图集键按标量字号缓存（不含线性矩阵），仅在物理变换为各向同性正缩放+平移时安全。
+#[inline]
+fn is_atlas_safe_transform(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    a.is_finite()
+        && d.is_finite()
+        && a > 0.0
+        && d > 0.0
+        && b.abs() <= 1e-4
+        && c.abs() <= 1e-4
+        && (a - d).abs() <= 1e-4
+}
+
+/// 在批量 `fill_glyphs` 报 `GlyphRenderError` 时仅对跳过字形补确定性占位标记，避免重绘正常字形产生二次叠加。
+#[allow(clippy::too_many_arguments)]
+fn paint_skipped_glyph_fallbacks(
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    run: &TextRun,
+    slice: &[crate::scene::PositionedGlyph],
+    offset_x: f32,
+    offset_y: f32,
+    item_transform: Affine,
+    atlas_cache: bool,
+    error: glifo::GlyphRenderError,
+    glyph_fallbacks: &mut u64,
+) {
+    let first = error.first_skipped.index;
+    if let Some(glyph) = slice.get(first) {
+        paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
+    }
+    if error.skipped_count > 1 && first + 1 < slice.len() {
+        let mut probe = vello_gpu::Scene::new(1, 1);
+        let mut remaining = error.skipped_count - 1;
+        for glyph in &slice[first + 1..] {
+            probe.set_transform(item_transform);
+            let single = std::iter::once(glifo::Glyph {
+                id: glyph.id,
+                x: glyph.x + offset_x,
+                y: glyph.y + offset_y,
+            });
+            if fill_glyphs(&mut probe, resources, run, single, atlas_cache).is_err() {
+                paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            probe.reset();
+        }
+    }
+    *glyph_fallbacks += error.skipped_count as u64;
+}
+
 /// 绘制一个字形 run（可附加阴影偏移），并把无法绘制的字形替换成确定性标记。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn glyphs_offset(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -1319,6 +1381,7 @@ pub(super) fn glyphs_offset(
     offset_y: f32,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
+    item_transform: Affine,
 ) {
     if run.font_size() <= 0.0 {
         return;
@@ -1331,29 +1394,64 @@ pub(super) fn glyphs_offset(
     let format = run.color_glyph_format();
     if format == crate::ColorGlyphFormat::Monochrome {
         let glyphs = run.glyphs().iter().map(positioned);
-        if let Err(error) = fill_glyphs(target, resources, run, glyphs, false) {
-            if let Some(glyph) = run.glyphs().get(error.first_skipped.index) {
-                paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
-            }
-            *glyph_fallbacks += error.skipped_count as u64;
+        // 仅在各向同性正缩放+平移、无合成倾斜且非锯齿模式下走 glifo GPU 图集；其余走直接轮廓确保变换保真。
+        let has_skew = run.skew_degrees().is_finite() && run.skew_degrees() != 0.0;
+        let use_atlas = is_atlas_safe_transform(item_transform)
+            && !matches!(run.font_smoothing(), FontSmoothingVal::None)
+            && !has_skew;
+        if let Err(error) = fill_glyphs(target, resources, run, glyphs, use_atlas) {
+            paint_skipped_glyph_fallbacks(
+                target,
+                resources,
+                run,
+                run.glyphs(),
+                offset_x,
+                offset_y,
+                item_transform,
+                use_atlas,
+                error,
+                glyph_fallbacks,
+            );
         }
         return;
     }
     let capabilities =
         crate::text::ColorGlyphCapabilities::new(run.font(), run.font_size() * glyph_scale);
-    for glyph in run.glyphs() {
+    let slice = run.glyphs();
+    let mut start = 0usize;
+    while start < slice.len() {
         if let Some(capabilities) = capabilities.as_ref()
-            && capabilities.replace_with_marker(glyph.id)
+            && capabilities.replace_with_marker(slice[start].id)
         {
-            paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
+            paint_glyph_fallback(target, run, slice[start], offset_x, offset_y);
             *glyph_fallbacks += 1;
+            start += 1;
             continue;
         }
-        let single = std::iter::once(positioned(glyph));
-        if fill_glyphs(target, resources, run, single, true).is_err() {
-            paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
-            *glyph_fallbacks += 1;
+        let mut end = start + 1;
+        if let Some(capabilities) = capabilities.as_ref() {
+            while end < slice.len() && !capabilities.replace_with_marker(slice[end].id) {
+                end += 1;
+            }
+        } else {
+            end = slice.len();
         }
+        let batch = slice[start..end].iter().map(positioned);
+        if let Err(error) = fill_glyphs(target, resources, run, batch, true) {
+            paint_skipped_glyph_fallbacks(
+                target,
+                resources,
+                run,
+                &slice[start..end],
+                offset_x,
+                offset_y,
+                item_transform,
+                true,
+                error,
+                glyph_fallbacks,
+            );
+        }
+        start = end;
     }
 }
 

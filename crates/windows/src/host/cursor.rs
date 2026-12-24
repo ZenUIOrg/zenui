@@ -177,9 +177,12 @@ fn system_pointer(window: &WindowHost) -> Option<Point> {
 }
 
 impl Host {
-    /// 用窗口当前的指针瞬态刷新并应用系统光标。
+    /// 用窗口当前的指针瞬态刷新并应用系统光标；光标未变化时跳过 `SetCursor` 系统调用。
     pub(super) fn refresh_cursor(&self, window: &mut WindowHost) {
         let cursor = window_cursor(&self.runtime, window);
+        if cursor == window.cursor {
+            return;
+        }
         window.cursor = cursor;
         self.apply_cursor(window, cursor);
     }

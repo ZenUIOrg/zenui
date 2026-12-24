@@ -1,5 +1,6 @@
 //! 排版、变换、滤镜、动画与交互长手属性求值与 [`ComputedStyle`] 写入。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator};
@@ -20,18 +21,18 @@ use super::computed::{
 use super::decl_validate_fn::eval_color_scheme;
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
-use super::resolve_apply::AppliedOutcome;
+use super::resolve_apply::{AppliedOutcome, ascii_lower_cow, opt_cow_text, opt_static_text};
 use super::resolve_apply_bg::{
     eval_border_spacing, eval_cursor_value, eval_non_neg_len_or_auto, eval_zoom,
 };
 use super::resolve_apply_eval::{
-    eval_background_attachment_list, eval_blend_mode_list, eval_border_style, eval_border_width,
-    eval_content_value, eval_font_size, eval_font_style, eval_font_variant_numeric,
-    eval_font_weight, eval_integer, eval_line_height, eval_lp, eval_lp_or_auto,
-    eval_object_position_value, eval_rotate, eval_scale, eval_single_image_fn,
-    eval_text_decoration_line, eval_transform_origin, eval_transform_text, eval_translate,
-    format_font_family, format_value_with_lengths, format_will_change, set_eff_opt, set_eff_str,
-    set_eff_val,
+    eval_background_attachment_list, eval_blend_mode_list, eval_border_style_opt_text,
+    eval_border_width_opt_text, eval_content_value, eval_font_size_opt_text, eval_font_style,
+    eval_font_variant_numeric, eval_font_weight, eval_integer, eval_line_height_opt_text,
+    eval_lp_opt_text, eval_lp_or_auto_opt_text, eval_object_position_value, eval_rotate,
+    eval_scale, eval_single_image_fn, eval_text_decoration_line, eval_transform_origin,
+    eval_transform_text, eval_translate, format_font_family, format_value_with_lengths,
+    format_will_change, set_eff_opt, set_eff_str, set_eff_val,
 };
 use super::resolve_apply_fx::{
     eval_box_shadow, eval_filter_list, eval_font_feature_settings, eval_font_variation_settings,
@@ -65,6 +66,7 @@ pub(crate) fn apply_typography_and_effects(
     inherited: &Inherited,
     env: &Environment,
     current_color_template: &mut Option<CurrentColorTemplate>,
+    need_text: bool,
 ) -> Result<Option<AppliedOutcome>, ResolveError> {
     use StandardProperty as P;
     let out = match prop {
@@ -105,13 +107,13 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::FontSize => {
-            let Some((px, txt)) = eval_font_size(value, calc_ctx) else {
+            let Some((px, txt)) = eval_font_size_opt_text(value, calc_ctx, need_text) else {
                 return Ok(None);
             };
             style.text.font_size = px;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::FontWeight => {
@@ -126,7 +128,11 @@ pub(crate) fn apply_typography_and_effects(
             style.set_font_weight_exact(((w - rounded).abs() > 1e-9).then(|| MathF64::from_f64(w)));
             AppliedOutcome {
                 color: None,
-                css_text: format_css_number(w),
+                css_text: if need_text {
+                    format_css_number(w)
+                } else {
+                    String::new()
+                },
             }
         }
         P::FontStyle => {
@@ -213,7 +219,7 @@ pub(crate) fn apply_typography_and_effects(
             style.text.font_variant_caps = val;
             AppliedOutcome {
                 color: None,
-                css_text: val.as_css_str().to_owned(),
+                css_text: opt_static_text(val.as_css_str(), need_text),
             }
         }
         P::FontVariantNumeric => {
@@ -227,14 +233,15 @@ pub(crate) fn apply_typography_and_effects(
             }
         }
         P::LineHeight => {
-            let Some((lh, exact, txt)) = eval_line_height(value, calc_ctx) else {
+            let Some((lh, exact, txt)) = eval_line_height_opt_text(value, calc_ctx, need_text)
+            else {
                 return Ok(None);
             };
             style.text.line_height = lh;
             style.set_line_height_exact(exact);
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::LetterSpacing | P::WordSpacing => {
@@ -245,8 +252,9 @@ pub(crate) fn apply_typography_and_effects(
                 } else {
                     "normal"
                 };
-                (SpacingVal::Normal, norm_txt.to_owned())
-            } else if let Some((lp, raw_txt)) = eval_lp(value, calc_ctx, false) {
+                (SpacingVal::Normal, Cow::Borrowed(norm_txt))
+            } else if let Some((lp, raw_txt)) = eval_lp_opt_text(value, calc_ctx, false, need_text)
+            {
                 match lp {
                     LengthPercentage::Px(px) if px == FixedPx::ZERO => {
                         let norm_txt = if prop == P::WordSpacing {
@@ -254,7 +262,7 @@ pub(crate) fn apply_typography_and_effects(
                         } else {
                             "normal"
                         };
-                        (SpacingVal::Normal, norm_txt.to_owned())
+                        (SpacingVal::Normal, Cow::Borrowed(norm_txt))
                     }
                     LengthPercentage::Px(px) => (SpacingVal::Px(px), raw_txt),
                     LengthPercentage::Percent(p) => (SpacingVal::Percent(p), raw_txt),
@@ -270,15 +278,15 @@ pub(crate) fn apply_typography_and_effects(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::TextAlign => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.text_align = match lower.as_str() {
+            let lower = ascii_lower_cow(s);
+            style.text.text_align = match lower.as_ref() {
                 "start" => TextAlignVal::Start,
                 "end" => TextAlignVal::End,
                 "left" => TextAlignVal::Left,
@@ -304,7 +312,7 @@ pub(crate) fn apply_typography_and_effects(
             };
             AppliedOutcome {
                 color: None,
-                css_text: style.text.text_align.as_css_str().to_owned(),
+                css_text: opt_static_text(style.text.text_align.as_css_str(), need_text),
             }
         }
         P::TextIndent => {
@@ -322,32 +330,35 @@ pub(crate) fn apply_typography_and_effects(
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.text_transform = match lower.as_str() {
-                "none" => TextTransformVal::None,
-                "uppercase" => TextTransformVal::Uppercase,
-                "lowercase" => TextTransformVal::Lowercase,
-                "capitalize" => TextTransformVal::Capitalize,
-                "full-width" => TextTransformVal::FullWidth,
-                "full-size-kana" => TextTransformVal::FullSizeKana,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "none" => (TextTransformVal::None, "none"),
+                "uppercase" => (TextTransformVal::Uppercase, "uppercase"),
+                "lowercase" => (TextTransformVal::Lowercase, "lowercase"),
+                "capitalize" => (TextTransformVal::Capitalize, "capitalize"),
+                "full-width" => (TextTransformVal::FullWidth, "full-width"),
+                "full-size-kana" => (TextTransformVal::FullSizeKana, "full-size-kana"),
                 _ => return Ok(None),
             };
+            style.text.text_transform = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::TextOverflow => match value {
             CssValue::Ident(s) => {
-                let lower = s.to_ascii_lowercase();
-                style.text.text_overflow = match lower.as_str() {
-                    "clip" => TextOverflowVal::Clip,
-                    "ellipsis" => TextOverflowVal::Ellipsis,
-                    _ => return Ok(None),
+                let (val, canon) = if s.eq_ignore_ascii_case("clip") {
+                    (TextOverflowVal::Clip, "clip")
+                } else if s.eq_ignore_ascii_case("ellipsis") {
+                    (TextOverflowVal::Ellipsis, "ellipsis")
+                } else {
+                    return Ok(None);
                 };
+                style.text.text_overflow = val;
                 AppliedOutcome {
                     color: None,
-                    css_text: lower,
+                    css_text: opt_static_text(canon, need_text),
                 }
             }
             CssValue::String(s) => {
@@ -359,7 +370,11 @@ pub(crate) fn apply_typography_and_effects(
                 style.text.text_overflow = TextOverflowVal::Custom(id);
                 AppliedOutcome {
                     color: None,
-                    css_text: super::resolve_custom::escape_css_string_literal(s),
+                    css_text: if need_text {
+                        super::resolve_custom::escape_css_string_literal(s)
+                    } else {
+                        String::new()
+                    },
                 }
             }
             _ => return Ok(None),
@@ -378,27 +393,30 @@ pub(crate) fn apply_typography_and_effects(
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.text_decoration_style = match lower.as_str() {
-                "solid" => TextDecorationStyleVal::Solid,
-                "double" => TextDecorationStyleVal::Double,
-                "dotted" => TextDecorationStyleVal::Dotted,
-                "dashed" => TextDecorationStyleVal::Dashed,
-                "wavy" => TextDecorationStyleVal::Wavy,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "solid" => (TextDecorationStyleVal::Solid, "solid"),
+                "double" => (TextDecorationStyleVal::Double, "double"),
+                "dotted" => (TextDecorationStyleVal::Dotted, "dotted"),
+                "dashed" => (TextDecorationStyleVal::Dashed, "dashed"),
+                "wavy" => (TextDecorationStyleVal::Wavy, "wavy"),
                 _ => return Ok(None),
             };
+            style.text.text_decoration_style = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::TextDecorationThickness => {
             let (v, txt) = match value {
-                CssValue::Ident(s) if s.eq_ignore_ascii_case("from-font") => {
-                    (TextDecorationThicknessVal::FromFont, "from-font".to_owned())
-                }
+                CssValue::Ident(s) if s.eq_ignore_ascii_case("from-font") => (
+                    TextDecorationThicknessVal::FromFont,
+                    Cow::Borrowed("from-font"),
+                ),
                 _ => {
-                    let Some((lp, t)) = eval_lp_or_auto(value, calc_ctx, false) else {
+                    let Some((lp, t)) = eval_lp_or_auto_opt_text(value, calc_ctx, false, need_text)
+                    else {
                         return Ok(None);
                     };
                     (TextDecorationThicknessVal::from_lp_or_auto(lp), t)
@@ -407,117 +425,124 @@ pub(crate) fn apply_typography_and_effects(
             style.text.text_decoration_thickness = v;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::TextUnderlineOffset => {
-            let Some((v, txt)) = eval_lp_or_auto(value, calc_ctx, false) else {
+            let Some((v, txt)) = eval_lp_or_auto_opt_text(value, calc_ctx, false, need_text) else {
                 return Ok(None);
             };
             style.text.text_underline_offset = v;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::TextWrapMode => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.text_wrap_mode = match lower.as_str() {
-                "wrap" => TextWrapModeVal::Wrap,
-                "nowrap" => TextWrapModeVal::Nowrap,
-                _ => return Ok(None),
+            let (val, canon) = if s.eq_ignore_ascii_case("wrap") {
+                (TextWrapModeVal::Wrap, "wrap")
+            } else if s.eq_ignore_ascii_case("nowrap") {
+                (TextWrapModeVal::Nowrap, "nowrap")
+            } else {
+                return Ok(None);
             };
+            style.text.text_wrap_mode = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::TextWrapStyle => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.text_wrap_style = match lower.as_str() {
-                "auto" => TextWrapStyleVal::Auto,
-                "balance" => TextWrapStyleVal::Balance,
-                "pretty" => TextWrapStyleVal::Pretty,
-                "stable" => TextWrapStyleVal::Stable,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "auto" => (TextWrapStyleVal::Auto, "auto"),
+                "balance" => (TextWrapStyleVal::Balance, "balance"),
+                "pretty" => (TextWrapStyleVal::Pretty, "pretty"),
+                "stable" => (TextWrapStyleVal::Stable, "stable"),
                 _ => return Ok(None),
             };
+            style.text.text_wrap_style = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::WhiteSpaceCollapse => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.white_space_collapse = match lower.as_str() {
-                "collapse" => WhiteSpaceCollapseVal::Collapse,
-                "preserve" => WhiteSpaceCollapseVal::Preserve,
-                "preserve-breaks" => WhiteSpaceCollapseVal::PreserveBreaks,
-                "preserve-spaces" => WhiteSpaceCollapseVal::PreserveSpaces,
-                "break-spaces" => WhiteSpaceCollapseVal::BreakSpaces,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "collapse" => (WhiteSpaceCollapseVal::Collapse, "collapse"),
+                "preserve" => (WhiteSpaceCollapseVal::Preserve, "preserve"),
+                "preserve-breaks" => (WhiteSpaceCollapseVal::PreserveBreaks, "preserve-breaks"),
+                "preserve-spaces" => (WhiteSpaceCollapseVal::PreserveSpaces, "preserve-spaces"),
+                "break-spaces" => (WhiteSpaceCollapseVal::BreakSpaces, "break-spaces"),
                 _ => return Ok(None),
             };
+            style.text.white_space_collapse = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::WordBreak => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.word_break = match lower.as_str() {
-                "normal" => WordBreakVal::Normal,
-                "break-all" => WordBreakVal::BreakAll,
-                "keep-all" => WordBreakVal::KeepAll,
-                "auto-phrase" => WordBreakVal::AutoPhrase,
-                "break-word" => WordBreakVal::Normal,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "normal" => (WordBreakVal::Normal, "normal"),
+                "break-all" => (WordBreakVal::BreakAll, "break-all"),
+                "keep-all" => (WordBreakVal::KeepAll, "keep-all"),
+                "auto-phrase" => (WordBreakVal::AutoPhrase, "auto-phrase"),
+                "break-word" => (WordBreakVal::Normal, "break-word"),
                 _ => return Ok(None),
             };
+            style.text.word_break = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::OverflowWrap => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.overflow_wrap = match lower.as_str() {
-                "normal" => OverflowWrapVal::Normal,
-                "break-word" => OverflowWrapVal::BreakWord,
-                "anywhere" => OverflowWrapVal::Anywhere,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "normal" => (OverflowWrapVal::Normal, "normal"),
+                "break-word" => (OverflowWrapVal::BreakWord, "break-word"),
+                "anywhere" => (OverflowWrapVal::Anywhere, "anywhere"),
                 _ => return Ok(None),
             };
+            style.text.overflow_wrap = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::Hyphens => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.text.hyphens = match lower.as_str() {
-                "manual" => HyphensVal::Manual,
-                "none" => HyphensVal::None,
-                "auto" => HyphensVal::Auto,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "manual" => (HyphensVal::Manual, "manual"),
+                "none" => (HyphensVal::None, "none"),
+                "auto" => (HyphensVal::Auto, "auto"),
                 _ => return Ok(None),
             };
+            style.text.hyphens = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::TabSize => {
@@ -590,23 +615,23 @@ pub(crate) fn apply_typography_and_effects(
 
         // --- Outline / Opacity / Shadows / Paint ---
         P::OutlineWidth => {
-            let Some((px, txt)) = eval_border_width(value, calc_ctx) else {
+            let Some((px, txt)) = eval_border_width_opt_text(value, calc_ctx, need_text) else {
                 return Ok(None);
             };
             style.paint.outline_width = px;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::OutlineStyle => {
-            let Some((st, txt)) = eval_border_style(value, true) else {
+            let Some((st, txt)) = eval_border_style_opt_text(value, true) else {
                 return Ok(None);
             };
             style.paint.outline_style = st;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::OutlineOffset => {
@@ -616,7 +641,11 @@ pub(crate) fn apply_typography_and_effects(
             style.paint.outline_offset = FixedPx::from_f64_px(px);
             AppliedOutcome {
                 color: None,
-                css_text: format_css_px(px),
+                css_text: if need_text {
+                    format_css_px(px)
+                } else {
+                    String::new()
+                },
             }
         }
         P::Opacity => {
@@ -637,7 +666,11 @@ pub(crate) fn apply_typography_and_effects(
             style.paint.opacity = FixedFactor::from_f64(clamped);
             AppliedOutcome {
                 color: None,
-                css_text: format_css_number(clamped),
+                css_text: if need_text {
+                    format_css_number(clamped)
+                } else {
+                    String::new()
+                },
             }
         }
         P::BoxShadow => {
@@ -843,63 +876,77 @@ pub(crate) fn apply_typography_and_effects(
 
         // --- Interaction / Scroll / Lists / Content / Forced Colors ---
         P::Cursor => {
-            let Some((cursor, txt)) = eval_cursor_value(value, calc_ctx, color_ctx) else {
+            let Some((cursor, txt)) = eval_cursor_value(value, calc_ctx, color_ctx, need_text)
+            else {
                 return Ok(None);
             };
             style.props.cursor = cursor;
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::PointerEvents => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.props.pointer_events = match lower.as_str() {
-                "none" => PointerEventsVal::None,
-                "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible"
-                | "painted" | "fill" | "stroke" | "all" | "bounding-box" => PointerEventsVal::Auto,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "none" => (PointerEventsVal::None, "none"),
+                "auto" => (PointerEventsVal::Auto, "auto"),
+                "visiblepainted" => (PointerEventsVal::Auto, "visiblepainted"),
+                "visiblefill" => (PointerEventsVal::Auto, "visiblefill"),
+                "visiblestroke" => (PointerEventsVal::Auto, "visiblestroke"),
+                "visible" => (PointerEventsVal::Auto, "visible"),
+                "painted" => (PointerEventsVal::Auto, "painted"),
+                "fill" => (PointerEventsVal::Auto, "fill"),
+                "stroke" => (PointerEventsVal::Auto, "stroke"),
+                "all" => (PointerEventsVal::Auto, "all"),
+                "bounding-box" => (PointerEventsVal::Auto, "bounding-box"),
                 _ => return Ok(None),
             };
+            style.props.pointer_events = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::UserSelect | P::WebkitUserSelect => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.props.user_select = match lower.as_str() {
-                "auto" => UserSelectVal::Auto,
-                "none" => UserSelectVal::None,
-                "text" => UserSelectVal::Text,
-                "all" => UserSelectVal::All,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "auto" => (UserSelectVal::Auto, "auto"),
+                "none" => (UserSelectVal::None, "none"),
+                "text" => (UserSelectVal::Text, "text"),
+                "all" => (UserSelectVal::All, "all"),
                 _ => return Ok(None),
             };
+            style.props.user_select = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::Resize => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.props.resize = match lower.as_str() {
-                "none" => ResizeVal::None,
-                "both" => ResizeVal::Both,
-                "horizontal" | "inline" => ResizeVal::Horizontal,
-                "vertical" | "block" => ResizeVal::Vertical,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "none" => (ResizeVal::None, "none"),
+                "both" => (ResizeVal::Both, "both"),
+                "horizontal" => (ResizeVal::Horizontal, "horizontal"),
+                "inline" => (ResizeVal::Horizontal, "inline"),
+                "vertical" => (ResizeVal::Vertical, "vertical"),
+                "block" => (ResizeVal::Vertical, "block"),
                 _ => return Ok(None),
             };
+            style.props.resize = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::ScrollMarginTop | P::ScrollMarginRight | P::ScrollMarginBottom | P::ScrollMarginLeft => {
@@ -916,14 +963,18 @@ pub(crate) fn apply_typography_and_effects(
             }
             AppliedOutcome {
                 color: None,
-                css_text: format_css_px(px),
+                css_text: if need_text {
+                    format_css_px(px)
+                } else {
+                    String::new()
+                },
             }
         }
         P::ScrollPaddingTop
         | P::ScrollPaddingRight
         | P::ScrollPaddingBottom
         | P::ScrollPaddingLeft => {
-            let Some((v, txt)) = eval_lp_or_auto(value, calc_ctx, true) else {
+            let Some((v, txt)) = eval_lp_or_auto_opt_text(value, calc_ctx, true, need_text) else {
                 return Ok(None);
             };
             match prop {
@@ -935,7 +986,7 @@ pub(crate) fn apply_typography_and_effects(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::ScrollSnapType => {
@@ -945,7 +996,7 @@ pub(crate) fn apply_typography_and_effects(
             style.props.scroll_snap_type = v;
             AppliedOutcome {
                 color: None,
-                css_text: v.as_css_str().to_owned(),
+                css_text: opt_static_text(v.as_css_str(), need_text),
             }
         }
         P::ScrollSnapAlign => {
@@ -955,7 +1006,11 @@ pub(crate) fn apply_typography_and_effects(
             style.props.scroll_snap_align = v;
             AppliedOutcome {
                 color: None,
-                css_text: v.to_css_string(),
+                css_text: if need_text {
+                    v.to_css_string()
+                } else {
+                    String::new()
+                },
             }
         }
         P::ScrollSnapStop => {
@@ -965,7 +1020,7 @@ pub(crate) fn apply_typography_and_effects(
             style.props.scroll_snap_stop = v;
             AppliedOutcome {
                 color: None,
-                css_text: v.as_css_str().to_owned(),
+                css_text: opt_static_text(v.as_css_str(), need_text),
             }
         }
         P::ScrollBehavior => {
@@ -975,7 +1030,7 @@ pub(crate) fn apply_typography_and_effects(
             style.props.scroll_behavior = v;
             AppliedOutcome {
                 color: None,
-                css_text: v.as_css_str().to_owned(),
+                css_text: opt_static_text(v.as_css_str(), need_text),
             }
         }
         P::TouchAction => {
@@ -1046,26 +1101,35 @@ pub(crate) fn apply_typography_and_effects(
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.props.forced_color_adjust = match lower.as_str() {
-                "auto" => ForcedColorAdjust::Auto,
-                "none" => ForcedColorAdjust::None,
-                "preserve-parent-color" => ForcedColorAdjust::PreserveParentColor,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "auto" => (ForcedColorAdjust::Auto, "auto"),
+                "none" => (ForcedColorAdjust::None, "none"),
+                "preserve-parent-color" => (
+                    ForcedColorAdjust::PreserveParentColor,
+                    "preserve-parent-color",
+                ),
                 _ => return Ok(None),
             };
+            style.props.forced_color_adjust = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::ColorScheme => {
             let Some(scheme_val) = eval_color_scheme(value) else {
                 return Ok(None);
             };
-            style.props.color_scheme = scheme_val.clone();
+            let txt = if need_text {
+                scheme_val.as_deref().unwrap_or("normal").to_owned()
+            } else {
+                String::new()
+            };
+            style.props.color_scheme = scheme_val;
             AppliedOutcome {
                 color: None,
-                css_text: scheme_val.as_deref().unwrap_or("normal").to_owned(),
+                css_text: txt,
             }
         }
         P::ScrollbarColor => {
@@ -1073,7 +1137,7 @@ pub(crate) fn apply_typography_and_effects(
                 style.props.scrollbar_color = None;
                 AppliedOutcome {
                     color: None,
-                    css_text: "auto".to_owned(),
+                    css_text: opt_static_text("auto", need_text),
                 }
             } else if let CssValue::List {
                 separator: ListSeparator::Space,
@@ -1091,7 +1155,11 @@ pub(crate) fn apply_typography_and_effects(
                 style.props.scrollbar_color = Some((thumb.to_rgba8(), track.to_rgba8()));
                 AppliedOutcome {
                     color: None,
-                    css_text: format!("{} {}", thumb.to_css_string(), track.to_css_string()),
+                    css_text: if need_text {
+                        format!("{} {}", thumb.to_css_string(), track.to_css_string())
+                    } else {
+                        String::new()
+                    },
                 }
             } else {
                 return Ok(None);
@@ -1101,34 +1169,36 @@ pub(crate) fn apply_typography_and_effects(
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.props.scrollbar_width = match lower.as_str() {
-                "auto" => ScrollbarWidthVal::Auto,
-                "thin" => ScrollbarWidthVal::Thin,
-                "none" => ScrollbarWidthVal::None,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "auto" => (ScrollbarWidthVal::Auto, "auto"),
+                "thin" => (ScrollbarWidthVal::Thin, "thin"),
+                "none" => (ScrollbarWidthVal::None, "none"),
                 _ => return Ok(None),
             };
+            style.props.scrollbar_width = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::ObjectFit => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.paint.object_fit = match lower.as_str() {
-                "fill" => ObjectFitVal::Fill,
-                "contain" => ObjectFitVal::Contain,
-                "cover" => ObjectFitVal::Cover,
-                "none" => ObjectFitVal::None,
-                "scale-down" => ObjectFitVal::ScaleDown,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "fill" => (ObjectFitVal::Fill, "fill"),
+                "contain" => (ObjectFitVal::Contain, "contain"),
+                "cover" => (ObjectFitVal::Cover, "cover"),
+                "none" => (ObjectFitVal::None, "none"),
+                "scale-down" => (ObjectFitVal::ScaleDown, "scale-down"),
                 _ => return Ok(None),
             };
+            style.paint.object_fit = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::ObjectPosition => {
@@ -1333,7 +1403,11 @@ pub(crate) fn apply_typography_and_effects(
             style.props.contain = flags;
             AppliedOutcome {
                 color: None,
-                css_text: flags.as_css_string(),
+                css_text: if need_text {
+                    flags.as_css_string()
+                } else {
+                    String::new()
+                },
             }
         }
         P::ScrollbarGutter => {
@@ -1343,7 +1417,7 @@ pub(crate) fn apply_typography_and_effects(
             style.props.scrollbar_gutter = v;
             AppliedOutcome {
                 color: None,
-                css_text: v.as_css_str().to_owned(),
+                css_text: opt_static_text(v.as_css_str(), need_text),
             }
         }
         P::Perspective => {

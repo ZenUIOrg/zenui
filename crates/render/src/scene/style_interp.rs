@@ -14,7 +14,7 @@ use crate::layout::geometry::{Point, Rect};
 use crate::text::{MAX_SYNTHETIC_OBLIQUE_DEG, ShapedText, TextStyle, line_geometry};
 
 use super::style::{Intrinsic, ResolvedStyle};
-use super::{DecorationKind, PositionedGlyph, TextRun, Visual};
+use super::{DecorationKind, TextRun, Visual};
 
 /// 主题 `shadow.*` token 解析后的绘制阴影。
 ///
@@ -250,29 +250,59 @@ pub(super) fn visual(intrinsic: Intrinsic, element: &SnapshotElement) -> Visual 
     }
 }
 
+/// 单元素发射期本地字形 run 缓冲：0 或 1 个文本叶时零 `Vec` 分配共享 `Arc<[TextRun]>`。
+pub(super) enum LocalRuns {
+    Empty,
+    Shared(std::sync::Arc<[TextRun]>),
+    Owned(Vec<TextRun>),
+}
+
+impl LocalRuns {
+    pub(super) fn push_arc(&mut self, runs: std::sync::Arc<[TextRun]>) {
+        if runs.is_empty() {
+            return;
+        }
+        match self {
+            Self::Empty => *self = Self::Shared(runs),
+            Self::Shared(existing) => {
+                let mut vec = Vec::with_capacity(existing.len() + runs.len());
+                vec.extend_from_slice(existing);
+                vec.extend_from_slice(&runs);
+                *self = Self::Owned(vec);
+            }
+            Self::Owned(vec) => vec.extend_from_slice(&runs),
+        }
+    }
+
+    pub(super) fn into_arc(self) -> std::sync::Arc<[TextRun]> {
+        match self {
+            Self::Empty => super::empty_text_runs_arc(),
+            Self::Shared(arc) => arc,
+            Self::Owned(vec) => super::paint_record::text_runs_arc(vec),
+        }
+    }
+}
+
+/// 场景坐标下的 run：内容坐标统一平移；零偏移或空切片零分配复用 `Arc`。
+pub(super) fn translated_runs_arc(
+    runs: &std::sync::Arc<[TextRun]>,
+    translation: Point,
+) -> std::sync::Arc<[TextRun]> {
+    if runs.is_empty() || (translation.x == 0.0 && translation.y == 0.0) {
+        return std::sync::Arc::clone(runs);
+    }
+    runs.iter()
+        .map(|run| run.translated_by(translation))
+        .collect()
+}
+
 /// 场景坐标下的 run：内容坐标统一平移；shaping 本身与偏移无关。
 pub(super) fn translated_runs(runs: &[TextRun], translation: Point) -> Vec<TextRun> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
     runs.iter()
-        .map(|run| {
-            TextRun::new(
-                run.font().clone(),
-                run.font_size(),
-                run.normalized_coords().to_vec(),
-                run.baseline() + translation.y,
-                run.glyphs()
-                    .iter()
-                    .map(|glyph| PositionedGlyph {
-                        id: glyph.id,
-                        x: glyph.x + translation.x,
-                        y: glyph.y + translation.y,
-                        advance: glyph.advance,
-                    })
-                    .collect(),
-                run.skew_degrees(),
-                run.underline_thickness(),
-                run.font_smoothing(),
-            )
-        })
+        .map(|run| run.translated_by(translation))
         .collect()
 }
 

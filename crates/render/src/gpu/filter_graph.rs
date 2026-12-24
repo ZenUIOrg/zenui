@@ -26,12 +26,14 @@ use crate::layout::geometry::Rect;
 use crate::paint::{PaintFrame, ResolvedFilterSlot};
 use crate::scene::{ClipId, DisplayItem, DisplayPayload, EffectId, PropertyTrees};
 
-use super::filter_pipeline::{
-    AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, FilterPassKind, FilterPipelines, UniformStaging,
-};
+use super::filter_pipeline::{AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, FilterPipelines};
+#[cfg(test)]
+use super::filter_pipeline::{FilterPassKind, UniformStaging, compute_gaussian_weights};
 #[cfg(test)]
 use super::filter_schedule::schedule_gaussian_blur;
-pub(super) use super::filter_schedule::{PoolSizes, schedule_slot_passes_with_edge};
+pub(super) use super::filter_schedule::{
+    PoolSizes, coalesce_independent_slot_passes, schedule_slot_passes_with_edge,
+};
 
 /// 滤镜离屏图集专用 `TextureId` 高位保留段，与用户图像 `ImageHandle` 单调递增编号永久隔离。
 pub(super) const FILTER_ATLAS_TEXTURE_ID_BASE: u64 = 1_u64 << 63;
@@ -89,20 +91,22 @@ impl TexRole {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ScheduledPass {
-    pub(super) kind: FilterPassKind,
+    pub(super) kind: super::filter_pipeline::FilterPassKind,
     pub(super) src0: TexRole,
     pub(super) src1: Option<TexRole>,
     pub(super) dst: TexRole,
     pub(super) uniform_offset: u32,
 }
 
-/// 单帧 `EffectSpan` 子表与自底向上派生的离屏深度与未裁切输入包围盒。
+/// 单帧 `EffectSpan` 子表与自底向上派生的离屏深度与未裁切输入/输出包围盒。
 pub(super) struct SpanTreeBounds {
     pub(super) child_spans: Vec<Vec<u32>>,
     pub(super) active_flag: Vec<bool>,
     pub(super) subtree_depth: Vec<u32>,
     pub(super) span_input_bounds: Vec<Rect>,
+    pub(super) span_output_bounds: Vec<Rect>,
 }
 
 /// O(1) 检查展示列表是否存在至少一个需要离屏槽位的效果组（`filter` / `mask` / 嵌套 Backdrop Root）。
@@ -210,6 +214,7 @@ pub(super) fn build_span_tree_and_bounds(frame: &PaintFrame) -> SpanTreeBounds {
         active_flag,
         subtree_depth,
         span_input_bounds,
+        span_output_bounds,
     }
 }
 
@@ -337,7 +342,9 @@ pub(super) fn execute_filter_graph(
         if let Some(pipes) = pipelines.as_mut() {
             pipes.note_used_level_outputs(output_page_idx);
             // 非 backdrop 帧上主动归零背景池峰值计数，使关闭玻璃浮层后即使仍有 filter/mask 动画也能在 60 帧后回收背景表面。
-            pipes.s09.note_used_backdrop_resources(0, 0);
+            pipes
+                .s09
+                .note_used_backdrop_resources(&mut pipes.bg_cache, 0, 0);
         }
     } else if let Some(pipes) = pipelines.as_mut() {
         pipes.note_idle_frame();
@@ -389,9 +396,6 @@ pub(super) fn execute_filter_graph_into(
     let pipes = pipelines.get_or_insert_with(|| FilterPipelines::new(device, format));
     pipes.note_active_frame();
 
-    let min_align = device.limits().min_uniform_buffer_offset_alignment;
-    let mut staging = UniformStaging::new(min_align);
-
     // 3. 按深度从叶到根执行；每张图集页独立 `sub_encoder -> queue.submit()`，杜绝字形图集竞态。
     for tasks in by_depth {
         if tasks.is_empty() {
@@ -416,8 +420,8 @@ pub(super) fn execute_filter_graph_into(
                 (a.width, a.height)
             };
 
-            // 3a. 将本页全部 slot 编码进单张 `vello_gpu::Scene` 并光栅化到 `scratch_a`。
-            let mut offscreen_scene = vello_gpu::Scene::new(tex_a_w as u16, tex_a_h as u16);
+            // 3a. 将本页全部 slot 编码进复用的 `vello_gpu::Scene` 并光栅化到 `scratch_a`。
+            super::reset_vello_scene(&mut pipes.offscreen_scene, tex_a_w as u16, tex_a_h as u16);
             for pt in &packed_tasks {
                 let slot_base = Affine::translate((f64::from(pt.slot.x0), f64::from(pt.slot.y0)))
                     * pt.task.slot_base_transform;
@@ -439,7 +443,7 @@ pub(super) fn execute_filter_graph_into(
                     resolved,
                     resolved_backdrops,
                     tile_budget,
-                    &mut offscreen_scene,
+                    &mut pipes.offscreen_scene,
                     resources,
                 )?;
                 *glyph_fallbacks += fallbacks;
@@ -456,7 +460,7 @@ pub(super) fn execute_filter_graph_into(
                 let scratch_a_view = &pipes.scratch_a.as_ref().expect("scratch A").view;
                 vello
                     .render(
-                        &offscreen_scene,
+                        &pipes.offscreen_scene,
                         resources,
                         &mut sub_encoder,
                         RenderTarget {
@@ -471,14 +475,15 @@ pub(super) fn execute_filter_graph_into(
                     })?;
             }
 
-            // 3b. Phase A：规划本页全部 WGSL 滤镜 pass（带蒙版任务停在暂存纹理，纯滤镜直写 `LevelOutput`）。
-            staging.clear();
-            let mut scheduled: Vec<ScheduledPass> = Vec::new();
+            // 3b. Phase A：按互不重叠 slot 独立规划并贪心同目标合批 WGSL 滤镜 pass。
+            let tex_sizes = pool_sizes_for(pipes, page_idx, needs_c);
+            pipes.staging.clear();
+            let mut slot_queues: Vec<Vec<ScheduledPass>> = Vec::with_capacity(packed_tasks.len());
             let mut mask_content_roles: Vec<Option<TexRole>> =
                 Vec::with_capacity(packed_tasks.len());
-            let tex_sizes = pool_sizes_for(pipes, page_idx, needs_c);
 
             for pt in &packed_tasks {
+                let mut q = Vec::new();
                 if pt.task.has_mask {
                     let role = if pt.task.ops.is_empty() {
                         TexRole::ScratchA
@@ -493,8 +498,8 @@ pub(super) fn execute_filter_graph_into(
                             None,
                             EdgeMode::Transparent,
                             tex_sizes,
-                            &mut staging,
-                            &mut scheduled,
+                            &mut pipes.staging,
+                            &mut q,
                         )
                     };
                     mask_content_roles.push(Some(role));
@@ -509,41 +514,30 @@ pub(super) fn execute_filter_graph_into(
                         Some(TexRole::LevelOutput),
                         EdgeMode::Transparent,
                         tex_sizes,
-                        &mut staging,
-                        &mut scheduled,
+                        &mut pipes.staging,
+                        &mut q,
                     );
                     mask_content_roles.push(None);
                 }
+                if !q.is_empty() {
+                    slot_queues.push(q);
+                }
             }
+            let scheduled = coalesce_independent_slot_passes(&slot_queues);
 
             // 3c. Phase B：在任何 render pass 录制前一次性上传 Uniform。
-            pipes.upload_uniforms(device, queue, staging.as_bytes());
+            pipes.upload_staged_uniforms(device, queue);
 
-            // 3d. Phase C：录制全部 WGSL 滤镜 pass；首次写 `LevelOutput` 时清空透明背景。
+            // 3d. Phase C：按同目标合并 `RenderPass` 并复用持久化 `BindGroup` 录制全部 WGSL 滤镜 pass。
             let mut cleared_output = false;
-            for pass in &scheduled {
-                let dst_view = view_of_role(pipes, page_idx, pass.dst);
-                let clear_dst = pass.dst == TexRole::LevelOutput && !cleared_output;
-                if clear_dst {
-                    cleared_output = true;
-                }
-                let tex_bg = match pass.src1 {
-                    Some(src1) => pipes.make_tex2_bg(
-                        device,
-                        view_of_role(pipes, page_idx, pass.src0),
-                        view_of_role(pipes, page_idx, src1),
-                    ),
-                    None => pipes.make_tex1_bg(device, view_of_role(pipes, page_idx, pass.src0)),
-                };
-                pipes.encode_pass(
-                    &mut sub_encoder,
-                    pass.kind,
-                    dst_view,
-                    clear_dst,
-                    &tex_bg,
-                    pass.uniform_offset,
-                );
-            }
+            pipes.encode_scheduled_passes(
+                device,
+                &mut sub_encoder,
+                &scheduled,
+                false,
+                page_idx,
+                &mut cleared_output,
+            );
 
             // 3e. 立即提交本深度页，使离屏内容与字形图集均已落盘。
             queue.submit(Some(sub_encoder.finish()));
@@ -565,7 +559,6 @@ pub(super) fn execute_filter_graph_into(
                     resources,
                     pipes,
                     bindings,
-                    &mut staging,
                     tile_budget,
                 )?;
             }
@@ -617,19 +610,6 @@ pub(super) fn pool_sizes_for(
         b: (b.width, b.height),
         c,
         out: (out.width, out.height),
-    }
-}
-
-pub(super) fn view_of_role(
-    pipes: &FilterPipelines,
-    output_page_idx: usize,
-    role: TexRole,
-) -> &wgpu::TextureView {
-    match role {
-        TexRole::ScratchA => &pipes.scratch_a.as_ref().expect("scratch A").view,
-        TexRole::ScratchB => &pipes.scratch_b.as_ref().expect("scratch B").view,
-        TexRole::ScratchC => &pipes.scratch_c.as_ref().expect("scratch C").view,
-        TexRole::LevelOutput => &pipes.level_outputs[output_page_idx].view,
     }
 }
 

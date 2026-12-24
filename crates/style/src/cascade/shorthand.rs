@@ -7,6 +7,8 @@
 //!   携带原始 [`CascadeKey`] 参与级联决胜，胜出后再在计算值阶段代换 `var()` 并展开；
 //! - `all` 简写按 CSS Cascade 5 严格排除 `direction` 与全部自定义属性。
 
+use std::borrow::Cow;
+
 use zenui_css::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityMatrix, CapabilityProfile};
@@ -16,7 +18,7 @@ use super::decl_validate_fn::{
     repeat_counts_have_strict_ints, steps_args_have_strict_ints,
     top_level_non_zero_numbers_are_ints,
 };
-use super::property::StandardProperty;
+use super::property::{CustomPropId, StandardProperty};
 use super::resolve_custom::reparse_substituted_value;
 use super::shorthand_bg_font::{
     expand_background_position, expand_background_shorthand, expand_font_shorthand,
@@ -38,11 +40,13 @@ use super::value::css_value_contains_var;
 /// 展开后参与物理长手级联的单项声明。
 #[derive(Clone, Debug)]
 pub(crate) enum ExpandedDecl {
-    /// 已确定的物理长手与值。
+    /// 已确定的物理长手与值（驻留池值直接以 `Cow::Borrowed` 借用，零堆拷贝）。
     Direct {
         target: StandardProperty,
-        value: CssValue,
-        raw_var_text: Option<String>,
+        value: Cow<'static, CssValue>,
+        raw_var_text: Option<Cow<'static, str>>,
+        direct_var_id: Option<CustomPropId>,
+        has_var_or_attr: bool,
     },
     /// 含 `var()` 的简写：待 `var()` 代换后按原简写语法重新解析并提取 `target` 分量。
     PendingShorthand {
@@ -303,7 +307,309 @@ pub(crate) fn standard_properties_may_overlap(a: StandardProperty, b: StandardPr
     targets_a.iter().any(|target| targets_b.contains(target))
 }
 
+/// 将驻留或拥有简写按 `dir` 与能力矩阵零分配展开写入 `out`：
+/// 常见 4 边 / 2 边简写直接以 `Cow::Borrowed(&'static CssValue)` 复用驻留池节点，免去 `Vec` 与 AST 克隆。
+pub(crate) fn expand_to_physical_into(
+    prop: StandardProperty,
+    value: Cow<'static, CssValue>,
+    raw_var_text: Option<&str>,
+    dir: CascadeDirection,
+    capability: CapabilityMatrix,
+    out: &mut Vec<ExpandedDecl>,
+) {
+    out.clear();
+    if !prop.is_shorthand() {
+        let has_var_or_attr =
+            css_value_contains_var(&value) || super::value::css_value_contains_attr(&value);
+        out.push(ExpandedDecl::Direct {
+            target: canonical_physical_prop(prop, dir),
+            value,
+            raw_var_text: raw_var_text.map(|s| Cow::Owned(s.to_owned())),
+            direct_var_id: None,
+            has_var_or_attr,
+        });
+        return;
+    }
+    if let CssValue::Wide(kw) = *value {
+        for target in shorthand_targets_for(prop, dir, capability) {
+            out.push(ExpandedDecl::Direct {
+                target,
+                value: Cow::Owned(CssValue::Wide(kw)),
+                raw_var_text: None,
+                direct_var_id: None,
+                has_var_or_attr: false,
+            });
+        }
+        return;
+    }
+    if css_value_contains_var(&value) || super::value::css_value_contains_attr(&value) {
+        let raw = raw_var_text
+            .map(str::to_owned)
+            .unwrap_or_else(|| serialize_css_value_raw(&value));
+        for target in shorthand_targets_for(prop, dir, capability) {
+            out.push(ExpandedDecl::PendingShorthand {
+                target,
+                shorthand: prop,
+                raw_text: raw.clone(),
+            });
+        }
+        return;
+    }
+    if let Cow::Borrowed(static_val) = value
+        && try_expand_borrowed_sides_into(prop, static_val, dir, out)
+    {
+        return;
+    }
+    if let Some(expanded) = expand_concrete_shorthand(prop, &value, dir) {
+        out.extend(
+            expanded
+                .into_iter()
+                .map(|(target, v)| ExpandedDecl::Direct {
+                    target,
+                    value: Cow::Owned(v),
+                    raw_var_text: None,
+                    direct_var_id: None,
+                    has_var_or_attr: false,
+                }),
+        );
+    }
+}
+
+/// 零堆分配快路径：将 4 边 / 2 边（及无 `/` 的 `border-radius`）静态驻留简写直接借用展开至 `out`。
+fn try_expand_borrowed_sides_into(
+    prop: StandardProperty,
+    static_val: &'static CssValue,
+    dir: CascadeDirection,
+    out: &mut Vec<ExpandedDecl>,
+) -> bool {
+    use StandardProperty as P;
+    let items: &'static [CssValue] = match static_val {
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        } => {
+            if items.iter().any(|v| matches!(v, CssValue::Ratio { .. })) {
+                return false;
+            }
+            items.as_slice()
+        }
+        CssValue::Ratio { .. } => return false,
+        other => std::slice::from_ref(other),
+    };
+    let push_direct =
+        |out: &mut Vec<ExpandedDecl>, target: StandardProperty, v: &'static CssValue| {
+            out.push(ExpandedDecl::Direct {
+                target,
+                value: Cow::Borrowed(v),
+                raw_var_text: None,
+                direct_var_id: None,
+                has_var_or_attr: false,
+            });
+        };
+    let expand4 = |out: &mut Vec<ExpandedDecl>, sides: [StandardProperty; 4]| {
+        let [t, r, b, l] = sides;
+        match items {
+            [a] => {
+                push_direct(out, t, a);
+                push_direct(out, r, a);
+                push_direct(out, b, a);
+                push_direct(out, l, a);
+            }
+            [v, h] => {
+                push_direct(out, t, v);
+                push_direct(out, r, h);
+                push_direct(out, b, v);
+                push_direct(out, l, h);
+            }
+            [top, h, bot] => {
+                push_direct(out, t, top);
+                push_direct(out, r, h);
+                push_direct(out, b, bot);
+                push_direct(out, l, h);
+            }
+            [top, right, bot, left] => {
+                push_direct(out, t, top);
+                push_direct(out, r, right);
+                push_direct(out, b, bot);
+                push_direct(out, l, left);
+            }
+            _ => {}
+        }
+    };
+    let expand2 = |out: &mut Vec<ExpandedDecl>,
+                   first: StandardProperty,
+                   second: StandardProperty| {
+        match items {
+            [a] => {
+                push_direct(out, first, a);
+                push_direct(out, second, a);
+            }
+            [a, b] => {
+                push_direct(out, first, a);
+                push_direct(out, second, b);
+            }
+            _ => {}
+        }
+    };
+    let is_rtl = dir == CascadeDirection::Rtl;
+    match prop {
+        P::Padding => expand4(
+            out,
+            [
+                P::PaddingTop,
+                P::PaddingRight,
+                P::PaddingBottom,
+                P::PaddingLeft,
+            ],
+        ),
+        P::PaddingInline => {
+            let (s, e) = if is_rtl {
+                (P::PaddingRight, P::PaddingLeft)
+            } else {
+                (P::PaddingLeft, P::PaddingRight)
+            };
+            expand2(out, s, e);
+        }
+        P::PaddingBlock => expand2(out, P::PaddingTop, P::PaddingBottom),
+        P::Margin => expand4(
+            out,
+            [P::MarginTop, P::MarginRight, P::MarginBottom, P::MarginLeft],
+        ),
+        P::MarginInline => {
+            let (s, e) = if is_rtl {
+                (P::MarginRight, P::MarginLeft)
+            } else {
+                (P::MarginLeft, P::MarginRight)
+            };
+            expand2(out, s, e);
+        }
+        P::MarginBlock => expand2(out, P::MarginTop, P::MarginBottom),
+        P::Inset => expand4(out, [P::Top, P::Right, P::Bottom, P::Left]),
+        P::InsetInline => {
+            let (s, e) = if is_rtl {
+                (P::Right, P::Left)
+            } else {
+                (P::Left, P::Right)
+            };
+            expand2(out, s, e);
+        }
+        P::InsetBlock => expand2(out, P::Top, P::Bottom),
+        P::ScrollMargin => expand4(
+            out,
+            [
+                P::ScrollMarginTop,
+                P::ScrollMarginRight,
+                P::ScrollMarginBottom,
+                P::ScrollMarginLeft,
+            ],
+        ),
+        P::ScrollMarginInline => {
+            let (s, e) = if is_rtl {
+                (P::ScrollMarginRight, P::ScrollMarginLeft)
+            } else {
+                (P::ScrollMarginLeft, P::ScrollMarginRight)
+            };
+            expand2(out, s, e);
+        }
+        P::ScrollMarginBlock => expand2(out, P::ScrollMarginTop, P::ScrollMarginBottom),
+        P::ScrollPadding => expand4(
+            out,
+            [
+                P::ScrollPaddingTop,
+                P::ScrollPaddingRight,
+                P::ScrollPaddingBottom,
+                P::ScrollPaddingLeft,
+            ],
+        ),
+        P::ScrollPaddingInline => {
+            let (s, e) = if is_rtl {
+                (P::ScrollPaddingRight, P::ScrollPaddingLeft)
+            } else {
+                (P::ScrollPaddingLeft, P::ScrollPaddingRight)
+            };
+            expand2(out, s, e);
+        }
+        P::ScrollPaddingBlock => expand2(out, P::ScrollPaddingTop, P::ScrollPaddingBottom),
+        P::BorderWidth => expand4(
+            out,
+            [
+                P::BorderTopWidth,
+                P::BorderRightWidth,
+                P::BorderBottomWidth,
+                P::BorderLeftWidth,
+            ],
+        ),
+        P::BorderInlineWidth => {
+            let (s, e) = if is_rtl {
+                (P::BorderRightWidth, P::BorderLeftWidth)
+            } else {
+                (P::BorderLeftWidth, P::BorderRightWidth)
+            };
+            expand2(out, s, e);
+        }
+        P::BorderBlockWidth => expand2(out, P::BorderTopWidth, P::BorderBottomWidth),
+        P::BorderStyle => expand4(
+            out,
+            [
+                P::BorderTopStyle,
+                P::BorderRightStyle,
+                P::BorderBottomStyle,
+                P::BorderLeftStyle,
+            ],
+        ),
+        P::BorderInlineStyle => {
+            let (s, e) = if is_rtl {
+                (P::BorderRightStyle, P::BorderLeftStyle)
+            } else {
+                (P::BorderLeftStyle, P::BorderRightStyle)
+            };
+            expand2(out, s, e);
+        }
+        P::BorderBlockStyle => expand2(out, P::BorderTopStyle, P::BorderBottomStyle),
+        P::BorderColor => expand4(
+            out,
+            [
+                P::BorderTopColor,
+                P::BorderRightColor,
+                P::BorderBottomColor,
+                P::BorderLeftColor,
+            ],
+        ),
+        P::BorderInlineColor => {
+            let (s, e) = if is_rtl {
+                (P::BorderRightColor, P::BorderLeftColor)
+            } else {
+                (P::BorderLeftColor, P::BorderRightColor)
+            };
+            expand2(out, s, e);
+        }
+        P::BorderBlockColor => expand2(out, P::BorderTopColor, P::BorderBottomColor),
+        P::BorderRadius => {
+            if items.iter().any(|v| matches!(v, CssValue::Delim('/'))) {
+                return false;
+            }
+            if !items.is_empty() && items.len() <= 4 && items.iter().all(is_valid_radius_item) {
+                expand4(
+                    out,
+                    [
+                        P::BorderTopLeftRadius,
+                        P::BorderTopRightRadius,
+                        P::BorderBottomRightRadius,
+                        P::BorderBottomLeftRadius,
+                    ],
+                );
+            }
+        }
+        P::Gap => expand2(out, P::RowGap, P::ColumnGap),
+        P::Overflow => expand2(out, P::OverflowX, P::OverflowY),
+        P::OverscrollBehavior => expand2(out, P::OverscrollBehaviorX, P::OverscrollBehaviorY),
+        _ => return false,
+    }
+    true
+}
+
 /// 将任意标准声明按 `dir` 与能力矩阵展开并映射为物理长手列表（供级联决胜使用）。
+#[allow(dead_code)]
 pub(crate) fn expand_to_physical(
     prop: StandardProperty,
     value: &CssValue,
@@ -312,10 +618,14 @@ pub(crate) fn expand_to_physical(
     capability: CapabilityMatrix,
 ) -> Vec<ExpandedDecl> {
     if !prop.is_shorthand() {
+        let has_var_or_attr =
+            css_value_contains_var(value) || super::value::css_value_contains_attr(value);
         return vec![ExpandedDecl::Direct {
             target: canonical_physical_prop(prop, dir),
-            value: value.clone(),
-            raw_var_text: raw_var_text.map(str::to_owned),
+            value: Cow::Owned(value.clone()),
+            raw_var_text: raw_var_text.map(|s| Cow::Owned(s.to_owned())),
+            direct_var_id: None,
+            has_var_or_attr,
         }];
     }
     if let CssValue::Wide(kw) = value {
@@ -323,8 +633,10 @@ pub(crate) fn expand_to_physical(
             .into_iter()
             .map(|target| ExpandedDecl::Direct {
                 target,
-                value: CssValue::Wide(*kw),
+                value: Cow::Owned(CssValue::Wide(*kw)),
                 raw_var_text: None,
+                direct_var_id: None,
+                has_var_or_attr: false,
             })
             .collect();
     }
@@ -346,8 +658,10 @@ pub(crate) fn expand_to_physical(
         .into_iter()
         .map(|(target, v)| ExpandedDecl::Direct {
             target,
-            value: v,
+            value: Cow::Owned(v),
             raw_var_text: None,
+            direct_var_id: None,
+            has_var_or_attr: false,
         })
         .collect()
 }
@@ -743,12 +1057,15 @@ pub(crate) fn shorthand_targets_for(
     }
 }
 
-pub(crate) fn space_items(value: &CssValue) -> Vec<CssValue> {
+pub(crate) fn space_items(value: &CssValue) -> Cow<'_, [CssValue]> {
     match value {
         CssValue::List {
             separator: ListSeparator::Space,
             items,
         } => {
+            if !items.iter().any(|v| matches!(v, CssValue::Ratio { .. })) {
+                return Cow::Borrowed(items.as_slice());
+            }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 if let CssValue::Ratio {
@@ -763,17 +1080,17 @@ pub(crate) fn space_items(value: &CssValue) -> Vec<CssValue> {
                     out.push(item.clone());
                 }
             }
-            out
+            Cow::Owned(out)
         }
         CssValue::Ratio {
             numerator,
             denominator,
-        } => vec![
+        } => Cow::Owned(vec![
             CssValue::Number(*numerator),
             CssValue::Delim('/'),
             CssValue::Number(*denominator),
-        ],
-        other => vec![other.clone()],
+        ]),
+        other => Cow::Borrowed(std::slice::from_ref(other)),
     }
 }
 

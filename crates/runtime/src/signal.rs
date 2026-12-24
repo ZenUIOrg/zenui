@@ -295,31 +295,28 @@ impl<T: ReactiveValue> Memo<T> {
             return result;
         }
         let ready = with_state_of(self.runtime, |state| {
-            if fault_on_poison {
+            let result = if fault_on_poison {
                 state.memo_try_ready_binding::<T>(self.id, self.generation)
             } else {
                 state.memo_try_ready::<T>(self.id, self.generation)
+            }?;
+            if result.is_some() && track && state.phase == Phase::Memo {
+                state.note_dep(DepKey::Memo(self.id));
             }
+            Ok::<_, zenui_view::ReadFault>(result)
         })?;
         if let Some(value) = ready {
-            if track && with_state_of(self.runtime, |state| state.phase) == Phase::Memo {
-                with_state_of(self.runtime, |state| state.note_dep(DepKey::Memo(self.id)));
-            }
             return Ok(value);
         }
         let (compute, previous) = with_state_of(self.runtime, |state| state.begin_memo(self.id));
         match catch_panic(|| compute.call()) {
-            Ok(value) => {
-                with_state_of(self.runtime, |state| {
-                    state.finish_memo(self.id, value, previous, compute)
-                });
-                with_state_of(self.runtime, |state| {
-                    if track && state.phase == Phase::Memo {
-                        state.note_dep(DepKey::Memo(self.id));
-                    }
-                    Ok(state.memo_value(self.id))
-                })
-            }
+            Ok(value) => with_state_of(self.runtime, |state| {
+                state.finish_memo(self.id, value, previous, compute);
+                if track && state.phase == Phase::Memo {
+                    state.note_dep(DepKey::Memo(self.id));
+                }
+                Ok(state.memo_value(self.id))
+            }),
             Err(panic) => {
                 with_state_of(self.runtime, |state| {
                     state.abort_memo(self.id, panic, previous);
@@ -753,18 +750,53 @@ impl crate::runtime::State {
         let cell = &self.signals[self.signal_index(id)];
         let value = cell
             .value
-            .clone()
-            .downcast::<T>()
-            .unwrap_or_else(|_| panic!("signal {id} has a different value type"));
+            .downcast_ref::<T>()
+            .unwrap_or_else(|| panic!("signal {id} has a different value type"))
+            .clone();
         if track && self.phase == Phase::Memo {
             self.note_dep(DepKey::Signal(id));
         }
-        Ok((*value).clone())
+        Ok(value)
+    }
+
+    /// 运行时内部选择器结算专用布尔写入：跳过阶段门禁并使用零堆分配共享单例。
+    /// 返回 `true` 表示信号值确实发生翻转并标脏了下游，`false` 表示值未变或已释放。
+    pub(crate) fn write_bool_signal_internal(
+        &mut self,
+        id: u32,
+        generation: u32,
+        value: bool,
+    ) -> bool {
+        let index = self.signal_index(id);
+        let Some(cell) = self.signals.get(index) else {
+            return false;
+        };
+        if cell.disposed || cell.generation != generation {
+            return false;
+        }
+        if cell
+            .value
+            .downcast_ref::<bool>()
+            .is_some_and(|current| *current == value)
+        {
+            return false;
+        }
+        let shared = if value {
+            Rc::clone(&self.bool_true)
+        } else {
+            Rc::clone(&self.bool_false)
+        };
+        let cell = &mut self.signals[index];
+        cell.writes = cell.writes.wrapping_add(1);
+        cell.value_bytes = erased_value_bytes(&*shared);
+        cell.value = shared;
+        self.bump(DepKey::Signal(id));
+        true
     }
 
     /// 写入 Signal；每次拒绝与等值写入都先把值登记到延迟析构队列。
     ///
-    /// `value`（等值分支还有克隆出的当前值）不在 State 借用内析构：公开入口
+    /// `value` 不在 State 借用内析构（当 `needs_drop::<T>()` 为真时）：公开入口
     /// `Signal::set` 在借用之外调用
     /// [`crate::runtime::drain_disposals`]。用户 `Drop` 里的重入读取因此不会
     /// 命中 `RefCell` borrow panic，单条 panic 收敛为 `CleanupPanicked`。
@@ -779,38 +811,51 @@ impl crate::runtime::State {
             if !self.note_rejected_write("Signal::set") {
                 self.record_fault("Signal::set", self.phase);
             }
-            self.defer_value_drop(Some(value));
+            if std::mem::needs_drop::<T>() {
+                self.defer_value_drop(Some(value));
+            }
             return;
         }
         let index = self.signal_index(id);
         let Some(cell) = self.signals.get(index) else {
             self.record_fault("Signal::set", self.phase);
-            self.defer_value_drop(Some(value));
+            if std::mem::needs_drop::<T>() {
+                self.defer_value_drop(Some(value));
+            }
             return;
         };
         if cell.disposed || cell.generation != generation {
             self.record_fault("Signal::set", self.phase);
-            self.defer_value_drop(Some(value));
+            if std::mem::needs_drop::<T>() {
+                self.defer_value_drop(Some(value));
+            }
             return;
         }
-        let cell = &self.signals[index];
-        let current = cell
-            .value
-            .clone()
-            .downcast::<T>()
-            .unwrap_or_else(|_| panic!("signal {id} has a different value type"));
+        let equal = {
+            let cell = &self.signals[index];
+            let current = cell
+                .value
+                .downcast_ref::<T>()
+                .unwrap_or_else(|| panic!("signal {id} has a different value type"));
+            current.equivalent(&value)
+        };
         // 相等写入不改变值，但仍是应用对这次写入的处理；编辑器依赖这个区别。
         self.signals[index].writes = self.signals[index].writes.wrapping_add(1);
-        if current.equivalent(&value) {
+        if equal {
             // 只有文本输入的 value 绑定需要重新观察一次写入尝试。
             self.mark_editor_consumers_dirty(DepKey::Signal(id));
-            // 传入值与克隆出的当前值都不在借用内析构；Drop 可能重入 runtime。
-            self.defer_value_drop(Some(value));
-            self.defer_value_drop(Some(current));
+            // `needs_drop::<T>()` 为假时析构不可重入，跳过装箱与延迟析构。
+            if std::mem::needs_drop::<T>() {
+                self.defer_value_drop(Some(value));
+            }
             return;
         }
-        self.signals[index].value_bytes = erased_value_bytes(&value);
-        self.signals[index].value = Rc::new(value);
+        let value_bytes = erased_value_bytes(&value);
+        let old = std::mem::replace(&mut self.signals[index].value, Rc::new(value));
+        self.signals[index].value_bytes = value_bytes;
+        if std::mem::needs_drop::<T>() {
+            self.pending_value_drops.push(Box::new(old));
+        }
         self.bump(DepKey::Signal(id));
     }
 
@@ -851,19 +896,31 @@ impl crate::runtime::State {
         Ok((id, generation))
     }
 
+    #[inline]
+    fn enqueue_dirty_memo(&mut self, index: usize, id: u32) {
+        if !self.memos[index].word.in_dirty_queue() {
+            self.memos[index].word.set_in_dirty_queue(true);
+            self.dirty_memos.push(id);
+        }
+    }
+
     fn alloc_memo(&mut self, compute: Rc<dyn MemoCompute>) -> (u32, u32) {
         let deps = self.memo_deps.alloc();
-        if let Some(id) = self.free_memos.pop() {
+        let (id, generation) = if let Some(id) = self.free_memos.pop() {
             let cell = &mut self.memos[id as usize];
+            let was_in_queue = cell.word.in_dirty_queue();
             let generation = cell.generation.wrapping_add(1);
             *cell = MemoCell::new(compute, deps);
             cell.generation = generation;
+            cell.word.set_in_dirty_queue(was_in_queue);
             (id, generation)
         } else {
             let id = u32::try_from(self.memos.len()).expect("memo arena exhausted");
             self.memos.push(MemoCell::new(compute, deps));
             (id, 0)
-        }
+        };
+        self.enqueue_dirty_memo(id as usize, id);
+        (id, generation)
     }
 
     /// `memo_ready` 的可失败版本；setup 读取与绑定求值用它拿到 typed fault。
@@ -928,7 +985,7 @@ impl crate::runtime::State {
             }
             if let Some(value) = &cell.value {
                 return Ok(Some(
-                    (*value.clone().downcast::<T>().expect("memo value type")).clone(),
+                    value.downcast_ref::<T>().expect("memo value type").clone(),
                 ));
             }
             return Err(zenui_view::ReadFault::ComputedPanicked);
@@ -942,12 +999,13 @@ impl crate::runtime::State {
         if self.memo_deps_unsettled(id) {
             let index = self.memo_index(id);
             self.memos[index].word.set_dirty(true);
+            self.enqueue_dirty_memo(index, id);
             return Ok(None);
         }
         Ok(cell
             .value
             .as_ref()
-            .map(|value| (*value.clone().downcast::<T>().expect("memo value type")).clone()))
+            .map(|value| value.downcast_ref::<T>().expect("memo value type").clone()))
     }
 
     /// 该 memo 的 memo 依赖（传递闭包）里是否还有未结算的节点。
@@ -957,17 +1015,19 @@ impl crate::runtime::State {
     /// 旧缓存。这里只遍历 memo 边，源（Signal/Field/Rows）的变化已经直接标脏。
     pub(crate) fn memo_deps_unsettled(&self, id: u32) -> bool {
         // 复用 State 上的工作区：绑定刷新每帧都会调用这里，不能按调用分配
-        // 集合。`seen` 用 stamp 标记访问，stamp 回绕时整体重新计一次。
+        // 集合。`seen` 用 stamp 标记访问，仅在 stamp 回绕时清零一次，避免 O(M) memset。
         let mut stamp = self.memo_walk_stamp.get().wrapping_add(1);
+        let mut seen = self.memo_walk_seen.borrow_mut();
         if stamp == 0 {
             stamp = 1;
+            seen.fill(0);
         }
         self.memo_walk_stamp.set(stamp);
+        if seen.len() < self.memos.len() {
+            seen.resize(self.memos.len(), 0);
+        }
         let mut stack = self.memo_walk_stack.borrow_mut();
         stack.clear();
-        let mut seen = self.memo_walk_seen.borrow_mut();
-        seen.clear();
-        seen.resize(self.memos.len(), 0);
         let list = self.memos[self.memo_index(id)].word.list();
         stack.extend(
             self.memo_deps
@@ -1026,10 +1086,92 @@ impl crate::runtime::State {
         })
     }
 
+    /// 无 quarantine 时的 O(dirty) 活 memo 选择器：仅从 `dirty_memos` 出发沿反向边
+    /// 验证是否可达已挂载消费者或存活选择器，避免遍历整棵挂载树。
+    pub(crate) fn next_dirty_live_memo_fast(&mut self) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        let mut write = 0usize;
+        let len = self.dirty_memos.len();
+        for read in 0..len {
+            let id = self.dirty_memos[read];
+            let index = self.memo_index(id);
+            let Some(cell) = self.memos.get_mut(index) else {
+                continue;
+            };
+            if !cell.word.dirty() || cell.word.disposed() {
+                cell.word.set_in_dirty_queue(false);
+                continue;
+            }
+            // 保留仍 dirty 的条目（如毒化或暂未消费的惰性 memo），顺带压紧 vec。
+            self.dirty_memos[write] = id;
+            write += 1;
+            if cell.word.computing() || cell.word.poisoned() {
+                continue;
+            }
+            if best.is_some_and(|current| id >= current) {
+                continue;
+            }
+            if self.memo_reaches_live_consumer(id) {
+                best = Some(id);
+            }
+        }
+        self.dirty_memos.truncate(write);
+        best
+    }
+
+    /// 沿 `reverse` 前向探测 memo 是否可达任何已挂载绑定消费者或存活选择器。
+    fn memo_reaches_live_consumer(&self, root: u32) -> bool {
+        let mut stamp = self.memo_walk_stamp.get().wrapping_add(1);
+        let mut seen = self.memo_walk_seen.borrow_mut();
+        if stamp == 0 {
+            stamp = 1;
+            seen.fill(0);
+        }
+        self.memo_walk_stamp.set(stamp);
+        if seen.len() < self.memos.len() {
+            seen.resize(self.memos.len(), 0);
+        }
+        let mut stack = self.memo_walk_stack.borrow_mut();
+        stack.clear();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            let idx = self.memo_index(id);
+            let Some(cell) = self.memos.get(idx) else {
+                continue;
+            };
+            if cell.word.disposed() || seen[idx] == stamp {
+                continue;
+            }
+            seen[idx] = stamp;
+            if self
+                .consumer_edges
+                .get(&DepKey::Memo(id))
+                .is_some_and(|edges| !edges.is_empty())
+            {
+                return true;
+            }
+            if self.selectors.iter().any(|sel| {
+                !sel.disposed && sel.source_memo == id && sel.source_generation == cell.generation
+            }) {
+                return true;
+            }
+            if let Some(next_memos) = self.reverse.get(&DepKey::Memo(id)) {
+                for &next in next_memos {
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn memo_value<T: ReactiveValue>(&mut self, id: u32) -> T {
         let cell = &self.memos[self.memo_index(id)];
-        let value = cell.value.as_ref().expect("memo was not computed").clone();
-        (*value.downcast::<T>().expect("memo value type")).clone()
+        cell.value
+            .as_ref()
+            .expect("memo was not computed")
+            .downcast_ref::<T>()
+            .expect("memo value type")
+            .clone()
     }
 
     pub(crate) fn begin_memo(&mut self, id: u32) -> (Rc<dyn MemoCompute>, Phase) {
@@ -1326,7 +1468,16 @@ impl crate::runtime::State {
         let Some(dependents) = self.reverse.remove(&key) else {
             return;
         };
-        let mut downstream_stack: Vec<u32> = Vec::new();
+        let mut stamp = self.inv_walk_stamp.wrapping_add(1);
+        if stamp == 0 {
+            stamp = 1;
+            self.inv_walk_seen.fill(0);
+        }
+        self.inv_walk_stamp = stamp;
+        if self.inv_walk_seen.len() < self.memos.len() {
+            self.inv_walk_seen.resize(self.memos.len(), 0);
+        }
+        self.inv_walk_stack.clear();
         for memo in &dependents {
             let index = self.memo_index(*memo);
             if self.memos[index].word.disposed() || self.memos[index].word.computing() {
@@ -1338,11 +1489,15 @@ impl crate::runtime::State {
             // 依赖变化也是毒化的唯一解药：清除 poison 并允许下一次结算重算。
             self.memos[index].word.set_poisoned(false);
             self.memos[index].word.set_dirty(true);
+            self.enqueue_dirty_memo(index, *memo);
             self.memo_panics.remove(memo);
             // 读取该 memo 的绑定也要重新求值：即使 settle 后值相等，绑定
             // 读取本身也是 quarantined memo 的惰性结算路径。
             self.mark_consumers_dirty(DepKey::Memo(*memo));
-            downstream_stack.push(*memo);
+            if self.inv_walk_seen[index] != stamp {
+                self.inv_walk_seen[index] = stamp;
+                self.inv_walk_stack.push(*memo);
+            }
         }
         self.reverse.insert(key, dependents);
         // 沿 memo 反向边传递唤醒下游绑定消费者（不把下游 memo 本身标脏）：
@@ -1350,26 +1505,23 @@ impl crate::runtime::State {
         // （例如 Field -> done -> tint -> <text>）在保留行的值阶段仍须经
         // `dirty_value_nodes` 唤醒并凭 `memo_deps_unsettled` 惰性结算；非
         // quarantined 路径若上游重算相等，下游绑定凭 epoch + `!is_dirty` 零求值跳过。
-        if !downstream_stack.is_empty() {
-            let mut visited: BTreeSet<u32> = downstream_stack.iter().copied().collect();
-            while let Some(curr) = downstream_stack.pop() {
-                let next_memos: Vec<u32> = self
-                    .reverse
-                    .get(&DepKey::Memo(curr))
-                    .map(|set| set.iter().copied().collect())
-                    .unwrap_or_default();
-                for next in next_memos {
-                    if !visited.insert(next) {
-                        continue;
-                    }
-                    let idx = self.memo_index(next);
-                    if self.memos[idx].word.disposed() || self.memos[idx].word.computing() {
-                        continue;
-                    }
-                    self.mark_consumers_dirty(DepKey::Memo(next));
-                    downstream_stack.push(next);
+        while let Some(curr) = self.inv_walk_stack.pop() {
+            let Some(next_memos) = self.reverse.remove(&DepKey::Memo(curr)) else {
+                continue;
+            };
+            for &next in &next_memos {
+                let idx = self.memo_index(next);
+                if self.inv_walk_seen[idx] == stamp {
+                    continue;
                 }
+                self.inv_walk_seen[idx] = stamp;
+                if self.memos[idx].word.disposed() || self.memos[idx].word.computing() {
+                    continue;
+                }
+                self.mark_consumers_dirty(DepKey::Memo(next));
+                self.inv_walk_stack.push(next);
             }
+            self.reverse.insert(DepKey::Memo(curr), next_memos);
         }
     }
 

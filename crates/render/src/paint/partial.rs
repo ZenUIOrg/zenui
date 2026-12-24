@@ -501,6 +501,7 @@ pub(crate) fn encode_partial(
     max_filter_dims: (u32, u32),
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
+    hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -520,6 +521,7 @@ pub(crate) fn encode_partial(
         frame,
         None,
         Some(plan),
+        hybrid_actions,
         scale,
         palette,
         scene_w,
@@ -702,6 +704,7 @@ fn encode_span_body_range(
                 gap_e,
                 frame,
                 None,
+                None,
                 scale,
                 palette,
                 scene_w,
@@ -724,6 +727,7 @@ fn encode_span_body_range(
                     child_idx,
                     frame,
                     Some(child_spans),
+                    None,
                     None,
                     scale,
                     palette,
@@ -785,6 +789,7 @@ fn encode_span_body_range(
             tail_e,
             frame,
             None,
+            None,
             scale,
             palette,
             scene_w,
@@ -810,6 +815,7 @@ pub(super) fn encode_item_range(
     end: u32,
     frame: &PaintFrame,
     partial: Option<&PartialEncodePlan>,
+    hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     scale: f32,
     palette: RenderPalette,
     scene_w: u32,
@@ -826,47 +832,41 @@ pub(super) fn encode_item_range(
     tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
     let dl = &frame.display_list;
+    let mut emit_idx = |item_idx: u32| -> Result<(), RenderError> {
+        *ops_encoded += 1;
+        let action = hybrid_actions
+            .and_then(|actions| actions.get(item_idx as usize).copied())
+            .unwrap_or(crate::gpu::HybridVelloAction::Full);
+        if action == crate::gpu::HybridVelloAction::Skip {
+            return Ok(());
+        }
+        let fg_only = action == crate::gpu::HybridVelloAction::ForegroundOnly;
+        super::encode_item(
+            &dl.items[item_idx as usize],
+            fg_only,
+            frame,
+            scale,
+            palette,
+            scene_w,
+            scene_h,
+            max_filter_dims,
+            base_transform,
+            offscreen_slot_clip,
+            resolved_backdrops,
+            clip_stack,
+            target,
+            resources,
+            glyph_fallbacks,
+            tile_budget,
+        )
+    };
     if let Some(plan) = partial {
         for &item_idx in plan.items_in_range(start, end) {
-            *ops_encoded += 1;
-            super::encode_item(
-                &dl.items[item_idx as usize],
-                frame,
-                scale,
-                palette,
-                scene_w,
-                scene_h,
-                max_filter_dims,
-                base_transform,
-                offscreen_slot_clip,
-                resolved_backdrops,
-                clip_stack,
-                target,
-                resources,
-                glyph_fallbacks,
-                tile_budget,
-            )?;
+            emit_idx(item_idx)?;
         }
     } else {
         for idx in start..end {
-            *ops_encoded += 1;
-            super::encode_item(
-                &dl.items[idx as usize],
-                frame,
-                scale,
-                palette,
-                scene_w,
-                scene_h,
-                max_filter_dims,
-                base_transform,
-                offscreen_slot_clip,
-                resolved_backdrops,
-                clip_stack,
-                target,
-                resources,
-                glyph_fallbacks,
-                tile_budget,
-            )?;
+            emit_idx(idx)?;
         }
     }
     Ok(())

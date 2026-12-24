@@ -31,6 +31,8 @@ pub(crate) struct SnapshotTreeTrack {
     full: bool,
     /// 任一 `Show`/`For` 结构变化后重新收集行带；行带是根字段。
     row_bands_dirty: bool,
+    /// 上次构建快照时的 `ElementRef` 绑定版本号；未变时带引用关系的元素也能复用缓存子树。
+    last_ref_binding_version: u64,
     /// 上次构建产出的 delta；相对上次已构建根。`None` 表示完整根。
     built_delta: Option<PresentationDelta>,
 }
@@ -105,6 +107,7 @@ impl State {
         let Some(tree) = self.snapshot_tree_slot(node) else {
             return;
         };
+        self.mark_committed_structure_dirty(tree);
         let mut track = self.snapshot_track.borrow_mut();
         let entry = track.trees.entry(tree).or_default();
         if entry.full {
@@ -147,6 +150,7 @@ impl State {
 
     /// 新树从完整根开始；同时丢弃同槽位上一次生命周期的残留记录。
     pub(super) fn reset_snapshot_track(&mut self, key: TreeSlot) {
+        self.reset_committed_cache(key);
         self.snapshot_track.borrow_mut().trees.insert(
             key,
             SnapshotTreeTrack {
@@ -187,9 +191,11 @@ impl State {
         // 缺失的跟踪记录不能证明任何子树未变；按完整根处理。
         let full = track.as_ref().is_none_or(|track| track.full) || previous.is_none();
         let track = track.unwrap_or_default();
+        let refs_unchanged = track.last_ref_binding_version == self.element_ref_binding_version;
         let mut builder = SnapshotBuilder {
             state: self,
             full,
+            refs_unchanged,
             dirty: &track.dirty,
             copied: 0,
             reused: 0,
@@ -215,7 +221,25 @@ impl State {
             _ => {
                 let mut row_bands = Vec::new();
                 let mut row_band_rows = Vec::new();
-                collect_row_bands(self, &tree.nodes, None, &mut row_bands, &mut row_band_rows);
+                let windowed_fors = self
+                    .nodes
+                    .forces
+                    .live_values()
+                    .filter(|for_node| for_node.host_row_band().is_some())
+                    .count();
+                if windowed_fors > 0 {
+                    let mut ancestors = Vec::new();
+                    let mut clips_cache = std::collections::HashMap::new();
+                    collect_row_bands(
+                        self,
+                        &tree.nodes,
+                        windowed_fors,
+                        &mut ancestors,
+                        &mut clips_cache,
+                        &mut row_bands,
+                        &mut row_band_rows,
+                    );
+                }
                 (row_bands, row_band_rows)
             }
         };
@@ -233,6 +257,7 @@ impl State {
         self.snapshot_track.borrow_mut().trees.insert(
             key,
             SnapshotTreeTrack {
+                last_ref_binding_version: self.element_ref_binding_version,
                 built_delta: delta.clone(),
                 ..SnapshotTreeTrack::default()
             },
@@ -279,6 +304,8 @@ struct SnapshotBuilder<'a> {
     state: &'a State,
     /// 完整根：忽略缓存与变更集，重建全部节点。
     full: bool,
+    /// 上次构建以来没有任何 `ElementRef` 绑定/解绑/释放，带关系的元素也可复用缓存句柄。
+    refs_unchanged: bool,
     dirty: &'a BTreeSet<NodeRef>,
     /// 本次构建新分配的元素与文本节点数。
     copied: u64,
@@ -382,7 +409,7 @@ impl SnapshotBuilder<'_> {
         // 挂载或卸载，必须每次重新解析语义。
         if !self.full
             && !self.dirty.contains(&node)
-            && !state.element_has_ref_relations(id)
+            && (self.refs_unchanged || !state.element_has_ref_relations(id))
             && let Some(previous) = &previous
         {
             self.reused += 1;
@@ -524,38 +551,47 @@ fn build_delta(
 
 /// 收集窗口化 For 的行带元数据与逐行逻辑下标/直接元素计数。
 ///
-/// `container` 是正在遍历的子树最近的垂直裁剪祖先元素；场景的 `SceneRowBand`
-/// 会在布局后按解析样式复核权威视口容器。
+/// 仅在真正遇到窗口化 `For` 时才沿祖先栈回溯查找最近的垂直裁剪祖先元素（并按元素缓存
+/// `element_clips_vertically` 结果），避免对不含窗口化 `For` 的子树或上千个行内节点
+/// 重复执行级联溢出判定；收集完运行期全部窗口化 `For` 后立即提前终止遍历。
 fn collect_row_bands(
     state: &State,
     nodes: &[MountedNode],
-    container: Option<NodeId>,
+    max_windowed_fors: usize,
+    ancestors: &mut Vec<usize>,
+    clips_cache: &mut std::collections::HashMap<usize, bool>,
     out: &mut Vec<SnapshotRowBand>,
     out_rows: &mut Vec<Arc<[zenui_presentation::SnapshotMountedRow]>>,
 ) {
+    if out.len() >= max_windowed_fors {
+        return;
+    }
     for node in nodes {
+        if out.len() >= max_windowed_fors {
+            return;
+        }
         match node {
             MountedNode::Text(_) => {}
             MountedNode::Element(element) => {
-                let id = state.elements[*element].id;
-                let container = if element_clips_vertically(state, *element) {
-                    Some(id)
-                } else {
-                    container
-                };
+                ancestors.push(*element);
                 collect_row_bands(
                     state,
                     &state.elements[*element].children,
-                    container,
+                    max_windowed_fors,
+                    ancestors,
+                    clips_cache,
                     out,
                     out_rows,
                 );
+                ancestors.pop();
             }
             MountedNode::Component(id) => {
                 collect_row_bands(
                     state,
                     &state.components[*id].children,
-                    container,
+                    max_windowed_fors,
+                    ancestors,
+                    clips_cache,
                     out,
                     out_rows,
                 );
@@ -563,12 +599,26 @@ fn collect_row_bands(
             MountedNode::Show(payload) => {
                 let show = state.nodes.show(*payload);
                 if let Some(branch) = &show.active {
-                    collect_row_bands(state, &branch.children, container, out, out_rows);
+                    collect_row_bands(
+                        state,
+                        &branch.children,
+                        max_windowed_fors,
+                        ancestors,
+                        clips_cache,
+                        out,
+                        out_rows,
+                    );
                 }
             }
             MountedNode::For(payload) => {
                 let for_node = state.nodes.for_node(*payload);
                 if let Some((row_height, top, bottom)) = for_node.host_row_band() {
+                    let container = ancestors.iter().rev().copied().find_map(|ancestor| {
+                        let clips = *clips_cache
+                            .entry(ancestor)
+                            .or_insert_with(|| element_clips_vertically(state, ancestor));
+                        clips.then(|| state.elements[ancestor].id)
+                    });
                     let mut mounted_rows = Vec::with_capacity(for_node.order.len());
                     for key in &for_node.order {
                         if let Some(item) = for_node.items.get(key) {
@@ -590,10 +640,24 @@ fn collect_row_bands(
                         for_node.total_rows,
                     ));
                     out_rows.push(Arc::from(mounted_rows));
+                    if out.len() >= max_windowed_fors {
+                        return;
+                    }
                 }
                 for key in &for_node.order {
+                    if out.len() >= max_windowed_fors {
+                        return;
+                    }
                     if let Some(item) = for_node.items.get(key) {
-                        collect_row_bands(state, &item.children, container, out, out_rows);
+                        collect_row_bands(
+                            state,
+                            &item.children,
+                            max_windowed_fors,
+                            ancestors,
+                            clips_cache,
+                            out,
+                            out_rows,
+                        );
                     }
                 }
             }

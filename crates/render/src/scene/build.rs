@@ -562,7 +562,7 @@ impl<'a> Builder<'a> {
         viewport: Viewport,
         registered_fonts: Option<Arc<[String]>>,
     ) -> Self {
-        let theme_vars = Arc::new(env.theme().to_cascade_theme_vars());
+        let theme_vars = env.theme().to_cascade_theme_vars_cached();
         let cascade_env = build_cascade_environment_with_theme_vars(
             snapshot,
             viewport,

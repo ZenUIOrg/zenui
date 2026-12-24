@@ -366,6 +366,7 @@ impl Runtime {
                 with_state(|state| {
                     state.binding_patches.rollback(patch_mark);
                     state.release_root_resources_since(resource_mark, cleanup_mark);
+                    state.reset_committed_cache(TreeSlot::Root);
                     state.dirty_trees.remove(&TreeSlot::Root);
                     state.changed_trees.remove(&TreeSlot::Root);
                     state.phase = Phase::Idle;
@@ -887,6 +888,7 @@ impl Runtime {
                         inherent_focusable(state, intrinsic, &events),
                         actions_for_events(state, &events, submit_or_reset),
                     );
+                    let has_modal = attrs.iter().any(|attr| attr.key == Some(AttrKey::Modal));
                     let aux = state.nodes.reserve_element_aux(AuxSeed {
                         attrs,
                         style_set,
@@ -960,6 +962,9 @@ impl Runtime {
                             active_descendant_dynamic: false,
                         },
                     );
+                    if has_modal {
+                        state.modal_elements.insert(slot);
+                    }
                     if let Some(dyn_class) = dynamic_class_state {
                         state.set_element_dynamic_class(slot, dyn_class);
                     }
@@ -1057,7 +1062,14 @@ impl Runtime {
                             u32::try_from(slot).expect("component identity exhausted"),
                         )
                         .expect("the component node is live");
-                    state.place_component(slot, MountedComponent { owner, children });
+                    state.place_component(
+                        slot,
+                        MountedComponent {
+                            owner,
+                            node: component_node,
+                            children,
+                        },
+                    );
                     slot
                 });
                 Ok(MountedNode::Component(id))

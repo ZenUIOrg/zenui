@@ -20,6 +20,7 @@ mod structure;
 mod tests;
 
 pub use self::builder::build;
+pub(crate) use self::builder::is_decorative_content;
 
 /// 实时区域的播报优先级。
 ///

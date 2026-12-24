@@ -113,6 +113,8 @@ pub struct SelectionModel<K> {
     mode: SelectionMode,
     ownership: SelectionOwnership,
     items: Vec<SelectionItem<K>>,
+    /// 保留的项键到下标索引；与 `items` 同步，令查找与过期检测均摊 O(1)。
+    positions: HashMap<K, usize>,
     selected: Vec<K>,
     // `selected` 的成员索引；两者始终同步，比较时只使用 `selected`，
     // 这样相等性不依赖键的 Hash/集合迭代顺序。
@@ -149,6 +151,7 @@ impl<K> SelectionModel<K> {
             mode,
             ownership,
             items: Vec::new(),
+            positions: HashMap::new(),
             selected: Vec::new(),
             selected_set: HashSet::new(),
             active: None,
@@ -245,26 +248,18 @@ impl<K: Clone + Eq + Hash> SelectionModel<K> {
     /// 过滤、删除与受控父级传入的未知键都会出现在这里。模型从不静默
     /// 丢弃它们；适配器决定是否保留、显示为已选或显式清理。
     pub fn stale_selected(&self) -> Vec<K> {
-        let present = self
-            .items
-            .iter()
-            .map(|item| &item.key)
-            .collect::<HashSet<_>>();
         self.selected
             .iter()
-            .filter(|key| !present.contains(key))
+            .filter(|key| !self.positions.contains_key(*key))
             .cloned()
             .collect()
     }
 
     /// 是否存在 stale 选择键。
     pub fn has_stale_selected(&self) -> bool {
-        let present = self
-            .items
+        self.selected
             .iter()
-            .map(|item| &item.key)
-            .collect::<HashSet<_>>();
-        self.selected.iter().any(|key| !present.contains(key))
+            .any(|key| !self.positions.contains_key(key))
     }
 
     /// 替换项列表并重定位 active/anchor。
@@ -300,6 +295,7 @@ impl<K: Clone + Eq + Hash> SelectionModel<K> {
         };
         self.active = active;
         self.items = next;
+        self.positions = positions;
     }
 
     /// 用父级或程序提供的值替换已提交选择。
@@ -383,19 +379,31 @@ impl<K: Clone + Eq + Hash> SelectionModel<K> {
         let moved = self.active.as_ref() != Some(&key) || self.anchor.as_ref() != Some(&key);
         self.active = Some(key.clone());
         self.anchor = Some(key.clone());
-        let proposal = match self.mode {
-            SelectionMode::Single => vec![key],
+        match self.mode {
+            SelectionMode::Single => self.commit(vec![key], moved),
             SelectionMode::Multiple => {
+                if self.ownership == SelectionOwnership::Uncontrolled {
+                    if self.selected_set.remove(&key) {
+                        self.selected.retain(|selected| selected != &key);
+                    } else {
+                        self.selected_set.insert(key.clone());
+                        self.selected.push(key);
+                    }
+                    return SelectionUpdate::new(
+                        self.selected.clone(),
+                        SelectionOutcome::Applied,
+                        true,
+                    );
+                }
                 let mut next = self.selected.clone();
                 if self.selected_set.contains(&key) {
                     next.retain(|selected| selected != &key);
                 } else {
                     next.push(key);
                 }
-                next
+                self.commit(next, moved)
             }
-        };
-        self.commit(proposal, moved)
+        }
     }
 
     /// 从 anchor 扩展到目标项。
@@ -558,9 +566,9 @@ impl<K: Clone + Eq + Hash> SelectionModel<K> {
         }
     }
 
-    /// 键在当前项列表中的下标。
+    /// 键在当前项列表中的下标（均摊 O(1)）。
     fn item_index(&self, key: &K) -> Option<usize> {
-        self.items.iter().position(|item| &item.key == key)
+        self.positions.get(key).copied()
     }
 
     /// 已存在且启用的项下标。

@@ -9,6 +9,8 @@ use super::*;
 impl Host {
     /// `WM_IME_STARTCOMPOSITION`：在当前聚焦输入上开始组合。
     pub(super) fn ime_start(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        // 新一次组合会话开始时必须清空位置缓存，确保 IME 即使在同像素位置也会重新同步候选窗锚点。
+        window.last_ime_point = None;
         let snapshot = self
             .runtime
             .presentation_of(window.ctx)
@@ -74,6 +76,7 @@ impl Host {
             .is_some_and(|edit| edit.composition().is_some());
 
         if request.commit {
+            window.last_ime_point = None;
             match commit {
                 Some(text) => {
                     if !composing {
@@ -110,6 +113,7 @@ impl Host {
 
     /// 取消未提交的组合；焦点丢失与 `WM_IME_ENDCOMPOSITION` 共用。
     pub(super) fn ime_cancel(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        window.last_ime_point = None;
         if self.cancel_compositions(window)? {
             window.paint_requested = true;
         }
@@ -136,6 +140,7 @@ impl Host {
         }
         if cancelled {
             self.notify_ime_cancel(window);
+            window.last_ime_point = None;
             window.reveal_requested = true;
         }
         Ok(cancelled)
@@ -237,12 +242,14 @@ impl Host {
     ///
     /// 系统组合窗口本身被 `WM_IME_STARTCOMPOSITION` 的窗口过程分支抑制；这里的
     /// `COMPOSITIONFORM` 仍参与候选窗定位。两个结构的坐标相对窗口左上角，不是屏幕坐标。
-    /// 组合起点 caret 离开视口时把两个窗口移出工作区，隐藏候选窗。
-    pub(super) fn position_ime(&self, window: &WindowHost, snapshot: &PresentationSnapshot) {
+    /// 组合起点 caret 离开视口时把两个窗口移出工作区，隐藏候选窗；锚点未变化时跳过系统调用。
+    pub(super) fn position_ime(&self, window: &mut WindowHost, snapshot: &PresentationSnapshot) {
         let Some(node) = focused_input(snapshot) else {
+            window.last_ime_point = None;
             return;
         };
         if !is_composing(snapshot, node) {
+            window.last_ime_point = None;
             return;
         }
         let Some(scene) = &window.scene else {
@@ -260,27 +267,34 @@ impl Host {
         let point = caret
             .and_then(|caret| ime_candidate_point(scene.viewport(), caret))
             .unwrap_or(HIDDEN_IME_POINT);
-        // 安全：HIMC 由 ImmGetContext 获取；两个结构都是本地值。
-        unsafe {
+        if window.last_ime_point == Some(point) {
+            return;
+        }
+        // 安全：HIMC 由 ImmGetContext 获取；两个结构都是本地值。仅在系统真正应用成功后才缓存锚点，
+        // 避免 HIMC 瞬时为空或设置失败时永久跳过后续重定位。
+        let applied = unsafe {
             let himc = ImmGetContext(window.hwnd());
             if himc.0.is_null() {
-                return;
+                false
+            } else {
+                let composition = COMPOSITIONFORM {
+                    dwStyle: CFS_POINT,
+                    ptCurrentPos: point,
+                    rcArea: RECT::default(),
+                };
+                let candidate = CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_CANDIDATEPOS,
+                    ptCurrentPos: point,
+                    rcArea: RECT::default(),
+                };
+                let comp_ok = ImmSetCompositionWindow(himc, &composition).as_bool();
+                let cand_ok = ImmSetCandidateWindow(himc, &candidate).as_bool();
+                let _ = ImmReleaseContext(window.hwnd(), himc);
+                comp_ok && cand_ok
             }
-            let composition = COMPOSITIONFORM {
-                dwStyle: CFS_POINT,
-                ptCurrentPos: point,
-                rcArea: RECT::default(),
-            };
-            let candidate = CANDIDATEFORM {
-                dwIndex: 0,
-                dwStyle: CFS_CANDIDATEPOS,
-                ptCurrentPos: point,
-                rcArea: RECT::default(),
-            };
-            let _ = ImmSetCompositionWindow(himc, &composition);
-            let _ = ImmSetCandidateWindow(himc, &candidate);
-            let _ = ImmReleaseContext(window.hwnd(), himc);
-        }
+        };
+        window.last_ime_point = applied.then_some(point);
     }
 }
 

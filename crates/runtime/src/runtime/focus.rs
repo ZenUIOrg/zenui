@@ -13,6 +13,21 @@ impl State {
     /// 当时禁用、本帧重新启用的旧控件仍然可以接任。
     pub(super) fn focus_settlement(&mut self, key: TreeSlot) -> Option<FocusSettlement> {
         let (old, old_id) = self.focused_record(key)?;
+        // O(depth) 快路径：旧焦点仍存活于本树、可聚焦且位于 topmost 焦点模态根子树内时，
+        // 必然仍在 `focus_candidates(key)` 集合里，跳过 O(N) 全树遍历。
+        if self.element_is_current(old, old_id)
+            && self.tree_for_element(old) == Some(key)
+            && self.is_focusable(old)
+            && match self.topmost_focus_modal_root(key) {
+                Some((root, _)) => self.element_is_in_subtree(old, root),
+                None => true,
+            }
+        {
+            if let Some(tree) = self.tree_mut(key) {
+                tree.settle_before = None;
+            }
+            return None;
+        }
         let after = self.focus_candidates(key);
         // 同一个身份仍在新的可聚焦集合里才是有效焦点；槽位复用不算。
         if after.contains(&old) && self.element_is_current(old, old_id) {
@@ -20,11 +35,14 @@ impl State {
         }
         let (before, tag) = {
             let tree = self.tree_mut(key)?;
-            (
-                tree.settle_before.take().unwrap_or_default(),
-                tree.focused_tag,
-            )
+            (tree.settle_before.take(), tree.focused_tag)
         };
+        let before = before.unwrap_or_else(|| {
+            self.element_order(key)
+                .into_iter()
+                .filter_map(|slot| self.elements.get(slot).map(|element| (slot, element.id)))
+                .collect()
+        });
         let target = focus_replacement(self, &before, &after, old, old_id, tag);
         Some(FocusSettlement {
             old: Some(old),
@@ -60,31 +78,51 @@ impl Runtime {
 
     /// 结构变化后的焦点结算只做一次批量决定；handler 造成的进一步变化在下一轮结算。
     ///
-    /// blur/focus 处理器可能提交 Store；每一轮在结构刷新之前重新执行
-    /// step 0/1，让焦点结算产生的删除行先进入 quarantine 再求值 memo。
-    pub(super) fn settle_focus(&mut self) -> Result<(), MountError> {
+    /// blur/focus 处理器可能提交 Store；每一轮与 `refresh_internal_once` 共享同一套
+    /// `prepare_pending_commits` → `flush_prepared_round` 协议，确保通用 `RowStore` 与
+    /// `Todo` 投影的删除/成员变更在结构刷新卸载死行后才解除 quarantine。
+    pub(super) fn settle_focus(
+        &mut self,
+        saved_creation: &mut Option<CreationError>,
+    ) -> Result<(), MountError> {
         const MAX_SETTLEMENTS: usize = 8;
 
         let state = self.state.clone();
         context::install(&state, || {
             for round in 1..=MAX_SETTLEMENTS {
                 with_state(|state| state.turn.structure_rounds = round as u32);
-                if !self.settle_round(true)? {
+                let settled = match self.settle_round(true) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(first) = saved_creation.take() {
+                            self.defer_flush_errors([MountError::Creation(first)]);
+                        }
+                        return Err(err);
+                    }
+                };
+                if !settled {
                     return Ok(());
                 }
-                self.settle_quarantined_memos();
-                self.take_flush_faults()?;
-                self.refresh_all_once()?;
+                let consumed = self.prepare_pending_commits();
+                self.flush_prepared_round(consumed, saved_creation)?;
             }
             // 第 8 轮恰好收敛时焦点仍然有效；只有确实还有待结算的目标才做兜底清理。
-            if self.settle_round(false)? {
+            let fallback = match self.settle_round(false) {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(first) = saved_creation.take() {
+                        self.defer_flush_errors([MountError::Creation(first)]);
+                    }
+                    return Err(err);
+                }
+            };
+            if fallback {
                 with_state(|state| {
                     state.turn.structure_rounds = MAX_SETTLEMENTS as u32 + 1;
                     state.turn.budget_exceeded = true;
                 });
-                self.settle_quarantined_memos();
-                self.take_flush_faults()?;
-                self.refresh_all_once()?;
+                let consumed = self.prepare_pending_commits();
+                self.flush_prepared_round(consumed, saved_creation)?;
             }
             Ok(())
         })

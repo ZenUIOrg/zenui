@@ -5,8 +5,8 @@
 //! 0.5px 越界外溢；逐边通过四角斜切扇区裁剪无接缝拼接，无半透明重叠加深。
 
 use vello_gpu::kurbo::{
-    BezPath, Cap, CubicBez, Join, ParamCurve, ParamCurveArclen, PathSeg, Point as KurboPoint,
-    Rect as KurboRect, Stroke,
+    Affine, BezPath, Cap, CubicBez, Join, ParamCurve, ParamCurveArclen, PathSeg,
+    Point as KurboPoint, Rect as KurboRect, Stroke,
 };
 use vello_gpu::peniko::Fill;
 use zenui_style::BorderStyle;
@@ -31,7 +31,7 @@ pub(super) fn dotted_stroke_params(w: f64) -> ([f64; 2], f64, f32) {
 }
 
 /// 解析四边有效边框宽度 `[top, right, bottom, left]`（ADR-0075 无隐式控件边框，默认 0px）。
-pub(super) fn effective_border_widths(
+pub(crate) fn effective_border_widths(
     _visual: Visual,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
@@ -62,6 +62,7 @@ pub(super) fn paint_border(
     visuals: Option<&PaintVisuals>,
     visible_local_clip: Option<KurboRect>,
     paint_scale: PaintScale,
+    item_transform: Affine,
     palette: RenderPalette,
 ) {
     let widths = effective_border_widths(visual, style, visuals);
@@ -94,7 +95,7 @@ pub(super) fn paint_border(
         if paint[3] == 0 {
             return;
         }
-        fill_border_ring(target, rect, widths, corners, paint);
+        fill_border_ring(target, rect, widths, corners, item_transform, paint);
         return;
     }
 
@@ -123,6 +124,7 @@ pub(super) fn paint_border(
             None,
             visible_local_clip,
             paint_scale,
+            item_transform,
         );
         return;
     }
@@ -142,7 +144,7 @@ pub(super) fn paint_border(
         target.push_clip_path(&sector);
         match bs {
             BorderStyleVal::Solid | BorderStyleVal::Auto => {
-                fill_border_ring(target, rect, widths, corners, paint);
+                fill_border_ring(target, rect, widths, corners, item_transform, paint);
             }
             BorderStyleVal::Double | BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
                 paint_styled_ring(
@@ -156,13 +158,14 @@ pub(super) fn paint_border(
                     Some(side),
                     visible_local_clip,
                     paint_scale,
+                    item_transform,
                 );
             }
             BorderStyleVal::Inset | BorderStyleVal::Outset => {
                 let top_left = matches!(side, 0 | 3);
                 let light = (bs == BorderStyleVal::Outset) == top_left;
                 let shaded = shade_3d_color(paint, light);
-                fill_border_ring(target, rect, widths, corners, shaded);
+                fill_border_ring(target, rect, widths, corners, item_transform, shaded);
             }
             BorderStyleVal::Groove | BorderStyleVal::Ridge => {
                 let top_left = matches!(side, 0 | 3);
@@ -170,7 +173,7 @@ pub(super) fn paint_border(
                 let outer_color = shade_3d_color(paint, outer_light);
                 let inner_color = shade_3d_color(paint, !outer_light);
                 let half_w = widths.map(|v| v * 0.5);
-                fill_border_ring(target, rect, half_w, corners, outer_color);
+                fill_border_ring(target, rect, half_w, corners, item_transform, outer_color);
                 let mid_rect = inset_rect(
                     rect,
                     f64::from(half_w[0]),
@@ -186,7 +189,14 @@ pub(super) fn paint_border(
                         f64::from(half_w[3]),
                     )
                     .clamp_overlap(mid_rect.width(), mid_rect.height());
-                fill_border_ring(target, mid_rect, half_w, mid_corners, inner_color);
+                fill_border_ring(
+                    target,
+                    mid_rect,
+                    half_w,
+                    mid_corners,
+                    item_transform,
+                    inner_color,
+                );
             }
             BorderStyleVal::None | BorderStyleVal::Hidden => {}
         }
@@ -204,6 +214,7 @@ pub(super) fn paint_outline(
     visuals: Option<&PaintVisuals>,
     visible_local_clip: Option<KurboRect>,
     paint_scale: PaintScale,
+    item_transform: Affine,
     palette: RenderPalette,
 ) {
     let width = style.outline_width();
@@ -232,7 +243,14 @@ pub(super) fn paint_outline(
     match outline_style {
         BorderStyleVal::Solid | BorderStyleVal::Auto => {
             // `auto` 焦点环在无显式圆角时保持清晰实心环带（圆角外扩继承元素圆角）。
-            fill_border_ring(target, outer_rect, widths, outer_corners, paint);
+            fill_border_ring(
+                target,
+                outer_rect,
+                widths,
+                outer_corners,
+                item_transform,
+                paint,
+            );
         }
         BorderStyleVal::Double | BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
             paint_styled_ring(
@@ -246,6 +264,7 @@ pub(super) fn paint_outline(
                 None,
                 visible_local_clip,
                 paint_scale,
+                item_transform,
             );
         }
         BorderStyleVal::Groove
@@ -264,6 +283,7 @@ pub(super) fn paint_outline(
                             outer_rect,
                             widths,
                             outer_corners,
+                            item_transform,
                             shade_3d_color(paint, light),
                         );
                     }
@@ -275,6 +295,7 @@ pub(super) fn paint_outline(
                             outer_rect,
                             half,
                             outer_corners,
+                            item_transform,
                             shade_3d_color(paint, outer_light),
                         );
                         let mid = inset_rect(outer_rect, w * 0.5, w * 0.5, w * 0.5, w * 0.5);
@@ -286,6 +307,7 @@ pub(super) fn paint_outline(
                             mid,
                             half,
                             mid_c,
+                            item_transform,
                             shade_3d_color(paint, !outer_light),
                         );
                     }
@@ -314,6 +336,7 @@ fn fill_border_ring(
     outer_rect: KurboRect,
     widths: [f32; 4],
     outer_corners: CornerRadii,
+    item_transform: Affine,
     paint: [u8; 4],
 ) {
     let inner_rect = inset_rect(
@@ -323,6 +346,70 @@ fn fill_border_ring(
         f64::from(widths[2]),
         f64::from(widths[3]),
     );
+    // 无圆角矩形边框分解为互不重叠的 `fill_rect` 直通 `vello_gpu` 零条带矩形快路径。
+    // 仅在退化为实心矩形、单轴平行边无接缝、或轴对齐且水平/垂直拼接线严格落于整数物理 Y 像素时启用，
+    // 杜绝旋转/斜切/小数 DPI 亚像素接缝。
+    if outer_corners.is_zero() {
+        if inner_rect.width() <= 0.0 || inner_rect.height() <= 0.0 {
+            target.set_paint(color(paint));
+            target.fill_rect(&outer_rect);
+            return;
+        }
+        let has_h = widths[0] > 0.0 || widths[2] > 0.0;
+        let has_v = widths[1] > 0.0 || widths[3] > 0.0;
+        let seam_free = if !has_h || !has_v {
+            true
+        } else {
+            let [_, b, c, d, _, ty] = item_transform.as_coeffs();
+            let axis_aligned =
+                b.abs() <= 1e-4 && c.abs() <= 1e-4 && d.is_finite() && ty.is_finite();
+            let y_top_ok = widths[0] <= 0.0 || {
+                let y = d * inner_rect.y0 + ty;
+                (y - y.round()).abs() <= 1e-4
+            };
+            let y_bot_ok = widths[2] <= 0.0 || {
+                let y = d * inner_rect.y1 + ty;
+                (y - y.round()).abs() <= 1e-4
+            };
+            axis_aligned && y_top_ok && y_bot_ok
+        };
+        if seam_free {
+            target.set_paint(color(paint));
+            if widths[0] > 0.0 {
+                target.fill_rect(&KurboRect::new(
+                    outer_rect.x0,
+                    outer_rect.y0,
+                    outer_rect.x1,
+                    inner_rect.y0,
+                ));
+            }
+            if widths[2] > 0.0 {
+                target.fill_rect(&KurboRect::new(
+                    outer_rect.x0,
+                    inner_rect.y1,
+                    outer_rect.x1,
+                    outer_rect.y1,
+                ));
+            }
+            if widths[3] > 0.0 {
+                target.fill_rect(&KurboRect::new(
+                    outer_rect.x0,
+                    inner_rect.y0,
+                    inner_rect.x0,
+                    inner_rect.y1,
+                ));
+            }
+            if widths[1] > 0.0 {
+                target.fill_rect(&KurboRect::new(
+                    inner_rect.x1,
+                    inner_rect.y0,
+                    outer_rect.x1,
+                    inner_rect.y1,
+                ));
+            }
+            return;
+        }
+    }
     let mut ring = build_rounded_rect_path(outer_rect, outer_corners);
     if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
         let inner_corners = outer_corners
@@ -354,6 +441,7 @@ fn paint_styled_ring(
     only_side: Option<usize>,
     visible_local_clip: Option<KurboRect>,
     paint_scale: PaintScale,
+    item_transform: Affine,
 ) {
     if side_width <= 0.0 || outer_rect.width() <= 0.0 || outer_rect.height() <= 0.0 {
         return;
@@ -362,7 +450,14 @@ fn paint_styled_ring(
     match bs {
         BorderStyleVal::Double => {
             if side_width < 3.0 {
-                fill_border_ring(target, outer_rect, widths, outer_clamped, paint);
+                fill_border_ring(
+                    target,
+                    outer_rect,
+                    widths,
+                    outer_clamped,
+                    item_transform,
+                    paint,
+                );
                 return;
             }
             let third = widths.map(|v| {
@@ -372,7 +467,14 @@ fn paint_styled_ring(
                     0.0
                 }
             });
-            fill_border_ring(target, outer_rect, third, outer_clamped, paint);
+            fill_border_ring(
+                target,
+                outer_rect,
+                third,
+                outer_clamped,
+                item_transform,
+                paint,
+            );
             let inner_outer = inset_rect(
                 outer_rect,
                 f64::from((widths[0] - third[0]).max(0.0)),
@@ -388,7 +490,14 @@ fn paint_styled_ring(
                     f64::from((widths[3] - third[3]).max(0.0)),
                 )
                 .clamp_overlap(inner_outer.width(), inner_outer.height());
-            fill_border_ring(target, inner_outer, third, inner_outer_c, paint);
+            fill_border_ring(
+                target,
+                inner_outer,
+                third,
+                inner_outer_c,
+                item_transform,
+                paint,
+            );
         }
         BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
             let inner_rect = inset_rect(
@@ -553,7 +662,14 @@ fn paint_styled_ring(
             }
             target.pop_clip();
         }
-        _ => fill_border_ring(target, outer_rect, widths, outer_clamped, paint),
+        _ => fill_border_ring(
+            target,
+            outer_rect,
+            widths,
+            outer_clamped,
+            item_transform,
+            paint,
+        ),
     }
 }
 

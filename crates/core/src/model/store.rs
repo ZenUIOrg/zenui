@@ -217,6 +217,8 @@ struct StoreData<R: Row> {
     field_filters: BTreeMap<FieldId, Vec<FilterId>>,
     projections: BTreeMap<FilterId, ProjectionCache>,
     order_revision: u64,
+    /// 任意插入、删除、重排或字段变化提交后递增，供视图层在 O(1) 内跳过无变更的成员全表扫描。
+    data_revision: u64,
 }
 
 struct FilterEntry<R: Row> {
@@ -281,6 +283,7 @@ impl<R: Row> Store<R> {
                     field_filters,
                     projections: BTreeMap::new(),
                     order_revision: 0,
+                    data_revision: 0,
                 }),
                 active: Cell::new(false),
                 commits: RefCell::new(BTreeMap::new()),
@@ -342,10 +345,9 @@ impl<R: Row> Store<R> {
             finished: false,
             plan_changes: ChangeSet::default(),
             plan_keys: BTreeMap::new(),
-            plan_order: Vec::new(),
+            plan_order: None,
             plan_order_moved: false,
             plan_membership: BTreeMap::new(),
-            plan_updates: BTreeMap::new(),
             plan_updated: Vec::new(),
         };
         match f(&mut tx) {
@@ -591,6 +593,11 @@ impl<R: Row> Store<R> {
         self.inner.data.borrow().order_revision
     }
 
+    /// Store 内容的单调版本号；任意非空提交（增删行、重排或字段变更）后递增。
+    pub fn data_revision(&self) -> u64 {
+        self.inner.data.borrow().data_revision
+    }
+
     /// 过滤当前没有成员；直接从成员集合判断，不构造投影。
     ///
     /// 过滤未注册时返回 [`StoreError::UnknownFilter`]。
@@ -731,10 +738,9 @@ pub struct Tx<'a, R: Row> {
     finished: bool,
     plan_changes: ChangeSet,
     plan_keys: BTreeMap<RowId, R::Key>,
-    plan_order: Vec<RowId>,
+    plan_order: Option<Vec<RowId>>,
     plan_order_moved: bool,
     plan_membership: BTreeMap<FilterId, Vec<(RowId, bool)>>,
-    plan_updates: BTreeMap<RowId, R>,
     /// 事务开始前已存活、被更新且没有在同事务内删除的行身份，按 `RowId`
     /// 排序。先插入后更新的行留在 `draft.inserts` 中，因而不在此列。
     plan_updated: Vec<RowId>,
@@ -955,25 +961,55 @@ impl<R: Row> Tx<'_, R> {
         let changes = std::mem::take(&mut self.plan_changes);
         let updated = std::mem::take(&mut self.plan_updated);
         // 观察者只能看到已应用的净变化与更新行，不能借用 Store 的写事务。
-        let observers: Vec<(u32, CommitObserver)> = self
-            .store
-            .inner
-            .commits
-            .borrow()
-            .iter()
-            .map(|(key, observer)| (*key, Rc::clone(observer)))
-            .collect();
-        if !observers.is_empty() {
-            let alive: Vec<u32> = observers
-                .into_iter()
-                .filter(|(_, observer)| observer(self.store.id(), &changes, &updated))
-                .map(|(key, _)| key)
-                .collect();
-            self.store
+        let single_observer = {
+            let commits = self.store.inner.commits.borrow();
+            if commits.len() == 1 {
+                commits
+                    .iter()
+                    .next()
+                    .map(|(key, observer)| (*key, Rc::clone(observer)))
+            } else {
+                None
+            }
+        };
+        if let Some((key, observer)) = single_observer {
+            if !observer(self.store.id(), &changes, &updated) {
+                let mut commits = self.store.inner.commits.borrow_mut();
+                if commits
+                    .get(&key)
+                    .is_some_and(|existing| Rc::ptr_eq(existing, &observer))
+                {
+                    commits.remove(&key);
+                }
+            }
+        } else {
+            let observers: Vec<(u32, CommitObserver)> = self
+                .store
                 .inner
                 .commits
-                .borrow_mut()
-                .retain(|key, _| alive.contains(key));
+                .borrow()
+                .iter()
+                .map(|(key, observer)| (*key, Rc::clone(observer)))
+                .collect();
+            if !observers.is_empty() {
+                let mut dead: Vec<(u32, CommitObserver)> = Vec::new();
+                for (key, observer) in observers {
+                    if !observer(self.store.id(), &changes, &updated) {
+                        dead.push((key, observer));
+                    }
+                }
+                if !dead.is_empty() {
+                    let mut commits = self.store.inner.commits.borrow_mut();
+                    for (key, observer) in dead {
+                        if commits
+                            .get(&key)
+                            .is_some_and(|existing| Rc::ptr_eq(existing, &observer))
+                        {
+                            commits.remove(&key);
+                        }
+                    }
+                }
+            }
         }
         Ok(Commit {
             changes,
@@ -983,45 +1019,58 @@ impl<R: Row> Tx<'_, R> {
     }
 
     fn plan(&mut self, data: &StoreData<R>) -> Result<(), StoreError> {
-        let mut final_order: Vec<RowId> = Vec::with_capacity(data.order.len());
-        let mut seen: BTreeSet<RowId> = BTreeSet::new();
-        let base = self.draft.order.as_deref().unwrap_or(&data.order);
-        for id in base {
-            if self.draft.removed.contains(id) {
-                continue;
-            }
-            if !seen.insert(*id) {
-                return Err(StoreError::DuplicateRow(*id));
-            }
-            final_order.push(*id);
-        }
-        for id in &self.draft.inserted_order {
-            if seen.insert(*id) {
+        let (order_moved, order_changed, plan_order) = if self.draft.order.is_none()
+            && self.draft.inserted_order.is_empty()
+            && self.draft.removed.is_empty()
+        {
+            // 纯更新事务不改变存活行集合或相对顺序，跳过 O(N) 拷贝、集合去重与双次扫描。
+            (false, false, None)
+        } else {
+            let mut final_order: Vec<RowId> = Vec::with_capacity(data.order.len());
+            let mut seen: BTreeSet<RowId> = BTreeSet::new();
+            let base = self.draft.order.as_deref().unwrap_or(&data.order);
+            for id in base {
+                if self.draft.removed.contains(id) {
+                    continue;
+                }
+                if !seen.insert(*id) {
+                    return Err(StoreError::DuplicateRow(*id));
+                }
                 final_order.push(*id);
             }
-        }
-        for id in &final_order {
-            let live = self.draft.inserts.contains_key(id)
-                || (!self.draft.removed.contains(id) && data.rows.get(*id).is_some());
-            if !live {
-                return Err(StoreError::UnknownRow(*id));
+            for id in &self.draft.inserted_order {
+                if seen.insert(*id) {
+                    final_order.push(*id);
+                }
             }
-        }
-        let order_moved = data.order.as_slice() != final_order.as_slice();
-        // `order` 只记录存活行相对顺序的变化：插入/删除由身份与成员迁移表达，
-        // 虽然两者都会移动序列并推进 `order_revision`。事务内被抵消的重排，
-        // 或随后被删除的移动行，都不改变存活行相对顺序。
-        let inserted_ids: BTreeSet<RowId> = self.draft.inserted_order.iter().copied().collect();
-        let surviving_before = data
-            .order
-            .iter()
-            .copied()
-            .filter(|id| !self.draft.removed.contains(id));
-        let surviving_after = final_order
-            .iter()
-            .copied()
-            .filter(|id| !inserted_ids.contains(id));
-        let order_changed = !surviving_before.eq(surviving_after);
+            for id in &final_order {
+                let live = self.draft.inserts.contains_key(id)
+                    || (!self.draft.removed.contains(id) && data.rows.get(*id).is_some());
+                if !live {
+                    return Err(StoreError::UnknownRow(*id));
+                }
+            }
+            let order_moved = data.order.as_slice() != final_order.as_slice();
+            // `order` 只记录存活行相对顺序的变化：插入/删除由身份与成员迁移表达，
+            // 虽然两者都会移动序列并推进 `order_revision`。事务内被抵消的重排，
+            // 或随后被删除的移动行，都不改变存活行相对顺序。
+            let inserted_ids: BTreeSet<RowId> = self.draft.inserted_order.iter().copied().collect();
+            let surviving_before = data
+                .order
+                .iter()
+                .copied()
+                .filter(|id| !self.draft.removed.contains(id));
+            let surviving_after = final_order
+                .iter()
+                .copied()
+                .filter(|id| !inserted_ids.contains(id));
+            let order_changed = !surviving_before.eq(surviving_after);
+            (
+                order_moved,
+                order_changed,
+                order_moved.then_some(final_order),
+            )
+        };
 
         let mut fields = BTreeSet::new();
         for (id, new_row) in &self.draft.updates {
@@ -1126,18 +1175,17 @@ impl<R: Row> Tx<'_, R> {
         self.plan_keys = keys;
         self.plan_order_moved = order_moved;
         self.plan_membership = membership_ops;
-        self.plan_updates = self
-            .draft
-            .updates
-            .iter()
-            .filter(|(id, _)| !self.draft.removed.contains(id))
-            .map(|(id, row)| (*id, row.clone()))
-            .collect();
         // 更新尝试按行记录：相等写入没有字段差异，但应用确实处理过这行。
         // 只统计事务开始前已存活的行；先用 `Tx::insert` 暂存的行留在
         // `draft.inserts` 中，由 `changes.inserted` 表达其身份。
-        self.plan_updated = self.plan_updates.keys().copied().collect();
-        self.plan_order = final_order;
+        self.plan_updated = self
+            .draft
+            .updates
+            .keys()
+            .copied()
+            .filter(|id| !self.draft.removed.contains(id))
+            .collect();
+        self.plan_order = plan_order;
         Ok(())
     }
 
@@ -1148,7 +1196,10 @@ impl<R: Row> Tx<'_, R> {
                 data.by_key.remove(&row.key());
             }
         }
-        for (id, row) in std::mem::take(&mut self.plan_updates) {
+        for (id, row) in std::mem::take(&mut self.draft.updates) {
+            if self.draft.removed.contains(&id) {
+                continue;
+            }
             if let Some(slot) = data.rows.get_mut(id) {
                 *slot = row;
             }
@@ -1160,7 +1211,9 @@ impl<R: Row> Tx<'_, R> {
                 debug_assert!(filled, "a reserved row slot must be empty");
             }
         }
-        data.order = std::mem::take(&mut self.plan_order);
+        if let Some(order) = self.plan_order.take() {
+            data.order = order;
+        }
         for (filter, ops) in std::mem::take(&mut self.plan_membership) {
             if let Some(entry) = data.filters.get_mut(&filter) {
                 for (id, add) in ops {
@@ -1175,6 +1228,9 @@ impl<R: Row> Tx<'_, R> {
         }
         if self.plan_order_moved {
             data.order_revision = data.order_revision.wrapping_add(1);
+        }
+        if !self.plan_changes.is_empty() || self.plan_order_moved {
+            data.data_revision = data.data_revision.wrapping_add(1);
         }
     }
 }
