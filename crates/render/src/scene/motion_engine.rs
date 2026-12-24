@@ -23,7 +23,7 @@ use zenui_style::cascade::motion_ir::{
 };
 use zenui_style::cascade::{
     CapabilityMatrix, CompiledSheet, ComputedStyle, DisplayVal, Environment, KeyframesDef,
-    StandardProperty, WrittenProperties,
+    StandardProperty, ViewportUseFlags, WrittenProperties,
 };
 
 use super::pseudo::PseudoSlot;
@@ -755,7 +755,11 @@ impl MotionEngine {
                     let mut cloned = existing.clone();
                     if cloned.cached_base != *target
                         || cloned.cached_kf != *kf
-                        || cloned.cached_env != *input.env
+                        || env_affects_keyframe_timeline(
+                            &cloned.cached_env,
+                            input.env,
+                            cloned.cached_timeline.viewport_used,
+                        )
                     {
                         cloned.cached_base = Arc::clone(target);
                         cloned.cached_kf = kf.clone();
@@ -926,6 +930,91 @@ impl MotionEngine {
             finite_deadline_ms,
         }
     }
+}
+
+/// 判断环境变化是否会影响已编译的关键帧时间线：未读取视口/DPR 轴的 `@keyframes`（如 `spin`）
+/// 在窗口拖拽缩放期间跳过重编译；使用穷举字段解构确保新增 `Environment` 字段不会静默漏检。
+fn env_affects_keyframe_timeline(
+    old: &Environment,
+    new: &Environment,
+    used: ViewportUseFlags,
+) -> bool {
+    if old == new {
+        return false;
+    }
+    let Environment {
+        viewport_width: old_vw,
+        viewport_height: old_vh,
+        device_pixel_ratio: old_dpr,
+        initial_root_font_size: old_init_fs,
+        root_font_size: old_root_fs,
+        text_scale: old_text_scale,
+        direction: old_dir,
+        media_type: old_media,
+        color_scheme: old_scheme,
+        reduced_motion: old_rm,
+        contrast: old_contrast,
+        forced_colors: old_fc,
+        pointer: old_ptr,
+        any_pointer: old_any_ptr,
+        hover: old_hover,
+        any_hover: old_any_hover,
+        system_colors: old_sys,
+        default_root_color: old_drc,
+        theme_vars: old_tv,
+        capability: old_cap,
+        strict_theme_tokens: old_strict,
+        registered_fonts: old_fonts,
+    } = old;
+    let Environment {
+        viewport_width: new_vw,
+        viewport_height: new_vh,
+        device_pixel_ratio: new_dpr,
+        initial_root_font_size: new_init_fs,
+        root_font_size: new_root_fs,
+        text_scale: new_text_scale,
+        direction: new_dir,
+        media_type: new_media,
+        color_scheme: new_scheme,
+        reduced_motion: new_rm,
+        contrast: new_contrast,
+        forced_colors: new_fc,
+        pointer: new_ptr,
+        any_pointer: new_any_ptr,
+        hover: new_hover,
+        any_hover: new_any_hover,
+        system_colors: new_sys,
+        default_root_color: new_drc,
+        theme_vars: new_tv,
+        capability: new_cap,
+        strict_theme_tokens: new_strict,
+        registered_fonts: new_fonts,
+    } = new;
+    if (used.contains(ViewportUseFlags::WIDTH) && old_vw != new_vw)
+        || (used.contains(ViewportUseFlags::HEIGHT) && old_vh != new_vh)
+        || (used.contains(ViewportUseFlags::DPR) && old_dpr != new_dpr)
+    {
+        return true;
+    }
+    old_init_fs != new_init_fs
+        || old_root_fs != new_root_fs
+        || old_text_scale != new_text_scale
+        || old_dir != new_dir
+        || old_media != new_media
+        || old_scheme != new_scheme
+        || old_rm != new_rm
+        || old_contrast != new_contrast
+        || old_fc != new_fc
+        || old_ptr != new_ptr
+        || old_any_ptr != new_any_ptr
+        || old_hover != new_hover
+        || old_any_hover != new_any_hover
+        || old_sys != new_sys
+        || old_drc != new_drc
+        || old_tv != new_tv
+        || old_cap != new_cap
+        || old_strict != new_strict
+        || old_fonts != new_fonts
 }
 
 /// 收集两个 [`ComputedStyle`] 间发生变化的全部可动画属性（标准物理长手 + 已注册自定义属性）。

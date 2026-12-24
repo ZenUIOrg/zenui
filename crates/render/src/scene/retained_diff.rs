@@ -300,6 +300,8 @@ impl RetainedLayout {
             let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
             self.last_style_dirty_nodes.clear();
             self.last_layout_was_full = false;
+            let mut vp_dirty = BTreeSet::new();
+            let viewport_size_changed = self.apply_viewport_change(viewport, env, &mut vp_dirty)?;
             let Some(styles_resolved) = self.try_apply_cascade_non_topology(
                 snapshot,
                 delta,
@@ -308,6 +310,7 @@ impl RetainedLayout {
                 paths,
                 motion,
                 &cascade_env,
+                vp_dirty,
                 &mut invalidated,
             )?
             else {
@@ -316,7 +319,7 @@ impl RetainedLayout {
             self.size_conditions =
                 self.cascade.has_any_container_queries() || !self.measures.is_empty();
             self.any_presence_nodes = self.cascade.has_any_presence();
-            if !invalidated.is_empty() {
+            if !invalidated.is_empty() || viewport_size_changed {
                 compute_layout(&mut self.tree, self.root, viewport, shaper)?;
             }
             self.record_inputs(snapshot, env, paths);
@@ -505,6 +508,7 @@ impl RetainedLayout {
                 })
                 .collect();
         let mut dirty: BTreeSet<zenui_style::cascade::NodeId> = BTreeSet::new();
+        let viewport_size_changed = self.apply_viewport_change(viewport, env, &mut dirty)?;
         let incremental_ok = !has_root_or_unresolved_row_band
             && self.cascade.apply_topology_delta(
                 snapshot,
@@ -542,9 +546,9 @@ impl RetainedLayout {
             )?
         };
 
-        if !invalidated.is_empty() || !diff.inserted_preorder.is_empty() {
+        if !invalidated.is_empty() || !diff.inserted_preorder.is_empty() || viewport_size_changed {
             self.target_layout_dirty = true;
-            if !invalidated.is_empty() {
+            if !invalidated.is_empty() || viewport_size_changed {
                 compute_layout(&mut self.tree, self.root, viewport, shaper)?;
             }
         }

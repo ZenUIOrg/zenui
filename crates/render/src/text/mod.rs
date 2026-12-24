@@ -30,7 +30,7 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
 
-use parley::layout::ContentWidths;
+use parley::layout::{BreakReason, ContentWidths, PositionedLayoutItem};
 use parley::{
     Alignment, BaseDirection, DictionaryProvider, FontContext, FontData, FontFamily,
     FontFamilyName, FontFeatures, FontVariations, GenericFamily, InlineBox, InlineBoxKind, Layout,
@@ -390,6 +390,10 @@ impl<K: Eq + Hash, V> TwoLevelCache<K, V> {
         self.buckets.get(key)?.get(text)
     }
 
+    fn get_mut(&mut self, key: &K, text: &str) -> Option<&mut V> {
+        self.buckets.get_mut(key)?.get_mut(text)
+    }
+
     fn insert(&mut self, key: K, text: &str, value: V) {
         let inner = self.buckets.entry(key).or_default();
         if let Some(existing) = inner.get_mut(text) {
@@ -400,6 +404,7 @@ impl<K: Eq + Hash, V> TwoLevelCache<K, V> {
         }
     }
 
+    #[cfg(test)]
     fn take(&mut self, key: &K, text: &str) -> Option<V> {
         let (value, empty) = {
             let inner = self.buckets.get_mut(key)?;
@@ -415,8 +420,26 @@ impl<K: Eq + Hash, V> TwoLevelCache<K, V> {
 }
 
 struct PrebreakEntry {
-    prepared: PreparedText,
+    prepared: Arc<PreparedText>,
     layout: Layout<()>,
+}
+
+/// 贪心断行有效宽区间条目：任意落在 `[w_min, w_max]` 内的可用宽度复用同一份已整形布局。
+#[derive(Clone)]
+struct IntervalShapedEntry {
+    w_min: f32,
+    w_max: f32,
+    shaped: ShapedText,
+}
+
+/// 全对齐通用的单行未换行测量缓存条目（`measure()` 不暴露字形水平偏移，所有对齐模式共享）。
+#[derive(Clone, Copy)]
+struct SingleLineMeasure {
+    needed_width: f32,
+    end_extent: f32,
+    content_min: f32,
+    height: f32,
+    baseline: f32,
 }
 
 pub(crate) struct TextShaper {
@@ -436,13 +459,16 @@ pub(crate) struct TextShaper {
     probes: HashMap<FontProbeKey, FontProbeCache>,
     /// 未断行内容宽度缓存（命中零堆分配）。
     metrics: TwoLevelCache<TextStyleKey, ContentWidths>,
-    /// 预断行未提交 Parley 布局暂存池：衔接 `content_widths` 与紧随其后的 `shape`，避免重复 HarfRust 整形。
+    /// 非破坏性预断行 Parley 布局缓存：跨拖拽宽度复用已整形 `Layout<()>`，消除重复 HarfRust 整形。
     prebreak: TwoLevelCache<TextStyleKey, PrebreakEntry>,
-    /// 已按宽度断行并应用行数限制的 layout；重复场景构建经 `Arc` 零拷贝复用。
+    /// 精确宽度键已断行布局缓存（用于居中/右对齐/平衡断行/连字符/截断等非宽区间场景）。
     shaped: TwoLevelCache<(TextStyleKey, u32), ShapedText>,
-    /// 左锚定单行未换行布局宽容复用缓存：避免 `measure` 与 `emit` 间因 `ceil` 宽差触发二次整形。
-    single_line_unwrapped: TwoLevelCache<TextStyleKey, (f32, ShapedText)>,
-    /// Taffy 重复测量缓存（命中零堆分配）。
+    /// 贪心断行 `[w_min, w_max]` 宽区间复用缓存：拖拽缩放期间每 `(style_key, text)` 仅存极少区间，
+    /// 避免逐像素插入导致 `shaped` 触顶全清。
+    interval_shaped: TwoLevelCache<TextStyleKey, Vec<IntervalShapedEntry>>,
+    /// 全对齐通用的单行未换行 `measure()` O(1) 缓存（覆盖居中按钮/右对齐/RTL 等全部单行标签）。
+    single_line_measured: TwoLevelCache<TextStyleKey, SingleLineMeasure>,
+    /// Taffy 重复测量缓存（用于 `MinContent`/`MaxContent` 与多行/窄宽测量）。
     measured: TwoLevelCache<(TextStyleKey, Option<u32>, AvailableKey), MeasureResult>,
 }
 
@@ -540,36 +566,144 @@ struct MeasureResult {
 
 /// 每个缓存达到上限时整体清空，避免无界增长。
 const METRICS_LIMIT: usize = 8192;
-const PREBREAK_LIMIT: usize = 512;
+const PREBREAK_LIMIT: usize = 2048;
 const SHAPED_LIMIT: usize = 16384;
-const SINGLE_LINE_LIMIT: usize = 4096;
+const INTERVAL_SHAPED_LIMIT: usize = 4096;
+const MAX_INTERVALS_PER_TEXT: usize = 4;
+const SINGLE_LINE_MEASURE_LIMIT: usize = 8192;
 const MEASURE_LIMIT: usize = 65536;
 const PROBE_LIMIT: usize = 1024;
 
-fn is_width_independent_single_line(style: TextStyle, text: &str) -> bool {
+#[inline]
+fn indent_depends_on_width(style: TextStyle) -> bool {
+    !matches!(style.text_indent, LengthPercentage::Px(_))
+}
+
+/// 判定给定样式与文本是否满足贪心 `[w_min, w_max]` 宽区间复用前提（左锚定、无双向重排、
+/// 非全局 DP 均衡/美化断行、缩进不依赖容器宽度）。
+fn is_left_anchored_interval_eligible(style: TextStyle, text: &str) -> bool {
     let left_anchored = matches!(style.align, TextAlignVal::Left)
         || (matches!(style.align, TextAlignVal::Start) && style.direction == Direction::Ltr);
     if !left_anchored
-        || matches!(
-            style.text_indent,
-            LengthPercentage::Percent(_) | LengthPercentage::Calc { .. }
+        || indent_depends_on_width(style)
+        || !matches!(
+            style.text_wrap_style,
+            TextWrapStyleVal::Auto | TextWrapStyleVal::Stable
         )
     {
         return false;
     }
     if text.is_ascii() {
-        return !text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r');
+        return true;
     }
     !text.chars().any(|c| {
         matches!(
             c,
-            '\n' | '\r'
-                | '\u{0590}'..='\u{08FF}'
+            '\u{0590}'..='\u{08FF}'
                 | '\u{200F}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FB1D}'..='\u{FEFF}'
         )
     })
+}
+
+/// 保守估算下一行首个不可分割断行单元的前进宽度（用于推导贪心断行的安全上界 `w_max`）。
+///
+/// 在 `word-break: normal` 且非 `overflow-wrap: anywhere` 且无候选连字符断点时，连续 ASCII
+/// 字母数字串不存在内部 UAX-14 常规断点，可整词累加；其他脚本或断词模式仅取首个簇/内联盒宽度。
+fn conservative_first_break_unit_advance(
+    line: &parley::Line<'_, ()>,
+    display: &str,
+    style: TextStyle,
+) -> f32 {
+    let allow_ascii_word =
+        style.word_break == WordBreak::Normal && style.overflow_wrap != OverflowWrap::Anywhere;
+    let mut adv = 0.0_f32;
+    let mut started = false;
+    for item in line.items() {
+        match item {
+            PositionedLayoutItem::InlineBox(ib) => {
+                if !started {
+                    return ib.width.max(0.0);
+                }
+                break;
+            }
+            PositionedLayoutItem::GlyphRun(gr) => {
+                for cluster in gr.run().visual_clusters() {
+                    let range = cluster.text_range();
+                    let slice = display.get(range).unwrap_or("");
+                    let is_ascii_word_cluster =
+                        !slice.is_empty() && slice.bytes().all(|b| b.is_ascii_alphanumeric());
+                    if !started {
+                        started = true;
+                        adv += cluster.advance().max(0.0);
+                        if !allow_ascii_word || !is_ascii_word_cluster {
+                            return adv;
+                        }
+                    } else if is_ascii_word_cluster {
+                        adv += cluster.advance().max(0.0);
+                    } else {
+                        return adv;
+                    }
+                }
+            }
+        }
+    }
+    adv
+}
+
+/// 对已完成的贪心布局计算安全复用宽区间 `[w_min, w_max]`；存在截断、紧急断词、候选连字符或
+/// 退化边界时返回 `None`。
+fn compute_greedy_width_interval(
+    shaped: &ShapedText,
+    width: f32,
+    style: TextStyle,
+    has_hyphen_points: bool,
+) -> Option<(f32, f32)> {
+    if shaped.is_truncated() || has_hyphen_points {
+        return None;
+    }
+    let layout = shaped.layout();
+    let line_count = layout.len();
+    if line_count == 0 {
+        return Some((0.0, f32::INFINITY));
+    }
+    let max_ext = layout_end_extent(layout);
+    if line_count == 1 {
+        let line = layout.get(0)?;
+        if line.break_reason() == BreakReason::Emergency {
+            return None;
+        }
+        let m = line.metrics();
+        let full_adv = (m.advance + m.indent.max(0.0)).max(m.advance);
+        let needed = max_ext.max(full_adv);
+        if needed <= width + WIDTH_EPSILON {
+            return Some((needed + WIDTH_EPSILON, f32::INFINITY));
+        }
+        return None;
+    }
+    let display = shaped.shaped_text_str();
+    let w_min = max_ext + 0.1;
+    let mut w_max = f32::INFINITY;
+    for i in 0..line_count {
+        let line = layout.get(i)?;
+        match line.break_reason() {
+            BreakReason::Emergency => return None,
+            BreakReason::Regular => {
+                let next_line = layout.get(i + 1)?;
+                let mi = line.metrics();
+                let next_unit_adv = conservative_first_break_unit_advance(&next_line, display, style);
+                if next_unit_adv <= 0.0 {
+                    return None;
+                }
+                let safety = if mi.hanging_advance > 0.0 { 0.1 } else { 1.0 };
+                let upper = mi.advance + mi.indent + next_unit_adv - safety;
+                w_max = w_max.min(upper);
+            }
+            BreakReason::Explicit | BreakReason::None => {}
+        }
+    }
+    (w_min.is_finite() && w_min <= width && width <= w_max && w_min <= w_max).then_some((w_min, w_max))
 }
 
 impl TextShaper {
@@ -649,7 +783,8 @@ impl TextShaper {
             metrics: TwoLevelCache::new(),
             prebreak: TwoLevelCache::new(),
             shaped: TwoLevelCache::new(),
-            single_line_unwrapped: TwoLevelCache::new(),
+            interval_shaped: TwoLevelCache::new(),
+            single_line_measured: TwoLevelCache::new(),
             measured: TwoLevelCache::new(),
         }
     }
@@ -1167,8 +1302,14 @@ impl TextShaper {
             if self.prebreak.len() >= PREBREAK_LIMIT {
                 self.prebreak.clear();
             }
-            self.prebreak
-                .insert(style_key, text, PrebreakEntry { prepared, layout });
+            self.prebreak.insert(
+                style_key,
+                text,
+                PrebreakEntry {
+                    prepared: Arc::new(prepared),
+                    layout,
+                },
+            );
         }
         content
     }
@@ -1187,40 +1328,58 @@ impl TextShaper {
             .insert((style_key, width_bits), text, shaped.clone());
     }
 
+    fn remember_interval(
+        &mut self,
+        style_key: TextStyleKey,
+        text: &str,
+        w_min: f32,
+        w_max: f32,
+        shaped: &ShapedText,
+    ) {
+        let entry = IntervalShapedEntry {
+            w_min,
+            w_max,
+            shaped: shaped.clone(),
+        };
+        if let Some(list) = self.interval_shaped.get_mut(&style_key, text) {
+            if list.len() >= MAX_INTERVALS_PER_TEXT {
+                list.remove(0);
+            }
+            list.push(entry);
+            return;
+        }
+        if self.interval_shaped.len() >= INTERVAL_SHAPED_LIMIT {
+            self.interval_shaped.clear();
+        }
+        self.interval_shaped.insert(style_key, text, vec![entry]);
+    }
+
     /// 按宽度断行并应用行数限制；返回与 caret/selection 共用的显示映射。
     pub(crate) fn shape(&mut self, text: &str, max_width: f32, style: TextStyle) -> ShapedText {
         let width = max_width.max(0.0);
         let style_key = TextStyleKey::from_style(style);
         let width_bits = width.to_bits();
+        let interval_eligible = is_left_anchored_interval_eligible(style, text);
+        if interval_eligible
+            && let Some(intervals) = self.interval_shaped.get(&style_key, text)
+            && let Some(hit) = intervals
+                .iter()
+                .find(|entry| width >= entry.w_min && width <= entry.w_max)
+        {
+            return hit.shaped.clone();
+        }
         if let Some(shaped) = self.shaped.get(&(style_key, width_bits), text) {
             return shaped.clone();
         }
-        let width_independent = is_width_independent_single_line(style, text);
-        if width_independent
-            && let Some((needed_width, cached)) = self.single_line_unwrapped.get(&style_key, text)
-            && width >= *needed_width + WIDTH_EPSILON
+        let (shaped, has_hyphen_points) = self.clamp_shape(text, width, style, style_key);
+        if interval_eligible
+            && let Some((w_min, w_max)) =
+                compute_greedy_width_interval(&shaped, width, style, has_hyphen_points)
         {
-            let reused = cached.clone();
-            self.remember_shaped(style_key, width_bits, text, &reused);
-            return reused;
+            self.remember_interval(style_key, text, w_min, w_max, &shaped);
+        } else {
+            self.remember_shaped(style_key, width_bits, text, &shaped);
         }
-        let shaped = self.clamp_shape(text, width, style, style_key);
-        if width_independent && shaped.layout().len() <= 1 && !shaped.is_truncated() {
-            let end_extent = layout_end_extent(shaped.layout());
-            let full_advance = shaped.layout().lines().next().map_or(0.0, |line| {
-                let m = line.metrics();
-                (m.advance + m.indent.max(0.0)).max(m.advance)
-            });
-            let needed_width = end_extent.max(full_advance);
-            if needed_width <= width + WIDTH_EPSILON {
-                if self.single_line_unwrapped.len() >= SINGLE_LINE_LIMIT {
-                    self.single_line_unwrapped.clear();
-                }
-                self.single_line_unwrapped
-                    .insert(style_key, text, (needed_width, shaped.clone()));
-            }
-        }
-        self.remember_shaped(style_key, width_bits, text, &shaped);
         shaped
     }
 
@@ -1234,11 +1393,26 @@ impl TextShaper {
         width: f32,
         style: TextStyle,
         style_key: TextStyleKey,
-    ) -> ShapedText {
-        let (prepared, reused_layout) = match self.prebreak.take(&style_key, text) {
-            Some(entry) => (entry.prepared, Some(entry.layout)),
-            None => (self.prepare(text, style), None),
+    ) -> (ShapedText, bool) {
+        let (prepared, reused_layout) = if let Some(entry) = self.prebreak.get(&style_key, text) {
+            (Arc::clone(&entry.prepared), Some(entry.layout.clone()))
+        } else {
+            let prepared = Arc::new(self.prepare(text, style));
+            let base_layout = self.build_prepared(&prepared, style);
+            if self.prebreak.len() >= PREBREAK_LIMIT {
+                self.prebreak.clear();
+            }
+            self.prebreak.insert(
+                style_key,
+                text,
+                PrebreakEntry {
+                    prepared: Arc::clone(&prepared),
+                    layout: base_layout.clone(),
+                },
+            );
+            (prepared, Some(base_layout))
         };
+        let has_hyphen_points = !prepared.hyphen_points.is_empty();
         let full_len = prepared.display.len();
         let Some(max_lines) = style.line_limit() else {
             let out = self.layout_prepared_prefix(
@@ -1251,7 +1425,10 @@ impl TextShaper {
                 true,
                 reused_layout,
             );
-            return ShapedText::whole(out.layout, out.display, out.map, out.inserted_hyphens);
+            return (
+                ShapedText::whole(out.layout, out.display, out.map, out.inserted_hyphens),
+                has_hyphen_points,
+            );
         };
 
         let initial = self.layout_prepared_prefix(
@@ -1265,11 +1442,14 @@ impl TextShaper {
             reused_layout,
         );
         if layout_fits(&initial.layout, width, max_lines) {
-            return ShapedText::whole(
-                initial.layout,
-                initial.display,
-                initial.map,
-                initial.inserted_hyphens,
+            return (
+                ShapedText::whole(
+                    initial.layout,
+                    initial.display,
+                    initial.map,
+                    initial.inserted_hyphens,
+                ),
+                has_hyphen_points,
             );
         }
 
@@ -1291,7 +1471,10 @@ impl TextShaper {
                 None,
             );
             if layout_fits(&g.layout, width, max_lines) {
-                return ShapedText::whole(g.layout, g.display, g.map, g.inserted_hyphens);
+                return (
+                    ShapedText::whole(g.layout, g.display, g.map, g.inserted_hyphens),
+                    has_hyphen_points,
+                );
             }
             g
         };
@@ -1383,13 +1566,16 @@ impl TextShaper {
                 prep_end,
                 prepared.map.source_chars(),
             );
-            return ShapedText::truncated(
-                cand.layout,
-                cand.display,
-                cand.map,
-                cand.visible_display_byte,
-                visible,
-                cand.inserted_hyphens,
+            return (
+                ShapedText::truncated(
+                    cand.layout,
+                    cand.display,
+                    cand.map,
+                    cand.visible_display_byte,
+                    visible,
+                    cand.inserted_hyphens,
+                ),
+                has_hyphen_points,
             );
         }
 
@@ -1412,13 +1598,16 @@ impl TextShaper {
             safe_start,
             prepared.map.source_chars(),
         );
-        ShapedText::truncated(
-            fallback.layout,
-            fallback.display,
-            fallback.map,
-            fallback.visible_display_byte,
-            visible,
-            fallback.inserted_hyphens,
+        (
+            ShapedText::truncated(
+                fallback.layout,
+                fallback.display,
+                fallback.map,
+                fallback.visible_display_byte,
+                visible,
+                fallback.inserted_hyphens,
+            ),
+            has_hyphen_points,
         )
     }
 
@@ -1433,8 +1622,31 @@ impl TextShaper {
         available: TaffySize<AvailableSpace>,
         style: TextStyle,
     ) -> (TaffySize<f32>, f32) {
+        let style_key = TextStyleKey::from_style(style);
+        let static_indent = !indent_depends_on_width(style);
+        if static_indent
+            && let AvailableSpace::Definite(avail) = available.width
+            && let Some(&sl) = self.single_line_measured.get(&style_key, text)
+        {
+            let eff_w = dimensions.width.unwrap_or(avail).max(0.0);
+            if eff_w >= sl.needed_width + WIDTH_EPSILON {
+                let intrinsic_width = if dimensions.width.is_none() {
+                    sl.end_extent.max(sl.content_min.min(avail))
+                } else {
+                    sl.end_extent
+                }
+                .ceil();
+                return (
+                    TaffySize {
+                        width: intrinsic_width,
+                        height: sl.height,
+                    },
+                    sl.baseline,
+                );
+            }
+        }
         let key = (
-            TextStyleKey::from_style(style),
+            style_key,
             dimensions.width.map(f32::to_bits),
             AvailableKey::new(available.width),
         );
@@ -1479,10 +1691,43 @@ impl TextShaper {
             },
             baseline,
         };
-        if self.measured.len() >= MEASURE_LIMIT {
-            self.measured.clear();
+        let mut stored_in_single_line = false;
+        if static_indent
+            && layout.len() <= 1
+            && !shaped.is_truncated()
+            && layout.lines().all(|l| l.break_reason() == BreakReason::None)
+        {
+            let full_advance = layout.lines().next().map_or(0.0, |line| {
+                let m = line.metrics();
+                (m.advance + m.indent.max(0.0)).max(m.advance)
+            });
+            let needed_width = end_extent.max(full_advance).max(content.max);
+            if width >= needed_width + WIDTH_EPSILON {
+                if self.single_line_measured.len() >= SINGLE_LINE_MEASURE_LIMIT {
+                    self.single_line_measured.clear();
+                }
+                self.single_line_measured.insert(
+                    style_key,
+                    text,
+                    SingleLineMeasure {
+                        needed_width,
+                        end_extent,
+                        content_min: content.min,
+                        height,
+                        baseline,
+                    },
+                );
+                if matches!(available.width, AvailableSpace::Definite(_)) {
+                    stored_in_single_line = true;
+                }
+            }
         }
-        self.measured.insert(key, text, result);
+        if !stored_in_single_line {
+            if self.measured.len() >= MEASURE_LIMIT {
+                self.measured.clear();
+            }
+            self.measured.insert(key, text, result);
+        }
         (result.size, result.baseline)
     }
 }

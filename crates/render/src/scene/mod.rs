@@ -463,10 +463,10 @@ impl Scene {
     /// 用已发布的累计 delta 构建场景；这是宿主持久保留布局的入口。
     ///
     /// `delta` 必须相对缓存中已应用的 revision 累计（`from_revision` 相等、
-    /// `to_revision` 等于快照 revision）。连续 delta 只重排实际改变布局输入
-    /// 的子树；缺失、断档、与保留树无法逐键对应、根 key 序列、viewport
-    /// （含窗口 scale）或文本缩放变化时丢弃保留布局全量重建。两种路径发射
-    /// 同一份完整场景；计数见 [`Scene::layout_stats`]。
+    /// `to_revision` 等于快照 revision）。连续 delta 与 viewport/DPR 变化只
+    /// 重排实际受影响的子树；缺失、断档、与保留树无法逐键对应、根 key 序列、
+    /// direction 或文本缩放变化时丢弃保留布局全量重建。两种路径发射同一份
+    /// 完整场景；计数见 [`Scene::layout_stats`]。
     pub fn build_cached_with_delta(
         snapshot: &PresentationSnapshot,
         delta: Option<&PresentationDelta>,

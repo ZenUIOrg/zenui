@@ -18,7 +18,7 @@ use zenui_style::cascade::{
     Facts, FixedFactor, FixedPx, ForcedColorsPref, Inherited, KeyframesDef, LogicalSiblingPosition,
     MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoElementMask, PseudoStateFlags,
     ReducedMotionPref, RelationDeps, Resolve, ResolveInput, SheetRef, StyleLayers,
-    SystemColorPalette, ThemeGeneration, ThemeVars,
+    SystemColorPalette, ThemeGeneration, ThemeVars, ViewportUseFlags,
 };
 use zenui_style::theme::ThemeMode;
 use zenui_style::token::ColorToken;
@@ -34,6 +34,11 @@ use super::style::Intrinsic;
 
 #[path = "cascade_topology.rs"]
 mod cascade_topology;
+#[path = "cascade_viewport.rs"]
+mod cascade_viewport;
+
+pub(super) use self::cascade_viewport::ViewportChangeOutcome;
+use self::cascade_viewport::TreeViewportIndex;
 
 /// 交互瞬态伪类位掩码（与 `SCOPE`/`DISABLED` 互斥，就地更新时不触发 `TreeIndex` 重建）。
 const INTERACTION_STATE_BITS: u64 = PseudoStateFlags::HOVER.bits()
@@ -107,6 +112,8 @@ pub(super) struct RetainedCascadeTree {
     node_own_pseudo_mask: Vec<PseudoElementMask>,
     /// 每节点自身与祖先传播工具类表合并后的有效伪元素 4 位掩码（供 O(1) 短路跳过）。
     node_pseudo_mask: Vec<PseudoElementMask>,
+    /// 增量视口/DPR 依赖索引（编译期 `@media` 断点表 + 运行期动态视口轴集合）。
+    viewport_index: TreeViewportIndex,
     /// 已解析的级联计算样式缓存（按 `PresentationKey` 索引）。
     computed: HashMap<PresentationKey, CachedComputed>,
     /// 浮层放置阶段回填到 `<overlay>` 根的 `data-side`/`data-align` 与 6 个临时自定义属性。
@@ -153,6 +160,7 @@ impl RetainedCascadeTree {
             node_ancestor_utils: Vec::new(),
             node_own_pseudo_mask: Vec::new(),
             node_pseudo_mask: Vec::new(),
+            viewport_index: TreeViewportIndex::empty(),
             computed: HashMap::new(),
             overlay_feedback: HashMap::new(),
             last_hover_members: Vec::new(),
@@ -211,6 +219,7 @@ impl RetainedCascadeTree {
         let mut node_ancestor_utils: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
         let mut node_own_pseudo_mask: Vec<PseudoElementMask> = Vec::with_capacity(len);
         let mut node_pseudo_mask: Vec<PseudoElementMask> = Vec::with_capacity(len);
+        let mut viewport_index = TreeViewportIndex::new(cascade_env.initial_root_font_size, len);
         for (i, element) in elements_by_node.iter().enumerate() {
             let nid = key_to_node[&node_to_key[i]];
             let own_comps = element.style_set().descendant_component_sheets();
@@ -234,6 +243,7 @@ impl RetainedCascadeTree {
                 combine_pseudo_mask(own_mask, &ancestor_comps),
                 &ancestor_utils,
             );
+            viewport_index.register_node_sheets(nid, element.style_set(), &own_comps, &own);
             node_own_desc_comps.push(own_comps);
             node_ancestor_comps.push(ancestor_comps);
             node_own_desc_utils.push(own);
@@ -329,6 +339,7 @@ impl RetainedCascadeTree {
             node_ancestor_utils,
             node_own_pseudo_mask,
             node_pseudo_mask,
+            viewport_index,
             computed: HashMap::new(),
             overlay_feedback: HashMap::new(),
             last_hover_members,
@@ -380,6 +391,7 @@ impl RetainedCascadeTree {
         if sheets.is_empty() {
             return;
         }
+        self.viewport_index.note_prepended_ancestor_sheets(sheets);
         let mut extra_pseudo = PseudoElementMask::NONE;
         for sr in sheets {
             if let Ok(Some(c)) = sr.sheet().try_compiled_ref() {
@@ -404,6 +416,7 @@ impl RetainedCascadeTree {
         if sheets.is_empty() {
             return;
         }
+        self.viewport_index.note_prepended_ancestor_sheets(sheets);
         let mut extra_pseudo = PseudoElementMask::NONE;
         for sr in sheets {
             if let Ok(Some(c)) = sr.sheet().try_compiled_ref() {
@@ -717,7 +730,7 @@ impl RetainedCascadeTree {
         self.computed.get(&key)
     }
 
-    /// 写入某元素的计算样式与本次结构依赖边，并在容器类型或名称变化时同步回 `NodeFacts`
+    /// 写入某元素的计算样式、结构依赖边与动态视口读取标志，并在容器类型或名称变化时同步回 `NodeFacts`
     /// （保留树级关系位集索引）；返回 `(旧缓存条目, 容器元数据是否变化)`。
     pub(super) fn set_computed_cached(
         &mut self,
@@ -725,6 +738,7 @@ impl RetainedCascadeTree {
         style: Arc<ComputedStyle>,
         read_parent_non_inherited: bool,
         dep_recorder: Option<MatchDepRecorder>,
+        viewport_used: ViewportUseFlags,
     ) -> (Option<CachedComputed>, bool) {
         let container_type = match style.props.container_type {
             ContainerTypeVal::Normal => ContainerTypeFact::Normal,
@@ -755,6 +769,8 @@ impl RetainedCascadeTree {
             if let Some(recorder) = dep_recorder {
                 self.record_match_deps(node_id, recorder);
             }
+            self.viewport_index
+                .record_dynamic_flags(node_id, viewport_used);
         }
         let prev = self.computed.insert(
             key,
@@ -764,6 +780,32 @@ impl RetainedCascadeTree {
             },
         );
         (prev, container_meta_changed)
+    }
+
+    /// 视口/DPR 变化时增量收集全部受 `@media` 断点跨越与动态视口单位影响的节点。
+    pub(super) fn collect_viewport_dirty(
+        &mut self,
+        old_vp: Viewport,
+        new_vp: Viewport,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) -> ViewportChangeOutcome {
+        let tree = &self.tree;
+        let key_to_node = &self.key_to_node;
+        self.viewport_index.collect_dirty_on_viewport_change(
+            old_vp,
+            new_vp,
+            |root, out| {
+                let mut stack: Vec<CascadeNodeId> = tree.children(root).to_vec();
+                while let Some(child) = stack.pop() {
+                    out.insert(child);
+                    stack.extend_from_slice(tree.children(child));
+                }
+            },
+            |out| {
+                out.extend(key_to_node.values().copied());
+            },
+            dirty,
+        )
     }
 
     fn record_match_deps(&mut self, subject: CascadeNodeId, recorder: MatchDepRecorder) {
@@ -1150,6 +1192,13 @@ impl RetainedCascadeTree {
         if desc_utils_changed {
             self.node_own_desc_utils[node_id.index()] = new_own_desc;
         }
+        self.viewport_index.unregister_node_sheets(node_id);
+        self.viewport_index.register_node_sheets(
+            node_id,
+            element.style_set(),
+            &self.node_own_desc_comps[node_id.index()],
+            &self.node_own_desc_utils[node_id.index()],
+        );
         if desc_comps_changed || desc_utils_changed {
             let mut stack: Vec<CascadeNodeId> = self.tree.children(node_id).to_vec();
             while let Some(child_id) = stack.pop() {

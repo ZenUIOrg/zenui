@@ -148,6 +148,7 @@ pub(super) fn apply_pre_layout_motion(
     // 直接只评估受影响节点，彻底消除静态悬停与 60fps 颜色/不透明度过渡时的全树 O(N) 扫描。
     if !layout_recomputed
         && !layout.last_layout_was_full
+        && !layout.keyframes_media_crossed
         && layout.overlays.is_empty()
         && !layout.any_presence_nodes
         && motion.presence.is_empty()

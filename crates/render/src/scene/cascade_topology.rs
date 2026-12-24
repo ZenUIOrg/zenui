@@ -220,6 +220,7 @@ impl RetainedCascadeTree {
             self.node_ancestor_utils[idx].clear();
             self.node_own_pseudo_mask[idx] = PseudoElementMask::NONE;
             self.node_pseudo_mask[idx] = PseudoElementMask::NONE;
+            self.viewport_index.remove_node(nid);
 
             let was_container = Arc::make_mut(&mut self.tree).remove_node_in_topology(nid, dirty);
             any_was_container |= was_container;
@@ -275,6 +276,12 @@ impl RetainedCascadeTree {
             self.node_own_pseudo_mask[idx] = own_mask;
             self.node_pseudo_mask[idx] = effective_mask;
             self.node_consulted[idx].clear();
+            self.viewport_index.register_node_sheets(
+                nid,
+                element.style_set(),
+                &self.node_own_desc_comps[idx],
+                &self.node_own_desc_utils[idx],
+            );
             inserted_nids.push(nid);
         }
 
@@ -481,6 +488,7 @@ impl RetainedCascadeTree {
                 .resize(min_len, PseudoElementMask::NONE);
             self.node_pseudo_mask
                 .resize(min_len, PseudoElementMask::NONE);
+            self.viewport_index.ensure_capacity(min_len);
         }
     }
 

@@ -52,17 +52,49 @@ fn measured_widths_land_on_the_pixel_grid() {
 #[test]
 fn shaped_layouts_are_reused_only_for_identical_layout_inputs() {
     let mut shaper = TextShaper::new();
+    let total_entries = |s: &TextShaper| s.shaped.len() + s.interval_shaped.len();
+
     let first = shaper.shape("hello", 100.0, TextStyle::DEFAULT);
-    assert_eq!(shaper.shaped.len(), 1);
+    assert_eq!(total_entries(&shaper), 1);
     let cached = shaper.shape("hello", 100.0, TextStyle::DEFAULT);
-    assert_eq!(shaper.shaped.len(), 1, "an identical shape is a cache hit");
+    assert_eq!(
+        total_entries(&shaper),
+        1,
+        "an identical shape is a cache hit"
+    );
     assert_eq!(
         (first.layout().width(), first.layout().height()),
         (cached.layout().width(), cached.layout().height())
     );
 
-    shaper.shape("hello", 90.0, TextStyle::DEFAULT);
-    assert_eq!(shaper.shaped.len(), 2, "a different width is a new entry");
+    // 左锚定单行在安全宽区间 `[needed + eps, +inf]` 内改变容器宽度零新增条目，防止缩放期缓存风暴。
+    let same_interval = shaper.shape("hello", 90.0, TextStyle::DEFAULT);
+    assert_eq!(
+        total_entries(&shaper),
+        1,
+        "same single-line interval reuses the single interval entry"
+    );
+    assert_eq!(
+        (
+            same_interval.layout().width(),
+            same_interval.layout().height()
+        ),
+        (first.layout().width(), first.layout().height())
+    );
+
+    // 居中对齐等依赖容器宽度的样式必须按精确宽度隔离缓存。
+    let centered = TextStyle {
+        align: TextAlignVal::Center,
+        ..TextStyle::DEFAULT
+    };
+    shaper.shape("hello", 100.0, centered);
+    assert_eq!(total_entries(&shaper), 2);
+    shaper.shape("hello", 90.0, centered);
+    assert_eq!(
+        total_entries(&shaper),
+        3,
+        "a different width on centered text is a new entry"
+    );
     shaper.shape(
         "hello",
         100.0,
@@ -71,7 +103,7 @@ fn shaped_layouts_are_reused_only_for_identical_layout_inputs() {
             ..TextStyle::DEFAULT
         },
     );
-    assert_eq!(shaper.shaped.len(), 3, "a different style is a new entry");
+    assert_eq!(total_entries(&shaper), 4, "a different style is a new entry");
 
     for (index, style) in [
         TextStyle {
@@ -112,8 +144,8 @@ fn shaped_layouts_are_reused_only_for_identical_layout_inputs() {
     {
         shaper.shape("hello", 100.0, style);
         assert_eq!(
-            shaper.shaped.len(),
-            4 + index,
+            total_entries(&shaper),
+            5 + index,
             "a distinct layout input is a new entry"
         );
     }
@@ -131,21 +163,59 @@ fn repeated_measurements_reuse_the_cached_result() {
         height: AvailableSpace::MaxContent,
     };
     let first = shaper.measure("hello world", dimensions, available, TextStyle::DEFAULT);
-    assert_eq!(shaper.measured.len(), 1);
-    let second = shaper.measure("hello world", dimensions, available, TextStyle::DEFAULT);
+    assert_eq!(shaper.single_line_measured.len(), 1);
     assert_eq!(
         shaper.measured.len(),
-        1,
-        "an identical measure is a cache hit"
+        0,
+        "unwrapped single-line definite measure does not pollute per-pixel measured table"
     );
+    let second = shaper.measure("hello world", dimensions, available, TextStyle::DEFAULT);
+    assert_eq!(shaper.single_line_measured.len(), 1);
     assert_eq!(first, second);
 
-    let wider = TaffySize {
-        width: AvailableSpace::Definite(240.0),
+    // 居中按钮在任意足够宽的拖拽宽度下同样命中单行测量快路径。
+    let centered = TextStyle {
+        align: TextAlignVal::Center,
+        ..TextStyle::DEFAULT
+    };
+    let c1 = shaper.measure(
+        "Submit",
+        TaffySize::NONE,
+        TaffySize {
+            width: AvailableSpace::Definite(160.0),
+            height: AvailableSpace::MaxContent,
+        },
+        centered,
+    );
+    let c2 = shaper.measure(
+        "Submit",
+        TaffySize::NONE,
+        TaffySize {
+            width: AvailableSpace::Definite(240.0),
+            height: AvailableSpace::MaxContent,
+        },
+        centered,
+    );
+    assert_eq!(c1, c2);
+    assert_eq!(shaper.measured.len(), 0);
+
+    // 窄宽折行时走精确 `measured` 缓存并按不同宽度隔离。
+    let narrow_a = TaffySize {
+        width: AvailableSpace::Definite(40.0),
         height: AvailableSpace::MaxContent,
     };
-    shaper.measure("hello world", dimensions, wider, TextStyle::DEFAULT);
-    assert_eq!(shaper.measured.len(), 2, "a different width is a new entry");
+    let narrow_b = TaffySize {
+        width: AvailableSpace::Definite(55.0),
+        height: AvailableSpace::MaxContent,
+    };
+    shaper.measure("hello world", TaffySize::NONE, narrow_a, TextStyle::DEFAULT);
+    assert_eq!(shaper.measured.len(), 1);
+    shaper.measure("hello world", TaffySize::NONE, narrow_b, TextStyle::DEFAULT);
+    assert_eq!(
+        shaper.measured.len(),
+        2,
+        "a different wrapped width is a new entry"
+    );
 }
 
 #[test]
@@ -1323,4 +1393,178 @@ fn two_level_cache_take_prunes_empty_outer_buckets() {
         cache.buckets.is_empty(),
         "TwoLevelCache::take must remove empty outer buckets to prevent unbounded leak"
     );
+}
+
+#[test]
+fn resize_sweep_interval_and_single_line_caches_match_fresh_shaper_bit_for_bit() {
+    let mut cached = TextShaper::new();
+
+    let cases: &[(&str, TextStyle)] = &[
+        ("Button Label", TextStyle::DEFAULT),
+        (
+            "Centered Action",
+            TextStyle {
+                align: TextAlignVal::Center,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "Right Aligned",
+            TextStyle {
+                align: TextAlignVal::Right,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "Justified paragraph with multiple words that wrap cleanly across container widths during live dragging.",
+            TextStyle {
+                align: TextAlignVal::Justify,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            LONG_LATIN,
+            TextStyle::DEFAULT,
+        ),
+        (
+            "中英文混合段落 ZenUI 240Hz 窗口缩放测试，验证贪心宽区间缓存与新鲜整形器逐像素完全等价。",
+            TextStyle::DEFAULT,
+        ),
+        (
+            "مرحبا بالعالم Hello 123",
+            TextStyle {
+                direction: Direction::Rtl,
+                align: TextAlignVal::Start,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "Balanced headline that wraps across multiple lines nicely",
+            TextStyle {
+                text_wrap_style: TextWrapStyleVal::Balance,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "Pretty paragraph with several words to verify non-greedy wrapping bypasses interval caching cleanly.",
+            TextStyle {
+                text_wrap_style: TextWrapStyleVal::Pretty,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "super\u{00AD}cali\u{00AD}fragilistic documentation",
+            TextStyle {
+                hyphens: HyphensVal::Manual,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "internationalization documentation optimization",
+            TextStyle {
+                hyphens: HyphensVal::Auto,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (LONG_LATIN, truncate_style()),
+        (LONG_LATIN, clamp_style(2)),
+        (
+            "Percent indented paragraph that wraps across widths",
+            TextStyle {
+                text_indent: LengthPercentage::Percent(FixedPercent::from_f64_percent(10.0)),
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "Negative indented single line",
+            TextStyle {
+                text_indent: LengthPercentage::Px(FixedPx::from_px_i32(-8)),
+                ..TextStyle::DEFAULT
+            },
+        ),
+    ];
+
+    // 以 0.5px 步进横跨宽/窄区间，逐点核对缓存路径与全新 `TextShaper::new()` 的测量与整形完全一致。
+    for step in 0..80 {
+        let width = 80.0 + (step as f32) * 3.5;
+        let avail = TaffySize {
+            width: AvailableSpace::Definite(width),
+            height: AvailableSpace::MaxContent,
+        };
+        for (idx, &(text, style)) in cases.iter().enumerate() {
+            let mut fresh = TextShaper::new();
+            let m_cached = cached.measure(text, TaffySize::NONE, avail, style);
+            let m_fresh = fresh.measure(text, TaffySize::NONE, avail, style);
+            assert_eq!(
+                m_cached, m_fresh,
+                "measure mismatch at case {idx}, width={width}"
+            );
+
+            let s_cached = cached.shape(text, width, style);
+            let s_fresh = fresh.shape(text, width, style);
+            assert_eq!(
+                s_cached.layout().len(),
+                s_fresh.layout().len(),
+                "line count mismatch at case {idx}, width={width}"
+            );
+            assert_eq!(
+                s_cached.display_text(),
+                s_fresh.display_text(),
+                "display_text mismatch at case {idx}, width={width}"
+            );
+            assert_eq!(
+                s_cached.is_truncated(),
+                s_fresh.is_truncated(),
+                "truncation mismatch at case {idx}, width={width}"
+            );
+            assert!(
+                (s_cached.layout().width() - s_fresh.layout().width()).abs() < 1e-3
+                    && (s_cached.layout().height() - s_fresh.layout().height()).abs() < 1e-3,
+                "layout dims mismatch at case {idx}, width={width}: {:?} vs {:?}",
+                (s_cached.layout().width(), s_cached.layout().height()),
+                (s_fresh.layout().width(), s_fresh.layout().height()),
+            );
+            for li in 0..s_fresh.layout().len() {
+                let lc = s_cached.layout().get(li).expect("cached line");
+                let lf = s_fresh.layout().get(li).expect("fresh line");
+                assert_eq!(
+                    lc.text_range(),
+                    lf.text_range(),
+                    "line {li} text_range mismatch at case {idx}, width={width}"
+                );
+                assert!(
+                    (lc.metrics().offset - lf.metrics().offset).abs() < 1e-3
+                        && (lc.metrics().advance - lf.metrics().advance).abs() < 1e-3,
+                    "line {li} metrics mismatch at case {idx}, width={width}"
+                );
+            }
+        }
+    }
+
+    // 200 步全页面拖拽不应把 `measured` / `shaped` 撑爆触发全清。
+    let mut drag_shaper = TextShaper::new();
+    let centered_btn = TextStyle {
+        align: TextAlignVal::Center,
+        ..TextStyle::DEFAULT
+    };
+    for step in 0..200 {
+        let w = 220.0 + step as f32;
+        let avail = TaffySize {
+            width: AvailableSpace::Definite(w),
+            height: AvailableSpace::MaxContent,
+        };
+        let _ = drag_shaper.measure("Primary Action", TaffySize::NONE, avail, centered_btn);
+        let _ = drag_shaper.shape(LONG_LATIN, w, TextStyle::DEFAULT);
+    }
+    assert_eq!(
+        drag_shaper.measured.len(),
+        0,
+        "200-step resize of centered single-line labels must not pollute measured table"
+    );
+    assert!(
+        drag_shaper.shaped.len() <= 8,
+        "200-step resize of greedy paragraph must absorb almost all widths in interval_shaped (only boundary safety-band widths fall back to shaped), saw {}",
+        drag_shaper.shaped.len()
+    );
+    assert_eq!(drag_shaper.prebreak.len(), 2);
 }

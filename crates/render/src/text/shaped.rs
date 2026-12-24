@@ -99,6 +99,11 @@ impl ShapedText {
         self.visible
     }
 
+    /// 实际送入 Parley 整形的显示文本（供贪心宽区间缓存计算首词前进宽）。
+    pub(super) fn shaped_text_str(&self) -> &str {
+        &self.shaped_text
+    }
+
     /// 实际送入 Parley 整形的显示文本。
     #[cfg(test)]
     pub(crate) fn display_text(&self) -> &str {
