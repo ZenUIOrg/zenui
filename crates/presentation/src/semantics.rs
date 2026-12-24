@@ -126,17 +126,26 @@ impl SnapshotSemantics {
 
     /// 单元格声明的零基逻辑列号；`column-index` 缺失或无法解析时为 `None`。
     pub fn column_index(&self) -> Option<u32> {
-        self.rich.as_deref().and_then(|rich| rich.column_index)
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.column_index)
     }
 
     /// 表格声明的总列数；`column-count` 缺失或无法解析时为 `None`。
     pub fn column_count(&self) -> Option<u32> {
-        self.rich.as_deref().and_then(|rich| rich.column_count)
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.column_count)
     }
 
     /// 数值范围语义；下界、上界与步长都缺失时为 `None`。
     pub fn value_range(&self) -> Option<SnapshotValueRange> {
-        self.rich.as_deref().and_then(|rich| rich.value_range)
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.value_range)
     }
 
     /// 模态模式；支持布尔 `modal={true|false}` 与字符串 `modal="trap-focus"|"pointer"`。
@@ -148,14 +157,16 @@ impl SnapshotSemantics {
     pub fn has_popup(&self) -> Option<&str> {
         self.rich
             .as_deref()
-            .and_then(|rich| rich.has_popup.as_deref())
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.has_popup)
     }
 
     /// 当前项指示（`aria-current`）。
     pub fn current(&self) -> Option<&str> {
         self.rich
             .as_deref()
-            .and_then(|rich| rich.current.as_deref())
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.current)
     }
 
     /// 显式实时区域播报策略（`aria-live`）。
@@ -167,31 +178,40 @@ impl SnapshotSemantics {
     pub fn auto_complete(&self) -> Option<&str> {
         self.rich
             .as_deref()
-            .and_then(|rich| rich.auto_complete.as_deref())
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.auto_complete)
     }
 
     /// 人类可读数值文本（`aria-valuetext`）。
     pub fn value_text(&self) -> Option<&str> {
         self.rich
             .as_deref()
-            .and_then(|rich| rich.value_text.as_deref())
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.value_text.as_deref())
     }
 
     /// 显式 1-based 集合位置（`aria-posinset`）。
     pub fn pos_in_set(&self) -> Option<u32> {
-        self.rich.as_deref().and_then(|rich| rich.pos_in_set)
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.pos_in_set)
     }
 
     /// 显式集合总数（`aria-setsize`，`-1` 表示未知）。
     pub fn set_size(&self) -> Option<i32> {
-        self.rich.as_deref().and_then(|rich| rich.set_size)
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.set_size)
     }
 
     /// 元素关系语义；没有任何关系时为 `None`。
     pub fn relations(&self) -> Option<&SnapshotRelations> {
         self.rich
             .as_deref()
-            .and_then(|rich| rich.relations.as_ref())
+            .and_then(|rich| rich.extras.as_deref())
+            .and_then(|extras| extras.relations.as_ref())
     }
 
     /// 将类型化无障碍语义投影为对应的标准 CSS 属性键值对（`role`、`aria-*`、`data-state`），
@@ -395,30 +415,45 @@ impl SnapshotSemantics {
                 }
             }
             AttrKey::HasPopup => {
-                if let Some(text) = value.as_text() {
-                    let t = text.trim();
-                    if matches!(
-                        t,
-                        "true" | "false" | "menu" | "listbox" | "tree" | "grid" | "dialog"
-                    ) {
-                        self.rich_mut().has_popup = Some(t.to_owned());
+                let static_val = if let Some(text) = value.as_text() {
+                    match text.trim() {
+                        "true" => Some("true"),
+                        "false" => Some("false"),
+                        "menu" => Some("menu"),
+                        "listbox" => Some("listbox"),
+                        "tree" => Some("tree"),
+                        "grid" => Some("grid"),
+                        "dialog" => Some("dialog"),
+                        _ => None,
                     }
-                } else if let Some(flag) = value.as_bool() {
-                    self.rich_mut().has_popup =
-                        Some(if flag { "true" } else { "false" }.to_owned());
+                } else {
+                    value
+                        .as_bool()
+                        .map(|flag| if flag { "true" } else { "false" })
+                };
+                if let Some(v) = static_val {
+                    self.rich_extras_mut().has_popup = Some(v);
                 }
             }
             AttrKey::Current => {
-                if let Some(text) = value.as_text() {
-                    let t = text.trim();
-                    if matches!(
-                        t,
-                        "page" | "step" | "location" | "date" | "time" | "true" | "false"
-                    ) {
-                        self.rich_mut().current = Some(t.to_owned());
+                let static_val = if let Some(text) = value.as_text() {
+                    match text.trim() {
+                        "page" => Some("page"),
+                        "step" => Some("step"),
+                        "location" => Some("location"),
+                        "date" => Some("date"),
+                        "time" => Some("time"),
+                        "true" => Some("true"),
+                        "false" => Some("false"),
+                        _ => None,
                     }
-                } else if let Some(flag) = value.as_bool() {
-                    self.rich_mut().current = Some(if flag { "true" } else { "false" }.to_owned());
+                } else {
+                    value
+                        .as_bool()
+                        .map(|flag| if flag { "true" } else { "false" })
+                };
+                if let Some(v) = static_val {
+                    self.rich_extras_mut().current = Some(v);
                 }
             }
             AttrKey::Live => {
@@ -436,15 +471,21 @@ impl SnapshotSemantics {
             }
             AttrKey::AutoComplete => {
                 if let Some(text) = value.as_text() {
-                    let t = text.trim();
-                    if matches!(t, "inline" | "list" | "both" | "none") {
-                        self.rich_mut().auto_complete = Some(t.to_owned());
+                    let static_val = match text.trim() {
+                        "inline" => Some("inline"),
+                        "list" => Some("list"),
+                        "both" => Some("both"),
+                        "none" => Some("none"),
+                        _ => None,
+                    };
+                    if let Some(v) = static_val {
+                        self.rich_extras_mut().auto_complete = Some(v);
                     }
                 }
             }
             AttrKey::ValueText => {
                 if let Some(text) = value.as_text() {
-                    self.rich_mut().value_text = Some(text.to_owned());
+                    self.rich_extras_mut().value_text = Some(text.to_owned());
                 }
             }
             AttrKey::PosInSet => {
@@ -453,7 +494,7 @@ impl SnapshotSemantics {
                     .and_then(|text| text.trim().parse::<u32>().ok())
                     .filter(|pos| *pos > 0)
                 {
-                    self.rich_mut().pos_in_set = Some(pos);
+                    self.rich_extras_mut().pos_in_set = Some(pos);
                 }
             }
             AttrKey::SetSize => {
@@ -462,7 +503,7 @@ impl SnapshotSemantics {
                     .and_then(|text| text.trim().parse::<i32>().ok())
                     .filter(|size| *size >= -1)
                 {
-                    self.rich_mut().set_size = Some(size);
+                    self.rich_extras_mut().set_size = Some(size);
                 }
             }
             AttrKey::Orientation => {
@@ -502,7 +543,7 @@ impl SnapshotSemantics {
                     .as_text()
                     .and_then(|text| text.trim().parse::<u32>().ok())
                 {
-                    self.rich_mut().column_index = Some(index);
+                    self.rich_extras_mut().column_index = Some(index);
                 }
             }
             AttrKey::ColumnCount => {
@@ -510,7 +551,7 @@ impl SnapshotSemantics {
                     .as_text()
                     .and_then(|text| text.trim().parse::<u32>().ok())
                 {
-                    self.rich_mut().column_count = Some(count);
+                    self.rich_extras_mut().column_count = Some(count);
                 }
             }
             // 关系只经 `apply_relation_node` / `apply_relation_nodes` 发布已解析的元素身份；
@@ -565,7 +606,7 @@ impl SnapshotSemantics {
     /// `controls`、`owns`）按声明顺序去重追加。
     #[doc(hidden)]
     pub fn apply_relation_node(&mut self, key: AttrKey, target: NodeId) {
-        self.rich_mut()
+        self.rich_extras_mut()
             .relations
             .get_or_insert_with(SnapshotRelations::default)
             .add_node(key, target);
@@ -578,7 +619,7 @@ impl SnapshotSemantics {
             return;
         }
         let relations = self
-            .rich_mut()
+            .rich_extras_mut()
             .relations
             .get_or_insert_with(SnapshotRelations::default);
         relations.clear_node(key);
@@ -593,7 +634,15 @@ impl SnapshotSemantics {
     /// 同键的静态关系；没有关系句柄时是静默无操作。
     #[doc(hidden)]
     pub fn clear_relation_node(&mut self, key: AttrKey) {
-        if let Some(relations) = self.rich_mut().relations.as_mut() {
+        let has_relations = self
+            .rich
+            .as_deref()
+            .and_then(|rich| rich.extras.as_deref())
+            .is_some_and(|extras| extras.relations.is_some());
+        if !has_relations {
+            return;
+        }
+        if let Some(relations) = self.rich_extras_mut().relations.as_mut() {
             relations.clear_node(key);
         }
     }
@@ -603,6 +652,12 @@ impl SnapshotSemantics {
             self.rich
                 .get_or_insert_with(|| Arc::new(SnapshotRichSemantics::default())),
         )
+    }
+
+    fn rich_extras_mut(&mut self) -> &mut SnapshotRichExtras {
+        self.rich_mut()
+            .extras
+            .get_or_insert_with(|| Box::new(SnapshotRichExtras::default()))
     }
 
     fn set_state(&mut self, state: SnapshotState, value: &SnapshotValue) {
@@ -628,40 +683,48 @@ impl SnapshotSemantics {
         if key == AttrKey::ValueStep && parsed <= 0.0 {
             return;
         }
-        let rich = self.rich_mut();
-        let mut range = rich.value_range.unwrap_or_default();
+        let extras = self.rich_extras_mut();
+        let mut range = extras.value_range.unwrap_or_default();
         match key {
             AttrKey::ValueMin => range.min = Some(parsed),
             AttrKey::ValueMax => range.max = Some(parsed),
             AttrKey::ValueStep => range.step = Some(parsed),
             _ => return,
         }
-        rich.value_range = Some(range);
+        extras.value_range = Some(range);
     }
 }
 
-/// 元素的类型化语义载荷；只在出现非默认语义时分配。
+/// 稀疏语义字段装箱载荷；仅在元素声明表格列号、数值范围、关系或弹层语义时分配。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SnapshotRichSemantics {
-    role: Option<Role>,
-    label: Option<String>,
-    pub(crate) states: SnapshotStates,
-    modal_mode: Option<SnapshotModalMode>,
-    has_popup: Option<String>,
-    current: Option<String>,
-    live: Option<SnapshotLive>,
-    auto_complete: Option<String>,
+pub(crate) struct SnapshotRichExtras {
+    has_popup: Option<&'static str>,
+    current: Option<&'static str>,
+    auto_complete: Option<&'static str>,
     value_text: Option<String>,
     pos_in_set: Option<u32>,
     set_size: Option<i32>,
-    orientation: Option<SnapshotOrientation>,
-    level: Option<u8>,
-    sort_direction: Option<SnapshotSortDirection>,
     column_index: Option<u32>,
     column_count: Option<u32>,
     value_range: Option<SnapshotValueRange>,
     relations: Option<SnapshotRelations>,
 }
+
+/// 元素的类型化语义载荷；只在出现非默认语义时分配，高频字段紧凑控制在 48 B 内。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotRichSemantics {
+    label: Option<String>,
+    extras: Option<Box<SnapshotRichExtras>>,
+    pub(crate) states: SnapshotStates,
+    role: Option<Role>,
+    level: Option<u8>,
+    modal_mode: Option<SnapshotModalMode>,
+    live: Option<SnapshotLive>,
+    orientation: Option<SnapshotOrientation>,
+    sort_direction: Option<SnapshotSortDirection>,
+}
+
+const _: () = assert!(std::mem::size_of::<SnapshotRichSemantics>() <= 48);
 
 impl SnapshotRichSemantics {
     pub(crate) fn label(&self) -> Option<&str> {
@@ -750,17 +813,29 @@ impl SnapshotState {
     }
 }
 
-/// 三态状态的存储；每项独立，缺省与 `Some(false)` 不同。
+/// 三态状态的紧凑 2-bit/项 位存储（15 项共占 30 bit，4 B）；
+/// `0 = None`，`1 = Some(false)`，`2 = Some(true)`，缺省与 `Some(false)` 严格区分。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SnapshotStates([Option<bool>; 15]);
+pub(crate) struct SnapshotStates(u32);
 
 impl SnapshotStates {
-    pub(crate) fn get(self, state: SnapshotState) -> Option<bool> {
-        self.0[state.index()]
+    pub(crate) const fn get(self, state: SnapshotState) -> Option<bool> {
+        let shift = (state.index() as u32) * 2;
+        match (self.0 >> shift) & 0b11 {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
 
     fn set(&mut self, state: SnapshotState, value: Option<bool>) {
-        self.0[state.index()] = value;
+        let shift = (state.index() as u32) * 2;
+        let bits = match value {
+            None => 0u32,
+            Some(false) => 1u32,
+            Some(true) => 2u32,
+        };
+        self.0 = (self.0 & !(0b11u32 << shift)) | (bits << shift);
     }
 }
 
