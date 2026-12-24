@@ -385,7 +385,11 @@ fn surviving_quarantined_for_row_updates_selectors_in_same_turn_without_running_
     let r2_evals_before = *row_evals.borrow().get(&r2).unwrap_or(&0);
 
     app.click_label("mutate").expect("mutate turn");
-    assert_eq!(app.for_items().len(), 1, "r2 must be removed by Active filter");
+    assert_eq!(
+        app.for_items().len(),
+        1,
+        "r2 must be removed by Active filter"
+    );
     let texts = app.texts();
     assert!(
         texts.iter().any(|t| t == "selected-badge"),

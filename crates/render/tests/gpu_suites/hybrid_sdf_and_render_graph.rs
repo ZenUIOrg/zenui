@@ -688,7 +688,13 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
         .expect("mount sharp shadow");
     let snap_sharp = app_sharp.presentation().expect("snap_sharp");
     let sc_sharp = scene(&snap_sharp, 100.0, 100.0, 1.5);
-    let px_sharp = render(&context, &sc_sharp, wgpu::TextureFormat::Bgra8Unorm, 150, 150);
+    let px_sharp = render(
+        &context,
+        &sc_sharp,
+        wgpu::TextureFormat::Bgra8Unorm,
+        150,
+        150,
+    );
 
     let shared_top = px_sharp.at(50, 16);
     assert_eq!(
@@ -757,7 +763,7 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
     let snap_a = app_arch.presentation().expect("snap_a");
     let sc_a = scene(&snap_a, 240.0, 140.0, 1.0);
     let px_a = render(&context, &sc_a, wgpu::TextureFormat::Bgra8Unorm, 240, 140);
-    // 像素 (105, 10) 上半左圆弧解析覆盖率 = 0.897654，蓝色 #0044ff 叠白底：
+    // 像素 (105, 10) 上半左圆弧解析覆盖率 = 0.897654，蓝色 rgb(0, 68, 255) 叠白底：
     // R = 255*(1-0.897654) ≈ 26, G = 68*0.897654 + 255*0.102346 ≈ 87, B = 255 (BGRA = [255, 87, 26, 255])。
     let tangent_px = px_a.at(105, 10);
     assert!(

@@ -1188,9 +1188,15 @@ mod topology_index_tests {
     fn reused_slot_synthetic_spacer_resets_tree_index_positions_to_fresh_parity() {
         let mut tree = ElementTree::new();
         let root = tree.add_node(None, NodeFacts::new("view")).expect("root");
-        let a = tree.add_node(Some(root), NodeFacts::new("view")).expect("a");
-        let b = tree.add_node(Some(root), NodeFacts::new("view")).expect("b");
-        let c = tree.add_node(Some(root), NodeFacts::new("view")).expect("c");
+        let a = tree
+            .add_node(Some(root), NodeFacts::new("view"))
+            .expect("a");
+        let b = tree
+            .add_node(Some(root), NodeFacts::new("view"))
+            .expect("b");
+        let c = tree
+            .add_node(Some(root), NodeFacts::new("view"))
+            .expect("c");
 
         // 先构建初始 TreeIndex：c 为第 3/3 个子节点。
         assert_eq!(tree.tree_index().author_child_position(c), Some((3, 3)));
@@ -1210,7 +1216,10 @@ mod topology_index_tests {
             tree.tree_index().author_child_position(spacer),
             fresh.author_child_position(spacer),
         );
-        assert_eq!(tree.tree_index().author_child_position(spacer), Some((1, 1)));
+        assert_eq!(
+            tree.tree_index().author_child_position(spacer),
+            Some((1, 1))
+        );
         assert_eq!(
             tree.tree_index().type_position(spacer),
             fresh.type_position(spacer),

@@ -27,9 +27,9 @@ mod proc;
 
 pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
-use proc::{pump_loop, run_loop};
 #[cfg(test)]
 pub(super) use proc::try_coalesce_message;
+use proc::{pump_loop, run_loop};
 
 impl Host {
     /// 从一个已声明窗口目录的 Runtime 创建宿主；primary 未打开时由宿主首次显示。

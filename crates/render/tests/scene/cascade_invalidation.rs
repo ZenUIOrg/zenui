@@ -2356,7 +2356,14 @@ fn topology_delta_adjacent_sibling_aba_invalidates_plus_and_has_plus() {
         Some(Color::Literal([0x11, 0x11, 0x11, 255])),
         ".c:has(+ .a) must invalidate when adjacent sibling is replaced in the same CascadeNodeId slot"
     );
-    assert_scene_matches_fresh(&s2, u2.snapshot(), vp(300.0, 200.0), &env, &idle, "adj-aba-off");
+    assert_scene_matches_fresh(
+        &s2,
+        u2.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "adj-aba-off",
+    );
 
     // 同 delta 切回 `.a`：两边再次恢复激活色。
     app.click_label("toggle").expect("toggle back to a");
@@ -2379,7 +2386,14 @@ fn topology_delta_adjacent_sibling_aba_invalidates_plus_and_has_plus() {
         s3.node(c_id).unwrap().resolved_style().background(),
         Some(Color::Literal([0x00, 0xaa, 0x44, 255]))
     );
-    assert_scene_matches_fresh(&s3, u3.snapshot(), vp(300.0, 200.0), &env, &idle, "adj-aba-on");
+    assert_scene_matches_fresh(
+        &s3,
+        u3.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "adj-aba-on",
+    );
 }
 
 #[test]
@@ -2477,5 +2491,12 @@ fn topology_delta_multi_combinator_reverse_deps_survive_slot_reuse() {
         Some(Color::Literal([0xdd, 0x33, 0x33, 255])),
         "multi-combinator reverse_deps must survive LIFO slot reuse"
     );
-    assert_scene_matches_fresh(&s3, u2.snapshot(), vp(300.0, 200.0), &env, &hover_a2, "multi-comb-aba");
+    assert_scene_matches_fresh(
+        &s3,
+        u2.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &hover_a2,
+        "multi-comb-aba",
+    );
 }
