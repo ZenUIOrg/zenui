@@ -2346,6 +2346,12 @@ fn topology_delta_adjacent_sibling_aba_invalidates_plus_and_has_plus() {
     )
     .expect("s2");
     assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s2.layout_stats().styles_resolved() < s2.elements().len() as u64,
+        "adjacent ABA topology delta must stay incremental (resolved={} / total={})",
+        s2.layout_stats().styles_resolved(),
+        s2.elements().len()
+    );
     assert_eq!(
         s2.node(b_id).unwrap().resolved_style().background(),
         Some(Color::Literal([0x22, 0x22, 0x22, 255])),
@@ -2475,6 +2481,12 @@ fn topology_delta_multi_combinator_reverse_deps_survive_slot_reuse() {
     )
     .expect("s2");
     assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s2.layout_stats().styles_resolved() < s2.elements().len() as u64,
+        "multi-combinator topology delta must stay incremental (resolved={} / total={})",
+        s2.layout_stats().styles_resolved(),
+        s2.elements().len()
+    );
     let hover_a2 = InteractionPaths::new(vec![a2_id], vec![], vec![], 2);
     let s3 = Scene::build_cached_with_delta(
         u2.snapshot(),
@@ -2491,6 +2503,12 @@ fn topology_delta_multi_combinator_reverse_deps_survive_slot_reuse() {
         Some(Color::Literal([0xdd, 0x33, 0x33, 255])),
         "multi-combinator reverse_deps must survive LIFO slot reuse"
     );
+    assert!(
+        s3.layout_stats().styles_resolved() < s3.elements().len() as u64,
+        "hover after slot reuse must stay incremental (resolved={} / total={})",
+        s3.layout_stats().styles_resolved(),
+        s3.elements().len()
+    );
     assert_scene_matches_fresh(
         &s3,
         u2.snapshot(),
@@ -2498,5 +2516,109 @@ fn topology_delta_multi_combinator_reverse_deps_survive_slot_reuse() {
         &env,
         &hover_a2,
         "multi-comb-aba",
+    );
+}
+
+#[test]
+fn windowed_for_empty_transitions_invalidate_non_has_structural_dependents() {
+    use zenui::prelude::*;
+
+    #[component]
+    fn WindowedEmptyView() -> MountResult<MountPlan> {
+        css! {
+            .list:empty + .banner { background-color: #00aa44; }
+            .banner { background-color: #111111; }
+        }
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view>
+                <button aria:label="add" on:click={move || -> Result<(), WriteError> {
+                    Transaction::new().write(store.insert("item-1")).finish()
+                }}>"Add"</button>
+                <button aria:label="clear" on:click={move || -> Result<(), WriteError> {
+                    if let Some(first) = store.keys(Filter::All).into_iter().next() {
+                        Transaction::new().write(store.remove(first)).finish()?;
+                    }
+                    Ok(())
+                }}>"Clear"</button>
+                <view aria:label="list" class="list">
+                    <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                        {move |_row: RowView<TodoRow>| view! { <text>"row"</text> }}
+                    </For>
+                </view>
+                <view aria:label="banner" class="banner" />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <WindowedEmptyView /> }).expect("mount");
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+    let u0 = app.presentation_update().expect("u0");
+    let banner_id = u0.snapshot().find_label("banner").expect("banner").id();
+    let s0 =
+        Scene::build_cached(u0.snapshot(), vp(300.0, 200.0), &env, &idle, &mut cache).expect("s0");
+    assert_eq!(
+        s0.node(banner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255])),
+        "0-row windowed For with synthetic spacers must match .list:empty + .banner"
+    );
+
+    // 0 -> 1 行：合成 spacer 仍存在，但非 spacer 子元素从 0 变为 1，必须唤醒 `.list:empty + .banner`。
+    app.click_label("add").expect("add row");
+    let u1 = app.presentation_update().expect("u1");
+    let s1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s1");
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s1.node(banner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255])),
+        "0 -> 1 windowed For row must invalidate .list:empty + .banner"
+    );
+    assert_scene_matches_fresh(
+        &s1,
+        u1.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "win-empty-0-to-1",
+    );
+
+    // 1 -> 0 行：删除最后一行回到仅剩合成 spacer，`.list:empty + .banner` 必须重新生效。
+    app.click_label("clear").expect("clear row");
+    let u2 = app.presentation_update().expect("u2");
+    let s2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        &mut cache,
+    )
+    .expect("s2");
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        s2.node(banner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255])),
+        "1 -> 0 windowed For row must re-activate .list:empty + .banner"
+    );
+    assert_scene_matches_fresh(
+        &s2,
+        u2.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "win-empty-1-to-0",
     );
 }

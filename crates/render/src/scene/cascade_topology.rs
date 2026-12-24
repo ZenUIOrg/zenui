@@ -113,9 +113,15 @@ impl RetainedCascadeTree {
             }
         }
 
-        // 3. 变更前快照：仅当树内存在兄弟位置/兄弟关系/复杂 `:has()`/步数回退或行带时，
-        //    记录受影响父节点下幸存直接子节点的相邻兄弟身份（按单调 `PresentationKey` 而非可复用
-        //    `CascadeNodeId`，杜绝同 delta 删插 LIFO 槽位复用导致的 ABA 漏标脏）、逻辑兄弟位与 spacer 标志。
+        // 3. 变更前快照：记录受影响父节点的作者态空子元素状态（排除合成 spacer，用于窗口化 `<For>`
+        //    `0 <-> >=1` 行的 `:empty` 结构依赖唤醒）；当树内存在兄弟位置/兄弟关系/复杂 `:has()`/
+        //    步数回退或行带时，额外记录幸存直接子节点的相邻兄弟身份（按槽位复用推进 generation 的
+        //    `PresentationKey` 而非可复用 `CascadeNodeId`，杜绝同 delta 删插 LIFO 槽位复用导致的 ABA 漏标脏）、
+        //    逻辑兄弟位与 spacer 标志。
+        let parent_was_author_empty: Vec<bool> = modified_parent_nids
+            .iter()
+            .map(|&(pnid, _)| !self.tree.has_non_spacer_children(pnid))
+            .collect();
         type SurvivingSnapshot = (
             CascadeNodeId,
             (Option<PresentationKey>, Option<PresentationKey>),
@@ -359,9 +365,15 @@ impl RetainedCascadeTree {
         }
         let mut need_relation_rebuild = false;
 
-        // 9. 标脏受影响父节点、带复杂 `:has()` 的祖先链与受影响幸存兄弟节点。
-        for &(pnid, _) in &modified_parent_nids {
+        // 9. 标脏受影响父节点、带复杂 `:has()` 的祖先链、作者态 `:empty` 翻转的结构依赖与受影响幸存兄弟节点。
+        for (&(pnid, _), &was_author_empty) in modified_parent_nids
+            .iter()
+            .zip(parent_was_author_empty.iter())
+        {
             dirty.insert(pnid);
+            if was_author_empty != !self.tree.has_non_spacer_children(pnid) {
+                self.push_structural_dependents(pnid, dirty);
+            }
             self.push_complex_has_dependents(pnid, dirty);
             let mut ancestor = self.tree.parent(pnid);
             while let Some(a) = ancestor {

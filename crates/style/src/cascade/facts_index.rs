@@ -1178,6 +1178,18 @@ impl ElementTree {
             .filter(|n| n.alive)
             .and_then(|n| n.logical_position)
     }
+
+    /// 节点是否存在至少一个非合成 spacer 的作者子元素（与 `:empty` 匹配共享单源语义）。
+    pub fn has_non_spacer_children(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(id.index())
+            .filter(|n| n.alive)
+            .is_some_and(|n| {
+                n.children
+                    .iter()
+                    .any(|&child| !self.is_synthetic_spacer(child))
+            })
+    }
 }
 
 #[cfg(test)]

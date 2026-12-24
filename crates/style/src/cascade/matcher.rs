@@ -603,11 +603,7 @@ fn match_simple_in_tree(
                 ctx.with_structural(|ctx| match_relative_has(rel, tree, node_id, env, ctx))
             }),
             PseudoClass::Empty => {
-                !t_node
-                    .children
-                    .iter()
-                    .any(|&child| !tree.is_synthetic_spacer(child))
-                    && !node.has_text_content
+                !tree.has_non_spacer_children(node_id) && !node.has_text_content
             }
             PseudoClass::FirstChild => {
                 ctx.take_step() && child_index_1based(tree, node_id) == Some(1)
