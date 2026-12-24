@@ -43,6 +43,7 @@ mod placement;
 mod property_tree;
 mod pseudo;
 mod retained;
+mod retained_diff;
 mod scroll;
 mod scroll_snap;
 mod spatial_grid;

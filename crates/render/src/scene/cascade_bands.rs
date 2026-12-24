@@ -35,8 +35,35 @@ pub(super) fn apply_windowed_row_bands(
             Some(p) => tree.children(p).to_vec(),
             None => root_nodes.to_vec(),
         };
-        apply_bands_in_sibling_list(tree, snapshot, &children, &top_to_band, id_to_node);
+        apply_bands_in_sibling_list(tree, snapshot, &children, &top_to_band, id_to_node, false);
     }
+}
+
+/// 增量拓扑批处理专用：仅对指定单个父容器重新应用窗口化 `For` 行带，
+/// 保持 `TreeIndex` 与 `TreeRelationFacts` 不被提前丢弃（由批末同步函数统一收口）。
+pub(super) fn apply_windowed_row_bands_for_parent_in_topology(
+    tree: &mut ElementTree,
+    snapshot: &PresentationSnapshot,
+    parent: CascadeNodeId,
+    id_to_node: &HashMap<NodeId, CascadeNodeId>,
+) {
+    if snapshot.row_bands().is_empty() {
+        return;
+    }
+    let mut top_to_band: HashMap<CascadeNodeId, (usize, SnapshotRowBand)> = HashMap::new();
+    for (band_idx, &band) in snapshot.row_bands().iter().enumerate() {
+        let Some(&top_nid) = id_to_node.get(&band.top()) else {
+            continue;
+        };
+        if tree.parent(top_nid) == Some(parent) {
+            top_to_band.insert(top_nid, (band_idx, band));
+        }
+    }
+    if top_to_band.is_empty() {
+        return;
+    }
+    let children = tree.children(parent).to_vec();
+    apply_bands_in_sibling_list(tree, snapshot, &children, &top_to_band, id_to_node, true);
 }
 
 struct MountedRowSegment {
@@ -190,7 +217,11 @@ fn parse_sibling_segments(
 }
 
 /// 第一遍：递归标记全部层级行带的合成 spacer，并返回本层的逻辑总长度。
-fn mark_spacers_and_total(tree: &mut ElementTree, segments: &[SiblingSegment]) -> usize {
+fn mark_spacers_and_total(
+    tree: &mut ElementTree,
+    segments: &[SiblingSegment],
+    in_topology: bool,
+) -> usize {
     let mut total = 0usize;
     for seg in segments {
         match seg {
@@ -202,10 +233,15 @@ fn mark_spacers_and_total(tree: &mut ElementTree, segments: &[SiblingSegment]) -
                 logical_total,
                 ..
             } => {
-                tree.set_synthetic_spacer(*top);
-                tree.set_synthetic_spacer(*bottom);
+                if in_topology {
+                    tree.set_synthetic_spacer_in_topology(*top);
+                    tree.set_synthetic_spacer_in_topology(*bottom);
+                } else {
+                    tree.set_synthetic_spacer(*top);
+                    tree.set_synthetic_spacer(*bottom);
+                }
                 for row in rows {
-                    let _ = mark_spacers_and_total(tree, &row.children);
+                    let _ = mark_spacers_and_total(tree, &row.children, in_topology);
                 }
                 total += *logical_total;
             }
@@ -227,13 +263,18 @@ fn walk_forward(
     segments: &[SiblingSegment],
     base_pos_0based: usize,
     state: &mut ForwardWalkState,
+    in_topology: bool,
 ) {
     let mut pos_0based = base_pos_0based;
     for seg in segments {
         match seg {
             SiblingSegment::Static(nid) => {
                 if state.pending_break {
-                    tree.break_sibling_chain_before(*nid);
+                    if in_topology {
+                        tree.break_sibling_chain_before_in_topology(*nid);
+                    } else {
+                        tree.break_sibling_chain_before(*nid);
+                    }
                     state.pending_break = false;
                 }
                 pos_0based += 1;
@@ -279,7 +320,13 @@ fn walk_forward(
                         if row.logical_len == 0 {
                             state.pending_break = true;
                         }
-                        walk_forward(tree, &row.children, pos_0based + row_offset, state);
+                        walk_forward(
+                            tree,
+                            &row.children,
+                            pos_0based + row_offset,
+                            state,
+                            in_topology,
+                        );
                         slots_before += row.slot_len;
                     }
                     if rows
@@ -351,9 +398,10 @@ fn apply_bands_in_sibling_list(
     children: &[CascadeNodeId],
     top_to_band: &HashMap<CascadeNodeId, (usize, SnapshotRowBand)>,
     id_to_node: &HashMap<NodeId, CascadeNodeId>,
+    in_topology: bool,
 ) {
     let segments = parse_sibling_segments(snapshot, children, top_to_band, id_to_node);
-    let total_logical = mark_spacers_and_total(tree, &segments);
+    let total_logical = mark_spacers_and_total(tree, &segments, in_topology);
 
     let mut forward = ForwardWalkState {
         pending_break: false,
@@ -361,7 +409,7 @@ fn apply_bands_in_sibling_list(
         tag_from_start: HashMap::new(),
         entries: Vec::new(),
     };
-    walk_forward(tree, &segments, 0, &mut forward);
+    walk_forward(tree, &segments, 0, &mut forward, in_topology);
 
     let mut backward = BackwardWalkState {
         seen_gap_after: false,

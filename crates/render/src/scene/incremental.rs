@@ -24,7 +24,6 @@ use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::text::TextShaper;
 
-use super::cascade_tree::RetainedCascadeTree;
 use super::clip_path::{compute_world_paint_bounds, resolve_element_clip_path};
 use super::interaction::{
     InteractionPaths, SceneEnv, effective_hovered, effective_pressed, hovered_self, pressed_self,
@@ -44,16 +43,6 @@ use super::text_decoration::{PropagatedDecorationSpec, spec_for_element};
 use super::{LayoutStats, Scene, SceneCache, SceneKey, next_scene_id, union_rect};
 
 use super::incremental_eq::{paint_visuals_structural_equal, resolved_structural_equal};
-/// 检查当前保留级联树对应的快照是否存在任意入场/退场 Presence 节点。
-pub(super) fn snapshot_has_presence(
-    cascade: &RetainedCascadeTree,
-    snapshot: &PresentationSnapshot,
-) -> bool {
-    cascade.is_active()
-        && snapshot
-            .elements()
-            .any(|el| cascade.has_enter_presence(el.key()) || cascade.has_exit_presence(el.key()))
-}
 
 impl SceneCache {
     /// 构建一份场景：选择全量或保留布局，优先走 Tier 1A/1B 增量发射，不满足前提时回退全量发射。

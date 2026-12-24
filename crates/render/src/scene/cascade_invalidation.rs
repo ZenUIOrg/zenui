@@ -311,10 +311,11 @@ impl RetainedLayout {
         Ok(Some(styles_resolved))
     }
 
-    /// 确定性前序单遍工作集求值循环：严格按 `CascadeNodeId` 升序弹出，确保父节点先于子节点，
-    /// 并按 `Inherited::from_parent` 与 `read_parent_non_inherited` 精确剪枝后代传播。
+    /// 确定性自顶向下工作集求值循环：严格按 `(depth, CascadeNodeId)` 升序弹出，
+    /// 即使存在空槽复用也保证父节点恒先于子节点，并按 `Inherited::from_parent` 与
+    /// `read_parent_non_inherited` 精确剪枝后代传播。
     #[allow(clippy::too_many_arguments)]
-    fn run_cascade_dirty_worklist(
+    pub(super) fn run_cascade_dirty_worklist(
         &mut self,
         snapshot: &PresentationSnapshot,
         viewport: Viewport,
@@ -322,11 +323,16 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         motion: &Motion,
         cascade_env: &Environment,
-        mut dirty: BTreeSet<CascadeNodeId>,
+        dirty: BTreeSet<CascadeNodeId>,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<u64, SceneError> {
+        let mut queue: BTreeSet<(u32, CascadeNodeId)> = dirty
+            .into_iter()
+            .map(|nid| (self.cascade.depth_of(nid), nid))
+            .collect();
+        let mut extra: BTreeSet<CascadeNodeId> = BTreeSet::new();
         let mut styles_resolved = 0u64;
-        while let Some(nid) = dirty.pop_first() {
+        while let Some((_, nid)) = queue.pop_first() {
             let Some(key) = self.cascade.key_of(nid) else {
                 continue;
             };
@@ -382,8 +388,12 @@ impl RetainedLayout {
                 );
                 if container_meta_changed {
                     self.size_conditions = true;
-                    self.cascade.push_structural_dependents(nid, &mut dirty);
-                    self.cascade.enqueue_subtree(nid, &mut dirty);
+                    extra.clear();
+                    self.cascade.push_structural_dependents(nid, &mut extra);
+                    self.cascade.enqueue_subtree(nid, &mut extra);
+                    for dep_nid in extra.iter().copied() {
+                        queue.insert((self.cascade.depth_of(dep_nid), dep_nid));
+                    }
                 }
                 let propagate_all_children = match &prev {
                     None => true,
@@ -393,7 +403,7 @@ impl RetainedLayout {
                 };
                 if propagate_all_children {
                     for &child_nid in self.cascade.children_of(nid) {
-                        dirty.insert(child_nid);
+                        queue.insert((self.cascade.depth_of(child_nid), child_nid));
                     }
                 } else if let Some(old) = &prev
                     && old.style != new_style
@@ -405,7 +415,7 @@ impl RetainedLayout {
                             .and_then(|ck| self.cascade.cached(ck))
                             .is_none_or(|c| c.read_parent_non_inherited);
                         if child_reads_non_inherited {
-                            dirty.insert(child_nid);
+                            queue.insert((self.cascade.depth_of(child_nid), child_nid));
                         }
                     }
                 }
@@ -506,7 +516,8 @@ impl RetainedLayout {
         Ok(styles_resolved)
     }
 
-    /// 按快照自顶向下刷新全部元素（确保父级继承与关系选择器结果与全量构建严格一致）。
+    /// 按快照自顶向下刷新全部元素（零 `SnapshotIndex` 分配，递归下传 `parent_key`，
+    /// 确保父级继承与关系选择器结果与全量构建严格一致）。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn refresh_all_top_down(
         &mut self,
@@ -515,7 +526,6 @@ impl RetainedLayout {
         env: &SceneEnv,
         paths: &InteractionPaths,
         motion: &Motion,
-        index: &SnapshotIndex<'_>,
         cascade_env: &Environment,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<u64, SceneError> {
@@ -523,12 +533,12 @@ impl RetainedLayout {
         fn walk(
             retained: &mut RetainedLayout,
             node: &SnapshotNode,
+            parent_key: Option<PresentationKey>,
             snapshot: &PresentationSnapshot,
             viewport: Viewport,
             env: &SceneEnv,
             paths: &InteractionPaths,
             motion: &Motion,
-            index: &SnapshotIndex<'_>,
             cascade_env: &Environment,
             invalidated: &mut HashSet<TaffyNodeId>,
             styles_resolved: &mut u64,
@@ -536,15 +546,16 @@ impl RetainedLayout {
             let SnapshotNode::Element(element) = node else {
                 return Ok(());
             };
-            let size = retained.size_context_for(index, element.key(), viewport);
-            retained.refresh_element(
+            let key = element.key();
+            let size = retained.size_context_fast(key, viewport);
+            retained.refresh_element_with_parent(
                 snapshot,
                 element,
+                parent_key,
                 size,
                 env,
                 paths,
                 motion,
-                index,
                 cascade_env,
                 invalidated,
             )?;
@@ -553,12 +564,12 @@ impl RetainedLayout {
                 walk(
                     retained,
                     child,
+                    Some(key),
                     snapshot,
                     viewport,
                     env,
                     paths,
                     motion,
-                    index,
                     cascade_env,
                     invalidated,
                     styles_resolved,
@@ -572,12 +583,12 @@ impl RetainedLayout {
             walk(
                 self,
                 root,
+                None,
                 snapshot,
                 viewport,
                 env,
                 paths,
                 motion,
-                index,
                 cascade_env,
                 invalidated,
                 &mut styles_resolved,
@@ -692,6 +703,33 @@ impl RetainedLayout {
         cascade_env: &Environment,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
+        self.refresh_element_with_parent(
+            snapshot,
+            element,
+            index.parent(element.key()),
+            size,
+            env,
+            paths,
+            motion,
+            cascade_env,
+            invalidated,
+        )
+    }
+
+    /// 零 `SnapshotIndex` 重解析单个元素（直接接收已解析的 `parent_key`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refresh_element_with_parent(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        element: &SnapshotElement,
+        parent_key: Option<PresentationKey>,
+        size: SizeContext,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        motion: &Motion,
+        cascade_env: &Environment,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
         let key = element.key();
         let Some(&node) = self.nodes.get(&key) else {
             return Ok(());
@@ -709,7 +747,7 @@ impl RetainedLayout {
         {
             return Ok(());
         }
-        let parent_computed = index.parent(key).and_then(|pk| self.cascade.computed(pk));
+        let parent_computed = parent_key.and_then(|pk| self.cascade.computed(pk));
         let mut dep_recorder = self.cascade.is_active().then(MatchDepRecorder::new);
         let fresh = element_layout(
             snapshot,
@@ -818,7 +856,7 @@ impl RetainedLayout {
             meta.written_explicit = fresh.written_explicit;
             meta.intrinsic_aspect_ratio = fresh.intrinsic_aspect_ratio;
             meta.owner_logical_align = fresh.owner_logical_align;
-            meta.logical_parent = index.parent(key);
+            meta.logical_parent = parent_key;
             meta.icon = fresh.icon;
             meta.image = fresh.image;
             meta.cursor = fresh.cursor;

@@ -1,0 +1,597 @@
+//! [`TreeRelationFacts`] 的 O(K) 拓扑增量同步辅助（增删子树与父节点子序变更）。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use super::super::facts::{Environment, NodeId, TreeNode};
+use super::super::facts_index::{TreeIndex, preorder_indices};
+use super::super::matcher::match_local_compound;
+use super::super::relation::{CompoundId, RelationBitset, snapshot_active_compounds};
+use super::{RelationDeps, SiblingCoord, SiblingSubscriberMap, TreeRelationFacts, adjust_count};
+
+impl TreeRelationFacts {
+    /// 为整棵冻结拓扑树构建一次 O(N) 关系位集索引；若树内无任何关系复合位则返回 `None`（零分配）。
+    pub(crate) fn build(
+        nodes: &[TreeNode],
+        tree_index: &TreeIndex,
+        node_deps: Vec<RelationDeps>,
+        env: &Environment,
+    ) -> Option<Self> {
+        let len = nodes.len();
+        debug_assert_eq!(len, node_deps.len());
+
+        let mut active_compounds = RelationBitset::EMPTY;
+        let mut tree_ancestor_deps = RelationBitset::EMPTY;
+        let mut tree_child_deps = RelationBitset::EMPTY;
+        let mut tree_descendant_deps = RelationBitset::EMPTY;
+        for (i, deps) in node_deps.iter().enumerate() {
+            if !nodes[i].alive {
+                continue;
+            }
+            active_compounds.union_with(&deps.all_relation_compounds());
+            tree_ancestor_deps.union_with(&deps.ancestor_bits);
+            tree_child_deps.union_with(&deps.child_bits);
+            tree_descendant_deps.union_with(&deps.descendant_bits);
+        }
+        if active_compounds.is_empty() {
+            return None;
+        }
+
+        let active_entries = snapshot_active_compounds(&active_compounds);
+        let preorder = preorder_indices(nodes);
+
+        // 1. 计算每个有父作者节点的分段兄弟坐标（独立根节点 `parent == None` 不存在兄弟链，
+        //    跳过合成 spacer 本身但仍为挂载在 spacer 下的非 spacer 子节点建立兄弟坐标，
+        //    按 `sibling_segment` 隔离窗口化断档，与结构匹配器保持严格一致）。
+        let mut sibling_coords = vec![None; len];
+        for &i in &preorder {
+            let node = &nodes[i];
+            if node.children.is_empty() {
+                continue;
+            }
+            let mut seg_ord: HashMap<u32, usize> = HashMap::new();
+            for &child in &node.children {
+                let ci = child.index();
+                if let Some(cn) = nodes.get(ci)
+                    && cn.alive
+                    && !cn.synthetic_spacer
+                {
+                    let ord = seg_ord.entry(cn.sibling_segment).or_insert(0);
+                    sibling_coords[ci] = Some(SiblingCoord {
+                        parent: Some(NodeId::from_index(i)),
+                        segment: cn.sibling_segment,
+                        ordinal: *ord,
+                    });
+                    *ord += 1;
+                }
+            }
+        }
+
+        // 2. 登记父订阅表与分段兄弟订阅表。
+        let mut segment_tracked_bits: HashMap<(Option<NodeId>, u32), RelationBitset> =
+            HashMap::new();
+        let mut parent_tracked_segments: HashMap<NodeId, Vec<u32>> = HashMap::new();
+        let mut preceding_subscribers: SiblingSubscriberMap = HashMap::new();
+        let mut following_subscribers: SiblingSubscriberMap = HashMap::new();
+        let mut parent_subscribers: HashMap<(NodeId, CompoundId), Vec<NodeId>> = HashMap::new();
+
+        for &i in &preorder {
+            let deps = &node_deps[i];
+            let id = NodeId::from_index(i);
+            if !deps.parent_bits.is_empty()
+                && let Some(parent) = nodes[i].parent
+            {
+                for bit in deps.parent_bits.iter_ones() {
+                    parent_subscribers
+                        .entry((parent, bit))
+                        .or_default()
+                        .push(id);
+                }
+            }
+            if let Some(coord) = sibling_coords[i] {
+                if (!deps.preceding_bits.is_empty() || !deps.following_bits.is_empty())
+                    && let Some(p) = coord.parent
+                {
+                    let segs = parent_tracked_segments.entry(p).or_default();
+                    if !segs.contains(&coord.segment) {
+                        segs.push(coord.segment);
+                    }
+                }
+                if !deps.preceding_bits.is_empty() {
+                    let tracked = segment_tracked_bits
+                        .entry((coord.parent, coord.segment))
+                        .or_default();
+                    tracked.union_with(&deps.preceding_bits);
+                    for bit in deps.preceding_bits.iter_ones() {
+                        preceding_subscribers
+                            .entry((coord.parent, coord.segment, bit))
+                            .or_default()
+                            .push((coord.ordinal, id));
+                    }
+                }
+                if !deps.following_bits.is_empty() {
+                    let tracked = segment_tracked_bits
+                        .entry((coord.parent, coord.segment))
+                        .or_default();
+                    tracked.union_with(&deps.following_bits);
+                    for bit in deps.following_bits.iter_ones() {
+                        following_subscribers
+                            .entry((coord.parent, coord.segment, bit))
+                            .or_default()
+                            .push((coord.ordinal, id));
+                    }
+                }
+            }
+        }
+        for list in preceding_subscribers.values_mut() {
+            list.sort_unstable_by_key(|&(ord, id)| (ord, id));
+        }
+        for list in following_subscribers.values_mut() {
+            list.sort_unstable_by_key(|&(ord, id)| (ord, id));
+        }
+
+        // 3. 按拓扑前序自顶向下计算 `own`、`ancestors` 与兄弟分段下标集合（严格父先于子）。
+        let track_ancestors = !tree_ancestor_deps.is_empty();
+        let mut own = vec![RelationBitset::EMPTY; len];
+        let mut ancestors = if track_ancestors {
+            vec![RelationBitset::EMPTY; len]
+        } else {
+            Vec::new()
+        };
+        let mut sibling_bit_indices: HashMap<(Option<NodeId>, u32, CompoundId), BTreeSet<usize>> =
+            HashMap::new();
+
+        for &i in &preorder {
+            let node = &nodes[i];
+            let id = NodeId::from_index(i);
+            // 叶子 spacer 跳过求值；若外部调用方在 spacer 下挂接了子节点，仍计算 `own`
+            // 使其子节点的 `Parent`/`Ancestor` 位集查询与结构匹配器严格一致。
+            if !node.synthetic_spacer || !node.children.is_empty() {
+                let class_idx = tree_index.class_index(id);
+                let mut bits = RelationBitset::EMPTY;
+                for (cid, entry) in &active_entries {
+                    if match_local_compound(&entry.selector, &node.facts, class_idx, env) {
+                        bits.insert(*cid);
+                    }
+                }
+                if let Some(coord) = sibling_coords[i]
+                    && let Some(tracked) = segment_tracked_bits.get(&(coord.parent, coord.segment))
+                {
+                    let matched = bits.bitand(tracked);
+                    for bit in matched.iter_ones() {
+                        sibling_bit_indices
+                            .entry((coord.parent, coord.segment, bit))
+                            .or_default()
+                            .insert(coord.ordinal);
+                    }
+                }
+                own[i] = bits;
+            }
+            if track_ancestors && let Some(parent) = node.parent {
+                let mut ancestor = ancestors[parent.index()].clone();
+                ancestor.union_with(&own[parent.index()]);
+                ancestors[i] = ancestor;
+            }
+        }
+
+        // 4. 按拓扑逆前序自底向上计算 `subtree_ancestor_deps` 与 `child_counts`/`descendant_counts`。
+        let mut subtree_ancestor_deps = if track_ancestors {
+            node_deps
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    if nodes[i].alive {
+                        d.ancestor_bits.clone()
+                    } else {
+                        RelationBitset::EMPTY
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut child_counts = if !tree_child_deps.is_empty() {
+            vec![BTreeMap::new(); len]
+        } else {
+            Vec::new()
+        };
+        let mut descendant_counts = if !tree_descendant_deps.is_empty() {
+            vec![BTreeMap::new(); len]
+        } else {
+            Vec::new()
+        };
+
+        for &i in preorder.iter().rev() {
+            let Some(parent) = nodes[i].parent else {
+                continue;
+            };
+            let pi = parent.index();
+            if track_ancestors {
+                let child_sub = subtree_ancestor_deps[i].clone();
+                subtree_ancestor_deps[pi].union_with(&child_sub);
+            }
+            if !tree_child_deps.is_empty() && !nodes[i].synthetic_spacer {
+                let matched_child = own[i].bitand(&tree_child_deps);
+                for bit in matched_child.iter_ones() {
+                    *child_counts[pi].entry(bit).or_insert(0) += 1;
+                }
+            }
+            if !tree_descendant_deps.is_empty() && !nodes[i].synthetic_spacer {
+                let matched_desc = own[i].bitand(&tree_descendant_deps);
+                for bit in matched_desc.iter_ones() {
+                    *descendant_counts[pi].entry(bit).or_insert(0) += 1;
+                }
+                let child_desc: Vec<(CompoundId, u32)> =
+                    descendant_counts[i].iter().map(|(&k, &v)| (k, v)).collect();
+                for (bit, cnt) in child_desc {
+                    *descendant_counts[pi].entry(bit).or_insert(0) += cnt;
+                }
+            }
+        }
+
+        Some(Self {
+            active_entries,
+            node_deps,
+            own,
+            ancestors,
+            subtree_ancestor_deps,
+            tree_child_deps,
+            tree_descendant_deps,
+            child_counts,
+            descendant_counts,
+            sibling_coords,
+            segment_tracked_bits,
+            sibling_bit_indices,
+            preceding_subscribers,
+            following_subscribers,
+            parent_subscribers,
+            parent_tracked_segments,
+        })
+    }
+
+    /// 节点槽位释放前清理其对父/祖先计数、父订阅表与自身位集的贡献，并将受影响的 `:has()` 订阅者写入 `dirty_out`。
+    pub(crate) fn remove_node(
+        &mut self,
+        id: NodeId,
+        nodes: &[TreeNode],
+        dirty_out: &mut BTreeSet<NodeId>,
+    ) {
+        let idx = id.index();
+        if idx >= self.own.len() {
+            return;
+        }
+        let Some(node) = nodes.get(idx) else {
+            return;
+        };
+        if !self.tree_child_deps.is_empty()
+            && !node.synthetic_spacer
+            && let Some(parent) = node.parent
+        {
+            let pi = parent.index();
+            if pi < self.child_counts.len() {
+                let matched = self.own[idx].bitand(&self.tree_child_deps);
+                for bit in matched.iter_ones() {
+                    if adjust_count(&mut self.child_counts[pi], bit, false)
+                        && self.node_deps[pi].child_bits.contains(bit)
+                    {
+                        dirty_out.insert(parent);
+                    }
+                }
+            }
+        }
+        if !self.tree_descendant_deps.is_empty() && !node.synthetic_spacer {
+            let matched = self.own[idx].bitand(&self.tree_descendant_deps);
+            if !matched.is_empty() {
+                let mut cursor = node.parent;
+                while let Some(ancestor) = cursor {
+                    let ai = ancestor.index();
+                    if ai < self.descendant_counts.len() {
+                        for bit in matched.iter_ones() {
+                            if adjust_count(&mut self.descendant_counts[ai], bit, false)
+                                && self.node_deps[ai].descendant_bits.contains(bit)
+                            {
+                                dirty_out.insert(ancestor);
+                            }
+                        }
+                    }
+                    if nodes.get(ai).is_none_or(|n| n.synthetic_spacer) {
+                        break;
+                    }
+                    cursor = nodes[ai].parent;
+                }
+            }
+        }
+        if !self.node_deps[idx].parent_bits.is_empty()
+            && let Some(parent) = node.parent
+        {
+            for bit in self.node_deps[idx].parent_bits.iter_ones() {
+                if let Some(list) = self.parent_subscribers.get_mut(&(parent, bit)) {
+                    list.retain(|&child| child != id);
+                    if list.is_empty() {
+                        self.parent_subscribers.remove(&(parent, bit));
+                    }
+                }
+            }
+        }
+        self.own[idx] = RelationBitset::EMPTY;
+        self.node_deps[idx] = RelationDeps::default();
+        self.sibling_coords[idx] = None;
+        if idx < self.ancestors.len() {
+            self.ancestors[idx] = RelationBitset::EMPTY;
+        }
+        if idx < self.subtree_ancestor_deps.len() {
+            self.subtree_ancestor_deps[idx] = RelationBitset::EMPTY;
+        }
+        if idx < self.child_counts.len() {
+            self.child_counts[idx].clear();
+        }
+        if idx < self.descendant_counts.len() {
+            self.descendant_counts[idx].clear();
+        }
+    }
+
+    /// 尝试在 O(K * depth + sum deg(p)) 内增量同步拓扑变更；
+    /// 若引入了尚未在 `active_entries` / 轴掩码中追踪的新复合位则返回 `false` 让调用方整树重建一次。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_sync_after_topology(
+        &mut self,
+        modified_parents: &[NodeId],
+        inserted_preorder: &[NodeId],
+        updated_deps: &[(NodeId, RelationDeps)],
+        nodes: &[TreeNode],
+        tree_index: &TreeIndex,
+        env: &Environment,
+        dirty_out: &mut BTreeSet<NodeId>,
+    ) -> bool {
+        // 1. 校验所有新增/更新依赖均已被当前 `active_entries` 与轴开关覆盖。
+        let track_ancestors = !self.ancestors.is_empty();
+        for (_, deps) in updated_deps {
+            if !deps.ancestor_bits.is_empty() && !track_ancestors {
+                return false;
+            }
+            if !deps.child_bits.is_empty() {
+                for bit in deps.child_bits.iter_ones() {
+                    if !self.tree_child_deps.contains(bit) {
+                        return false;
+                    }
+                }
+            }
+            if !deps.descendant_bits.is_empty() {
+                for bit in deps.descendant_bits.iter_ones() {
+                    if !self.tree_descendant_deps.contains(bit) {
+                        return false;
+                    }
+                }
+            }
+            let all = deps.all_relation_compounds();
+            if !all.is_empty() {
+                for bit in all.iter_ones() {
+                    if !self.active_entries.iter().any(|(cid, _)| *cid == bit) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // 2. 扩容并行数组以容纳新分配槽位。
+        let len = nodes.len();
+        if self.node_deps.len() < len {
+            self.node_deps.resize(len, RelationDeps::default());
+            self.own.resize(len, RelationBitset::EMPTY);
+            self.sibling_coords.resize(len, None);
+            if track_ancestors {
+                self.ancestors.resize(len, RelationBitset::EMPTY);
+                self.subtree_ancestor_deps
+                    .resize(len, RelationBitset::EMPTY);
+            }
+            if !self.tree_child_deps.is_empty() {
+                self.child_counts.resize_with(len, BTreeMap::new);
+            }
+            if !self.tree_descendant_deps.is_empty() {
+                self.descendant_counts.resize_with(len, BTreeMap::new);
+            }
+        }
+
+        // 3. 应用全部更新后的 `node_deps`（若已有存活节点变更了 `parent_bits` 或 `ancestor_bits`，同步登记）。
+        for (nid, deps) in updated_deps {
+            let i = nid.index();
+            let old_parent_bits = self.node_deps[i].parent_bits.clone();
+            if old_parent_bits != deps.parent_bits
+                && let Some(parent) = nodes[i].parent
+            {
+                for bit in old_parent_bits.iter_ones() {
+                    if !deps.parent_bits.contains(bit)
+                        && let Some(list) = self.parent_subscribers.get_mut(&(parent, bit))
+                    {
+                        list.retain(|&c| c != *nid);
+                        if list.is_empty() {
+                            self.parent_subscribers.remove(&(parent, bit));
+                        }
+                    }
+                }
+                for bit in deps.parent_bits.iter_ones() {
+                    if !old_parent_bits.contains(bit) {
+                        let list = self.parent_subscribers.entry((parent, bit)).or_default();
+                        if !list.contains(nid) {
+                            list.push(*nid);
+                        }
+                    }
+                }
+            }
+            if track_ancestors && !deps.ancestor_bits.is_empty() {
+                let mut cur = Some(*nid);
+                while let Some(an) = cur {
+                    let ai = an.index();
+                    self.subtree_ancestor_deps[ai].union_with(&deps.ancestor_bits);
+                    cur = nodes[ai].parent;
+                }
+            }
+            self.node_deps[i] = deps.clone();
+        }
+
+        // 4. 按父先于子顺序初始化全部新插入节点的 `own`、`ancestors`、`child_counts` 与 `descendant_counts`。
+        for &nid in inserted_preorder {
+            let i = nid.index();
+            let node = &nodes[i];
+            if !node.alive {
+                continue;
+            }
+            let mut bits = RelationBitset::EMPTY;
+            if !node.synthetic_spacer || !node.children.is_empty() {
+                let class_idx = tree_index.class_index(nid);
+                for (cid, entry) in &self.active_entries {
+                    if match_local_compound(&entry.selector, &node.facts, class_idx, env) {
+                        bits.insert(*cid);
+                    }
+                }
+            }
+            self.own[i] = bits;
+            if track_ancestors {
+                let mut anc = RelationBitset::EMPTY;
+                if let Some(parent) = node.parent {
+                    let pi = parent.index();
+                    anc = self.ancestors[pi].clone();
+                    anc.union_with(&self.own[pi]);
+                }
+                self.ancestors[i] = anc;
+            }
+            if !self.tree_child_deps.is_empty()
+                && !node.synthetic_spacer
+                && let Some(parent) = node.parent
+            {
+                let pi = parent.index();
+                let matched = self.own[i].bitand(&self.tree_child_deps);
+                for bit in matched.iter_ones() {
+                    if adjust_count(&mut self.child_counts[pi], bit, true)
+                        && self.node_deps[pi].child_bits.contains(bit)
+                    {
+                        dirty_out.insert(parent);
+                    }
+                }
+            }
+            if !self.tree_descendant_deps.is_empty() && !node.synthetic_spacer {
+                let matched = self.own[i].bitand(&self.tree_descendant_deps);
+                if !matched.is_empty() {
+                    let mut cursor = node.parent;
+                    while let Some(ancestor) = cursor {
+                        let ai = ancestor.index();
+                        for bit in matched.iter_ones() {
+                            if adjust_count(&mut self.descendant_counts[ai], bit, true)
+                                && self.node_deps[ai].descendant_bits.contains(bit)
+                            {
+                                dirty_out.insert(ancestor);
+                            }
+                        }
+                        if nodes[ai].synthetic_spacer {
+                            break;
+                        }
+                        cursor = nodes[ai].parent;
+                    }
+                }
+            }
+        }
+
+        // 5. 仅对发生子序列变更的父节点 O(deg(p)) 重建其兄弟分段坐标、追踪位与有序下标集。
+        for &p in modified_parents {
+            self.rebuild_parent_siblings(p, nodes, dirty_out);
+        }
+        true
+    }
+
+    fn rebuild_parent_siblings(
+        &mut self,
+        parent: NodeId,
+        nodes: &[TreeNode],
+        dirty_out: &mut BTreeSet<NodeId>,
+    ) {
+        let Some(pnode) = nodes.get(parent.index()) else {
+            return;
+        };
+        if !pnode.alive {
+            return;
+        }
+        // 清理该父节点旧的分段追踪桶（O(old_segments)）。
+        if let Some(old_segs) = self.parent_tracked_segments.remove(&parent) {
+            for seg in old_segs {
+                if let Some(bits) = self.segment_tracked_bits.remove(&(Some(parent), seg)) {
+                    for bit in bits.iter_ones() {
+                        let key = (Some(parent), seg, bit);
+                        self.sibling_bit_indices.remove(&key);
+                        self.preceding_subscribers.remove(&key);
+                        self.following_subscribers.remove(&key);
+                    }
+                }
+            }
+        }
+
+        // 重算 `sibling_coords` 与每段订阅表。
+        let mut seg_ord: HashMap<u32, usize> = HashMap::new();
+        let mut new_segs: Vec<u32> = Vec::new();
+        for &child in &pnode.children {
+            let ci = child.index();
+            let Some(cn) = nodes.get(ci) else {
+                continue;
+            };
+            if !cn.alive || cn.synthetic_spacer {
+                self.sibling_coords[ci] = None;
+                continue;
+            }
+            let ord = seg_ord.entry(cn.sibling_segment).or_insert(0);
+            let coord = SiblingCoord {
+                parent: Some(parent),
+                segment: cn.sibling_segment,
+                ordinal: *ord,
+            };
+            self.sibling_coords[ci] = Some(coord);
+            *ord += 1;
+
+            let deps = &self.node_deps[ci];
+            if !deps.preceding_bits.is_empty() || !deps.following_bits.is_empty() {
+                dirty_out.insert(child);
+                if !new_segs.contains(&coord.segment) {
+                    new_segs.push(coord.segment);
+                }
+                let tracked = self
+                    .segment_tracked_bits
+                    .entry((coord.parent, coord.segment))
+                    .or_default();
+                if !deps.preceding_bits.is_empty() {
+                    tracked.union_with(&deps.preceding_bits);
+                    for bit in deps.preceding_bits.iter_ones() {
+                        self.preceding_subscribers
+                            .entry((coord.parent, coord.segment, bit))
+                            .or_default()
+                            .push((coord.ordinal, child));
+                    }
+                }
+                if !deps.following_bits.is_empty() {
+                    tracked.union_with(&deps.following_bits);
+                    for bit in deps.following_bits.iter_ones() {
+                        self.following_subscribers
+                            .entry((coord.parent, coord.segment, bit))
+                            .or_default()
+                            .push((coord.ordinal, child));
+                    }
+                }
+            }
+        }
+        if !new_segs.is_empty() {
+            for &child in &pnode.children {
+                let ci = child.index();
+                if let Some(coord) = self.sibling_coords[ci]
+                    && let Some(tracked) = self
+                        .segment_tracked_bits
+                        .get(&(coord.parent, coord.segment))
+                {
+                    let matched = self.own[ci].bitand(tracked);
+                    for bit in matched.iter_ones() {
+                        self.sibling_bit_indices
+                            .entry((coord.parent, coord.segment, bit))
+                            .or_default()
+                            .insert(coord.ordinal);
+                    }
+                }
+            }
+            self.parent_tracked_segments.insert(parent, new_segs);
+        }
+    }
+}

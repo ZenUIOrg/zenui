@@ -32,6 +32,9 @@ use super::conditions::ContainerMeasure;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
 use super::style::Intrinsic;
 
+#[path = "cascade_topology.rs"]
+mod cascade_topology;
+
 /// 交互瞬态伪类位掩码（与 `SCOPE`/`DISABLED` 互斥，就地更新时不触发 `TreeIndex` 重建）。
 const INTERACTION_STATE_BITS: u64 = PseudoStateFlags::HOVER.bits()
     | PseudoStateFlags::ACTIVE.bits()
@@ -61,8 +64,31 @@ pub(super) struct RetainedCascadeTree {
     id_to_node: HashMap<NodeId, CascadeNodeId>,
     node_to_key: Vec<PresentationKey>,
     node_to_id: Vec<NodeId>,
+    /// 每节点在元素树中的深度（根为 0），供回收槽位后工作集仍严格按父先于子顺序弹出。
+    node_depth: Vec<u32>,
     /// 每节点自身订阅的伪类状态位。
     node_self_states: Vec<PseudoStateFlags>,
+    /// 每节点是否声明了需要结构匹配器求值的选择器（`:nth-*`/`:empty`/复杂 `:has()` 等）。
+    node_has_structural: Vec<bool>,
+    /// 每节点是否声明了兄弟关系选择器（`+`/`~`/`peer-*`/`:has(+)`/`:has(~)`）。
+    node_has_sibling_rel: Vec<bool>,
+    /// 每节点是否声明了依赖同父兄弟位置的选择器（`:first-child`/`:nth-*`/`:*-of-type`）。
+    node_has_sibling_pos: Vec<bool>,
+    /// 每节点是否声明了复杂 `:has(...)` 选择器。
+    node_has_complex_has: Vec<bool>,
+    /// 每节点是否订阅了相邻兄弟位（`prev_sibling_bits`/`next_sibling_bits`）。
+    node_has_adjacent_sib_bits: Vec<bool>,
+    /// 每节点是否订阅了通用兄弟位（`preceding_bits`/`following_bits`）。
+    node_has_general_sib_bits: Vec<bool>,
+    /// 每节点是否含 `@container` 查询（配合 `container_query_count` 做 O(1) 判定）。
+    node_has_container_queries: Vec<bool>,
+    /// 每节点是否含 Presence 入场/退场依赖（配合 `presence_node_count` 做 O(1) 判定）。
+    node_has_presence: Vec<bool>,
+    container_query_count: usize,
+    presence_node_count: usize,
+    complex_has_count: usize,
+    sibling_pos_count: usize,
+    sibling_rel_count: usize,
     /// 每节点最近一次结构匹配咨询的非主体节点（用于维护反向依赖边）。
     node_consulted: Vec<Vec<CascadeNodeId>>,
     /// 结构匹配反向依赖边：`dep -> {订阅 dep 的主体节点集合}`。
@@ -103,7 +129,21 @@ impl RetainedCascadeTree {
             id_to_node: HashMap::new(),
             node_to_key: Vec::new(),
             node_to_id: Vec::new(),
+            node_depth: Vec::new(),
             node_self_states: Vec::new(),
+            node_has_structural: Vec::new(),
+            node_has_sibling_rel: Vec::new(),
+            node_has_sibling_pos: Vec::new(),
+            node_has_complex_has: Vec::new(),
+            node_has_adjacent_sib_bits: Vec::new(),
+            node_has_general_sib_bits: Vec::new(),
+            node_has_container_queries: Vec::new(),
+            node_has_presence: Vec::new(),
+            container_query_count: 0,
+            presence_node_count: 0,
+            complex_has_count: 0,
+            sibling_pos_count: 0,
+            sibling_rel_count: 0,
             node_consulted: Vec::new(),
             reverse_deps: HashMap::new(),
             budget_fallback_nodes: BTreeSet::new(),
@@ -202,9 +242,28 @@ impl RetainedCascadeTree {
             node_pseudo_mask.push(effective_mask);
         }
         let mut node_deps: Vec<RelationDeps> = Vec::with_capacity(len);
+        let mut node_depth: Vec<u32> = Vec::with_capacity(len);
         let mut node_self_states: Vec<PseudoStateFlags> = Vec::with_capacity(len);
+        let mut node_has_structural: Vec<bool> = Vec::with_capacity(len);
+        let mut node_has_sibling_rel: Vec<bool> = Vec::with_capacity(len);
+        let mut node_has_sibling_pos: Vec<bool> = Vec::with_capacity(len);
+        let mut node_has_complex_has: Vec<bool> = Vec::with_capacity(len);
+        let mut node_has_adjacent_sib_bits: Vec<bool> = Vec::with_capacity(len);
+        let mut node_has_general_sib_bits: Vec<bool> = Vec::with_capacity(len);
+        let mut node_has_container_queries: Vec<bool> = Vec::with_capacity(len);
+        let mut node_has_presence: Vec<bool> = Vec::with_capacity(len);
+        let mut container_query_count = 0usize;
+        let mut presence_node_count = 0usize;
+        let mut complex_has_count = 0usize;
+        let mut sibling_pos_count = 0usize;
+        let mut sibling_rel_count = 0usize;
         for (i, element) in elements_by_node.iter().enumerate() {
             let nid = key_to_node[&node_to_key[i]];
+            let depth = match tree.parent(nid) {
+                Some(p) => node_depth[p.index()].saturating_add(1),
+                None => 0,
+            };
+            node_depth.push(depth);
             let deps = element
                 .style_set()
                 .try_effective_deps_for_tree_node_with_ancestors(
@@ -214,7 +273,24 @@ impl RetainedCascadeTree {
                     nid,
                 )
                 .unwrap_or_default();
+            let has_cq = element.style_set().has_container_queries();
+            let has_pres = self_states_has_presence(deps.self_states);
+            container_query_count += usize::from(has_cq);
+            presence_node_count += usize::from(has_pres);
+            complex_has_count += usize::from(deps.has_complex_has_selectors);
+            sibling_pos_count += usize::from(deps.has_sibling_position_selectors);
+            sibling_rel_count += usize::from(deps.has_sibling_relation_selectors);
             node_self_states.push(deps.self_states);
+            node_has_structural.push(deps.has_structural_selectors);
+            node_has_sibling_rel.push(deps.has_sibling_relation_selectors);
+            node_has_sibling_pos.push(deps.has_sibling_position_selectors);
+            node_has_complex_has.push(deps.has_complex_has_selectors);
+            node_has_adjacent_sib_bits
+                .push(!deps.prev_sibling_bits.is_empty() || !deps.next_sibling_bits.is_empty());
+            node_has_general_sib_bits
+                .push(!deps.preceding_bits.is_empty() || !deps.following_bits.is_empty());
+            node_has_container_queries.push(has_cq);
+            node_has_presence.push(has_pres);
             node_deps.push(deps);
         }
         tree.init_relation_facts(node_deps, cascade_env);
@@ -229,7 +305,21 @@ impl RetainedCascadeTree {
             id_to_node,
             node_to_key,
             node_to_id,
+            node_depth,
             node_self_states,
+            node_has_structural,
+            node_has_sibling_rel,
+            node_has_sibling_pos,
+            node_has_complex_has,
+            node_has_adjacent_sib_bits,
+            node_has_general_sib_bits,
+            node_has_container_queries,
+            node_has_presence,
+            container_query_count,
+            presence_node_count,
+            complex_has_count,
+            sibling_pos_count,
+            sibling_rel_count,
             node_consulted: vec![Vec::new(); len],
             reverse_deps: HashMap::new(),
             budget_fallback_nodes: BTreeSet::new(),
@@ -597,7 +687,20 @@ impl RetainedCascadeTree {
     }
 
     pub(super) fn key_of(&self, nid: CascadeNodeId) -> Option<PresentationKey> {
+        self.tree.node(nid)?;
         self.node_to_key.get(nid.index()).copied()
+    }
+
+    pub(super) fn depth_of(&self, nid: CascadeNodeId) -> u32 {
+        self.node_depth.get(nid.index()).copied().unwrap_or(0)
+    }
+
+    pub(super) fn has_any_container_queries(&self) -> bool {
+        self.container_query_count > 0
+    }
+
+    pub(super) fn has_any_presence(&self) -> bool {
+        self.presence_node_count > 0
     }
 
     pub(super) fn children_of(&self, nid: CascadeNodeId) -> &[CascadeNodeId] {
@@ -706,6 +809,78 @@ impl RetainedCascadeTree {
     ) {
         if let Some(deps) = self.reverse_deps.get(&changed) {
             dirty.extend(deps.iter().copied());
+        }
+        if !self.budget_fallback_nodes.is_empty() {
+            dirty.extend(self.budget_fallback_nodes.iter().copied());
+        }
+    }
+
+    /// 仅唤醒 `reverse_deps[changed]` 中声明了兄弟位置或复杂 `:has(...)` 选择器的节点。
+    pub(super) fn push_sibling_pos_dependents(
+        &self,
+        changed: CascadeNodeId,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) {
+        if (self.sibling_pos_count > 0 || self.complex_has_count > 0)
+            && let Some(deps) = self.reverse_deps.get(&changed)
+        {
+            for &dep in deps {
+                let di = dep.index();
+                if self.node_has_sibling_pos.get(di).copied().unwrap_or(false)
+                    || self.node_has_complex_has.get(di).copied().unwrap_or(false)
+                {
+                    dirty.insert(dep);
+                }
+            }
+        }
+        if !self.budget_fallback_nodes.is_empty() {
+            dirty.extend(self.budget_fallback_nodes.iter().copied());
+        }
+    }
+
+    /// 仅唤醒 `reverse_deps[changed]` 中声明了兄弟关系或复杂 `:has(...)` 选择器的节点。
+    pub(super) fn push_sibling_rel_dependents(
+        &self,
+        changed: CascadeNodeId,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) {
+        if (self.sibling_rel_count > 0 || self.complex_has_count > 0)
+            && let Some(deps) = self.reverse_deps.get(&changed)
+        {
+            for &dep in deps {
+                let di = dep.index();
+                if self.node_has_sibling_rel.get(di).copied().unwrap_or(false)
+                    || self.node_has_complex_has.get(di).copied().unwrap_or(false)
+                {
+                    dirty.insert(dep);
+                }
+            }
+        }
+        if !self.budget_fallback_nodes.is_empty() {
+            dirty.extend(self.budget_fallback_nodes.iter().copied());
+        }
+    }
+
+    /// 仅唤醒 `reverse_deps[changed]` 中声明了复杂 `:has(...)` 的节点与步数预算回退节点
+    /// （供节点仅发生子序列增删而自身事实未变时的 O(1) 精确扩散，避免 `:dir()`/`:lang()` 后代惊群）。
+    pub(super) fn push_complex_has_dependents(
+        &self,
+        changed: CascadeNodeId,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) {
+        if self.complex_has_count > 0
+            && let Some(deps) = self.reverse_deps.get(&changed)
+        {
+            for &dep in deps {
+                if self
+                    .node_has_complex_has
+                    .get(dep.index())
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    dirty.insert(dep);
+                }
+            }
         }
         if !self.budget_fallback_nodes.is_empty() {
             dirty.extend(self.budget_fallback_nodes.iter().copied());
@@ -1014,12 +1189,69 @@ impl RetainedCascadeTree {
                 node_id,
             )
             .unwrap_or_default();
-        self.node_self_states[node_id.index()] = new_deps.self_states;
+        let idx = node_id.index();
+        self.update_node_dep_flags(idx, element, &new_deps);
         let deps_changed = match self.tree.node_relation_deps(node_id) {
             Some(old) => *old != new_deps,
             None => !new_deps.all_relation_compounds().is_empty(),
         };
         deps_changed || desc_comps_changed || desc_utils_changed
+    }
+
+    fn update_node_dep_flags(
+        &mut self,
+        idx: usize,
+        element: &SnapshotElement,
+        deps: &RelationDeps,
+    ) {
+        let has_cq = element.style_set().has_container_queries();
+        let has_pres = self_states_has_presence(deps.self_states);
+        if self.node_has_container_queries[idx] != has_cq {
+            if has_cq {
+                self.container_query_count += 1;
+            } else {
+                self.container_query_count = self.container_query_count.saturating_sub(1);
+            }
+            self.node_has_container_queries[idx] = has_cq;
+        }
+        if self.node_has_presence[idx] != has_pres {
+            if has_pres {
+                self.presence_node_count += 1;
+            } else {
+                self.presence_node_count = self.presence_node_count.saturating_sub(1);
+            }
+            self.node_has_presence[idx] = has_pres;
+        }
+        if self.node_has_complex_has[idx] != deps.has_complex_has_selectors {
+            if deps.has_complex_has_selectors {
+                self.complex_has_count += 1;
+            } else {
+                self.complex_has_count = self.complex_has_count.saturating_sub(1);
+            }
+            self.node_has_complex_has[idx] = deps.has_complex_has_selectors;
+        }
+        if self.node_has_sibling_pos[idx] != deps.has_sibling_position_selectors {
+            if deps.has_sibling_position_selectors {
+                self.sibling_pos_count += 1;
+            } else {
+                self.sibling_pos_count = self.sibling_pos_count.saturating_sub(1);
+            }
+            self.node_has_sibling_pos[idx] = deps.has_sibling_position_selectors;
+        }
+        if self.node_has_sibling_rel[idx] != deps.has_sibling_relation_selectors {
+            if deps.has_sibling_relation_selectors {
+                self.sibling_rel_count += 1;
+            } else {
+                self.sibling_rel_count = self.sibling_rel_count.saturating_sub(1);
+            }
+            self.node_has_sibling_rel[idx] = deps.has_sibling_relation_selectors;
+        }
+        self.node_self_states[idx] = deps.self_states;
+        self.node_has_structural[idx] = deps.has_structural_selectors;
+        self.node_has_adjacent_sib_bits[idx] =
+            !deps.prev_sibling_bits.is_empty() || !deps.next_sibling_bits.is_empty();
+        self.node_has_general_sib_bits[idx] =
+            !deps.preceding_bits.is_empty() || !deps.following_bits.is_empty();
     }
 
     /// 当非拓扑增量变更修改了某个节点的动态 `class` 关系订阅时，原位重建树级关系位集索引。
@@ -1035,17 +1267,18 @@ impl RetainedCascadeTree {
         let mut node_deps = vec![RelationDeps::default(); len];
         for element in snapshot.elements() {
             if let Some(&nid) = self.key_to_node.get(&element.key()) {
+                let idx = nid.index();
                 let deps = element
                     .style_set()
                     .try_effective_deps_for_tree_node_with_ancestors(
-                        &self.node_ancestor_comps[nid.index()],
-                        &self.node_ancestor_utils[nid.index()],
+                        &self.node_ancestor_comps[idx],
+                        &self.node_ancestor_utils[idx],
                         &self.tree,
                         nid,
                     )
                     .unwrap_or_default();
-                self.node_self_states[nid.index()] = deps.self_states;
-                node_deps[nid.index()] = deps;
+                self.update_node_dep_flags(idx, element, &deps);
+                node_deps[idx] = deps;
             }
         }
         Arc::make_mut(&mut self.tree).init_relation_facts(node_deps, cascade_env);
@@ -1180,6 +1413,14 @@ pub(super) fn build_cascade_environment_with_theme_vars(
         registered_fonts,
         ..Environment::default()
     }
+}
+
+fn self_states_has_presence(st: PseudoStateFlags) -> bool {
+    st.contains(PseudoStateFlags::STARTING_STYLE)
+        || st.contains(PseudoStateFlags::PRESENCE_STARTING_STYLE)
+        || st.contains(PseudoStateFlags::PRESENCE_ENTERING)
+        || st.contains(PseudoStateFlags::PRESENCE_ENDING_STYLE)
+        || st.contains(PseudoStateFlags::PRESENCE_EXITING)
 }
 
 fn combine_pseudo_mask(

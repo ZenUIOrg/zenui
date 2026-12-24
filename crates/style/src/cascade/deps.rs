@@ -18,6 +18,9 @@ use zenui_css::selector::{
     SimpleSelector,
 };
 
+#[path = "deps_topology.rs"]
+mod deps_topology;
+
 use super::facts::{Environment, NodeFacts, NodeId, PseudoStateFlags, TreeNode};
 use super::facts_index::{ClassIndex, TreeIndex};
 use super::matcher::{
@@ -25,7 +28,7 @@ use super::matcher::{
 };
 use super::relation::{
     CompoundId, InternedCompoundEntry, MAX_INTERNED_RELATION_COMPOUNDS, RelationBitset,
-    snapshot_active_compounds, try_canonicalize_local_compound,
+    try_canonicalize_local_compound,
 };
 
 /// 单复合选择器可经位集 O(1) 回答的八条关系轴。
@@ -77,6 +80,10 @@ pub struct RelationDeps {
     /// 是否声明了兄弟关系选择器（`+`、`~`、`peer-*`、`:has(+)`、`:has(~)`），
     /// 供窗口化 `For` 挂载期诊断跨未挂载行关系。
     pub has_sibling_relation_selectors: bool,
+    /// 是否声明了依赖同父兄弟位置的选择器（`:first-child`/`:last-child`/`:only-child`/`:nth-*`/`:*-of-type`）。
+    pub has_sibling_position_selectors: bool,
+    /// 是否声明了无法经位集回答的复杂 `:has(...)` 选择器（供拓扑增删精确标脏祖先链）。
+    pub has_complex_has_selectors: bool,
 }
 
 impl RelationDeps {
@@ -94,6 +101,8 @@ impl RelationDeps {
         self.has_structural_selectors |= other.has_structural_selectors;
         self.has_container_queries |= other.has_container_queries;
         self.has_sibling_relation_selectors |= other.has_sibling_relation_selectors;
+        self.has_sibling_position_selectors |= other.has_sibling_position_selectors;
+        self.has_complex_has_selectors |= other.has_complex_has_selectors;
     }
 
     /// 汇总八条关系轴引用的全部 [`CompoundId`] 位集。
@@ -201,6 +210,8 @@ pub(crate) struct PreparedRuleRelationPlan {
     has_structural_selectors: bool,
     has_container_queries: bool,
     has_sibling_relation_selectors: bool,
+    has_sibling_position_selectors: bool,
+    has_complex_has_selectors: bool,
     has_filterable_subbranches: bool,
 }
 
@@ -216,6 +227,8 @@ impl PreparedRuleRelationPlan {
             has_structural_selectors: self.has_structural_selectors,
             has_container_queries: self.has_container_queries,
             has_sibling_relation_selectors: self.has_sibling_relation_selectors,
+            has_sibling_position_selectors: self.has_sibling_position_selectors,
+            has_complex_has_selectors: self.has_complex_has_selectors,
             ..RelationDeps::default()
         };
         let mut compound_lookup: HashMap<CompoundSelector, CompoundId> = HashMap::new();
@@ -282,6 +295,8 @@ trait DepsSink {
     fn mark_structural(&mut self);
     fn mark_container_queries(&mut self);
     fn mark_sibling_relation(&mut self);
+    fn mark_sibling_position(&mut self);
+    fn mark_complex_has(&mut self);
     fn mark_filterable_subbranches(&mut self);
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector);
 }
@@ -307,6 +322,14 @@ impl DepsSink for PrepareDepsSink<'_> {
 
     fn mark_sibling_relation(&mut self) {
         self.plan.has_sibling_relation_selectors = true;
+    }
+
+    fn mark_sibling_position(&mut self) {
+        self.plan.has_sibling_position_selectors = true;
+    }
+
+    fn mark_complex_has(&mut self) {
+        self.plan.has_complex_has_selectors = true;
     }
 
     fn mark_filterable_subbranches(&mut self) {
@@ -341,6 +364,14 @@ impl DepsSink for QueryDepsSink<'_> {
         self.out.has_sibling_relation_selectors = true;
     }
 
+    fn mark_sibling_position(&mut self) {
+        self.out.has_sibling_position_selectors = true;
+    }
+
+    fn mark_complex_has(&mut self) {
+        self.out.has_complex_has_selectors = true;
+    }
+
     fn mark_filterable_subbranches(&mut self) {}
 
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector) {
@@ -349,6 +380,9 @@ impl DepsSink for QueryDepsSink<'_> {
         } else {
             // 剪枝后的复合选择器未在原计划中驻留时回退到结构依赖，与 matcher 的结构匹配回退对齐。
             self.out.has_structural_selectors = true;
+            if matches!(axis, RelationAxis::Child | RelationAxis::Descendant) {
+                self.out.has_complex_has_selectors = true;
+            }
         }
     }
 }
@@ -622,6 +656,7 @@ fn analyze_selector_list_core(
                                     sink.add_axis_compound(axis, canonical);
                                 } else {
                                     sink.mark_structural();
+                                    sink.mark_complex_has();
                                     stack.push(WorkItem::Compound(
                                         &rel.selector.head,
                                         AnalyzeMode::NonSubjectForward,
@@ -645,6 +680,8 @@ fn analyze_selector_list_core(
                         PseudoClass::NthChildOf(_, filter)
                         | PseudoClass::NthLastChildOf(_, filter) => {
                             sink.mark_structural();
+                            sink.mark_sibling_position();
+                            sink.mark_sibling_relation();
                             sink.mark_filterable_subbranches();
                             stack.extend(
                                 filter
@@ -652,14 +689,7 @@ fn analyze_selector_list_core(
                                     .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
                             );
                         }
-                        PseudoClass::Empty
-                        | PseudoClass::Scope
-                        | PseudoClass::Root
-                        | PseudoClass::Dir(_)
-                        | PseudoClass::Lang(_)
-                        | PseudoClass::ReadOnly
-                        | PseudoClass::ReadWrite
-                        | PseudoClass::FirstChild
+                        PseudoClass::FirstChild
                         | PseudoClass::LastChild
                         | PseudoClass::OnlyChild
                         | PseudoClass::FirstOfType
@@ -669,6 +699,17 @@ fn analyze_selector_list_core(
                         | PseudoClass::NthLastChild(_)
                         | PseudoClass::NthOfType(_)
                         | PseudoClass::NthLastOfType(_) => {
+                            sink.mark_structural();
+                            sink.mark_sibling_position();
+                            sink.add_self_states(direct_pseudo_state_deps(pc));
+                        }
+                        PseudoClass::Empty
+                        | PseudoClass::Scope
+                        | PseudoClass::Root
+                        | PseudoClass::Dir(_)
+                        | PseudoClass::Lang(_)
+                        | PseudoClass::ReadOnly
+                        | PseudoClass::ReadWrite => {
                             sink.mark_structural();
                             sink.add_self_states(direct_pseudo_state_deps(pc));
                         }
@@ -711,6 +752,7 @@ fn analyze_selector_list_core(
                             if !is_reentry {
                                 sink.mark_filterable_subbranches();
                             }
+                            sink.mark_complex_has();
                             for rel in rels {
                                 if is_sibling_combinator(
                                     rel.leading.unwrap_or(Combinator::Descendant),
@@ -728,11 +770,25 @@ fn analyze_selector_list_core(
                             if !is_reentry {
                                 sink.mark_filterable_subbranches();
                             }
+                            sink.mark_sibling_position();
+                            sink.mark_sibling_relation();
                             stack.extend(
                                 filter
                                     .iter()
                                     .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
                             );
+                        }
+                        PseudoClass::FirstChild
+                        | PseudoClass::LastChild
+                        | PseudoClass::OnlyChild
+                        | PseudoClass::FirstOfType
+                        | PseudoClass::LastOfType
+                        | PseudoClass::OnlyOfType
+                        | PseudoClass::NthChild(_)
+                        | PseudoClass::NthLastChild(_)
+                        | PseudoClass::NthOfType(_)
+                        | PseudoClass::NthLastOfType(_) => {
+                            sink.mark_sibling_position();
                         }
                         PseudoClass::Is(list)
                         | PseudoClass::Where(list)
@@ -761,6 +817,7 @@ fn analyze_selector_list_core(
                             );
                         }
                         PseudoClass::Has(rels) => {
+                            sink.mark_complex_has();
                             for rel in rels {
                                 if is_sibling_combinator(
                                     rel.leading.unwrap_or(Combinator::Descendant),
@@ -777,21 +834,35 @@ fn analyze_selector_list_core(
                                 }));
                             }
                         }
-                        PseudoClass::HostSelector(inner) => {
-                            stack.push(WorkItem::Compound(inner, AnalyzeMode::NonSubjectForward));
-                        }
-                        PseudoClass::HostContext(inner) => {
-                            sink.mark_filterable_subbranches();
-                            stack.push(WorkItem::Compound(inner, AnalyzeMode::SelfReentry));
-                        }
                         PseudoClass::NthChildOf(_, filter)
                         | PseudoClass::NthLastChildOf(_, filter) => {
+                            sink.mark_sibling_position();
+                            sink.mark_sibling_relation();
                             sink.mark_filterable_subbranches();
                             stack.extend(
                                 filter
                                     .iter()
                                     .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
                             );
+                        }
+                        PseudoClass::FirstChild
+                        | PseudoClass::LastChild
+                        | PseudoClass::OnlyChild
+                        | PseudoClass::FirstOfType
+                        | PseudoClass::LastOfType
+                        | PseudoClass::OnlyOfType
+                        | PseudoClass::NthChild(_)
+                        | PseudoClass::NthLastChild(_)
+                        | PseudoClass::NthOfType(_)
+                        | PseudoClass::NthLastOfType(_) => {
+                            sink.mark_sibling_position();
+                        }
+                        PseudoClass::HostSelector(inner) => {
+                            stack.push(WorkItem::Compound(inner, AnalyzeMode::NonSubjectForward));
+                        }
+                        PseudoClass::HostContext(inner) => {
+                            sink.mark_filterable_subbranches();
+                            stack.push(WorkItem::Compound(inner, AnalyzeMode::SelfReentry));
                         }
                         PseudoClass::Scope => sink.add_self_states(PseudoStateFlags::SCOPE),
                         PseudoClass::ReadOnly | PseudoClass::ReadWrite => {
@@ -967,220 +1038,11 @@ pub(crate) struct TreeRelationFacts {
     following_subscribers: SiblingSubscriberMap,
     /// 订阅直接父节点 `parent_bits` 的子节点列表。
     parent_subscribers: HashMap<(NodeId, CompoundId), Vec<NodeId>>,
+    /// 每个父节点当前在 `segment_tracked_bits` 中登记过的分段号集合（供 O(1) 增量清理单父节点兄弟桶）。
+    parent_tracked_segments: HashMap<NodeId, Vec<u32>>,
 }
 
 impl TreeRelationFacts {
-    /// 为整棵冻结拓扑树构建一次 O(N) 关系位集索引；若树内无任何关系复合位则返回 `None`（零分配）。
-    pub(crate) fn build(
-        nodes: &[TreeNode],
-        tree_index: &TreeIndex,
-        node_deps: Vec<RelationDeps>,
-        env: &Environment,
-    ) -> Option<Self> {
-        let len = nodes.len();
-        debug_assert_eq!(len, node_deps.len());
-
-        let mut active_compounds = RelationBitset::EMPTY;
-        let mut tree_ancestor_deps = RelationBitset::EMPTY;
-        let mut tree_child_deps = RelationBitset::EMPTY;
-        let mut tree_descendant_deps = RelationBitset::EMPTY;
-        for deps in &node_deps {
-            active_compounds.union_with(&deps.all_relation_compounds());
-            tree_ancestor_deps.union_with(&deps.ancestor_bits);
-            tree_child_deps.union_with(&deps.child_bits);
-            tree_descendant_deps.union_with(&deps.descendant_bits);
-        }
-        if active_compounds.is_empty() {
-            return None;
-        }
-
-        let active_entries = snapshot_active_compounds(&active_compounds);
-
-        // 1. 计算每个有父作者节点的分段兄弟坐标（独立根节点 `parent == None` 不存在兄弟链，
-        //    跳过合成 spacer 本身但仍为挂载在 spacer 下的非 spacer 子节点建立兄弟坐标，
-        //    按 `sibling_segment` 隔离窗口化断档，与结构匹配器保持严格一致）。
-        let mut sibling_coords = vec![None; len];
-        for (i, node) in nodes.iter().enumerate() {
-            if node.children.is_empty() {
-                continue;
-            }
-            let mut seg_ord: HashMap<u32, usize> = HashMap::new();
-            for &child in &node.children {
-                let ci = child.index();
-                if let Some(cn) = nodes.get(ci)
-                    && !cn.synthetic_spacer
-                {
-                    let ord = seg_ord.entry(cn.sibling_segment).or_insert(0);
-                    sibling_coords[ci] = Some(SiblingCoord {
-                        parent: Some(NodeId::from_index(i)),
-                        segment: cn.sibling_segment,
-                        ordinal: *ord,
-                    });
-                    *ord += 1;
-                }
-            }
-        }
-
-        // 2. 登记父订阅表与分段兄弟订阅表。
-        let mut segment_tracked_bits: HashMap<(Option<NodeId>, u32), RelationBitset> =
-            HashMap::new();
-        let mut preceding_subscribers: SiblingSubscriberMap = HashMap::new();
-        let mut following_subscribers: SiblingSubscriberMap = HashMap::new();
-        let mut parent_subscribers: HashMap<(NodeId, CompoundId), Vec<NodeId>> = HashMap::new();
-
-        for (i, deps) in node_deps.iter().enumerate() {
-            let id = NodeId::from_index(i);
-            if !deps.parent_bits.is_empty()
-                && let Some(parent) = nodes[i].parent
-            {
-                for bit in deps.parent_bits.iter_ones() {
-                    parent_subscribers
-                        .entry((parent, bit))
-                        .or_default()
-                        .push(id);
-                }
-            }
-            if let Some(coord) = sibling_coords[i] {
-                if !deps.preceding_bits.is_empty() {
-                    let tracked = segment_tracked_bits
-                        .entry((coord.parent, coord.segment))
-                        .or_default();
-                    tracked.union_with(&deps.preceding_bits);
-                    for bit in deps.preceding_bits.iter_ones() {
-                        preceding_subscribers
-                            .entry((coord.parent, coord.segment, bit))
-                            .or_default()
-                            .push((coord.ordinal, id));
-                    }
-                }
-                if !deps.following_bits.is_empty() {
-                    let tracked = segment_tracked_bits
-                        .entry((coord.parent, coord.segment))
-                        .or_default();
-                    tracked.union_with(&deps.following_bits);
-                    for bit in deps.following_bits.iter_ones() {
-                        following_subscribers
-                            .entry((coord.parent, coord.segment, bit))
-                            .or_default()
-                            .push((coord.ordinal, id));
-                    }
-                }
-            }
-        }
-        for list in preceding_subscribers.values_mut() {
-            list.sort_unstable_by_key(|&(ord, id)| (ord, id));
-        }
-        for list in following_subscribers.values_mut() {
-            list.sort_unstable_by_key(|&(ord, id)| (ord, id));
-        }
-
-        // 3. 自顶向下计算 `own`、`ancestors` 与兄弟分段下标集合（`parent_idx < i` 严格成立）。
-        let track_ancestors = !tree_ancestor_deps.is_empty();
-        let mut own = vec![RelationBitset::EMPTY; len];
-        let mut ancestors = if track_ancestors {
-            vec![RelationBitset::EMPTY; len]
-        } else {
-            Vec::new()
-        };
-        let mut sibling_bit_indices: HashMap<(Option<NodeId>, u32, CompoundId), BTreeSet<usize>> =
-            HashMap::new();
-
-        for (i, node) in nodes.iter().enumerate() {
-            let id = NodeId::from_index(i);
-            // 叶子 spacer 跳过求值；若外部调用方在 spacer 下挂接了子节点，仍计算 `own`
-            // 使其子节点的 `Parent`/`Ancestor` 位集查询与结构匹配器严格一致。
-            if !node.synthetic_spacer || !node.children.is_empty() {
-                let class_idx = tree_index.class_index(id);
-                let mut bits = RelationBitset::EMPTY;
-                for (cid, entry) in &active_entries {
-                    if match_local_compound(&entry.selector, &node.facts, class_idx, env) {
-                        bits.insert(*cid);
-                    }
-                }
-                if let Some(coord) = sibling_coords[i]
-                    && let Some(tracked) = segment_tracked_bits.get(&(coord.parent, coord.segment))
-                {
-                    let matched = bits.bitand(tracked);
-                    for bit in matched.iter_ones() {
-                        sibling_bit_indices
-                            .entry((coord.parent, coord.segment, bit))
-                            .or_default()
-                            .insert(coord.ordinal);
-                    }
-                }
-                own[i] = bits;
-            }
-            if track_ancestors && let Some(parent) = node.parent {
-                let mut ancestor = ancestors[parent.index()].clone();
-                ancestor.union_with(&own[parent.index()]);
-                ancestors[i] = ancestor;
-            }
-        }
-
-        // 4. 自底向上计算 `subtree_ancestor_deps` 与 `child_counts`/`descendant_counts`。
-        let mut subtree_ancestor_deps = if track_ancestors {
-            node_deps.iter().map(|d| d.ancestor_bits.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        let mut child_counts = if !tree_child_deps.is_empty() {
-            vec![BTreeMap::new(); len]
-        } else {
-            Vec::new()
-        };
-        let mut descendant_counts = if !tree_descendant_deps.is_empty() {
-            vec![BTreeMap::new(); len]
-        } else {
-            Vec::new()
-        };
-
-        for i in (0..len).rev() {
-            let Some(parent) = nodes[i].parent else {
-                continue;
-            };
-            let pi = parent.index();
-            if track_ancestors {
-                let child_sub = subtree_ancestor_deps[i].clone();
-                subtree_ancestor_deps[pi].union_with(&child_sub);
-            }
-            if !tree_child_deps.is_empty() && !nodes[i].synthetic_spacer {
-                let matched_child = own[i].bitand(&tree_child_deps);
-                for bit in matched_child.iter_ones() {
-                    *child_counts[pi].entry(bit).or_insert(0) += 1;
-                }
-            }
-            if !tree_descendant_deps.is_empty() && !nodes[i].synthetic_spacer {
-                let matched_desc = own[i].bitand(&tree_descendant_deps);
-                for bit in matched_desc.iter_ones() {
-                    *descendant_counts[pi].entry(bit).or_insert(0) += 1;
-                }
-                let child_desc: Vec<(CompoundId, u32)> =
-                    descendant_counts[i].iter().map(|(&k, &v)| (k, v)).collect();
-                for (bit, cnt) in child_desc {
-                    *descendant_counts[pi].entry(bit).or_insert(0) += cnt;
-                }
-            }
-        }
-
-        Some(Self {
-            active_entries,
-            node_deps,
-            own,
-            ancestors,
-            subtree_ancestor_deps,
-            tree_child_deps,
-            tree_descendant_deps,
-            child_counts,
-            descendant_counts,
-            sibling_coords,
-            segment_tracked_bits,
-            sibling_bit_indices,
-            preceding_subscribers,
-            following_subscribers,
-            parent_subscribers,
-        })
-    }
-
     /// O(1) 查询指定节点在目标关系轴上是否命中 `cid`。
     ///
     /// 仅当该节点确实订阅了 `(axis, cid)` 时才返回 `Some(bool)`，否则返回 `None`
@@ -1199,7 +1061,7 @@ impl TreeRelationFacts {
         {
             return None;
         }
-        let tn = nodes.get(node.index())?;
+        let tn = nodes.get(node.index()).filter(|n| n.alive)?;
         let matched = match axis {
             RelationAxis::Parent => tn
                 .parent

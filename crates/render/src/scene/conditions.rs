@@ -50,13 +50,6 @@ struct VerifiedCondition {
     dep_recorder: Option<MatchDepRecorder>,
 }
 
-/// 快照里是否有 container 尺寸条件（静态快速检测，用于决定是否进入第二次布局阶段）。
-pub(super) fn has_container_conditions(snapshot: &PresentationSnapshot) -> bool {
-    snapshot
-        .elements()
-        .any(|element| element.style_set().has_container_queries())
-}
-
 /// 解析一个元素的尺寸环境：当前视口 + 最近合格容器的测量。
 ///
 /// 宽度条件查询最近的 `container` 或 `container-size` 祖先；高度条件只查询
