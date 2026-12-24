@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use crate::context::{with_state, with_state_of};
 use crate::signal::{Memo, REJECTED_SOURCE, ReactiveValue, Signal, on_cleanup, signal};
+use zenui_core::catch_panic;
+use zenui_view::ReadFault;
 
 /// 选择器内部差异结算回调类型：在 `State` 借用之外运行，仅计算待翻转的 `(signal_id, generation, value)` 列表。
 pub(crate) type SelectorReconcile = Rc<dyn Fn(&dyn Any, &mut Vec<(u32, u32, bool)>)>;
@@ -133,20 +135,30 @@ pub fn key_selector<K: ReactiveValue + Eq + Hash>(source: Memo<Option<K>>) -> Ke
         let Some(next) = value.downcast_ref::<Option<K>>() else {
             return;
         };
-        let mut inner = reconcile_shared.borrow_mut();
-        if inner.current.as_ref() == next.as_ref() {
-            return;
+        let old = {
+            let mut inner = reconcile_shared.borrow_mut();
+            if inner.current.as_ref() == next.as_ref() {
+                return;
+            }
+            // 先克隆目标键并在原位借用 `inner.current` 完成全部 watcher 查表，确保
+            // `K::clone` / `K::hash` / `K::eq` 任一环节 panic 时 `inner.current` 保持原值；
+            // 旧键在释放 `RefMut` 后以异常隔离方式析构，避免 `K::drop` panic 导致 `flips`
+            // 回滚而 `inner.current` 已前进的状态撕裂。
+            let new_val = next.clone();
+            {
+                let state = &*inner;
+                if let Some(old_key) = &state.current {
+                    emit_key_watchers(&state.watchers, old_key, false, flips);
+                }
+                if let Some(new_key) = &new_val {
+                    emit_key_watchers(&state.watchers, new_key, true, flips);
+                }
+            }
+            std::mem::replace(&mut inner.current, new_val)
+        };
+        if old.is_some() && catch_panic(move || drop(old)).is_err() {
+            with_state(|state| state.record_read_fault(ReadFault::ComputedPanicked));
         }
-        // 先克隆目标键再消费旧值，防止 `K::clone` panic 时破坏 `inner.current`。
-        let new_val = next.clone();
-        let old = inner.current.take();
-        if let Some(old_key) = &old {
-            emit_key_watchers(&inner.watchers, old_key, false, flips);
-        }
-        if let Some(new_key) = &new_val {
-            emit_key_watchers(&inner.watchers, new_key, true, flips);
-        }
-        inner.current = new_val;
     });
     with_state(|state| {
         let _ = state.create_selector(src.id, src.generation, reconcile);
@@ -228,20 +240,25 @@ pub fn set_selector<K: ReactiveValue + Eq + Hash + Ord>(
         let Some(next_arc) = value.downcast_ref::<Arc<BTreeSet<K>>>() else {
             return;
         };
-        let mut cur = current.borrow_mut();
-        if Arc::ptr_eq(&cur, next_arc) {
-            return;
-        }
-        let inner = reconcile_shared.borrow();
-        if !inner.watchers.is_empty() {
-            for removed in cur.difference(next_arc) {
-                emit_key_watchers(&inner.watchers, removed, false, flips);
+        let old = {
+            let mut cur = current.borrow_mut();
+            if Arc::ptr_eq(&cur, next_arc) {
+                return;
             }
-            for added in next_arc.difference(&cur) {
-                emit_key_watchers(&inner.watchers, added, true, flips);
+            let inner = reconcile_shared.borrow();
+            if !inner.watchers.is_empty() {
+                for removed in cur.difference(next_arc) {
+                    emit_key_watchers(&inner.watchers, removed, false, flips);
+                }
+                for added in next_arc.difference(&cur) {
+                    emit_key_watchers(&inner.watchers, added, true, flips);
+                }
             }
+            std::mem::replace(&mut *cur, Arc::clone(next_arc))
+        };
+        if catch_panic(move || drop(old)).is_err() {
+            with_state(|state| state.record_read_fault(ReadFault::ComputedPanicked));
         }
-        *cur = Arc::clone(next_arc);
     });
     with_state(|state| {
         let _ = state.create_selector(src.id, src.generation, reconcile);
@@ -271,20 +288,25 @@ pub fn hash_set_selector<K: ReactiveValue + Eq + Hash>(
         let Some(next_arc) = value.downcast_ref::<Arc<HashSet<K>>>() else {
             return;
         };
-        let mut cur = current.borrow_mut();
-        if Arc::ptr_eq(&cur, next_arc) {
-            return;
-        }
-        let inner = reconcile_shared.borrow();
-        if !inner.watchers.is_empty() {
-            for removed in cur.difference(next_arc) {
-                emit_key_watchers(&inner.watchers, removed, false, flips);
+        let old = {
+            let mut cur = current.borrow_mut();
+            if Arc::ptr_eq(&cur, next_arc) {
+                return;
             }
-            for added in next_arc.difference(&cur) {
-                emit_key_watchers(&inner.watchers, added, true, flips);
+            let inner = reconcile_shared.borrow();
+            if !inner.watchers.is_empty() {
+                for removed in cur.difference(next_arc) {
+                    emit_key_watchers(&inner.watchers, removed, false, flips);
+                }
+                for added in next_arc.difference(&cur) {
+                    emit_key_watchers(&inner.watchers, added, true, flips);
+                }
             }
+            std::mem::replace(&mut *cur, Arc::clone(next_arc))
+        };
+        if catch_panic(move || drop(old)).is_err() {
+            with_state(|state| state.record_read_fault(ReadFault::ComputedPanicked));
         }
-        *cur = Arc::clone(next_arc);
     });
     with_state(|state| {
         let _ = state.create_selector(src.id, src.generation, reconcile);

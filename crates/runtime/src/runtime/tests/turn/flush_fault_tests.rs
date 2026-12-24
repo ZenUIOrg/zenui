@@ -500,3 +500,338 @@ fn selector_reconcile_panic_preserves_state_and_rolls_back_flips() {
         app.texts()
     );
 }
+
+#[test]
+#[allow(unused_braces)]
+fn key_selector_hash_eq_and_drop_panics_preserve_single_active_key_invariant() {
+    use crate::prelude::*;
+    use std::cell::Cell;
+    use std::hash::{Hash, Hasher};
+    use std::rc::Rc;
+
+    #[derive(Debug)]
+    struct FaultyKey {
+        id: u32,
+        panic_on_hash: Rc<Cell<bool>>,
+        panic_on_drop: Rc<Cell<bool>>,
+    }
+
+    impl Clone for FaultyKey {
+        fn clone(&self) -> Self {
+            Self {
+                id: self.id,
+                panic_on_hash: Rc::clone(&self.panic_on_hash),
+                panic_on_drop: Rc::clone(&self.panic_on_drop),
+            }
+        }
+    }
+
+    impl PartialEq for FaultyKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+
+    impl Eq for FaultyKey {}
+
+    impl Hash for FaultyKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            assert!(!self.panic_on_hash.get(), "hash boom on {}", self.id);
+            self.id.hash(state);
+        }
+    }
+
+    impl Drop for FaultyKey {
+        fn drop(&mut self) {
+            if self.panic_on_drop.get() && self.id == 0 {
+                panic!("drop boom on 0");
+            }
+        }
+    }
+
+    let hash_panic = Rc::new(Cell::new(false));
+    let drop_panic = Rc::new(Cell::new(false));
+    let hash_mount = Rc::clone(&hash_panic);
+    let drop_mount = Rc::clone(&drop_panic);
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(move || {
+        let step = signal(Some(0u32));
+        let hp = Rc::clone(&hash_mount);
+        let dp = Rc::clone(&drop_mount);
+        let src = memo(move || {
+            step.get().map(|id| FaultyKey {
+                id,
+                panic_on_hash: Rc::clone(&hp),
+                panic_on_drop: Rc::clone(&dp),
+            })
+        });
+        let sel = key_selector(src);
+        let mk = |id: u32| FaultyKey {
+            id,
+            panic_on_hash: Rc::new(Cell::new(false)),
+            panic_on_drop: Rc::new(Cell::new(false)),
+        };
+        let w0 = sel.watch(mk(0));
+        let w2 = sel.watch(mk(2));
+        view! {
+            root = crate;
+            <view>
+                <button aria:label="to_1" on:click={move || step.set(Some(1))}>"1"</button>
+                <button aria:label="to_2" on:click={move || step.set(Some(2))}>"2"</button>
+                <button aria:label="to_none" on:click={move || step.set(None)}>"none"</button>
+                <text>{move || format!("w0={}:w2={}", w0.get(), w2.get())}</text>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    assert!(app.texts().iter().any(|t| t == "w0=true:w2=false"));
+
+    // 1. K::hash 在 emit_key_watchers 中 panic：`inner.current` 必须保留原键 0 且 flips 回滚。
+    hash_panic.set(true);
+    let _ = app.click_label("to_1");
+    assert!(
+        app.texts().iter().any(|t| t == "w0=true:w2=false"),
+        "hash panic must keep w0=true and rollback flips: {:?}",
+        app.texts()
+    );
+
+    // 2. 解除 hash panic 并开启旧键 0 的 Drop panic，切到 2：
+    //    `w0 -> false` 与 `w2 -> true` 必须成对生效，绝不能同时选中两个键。
+    hash_panic.set(false);
+    drop_panic.set(true);
+    let _ = app.click_label("to_2");
+    drop_panic.set(false);
+    assert!(
+        app.texts().iter().any(|t| t == "w0=false:w2=true"),
+        "transition after hash panic and across Drop panic must preserve single-active-key invariant: {:?}",
+        app.texts()
+    );
+
+    // 3. 切到 None：w2 必须正确清除。
+    app.click_label("to_none").expect("to_none");
+    assert!(
+        app.texts().iter().any(|t| t == "w0=false:w2=false"),
+        "transition to None must clear w2: {:?}",
+        app.texts()
+    );
+}
+
+#[test]
+#[allow(unused_braces)]
+fn settle_focus_generic_row_store_delete_unmounts_before_post_quarantine_selectors() {
+    use crate::prelude::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use zenui_core::model::{FieldDef, FilterId, FilterSpec, SchemaBuilder};
+
+    const NAME: FieldId = FieldId::new(0);
+    const ALL_NOTES: FilterId = FilterId::new(0);
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct NoteRow {
+        key: u32,
+        name: String,
+    }
+
+    impl Row for NoteRow {
+        type Key = u32;
+        fn key(&self) -> u32 {
+            self.key
+        }
+    }
+
+    struct AllNotes;
+
+    impl FilterSpec<NoteRow> for AllNotes {
+        fn id(&self) -> FilterId {
+            ALL_NOTES
+        }
+        fn watched_fields(&self) -> &'static [FieldId] {
+            &[]
+        }
+        fn matches(&self, _row: &NoteRow) -> bool {
+            true
+        }
+    }
+
+    let schema = SchemaBuilder::new()
+        .field(FieldDef::comparing(NAME, |n: &NoteRow| &n.name))
+        .filter(AllNotes)
+        .build()
+        .expect("note schema");
+    let store = RowStore::new(schema);
+    let (r1_id, _) = store
+        .insert(NoteRow {
+            key: 1,
+            name: String::from("one"),
+        })
+        .expect("insert r1");
+    let (r2_id, _) = store
+        .insert(NoteRow {
+            key: 2,
+            name: String::from("two"),
+        })
+        .expect("insert r2");
+
+    let eval_counts: Rc<RefCell<HashMap<u32, usize>>> = Rc::new(RefCell::new(HashMap::new()));
+    let eval_counts_mount = Rc::clone(&eval_counts);
+    let store_mount = store.clone();
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(move || {
+        let disable_victim = signal(false);
+        let badge_sig = signal(None::<u32>);
+        let store_blur = store_mount.clone();
+        let rows = store_mount.rows(AllNotes).expect("all notes projection");
+        let evals = Rc::clone(&eval_counts_mount);
+        let _ = r1_id;
+
+        view! {
+            root = crate;
+            <view>
+                <button
+                    aria:label="disable_victim"
+                    on:click={move || disable_victim.set(true)}
+                >"Disable"</button>
+                <button
+                    aria:label="victim"
+                    disabled={disable_victim}
+                    on:blur={move |_| {
+                        // 在 settle_focus 引发的 on:blur 中删除通用 RowStore 行 r2，同时更新共享信号。
+                        let _ = store_blur.remove(r2_id);
+                        badge_sig.set(Some(7));
+                    }}
+                >"Victim"</button>
+                <For each={rows} key={|row: &NoteRow| row.key}>
+                    {move |row: RowView<NoteRow>| {
+                        let key = row.key();
+                        let evals_cb = Rc::clone(&evals);
+                        let local_memo = memo(move || {
+                            *evals_cb.borrow_mut().entry(key).or_insert(0) += 1;
+                            badge_sig.get()
+                        });
+                        let local_sel = key_selector(local_memo);
+                        let hit = local_sel.watch(7u32);
+                        view! {
+                            root = crate;
+                            <view>
+                                <Show when={hit}>
+                                    <text>{move || format!("hit-{key}")}</text>
+                                </Show>
+                                <text>{move || format!("row-{key}:{}", hit.get())}</text>
+                            </view>
+                        }
+                    }}
+                </For>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    app.focus("victim").expect("focus victim");
+    let r2_before = *eval_counts.borrow().get(&2).unwrap_or(&0);
+    assert_eq!(app.for_items().len(), 2);
+
+    // 禁用 victim -> 进入 settle_focus 触发 on:blur 删除通用 RowStore 的 r2：
+    // r2 必须在解除 quarantine 前被卸载，其 memo/selector 绝不可运行；幸存行 r1 必须同 turn 更新！
+    app.click_label("disable_victim").expect("disable victim");
+    assert_eq!(
+        app.for_items().len(),
+        1,
+        "deleted generic RowStore row r2 must unmount during settle_focus"
+    );
+    let texts = app.texts();
+    assert!(
+        texts.iter().any(|t| t == "hit-1") && texts.iter().any(|t| t == "row-1:true"),
+        "surviving row r1 must update its selector in same turn: {texts:?}"
+    );
+    assert!(
+        texts.iter().all(|t| t != "hit-2" && !t.starts_with("row-2:")),
+        "removed row r2 must not mount <Show> or remain visible: {texts:?}"
+    );
+    assert_eq!(
+        *eval_counts.borrow().get(&2).unwrap_or(&0),
+        r2_before,
+        "removed row r2's local_memo must never execute during settle_focus"
+    );
+}
+
+#[test]
+#[allow(unused_braces)]
+fn surviving_quarantined_for_row_updates_set_and_bitset_selectors_in_same_turn() {
+    use crate::prelude::*;
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashSet};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let ids: Rc<RefCell<Vec<TodoId>>> = Rc::new(RefCell::new(Vec::new()));
+    let ids_mount = Rc::clone(&ids);
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(move || {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::Active));
+        let btree_sig = signal(Arc::new(BTreeSet::<u32>::new()));
+        let hash_sig = signal(Arc::new(HashSet::<u32>::new()));
+        let bits_sig = signal(0u64);
+        let btree_memo = memo(move || btree_sig.get());
+        let ids_seed = Rc::clone(&ids_mount);
+        let ids_mutate = Rc::clone(&ids_mount);
+
+        view! {
+            root = crate;
+            <view>
+                <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                    Transaction::new()
+                        .write(store.insert("a"))
+                        .write(store.insert("b"))
+                        .finish()?;
+                    *ids_seed.borrow_mut() = store.keys(Filter::All);
+                    Ok(())
+                }}>"seed"</button>
+                <button aria:label="mutate" on:click={move || -> Result<(), WriteError> {
+                    let list = ids_mutate.borrow().clone();
+                    Transaction::new().write(store.set_completed(list[1], true)).finish()?;
+                    let mut bt = BTreeSet::new();
+                    bt.insert(3);
+                    btree_sig.set(Arc::new(bt));
+                    let mut hs = HashSet::new();
+                    hs.insert(5);
+                    hash_sig.set(Arc::new(hs));
+                    bits_sig.set(1u64 << 2);
+                    Ok(())
+                }}>"mutate"</button>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                    {move |_row: RowView<TodoRow>| {
+                        let s_bt = set_selector(btree_memo);
+                        let w_bt = s_bt.watch(3u32);
+                        let local_hs = memo(move || hash_sig.get());
+                        let s_hs = hash_set_selector(local_hs);
+                        let w_hs = s_hs.watch(5u32);
+                        let local_bits = memo(move || [bits_sig.get()]);
+                        let s_bits = bitset_selector(local_bits, 4, |w: &[u64; 1]| w.as_slice());
+                        let w_bit = s_bits.signal(2);
+                        view! {
+                            root = crate;
+                            <text>{move || format!("bt={}:hs={}:bit={}", w_bt.get(), w_hs.get(), w_bit.get())}</text>
+                        }
+                    }}
+                </For>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    app.click_label("seed").expect("seed");
+    assert_eq!(app.for_items().len(), 2);
+    app.click_label("mutate").expect("mutate");
+    assert_eq!(app.for_items().len(), 1);
+    assert!(
+        app.texts().iter().any(|t| t == "bt=true:hs=true:bit=true"),
+        "surviving quarantined row must update SetSelector, HashSetSelector, and BitsetSelector in same turn: {:?}",
+        app.texts()
+    );
+}

@@ -78,53 +78,51 @@ impl Runtime {
 
     /// 结构变化后的焦点结算只做一次批量决定；handler 造成的进一步变化在下一轮结算。
     ///
-    /// blur/focus 处理器可能提交 Store；每一轮在结构刷新之前重新执行
-    /// step 0/1，让焦点结算产生的删除行先进入 quarantine 再求值 memo。
-    pub(super) fn settle_focus(&mut self) -> Result<(), MountError> {
+    /// blur/focus 处理器可能提交 Store；每一轮与 `refresh_internal_once` 共享同一套
+    /// `prepare_pending_commits` → `flush_prepared_round` 协议，确保通用 `RowStore` 与
+    /// `Todo` 投影的删除/成员变更在结构刷新卸载死行后才解除 quarantine。
+    pub(super) fn settle_focus(
+        &mut self,
+        saved_creation: &mut Option<CreationError>,
+    ) -> Result<(), MountError> {
         const MAX_SETTLEMENTS: usize = 8;
 
         let state = self.state.clone();
         context::install(&state, || {
             for round in 1..=MAX_SETTLEMENTS {
                 with_state(|state| state.turn.structure_rounds = round as u32);
-                if !self.settle_round(true)? {
+                let settled = match self.settle_round(true) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(first) = saved_creation.take() {
+                            self.defer_flush_errors([MountError::Creation(first)]);
+                        }
+                        return Err(err);
+                    }
+                };
+                if !settled {
                     return Ok(());
                 }
-                let had_quarantine = self.settle_quarantined_memos();
-                self.take_flush_faults()?;
-                self.refresh_all_once()?;
-                if had_quarantine {
-                    let mut saved = with_state(|state| state.creation_error.take());
-                    self.settle_post_quarantine_selectors(&mut saved)?;
-                    if let Some(err) = saved {
-                        with_state(|state| {
-                            if state.creation_error.is_none() {
-                                state.creation_error = Some(err);
-                            }
-                        });
-                    }
-                }
+                let consumed = self.prepare_pending_commits();
+                self.flush_prepared_round(consumed, saved_creation)?;
             }
             // 第 8 轮恰好收敛时焦点仍然有效；只有确实还有待结算的目标才做兜底清理。
-            if self.settle_round(false)? {
+            let fallback = match self.settle_round(false) {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(first) = saved_creation.take() {
+                        self.defer_flush_errors([MountError::Creation(first)]);
+                    }
+                    return Err(err);
+                }
+            };
+            if fallback {
                 with_state(|state| {
                     state.turn.structure_rounds = MAX_SETTLEMENTS as u32 + 1;
                     state.turn.budget_exceeded = true;
                 });
-                let had_quarantine = self.settle_quarantined_memos();
-                self.take_flush_faults()?;
-                self.refresh_all_once()?;
-                if had_quarantine {
-                    let mut saved = with_state(|state| state.creation_error.take());
-                    self.settle_post_quarantine_selectors(&mut saved)?;
-                    if let Some(err) = saved {
-                        with_state(|state| {
-                            if state.creation_error.is_none() {
-                                state.creation_error = Some(err);
-                            }
-                        });
-                    }
-                }
+                let consumed = self.prepare_pending_commits();
+                self.flush_prepared_round(consumed, saved_creation)?;
             }
             Ok(())
         })

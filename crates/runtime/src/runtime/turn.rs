@@ -710,7 +710,7 @@ impl Runtime {
         // 它们不是某个文本编辑的处理器写入，等值尝试不能结算后来的编辑。
         let flush_pending = Rc::clone(&self.state.borrow().pending);
         let _flush_scope = FlushScope::enter(&flush_pending);
-        let (consumed, stores) = {
+        {
             let mut state = self.state.borrow_mut();
             state.read_faults.clear();
             if !state.turn.active {
@@ -720,10 +720,31 @@ impl Runtime {
             }
             // 上一个 turn 的补丁已经交付；新 turn 从空日志开始。
             state.binding_patches.clear();
-            let mut stores: Vec<StoreId> = state.pending.borrow().stores().collect();
+        }
+        let consumed = self.prepare_pending_commits();
+        let mut creation = None;
+        self.flush_prepared_round(consumed, &mut creation)?;
+        self.settle_focus(&mut creation)?;
+        // 结构提交与 owner 释放期间记录的创建拒绝在 flush 末尾交付；它不影响
+        // 已提交的写入与结构，但必须进入本 turn 的错误通道。
+        let creation = creation.or_else(|| self.state.borrow_mut().creation_error.take());
+        if let Some(error) = creation {
+            self.clear_invalid_focus();
+            return Err(MountError::Creation(error));
+        }
+        Ok(())
+    }
+
+    /// flush step 0：把累计在 `pending` 队列中的 Store 提交转换为投影/字段失效与 quarantine 集合，
+    /// 返回本次已扫描日志的 `consumed` 游标；由 `refresh_internal_once` 与 `settle_focus` 共用。
+    pub(super) fn prepare_pending_commits(&mut self) -> usize {
+        let (consumed, stores) = {
+            let state = self.state.borrow();
+            let pending = state.pending.borrow();
+            let mut stores: Vec<StoreId> = pending.stores().collect();
             stores.sort();
             stores.dedup();
-            (state.pending.borrow().mark(), stores)
+            (pending.mark(), stores)
         };
         // 通用 Store 的投影 `For` 没有 Todo filter 的 `Rows` 槽；按 StoreId
         // 保守标脏：任一提交都可能改变成员、顺序或行数据。
@@ -780,35 +801,12 @@ impl Runtime {
                 if let Some(fields) = state.store_field_ids(store) {
                     // 更新尝试覆盖相等写入：字段值没变时净变化为空，但
                     // 挂载的文本输入仍要把本地编辑结算到已提交值。等值尝试
-                    // 只在记录它的 turn、且不在 flush 内产生时推进：在 turn
-                    // 开始前记录、但该 turn 没走到 step 0（收尾在刷新前返回
-                    // fault）的尝试在这里丢弃，否则会越过下一次编辑的派发
-                    // 快照；flush 内由 memo/工厂发起、或同 turn 更早一次
-                    // flush 遗留的等值尝试同样不能结算后续编辑。相等写入
-                    // 没有值变化，丢弃安全。
-                    //
-                    // `updated` 切片只应用一次并立即清空：失败的 flush 保留
-                    // 净变化供重试，但这个等值尝试切片不会重放，否则失败
-                    // turn 之后的编辑会被过期尝试误判为“本 turn 处理器写过”。
-                    // 上面的 `changes.fields`（过期或 flush 内真实变化）与
-                    // 下面的删除行不在此列：日志因值阶段失败而保留时，重试
-                    // 会再次推进它们的字段/行代数；真实值变化已经送达，
-                    // 重试只把同一批绑定再次结算到已提交值。
-                    //
-                    // `!in_flush` 是防御：现有公开入口不会在 flush 内再次
-                    // 派发文本编辑，测试无法单独固定这一半条件；保留它是
-                    // 防止将来嵌套 flush 把 memo/工厂写入算作处理器写入。
+                    // 只在记录它的 turn、且不在 flush 内产生时推进。
                     if handler_attempts {
-                        // 已由派发前的落实消费过的切片为空；这里只处理
-                        // 尚未在编辑派发时应用的尝试（例如 `on:input` 在
-                        // 派发之后才写模型，或本 turn 没有文本编辑）。
                         state.note_row_write_attempts(store, updated);
                     }
                     // 删除先把失效代数推到已挂载绑定：文本输入与普通绑定
                     // 本帧都要读到 `FieldMissing`；历史在值阶段之后丢弃。
-                    // 这一步在派发之后执行，删除行也不在 `Commit::updated`
-                    // 中，因此同一 turn 的删除（即使 `on:keydown` 在默认编辑
-                    // 之前删除了该行）会推进尝试代数并结算这次编辑。
                     for row in &changes.removed {
                         for field in fields.iter() {
                             let key = crate::node::FieldKey::new(
@@ -827,8 +825,24 @@ impl Runtime {
                 state.queue_row_purge(&changes.removed);
             }
         }
+        consumed
+    }
+
+    /// 执行一轮已由 [`Self::prepare_pending_commits`] 准备就绪的 memo 结算、结构/值刷新、
+    /// 提交排空与幸存隔离行选择器补结算；`refresh_internal_once` 与 `settle_focus` 共享此协议。
+    pub(super) fn flush_prepared_round(
+        &mut self,
+        consumed: usize,
+        saved_creation: &mut Option<CreationError>,
+    ) -> Result<(), MountError> {
         let had_quarantine = self.settle_quarantined_memos();
-        self.take_flush_faults()?;
+        if let Err(error) = self.take_flush_faults() {
+            if let Some(first) = saved_creation.take() {
+                self.defer_flush_errors([MountError::Creation(first)]);
+            }
+            self.clear_invalid_focus();
+            return Err(error);
+        }
         self.state.borrow_mut().value_stage_incomplete = false;
         let refresh = self.refresh_all_once();
         // 删除清理与已消费提交的丢弃在值阶段完成后立即结算，而不是等整次
@@ -836,16 +850,7 @@ impl Runtime {
         // 重试按 removed × fields 重放失效与尝试。值阶段中途失败时后面的
         // 绑定还没读到删除帧，必须保留待清理行与日志。
         if !self.state.borrow().value_stage_incomplete {
-            // 值阶段已经读到删除行的失效代数；现在才丢弃写入历史，否则
-            // 同帧求值会按回落的代数把删除误判为“没有变化”。
             self.state.borrow_mut().purge_queued_rows();
-            // step 6：本次消费的提交已经送达值阶段；结构重试依靠 dirty
-            // 标记，不依赖提交日志。flush 执行中（结构/工厂）产生的提交
-            // 追加在 mark 之后，仍保留到下一次 flush 的 step 0。写尝试在
-            // step 0 已按 turn/flush 归属应用（不适用的等值尝试直接丢弃，
-            // 真实值变化总是送达）；只有 `updated` 等值切片不重放，
-            // `changes.fields` 与删除行若因值阶段失败而保留，重试会再次
-            // 推进它们的代数。
             self.state
                 .borrow()
                 .pending
@@ -853,27 +858,24 @@ impl Runtime {
                 .drain_consumed(consumed);
         }
         if let Err(error) = refresh {
-            // 结构提交失败时旧行保留；memo worklist 只在本轮开始时运行，
-            // flush 在错误处结束，因此本帧后续不会再结算这些行的 memo。
-            // 已完成的窗口保留本帧结果；不能让焦点身份停留在已被移除或禁用的旧目标上。
+            if let Some(first) = saved_creation.take() {
+                self.defer_flush_errors([MountError::Creation(first)]);
+            }
             self.clear_invalid_focus();
             return Err(error);
         }
+        let round_creation = self.state.borrow_mut().creation_error.take();
+        if saved_creation.is_none() {
+            *saved_creation = round_creation;
+        } else if let Some(extra) = round_creation {
+            self.defer_flush_errors([MountError::Creation(extra)]);
+        }
         // 结构已结算：隔离集合只服务未完成的结构重试，成功一帧即可释放。
-        let mut creation = self.state.borrow_mut().creation_error.take();
         self.state.borrow_mut().clear_quarantine();
         // 若本轮曾因 quarantine 跳过幸存 `<For>` 行内的选择器或其上游 memo，
         // 在结构提交销毁已移除行后补结算一次选择器扇出并刷新其下游绑定。
         if had_quarantine {
-            self.settle_post_quarantine_selectors(&mut creation)?;
-        }
-        self.settle_focus()?;
-        // 结构提交与 owner 释放期间记录的创建拒绝在 flush 末尾交付；它不影响
-        // 已提交的写入与结构，但必须进入本 turn 的错误通道。
-        let creation = creation.or_else(|| self.state.borrow_mut().creation_error.take());
-        if let Some(error) = creation {
-            self.clear_invalid_focus();
-            return Err(MountError::Creation(error));
+            self.settle_post_quarantine_selectors(saved_creation)?;
         }
         Ok(())
     }
@@ -923,20 +925,23 @@ impl Runtime {
         self.settle_memos(&BTreeSet::new());
         if let Err(error) = self.take_flush_faults() {
             if let Some(first) = saved_creation.take() {
-                let mut state = self.state.borrow_mut();
-                if state.creation_error.is_none() {
-                    state.creation_error = Some(first);
-                }
+                self.defer_flush_errors([MountError::Creation(first)]);
             }
             self.clear_invalid_focus();
             return Err(error);
         }
         if let Err(error) = self.refresh_all_once() {
+            if let Some(first) = saved_creation.take() {
+                self.defer_flush_errors([MountError::Creation(first)]);
+            }
             self.clear_invalid_focus();
             return Err(error);
         }
+        let round_creation = self.state.borrow_mut().creation_error.take();
         if saved_creation.is_none() {
-            *saved_creation = self.state.borrow_mut().creation_error.take();
+            *saved_creation = round_creation;
+        } else if let Some(extra) = round_creation {
+            self.defer_flush_errors([MountError::Creation(extra)]);
         }
         Ok(())
     }
