@@ -788,6 +788,9 @@ impl Runtime {
                 return;
             };
             editor.history.record(before, after, kind);
+            if !state.active_edit_runs.contains(&element) {
+                state.active_edit_runs.push(element);
+            }
         });
     }
 

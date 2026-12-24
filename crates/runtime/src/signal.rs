@@ -957,17 +957,19 @@ impl crate::runtime::State {
     /// 旧缓存。这里只遍历 memo 边，源（Signal/Field/Rows）的变化已经直接标脏。
     pub(crate) fn memo_deps_unsettled(&self, id: u32) -> bool {
         // 复用 State 上的工作区：绑定刷新每帧都会调用这里，不能按调用分配
-        // 集合。`seen` 用 stamp 标记访问，stamp 回绕时整体重新计一次。
+        // 集合。`seen` 用 stamp 标记访问，仅在 stamp 回绕时清零一次，避免 O(M) memset。
         let mut stamp = self.memo_walk_stamp.get().wrapping_add(1);
+        let mut seen = self.memo_walk_seen.borrow_mut();
         if stamp == 0 {
             stamp = 1;
+            seen.fill(0);
         }
         self.memo_walk_stamp.set(stamp);
+        if seen.len() < self.memos.len() {
+            seen.resize(self.memos.len(), 0);
+        }
         let mut stack = self.memo_walk_stack.borrow_mut();
         stack.clear();
-        let mut seen = self.memo_walk_seen.borrow_mut();
-        seen.clear();
-        seen.resize(self.memos.len(), 0);
         let list = self.memos[self.memo_index(id)].word.list();
         stack.extend(
             self.memo_deps

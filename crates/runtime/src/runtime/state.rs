@@ -966,7 +966,8 @@ impl State {
             dirty_trees: BTreeSet::new(),
             changed_trees: BTreeSet::new(),
             read_faults: Vec::new(),
-            binding_patches: BindingPatchLog::default(),
+            binding_patches: BindingPatchLog::new(),
+            active_edit_runs: Vec::new(),
             pending: Rc::new(RefCell::new(PendingChanges::default())),
             refresh_round: 0,
             write_epochs: BTreeMap::new(),
@@ -1683,8 +1684,8 @@ impl State {
             return;
         }
         self.mark_tree_changed(key);
-        // 焦点变化结束所有输入的连续输入 run。
-        for element in 0..self.elements.len() {
+        // 焦点变化仅结束确实带有连续输入 run 的文本输入，避免 O(elements.len()) 全槽扫描。
+        for element in std::mem::take(&mut self.active_edit_runs) {
             if self.element_aux_opt(element).is_some()
                 && let LocalState::TextInput(editor) = self.element_local_mut(element)
             {

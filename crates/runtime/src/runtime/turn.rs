@@ -719,7 +719,7 @@ impl Runtime {
                 state.refresh_errors.clear();
             }
             // 上一个 turn 的补丁已经交付；新 turn 从空日志开始。
-            let _ = state.binding_patches.take();
+            state.binding_patches.clear();
             let mut stores: Vec<StoreId> = state.pending.borrow().stores().collect();
             stores.sort();
             stores.dedup();

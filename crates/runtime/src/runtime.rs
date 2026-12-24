@@ -829,6 +829,8 @@ pub(crate) struct State {
     pub(crate) read_faults: Vec<ReadFault>,
     /// 本 turn 已提交的绑定补丁；按 `(tree, node, part)` 去重。
     binding_patches: BindingPatchLog,
+    /// 当前带有未中断连续输入撤销 run 的文本输入元素槽位，供焦点切换 O(active) 断开。
+    active_edit_runs: Vec<usize>,
     /// 自上次 flush 以来的 Store 提交；观察者持弱引用，避免在写事务内
     /// 再次借用 State。
     pending: Rc<RefCell<PendingChanges>>,

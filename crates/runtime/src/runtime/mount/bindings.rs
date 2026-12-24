@@ -107,9 +107,11 @@ impl AttrPlan {
         next: AttrCurrent,
     ) -> bool {
         let part = BindingPart::Attr(self.name);
-        match (self.committed.clone(), next) {
+        match (&self.committed, next) {
             (Some(AttrCurrent::Text(old)), AttrCurrent::Text(value)) => {
-                let changed = old != value;
+                let changed = *old != value;
+                #[cfg(test)]
+                let patch_pair = changed.then(|| (old.clone(), value.clone()));
                 if let Some(slot) = state
                     .nodes
                     .binding_table_mut(tree)
@@ -117,28 +119,45 @@ impl AttrPlan {
                 {
                     slot.fault = None;
                     if changed {
-                        slot.current = Some(value.clone());
+                        slot.current = Some(value);
                     }
                 }
                 if changed {
-                    state.record_binding_patch(tree, node, part, Some(old), Some(value), None);
+                    #[cfg(test)]
+                    let (patch_old, patch_new) = patch_pair.expect("changed");
+                    #[cfg(not(test))]
+                    let (patch_old, patch_new) = (String::new(), String::new());
+                    state.record_binding_patch(
+                        tree,
+                        node,
+                        part,
+                        Some(patch_old),
+                        Some(patch_new),
+                        None,
+                    );
                 }
                 changed
             }
             (None, AttrCurrent::Text(value)) => {
+                #[cfg(test)]
+                let patch_new = value.clone();
                 if let Some(slot) = state
                     .nodes
                     .binding_table_mut(tree)
                     .slot_mut::<String>(self.binding)
                 {
                     slot.fault = None;
-                    slot.current = Some(value.clone());
+                    slot.current = Some(value);
                 }
-                state.record_binding_patch::<String>(tree, node, part, None, Some(value), None);
+                #[cfg(not(test))]
+                let patch_new = String::new();
+                state.record_binding_patch::<String>(tree, node, part, None, Some(patch_new), None);
                 true
             }
             (Some(AttrCurrent::OptText(old)), AttrCurrent::OptText(value)) => {
-                let changed = old != value;
+                let changed = *old != value;
+                #[cfg(test)]
+                let patch_pair = changed.then(|| (old.clone(), value.clone()));
                 if let Some(slot) = state
                     .nodes
                     .binding_table_mut(tree)
@@ -146,35 +165,50 @@ impl AttrPlan {
                 {
                     slot.fault = None;
                     if changed {
-                        slot.current = Some(value.clone());
+                        slot.current = Some(value);
                     }
                 }
                 if changed {
-                    state.record_binding_patch(tree, node, part, Some(old), Some(value), None);
+                    #[cfg(test)]
+                    let (patch_old, patch_new) = patch_pair.expect("changed");
+                    #[cfg(not(test))]
+                    let (patch_old, patch_new) = (None, None);
+                    state.record_binding_patch(
+                        tree,
+                        node,
+                        part,
+                        Some(patch_old),
+                        Some(patch_new),
+                        None,
+                    );
                 }
                 changed
             }
             (None, AttrCurrent::OptText(value)) => {
+                #[cfg(test)]
+                let patch_new = value.clone();
                 if let Some(slot) = state
                     .nodes
                     .binding_table_mut(tree)
                     .slot_mut::<Option<String>>(self.binding)
                 {
                     slot.fault = None;
-                    slot.current = Some(value.clone());
+                    slot.current = Some(value);
                 }
+                #[cfg(not(test))]
+                let patch_new = None;
                 state.record_binding_patch::<Option<String>>(
                     tree,
                     node,
                     part,
                     None,
-                    Some(value),
+                    Some(patch_new),
                     None,
                 );
                 true
             }
             (Some(AttrCurrent::Bool(old)), AttrCurrent::Bool(value)) => {
-                let changed = old != value;
+                let changed = *old != value;
                 if let Some(slot) = state
                     .nodes
                     .binding_table_mut(tree)
@@ -186,7 +220,7 @@ impl AttrPlan {
                     }
                 }
                 if changed {
-                    state.record_binding_patch(tree, node, part, Some(old), Some(value), None);
+                    state.record_binding_patch(tree, node, part, Some(*old), Some(value), None);
                 }
                 changed
             }
@@ -203,7 +237,7 @@ impl AttrPlan {
                 true
             }
             (Some(AttrCurrent::Role(old)), AttrCurrent::Role(value)) => {
-                let changed = old != value;
+                let changed = *old != value;
                 if let Some(slot) = state
                     .nodes
                     .binding_table_mut(tree)
@@ -215,7 +249,7 @@ impl AttrPlan {
                     }
                 }
                 if changed {
-                    state.record_binding_patch(tree, node, part, Some(old), Some(value), None);
+                    state.record_binding_patch(tree, node, part, Some(*old), Some(value), None);
                 }
                 changed
             }

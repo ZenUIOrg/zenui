@@ -6,6 +6,7 @@
 //! payload 与辅助列表由 runtime 的 `NodeArena`/`AuxArenas` 按
 //! [`NodeSlot::payload`] 和 [`AuxHandles`] 存放。
 
+#[cfg(test)]
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -1438,11 +1439,11 @@ impl BindingList {
     }
 }
 
-/// 一个 part 在本 turn 的已提交变化。
+/// 一个 part 在本 turn 的已提交变化（仅测试期检查补丁去重与顺序不变量）。
 ///
-/// `old` 是补丁在该 turn 第一次应用前的最后值，`new` 是最终值；同一
-/// `(tree, node, part)` 在一个 turn 内只保留一条记录。结构 part（`ShowWhen`/
-/// `ForEach`）排在值 part 之前，供快照与 delta 复用，不在构建快照时重新读取源。
+/// 生产构建不消费补丁日志，因此在非测试配置下 [`BindingPatchLog`] 退化为零大小空实现，
+/// 消除每次绑定提交时的双份 `Box<dyn Any>`、`BTreeMap` 维护与丢弃前排序开销。
+#[cfg(test)]
 pub(crate) struct BindingPatch {
     pub(crate) tree: TreeKey,
     pub(crate) node: NodeRef,
@@ -1456,19 +1457,63 @@ pub(crate) struct BindingPatch {
 
 /// 补丁日志在某个时刻的标记；拟议结构失败时回滚到它。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BindingPatchMark(usize);
+pub(crate) struct BindingPatchMark(#[cfg(test)] usize);
 
-/// 一个 turn 内按 `(tree, node, part)` 去重的补丁记录。
-///
-/// 值已经是 `BindingSlot.current` 的权威结果；这里只保留“本 turn 变过什么”。
-/// 同一 part 再次变化时保留首次 `old`、更新 `new`；净变化为零时撤销记录。
+/// 一个 turn 内按 `(tree, node, part)` 去重的补丁记录（生产构建为零开销空操作）。
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct BindingPatchLog {
     patches: Vec<BindingPatch>,
     index: BTreeMap<(TreeKey, NodeRef, BindingPart), usize>,
 }
 
+#[cfg(not(test))]
+pub(crate) struct BindingPatchLog;
+
+#[cfg(not(test))]
 impl BindingPatchLog {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark(&self) -> BindingPatchMark {
+        BindingPatchMark()
+    }
+
+    #[inline(always)]
+    pub(crate) fn rollback(&mut self, _mark: BindingPatchMark) {}
+
+    #[inline(always)]
+    pub(crate) fn remove_node(&mut self, _tree: TreeKey, _node: NodeRef) {}
+
+    #[inline(always)]
+    pub(crate) fn record<T: BindingValue>(
+        &mut self,
+        _tree: TreeKey,
+        _node: NodeRef,
+        _part: BindingPart,
+        _old: Option<T>,
+        _new: Option<T>,
+        _fault: Option<ReadFault>,
+    ) {
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {}
+}
+
+#[cfg(test)]
+impl BindingPatchLog {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.patches.clear();
+    }
     /// 记录当前日志位置；只有拟议结构预刷新会产生需要回滚的补丁。
     pub(crate) fn mark(&self) -> BindingPatchMark {
         BindingPatchMark(self.patches.len())
