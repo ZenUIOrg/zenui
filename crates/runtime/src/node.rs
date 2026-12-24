@@ -322,22 +322,9 @@ impl SlotArena {
         Ok(())
     }
 
-    /// 沿父链向上置位脏标志；命中已置位的祖先立即停止，保持均摊 O(1)。
+    /// 沿父链无条件向上置位脏标志直至根节点，保证即使子树内存在初始挂载或跳过刷新
+    /// 遗留的旧标志位，祖先链也始终完整覆盖全部脏叶节点（UI 树深度恒为常数级）。
     pub(crate) fn propagate_dirty(&mut self, mut node: NodeRef, flag: DirtyFlags) {
-        while let Ok(slot) = self.get_mut(node) {
-            if slot.dirty.contains(flag) {
-                break;
-            }
-            slot.dirty.insert(flag);
-            let Some(parent) = slot.parent else {
-                break;
-            };
-            node = parent;
-        }
-    }
-
-    /// 沿父链无条件置位直至根节点；用于刷新中途跳过或异常后修复祖先链不变量。
-    pub(crate) fn propagate_dirty_to_root(&mut self, mut node: NodeRef, flag: DirtyFlags) {
         while let Ok(slot) = self.get_mut(node) {
             slot.dirty.insert(flag);
             let Some(parent) = slot.parent else {

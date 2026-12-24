@@ -139,9 +139,14 @@ fn row_plan(inner: &Rc<TableInner>, row: RowView<TableRow>) -> MountResult<Mount
     let reference = element_ref();
     inner.register_mounted(key, reference);
 
-    let view = inner.view;
-    let selected: Memo<bool> = memo(move || view.get().is_selected(key));
-    let odd: Memo<bool> = memo(move || view.get().is_odd(key));
+    let selected = inner.selected_selector.watch(key);
+    let order_pos = inner.order_pos_signal;
+    let odd: Memo<bool> = memo(move || {
+        order_pos
+            .get()
+            .get(&key)
+            .is_some_and(|index| index % 2 == 1)
+    });
     let disabled: Memo<bool> = {
         let inner = Rc::clone(inner);
         memo(move || disabled_field.get().unwrap_or(false) || inner.is_disabled())

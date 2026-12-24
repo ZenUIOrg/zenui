@@ -40,7 +40,7 @@ const INDENT_PER_LEVEL: f32 = 12.0;
 pub(crate) fn tree_plan(inner: &Rc<TreeInner>) -> PlanNode {
     let mut children = Vec::with_capacity(inner.node_count());
     for index in 0..inner.node_count() {
-        let when = Read::<bool>::from(inner.visible_flags[index]);
+        let when = Read::<bool>::from(inner.visible_selector.signal(index));
         let inner = Rc::clone(inner);
         children.push(show(when, move || row(&inner, index), None));
     }
@@ -172,7 +172,7 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
             vec![keyed_attr(
                 "name",
                 AttrKey::Name,
-                BoolSource::memo(expanded).icon_name("chevron-down", "chevron-right"),
+                BoolSource::signal(expanded).icon_name("chevron-down", "chevron-right"),
             )],
             chevron_styles(),
             Vec::new(),

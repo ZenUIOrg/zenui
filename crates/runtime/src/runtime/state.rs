@@ -123,10 +123,6 @@ impl NodeArena {
         self.slots.propagate_dirty(node, flag);
     }
 
-    pub(super) fn propagate_dirty_to_root(&mut self, node: NodeRef, flag: crate::node::DirtyFlags) {
-        self.slots.propagate_dirty_to_root(node, flag);
-    }
-
     #[inline]
     pub(super) fn has_dirty(&self, node: NodeRef, flag: crate::node::DirtyFlags) -> bool {
         self.slots.has_dirty(node, flag)
@@ -2091,7 +2087,7 @@ impl State {
             .collect();
         for node in structure {
             self.nodes
-                .propagate_dirty_to_root(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+                .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
         }
         let values: Vec<NodeRef> = self
             .dirty_value_nodes
@@ -2100,7 +2096,7 @@ impl State {
             .collect();
         for node in values {
             self.nodes
-                .propagate_dirty_to_root(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+                .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
         }
     }
 

@@ -10,8 +10,9 @@
 //! 键盘目标落在窗口外时只移动 active 与选择，不伪造不存在的元素。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use zenui_behavior::kernel::{
@@ -25,8 +26,8 @@ use zenui_behavior::selection::{
 };
 use zenui_core::model::RowId;
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, ElementRef, Key, KeyEvent, MountError, Read, Signal, mount_cx,
-    on_cleanup, signal,
+    ChangeEvent, ClickEvent, ElementRef, Key, KeyEvent, MountError, Read, SetSelector, Signal,
+    hash_set_selector, memo, mount_cx, on_cleanup, signal,
 };
 use zenui_style::TextAlign;
 use zenui_view::Modifiers;
@@ -52,38 +53,36 @@ pub(crate) struct RowInfo {
     pub(crate) disabled: bool,
 }
 
-/// 渲染读取的轻量视图；只在小字段上建立响应式依赖。
-#[derive(Clone, Debug, PartialEq)]
+/// 渲染读取的共享只读视图；选择集与行序位置表按 `Arc` 共享，消除万行克隆。
+#[derive(Clone, Debug)]
 pub(crate) struct TableView {
     pub(crate) active: Option<TableRowKey>,
-    pub(crate) selected: Vec<TableRowKey>,
-    pub(crate) order: Vec<TableRowKey>,
+    pub(crate) selected: Arc<HashSet<TableRowKey>>,
+    pub(crate) order_pos: Arc<HashMap<TableRowKey, usize>>,
 }
 
-impl TableView {
-    pub(crate) fn is_selected(&self, key: TableRowKey) -> bool {
-        self.selected.contains(&key)
-    }
-
-    pub(crate) fn is_odd(&self, key: TableRowKey) -> bool {
-        self.order
-            .iter()
-            .position(|candidate| *candidate == key)
-            .is_some_and(|index| index % 2 == 1)
+impl PartialEq for TableView {
+    fn eq(&self, other: &Self) -> bool {
+        self.active == other.active
+            && (Arc::ptr_eq(&self.selected, &other.selected) || self.selected == other.selected)
+            && (Arc::ptr_eq(&self.order_pos, &other.order_pos) || self.order_pos == other.order_pos)
     }
 }
 
 /// 表格适配器的组合根；行工厂与事件处理器共享同一份 Rc。
 pub(crate) struct TableInner {
-    pub(crate) view: Signal<TableView>,
-    snapshot: RefCell<TableView>,
+    pub(crate) view: Signal<Arc<TableView>>,
+    snapshot: RefCell<Arc<TableView>>,
+    pub(crate) order_pos_signal: Signal<Arc<HashMap<TableRowKey, usize>>>,
+    pub(crate) selected_selector: SetSelector<TableRowKey>,
+    last_store_revision: Cell<u64>,
     model: RefCell<SelectionModel<TableRowKey>>,
     host: RefCell<BehaviorHost<Command<TableRowKey>, RuntimeClock>>,
     key: BehaviorKey<RovingBehavior<TableRowKey>>,
     pub(crate) store: TableStore,
     info: RefCell<Vec<RowInfo>>,
     membership: RefCell<Vec<(RowId, TableRowKey, bool)>>,
-    key_index: RefCell<HashMap<TableRowKey, usize>>,
+    key_index: RefCell<Arc<HashMap<TableRowKey, usize>>>,
     mounted: Rc<RefCell<HashMap<TableRowKey, ElementRef>>>,
     selected_source: TableSelection,
     on_select: TableSelectionChange,
@@ -197,11 +196,12 @@ pub(crate) fn mount(
             disabled: row.is_disabled(),
         });
     }
-    let key_index: HashMap<TableRowKey, usize> = info
-        .iter()
-        .enumerate()
-        .map(|(index, row)| (row.key, index))
-        .collect();
+    let key_index: Arc<HashMap<TableRowKey, usize>> = Arc::new(
+        info.iter()
+            .enumerate()
+            .map(|(index, row)| (row.key, index))
+            .collect(),
+    );
     let active = initial
         .iter()
         .find_map(|key| {
@@ -249,16 +249,23 @@ pub(crate) fn mount(
     if let Some(index) = active {
         model.set_active(info[index].key);
     }
-    let captured = TableView {
+    let captured = Arc::new(TableView {
         active: model.active().copied(),
-        selected: model.selected().to_vec(),
-        order: info.iter().map(|row| row.key).collect(),
-    };
-    let view = signal(captured.clone());
+        selected: Arc::new(model.selected().iter().copied().collect()),
+        order_pos: Arc::clone(&key_index),
+    });
+    let view = signal(Arc::clone(&captured));
+    let order_pos_signal = signal(Arc::clone(&key_index));
+    let selected_memo = memo(move || Arc::clone(&view.get().selected));
+    let selected_selector = hash_set_selector(selected_memo);
+    let last_store_revision = Cell::new(store.data_revision());
     let empty_at_mount = info.is_empty();
     Ok(Rc::new(TableInner {
         view,
         snapshot: RefCell::new(captured),
+        order_pos_signal,
+        selected_selector,
+        last_store_revision,
         model: RefCell::new(model),
         host: RefCell::new(host),
         key,
@@ -349,26 +356,32 @@ impl TableInner {
     }
 
     fn refresh(&self) {
-        let (active, selected) = {
+        let (active, selected_keys) = {
             let model = self.model.borrow();
             (model.active().copied(), model.selected().to_vec())
         };
-        let order = self
-            .info
-            .borrow()
-            .iter()
-            .map(|row| row.key)
-            .collect::<Vec<_>>();
-        let next = TableView {
+        let order_pos = Arc::clone(&*self.key_index.borrow());
+        let mut snapshot = self.snapshot.borrow_mut();
+        let selected_same = selected_keys.len() == snapshot.selected.len()
+            && selected_keys.iter().all(|k| snapshot.selected.contains(k));
+        if snapshot.active == active
+            && selected_same
+            && Arc::ptr_eq(&snapshot.order_pos, &order_pos)
+        {
+            return;
+        }
+        let selected = if selected_same {
+            Arc::clone(&snapshot.selected)
+        } else {
+            Arc::new(selected_keys.into_iter().collect())
+        };
+        let next = Arc::new(TableView {
             active,
             selected,
-            order,
-        };
-        let mut snapshot = self.snapshot.borrow_mut();
-        if *snapshot != next {
-            *snapshot = next.clone();
-            self.view.set(next);
-        }
+            order_pos,
+        });
+        *snapshot = Arc::clone(&next);
+        self.view.set(next);
     }
 
     /// 从 Store 重新读取成员与禁用标记；只在成员或禁用变化时重建行为成员。
@@ -376,6 +389,10 @@ impl TableInner {
     /// 单元格文本的更新由行字段绑定直接投影，不经过这里；typeahead 文本在
     /// 成员重建时刷新。
     fn sync_membership(&self) {
+        let rev = self.store.data_revision();
+        if self.last_store_revision.get() == rev {
+            return;
+        }
         let mut next = Vec::new();
         for id in self.store.ids() {
             let Some(key) = self.store.key_of(id) else {
@@ -388,6 +405,7 @@ impl TableInner {
             next.push((id, key, disabled));
         }
         if *self.membership.borrow() == next {
+            self.last_store_revision.set(rev);
             return;
         }
         let mut info = Vec::with_capacity(next.len());
@@ -404,8 +422,11 @@ impl TableInner {
                 disabled: *disabled,
             });
         }
+        let key_index = Arc::new(key_index);
         *self.membership.borrow_mut() = next;
-        *self.key_index.borrow_mut() = key_index;
+        *self.key_index.borrow_mut() = Arc::clone(&key_index);
+        self.order_pos_signal.set(key_index);
+        self.last_store_revision.set(self.store.data_revision());
         *self.info.borrow_mut() = info;
         let model_items = self
             .info

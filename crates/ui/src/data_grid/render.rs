@@ -28,10 +28,103 @@ use crate::table::{AllTableRows, CELLS_FIELD, DISABLED_FIELD, TableRow};
 use super::controller::GridInner;
 use super::entry::DataGridSortDirection;
 
+/// 全网格共享的列槽位响应式句柄：每列槽位只构造 1 份，供表头与全部可见行复用，
+/// 避免按行×列重复构造数千个相同的列键/宽度/角色/对齐 memo。
+struct SharedSlotMemos {
+    start_slots: Vec<usize>,
+    middle_slots: Vec<usize>,
+    end_slots: Vec<usize>,
+    start_width: Memo<Length>,
+    end_width: Memo<Length>,
+    slots: Vec<SlotMemos>,
+}
+
+#[derive(Clone, Copy)]
+struct SlotMemos {
+    index: Memo<usize>,
+    role: Memo<Role>,
+    column_index: Memo<String>,
+    align_css: Memo<String>,
+    width: Memo<Length>,
+    editable: Memo<bool>,
+    editor_label: Memo<String>,
+}
+
+fn text_align_css(align: TextAlign) -> &'static str {
+    match align {
+        TextAlign::Start => "start",
+        TextAlign::Left => "left",
+        TextAlign::Center => "center",
+        TextAlign::Right => "right",
+        TextAlign::End => "end",
+    }
+}
+
+fn build_shared_slot_memos(inner: &Rc<GridInner>) -> SharedSlotMemos {
+    let (start_slots, middle_slots, end_slots) = slot_groups(inner);
+    let total = start_slots.len() + middle_slots.len() + end_slots.len();
+    let start_width = group_width(inner, &start_slots);
+    let end_width = group_width(inner, &end_slots);
+    let mut slots = Vec::with_capacity(total);
+    for slot in 0..total {
+        let key = slot_key(inner, slot);
+        let spec = slot_spec(inner, key);
+        let index = memo(move || spec.get().map_or(0, |spec| spec.index));
+        let role = memo(move || match spec.get() {
+            Some(spec) if spec.row_header => Role::RowHeader,
+            Some(_) => Role::Cell,
+            None => Role::Spacer,
+        });
+        let column_index = {
+            let layout = inner.slot_layout;
+            memo(move || {
+                let layout = layout.get();
+                match layout.column_at(slot) {
+                    Some(key) => layout
+                        .visual_index(key)
+                        .map_or_else(String::new, |index| index.to_string()),
+                    None => String::new(),
+                }
+            })
+        };
+        let align_css = memo(move || {
+            let align = spec.get().map_or(TextAlign::Start, |spec| spec.align);
+            text_align_css(align).to_owned()
+        });
+        let width = cell_width(inner, key);
+        let editable = {
+            let table = Rc::clone(inner);
+            memo(move || table.can_start_editing() && spec.get().is_some_and(|spec| spec.editable))
+        };
+        let editor_label = memo(move || {
+            spec.get()
+                .map_or_else(String::new, |spec| format!("Edit {}", spec.label))
+        });
+        slots.push(SlotMemos {
+            index,
+            role,
+            column_index,
+            align_css,
+            width,
+            editable,
+            editor_label,
+        });
+    }
+    SharedSlotMemos {
+        start_slots,
+        middle_slots,
+        end_slots,
+        start_width,
+        end_width,
+        slots,
+    }
+}
+
 /// 整张网格：表头行 + 正文滚动视口。
 pub(crate) fn plan(inner: &Rc<GridInner>) -> PlanNode {
-    let header = header_row(inner);
-    let body = body_view(inner);
+    let shared = Rc::new(build_shared_slot_memos(inner));
+    let header = header_row(inner, &shared);
+    let body = body_view(inner, shared);
     crate::ui_element(
         "view",
         vec![
@@ -46,10 +139,6 @@ pub(crate) fn plan(inner: &Rc<GridInner>) -> PlanNode {
         Vec::new(),
         vec![header, body],
     )
-}
-
-fn slot_count(inner: &GridInner) -> usize {
-    inner.slot_layout.get().slots.len()
 }
 
 /// 槽位分组：起始固定、水平窗口、结束固定。分组边界在挂载期固定。
@@ -127,23 +216,29 @@ fn pinned_overlay(
     )
 }
 
-fn header_row(inner: &Rc<GridInner>) -> PlanNode {
-    let (start, middle, end) = slot_groups(inner);
-    let start_width = group_width(inner, &start);
-    let end_width = group_width(inner, &end);
-    let start_cells = start.iter().map(|slot| header_cell(inner, *slot)).collect();
-    let end_cells = end.iter().map(|slot| header_cell(inner, *slot)).collect();
-    let middle_cells = middle
+fn header_row(inner: &Rc<GridInner>, shared: &SharedSlotMemos) -> PlanNode {
+    let start_cells = shared
+        .start_slots
         .iter()
-        .map(|slot| header_cell(inner, *slot))
+        .map(|slot| header_cell(inner, *slot, &shared.slots[*slot]))
+        .collect();
+    let end_cells = shared
+        .end_slots
+        .iter()
+        .map(|slot| header_cell(inner, *slot, &shared.slots[*slot]))
+        .collect();
+    let middle_cells = shared
+        .middle_slots
+        .iter()
+        .map(|slot| header_cell(inner, *slot, &shared.slots[*slot]))
         .collect::<Vec<_>>();
     let mut flow = Vec::with_capacity(middle_cells.len() + 2);
-    if !start.is_empty() {
-        flow.push(flow_spacer(start_width));
+    if !shared.start_slots.is_empty() {
+        flow.push(flow_spacer(shared.start_width));
     }
     flow.extend(middle_cells);
-    if !end.is_empty() {
-        flow.push(flow_spacer(end_width));
+    if !shared.end_slots.is_empty() {
+        flow.push(flow_spacer(shared.end_width));
     }
     let flow = crate::ui_element(
         "view",
@@ -153,21 +248,21 @@ fn header_row(inner: &Rc<GridInner>) -> PlanNode {
         flow,
     );
     let mut children = Vec::with_capacity(3);
-    if !start.is_empty() {
+    if !shared.start_slots.is_empty() {
         children.push(pinned_overlay(
             inner,
             true,
-            start_width,
+            shared.start_width,
             Read::Static(Color::Token(ColorToken::Muted)),
             start_cells,
         ));
     }
     children.push(flow);
-    if !end.is_empty() {
+    if !shared.end_slots.is_empty() {
         children.push(pinned_overlay(
             inner,
             false,
-            end_width,
+            shared.end_width,
             Read::Static(Color::Token(ColorToken::Muted)),
             end_cells,
         ));
@@ -229,7 +324,7 @@ impl From<&super::columns::ColumnSpec> for InputColumn {
     }
 }
 
-fn header_cell(inner: &Rc<GridInner>, slot: usize) -> PlanNode {
+fn header_cell(inner: &Rc<GridInner>, slot: usize, slot_memos: &SlotMemos) -> PlanNode {
     let key = slot_key(inner, slot);
     let spec = slot_spec(inner, key);
     let label = { memo(move || spec.get().map(|spec| spec.label).unwrap_or_default()) };
@@ -242,18 +337,7 @@ fn header_cell(inner: &Rc<GridInner>, slot: usize) -> PlanNode {
             }
         })
     };
-    let index = {
-        let layout = inner.slot_layout;
-        memo(
-            move || match layout.get().slots.get(slot).and_then(Option::as_deref) {
-                Some(key) => layout
-                    .get()
-                    .visual_index(key)
-                    .map_or_else(String::new, |index| index.to_string()),
-                None => String::new(),
-            },
-        )
-    };
+    let index = slot_memos.column_index;
     let sort_text = {
         let sort = inner.sort;
         memo(move || {
@@ -295,8 +379,8 @@ fn header_cell(inner: &Rc<GridInner>, slot: usize) -> PlanNode {
         })
     };
     let resizable = { memo(move || spec.get().is_some_and(|spec| spec.resizable)) };
-    let width = cell_width(inner, key);
-    let align = { memo(move || spec.get().map_or(TextAlign::Start, |spec| spec.align)) };
+    let width = slot_memos.width;
+    let align_css = slot_memos.align_css;
     let (cell_ref, separator_ref) = inner
         .header_refs(slot)
         .expect("header refs cover every slot");
@@ -358,7 +442,7 @@ fn header_cell(inner: &Rc<GridInner>, slot: usize) -> PlanNode {
         None,
     );
     let children = vec![
-        aligned_text(Read::from(label), align, header_text_styles, None),
+        aligned_text(Read::from(label), align_css, header_text_base(), None),
         icon_up,
         icon_down,
         separator,
@@ -439,8 +523,8 @@ fn sort_icon(name: &'static str) -> PlanNode {
 }
 
 /// 正文滚动视口：覆盖式滚动条、键盘入口与水平滚轮。
-fn body_view(inner: &Rc<GridInner>) -> PlanNode {
-    let content = body_content(inner);
+fn body_view(inner: &Rc<GridInner>, shared: Rc<SharedSlotMemos>) -> PlanNode {
+    let content = body_content(inner, shared);
     let keydown = {
         let inner = Rc::clone(inner);
         move |event: &mut KeyEvent| inner.cell_keydown(event)
@@ -469,7 +553,7 @@ fn body_view(inner: &Rc<GridInner>) -> PlanNode {
     )
 }
 
-fn body_content(inner: &Rc<GridInner>) -> PlanNode {
+fn body_content(inner: &Rc<GridInner>, shared: Rc<SharedSlotMemos>) -> PlanNode {
     let loading = inner.loading_read();
     let table = Rc::clone(inner);
     let store = inner.store.clone();
@@ -478,13 +562,13 @@ fn body_content(inner: &Rc<GridInner>) -> PlanNode {
         let rows = store.rows(AllTableRows).map_err(MountError::Store)?;
         let table = Rc::clone(&table);
         let row_height = table.row_height;
-        let slots = slot_count(&table);
         let row_table = Rc::clone(&table);
+        let row_shared = Rc::clone(&shared);
         let list = for_each_windowed(
             rows,
             |row: &TableRow| row.key(),
             row_height,
-            move |row_view| row_plan(&row_table, row_view, slots),
+            move |row_view| row_plan(&row_table, &row_shared, row_view),
         );
         let mut nodes = vec![list];
         if empty_at_mount {
@@ -505,14 +589,23 @@ fn body_content(inner: &Rc<GridInner>) -> PlanNode {
     crate::ui_element("view", Vec::new(), content_styles(), Vec::new(), vec![rows])
 }
 
-/// 一个窗口化正文行：选择/斑马/禁用从同一份视图与行字段派生。
-fn row_plan(inner: &Rc<GridInner>, row: RowView<TableRow>, slots: usize) -> MountResult<MountPlan> {
+/// 一个窗口化正文行：选择/斑马/禁用从 O(1) 选择器与共享位置表派生。
+fn row_plan(
+    inner: &Rc<GridInner>,
+    shared: &SharedSlotMemos,
+    row: RowView<TableRow>,
+) -> MountResult<MountPlan> {
     let key = row.key();
     let cells_field: Field<Vec<String>> = row.field(CELLS_FIELD);
     let disabled_field: Field<bool> = row.field(DISABLED_FIELD);
-    let view = inner.view;
-    let selected: Memo<bool> = memo(move || view.get().is_selected(key));
-    let odd: Memo<bool> = memo(move || view.get().is_odd(key));
+    let selected = inner.selected_selector.watch(key);
+    let order_pos = inner.order_pos_signal;
+    let odd: Memo<bool> = memo(move || {
+        order_pos
+            .get()
+            .get(&key)
+            .is_some_and(|index| index % 2 == 1)
+    });
     let disabled: Memo<bool> = {
         let inner = Rc::clone(inner);
         memo(move || disabled_field.get().unwrap_or(false) || inner.is_disabled())
@@ -539,29 +632,50 @@ fn row_plan(inner: &Rc<GridInner>, row: RowView<TableRow>, slots: usize) -> Moun
         || Ok(MountPlan::new(vec![zebra_layer()])),
         None,
     );
-    let (start, middle, end) = slot_groups(inner);
-    debug_assert_eq!(start.len() + middle.len() + end.len(), slots);
-    let start_width = group_width(inner, &start);
-    let end_width = group_width(inner, &end);
-    let start_cells = start
+    let start_cells = shared
+        .start_slots
         .iter()
-        .map(|slot| body_cell(inner, key, *slot, cells_field, text_color))
+        .map(|slot| {
+            body_cell(
+                inner,
+                key,
+                *slot,
+                &shared.slots[*slot],
+                cells_field,
+                text_color,
+            )
+        })
         .collect();
-    let end_cells = end
+    let end_cells = shared
+        .end_slots
         .iter()
-        .map(|slot| body_cell(inner, key, *slot, cells_field, text_color))
+        .map(|slot| {
+            body_cell(
+                inner,
+                key,
+                *slot,
+                &shared.slots[*slot],
+                cells_field,
+                text_color,
+            )
+        })
         .collect();
-    let mut flow = Vec::with_capacity(3);
-    if !start.is_empty() {
-        flow.push(flow_spacer(start_width));
+    let mut flow = Vec::with_capacity(shared.middle_slots.len() + 2);
+    if !shared.start_slots.is_empty() {
+        flow.push(flow_spacer(shared.start_width));
     }
-    flow.extend(
-        middle
-            .iter()
-            .map(|slot| body_cell(inner, key, *slot, cells_field, text_color)),
-    );
-    if !end.is_empty() {
-        flow.push(flow_spacer(end_width));
+    flow.extend(shared.middle_slots.iter().map(|slot| {
+        body_cell(
+            inner,
+            key,
+            *slot,
+            &shared.slots[*slot],
+            cells_field,
+            text_color,
+        )
+    }));
+    if !shared.end_slots.is_empty() {
+        flow.push(flow_spacer(shared.end_width));
     }
     let overlay_background: Memo<Color> = memo(move || {
         if selected.get() {
@@ -583,21 +697,21 @@ fn row_plan(inner: &Rc<GridInner>, row: RowView<TableRow>, slots: usize) -> Moun
         flow,
     );
     let mut children = Vec::with_capacity(4);
-    if !start.is_empty() {
+    if !shared.start_slots.is_empty() {
         children.push(pinned_overlay(
             inner,
             true,
-            start_width,
+            shared.start_width,
             Read::from(overlay_background),
             start_cells,
         ));
     }
     children.push(state_wrapper);
-    if !end.is_empty() {
+    if !shared.end_slots.is_empty() {
         children.push(pinned_overlay(
             inner,
             false,
-            end_width,
+            shared.end_width,
             Read::from(overlay_background),
             end_cells,
         ));
@@ -650,12 +764,11 @@ fn body_cell(
     inner: &Rc<GridInner>,
     row: crate::table::TableRowKey,
     slot: usize,
+    slot_memos: &SlotMemos,
     cells: Field<Vec<String>>,
     text_color: Memo<Color>,
 ) -> PlanNode {
-    let key = slot_key(inner, slot);
-    let spec = slot_spec(inner, key);
-    let index = { memo(move || spec.get().map_or(0, |spec| spec.index)) };
+    let index = slot_memos.index;
     let text: Memo<String> = memo(move || {
         cells
             .get()
@@ -663,99 +776,10 @@ fn body_cell(
             .and_then(|cells| cells.get(index.get()).cloned())
             .unwrap_or_default()
     });
-    let role = {
-        memo(move || match spec.get() {
-            Some(spec) if spec.row_header => Role::RowHeader,
-            Some(_) => Role::Cell,
-            None => Role::Spacer,
-        })
-    };
-    let column_index = {
-        let layout = inner.slot_layout;
-        memo(move || {
-            let layout = layout.get();
-            match layout.column_at(slot) {
-                Some(key) => layout
-                    .visual_index(key)
-                    .map_or_else(String::new, |index| index.to_string()),
-                None => String::new(),
-            }
-        })
-    };
-    let align = { memo(move || spec.get().map_or(TextAlign::Start, |spec| spec.align)) };
-    let width = cell_width(inner, key);
-    let active = {
-        let view = inner.view;
-        memo(move || {
-            let Some(column) = key.get() else {
-                return false;
-            };
-            view.get()
-                .active
-                .as_ref()
-                .is_some_and(|active| active.row == row && active.column == column)
-        })
-    };
-    let editing = {
-        let view = inner.view;
-        memo(move || {
-            let Some(column) = key.get() else {
-                return false;
-            };
-            view.get()
-                .editing
-                .as_ref()
-                .is_some_and(|editing| editing.row == row && editing.column == column)
-        })
-    };
-    let editable = {
-        let table = Rc::clone(inner);
-        memo(move || table.can_start_editing() && spec.get().is_some_and(|spec| spec.editable))
-    };
-    let editor_mounted = { memo(move || active.get() && editable.get()) };
-    let editor_opacity = {
-        memo(move || {
-            if editing.get() {
-                Opacity::percent(100)
-            } else {
-                Opacity::percent(0)
-            }
-        })
-    };
-    let editor_extent = {
-        memo(move || {
-            if editing.get() {
-                Length::percent(100.0)
-            } else {
-                Length::px(0.0)
-            }
-        })
-    };
-    let text_opacity = {
-        memo(move || {
-            if editing.get() {
-                Opacity::percent(0)
-            } else {
-                Opacity::percent(100)
-            }
-        })
-    };
-    let editor_value = {
-        let buffer = inner.edit_buffer;
-        memo(move || {
-            if editing.get() {
-                buffer.get()
-            } else {
-                text.get()
-            }
-        })
-    };
-    let editor_label = {
-        memo(move || {
-            spec.get()
-                .map_or_else(String::new, |spec| format!("Edit {}", spec.label))
-        })
-    };
+    let role = slot_memos.role;
+    let column_index = slot_memos.column_index;
+    let align_css = slot_memos.align_css;
+    let width = slot_memos.width;
     let cell_ref = element_ref();
     let editor_ref = element_ref();
     inner.register_cell(row, slot, cell_ref, editor_ref);
@@ -775,33 +799,76 @@ fn body_cell(
         let inner = Rc::clone(inner);
         move |event: &mut KeyEvent| inner.cell_keydown(event)
     };
-    let editor = show(
-        Read::from(editor_mounted),
-        {
-            let inner = Rc::clone(inner);
-            let value = Read::from(editor_value);
-            let label = Read::from(editor_label);
-            move || {
-                Ok(MountPlan::new(vec![editor_plan(
-                    &inner,
-                    row,
-                    slot,
-                    editor_ref,
-                    value.clone(),
-                    label.clone(),
-                    editor_extent,
-                    editor_opacity,
-                )]))
+    let children = if inner.can_edit() {
+        let active = inner.active_slot_selector.watch((row, slot));
+        let editing = inner.editing_slot_selector.watch((row, slot));
+        let editable = slot_memos.editable;
+        let editor_mounted = memo(move || active.get() && editable.get());
+        let text_opacity = memo(move || {
+            if editing.get() {
+                Opacity::percent(0)
+            } else {
+                Opacity::percent(100)
             }
-        },
-        None,
-    );
-    let text_node = aligned_text(
-        Read::from(text),
-        align,
-        cell_text_styles,
-        Some(Read::from(text_opacity)),
-    );
+        });
+        let editor_label = slot_memos.editor_label;
+        let editor = show(
+            Read::from(editor_mounted),
+            {
+                let inner = Rc::clone(inner);
+                move || {
+                    // 仅当单元格真正成为活动可编辑格时才惰性构造编辑器派生 memo。
+                    let editor_opacity = memo(move || {
+                        if editing.get() {
+                            Opacity::percent(100)
+                        } else {
+                            Opacity::percent(0)
+                        }
+                    });
+                    let editor_extent = memo(move || {
+                        if editing.get() {
+                            Length::percent(100.0)
+                        } else {
+                            Length::px(0.0)
+                        }
+                    });
+                    let buffer = inner.edit_buffer;
+                    let editor_value = memo(move || {
+                        if editing.get() {
+                            buffer.get()
+                        } else {
+                            text.get()
+                        }
+                    });
+                    Ok(MountPlan::new(vec![editor_plan(
+                        &inner,
+                        row,
+                        slot,
+                        editor_ref,
+                        Read::from(editor_value),
+                        Read::from(editor_label),
+                        editor_extent,
+                        editor_opacity,
+                    )]))
+                }
+            },
+            None,
+        );
+        let text_node = aligned_text(
+            Read::from(text),
+            align_css,
+            cell_text_base(),
+            Some(Read::from(text_opacity)),
+        );
+        vec![text_node, editor]
+    } else {
+        vec![aligned_text(
+            Read::from(text),
+            align_css,
+            cell_text_base(),
+            None,
+        )]
+    };
     let attrs = vec![
         semantic_role(Read::from(role)),
         semantic_label(Read::from(text)),
@@ -814,14 +881,7 @@ fn body_cell(
     ];
     let mut inline = width_inline(&width);
     inline.push(zenui_view::style_css("color", Read::from(text_color)));
-    crate::ui_element_with_ref(
-        "view",
-        cell_ref,
-        attrs,
-        cell_styles(),
-        inline,
-        vec![text_node, editor],
-    )
+    crate::ui_element_with_ref("view", cell_ref, attrs, cell_styles(), inline, children)
 }
 
 fn cell_width(inner: &Rc<GridInner>, key: Memo<Option<String>>) -> Memo<Length> {
@@ -909,60 +969,25 @@ fn editor_plan(
     )
 }
 
-fn aligned_text_node(
-    align: TextAlign,
-    text: &Read<String>,
-    opacity: &Option<Read<Opacity>>,
-    styles: fn(TextAlign) -> &'static ::zenui_style::cascade::Sheet,
+/// 对齐文本：单 `<text>` 节点通过动态 `text-align` inline 样式驱动对齐，
+/// 彻底消除每单元格 1 `<view>` + 5 `<Show>` + 5 `Memo<bool>` 的节点与布局开销。
+fn aligned_text(
+    text: Read<String>,
+    align_css: Memo<String>,
+    styles: &'static ::zenui_style::cascade::Sheet,
+    opacity: Option<Read<Opacity>>,
 ) -> PlanNode {
-    let mut inline = Vec::new();
+    let mut inline = Vec::with_capacity(2);
+    inline.push(zenui_view::style_css("text-align", Read::from(align_css)));
     if let Some(opacity) = opacity {
-        inline.push(zenui_view::style_css("opacity", opacity.clone()));
+        inline.push(zenui_view::style_css("opacity", opacity));
     }
     crate::ui_element(
         "text",
         Vec::new(),
-        styles(align),
+        styles,
         inline,
-        vec![PlanNode::Text(text.clone())],
-    )
-}
-
-/// 对齐文本：五种静态对齐各一个条件分支，槽位列变化时只换文本节点。
-fn aligned_text(
-    text: Read<String>,
-    align: Memo<TextAlign>,
-    styles: fn(TextAlign) -> &'static ::zenui_style::cascade::Sheet,
-    opacity: Option<Read<Opacity>>,
-) -> PlanNode {
-    let candidates = [
-        TextAlign::Start,
-        TextAlign::Left,
-        TextAlign::Center,
-        TextAlign::Right,
-        TextAlign::End,
-    ];
-    let mut branches = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let when = memo(move || align.get() == candidate);
-        let text = text.clone();
-        let opacity = opacity.clone();
-        branches.push(show(
-            Read::from(when),
-            move || {
-                Ok(MountPlan::new(vec![aligned_text_node(
-                    candidate, &text, &opacity, styles,
-                )]))
-            },
-            None,
-        ));
-    }
-    crate::ui_element(
-        "view",
-        Vec::new(),
-        text_branch_styles(),
-        Vec::new(),
-        branches,
+        vec![PlanNode::Text(text)],
     )
 }
 
@@ -1037,58 +1062,16 @@ class_styles!(
 );
 class_styles!(content_styles, "flex flex-col shrink-0 gap-0");
 class_styles!(empty_styles, "p-4 text-sm text-muted-foreground");
-class_styles!(text_branch_styles, "w-full min-w-0");
 class_styles!(
     editor_styles,
     "absolute top-0 left-0 px-3 py-0 min-w-0 min-h-0 text-sm bg-surface border-0 rounded-none focus-visible:outline-2 focus-visible:outline-ring"
 );
 
 class_styles!(
-    header_text_start,
-    "w-full truncate text-sm font-semibold text-foreground text-start"
+    header_text_base,
+    "w-full min-w-0 truncate text-sm font-semibold text-foreground"
 );
-class_styles!(
-    header_text_left,
-    "w-full truncate text-sm font-semibold text-foreground text-left"
-);
-class_styles!(
-    header_text_center,
-    "w-full truncate text-sm font-semibold text-foreground text-center"
-);
-class_styles!(
-    header_text_right,
-    "w-full truncate text-sm font-semibold text-foreground text-right"
-);
-class_styles!(
-    header_text_end,
-    "w-full truncate text-sm font-semibold text-foreground text-end"
-);
-
-class_styles!(cell_text_start, "w-full truncate text-sm text-start");
-class_styles!(cell_text_left, "w-full truncate text-sm text-left");
-class_styles!(cell_text_center, "w-full truncate text-sm text-center");
-class_styles!(cell_text_right, "w-full truncate text-sm text-right");
-class_styles!(cell_text_end, "w-full truncate text-sm text-end");
-
-fn header_text_styles(align: TextAlign) -> &'static ::zenui_style::cascade::Sheet {
-    match align {
-        TextAlign::Start => header_text_start(),
-        TextAlign::Left => header_text_left(),
-        TextAlign::Center => header_text_center(),
-        TextAlign::Right => header_text_right(),
-        TextAlign::End => header_text_end(),
-    }
-}
-
-fn cell_text_styles(align: TextAlign) -> &'static ::zenui_style::cascade::Sheet {
-    match align {
-        TextAlign::Start => cell_text_start(),
-        TextAlign::Left => cell_text_left(),
-        TextAlign::Center => cell_text_center(),
-        TextAlign::Right => cell_text_right(),
-        TextAlign::End => cell_text_end(),
-    }
-}
+class_styles!(cell_text_base, "w-full min-w-0 truncate text-sm");
 
 #[cfg(test)]
 mod tests {
@@ -1109,18 +1092,9 @@ mod tests {
             body_styles(),
             content_styles(),
             empty_styles(),
-            text_branch_styles(),
             editor_styles(),
-            header_text_start(),
-            header_text_left(),
-            header_text_center(),
-            header_text_right(),
-            header_text_end(),
-            cell_text_start(),
-            cell_text_left(),
-            cell_text_center(),
-            cell_text_right(),
-            cell_text_end(),
+            header_text_base(),
+            cell_text_base(),
         ] {
             assert!(!styles.tokens().unwrap_or(&[]).is_empty());
         }

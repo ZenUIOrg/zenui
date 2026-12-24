@@ -217,6 +217,8 @@ struct StoreData<R: Row> {
     field_filters: BTreeMap<FieldId, Vec<FilterId>>,
     projections: BTreeMap<FilterId, ProjectionCache>,
     order_revision: u64,
+    /// 任意插入、删除、重排或字段变化提交后递增，供视图层在 O(1) 内跳过无变更的成员全表扫描。
+    data_revision: u64,
 }
 
 struct FilterEntry<R: Row> {
@@ -281,6 +283,7 @@ impl<R: Row> Store<R> {
                     field_filters,
                     projections: BTreeMap::new(),
                     order_revision: 0,
+                    data_revision: 0,
                 }),
                 active: Cell::new(false),
                 commits: RefCell::new(BTreeMap::new()),
@@ -588,6 +591,11 @@ impl<R: Row> Store<R> {
     /// Store 顺序的版本号；显式重排改变顺序时递增。
     pub fn order_revision(&self) -> u64 {
         self.inner.data.borrow().order_revision
+    }
+
+    /// Store 内容的单调版本号；任意非空提交（增删行、重排或字段变更）后递增。
+    pub fn data_revision(&self) -> u64 {
+        self.inner.data.borrow().data_revision
     }
 
     /// 过滤当前没有成员；直接从成员集合判断，不构造投影。
@@ -1209,6 +1217,9 @@ impl<R: Row> Tx<'_, R> {
         }
         if self.plan_order_moved {
             data.order_revision = data.order_revision.wrapping_add(1);
+        }
+        if !self.plan_changes.is_empty() || self.plan_order_moved {
+            data.data_revision = data.data_revision.wrapping_add(1);
         }
     }
 }

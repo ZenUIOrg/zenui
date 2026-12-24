@@ -38,8 +38,9 @@ use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionUpdate,
 };
 use zenui_runtime::{
-    BlurEvent, ChangeEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, Memo, MountError,
-    Read, Signal, memo, mount_cx, signal,
+    BitsetSelector, BlurEvent, ChangeEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent,
+    KeySelector, Memo, MountError, Read, SetSelector, Signal, bitset_selector, hash_set_selector,
+    key_selector, memo, mount_cx, set_selector, signal,
 };
 use zenui_style::Length;
 use zenui_view::{ChangeSubject, Modifiers};
@@ -87,21 +88,57 @@ impl NodeSlot {
     }
 }
 
+/// 稠密位图形式的可见行成员集，支持 O(1) 查询与 64 位字异或差量扇出。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VisibleBitset {
+    words: Vec<u64>,
+}
+
+impl VisibleBitset {
+    fn new(len: usize) -> Self {
+        Self {
+            words: vec![0u64; len.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, index: usize) -> bool {
+        let word = index / 64;
+        let mask = 1u64 << (index % 64);
+        let was_set = (self.words[word] & mask) != 0;
+        self.words[word] |= mask;
+        !was_set
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, index: &usize) -> bool {
+        let idx = *index;
+        self.words
+            .get(idx / 64)
+            .is_some_and(|w| (*w & (1u64 << (idx % 64))) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn words(&self) -> &[u64] {
+        &self.words
+    }
+}
+
 /// 一次派生得到的可见行集合与前序顺序。
 ///
-/// `order` 是前序（逻辑）顺序，`set` 是同一集合的成员索引。两者总是一起
+/// `order` 是前序（逻辑）顺序，`set` 是同一集合的稠密位图索引。两者总是一起
 /// 构造、一起比较，不存在只有其中一个过期的状态。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VisibleRows {
     pub(crate) order: Vec<usize>,
-    pub(crate) set: BTreeSet<usize>,
+    pub(crate) set: VisibleBitset,
 }
 
 impl VisibleRows {
     /// 从静态槽位与展开键集合派生可见行；迭代实现，深度不受调用栈限制。
     pub(crate) fn derive(slots: &[NodeSlot], expanded: &BTreeSet<String>) -> Self {
-        let mut order = Vec::new();
-        let mut set = BTreeSet::new();
+        let mut order = Vec::with_capacity(slots.len().min(64));
+        let mut set = VisibleBitset::new(slots.len());
         let mut stack: Vec<usize> = slots
             .iter()
             .enumerate()
@@ -362,18 +399,23 @@ pub(crate) struct TreeInner {
     expandable: Vec<usize>,
     expandable_keys: Arc<BTreeSet<String>>,
     disclosure_of: Vec<Option<usize>>,
-    pub(crate) visible_flags: Vec<Memo<bool>>,
+    pub(crate) visible_selector: BitsetSelector,
     visible_set: Memo<Arc<VisibleRows>>,
     expanded_set: Memo<Arc<BTreeSet<String>>>,
+    expanded_selector: SetSelector<String>,
     expansion: TreeExpansionRead,
     expansion_projection: Signal<Vec<String>>,
     selection: TreeSelectionRead,
     selected_projection: Signal<Vec<String>>,
+    selected_selector: SetSelector<String>,
     checked: TreeCheckedRead,
     checked_projection: Signal<Vec<String>>,
     check_plan: CheckPlan,
     checked_state: Memo<Arc<CheckState>>,
+    checked_selector: Option<SetSelector<String>>,
+    indeterminate_selector: Option<SetSelector<String>>,
     pub(crate) tab_stop: Signal<Option<usize>>,
+    tab_stop_selector: KeySelector<usize>,
     model: RefCell<SelectionModel<String>>,
     host: RefCell<BehaviorHost<Command<usize>, RuntimeClock>>,
     roving: BehaviorKey<RovingBehavior<usize>>,
@@ -590,10 +632,37 @@ impl TreeInner {
         };
         let tab_stop = signal(tab_stop_node);
 
-        let mut visible_flags = Vec::with_capacity(slots.len());
-        for index in 0..slots.len() {
-            visible_flags.push(memo(move || visible_set.get().set.contains(&index)));
-        }
+        let visible_selector =
+            bitset_selector(visible_set, slots.len(), |rows: &Arc<VisibleRows>| {
+                rows.set.words()
+            });
+        let expanded_selector = set_selector(expanded_set);
+        let selected_set = memo(move || {
+            let keys: HashSet<String> = selection_read.current().into_iter().collect();
+            Arc::new(keys)
+        });
+        let selected_selector = hash_set_selector(selected_set);
+        let resolved_tab_stop = {
+            let slots = Rc::clone(&slots);
+            memo(move || {
+                let visible = visible_set.get();
+                let stored = tab_stop
+                    .get()
+                    .filter(|node| visible.set.contains(node) && !slots[*node].disabled);
+                stored.or_else(|| first_enabled(&slots, &visible))
+            })
+        };
+        let tab_stop_selector = key_selector(resolved_tab_stop);
+        let (checked_selector, indeterminate_selector) = if check_plan.nodes.is_empty() {
+            (None, None)
+        } else {
+            let checked_keys = memo(move || Arc::new(checked_state.get().checked.clone()));
+            let indet_keys = memo(move || Arc::new(checked_state.get().indeterminate.clone()));
+            (
+                Some(set_selector(checked_keys)),
+                Some(set_selector(indet_keys)),
+            )
+        };
 
         let refs = RefCell::new(vec![None; slots.len()]);
         Ok(Rc::new(Self {
@@ -602,18 +671,23 @@ impl TreeInner {
             expandable,
             expandable_keys,
             disclosure_of,
-            visible_flags,
+            visible_selector,
             visible_set,
             expanded_set,
+            expanded_selector,
             expansion: expansion_read,
             expansion_projection,
             selection: selection_read,
             selected_projection: selection_projection,
+            selected_selector,
             checked: checked_read,
             checked_projection,
             check_plan,
             checked_state,
+            checked_selector,
+            indeterminate_selector,
             tab_stop,
+            tab_stop_selector,
             model: RefCell::new(model),
             host: RefCell::new(host),
             roving,
@@ -636,47 +710,35 @@ impl TreeInner {
         self.slots.len()
     }
 
-    /// 该行是否处于展开状态的派生读源；只在有子节点的行上创建。
-    pub(crate) fn expanded_bool(&self, key: String) -> Memo<bool> {
-        let expanded_set = self.expanded_set;
-        memo(move || expanded_set.get().contains(&key))
+    /// 该行是否处于展开状态的 O(1) 扇出信号；只在有子节点的行上创建。
+    pub(crate) fn expanded_bool(&self, key: String) -> Signal<bool> {
+        self.expanded_selector.watch(key)
     }
 
-    /// 该行是否被选中的派生读源。
-    pub(crate) fn selected_bool(&self, key: String) -> Memo<bool> {
-        let selection = self.selection;
-        memo(move || selection.current().iter().any(|selected| selected == &key))
+    /// 该行是否被选中的 O(1) 扇出信号。
+    pub(crate) fn selected_bool(&self, key: String) -> Signal<bool> {
+        self.selected_selector.watch(key)
     }
 
-    /// 该可勾选行是否完整选中的派生读源。
-    pub(crate) fn checked_bool(&self, key: String) -> Memo<bool> {
-        let checked = self.checked_state;
-        memo(move || checked.get().checked.contains(&key))
+    /// 该可勾选行是否完整选中的 O(1) 扇出信号。
+    pub(crate) fn checked_bool(&self, key: String) -> Signal<bool> {
+        self.checked_selector
+            .as_ref()
+            .expect("checkable tree builds checked selector")
+            .watch(key)
     }
 
-    /// 该可勾选行是否部分选中的派生读源。
-    pub(crate) fn indeterminate_bool(&self, key: String) -> Memo<bool> {
-        let checked = self.checked_state;
-        memo(move || checked.get().indeterminate.contains(&key))
+    /// 该可勾选行是否部分选中的 O(1) 扇出信号。
+    pub(crate) fn indeterminate_bool(&self, key: String) -> Signal<bool> {
+        self.indeterminate_selector
+            .as_ref()
+            .expect("checkable tree builds indeterminate selector")
+            .watch(key)
     }
 
-    /// 该行是否是组内唯一 tab stop 的派生读源。
-    ///
-    /// 存储的 tab stop 被外部受控值隐藏（例如父级在其它 turn 收起了祖先）
-    /// 时退回第一条可见启用行，因此树不会因为焦点行被卸载而整体退出 Tab
-    /// 顺序；下一个焦点事件会把选择模型与 roving 重新对齐。
-    pub(crate) fn tab_stop_bool(&self, index: usize) -> Memo<bool> {
-        let tab_stop = self.tab_stop;
-        let visible_set = self.visible_set;
-        let slots = Rc::clone(&self.slots);
-        memo(move || {
-            let visible = visible_set.get();
-            let stored = tab_stop
-                .get()
-                .filter(|node| visible.set.contains(node) && !slots[*node].disabled);
-            let resolved = stored.or_else(|| first_enabled(&slots, &visible));
-            resolved == Some(index)
-        })
+    /// 该行是否是组内唯一 tab stop 的 O(1) 扇出信号。
+    pub(crate) fn tab_stop_bool(&self, index: usize) -> Signal<bool> {
+        self.tab_stop_selector.watch(index)
     }
 
     /// 登记行 factory 新建的元素引用；同一行重建时覆盖旧引用。
