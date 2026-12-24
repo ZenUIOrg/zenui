@@ -23,6 +23,7 @@ mod node;
 pub mod owner;
 pub mod roving;
 pub mod runtime;
+pub mod selector;
 pub mod session;
 pub mod signal;
 pub mod store;
@@ -64,6 +65,10 @@ pub use runtime::{
 pub use runtime::{
     DeadlineFault, DeadlineFaultKind, DeadlinePhase, DeadlineRegistration, DeadlineSource,
     DeadlineSourceError, DeadlineSourceId, FactFailure, PreparedDeadlines, ScheduleQuery,
+};
+pub use selector::{
+    BitsetSelector, KeySelector, SetSelector, bitset_selector, hash_set_selector, key_selector,
+    set_selector,
 };
 pub use session::{SessionCtx, SessionError, SessionPolicy};
 pub use signal::{

@@ -263,20 +263,32 @@ struct CommittedPresentation {
     /// 指纹：纯文本节点文本、属性值与样式值（class 声明、inline 已提交值，
     /// 以及文本输入的 `value` 与复选框的 `checked` 本地覆盖）。
     ///
-    /// 与 `structure` 一样是 64 位指纹：相同内容总有相同指纹，不同内容以
-    /// 约 2 的 64 次方分之一的概率碰撞，碰撞只会漏报变化、不会让相同内容
-    /// 报出变化。
-    /// 提交时直接哈希绑定表里的已提交字符串，不克隆；代价与快照构建同一
-    /// 量级，随仍挂载的渲染字节数线性增长。
+    /// 以逐节点独立哈希经可交换模加汇总：单节点变更只重算该节点并做差量更新，
+    /// 相同内容（包括 `A -> B -> A` 等值往返）恒得相同指纹。
     content: u64,
-    /// 提交时仍挂载的文本输入帧。
-    frames: BTreeMap<usize, (NodeId, TextFrame)>,
-    /// 提交时的复选本地值。
-    checkboxes: BTreeMap<usize, (NodeId, bool)>,
+    /// 提交时仍挂载的文本输入帧（按 `Rc` 共享，增量提交零全量克隆）。
+    frames: Rc<BTreeMap<usize, (NodeId, TextFrame)>>,
+    /// 提交时的复选本地值（按 `Rc` 共享，增量提交零全量克隆）。
+    checkboxes: Rc<BTreeMap<usize, (NodeId, bool)>>,
     /// 提交时的树内焦点身份。
     focused: Option<NodeId>,
     /// 焦点元素槽位；`focused` 是身份，查帧需要槽位键。
     focused_element: Option<usize>,
+}
+
+/// 每棵树的增量已提交影子缓存：结构未变时只重算脏元素与脏文本节点。
+#[derive(Default)]
+struct CommittedTreeCache {
+    initialized: bool,
+    structure_dirty: bool,
+    structure_hash: u64,
+    content_acc: u64,
+    element_hashes: std::collections::HashMap<usize, u64>,
+    text_hashes: std::collections::HashMap<u32, u64>,
+    dirty_elements: Vec<usize>,
+    dirty_texts: Vec<u32>,
+    frames: Rc<BTreeMap<usize, (NodeId, TextFrame)>>,
+    checkboxes: Rc<BTreeMap<usize, (NodeId, bool)>>,
 }
 
 /// 一次 turn 开始时的全部已提交影子。
@@ -522,6 +534,8 @@ const REENTRANT_TURN: &str = "a direct primitive cannot run inside an active tur
 pub(crate) enum Resource {
     Signal(u32, u32),
     Memo(u32, u32),
+    /// 按键扇出选择器槽位与代际；随所属 owner 释放并回收槽位。
+    Selector(u32, u32),
     /// 元素引用槽位与代际；释放后旧句柄读取被拒绝。
     ElementRef(u32, u32),
     Event(usize),
@@ -806,7 +820,7 @@ pub(crate) struct State {
     /// 参数（创建值、写入值、窗口处理器、cleanup）。它们在 State 借用之外
     /// 逐个析构；单条 `Drop` panic 记为 `CleanupPanicked`，同批次其余值继续
     /// 析构。
-    pending_value_drops: Vec<Box<dyn Any>>,
+    pub(crate) pending_value_drops: Vec<Box<dyn Any>>,
     /// 正在挂载或刷新的树；元素挂载时记录自己的树，查找为 O(1)。
     building_tree: Option<TreeSlot>,
     /// 统一 UI 节点身份；旧 payload 存储仍由 elements/components/trees 承担。
@@ -916,6 +930,24 @@ pub(crate) struct State {
     pub(crate) appearance: Appearance,
     pub(crate) signals: Vec<SignalCell>,
     pub(crate) memos: Vec<MemoCell>,
+    /// 布尔信号零堆分配共享单例。
+    pub(crate) bool_false: Rc<dyn Any>,
+    pub(crate) bool_true: Rc<dyn Any>,
+    /// 按键扇出选择器槽位与空闲表。
+    pub(crate) selectors: Vec<crate::selector::SelectorCell>,
+    pub(crate) free_selectors: Vec<u32>,
+    /// 脏 memo 候选列表，避免 `settle_memos` 在零脏 memo 时全树扫描。
+    pub(crate) dirty_memos: Vec<u32>,
+    /// 声明了 `modal` 属性的存活元素槽位集合；为空时 `modal_roots` 走 O(1) 快路径。
+    pub(crate) modal_elements: BTreeSet<usize>,
+    /// `ElementRef` 绑定/解绑/释放单调版本号；未变时带引用关系的元素也可复用缓存快照。
+    pub(crate) element_ref_binding_version: u64,
+    /// 每棵树的增量已提交影子缓存。
+    committed_caches: BTreeMap<TreeSlot, CommittedTreeCache>,
+    /// `invalidate_dependents` 复用工作区（零堆分配下游消费者标脏）。
+    pub(crate) inv_walk_stack: Vec<u32>,
+    pub(crate) inv_walk_seen: Vec<u32>,
+    pub(crate) inv_walk_stamp: u32,
     /// 元素引用槽位；绑定目标与 owner 归属保存在这里。
     pub(crate) element_refs: Vec<element_ref::ElementRefCell>,
     /// 已释放的引用槽位；复用时递增代际。
@@ -1506,6 +1538,7 @@ pub(crate) struct PendingExitFinished {
 /// 组件自己的 owner 随组件卸载释放；子树中的 `Show`/`For` 各有独立 owner。
 pub struct MountedComponent {
     owner: u32,
+    node: NodeRef,
     children: Vec<MountedNode>,
 }
 

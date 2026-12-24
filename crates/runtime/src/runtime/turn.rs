@@ -1022,26 +1022,49 @@ impl Runtime {
     /// 绑定不作为 liveness 种子：只服务这些行的 memo 本轮跳过，边保留到结构
     /// 提交确认卸载。
     pub(super) fn settle_memos(&mut self, quarantined: &BTreeSet<RowId>) {
+        let should_run = {
+            let state = self.state.borrow();
+            !state.dirty_memos.is_empty() || state.has_pending_selectors()
+        };
+        if !should_run {
+            return;
+        }
         let state = self.state.clone();
         context::install(&state, || {
-            let live = with_state(|state| state.live_memo_set(quarantined));
             let mut settled = BTreeSet::new();
-            while let Some(id) = with_state(|state| state.next_dirty_live_memo(&live)) {
-                // 无环图里每个 memo 一拍最多结算一次：依赖都在读取时先结算，
-                // 之后的源写入在本帧被禁止。再次被选中说明动态依赖成环。
-                if !settled.insert(id) {
-                    with_state(|state| state.record_read_fault(ReadFault::GraphCycle));
-                    break;
-                }
-                let (compute, previous) = with_state(|state| state.begin_memo(id));
-                match catch_panic(|| compute.call()) {
-                    Ok(value) => {
-                        with_state(|state| state.finish_memo(id, value, previous, compute));
+            let mut live_quarantined: Option<BTreeSet<u32>> = None;
+            loop {
+                let next_id = if quarantined.is_empty() {
+                    with_state(State::next_dirty_live_memo_fast)
+                } else {
+                    let live = live_quarantined.get_or_insert_with(|| {
+                        with_state(|state| state.live_memo_set(quarantined))
+                    });
+                    with_state(|state| state.next_dirty_live_memo(live))
+                };
+                if let Some(id) = next_id {
+                    // 无环图里每个 memo 一拍最多结算一次：依赖都在读取时先结算，
+                    // 之后的源写入在本帧被禁止。再次被选中说明动态依赖成环。
+                    if !settled.insert(id) {
+                        with_state(|state| state.record_read_fault(ReadFault::GraphCycle));
+                        break;
                     }
-                    Err(panic) => {
-                        with_state(|state| state.abort_memo(id, panic, previous));
+                    let (compute, previous) = with_state(|state| state.begin_memo(id));
+                    match catch_panic(|| compute.call()) {
+                        Ok(value) => {
+                            with_state(|state| state.finish_memo(id, value, previous, compute));
+                        }
+                        Err(panic) => {
+                            with_state(|state| state.abort_memo(id, panic, previous));
+                        }
                     }
+                    continue;
                 }
+                if with_state(State::settle_selectors) {
+                    // 选择器翻转目标键信号后可能唤醒对应行的下游 memo（如展开图标），继续本拍结算。
+                    continue;
+                }
+                break;
             }
         });
     }
@@ -1083,10 +1106,31 @@ impl Runtime {
     pub(super) fn refresh_tree_once(&mut self, key: TreeSlot) -> Result<bool, MountError> {
         let state = self.state.clone();
         context::install(&state, || {
-            let (taken, previous_phase, previous_tree) = with_state(|state| {
+            let (taken, previous_phase, previous_tree, has_dirty_work) = with_state(|state| {
                 state.fault = None;
                 let previous_phase = state.phase;
                 let previous_tree = state.building_tree;
+                let (has_dirty_structure, has_dirty_value) = match state.tree(key) {
+                    Some(tree) => (
+                        !state.dirty_structure_nodes.is_empty()
+                            && state.any_node_dirty(
+                                &tree.nodes,
+                                crate::node::DirtyFlags::SUBTREE_STRUCTURE,
+                            ),
+                        !state.dirty_value_nodes.is_empty()
+                            && state.any_node_dirty(
+                                &tree.nodes,
+                                crate::node::DirtyFlags::SUBTREE_VALUE,
+                            ),
+                    ),
+                    None => (false, false),
+                };
+                if !has_dirty_structure && !has_dirty_value {
+                    if let Some(entry) = state.tree_mut(key) {
+                        entry.settle_before = None;
+                    }
+                    return (None, previous_phase, previous_tree, false);
+                }
                 state.phase = Phase::Binding;
                 state.building_tree = Some(key);
                 let focused = state.tree(key).and_then(|tree| tree.focused);
@@ -1095,7 +1139,9 @@ impl Runtime {
                 // 槽位可能在同帧被兄弟子树复用，身份要一起捕获。
                 state.refresh_focus = focused;
                 state.refresh_focus_id = focused.zip(focused_id).map(|(_, id)| id);
-                let settle_before = focused.is_some().then(|| {
+                // 仅当存在结构脏节点时才提前捕获旧元素顺序；无结构变化时元素顺序不变，
+                // 若值刷新令焦点失活，`focus_settlement` 按需惰性读取当前元素顺序。
+                let settle_before = (focused.is_some() && has_dirty_structure).then(|| {
                     state
                         .element_order(key)
                         .into_iter()
@@ -1107,8 +1153,11 @@ impl Runtime {
                 if let Some(entry) = state.tree_mut(key) {
                     entry.settle_before = settle_before;
                 }
-                (state.take_tree(key), previous_phase, previous_tree)
+                (state.take_tree(key), previous_phase, previous_tree, true)
             });
+            if !has_dirty_work {
+                return Ok(with_state(|state| state.commit_tree_revision(key)));
+            }
             let Some(tree) = taken else {
                 with_state(|state| {
                     state.refresh_focus = None;
@@ -1122,6 +1171,13 @@ impl Runtime {
                 self.refresh_nodes(guard.nodes())
             }));
             guard.restore();
+            // 维护全局子树脏位不变量：若本轮刷新存在带 fault 重试、values_round 跳过或
+            // 异常中断留下的未清脏节点，按剩余脏集恢复祖先链位标志；无残留时 O(1) 零开销。
+            with_state(|state| {
+                if !state.dirty_structure_nodes.is_empty() || !state.dirty_value_nodes.is_empty() {
+                    state.repropagate_dirty_flags();
+                }
+            });
             // 刷新中的 panic（例如毒化且没有最后值的 memo 被文本槽读取）
             // 不能穿过公开入口；树已经放回，旧结构仍可继续使用。
             let result = match result {
@@ -1233,6 +1289,11 @@ impl Runtime {
                 self.refresh_value_nodes(guard.nodes())
             }));
             guard.restore();
+            with_state(|state| {
+                if !state.dirty_structure_nodes.is_empty() || !state.dirty_value_nodes.is_empty() {
+                    state.repropagate_dirty_flags();
+                }
+            });
             let (creation, fault, write_error) = with_state(|state| {
                 state.phase = previous_phase;
                 state.refresh_focus = None;

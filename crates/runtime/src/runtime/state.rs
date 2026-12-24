@@ -119,6 +119,24 @@ impl NodeArena {
         self.slots.set_payload(node, payload)
     }
 
+    pub(super) fn propagate_dirty(&mut self, node: NodeRef, flag: crate::node::DirtyFlags) {
+        self.slots.propagate_dirty(node, flag);
+    }
+
+    pub(super) fn propagate_dirty_to_root(&mut self, node: NodeRef, flag: crate::node::DirtyFlags) {
+        self.slots.propagate_dirty_to_root(node, flag);
+    }
+
+    #[inline]
+    pub(super) fn has_dirty(&self, node: NodeRef, flag: crate::node::DirtyFlags) -> bool {
+        self.slots.has_dirty(node, flag)
+    }
+
+    #[inline]
+    pub(super) fn clear_dirty(&mut self, node: NodeRef, flag: crate::node::DirtyFlags) {
+        self.slots.clear_dirty(node, flag);
+    }
+
     /// 释放节点身份、它的 payload、绑定槽与辅助列表；重复释放无操作。
     ///
     /// 返回随 payload 一起摘除、需要调用方在 State 借用之外析构的用户值
@@ -592,6 +610,11 @@ impl State {
                 self.collect_node_memos(*tree_key, &tree.nodes, quarantined, &mut live);
             }
         }
+        for sel in &self.selectors {
+            if !sel.disposed && sel.source_memo != crate::signal::REJECTED_SOURCE {
+                live.insert(sel.source_memo);
+            }
+        }
         let mut stack: Vec<u32> = live.iter().copied().collect();
         while let Some(memo) = stack.pop() {
             let Some(cell) = self.memos.get(memo as usize) else {
@@ -999,6 +1022,17 @@ impl State {
             appearance: Appearance::Light,
             signals: Vec::new(),
             memos: Vec::new(),
+            bool_false: Rc::new(false),
+            bool_true: Rc::new(true),
+            selectors: Vec::new(),
+            free_selectors: Vec::new(),
+            dirty_memos: Vec::new(),
+            modal_elements: BTreeSet::new(),
+            element_ref_binding_version: 1,
+            committed_caches: BTreeMap::new(),
+            inv_walk_stack: Vec::new(),
+            inv_walk_seen: Vec::new(),
+            inv_walk_stamp: 0,
             element_refs: Vec::new(),
             free_element_refs: Vec::new(),
             pending_capabilities: VecDeque::new(),
@@ -1176,6 +1210,7 @@ impl State {
         // 事实订阅与动态 class 状态随元素卸载退订；槽位复用后旧登记不会命中新元素。
         self.remove_fact_receivers(id.node());
         self.element_geometries.remove(&id);
+        self.modal_elements.remove(&slot);
         self.dynamic_classes.remove(&slot);
         self.dynamic_css_styles.remove(&slot);
         if let Some(element) = self.elements.get_mut(slot) {
@@ -1248,15 +1283,48 @@ impl State {
 
     /// 标记元素所属的树；元素已释放或尚未挂载时是静默无操作。
     ///
-    /// 同时把元素及其祖先记入快照脏路径：本地编辑、复选与属性刷新都经这里，
-    /// 构建只沿这些路径复制。
+    /// 同时把元素及其祖先记入快照脏路径与增量已提交影子脏集：本地编辑、复选
+    /// 与属性刷新都经这里，构建与影子提交只处理脏节点。
     pub(super) fn mark_element_changed(&mut self, element: usize) {
         if let Some(node) = self.elements.get(element).map(|element| element.id.node()) {
             self.mark_snapshot_node(node);
         }
         if let Some(key) = self.tree_for_element(element) {
             self.mark_tree_changed(key);
+            if let Some(cache) = self.committed_caches.get_mut(&key)
+                && cache.initialized
+                && !cache.structure_dirty
+            {
+                cache.dirty_elements.push(element);
+            }
         }
+    }
+
+    /// 标记纯文本节点值变化：同时记入树脏集与增量已提交影子脏集。
+    pub(super) fn mark_text_changed(&mut self, payload: u32) {
+        if let Some(key) = self.building_tree {
+            self.mark_tree_changed(key);
+            if let Some(cache) = self.committed_caches.get_mut(&key)
+                && cache.initialized
+                && !cache.structure_dirty
+            {
+                cache.dirty_texts.push(payload);
+            }
+        }
+    }
+
+    /// 标记一棵树的已提交影子结构变脏；下次提交重建结构指纹与节点哈希表。
+    pub(super) fn mark_committed_structure_dirty(&mut self, key: TreeSlot) {
+        if let Some(cache) = self.committed_caches.get_mut(&key) {
+            cache.structure_dirty = true;
+            cache.dirty_elements.clear();
+            cache.dirty_texts.clear();
+        }
+    }
+
+    /// 重置一棵树的增量已提交影子缓存（新挂载或重新打开窗口时调用）。
+    pub(super) fn reset_committed_cache(&mut self, key: TreeSlot) {
+        self.committed_caches.remove(&key);
     }
 
     /// 本地编辑改变了编辑器文本：值阶段必须重新观察模型值，即使在 handler
@@ -1865,24 +1933,29 @@ impl State {
     /// 返回是否有仍挂载的消费者边被标脏：写入证据只统计会进入呈现的失效，
     /// 已卸载节点残留的边只影响遍历集合，不代表任何可见变化。
     pub(crate) fn mark_consumers_dirty(&mut self, key: DepKey) -> bool {
-        let Some(edges) = self.consumer_edges.get(&key) else {
+        let Some(edges) = self.consumer_edges.remove(&key) else {
             return false;
         };
         let mut hit = false;
-        for consumer in edges {
+        for consumer in &edges {
             let node = consumer.node();
             if let Some(tree) = self.nodes.tree_of(node) {
                 hit = true;
                 match consumer.kind() {
                     crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
                         self.dirty_value_nodes.insert((tree, node));
+                        self.nodes
+                            .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
                     }
                     crate::node::ConsumerKind::Structural => {
                         self.dirty_structure_nodes.insert((tree, node));
+                        self.nodes
+                            .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
                     }
                 }
             }
         }
+        self.consumer_edges.insert(key, edges);
         hit
     }
 
@@ -1890,18 +1963,21 @@ impl State {
     ///
     /// 普通值绑定按值变化代数跳过，不必为一次相等写入标脏整张共享绑定表。
     pub(crate) fn mark_editor_consumers_dirty(&mut self, key: DepKey) {
-        let Some(edges) = self.consumer_edges.get(&key) else {
+        let Some(edges) = self.consumer_edges.remove(&key) else {
             return;
         };
-        for consumer in edges {
+        for consumer in &edges {
             if consumer.kind() != crate::node::ConsumerKind::Editor {
                 continue;
             }
             let node = consumer.node();
             if let Some(tree) = self.nodes.tree_of(node) {
                 self.dirty_value_nodes.insert((tree, node));
+                self.nodes
+                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
             }
         }
+        self.consumer_edges.insert(key, edges);
     }
 
     pub(super) fn mark_node_dirty(
@@ -1913,9 +1989,13 @@ impl State {
         match kind {
             crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
                 self.dirty_value_nodes.insert((tree, node));
+                self.nodes
+                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
             }
             crate::node::ConsumerKind::Structural => {
                 self.dirty_structure_nodes.insert((tree, node));
+                self.nodes
+                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
             }
         }
     }
@@ -1987,6 +2067,8 @@ impl State {
 
     pub(crate) fn mark_value_node_dirty(&mut self, tree: TreeKey, node: NodeRef) {
         self.dirty_value_nodes.insert((tree, node));
+        self.nodes
+            .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
     }
 
     /// 取走一个结构触发节点的脏标记。
@@ -1996,6 +2078,154 @@ impl State {
 
     pub(crate) fn mark_structure_node_dirty(&mut self, tree: TreeKey, node: NodeRef) {
         self.dirty_structure_nodes.insert((tree, node));
+        self.nodes
+            .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+    }
+
+    /// 刷新期发生跳过、fault 保留或 panic 后按剩余脏集无条件修复至根节点的祖先链标志。
+    pub(crate) fn repropagate_dirty_flags(&mut self) {
+        let structure: Vec<NodeRef> = self
+            .dirty_structure_nodes
+            .iter()
+            .map(|(_, node)| *node)
+            .collect();
+        for node in structure {
+            self.nodes
+                .propagate_dirty_to_root(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+        }
+        let values: Vec<NodeRef> = self
+            .dirty_value_nodes
+            .iter()
+            .map(|(_, node)| *node)
+            .collect();
+        for node in values {
+            self.nodes
+                .propagate_dirty_to_root(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+        }
+    }
+
+    /// 获取已挂载节点在 `SlotArena` 中的身份句柄，用于 O(1) 检查子树脏位。
+    pub(crate) fn mounted_node_ref(&self, node: &MountedNode) -> Option<NodeRef> {
+        match node {
+            MountedNode::Text(payload) => Some(self.nodes.text(*payload).node),
+            MountedNode::Element(id) => self.elements.get(*id).map(|e| e.id.node()),
+            MountedNode::Component(id) => self.components.get(*id).map(|c| c.node),
+            MountedNode::Show(payload) => Some(self.nodes.show(*payload).node),
+            MountedNode::For(payload) => Some(self.nodes.for_node(*payload).node),
+        }
+    }
+
+    /// 判断节点切片中是否存在任意带有指定子树脏位的节点。
+    pub(crate) fn any_node_dirty(
+        &self,
+        nodes: &[MountedNode],
+        flag: crate::node::DirtyFlags,
+    ) -> bool {
+        nodes.iter().any(|node| {
+            self.mounted_node_ref(node)
+                .is_some_and(|node_ref| self.nodes.has_dirty(node_ref, flag))
+        })
+    }
+
+    /// 注册一个按键扇出选择器到当前 owner；返回槽位与代际。
+    pub(crate) fn create_selector(
+        &mut self,
+        source_memo: u32,
+        source_generation: u32,
+        reconcile: crate::selector::SelectorReconcile,
+    ) -> Result<(u32, u32), CreationError> {
+        let owner = match self.implicit_creation_owner() {
+            Ok(owner) => owner,
+            Err(error) => {
+                self.record_creation_error(error);
+                self.pending_value_drops.push(Box::new(reconcile));
+                return Err(error);
+            }
+        };
+        let last_revision = self
+            .memos
+            .get(source_memo as usize)
+            .filter(|cell| !cell.word.disposed() && cell.generation == source_generation)
+            .map_or(0, |cell| cell.revision);
+        let (slot, generation) = if let Some(slot) = self.free_selectors.pop() {
+            let cell = &mut self.selectors[slot as usize];
+            let generation = cell.generation.wrapping_add(1);
+            *cell = crate::selector::SelectorCell {
+                disposed: false,
+                generation,
+                source_memo,
+                source_generation,
+                last_revision,
+                reconcile: Some(reconcile),
+            };
+            (slot, generation)
+        } else {
+            let slot = u32::try_from(self.selectors.len()).expect("selector arena exhausted");
+            self.selectors.push(crate::selector::SelectorCell {
+                disposed: false,
+                generation: 0,
+                source_memo,
+                source_generation,
+                last_revision,
+                reconcile: Some(reconcile),
+            });
+            (slot, 0)
+        };
+        self.attach_to_owner_id(owner, Resource::Selector(slot, generation));
+        Ok((slot, generation))
+    }
+
+    /// 是否存在上游 memo 版本已前进、尚未扇出的选择器。
+    pub(crate) fn has_pending_selectors(&self) -> bool {
+        self.selectors.iter().any(|sel| {
+            !sel.disposed
+                && self
+                    .memos
+                    .get(sel.source_memo as usize)
+                    .is_some_and(|cell| {
+                        !cell.word.disposed()
+                            && cell.generation == sel.source_generation
+                            && cell.revision != sel.last_revision
+                            && cell.value.is_some()
+                    })
+        })
+    }
+
+    /// 结算全部上游版本前进的选择器；返回是否有任一选择器执行了扇出更新。
+    pub(crate) fn settle_selectors(&mut self) -> bool {
+        if self.selectors.is_empty() {
+            return false;
+        }
+        let mut ran = false;
+        let len = self.selectors.len();
+        for idx in 0..len {
+            let (source_memo, source_gen, last_rev) = {
+                let sel = &self.selectors[idx];
+                if sel.disposed {
+                    continue;
+                }
+                (sel.source_memo, sel.source_generation, sel.last_revision)
+            };
+            let Some((rev, value)) = self
+                .memos
+                .get(source_memo as usize)
+                .filter(|cell| {
+                    !cell.word.disposed()
+                        && cell.generation == source_gen
+                        && cell.revision != last_rev
+                })
+                .and_then(|cell| cell.value.as_ref().map(|v| (cell.revision, Rc::clone(v))))
+            else {
+                continue;
+            };
+            let Some(reconcile) = self.selectors[idx].reconcile.clone() else {
+                continue;
+            };
+            self.selectors[idx].last_revision = rev;
+            reconcile(self, &*value);
+            ran = true;
+        }
+        ran
     }
 
     pub(crate) fn create_owner(&mut self, parent: Option<u32>) -> u32 {
@@ -2101,6 +2331,21 @@ impl State {
     pub(super) fn release_resources(&mut self, resources: Vec<Resource>) {
         for resource in resources {
             match resource {
+                Resource::Selector(slot, generation) => {
+                    let Some(cell) = self.selectors.get_mut(slot as usize) else {
+                        continue;
+                    };
+                    if cell.generation != generation || cell.disposed {
+                        continue;
+                    }
+                    cell.disposed = true;
+                    if let Some(reconcile) = cell.reconcile.take() {
+                        self.pending_value_drops.push(Box::new(reconcile));
+                    }
+                    if cell.generation != u32::MAX {
+                        self.free_selectors.push(slot);
+                    }
+                }
                 Resource::ElementRef(slot, generation) => {
                     self.release_element_ref(slot, generation);
                 }

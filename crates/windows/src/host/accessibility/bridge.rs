@@ -157,6 +157,7 @@ fn sync_scene_geometries(host: &mut Host, window: &mut WindowHost, snapshot_rev:
     let geometries: Vec<(zenui_presentation::NodeId, zenui_runtime::ElementGeometry)> = scene
         .elements()
         .iter()
+        .filter(|el| host.runtime.is_geometry_observed(el.id()))
         .map(|el| {
             let r = el.rect();
             let rect = zenui_runtime::Rect::new(r.x, r.y, r.width, r.height);
@@ -183,6 +184,9 @@ fn sync_scene_geometries(host: &mut Host, window: &mut WindowHost, snapshot_rev:
             (el.id(), geom)
         })
         .collect();
+    if geometries.is_empty() {
+        return false;
+    }
     let report = host.runtime.sync_element_geometries(geometries);
     host.surface_turn_report(Some(window.ctx.key()), &report);
     report.is_ok_and(|report| report.changed())

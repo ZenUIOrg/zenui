@@ -13,6 +13,21 @@ impl State {
     /// 当时禁用、本帧重新启用的旧控件仍然可以接任。
     pub(super) fn focus_settlement(&mut self, key: TreeSlot) -> Option<FocusSettlement> {
         let (old, old_id) = self.focused_record(key)?;
+        // O(depth) 快路径：旧焦点仍存活于本树、可聚焦且位于 topmost 焦点模态根子树内时，
+        // 必然仍在 `focus_candidates(key)` 集合里，跳过 O(N) 全树遍历。
+        if self.element_is_current(old, old_id)
+            && self.tree_for_element(old) == Some(key)
+            && self.is_focusable(old)
+            && match self.topmost_focus_modal_root(key) {
+                Some((root, _)) => self.element_is_in_subtree(old, root),
+                None => true,
+            }
+        {
+            if let Some(tree) = self.tree_mut(key) {
+                tree.settle_before = None;
+            }
+            return None;
+        }
         let after = self.focus_candidates(key);
         // 同一个身份仍在新的可聚焦集合里才是有效焦点；槽位复用不算。
         if after.contains(&old) && self.element_is_current(old, old_id) {
@@ -20,11 +35,14 @@ impl State {
         }
         let (before, tag) = {
             let tree = self.tree_mut(key)?;
-            (
-                tree.settle_before.take().unwrap_or_default(),
-                tree.focused_tag,
-            )
+            (tree.settle_before.take(), tree.focused_tag)
         };
+        let before = before.unwrap_or_else(|| {
+            self.element_order(key)
+                .into_iter()
+                .filter_map(|slot| self.elements.get(slot).map(|element| (slot, element.id)))
+                .collect()
+        });
         let target = focus_replacement(self, &before, &after, old, old_id, tag);
         Some(FocusSettlement {
             old: Some(old),

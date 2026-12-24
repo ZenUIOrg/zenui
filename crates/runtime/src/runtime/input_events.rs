@@ -871,6 +871,21 @@ impl Runtime {
         })
     }
 
+    /// 判断指定元素是否需要由宿主同步几何（已绑定 `ElementRef` 或监听 `on:resize`）。
+    ///
+    /// 宿主据此跳过海量未观测节点的几何构造与哈希表写入。
+    pub fn is_geometry_observed(&self, node: NodeId) -> bool {
+        let state = self.state.borrow();
+        let Some(element) = state.element_slot(node) else {
+            return false;
+        };
+        if !state.element_is_mounted(element) {
+            return false;
+        }
+        !state.elements[element].element_refs.is_empty()
+            || state.has_event(element, EventKind::Resize)
+    }
+
     /// 将宿主或场景产出的最新布局与滚动几何同步回运行时，并为尺寸变化且注册了
     /// `on:resize` 的存活元素派发 [`ResizeEvent`]。
     ///
@@ -892,7 +907,15 @@ impl Runtime {
                     if !state.element_is_mounted(element) {
                         continue;
                     }
+                    let has_resize = state.has_event(element, EventKind::Resize);
+                    let has_ref = !state.elements[element].element_refs.is_empty();
+                    if !has_resize && !has_ref {
+                        continue;
+                    }
                     let prev = state.element_geometries.insert(node, geom);
+                    if !has_resize {
+                        continue;
+                    }
                     let size_changed = match prev {
                         None => true,
                         Some(old) => {
@@ -902,7 +925,7 @@ impl Runtime {
                                 || old.content_rect.height() != geom.content_rect.height()
                         }
                     };
-                    if size_changed && state.has_event(element, EventKind::Resize) {
+                    if size_changed {
                         resized.push((element, node, geom));
                     }
                 }

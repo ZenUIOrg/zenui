@@ -282,32 +282,107 @@ pub(super) fn actions_for_events(state: &State, events: &[usize], submit: bool) 
 }
 
 impl State {
-    /// 按仍挂载的元素重建一棵树最近提交时的已发布帧。
+    /// 按仍挂载的元素增量或全量更新一棵树最近提交时的已发布帧。
+    ///
+    /// 结构未变时仅对本帧脏元素与脏文本做 $O(\text{dirty})$ 差量哈希与帧/复选更新，
+    /// 结构变化或首次提交时执行一次全树初始化并建立节点级缓存。
     pub(super) fn refresh_committed_presentation(&mut self, key: TreeSlot) {
         // 与快照使用同一焦点判定：`presented_focus_in` 还会过滤已失去
         // 可聚焦性的元素，影子才不会记录宿主从未看到的焦点。身份用于比较
         // 焦点是否换了元素，槽位用于查找焦点元素自己的帧。
         let focused_element = self.presented_focus_in(key);
         let focused = focused_element.map(|element| self.elements[element].id);
-        let Some(tree) = self.trees.get(&key) else {
+        if !self.trees.contains_key(&key) {
             return;
-        };
-        let mut presentation = CommittedPresentation {
+        }
+        let mut cache = self.committed_caches.remove(&key).unwrap_or_default();
+        let can_incremental = cache.initialized && !cache.structure_dirty;
+        let mut incremental_ok = can_incremental;
+        if incremental_ok {
+            let dirty_elements = std::mem::take(&mut cache.dirty_elements);
+            let dirty_texts = std::mem::take(&mut cache.dirty_texts);
+            for element in dirty_elements {
+                let Some(old_hash) = cache.element_hashes.get(&element).copied() else {
+                    incremental_ok = false;
+                    break;
+                };
+                let new_hash = hash_single_element(self, element);
+                if new_hash != old_hash {
+                    cache.content_acc = cache
+                        .content_acc
+                        .wrapping_sub(old_hash)
+                        .wrapping_add(new_hash);
+                    cache.element_hashes.insert(element, new_hash);
+                }
+                match self.element_local(element) {
+                    LocalState::TextInput(editor) => {
+                        let entry = (self.elements[element].id, TextFrame::of(editor));
+                        if cache.frames.get(&element) != Some(&entry) {
+                            Rc::make_mut(&mut cache.frames).insert(element, entry);
+                        }
+                    }
+                    LocalState::Checkbox { checked } => {
+                        let entry = (self.elements[element].id, *checked);
+                        if cache.checkboxes.get(&element) != Some(&entry) {
+                            Rc::make_mut(&mut cache.checkboxes).insert(element, entry);
+                        }
+                    }
+                    LocalState::None => {}
+                }
+            }
+            if incremental_ok {
+                for payload in dirty_texts {
+                    let Some(old_hash) = cache.text_hashes.get(&payload).copied() else {
+                        incremental_ok = false;
+                        break;
+                    };
+                    let new_hash = hash_single_text(self, payload);
+                    if new_hash != old_hash {
+                        cache.content_acc = cache
+                            .content_acc
+                            .wrapping_sub(old_hash)
+                            .wrapping_add(new_hash);
+                        cache.text_hashes.insert(payload, new_hash);
+                    }
+                }
+            }
+        }
+        if !incremental_ok {
+            cache.element_hashes.clear();
+            cache.text_hashes.clear();
+            cache.dirty_elements.clear();
+            cache.dirty_texts.clear();
+            cache.content_acc = 0;
+            let mut frames = BTreeMap::new();
+            let mut checkboxes = BTreeMap::new();
+            let mut structure = DefaultHasher::new();
+            if let Some(tree) = self.trees.get(&key) {
+                collect_committed_presentation_cached(
+                    self,
+                    &tree.nodes,
+                    &mut frames,
+                    &mut checkboxes,
+                    &mut structure,
+                    &mut cache.content_acc,
+                    &mut cache.element_hashes,
+                    &mut cache.text_hashes,
+                );
+            }
+            cache.structure_hash = structure.finish();
+            cache.frames = Rc::new(frames);
+            cache.checkboxes = Rc::new(checkboxes);
+            cache.structure_dirty = false;
+            cache.initialized = true;
+        }
+        let presentation = CommittedPresentation {
+            structure: cache.structure_hash,
+            content: cache.content_acc,
+            frames: Rc::clone(&cache.frames),
+            checkboxes: Rc::clone(&cache.checkboxes),
             focused,
             focused_element,
-            ..CommittedPresentation::default()
         };
-        let mut structure = DefaultHasher::new();
-        let mut content = DefaultHasher::new();
-        collect_committed_presentation(
-            self,
-            &tree.nodes,
-            &mut presentation,
-            &mut structure,
-            &mut content,
-        );
-        presentation.structure = structure.finish();
-        presentation.content = content.finish();
+        self.committed_caches.insert(key, cache);
         if let Some(tree) = self.trees.get_mut(&key) {
             tree.committed = Some(Rc::new(presentation));
         }
@@ -798,52 +873,87 @@ impl Runtime {
 /// 内容指纹只覆盖快照渲染、但不在 `frames`/`checkboxes`/结构里的已提交
 /// 状态：纯文本节点文本、属性值与样式值。绑定槽仍是值权威，这里读取已
 /// 提交值而不重新求值。
-pub(super) fn collect_committed_presentation(
+#[inline]
+fn mix_committed_hash(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_single_text(state: &State, payload: u32) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    0u8.hash(&mut hasher);
+    payload.hash(&mut hasher);
+    hash_committed_text(state, payload, &mut hasher);
+    mix_committed_hash(hasher.finish())
+}
+
+fn hash_single_element(state: &State, element: usize) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    1u8.hash(&mut hasher);
+    element.hash(&mut hasher);
+    hash_committed_element_content(state, element, &mut hasher);
+    mix_committed_hash(hasher.finish())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_committed_presentation_cached(
     state: &State,
     nodes: &[MountedNode],
-    out: &mut CommittedPresentation,
+    frames: &mut BTreeMap<usize, (NodeId, TextFrame)>,
+    checkboxes: &mut BTreeMap<usize, (NodeId, bool)>,
     structure: &mut DefaultHasher,
-    content: &mut DefaultHasher,
+    content_acc: &mut u64,
+    element_hashes: &mut std::collections::HashMap<usize, u64>,
+    text_hashes: &mut std::collections::HashMap<u32, u64>,
 ) {
     for node in nodes {
         match node {
             MountedNode::Text(id) => {
                 0u8.hash(structure);
                 id.hash(structure);
-                hash_committed_text(state, *id, content);
+                let h = hash_single_text(state, *id);
+                *content_acc = content_acc.wrapping_add(h);
+                text_hashes.insert(*id, h);
             }
             MountedNode::Element(id) => {
                 1u8.hash(structure);
                 id.hash(structure);
                 match state.element_local(*id) {
                     LocalState::TextInput(editor) => {
-                        out.frames
-                            .insert(*id, (state.elements[*id].id, TextFrame::of(editor)));
+                        frames.insert(*id, (state.elements[*id].id, TextFrame::of(editor)));
                     }
                     LocalState::Checkbox { checked } => {
-                        out.checkboxes
-                            .insert(*id, (state.elements[*id].id, *checked));
+                        checkboxes.insert(*id, (state.elements[*id].id, *checked));
                     }
                     LocalState::None => {}
                 }
-                hash_committed_element_content(state, *id, content);
-                collect_committed_presentation(
+                let h = hash_single_element(state, *id);
+                *content_acc = content_acc.wrapping_add(h);
+                element_hashes.insert(*id, h);
+                collect_committed_presentation_cached(
                     state,
                     &state.elements[*id].children,
-                    out,
+                    frames,
+                    checkboxes,
                     structure,
-                    content,
+                    content_acc,
+                    element_hashes,
+                    text_hashes,
                 );
             }
             MountedNode::Component(id) => {
                 2u8.hash(structure);
                 id.hash(structure);
-                collect_committed_presentation(
+                collect_committed_presentation_cached(
                     state,
                     &state.components[*id].children,
-                    out,
+                    frames,
+                    checkboxes,
                     structure,
-                    content,
+                    content_acc,
+                    element_hashes,
+                    text_hashes,
                 );
             }
             MountedNode::Show(payload) => {
@@ -851,12 +961,15 @@ pub(super) fn collect_committed_presentation(
                 payload.hash(structure);
                 let show = state.nodes.show(*payload);
                 if let Some(branch) = &show.active {
-                    collect_committed_presentation(
+                    collect_committed_presentation_cached(
                         state,
                         &branch.children,
-                        out,
+                        frames,
+                        checkboxes,
                         structure,
-                        content,
+                        content_acc,
+                        element_hashes,
+                        text_hashes,
                     );
                 }
             }
@@ -864,12 +977,6 @@ pub(super) fn collect_committed_presentation(
                 4u8.hash(structure);
                 payload.hash(structure);
                 let for_node = state.nodes.for_node(*payload);
-                // 只有窗口化 For 的行带属于已提交呈现：快照仅在行高与
-                // spacer 同时存在时发布 `row_bands`，此时已挂载行不变而
-                // 总行数/窗口起点移动也已经改变滚动几何与 spacer 高度。
-                // 未窗口化 For 的这两个字段不在快照里；静态行集里从未挂载
-                // 的已删除行消失只改变 `total_rows`。`window_count` 只是
-                // 宿主请求的跨度，快照不暴露、也不标脏，同样不能进入指纹。
                 let has_row_band = for_node.host_row_band().is_some();
                 if has_row_band {
                     for_node.first_row.hash(structure);
@@ -878,9 +985,9 @@ pub(super) fn collect_committed_presentation(
                 if let Some((top, _)) = for_node.spacers {
                     5u8.hash(structure);
                     top.hash(structure);
-                    // spacer 与普通元素一样经 `collect_element` 进入快照：
-                    // 它的 role 与高度样式属于渲染内容。
-                    hash_committed_element_content(state, top, content);
+                    let h = hash_single_element(state, top);
+                    *content_acc = content_acc.wrapping_add(h);
+                    element_hashes.insert(top, h);
                 }
                 for key in &for_node.order {
                     key.hash(structure);
@@ -888,19 +995,24 @@ pub(super) fn collect_committed_presentation(
                         if has_row_band {
                             item.row_index.hash(structure);
                         }
-                        collect_committed_presentation(
+                        collect_committed_presentation_cached(
                             state,
                             &item.children,
-                            out,
+                            frames,
+                            checkboxes,
                             structure,
-                            content,
+                            content_acc,
+                            element_hashes,
+                            text_hashes,
                         );
                     }
                 }
                 if let Some((_, bottom)) = for_node.spacers {
                     6u8.hash(structure);
                     bottom.hash(structure);
-                    hash_committed_element_content(state, bottom, content);
+                    let h = hash_single_element(state, bottom);
+                    *content_acc = content_acc.wrapping_add(h);
+                    element_hashes.insert(bottom, h);
                 }
             }
         }

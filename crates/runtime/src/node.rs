@@ -50,13 +50,32 @@ pub(crate) enum NodeKindTag {
     For,
 }
 
-/// 位标志留给后续的脏路径；本切片只建立稳定布局。
+/// 节点子树脏位标志：沿父链向上传播并在已置位祖先处短路，供刷新阶段跳过干净子树。
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct DirtyFlags(u8);
 
 impl DirtyFlags {
     pub(crate) const NONE: Self = Self(0);
+    /// 自身或后代存在待求值的 `Show` / `For` 结构触发。
+    pub(crate) const SUBTREE_STRUCTURE: Self = Self(1 << 0);
+    /// 自身或后代存在待求值的文本/属性/样式值绑定。
+    pub(crate) const SUBTREE_VALUE: Self = Self(1 << 1);
+
+    #[inline]
+    pub(crate) const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, flag: Self) {
+        self.0 |= flag.0;
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, flag: Self) {
+        self.0 &= !flag.0;
+    }
 }
 
 /// 一个已分配 UI 节点；payload 指向该 kind 自己的密集 arena。
@@ -301,6 +320,43 @@ impl SlotArena {
     pub(crate) fn set_payload(&mut self, node: NodeRef, payload: u32) -> Result<(), NodeError> {
         self.get_mut(node)?.payload = payload;
         Ok(())
+    }
+
+    /// 沿父链向上置位脏标志；命中已置位的祖先立即停止，保持均摊 O(1)。
+    pub(crate) fn propagate_dirty(&mut self, mut node: NodeRef, flag: DirtyFlags) {
+        while let Ok(slot) = self.get_mut(node) {
+            if slot.dirty.contains(flag) {
+                break;
+            }
+            slot.dirty.insert(flag);
+            let Some(parent) = slot.parent else {
+                break;
+            };
+            node = parent;
+        }
+    }
+
+    /// 沿父链无条件置位直至根节点；用于刷新中途跳过或异常后修复祖先链不变量。
+    pub(crate) fn propagate_dirty_to_root(&mut self, mut node: NodeRef, flag: DirtyFlags) {
+        while let Ok(slot) = self.get_mut(node) {
+            slot.dirty.insert(flag);
+            let Some(parent) = slot.parent else {
+                break;
+            };
+            node = parent;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_dirty(&self, node: NodeRef, flag: DirtyFlags) -> bool {
+        self.get(node).is_ok_and(|slot| slot.dirty.contains(flag))
+    }
+
+    #[inline]
+    pub(crate) fn clear_dirty(&mut self, node: NodeRef, flag: DirtyFlags) {
+        if let Ok(slot) = self.get_mut(node) {
+            slot.dirty.remove(flag);
+        }
     }
 
     /// 释放节点并解除它与父/兄弟的链接；重复释放无操作。
