@@ -209,3 +209,451 @@ fn hybrid_sdf_rounded_borders_gradients_shadows_zorder_and_partial_parity() {
         "sRGB view must apply hardware transfer encode identically on SDF path, got {mid_srgb:?}"
     );
 }
+
+#[test]
+fn hybrid_sdf_partial_pill_mixed_radii_and_flush_clip_fractional_dpi() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="root"
+                style="width: 300px; height: 220px; background-color: #ffffff; position: relative"
+            >
+                // 1. 200x100 半拱形圆角（CSS 叠角缩减后 r = [100, 100, 0, 0] > min(w, h)/2 = 50）
+                <view
+                    aria:label="arch"
+                    style="position: absolute; left: 10px; top: 10px; width: 200px; height: 100px; background-color: #0044ff; border-radius: 9999px 9999px 0px 0px"
+                />
+                // 2. 齐平 overflow: hidden 裁剪盒（逻辑宽 51px 在 1.5x DPI 下右缘落于 91.5px 小数物理边界）
+                <view
+                    aria:label="flush-clip"
+                    style="position: absolute; left: 10px; top: 120px; width: 51px; height: 40px; overflow: hidden"
+                >
+                    <view
+                        aria:label="flush-child"
+                        style="width: 51px; height: 40px; background-color: #ff0000; border-radius: 8px 8px 0px 0px"
+                    />
+                </view>
+                // 3. 大圆角窄模糊外阴影：验证 u = sqrt(r - dy) 16 段积分精度与内部精确挖空
+                <view
+                    aria:label="big-radius-shadow"
+                    style="position: absolute; left: 100px; top: 120px; width: 100px; height: 80px; background-color: transparent; border-radius: 40px; box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 1)"
+                />
+            </view>
+        }
+    })
+    .expect("mount sdf geometry scene");
+
+    let snap = app.presentation().expect("snapshot");
+    let sc_1x = scene(&snap, 300.0, 220.0, 1.0);
+    let mut renderer_1x = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 300, 220).expect("cfg"),
+    );
+    let px_1x = render_into(
+        &context,
+        &mut renderer_1x,
+        &sc_1x,
+        wgpu::TextureFormat::Bgra8Unorm,
+        300,
+        220,
+    );
+    assert!(renderer_1x.last_sdf_instance_counts().0 >= 3);
+    // 半拱左上角 (10+12, 10+12) = (22, 22) 距圆心 (110, 110) 距离 ~124.5 > 100，应保持纯白背景。
+    assert_eq!(
+        px_1x.at(22, 22),
+        bgra([255, 255, 255, 255]),
+        "partial-pill arch top-left corner outside r=100 arc must stay white"
+    );
+    // 半拱顶部中点 (110, 15) 与底角 (12, 108)/(208, 108) 均须为纯蓝（r=0 底角严禁被错误削圆）。
+    assert_eq!(px_1x.at(110, 15), bgra([0, 68, 255, 255]));
+    assert_eq!(px_1x.at(12, 108), bgra([0, 68, 255, 255]));
+    assert_eq!(px_1x.at(208, 108), bgra([0, 68, 255, 255]));
+    // 大圆角透明阴影内部中心纯白挖空，外侧圆弧邻域有清晰暗影。
+    assert_eq!(px_1x.at(150, 160), bgra([255, 255, 255, 255]));
+    let arc_outside = px_1x.at(111, 131);
+    assert!(
+        arc_outside[0] < 245,
+        "large-radius narrow blurred shadow should be visible just outside corner arc, got {arc_outside:?}"
+    );
+
+    // 1.5x 小数 DPI 下验证齐平 overflow 裁剪右缘物理坐标 x = (10 + 51) * 1.5 = 91.5：
+    // 像素 x=91（覆盖 [91.0, 92.0]）与纯红子盒相交面积恰为 0.5，在白底上必须混合为 [255, 128, 128]（±2 LSB），
+    // 绝不能因 `cov * clip_cov` 二次相乘退化成 ~0.25 浅粉边（G/B ≈ 191）。
+    let sc_15x = scene(&snap, 300.0, 220.0, 1.5);
+    let px_15x = render(&context, &sc_15x, wgpu::TextureFormat::Bgra8Unorm, 450, 330);
+    let seam_px = px_15x.at(91, 220);
+    assert!(
+        seam_px[2] == 255 && (124..=132).contains(&seam_px[1]) && (124..=132).contains(&seam_px[0]),
+        "flush overflow clip at 1.5x DPI must have exact 0.5 coverage (~128 G/B), got {seam_px:?}"
+    );
+}
+
+#[test]
+fn hybrid_sdf_offscreen_filter_bleed_and_backdrop_partial_parity() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        let active = signal(false);
+        view! {
+            <view
+                aria:label="canvas"
+                style="width: 300px; height: 200px; background-color: #ffffff; position: relative"
+            >
+                // 滤镜源盒（left=20..60）带向右 40px drop-shadow 外溢到 x=60..100
+                <view
+                    aria:label="filter-src"
+                    style="position: absolute; left: 20px; top: 20px; width: 40px; height: 40px; background-color: #222222; filter: drop-shadow(40px 0px 0px rgb(0, 0, 255))"
+                />
+                // 后绘制的红色 SDF 卡片压在 drop-shadow 外溢区域（x=70..110）之上，必须盖住蓝色阴影！
+                <view
+                    aria:label="over-shadow-card"
+                    style="position: absolute; left: 70px; top: 20px; width: 40px; height: 40px; background-color: #ff0000; border-radius: 4px"
+                />
+                // 远处独立可点击按钮，触发与 filter-src 不相交的局部编码
+                <button
+                    aria:label="far-btn"
+                    style="position: absolute; left: 20px; top: 120px; width: 80px; height: 40px; border-radius: 6px"
+                    style:background-color={move || String::from(if active.get() { "#00aa44" } else { "#4466ee" })}
+                    on:click={move |_| active.set(true)}
+                />
+            </view>
+        }
+    })
+    .expect("mount filter bleed scene");
+
+    let viewport = Viewport::new(300.0, 200.0, 1.0).expect("viewport");
+    let mut scene_cache = SceneCache::new();
+    let env = test_env();
+    let paths = InteractionPaths::default();
+
+    let u1 = app.presentation_update().expect("u1");
+    let sc1 = Scene::build_cached_with_delta(
+        u1.snapshot(),
+        u1.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut scene_cache,
+    )
+    .expect("sc1");
+
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 300, 200).expect("cfg"),
+    );
+    let mut paint = PaintCache::new();
+    let mut persistent = PersistentTarget::new();
+    {
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let stats = renderer
+            .render_prepared_persistent(&sc1, &mut paint, &mut persistent, &mut encoder)
+            .expect("frame 1");
+        context.queue().submit([encoder.finish()]);
+        persistent.commit_submitted(1, !stats.partial_encode());
+        paint.commit();
+    }
+    let px1 = Pixels::read(
+        &context,
+        persistent.texture().expect("persistent tex"),
+        300,
+        200,
+    );
+    // drop-shadow 在 x=65 处可见纯蓝，而在被后绘红卡覆盖的 x=85 处必须为纯红（绝不可被 Pre-SDF 倒置到阴影下方）。
+    assert_eq!(px1.at(65, 40), bgra([0, 0, 255, 255]));
+    assert_eq!(px1.at(85, 40), bgra([255, 0, 0, 255]));
+
+    app.click_label("far-btn").expect("click far-btn");
+    let u2 = app.presentation_update().expect("u2");
+    let sc2 = Scene::build_cached_with_delta(
+        u2.snapshot(),
+        u2.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut scene_cache,
+    )
+    .expect("sc2");
+    {
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let stats = renderer
+            .render_prepared_persistent(&sc2, &mut paint, &mut persistent, &mut encoder)
+            .expect("frame 2 partial");
+        context.queue().submit([encoder.finish()]);
+        persistent.commit_submitted(2, !stats.partial_encode());
+        paint.commit();
+        assert!(stats.partial_encode());
+    }
+    let px2_partial = Pixels::read(
+        &context,
+        persistent.texture().expect("persistent tex"),
+        300,
+        200,
+    );
+    let px2_full = render(&context, &sc2, wgpu::TextureFormat::Bgra8Unorm, 300, 200);
+    assert_eq!(
+        px2_partial.differing(&px2_full),
+        Vec::new(),
+        "partial encode with off-damage filter span must match full render pixel-for-pixel"
+    );
+
+    // 同理验证含远处 backdrop-filter 的场景局部编码回退纯 Vello，与全帧零像素差分。
+    let mut app_bd = Runtime::new();
+    app_bd
+        .mount(|| {
+            let active = signal(false);
+            view! {
+                <view
+                    aria:label="canvas"
+                    style="width: 300px; height: 200px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="bg-stripe"
+                        style="position: absolute; left: 20px; top: 20px; width: 60px; height: 40px; background-color: #ff4400"
+                    />
+                    <view
+                        aria:label="glass"
+                        style="position: absolute; left: 30px; top: 25px; width: 40px; height: 30px; background-color: rgba(255, 255, 255, 0.4); backdrop-filter: blur(4px)"
+                    />
+                    <button
+                        aria:label="bd-btn"
+                        style="position: absolute; left: 20px; top: 120px; width: 90px; height: 40px; border-radius: 10px"
+                        style:background-color={move || String::from(if active.get() { "#22aa55" } else { "#2255aa" })}
+                        on:click={move |_| active.set(true)}
+                    />
+                </view>
+            }
+        })
+        .expect("mount backdrop scene");
+    let mut bd_cache = SceneCache::new();
+    let mut bd_paint = PaintCache::new();
+    let mut bd_persistent = PersistentTarget::new();
+    let bu1 = app_bd.presentation_update().expect("bu1");
+    let bsc1 = Scene::build_cached_with_delta(
+        bu1.snapshot(),
+        bu1.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut bd_cache,
+    )
+    .expect("bsc1");
+    {
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let stats = renderer
+            .render_prepared_persistent(&bsc1, &mut bd_paint, &mut bd_persistent, &mut encoder)
+            .expect("bd frame 1");
+        context.queue().submit([encoder.finish()]);
+        bd_persistent.commit_submitted(1, !stats.partial_encode());
+        bd_paint.commit();
+        assert_eq!(renderer.last_sdf_instance_counts(), (0, 0));
+    }
+    app_bd.click_label("bd-btn").expect("click bd-btn");
+    let bu2 = app_bd.presentation_update().expect("bu2");
+    let bsc2 = Scene::build_cached_with_delta(
+        bu2.snapshot(),
+        bu2.delta(),
+        viewport,
+        &env,
+        &paths,
+        &mut bd_cache,
+    )
+    .expect("bsc2");
+    {
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let stats = renderer
+            .render_prepared_persistent(&bsc2, &mut bd_paint, &mut bd_persistent, &mut encoder)
+            .expect("bd frame 2 partial");
+        context.queue().submit([encoder.finish()]);
+        bd_persistent.commit_submitted(2, !stats.partial_encode());
+        bd_paint.commit();
+        assert!(stats.partial_encode());
+        assert_eq!(renderer.last_sdf_instance_counts(), (0, 0));
+    }
+    let bd_partial = Pixels::read(
+        &context,
+        bd_persistent.texture().expect("bd persistent"),
+        300,
+        200,
+    );
+    let bd_full = render(&context, &bsc2, wgpu::TextureFormat::Bgra8Unorm, 300, 200);
+    assert_eq!(
+        bd_partial.differing(&bd_full),
+        Vec::new(),
+        "partial encode on backdrop-filter frame must stay pure-Vello for exact full-frame parity"
+    );
+}
+
+#[test]
+fn hybrid_sdf_ops_count_and_calc_background_position_fallback() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="canvas"
+                style="width: 200px; height: 120px; background-color: #ffffff; position: relative"
+            >
+                <view
+                    aria:label="visible-card"
+                    style="position: absolute; left: 10px; top: 10px; width: 60px; height: 40px; background-color: #2244cc; border-radius: 8px"
+                />
+                <view
+                    aria:label="empty-clip"
+                    style="position: absolute; left: 10px; top: 60px; width: 0px; height: 0px; overflow: hidden"
+                >
+                    <view
+                        aria:label="clipped-away"
+                        style="width: 30px; height: 30px; background-color: #ff0000"
+                    />
+                </view>
+                <view
+                    aria:label="offscreen-card"
+                    style="position: absolute; left: 500px; top: 10px; width: 40px; height: 40px; background-color: #00aa00"
+                />
+            </view>
+        }
+    })
+    .expect("mount pure sdf ops count scene");
+
+    let snap = app.presentation().expect("snapshot");
+    let sc = scene(&snap, 200.0, 120.0, 1.0);
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 200, 120).expect("cfg"),
+    );
+    let mut paint = PaintCache::new();
+    let mut persistent = PersistentTarget::new();
+    let _ = paint.prepare(&sc);
+    let (planned_ops, _) = zenui_render::planned_encode_ops_for_target(&sc, &paint, &persistent, 1.0);
+    let mut encoder = context.device().create_command_encoder(&Default::default());
+    let stats = renderer
+        .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut encoder)
+        .expect("render pure sdf");
+    context.queue().submit([encoder.finish()]);
+    assert_eq!(
+        stats.ops_encoded(),
+        planned_ops,
+        "pure-SDF ops_encoded must match planned_encode_ops_for_target even with empty-clipped and offscreen items"
+    );
+
+    // 验证 `background-position: calc(50% - 50px) 0px` 在满盒 2-stop 线性渐变上回退 Vello（零 SDF 误接管）。
+    let mut app_calc = Runtime::new();
+    app_calc
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="calc-grad"
+                    style="width: 100px; height: 40px; background-image: linear-gradient(90deg, #ff0000, #0000ff); background-position: calc(50% - 50px) 0px; background-repeat: no-repeat"
+                />
+            }
+        })
+        .expect("mount calc-pos grad");
+    let snap_calc = app_calc.presentation().expect("snap_calc");
+    let sc_calc = scene(&snap_calc, 100.0, 40.0, 1.0);
+    let mut r_calc = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 100, 40).expect("cfg"),
+    );
+    let px_calc = render_into(
+        &context,
+        &mut r_calc,
+        &sc_calc,
+        wgpu::TextureFormat::Bgra8Unorm,
+        100,
+        40,
+    );
+    assert_eq!(
+        r_calc.last_sdf_instance_counts(),
+        (0, 0),
+        "non-zero length offset in calc(50% - 50px) background-position must fall back to Vello"
+    );
+    // 向左平移 50px 且 no-repeat：右半区 x=80 处已离开渐变形瓦片，应保留清屏背景而非渐变蓝色。
+    assert_eq!(px_calc.at(80, 20), bgra(TEST_PALETTE.background));
+}
+
+#[test]
+fn wave1_transformed_text_and_fractional_dpi_zero_radius_border() {
+    let Some(context) = context() else {
+        return;
+    };
+    // 1. 旋转 90° 的文本须绕开 glifo 标量字号图集，沿垂直方向真实绘制。
+    let mut app_text = Runtime::new();
+    app_text
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 160px; height: 160px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="rot-wrap"
+                        style="position: absolute; left: 40px; top: 40px; width: 80px; height: 24px; transform: rotate(90deg)"
+                    >
+                        <text style="color: #000000; font-size: 18px">"MMMMMM"</text>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount rotated text");
+    let snap_t = app_text.presentation().expect("snap_t");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let sc_t = Scene::build_cached(
+        &snap_t,
+        Viewport::new(160.0, 160.0, 1.0).expect("vp"),
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc_t");
+    let px_t = render(&context, &sc_t, wgpu::TextureFormat::Bgra8Unorm, 160, 160);
+    // 围绕中心 (80, 52) 顺时针旋转 90° 后，字符沿 x ≈ 80 向下延伸到 y > 85（未旋转则止步于 y <= 65）。
+    let mut ink_below_85 = 0usize;
+    for y in 85..135 {
+        for x in 65..95 {
+            if px_t.at(x, y)[0] < 180 {
+                ink_below_85 += 1;
+            }
+        }
+    }
+    assert!(
+        ink_below_85 > 20,
+        "90deg rotated text must render vertically past y=85, got only {ink_below_85} dark pixels"
+    );
+
+    // 2. 1.5x 小数 DPI 下无圆角边框（inner_rect.y0 = 11 * 1.5 = 16.5）须走单路径 EvenOdd，
+    //    水平与垂直边框拼接行（y = 16）在左边框内（x = 15）必须 100% 实黑零白缝。
+    let mut app_bd = Runtime::new();
+    app_bd
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 100px; height: 100px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="box"
+                        style="position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; border: 1px solid #000000; opacity: 0.99"
+                    />
+                </view>
+            }
+        })
+        .expect("mount border seam scene");
+    let snap_b = app_bd.presentation().expect("snap_b");
+    let sc_b = scene(&snap_b, 100.0, 100.0, 1.5);
+    let px_b = render(&context, &sc_b, wgpu::TextureFormat::Bgra8Unorm, 150, 150);
+    // 物理坐标 (15, 16) 位于左边框与顶边框交汇内部，绝不能因四矩形拆分产生浅灰白缝。
+    let corner_px = px_b.at(15, 16);
+    assert!(
+        corner_px[0] < 32 && corner_px[1] < 32 && corner_px[2] < 32,
+        "1.5x DPI 0-radius border corner must be seamless dark black, got {corner_px:?}"
+    );
+}

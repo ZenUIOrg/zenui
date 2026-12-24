@@ -1152,7 +1152,16 @@ impl FilterPipelines {
         // 2. 按连续同目标 `dst` 合并开启单次 `RenderPass`。
         let mut idx = 0usize;
         while idx < passes.len() {
-            let run_dst = passes[idx].dst;
+            let first = &passes[idx];
+            let run_dst = first.dst;
+            debug_assert!(
+                first.src0 != run_dst && first.src1 != Some(run_dst),
+                "filter scheduler must never emit a self-aliasing pass"
+            );
+            if first.src0 == run_dst || first.src1 == Some(run_dst) {
+                idx += 1;
+                continue;
+            }
             let clear_first = run_dst == TexRole::LevelOutput && !*cleared_output;
             if clear_first {
                 *cleared_output = true;

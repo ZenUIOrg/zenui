@@ -256,7 +256,16 @@ pub(super) fn paint_text_shadows(
             match mask {
                 TextShadowMask::All => {
                     for run in runs {
-                        glyphs_offset(scene, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
+                        glyphs_offset(
+                            scene,
+                            resources,
+                            run,
+                            ox,
+                            oy,
+                            glyph_fallbacks,
+                            glyph_scale,
+                            item_transform,
+                        );
                     }
                 }
                 TextShadowMask::Exclude(rects, bounds) => {
@@ -269,7 +278,16 @@ pub(super) fn paint_text_shadows(
                         scene.set_fill_rule(Fill::NonZero);
                     }
                     for run in runs {
-                        glyphs_offset(scene, resources, run, ox, oy, glyph_fallbacks, glyph_scale);
+                        glyphs_offset(
+                            scene,
+                            resources,
+                            run,
+                            ox,
+                            oy,
+                            glyph_fallbacks,
+                            glyph_scale,
+                            item_transform,
+                        );
                     }
                     if cutout.is_some() {
                         scene.pop_clip();
@@ -288,6 +306,7 @@ pub(super) fn paint_text_shadows(
                                 oy,
                                 glyph_fallbacks,
                                 glyph_scale,
+                                item_transform,
                             );
                         }
                         scene.pop_clip();

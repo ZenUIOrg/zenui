@@ -422,6 +422,7 @@ impl GpuRenderer {
         {
             self.sdf_pipelines = None;
         }
+        self.last_sdf_stats = (0, 0);
         self.config = config;
     }
 
@@ -697,6 +698,7 @@ impl GpuRenderer {
         let depth_h = u16::try_from(target_tex.height()).unwrap_or(self.config.height);
         let depth_view = self.ensure_depth_view(depth_w, depth_h);
         if filter_graph::frame_has_active_backdrops(frame) {
+            self.last_sdf_stats = (0, 0);
             let encoded = backdrop_graph::render_frame_with_backdrops(
                 &self.device,
                 &self.queue,
@@ -799,6 +801,7 @@ impl GpuRenderer {
             if let Some(pipes) = self.filter_pipelines.as_mut() {
                 pipes.note_idle_frame();
             }
+            self.last_sdf_stats = (0, 0);
             stats.set_ops_encoded(0, true);
             return Ok(stats);
         }
@@ -925,6 +928,7 @@ impl GpuRenderer {
 
         // 任一局部编码前置条件未满足：全帧重建写入持久目标。
         if filter_graph::frame_has_active_backdrops(frame) {
+            self.last_sdf_stats = (0, 0);
             let encoded = backdrop_graph::render_frame_with_backdrops(
                 &self.device,
                 &self.queue,
@@ -1013,6 +1017,11 @@ impl GpuRenderer {
     fn sync_image_textures(&mut self, frame: &PaintFrame) -> Result<TextureBindings, RenderError> {
         let mut bindings = TextureBindings::new();
         if frame.display_list.image_item_indices.is_empty() {
+            if self.images.len() > MAX_RESIDENT_IMAGE_TEXTURES {
+                self.image_frame_seq = self.image_frame_seq.saturating_add(1);
+                let cur_seq = self.image_frame_seq;
+                self.evict_stale_images(cur_seq);
+            }
             return Ok(bindings);
         }
         self.image_frame_seq = self.image_frame_seq.saturating_add(1);
@@ -1058,7 +1067,7 @@ impl GpuRenderer {
         if candidates.is_empty() {
             return;
         }
-        candidates.sort_unstable_by_key(|&(seq, _)| seq);
+        candidates.sort_unstable();
         for &(_, id) in candidates.iter().take(excess) {
             self.images.remove(&id);
         }

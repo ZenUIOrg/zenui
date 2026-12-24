@@ -100,12 +100,13 @@ pub(super) struct ScheduledPass {
     pub(super) uniform_offset: u32,
 }
 
-/// 单帧 `EffectSpan` 子表与自底向上派生的离屏深度与未裁切输入包围盒。
+/// 单帧 `EffectSpan` 子表与自底向上派生的离屏深度与未裁切输入/输出包围盒。
 pub(super) struct SpanTreeBounds {
     pub(super) child_spans: Vec<Vec<u32>>,
     pub(super) active_flag: Vec<bool>,
     pub(super) subtree_depth: Vec<u32>,
     pub(super) span_input_bounds: Vec<Rect>,
+    pub(super) span_output_bounds: Vec<Rect>,
 }
 
 /// O(1) 检查展示列表是否存在至少一个需要离屏槽位的效果组（`filter` / `mask` / 嵌套 Backdrop Root）。
@@ -213,6 +214,7 @@ pub(super) fn build_span_tree_and_bounds(frame: &PaintFrame) -> SpanTreeBounds {
         active_flag,
         subtree_depth,
         span_input_bounds,
+        span_output_bounds,
     }
 }
 

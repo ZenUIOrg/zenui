@@ -32,7 +32,7 @@ pub(crate) use partial::{
 };
 pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
-pub(crate) use scrollbar::INSET as SCROLLBAR_INSET;
+pub(crate) use scrollbar::{INSET as SCROLLBAR_INSET, RADIUS as SCROLLBAR_RADIUS};
 pub use scrollbar::Scrollbar;
 
 use std::collections::HashMap;
@@ -756,6 +756,7 @@ fn paint_item(
                         0.0,
                         glyph_fallbacks,
                         glyph_scale,
+                        item_transform,
                     );
                 }
             },
@@ -784,6 +785,7 @@ fn paint_item(
             visuals,
             visible_local_clip,
             paint_scale,
+            item_transform,
             palette,
         );
     }
@@ -1027,6 +1029,7 @@ fn paint_item(
                         0.0,
                         glyph_fallbacks,
                         glyph_scale,
+                        item_transform,
                     );
                 }
             }
@@ -1049,6 +1052,7 @@ fn paint_item(
                             0.0,
                             glyph_fallbacks,
                             glyph_scale,
+                            item_transform,
                         );
                     }
                     target.pop_clip();
@@ -1085,6 +1089,7 @@ fn paint_item(
         visuals,
         visible_local_clip,
         paint_scale,
+        item_transform,
         palette,
     );
     Ok(())
@@ -1312,7 +1317,62 @@ fn intersect_rect(left: Rect, right: Rect) -> Rect {
     Rect::new(x, y, (right_edge - x).max(0.0), (bottom - y).max(0.0))
 }
 
+/// `glifo` 字形图集键按标量字号缓存（不含线性矩阵），仅在物理变换为各向同性正缩放+平移时安全。
+#[inline]
+fn is_atlas_safe_transform(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    a.is_finite()
+        && d.is_finite()
+        && a > 0.0
+        && d > 0.0
+        && b.abs() <= 1e-4
+        && c.abs() <= 1e-4
+        && (a - d).abs() <= 1e-4
+}
+
+/// 在批量 `fill_glyphs` 报 `GlyphRenderError` 时仅对跳过字形补确定性占位标记，避免重绘正常字形产生二次叠加。
+#[allow(clippy::too_many_arguments)]
+fn paint_skipped_glyph_fallbacks(
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    run: &TextRun,
+    slice: &[crate::scene::PositionedGlyph],
+    offset_x: f32,
+    offset_y: f32,
+    item_transform: Affine,
+    atlas_cache: bool,
+    error: glifo::GlyphRenderError,
+    glyph_fallbacks: &mut u64,
+) {
+    let first = error.first_skipped.index;
+    if let Some(glyph) = slice.get(first) {
+        paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
+    }
+    if error.skipped_count > 1 && first + 1 < slice.len() {
+        let mut probe = vello_gpu::Scene::new(1, 1);
+        let mut remaining = error.skipped_count - 1;
+        for glyph in &slice[first + 1..] {
+            probe.set_transform(item_transform);
+            let single = std::iter::once(glifo::Glyph {
+                id: glyph.id,
+                x: glyph.x + offset_x,
+                y: glyph.y + offset_y,
+            });
+            if fill_glyphs(&mut probe, resources, run, single, atlas_cache).is_err() {
+                paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            probe.reset();
+        }
+    }
+    *glyph_fallbacks += error.skipped_count as u64;
+}
+
 /// 绘制一个字形 run（可附加阴影偏移），并把无法绘制的字形替换成确定性标记。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn glyphs_offset(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -1321,6 +1381,7 @@ pub(super) fn glyphs_offset(
     offset_y: f32,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
+    item_transform: Affine,
 ) {
     if run.font_size() <= 0.0 {
         return;
@@ -1333,16 +1394,24 @@ pub(super) fn glyphs_offset(
     let format = run.color_glyph_format();
     if format == crate::ColorGlyphFormat::Monochrome {
         let glyphs = run.glyphs().iter().map(positioned);
-        // 常规无合成倾斜的非锯齿单色字形走 glifo GPU 字形图集（含不支持变换/图集满时自动回退直接轮廓），
-        // 避免每帧在主线程 CPU 展平并上传全屏文本稀疏条带；`font-smoothing: none` 与合成斜切（`glifo`
-        // 图集键不含 `glyph_transform` 斜切矩阵）保持直接轮廓路径。
+        // 仅在各向同性正缩放+平移、无合成倾斜且非锯齿模式下走 glifo GPU 图集；其余走直接轮廓确保变换保真。
         let has_skew = run.skew_degrees().is_finite() && run.skew_degrees() != 0.0;
-        let use_atlas = !matches!(run.font_smoothing(), FontSmoothingVal::None) && !has_skew;
+        let use_atlas = is_atlas_safe_transform(item_transform)
+            && !matches!(run.font_smoothing(), FontSmoothingVal::None)
+            && !has_skew;
         if let Err(error) = fill_glyphs(target, resources, run, glyphs, use_atlas) {
-            if let Some(glyph) = run.glyphs().get(error.first_skipped.index) {
-                paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
-            }
-            *glyph_fallbacks += error.skipped_count as u64;
+            paint_skipped_glyph_fallbacks(
+                target,
+                resources,
+                run,
+                run.glyphs(),
+                offset_x,
+                offset_y,
+                item_transform,
+                use_atlas,
+                error,
+                glyph_fallbacks,
+            );
         }
         return;
     }
@@ -1368,15 +1437,19 @@ pub(super) fn glyphs_offset(
             end = slice.len();
         }
         let batch = slice[start..end].iter().map(positioned);
-        if fill_glyphs(target, resources, run, batch, true).is_err() {
-            // 整批失败时退回逐字形定位坏字形并画确定性占位标记。
-            for glyph in &slice[start..end] {
-                let single = std::iter::once(positioned(glyph));
-                if fill_glyphs(target, resources, run, single, true).is_err() {
-                    paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
-                    *glyph_fallbacks += 1;
-                }
-            }
+        if let Err(error) = fill_glyphs(target, resources, run, batch, true) {
+            paint_skipped_glyph_fallbacks(
+                target,
+                resources,
+                run,
+                &slice[start..end],
+                offset_x,
+                offset_y,
+                item_transform,
+                true,
+                error,
+                glyph_fallbacks,
+            );
         }
         start = end;
     }

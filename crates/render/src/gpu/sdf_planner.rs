@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use zenui_style::cascade::BorderStyleVal;
 
 use crate::layout::geometry::Rect;
-use crate::paint::{CornerRadii, PaintFrame, PartialEncodePlan, ResolvedFilterSlot};
+use crate::paint::{
+    CornerRadii, PaintFrame, PartialEncodePlan, ResolvedFilterSlot, SCROLLBAR_RADIUS,
+};
 use crate::scene::{
     ClipId, ClipShape, ClipTree, DisplayPayload, EffectId, ElementPart, PaintElement,
     ResolvedStyle, TransformTree,
@@ -164,6 +166,8 @@ enum PlannedOpKind {
     /// 必须走 Vello 的展示项或离屏滤镜合成槽位。
     VelloOnly {
         item_idx: Option<u32>,
+        /// 离屏槽位在当前绘制（全帧或局部编码）中是否真实待贴回；为 `false` 时仅充当 Z-order 遮挡体。
+        active: bool,
         bounds: [f32; 4],
     },
 }
@@ -201,8 +205,12 @@ pub(super) fn plan_hybrid_frame(
     if dl.effect_spans.is_empty() || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    // 根级存在未隔离 `mix-blend-mode` 时，`vello_gpu` 需要自绘根背景以参与混合；直接走纯 Vello。
-    if pt.effects.get(EffectId::ROOT).subtree_has_blend {
+    // 根级存在未隔离 `mix-blend-mode` 或存在活跃 `backdrop-filter` 时直接走纯 Vello：
+    // 全帧 `backdrop-filter` 走 `backdrop_graph`（纯 Vello），局部编码绕过远处 `backdrop-filter` 时
+    // 同样须保持纯 Vello 管线归属一致，杜绝全帧与局部编码间的 1 LSB 漂移。
+    if pt.effects.get(EffectId::ROOT).subtree_has_blend
+        || super::filter_graph::frame_has_active_backdrops(frame)
+    {
         return None;
     }
 
@@ -212,27 +220,38 @@ pub(super) fn plan_hybrid_frame(
     let inv_w = 64.0 / phys_w;
     let inv_h = 64.0 / phys_h;
 
-    let mut child_spans: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
-    for (idx, span) in dl.effect_spans.iter().enumerate() {
-        if let Some(parent) = span.parent_span {
-            child_spans[parent as usize].push(idx as u32);
-        }
-    }
+    let (child_spans, span_output_bounds) =
+        if super::filter_graph::frame_has_active_filters(frame) {
+            let tree = super::filter_graph::build_span_tree_and_bounds(frame);
+            (tree.child_spans, Some(tree.span_output_bounds))
+        } else {
+            let mut cs: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
+            for (idx, span) in dl.effect_spans.iter().enumerate() {
+                if let Some(parent) = span.parent_span {
+                    cs[parent as usize].push(idx as u32);
+                }
+            }
+            (cs, None)
+        };
 
     // 预缓存每个 `ClipId` 的祖先链是否全为轴对齐矩形（O(clips) 均摊）。
     let mut clip_rect_cache: HashMap<u32, bool> = HashMap::new();
     let mut ops: Vec<PlannedOpKind> = Vec::with_capacity(dl.items.len());
+    let mut pure_sdf_ops_count = 0_u64;
     collect_ops_in_span(
         0,
         false,
         frame,
         &child_spans,
+        span_output_bounds.as_deref(),
+        partial,
         scale,
         palette,
         vp_rect,
         resolved_filters,
         &mut clip_rect_cache,
         &mut ops,
+        &mut pure_sdf_ops_count,
     );
 
     // Phase 1（前向扫描）：贪心将不被任何先前 Vello/非-Pre 条目遮挡的 SDF 图元推入 Pre-SDF。
@@ -299,10 +318,10 @@ pub(super) fn plan_hybrid_frame(
         }
     }
 
-    // Phase 3：生成与全帧/局部编码完全一致的 `vello_actions`，仅对当前需要绘制的条目发射 GPU 实例。
+    // Phase 3：生成与全帧/局部编码完全一致的 `vello_actions`，先集中发射全部 Pre-SDF 再集中发射
+    // 全部 Post-SDF，确保两阶段在共用实例缓冲中的索引各自连续、不互相拆断合批绘制段。
     let mut vello_actions = vec![HybridVelloAction::Full; dl.items.len()];
     let mut any_vello_work = false;
-    let mut pure_sdf_ops_count = 0_u64;
     let item_selected = |idx: u32| -> bool {
         match partial {
             Some(plan) => !plan.items_in_range(idx, idx + 1).is_empty(),
@@ -316,9 +335,6 @@ pub(super) fn plan_hybrid_frame(
                 item_idx, payload, ..
             } => {
                 let selected = item_selected(*item_idx);
-                if selected {
-                    pure_sdf_ops_count += 1;
-                }
                 match phase {
                     OpPhase::PreSdf => {
                         vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
@@ -328,9 +344,6 @@ pub(super) fn plan_hybrid_frame(
                     }
                     OpPhase::PostSdf => {
                         vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
-                        if selected {
-                            emit_payload(batches, true, payload);
-                        }
                     }
                     OpPhase::Vello => {
                         if selected {
@@ -343,9 +356,6 @@ pub(super) fn plan_hybrid_frame(
                 item_idx, payload, ..
             } => {
                 let selected = item_selected(*item_idx);
-                if selected {
-                    pure_sdf_ops_count += 1;
-                }
                 if phase == OpPhase::PreSdf {
                     vello_actions[*item_idx as usize] = HybridVelloAction::ForegroundOnly;
                     if selected {
@@ -356,17 +366,25 @@ pub(super) fn plan_hybrid_frame(
                     any_vello_work = true;
                 }
             }
-            PlannedOpKind::VelloOnly { item_idx, .. } => {
-                if item_idx.is_none_or(item_selected) {
+            PlannedOpKind::VelloOnly {
+                item_idx, active, ..
+            } => {
+                if item_idx.map_or(*active, item_selected) {
                     any_vello_work = true;
                 }
             }
         }
     }
 
-    // 若局部编码计划中包含已解析离屏滤镜槽位，确保 Vello 阶段执行以贴回滤镜图集。
-    if !resolved_filters.is_empty() {
-        any_vello_work = true;
+    for (op, &phase) in ops.iter().zip(phases.iter()) {
+        if phase == OpPhase::PostSdf
+            && let PlannedOpKind::PureSdf {
+                item_idx, payload, ..
+            } = op
+            && item_selected(*item_idx)
+        {
+            emit_payload(batches, true, payload);
+        }
     }
 
     Some(HybridPlan {
@@ -400,12 +418,15 @@ fn collect_ops_in_span(
     ancestor_forces_vello: bool,
     frame: &PaintFrame,
     child_spans: &[Vec<u32>],
+    span_output_bounds: Option<&[Rect]>,
+    partial: Option<&PartialEncodePlan>,
     scale: f32,
     palette: RenderPalette,
     vp_rect: [f32; 4],
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     clip_rect_cache: &mut HashMap<u32, bool>,
     ops: &mut Vec<PlannedOpKind>,
+    pure_sdf_ops_count: &mut u64,
 ) {
     let dl = &frame.display_list;
     let pt = &frame.property_trees;
@@ -414,17 +435,37 @@ fn collect_ops_in_span(
     if eff.is_invisible() || span.item_start >= span.item_end {
         return;
     }
-    if resolved_filters.contains_key(&span_idx) {
-        if !pt.clips.get(eff.clip_id).is_empty {
-            let b = scale_rect_to_phys(span.world_bounds, scale, vp_rect);
+    if eff.needs_offscreen_slot() {
+        let clip_node = pt.clips.get(eff.clip_id);
+        if !clip_node.is_empty {
+            // 无论该离屏滤镜组是否在局部编码 `resolved_filters` 内，均使用全帧/局部完全一致的
+            // 未裁切输出包围盒（含 `world_filter_outset` 模糊/阴影外溢，并受祖先裁剪与视口约束）
+            // 充当 Vello 遮挡体，确保重叠 SDF 条目的 Pre/Vello/Post 分类零漂移。
+            let raw_out = span_output_bounds
+                .and_then(|v| v.get(span_idx as usize).copied())
+                .map_or(span.world_bounds, |out| {
+                    super::filter_graph::union_rect_pub(span.world_bounds, out)
+                });
+            let clipped_world = super::filter_graph::intersect_rect(raw_out, clip_node.world_aabb);
+            let b = if clipped_world.width > 0.0 && clipped_world.height > 0.0 {
+                intersect_rect4(
+                    [
+                        clipped_world.x * scale - 2.0,
+                        clipped_world.y * scale - 2.0,
+                        clipped_world.right() * scale + 2.0,
+                        clipped_world.bottom() * scale + 2.0,
+                    ],
+                    vp_rect,
+                )
+            } else {
+                [0.0; 4]
+            };
             ops.push(PlannedOpKind::VelloOnly {
                 item_idx: None,
+                active: resolved_filters.contains_key(&span_idx),
                 bounds: b,
             });
         }
-        return;
-    }
-    if eff.needs_offscreen_slot() {
         return;
     }
 
@@ -438,11 +479,13 @@ fn collect_ops_in_span(
                 idx,
                 forces_vello,
                 frame,
+                partial,
                 scale,
                 palette,
                 vp_rect,
                 clip_rect_cache,
                 ops,
+                pure_sdf_ops_count,
             );
         }
         collect_ops_in_span(
@@ -450,12 +493,15 @@ fn collect_ops_in_span(
             forces_vello,
             frame,
             child_spans,
+            span_output_bounds,
+            partial,
             scale,
             palette,
             vp_rect,
             resolved_filters,
             clip_rect_cache,
             ops,
+            pure_sdf_ops_count,
         );
         cursor = child.item_end;
     }
@@ -464,11 +510,13 @@ fn collect_ops_in_span(
             idx,
             forces_vello,
             frame,
+            partial,
             scale,
             palette,
             vp_rect,
             clip_rect_cache,
             ops,
+            pure_sdf_ops_count,
         );
     }
 }
@@ -478,12 +526,17 @@ fn classify_display_item(
     idx: u32,
     forces_vello: bool,
     frame: &PaintFrame,
+    partial: Option<&PartialEncodePlan>,
     scale: f32,
     palette: RenderPalette,
     vp_rect: [f32; 4],
     clip_rect_cache: &mut HashMap<u32, bool>,
     ops: &mut Vec<PlannedOpKind>,
+    pure_sdf_ops_count: &mut u64,
 ) {
+    if partial.is_none_or(|p| !p.items_in_range(idx, idx + 1).is_empty()) {
+        *pure_sdf_ops_count += 1;
+    }
     let pt = &frame.property_trees;
     let item = &frame.display_list.items[idx as usize];
     let clip_node = pt.clips.get(item.clip_id);
@@ -495,6 +548,7 @@ fn classify_display_item(
     if forces_vello {
         ops.push(PlannedOpKind::VelloOnly {
             item_idx: Some(idx),
+            active: true,
             bounds: fallback_bounds,
         });
         return;
@@ -503,6 +557,7 @@ fn classify_display_item(
     if !clip_chain_is_pure_axis_rect(&pt.clips, &pt.transforms, item.clip_id, clip_rect_cache) {
         ops.push(PlannedOpKind::VelloOnly {
             item_idx: Some(idx),
+            active: true,
             bounds: fallback_bounds,
         });
         return;
@@ -535,6 +590,7 @@ fn classify_display_item(
     {
         ops.push(PlannedOpKind::VelloOnly {
             item_idx: Some(idx),
+            active: true,
             bounds: fallback_bounds,
         });
         return;
@@ -549,6 +605,7 @@ fn classify_display_item(
             if (sx - sy).abs() > 1e-4 {
                 ops.push(PlannedOpKind::VelloOnly {
                     item_idx: Some(idx),
+                    active: true,
                     bounds: fallback_bounds,
                 });
                 return;
@@ -556,7 +613,7 @@ fn classify_display_item(
             let (thumb_rgba, track_rgba) = bar
                 .colors()
                 .unwrap_or((palette.scrollbar_thumb, palette.scrollbar_track));
-            let r_phys = 3.0 * sx;
+            let r_phys = SCROLLBAR_RADIUS * sx;
             let make_bar = |r: Rect, rgba: [u8; 4]| -> Option<QuadInstance> {
                 if rgba[3] == 0 || r.width <= 0.0 || r.height <= 0.0 {
                     return None;
@@ -609,6 +666,7 @@ fn classify_display_item(
             if matches!(part, ElementPart::ForegroundOnly) {
                 ops.push(PlannedOpKind::VelloOnly {
                     item_idx: Some(idx),
+                    active: true,
                     bounds: fallback_bounds,
                 });
                 return;
@@ -618,6 +676,7 @@ fn classify_display_item(
             ) else {
                 ops.push(PlannedOpKind::VelloOnly {
                     item_idx: Some(idx),
+                    active: true,
                     bounds: fallback_bounds,
                 });
                 return;

@@ -24,27 +24,73 @@ fn box_pixel_coverage(pos: vec2<f32>, rect: vec4<f32>) -> f32 {
     return cx * cy;
 }
 
-// 四角独立圆角矩形精确有向距离（`radii = [tl, tr, br, bl]`，负值在内部）。
-fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
-    let rx = select(vec2<f32>(radii.x, radii.w), vec2<f32>(radii.y, radii.z), p.x > 0.0);
-    let r = select(rx.x, rx.y, p.y > 0.0);
-    let q = abs(p) - half_size + vec2<f32>(r, r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
+// 单条水平扫描线 `y` 在裁剪后像素区间 `[xlo, xhi]` 内与四角独立圆角矩形的精确相交宽度。
+// 依赖 CSS 叠角缩减不变量：`r_tl + r_bl <= h`、`r_tr + r_br <= h`、`r_tl + r_tr <= w`、`r_bl + r_br <= w`。
+fn rounded_scanline_width(
+    y: f32,
+    xlo: f32,
+    xhi: f32,
+    rect: vec4<f32>,
+    radii: vec4<f32>,
+    in_tl: bool,
+    in_tr: bool,
+    in_br: bool,
+    in_bl: bool,
+) -> f32 {
+    var lx = xlo;
+    if in_tl && y < rect.y + radii.x {
+        let dy = rect.y + radii.x - y;
+        lx = max(lx, rect.x + radii.x - sqrt(max(radii.x * radii.x - dy * dy, 0.0)));
+    } else if in_bl && y > rect.w - radii.w {
+        let dy = y - (rect.w - radii.w);
+        lx = max(lx, rect.x + radii.w - sqrt(max(radii.w * radii.w - dy * dy, 0.0)));
+    }
+    var rx = xhi;
+    if in_tr && y < rect.y + radii.y {
+        let dy = rect.y + radii.y - y;
+        rx = min(rx, rect.z - radii.y + sqrt(max(radii.y * radii.y - dy * dy, 0.0)));
+    } else if in_br && y > rect.w - radii.z {
+        let dy = y - (rect.w - radii.z);
+        rx = min(rx, rect.z - radii.z + sqrt(max(radii.z * radii.z - dy * dy, 0.0)));
+    }
+    return max(rx - lx, 0.0);
 }
 
-fn shape_coverage(pos: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
-    let size = rect.zw - rect.xy;
-    if size.x <= 0.0 || size.y <= 0.0 {
+// 像素盒 `[pos - 0.5, pos + 0.5]` 与 `rounded_rect(rect, radii) ∩ clip_rect` 的精确解析面积覆盖率：
+// - 内部像素、直边像素与 `r == 0` 直角像素直接闭式返回 `(xhi - xlo) * (yhi - ylo)`（小数 DPI 零误差）；
+// - 仅落入非零圆角扇区的极少数边界像素用 4 点 Gauss-Legendre 扫描线求积，完整支持 `r > min(w, h) / 2`
+//   （如 `border-radius: 9999px 9999px 0 0` 半拱）与齐平裁剪边界，彻底杜绝独立覆盖率相乘暗边。
+fn shape_coverage_clipped(
+    pos: vec2<f32>,
+    rect: vec4<f32>,
+    clip_rect: vec4<f32>,
+    radii: vec4<f32>,
+) -> f32 {
+    if rect.z <= rect.x || rect.w <= rect.y {
         return 0.0;
     }
-    let max_r = max(max(radii.x, radii.y), max(radii.z, radii.w));
-    if max_r <= 0.0 {
-        return box_pixel_coverage(pos, rect);
+    let xlo = max(pos.x - 0.5, max(rect.x, clip_rect.x));
+    let xhi = min(pos.x + 0.5, min(rect.z, clip_rect.z));
+    let ylo = max(pos.y - 0.5, max(rect.y, clip_rect.y));
+    let yhi = min(pos.y + 0.5, min(rect.w, clip_rect.w));
+    if xhi <= xlo || yhi <= ylo {
+        return 0.0;
     }
-    let center = 0.5 * (rect.xy + rect.zw);
-    let half_size = 0.5 * size;
-    let d = sd_rounded_box(pos - center, half_size, radii);
-    return clamp(0.5 - d, 0.0, 1.0);
+    let in_tl = radii.x > 0.0 && xlo < rect.x + radii.x && ylo < rect.y + radii.x;
+    let in_tr = radii.y > 0.0 && xhi > rect.z - radii.y && ylo < rect.y + radii.y;
+    let in_br = radii.z > 0.0 && xhi > rect.z - radii.z && yhi > rect.w - radii.z;
+    let in_bl = radii.w > 0.0 && xlo < rect.x + radii.w && yhi > rect.w - radii.w;
+    if !(in_tl || in_tr || in_br || in_bl) {
+        return (xhi - xlo) * (yhi - ylo);
+    }
+    let ym = 0.5 * (ylo + yhi);
+    let yh = 0.5 * (yhi - ylo);
+    let area =
+        0.3478548451 * rounded_scanline_width(ym - 0.8611363116 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
+        0.6521451549 * rounded_scanline_width(ym - 0.3399810436 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
+        0.6521451549 * rounded_scanline_width(ym + 0.3399810436 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
+        0.3478548451 * rounded_scanline_width(ym + 0.8611363116 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl);
+    return clamp(area * yh, 0.0, 1.0);
 }
 
 // ============================================================================
@@ -103,12 +149,7 @@ fn vs_quad(in: QuadVsIn) -> QuadVsOut {
 @fragment
 fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let pos = in.position.xy;
-    let clip_cov = box_pixel_coverage(pos, in.clip_rect);
-    if clip_cov <= 0.0 {
-        discard;
-    }
-
-    let cov_outer = shape_coverage(pos, in.bounds, in.radii);
+    let cov_outer = shape_coverage_clipped(pos, in.bounds, in.clip_rect, in.radii);
     if cov_outer <= 0.0 {
         discard;
     }
@@ -119,7 +160,7 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
         let t = clamp(dot(pos, in.extra.yz) - in.extra.w, 0.0, 1.0);
         let c0_pm = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);
         let c1_pm = vec4<f32>(in.border_or_bg2.rgb * in.border_or_bg2.a, in.border_or_bg2.a);
-        return mix(c0_pm, c1_pm, t) * (cov_outer * clip_cov);
+        return mix(c0_pm, c1_pm, t) * cov_outer;
     }
 
     let bw = in.border_widths;
@@ -127,7 +168,7 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let bg_pm = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);
 
     if !has_border {
-        return bg_pm * (cov_outer * clip_cov);
+        return bg_pm * cov_outer;
     }
 
     // `bw = [top, right, bottom, left]`；内盒与内角半径严格遵循 CSS `max(0, r - w)` + 叠角等比缩减。
@@ -149,16 +190,14 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let f_lft = select(1.0, ih / sum_lft, sum_lft > 0.0);
     let f_rgt = select(1.0, ih / sum_rgt, sum_rgt > 0.0);
     inner_radii = inner_radii * clamp(min(min(f_top, f_bot), min(f_lft, f_rgt)), 0.0, 1.0);
-    let cov_inner = shape_coverage(pos, inner_rect, inner_radii);
+    let cov_inner = shape_coverage_clipped(pos, inner_rect, in.clip_rect, inner_radii);
     let cov_ring = clamp(cov_outer - cov_inner, 0.0, 1.0);
 
-    // Mode 0.0: `background-clip: border-box`；Mode 1.0: `background-clip: padding-box`。
-    let bg_cov = select(cov_outer, cov_inner, mode > 0.5);
-    let bg_out = bg_pm * bg_cov;
+    // `ring` 与 `inner` 在像素内严格互不相交（`outer = ring ⊔ inner`）：
+    // Mode 0.0（`border-box`）环带内为边框叠在背景上，Mode 1.0（`padding-box`）环带内仅边框。
     let bd_pm = vec4<f32>(in.border_or_bg2.rgb * in.border_or_bg2.a, in.border_or_bg2.a);
-    let bd_out = bd_pm * cov_ring;
-    let combined = bd_out + bg_out * (1.0 - bd_out.a);
-    return combined * clip_cov;
+    let ring_pm = select(bd_pm + bg_pm * (1.0 - bd_pm.a), bd_pm, mode > 0.5);
+    return ring_pm * cov_ring + bg_pm * cov_inner;
 }
 
 // ============================================================================
@@ -212,13 +251,21 @@ fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
     return out;
 }
 
-// Abramowitz & Stegun 7.1.27 高精度 `erf(x)` 近似（最大绝对误差 < 1.5e-7）。
+// Abramowitz & Stegun 7.1.26 高精度 `erf(x)` 近似（最大绝对误差 < 1.5e-7）。
 fn erf_vec2(x: vec2<f32>) -> vec2<f32> {
     let s = sign(x);
     let a = abs(x);
-    let t = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
-    let t2 = t * t;
-    return s - s / (t2 * t2);
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return s * (1.0 - poly * exp(-(a * a)));
+}
+
+fn erf_f32(x: f32) -> f32 {
+    let s = sign(x);
+    let a = abs(x);
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return s * (1.0 - poly * exp(-(a * a)));
 }
 
 fn gauss_1d_interval(p: f32, half_extent: f32, inv_sqrt2_sigma: f32) -> f32 {
@@ -226,6 +273,8 @@ fn gauss_1d_interval(p: f32, half_extent: f32, inv_sqrt2_sigma: f32) -> f32 {
     return 0.5 * (e.x - e.y);
 }
 
+// 采用 `u = sqrt(r - dy)` 变量代换消除圆角尖端 `sqrt(r^2 - dy^2)` 导数奇点，
+// 16 段复用相邻端点的精确高斯 `erf` 概率权重，在全 `(r, sigma)` 域误差 < 1 LSB。
 fn integrate_rounded_cap(
     py: f32,
     px: f32,
@@ -234,25 +283,34 @@ fn integrate_rounded_cap(
     r: f32,
     y_lo: f32,
     y_hi: f32,
+    is_bottom: bool,
     inv_sqrt2_sigma: f32,
 ) -> f32 {
     if y_hi <= y_lo {
         return 0.0;
     }
-    let flat_y = hy - r;
     let flat_x = hx - r;
-    let r2 = r * r;
-    let step = (y_hi - y_lo) * 0.25;
+    let d_lo = select(max(hy + y_lo, 0.0), max(hy - y_hi, 0.0), is_bottom);
+    let d_hi = select(max(hy + y_hi, 0.0), max(hy - y_lo, 0.0), is_bottom);
+    let u0 = sqrt(d_lo);
+    let u1 = sqrt(d_hi);
+    if u1 <= u0 {
+        return 0.0;
+    }
+    let step = (u1 - u0) * (1.0 / 16.0);
+    let y_start = select(-hy + u0 * u0, hy - u0 * u0, is_bottom);
+    var ey_prev = erf_f32((y_start - py) * inv_sqrt2_sigma);
     var acc = 0.0;
-    for (var i: i32 = 0; i < 4; i = i + 1) {
-        let ya = y_lo + f32(i) * step;
-        let yb = ya + step;
-        let ym = 0.5 * (ya + yb);
-        let dy = max(abs(ym) - flat_y, 0.0);
-        let half_w = flat_x + sqrt(max(r2 - dy * dy, 0.0));
+    for (var i: i32 = 0; i < 16; i = i + 1) {
+        let ua = u0 + f32(i) * step;
+        let ub = u0 + f32(i + 1) * step;
+        let um = 0.5 * (ua + ub);
+        let y_cur = select(-hy + ub * ub, hy - ub * ub, is_bottom);
+        let ey_cur = erf_f32((y_cur - py) * inv_sqrt2_sigma);
+        let wy = 0.5 * abs(ey_cur - ey_prev);
+        ey_prev = ey_cur;
+        let half_w = flat_x + um * sqrt(max(2.0 * r - um * um, 0.0));
         let ix = gauss_1d_interval(px, half_w, inv_sqrt2_sigma);
-        let ey = erf_vec2(vec2<f32>(yb - py, ya - py) * inv_sqrt2_sigma);
-        let wy = 0.5 * (ey.x - ey.y);
         acc = acc + ix * wy;
     }
     return acc;
@@ -289,7 +347,7 @@ fn blurred_rounded_box_alpha(p: vec2<f32>, half_size: vec2<f32>, r_raw: f32, sig
         acc = acc + ix * 0.5 * (ey.x - ey.y);
     }
 
-    // 2. 上下圆角冠：各用 4 段精确嵌套 `erf` 权重的数值积分（单通道误差 < 0.15 LSB）。
+    // 2. 上下圆角冠：各用 `u = sqrt(r - dy)` 16 段精确 `erf` 权重求积。
     acc = acc + integrate_rounded_cap(
         p.y,
         p.x,
@@ -298,6 +356,7 @@ fn blurred_rounded_box_alpha(p: vec2<f32>, half_size: vec2<f32>, r_raw: f32, sig
         r,
         low,
         min(high, -flat_y),
+        false,
         inv_sqrt2_sigma,
     );
     acc = acc + integrate_rounded_cap(
@@ -308,6 +367,7 @@ fn blurred_rounded_box_alpha(p: vec2<f32>, half_size: vec2<f32>, r_raw: f32, sig
         r,
         max(low, flat_y),
         high,
+        true,
         inv_sqrt2_sigma,
     );
     return clamp(acc, 0.0, 1.0);
@@ -321,22 +381,24 @@ fn fs_shadow(in: ShadowVsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let cutout_cov = shape_coverage(pos, in.cutout_bounds, in.cutout_radii);
-    if cutout_cov >= 1.0 {
+    let cutout_cov = shape_coverage_clipped(pos, in.cutout_bounds, in.clip_rect, in.cutout_radii);
+    let unmasked_clip_cov = max(clip_cov - cutout_cov, 0.0);
+    if unmasked_clip_cov <= 0.0 {
         discard;
     }
 
     let r = in.params.x;
     let sigma = in.params.y;
-    var cov: f32;
+    var alpha: f32;
     if sigma <= 1e-4 {
-        cov = shape_coverage(pos, in.shadow_bounds, vec4<f32>(r));
+        let cov_clipped = shape_coverage_clipped(pos, in.shadow_bounds, in.clip_rect, vec4<f32>(r));
+        alpha = cov_clipped * (unmasked_clip_cov / clip_cov) * in.color.a;
     } else {
         let center = 0.5 * (in.shadow_bounds.xy + in.shadow_bounds.zw);
         let half_size = 0.5 * (in.shadow_bounds.zw - in.shadow_bounds.xy);
-        cov = blurred_rounded_box_alpha(pos - center, half_size, r, sigma);
+        let cov = blurred_rounded_box_alpha(pos - center, half_size, r, sigma);
+        alpha = cov * unmasked_clip_cov * in.color.a;
     }
-    let alpha = cov * (1.0 - cutout_cov) * clip_cov * in.color.a;
     if alpha <= 0.0 {
         discard;
     }

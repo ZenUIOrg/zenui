@@ -667,7 +667,7 @@ impl S09Pipelines {
         }
     }
 
-    /// 在单次 `RenderPass` 中合批绘制多个同目标 S09 pass（支持同 pass 内切换管线/绑定组与动态偏移）。
+    /// 在单次 `RenderPass` 中合批绘制多个同目标蒙版/仿射采样 pass（支持同 pass 内切换管线/绑定组与动态偏移）。
     pub(super) fn encode_pass_batch<'a>(
         &self,
         encoder: &mut CommandEncoder,

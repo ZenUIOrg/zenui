@@ -547,7 +547,9 @@ fn try_build_linear_gradient_quad(
                 v.bg_pos_y
             })
         });
-    if pos_x.resolve_px_f64(100.0).abs() > 1e-6 || pos_y.resolve_px_f64(100.0).abs() > 1e-6 {
+    // 满盒渐变的 `background-position` 参考基数恒为 `origin_size - tile_size == 0.0`：
+    // 只有对 `0.0` 求值为 0（如 `0%`/`50%`/`100%`/`0px`）时才零偏移；`calc(50% - 50px)` 等含非零长度项回退 Vello。
+    if pos_x.resolve_px_f64(0.0).abs() > 1e-6 || pos_y.resolve_px_f64(0.0).abs() > 1e-6 {
         return None;
     }
     let repeat = layers
