@@ -11,8 +11,8 @@
     "profile": "release",
     "fonts": "system-default"
   },
-  "git": "baee40847144-dirty",
-  "recorded_unix_seconds": 1798131101,
+  "git": "d1228337e02e",
+  "recorded_unix_seconds": 1798137660,
   "noise": {
     "warn": 0.1,
     "fail": 0.15
@@ -32,7 +32,7 @@
     "styles_resolved": 8
   },
   "measured": {
-    "allocations": 2113,
+    "allocations": 2114,
     "bindings_evaluated": 0,
     "changed_turns": 0,
     "damage_area": 780500,
@@ -55,12 +55,12 @@
   },
   "timing_ns": {
     "samples": 51,
-    "median_ns": 78311500,
-    "p50_ns": 78311500,
-    "p95_ns": 85622900,
-    "min_ns": 72753100,
-    "fast_ns": 73518320,
+    "median_ns": 75819800,
+    "p50_ns": 75819800,
+    "p95_ns": 81195600,
+    "min_ns": 71082800,
+    "fast_ns": 71726040,
     "repeats": 60
   },
-  "clock_ns": 1574800
+  "clock_ns": 1575100
 }
