@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenui_css::at_rule::PropertyRule;
 use zenui_css::parser::{
@@ -777,8 +778,17 @@ fn split_unescaped_dots(name: &str) -> Vec<String> {
     parts
 }
 
+static NEXT_SHEET_IDENTITY_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn next_sheet_identity_id() -> u64 {
+    NEXT_SHEET_IDENTITY_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub(crate) struct CompiledSheetData {
+    /// 单调递增的无 ABA 样式表身份号（避免跨 drop 地址复用碰撞）。
+    pub(crate) identity_id: u64,
     pub(crate) rules: Vec<CompiledRule>,
     pub(crate) properties: Vec<CompiledPropertyRule>,
     pub(crate) keyframes: Vec<KeyframesDef>,
@@ -821,6 +831,7 @@ impl CompiledSheet {
     pub fn empty() -> Self {
         Self {
             data: Arc::new(CompiledSheetData {
+                identity_id: next_sheet_identity_id(),
                 rules: Vec::new(),
                 properties: Vec::new(),
                 keyframes: Vec::new(),
@@ -841,10 +852,10 @@ impl CompiledSheet {
         }
     }
 
-    /// 本样式表共享存储的稳定身份键（用于渲染树按唯一表去重索引 `@media` 断点）。
+    /// 本样式表共享存储的单调无 ABA 稳定身份键（用于渲染树按唯一表去重索引 `@media` 断点）。
     #[must_use]
-    pub fn identity_key(&self) -> usize {
-        Arc::as_ptr(&self.data) as usize
+    pub fn identity_key(&self) -> u64 {
+        self.data.identity_id
     }
 
     /// 是否包含任何视口或 DPR 相关的 `@media` 规则（含文档级 `@layer`/`@property`/`@keyframes`）。
@@ -1057,6 +1068,7 @@ impl CompiledSheet {
         let mut data = match Arc::try_unwrap(self.data) {
             Ok(inner) => inner,
             Err(shared) => CompiledSheetData {
+                identity_id: next_sheet_identity_id(),
                 rules: shared.rules.clone(),
                 properties: shared.properties.clone(),
                 keyframes: shared.keyframes.clone(),
@@ -1349,6 +1361,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
     }
     Ok(CompiledSheet {
         data: Arc::new(CompiledSheetData {
+            identity_id: next_sheet_identity_id(),
             rules,
             properties: Vec::new(),
             keyframes: Vec::new(),
@@ -1513,6 +1526,7 @@ impl SheetBuilder {
             );
         CompiledSheet {
             data: Arc::new(CompiledSheetData {
+                identity_id: next_sheet_identity_id(),
                 rules,
                 properties: self.properties,
                 keyframes: self.keyframes,

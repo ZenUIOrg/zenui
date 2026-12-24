@@ -43,7 +43,7 @@
 | [0039](0039-generic-row-identity-and-for-data-entry.md) | 通用行身份与 `For` 数据入口 | accepted | 2026-12-01 | - |
 | [0040](0040-unified-ui-node-arena-and-presentation-identity.md) | 统一 UI 节点 arena 与呈现身份 | accepted | 2026-12-01 | - |
 | [0041](0041-public-test-host.md) | 公共测试宿主 `zenui-test` | accepted | 2026-12-01 | - |
-| [0042](0042-incremental-presentation-contract.md) | 增量呈现契约：快照结构共享、保留布局与 damage | superseded-in-part | 2026-12-01 | superseded by [0078](0078-incremental-emit-and-damage-closed-encode.md) |
+| [0042](0042-incremental-presentation-contract.md) | 增量呈现契约：快照结构共享、保留布局与 damage | superseded-in-part | 2026-12-01 | superseded by [0078](0078-incremental-emit-and-damage-closed-encode.md), [0094](0094-incremental-viewport-resize-and-native-dcomp-sync.md) |
 | [0043](0043-node-level-context-menu-runtime.md) | 节点级上下文菜单的运行时契约 | accepted | 2026-12-01 | supersedes [0013](0013-menu-and-tray-host-services.md) |
 | [0044](0044-typed-vocabulary-and-semantics.md) | 类型化词汇与语义：单一 registry、封闭 Role、快照 Semantics | accepted | 2026-12-01 | - |
 | [0045](0045-design-tokens-and-theming.md) | 设计 token、样式词表与主题 | superseded-in-part | 2026-12-01 | superseded by [0067](0067-bounded-relation-conditions-and-skin-as-data.md), [0073](0073-style-engine-is-a-css-cascade.md) |
@@ -95,6 +95,7 @@
 | [0091](0091-css-scroll-behavior-and-scrollbar-extensions.md) | CSS 滚动扩展与滚动条样式：单源场景求解与宿主共享平滑状态机 | accepted | 2026-12-22 | supersedes [0088](0088-unified-computed-value-motion-presence-and-target-layout.md) |
 | [0092](0092-css-will-change-contain-and-all-shorthand.md) | CSS `will-change`、`contain` 与 `all` 简写支持 | accepted | 2026-12-22 | - |
 | [0093](0093-decouple-motion-from-high-contrast.md) | 动效门控与系统高对比度正交解耦 | accepted | 2026-12-23 | supersedes [0088](0088-unified-computed-value-motion-presence-and-target-layout.md) |
+| [0094](0094-incremental-viewport-resize-and-native-dcomp-sync.md) | 视口增量级联布局与原生标题栏 DirectComposition 同步缩放 | accepted | 2026-12-25 | supersedes [0042](0042-incremental-presentation-contract.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

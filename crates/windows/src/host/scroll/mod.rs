@@ -26,6 +26,7 @@ impl Host {
         window: &mut WindowHost,
         snapshot: &mut PresentationSnapshot,
         pending: PendingScene,
+        target_size: (u32, u32),
     ) -> Result<Scene, HostError> {
         let PendingScene {
             mut scene,
@@ -88,7 +89,7 @@ impl Host {
                     .map_err(HostError::Snapshot)?;
                 let delta = update.delta().cloned();
                 *snapshot = update.into_snapshot();
-                let (width, height) = client_size(window.hwnd())?;
+                let (width, height) = target_size;
                 if width == 0 || height == 0 {
                     return Ok(scene);
                 }
@@ -112,7 +113,13 @@ impl Host {
                     }
                     // 运行时已经回滚请求；宿主保留旧窗口并继续运行。
                     Err(error) => {
-                        return self.recover_row_window_failure(window, snapshot, scene, error);
+                        return self.recover_row_window_failure(
+                            window,
+                            snapshot,
+                            scene,
+                            target_size,
+                            error,
+                        );
                     }
                 }
             }
@@ -121,7 +128,13 @@ impl Host {
                 return Err(HostError::WindowState(error));
             }
             Err(error) => {
-                return self.recover_row_window_failure(window, snapshot, scene, error);
+                return self.recover_row_window_failure(
+                    window,
+                    snapshot,
+                    scene,
+                    target_size,
+                    error,
+                );
             }
         };
         // 结构 turn 的 typed fault（绑定读取失败、cleanup panic、被拒绝的
@@ -139,7 +152,7 @@ impl Host {
             .map_err(HostError::Snapshot)?;
         let delta = update.delta().cloned();
         *snapshot = update.into_snapshot();
-        let (width, height) = client_size(window.hwnd())?;
+        let (width, height) = target_size;
         if width == 0 || height == 0 {
             // 零尺寸没有可呈现的几何；保留第一遍场景直到尺寸恢复。
             return Ok(scene);
@@ -157,6 +170,7 @@ impl Host {
         window: &mut WindowHost,
         snapshot: &mut PresentationSnapshot,
         scene: Scene,
+        target_size: (u32, u32),
         error: WindowError,
     ) -> Result<Scene, HostError> {
         self.note_window_diagnostic(
@@ -173,7 +187,7 @@ impl Host {
             return Ok(scene);
         }
         *snapshot = fresh;
-        let (width, height) = client_size(window.hwnd())?;
+        let (width, height) = target_size;
         if width == 0 || height == 0 {
             return Ok(scene);
         }

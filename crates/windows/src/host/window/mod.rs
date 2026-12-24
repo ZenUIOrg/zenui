@@ -293,11 +293,15 @@ impl Host {
             blink_timer,
             scene_cache,
         );
-        let initial_theme = match config.appearance {
-            Appearance::Light => &host.theme_light,
-            Appearance::Dark => &host.theme_dark,
+        let initial_theme = if host.system_preferences.high_contrast() {
+            zenui_style::theme::Theme::high_contrast(high_contrast_colors())
+        } else {
+            match config.appearance {
+                Appearance::Light => host.theme_light.clone(),
+                Appearance::Dark => host.theme_dark.clone(),
+            }
         };
-        if let Ok(pal) = zenui_render::RenderPalette::from_theme(initial_theme) {
+        if let Ok(pal) = zenui_render::RenderPalette::from_theme(&initial_theme) {
             sync_backdrop_surface(
                 &host.device,
                 &host.queue,
@@ -958,10 +962,35 @@ impl Host {
         let _ = self.vblank.set_active(active);
     }
 
+    /// 统一退出模态缩放清理（供 `WM_EXITSIZEMOVE`、`WM_CANCELMODE`、`WM_CAPTURECHANGED` 与 `WM_KILLFOCUS` 共用）：
+    /// 释放残留暂存帧、补发延后无障碍树、将过分配的 512px 分桶交换链收缩回精确客户区并恢复动效节拍。
+    pub(super) fn leave_size_move_window(
+        &mut self,
+        window: &mut WindowHost,
+    ) -> Result<(), HostError> {
+        let was_active = std::mem::replace(&mut window.in_size_move, false);
+        window.staged_resize_frame = None;
+        if was_active {
+            crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+        }
+        let needs_shrink = client_size(window.hwnd()).ok().is_some_and(|(w, h)| {
+            w > 0
+                && h > 0
+                && (window.surface_config.width != w || window.surface_config.height != h)
+        });
+        if needs_shrink && !window.close_requested {
+            window.last_presented_geom = None;
+            window.paint_requested = true;
+            self.render_current(window)?;
+        } else if was_active || window.scene.as_ref().is_some_and(Scene::is_animating) {
+            schedule_motion_frame(self, window);
+        }
+        Ok(())
+    }
+
     /// 切换窗口的 `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` 模态缩放标志：
     /// - 进入模态循环时解除批处理重绘抑制、暂停独立 VBlank 节拍（保留 `motion_clock`）；
-    /// - 退出模态循环或 `WM_CANCELMODE` 时释放残留暂存帧、补发延后的无障碍树，若主交换链处于
-    ///   512px 分桶过分配状态则一次性收缩回精确客户区尺寸并恢复 `PersistentTarget` 与动画节拍。
+    /// - 退出模态循环或 `WM_CANCELMODE` 时调用 [`Self::leave_size_move_window`] 完成收缩与节拍恢复。
     pub(super) fn set_in_size_move(&mut self, hwnd: HWND, active: bool) {
         if active {
             self.in_message_batch = false;
@@ -983,32 +1012,9 @@ impl Host {
             self.sync_vblank_state();
             return;
         }
-        let mut need_shrink_repaint = false;
-        let mut was_active = false;
-        if let Some(window) = self.windows.get_mut(key) {
-            was_active = window.in_size_move;
-            window.in_size_move = false;
-            window.staged_resize_frame = None;
-            if was_active {
-                crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
-                if let Ok((w, h)) = client_size(hwnd)
-                    && w > 0
-                    && h > 0
-                    && (window.surface_config.width != w || window.surface_config.height != h)
-                {
-                    window.last_presented_geom = None;
-                    window.paint_requested = true;
-                    need_shrink_repaint = true;
-                }
-            }
-        }
-        if need_shrink_repaint {
-            self.paint(hwnd);
-        } else if was_active {
-            let _ = self.with_window(key, |host, window| {
-                schedule_motion_frame(host, window);
-                Ok(())
-            });
+        let result = self.with_window(key, |host, window| host.leave_size_move_window(window));
+        if let Err(error) = result {
+            self.deferred_error.get_or_insert(error);
         }
     }
 
@@ -1321,11 +1327,15 @@ impl Host {
             blink_timer,
             scene_cache,
         );
-        let initial_theme = match self.runtime.appearance() {
-            Appearance::Light => &self.theme_light,
-            Appearance::Dark => &self.theme_dark,
+        let initial_theme = if self.system_preferences.high_contrast() {
+            zenui_style::theme::Theme::high_contrast(high_contrast_colors())
+        } else {
+            match self.runtime.appearance() {
+                Appearance::Light => self.theme_light.clone(),
+                Appearance::Dark => self.theme_dark.clone(),
+            }
         };
-        if let Ok(pal) = zenui_render::RenderPalette::from_theme(initial_theme) {
+        if let Ok(pal) = zenui_render::RenderPalette::from_theme(&initial_theme) {
             sync_backdrop_surface(&self.device, &self.queue, &mut new_window, pal.background);
         }
         self.insert_window(new_window);
@@ -1770,6 +1780,7 @@ impl WindowHost {
             backdrop_config,
             backdrop_color: None,
             last_presented_geom: None,
+            surface_needs_present: true,
             drop_target: None,
             native,
             menu,

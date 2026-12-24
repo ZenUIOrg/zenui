@@ -728,6 +728,9 @@ struct WindowHost {
     /// 最近一次成功呈现的 `(物理宽, 物理高, DPI, 快照版本, 环境代际, 交互代际)`，
     /// 用于 `WM_WINDOWPOSCHANGED` -> `WM_SIZE`/`WM_DPICHANGED` 精确去重。
     last_presented_geom: Option<(u32, u32, u32, u64, u64, u64)>,
+    /// 主交换链自创建或 `surface.configure` 重配后尚未成功 `present` 过一帧；
+    /// 为真时禁止 `render_snapshot` 走空帧跳过分支，确保新分配的后备缓冲必然被绘制并呈现。
+    surface_needs_present: bool,
     /// 可见且有 `on_drop` 的窗口的 OLE drop target；在 HWND 销毁前撤销。
     drop_target: Option<DropRegistration>,
     native: NativeWindow,

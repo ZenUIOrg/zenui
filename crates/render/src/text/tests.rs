@@ -1568,4 +1568,42 @@ fn resize_sweep_interval_and_single_line_caches_match_fresh_shaper_bit_for_bit()
         drag_shaper.shaped.len()
     );
     assert_eq!(drag_shaper.prebreak.len(), 2);
+
+    // 负 letter-spacing 与 RTL + text-align:left 必须禁用贪心区间复用，避免 w_max 高估或方向偏移。
+    let neg_tracking = TextStyle {
+        letter_spacing: StyleLetterSpacing::from_fixed(-24),
+        ..TextStyle::DEFAULT
+    };
+    let rtl_left_break = TextStyle {
+        direction: Direction::Rtl,
+        align: TextAlignVal::Left,
+        word_break: WordBreak::BreakAll,
+        ..TextStyle::DEFAULT
+    };
+    let mut edge_shaper = TextShaper::new();
+    for (label, text, style) in [
+        ("neg-tracking", "hello WWii", neg_tracking),
+        ("rtl-left-break", "hello world 12345", rtl_left_break),
+    ] {
+        for w_int in 20..=140 {
+            let w = w_int as f32;
+            let cached = edge_shaper.shape(text, w, style);
+            let mut fresh_shaper = TextShaper::new();
+            let fresh = fresh_shaper.shape(text, w, style);
+            assert_eq!(
+                cached.layout().len(),
+                fresh.layout().len(),
+                "{label}: line count diverged at width={w}"
+            );
+            assert!(
+                (cached.layout().width() - fresh.layout().width()).abs() < 1e-3
+                    && (cached.layout().height() - fresh.layout().height()).abs() < 1e-3,
+                "{label}: dims diverged at width={w}"
+            );
+        }
+    }
+    assert!(
+        edge_shaper.interval_shaped.buckets.is_empty(),
+        "negative letter-spacing and RTL text must not populate interval_shaped"
+    );
 }

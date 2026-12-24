@@ -239,6 +239,7 @@ pub(super) struct NodeEmitRecord {
     pub(super) cascade_transform: Option<CascadeTransform>,
     pub(super) target_transform: zenui_style::PaintTransform,
     pub(super) target_cascade_transform: Option<CascadeTransform>,
+    pub(super) target_paint_visuals: Option<Arc<PaintVisuals>>,
     pub(super) paint_visuals: Option<Arc<PaintVisuals>>,
 }
 
@@ -276,6 +277,7 @@ impl NodeEmitRecord {
         cascade_transform: Option<CascadeTransform>,
         target_transform: zenui_style::PaintTransform,
         target_cascade_transform: Option<CascadeTransform>,
+        target_paint_visuals: Option<Arc<PaintVisuals>>,
         paint_visuals: Option<Arc<PaintVisuals>>,
     ) -> Self {
         Self {
@@ -314,6 +316,7 @@ impl NodeEmitRecord {
             cascade_transform,
             target_transform,
             target_cascade_transform,
+            target_paint_visuals,
             paint_visuals,
         }
     }
@@ -565,12 +568,19 @@ pub(super) fn try_incremental_emit(
             || resolved.has_declared_backdrop_filter()
             || resolved.has_declared_mask();
         let target_style = meta.target_resolved.unwrap_or(resolved);
+        let target_transform_unchanged = target_style.transform() == rec.target_transform
+            && meta.target_cascade_transform == rec.target_cascade_transform
+            && target_transform_inputs_equal(
+                meta.target_paint_visuals.as_deref(),
+                rec.target_paint_visuals.as_deref(),
+            );
         let transform_changed = meta.cascade_transform != rec.cascade_transform
             || resolved.transform() != prev_resolved.transform();
         let can_leaf_transform = !rec.has_children
             && !rec.has_pseudos
             && !rec.is_text_input
             && !rec.has_scene_decorations
+            && !prev_el.scroll_style().scroll_snap_align.is_active()
             && meta.slide.is_none()
             && rec.self_local_offset == Point::ZERO
             && rec.self_clip_id == rec.content_clip_id
@@ -587,14 +597,14 @@ pub(super) fn try_incremental_emit(
             && !base_pt
                 .effects
                 .has_ancestor_filter_outset(rec.self_effect_id)
-            && target_style.transform() == rec.target_transform
-            && meta.target_cascade_transform == rec.target_cascade_transform
+            && target_transform_unchanged
             && rec.own_effect_node.is_some()
             && rec
                 .own_transform_node
                 .is_some_and(|tid| base_pt.clips.get(rec.self_clip_id).transform_id != tid);
         if rec.has_pseudos
             || meta.slide.is_some()
+            || !target_transform_unchanged
             || (transform_changed && !can_leaf_transform)
             || rec.has_scene_decorations
             || !resolved_structural_equal(
@@ -674,9 +684,10 @@ pub(super) fn try_incremental_emit(
             if !leaf_transform_preserves_scroll_extents(
                 layout,
                 &baseline.scene,
+                base_pt,
+                own_tid,
                 tnode,
                 prev_el,
-                parent_world,
                 new_visual_bounds,
             ) {
                 return None;
@@ -1220,24 +1231,41 @@ fn has_active_filter_ancestor(pt: &PropertyTrees, mut eid: EffectId) -> bool {
     false
 }
 
+/// 校验目标变换的原点与参考盒输入在增量路径中未发生变更（避免 `transform-origin`/`transform-box`
+/// 过渡启动期当前帧仍未变化，却提前改变了 `target_visual_bounds` / `target_world_transform`）。
+fn target_transform_inputs_equal(a: Option<&PaintVisuals>, b: Option<&PaintVisuals>) -> bool {
+    let key = |v: Option<&PaintVisuals>| {
+        v.map(|p| (p.transform_origin, p.transform_box))
+            .unwrap_or((None, zenui_style::cascade::TransformBoxVal::ViewBox))
+    };
+    key(a) == key(b)
+}
+
 /// 校验 Tier 1C 叶节点变换更新不会改变任何祖先滚动容器或窗口根的 `content_extent` / `max_offset`。
 ///
 /// 在全量 `scroll::measure` 中，带声明变换的节点会将其变换后边界正向传播至未裁剪的祖先滚动容器与窗口根。
-/// 仅当父链为纯平移、处于普通内容层、节点与未裁剪祖先均为流内定位，且新旧视觉边界均严格小于每个受影响
-/// 滚动容器与根的内容极限（避免成为或超越极值项）时，原地变换更新才与全量发射严格等价。
+/// 仅当变换树全部祖先节点逐级均为纯平移（排除相互抵消的旋转/缩放）、处于普通内容层、节点与未裁剪祖先均
+/// 为流内定位，且新旧视觉边界在对应滚动容器世界坐标系下均严格小于容器与根的内容极限时，原地变换更新才与
+/// 全量发射严格等价。
 fn leaf_transform_preserves_scroll_extents(
     layout: &RetainedLayout,
     scene: &Scene,
+    pt: &PropertyTrees,
+    own_tid: TransformId,
     tnode: TaffyNodeId,
     prev_el: &super::SceneElement,
-    parent_world: PaintMatrix,
     new_visual_bounds: Rect,
 ) -> bool {
     if prev_el.layer != super::SceneLayer::Content {
         return false;
     }
-    if !parent_world.is_pure_translation() {
-        return false;
+    let mut ancestor_tid = pt.transforms.get(own_tid).parent;
+    while let Some(tid) = ancestor_tid {
+        let node = pt.transforms.get(tid);
+        if !node.local.is_pure_translation() {
+            return false;
+        }
+        ancestor_tid = node.parent;
     }
     let old_vb = prev_el.visual_bounds;
     if !(old_vb.x.is_finite()
@@ -1270,9 +1298,21 @@ fn leaf_transform_preserves_scroll_extents(
                 if let super::build::Kind::Element(ancestor_id) = meta.kind
                     && let Some(sc) = scene.scroll_container(Some(ancestor_id))
                 {
-                    let sc_right = sc.padding_box().x - sc.offset().x() as f32 + sc.content_width();
-                    let sc_bottom =
-                        sc.padding_box().y - sc.offset().y() as f32 + sc.content_height();
+                    let Some(sc_el) = scene.node(ancestor_id) else {
+                        return false;
+                    };
+                    if !sc_el.world_transform.is_pure_translation() {
+                        return false;
+                    }
+                    // 将未变换的 `ScrollContainer::padding_box` / `content_{width,height}` 映射到世界坐标，
+                    // 精确抵消滚动容器自身及其祖先的 CSS 平移（同时保留容器与叶子之间的子平移）。
+                    let sc_world_origin = sc_el.world_transform.map_point(Point::ZERO);
+                    let sc_right = sc_world_origin.x + (sc.padding_box().x - sc_el.rect.x)
+                        - sc.offset().x() as f32
+                        + sc.content_width();
+                    let sc_bottom = sc_world_origin.y + (sc.padding_box().y - sc_el.rect.y)
+                        - sc.offset().y() as f32
+                        + sc.content_height();
                     if !clamped_x
                         && (old_vb.right() + 0.5 >= sc_right
                             || new_visual_bounds.right() + 0.5 >= sc_right)

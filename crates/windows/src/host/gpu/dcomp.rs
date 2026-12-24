@@ -2,7 +2,7 @@
 //!
 //! 核心架构（不以无边框自绘逃避原生 `WS_OVERLAPPEDWINDOW` 标题栏）：
 //! 1. **自管 DComp 视觉树**：每窗口由宿主直接持有 `IDCompositionDevice` + `IDCompositionTarget(topmost=false)`
-//!    + `root_visual` -> `[bottom] backdrop_visual (4×4 wgpu::Surface 缩放 4096×4096)` +
+//!    + `root_visual` -> `[bottom] backdrop_visual (4×4 wgpu::Surface 按 4096 倍放大至 16384×16384)` +
 //!      `[top] content_visual (主交换链 1:1 物理像素 + 可复用 IDCompositionRectangleClip + NEAREST_NEIGHBOR/HARD)`；
 //! 2. **零 `ResizeBuffers` 拖拽缩放**：进入 `WM_ENTERSIZEMOVE` 后主交换链按 512px 桶向上增长，
 //!    99% 拖拽步完全不触发 `surface.configure` 的设备全排空与 `ResizeBuffers`，退出缩放时收缩回精确客户区尺寸；
@@ -45,15 +45,26 @@ const RESIZE_FENCE_TIMEOUT_MS: u32 = 2;
 /// 4×4 纯色底衬的放大倍率（`4 * 4096 = 16384` 物理像素，覆盖 16K 桌面且由 DWM 自动裁剪至 `rcClient`）。
 const BACKDROP_SCALE_FACTOR: f32 = 4096.0;
 
-/// 将拖拽目标维度加上余量后向上取整至 512px 步长桶，同时不超过设备 2D 纹理上限。
+/// 将拖拽目标维度加上余量后向上取整至 512px 步长桶，同时不超过设备 2D 纹理上限与 `u16::MAX`。
 pub(in crate::host) fn bucket_512(dim: u32, max_dim: u32) -> u32 {
     let min_dim = dim.max(1);
-    let cap = max_dim.max(min_dim);
+    let cap = max_dim.min(u32::from(u16::MAX)).max(min_dim);
     let padded = min_dim.saturating_add(SWAPCHAIN_GROW_HEADROOM_PX);
     let rounded = padded
         .checked_next_multiple_of(SWAPCHAIN_BUCKET_PX)
         .unwrap_or(cap);
     rounded.min(cap).max(min_dim)
+}
+
+/// 设备恢复重建多窗口时的临时承载结构，以字段声明顺序强制保证
+/// `surface` 与 `backdrop_surface` 在错误展开路径上同样先于 `dcomp` 释放。
+pub(in crate::host) struct StagedWindowPresentation {
+    pub(in crate::host) surface: wgpu::Surface<'static>,
+    pub(in crate::host) backdrop_surface: wgpu::Surface<'static>,
+    pub(in crate::host) dcomp: DCompWindowState,
+    pub(in crate::host) backdrop_config: wgpu::SurfaceConfiguration,
+    pub(in crate::host) surface_config: wgpu::SurfaceConfiguration,
+    pub(in crate::host) key: &'static str,
 }
 
 /// 宿主自管的单窗口 DirectComposition 视觉树。
@@ -62,14 +73,15 @@ pub(in crate::host) fn bucket_512(dim: u32, max_dim: u32) -> u32 {
 /// 且必须在 `NativeWindow`（`DestroyWindow(hwnd)`）之前释放；设备丢失重建时
 /// 同样必须先释放旧的 `DCompWindowState`（销毁旧 `IDCompositionTarget`），
 /// 再为同一 `HWND` 创建新目标，避免 `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`。
+/// 内部字段将 `device` 置于末尾，使子视觉与目标对象按声明顺序先于设备释放。
 pub(in crate::host) struct DCompWindowState {
-    device: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _root_visual: IDCompositionVisual,
-    backdrop_visual: IDCompositionVisual,
-    _backdrop_scale: IDCompositionScaleTransform,
-    content_visual: IDCompositionVisual,
     content_clip: IDCompositionRectangleClip,
+    content_visual: IDCompositionVisual,
+    _backdrop_scale: IDCompositionScaleTransform,
+    backdrop_visual: IDCompositionVisual,
+    _root_visual: IDCompositionVisual,
+    _target: IDCompositionTarget,
+    device: IDCompositionDevice,
     clipped_size: (u32, u32),
 }
 
@@ -101,7 +113,7 @@ impl DCompWindowState {
             HostError::Surface(format!("CreateVisual(content) failed: {error}"))
         })?;
 
-        // 安全：`device` 为有效 COM 对象；为 4×4 底衬视觉配置 4096×4096 最近邻硬边缩放。
+        // 安全：`device` 为有效 COM 对象；为 4×4 底衬视觉配置 4096 倍最近邻硬边缩放（覆盖 16384×16384 物理像素）。
         let backdrop_scale = unsafe { device.CreateScaleTransform() }
             .map_err(|error| HostError::Surface(format!("CreateScaleTransform failed: {error}")))?;
         // 安全：`backdrop_scale` 为刚创建的有效 COM 对象。
@@ -149,13 +161,13 @@ impl DCompWindowState {
         .map_err(|error| HostError::Surface(format!("DComp visual tree attach failed: {error}")))?;
 
         Ok(Self {
-            device,
-            _target: target,
-            _root_visual: root_visual,
-            backdrop_visual,
-            _backdrop_scale: backdrop_scale,
-            content_visual,
             content_clip,
+            content_visual,
+            _backdrop_scale: backdrop_scale,
+            backdrop_visual,
+            _root_visual: root_visual,
+            _target: target,
+            device,
             clipped_size: (w, h),
         })
     }
@@ -213,7 +225,7 @@ impl DCompWindowState {
 /// 消除每次 `WM_NCCALCSIZE` 有界等待新建内核事件句柄的开销；设备丢失重建时随旧 `Device`
 /// 一并释放并在新 `Device` 上重建。
 pub(in crate::host) struct ResizeSyncFence {
-    fence: ID3D12Fence,
+    fence: Option<ID3D12Fence>,
     event: HANDLE,
     next_value: u64,
 }
@@ -229,11 +241,11 @@ impl ResizeSyncFence {
                 .CreateFence(0, D3D12_FENCE_FLAG_NONE)
                 .ok()?
         };
-        // 安全：创建无名自动复位内核事件，由 `Drop` 负责 `CloseHandle`。
+        // 安全：创建无名自动复位内核事件，由 `Drop` 先释放围栏再关闭句柄。
         let event =
             unsafe { CreateEventW(None, false, false, windows_core::PCWSTR::null()) }.ok()?;
         Some(Self {
-            fence,
+            fence: Some(fence),
             event,
             next_value: 0,
         })
@@ -243,39 +255,50 @@ impl ResizeSyncFence {
     ///
     /// - 必须在 `wgpu::Queue::submit` 之后直接对 `ID3D12CommandQueue` 发信号（不可用 `add_signal_fence`），
     ///   防止 `wgpu-core` 内部先冲刷 `pending_writes` 导致信号提前触发；
-    /// - 循环核对 `GetCompletedValue() >= target` 并在设置完成事件前复位 `event`，
-    ///   杜绝上一帧超时后的迟到信号造成虚假早退。
+    /// - 循环核对 `GetCompletedValue() >= target`（含设备移除返回 `u64::MAX` 立即退出）并在设置完成事件前
+    ///   复位 `event`，杜绝上一帧超时后的迟到信号造成虚假早退。
     pub(in crate::host) fn signal_and_wait(&mut self, queue: &wgpu::Queue, timeout_ms: u32) {
         if timeout_ms == 0 {
             return;
         }
+        let Some(fence) = self.fence.as_ref() else {
+            return;
+        };
         self.next_value = self.next_value.wrapping_add(1).max(1);
         let target = self.next_value;
-        // 安全：仅在当前调用帧短暂借用 DX12 命令队列并发出 FIFO 围栏信号；`self.fence` 同属当前设备。
+        // 安全：仅在当前调用帧短暂借用 DX12 命令队列并发出 FIFO 围栏信号；`fence` 同属当前设备。
         let signaled = unsafe {
             queue
                 .as_hal::<wgpu::hal::api::Dx12>()
-                .is_some_and(|hal_queue| hal_queue.as_raw().Signal(&self.fence, target).is_ok())
+                .is_some_and(|hal_queue| hal_queue.as_raw().Signal(fence, target).is_ok())
         };
         if !signaled {
             return;
         }
-        // 安全：`self.fence` 与 `self.event` 均在本结构生命周期内有效。
+        // 安全：`fence` 与 `self.event` 均在本结构生命周期内有效。
         unsafe {
-            if self.fence.GetCompletedValue() >= target {
+            let completed = fence.GetCompletedValue();
+            if completed == u64::MAX || completed >= target {
                 return;
             }
             let _ = ResetEvent(self.event);
-            if self.fence.SetEventOnCompletion(target, self.event).is_err() {
+            if fence.SetEventOnCompletion(target, self.event).is_err() {
                 return;
             }
             let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
-            while self.fence.GetCompletedValue() < target {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let remain_ms = remaining.as_millis().min(u128::from(timeout_ms)) as u32;
-                if remain_ms == 0 {
+            loop {
+                let completed = fence.GetCompletedValue();
+                if completed == u64::MAX || completed >= target {
                     break;
                 }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let remain_ms = remaining
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(u128::from(timeout_ms)) as u32;
                 let _ = WaitForSingleObject(self.event, remain_ms);
             }
         }
@@ -284,6 +307,8 @@ impl ResizeSyncFence {
 
 impl Drop for ResizeSyncFence {
     fn drop(&mut self) {
+        // 先释放 `ID3D12Fence` 再关闭内核事件句柄，确保没有挂起的 `SetEventOnCompletion` 引用已关闭句柄。
+        self.fence = None;
         // 安全：`self.event` 由 `CreateEventW` 创建且唯一归本结构所有，仅在此处关闭一次。
         unsafe {
             let _ = CloseHandle(self.event);
@@ -300,8 +325,8 @@ pub(in crate::host) struct StagedResizeFrame {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) dpi: u32,
-    pub(super) scene: Scene,
-    pub(super) snapshot: PresentationSnapshot,
+    pub(in crate::host) scene: Scene,
+    pub(in crate::host) snapshot: PresentationSnapshot,
 }
 
 /// 从宿主自管的 `IDCompositionVisual` 创建 `wgpu::Surface`。
@@ -319,6 +344,54 @@ pub(in crate::host) unsafe fn create_visual_surface(
         instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual_raw))
     }
     .map_err(|error| HostError::Surface(error.to_string()))
+}
+
+/// 为一个已存在的 surface 选择非 sRGB BGRA 交换链配置（Mailbox + 3 缓冲 + Opaque）。
+///
+/// 主题派生的调色板字节是 sRGB 编码值；只有非 sRGB 视图能原样保存它们。
+/// sRGB 视图会再做一次编码，因此这里明确拒绝而不是静默产出错误颜色。
+pub(in crate::host) fn surface_configuration(
+    adapter: &wgpu::Adapter,
+    surface: &wgpu::Surface<'_>,
+    width: u32,
+    height: u32,
+) -> Result<wgpu::SurfaceConfiguration, HostError> {
+    let capabilities = surface.get_capabilities(adapter);
+    if !capabilities
+        .formats
+        .contains(&wgpu::TextureFormat::Bgra8Unorm)
+    {
+        return Err(HostError::Surface(String::from(
+            "the DX12 surface offers no non-sRGB BGRA format; an sRGB-only surface needs an explicit conversion",
+        )));
+    }
+    let mut config = surface
+        .get_default_config(adapter, width.max(1), height.max(1))
+        .ok_or_else(|| {
+            HostError::Surface(String::from("the surface has no default configuration"))
+        })?;
+    config.format = wgpu::TextureFormat::Bgra8Unorm;
+    config.present_mode = if capabilities
+        .present_modes
+        .contains(&wgpu::PresentMode::Mailbox)
+    {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    };
+    // `desired_maximum_frame_latency = 2` 在 DX12 后端保证 `BufferCount = 3`（真三缓冲），
+    // 使 `Mailbox` (`Present(0, 0)`) 与 `DontWait` 在 240Hz 拖拽缩放下永不阻塞等待回扫。
+    config.desired_maximum_frame_latency = 2;
+    if capabilities
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::Opaque)
+    {
+        config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+    }
+    if capabilities.usages.contains(wgpu::TextureUsages::COPY_DST) {
+        config.usage |= wgpu::TextureUsages::COPY_DST;
+    }
+    Ok(config)
 }
 
 /// 为 4×4 纯色防闪烁底衬表面构造交换链配置（2 缓冲、Opaque、`RENDER_ATTACHMENT`）。
@@ -455,7 +528,11 @@ impl Host {
                 window.env_generation,
                 window.interaction.generation(),
             );
-            if window.last_presented_geom == Some(key) && !window.paint_requested && rev_matches {
+            if !window.surface_needs_present
+                && window.last_presented_geom == Some(key)
+                && !window.paint_requested
+                && rev_matches
+            {
                 return Ok(());
             }
             host.stage_resize_frame(window, new_w, new_h, dpi)
@@ -465,7 +542,7 @@ impl Host {
         }
     }
 
-    fn stage_resize_frame(
+    pub(in crate::host) fn stage_resize_frame(
         &mut self,
         window: &mut WindowHost,
         width: u32,
@@ -512,8 +589,12 @@ impl Host {
             snapshot_changed,
         )?;
         let row_windows = pending_row_windows(&scene);
-        let scene =
-            self.apply_row_windows(window, &mut snapshot, PendingScene { scene, row_windows })?;
+        let scene = self.apply_row_windows(
+            window,
+            &mut snapshot,
+            PendingScene { scene, row_windows },
+            (width, height),
+        )?;
 
         sync_backdrop_surface(
             &self.device,
@@ -535,10 +616,14 @@ impl Host {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => break frame,
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    window.paint_requested = true;
+                    window.last_presented_geom = None;
                     return Ok(());
                 }
                 wgpu::CurrentSurfaceTexture::Outdated if !reconfigured => {
                     window.persistent_target.invalidate();
+                    window.surface_needs_present = true;
+                    window.last_presented_geom = None;
                     self.current_surface(window)?
                         .configure(&self.device, &window.surface_config);
                     if let Some(dcomp) = window.dcomp.as_ref() {
@@ -546,7 +631,11 @@ impl Host {
                     }
                     reconfigured = true;
                 }
-                wgpu::CurrentSurfaceTexture::Outdated => return Ok(()),
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    window.paint_requested = true;
+                    window.last_presented_geom = None;
+                    return Ok(());
+                }
                 wgpu::CurrentSurfaceTexture::Lost => {
                     window.persistent_target.invalidate();
                     window.paint_requested = true;
@@ -610,22 +699,36 @@ impl Host {
             let Some(staged) = window.staged_resize_frame.take() else {
                 return Ok(());
             };
+            if window.close_requested
+                || host.latched_loss.is_some()
+                || host.loss_phase != LossPhase::Clear
+                || host.loss.is_lost()
+            {
+                window.last_presented_geom = None;
+                window.paint_requested = true;
+                return Ok(());
+            }
             let (actual_w, actual_h) = client_size(window.hwnd())?;
             if actual_w == 0
                 || actual_h == 0
                 || actual_w != staged.width
                 || actual_h != staged.height
             {
-                // 系统或钩子修改了最终客户区尺寸：丢弃暂存帧释放后备缓冲，由随后的 `WM_SIZE` 兜底渲染。
+                // 系统或钩子修改了最终客户区尺寸：丢弃暂存帧释放后备缓冲，并清除去重基线交由 `WM_SIZE` 兜底渲染。
+                window.last_presented_geom = None;
+                window.paint_requested = true;
                 return Ok(());
             }
             // 安全：`hwnd` 由窗口条目持有。
             let actual_dpi = unsafe { GetDpiForWindow(window.hwnd()) };
             if actual_dpi != staged.dpi {
+                window.last_presented_geom = None;
+                window.paint_requested = true;
                 return Ok(());
             }
 
             host.queue.present(staged.frame);
+            window.surface_needs_present = false;
             if let Some(dcomp) = window.dcomp.as_mut() {
                 dcomp.update_clip_and_commit(staged.width, staged.height)?;
             }
@@ -701,17 +804,20 @@ impl Host {
                     window.env_generation,
                     window.interaction.generation(),
                 );
-                if window.last_presented_geom == Some(key) && !window.paint_requested && rev_matches
+                if !window.surface_needs_present
+                    && window.last_presented_geom == Some(key)
+                    && !window.paint_requested
+                    && rev_matches
                 {
+                    // 安全：本尺寸已由 Phase 2 完整呈现，清除更新区域避免后续冗余 `WM_PAINT`。
+                    unsafe {
+                        let _ = ValidateRect(Some(hwnd), None);
+                    }
                     return;
                 }
             }
         }
         self.paint(hwnd);
-        // 安全：帧已按当前尺寸呈现，清除同尺寸重复更新区域。
-        unsafe {
-            let _ = ValidateRect(Some(hwnd), None);
-        }
     }
 }
 

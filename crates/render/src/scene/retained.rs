@@ -460,8 +460,17 @@ impl RetainedLayout {
                 .set_style(self.root, style)
                 .map_err(layout_error)?;
             self.target_layout_dirty = true;
-            self.size_conditions =
+            let has_containers =
                 self.cascade.has_any_container_queries() || !self.measures.is_empty();
+            self.size_conditions = has_containers;
+            if has_containers {
+                // 保持与全量 `Scene::build_with` 两阶段 `@container` 语义严格一致：
+                // 视口尺寸变化时先清空上一帧缓存的容器实测尺寸并唤醒容器查询节点，
+                // 杜绝 Phase 1 沿用陈旧 `container_size` 造成内容定宽容器滞回或 `cq*` 基准漂移。
+                self.measures.clear();
+                self.cascade.clear_container_measures();
+                self.cascade.enqueue_container_query_nodes(dirty);
+            }
         }
         Ok(size_changed)
     }
@@ -751,7 +760,9 @@ impl RetainedLayout {
         let row_bands_changed = !self.snapshot.row_bands_eq(snapshot);
 
         let mut vp_dirty = BTreeSet::new();
+        let old_vp = self.viewport;
         let viewport_size_changed = self.apply_viewport_change(viewport, env, &mut vp_dirty)?;
+        let viewport_changed = self.viewport != old_vp;
 
         if was_cascade_active
             && snapshot_has_cascade
@@ -763,7 +774,7 @@ impl RetainedLayout {
         {
             let cascade_env = self.cascade_env_for(snapshot, viewport, env);
             self.last_style_dirty_nodes.clear();
-            if !viewport_size_changed && vp_dirty.is_empty() {
+            if !viewport_changed && vp_dirty.is_empty() {
                 self.last_layout_was_full = false;
             }
             self.size_conditions =

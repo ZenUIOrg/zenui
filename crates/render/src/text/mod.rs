@@ -579,12 +579,20 @@ fn indent_depends_on_width(style: TextStyle) -> bool {
     !matches!(style.text_indent, LengthPercentage::Px(_))
 }
 
-/// 判定给定样式与文本是否满足贪心 `[w_min, w_max]` 宽区间复用前提（左锚定、无双向重排、
-/// 非全局 DP 均衡/美化断行、缩进不依赖容器宽度）。
+/// 判定给定样式与文本是否满足贪心 `[w_min, w_max]` 宽区间复用前提（LTR 左锚定、无双向重排、
+/// 非负字距/词距、非全局 DP 均衡/美化断行、缩进不依赖容器宽度）。
 fn is_left_anchored_interval_eligible(style: TextStyle, text: &str) -> bool {
-    let left_anchored = matches!(style.align, TextAlignVal::Left)
-        || (matches!(style.align, TextAlignVal::Start) && style.direction == Direction::Ltr);
+    let left_anchored = style.direction == Direction::Ltr
+        && matches!(style.align, TextAlignVal::Left | TextAlignVal::Start);
+    let non_negative_word_spacing = match style.word_spacing {
+        SpacingVal::Normal => true,
+        SpacingVal::Px(px) => px.to_f32_px() >= 0.0,
+        SpacingVal::Percent(pct) => pct.to_f32_ratio() >= 0.0,
+        SpacingVal::Calc(_) => false,
+    };
     if !left_anchored
+        || style.letter_spacing.fixed() < 0
+        || !non_negative_word_spacing
         || indent_depends_on_width(style)
         || !matches!(
             style.text_wrap_style,
@@ -603,6 +611,8 @@ fn is_left_anchored_interval_eligible(style: TextStyle, text: &str) -> bool {
                 | '\u{200F}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FB1D}'..='\u{FEFF}'
+                | '\u{10800}'..='\u{10FFF}'
+                | '\u{1E800}'..='\u{1EEFF}'
         )
     })
 }
@@ -610,12 +620,12 @@ fn is_left_anchored_interval_eligible(style: TextStyle, text: &str) -> bool {
 /// 保守估算下一行首个不可分割断行单元的前进宽度（用于推导贪心断行的安全上界 `w_max`）。
 ///
 /// 在 `word-break: normal` 且非 `overflow-wrap: anywhere` 且无候选连字符断点时，连续 ASCII
-/// 字母数字串不存在内部 UAX-14 常规断点，可整词累加；其他脚本或断词模式仅取首个簇/内联盒宽度。
+/// 字母数字串不存在内部 UAX-14 常规断点，可整词累加；若遇负前进宽度（避免高估上界）直接返回 `None`。
 fn conservative_first_break_unit_advance(
     line: &parley::Line<'_, ()>,
     display: &str,
     style: TextStyle,
-) -> f32 {
+) -> Option<f32> {
     let allow_ascii_word =
         style.word_break == WordBreak::Normal && style.overflow_wrap != OverflowWrap::Anywhere;
     let mut adv = 0.0_f32;
@@ -624,32 +634,36 @@ fn conservative_first_break_unit_advance(
         match item {
             PositionedLayoutItem::InlineBox(ib) => {
                 if !started {
-                    return ib.width.max(0.0);
+                    return (ib.width >= 0.0 && ib.width.is_finite()).then_some(ib.width);
                 }
                 break;
             }
             PositionedLayoutItem::GlyphRun(gr) => {
                 for cluster in gr.run().visual_clusters() {
+                    let c_adv = cluster.advance();
+                    if !c_adv.is_finite() || c_adv < 0.0 {
+                        return None;
+                    }
                     let range = cluster.text_range();
                     let slice = display.get(range).unwrap_or("");
                     let is_ascii_word_cluster =
                         !slice.is_empty() && slice.bytes().all(|b| b.is_ascii_alphanumeric());
                     if !started {
                         started = true;
-                        adv += cluster.advance().max(0.0);
+                        adv += c_adv;
                         if !allow_ascii_word || !is_ascii_word_cluster {
-                            return adv;
+                            return Some(adv);
                         }
                     } else if is_ascii_word_cluster {
-                        adv += cluster.advance().max(0.0);
+                        adv += c_adv;
                     } else {
-                        return adv;
+                        return Some(adv);
                     }
                 }
             }
         }
     }
-    adv
+    Some(adv)
 }
 
 /// 对已完成的贪心布局计算安全复用宽区间 `[w_min, w_max]`；存在截断、紧急断词、候选连字符或
@@ -693,7 +707,7 @@ fn compute_greedy_width_interval(
                 let next_line = layout.get(i + 1)?;
                 let mi = line.metrics();
                 let next_unit_adv =
-                    conservative_first_break_unit_advance(&next_line, display, style);
+                    conservative_first_break_unit_advance(&next_line, display, style)?;
                 if next_unit_adv <= 0.0 {
                     return None;
                 }

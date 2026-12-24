@@ -680,18 +680,22 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
             Some(EvalQty::Px(value * (ctx.viewport_height_px / 100.0)))
         }
         Unit::Cqw | Unit::Cqi => ctx.container_width_px.map(|w| {
-            if ctx.track_viewport_use && ctx.cq_w_is_viewport_fallback {
-                super::viewport_deps::record_viewport_use(
-                    super::viewport_deps::ViewportUseFlags::WIDTH,
-                );
+            if ctx.track_viewport_use {
+                let mut flags = super::viewport_deps::ViewportUseFlags::CONTAINER_UNIT;
+                if ctx.cq_w_is_viewport_fallback {
+                    flags |= super::viewport_deps::ViewportUseFlags::WIDTH;
+                }
+                super::viewport_deps::record_viewport_use(flags);
             }
             EvalQty::Px(value * (w / 100.0))
         }),
         Unit::Cqh | Unit::Cqb => ctx.container_height_px.map(|h| {
-            if ctx.track_viewport_use && ctx.cq_h_is_viewport_fallback {
-                super::viewport_deps::record_viewport_use(
-                    super::viewport_deps::ViewportUseFlags::HEIGHT,
-                );
+            if ctx.track_viewport_use {
+                let mut flags = super::viewport_deps::ViewportUseFlags::CONTAINER_UNIT;
+                if ctx.cq_h_is_viewport_fallback {
+                    flags |= super::viewport_deps::ViewportUseFlags::HEIGHT;
+                }
+                super::viewport_deps::record_viewport_use(flags);
             }
             EvalQty::Px(value * (h / 100.0))
         }),
@@ -700,16 +704,14 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
             .zip(ctx.container_height_px)
             .map(|(w, h)| {
                 if ctx.track_viewport_use {
+                    let mut flags = super::viewport_deps::ViewportUseFlags::CONTAINER_UNIT;
                     if ctx.cq_w_is_viewport_fallback {
-                        super::viewport_deps::record_viewport_use(
-                            super::viewport_deps::ViewportUseFlags::WIDTH,
-                        );
+                        flags |= super::viewport_deps::ViewportUseFlags::WIDTH;
                     }
                     if ctx.cq_h_is_viewport_fallback {
-                        super::viewport_deps::record_viewport_use(
-                            super::viewport_deps::ViewportUseFlags::HEIGHT,
-                        );
+                        flags |= super::viewport_deps::ViewportUseFlags::HEIGHT;
                     }
+                    super::viewport_deps::record_viewport_use(flags);
                 }
                 EvalQty::Px(value * (w.min(h) / 100.0))
             }),
@@ -718,16 +720,14 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
             .zip(ctx.container_height_px)
             .map(|(w, h)| {
                 if ctx.track_viewport_use {
+                    let mut flags = super::viewport_deps::ViewportUseFlags::CONTAINER_UNIT;
                     if ctx.cq_w_is_viewport_fallback {
-                        super::viewport_deps::record_viewport_use(
-                            super::viewport_deps::ViewportUseFlags::WIDTH,
-                        );
+                        flags |= super::viewport_deps::ViewportUseFlags::WIDTH;
                     }
                     if ctx.cq_h_is_viewport_fallback {
-                        super::viewport_deps::record_viewport_use(
-                            super::viewport_deps::ViewportUseFlags::HEIGHT,
-                        );
+                        flags |= super::viewport_deps::ViewportUseFlags::HEIGHT;
                     }
+                    super::viewport_deps::record_viewport_use(flags);
                 }
                 EvalQty::Px(value * (w.max(h) / 100.0))
             }),

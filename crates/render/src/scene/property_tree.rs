@@ -1074,9 +1074,14 @@ impl EffectTree {
 
     /// 精确覆写独立叶效果节点的 `own_world_bounds`（供 Tier 1C 旋转叶节点边界收缩时保持精确）。
     pub(crate) fn set_own_world_bounds(&mut self, id: EffectId, rect: Rect) {
+        let canonical = if rect.width <= 0.0 || rect.height <= 0.0 {
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        } else {
+            rect
+        };
         let node = &mut self.nodes[id.0 as usize];
-        node.own_world_bounds = rect;
-        node.subtree_world_bounds = rect;
+        node.own_world_bounds = canonical;
+        node.subtree_world_bounds = canonical;
     }
 
     /// 单遍 O(effects) 自底向上幂等汇总 `subtree_has_filter`、`subtree_has_blend`、

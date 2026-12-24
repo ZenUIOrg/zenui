@@ -37,13 +37,16 @@ impl ViewportUseFlags {
     pub const WIDTH: Self = Self(1 << 0);
     /// 读取了视口高度（`vh`/`dvh`/`svh`/`lvh`/`vb`/`vmin`/`vmax` 或无容器回退的 `cqh`/`cqb`）。
     pub const HEIGHT: Self = Self(1 << 1);
-    /// 读取了设备像素比（`resolution` / `-webkit-device-pixel-ratio`）。
+    /// 读取了设备像素比（供调用方聚合与未来动态 DPR 表达式保留；静态 `@media (resolution)`
+    /// 与 `-webkit-device-pixel-ratio` 由编译期 [`EvaluatedViewportMedia`] 完备覆盖）。
     pub const DPR: Self = Self(1 << 2);
+    /// 读取了容器查询长度单位（`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`，无论是否命中容器测量或回退视口）。
+    pub const CONTAINER_UNIT: Self = Self(1 << 3);
 
     /// 从原始位构造。
     #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
-        Self(bits & 0b111)
+        Self(bits & 0b1111)
     }
 
     /// 返回底层位掩码。
@@ -107,6 +110,9 @@ pub(crate) fn record_viewport_use(flags: ViewportUseFlags) {
 }
 
 /// 异常安全（RAII）的线程局部视口读取追踪作用域；离开或 panic 展开时自动恢复外层保存值。
+///
+/// 本作用域执行严格**隔离**语义：进入时暂存外层累计位并清零当前位，离开时还原外层原值
+/// （不向外层合并内层读取位），以隔离嵌套的独立求值（如编译期 `@media` 断点预求值）。
 pub(crate) struct ViewportUseScope {
     saved: u8,
     active: bool,
@@ -290,6 +296,10 @@ fn sorted_axis_crossed(breakpoints: &[f64], v1: f64, v2: f64) -> bool {
     if breakpoints.is_empty() {
         return false;
     }
+    debug_assert!(
+        breakpoints.windows(2).all(|w| w[0] <= w[1]),
+        "EvaluatedViewportMedia breakpoints must be sorted via finalize_sorted()"
+    );
     let lo = v1.min(v2) - BREAKPOINT_CROSS_EPS;
     let hi = v1.max(v2) + BREAKPOINT_CROSS_EPS;
     let idx = breakpoints.partition_point(|&b| b < lo);
@@ -377,11 +387,17 @@ impl EvaluatedViewportMedia {
         {
             return true;
         }
-        if self.has_aspect_ratio_media
-            && (w_changed || h_changed)
-            && (old_w * new_h != new_w * old_h)
-        {
-            return true;
+        if self.has_aspect_ratio_media && (w_changed || h_changed) {
+            // 任一轴在零与非零间切换（含 `(0, 0) <-> (w, h)`、`(0, 0) <-> (w, 0)` 与 `(0, 0) <-> (0, h)`）
+            // 均会翻转 `aspect-ratio` 比较真值，而交叉乘法此时退化为 `0 == 0`；交叉乘溢出时亦保守视为穿越。
+            if (old_w == 0.0) != (new_w == 0.0) || (old_h == 0.0) != (new_h == 0.0) {
+                return true;
+            }
+            let lhs = old_w * new_h;
+            let rhs = new_w * old_h;
+            if !lhs.is_finite() || !rhs.is_finite() || lhs != rhs {
+                return true;
+            }
         }
         false
     }
@@ -915,7 +931,10 @@ mod tests {
             &Inherited::default(),
             &env,
         );
-        assert_eq!(fallback_out.viewport_used, ViewportUseFlags::WIDTH);
+        assert_eq!(
+            fallback_out.viewport_used,
+            ViewportUseFlags::WIDTH | ViewportUseFlags::CONTAINER_UNIT
+        );
 
         let mut tree = ElementTree::new();
         let mut parent_nf = NodeFacts::new("view").with_class("outer");
@@ -927,14 +946,14 @@ mod tests {
             .expect("add child");
         let in_container = Facts::in_tree(Arc::new(tree), child_id);
 
-        // 在已测量 inline-size 容器内，`cqw` 不依赖视口宽度，而 `cqh` 仍回退视口高度。
+        // 在已测量 inline-size 容器内，`cqw` 不依赖视口宽度（仅标记 CONTAINER_UNIT），而 `cqh` 仍回退视口高度。
         let contained_w = resolve_single(
             ".a { width: 50cqw; }",
             &in_container,
             &Inherited::default(),
             &env,
         );
-        assert_eq!(contained_w.viewport_used, ViewportUseFlags::NONE);
+        assert_eq!(contained_w.viewport_used, ViewportUseFlags::CONTAINER_UNIT);
 
         let contained_h = resolve_single(
             ".a { height: 50cqh; }",
@@ -942,7 +961,10 @@ mod tests {
             &Inherited::default(),
             &env,
         );
-        assert_eq!(contained_h.viewport_used, ViewportUseFlags::HEIGHT);
+        assert_eq!(
+            contained_h.viewport_used,
+            ViewportUseFlags::HEIGHT | ViewportUseFlags::CONTAINER_UNIT
+        );
 
         // `@container (width > 90vw)` 即使当前求值为 false（400 <= 921.6），仍必须记录 WIDTH。
         let cq_vw_false = resolve_single(
@@ -1009,5 +1031,64 @@ mod tests {
         let slide_tl =
             CompiledKeyframeTimeline::compile(&slide_sheet.data.keyframes[0], &base, &env);
         assert_eq!(slide_tl.viewport_used, ViewportUseFlags::WIDTH);
+    }
+
+    #[test]
+    fn aspect_ratio_zero_viewport_and_overflow_crossing_matches_eval() {
+        let sheet = compile_full(
+            "@media (aspect-ratio > 1/1) { .box { width: 10px; } } \
+             @media (aspect-ratio: 16/9) { .box { height: 20px; } } \
+             @media (max-aspect-ratio: 1/1) { .box { padding-left: 4px; } }",
+        );
+        let eval = sheet.evaluate_viewport_media_deps(FixedPx::from_px_i32(16));
+        assert!(eval.has_aspect_ratio_media);
+
+        // 零宽/零高与非零视口之间的全部翻转均不得被 `0 * x == y * 0` 漏判。
+        assert!(eval.crossed(0.0, 800.0, 0.0, 600.0, 1.0, 1.0));
+        assert!(eval.crossed(800.0, 0.0, 600.0, 0.0, 1.0, 1.0));
+        assert!(eval.crossed(0.0, 100.0, 0.0, 0.0, 1.0, 1.0));
+        assert!(eval.crossed(0.0, 0.0, 0.0, 100.0, 1.0, 1.0));
+        assert!(eval.crossed(100.0, 0.0, 0.0, 0.0, 1.0, 1.0));
+        assert!(eval.crossed(0.0, 0.0, 100.0, 0.0, 1.0, 1.0));
+        // 等比例非零缩放与保持同零轴不变不误判。
+        assert!(!eval.crossed(400.0, 800.0, 300.0, 600.0, 1.0, 1.0));
+        assert!(!eval.crossed(0.0, 0.0, 100.0, 200.0, 1.0, 1.0));
+        // 极大浮点值交叉乘法溢出时保守返回 true，不因 `+inf == +inf` 漏判。
+        assert!(eval.crossed(1e200, 2e200, 1e200, 1e200, 1.0, 1.0));
+    }
+
+    #[test]
+    fn viewport_use_scope_nested_isolation_and_panic_unwind() {
+        let outer = ViewportUseScope::enter();
+        record_viewport_use(ViewportUseFlags::WIDTH);
+        {
+            let inner = ViewportUseScope::enter();
+            record_viewport_use(ViewportUseFlags::HEIGHT);
+            assert_eq!(inner.finish(), ViewportUseFlags::HEIGHT);
+        }
+        let panicked = std::panic::catch_unwind(|| {
+            let _inner = ViewportUseScope::enter();
+            record_viewport_use(ViewportUseFlags::DPR);
+            panic!("simulated panic inside nested scope");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(outer.finish(), ViewportUseFlags::WIDTH);
+    }
+
+    #[test]
+    fn media_range_boolean_and_doc_rules_extraction() {
+        let sheet = compile_full(
+            "@media (400px <= width < 800px) { .a { width: 10px; } } \
+             @media (width) and (resolution) { .b { height: 20px; } } \
+             @media (min-width: 50rem) { @property --r { syntax: \"<length>\"; inherits: true; initial-value: 8px; } }",
+        );
+        let eval = sheet.evaluate_viewport_media_deps(FixedPx::from_px_i32(16));
+        assert!(eval.affects_doc_rules);
+        assert!(eval.crossed(399.0, 400.0, 600.0, 600.0, 1.0, 1.0));
+        assert!(eval.crossed(799.0, 800.0, 600.0, 600.0, 1.0, 1.0));
+        assert!(eval.crossed(799.0, 801.0, 600.0, 600.0, 1.0, 1.0));
+        assert!(eval.crossed(0.0, 1.0, 600.0, 600.0, 1.0, 1.0));
+        assert!(eval.crossed(500.0, 500.0, 600.0, 600.0, 0.0, 1.0));
+        assert!(!eval.crossed(500.0, 600.0, 600.0, 600.0, 1.0, 1.0));
     }
 }

@@ -1256,6 +1256,7 @@ impl LoweredStaged {
             );
         Ok(CompiledSheet {
             data: Arc::new(CompiledSheetData {
+                identity_id: super::next_sheet_identity_id(),
                 rules,
                 properties,
                 keyframes,

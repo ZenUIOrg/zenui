@@ -7,8 +7,9 @@
 pub(super) mod dcomp;
 
 pub(super) use dcomp::{
-    DCompWindowState, ResizeSyncFence, StagedResizeFrame, backdrop_surface_configuration,
-    bucket_512, create_visual_surface, sync_backdrop_surface,
+    DCompWindowState, ResizeSyncFence, StagedResizeFrame, StagedWindowPresentation,
+    backdrop_surface_configuration, bucket_512, create_visual_surface, surface_configuration,
+    sync_backdrop_surface,
 };
 
 use super::*;
@@ -447,8 +448,12 @@ impl Host {
             window.defer_row_window_sync = false;
             pending_row_windows(&scene)
         };
-        let scene =
-            self.apply_row_windows(window, snapshot, PendingScene { scene, row_windows })?;
+        let scene = self.apply_row_windows(
+            window,
+            snapshot,
+            PendingScene { scene, row_windows },
+            (width, height),
+        )?;
         sync_backdrop_surface(
             &self.device,
             &self.queue,
@@ -469,6 +474,7 @@ impl Host {
                 .contains(wgpu::TextureUsages::COPY_DST);
         if stats.damage().is_empty()
             && !window.paint_region
+            && !window.surface_needs_present
             && (!use_persistent
                 || (window.persistent_target.is_valid()
                     && !window.persistent_target.has_uncommitted_dirty()))
@@ -490,6 +496,10 @@ impl Host {
             window.paint.commit();
             window.preserve_press_on_next_rebuild = false;
             window.paint_requested = false;
+            // 安全：画面已与最新场景一致，清除系统更新区域避免重复 `WM_PAINT`。
+            unsafe {
+                let _ = ValidateRect(Some(window.hwnd()), None);
+            }
             if facts_changed {
                 // 事实处理器提交了新状态；只请求下一条宿主回合重绘，不在
                 // 渲染路径里递归重建场景。
@@ -530,6 +540,7 @@ impl Host {
                 }
                 wgpu::CurrentSurfaceTexture::Outdated => {
                     window.persistent_target.invalidate();
+                    window.surface_needs_present = true;
                     window.last_presented_geom = None;
                     if reconfigured {
                         return Err(HostError::Surface(String::from(
@@ -619,6 +630,7 @@ impl Host {
                     .commit_submitted(scene.build_id(), was_full);
             }
             self.queue.present(frame);
+            window.surface_needs_present = false;
             if let Some(dcomp) = window.dcomp.as_mut() {
                 dcomp.update_clip_and_commit(width, height)?;
             }
@@ -1082,15 +1094,15 @@ impl Host {
         let format = first_config.format;
         let target = target_config(format, first_config.width, first_config.height)?;
         let renderer = GpuRenderer::from_parts(&device, &queue, target);
-        let mut staged = Vec::with_capacity(self.windows.len());
-        staged.push((
-            first_key,
-            first_dcomp,
-            first_backdrop,
-            first_backdrop_cfg,
-            first_surface,
-            first_config,
-        ));
+        let mut staged: Vec<StagedWindowPresentation> = Vec::with_capacity(self.windows.len());
+        staged.push(StagedWindowPresentation {
+            surface: first_surface,
+            backdrop_surface: first_backdrop,
+            dcomp: first_dcomp,
+            backdrop_config: first_backdrop_cfg,
+            surface_config: first_config,
+            key: first_key,
+        });
         for key in self.windows.keys().copied().collect::<Vec<_>>() {
             if key == first_key {
                 continue;
@@ -1098,7 +1110,7 @@ impl Host {
             let hwnd = self.windows[&key].hwnd();
             let (w, h) = client_size(hwnd)?;
             let dcomp = DCompWindowState::new(hwnd, w, h)?;
-            // 安全：`dcomp` 先于 `backdrop`/`surface` 放入元组并最终按字段顺序晚于 surface 释放。
+            // 安全：`StagedWindowPresentation` 字段顺序保证 `surface`/`backdrop_surface` 先于 `dcomp` 释放。
             let backdrop =
                 unsafe { create_visual_surface(&self._instance, dcomp.backdrop_visual_raw()) }?;
             // 安全：同上。
@@ -1109,7 +1121,14 @@ impl Host {
             let config = surface_configuration(&adapter, &surface, w, h)?;
             surface.configure(&device, &config);
             dcomp.commit()?;
-            staged.push((key, dcomp, backdrop, backdrop_cfg, surface, config));
+            staged.push(StagedWindowPresentation {
+                surface,
+                backdrop_surface: backdrop,
+                dcomp,
+                backdrop_config: backdrop_cfg,
+                surface_config: config,
+                key,
+            });
         }
         // 全部窗口的 surface 都建好后才替换字段；失败时旧 device 仍在，但
         // 丢失信号会阻止任何旧 surface 的创建或呈现。
@@ -1121,13 +1140,17 @@ impl Host {
         self.format = format;
         self.renderer = renderer;
         self.renderer_target = target;
-        for (key, dcomp, backdrop, backdrop_cfg, surface, config) in staged {
-            let window = self.windows.get_mut(key).expect("the window stays live");
-            window.dcomp = Some(dcomp);
-            window.backdrop_surface = Some(backdrop);
-            window.backdrop_config = backdrop_cfg;
-            window.surface = Some(surface);
-            window.surface_config = config;
+        for entry in staged {
+            let window = self
+                .windows
+                .get_mut(entry.key)
+                .expect("the window stays live");
+            window.dcomp = Some(entry.dcomp);
+            window.backdrop_surface = Some(entry.backdrop_surface);
+            window.backdrop_config = entry.backdrop_config;
+            window.surface = Some(entry.surface);
+            window.surface_config = entry.surface_config;
+            window.surface_needs_present = true;
         }
         // 新设备上的呈现从完整帧重建：丢弃旧的绘制记录，下一次准备按整个
         // 客户区回退并计数（ADR-0042 的设备创建/恢复规则）。
@@ -1188,6 +1211,8 @@ impl Host {
             window.backdrop_config = backdrop_cfg;
             window.surface = Some(surface);
             window.surface_config = config;
+            window.surface_needs_present = true;
+            window.last_presented_geom = None;
             return Ok(());
         }
         let max_dim = self.device.limits().max_texture_dimension_2d;
@@ -1216,6 +1241,9 @@ impl Host {
         };
         window.surface_config.width = want_w;
         window.surface_config.height = want_h;
+        window.surface_needs_present = true;
+        window.last_presented_geom = None;
+        window.persistent_target.invalidate();
         self.current_surface(window)?
             .configure(&self.device, &window.surface_config);
         if let Some(dcomp) = window.dcomp.as_ref() {
@@ -1915,54 +1943,6 @@ pub(super) fn adapter_info_of(adapter: &wgpu::Adapter) -> GpuAdapterInfo {
 pub(super) struct PendingScene {
     pub(super) scene: Scene,
     pub(super) row_windows: PendingRowWindows,
-}
-
-/// 为一个已存在的 surface 选择非 sRGB BGRA 交换链配置（Mailbox + 3 缓冲 + Opaque）。
-///
-/// 主题派生的调色板字节是 sRGB 编码值；只有非 sRGB 视图能原样保存它们。
-/// sRGB 视图会再做一次编码，因此这里明确拒绝而不是静默产出错误颜色。
-pub(super) fn surface_configuration(
-    adapter: &wgpu::Adapter,
-    surface: &wgpu::Surface<'_>,
-    width: u32,
-    height: u32,
-) -> Result<wgpu::SurfaceConfiguration, HostError> {
-    let capabilities = surface.get_capabilities(adapter);
-    if !capabilities
-        .formats
-        .contains(&wgpu::TextureFormat::Bgra8Unorm)
-    {
-        return Err(HostError::Surface(String::from(
-            "the DX12 surface offers no non-sRGB BGRA format; an sRGB-only surface needs an explicit conversion",
-        )));
-    }
-    let mut config = surface
-        .get_default_config(adapter, width.max(1), height.max(1))
-        .ok_or_else(|| {
-            HostError::Surface(String::from("the surface has no default configuration"))
-        })?;
-    config.format = wgpu::TextureFormat::Bgra8Unorm;
-    config.present_mode = if capabilities
-        .present_modes
-        .contains(&wgpu::PresentMode::Mailbox)
-    {
-        wgpu::PresentMode::Mailbox
-    } else {
-        wgpu::PresentMode::Fifo
-    };
-    // `desired_maximum_frame_latency = 2` 在 DX12 后端保证 `BufferCount = 3`（真三缓冲），
-    // 使 `Mailbox` (`Present(0, 0)`) 与 `DontWait` 在 240Hz 拖拽缩放下永不阻塞等待回扫。
-    config.desired_maximum_frame_latency = 2;
-    if capabilities
-        .alpha_modes
-        .contains(&wgpu::CompositeAlphaMode::Opaque)
-    {
-        config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
-    }
-    if capabilities.usages.contains(wgpu::TextureUsages::COPY_DST) {
-        config.usage |= wgpu::TextureUsages::COPY_DST;
-    }
-    Ok(config)
 }
 
 pub(super) fn target_config(

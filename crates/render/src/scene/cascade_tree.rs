@@ -1377,7 +1377,7 @@ impl RetainedCascadeTree {
         }
     }
 
-    /// 清除全部容器节点上缓存的测量尺寸（用于条件循环报错后强制下次重算）。
+    /// 清除全部容器节点上缓存的测量尺寸（用于条件循环报错或增量视口变更后重置两阶段基线）。
     pub(super) fn clear_container_measures(&mut self) {
         if !self.is_active() {
             return;
@@ -1396,6 +1396,44 @@ impl RetainedCascadeTree {
             let tree = Arc::make_mut(&mut self.tree);
             for node_id in to_clear {
                 tree.set_container_size(node_id, None);
+            }
+        }
+    }
+
+    /// 将全部声明自身/后代 `@container` 查询的节点（及其子树）与读取过 `cq*` 单位的节点加入脏集，
+    /// 配合 `clear_container_measures` 确保增量视口重排 Phase 1 从 `container_size == None` 起步，
+    /// 与全量构建两阶段严格一致。
+    pub(super) fn enqueue_container_query_nodes(&self, dirty: &mut BTreeSet<CascadeNodeId>) {
+        if !self.is_active() {
+            return;
+        }
+        self.viewport_index.enqueue_container_unit_nodes(dirty);
+        if !self.has_any_container_queries() {
+            return;
+        }
+        for &nid in self.id_to_node.values() {
+            let idx = nid.index();
+            let own_has_cq = self
+                .node_has_container_queries
+                .get(idx)
+                .copied()
+                .unwrap_or(false);
+            let desc_has_cq = self
+                .node_own_desc_comps
+                .get(idx)
+                .into_iter()
+                .flatten()
+                .chain(self.node_own_desc_utils.get(idx).into_iter().flatten())
+                .any(|sr| {
+                    sr.sheet().try_compiled_ref().ok().flatten().is_some_and(
+                        zenui_style::cascade::CompiledSheet::has_descendant_container_queries,
+                    )
+                });
+            if own_has_cq {
+                dirty.insert(nid);
+                self.enqueue_subtree(nid, dirty);
+            } else if desc_has_cq {
+                self.enqueue_subtree(nid, dirty);
             }
         }
     }

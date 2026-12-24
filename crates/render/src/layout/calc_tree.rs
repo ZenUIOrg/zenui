@@ -955,11 +955,14 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(&self.slot(node)?.final_layout)
     }
 
-    fn mark_dirty_idx(&mut self, mut idx: usize) {
+    fn mark_dirty_idx(&mut self, start_idx: usize) {
+        let mut idx = start_idx;
         loop {
             match self.slots[idx].cache.clear() {
-                ClearState::AlreadyEmpty => break,
-                ClearState::Cleared => {
+                // 替换叶子（如 `<image>`）绕过 `compute_cached_layout`，自身缓存恒为空；
+                // 起点为 `AlreadyEmpty` 时仍必须继续清理父级容器缓存，祖先均参与缓存故遇空即可早停。
+                ClearState::AlreadyEmpty if idx != start_idx => break,
+                ClearState::AlreadyEmpty | ClearState::Cleared => {
                     let Some(parent) = self.slots[idx].parent else {
                         break;
                     };
@@ -1189,6 +1192,31 @@ where
                 view.tree.clear_hoisted_children_idx(idx);
                 view.tree.detach_hoisted_idx(idx);
                 return compute_hidden_layout(view, node_id);
+            }
+            // 任意包含块在 `PerformLayout` 缓存未命中并即将重排子节点前，沿每个已托管 OOF 后代
+            // 的祖先链向上清缓存至本包含块（不含本节点），确保定宽缓存子树内的 `position: absolute` /
+            // `position: fixed` 后代在非根包含块尺寸变化时同样重新冒泡并按新包含块重排。
+            if inputs.run_mode == RunMode::PerformLayout
+                && has_children
+                && !view.tree.slots[idx].hoisted_children.is_empty()
+            {
+                let hoisted = view.tree.slots[idx].hoisted_children.clone();
+                for child in hoisted {
+                    let start_cidx = view.tree.slot_index(child);
+                    let mut cur = start_cidx;
+                    while let Some(cidx) = cur {
+                        if cidx == idx {
+                            break;
+                        }
+                        let state = view.tree.slots[cidx].cache.clear();
+                        if matches!(state, ClearState::AlreadyEmpty) && Some(cidx) != start_cidx {
+                            break;
+                        }
+                        cur = view.tree.slots[cidx]
+                            .parent
+                            .and_then(|p| view.tree.slot_index(p));
+                    }
+                }
             }
             let compute_as_empty = |view: &mut Self, axis: RequestedAxis| -> LayoutOutput {
                 let empty_inputs = LayoutInput {

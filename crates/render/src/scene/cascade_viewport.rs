@@ -51,7 +51,7 @@ pub(super) struct TreeViewportIndex {
     /// 任意样式表编译引用读取失败或独立幽灵注入未知后代表时置真，视口变化退化为保守全脏。
     conservative_full: bool,
     /// 按 `CompiledSheet::identity_key()` 去重的视口 `@media` 样式表登记表。
-    media_sheets: HashMap<usize, MediaSheetEntry>,
+    media_sheets: HashMap<u64, MediaSheetEntry>,
     /// 合并全树所有活跃 `media_sheets` 后的全局快速拒绝断点表。
     global_eval: EvaluatedViewportMedia,
     /// `media_sheets` 增删后置脏，下次视口变化前按需重建 `global_eval`。
@@ -64,10 +64,12 @@ pub(super) struct TreeViewportIndex {
     dynamic_height_nodes: BTreeSet<CascadeNodeId>,
     /// 动态读取 DPR 的节点集合。
     dynamic_dpr_nodes: BTreeSet<CascadeNodeId>,
+    /// 动态读取容器查询长度单位（`cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`）的节点集合。
+    dynamic_container_unit_nodes: BTreeSet<CascadeNodeId>,
     /// 每节点自身登记的 `@media` 样式表身份键（常规无 `@media` 节点为空，零堆分配）。
-    node_own_media_keys: Vec<Vec<usize>>,
+    node_own_media_keys: Vec<Vec<u64>>,
     /// 每节点作为后代传播根登记的 `@media` 样式表身份键（常规节点为空，零堆分配）。
-    node_desc_media_keys: Vec<Vec<usize>>,
+    node_desc_media_keys: Vec<Vec<u64>>,
 }
 
 impl TreeViewportIndex {
@@ -90,6 +92,7 @@ impl TreeViewportIndex {
             dynamic_width_nodes: BTreeSet::new(),
             dynamic_height_nodes: BTreeSet::new(),
             dynamic_dpr_nodes: BTreeSet::new(),
+            dynamic_container_unit_nodes: BTreeSet::new(),
             node_own_media_keys: vec![Vec::new(); node_len],
             node_desc_media_keys: vec![Vec::new(); node_len],
         }
@@ -265,6 +268,15 @@ impl TreeViewportIndex {
         update_axis(&mut self.dynamic_width_nodes, ViewportUseFlags::WIDTH);
         update_axis(&mut self.dynamic_height_nodes, ViewportUseFlags::HEIGHT);
         update_axis(&mut self.dynamic_dpr_nodes, ViewportUseFlags::DPR);
+        update_axis(
+            &mut self.dynamic_container_unit_nodes,
+            ViewportUseFlags::CONTAINER_UNIT,
+        );
+    }
+
+    /// 将所有最近一次解析读取过 `cq*` 单位的节点加入脏集（容器测量被清空前调用）。
+    pub(super) fn enqueue_container_unit_nodes(&self, dirty: &mut BTreeSet<CascadeNodeId>) {
+        dirty.extend(self.dynamic_container_unit_nodes.iter().copied());
     }
 
     /// 按需合并全树活跃 `@media` 样式表的断点为单份全局 [`EvaluatedViewportMedia`]。

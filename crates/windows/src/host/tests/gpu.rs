@@ -1738,8 +1738,20 @@ fn s07_host_persistent_target_tracks_generation_and_recovers_on_resize_and_loss(
 #[test]
 fn dcomp_bucket_512_avoids_reconfigure_in_size_move_and_shrinks_on_exit() {
     let mut host = open_host();
-    host.render().expect("initial render");
+    // 从精确小尺寸起步，确保首次拖拽增长必然触发一次 512px 分桶扩容。
+    host.resize(MAIN, 320, 240).expect("initial exact resize");
     let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let (init_cw, init_ch) = client_size(hwnd).expect("initial client size");
+    let scale = host.scene(MAIN).expect("scene").viewport().scale();
+    let max_dim = host.device.limits().max_texture_dimension_2d;
+    assert_eq!(
+        (
+            host.windows[MAIN].surface_config.width,
+            host.windows[MAIN].surface_config.height,
+        ),
+        (init_cw, init_ch),
+        "steady-state swapchain must match exact physical client size"
+    );
     let palette_bg = host.scene(MAIN).expect("scene").palette().background;
     assert_eq!(
         host.windows[MAIN].backdrop_color,
@@ -1751,7 +1763,7 @@ fn dcomp_bucket_512_avoids_reconfigure_in_size_move_and_shrinks_on_exit() {
         "host must own DCompWindowState for each window"
     );
 
-    // 进入模态拖拽缩放：首次扩出初始尺寸时按 512px 桶一次性扩容，后续同桶内连续拖拽零重配！
+    // 进入模态拖拽缩放：首次扩出初始尺寸时按 512px 桶一次性扩容，后续同桶内连续拖拽零重配。
     send_msg(
         &mut host,
         MSG {
@@ -1762,23 +1774,37 @@ fn dcomp_bucket_512_avoids_reconfigure_in_size_move_and_shrinks_on_exit() {
     assert!(host.windows[MAIN].in_size_move);
     host.counters.resize_reconfigures = 0;
 
-    // 从小尺寸起步跨 10 步连续拉宽（全部落入同一 512px 桶内）。
-    host.resize(MAIN, 320, 240).expect("resize base");
-    let reconfigs_after_first = host.counters.resize_reconfigures;
+    // 第一步拉大超过 init_cw/init_ch：必然触发恰好 1 次扩容到 bucket_512。
+    host.resize(MAIN, 360, 270).expect("first bucket growth");
+    let (cw1, ch1) = client_size(hwnd).expect("client size after first growth");
+    assert!(cw1 > init_cw && ch1 > init_ch);
+    assert_eq!(
+        host.counters.resize_reconfigures, 1,
+        "first drag growth beyond exact swapchain must trigger exactly one bucketed configure"
+    );
     let bucket_w = host.windows[MAIN].surface_config.width;
     let bucket_h = host.windows[MAIN].surface_config.height;
+    assert_eq!(bucket_w, crate::host::gpu::bucket_512(cw1, max_dim));
+    assert_eq!(bucket_h, crate::host::gpu::bucket_512(ch1, max_dim));
+    assert!(
+        bucket_w > cw1 && bucket_h > ch1,
+        "bucket must leave headroom"
+    );
 
-    for step in 1..=8 {
-        let w = 320 + step * 10;
-        let h = 240 + step * 5;
+    // 桶内连续拖拽 5 步：严格留在当前桶内，0 次 surface.configure。
+    for step in 1..=5 {
+        let w = 360 + step * 16;
+        let h = 270 + step * 8;
         host.resize(MAIN, w, h).expect("in-bucket drag resize");
         let (cw, ch) = client_size(hwnd).expect("client size");
-        if cw <= bucket_w && ch <= bucket_h {
-            assert_eq!(
-                host.counters.resize_reconfigures, reconfigs_after_first,
-                "step {step}: in-bucket drag ({cw}x{ch} <= {bucket_w}x{bucket_h}) must trigger zero surface.configure"
-            );
-        }
+        assert!(
+            cw <= bucket_w && ch <= bucket_h,
+            "step {step}: test step ({cw}x{ch}) must stay inside first bucket ({bucket_w}x{bucket_h})"
+        );
+        assert_eq!(
+            host.counters.resize_reconfigures, 1,
+            "step {step}: in-bucket drag must trigger zero surface.configure"
+        );
         assert_eq!(
             host.windows[MAIN]
                 .dcomp
@@ -1794,7 +1820,23 @@ fn dcomp_bucket_512_avoids_reconfigure_in_size_move_and_shrinks_on_exit() {
         );
     }
 
-    // 退出模态缩放：一次性收缩回精确客户区尺寸并恢复 PersistentTarget。
+    // 跨越当前宽桶边界：恰好再触发 1 次扩容到下一个 512px 桶。
+    let cross_logical_w = ((bucket_w as f32 / scale).ceil() as u32) + 32;
+    host.resize(MAIN, cross_logical_w, 310)
+        .expect("cross-bucket drag growth");
+    let (cw_cross, _) = client_size(hwnd).expect("client size after cross-bucket growth");
+    assert!(cw_cross > bucket_w);
+    assert_eq!(
+        host.counters.resize_reconfigures, 2,
+        "crossing bucket ceiling must trigger exactly one more bucketed configure"
+    );
+    assert_eq!(
+        host.windows[MAIN].surface_config.width,
+        crate::host::gpu::bucket_512(cw_cross, max_dim)
+    );
+
+    // 退出模态缩放：一次性收缩回精确客户区尺寸，强制呈现到新交换链并恢复 PersistentTarget。
+    host.counters.presents = 0;
     send_msg(
         &mut host,
         MSG {
@@ -1803,6 +1845,14 @@ fn dcomp_bucket_512_avoids_reconfigure_in_size_move_and_shrinks_on_exit() {
         },
     );
     assert!(!host.windows[MAIN].in_size_move);
+    assert_eq!(
+        host.counters.resize_reconfigures, 3,
+        "WM_EXITSIZEMOVE must perform one exact shrink configure"
+    );
+    assert_eq!(
+        host.counters.presents, 1,
+        "WM_EXITSIZEMOVE shrink must present to the freshly configured swapchain (never idle-skip blank surface)"
+    );
     let (final_w, final_h) = client_size(hwnd).expect("final client size");
     assert_eq!(
         (
@@ -1909,11 +1959,8 @@ fn two_phase_resize_sets_swp_nocopybits_commits_once_and_dedupes_wm_size() {
             "WM_SIZE immediately following WM_WINDOWPOSCHANGED at identical (w, h, dpi) must dedupe"
         );
 
-        // 若系统钩子改写尺寸导致实际客户区与暂存尺寸不符，Phase 2 安全丢弃暂存帧并交由 WM_SIZE 兜底。
-        host.windows
-            .get_mut(MAIN)
-            .expect("window")
-            .last_presented_geom = None;
+        // 若系统钩子改写尺寸导致实际客户区与暂存尺寸不符：不手动清空 last_presented_geom，
+        // 验证 Phase 2 自身丢弃暂存帧并清理去重基线，使后续 WM_SIZE 必然按真实尺寸重绘。
         host.pre_render_resize(hwnd, cw + 17, ch + 9);
         assert!(host.windows[MAIN].staged_resize_frame.is_some());
         host.commit_staged_resize(hwnd);
@@ -1925,14 +1972,64 @@ fn two_phase_resize_sets_swp_nocopybits_commits_once_and_dedupes_wm_size() {
         host.handle_wm_size(hwnd);
         assert_eq!(
             host.counters.presents, 2,
-            "WM_SIZE must render the actual client size after staged mismatch"
+            "WM_SIZE must render the actual client size after staged mismatch without manual reset"
         );
         host.windows.get_mut(MAIN).expect("window").native.shown = false;
     }
 }
 
 #[test]
-fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_or_exit() {
+fn phase_one_stage_resize_syncs_windowed_for_row_windows_at_target_size() {
+    let mut host = open_host();
+    for index in 0..80 {
+        host.runtime
+            .input("What needs to be done?", &format!("Row {index}"))
+            .expect("fill draft");
+        host.runtime.submit("Add task").expect("add row");
+    }
+    host.resize(MAIN, 420, 220).expect("initial short render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let (cw, ch_small) = client_size(hwnd).expect("small client size");
+    let initial_mounted = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snap")
+        .row_bands()[0]
+        .mounted_rows();
+    // 安全：`hwnd` 由本窗口持有。
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let scale = dpi as f32 / 96.0;
+
+    // 保持 HWND 实际 `GetClientRect` 仍是较矮的 `(cw, ch_small)`（模拟 `WM_NCCALCSIZE` 尚未提交新尺寸），
+    // 直接以更高的目标尺寸 `(cw, ch_small + 480)` 跑 Phase 1 预渲染：
+    // 行窗口与第二遍场景必须按目标高度重建，而不是回退读取陈旧的 `GetClientRect`。
+    let target_h = ch_small + 480;
+    host.with_window(MAIN, |host, window| {
+        host.stage_resize_frame(window, cw, target_h, dpi)
+    })
+    .expect("stage resize frame");
+    let staged = host
+        .windows
+        .get_mut(MAIN)
+        .expect("window")
+        .staged_resize_frame
+        .take()
+        .expect("staged resize frame");
+    let after_mounted = staged.snapshot.row_bands()[0].mounted_rows();
+    assert!(
+        after_mounted > initial_mounted,
+        "taller Phase 1 target must expand windowed For mounted rows ({after_mounted} > {initial_mounted})"
+    );
+    let expected_logical_h = target_h as f32 / scale;
+    assert!(
+        (staged.scene.viewport().height() - expected_logical_h).abs() < 1.0,
+        "second-pass scene after apply_row_windows must use target height {expected_logical_h}, not stale GetClientRect"
+    );
+}
+
+#[test]
+fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_capture_or_focus_loss()
+ {
     let mut runtime = Runtime::new();
     runtime
         .declare_windows(|catalog| {
@@ -1942,10 +2039,15 @@ fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_
                     .titled("Spin Resize")
                     .sized(360, 240),
                 |_| {
+                    // 按钮靠右对齐：窗口拉宽时按钮向右移动并离开静止指针，
+                    // 非拖拽模式必走两遍悬停收敛（Pass 1 旧 hover -> Pass 2 清 hover），
+                    // 拖拽模式下被抑制为单遍构建。
                     view! {
-                        <view class="p-[12px] bg-[#ffffff]">
+                        <view class="flex flex-col p-[12px] bg-[#ffffff]">
                             <icon name="loader-2" class="w-[16px] h-[16px] animate-spin" />
-                            <button aria:label="hover-box" class="w-[80px] h-[32px] hover:h-[48px] bg-[#dddddd]">"Hit"</button>
+                            <view class="flex justify-end w-full">
+                                <button aria:label="hover-box" class="w-[80px] h-[32px] hover:bg-[#cccccc] bg-[#dddddd]">"Hit"</button>
+                            </view>
                         </view>
                     }
                 },
@@ -1960,8 +2062,60 @@ fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_
         "animate-spin must schedule motion before drag"
     );
 
-    // 悬停指针在窗口内并进入 WM_ENTERSIZEMOVE：暂停独立定时器，保留 motion_clock，且缩放不触发两遍悬停试探。
-    host.windows.get_mut(MAIN).expect("w").pointer = Some(Point::new(20.0, 40.0));
+    // 1. 先在正常模式（非 in_size_move）验证悬停按钮被 resize 移走时确实会触发两遍构建。
+    let btn_id = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snap")
+        .find_label("hover-box")
+        .expect("hover-box")
+        .id();
+    let btn_center = {
+        let rect = host
+            .scene(MAIN)
+            .expect("scene")
+            .node(btn_id)
+            .expect("hover-box")
+            .rect();
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    };
+    host.windows.get_mut(MAIN).expect("w").pointer = Some(btn_center);
+    host.render().expect("establish hover on button");
+    assert_eq!(
+        host.windows[MAIN].hovered,
+        Some(btn_id),
+        "pointer over right-aligned button must establish hover on button"
+    );
+
+    host.counters.scene_builds = 0;
+    host.resize(MAIN, 520, 240)
+        .expect("non-drag resize shifts button away from pointer");
+    assert!(
+        host.counters.scene_builds >= 2,
+        "outside in_size_move, resize shifting hovered button must run hover-convergence Pass 2 (got {})",
+        host.counters.scene_builds
+    );
+    assert_ne!(
+        host.windows[MAIN].hovered,
+        Some(btn_id),
+        "outside in_size_move, hover must converge off the button after it moves away"
+    );
+
+    // 2. 重新把指针移到按钮上，进入 WM_ENTERSIZEMOVE：暂停独立定时器，保留 motion_clock，
+    //    且缩放不再触发两遍悬停试探（精确 1 次 scene_build）。
+    let btn_center_2 = {
+        let rect = host
+            .scene(MAIN)
+            .expect("scene")
+            .node(btn_id)
+            .expect("hover-box")
+            .rect();
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    };
+    host.windows.get_mut(MAIN).expect("w").pointer = Some(btn_center_2);
+    host.render().expect("re-establish hover on button");
+    assert!(host.windows[MAIN].hovered.is_some());
+
     send_msg(
         &mut host,
         MSG {
@@ -1979,7 +2133,7 @@ fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_
     );
 
     host.counters.scene_builds = 0;
-    host.resize(MAIN, 420, 260).expect("drag resize");
+    host.resize(MAIN, 680, 260).expect("drag resize");
     assert_eq!(
         host.counters.scene_builds, 1,
         "in_size_move must skip hover-convergence Pass 2 and build scene exactly once"
@@ -1989,7 +2143,8 @@ fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_
         "resize frame during in_size_move must not re-arm standalone timer"
     );
 
-    // WM_CANCELMODE 退出模态缩放并恢复动画调度。
+    // 3. WM_CANCELMODE 退出模态缩放：收缩分桶并恢复动画调度。
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
     send_msg(
         &mut host,
         MSG {
@@ -1998,9 +2153,82 @@ fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_
         },
     );
     assert!(!host.windows[MAIN].in_size_move);
+    let (cw, ch) = client_size(hwnd).expect("client size");
+    assert_eq!(
+        (
+            host.windows[MAIN].surface_config.width,
+            host.windows[MAIN].surface_config.height,
+        ),
+        (cw, ch),
+        "WM_CANCELMODE must shrink oversized bucket back to exact client size"
+    );
     assert!(
         host.windows[MAIN].is_motion_scheduled(),
         "WM_CANCELMODE exiting size-move must re-arm motion scheduling for active animation"
+    );
+
+    // 4. WM_CAPTURECHANGED 提前结束拖拽：同样必须收缩分桶并重臂动效节拍。
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_ENTERSIZEMOVE,
+            ..Default::default()
+        },
+    );
+    host.resize(MAIN, 740, 280).expect("grow bucket");
+    let (cw2, ch2) = client_size(hwnd).expect("client size");
+    assert!(host.windows[MAIN].surface_config.width > cw2);
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_CAPTURECHANGED,
+            ..Default::default()
+        },
+    );
+    assert!(!host.windows[MAIN].in_size_move);
+    assert_eq!(
+        (
+            host.windows[MAIN].surface_config.width,
+            host.windows[MAIN].surface_config.height,
+        ),
+        (cw2, ch2),
+        "WM_CAPTURECHANGED must shrink oversized bucket back to exact client size"
+    );
+    assert!(
+        host.windows[MAIN].is_motion_scheduled(),
+        "WM_CAPTURECHANGED exiting size-move must re-arm motion scheduling"
+    );
+
+    // 5. WM_KILLFOCUS 提前结束拖拽：同样必须收缩分桶并重臂动效节拍。
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_ENTERSIZEMOVE,
+            ..Default::default()
+        },
+    );
+    host.resize(MAIN, 800, 300).expect("grow bucket again");
+    let (cw3, ch3) = client_size(hwnd).expect("client size");
+    assert!(host.windows[MAIN].surface_config.width > cw3);
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_KILLFOCUS,
+            ..Default::default()
+        },
+    );
+    assert!(!host.windows[MAIN].in_size_move);
+    assert_eq!(
+        (
+            host.windows[MAIN].surface_config.width,
+            host.windows[MAIN].surface_config.height,
+        ),
+        (cw3, ch3),
+        "WM_KILLFOCUS must shrink oversized bucket back to exact client size"
+    );
+    assert!(
+        host.windows[MAIN].is_motion_scheduled(),
+        "WM_KILLFOCUS exiting size-move must re-arm motion scheduling"
     );
 }
 
@@ -2010,6 +2238,10 @@ fn device_loss_rebuilds_dcomp_visual_tree_backdrop_and_fence_without_collision()
     host.render().expect("render before loss");
     assert!(host.windows[MAIN].dcomp.is_some());
     assert!(host.windows[MAIN].backdrop_surface.is_some());
+    assert!(
+        host.resize_fence.is_some(),
+        "DX12 host must construct reusable ResizeSyncFence"
+    );
 
     host.surface_lost().expect("mark loss");
     host.recover_device().expect("recover device");
@@ -2017,6 +2249,10 @@ fn device_loss_rebuilds_dcomp_visual_tree_backdrop_and_fence_without_collision()
 
     assert!(host.windows[MAIN].dcomp.is_some());
     assert!(host.windows[MAIN].backdrop_surface.is_some());
+    assert!(
+        host.resize_fence.is_some(),
+        "device recovery must rebuild ResizeSyncFence on the new DX12 device"
+    );
     assert_eq!(
         host.windows[MAIN].backdrop_color,
         Some(host.scene(MAIN).expect("scene").palette().background)

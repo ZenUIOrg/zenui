@@ -1193,6 +1193,7 @@ impl Emitter<'_> {
                 meta.cascade_transform.clone(),
                 target_style.transform(),
                 meta.target_cascade_transform.clone(),
+                target_paint_visuals,
                 paint_visuals,
             ),
         );
