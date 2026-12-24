@@ -24,9 +24,9 @@ fn box_pixel_coverage(pos: vec2<f32>, rect: vec4<f32>) -> f32 {
     return cx * cy;
 }
 
-// 单条水平扫描线 `y` 在裁剪后像素区间 `[xlo, xhi]` 内与四角独立圆角矩形的精确相交宽度。
-// 依赖 CSS 叠角缩减不变量：`r_tl + r_bl <= h`、`r_tr + r_br <= h`、`r_tl + r_tr <= w`、`r_bl + r_br <= w`。
-fn rounded_scanline_width(
+// 单条水平扫描线 `y` 在裁剪后像素区间 `[xlo, xhi]` 内与四角独立圆角矩形的精确相交区间 `[lx, rx]`。
+// 无交集时 `rx <= lx`；依赖 CSS 叠角缩减不变量：`r_tl + r_bl <= h`、`r_tr + r_br <= h`、`r_tl + r_tr <= w`、`r_bl + r_br <= w`。
+fn rounded_scanline_interval(
     y: f32,
     xlo: f32,
     xhi: f32,
@@ -36,7 +36,7 @@ fn rounded_scanline_width(
     in_tr: bool,
     in_br: bool,
     in_bl: bool,
-) -> f32 {
+) -> vec2<f32> {
     var lx = xlo;
     if in_tl && y < rect.y + radii.x {
         let dy = rect.y + radii.x - y;
@@ -53,13 +53,54 @@ fn rounded_scanline_width(
         let dy = y - (rect.w - radii.z);
         rx = min(rx, rect.z - radii.z + sqrt(max(radii.z * radii.z - dy * dy, 0.0)));
     }
-    return max(rx - lx, 0.0);
+    return vec2<f32>(lx, rx);
+}
+
+fn rounded_scanline_width(
+    y: f32,
+    xlo: f32,
+    xhi: f32,
+    rect: vec4<f32>,
+    radii: vec4<f32>,
+    in_tl: bool,
+    in_tr: bool,
+    in_br: bool,
+    in_bl: bool,
+) -> f32 {
+    let iv = rounded_scanline_interval(y, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl);
+    return max(iv.y - iv.x, 0.0);
+}
+
+fn gl4_rounded_area(
+    y0: f32,
+    y1: f32,
+    xlo: f32,
+    xhi: f32,
+    rect: vec4<f32>,
+    radii: vec4<f32>,
+    in_tl: bool,
+    in_tr: bool,
+    in_br: bool,
+    in_bl: bool,
+) -> f32 {
+    if y1 <= y0 {
+        return 0.0;
+    }
+    let ym = 0.5 * (y0 + y1);
+    let yh = 0.5 * (y1 - y0);
+    let area =
+        0.3478548451 * rounded_scanline_width(ym - 0.8611363116 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
+        0.6521451549 * rounded_scanline_width(ym - 0.3399810436 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
+        0.6521451549 * rounded_scanline_width(ym + 0.3399810436 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
+        0.3478548451 * rounded_scanline_width(ym + 0.8611363116 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl);
+    return area * yh;
 }
 
 // 像素盒 `[pos - 0.5, pos + 0.5]` 与 `rounded_rect(rect, radii) ∩ clip_rect` 的精确解析面积覆盖率：
 // - 内部像素、直边像素与 `r == 0` 直角像素直接闭式返回 `(xhi - xlo) * (yhi - ylo)`（小数 DPI 零误差）；
-// - 仅落入非零圆角扇区的极少数边界像素用 4 点 Gauss-Legendre 扫描线求积，完整支持 `r > min(w, h) / 2`
-//   （如 `border-radius: 9999px 9999px 0 0` 半拱）与齐平裁剪边界，彻底杜绝独立覆盖率相乘暗边。
+// - 单角像素先在圆弧与 `xlo`/`xhi` 的解析交点处切分 `[ylo, yhi]` 为至多 3 段光滑子区间再做 4 点
+//   Gauss-Legendre 求积，彻底消除大半径半拱切线像素的分段拐点误差（< 0.01 LSB）；
+// - 多角共存的小尺寸像素直接对 `[ylo, yhi]` 做 4 点 Gauss-Legendre 求积。
 fn shape_coverage_clipped(
     pos: vec2<f32>,
     rect: vec4<f32>,
@@ -80,17 +121,155 @@ fn shape_coverage_clipped(
     let in_tr = radii.y > 0.0 && xhi > rect.z - radii.y && ylo < rect.y + radii.y;
     let in_br = radii.z > 0.0 && xhi > rect.z - radii.z && yhi > rect.w - radii.z;
     let in_bl = radii.w > 0.0 && xlo < rect.x + radii.w && yhi > rect.w - radii.w;
-    if !(in_tl || in_tr || in_br || in_bl) {
+    let active_count = u32(in_tl) + u32(in_tr) + u32(in_br) + u32(in_bl);
+    if active_count == 0u {
         return (xhi - xlo) * (yhi - ylo);
     }
-    let ym = 0.5 * (ylo + yhi);
-    let yh = 0.5 * (yhi - ylo);
-    let area =
-        0.3478548451 * rounded_scanline_width(ym - 0.8611363116 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
-        0.6521451549 * rounded_scanline_width(ym - 0.3399810436 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
-        0.6521451549 * rounded_scanline_width(ym + 0.3399810436 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
-        0.3478548451 * rounded_scanline_width(ym + 0.8611363116 * yh, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl);
-    return clamp(area * yh, 0.0, 1.0);
+    if active_count == 1u {
+        var cx: f32;
+        var cy: f32;
+        var r: f32;
+        var is_top: bool;
+        if in_tl {
+            r = radii.x;
+            cx = rect.x + r;
+            cy = rect.y + r;
+            is_top = true;
+        } else if in_tr {
+            r = radii.y;
+            cx = rect.z - r;
+            cy = rect.y + r;
+            is_top = true;
+        } else if in_br {
+            r = radii.z;
+            cx = rect.z - r;
+            cy = rect.w - r;
+            is_top = false;
+        } else {
+            r = radii.w;
+            cx = rect.x + r;
+            cy = rect.w - r;
+            is_top = false;
+        }
+        let r2 = r * r;
+        let dx0 = xlo - cx;
+        let dx1 = xhi - cx;
+        let d0 = r2 - dx0 * dx0;
+        let d1 = r2 - dx1 * dx1;
+        let cut_a = select(
+            ylo,
+            clamp(select(cy + sqrt(max(d0, 0.0)), cy - sqrt(max(d0, 0.0)), is_top), ylo, yhi),
+            d0 > 0.0,
+        );
+        let cut_b = select(
+            ylo,
+            clamp(select(cy + sqrt(max(d1, 0.0)), cy - sqrt(max(d1, 0.0)), is_top), ylo, yhi),
+            d1 > 0.0,
+        );
+        let c0 = min(cut_a, cut_b);
+        let c1 = max(cut_a, cut_b);
+        let area =
+            gl4_rounded_area(ylo, c0, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
+            gl4_rounded_area(c0, c1, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
+            gl4_rounded_area(c1, yhi, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl);
+        return clamp(area, 0.0, 1.0);
+    }
+    return clamp(
+        gl4_rounded_area(ylo, yhi, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl),
+        0.0,
+        1.0,
+    );
+}
+
+fn diff_scanline_width(
+    y: f32,
+    sx0: f32,
+    sx1: f32,
+    s_rect: vec4<f32>,
+    s_radii: vec4<f32>,
+    s_tl: bool,
+    s_tr: bool,
+    s_br: bool,
+    s_bl: bool,
+    cx0: f32,
+    cx1: f32,
+    c_rect: vec4<f32>,
+    c_radii: vec4<f32>,
+    c_tl: bool,
+    c_tr: bool,
+    c_br: bool,
+    c_bl: bool,
+) -> f32 {
+    let s_iv = rounded_scanline_interval(y, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl);
+    if s_iv.y <= s_iv.x {
+        return 0.0;
+    }
+    let c_iv = rounded_scanline_interval(y, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl);
+    let ov = select(0.0, max(min(s_iv.y, c_iv.y) - max(s_iv.x, c_iv.x), 0.0), c_iv.y > c_iv.x);
+    return max((s_iv.y - s_iv.x) - ov, 0.0);
+}
+
+// 像素盒内精确集合差面积 `area((shadow \ cutout) ∩ clip_rect ∩ pixel)`（供 `sigma == 0` 锐利外阴影）：
+// - 无圆角交叠时退化为闭式矩形差（小数 DPI 共享边/角零误差、绝无幻影暗边）；
+// - 涉及圆角时按 `[sy0, cy0]`、`[cy0, cy1]`、`[cy1, sy1]` 分段执行扫描线精确区间差求积。
+fn shape_diff_coverage_clipped(
+    pos: vec2<f32>,
+    s_rect: vec4<f32>,
+    s_radii: vec4<f32>,
+    c_rect: vec4<f32>,
+    c_radii: vec4<f32>,
+    clip_rect: vec4<f32>,
+) -> f32 {
+    if s_rect.z <= s_rect.x || s_rect.w <= s_rect.y {
+        return 0.0;
+    }
+    let sx0 = max(pos.x - 0.5, max(s_rect.x, clip_rect.x));
+    let sx1 = min(pos.x + 0.5, min(s_rect.z, clip_rect.z));
+    let sy0 = max(pos.y - 0.5, max(s_rect.y, clip_rect.y));
+    let sy1 = min(pos.y + 0.5, min(s_rect.w, clip_rect.w));
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return 0.0;
+    }
+    let has_cut = c_rect.z > c_rect.x && c_rect.w > c_rect.y;
+    let cx0 = select(sx0, max(sx0, c_rect.x), has_cut);
+    let cx1 = select(sx0, min(sx1, c_rect.z), has_cut);
+    let cy0 = select(sy0, max(sy0, c_rect.y), has_cut);
+    let cy1 = select(sy0, min(sy1, c_rect.w), has_cut);
+    if !(has_cut && cx1 > cx0 && cy1 > cy0) {
+        return shape_coverage_clipped(pos, s_rect, clip_rect, s_radii);
+    }
+    let s_tl = s_radii.x > 0.0 && sx0 < s_rect.x + s_radii.x && sy0 < s_rect.y + s_radii.x;
+    let s_tr = s_radii.y > 0.0 && sx1 > s_rect.z - s_radii.y && sy0 < s_rect.y + s_radii.y;
+    let s_br = s_radii.z > 0.0 && sx1 > s_rect.z - s_radii.z && sy1 > s_rect.w - s_radii.z;
+    let s_bl = s_radii.w > 0.0 && sx0 < s_rect.x + s_radii.w && sy1 > s_rect.w - s_radii.w;
+
+    let c_tl = c_radii.x > 0.0 && cx0 < c_rect.x + c_radii.x && cy0 < c_rect.y + c_radii.x;
+    let c_tr = c_radii.y > 0.0 && cx1 > c_rect.z - c_radii.y && cy0 < c_rect.y + c_radii.y;
+    let c_br = c_radii.z > 0.0 && cx1 > c_rect.z - c_radii.z && cy1 > c_rect.w - c_radii.z;
+    let c_bl = c_radii.w > 0.0 && cx0 < c_rect.x + c_radii.w && cy1 > c_rect.w - c_radii.w;
+
+    if !(s_tl || s_tr || s_br || s_bl || c_tl || c_tr || c_br || c_bl) {
+        return clamp((sx1 - sx0) * (sy1 - sy0) - (cx1 - cx0) * (cy1 - cy0), 0.0, 1.0);
+    }
+
+    var area = 0.0;
+    if cy0 > sy0 {
+        area = area + gl4_rounded_area(sy0, cy0, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl);
+    }
+    if cy1 > cy0 {
+        let ym = 0.5 * (cy0 + cy1);
+        let yh = 0.5 * (cy1 - cy0);
+        let mid =
+            0.3478548451 * diff_scanline_width(ym - 0.8611363116 * yh, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl) +
+            0.6521451549 * diff_scanline_width(ym - 0.3399810436 * yh, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl) +
+            0.6521451549 * diff_scanline_width(ym + 0.3399810436 * yh, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl) +
+            0.3478548451 * diff_scanline_width(ym + 0.8611363116 * yh, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl);
+        area = area + mid * yh;
+    }
+    if sy1 > cy1 {
+        area = area + gl4_rounded_area(cy1, sy1, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl);
+    }
+    return clamp(area, 0.0, 1.0);
 }
 
 // ============================================================================
@@ -381,19 +560,25 @@ fn fs_shadow(in: ShadowVsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let cutout_cov = shape_coverage_clipped(pos, in.cutout_bounds, in.clip_rect, in.cutout_radii);
-    let unmasked_clip_cov = max(clip_cov - cutout_cov, 0.0);
-    if unmasked_clip_cov <= 0.0 {
-        discard;
-    }
-
     let r = in.params.x;
     let sigma = in.params.y;
     var alpha: f32;
     if sigma <= 1e-4 {
-        let cov_clipped = shape_coverage_clipped(pos, in.shadow_bounds, in.clip_rect, vec4<f32>(r));
-        alpha = cov_clipped * (unmasked_clip_cov / clip_cov) * in.color.a;
+        let diff_cov = shape_diff_coverage_clipped(
+            pos,
+            in.shadow_bounds,
+            vec4<f32>(r),
+            in.cutout_bounds,
+            in.cutout_radii,
+            in.clip_rect,
+        );
+        alpha = diff_cov * in.color.a;
     } else {
+        let cutout_cov = shape_coverage_clipped(pos, in.cutout_bounds, in.clip_rect, in.cutout_radii);
+        let unmasked_clip_cov = max(clip_cov - cutout_cov, 0.0);
+        if unmasked_clip_cov <= 0.0 {
+            discard;
+        }
         let center = 0.5 * (in.shadow_bounds.xy + in.shadow_bounds.zw);
         let half_size = 0.5 * (in.shadow_bounds.zw - in.shadow_bounds.xy);
         let cov = blurred_rounded_box_alpha(pos - center, half_size, r, sigma);

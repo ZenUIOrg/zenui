@@ -658,3 +658,110 @@ fn wave1_transformed_text_and_fractional_dpi_zero_radius_border() {
         "1.5x DPI 0-radius border corner must be seamless dark black, got {corner_px:?}"
     );
 }
+
+#[test]
+fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
+    let Some(context) = context() else {
+        return;
+    };
+
+    // 1. 1.5x 小数 DPI 下零模糊水平外阴影（`blur = 0`）：
+    //    元素位于 [11, 51]×[11, 51]（物理 [16.5, 76.5]×[16.5, 76.5]），阴影向右偏移 10px（物理 [31.5, 91.5]×[16.5, 76.5]）。
+    //    - 共享顶边 (50, 16)：阴影在 cutout 内部全被挖空，精确面积差为 0，必须严格为纯白（绝不能出现 ~64 LSB 幻影灰边）！
+    //    - 共享右上角 (76, 16)：阴影覆盖右半×下半 0.5×0.5 = 0.25，cutout 覆盖左半×下半 0.25 且互不相交，
+    //      精确面积差为 0.25 -> BGRA 约 191（独立乘积会错算为 0.375 -> 159）。
+    let mut app_sharp = Runtime::new();
+    app_sharp
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 100px; height: 100px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="card"
+                        style="position: absolute; left: 11px; top: 11px; width: 40px; height: 40px; background-color: transparent; box-shadow: 10px 0px 0px 0px #000000"
+                    />
+                </view>
+            }
+        })
+        .expect("mount sharp shadow");
+    let snap_sharp = app_sharp.presentation().expect("snap_sharp");
+    let sc_sharp = scene(&snap_sharp, 100.0, 100.0, 1.5);
+    let px_sharp = render(&context, &sc_sharp, wgpu::TextureFormat::Bgra8Unorm, 150, 150);
+
+    let shared_top = px_sharp.at(50, 16);
+    assert_eq!(
+        shared_top,
+        [255, 255, 255, 255],
+        "1.5x DPI sharp shadow along shared cutout edge must have zero phantom fringe, got {shared_top:?}"
+    );
+    let shared_corner = px_sharp.at(76, 16);
+    // Exact coverage 0.25 over white => 255 * 0.75 = 191.25 (±2 LSB for GPU rounding).
+    assert!(
+        (shared_corner[0] as i32 - 191).abs() <= 2
+            && (shared_corner[1] as i32 - 191).abs() <= 2
+            && (shared_corner[2] as i32 - 191).abs() <= 2,
+        "1.5x DPI sharp shadow at shared corner (76, 16) must match exact 0.25 coverage (~191), got {shared_corner:?}"
+    );
+
+    // 2. 1.0x DPI 圆角锐利外阴影：完全被 cutout 包裹的子区间（negative spread `-1px` + `dx=1px`）
+    //    在圆角弧交叠处绝不能渗出灰边；右移 10px 交错弧 `(115, 26)` 精确对齐几何面积差。
+    let mut app_contained = Runtime::new();
+    app_contained
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 160px; height: 120px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="box"
+                        style="position: absolute; left: 20px; top: 20px; width: 100px; height: 60px; border-radius: 20px; background-color: transparent; box-shadow: 1px 0px 0px -1px #000000"
+                    />
+                </view>
+            }
+        })
+        .expect("mount contained sharp shadow");
+    let snap_c = app_contained.presentation().expect("snap_c");
+    let sc_c = scene(&snap_c, 160.0, 120.0, 1.0);
+    let px_c = render(&context, &sc_c, wgpu::TextureFormat::Bgra8Unorm, 160, 120);
+    // shadow=[22,21,120,79] r=19 完全包含于 cutout=[20,20,120,80] r=20：全画布任意像素必须为纯白！
+    for y in 18..85 {
+        for x in 18..125 {
+            assert_eq!(
+                px_c.at(x, y),
+                [255, 255, 255, 255],
+                "sharp shadow strictly inside cutout must never leak at ({x}, {y})"
+            );
+        }
+    }
+
+    // 3. 大半径半拱（`r = 100`）切线像素 `(105, 10)`：单角解析 Y 切分将覆盖率精度从 ~18 LSB 收紧至 <= 2 LSB。
+    let mut app_arch = Runtime::new();
+    app_arch
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 240px; height: 140px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="arch"
+                        style="position: absolute; left: 10px; top: 10px; width: 200px; height: 100px; border-radius: 100px 100px 0px 0px; background-color: #0044ff"
+                    />
+                </view>
+            }
+        })
+        .expect("mount large arch");
+    let snap_a = app_arch.presentation().expect("snap_a");
+    let sc_a = scene(&snap_a, 240.0, 140.0, 1.0);
+    let px_a = render(&context, &sc_a, wgpu::TextureFormat::Bgra8Unorm, 240, 140);
+    // 像素 (105, 10) 上半左圆弧解析覆盖率 = 0.897654，蓝色 #0044ff 叠白底：
+    // R = 255*(1-0.897654) ≈ 26, G = 68*0.897654 + 255*0.102346 ≈ 87, B = 255 (BGRA = [255, 87, 26, 255])。
+    let tangent_px = px_a.at(105, 10);
+    assert!(
+        (tangent_px[2] as i32 - 26).abs() <= 2 && (tangent_px[1] as i32 - 87).abs() <= 2,
+        "r=100 arch tangential pixel (105, 10) must match analytical coverage ~0.898 (BGRA ~[255,87,26,255]), got {tangent_px:?}"
+    );
+}
