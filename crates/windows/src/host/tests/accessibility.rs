@@ -4484,6 +4484,8 @@ fn lazy_uia_materializes_from_committed_snapshot_and_cancelmode_flushes_size_mov
 
 #[test]
 fn ensure_scene_zero_size_suppresses_lazy_uia_resurrection() {
+    use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+
     let mut host = open_host();
     host.render().expect("initial render");
     assert!(
@@ -4491,19 +4493,35 @@ fn ensure_scene_zero_size_suppresses_lazy_uia_resurrection() {
         "initial render publishes accessibility tree"
     );
 
-    // 模拟宿主收到 0x0 客户区（如最小化/收缩退避）并经由 ensure_scene 撤回无障碍发布：
-    // `a11y_suppressed` 与 `a11y_published_meta` 必须同步更新，防止后续惰性查询从 `committed_snapshot` 复活旧树。
-    with_main(&mut host, |_host, window| {
-        window.accessibility.clear();
-        *window.a11y_published_meta.borrow_mut() = None;
-        window.a11y_suppressed = true;
-        Ok(())
+    // 将原生 HWND 最小化使真实 `client_size` 变为 0×0，直接走 `ensure_scene` 0×0 撤回分支：
+    // 验证 `ensure_scene` 返回 `Ok(None)` 并同步设置 `a11y_suppressed = true`、清空
+    // `a11y_published_meta`，防止后续惰性查询从 `committed_snapshot` 复活旧树。
+    let hwnd = host.windows[MAIN].hwnd();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+    assert_eq!(
+        client_size(hwnd).expect("minimized client size"),
+        (0, 0),
+        "minimized HWND must report 0x0 client rect"
+    );
+    let ensured = with_main(&mut host, |host, window| {
+        window.scene = None;
+        host.ensure_scene(window).map(|s| s.is_some())
     });
+    assert!(!ensured, "ensure_scene must return None on 0x0 client rect");
+    assert!(
+        host.windows[MAIN].a11y_suppressed,
+        "ensure_scene 0x0 branch must set a11y_suppressed"
+    );
+    assert!(
+        host.windows[MAIN].a11y_published_meta.borrow().is_none(),
+        "ensure_scene 0x0 branch must clear a11y_published_meta"
+    );
     assert!(
         host.accessibility_tree(MAIN).is_none(),
         "suppressed zero-size window must not lazily resurrect stale accessibility tree"
     );
-    let hwnd = host.windows[MAIN].hwnd();
     assert!(
         host.accessibility_provider(hwnd).is_none(),
         "WM_GETOBJECT must refuse provider delivery while a11y_suppressed is true"

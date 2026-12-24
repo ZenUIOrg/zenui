@@ -218,6 +218,43 @@ pub(crate) fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
     }
 }
 
+/// 异常与早退安全的延迟 `VBLANK` 守卫：当 `run_loop` 因 `PM_QS_INPUT` 优先派发硬件输入而暂存
+/// 已取出的 `host_message::VBLANK` 时，若 `after_dispatch` 早退（例如返回 `Err` 或会话结束）或 panic，
+/// 析构阶段自动补调 `vblank.observed()` 释放 `pending` 合并位，绝不让后台 `VBlankPacer` 永久挂死。
+pub(crate) struct DeferredVBlankGuard {
+    host: *mut Host,
+    pending: Option<MSG>,
+}
+
+impl DeferredVBlankGuard {
+    pub(crate) const fn new(host: *mut Host) -> Self {
+        Self {
+            host,
+            pending: None,
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<MSG> {
+        self.pending.take()
+    }
+
+    pub(crate) fn park(&mut self, msg: MSG) {
+        self.pending = Some(msg);
+    }
+}
+
+impl Drop for DeferredVBlankGuard {
+    fn drop(&mut self) {
+        if self.pending.take().is_some() {
+            // 安全：守卫生命周期严格短于 `run_loop` 的 `host` 有效区间，析构时不在任何
+            // `&mut Host` 借用内；`vblank.observed()` 仅经内部 `Mutex` 清除 `pending` 并唤醒条件变量。
+            unsafe {
+                (*self.host).vblank.observed();
+            }
+        }
+    }
+}
+
 /// `run` 的消息循环；返回关闭或处理错误。
 ///
 /// 采用“阻塞等待首条消息 + `PeekMessageW` 批量排空 + 相邻高频输入合并 + 每帧统一呈现一次”的
@@ -227,7 +264,7 @@ pub(crate) fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
 ///
 /// `host` 指向在循环期间不会移动的 `Host`；循环在派发消息时不持有它的引用。
 pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
-    let mut deferred_vblank: Option<MSG> = None;
+    let mut deferred_vblank = DeferredVBlankGuard::new(host);
     loop {
         let mut current = MSG::default();
         if let Some(vblank_msg) = deferred_vblank.take() {
@@ -248,7 +285,7 @@ pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
                 let mut input = MSG::default();
                 // 安全：仅取出本线程队列中的硬件输入消息，窗口由 Host 持有。
                 if unsafe { PeekMessageW(&mut input, None, 0, 0, PM_REMOVE | PM_QS_INPUT).0 != 0 } {
-                    deferred_vblank = Some(current);
+                    deferred_vblank.park(current);
                     current = input;
                 }
             }

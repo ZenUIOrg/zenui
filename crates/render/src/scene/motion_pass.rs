@@ -126,7 +126,7 @@ fn layout_roles_affect_layout(
     if new_roles == target_roles {
         return false;
     }
-    tree.parent(tnode).is_none() || tree.children(tnode).map_or(true, |c| !c.is_empty())
+    tree.parent(tnode).is_none() || tree.children_slice(tnode).map_or(true, |c| !c.is_empty())
 }
 
 /// 主场景构建的预布局统一动效遍（含 Presence 帧初同步与 L2 目标布局缓存）。

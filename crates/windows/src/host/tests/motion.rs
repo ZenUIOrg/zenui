@@ -179,6 +179,49 @@ fn pointer_update_coalescing_preserves_flags_and_canceled_transitions() {
 }
 
 #[test]
+fn deferred_vblank_guard_releases_pacer_pending_on_early_exit() {
+    use crate::host::window::DeferredVBlankGuard;
+
+    let mut host = open_motion_host();
+    host.render().expect("initial frame");
+    let hwnd = host.windows[MAIN].hwnd();
+    host.vblank.set_pending_for_test(true);
+    assert!(host.vblank.is_pending_for_test());
+
+    // 模拟 run_loop 停放 VBLANK 后因 after_dispatch 早退（Err 或会话结束）丢弃守卫：
+    // 析构必须释放 VBlankPacer.pending，避免后续 run() 永久挂死节拍器。
+    {
+        let mut guard = DeferredVBlankGuard::new(&raw mut host);
+        guard.park(MSG {
+            hwnd,
+            message: host_message::VBLANK,
+            ..Default::default()
+        });
+    }
+    assert!(
+        !host.vblank.is_pending_for_test(),
+        "dropping parked DeferredVBlankGuard on early return must clear VBlankPacer.pending"
+    );
+
+    // 正常 take() 后析构不得提前清除 pending（留给 handle_vblank_tick 末尾 observed()）。
+    host.vblank.set_pending_for_test(true);
+    {
+        let mut guard = DeferredVBlankGuard::new(&raw mut host);
+        guard.park(MSG {
+            hwnd,
+            message: host_message::VBLANK,
+            ..Default::default()
+        });
+        assert!(guard.take().is_some());
+    }
+    assert!(
+        host.vblank.is_pending_for_test(),
+        "taken DeferredVBlankGuard must leave pending intact until handle_vblank_tick finishes"
+    );
+    host.vblank.observed();
+}
+
+#[test]
 fn an_idle_window_keeps_no_motion_timer() {
     let mut host = open_motion_host();
     host.render().expect("the first frame");

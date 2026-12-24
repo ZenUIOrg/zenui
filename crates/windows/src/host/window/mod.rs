@@ -28,7 +28,7 @@ mod proc;
 pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
 #[cfg(test)]
-pub(super) use proc::try_coalesce_message;
+pub(super) use proc::{DeferredVBlankGuard, try_coalesce_message};
 use proc::{pump_loop, run_loop};
 
 impl Host {

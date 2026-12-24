@@ -650,6 +650,26 @@ impl VBlankPacer {
         }
     }
 
+    #[cfg(test)]
+    fn set_pending_for_test(&self, pending: bool) {
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending = pending;
+    }
+
+    #[cfg(test)]
+    fn is_pending_for_test(&self) -> bool {
+        let guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending
+    }
+
     fn stop(&mut self) {
         {
             let mut guard = self
