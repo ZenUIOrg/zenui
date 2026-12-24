@@ -452,6 +452,44 @@ pub(super) unsafe extern "system" fn wndproc(
         }
         // 禁用 GDI 背景擦除：DirectComposition 交换链全帧覆盖客户区，擦背景只会引起闪烁。
         WM_ERASEBKGND => LRESULT(1),
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0 {
+                // 安全：Win32 保证 `WM_WINDOWPOSCHANGING` 的 `lParam` 指向有效可写 `WINDOWPOS`。
+                let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+                if !wp.flags.contains(SWP_NOSIZE) {
+                    // 禁止 GDI 在缩放时做陈旧客户区位块搬移（杜绝 HMENU 与标题栏交界拉伸重影）。
+                    wp.flags |= SWP_NOCOPYBITS;
+                }
+            }
+            // 安全：默认窗口过程继续校验窗口位置变化。
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_NCCALCSIZE => {
+            // 先让默认过程算出含原生标题栏、边框、DPI 与 HMENU 换行后的精确新客户区 `rgrc[0]`。
+            // 安全：标准 Win32 非客户区尺寸计算。
+            let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            if wparam.0 != 0 && lparam.0 != 0 {
+                // 安全：`wParam != 0` 时 `lParam` 指向有效 `NCCALCSIZE_PARAMS`，`rgrc[0]` 为新客户区。
+                let new_client = unsafe { (*(lparam.0 as *const NCCALCSIZE_PARAMS)).rgrc[0] };
+                let new_w = (new_client.right - new_client.left).max(0) as u32;
+                let new_h = (new_client.bottom - new_client.top).max(0) as u32;
+                // 安全：派发期间不持有宿主引用，Phase 1 在 win32k 提交新标题栏前预渲染新客户区。
+                unsafe {
+                    with_host(hwnd, |host| host.pre_render_resize(hwnd, new_w, new_h));
+                }
+            }
+            result
+        }
+        WM_WINDOWPOSCHANGED => {
+            // win32k 刚原子提交新外框与原生标题栏；在调用 `DefWindowProcW` 前约 20–50µs 内
+            // 立即 Present Phase 1 已就绪后备缓冲并提交 DComp Clip，消除标题栏与客户区宽度断层。
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+            unsafe {
+                with_host(hwnd, |host| host.commit_staged_resize(hwnd));
+            }
+            // 安全：交由默认过程正常派发 `WM_MOVE` 与 `WM_SIZE`。
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_ENTERSIZEMOVE => {
             // 安全：派发期间不持有宿主引用，标记进入模态缩放并解除批处理重绘抑制。
             unsafe {
@@ -488,21 +526,14 @@ pub(super) unsafe extern "system" fn wndproc(
         }
         WM_SIZE => {
             // 拖动边框时系统进入自己的模态循环，只派发消息不返回消息循环。
-            // 先让默认过程完成尺寸变化与类样式失效，再同步按新客户区重排并呈现；
-            // 这样 DWM 在窗口缩放后拿到的是新帧，而不是被拉伸的上一帧。
+            // 若 Phase 2 已在 `WM_WINDOWPOSCHANGED` 呈现过同一 `(w, h, dpi)`，直接去重跳过；
+            // 否则（如隐藏/WARP/零尺寸恢复或钩子改写尺寸）走常规同步呈现。
+            // 安全：先让默认过程完成尺寸变化与类样式失效。
             let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
             // 安全：派发期间不持有宿主引用，窗口过程可以借出一次。
             unsafe {
-                with_host(hwnd, |host| {
-                    host.note_window_geometry_changed(hwnd);
-                    host.paint(hwnd);
-                })
+                with_host(hwnd, |host| host.handle_wm_size(hwnd));
             };
-            // 帧已按当前尺寸呈现；清除同一尺寸的重复重绘区域。
-            // 安全：只清除本窗口的更新区域。
-            unsafe {
-                let _ = ValidateRect(Some(hwnd), None);
-            }
             result
         }
         WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == SC_CLOSE as usize => {
@@ -695,19 +726,12 @@ pub(super) unsafe extern "system" fn wndproc(
                 }
             }
             // WM_GETDPISCALEDSIZE 不保证送达（常见于交互拖动），所以这里仍以
-            // 系统建议矩形为准。DPI 改变可能不改变窗口尺寸，因而没有 WM_SIZE；
-            // 这里同步按新 scale 重绘。
+            // 系统建议矩形为准。若上面的 `SetWindowPos` 已在 `WM_WINDOWPOSCHANGED` 完成
+            // 新 `(w, h, dpi)` 呈现则直接去重；否则（物理尺寸未变仅 DPI 变更）按新 scale 重绘。
             // 安全：派发期间不持有宿主引用，窗口过程可以借出一次。
             unsafe {
-                with_host(hwnd, |host| {
-                    host.note_window_geometry_changed(hwnd);
-                    host.paint(hwnd);
-                })
+                with_host(hwnd, |host| host.handle_wm_size(hwnd));
             };
-            // 安全：只清除本窗口的更新区域。
-            unsafe {
-                let _ = ValidateRect(Some(hwnd), None);
-            }
             LRESULT(0)
         }
         WM_SYSKEYDOWN | WM_SYSKEYUP => {

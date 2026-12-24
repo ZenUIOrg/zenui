@@ -333,26 +333,21 @@ pub(super) fn scene_env(
     colors: impl FnOnce() -> HighContrastColors,
 ) -> SceneEnv {
     let preferences = host.system_preferences;
+    let cached_theme = || match appearance {
+        Appearance::Light => host.theme_light.clone(),
+        Appearance::Dark => host.theme_dark.clone(),
+    };
     let (theme, system_colors) = if preferences.high_contrast() || preferences.forced_colors() {
         let hc = colors();
         let theme = if preferences.high_contrast() {
             Theme::high_contrast(hc)
         } else {
-            match appearance {
-                Appearance::Light => Theme::light(),
-                Appearance::Dark => Theme::dark(),
-            }
+            cached_theme()
         };
         let palette = system_color_palette_from_high_contrast(hc, system_color(COLOR_HOTLIGHT));
         (theme, Some(palette))
     } else {
-        (
-            match appearance {
-                Appearance::Light => Theme::light(),
-                Appearance::Dark => Theme::dark(),
-            },
-            None,
-        )
+        (cached_theme(), None)
     };
     let mut env = SceneEnv::default()
         .with_direction(host.direction)

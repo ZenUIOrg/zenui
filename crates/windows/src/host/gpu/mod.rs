@@ -4,6 +4,13 @@
 //! 的 surface 配置与 resize、命令编码与呈现、离屏读回，以及场景构建入口。
 //! 丢失回调只置位信号并投递合并消息，恢复在 UI 线程按代际与丢失序号推进。
 
+pub(super) mod dcomp;
+
+pub(super) use dcomp::{
+    DCompWindowState, ResizeSyncFence, StagedResizeFrame, backdrop_surface_configuration,
+    bucket_512, create_visual_surface, sync_backdrop_surface,
+};
+
 use super::*;
 
 use crate::host::accessibility::commit_scene;
@@ -389,7 +396,7 @@ impl Host {
             window.paint_requested = true;
             return Ok(false);
         }
-        self.ensure_surface(window)?;
+        window.staged_resize_frame = None;
         let (width, height) = client_size(window.hwnd())?;
         if width == 0 || height == 0 {
             // 零尺寸（如最小化）没有可呈现的帧；撤销动画定时器并清空同步时钟，
@@ -403,12 +410,16 @@ impl Host {
             window.vblank_active = false;
             self.sync_vblank_state();
             window.motion_clock = None;
+            window.last_presented_geom = None;
             window.paint_requested = true;
             window.accessibility.clear();
             *window.a11y_published_meta.borrow_mut() = None;
             window.a11y_suppressed = true;
             return Ok(false);
         }
+        self.ensure_surface_for_size(window, width, height)?;
+        // 安全：`hwnd` 由窗口条目持有。
+        let dpi = unsafe { GetDpiForWindow(window.hwnd()) };
         // 同步 Win32 DWM 标题栏深浅色，避免深色主题窗口保留亮色标题栏。
         let dark_bar = snapshot.appearance() == Appearance::Dark;
         if window.last_dark_title_bar != Some(dark_bar) {
@@ -438,14 +449,24 @@ impl Host {
         };
         let scene =
             self.apply_row_windows(window, snapshot, PendingScene { scene, row_windows })?;
+        sync_backdrop_surface(
+            &self.device,
+            &self.queue,
+            window,
+            scene.palette().background,
+        );
         // 调色板由场景按 `SceneEnv` 主题派生；它也是绘制记录的失效输入。
         // 先按已应用记录产出 damage，再决定是否呈现：零 damage 的帧不重建
         // 记录，也不请求重绘。被跳过的帧不推进基线，下一次绘制重试同一份。
         let stats = window.paint.prepare(&scene);
-        let use_persistent = window
-            .surface_config
-            .usage
-            .contains(wgpu::TextureUsages::COPY_DST);
+        let swap_exact =
+            window.surface_config.width == width && window.surface_config.height == height;
+        let use_persistent = swap_exact
+            && !window.in_size_move
+            && window
+                .surface_config
+                .usage
+                .contains(wgpu::TextureUsages::COPY_DST);
         if stats.damage().is_empty()
             && !window.paint_region
             && (!use_persistent
@@ -453,6 +474,10 @@ impl Host {
                     && !window.persistent_target.has_uncommitted_dirty()))
             && self.idle_frame_presentable()
         {
+            if let Some(dcomp) = window.dcomp.as_mut() {
+                dcomp.update_clip_and_commit(width, height)?;
+            }
+            window.last_presented_geom = Some((width, height, dpi));
             // 画面与已应用帧一致；场景仍然提交给输入、无障碍与命中使用。
             let facts_changed = commit_scene(self, window, snapshot, scene);
             window.paint.commit();
@@ -470,9 +495,6 @@ impl Host {
             schedule_motion_frame(self, window);
             return Ok(true);
         }
-        // damage 决定系统更新区域：只标记受影响范围，成功呈现后清除。像素
-        // 仍由完整帧组成，damage 不参与合成。
-        self.mark_damage_region(window, &scene, &stats);
         let target = target_config(self.format, width, height)?;
         if self.renderer_target != target {
             self.renderer.resize(target);
@@ -485,8 +507,9 @@ impl Host {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                    // 没有拿到可呈现的帧：保留 damage 与未提交脏区，下一次绘制重试；
-                    // 若场景或平滑滚动正在动画中，重新安排定时器避免单次遮挡/超时后动画永久停摆。
+                    // 没有拿到可呈现的帧：仅在此类跳过呈现路径标记系统更新区域与未提交脏区，
+                    // 正常成功呈现路径跳过冗余 `InvalidateRect` 内核往返。
+                    self.mark_damage_region(window, &scene, &stats);
                     window
                         .persistent_target
                         .note_uncommitted(stats.damage(), scene.viewport());
@@ -500,6 +523,7 @@ impl Host {
                 }
                 wgpu::CurrentSurfaceTexture::Outdated => {
                     window.persistent_target.invalidate();
+                    window.last_presented_geom = None;
                     if reconfigured {
                         return Err(HostError::Surface(String::from(
                             "the surface stayed outdated after reconfiguration",
@@ -507,27 +531,36 @@ impl Host {
                     }
                     self.current_surface(window)?
                         .configure(&self.device, &window.surface_config);
+                    if let Some(dcomp) = window.dcomp.as_ref() {
+                        dcomp.commit()?;
+                    }
                     reconfigured = true;
                     continue;
                 }
                 wgpu::CurrentSurfaceTexture::Lost => {
                     window.persistent_target.invalidate();
+                    window.last_presented_geom = None;
                     window.paint_requested = true;
                     self.surface_lost()?;
                     return Ok(false);
                 }
                 wgpu::CurrentSurfaceTexture::Validation => {
                     window.persistent_target.invalidate();
+                    window.last_presented_geom = None;
                     window.paint_requested = true;
                     self.validation_status()?;
                     return Ok(false);
                 }
             };
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            let use_persistent = window
-                .surface_config
-                .usage
-                .contains(wgpu::TextureUsages::COPY_DST);
+            let swap_exact =
+                window.surface_config.width == width && window.surface_config.height == height;
+            let use_persistent = swap_exact
+                && !window.in_size_move
+                && window
+                    .surface_config
+                    .usage
+                    .contains(wgpu::TextureUsages::COPY_DST);
             let submitted_full_frame = if use_persistent {
                 let render_stats = match self.renderer.render_prepared_persistent(
                     &scene,
@@ -558,6 +591,7 @@ impl Host {
                 }
                 Some(!render_stats.partial_encode())
             } else {
+                window.persistent_target.invalidate();
                 let view = frame.texture.create_view(&Default::default());
                 if let Err(error) =
                     self.renderer
@@ -578,6 +612,10 @@ impl Host {
                     .commit_submitted(scene.build_id(), was_full);
             }
             self.queue.present(frame);
+            if let Some(dcomp) = window.dcomp.as_mut() {
+                dcomp.update_clip_and_commit(width, height)?;
+            }
+            window.last_presented_geom = Some((width, height, dpi));
             #[cfg(test)]
             {
                 self.counters.presents += 1;
@@ -977,6 +1015,7 @@ impl Host {
         let Some(first_key) = self.windows.keys().next().copied() else {
             // 零窗口的常驻宿主没有 surface 可绑定；仍换掉丢失的 device，
             // 保持旧格式与 1×1 目标，窗口重开时再建 surface。
+            self.resize_fence = None;
             #[cfg(test)]
             self.inject_rebuild_failure()?;
             let (adapter, device, queue) = request_backend_without_surface(&self._instance)?;
@@ -985,6 +1024,8 @@ impl Host {
             let format = self.format;
             let target = target_config(format, 1, 1)?;
             let renderer = GpuRenderer::from_parts(&device, &queue, target);
+            self.adapter_is_warp = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+            self.resize_fence = ResizeSyncFence::new(&device);
             self.adapter = adapter;
             self.device = device;
             self.queue = queue;
@@ -993,45 +1034,85 @@ impl Host {
             self.device_generation = generation;
             return Ok(());
         };
-        // 旧 surface 属于丢失的 device；先释放，允许同一 HWND 重建交换链。
+        // 严格析构顺序：先释放暂存后备缓冲、再释放主/底衬交换链、再释放旧 `DCompWindowState`
+        //（销毁旧 `IDCompositionTarget`）与旧围栏，否则同一 HWND 重建目标会报 `WINDOW_ALREADY_COMPOSED`。
         for window in self.windows.values_mut() {
+            window.staged_resize_frame = None;
             window.surface = None;
+            window.backdrop_surface = None;
+            window.dcomp = None;
+            window.backdrop_color = None;
+            window.last_presented_geom = None;
         }
+        self.resize_fence = None;
         // 注入点在释放之后：测试覆盖的是真实失败留下的空 surface，而不是早退。
         #[cfg(test)]
         self.inject_rebuild_failure()?;
         let first_hwnd = self.windows[&first_key].hwnd();
-        let first_surface = create_surface(&self._instance, first_hwnd, self.hinstance)?;
+        let (first_w, first_h) = client_size(first_hwnd)?;
+        let first_dcomp = DCompWindowState::new(first_hwnd, first_w, first_h)?;
+        // 安全：`first_dcomp` 在本局部作用域及后续 `WindowHost` 字段顺序中均晚于 surface 释放。
+        let first_backdrop =
+            unsafe { create_visual_surface(&self._instance, first_dcomp.backdrop_visual_raw()) }?;
+        // 安全：同上。
+        let first_surface =
+            unsafe { create_visual_surface(&self._instance, first_dcomp.content_visual_raw()) }?;
         let (adapter, device, queue) = request_backend(&self._instance, &first_surface)?;
         self.attempt_adapter = Some(adapter_info_of(&adapter));
         let generation = self.install_device_callback(&device);
-        let first_config = surface_configuration(&adapter, &first_surface, first_hwnd)?;
+        let first_backdrop_cfg = backdrop_surface_configuration(&adapter, &first_backdrop)?;
+        first_backdrop.configure(&device, &first_backdrop_cfg);
+        let first_config =
+            surface_configuration(&adapter, &first_surface, first_w, first_h)?;
         first_surface.configure(&device, &first_config);
+        first_dcomp.commit()?;
         let format = first_config.format;
         let target = target_config(format, first_config.width, first_config.height)?;
         let renderer = GpuRenderer::from_parts(&device, &queue, target);
         let mut staged = Vec::with_capacity(self.windows.len());
-        staged.push((first_key, first_surface, first_config));
+        staged.push((
+            first_key,
+            first_dcomp,
+            first_backdrop,
+            first_backdrop_cfg,
+            first_surface,
+            first_config,
+        ));
         for key in self.windows.keys().copied().collect::<Vec<_>>() {
             if key == first_key {
                 continue;
             }
             let hwnd = self.windows[&key].hwnd();
-            let surface = create_surface(&self._instance, hwnd, self.hinstance)?;
-            let config = surface_configuration(&adapter, &surface, hwnd)?;
+            let (w, h) = client_size(hwnd)?;
+            let dcomp = DCompWindowState::new(hwnd, w, h)?;
+            // 安全：`dcomp` 先于 `backdrop`/`surface` 放入元组并最终按字段顺序晚于 surface 释放。
+            let backdrop =
+                unsafe { create_visual_surface(&self._instance, dcomp.backdrop_visual_raw()) }?;
+            // 安全：同上。
+            let surface =
+                unsafe { create_visual_surface(&self._instance, dcomp.content_visual_raw()) }?;
+            let backdrop_cfg = backdrop_surface_configuration(&adapter, &backdrop)?;
+            backdrop.configure(&device, &backdrop_cfg);
+            let config = surface_configuration(&adapter, &surface, w, h)?;
             surface.configure(&device, &config);
-            staged.push((key, surface, config));
+            dcomp.commit()?;
+            staged.push((key, dcomp, backdrop, backdrop_cfg, surface, config));
         }
         // 全部窗口的 surface 都建好后才替换字段；失败时旧 device 仍在，但
         // 丢失信号会阻止任何旧 surface 的创建或呈现。
+        self.adapter_is_warp = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        self.resize_fence = ResizeSyncFence::new(&device);
         self.adapter = adapter;
         self.device = device;
         self.queue = queue;
         self.format = format;
         self.renderer = renderer;
         self.renderer_target = target;
-        for (key, surface, config) in staged {
+        for (key, dcomp, backdrop, backdrop_cfg, surface, config) in staged {
             let window = self.windows.get_mut(key).expect("the window stays live");
+            window.dcomp = Some(dcomp);
+            window.backdrop_surface = Some(backdrop);
+            window.backdrop_config = backdrop_cfg;
             window.surface = Some(surface);
             window.surface_config = config;
         }
@@ -1048,9 +1129,19 @@ impl Host {
 
     pub(super) fn ensure_surface(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         let (width, height) = client_size(window.hwnd())?;
+        self.ensure_surface_for_size(window, width, height)
+    }
+
+    pub(super) fn ensure_surface_for_size(
+        &mut self,
+        window: &mut WindowHost,
+        width: u32,
+        height: u32,
+    ) -> Result<(), HostError> {
         if width == 0 || height == 0 {
             return Ok(());
         }
+        window.staged_resize_frame = None;
         if window.surface.is_none() {
             self.reject_latched_loss()?;
             if !self.can_create_surface() {
@@ -1058,20 +1149,69 @@ impl Host {
                     "the device is lost; a surface cannot be created on it",
                 )));
             }
-            let surface = create_surface(&self._instance, window.hwnd(), self.hinstance)?;
-            let config = surface_configuration(&self.adapter, &surface, window.hwnd())?;
+            window.backdrop_surface = None;
+            window.dcomp = None;
+            window.backdrop_color = None;
+            let dcomp = DCompWindowState::new(window.hwnd(), width, height)?;
+            // 安全：`dcomp` 存入 `WindowHost` 后严格晚于 `backdrop_surface`/`surface` 释放。
+            let backdrop =
+                unsafe { create_visual_surface(&self._instance, dcomp.backdrop_visual_raw()) }?;
+            // 安全：同上。
+            let surface =
+                unsafe { create_visual_surface(&self._instance, dcomp.content_visual_raw()) }?;
+            let backdrop_cfg = backdrop_surface_configuration(&self.adapter, &backdrop)?;
+            backdrop.configure(&self.device, &backdrop_cfg);
+            let max_dim = self.device.limits().max_texture_dimension_2d;
+            let (cfg_w, cfg_h) = if window.in_size_move {
+                (bucket_512(width, max_dim), bucket_512(height, max_dim))
+            } else {
+                (width, height)
+            };
+            let config = surface_configuration(&self.adapter, &surface, cfg_w, cfg_h)?;
             surface.configure(&self.device, &config);
+            dcomp.commit()?;
+            window.dcomp = Some(dcomp);
+            window.backdrop_surface = Some(backdrop);
+            window.backdrop_config = backdrop_cfg;
             window.surface = Some(surface);
             window.surface_config = config;
             return Ok(());
         }
-        if window.surface_config.width == width && window.surface_config.height == height {
-            return Ok(());
-        }
-        window.surface_config.width = width;
-        window.surface_config.height = height;
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        let (want_w, want_h) = if window.in_size_move {
+            // 拖拽缩放期间仅在客户区超出当前 512px 桶时才扩容重配，桶内 99% 帧零 `ResizeBuffers`！
+            if width <= window.surface_config.width && height <= window.surface_config.height {
+                return Ok(());
+            }
+            (
+                if width > window.surface_config.width {
+                    bucket_512(width, max_dim)
+                } else {
+                    window.surface_config.width
+                },
+                if height > window.surface_config.height {
+                    bucket_512(height, max_dim)
+                } else {
+                    window.surface_config.height
+                },
+            )
+        } else {
+            if window.surface_config.width == width && window.surface_config.height == height {
+                return Ok(());
+            }
+            (width, height)
+        };
+        window.surface_config.width = want_w;
+        window.surface_config.height = want_h;
         self.current_surface(window)?
             .configure(&self.device, &window.surface_config);
+        if let Some(dcomp) = window.dcomp.as_ref() {
+            dcomp.commit()?;
+        }
+        #[cfg(test)]
+        {
+            self.counters.resize_reconfigures += 1;
+        }
         Ok(())
     }
 
@@ -1150,7 +1290,9 @@ impl Host {
             u64,
             Point,
         )> = None;
-        let mut scene = if let Some(point) = window.pointer {
+        let mut scene = if let Some(point) = window.pointer
+            && !window.in_size_move
+        {
             let sig = window_non_pointer_env_sig(
                 window,
                 snapshot,
@@ -1276,7 +1418,9 @@ impl Host {
             }
             outcome.scene
         } else {
-            window.hover_convergence.reset();
+            if !window.in_size_move {
+                window.hover_convergence.reset();
+            }
             refresh_interaction_paths(snapshot, window, kb_pressed);
             sync_motion_clock(window, motion_now, motion_delta);
             build_once(self, window, delta)?
@@ -1613,6 +1757,19 @@ fn schedule_motion_frame_for(
         host.sync_vblank_state();
         return;
     };
+    // 模态拖拽缩放期间暂停独立 VBlank / `WM_TIMER` 节拍，避免与 `WM_NCCALCSIZE` 抢帧；
+    // 保留 `window.motion_clock`，使动画在缩放帧内平滑推进，并在 `WM_EXITSIZEMOVE` 恢复节拍。
+    if window.in_size_move {
+        if let Some(timer) = window.motion_timer.take() {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(window.hwnd()), timer);
+            }
+        }
+        window.vblank_active = false;
+        host.sync_vblank_state();
+        return;
+    }
     if host.show_windows
         && window.native.shown
         && delay <= Duration::from_millis(20)
@@ -1685,21 +1842,6 @@ impl Error for DeviceLostError {}
 /// 一次丢失事件允许的恢复尝试次数。
 pub(super) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
 
-pub(super) fn raw_window_handle(
-    hwnd: HWND,
-    hinstance: HINSTANCE,
-) -> Result<wgpu::rwh::RawWindowHandle, HostError> {
-    let hwnd = NonZeroIsize::new(hwnd.0 as isize)
-        .ok_or_else(|| HostError::Window(String::from("the window handle is null")))?;
-    let mut handle = wgpu::rwh::Win32WindowHandle::new(hwnd);
-    handle.hinstance = NonZeroIsize::new(hinstance.0 as isize);
-    Ok(wgpu::rwh::RawWindowHandle::Win32(handle))
-}
-
-pub(super) fn raw_display_handle() -> wgpu::rwh::RawDisplayHandle {
-    wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new())
-}
-
 /// 先请求硬件适配器；适配器或设备创建失败时整体回退 WARP。
 pub(super) fn request_backend(
     instance: &wgpu::Instance,
@@ -1762,36 +1904,16 @@ pub(super) struct PendingScene {
     pub(super) row_windows: PendingRowWindows,
 }
 
-/// 从 HWND 创建 DX12 surface；重建时先换掉旧 surface 再配置。
-pub(super) fn create_surface(
-    instance: &wgpu::Instance,
-    hwnd: HWND,
-    hinstance: HINSTANCE,
-) -> Result<wgpu::Surface<'static>, HostError> {
-    let raw_window = raw_window_handle(hwnd, hinstance)?;
-    // 安全：HWND 由 WindowHost 的 NativeWindow 持有，销毁推迟到
-    // NativeWindow::drop；WindowHost 的 surface 字段先于 native 声明，
-    // 因此 surface 先于 HWND 释放。
-    unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: Some(raw_display_handle()),
-            raw_window_handle: raw_window,
-        })
-    }
-    .map_err(|error| HostError::Surface(error.to_string()))
-}
-
-/// 一次 surface 配置产生的 GPU 资源；首次打开与丢失恢复共用。
-/// 为一个已存在的 surface 选择非 sRGB BGRA 交换链配置。
+/// 为一个已存在的 surface 选择非 sRGB BGRA 交换链配置（Mailbox + 3 缓冲 + Opaque）。
 ///
 /// 主题派生的调色板字节是 sRGB 编码值；只有非 sRGB 视图能原样保存它们。
 /// sRGB 视图会再做一次编码，因此这里明确拒绝而不是静默产出错误颜色。
 pub(super) fn surface_configuration(
     adapter: &wgpu::Adapter,
     surface: &wgpu::Surface<'_>,
-    hwnd: HWND,
+    width: u32,
+    height: u32,
 ) -> Result<wgpu::SurfaceConfiguration, HostError> {
-    let (width, height) = client_size(hwnd)?;
     let capabilities = surface.get_capabilities(adapter);
     if !capabilities
         .formats
@@ -1807,9 +1929,23 @@ pub(super) fn surface_configuration(
             HostError::Surface(String::from("the surface has no default configuration"))
         })?;
     config.format = wgpu::TextureFormat::Bgra8Unorm;
-    config.present_mode = wgpu::PresentMode::Fifo;
-    // 降低 DXGI 交换链最大排队帧延迟，显著压缩输入到显示的端到端延迟。
-    config.desired_maximum_frame_latency = 1;
+    config.present_mode = if capabilities
+        .present_modes
+        .contains(&wgpu::PresentMode::Mailbox)
+    {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    };
+    // `desired_maximum_frame_latency = 2` 在 DX12 后端保证 `BufferCount = 3`（真三缓冲），
+    // 使 `Mailbox` (`Present(0, 0)`) 与 `DontWait` 在 240Hz 拖拽缩放下永不阻塞等待回扫。
+    config.desired_maximum_frame_latency = 2;
+    if capabilities
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::Opaque)
+    {
+        config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+    }
     if capabilities.usages.contains(wgpu::TextureUsages::COPY_DST) {
         config.usage |= wgpu::TextureUsages::COPY_DST;
     }

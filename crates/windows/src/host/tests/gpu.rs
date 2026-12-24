@@ -1734,3 +1734,306 @@ fn s07_host_persistent_target_tracks_generation_and_recovers_on_resize_and_loss(
     let frame = host.read_frame(MAIN).expect("readback after recovery");
     assert!(frame.width() > 0 && frame.height() > 0);
 }
+
+#[test]
+fn dcomp_bucket_512_avoids_reconfigure_in_size_move_and_shrinks_on_exit() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let palette_bg = host.scene(MAIN).expect("scene").palette().background;
+    assert_eq!(
+        host.windows[MAIN].backdrop_color,
+        Some(palette_bg),
+        "4x4 DComp backdrop must sync to initial scene palette background"
+    );
+    assert!(
+        host.windows[MAIN].dcomp.is_some(),
+        "host must own DCompWindowState for each window"
+    );
+
+    // 进入模态拖拽缩放：首次扩出初始尺寸时按 512px 桶一次性扩容，后续同桶内连续拖拽零重配！
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_ENTERSIZEMOVE,
+            ..Default::default()
+        },
+    );
+    assert!(host.windows[MAIN].in_size_move);
+    host.counters.resize_reconfigures = 0;
+
+    // 从小尺寸起步跨 10 步连续拉宽（全部落入同一 512px 桶内）。
+    host.resize(MAIN, 320, 240).expect("resize base");
+    let reconfigs_after_first = host.counters.resize_reconfigures;
+    let bucket_w = host.windows[MAIN].surface_config.width;
+    let bucket_h = host.windows[MAIN].surface_config.height;
+
+    for step in 1..=8 {
+        let w = 320 + step * 10;
+        let h = 240 + step * 5;
+        host.resize(MAIN, w, h).expect("in-bucket drag resize");
+        let (cw, ch) = client_size(hwnd).expect("client size");
+        if cw <= bucket_w && ch <= bucket_h {
+            assert_eq!(
+                host.counters.resize_reconfigures, reconfigs_after_first,
+                "step {step}: in-bucket drag ({cw}x{ch} <= {bucket_w}x{bucket_h}) must trigger zero surface.configure"
+            );
+        }
+        assert_eq!(
+            host.windows[MAIN]
+                .dcomp
+                .as_ref()
+                .expect("dcomp")
+                .clipped_size(),
+            (cw, ch),
+            "step {step}: DComp rectangle clip must track exact physical client size"
+        );
+        assert!(
+            !host.windows[MAIN].persistent_target.is_valid(),
+            "step {step}: direct-to-bucket resize must not falsely validate PersistentTarget"
+        );
+    }
+
+    // 退出模态缩放：一次性收缩回精确客户区尺寸并恢复 PersistentTarget。
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_EXITSIZEMOVE,
+            ..Default::default()
+        },
+    );
+    assert!(!host.windows[MAIN].in_size_move);
+    let (final_w, final_h) = client_size(hwnd).expect("final client size");
+    assert_eq!(
+        (
+            host.windows[MAIN].surface_config.width,
+            host.windows[MAIN].surface_config.height,
+        ),
+        (final_w, final_h),
+        "WM_EXITSIZEMOVE must shrink bucketed swapchain back to exact client dimensions"
+    );
+    assert_eq!(
+        host.windows[MAIN]
+            .dcomp
+            .as_ref()
+            .expect("dcomp")
+            .clipped_size(),
+        (final_w, final_h)
+    );
+    if host.windows[MAIN]
+        .surface_config
+        .usage
+        .contains(wgpu::TextureUsages::COPY_DST)
+    {
+        assert!(
+            host.windows[MAIN].persistent_target.is_valid(),
+            "post-drag shrink frame must restore valid PersistentTarget for steady-state partial encode"
+        );
+    }
+}
+
+#[test]
+fn two_phase_resize_sets_swp_nocopybits_commits_once_and_dedupes_wm_size() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+
+    // 1. WM_WINDOWPOSCHANGING：尺寸变化时自动附加 SWP_NOCOPYBITS，纯移动（SWP_NOSIZE）不附加。
+    let mut wp_size = WINDOWPOS {
+        hwnd,
+        flags: SWP_NOMOVE | SWP_NOZORDER,
+        ..Default::default()
+    };
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_WINDOWPOSCHANGING,
+            lParam: LPARAM((&mut wp_size as *mut WINDOWPOS) as isize),
+            ..Default::default()
+        },
+    );
+    assert!(
+        wp_size.flags.contains(SWP_NOCOPYBITS),
+        "WM_WINDOWPOSCHANGING without SWP_NOSIZE must add SWP_NOCOPYBITS"
+    );
+
+    let mut wp_move = WINDOWPOS {
+        hwnd,
+        flags: SWP_NOSIZE | SWP_NOZORDER,
+        ..Default::default()
+    };
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_WINDOWPOSCHANGING,
+            lParam: LPARAM((&mut wp_move as *mut WINDOWPOS) as isize),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !wp_move.flags.contains(SWP_NOCOPYBITS),
+        "move-only WM_WINDOWPOSCHANGING must not set SWP_NOCOPYBITS"
+    );
+
+    // 2. 两阶段预渲染 + 提交 + WM_SIZE 去重（仅对非 WARP 硬件适配器开启 Phase 1）。
+    if !host.adapter_is_warp {
+        let (cw, ch) = client_size(hwnd).expect("client size");
+        // 模拟可见窗口并清除已呈现几何基线以触发 Phase 1。
+        host.windows.get_mut(MAIN).expect("window").native.shown = true;
+        host.windows
+            .get_mut(MAIN)
+            .expect("window")
+            .last_presented_geom = None;
+        host.counters.presents = 0;
+        host.counters.two_phase_commits = 0;
+
+        host.pre_render_resize(hwnd, cw, ch);
+        assert!(
+            host.windows[MAIN].staged_resize_frame.is_some(),
+            "Phase 1 must stage a ready GPU frame before win32k commits titlebar"
+        );
+        assert_eq!(
+            host.counters.presents, 0,
+            "Phase 1 must not present before WM_WINDOWPOSCHANGED"
+        );
+
+        host.commit_staged_resize(hwnd);
+        assert!(host.windows[MAIN].staged_resize_frame.is_none());
+        assert_eq!(host.counters.two_phase_commits, 1);
+        assert_eq!(host.counters.presents, 1);
+
+        // 紧随其后的同尺寸 WM_SIZE 必须完全去重，不产生第二次 Present。
+        host.handle_wm_size(hwnd);
+        assert_eq!(
+            host.counters.presents, 1,
+            "WM_SIZE immediately following WM_WINDOWPOSCHANGED at identical (w, h, dpi) must dedupe"
+        );
+
+        // 若系统钩子改写尺寸导致实际客户区与暂存尺寸不符，Phase 2 安全丢弃暂存帧并交由 WM_SIZE 兜底。
+        host.windows
+            .get_mut(MAIN)
+            .expect("window")
+            .last_presented_geom = None;
+        host.pre_render_resize(hwnd, cw + 17, ch + 9);
+        assert!(host.windows[MAIN].staged_resize_frame.is_some());
+        host.commit_staged_resize(hwnd);
+        assert!(host.windows[MAIN].staged_resize_frame.is_none());
+        assert_eq!(
+            host.counters.presents, 1,
+            "mismatched staged size must be discarded without presenting"
+        );
+        host.handle_wm_size(hwnd);
+        assert_eq!(
+            host.counters.presents, 2,
+            "WM_SIZE must render the actual client size after staged mismatch"
+        );
+        host.windows.get_mut(MAIN).expect("window").native.shown = false;
+    }
+}
+
+#[test]
+fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_or_exit() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("Spin Resize")
+                    .sized(360, 240),
+                |_| {
+                    view! {
+                        <view class="p-[12px] bg-[#ffffff]">
+                            <icon name="loader-2" class="w-[16px] h-[16px] animate-spin" />
+                            <button aria:label="hover-box" class="w-[80px] h-[32px] hover:h-[48px] bg-[#dddddd]">"Hit"</button>
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open");
+    host.render().expect("initial render");
+    assert!(
+        host.windows[MAIN].is_motion_scheduled(),
+        "animate-spin must schedule motion before drag"
+    );
+
+    // 悬停指针在窗口内并进入 WM_ENTERSIZEMOVE：暂停独立定时器，保留 motion_clock，且缩放不触发两遍悬停试探。
+    host.windows.get_mut(MAIN).expect("w").pointer = Some(Point::new(20.0, 40.0));
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_ENTERSIZEMOVE,
+            ..Default::default()
+        },
+    );
+    assert!(
+        !host.windows[MAIN].is_motion_scheduled(),
+        "WM_ENTERSIZEMOVE must suppress standalone motion timers / VBlank"
+    );
+    assert!(
+        host.windows[MAIN].motion_clock.is_some(),
+        "motion_clock must remain armed so animations advance smoothly inside resize frames"
+    );
+
+    host.counters.scene_builds = 0;
+    host.resize(MAIN, 420, 260).expect("drag resize");
+    assert_eq!(
+        host.counters.scene_builds, 1,
+        "in_size_move must skip hover-convergence Pass 2 and build scene exactly once"
+    );
+    assert!(
+        !host.windows[MAIN].is_motion_scheduled(),
+        "resize frame during in_size_move must not re-arm standalone timer"
+    );
+
+    // WM_CANCELMODE 退出模态缩放并恢复动画调度。
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_CANCELMODE,
+            ..Default::default()
+        },
+    );
+    assert!(!host.windows[MAIN].in_size_move);
+    assert!(
+        host.windows[MAIN].is_motion_scheduled(),
+        "WM_CANCELMODE exiting size-move must re-arm motion scheduling for active animation"
+    );
+}
+
+#[test]
+fn device_loss_rebuilds_dcomp_visual_tree_backdrop_and_fence_without_collision() {
+    let mut host = open_host();
+    host.render().expect("render before loss");
+    assert!(host.windows[MAIN].dcomp.is_some());
+    assert!(host.windows[MAIN].backdrop_surface.is_some());
+
+    host.surface_lost().expect("mark loss");
+    host.recover_device().expect("recover device");
+    host.render().expect("render after loss");
+
+    assert!(host.windows[MAIN].dcomp.is_some());
+    assert!(host.windows[MAIN].backdrop_surface.is_some());
+    assert_eq!(
+        host.windows[MAIN].backdrop_color,
+        Some(host.scene(MAIN).expect("scene").palette().background)
+    );
+
+    // 恢复后的缩放仍须正确更新 DComp Clip 并读回非零帧。
+    host.resize(MAIN, 480, 320).expect("resize after recovery");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let (cw, ch) = client_size(hwnd).expect("client size");
+    assert_eq!(
+        host.windows[MAIN]
+            .dcomp
+            .as_ref()
+            .expect("dcomp")
+            .clipped_size(),
+        (cw, ch)
+    );
+    let frame = host.read_frame(MAIN).expect("readback");
+    assert_eq!((frame.width(), frame.height()), (cw, ch));
+}
