@@ -109,9 +109,19 @@ pub struct LoweredSheet {
 
 /// W3C CSSOM `CSS.escape`（序列化标识符），与 Tailwind 4.3.5 `utils/escape.ts` 完全同构。
 pub fn css_escape_ident(raw: &str) -> String {
+    let b = raw.as_bytes();
+    if !b.is_empty()
+        && raw != "-"
+        && !b[0].is_ascii_digit()
+        && !(b[0] == b'-' && b.get(1).is_some_and(u8::is_ascii_digit))
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return raw.to_owned();
+    }
     let mut out = String::with_capacity(raw.len() + 8);
     let first_is_dash = raw.starts_with('-');
-    let total_chars = raw.chars().count();
+    let single_dash = raw == "-";
     for (idx, ch) in raw.chars().enumerate() {
         match ch {
             '\0' => out.push('\u{FFFD}'),
@@ -125,7 +135,7 @@ pub fn css_escape_ident(raw: &str) -> String {
                 use std::fmt::Write;
                 let _ = write!(out, "\\{:x} ", c as u32);
             }
-            '-' if idx == 0 && total_chars == 1 => out.push_str("\\-"),
+            '-' if single_dash => out.push_str("\\-"),
             c if !c.is_ascii() || c == '-' || c == '_' || c.is_ascii_alphanumeric() => {
                 out.push(c);
             }

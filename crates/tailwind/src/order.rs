@@ -7,7 +7,7 @@
 //! 变体位掩码与自然比较）均以 135 条参考向量与全部 614 条语料条目逐项验证。
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use crate::ecma::js_parse_float;
 pub use crate::order_types::{
@@ -32,6 +32,87 @@ pub enum BreakpointDirection {
 /// 数字串字典序比较（例如 `"0123" < "123"`，以及超出 53 位尾数精度时的 `"100…0" < "99…9"`），
 /// 前缀完全一致时短串在前。
 pub fn natural_compare(a: &str, z: &str) -> i32 {
+    if a.is_ascii() && z.is_ascii() {
+        return natural_compare_ascii(a, z);
+    }
+    natural_compare_utf16(a, z)
+}
+
+#[inline]
+fn compare_ascii_digit_runs(a_str: &str, z_str: &str) -> Ordering {
+    if a_str.len() <= 15 && z_str.len() <= 15 {
+        let mut a_num = 0u64;
+        for &b in a_str.as_bytes() {
+            a_num = a_num * 10 + u64::from(b - b'0');
+        }
+        let mut z_num = 0u64;
+        for &b in z_str.as_bytes() {
+            z_num = z_num * 10 + u64::from(b - b'0');
+        }
+        match a_num.cmp(&z_num) {
+            Ordering::Equal => a_str.cmp(z_str),
+            ord => ord,
+        }
+    } else {
+        let a_num = a_str.parse::<f64>().unwrap_or(f64::NAN);
+        let z_num = z_str.parse::<f64>().unwrap_or(f64::NAN);
+        let diff = a_num - z_num;
+        if diff != 0.0 && !diff.is_nan() {
+            if diff < 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        } else {
+            a_str.cmp(z_str)
+        }
+    }
+}
+
+fn natural_compare_ascii(a: &str, z: &str) -> i32 {
+    let ab = a.as_bytes();
+    let zb = z.as_bytes();
+    let a_len = ab.len();
+    let z_len = zb.len();
+    let min_len = a_len.min(z_len);
+
+    let mut i = 0usize;
+    while i < min_len {
+        let ac = ab[i];
+        let zc = zb[i];
+        if ac.is_ascii_digit() && zc.is_ascii_digit() {
+            let mut a_end = i + 1;
+            while a_end < a_len && ab[a_end].is_ascii_digit() {
+                a_end += 1;
+            }
+            let mut z_end = i + 1;
+            while z_end < z_len && zb[z_end].is_ascii_digit() {
+                z_end += 1;
+            }
+            match compare_ascii_digit_runs(&a[i..a_end], &z[i..z_end]) {
+                Ordering::Less => return -1,
+                Ordering::Greater => return 1,
+                Ordering::Equal => {
+                    i = a_end;
+                    continue;
+                }
+            }
+        }
+        if ac == zc {
+            i += 1;
+            continue;
+        }
+        return i32::from(ac) - i32::from(zc);
+    }
+
+    match a_len.cmp(&z_len) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+fn natural_compare_utf16(a: &str, z: &str) -> i32 {
     let a_units: Vec<u16> = a.encode_utf16().collect();
     let z_units: Vec<u16> = z.encode_utf16().collect();
     let a_len = a_units.len();
@@ -59,13 +140,7 @@ pub fn natural_compare(a: &str, z: &str) -> i32 {
 
             let a_str: String = a_digits.iter().map(|&u| char::from(u as u8)).collect();
             let z_str: String = z_digits.iter().map(|&u| char::from(u as u8)).collect();
-            let a_num = a_str.parse::<f64>().unwrap_or(f64::NAN);
-            let z_num = z_str.parse::<f64>().unwrap_or(f64::NAN);
-            let diff = a_num - z_num;
-            if diff != 0.0 && !diff.is_nan() {
-                return if diff < 0.0 { -1 } else { 1 };
-            }
-            match a_str.cmp(&z_str) {
+            match compare_ascii_digit_runs(&a_str, &z_str) {
                 Ordering::Less => return -1,
                 Ordering::Greater => return 1,
                 Ordering::Equal => {
@@ -88,9 +163,14 @@ pub fn natural_compare(a: &str, z: &str) -> i32 {
     }
 }
 
-/// 按 JS UTF-16 码元顺序比较两个字符串。
+/// 按 JS UTF-16 码元顺序比较两个字符串（纯 ASCII 时直接按字节比较，零迭代器解码）。
+#[inline]
 fn cmp_js_str(a: &str, z: &str) -> Ordering {
-    a.encode_utf16().cmp(z.encode_utf16())
+    if a.is_ascii() && z.is_ascii() {
+        a.as_bytes().cmp(z.as_bytes())
+    } else {
+        a.encode_utf16().cmp(z.encode_utf16())
+    }
 }
 
 /// 断点值比较（对应 `packages/tailwindcss/src/utils/compare-breakpoints.ts`）。
@@ -993,10 +1073,43 @@ pub struct PropertySort {
 
 /// 按 `rule-sort.tsv` 的 `property-sort` 判定表做 BFS，计算规则的属性排序键。
 pub fn compute_property_sort(nodes: &[AstNode]) -> PropertySort {
-    let mut order = BTreeSet::new();
+    let mut order: Vec<u16> = Vec::with_capacity(nodes.len().min(8));
     let mut count = 0usize;
     let mut seen_tw_sort = false;
-    let mut queue: VecDeque<&AstNode> = nodes.iter().collect();
+    let mut queue: VecDeque<&AstNode> = VecDeque::new();
+
+    // 顶层扁平声明快路径：大多数工具类不含嵌套 Rule/AtRule，零 `VecDeque` 分配。
+    for node in nodes {
+        match node {
+            AstNode::Declaration {
+                property, value, ..
+            } => {
+                let Some(val) = value else {
+                    continue;
+                };
+                count += 1;
+                if seen_tw_sort {
+                    continue;
+                }
+                if property == "--tw-sort"
+                    && let Some(idx) = property_order::index_of(val)
+                {
+                    order.push(idx);
+                    seen_tw_sort = true;
+                    continue;
+                }
+                if let Some(idx) = property_order::index_of(property) {
+                    order.push(idx);
+                }
+            }
+            AstNode::Rule { nodes: inner, .. } | AstNode::AtRule { nodes: inner, .. } => {
+                for child in inner {
+                    queue.push_back(child);
+                }
+            }
+            AstNode::AtRoot { .. } => {}
+        }
+    }
 
     while let Some(node) = queue.pop_front() {
         match node {
@@ -1013,16 +1126,16 @@ pub fn compute_property_sort(nodes: &[AstNode]) -> PropertySort {
                 if property == "--tw-sort"
                     && let Some(idx) = property_order::index_of(val)
                 {
-                    order.insert(idx);
+                    order.push(idx);
                     seen_tw_sort = true;
                     continue;
                 }
                 if let Some(idx) = property_order::index_of(property) {
-                    order.insert(idx);
+                    order.push(idx);
                 }
             }
-            AstNode::Rule { nodes, .. } | AstNode::AtRule { nodes, .. } => {
-                for child in nodes {
+            AstNode::Rule { nodes: inner, .. } | AstNode::AtRule { nodes: inner, .. } => {
+                for child in inner {
                     queue.push_back(child);
                 }
             }
@@ -1030,10 +1143,11 @@ pub fn compute_property_sort(nodes: &[AstNode]) -> PropertySort {
         }
     }
 
-    PropertySort {
-        order: order.into_iter().collect(),
-        count,
+    if order.len() > 1 {
+        order.sort_unstable();
+        order.dedup();
     }
+    PropertySort { order, count }
 }
 
 /// 规则级联排序键（对应 `rule-sort.tsv` 的 `rule-sort` 判定表）。

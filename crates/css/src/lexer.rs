@@ -12,7 +12,7 @@ use std::fmt;
 pub use crate::at_rule_tokens::{
     needs_comment_separator as needs_token_comment_separator, render_tokens_raw,
 };
-use crate::syntax::Delimiter;
+pub use crate::macro_tokens::{MacroToken, MacroTokenKind, tokens_to_css};
 
 /// 源文本中的字节位置区间。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -458,499 +458,47 @@ pub fn has_top_level_semicolon_or_unclosed(input: &str) -> bool {
     false
 }
 
-/// 保留前导源码空白边界的 `css!` 过程宏词法单元。
-///
-/// Rust 过程宏仅在标点上标记 `Spacing`，标识符与括号组之间的源码空白由调用方比对
-/// 相邻 token 的 `Span::end()` / `Span::start()` 写入 `spaced_before`，使
-/// [`tokens_to_css`] 能无歧义、无猜测地还原选择器组合符、连续负值与字符串字面量。
-pub struct MacroToken {
-    /// 与前一兄弟 token 之间是否存在源码空白。
-    pub spaced_before: bool,
-    /// 词法单元载荷。
-    pub kind: MacroTokenKind,
-}
+const F_WS: u8 = 1 << 0;
+const F_DIGIT: u8 = 1 << 1;
+const F_HEX: u8 = 1 << 2;
+const F_IDENT_START: u8 = 1 << 3;
+const F_PLAIN_NAME: u8 = 1 << 4;
 
-impl MacroToken {
-    /// 构造标识符 token。
-    pub fn ident(name: impl Into<String>, spaced_before: bool) -> Self {
-        Self {
-            spaced_before,
-            kind: MacroTokenKind::Ident(name.into()),
+const BYTE_FLAGS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let mut f = 0u8;
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+            f |= F_WS;
         }
+        if b.is_ascii_digit() {
+            f |= F_DIGIT | F_HEX | F_PLAIN_NAME;
+        }
+        if matches!(b, b'a'..=b'f' | b'A'..=b'F') {
+            f |= F_HEX;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            f |= F_IDENT_START | F_PLAIN_NAME;
+        }
+        if b == b'-' {
+            f |= F_PLAIN_NAME;
+        }
+        t[i] = f;
+        i += 1;
     }
+    t
+};
 
-    /// 构造标点 token。
-    pub const fn punct(ch: char, spaced_before: bool) -> Self {
-        Self {
-            spaced_before,
-            kind: MacroTokenKind::Punct(ch),
-        }
+#[inline]
+const fn hex_val(b: u8) -> u32 {
+    match b {
+        b'0'..=b'9' => (b - b'0') as u32,
+        b'a'..=b'f' => (b - b'a' + 10) as u32,
+        b'A'..=b'F' => (b - b'A' + 10) as u32,
+        _ => 0,
     }
-
-    /// 构造字面量 token（数字、带单位后缀或 Rust 字符串/原始字符串字面量）。
-    pub fn literal(raw: impl Into<String>, spaced_before: bool) -> Self {
-        Self {
-            spaced_before,
-            kind: MacroTokenKind::Literal(raw.into()),
-        }
-    }
-
-    /// 构造括号组 token。
-    pub const fn group(delimiter: Delimiter, tokens: Vec<Self>, spaced_before: bool) -> Self {
-        Self {
-            spaced_before,
-            kind: MacroTokenKind::Group { delimiter, tokens },
-        }
-    }
-}
-
-/// [`MacroToken`] 的载荷种类。
-pub enum MacroTokenKind {
-    /// 标识符或关键字。
-    Ident(String),
-    /// 标点符号。
-    Punct(char),
-    /// 字面量（数字、带单位后缀或 Rust 字符串字面量）。
-    Literal(String),
-    /// 括号组。
-    Group {
-        /// 括号种类。
-        delimiter: Delimiter,
-        /// 组内保留空白边界的词法单元。
-        tokens: Vec<MacroToken>,
-    },
-}
-
-impl Drop for MacroTokenKind {
-    fn drop(&mut self) {
-        let mut stack = Vec::new();
-        if let Self::Group { tokens, .. } = self {
-            stack.append(tokens);
-        }
-        while let Some(mut tok) = stack.pop() {
-            if let Self::Group { tokens, .. } = &mut tok.kind {
-                stack.append(tokens);
-            }
-        }
-    }
-}
-
-impl Clone for MacroToken {
-    fn clone(&self) -> Self {
-        Self {
-            spaced_before: self.spaced_before,
-            kind: self.kind.clone(),
-        }
-    }
-}
-
-impl Clone for MacroTokenKind {
-    fn clone(&self) -> Self {
-        enum Frame<'a> {
-            Visit {
-                spaced_before: bool,
-                kind: &'a MacroTokenKind,
-            },
-            FinishGroup {
-                spaced_before: bool,
-                delimiter: Delimiter,
-                len: usize,
-            },
-        }
-        let mut frames = vec![Frame::Visit {
-            spaced_before: false,
-            kind: self,
-        }];
-        let mut out: Vec<MacroToken> = Vec::new();
-        while let Some(frame) = frames.pop() {
-            match frame {
-                Frame::Visit {
-                    spaced_before,
-                    kind,
-                } => match kind {
-                    Self::Ident(s) => out.push(MacroToken {
-                        spaced_before,
-                        kind: Self::Ident(s.clone()),
-                    }),
-                    Self::Punct(ch) => out.push(MacroToken {
-                        spaced_before,
-                        kind: Self::Punct(*ch),
-                    }),
-                    Self::Literal(s) => out.push(MacroToken {
-                        spaced_before,
-                        kind: Self::Literal(s.clone()),
-                    }),
-                    Self::Group { delimiter, tokens } => {
-                        frames.push(Frame::FinishGroup {
-                            spaced_before,
-                            delimiter: *delimiter,
-                            len: tokens.len(),
-                        });
-                        for child in tokens.iter().rev() {
-                            frames.push(Frame::Visit {
-                                spaced_before: child.spaced_before,
-                                kind: &child.kind,
-                            });
-                        }
-                    }
-                },
-                Frame::FinishGroup {
-                    spaced_before,
-                    delimiter,
-                    len,
-                } => {
-                    let start = out.len().saturating_sub(len);
-                    let tokens = out.split_off(start);
-                    out.push(MacroToken {
-                        spaced_before,
-                        kind: Self::Group { delimiter, tokens },
-                    });
-                }
-            }
-        }
-        out.pop().map_or_else(|| Self::Punct(' '), |tok| tok.kind)
-    }
-}
-
-impl PartialEq for MacroToken {
-    fn eq(&self, other: &Self) -> bool {
-        self.spaced_before == other.spaced_before && self.kind == other.kind
-    }
-}
-impl Eq for MacroToken {}
-
-impl PartialEq for MacroTokenKind {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((a, b)) = stack.pop() {
-            match (a, b) {
-                (Self::Ident(sa), Self::Ident(sb)) | (Self::Literal(sa), Self::Literal(sb)) => {
-                    if sa != sb {
-                        return false;
-                    }
-                }
-                (Self::Punct(ca), Self::Punct(cb)) => {
-                    if ca != cb {
-                        return false;
-                    }
-                }
-                (
-                    Self::Group {
-                        delimiter: da,
-                        tokens: ta,
-                    },
-                    Self::Group {
-                        delimiter: db,
-                        tokens: tb,
-                    },
-                ) => {
-                    if da != db || ta.len() != tb.len() {
-                        return false;
-                    }
-                    for (xa, xb) in ta.iter().zip(tb.iter()).rev() {
-                        if xa.spaced_before != xb.spaced_before {
-                            return false;
-                        }
-                        stack.push((&xa.kind, &xb.kind));
-                    }
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-impl Eq for MacroTokenKind {}
-
-impl fmt::Debug for MacroToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "MacroToken {{ spaced_before: {:?}, kind: ",
-            self.spaced_before
-        )?;
-        fmt::Debug::fmt(&self.kind, f)?;
-        f.write_str(" }")
-    }
-}
-
-impl fmt::Debug for MacroTokenKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        enum Op<'a> {
-            Kind(&'a MacroTokenKind),
-            Text(&'static str),
-            Owned(String),
-        }
-        let mut stack = vec![Op::Kind(self)];
-        while let Some(op) = stack.pop() {
-            match op {
-                Op::Text(s) => f.write_str(s)?,
-                Op::Owned(s) => f.write_str(&s)?,
-                Op::Kind(kind) => match kind {
-                    Self::Ident(s) => write!(f, "Ident({s:?})")?,
-                    Self::Punct(ch) => write!(f, "Punct({ch:?})")?,
-                    Self::Literal(s) => write!(f, "Literal({s:?})")?,
-                    Self::Group { delimiter, tokens } => {
-                        write!(f, "Group {{ delimiter: {delimiter:?}, tokens: [")?;
-                        stack.push(Op::Text("] }"));
-                        for (idx, tok) in tokens.iter().enumerate().rev() {
-                            stack.push(Op::Text(" }"));
-                            stack.push(Op::Kind(&tok.kind));
-                            stack.push(Op::Owned(format!(
-                                "MacroToken {{ spaced_before: {:?}, kind: ",
-                                tok.spaced_before
-                            )));
-                            if idx > 0 {
-                                stack.push(Op::Text(", "));
-                            }
-                        }
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-const MAX_MACRO_GROUP_DEPTH: usize = 64;
-
-/// 把保留前导空白边界的 [`MacroToken`] 序列还原为 CSS 文本。
-///
-/// 空白完全由每个 token 的 `spaced_before` 决定（空括号组或纯空白括号组因 `proc_macro::Group`
-/// 内部流为空，统一还原为 `{}`/`()`/`[]`）；普通 Rust 字符串字面量按 Rust 转义规则解码后再按
-/// CSS 字符串语法重新转义，原始字符串 `r"..."`/`r#"..."#` 保留内部 CSS 反斜杠转义（仅转义引号
-/// 与换行），字节串/C 串字面量返回 [`ParseError`]。
-///
-/// # Errors
-///
-/// 遇到非法 Rust 字符串转义、字节串/C 串字面量或括号嵌套过深时返回 [`ParseError`]。
-pub fn tokens_to_css(tokens: &[MacroToken]) -> Result<String, ParseError> {
-    let mut out = String::new();
-    write_macro_tokens(tokens, &mut out, 0)?;
-    Ok(out)
-}
-
-fn write_macro_tokens(
-    tokens: &[MacroToken],
-    out: &mut String,
-    depth: usize,
-) -> Result<(), ParseError> {
-    if depth > MAX_MACRO_GROUP_DEPTH {
-        return Err(ParseError::new(
-            "macro token group nesting exceeds maximum depth",
-            0,
-        ));
-    }
-    for (idx, token) in tokens.iter().enumerate() {
-        if token.spaced_before && (idx > 0 || depth > 0) {
-            out.push(' ');
-        }
-        match &token.kind {
-            MacroTokenKind::Ident(ident) => out.push_str(ident),
-            MacroTokenKind::Punct(ch) => out.push(*ch),
-            MacroTokenKind::Literal(lit) => out.push_str(&normalize_rust_literal(lit)?),
-            MacroTokenKind::Group { delimiter, tokens } => {
-                let (open, close) = match delimiter {
-                    Delimiter::Parenthesis => ('(', ')'),
-                    Delimiter::Bracket => ('[', ']'),
-                    Delimiter::Brace => ('{', '}'),
-                };
-                out.push(open);
-                write_macro_tokens(tokens, out, depth + 1)?;
-                out.push(close);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 将 Rust 字面量规范化为 CSS 文本：
-/// - 字节串 `b"..."`/`br"..."` 与 C 串 `c"..."`/`cr"..."` 拒绝；
-/// - 原始字符串 `r"..."`/`r#"..."#` 保留内部 CSS 反斜杠转义（如 `r"\201C"` -> `"\201C"`），仅转义 `"`、换行与尾部奇反斜杠；
-/// - 普通 Rust 字符串 `"..."` 先按 Rust 字符串语法解码转义（如 `"a\nb"`），再按 CSS 字符串语法转义；
-/// - 其余数字/带单位字面量（如 `0.25rem`、`8px`）原样透传。
-fn normalize_rust_literal(lit: &str) -> Result<Cow<'_, str>, ParseError> {
-    if lit.starts_with("b\"")
-        || lit.starts_with("br\"")
-        || lit.starts_with("br#")
-        || lit.starts_with("c\"")
-        || lit.starts_with("cr\"")
-        || lit.starts_with("cr#")
-    {
-        return Err(ParseError::new(
-            format!("byte/C string literal `{lit}` is not a valid CSS string"),
-            0,
-        ));
-    }
-
-    // 原始 Rust 字符串：`r"..."` / `r#"..."#`
-    if let Some(rest) = lit.strip_prefix('r') {
-        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-        let after = &rest[hashes..];
-        if let Some(body) = after.strip_prefix('"') {
-            let suffix = format!("\"{}", "#".repeat(hashes));
-            let Some(inner) = body.strip_suffix(&suffix) else {
-                return Err(ParseError::new("unterminated raw string literal", 0));
-            };
-            let mut out = String::with_capacity(inner.len() + 2);
-            out.push('"');
-            let mut trailing_backslashes = 0usize;
-            for ch in inner.chars() {
-                match ch {
-                    '\\' => {
-                        trailing_backslashes += 1;
-                        out.push('\\');
-                    }
-                    '"' => {
-                        if trailing_backslashes & 1 == 0 {
-                            out.push('\\');
-                        }
-                        out.push('"');
-                        trailing_backslashes = 0;
-                    }
-                    // 原始字符串内奇数个 `\` 紧接真实换行/回车/换页时，需先补 1 个 `\` 转义字面反斜杠，
-                    // 再追加 `\A ` / `\D ` / `\C `（共产生 3 个反斜杠 `\\\A `，CSS 词法器解码为 `\` + 换行）。
-                    '\n' => {
-                        if trailing_backslashes & 1 == 1 {
-                            out.push('\\');
-                        }
-                        out.push_str("\\A ");
-                        trailing_backslashes = 0;
-                    }
-                    '\r' => {
-                        if trailing_backslashes & 1 == 1 {
-                            out.push('\\');
-                        }
-                        out.push_str("\\D ");
-                        trailing_backslashes = 0;
-                    }
-                    '\x0C' => {
-                        if trailing_backslashes & 1 == 1 {
-                            out.push('\\');
-                        }
-                        out.push_str("\\C ");
-                        trailing_backslashes = 0;
-                    }
-                    c => {
-                        out.push(c);
-                        trailing_backslashes = 0;
-                    }
-                }
-            }
-            if trailing_backslashes & 1 == 1 {
-                out.push('\\');
-            }
-            out.push('"');
-            return Ok(Cow::Owned(out));
-        }
-    }
-
-    // 普通 Rust 字符串：`"..."`
-    if let Some(inner) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let decoded = decode_rust_string_body(inner)?;
-        let mut out = String::with_capacity(decoded.len() + 2);
-        out.push('"');
-        for ch in decoded.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\n' => out.push_str("\\A "),
-                '\r' => out.push_str("\\D "),
-                '\x0C' => out.push_str("\\C "),
-                '\0' => out.push_str("\\0 "),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-        return Ok(Cow::Owned(out));
-    }
-
-    Ok(Cow::Borrowed(lit))
-}
-
-fn decode_rust_string_body(inner: &str) -> Result<String, ParseError> {
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let Some(esc) = chars.next() else {
-            return Err(ParseError::new("unterminated escape in string literal", 0));
-        };
-        match esc {
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            '\'' => out.push('\''),
-            '0' => out.push('\0'),
-            '\n' => {
-                while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
-                    chars.next();
-                }
-            }
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
-                    chars.next();
-                }
-            }
-            'x' => {
-                let Some(h1) = chars.next() else {
-                    return Err(ParseError::new("incomplete `\\x` escape in string", 0));
-                };
-                let Some(h2) = chars.next() else {
-                    return Err(ParseError::new("incomplete `\\x` escape in string", 0));
-                };
-                let hex = format!("{h1}{h2}");
-                let val = u8::from_str_radix(&hex, 16)
-                    .map_err(|_| ParseError::new(format!("invalid `\\x{hex}` escape"), 0))?;
-                if val > 0x7f {
-                    return Err(ParseError::new(
-                        format!("non-ASCII `\\x{hex}` escape in Rust string"),
-                        0,
-                    ));
-                }
-                out.push(char::from(val));
-            }
-            'u' => {
-                if chars.next() != Some('{') {
-                    return Err(ParseError::new("expected `{` after `\\u` in string", 0));
-                }
-                let mut hex = String::new();
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        closed = true;
-                        break;
-                    }
-                    if c != '_' {
-                        hex.push(c);
-                    }
-                }
-                if !closed || hex.is_empty() || hex.len() > 6 {
-                    return Err(ParseError::new("invalid `\\u{...}` escape in string", 0));
-                }
-                let cp = u32::from_str_radix(&hex, 16)
-                    .map_err(|_| ParseError::new(format!("invalid `\\u{{{hex}}}` escape"), 0))?;
-                let decoded = char::from_u32(cp)
-                    .ok_or_else(|| ParseError::new("invalid Unicode scalar in `\\u{...}`", 0))?;
-                out.push(decoded);
-            }
-            other => {
-                return Err(ParseError::new(
-                    format!("unsupported Rust string escape `\\{other}`"),
-                    0,
-                ));
-            }
-        }
-    }
-    Ok(out)
 }
 
 struct Lexer<'a> {
@@ -989,37 +537,96 @@ impl<'a> Lexer<'a> {
         if ch == '\0' { '\u{FFFD}' } else { ch }
     }
 
+    #[inline]
     fn peek(&self) -> Option<char> {
-        self.src[self.pos..]
-            .chars()
-            .next()
-            .map(Self::normalize_input_char)
+        let b = *self.bytes.get(self.pos)?;
+        if b < 0x80 {
+            Some(if b == 0 { '\u{FFFD}' } else { b as char })
+        } else {
+            self.src[self.pos..].chars().next()
+        }
     }
 
+    #[inline]
     fn peek_at(&self, offset: usize) -> Option<char> {
+        if offset == 0 {
+            return self.peek();
+        }
+        // 常见小偏移且前序均为单字节 ASCII 时直接字节索引。
+        if self.pos + offset < self.bytes.len()
+            && self.bytes[self.pos..=self.pos + offset]
+                .iter()
+                .all(|&b| b < 0x80)
+        {
+            let b = self.bytes[self.pos + offset];
+            return Some(if b == 0 { '\u{FFFD}' } else { b as char });
+        }
         self.src[self.pos..]
             .chars()
             .nth(offset)
             .map(Self::normalize_input_char)
     }
 
+    #[inline]
     fn bump(&mut self) -> Option<char> {
-        let raw = self.src[self.pos..].chars().next()?;
-        self.pos += raw.len_utf8();
-        Some(Self::normalize_input_char(raw))
+        let b = *self.bytes.get(self.pos)?;
+        if b < 0x80 {
+            self.pos += 1;
+            Some(if b == 0 { '\u{FFFD}' } else { b as char })
+        } else {
+            let ch = self.src[self.pos..].chars().next()?;
+            self.pos += ch.len_utf8();
+            Some(ch)
+        }
+    }
+
+    #[inline]
+    fn starts_valid_escape_at_byte(&self, byte_pos: usize) -> bool {
+        if self.bytes.get(byte_pos) != Some(&b'\\') {
+            return false;
+        }
+        !matches!(self.bytes.get(byte_pos + 1), Some(b'\n' | b'\r' | 0x0C))
+    }
+
+    fn consume_ident_or_func_or_url(&mut self, start: usize) -> Result<CssToken, ParseError> {
+        let name = self.consume_name()?;
+        if self.bytes.get(self.pos) == Some(&b'(') {
+            self.pos += 1;
+            if name.eq_ignore_ascii_case("url") {
+                let mut look = self.pos;
+                while self
+                    .bytes
+                    .get(look)
+                    .is_some_and(|&b| (BYTE_FLAGS[b as usize] & F_WS) != 0)
+                {
+                    look += 1;
+                }
+                if matches!(self.bytes.get(look), Some(b'"' | b'\'')) {
+                    Ok(CssToken::Function(name))
+                } else {
+                    self.consume_url(start)
+                }
+            } else {
+                Ok(CssToken::Function(name))
+            }
+        } else {
+            Ok(CssToken::Ident(name))
+        }
     }
 
     fn tokenize_all(&mut self) -> Result<Vec<SpannedToken>, ParseError> {
-        let mut out = Vec::new();
-        while let Some(ch) = self.peek() {
+        let mut out = Vec::with_capacity((self.bytes.len() / 3).min(4096));
+        while let Some(&b) = self.bytes.get(self.pos) {
             let start = self.pos;
-            if ch == '/' && self.peek_at(1) == Some('*') {
-                self.consume_comment(start)?;
-                continue;
-            }
-            if ch.is_ascii_whitespace() {
-                while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-                    self.bump();
+            let flags = BYTE_FLAGS[b as usize];
+            if (flags & F_WS) != 0 {
+                self.pos += 1;
+                while self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|&nb| (BYTE_FLAGS[nb as usize] & F_WS) != 0)
+                {
+                    self.pos += 1;
                 }
                 out.push(SpannedToken {
                     token: CssToken::Whitespace,
@@ -1027,68 +634,15 @@ impl<'a> Lexer<'a> {
                 });
                 continue;
             }
-            if ch == '"' || ch == '\'' {
-                let token = self.consume_string(ch, start)?;
+            if (flags & F_IDENT_START) != 0 || b == 0 || b >= 0x80 {
+                let token = self.consume_ident_or_func_or_url(start)?;
                 out.push(SpannedToken {
                     token,
                     span: Span::new(start, self.pos - start),
                 });
                 continue;
             }
-            if ch == '<'
-                && self.peek_at(1) == Some('!')
-                && self.peek_at(2) == Some('-')
-                && self.peek_at(3) == Some('-')
-            {
-                self.pos += 4;
-                out.push(SpannedToken {
-                    token: CssToken::Cdo,
-                    span: Span::new(start, 4),
-                });
-                continue;
-            }
-            if ch == '-' && self.peek_at(1) == Some('-') && self.peek_at(2) == Some('>') {
-                self.pos += 3;
-                out.push(SpannedToken {
-                    token: CssToken::Cdc,
-                    span: Span::new(start, 3),
-                });
-                continue;
-            }
-            if ch == '#' {
-                self.bump();
-                if self.starts_ident_sequence() || self.peek().is_some_and(is_name_char) {
-                    let is_id = self.starts_ident_sequence();
-                    let value = self.consume_name()?;
-                    out.push(SpannedToken {
-                        token: CssToken::Hash { value, is_id },
-                        span: Span::new(start, self.pos - start),
-                    });
-                } else {
-                    out.push(SpannedToken {
-                        token: CssToken::Delim('#'),
-                        span: Span::new(start, 1),
-                    });
-                }
-                continue;
-            }
-            if ch == '@' {
-                self.bump();
-                if self.starts_ident_sequence() {
-                    let name = self.consume_name()?;
-                    out.push(SpannedToken {
-                        token: CssToken::AtKeyword(name),
-                        span: Span::new(start, self.pos - start),
-                    });
-                } else {
-                    out.push(SpannedToken {
-                        token: CssToken::Delim('@'),
-                        span: Span::new(start, 1),
-                    });
-                }
-                continue;
-            }
-            if self.starts_number() {
+            if (flags & F_DIGIT) != 0 {
                 let token = self.consume_numeric(start)?;
                 out.push(SpannedToken {
                     token,
@@ -1096,49 +650,109 @@ impl<'a> Lexer<'a> {
                 });
                 continue;
             }
-            if self.starts_ident_sequence() {
-                let name = self.consume_name()?;
-                let token = if self.peek() == Some('(') {
-                    self.bump();
-                    if name.eq_ignore_ascii_case("url") {
-                        let mut look = self.pos;
-                        while self.bytes.get(look).is_some_and(u8::is_ascii_whitespace) {
-                            look += 1;
-                        }
-                        if matches!(self.bytes.get(look), Some(b'"' | b'\'')) {
-                            CssToken::Function(name)
-                        } else {
-                            self.consume_url(start)?
+            match b {
+                b':' | b';' | b',' | b'(' | b')' | b'[' | b']' | b'{' | b'}' => {
+                    self.pos += 1;
+                    let token = match b {
+                        b':' => CssToken::Colon,
+                        b';' => CssToken::Semicolon,
+                        b',' => CssToken::Comma,
+                        b'(' => CssToken::LeftParen,
+                        b')' => CssToken::RightParen,
+                        b'[' => CssToken::LeftBracket,
+                        b']' => CssToken::RightBracket,
+                        b'{' => CssToken::LeftBrace,
+                        _ => CssToken::RightBrace,
+                    };
+                    out.push(SpannedToken {
+                        token,
+                        span: Span::new(start, 1),
+                    });
+                }
+                b'/' if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    self.consume_comment(start)?;
+                }
+                b'"' | b'\'' => {
+                    let token = self.consume_string(b as char, start)?;
+                    out.push(SpannedToken {
+                        token,
+                        span: Span::new(start, self.pos - start),
+                    });
+                }
+                b'-' if self.bytes.get(self.pos + 1..self.pos + 3) == Some(b"->") => {
+                    self.pos += 3;
+                    out.push(SpannedToken {
+                        token: CssToken::Cdc,
+                        span: Span::new(start, 3),
+                    });
+                }
+                b'<' if self.bytes.get(self.pos + 1..self.pos + 4) == Some(b"!--") => {
+                    self.pos += 4;
+                    out.push(SpannedToken {
+                        token: CssToken::Cdo,
+                        span: Span::new(start, 4),
+                    });
+                }
+                b'+' | b'-' | b'.' if self.starts_number() => {
+                    let token = self.consume_numeric(start)?;
+                    out.push(SpannedToken {
+                        token,
+                        span: Span::new(start, self.pos - start),
+                    });
+                }
+                b'-' if self.starts_ident_sequence() => {
+                    let token = self.consume_ident_or_func_or_url(start)?;
+                    out.push(SpannedToken {
+                        token,
+                        span: Span::new(start, self.pos - start),
+                    });
+                }
+                b'\\' if self.starts_valid_escape_at_byte(self.pos) => {
+                    let token = self.consume_ident_or_func_or_url(start)?;
+                    out.push(SpannedToken {
+                        token,
+                        span: Span::new(start, self.pos - start),
+                    });
+                }
+                b'#' => {
+                    self.pos += 1;
+                    let token = if self.starts_ident_sequence()
+                        || self.bytes.get(self.pos).is_some_and(|&nb| {
+                            (BYTE_FLAGS[nb as usize] & F_PLAIN_NAME) != 0 || nb == 0 || nb >= 0x80
+                        }) {
+                        let is_id = self.starts_ident_sequence();
+                        CssToken::Hash {
+                            value: self.consume_name()?,
+                            is_id,
                         }
                     } else {
-                        CssToken::Function(name)
-                    }
-                } else {
-                    CssToken::Ident(name)
-                };
-                out.push(SpannedToken {
-                    token,
-                    span: Span::new(start, self.pos - start),
-                });
-                continue;
+                        CssToken::Delim('#')
+                    };
+                    out.push(SpannedToken {
+                        token,
+                        span: Span::new(start, self.pos - start),
+                    });
+                }
+                b'@' => {
+                    self.pos += 1;
+                    let token = if self.starts_ident_sequence() {
+                        CssToken::AtKeyword(self.consume_name()?)
+                    } else {
+                        CssToken::Delim('@')
+                    };
+                    out.push(SpannedToken {
+                        token,
+                        span: Span::new(start, self.pos - start),
+                    });
+                }
+                other => {
+                    self.pos += 1;
+                    out.push(SpannedToken {
+                        token: CssToken::Delim(other as char),
+                        span: Span::new(start, 1),
+                    });
+                }
             }
-            self.bump();
-            let token = match ch {
-                ':' => CssToken::Colon,
-                ';' => CssToken::Semicolon,
-                ',' => CssToken::Comma,
-                '(' => CssToken::LeftParen,
-                ')' => CssToken::RightParen,
-                '[' => CssToken::LeftBracket,
-                ']' => CssToken::RightBracket,
-                '{' => CssToken::LeftBrace,
-                '}' => CssToken::RightBrace,
-                other => CssToken::Delim(other),
-            };
-            out.push(SpannedToken {
-                token,
-                span: Span::new(start, self.pos - start),
-            });
         }
         Ok(out)
     }
@@ -1173,8 +787,12 @@ impl<'a> Lexer<'a> {
     }
 
     fn consume_url(&mut self, start: usize) -> Result<CssToken, ParseError> {
-        while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-            self.bump();
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|&b| (BYTE_FLAGS[b as usize] & F_WS) != 0)
+        {
+            self.pos += 1;
         }
         let mut out = String::new();
         while let Some(ch) = self.bump() {
@@ -1182,14 +800,18 @@ impl<'a> Lexer<'a> {
                 return Ok(CssToken::Url(out));
             }
             if ch.is_ascii_whitespace() {
-                while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-                    self.bump();
+                while self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|&b| (BYTE_FLAGS[b as usize] & F_WS) != 0)
+                {
+                    self.pos += 1;
                 }
-                if self.peek() == Some(')') {
-                    self.bump();
+                if self.bytes.get(self.pos) == Some(&b')') {
+                    self.pos += 1;
                     return Ok(CssToken::Url(out));
                 }
-                if self.peek().is_none() {
+                if self.pos >= self.bytes.len() {
                     if self.strict {
                         return Err(ParseError::new("unterminated `url()`", start));
                     }
@@ -1221,7 +843,7 @@ impl<'a> Lexer<'a> {
                 return Ok(CssToken::BadUrl);
             }
             if ch == '\\' {
-                if matches!(self.peek(), Some('\n' | '\r' | '\x0C')) {
+                if matches!(self.bytes.get(self.pos), Some(b'\n' | b'\r' | 0x0C)) {
                     if self.strict {
                         return Err(ParseError::new("invalid escape in unquoted `url()`", start));
                     }
@@ -1242,11 +864,25 @@ impl<'a> Lexer<'a> {
     }
 
     fn consume_string(&mut self, quote: char, start: usize) -> Result<CssToken, ParseError> {
-        self.bump();
-        let mut out = String::new();
+        let quote_byte = quote as u8;
+        self.pos += 1;
+        let plain_start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == quote_byte {
+                let s = self.src[plain_start..self.pos].to_owned();
+                self.pos += 1;
+                return Ok(CssToken::String(s));
+            }
+            if b == b'\\' || b == 0 || matches!(b, b'\n' | b'\r' | 0x0C) {
+                break;
+            }
+            self.pos += 1;
+        }
+        let mut out = String::with_capacity((self.pos - plain_start) + 16);
+        out.push_str(&self.src[plain_start..self.pos]);
         while let Some(ch) = self.peek() {
             if ch == quote {
-                self.bump();
+                self.pos += 1;
                 return Ok(CssToken::String(out));
             }
             if matches!(ch, '\n' | '\r' | '\x0C') {
@@ -1258,14 +894,14 @@ impl<'a> Lexer<'a> {
             }
             self.bump();
             if ch == '\\' {
-                if matches!(self.peek(), Some('\n' | '\x0C')) {
-                    self.bump();
-                } else if self.peek() == Some('\r') {
-                    self.bump();
-                    if self.peek() == Some('\n') {
-                        self.bump();
+                if matches!(self.bytes.get(self.pos), Some(b'\n' | 0x0C)) {
+                    self.pos += 1;
+                } else if self.bytes.get(self.pos) == Some(&b'\r') {
+                    self.pos += 1;
+                    if self.bytes.get(self.pos) == Some(&b'\n') {
+                        self.pos += 1;
                     }
-                } else if self.peek().is_some() {
+                } else if self.pos < self.bytes.len() {
                     out.push(self.consume_escape()?);
                 }
             } else {
@@ -1281,82 +917,126 @@ impl<'a> Lexer<'a> {
     }
 
     fn consume_escape(&mut self) -> Result<char, ParseError> {
-        let Some(first) = self.bump() else {
+        let Some(first_b) = self.bytes.get(self.pos).copied() else {
             return Ok('\u{FFFD}');
         };
-        if !first.is_ascii_hexdigit() {
-            return Ok(first);
+        if (BYTE_FLAGS[first_b as usize] & F_HEX) == 0 {
+            return Ok(self.bump().unwrap_or('\u{FFFD}'));
         }
-        let mut hex = String::with_capacity(6);
-        hex.push(first);
-        while hex.len() < 6 {
-            if let Some(ch) = self.peek()
-                && ch.is_ascii_hexdigit()
+        self.pos += 1;
+        let mut code = hex_val(first_b);
+        let mut digits = 1u8;
+        while digits < 6 {
+            if let Some(&b) = self.bytes.get(self.pos)
+                && (BYTE_FLAGS[b as usize] & F_HEX) != 0
             {
-                hex.push(ch);
-                self.bump();
+                code = (code << 4) | hex_val(b);
+                self.pos += 1;
+                digits += 1;
             } else {
                 break;
             }
         }
         // CSS 词法规定十六进制转义后的单个空白（或 CRLF）属于转义终止符，应被消费。
-        if let Some(ws) = self.peek()
-            && ws.is_ascii_whitespace()
+        if let Some(&ws) = self.bytes.get(self.pos)
+            && (BYTE_FLAGS[ws as usize] & F_WS) != 0
         {
-            self.bump();
-            if ws == '\r' && self.peek() == Some('\n') {
-                self.bump();
+            self.pos += 1;
+            if ws == b'\r' && self.bytes.get(self.pos) == Some(&b'\n') {
+                self.pos += 1;
             }
         }
-        let code = u32::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
         Ok(char::from_u32(code)
             .filter(|&c| c != '\0')
             .unwrap_or('\u{FFFD}'))
     }
 
-    fn starts_valid_escape_at(&self, offset: usize) -> bool {
-        let Some('\\') = self.peek_at(offset) else {
+    #[inline]
+    fn starts_ident_sequence(&self) -> bool {
+        let Some(&b) = self.bytes.get(self.pos) else {
             return false;
         };
-        !matches!(self.peek_at(offset + 1), Some('\n' | '\r' | '\x0C'))
-    }
-
-    fn starts_ident_sequence(&self) -> bool {
-        match self.peek() {
-            Some('-') => match self.peek_at(1) {
-                Some('-') => true,
-                Some(ch) if is_ident_start(ch) => true,
-                Some('\\') => self.starts_valid_escape_at(1),
+        if (BYTE_FLAGS[b as usize] & F_IDENT_START) != 0 || b == 0 || b >= 0x80 {
+            return true;
+        }
+        match b {
+            b'-' => match self.bytes.get(self.pos + 1).copied() {
+                Some(b'-') => true,
+                Some(b2)
+                    if (BYTE_FLAGS[b2 as usize] & F_IDENT_START) != 0 || b2 == 0 || b2 >= 0x80 =>
+                {
+                    true
+                }
+                Some(b'\\') => self.starts_valid_escape_at_byte(self.pos + 1),
                 _ => false,
             },
-            Some('\\') => self.starts_valid_escape_at(0),
-            Some(ch) => is_ident_start(ch),
-            None => false,
+            b'\\' => self.starts_valid_escape_at_byte(self.pos),
+            _ => false,
         }
     }
 
+    #[inline]
     fn starts_number(&self) -> bool {
-        match self.peek() {
-            Some(ch) if ch.is_ascii_digit() => true,
-            Some('+' | '-') => match self.peek_at(1) {
-                Some(d) if d.is_ascii_digit() => true,
-                Some('.') => self.peek_at(2).is_some_and(|d| d.is_ascii_digit()),
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return false;
+        };
+        if (BYTE_FLAGS[b as usize] & F_DIGIT) != 0 {
+            return true;
+        }
+        match b {
+            b'+' | b'-' => match self.bytes.get(self.pos + 1).copied() {
+                Some(d) if (BYTE_FLAGS[d as usize] & F_DIGIT) != 0 => true,
+                Some(b'.') => self
+                    .bytes
+                    .get(self.pos + 2)
+                    .is_some_and(|&d| (BYTE_FLAGS[d as usize] & F_DIGIT) != 0),
                 _ => false,
             },
-            Some('.') => self.peek_at(1).is_some_and(|d| d.is_ascii_digit()),
+            b'.' => self
+                .bytes
+                .get(self.pos + 1)
+                .is_some_and(|&d| (BYTE_FLAGS[d as usize] & F_DIGIT) != 0),
             _ => false,
         }
     }
 
     fn consume_name(&mut self) -> Result<String, ParseError> {
-        let mut out = String::new();
-        while let Some(ch) = self.peek() {
-            if is_name_char(ch) {
-                out.push(ch);
-                self.bump();
-            } else if ch == '\\' && self.starts_valid_escape_at(0) {
-                self.bump();
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if (BYTE_FLAGS[b as usize] & F_PLAIN_NAME) != 0 {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self
+            .bytes
+            .get(self.pos)
+            .is_none_or(|&b| b < 0x80 && b != b'\\' && b != 0)
+        {
+            return Ok(self.src[start..self.pos].to_owned());
+        }
+        let mut out = String::with_capacity((self.pos - start) + 16);
+        out.push_str(&self.src[start..self.pos]);
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if (BYTE_FLAGS[b as usize] & F_PLAIN_NAME) != 0 {
+                let seg_start = self.pos;
+                self.pos += 1;
+                while self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|&nb| (BYTE_FLAGS[nb as usize] & F_PLAIN_NAME) != 0)
+                {
+                    self.pos += 1;
+                }
+                out.push_str(&self.src[seg_start..self.pos]);
+            } else if b == b'\\' && self.starts_valid_escape_at_byte(self.pos) {
+                self.pos += 1;
                 out.push(self.consume_escape()?);
+            } else if b == 0 || b >= 0x80 {
+                if let Some(ch) = self.bump() {
+                    out.push(ch);
+                }
             } else {
                 break;
             }
@@ -1366,39 +1046,72 @@ impl<'a> Lexer<'a> {
 
     fn consume_numeric(&mut self, start: usize) -> Result<CssToken, ParseError> {
         let mut is_int = true;
-        if matches!(self.peek(), Some('+' | '-')) {
-            self.bump();
+        let mut neg = false;
+        if let Some(&sign) = self.bytes.get(self.pos)
+            && matches!(sign, b'+' | b'-')
+        {
+            neg = sign == b'-';
+            self.pos += 1;
         }
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.bump();
+        let int_start = self.pos;
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|&b| (BYTE_FLAGS[b as usize] & F_DIGIT) != 0)
+        {
+            self.pos += 1;
         }
-        if self.peek() == Some('.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
+        let int_end = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'.')
+            && self
+                .bytes
+                .get(self.pos + 1)
+                .is_some_and(|&b| (BYTE_FLAGS[b as usize] & F_DIGIT) != 0)
+        {
             is_int = false;
-            self.bump();
-            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                self.bump();
+            self.pos += 2;
+            while self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|&b| (BYTE_FLAGS[b as usize] & F_DIGIT) != 0)
+            {
+                self.pos += 1;
             }
         }
-        if matches!(self.peek(), Some('e' | 'E')) {
-            let exp_offset = match self.peek_at(1) {
-                Some('+' | '-') => 2,
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            let exp_offset = match self.bytes.get(self.pos + 1) {
+                Some(b'+' | b'-') => 2,
                 _ => 1,
             };
-            if self.peek_at(exp_offset).is_some_and(|c| c.is_ascii_digit()) {
+            if self
+                .bytes
+                .get(self.pos + exp_offset)
+                .is_some_and(|&b| (BYTE_FLAGS[b as usize] & F_DIGIT) != 0)
+            {
                 is_int = false;
-                self.bump();
-                if exp_offset == 2 {
-                    self.bump();
-                }
-                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    self.bump();
+                self.pos += exp_offset + 1;
+                while self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|&b| (BYTE_FLAGS[b as usize] & F_DIGIT) != 0)
+                {
+                    self.pos += 1;
                 }
             }
         }
-        let raw = self.src[start..self.pos].to_owned();
-        let parsed: f64 = raw
-            .parse()
-            .map_err(|_| ParseError::new(format!("invalid CSS number `{raw}`"), start))?;
+        let raw_slice = &self.src[start..self.pos];
+        let parsed: f64 = if is_int && int_end > int_start && (int_end - int_start) <= 15 {
+            let mut acc = 0u64;
+            for &d in &self.bytes[int_start..int_end] {
+                acc = acc * 10 + u64::from(d - b'0');
+            }
+            if neg { -(acc as f64) } else { acc as f64 }
+        } else {
+            raw_slice
+                .parse()
+                .map_err(|_| ParseError::new(format!("invalid CSS number `{raw_slice}`"), start))?
+        };
+        let raw = raw_slice.to_owned();
         // 词法数值字面量按单精度有限上界 `±f32::MAX` 饱和，并在该范围内保留完整 `f64` 精度与
         // 原始 `raw`/`is_int`：`f32::MAX` 既能被 `360` 整除（防止超大角度色相偏移），又为
         // `in`/`em`/`turn`/`s` 等单位换算与 `calc()` 中间值保留充足的 `f64` 有限余量。
@@ -1410,8 +1123,8 @@ impl<'a> Lexer<'a> {
         } else {
             parsed
         };
-        if self.peek() == Some('%') {
-            self.bump();
+        if self.bytes.get(self.pos) == Some(&b'%') {
+            self.pos += 1;
             Ok(CssToken::Percentage { raw, value })
         } else if self.starts_ident_sequence() {
             let unit = self.consume_name()?;
@@ -1420,14 +1133,6 @@ impl<'a> Lexer<'a> {
             Ok(CssToken::Number { raw, value, is_int })
         }
     }
-}
-
-fn is_ident_start(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii()
-}
-
-fn is_name_char(ch: char) -> bool {
-    is_ident_start(ch) || ch.is_ascii_digit() || ch == '-'
 }
 
 /// 词法分组分隔符类型（供前奏、括号切片与声明流校验配对平衡）。

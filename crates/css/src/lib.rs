@@ -21,6 +21,7 @@ mod at_rule_supports;
 mod at_rule_tokens;
 #[cfg(test)]
 mod lexer_tests;
+mod macro_tokens;
 mod named_colors;
 mod parser_decls;
 #[cfg(test)]
