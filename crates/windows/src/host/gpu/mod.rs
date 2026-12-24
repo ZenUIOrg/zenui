@@ -13,7 +13,7 @@ use crate::host::scroll::{
     PendingRowWindows, adopt_container_offsets, adopt_scroll_offset, apply_smooth_scroll_updates,
     pending_row_windows,
 };
-use crate::host::window::{HOST_WINDOW_EX_STYLE, MOTION_TIMER};
+use crate::host::window::{MOTION_TIMER, host_window_ex_style};
 
 /// 请求下一条宿主回合重绘；事实处理器不能在渲染中递归构建下一帧。
 pub(in crate::host) fn request_repaint(window: &WindowHost) {
@@ -102,7 +102,7 @@ impl Host {
                 &mut rect,
                 WS_OVERLAPPEDWINDOW,
                 has_menu,
-                HOST_WINDOW_EX_STYLE,
+                host_window_ex_style(has_menu),
                 dpi,
             )
         }
@@ -1595,7 +1595,11 @@ fn schedule_motion_frame_for(
         host.sync_vblank_state();
         return;
     };
-    if host.show_windows && window.native.shown && delay <= Duration::from_millis(20) {
+    if host.show_windows
+        && window.native.shown
+        && delay <= Duration::from_millis(20)
+        && host.vblank.set_active(true)
+    {
         if let Some(timer) = window.motion_timer.take() {
             // 安全：定时器属于本窗口；重复销毁安全。
             unsafe {
@@ -1603,7 +1607,6 @@ fn schedule_motion_frame_for(
             }
         }
         window.vblank_active = true;
-        host.vblank.set_active(true);
         return;
     }
     window.vblank_active = false;

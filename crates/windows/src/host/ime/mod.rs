@@ -9,6 +9,8 @@ use super::*;
 impl Host {
     /// `WM_IME_STARTCOMPOSITION`：在当前聚焦输入上开始组合。
     pub(super) fn ime_start(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        // 新一次组合会话开始时必须清空位置缓存，确保 IME 即使在同像素位置也会重新同步候选窗锚点。
+        window.last_ime_point = None;
         let snapshot = self
             .runtime
             .presentation_of(window.ctx)
@@ -74,6 +76,7 @@ impl Host {
             .is_some_and(|edit| edit.composition().is_some());
 
         if request.commit {
+            window.last_ime_point = None;
             match commit {
                 Some(text) => {
                     if !composing {
@@ -110,6 +113,7 @@ impl Host {
 
     /// 取消未提交的组合；焦点丢失与 `WM_IME_ENDCOMPOSITION` 共用。
     pub(super) fn ime_cancel(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        window.last_ime_point = None;
         if self.cancel_compositions(window)? {
             window.paint_requested = true;
         }
@@ -266,28 +270,31 @@ impl Host {
         if window.last_ime_point == Some(point) {
             return;
         }
-        window.last_ime_point = Some(point);
-        // 安全：HIMC 由 ImmGetContext 获取；两个结构都是本地值。
-        unsafe {
+        // 安全：HIMC 由 ImmGetContext 获取；两个结构都是本地值。仅在系统真正应用成功后才缓存锚点，
+        // 避免 HIMC 瞬时为空或设置失败时永久跳过后续重定位。
+        let applied = unsafe {
             let himc = ImmGetContext(window.hwnd());
             if himc.0.is_null() {
-                return;
+                false
+            } else {
+                let composition = COMPOSITIONFORM {
+                    dwStyle: CFS_POINT,
+                    ptCurrentPos: point,
+                    rcArea: RECT::default(),
+                };
+                let candidate = CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_CANDIDATEPOS,
+                    ptCurrentPos: point,
+                    rcArea: RECT::default(),
+                };
+                let comp_ok = ImmSetCompositionWindow(himc, &composition).as_bool();
+                let cand_ok = ImmSetCandidateWindow(himc, &candidate).as_bool();
+                let _ = ImmReleaseContext(window.hwnd(), himc);
+                comp_ok && cand_ok
             }
-            let composition = COMPOSITIONFORM {
-                dwStyle: CFS_POINT,
-                ptCurrentPos: point,
-                rcArea: RECT::default(),
-            };
-            let candidate = CANDIDATEFORM {
-                dwIndex: 0,
-                dwStyle: CFS_CANDIDATEPOS,
-                ptCurrentPos: point,
-                rcArea: RECT::default(),
-            };
-            let _ = ImmSetCompositionWindow(himc, &composition);
-            let _ = ImmSetCandidateWindow(himc, &candidate);
-            let _ = ImmReleaseContext(window.hwnd(), himc);
-        }
+        };
+        window.last_ime_point = applied.then_some(point);
     }
 }
 

@@ -3677,3 +3677,96 @@ fn pass2_hover_layout_shift_clears_stale_press_and_resyncs_hover() {
         );
     }
 }
+
+#[test]
+fn fast_node_path_preserves_dom_ancestors_across_lifted_overlay_root() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("Overlay Path")
+                    .sized(320, 240),
+                |_| {
+                    view! {
+                        <view aria:label="HostRoot" class="w-[320px] h-[240px]">
+                            <view aria:label="OverlayOwner" class="group w-[200px] h-[100px]">
+                                <overlay aria:label="LiftedPopup" open={true}>
+                                    <button
+                                        aria:label="PopupAction"
+                                        class="w-[80px] h-[32px]"
+                                        on:click={|| {}}
+                                    >"Go"</button>
+                                </overlay>
+                            </view>
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare overlay path window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render overlay scene");
+
+    let snap = host.runtime.presentation().expect("snapshot");
+    let root_id = snap.find_label("HostRoot").expect("root").id();
+    let owner_id = snap.find_label("OverlayOwner").expect("owner").id();
+    let popup_id = snap.find_label("LiftedPopup").expect("popup").id();
+    let action_id = snap.find_label("PopupAction").expect("action").id();
+
+    let scene = host.scene(MAIN).expect("committed scene");
+    assert_eq!(
+        scene.node(popup_id).and_then(zenui_render::SceneElement::parent),
+        None,
+        "lifted <overlay> root has parent() == None in Scene"
+    );
+
+    with_main(&mut host, |_host, window| {
+        window.hovered = Some(action_id);
+        window.last_interaction_key = None;
+        crate::host::input::refresh_interaction_paths(&snap, window, None);
+        Ok(())
+    });
+
+    let hover_path = host.windows[MAIN].interaction.hover_path();
+    assert_eq!(
+        hover_path,
+        &[action_id, popup_id, owner_id, root_id],
+        "fast_node_path must append DOM ancestors above lifted overlay root"
+    );
+}
+
+#[test]
+fn host_window_ex_style_preserves_redirection_bitmap_for_menu_bar_windows() {
+    assert_eq!(
+        crate::host::window::host_window_ex_style(false),
+        WS_EX_NOREDIRECTIONBITMAP
+    );
+    assert_eq!(
+        crate::host::window::host_window_ex_style(true),
+        WINDOW_EX_STYLE(0)
+    );
+}
+
+#[test]
+fn ime_point_cache_resets_on_composition_start_and_cancel() {
+    let mut host = open_host();
+    host.render().expect("render host");
+    with_main(&mut host, |host, window| {
+        window.last_ime_point = Some(POINT { x: 42, y: 18 });
+        host.ime_start(window)?;
+        assert_eq!(
+            window.last_ime_point, None,
+            "ime_start must clear cached IME anchor for new composition sessions"
+        );
+        window.last_ime_point = Some(POINT { x: 42, y: 18 });
+        host.ime_cancel(window)?;
+        assert_eq!(
+            window.last_ime_point, None,
+            "ime_cancel must unconditionally clear cached IME anchor"
+        );
+        Ok(())
+    });
+}

@@ -25,7 +25,7 @@ use crate::host::scroll::WheelScroll;
 mod class;
 mod proc;
 
-pub(in crate::host) use class::HOST_WINDOW_EX_STYLE;
+pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
 use proc::{pump_loop, run_loop};
 
@@ -704,6 +704,7 @@ impl Host {
             if window.vblank_active {
                 window.vblank_active = false;
                 window.motion_clock = None;
+                self.sync_vblank_state();
             }
             // 关闭、隐藏或等待关闭确认的窗口不接受输入；迟到的唤醒由宿主的
             // 窗口级路径丢弃结果。
@@ -894,17 +895,22 @@ impl Host {
                 .windows
                 .values()
                 .any(|window| window.vblank_active && !window.close_requested);
-        self.vblank.set_active(active);
+        let _ = self.vblank.set_active(active);
     }
 
-    /// 切换窗口的 `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` 模态缩放标志；退出缩放时补发延后的无障碍发布。
+    /// 切换窗口的 `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` 模态缩放标志；进入模态循环时解除批处理
+    /// 重绘抑制，退出缩放时补发延后的无障碍发布。
     pub(super) fn set_in_size_move(&mut self, hwnd: HWND, active: bool) {
+        if active {
+            self.in_message_batch = false;
+        }
         let Some(key) = self.key_for(hwnd) else {
             return;
         };
         if let Some(window) = self.windows.get_mut(key) {
+            let was_active = window.in_size_move;
             window.in_size_move = active;
-            if !active {
+            if was_active && !active {
                 crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
             }
         }
@@ -1345,6 +1351,7 @@ impl Host {
         }
         if !show {
             window.vblank_active = false;
+            window.in_size_move = false;
             window.clear_pointer_transients();
             self.sync_vblank_state();
         }
@@ -1396,7 +1403,11 @@ impl Host {
         };
         window.enabled = enabled;
         if !enabled {
+            let was_size_move = std::mem::replace(&mut window.in_size_move, false);
             window.clear_pointer_transients();
+            if was_size_move {
+                crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+            }
         }
         self.mark_all_windows_dirty();
         Ok(())
@@ -1673,6 +1684,7 @@ impl WindowHost {
             defer_row_window_sync: false,
             paint_requested: true,
             last_snapshot: None,
+            committed_snapshot: None,
             snapshot_revision: 0,
             title,
             accessibility,

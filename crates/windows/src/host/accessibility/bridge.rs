@@ -65,7 +65,10 @@ pub(in crate::host) fn flush_deferred_accessibility(
     {
         return;
     }
-    if let (Some(snapshot), Some(scene)) = (window.last_snapshot.as_ref(), window.scene.as_ref()) {
+    if let (Some(snapshot), Some(scene)) =
+        (window.committed_snapshot.as_ref(), window.scene.as_ref())
+        && snapshot.revision() == scene.cache_key().snapshot_revision()
+    {
         publish_accessibility_for(window, snapshot, scene);
     }
 }
@@ -93,6 +96,7 @@ pub(in crate::host) fn commit_scene(
             publish_accessibility_for(window, snapshot, &scene);
         }
     }
+    window.committed_snapshot = Some(snapshot.clone());
     window.scene = Some(scene);
     // 场景是光标语义的唯一来源；提交后就地刷新，禁用、命中路径或角色变化
     // 不需要等到下一次鼠标移动。
@@ -153,7 +157,13 @@ fn sync_scene_geometries(host: &mut Host, window: &mut WindowHost, snapshot_rev:
     {
         return false;
     }
-    window.last_geom_sync = Some(geom_key);
+    // 动画仍在推进时不缓存最终静止键，确保动画结束后的首帧静止态（`is_animating: true -> false`）
+    // 仍能把最终几何回写至 runtime。
+    window.last_geom_sync = if scene.is_animating() {
+        None
+    } else {
+        Some(geom_key)
+    };
     let geometries: Vec<(zenui_presentation::NodeId, zenui_runtime::ElementGeometry)> = scene
         .elements()
         .iter()
@@ -335,7 +345,8 @@ impl Host {
             return None;
         }
         if let (Some(snapshot), Some(scene)) =
-            (window.last_snapshot.as_ref(), window.scene.as_ref())
+            (window.committed_snapshot.as_ref(), window.scene.as_ref())
+            && snapshot.revision() == scene.cache_key().snapshot_revision()
         {
             publish_accessibility_for(window, snapshot, scene);
         }
@@ -358,7 +369,8 @@ impl Host {
         let window = self.windows.get_mut(key)?;
         window.uia_active = true;
         if let (Some(snapshot), Some(scene)) =
-            (window.last_snapshot.as_ref(), window.scene.as_ref())
+            (window.committed_snapshot.as_ref(), window.scene.as_ref())
+            && snapshot.revision() == scene.cache_key().snapshot_revision()
         {
             publish_accessibility_for(window, snapshot, scene);
         }

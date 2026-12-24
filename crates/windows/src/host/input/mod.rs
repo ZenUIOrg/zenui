@@ -729,6 +729,9 @@ impl Host {
 
     /// 捕获丢失（例如系统抢走指针）：结束按压与 thumb 拖动，释放 runtime 捕获。
     pub(super) fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        if std::mem::replace(&mut window.in_size_move, false) {
+            crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+        }
         let drag = if let Some(drag) = window.scrollbar_drag.take() {
             if drag.scrolled
                 && let Some(node) = drag.target
@@ -768,6 +771,9 @@ impl Host {
 
     /// 焦点丢失：清除按住瞬态、thumb 拖动与组合，并让下一帧不再绘制按下状态。
     pub(super) fn focus_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        if std::mem::replace(&mut window.in_size_move, false) {
+            crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+        }
         window.char_suppression = None;
         // 失焦后 Alt 的按下状态不再可信；助记符不能停在显示状态。
         if window.access_keys_visible {
@@ -1154,7 +1160,9 @@ pub(super) fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>)
     }
 }
 
-/// 经已提交场景的 `parent()` 链按 O(depth) 构造从目标到根的路径；场景缺失或节点不在场景中时退回快照遍历。
+/// 经已提交场景的 `parent()` 链按 O(depth) 构造从目标到根的路径；
+/// 若链条停在被提升的 `<overlay>` 根（非快照顶层根），再从快照补全其 DOM 祖先链，
+/// 确保覆盖层内部节点的 `:hover`/`:active`/`:focus-within` 与完整快照遍历 100% 一致。
 fn fast_node_path(
     scene: Option<&Scene>,
     snapshot: &PresentationSnapshot,
@@ -1172,6 +1180,14 @@ fn fast_node_path(
         while let Some(id) = cursor {
             path.push(id);
             cursor = scene.node(id).and_then(zenui_render::SceneElement::parent);
+        }
+        if let Some(&top) = path.last()
+            && !snapshot.roots().iter().any(|root| root.id() == Some(top))
+        {
+            let tail = node_path(snapshot, Some(top));
+            if tail.len() > 1 {
+                path.extend_from_slice(&tail[1..]);
+            }
         }
         return path;
     }

@@ -9,8 +9,15 @@ use super::proc::wndproc;
 
 use crate::host::menu_tray::menus::NativeMenu;
 
-/// DirectComposition 宿主窗口统一使用的扩展样式：禁掉多余的 GDI 重定向位图，消除缩放首帧闪烁。
-pub(in crate::host) const HOST_WINDOW_EX_STYLE: WINDOW_EX_STYLE = WS_EX_NOREDIRECTIONBITMAP;
+/// DirectComposition 宿主窗口的扩展样式：无原生 GDI 菜单栏时启用 `WS_EX_NOREDIRECTIONBITMAP`
+/// 消除缩放首帧闪烁；携带 Win32 菜单栏时保留重定向位图以确保系统菜单栏正常绘制。
+pub(in crate::host) const fn host_window_ex_style(has_menu: bool) -> WINDOW_EX_STYLE {
+    if has_menu {
+        WINDOW_EX_STYLE(0)
+    } else {
+        WS_EX_NOREDIRECTIONBITMAP
+    }
+}
 
 impl NativeWindow {
     pub(super) fn new(
@@ -20,6 +27,7 @@ impl NativeWindow {
     ) -> Result<(Self, Option<NativeMenu>), HostError> {
         let title: HSTRING = spec.title().into();
         let style = WS_OVERLAPPEDWINDOW;
+        let ex_style = host_window_ex_style(menu.is_some());
         let (width, height) = spec.size();
         // 目录尺寸是逻辑像素；按系统 DPI 换算成初始物理客户区。
         // 安全：进程 DPI awareness 已在 Host::open 设置。
@@ -33,19 +41,13 @@ impl NativeWindow {
         };
         // 安全：rect 与 style 来自本地值；菜单栏计入非客户区。
         unsafe {
-            AdjustWindowRectExForDpi(
-                &mut rect,
-                style,
-                menu.is_some(),
-                HOST_WINDOW_EX_STYLE,
-                dpi.max(96),
-            )
+            AdjustWindowRectExForDpi(&mut rect, style, menu.is_some(), ex_style, dpi.max(96))
         }
         .map_err(|error| HostError::Window(error.to_string()))?;
         // 安全：类名已在 register_class 注册；标题、菜单与实例句柄在调用期间有效。
         let hwnd = unsafe {
             CreateWindowExW(
-                HOST_WINDOW_EX_STYLE,
+                ex_style,
                 w!("ZenUIHostWindow"),
                 &title,
                 style,

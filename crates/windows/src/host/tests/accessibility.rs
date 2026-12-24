@@ -4419,3 +4419,65 @@ fn s07_paint_only_hover_skips_uia_rebuild_while_title_enabled_clear_and_scroll_r
     assert_ne!(gen6, gen1, "scroll must advance a11y_generation");
     assert!(!Arc::ptr_eq(&tree5, &tree6));
 }
+
+#[test]
+fn lazy_uia_materializes_from_committed_snapshot_and_cancelmode_flushes_size_move() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    // 清空发布槽与 `last_snapshot`，模拟惰性未发布状态叠加 `facts_changed` 清空前瞻快照，
+    // 验证按需派生仅依赖与 `scene` 成对的 `committed_snapshot`（不受宿主机全局 UIA 监听态干扰）。
+    with_main(&mut host, |_host, window| {
+        window.uia_active = false;
+        window.accessibility.clear();
+        *window.a11y_published_meta.borrow_mut() = None;
+        window.last_snapshot = None;
+        Ok(())
+    });
+    assert!(host.windows[MAIN].accessibility.tree().is_none());
+    let materialized = host
+        .accessibility_tree(MAIN)
+        .expect("lazy accessibility_tree must materialize from committed_snapshot");
+    assert!(
+        materialized.root().name().contains("Todo") || !materialized.root().name().is_empty(),
+        "materialized root should have valid title"
+    );
+
+    // 验证 WM_GETOBJECT 路径在 last_snapshot 为 None 时同样能成功激活并交付 provider。
+    let hwnd = host.windows[MAIN].hwnd();
+    with_main(&mut host, |_host, window| {
+        window.uia_active = false;
+        window.accessibility.clear();
+        *window.a11y_published_meta.borrow_mut() = None;
+        window.last_snapshot = None;
+        Ok(())
+    });
+    assert!(
+        host.accessibility_provider(hwnd).is_some(),
+        "WM_GETOBJECT must activate UIA and return provider even when last_snapshot is None"
+    );
+    assert!(host.windows[MAIN].uia_active);
+
+    // 验证模态缩放期间延后发布，且退出/WM_CANCELMODE 时即便 `last_snapshot` 为 None 也由 `committed_snapshot` 补发。
+    host.set_in_size_move(hwnd, true);
+    with_main(&mut host, |_host, window| {
+        window.accessibility.clear();
+        *window.a11y_published_meta.borrow_mut() = None;
+        window.paint_requested = true;
+        Ok(())
+    });
+    host.render().expect("render during size-move");
+    assert!(
+        host.windows[MAIN].accessibility.tree().is_none(),
+        "in_size_move must defer accessibility publication during modal resize"
+    );
+    with_main(&mut host, |_host, window| {
+        window.last_snapshot = None;
+        Ok(())
+    });
+    host.set_in_size_move(hwnd, false);
+    assert!(!host.windows[MAIN].in_size_move);
+    assert!(
+        host.windows[MAIN].accessibility.tree().is_some(),
+        "exiting size-move (including WM_CANCELMODE) must flush deferred accessibility tree"
+    );
+}

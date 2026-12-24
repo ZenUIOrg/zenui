@@ -67,12 +67,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IDI_APPLICATION, IsIconic, IsZoomed, KillTimer,
     LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_UNCHECKED, MSG,
-    PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, RegisterClassExW,
+    PM_NOREMOVE, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, RegisterClassExW,
     RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETCLIENTAREAANIMATION,
     SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETDPISCALEDSIZE, WM_GETOBJECT, WM_IME_CHAR,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITMENU,
@@ -523,16 +524,16 @@ impl VBlankPacer {
         }
     }
 
-    fn ensure_started(&mut self) {
+    fn ensure_started(&mut self) -> bool {
         if self.thread.is_some() {
-            return;
+            return true;
         }
         let shared = Arc::clone(&self.shared);
         if let Ok(handle) = std::thread::Builder::new()
             .name(String::from("zenui-dwm-vblank"))
             .spawn(move || {
                 loop {
-                    let target = {
+                    {
                         let mut guard = shared
                             .state
                             .lock()
@@ -546,8 +547,7 @@ impl VBlankPacer {
                         if guard.closed {
                             return;
                         }
-                        guard.target
-                    };
+                    }
                     // 安全：`DwmFlush` 阻塞至下一次 DWM 垂直同步；无 DWM 环境（如远程/容器）
                     // 返回错误时退回 4ms 休眠，仍保持 240Hz 上限且不空转。
                     if unsafe { DwmFlush() }.is_err() {
@@ -563,17 +563,13 @@ impl VBlankPacer {
                         }
                         if guard.active && !guard.pending && guard.target != 0 {
                             guard.pending = true;
-                            let raw = if guard.target != 0 {
-                                guard.target
-                            } else {
-                                target
-                            };
-                            Some(HWND(raw as *mut c_void))
+                            Some(HWND(guard.target as *mut c_void))
                         } else {
                             None
                         }
                     };
                     if let Some(hwnd) = post_hwnd
+                        // 安全：HWND 由主线程宿主条目持有且在关闭前经 `stop()` 排空，仅异步排队通知。
                         && unsafe {
                             PostMessageW(Some(hwnd), host_message::VBLANK, WPARAM(0), LPARAM(0))
                         }
@@ -590,6 +586,7 @@ impl VBlankPacer {
         {
             self.thread = Some(handle);
         }
+        self.thread.is_some()
     }
 
     fn set_target(&self, hwnd: Option<HWND>) {
@@ -608,9 +605,10 @@ impl VBlankPacer {
         }
     }
 
-    fn set_active(&mut self, active: bool) {
-        if active {
-            self.ensure_started();
+    /// 启停 VBlank 节拍器；请求启用但后台线程创建失败时返回 `false`，由调用方回退 `WM_TIMER`。
+    fn set_active(&mut self, active: bool) -> bool {
+        if active && !self.ensure_started() {
+            return false;
         }
         let mut guard = self
             .shared
@@ -623,6 +621,7 @@ impl VBlankPacer {
                 self.shared.condvar.notify_one();
             }
         }
+        !active || self.thread.is_some()
     }
 
     fn observed(&self) {
@@ -788,6 +787,9 @@ struct WindowHost {
     /// 场景构建发生在获取 surface 图像之前，所以跳过的帧可能让这里比屏幕上
     /// 的帧更新；只有成功呈现才提交 `scene`。
     last_snapshot: Option<PresentationSnapshot>,
+    /// 与 `scene` 成对提交的不可变呈现快照（`Arc` 浅克隆），专供惰性 UIA 按需派生与
+    /// `WM_EXITSIZEMOVE` 补发，避免 `last_snapshot` 清空或前瞻构建导致版本失配。
+    committed_snapshot: Option<PresentationSnapshot>,
     /// `last_snapshot` 对应的运行时呈现版本；只在同步快照缓存时前进。
     snapshot_revision: u64,
     /// 目录标题；UIA 根节点的名称。

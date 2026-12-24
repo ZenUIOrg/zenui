@@ -839,6 +839,7 @@ impl Host {
     /// 按住与 thumb 拖动持有的捕获在宿主借出结束后释放；菜单关闭后由下一次
     /// 指针移动重新建立 hover。
     pub(super) fn menu_loop_entered(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        self.in_message_batch = false;
         let pressed = window.pressed.take().is_some();
         let dragging = if let Some(drag) = window.scrollbar_drag.take() {
             if drag.scrolled

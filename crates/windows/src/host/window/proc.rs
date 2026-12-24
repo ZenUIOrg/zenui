@@ -127,6 +127,11 @@ struct MessageBatchGuard {
 }
 
 impl MessageBatchGuard {
+    /// 进入批处理重绘抑制区间，退出作用域自动复位 `in_message_batch`。
+    ///
+    /// # Safety
+    ///
+    /// `host` 必须指向本线程在守卫存活期间不移动的 `Host`，且调用前后不存在并发的 `&mut Host` 借用。
     unsafe fn enter(host: *mut Host) -> Self {
         // 安全：调用方在派发消息前短暂写入标志，此时没有其它宿主引用。
         unsafe {
@@ -143,6 +148,28 @@ impl Drop for MessageBatchGuard {
             (*self.host).in_message_batch = false;
         }
     }
+}
+
+/// 仅相邻高频指针移动/滚轮消息支持在派发前合并；键盘、点击与系统消息严禁预取越序。
+const fn is_coalescable_message(message: u32) -> bool {
+    matches!(
+        message,
+        WM_MOUSEMOVE | WM_POINTERUPDATE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+    )
+}
+
+/// 仅连续高频指针/滚轮流参与批处理排空；键盘、点击、菜单、缩放与定时器保持逐条结算，
+/// 杜绝 `WM_KEYDOWN`/`WM_CHAR` 乱序、文件对话框延迟或模态循环内误抑重绘。
+const fn is_batchable_stream_message(message: u32) -> bool {
+    matches!(
+        message,
+        WM_MOUSEMOVE
+            | WM_POINTERUPDATE
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_POINTERWHEEL
+            | WM_POINTERHWHEEL
+    )
 }
 
 /// 判断相邻两条消息是否可合并为一条（保留最新坐标或累加滚轮增量）。
@@ -205,37 +232,90 @@ pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
         if result == 0 {
             return Ok(());
         }
-        let mut quit = false;
+        if !is_batchable_stream_message(current.message) {
+            // 安全：host 在消息循环期间不移动，且此时不持有它的引用。
+            unsafe { dispatch_message(host, &current) };
+            // 安全：派发已返回，统一结算窗口与重绘。
+            if unsafe { after_dispatch(host)? } {
+                return Ok(());
+            }
+            continue;
+        }
         {
+            // 安全：仅包裹高频流式输入批处理，守卫析构时复位标志。
             let _batch = unsafe { MessageBatchGuard::enter(host) };
             let mut dispatched = 0usize;
             loop {
-                let mut next = MSG::default();
-                let has_next = if dispatched + 1 < MAX_MESSAGE_BATCH {
-                    // 安全：只取本线程队列里的消息；窗口由 Host 持有。
-                    unsafe { PeekMessageW(&mut next, None, 0, 0, PM_REMOVE).0 != 0 }
-                } else {
-                    false
-                };
-                if has_next {
-                    if next.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                        unsafe { dispatch_message(host, &current) };
-                        quit = true;
-                        break;
+                if is_coalescable_message(current.message) {
+                    let mut coalesced = 0usize;
+                    while coalesced < MAX_MESSAGE_BATCH {
+                        let mut peek = MSG::default();
+                        // 安全：PM_NOREMOVE 仅预览本线程队列首条消息，不越序移除其它消息。
+                        if unsafe { PeekMessageW(&mut peek, None, 0, 0, PM_NOREMOVE).0 == 0 } {
+                            break;
+                        }
+                        let mut merged = current;
+                        if !try_coalesce_message(&mut merged, &peek) {
+                            break;
+                        }
+                        let mut removed = MSG::default();
+                        // 安全：按精确 `(hwnd, message)` 移除刚预览的同类型队首消息。
+                        if unsafe {
+                            PeekMessageW(
+                                &mut removed,
+                                Some(peek.hwnd),
+                                peek.message,
+                                peek.message,
+                                PM_REMOVE,
+                            )
+                            .0 == 0
+                        } {
+                            break;
+                        }
+                        let _ = try_coalesce_message(&mut current, &removed);
+                        coalesced += 1;
                     }
-                    if try_coalesce_message(&mut current, &next) {
-                        continue;
-                    }
-                    unsafe { dispatch_message(host, &current) };
-                    dispatched += 1;
-                    current = next;
-                } else {
-                    unsafe { dispatch_message(host, &current) };
+                }
+                // 安全：host 在消息循环期间不移动且不持有引用。
+                unsafe { dispatch_message(host, &current) };
+                dispatched += 1;
+                // 安全：dispatch_message 已返回，短暂只读宿主状态决定是否继续排空同批流式输入。
+                let can_continue = dispatched < MAX_MESSAGE_BATCH
+                    && unsafe {
+                        let h = &*host;
+                        h.in_message_batch
+                            && h.deferred_error.is_none()
+                            && h.session_running()
+                            && !h.focus_after_sync
+                            && h.runtime.window_revision() == h.revision
+                    };
+                if !can_continue {
+                    break;
+                }
+                let mut peek = MSG::default();
+                // 安全：PM_NOREMOVE 仅预览下一条队首消息，遇非流式输入或 WM_QUIT 立即停批。
+                if unsafe { PeekMessageW(&mut peek, None, 0, 0, PM_NOREMOVE).0 == 0 }
+                    || !is_batchable_stream_message(peek.message)
+                {
+                    break;
+                }
+                // 安全：按精确 `(hwnd, message)` 取出下一条队首流式输入消息。
+                if unsafe {
+                    PeekMessageW(
+                        &mut current,
+                        Some(peek.hwnd),
+                        peek.message,
+                        peek.message,
+                        PM_REMOVE,
+                    )
+                    .0 == 0
+                } {
                     break;
                 }
             }
         }
-        if unsafe { after_dispatch(host)? } || quit {
+        // 安全：批次已结束，统一结算窗口同步与单次重绘。
+        if unsafe { after_dispatch(host)? } {
             return Ok(());
         }
     }
@@ -271,6 +351,11 @@ pub(super) unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == host_message::TRAY_CALLBACK {
+        // 进入托盘模态菜单前先解除批处理重绘抑制，确保菜单期间到达的重绘照常呈现。
+        // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+        unsafe {
+            with_host(hwnd, |host| host.in_message_batch = false);
+        }
         // 托盘菜单自己的模态循环在窗口过程内运行；展示期间不持有宿主引用，
         // 与上下文菜单走同一条重入安全路径。
         unsafe { handle_tray_callback(hwnd, wparam, lparam) };
@@ -300,15 +385,19 @@ pub(super) unsafe extern "system" fn wndproc(
         // 禁用 GDI 背景擦除：DirectComposition 交换链全帧覆盖客户区，擦背景只会引起闪烁。
         WM_ERASEBKGND => LRESULT(1),
         WM_ENTERSIZEMOVE => {
+            // 安全：派发期间不持有宿主引用，标记进入模态缩放并解除批处理重绘抑制。
             unsafe {
                 with_host(hwnd, |host| host.set_in_size_move(hwnd, true));
             }
+            // 安全：默认窗口过程管理原生缩放/拖动模态循环。
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
-        WM_EXITSIZEMOVE => {
+        WM_EXITSIZEMOVE | WM_CANCELMODE => {
+            // 安全：派发期间不持有宿主引用，退出模态缩放或系统取消模式时复位标志并补发无障碍树。
             unsafe {
                 with_host(hwnd, |host| host.set_in_size_move(hwnd, false));
             }
+            // 安全：默认窗口过程完成模式退出或取消。
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_PAINT => {
@@ -375,8 +464,12 @@ pub(super) unsafe extern "system" fn wndproc(
             let Some(pointer) = (unsafe { host_pointer(hwnd) }) else {
                 return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
             };
-            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
-            let work = unsafe { (&mut *pointer).begin_context_menu(hwnd, lparam) };
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次；进入上下文菜单模态循环前解除批处理抑制。
+            let work = unsafe {
+                let host = &mut *pointer;
+                host.in_message_batch = false;
+                host.begin_context_menu(hwnd, lparam)
+            };
             match work {
                 Ok(Some(ContextMenuWork {
                     mut presenter,
@@ -482,7 +575,7 @@ pub(super) unsafe extern "system" fn wndproc(
                     &mut outer,
                     WS_OVERLAPPEDWINDOW,
                     has_menu,
-                    super::class::HOST_WINDOW_EX_STYLE,
+                    super::class::host_window_ex_style(has_menu),
                     new_dpi,
                 )
             }
