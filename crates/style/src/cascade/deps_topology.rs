@@ -446,13 +446,13 @@ impl TreeRelationFacts {
             }
             self.own[i] = bits;
             if track_ancestors {
-                let mut anc = RelationBitset::EMPTY;
+                let mut ancestor_bits = RelationBitset::EMPTY;
                 if let Some(parent) = node.parent {
                     let pi = parent.index();
-                    anc = self.ancestors[pi].clone();
-                    anc.union_with(&self.own[pi]);
+                    ancestor_bits = self.ancestors[pi].clone();
+                    ancestor_bits.union_with(&self.own[pi]);
                 }
-                self.ancestors[i] = anc;
+                self.ancestors[i] = ancestor_bits;
             }
             if !self.tree_child_deps.is_empty()
                 && !node.synthetic_spacer

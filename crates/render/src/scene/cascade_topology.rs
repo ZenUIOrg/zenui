@@ -344,13 +344,13 @@ impl RetainedCascadeTree {
         for &(pnid, _) in &modified_parent_nids {
             dirty.insert(pnid);
             self.push_complex_has_dependents(pnid, dirty);
-            let mut anc = self.tree.parent(pnid);
-            while let Some(a) = anc {
+            let mut ancestor = self.tree.parent(pnid);
+            while let Some(a) = ancestor {
                 if !rel_ok || self.node_has_complex_has[a.index()] {
                     dirty.insert(a);
                 }
                 self.push_complex_has_dependents(a, dirty);
-                anc = self.tree.parent(a);
+                ancestor = self.tree.parent(a);
             }
         }
         for (cnid, old_adj, old_pos, _) in surviving_before {

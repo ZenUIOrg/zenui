@@ -102,6 +102,7 @@ pub(crate) use spacers::{ensure_spacers, set_spacer_height};
 pub(crate) mod memo_deps;
 mod menu;
 mod mount;
+mod node_arena;
 mod observe;
 mod pointer;
 mod row_window;

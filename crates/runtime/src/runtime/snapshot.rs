@@ -613,11 +613,11 @@ fn collect_row_bands(
             MountedNode::For(payload) => {
                 let for_node = state.nodes.for_node(*payload);
                 if let Some((row_height, top, bottom)) = for_node.host_row_band() {
-                    let container = ancestors.iter().rev().copied().find_map(|anc| {
+                    let container = ancestors.iter().rev().copied().find_map(|ancestor| {
                         let clips = *clips_cache
-                            .entry(anc)
-                            .or_insert_with(|| element_clips_vertically(state, anc));
-                        clips.then(|| state.elements[anc].id)
+                            .entry(ancestor)
+                            .or_insert_with(|| element_clips_vertically(state, ancestor));
+                        clips.then(|| state.elements[ancestor].id)
                     });
                     let mut mounted_rows = Vec::with_capacity(for_node.order.len());
                     for key in &for_node.order {

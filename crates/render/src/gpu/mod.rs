@@ -12,6 +12,7 @@ mod filter_pipeline;
 mod filter_schedule;
 mod mask_pipeline;
 mod persistent;
+mod sdf_backdrop;
 mod sdf_pipeline;
 mod sdf_planner;
 
