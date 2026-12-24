@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{OnceLock, PoisonError, RwLock};
+
+use super::slab::ChunkedSlab;
 
 pub(crate) use super::deferred_math::{DeferredMathNode, MathF64};
 pub use super::deferred_math::{MAX_INTERNED_MATH_LENGTHS, MathLengthId};
@@ -386,21 +388,55 @@ impl FontFamilyId {
         if family.len() > MAX_INTERNED_FONT_FAMILY_BYTES {
             return Err(InternCapacityError);
         }
-        let mut table = font_family_table();
+        {
+            let table = font_family_read();
+            if let Some(bucket) = table.by_name.get(family) {
+                for &id in bucket {
+                    let stored = if id == 0 {
+                        DEFAULT_FONT_SANS_ITEMS
+                    } else {
+                        FONT_FAMILY_SLAB
+                            .get(id as usize)
+                            .map_or(DEFAULT_FONT_SANS_ITEMS, |e| e.1)
+                    };
+                    if font_family_items_match(stored, &items) {
+                        return Ok(Self(id));
+                    }
+                }
+            }
+            if table.len >= MAX_INTERNED_FONT_FAMILIES {
+                return Err(InternCapacityError);
+            }
+        }
+        let mut table = font_family_write();
         if let Some(bucket) = table.by_name.get(family) {
             for &id in bucket {
-                if font_family_items_match(table.items[id as usize], &items) {
+                let stored = if id == 0 {
+                    DEFAULT_FONT_SANS_ITEMS
+                } else {
+                    FONT_FAMILY_SLAB
+                        .get(id as usize)
+                        .map_or(DEFAULT_FONT_SANS_ITEMS, |e| e.1)
+                };
+                if font_family_items_match(stored, &items) {
                     return Ok(Self(id));
                 }
             }
         }
-        if table.names.len() >= MAX_INTERNED_FONT_FAMILIES {
+        if table.len >= MAX_INTERNED_FONT_FAMILIES {
             return Err(InternCapacityError);
         }
-        let existing_key: Option<&'static str> = table
-            .by_name
-            .get(family)
-            .and_then(|bucket| bucket.first().map(|&id| table.names[id as usize]));
+        let existing_key: Option<&'static str> = table.by_name.get(family).and_then(|bucket| {
+            bucket.first().map(|&id| {
+                if id == 0 {
+                    DEFAULT_FONT_SANS
+                } else {
+                    FONT_FAMILY_SLAB
+                        .get(id as usize)
+                        .map_or(DEFAULT_FONT_SANS, |e| e.0)
+                }
+            })
+        });
         let leaked: &'static str =
             existing_key.unwrap_or_else(|| Box::leak(family.to_owned().into_boxed_str()));
         let parsed: Vec<FontFamilyItem> = items
@@ -413,31 +449,33 @@ impl FontFamilyId {
             })
             .collect();
         let leaked_items: &'static [FontFamilyItem] = Box::leak(parsed.into_boxed_slice());
-        let id = table.names.len() as u32;
-        table.names.push(leaked);
-        table.items.push(leaked_items);
+        let id = table.len as u32;
+        FONT_FAMILY_SLAB.set(id as usize, (leaked, leaked_items));
+        table.len += 1;
         table.by_name.entry(leaked).or_default().push(id);
         Ok(Self(id))
     }
 
-    /// 取回驻留的字体族文本。
+    /// 取回驻留的字体族文本（读路径完全无锁）。
+    #[inline]
     pub fn as_str(self) -> &'static str {
-        let table = font_family_table();
-        table
-            .names
+        if self.0 == 0 {
+            return DEFAULT_FONT_SANS;
+        }
+        FONT_FAMILY_SLAB
             .get(self.0 as usize)
-            .copied()
-            .unwrap_or(DEFAULT_FONT_SANS)
+            .map_or(DEFAULT_FONT_SANS, |e| e.0)
     }
 
-    /// 取回驻留的结构化字体族回退链（供渲染器零解析直接映射到 Parley）。
+    /// 取回驻留的结构化字体族回退链（供渲染器零解析、无锁直接映射到 Parley）。
+    #[inline]
     pub fn families(self) -> &'static [FontFamilyItem] {
-        let table = font_family_table();
-        table
-            .items
+        if self.0 == 0 {
+            return DEFAULT_FONT_SANS_ITEMS;
+        }
+        FONT_FAMILY_SLAB
             .get(self.0 as usize)
-            .copied()
-            .unwrap_or(DEFAULT_FONT_SANS_ITEMS)
+            .map_or(DEFAULT_FONT_SANS_ITEMS, |e| e.1)
     }
 }
 
@@ -509,22 +547,32 @@ fn font_family_items_match(stored: &[FontFamilyItem], cand: &[OwnedFontFamilyIte
 
 struct FontFamilyTable {
     by_name: HashMap<&'static str, Vec<u32>>,
-    names: Vec<&'static str>,
-    items: Vec<&'static [FontFamilyItem]>,
+    len: usize,
 }
 
-static FONT_FAMILIES: OnceLock<Mutex<FontFamilyTable>> = OnceLock::new();
+const _: () = assert!(128 * 32 == MAX_INTERNED_FONT_FAMILIES);
+static FONT_FAMILY_SLAB: ChunkedSlab<(&'static str, &'static [FontFamilyItem]), 128, 32> =
+    ChunkedSlab::new();
+static FONT_FAMILIES: OnceLock<RwLock<FontFamilyTable>> = OnceLock::new();
 
-fn font_family_table() -> std::sync::MutexGuard<'static, FontFamilyTable> {
-    FONT_FAMILIES
-        .get_or_init(|| {
-            Mutex::new(FontFamilyTable {
-                by_name: HashMap::from([(DEFAULT_FONT_SANS, vec![0])]),
-                names: vec![DEFAULT_FONT_SANS],
-                items: vec![DEFAULT_FONT_SANS_ITEMS],
-            })
+fn font_family_lock() -> &'static RwLock<FontFamilyTable> {
+    FONT_FAMILIES.get_or_init(|| {
+        RwLock::new(FontFamilyTable {
+            by_name: HashMap::from([(DEFAULT_FONT_SANS, vec![0])]),
+            len: 1,
         })
-        .lock()
+    })
+}
+
+fn font_family_read() -> std::sync::RwLockReadGuard<'static, FontFamilyTable> {
+    font_family_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn font_family_write() -> std::sync::RwLockWriteGuard<'static, FontFamilyTable> {
+    font_family_lock()
+        .write()
         .unwrap_or_else(PoisonError::into_inner)
 }
 

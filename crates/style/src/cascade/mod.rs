@@ -96,6 +96,7 @@ mod shorthand;
 mod shorthand_bg_font;
 mod shorthand_expand;
 mod shorthand_grid_flex;
+mod slab;
 mod text_types;
 pub mod types;
 pub mod value;
@@ -177,7 +178,9 @@ pub use value::{
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
+use slab::ChunkedSlab;
 
 /// 全局 [`StyleSet`] 驻留表的容量上限，避免动态样式组合导致无界内存增长或 `u32` 溢出 panic。
 pub const MAX_INTERNED_STYLE_SETS: usize = 65_536;
@@ -736,40 +739,65 @@ impl StyleSet {
             });
         }
         let parts = parts.normalized();
-        let mut registry = registry();
+        {
+            let registry = registry_read();
+            if let Some(&id) = registry.ids.get(&parts) {
+                return Ok(Self(id));
+            }
+            if registry.len >= MAX_INTERNED_STYLE_SETS {
+                return Err(StyleSetInternError::Capacity {
+                    limit: MAX_INTERNED_STYLE_SETS,
+                });
+            }
+        }
+        let mut registry = registry_write();
         if let Some(&id) = registry.ids.get(&parts) {
             return Ok(Self(id));
         }
-        if registry.parts.len() >= MAX_INTERNED_STYLE_SETS {
+        if registry.len >= MAX_INTERNED_STYLE_SETS {
             return Err(StyleSetInternError::Capacity {
                 limit: MAX_INTERNED_STYLE_SETS,
             });
         }
         let arc = Arc::new(parts);
-        let id = registry.parts.len() as u32;
-        registry.parts.push(Arc::clone(&arc));
+        let id = registry.len as u32;
+        STYLE_SET_SLAB.set(id as usize, Arc::clone(&arc));
+        registry.len += 1;
         registry.ids.insert(arc, id);
         Ok(Self(id))
     }
 
-    /// 借用访问句柄指向的 [`StyleSetParts`]（零 `Vec` 克隆；释放锁后再执行闭包，避免重入死锁）。
-    pub fn with_parts<R>(self, f: impl FnOnce(&StyleSetParts) -> R) -> R {
-        let arc = self.parts_arc();
-        f(&arc)
+    /// 无锁只读借用句柄指向的 [`StyleSetParts`]（零锁、零 `Arc` 计数抖动、零 `Vec` 克隆）。
+    #[inline]
+    pub fn parts_ref(self) -> &'static StyleSetParts {
+        self.parts_arc_ref().as_ref()
     }
 
-    /// 返回共享所有权的 `Arc<StyleSetParts>`（只增引用计数，不克隆底层表）。
-    pub fn parts_arc(self) -> Arc<StyleSetParts> {
-        let reg = registry();
-        reg.parts
+    #[inline]
+    fn parts_arc_ref(self) -> &'static Arc<StyleSetParts> {
+        if self.0 == 0 {
+            return empty_style_set_parts();
+        }
+        STYLE_SET_SLAB
             .get(self.0 as usize)
-            .cloned()
-            .unwrap_or_else(|| Arc::clone(&reg.parts[0]))
+            .unwrap_or_else(|| empty_style_set_parts())
+    }
+
+    /// 借用访问句柄指向的 [`StyleSetParts`]（无锁、零 `Vec` 克隆、零引用计数抖动）。
+    #[inline]
+    pub fn with_parts<R>(self, f: impl FnOnce(&StyleSetParts) -> R) -> R {
+        f(self.parts_ref())
+    }
+
+    /// 返回共享所有权的 `Arc<StyleSetParts>`（读路径无锁，只增引用计数，不克隆底层表）。
+    #[inline]
+    pub fn parts_arc(self) -> Arc<StyleSetParts> {
+        Arc::clone(self.parts_arc_ref())
     }
 
     /// 克隆一份 [`StyleSetParts`] 副本（仅调试与兼容断言使用；热路径应使用 [`Self::with_parts`]）。
     pub fn parts(self) -> StyleSetParts {
-        (*self.parts_arc()).clone()
+        self.parts_ref().clone()
     }
 
     /// 是否等于 [`StyleSet::EMPTY`]。
@@ -1067,21 +1095,37 @@ impl fmt::Debug for StyleSet {
 
 struct Registry {
     ids: HashMap<Arc<StyleSetParts>, u32>,
-    parts: Vec<Arc<StyleSetParts>>,
+    len: usize,
 }
 
-static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+const _: () = assert!(256 * 256 == MAX_INTERNED_STYLE_SETS);
+static EMPTY_STYLE_SET_PARTS: OnceLock<Arc<StyleSetParts>> = OnceLock::new();
+static STYLE_SET_SLAB: ChunkedSlab<Arc<StyleSetParts>, 256, 256> = ChunkedSlab::new();
+static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
 
-fn registry() -> std::sync::MutexGuard<'static, Registry> {
-    REGISTRY
-        .get_or_init(|| {
-            let empty = Arc::new(StyleSetParts::new());
-            Mutex::new(Registry {
-                ids: HashMap::from([(Arc::clone(&empty), 0)]),
-                parts: vec![empty],
-            })
+fn empty_style_set_parts() -> &'static Arc<StyleSetParts> {
+    EMPTY_STYLE_SET_PARTS.get_or_init(|| Arc::new(StyleSetParts::new()))
+}
+
+fn registry_lock() -> &'static RwLock<Registry> {
+    REGISTRY.get_or_init(|| {
+        let empty = Arc::clone(empty_style_set_parts());
+        RwLock::new(Registry {
+            ids: HashMap::from([(empty, 0)]),
+            len: 1,
         })
-        .lock()
+    })
+}
+
+fn registry_read() -> std::sync::RwLockReadGuard<'static, Registry> {
+    registry_lock()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn registry_write() -> std::sync::RwLockWriteGuard<'static, Registry> {
+    registry_lock()
+        .write()
         .unwrap_or_else(PoisonError::into_inner)
 }
 

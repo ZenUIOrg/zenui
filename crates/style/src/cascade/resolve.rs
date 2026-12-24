@@ -372,15 +372,10 @@ fn resolve_layers_core(
         if std_prop == StandardProperty::Direction {
             continue;
         }
-        let css_val = cand.decl.value.to_css_value();
-        let raw_var = cand.decl.value.raw_var_text();
-        let expanded_list = expand_to_physical(
-            std_prop,
-            &css_val,
-            raw_var.as_deref(),
-            resolved_dir,
-            env.capability,
-        );
+        let css_val = cand.decl.value.to_css_value_cow();
+        let raw_var = cand.decl.value.raw_var_text_ref();
+        let expanded_list =
+            expand_to_physical(std_prop, &css_val, raw_var, resolved_dir, env.capability);
         for expanded in expanded_list {
             let target = match &expanded {
                 ExpandedDecl::Direct { target, .. } => *target,

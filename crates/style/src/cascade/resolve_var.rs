@@ -864,15 +864,18 @@ pub(crate) fn resolve_direction(
                 }
             }
         }
-        let val = cand.decl.value.to_css_value();
-        let (effective, iacvt) = if css_value_contains_var(&val) || css_value_contains_attr(&val) {
-            let raw = cand
-                .decl
-                .value
-                .raw_var_text()
-                .unwrap_or_else(|| serialize_css_value_raw(&val));
+        let val = cand.decl.value.to_css_value_cow();
+        let (effective, iacvt) = if cand.decl.value.has_var_or_attr() {
+            let raw_owned;
+            let raw = match cand.decl.value.raw_var_text_ref() {
+                Some(r) => r,
+                None => {
+                    raw_owned = serialize_css_value_raw(&val);
+                    raw_owned.as_str()
+                }
+            };
             match substitute_resolved_vars_checked(
-                &raw,
+                raw,
                 custom,
                 facts,
                 StrictMissing::from_env(env),
@@ -906,7 +909,7 @@ pub(crate) fn resolve_direction(
                 None => (CssValue::Wide(CssWideKeyword::Inherit), true),
             }
         } else {
-            (val, false)
+            (val.into_owned(), false)
         };
         chosen = Some((idx, effective, iacvt));
         break;

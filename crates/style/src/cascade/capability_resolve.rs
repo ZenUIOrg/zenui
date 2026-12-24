@@ -144,9 +144,9 @@ pub(super) fn allows_inline_decl_in_full_cascade(decl: Decl) -> bool {
     if matches!(decl.value, super::value::Value::Wide(_)) {
         return true;
     }
-    let css_val = decl.value.to_css_value();
-    let raw_opt = decl.value.raw_var_text();
-    super::decl_validate::is_valid_full_cascade_decl(std_prop, &css_val, raw_opt.as_deref())
+    let css_val = decl.value.to_css_value_cow();
+    let raw_opt = decl.value.raw_var_text_ref();
+    super::decl_validate::is_valid_full_cascade_decl(std_prop, &css_val, raw_opt)
 }
 
 /// 在 `CURRENT` 下校验单条已编译声明（来自未审核样式表或内联 `Decl`）。
@@ -159,8 +159,8 @@ pub(super) fn check_compiled_decl_for_current(
 ) -> Result<(), CapabilityError> {
     match decl.property {
         PropertyId::Custom(id) => {
-            if let Some(raw) = decl.value.raw_var_text() {
-                zenui_css::value::validate_declaration_value_str(&raw, false, true).map_err(
+            if let Some(raw) = decl.value.raw_var_text_ref() {
+                zenui_css::value::validate_declaration_value_str(raw, false, true).map_err(
                     |_| {
                         CapabilityError::new(
                             id.as_str(),
@@ -180,12 +180,16 @@ pub(super) fn check_compiled_decl_for_current(
                 return Err(CapabilityError::new(std_prop.css_name(), status));
             }
             check_target_property_constraints(std_prop, target_ctx)?;
-            let css_val = decl.value.to_css_value();
-            let raw = decl
-                .value
-                .raw_var_text()
-                .unwrap_or_else(|| serialize_css_value_raw(&css_val));
-            check_property_value(std_prop, &css_val, &raw)
+            let css_val = decl.value.to_css_value_cow();
+            let raw_owned;
+            let raw = match decl.value.raw_var_text_ref() {
+                Some(r) => r,
+                None => {
+                    raw_owned = serialize_css_value_raw(&css_val);
+                    raw_owned.as_str()
+                }
+            };
+            check_property_value(std_prop, &css_val, raw)
         }
     }
 }
