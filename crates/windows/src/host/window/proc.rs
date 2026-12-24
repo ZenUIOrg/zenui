@@ -117,24 +117,125 @@ pub(super) unsafe fn settle_idle(host: *mut Host) -> Result<bool, HostError> {
     Ok(!unsafe { &*host }.session_running())
 }
 
+/// 单轮批处理最多连续排空的 Win32 消息数，防止高频指针流无限饿死绘制结算。
+const MAX_MESSAGE_BATCH: usize = 64;
+
+/// 异常安全的批处理标志守卫：在 `run_loop` 排空一批输入消息期间抑制每条消息内的
+/// 同步呈现，统一在批次结束由 `after_dispatch` 呈现一次。
+struct MessageBatchGuard {
+    host: *mut Host,
+}
+
+impl MessageBatchGuard {
+    unsafe fn enter(host: *mut Host) -> Self {
+        // 安全：调用方在派发消息前短暂写入标志，此时没有其它宿主引用。
+        unsafe {
+            (*host).in_message_batch = true;
+        }
+        Self { host }
+    }
+}
+
+impl Drop for MessageBatchGuard {
+    fn drop(&mut self) {
+        // 安全：退出批次时复原标志，此时没有其它宿主引用。
+        unsafe {
+            (*self.host).in_message_batch = false;
+        }
+    }
+}
+
+/// 判断相邻两条消息是否可合并为一条（保留最新坐标或累加滚轮增量）。
+fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
+    if pending.hwnd != incoming.hwnd || pending.message != incoming.message {
+        return false;
+    }
+    match pending.message {
+        WM_MOUSEMOVE => {
+            *pending = *incoming;
+            true
+        }
+        WM_POINTERUPDATE => {
+            if (pending.wParam.0 & 0xFFFF) == (incoming.wParam.0 & 0xFFFF) {
+                *pending = *incoming;
+                true
+            } else {
+                false
+            }
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let pending_keys = pending.wParam.0 & 0xFFFF;
+            let incoming_keys = incoming.wParam.0 & 0xFFFF;
+            if pending_keys != incoming_keys || pending.lParam != incoming.lParam {
+                return false;
+            }
+            let d1 = ((pending.wParam.0 >> 16) as u16) as i16;
+            let d2 = ((incoming.wParam.0 >> 16) as u16) as i16;
+            if (d1 >= 0) != (d2 >= 0) {
+                return false;
+            }
+            let Some(sum) = d1.checked_add(d2) else {
+                return false;
+            };
+            pending.wParam = WPARAM((usize::from(sum as u16) << 16) | pending_keys);
+            pending.time = incoming.time;
+            pending.pt = incoming.pt;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `run` 的消息循环；返回关闭或处理错误。
+///
+/// 采用“阻塞等待首条消息 + `PeekMessageW` 批量排空 + 相邻高频输入合并 + 每帧统一呈现一次”的
+/// 现代合成器调度模型：1000Hz 鼠标移动与连续滚轮不再每条消息触发一次 VSync 阻塞重绘。
 ///
 /// # Safety
 ///
 /// `host` 指向在循环期间不会移动的 `Host`；循环在派发消息时不持有它的引用。
 pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
     loop {
-        let mut message = MSG::default();
+        let mut current = MSG::default();
         // 安全：标准 Win32 消息循环；窗口由 Host 持有。
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0).0 };
+        let result = unsafe { GetMessageW(&mut current, None, 0, 0).0 };
         if result == -1 {
             return Err(HostError::MessageLoop);
         }
         if result == 0 {
             return Ok(());
         }
-        unsafe { dispatch_message(host, &message) };
-        if unsafe { after_dispatch(host)? } {
+        let mut quit = false;
+        {
+            let _batch = unsafe { MessageBatchGuard::enter(host) };
+            let mut dispatched = 0usize;
+            loop {
+                let mut next = MSG::default();
+                let has_next = if dispatched + 1 < MAX_MESSAGE_BATCH {
+                    // 安全：只取本线程队列里的消息；窗口由 Host 持有。
+                    unsafe { PeekMessageW(&mut next, None, 0, 0, PM_REMOVE).0 != 0 }
+                } else {
+                    false
+                };
+                if has_next {
+                    if next.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                        unsafe { dispatch_message(host, &current) };
+                        quit = true;
+                        break;
+                    }
+                    if try_coalesce_message(&mut current, &next) {
+                        continue;
+                    }
+                    unsafe { dispatch_message(host, &current) };
+                    dispatched += 1;
+                    current = next;
+                } else {
+                    unsafe { dispatch_message(host, &current) };
+                    break;
+                }
+            }
+        }
+        if unsafe { after_dispatch(host)? } || quit {
             return Ok(());
         }
     }
@@ -195,6 +296,20 @@ pub(super) unsafe extern "system" fn wndproc(
                 })
             };
             LRESULT(0)
+        }
+        // 禁用 GDI 背景擦除：DirectComposition 交换链全帧覆盖客户区，擦背景只会引起闪烁。
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ENTERSIZEMOVE => {
+            unsafe {
+                with_host(hwnd, |host| host.set_in_size_move(hwnd, true));
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_EXITSIZEMOVE => {
+            unsafe {
+                with_host(hwnd, |host| host.set_in_size_move(hwnd, false));
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
@@ -367,7 +482,7 @@ pub(super) unsafe extern "system" fn wndproc(
                     &mut outer,
                     WS_OVERLAPPEDWINDOW,
                     has_menu,
-                    WINDOW_EX_STYLE::default(),
+                    super::class::HOST_WINDOW_EX_STYLE,
                     new_dpi,
                 )
             }

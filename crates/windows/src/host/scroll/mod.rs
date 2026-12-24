@@ -520,7 +520,7 @@ impl Host {
             }
             // 空闲窗口的 `ensure_scene` 可能留下陈旧的 `motion_clock`；首次启动平滑过渡且尚未
             // 运行动画定时器时清空它，避免首帧被启动前的空闲耗时提前吞掉。
-            if window.motion_timer.is_none() {
+            if !window.is_motion_scheduled() {
                 window.motion_clock = None;
             }
             window.reveal_requested = false;
@@ -1047,7 +1047,7 @@ impl Host {
                     }
                 } else {
                     // `apply_reveal_offsets` 紧随 `build_scene` 之后运行，在此锚定此刻时钟避免首帧 tick 读到 0 增量。
-                    if window.motion_timer.is_none() {
+                    if !window.is_motion_scheduled() {
                         window.motion_clock = Some(Instant::now());
                     }
                     started_smooth = true;

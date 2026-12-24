@@ -51,8 +51,8 @@ use zenui_render::{Rect, Scene};
 use zenui_runtime::ActivationId;
 use zenui_style::vocabulary::Role;
 
-pub(in crate::host) use self::bridge::commit_scene;
 use self::bridge::post_uia_action;
+pub(in crate::host) use self::bridge::{commit_scene, flush_deferred_accessibility};
 use self::provider::{
     ProviderKey, ZenProvider, available_node, bool_variant, bstr_variant, client_origin,
     element_not_available, f64_variant, i32_variant, invalid_operation, node_enabled,

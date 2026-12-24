@@ -39,7 +39,7 @@ impl Host {
         match result {
             Ok(scene) => {
                 let facts_changed = commit_scene(self, window, &snapshot, scene);
-                schedule_motion_frame(window);
+                schedule_motion_frame(self, window);
                 if facts_changed {
                     // 事实处理器在输入前场景上提交了新状态；渲染路径不能
                     // 递归重入，只标记更新区域等下一次绘制。刚用的快照已经
@@ -824,11 +824,24 @@ impl Host {
         if message.message != WM_KEYDOWN && message.message != WM_SYSKEYDOWN {
             return false;
         }
-        let Ok(snapshot) = self.runtime.presentation_of(window.ctx) else {
-            return false;
+        let fresh_cached = window.last_snapshot.as_ref().filter(|_| {
+            self.runtime
+                .presentation_revision_of(window.ctx)
+                .is_ok_and(|rev| rev == window.snapshot_revision)
+        });
+        let owned;
+        let snapshot = match fresh_cached {
+            Some(cached) => cached,
+            None => {
+                let Ok(built) = self.runtime.presentation_of(window.ctx) else {
+                    return false;
+                };
+                owned = built;
+                &owned
+            }
         };
-        let composing = any_composition(&snapshot);
-        if !composing && focused_input(&snapshot).is_none() {
+        let composing = any_composition(snapshot);
+        if !composing && focused_input(snapshot).is_none() {
             return false;
         }
         // 安全：GetKeyState 只查询本线程最近一条键盘消息的修饰键状态。
@@ -976,36 +989,29 @@ impl Host {
             }
             return Ok(());
         }
-        let states: Vec<(&'static str, bool, HWND)> = self
-            .windows
-            .iter()
-            .map(|(key, window)| {
-                (
-                    *key,
-                    should_register(
-                        self.show_windows,
-                        self.runtime.window_visible(window.ctx),
-                        self.runtime.window_has_drop_handler(window.ctx),
-                    ),
-                    window.hwnd(),
-                )
-            })
-            .collect();
-        for (key, should, hwnd) in states {
+        let mut to_clear: Vec<&'static str> = Vec::new();
+        let mut to_register: Vec<(&'static str, HWND)> = Vec::new();
+        for (&key, window) in &self.windows {
+            let should = should_register(
+                self.show_windows,
+                self.runtime.window_visible(window.ctx),
+                self.runtime.window_has_drop_handler(window.ctx),
+            );
             if !should {
-                if let Some(window) = self.windows.get_mut(key) {
-                    window.drop_target = None;
-                    clear_drag_hover(window);
+                if window.drop_target.is_some() || window.drag_over.is_some() {
+                    to_clear.push(key);
                 }
-                continue;
+            } else if window.drop_target.is_none() {
+                to_register.push((key, window.hwnd()));
             }
-            if self
-                .windows
-                .get(key)
-                .is_some_and(|window| window.drop_target.is_some())
-            {
-                continue;
+        }
+        for key in to_clear {
+            if let Some(window) = self.windows.get_mut(key) {
+                window.drop_target = None;
+                clear_drag_hover(window);
             }
+        }
+        for (key, hwnd) in to_register {
             self.ensure_ole()
                 .map_err(|error| HostError::DragDrop(DragDropError::from_ole(error)))?;
             let target = DropRegistration::register(hwnd).map_err(HostError::DragDrop)?;
@@ -1148,23 +1154,60 @@ pub(super) fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>)
     }
 }
 
-/// 用当前快照与宿主瞬态刷新交互路径；路径内容变化时推进 generation。
+/// 经已提交场景的 `parent()` 链按 O(depth) 构造从目标到根的路径；场景缺失或节点不在场景中时退回快照遍历。
+fn fast_node_path(
+    scene: Option<&Scene>,
+    snapshot: &PresentationSnapshot,
+    target: Option<NodeId>,
+) -> Vec<NodeId> {
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    if let Some(scene) = scene
+        && scene.cache_key().snapshot_revision() == snapshot.revision()
+        && scene.node(target).is_some()
+    {
+        let mut path = Vec::with_capacity(8);
+        let mut cursor = Some(target);
+        while let Some(id) = cursor {
+            path.push(id);
+            cursor = scene.node(id).and_then(zenui_render::SceneElement::parent);
+        }
+        return path;
+    }
+    node_path(snapshot, Some(target))
+}
+
+/// 用当前快照与宿主瞬态刷新交互路径；输入未变时 O(1) 零分配直接返回，路径内容变化时推进 generation。
 pub(super) fn refresh_interaction_paths(
     snapshot: &PresentationSnapshot,
     window: &mut WindowHost,
     keyboard_pressed: Option<NodeId>,
 ) {
-    let hover = node_path(snapshot, window.hovered);
-    let press = node_path(snapshot, window.pressed.or(keyboard_pressed));
-    let focus = node_path(snapshot, snapshot.focus());
+    let pressed = window.pressed.or(keyboard_pressed);
+    let focus = snapshot.focus();
+    let key = InteractionKey {
+        revision: snapshot.revision(),
+        hovered: window.hovered,
+        pressed,
+        focus,
+    };
+    if window.last_interaction_key == Some(key) {
+        return;
+    }
+    let scene = window.scene.as_ref();
+    let hover = fast_node_path(scene, snapshot, window.hovered);
+    let press = fast_node_path(scene, snapshot, pressed);
+    let focus_path = fast_node_path(scene, snapshot, focus);
+    window.last_interaction_key = Some(key);
     if window.interaction.hover_path() == hover.as_slice()
         && window.interaction.press_path() == press.as_slice()
-        && window.interaction.focus_path() == focus.as_slice()
+        && window.interaction.focus_path() == focus_path.as_slice()
     {
         return;
     }
     let generation = window.interaction.generation().wrapping_add(1);
-    window.interaction = InteractionPaths::new(hover, press, focus, generation);
+    window.interaction = InteractionPaths::new(hover, press, focus_path, generation);
 }
 
 /// 命中元素可以没有对应 handler（例如静态按钮）、处于不可聚焦、挂起或已卸载

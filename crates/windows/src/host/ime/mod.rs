@@ -136,6 +136,7 @@ impl Host {
         }
         if cancelled {
             self.notify_ime_cancel(window);
+            window.last_ime_point = None;
             window.reveal_requested = true;
         }
         Ok(cancelled)
@@ -237,12 +238,14 @@ impl Host {
     ///
     /// 系统组合窗口本身被 `WM_IME_STARTCOMPOSITION` 的窗口过程分支抑制；这里的
     /// `COMPOSITIONFORM` 仍参与候选窗定位。两个结构的坐标相对窗口左上角，不是屏幕坐标。
-    /// 组合起点 caret 离开视口时把两个窗口移出工作区，隐藏候选窗。
-    pub(super) fn position_ime(&self, window: &WindowHost, snapshot: &PresentationSnapshot) {
+    /// 组合起点 caret 离开视口时把两个窗口移出工作区，隐藏候选窗；锚点未变化时跳过系统调用。
+    pub(super) fn position_ime(&self, window: &mut WindowHost, snapshot: &PresentationSnapshot) {
         let Some(node) = focused_input(snapshot) else {
+            window.last_ime_point = None;
             return;
         };
         if !is_composing(snapshot, node) {
+            window.last_ime_point = None;
             return;
         }
         let Some(scene) = &window.scene else {
@@ -260,6 +263,10 @@ impl Host {
         let point = caret
             .and_then(|caret| ime_candidate_point(scene.viewport(), caret))
             .unwrap_or(HIDDEN_IME_POINT);
+        if window.last_ime_point == Some(point) {
+            return;
+        }
+        window.last_ime_point = Some(point);
         // 安全：HIMC 由 ImmGetContext 获取；两个结构都是本地值。
         unsafe {
             let himc = ImmGetContext(window.hwnd());

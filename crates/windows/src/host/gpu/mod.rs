@@ -13,7 +13,7 @@ use crate::host::scroll::{
     PendingRowWindows, adopt_container_offsets, adopt_scroll_offset, apply_smooth_scroll_updates,
     pending_row_windows,
 };
-use crate::host::window::MOTION_TIMER;
+use crate::host::window::{HOST_WINDOW_EX_STYLE, MOTION_TIMER};
 
 /// 请求下一条宿主回合重绘；事实处理器不能在渲染中递归构建下一帧。
 pub(in crate::host) fn request_repaint(window: &WindowHost) {
@@ -102,7 +102,7 @@ impl Host {
                 &mut rect,
                 WS_OVERLAPPEDWINDOW,
                 has_menu,
-                WINDOW_EX_STYLE::default(),
+                HOST_WINDOW_EX_STYLE,
                 dpi,
             )
         }
@@ -398,6 +398,8 @@ impl Host {
                     let _ = KillTimer(Some(window.hwnd()), timer);
                 }
             }
+            window.vblank_active = false;
+            self.sync_vblank_state();
             window.motion_clock = None;
             window.paint_requested = true;
             window.accessibility.clear();
@@ -463,7 +465,7 @@ impl Host {
             // 场景可能携带不改变像素的更新（例如焦点几何边界）；候选窗口
             // 位置仍按最新场景结算。
             self.position_ime(window, snapshot);
-            schedule_motion_frame(window);
+            schedule_motion_frame(self, window);
             return Ok(true);
         }
         // damage 决定系统更新区域：只标记受影响范围，成功呈现后清除。像素
@@ -488,6 +490,7 @@ impl Host {
                         .note_uncommitted(stats.damage(), scene.viewport());
                     window.paint_requested = true;
                     schedule_motion_frame_for(
+                        self,
                         window,
                         scene.is_animating().then(|| scene.frame_delay()).flatten(),
                     );
@@ -603,7 +606,7 @@ impl Host {
                 request_repaint(window);
             }
             self.position_ime(window, snapshot);
-            schedule_motion_frame(window);
+            schedule_motion_frame(self, window);
             return Ok(true);
         }
     }
@@ -1557,18 +1560,23 @@ fn sync_motion_clock(window: &mut WindowHost, now: Instant, delta: Duration) {
 
 /// 按已提交场景的动画状态与平滑滚动追踪器安排或撤销下一帧。
 ///
-/// 场景与平滑滚动各自报告 `frame_delay`：均空闲时撤销定时器并停止同步
-/// 时钟，窗口因此不产生持续重绘。
-pub(in crate::host) fn schedule_motion_frame(window: &mut WindowHost) {
+/// 可见窗口处于活跃动画或平滑滚动区间（`delay <= 20ms`）时交由 DWM VBlank 节拍器按显示器
+/// 原生刷新率（60–360Hz）驱动，摆脱 Win32 `WM_TIMER` ~15.6ms 的硬件时钟粒度限制；
+/// 长延迟（如 `animation-delay` 等待期）与隐藏测试宿主继续使用 `WM_TIMER`。
+pub(in crate::host) fn schedule_motion_frame(host: &mut Host, window: &mut WindowHost) {
     let scene_delay = window
         .scene
         .as_ref()
         .filter(|scene| scene.is_animating())
         .and_then(Scene::frame_delay);
-    schedule_motion_frame_for(window, scene_delay);
+    schedule_motion_frame_for(host, window, scene_delay);
 }
 
-fn schedule_motion_frame_for(window: &mut WindowHost, scene_delay: Option<Duration>) {
+fn schedule_motion_frame_for(
+    host: &mut Host,
+    window: &mut WindowHost,
+    scene_delay: Option<Duration>,
+) {
     let smooth_delay = window.smooth_scroll.frame_delay();
     let delay = match (scene_delay, smooth_delay) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -1582,9 +1590,24 @@ fn schedule_motion_frame_for(window: &mut WindowHost, scene_delay: Option<Durati
                 let _ = KillTimer(Some(window.hwnd()), timer);
             }
         }
+        window.vblank_active = false;
         window.motion_clock = None;
+        host.sync_vblank_state();
         return;
     };
+    if host.show_windows && window.native.shown && delay <= Duration::from_millis(20) {
+        if let Some(timer) = window.motion_timer.take() {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(window.hwnd()), timer);
+            }
+        }
+        window.vblank_active = true;
+        host.vblank.set_active(true);
+        return;
+    }
+    window.vblank_active = false;
+    host.sync_vblank_state();
     let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
     // 安全：HWND 在窗口条目析构前有效；同一 id 重复设置替换现有定时器。
     let timer = unsafe { SetTimer(Some(window.hwnd()), MOTION_TIMER, millis, None) };
@@ -1764,6 +1787,8 @@ pub(super) fn surface_configuration(
         })?;
     config.format = wgpu::TextureFormat::Bgra8Unorm;
     config.present_mode = wgpu::PresentMode::Fifo;
+    // 降低 DXGI 交换链最大排队帧延迟，显著压缩输入到显示的端到端延迟。
+    config.desired_maximum_frame_latency = 1;
     if capabilities.usages.contains(wgpu::TextureUsages::COPY_DST) {
         config.usage |= wgpu::TextureUsages::COPY_DST;
     }

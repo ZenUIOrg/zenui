@@ -9,6 +9,9 @@ use super::proc::wndproc;
 
 use crate::host::menu_tray::menus::NativeMenu;
 
+/// DirectComposition 宿主窗口统一使用的扩展样式：禁掉多余的 GDI 重定向位图，消除缩放首帧闪烁。
+pub(in crate::host) const HOST_WINDOW_EX_STYLE: WINDOW_EX_STYLE = WS_EX_NOREDIRECTIONBITMAP;
+
 impl NativeWindow {
     pub(super) fn new(
         spec: WindowSpec,
@@ -34,7 +37,7 @@ impl NativeWindow {
                 &mut rect,
                 style,
                 menu.is_some(),
-                WINDOW_EX_STYLE::default(),
+                HOST_WINDOW_EX_STYLE,
                 dpi.max(96),
             )
         }
@@ -42,7 +45,7 @@ impl NativeWindow {
         // 安全：类名已在 register_class 注册；标题、菜单与实例句柄在调用期间有效。
         let hwnd = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                HOST_WINDOW_EX_STYLE,
                 w!("ZenUIHostWindow"),
                 &title,
                 style,
@@ -88,7 +91,9 @@ pub(super) fn register_class(hinstance: HINSTANCE) -> Result<(), HostError> {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         // CS_DBLCLKS 让系统把同一位置的第二次按下送成 WM_LBUTTONDBLCLK；
         // 缺少它时双击只会得到两条 WM_LBUTTONDOWN，click_count 永远是 1。
-        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        // 不设 CS_HREDRAW | CS_VREDRAW：由 DirectComposition 视觉层与 WM_SIZE 精确重排，
+        // 避免缩放时 GDI 额外整窗失效。
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(wndproc),
         hInstance: hinstance,
         hCursor: cursor,

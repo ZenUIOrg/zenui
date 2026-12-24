@@ -53,11 +53,29 @@ fn publish_accessibility_for(window: &WindowHost, snapshot: &PresentationSnapsho
         Some((build_id, generation, window.enabled, window.title.clone()));
 }
 
+/// 退出 `WM_EXITSIZEMOVE` 模态缩放循环后补发被延后的无障碍树发布。
+pub(in crate::host) fn flush_deferred_accessibility(
+    runtime: &zenui_runtime::Runtime,
+    window: &WindowHost,
+) {
+    if window.a11y_suppressed
+        || window.close_requested
+        || !runtime.window_visible(window.ctx)
+        || !(window.uia_active || crate::host::uia_clients_listening())
+    {
+        return;
+    }
+    if let (Some(snapshot), Some(scene)) = (window.last_snapshot.as_ref(), window.scene.as_ref()) {
+        publish_accessibility_for(window, snapshot, scene);
+    }
+}
+
 /// 提交场景并在无障碍已激活时更新窗口的可访问性树。
 ///
 /// 树与场景来自同一份快照，因此名称、状态和边界始终对应屏幕上这一帧。
 /// 当无 UIA 客户端监听且窗口尚未收到 `WM_GETOBJECT` 时，提交路径完全跳过
-/// 无障碍树构建与 COM 事件投递，收到 `WM_GETOBJECT` 或诊断读取时再按需派生。
+/// 无障碍树构建与 COM 事件投递，收到 `WM_GETOBJECT` 或诊断读取时再按需派生；
+/// 窗口处于模态缩放（`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`）期间延后至缩放结束发布。
 pub(in crate::host) fn commit_scene(
     host: &mut Host,
     window: &mut WindowHost,
@@ -71,7 +89,7 @@ pub(in crate::host) fn commit_scene(
         *window.a11y_published_meta.borrow_mut() = None;
     } else {
         window.a11y_suppressed = false;
-        if window.uia_active || crate::host::uia_clients_listening() {
+        if !window.in_size_move && (window.uia_active || crate::host::uia_clients_listening()) {
             publish_accessibility_for(window, snapshot, &scene);
         }
     }
@@ -81,19 +99,61 @@ pub(in crate::host) fn commit_scene(
     host.refresh_cursor(window);
     // 事实取样与元素几何回写发生在成功提交之后、State 借用之外；处理器提交的新状态只
     // 请求下一条宿主回合重绘，不从渲染路径递归重建。
-    let geom_changed = sync_scene_geometries(host, window);
+    let geom_changed = sync_scene_geometries(host, window, snapshot.revision());
     let scroll_changed = dispatch_pending_scroll_events(host, window);
     let facts_changed = dispatch_anchor_facts(host, window);
     let motion_changed = dispatch_overlay_motion(host, window);
     geom_changed || scroll_changed || facts_changed || motion_changed
 }
 
+fn container_offsets_hash(
+    offsets: &std::collections::BTreeMap<zenui_presentation::NodeId, zenui_render::ScrollOffset>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    struct Fnv1a(u64);
+    impl Hasher for Fnv1a {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    let mut hasher = Fnv1a(0xcbf2_9ce4_8422_2325);
+    for (node, off) in offsets {
+        node.hash(&mut hasher);
+        off.x().hash(&mut hasher);
+        off.y().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// 将本帧场景中所有已布局元素的几何与滚动尺寸回写至 runtime，供 `ElementRef::rect`/`geometry`
 /// 读取并在尺寸变化时触发 `on:resize`。
-fn sync_scene_geometries(host: &mut Host, window: &WindowHost) -> bool {
+///
+/// 若快照版本、视口、滚动偏移均未变且本帧未发生重排或动画，几何严格未变，直接零分配跳过。
+fn sync_scene_geometries(host: &mut Host, window: &mut WindowHost, snapshot_rev: u64) -> bool {
     let Some(scene) = window.scene.as_ref() else {
         return false;
     };
+    let stats = scene.layout_stats();
+    let geom_key = (
+        snapshot_rev,
+        scene.viewport(),
+        scene.scroll_offset(),
+        container_offsets_hash(&window.container_offsets),
+    );
+    if window.last_geom_sync == Some(geom_key)
+        && stats.nodes_recomputed() == 0
+        && stats.full_rebuilds() == 0
+        && !scene.is_animating()
+    {
+        return false;
+    }
+    window.last_geom_sync = Some(geom_key);
     let geometries: Vec<(zenui_presentation::NodeId, zenui_runtime::ElementGeometry)> = scene
         .elements()
         .iter()
@@ -303,19 +363,15 @@ impl Host {
     }
 
     /// 隐藏与关闭中的窗口不发布可访问性树；缓存的 provider 解析失败。
+    ///
+    /// 稳态无变化时直接原位检查，零堆分配。
     pub(in crate::host) fn sync_accessibility(&mut self) {
-        let states: Vec<(&'static str, bool)> = self
-            .windows
-            .iter()
-            .map(|(key, window)| {
-                (
-                    *key,
-                    !window.close_requested && self.runtime.window_visible(window.ctx),
-                )
-            })
-            .collect();
-        for (key, live) in states {
-            if !live && let Some(window) = self.windows.get_mut(key) {
+        for window in self.windows.values_mut() {
+            let live = !window.close_requested && self.runtime.window_visible(window.ctx);
+            if !live
+                && (window.accessibility.tree().is_some()
+                    || window.a11y_published_meta.borrow().is_some())
+            {
                 window.accessibility.clear();
                 *window.a11y_published_meta.borrow_mut() = None;
             }
