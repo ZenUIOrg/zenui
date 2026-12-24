@@ -447,6 +447,9 @@ pub(super) fn dom_children(
     node: TaffyNodeId,
 ) -> Result<Vec<TaffyNodeId>, SceneError> {
     let children = layout.tree.layout_children(node).map_err(layout_error)?;
+    if children.is_empty() {
+        return Ok(Vec::new());
+    }
     Ok(children
         .iter()
         .copied()

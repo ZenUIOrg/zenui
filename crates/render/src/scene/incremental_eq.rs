@@ -103,10 +103,14 @@ pub(super) fn text_style_layout_eq(a: TextStyle, b: TextStyle) -> bool {
 }
 
 /// 穷举解构 [`ResolvedStyle`] 校验全部非纯绘制结构字段是否相等。
+///
+/// `allow_leaf_transform` 为真时允许 Tier 1C 严格叶节点更新 `transform`（`has_declared_transform`
+/// 仍必须保持一致，杜绝层叠上下文或包含块角色切换）。
 pub(super) fn resolved_structural_equal(
     a: ResolvedStyle,
     b: ResolvedStyle,
     overflow_clips: bool,
+    allow_leaf_transform: bool,
 ) -> bool {
     let ResolvedStyle {
         // 允许 Tier 1A/1B 就地更新的纯绘制字段（其中 `opacity`、`outline_width`、图标/图像与装饰传播另行校验）：
@@ -189,14 +193,15 @@ pub(super) fn resolved_structural_equal(
         text: b_text,
     } = b;
     let radius_ok = !overflow_clips || (a_rad == b_rad && a_rf == b_rf && a_rlp == b_rlp);
+    let transform_ok = allow_leaf_transform || a_tr == b_tr;
     radius_ok
+        && transform_ok
         && a_bw == b_bw
         && a_bs == b_bs
         && a_z == b_z
         && a_ox == b_ox
         && a_oy == b_oy
         && a_sw == b_sw
-        && a_tr == b_tr
         && a_trans == b_trans
         && a_ct == b_ct
         && a_vis == b_vis

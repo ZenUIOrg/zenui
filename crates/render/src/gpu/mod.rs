@@ -335,9 +335,10 @@ pub struct GpuRenderer {
     image_uploads: u64,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
-    /// 原生 GPU 实例化 SDF 管线（圆角矩形、边框、线性渐变与解析外阴影）及复用批次缓冲。
+    /// 原生 GPU 实例化 SDF 管线（圆角矩形、边框、线性渐变与解析外阴影）及复用批次/规划缓冲。
     sdf_pipelines: Option<sdf_pipeline::SdfPipelines>,
     sdf_batches: sdf_pipeline::SdfBatchBuffers,
+    sdf_scratch: sdf_planner::SdfPlannerScratch,
     /// 最近一帧通过原生 SDF 管线绘制的实例统计 `(quads, shadows)`（用于诊断与测试验证）。
     last_sdf_stats: (u32, u32),
 }
@@ -374,6 +375,7 @@ impl GpuRenderer {
             filter_pipelines: None,
             sdf_pipelines: None,
             sdf_batches: sdf_pipeline::SdfBatchBuffers::default(),
+            sdf_scratch: sdf_planner::SdfPlannerScratch::default(),
             last_sdf_stats: (0, 0),
         }
     }
@@ -432,6 +434,10 @@ impl GpuRenderer {
     }
 
     /// 执行统一三阶段混合绘制（`Pre-SDF -> Single Vello -> Post-SDF`），供全帧与局部编码共用。
+    ///
+    /// - 混合 SDF 帧（`has_sdf == true`）下不透明背景/边框已由 SDF 管线绘制，Vello 仅绘制前景文字/图标，
+    ///   传入 `depth_view: None` 可彻底跳过整桶深度缓冲的分配、清空与回写开销；
+    /// - 仅在回退纯 Vello 全帧时按需懒获取与目标同尺寸的深度视图。
     #[allow(clippy::too_many_arguments)]
     fn execute_hybrid_target(
         &mut self,
@@ -443,7 +449,7 @@ impl GpuRenderer {
         partial: Option<&crate::paint::PartialEncodePlan>,
         bindings: &TextureBindings,
         target_view: &TextureView,
-        depth_view: Option<&TextureView>,
+        allow_fallback_depth: bool,
         encoder: &mut CommandEncoder,
         glyph_fallbacks: &mut u64,
         tile_budget: &mut usize,
@@ -456,6 +462,7 @@ impl GpuRenderer {
             (self.config.width, self.config.height),
             resolved_filters,
             partial,
+            &mut self.sdf_scratch,
             &mut self.sdf_batches,
         );
 
@@ -463,6 +470,14 @@ impl GpuRenderer {
             hybrid.is_some() && (self.sdf_batches.has_pre() || self.sdf_batches.has_post());
         let Some(plan) = hybrid.filter(|_| has_sdf) else {
             self.last_sdf_stats = (0, 0);
+            let fallback_depth = if allow_fallback_depth && partial.is_none() {
+                let target_tex = target_view.texture();
+                let depth_w = u16::try_from(target_tex.width()).unwrap_or(self.config.width);
+                let depth_h = u16::try_from(target_tex.height()).unwrap_or(self.config.height);
+                Some(self.ensure_depth_view(depth_w, depth_h))
+            } else {
+                None
+            };
             reset_vello_scene(&mut self.main_scene, self.config.width, self.config.height);
             let encoded = match partial {
                 Some(p) => crate::paint::encode_partial(
@@ -509,7 +524,7 @@ impl GpuRenderer {
                     encoder,
                     RenderTarget {
                         view: target_view,
-                        depth_view,
+                        depth_view: fallback_depth.as_ref(),
                     },
                     bindings,
                     options,
@@ -562,7 +577,7 @@ impl GpuRenderer {
                     max_filter_dims,
                     resolved_filters,
                     &empty_backdrops,
-                    Some(&plan.vello_actions),
+                    Some(&self.sdf_scratch.vello_actions),
                     tile_budget,
                     &mut self.main_scene,
                     &mut self.resources,
@@ -574,7 +589,7 @@ impl GpuRenderer {
                     max_filter_dims,
                     resolved_filters,
                     &empty_backdrops,
-                    Some(&plan.vello_actions),
+                    Some(&self.sdf_scratch.vello_actions),
                     tile_budget,
                     &mut self.main_scene,
                     &mut self.resources,
@@ -602,7 +617,7 @@ impl GpuRenderer {
                     encoder,
                     RenderTarget {
                         view: target_view,
-                        depth_view,
+                        depth_view: None,
                     },
                     bindings,
                     options,
@@ -693,12 +708,12 @@ impl GpuRenderer {
 
         let mut glyph_fallbacks = 0_u64;
         let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
-        let target_tex = target.texture();
-        let depth_w = u16::try_from(target_tex.width()).unwrap_or(self.config.width);
-        let depth_h = u16::try_from(target_tex.height()).unwrap_or(self.config.height);
-        let depth_view = self.ensure_depth_view(depth_w, depth_h);
         if filter_graph::frame_has_active_backdrops(frame) {
             self.last_sdf_stats = (0, 0);
+            let target_tex = target.texture();
+            let depth_w = u16::try_from(target_tex.width()).unwrap_or(self.config.width);
+            let depth_h = u16::try_from(target_tex.height()).unwrap_or(self.config.height);
+            let depth_view = self.ensure_depth_view(depth_w, depth_h);
             let encoded = backdrop_graph::render_frame_with_backdrops(
                 &self.device,
                 &self.queue,
@@ -754,7 +769,7 @@ impl GpuRenderer {
             None,
             &bindings,
             target,
-            Some(&depth_view),
+            true,
             encoder,
             &mut glyph_fallbacks,
             &mut tile_budget,
@@ -877,7 +892,7 @@ impl GpuRenderer {
                 Some(&plan),
                 &bindings,
                 scratch_view,
-                None,
+                false,
                 encoder,
                 &mut glyph_fallbacks,
                 &mut tile_budget,
@@ -921,14 +936,13 @@ impl GpuRenderer {
             return Ok(stats);
         }
 
-        let target_view = persistent
-            .view()
-            .expect("ensure_compatible initialized view");
-        let persistent_depth = persistent.depth_view();
-
         // 任一局部编码前置条件未满足：全帧重建写入持久目标。
         if filter_graph::frame_has_active_backdrops(frame) {
             self.last_sdf_stats = (0, 0);
+            let persistent_depth = persistent.ensure_depth_view(&self.device).clone();
+            let target_view = persistent
+                .view()
+                .expect("ensure_compatible initialized view");
             let encoded = backdrop_graph::render_frame_with_backdrops(
                 &self.device,
                 &self.queue,
@@ -938,7 +952,7 @@ impl GpuRenderer {
                 scale,
                 frame,
                 target_view,
-                persistent_depth,
+                Some(&persistent_depth),
                 encoder,
                 &mut self.renderer,
                 &mut self.resources,
@@ -950,6 +964,10 @@ impl GpuRenderer {
             stats.set_ops_encoded(encoded.ops_encoded, false);
             return Ok(stats);
         }
+
+        let target_view = persistent
+            .view()
+            .expect("ensure_compatible initialized view");
 
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
             filter_graph::execute_filter_graph(
@@ -984,7 +1002,7 @@ impl GpuRenderer {
             None,
             &bindings,
             target_view,
-            persistent_depth,
+            true,
             encoder,
             &mut glyph_fallbacks,
             &mut tile_budget,

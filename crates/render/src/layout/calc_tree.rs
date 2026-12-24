@@ -431,6 +431,8 @@ pub(crate) struct CalcTaffyTree<NodeContext = ()> {
     slots: Vec<NodeSlot<NodeContext>>,
     free: Vec<usize>,
     calcs: CalcArena,
+    /// 全树所有槽位 `hoisted_children` 的总条目数（供 `hoisted_bases` 在无脱离流定位节点时 O(1) 短路）。
+    hoisted_total_count: usize,
 }
 
 impl<NodeContext> Default for CalcTaffyTree<NodeContext> {
@@ -446,7 +448,13 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slots: Vec::new(),
             free: Vec::new(),
             calcs: CalcArena::default(),
+            hoisted_total_count: 0,
         }
+    }
+
+    /// 全树当前被包含块托管的脱离流定位节点总数。
+    pub(crate) const fn total_hoisted_count(&self) -> usize {
+        self.hoisted_total_count
     }
 
     /// 可变访问本树的 `calc()` 驻留表，用于在构建 `Style` 时驻留数学长度。
@@ -561,6 +569,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     fn clear_hoisted_children_idx(&mut self, cb_idx: usize) {
         let cb_id = Self::encode_id(cb_idx, self.slots[cb_idx].generation);
         let prev = std::mem::take(&mut self.slots[cb_idx].hoisted_children);
+        self.hoisted_total_count = self.hoisted_total_count.saturating_sub(prev.len());
         for child in prev {
             if let Some(child_idx) = self.slot_index(child)
                 && self.slots[child_idx].hoisted_by == Some(cb_id)
@@ -575,9 +584,12 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         if let Some(old_cb) = self.slots[child_idx].hoisted_by.take()
             && let Some(old_cb_idx) = self.slot_index(old_cb)
         {
+            let before = self.slots[old_cb_idx].hoisted_children.len();
             self.slots[old_cb_idx]
                 .hoisted_children
                 .retain(|&c| c != child_id);
+            let removed = before.saturating_sub(self.slots[old_cb_idx].hoisted_children.len());
+            self.hoisted_total_count = self.hoisted_total_count.saturating_sub(removed);
             if self.slots[child_idx].parent.is_none() {
                 self.mark_dirty_idx(old_cb_idx);
             }
@@ -594,13 +606,17 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 && old_cb != cb_id
                 && let Some(old_cb_idx) = self.slot_index(old_cb)
             {
+                let before = self.slots[old_cb_idx].hoisted_children.len();
                 self.slots[old_cb_idx]
                     .hoisted_children
                     .retain(|&c| c != child);
+                let removed = before.saturating_sub(self.slots[old_cb_idx].hoisted_children.len());
+                self.hoisted_total_count = self.hoisted_total_count.saturating_sub(removed);
             }
             self.slots[child_idx].hoisted_by = Some(cb_id);
             if !self.slots[cb_idx].hoisted_children.contains(&child) {
                 self.slots[cb_idx].hoisted_children.push(child);
+                self.hoisted_total_count += 1;
             }
         }
     }

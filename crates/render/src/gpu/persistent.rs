@@ -115,9 +115,28 @@ impl PersistentTarget {
         self.view.as_ref()
     }
 
-    /// 与底层持久纹理同分配尺寸的深度视图引用（供渲染管线深度缓冲复用）。
-    pub(crate) fn depth_view(&self) -> Option<&TextureView> {
-        self.depth_view.as_ref()
+    /// 与底层持久纹理同分配尺寸的深度视图引用（按需懒分配，避免混合 SDF 帧白建 `Depth24Plus` 纹理）。
+    pub(crate) fn ensure_depth_view(&mut self, device: &Device) -> &TextureView {
+        if self.depth_view.is_none() {
+            let view = device
+                .create_texture(&TextureDescriptor {
+                    label: Some("zenui persistent depth"),
+                    size: Extent3d {
+                        width: u32::from(self.alloc_width.max(1)),
+                        height: u32::from(self.alloc_height.max(1)),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Depth24Plus,
+                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&TextureViewDescriptor::default());
+            self.depth_view = Some(view);
+        }
+        self.depth_view.as_ref().expect("depth view initialized")
     }
 
     /// 立即作废当前持久纹理状态（resize、scale/format/palette 变更、设备丢失或 `present` 失败时调用）。
@@ -256,25 +275,9 @@ impl PersistentTarget {
                 view_formats: &[],
             });
             let view = texture.create_view(&TextureViewDescriptor::default());
-            let depth_view = device
-                .create_texture(&TextureDescriptor {
-                    label: Some("zenui persistent depth"),
-                    size: Extent3d {
-                        width: u32::from(alloc_w),
-                        height: u32::from(alloc_h),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: TextureFormat::Depth24Plus,
-                    usage: TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-                .create_view(&TextureViewDescriptor::default());
             self.texture = Some(texture);
             self.view = Some(view);
-            self.depth_view = Some(depth_view);
+            self.depth_view = None;
             self.scratch_texture = None;
             self.scratch_view = None;
             self.width = width;

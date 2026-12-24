@@ -24,15 +24,17 @@ use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::text::TextShaper;
 
-use super::clip_path::{compute_world_paint_bounds, resolve_element_clip_path};
+use super::clip_path::{
+    compute_world_paint_bounds, compute_world_paint_bounds_with_matrix, resolve_element_clip_path,
+};
 use super::interaction::{
     InteractionPaths, SceneEnv, effective_hovered, effective_pressed, hovered_self, pressed_self,
 };
 use super::layout::overlaps_clip;
-use super::motion::{CascadeTransform, Motion};
+use super::motion::{CascadeTransform, Motion, PaintMatrix, SampledTransform};
 use super::motion_pass::PreLayoutMotionSummary;
 use super::paint_record::{DisplayItem, DisplayPayload, ElementPart, PaintChunk, PaintElement};
-use super::paint_visuals::PaintVisuals;
+use super::paint_visuals::{PaintVisuals, compute_transform_origin};
 use super::property_tree::{ClipId, EffectId, PropertyTrees, TransformId};
 use super::retained::RetainedLayout;
 use super::scroll::ScrollOffset;
@@ -40,7 +42,7 @@ use super::stacking::{has_backdrop_filter_op, has_foreground_filter_op};
 use super::style::{ResolvedStyle, visual};
 use super::style_interp::paint_bounds;
 use super::text_decoration::{PropagatedDecorationSpec, spec_for_element};
-use super::{LayoutStats, Scene, SceneCache, SceneKey, next_scene_id, union_rect};
+use super::{LayoutStats, Scene, SceneCache, SceneKey, intersect_rect, next_scene_id, union_rect};
 
 use super::incremental_eq::{paint_visuals_structural_equal, resolved_structural_equal};
 
@@ -196,7 +198,7 @@ pub(super) type FullEmitOutput = (
     Vec<Option<u32>>,
 );
 
-/// 全量发射期间为单个已发射元素记录的静态上下文，供后续 Tier 1A/1B 增量补丁 O(1) 定位。
+/// 全量发射期间为单个已发射元素记录的静态上下文，供后续 Tier 1A/1B/1C 增量补丁 O(1) 定位。
 #[derive(Clone, Debug)]
 pub(super) struct NodeEmitRecord {
     pub(super) id: NodeId,
@@ -208,9 +210,14 @@ pub(super) struct NodeEmitRecord {
     pub(super) item_parts: [ElementPart; 2],
     pub(super) self_tid: TransformId,
     pub(super) self_local_offset: Point,
+    /// 若本节点拥有独立的叶 `TransformNode`（无偏移合并），记录该句柄供 Tier 1C 就地更新矩阵。
+    pub(super) own_transform_node: Option<TransformId>,
+    pub(super) pos_in_parent: Point,
+    pub(super) transform_ref_box: Rect,
     pub(super) self_clip_id: ClipId,
+    pub(super) content_clip_id: ClipId,
     pub(super) self_effect_id: EffectId,
-    /// 若本节点自身创建了独立 `EffectNode`（层叠上下文根），记录该句柄供 Tier 1B 就地更新 `opacity`。
+    /// 若本节点自身创建了独立 `EffectNode`（层叠上下文根），记录该句柄供 Tier 1B/1C 就地更新。
     pub(super) own_effect_node: Option<EffectId>,
     pub(super) local_rect: Rect,
     pub(super) border_origin: Point,
@@ -230,6 +237,8 @@ pub(super) struct NodeEmitRecord {
     pub(super) cursor_control: bool,
     pub(super) declared_prop_spec: Option<PropagatedDecorationSpec>,
     pub(super) cascade_transform: Option<CascadeTransform>,
+    pub(super) target_transform: zenui_style::PaintTransform,
+    pub(super) target_cascade_transform: Option<CascadeTransform>,
     pub(super) paint_visuals: Option<Arc<PaintVisuals>>,
 }
 
@@ -240,7 +249,11 @@ impl NodeEmitRecord {
         pre_order_idx: usize,
         self_tid: TransformId,
         self_local_offset: Point,
+        own_transform_node: Option<TransformId>,
+        pos_in_parent: Point,
+        transform_ref_box: Rect,
         self_clip_id: ClipId,
+        content_clip_id: ClipId,
         self_effect_id: EffectId,
         own_effect_node: Option<EffectId>,
         local_rect: Rect,
@@ -261,6 +274,8 @@ impl NodeEmitRecord {
         cursor_control: bool,
         declared_prop_spec: Option<PropagatedDecorationSpec>,
         cascade_transform: Option<CascadeTransform>,
+        target_transform: zenui_style::PaintTransform,
+        target_cascade_transform: Option<CascadeTransform>,
         paint_visuals: Option<Arc<PaintVisuals>>,
     ) -> Self {
         Self {
@@ -272,7 +287,11 @@ impl NodeEmitRecord {
             item_parts: [ElementPart::Full, ElementPart::Full],
             self_tid,
             self_local_offset,
+            own_transform_node,
+            pos_in_parent,
+            transform_ref_box,
             self_clip_id,
+            content_clip_id,
             self_effect_id,
             own_effect_node,
             local_rect,
@@ -293,6 +312,8 @@ impl NodeEmitRecord {
             cursor_control,
             declared_prop_spec,
             cascade_transform,
+            target_transform,
+            target_cascade_transform,
             paint_visuals,
         }
     }
@@ -386,12 +407,23 @@ impl RetainedEmitBaseline {
     }
 }
 
+/// Tier 1C 叶节点纯变换原地更新参数。
+struct LeafTransformUpdate {
+    tid: TransformId,
+    new_local_mat: PaintMatrix,
+    new_world: PaintMatrix,
+    new_inv_world: Option<PaintMatrix>,
+    new_visual_bounds: Rect,
+    new_uia_bounds: Rect,
+}
+
 /// 单个待提交的增量节点补丁。
 struct PreparedNodePatch {
     tnode: TaffyNodeId,
     scene_element_idx: u32,
     new_computed: Arc<zenui_style::cascade::ComputedStyle>,
     new_resolved: ResolvedStyle,
+    new_cascade_transform: Option<CascadeTransform>,
     new_paint_visuals: Option<Arc<PaintVisuals>>,
     new_visual: super::Visual,
     new_checkbox_native_indicator: bool,
@@ -407,8 +439,11 @@ struct PreparedNodePatch {
     new_local_bounds: Rect,
     new_paint_bounds_world: Rect,
     new_world_paint_bounds: Rect,
+    old_eff_bounds: [Rect; 2],
     new_has_filter_op: bool,
     opacity_update: Option<(EffectId, f32)>,
+    transform_update: Option<LeafTransformUpdate>,
+    can_shrink_bounds: bool,
 }
 
 /// 尝试执行 Tier 1A / Tier 1B 增量发射；若任意安全前置条件不满足则返回 `None` 走全量发射。
@@ -510,6 +545,8 @@ pub(super) fn try_incremental_emit(
     let base_elements = &baseline.scene.elements;
     let mut prepared: Vec<PreparedNodePatch> = Vec::with_capacity(dirty_tnodes.len());
     let mut any_opacity_tier1b = false;
+    let mut any_transform_tier1c = false;
+    let mut any_a11y_changed = false;
 
     for &tnode in &dirty_tnodes {
         let rec = baseline.node_records.get(&tnode)?;
@@ -521,16 +558,49 @@ pub(super) fn try_incremental_emit(
         let prev_resolved = prev_el.resolved;
 
         // 穷举校验 `ResolvedStyle` 与 `PaintVisuals` 的全部结构字段：
-        // 任何非纯绘制字段变化（含影响 `overflow`/`backdrop-filter`/`mask` 圆角裁剪的圆角变更）立即回退全量发射。
+        // 任何非纯绘制字段变化（含影响 `overflow`/`backdrop-filter`/`mask` 圆角裁剪的圆角变更）立即回退全量发射；
+        // 严格叶节点在满足独立 `TransformNode` / `EffectNode`、无自裁剪与无滤镜前提下允许 Tier 1C 纯变换更新。
         let corners_affect_effects = resolved.effective_overflow_x() != Overflow::Visible
             || resolved.effective_overflow_y() != Overflow::Visible
             || resolved.has_declared_backdrop_filter()
             || resolved.has_declared_mask();
+        let target_style = meta.target_resolved.unwrap_or(resolved);
+        let transform_changed =
+            meta.cascade_transform != rec.cascade_transform || resolved.transform() != prev_resolved.transform();
+        let can_leaf_transform = !rec.has_children
+            && !rec.has_pseudos
+            && !rec.is_text_input
+            && !rec.has_scene_decorations
+            && meta.slide.is_none()
+            && rec.self_local_offset == Point::ZERO
+            && rec.self_clip_id == rec.content_clip_id
+            && resolved.effective_overflow_x() == Overflow::Visible
+            && resolved.effective_overflow_y() == Overflow::Visible
+            && resolved.has_declared_transform()
+            && prev_resolved.has_declared_transform()
+            && !resolved.has_declared_filter()
+            && !prev_resolved.has_declared_filter()
+            && !resolved.has_declared_backdrop_filter()
+            && !prev_resolved.has_declared_backdrop_filter()
+            && !resolved.has_declared_mask()
+            && !prev_resolved.has_declared_mask()
+            && !base_pt.effects.has_ancestor_filter_outset(rec.self_effect_id)
+            && target_style.transform() == rec.target_transform
+            && meta.target_cascade_transform == rec.target_cascade_transform
+            && rec.own_effect_node.is_some()
+            && rec
+                .own_transform_node
+                .is_some_and(|tid| base_pt.clips.get(rec.self_clip_id).transform_id != tid);
         if rec.has_pseudos
             || meta.slide.is_some()
-            || meta.cascade_transform != rec.cascade_transform
+            || (transform_changed && !can_leaf_transform)
             || rec.has_scene_decorations
-            || !resolved_structural_equal(resolved, prev_resolved, corners_affect_effects)
+            || !resolved_structural_equal(
+                resolved,
+                prev_resolved,
+                corners_affect_effects,
+                can_leaf_transform,
+            )
             || !paint_visuals_structural_equal(
                 meta.paint_visuals.as_deref(),
                 rec.paint_visuals.as_deref(),
@@ -580,6 +650,53 @@ pub(super) fn try_incremental_emit(
         } else {
             return None;
         };
+
+        // Tier 1C：严格叶节点纯 2D 变换（例如 `animate-spin` 旋转图标）就地重算世界矩阵与包围盒。
+        let transform_update = if transform_changed {
+            let own_tid = rec.own_transform_node?;
+            let local_origin =
+                compute_transform_origin(rec.transform_ref_box, meta.paint_visuals.as_deref());
+            let own_local =
+                SampledTransform::from_pair(resolved.transform(), meta.cascade_transform.clone())
+                    .to_matrix(rec.transform_ref_box, local_origin);
+            let new_local_mat =
+                PaintMatrix::translate(rec.pos_in_parent.x, rec.pos_in_parent.y).then(own_local);
+            let parent_world = base_pt
+                .transforms
+                .get(own_tid)
+                .parent
+                .map_or(PaintMatrix::IDENTITY, |p| base_pt.transforms.get(p).world);
+            let new_world = parent_world.then(new_local_mat);
+            let new_inv_world = new_world.inverse();
+            let new_visual_bounds = new_world.map_rect(rec.local_rect);
+            let new_uia_bounds = intersect_rect(
+                new_visual_bounds,
+                base_pt.clips.get(rec.self_clip_id).overflow_world_aabb,
+            );
+            any_transform_tier1c = true;
+            Some(LeafTransformUpdate {
+                tid: own_tid,
+                new_local_mat,
+                new_world,
+                new_inv_world,
+                new_visual_bounds,
+                new_uia_bounds,
+            })
+        } else {
+            None
+        };
+        let eff_world = transform_update
+            .as_ref()
+            .map_or(prev_el.world_transform, |u| u.new_world);
+        let eff_visual_bounds = transform_update
+            .as_ref()
+            .map_or(prev_el.visual_bounds, |u| u.new_visual_bounds);
+        let eff_uia_bounds = transform_update
+            .as_ref()
+            .map_or(prev_el.uia_bounds, |u| u.new_uia_bounds);
+        let a11y_changed = eff_uia_bounds != prev_el.uia_bounds
+            && !crate::accessibility::is_decorative_content(element);
+        any_a11y_changed |= a11y_changed;
 
         // 光标继承检查：容器修改光标可能影响后代继承，回退全量发射；叶节点则 100% 局部。
         let effective_disabled = rec.inherited_disabled || element.disabled();
@@ -655,18 +772,35 @@ pub(super) fn try_incremental_emit(
             meta.paint_visuals.as_deref(),
             is_placeholder_text,
         );
-        let paint_bounds_world = prev_el.world_transform.map_rect(local_bounds);
-        let ink_world = prev_el.world_transform.map_rect(local_ink_bounds);
-        let world_paint_bounds = compute_world_paint_bounds(
-            &base_pt.transforms,
-            &base_pt.clips,
-            rec.self_tid,
-            rec.self_local_offset,
-            rec.self_clip_id,
-            local_bounds,
-        );
+        let paint_bounds_world = eff_world.map_rect(local_bounds);
+        let ink_world = eff_world.map_rect(local_ink_bounds);
+        let world_paint_bounds = if transform_update.is_some() {
+            compute_world_paint_bounds_with_matrix(
+                eff_world,
+                &base_pt.transforms,
+                &base_pt.clips,
+                rec.self_clip_id,
+                local_bounds,
+            )
+        } else {
+            compute_world_paint_bounds(
+                &base_pt.transforms,
+                &base_pt.clips,
+                rec.self_tid,
+                rec.self_local_offset,
+                rec.self_clip_id,
+                local_bounds,
+            )
+        };
+        let prev_hit_visible = prev_resolved.is_css_visible()
+            && !rec.clip_empty
+            && overlaps_clip(prev_el.visual_bounds, rec.clip_aabb);
         let hit_visible =
-            css_visible && !rec.clip_empty && overlaps_clip(prev_el.visual_bounds, rec.clip_aabb);
+            css_visible && !rec.clip_empty && overlaps_clip(eff_visual_bounds, rec.clip_aabb);
+        // 若命中可见性在视口剔除与可见间翻转，会改变 `Scene::visible`，回退全量发射。
+        if hit_visible != prev_hit_visible {
+            return None;
+        }
         let paint_visible = hit_visible
             || (css_visible
                 && !rec.paint_clip_empty
@@ -693,6 +827,7 @@ pub(super) fn try_incremental_emit(
         }
 
         // 若绘制范围发生变化，检查是否位于活跃滤镜祖先下或超出既有块边界（保持 `EffectSpan.world_bounds` 严格精确）。
+        let mut old_eff_bounds = [Rect::new(0.0, 0.0, 0.0, 0.0); 2];
         if rec.item_count > 0 {
             let old_wb =
                 baseline.scene.display_list.items[rec.item_indices[0] as usize].world_paint_bounds;
@@ -700,6 +835,14 @@ pub(super) fn try_incremental_emit(
                 && has_active_filter_ancestor(base_pt, rec.self_effect_id)
             {
                 return None;
+            }
+            for (slot, dst) in old_eff_bounds
+                .iter_mut()
+                .enumerate()
+                .take(rec.item_count as usize)
+            {
+                let old_item = &baseline.scene.display_list.items[rec.item_indices[slot] as usize];
+                *dst = effective_paint_bounds(base_pt, old_item);
             }
         }
 
@@ -713,6 +856,7 @@ pub(super) fn try_incremental_emit(
         let pointer_pressed = pressed_self(env, paths, rec.id);
         let hit_transparent =
             meta.hit_transparent || resolved.pointer_events() == PointerEventsVal::None;
+        let can_shrink_bounds = transform_update.is_some() && rec.own_effect_node.is_some();
 
         let new_computed = meta
             .computed
@@ -729,6 +873,7 @@ pub(super) fn try_incremental_emit(
             scene_element_idx: rec.scene_element_idx,
             new_computed,
             new_resolved: resolved,
+            new_cascade_transform: meta.cascade_transform.clone(),
             new_paint_visuals: meta.paint_visuals.clone(),
             new_visual,
             new_checkbox_native_indicator,
@@ -744,13 +889,19 @@ pub(super) fn try_incremental_emit(
             new_local_bounds: local_bounds,
             new_paint_bounds_world: paint_bounds_world,
             new_world_paint_bounds: world_paint_bounds,
+            old_eff_bounds,
             new_has_filter_op,
             opacity_update,
+            transform_update,
+            can_shrink_bounds,
         });
     }
 
-    // 检查若任何条目 `world_paint_bounds` 收缩导致 `PaintChunk`/`EffectSpan` 包围盒无法严格 O(1) 维护，则回退全量发射。
+    // 检查若任何非 Tier-1C 独立叶效果条目 `world_paint_bounds` 收缩导致容器包围盒无法 O(1) 精确维护，则回退全量发射。
     for patch in &prepared {
+        if patch.can_shrink_bounds {
+            continue;
+        }
         let rec = baseline.node_records.get(&patch.tnode)?;
         if rec.item_count == 0 {
             continue;
@@ -772,26 +923,18 @@ pub(super) fn try_incremental_emit(
 
     let mut dirty_items_map: HashMap<u32, (Rect, Rect)> =
         HashMap::with_capacity(prepared.len() * 2);
-    let mut any_bounds_grew = false;
+    let mut any_bounds_changed = false;
 
-    if any_opacity_tier1b {
+    if any_opacity_tier1b || any_transform_tier1c {
         let pt_mut = Arc::make_mut(&mut baseline.scene.property_trees);
         for patch in &prepared {
             if let Some((eid, new_op)) = patch.opacity_update {
                 pt_mut.effects.set_opacity(eid, new_op);
             }
-        }
-        // O(1) 定位每个 Tier 1B 变动的 `EffectSpan`，将其涵盖的全部展示项记入补丁清单。
-        for patch in &prepared {
-            if let Some((eid, _)) = patch.opacity_update
-                && let Some(span_idx) = baseline.scene.display_list.span_of_effect(eid)
-            {
-                let span = baseline.scene.display_list.effect_spans[span_idx as usize];
-                for item_idx in span.item_start..span.item_end {
-                    let item = &baseline.scene.display_list.items[item_idx as usize];
-                    let eb = effective_paint_bounds(&baseline.scene.property_trees, item);
-                    dirty_items_map.entry(item_idx).or_insert((eb, eb));
-                }
+            if let Some(tr) = &patch.transform_update {
+                pt_mut
+                    .transforms
+                    .update_leaf_local_matrix(tr.tid, tr.new_local_mat);
             }
         }
     }
@@ -813,6 +956,12 @@ pub(super) fn try_incremental_emit(
             el.icon = patch.new_scene_icon.clone();
             el.image = patch.new_scene_image.clone();
             el.paint_bounds = patch.new_paint_bounds_world;
+            if let Some(tr) = &patch.transform_update {
+                el.world_transform = tr.new_world;
+                el.inv_world_transform = tr.new_inv_world;
+                el.visual_bounds = tr.new_visual_bounds;
+                el.uia_bounds = tr.new_uia_bounds;
+            }
 
             if rec.item_count == 0 {
                 continue;
@@ -852,17 +1001,16 @@ pub(super) fn try_incremental_emit(
             };
             for slot in 0..(rec.item_count as usize) {
                 let item_idx = rec.item_indices[slot];
-                let (old_eff_b, new_item) = {
+                let old_eff_b = patch.old_eff_bounds[slot];
+                let new_item = {
                     let old_item = &baseline.scene.display_list.items[item_idx as usize];
-                    let old_eff_b =
-                        effective_paint_bounds(&baseline.scene.property_trees, old_item);
                     let part = rec.item_parts[slot];
                     let has_filter_op = match part {
                         ElementPart::Full => patch.new_has_filter_op,
                         ElementPart::BackdropOnly => has_backdrop_filter_op(&new_pe),
                         ElementPart::ForegroundOnly => has_foreground_filter_op(&new_pe),
                     };
-                    let item = DisplayItem {
+                    DisplayItem {
                         key: old_item.key,
                         owner_id: old_item.owner_id,
                         scene_element_idx: old_item.scene_element_idx,
@@ -876,12 +1024,11 @@ pub(super) fn try_incremental_emit(
                             element: Arc::clone(&new_pe),
                             part,
                         },
-                    };
-                    (old_eff_b, item)
+                    }
                 };
                 let new_eff_b = effective_paint_bounds(&baseline.scene.property_trees, &new_item);
                 if new_eff_b != old_eff_b {
-                    any_bounds_grew = true;
+                    any_bounds_changed = true;
                     grid_dirty.push((item_idx, old_eff_b, new_eff_b));
                 }
                 baseline
@@ -906,14 +1053,38 @@ pub(super) fn try_incremental_emit(
         }
     }
 
-    if any_bounds_grew {
-        expand_container_bounds_for_patched(&mut baseline.scene, &dirty_items_map);
+    if any_opacity_tier1b {
+        // O(1) 定位每个 Tier 1B 变动的 `EffectSpan`，将未在补丁中登记的其余子项记入补丁清单。
+        for patch in &prepared {
+            if let Some((eid, _)) = patch.opacity_update
+                && let Some(span_idx) = baseline.scene.display_list.span_of_effect(eid)
+            {
+                let span = baseline.scene.display_list.effect_spans[span_idx as usize];
+                for item_idx in span.item_start..span.item_end {
+                    dirty_items_map.entry(item_idx).or_insert_with(|| {
+                        let item = &baseline.scene.display_list.items[item_idx as usize];
+                        let eb = effective_paint_bounds(&baseline.scene.property_trees, item);
+                        (eb, eb)
+                    });
+                }
+            }
+        }
     }
 
-    // 同步 `RetainedEmitBaseline` 中被修改节点的元数据缓存（如 `paint_visuals`），避免下一帧误判差异。
+    if any_bounds_changed {
+        update_container_bounds_for_patched(
+            &mut baseline.scene,
+            &baseline.node_records,
+            &prepared,
+            &dirty_items_map,
+        );
+    }
+
+    // 同步 `RetainedEmitBaseline` 中被修改节点的元数据缓存（如 `paint_visuals` / `cascade_transform`），避免下一帧误判差异。
     for patch in &prepared {
         if let Some(rec) = baseline.node_records.get_mut(&patch.tnode) {
             rec.paint_visuals = patch.new_paint_visuals.clone();
+            rec.cascade_transform = patch.new_cascade_transform.clone();
         }
     }
 
@@ -929,6 +1100,9 @@ pub(super) fn try_incremental_emit(
         .collect();
     patched_items.sort_unstable_by_key(|p| p.item_idx);
 
+    if any_a11y_changed {
+        *a11y_generation = a11y_generation.wrapping_add(1).max(1);
+    }
     baseline.scene.a11y_generation = *a11y_generation;
     baseline.scene.layout_stats = stats.with_nodes_emitted(prepared.len() as u64);
     baseline.scene.patch_manifest = Some(Arc::new(ScenePatchManifest {
@@ -943,32 +1117,76 @@ pub(super) fn try_incremental_emit(
     Some(baseline.scene.clone())
 }
 
-fn expand_container_bounds_for_patched(
+fn update_container_bounds_for_patched(
     scene: &mut Scene,
+    records: &HashMap<TaffyNodeId, NodeEmitRecord>,
+    prepared: &[PreparedNodePatch],
     dirty_items: &HashMap<u32, (Rect, Rect)>,
 ) {
     let pt = Arc::make_mut(&mut scene.property_trees);
     let chunks = Arc::make_mut(&mut scene.display_list.chunks);
     let spans = Arc::make_mut(&mut scene.display_list.effect_spans);
-    for (&item_idx, &(_, new_eb)) in dirty_items {
-        let item = &scene.display_list.items[item_idx as usize];
+    let items = &scene.display_list.items;
+
+    let find_chunk = |chunks: &[PaintChunk], item_idx: u32| -> Option<usize> {
+        chunks
+            .binary_search_by(|c: &PaintChunk| {
+                if item_idx < c.item_start {
+                    std::cmp::Ordering::Greater
+                } else if item_idx >= c.item_end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()
+    };
+
+    // Tier 1C 独立叶效果节点直接覆写 `own_world_bounds` 并精确重算其仅含自身条目的 `PaintChunk`，
+    // 使旋转图标外接框收缩时与全量发射保持 100% 一致。
+    let mut exact_effect_ids: Vec<EffectId> = Vec::new();
+    for patch in prepared {
+        if !patch.can_shrink_bounds {
+            continue;
+        }
+        let Some(rec) = records.get(&patch.tnode) else {
+            continue;
+        };
+        if let Some(own_eid) = rec.own_effect_node {
+            let wb = if rec.item_count > 0 {
+                patch.new_world_paint_bounds
+            } else {
+                Rect::new(0.0, 0.0, 0.0, 0.0)
+            };
+            pt.effects.set_own_world_bounds(own_eid, wb);
+            exact_effect_ids.push(own_eid);
+        }
+        for slot in 0..(rec.item_count as usize) {
+            let item_idx = rec.item_indices[slot];
+            if let Some(chunk_idx) = find_chunk(chunks, item_idx) {
+                let c = &mut chunks[chunk_idx];
+                let mut acc = Rect::new(0.0, 0.0, 0.0, 0.0);
+                for idx in c.item_start..c.item_end {
+                    acc = union_non_empty(acc, items[idx as usize].world_paint_bounds);
+                }
+                c.world_bounds = acc;
+            }
+        }
+    }
+
+    for &item_idx in dirty_items.keys() {
+        let item = &items[item_idx as usize];
+        if exact_effect_ids.contains(&item.effect_id) {
+            continue;
+        }
         let wb = item.world_paint_bounds;
         if wb.width <= 0.0 || wb.height <= 0.0 {
             continue;
         }
         pt.effects.include_bounds(item.effect_id, wb);
-        if let Ok(chunk_idx) = chunks.binary_search_by(|c: &PaintChunk| {
-            if item_idx < c.item_start {
-                std::cmp::Ordering::Greater
-            } else if item_idx >= c.item_end {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        }) {
+        if let Some(chunk_idx) = find_chunk(chunks, item_idx) {
             chunks[chunk_idx].world_bounds = union_non_empty(chunks[chunk_idx].world_bounds, wb);
         }
-        let _ = new_eb;
     }
     pt.effects.finalize(&pt.transforms);
     for span in spans.iter_mut() {

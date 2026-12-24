@@ -154,6 +154,24 @@ impl TransformTree {
         &self.nodes[id.0 as usize]
     }
 
+    /// 就地更新叶节点独立 `TransformNode` 的局部矩阵并重算 `world` / `inv_world`（保留 `target_world`）。
+    pub(crate) fn update_leaf_local_matrix(
+        &mut self,
+        id: TransformId,
+        new_local: PaintMatrix,
+    ) -> (PaintMatrix, Option<PaintMatrix>) {
+        let parent_world = self.nodes[id.0 as usize]
+            .parent
+            .map_or(PaintMatrix::IDENTITY, |p| self.nodes[p.0 as usize].world);
+        let world = parent_world.then(new_local);
+        let inv_world = world.inverse();
+        let node = &mut self.nodes[id.0 as usize];
+        node.local = new_local;
+        node.world = world;
+        node.inv_world = inv_world;
+        (world, inv_world)
+    }
+
     /// 计算绑定到 `(transform_id, local_offset)` 的元素完整世界矩阵（`world * translate(local_offset)`）。
     pub(crate) fn world_with_offset(&self, id: TransformId, local_offset: Point) -> PaintMatrix {
         let base = self.nodes[id.0 as usize].world;
@@ -341,6 +359,10 @@ impl ClipTree {
             is_empty,
         });
         id
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
     }
 
     pub(crate) fn get(&self, id: ClipId) -> &ClipNode {
@@ -1048,6 +1070,13 @@ impl EffectTree {
         let node = &mut self.nodes[id.0 as usize];
         node.own_world_bounds = union_non_empty(node.own_world_bounds, rect);
         node.subtree_world_bounds = union_non_empty(node.subtree_world_bounds, rect);
+    }
+
+    /// 精确覆写独立叶效果节点的 `own_world_bounds`（供 Tier 1C 旋转叶节点边界收缩时保持精确）。
+    pub(crate) fn set_own_world_bounds(&mut self, id: EffectId, rect: Rect) {
+        let node = &mut self.nodes[id.0 as usize];
+        node.own_world_bounds = rect;
+        node.subtree_world_bounds = rect;
     }
 
     /// 单遍 O(effects) 自底向上幂等汇总 `subtree_has_filter`、`subtree_has_blend`、

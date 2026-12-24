@@ -354,17 +354,20 @@ impl PaintCache {
             return stats;
         }
 
-        let mut full = self.applied.is_none()
+        let mut full = match &self.applied {
+            None => true,
+            Some(applied) => {
+                applied.viewport != viewport
+                    || applied.palette != palette
+                    || revision < applied.revision
+            }
+        };
+        full = full
             || scene.layout_stats().full_rebuilds() > 0
             || !dl.is_well_formed()
             || dl.items.len() < scene.visible_count()
             || duplicate_keys(&dl.items)
             || has_non_finite_geometry(&dl.items, pt);
-        if let Some(applied) = &self.applied {
-            full |= applied.viewport != viewport
-                || applied.palette != palette
-                || revision < applied.revision;
-        }
         let (damage, next_dl, rebuilt, compared) = if full {
             let count = dl.items.len() as u64;
             (Damage::full(viewport), dl.clone(), count, count)
