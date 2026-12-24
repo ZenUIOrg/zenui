@@ -8,8 +8,8 @@ use zenui_css::value::{CssValue, ListSeparator, Unit};
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_clamp_f64,
     css_clamp_non_neg_unbounded, css_saturate_i32, eval_angle_deg_f64, eval_css_qty,
-    eval_length_px, eval_px_percent_lp, format_css_number, format_css_px, format_length_percentage,
-    format_px_percent_text, make_percent_lp,
+    eval_length_px, eval_px_percent_lp_opt_text, format_css_number, format_css_px,
+    format_length_percentage, format_px_percent_text, make_percent_lp_opt_text,
 };
 use super::color_eval::ColorEvalCtx;
 use super::computed::{
@@ -29,7 +29,7 @@ use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::types::{
-    DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPercent, FixedPx, LengthPercentage,
+    DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPx, LengthPercentage,
     LengthPercentageOrAuto, MathF64, MathLengthId, SizeValue,
 };
 
@@ -86,26 +86,14 @@ pub(crate) fn eval_lp_opt_text(
             if non_negative && pct < 0.0 && !is_calc {
                 return None;
             }
-            if need_text {
-                let (lp, txt) = make_percent_lp(pct, non_negative);
-                Some((lp, Cow::Owned(txt)))
-            } else {
-                let clamped = clamp_css_percent(pct, non_negative);
-                Some((
-                    LengthPercentage::Percent(FixedPercent::from_f64_percent(clamped)),
-                    Cow::Borrowed(""),
-                ))
-            }
+            Some(make_percent_lp_opt_text(pct, non_negative, need_text))
         }
-        EvalQty::PxPercent { px, pct } => {
-            if need_text {
-                let (lp, txt) = eval_px_percent_lp(px, pct, non_negative);
-                Some((lp, Cow::Owned(txt)))
-            } else {
-                let (lp, _) = eval_px_percent_lp(px, pct, non_negative);
-                Some((lp, Cow::Borrowed("")))
-            }
-        }
+        EvalQty::PxPercent { px, pct } => Some(eval_px_percent_lp_opt_text(
+            px,
+            pct,
+            non_negative,
+            need_text,
+        )),
         EvalQty::DeferredMath(node) => {
             let final_node = if non_negative {
                 DeferredMathNode::ClampNonNegative(Box::new(node))

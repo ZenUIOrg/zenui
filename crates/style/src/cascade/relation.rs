@@ -813,7 +813,7 @@ pub(crate) struct InternedCompoundEntry {
 #[derive(Debug)]
 pub(crate) struct CompoundPool {
     by_selector: HashMap<CompoundSelector, CompoundId>,
-    entries: Vec<InternedCompoundEntry>,
+    len: usize,
     limit: usize,
 }
 
@@ -821,7 +821,7 @@ impl CompoundPool {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             by_selector: HashMap::new(),
-            entries: Vec::new(),
+            len: 0,
             limit: limit.min(MAX_INTERNED_RELATION_COMPOUNDS),
         }
     }
@@ -837,8 +837,7 @@ impl CompoundPool {
             }
         }
         if self
-            .entries
-            .len()
+            .len
             .checked_add(new_unique.len())
             .is_none_or(|total| total > self.limit)
         {
@@ -847,11 +846,14 @@ impl CompoundPool {
         Ok(())
     }
 
-    pub(crate) fn intern_infallible(&mut self, comp: CompoundSelector) -> CompoundId {
+    pub(crate) fn intern_infallible(
+        &mut self,
+        comp: CompoundSelector,
+    ) -> (CompoundId, Option<InternedCompoundEntry>) {
         if let Some(&id) = self.by_selector.get(&comp) {
-            return id;
+            return (id, None);
         }
-        let idx = self.entries.len();
+        let idx = self.len;
         let id = CompoundId::from_index(idx)
             .expect("compound pool capacity was pre-checked before infallible intern");
         let state_deps = compound_local_state_deps(&comp);
@@ -859,9 +861,9 @@ impl CompoundPool {
             selector: Arc::new(comp.clone()),
             state_deps,
         };
-        self.entries.push(entry);
+        self.len += 1;
         self.by_selector.insert(comp, id);
-        id
+        (id, Some(entry))
     }
 
     #[cfg(test)]
@@ -873,13 +875,13 @@ impl CompoundPool {
         Ok(compounds
             .iter()
             .cloned()
-            .map(|c| self.intern_infallible(c))
+            .map(|c| self.intern_infallible(c).0)
             .collect())
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 }
 
@@ -920,10 +922,9 @@ impl RelationPoolBatchGuard {
     }
 
     pub(crate) fn intern_infallible(&mut self, comp: CompoundSelector) -> CompoundId {
-        let prev_len = self.guard.entries.len();
-        let id = self.guard.intern_infallible(comp);
-        if self.guard.entries.len() > prev_len {
-            RELATION_SLAB.set(id.index(), self.guard.entries[id.index()].clone());
+        let (id, inserted) = self.guard.intern_infallible(comp);
+        if let Some(entry) = inserted {
+            RELATION_SLAB.set(id.index(), entry);
         }
         id
     }

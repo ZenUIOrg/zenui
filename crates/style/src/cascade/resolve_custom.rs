@@ -1405,32 +1405,35 @@ impl<'a> CustomResolver<'a> {
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid)) => {
                 CustomLookup::GuaranteedInvalid
             }
-            None if let Some(base) = self.delta_base => {
-                if self.delta_from_inherited
-                    && let Some(missing) = self
-                        .inherited
-                        .missing_theme_causes
-                        .as_ref()
-                        .and_then(|m| m.get(&cid))
-                    && self.env.is_strict_missing_var(missing)
-                {
-                    return CustomLookup::Missing(missing.clone());
-                }
-                match base.values.get(&cid) {
-                    Some(CustomPropValue::Valid(s)) => CustomLookup::Valid {
-                        value: s.clone(),
-                        attr_tainted: self.delta_from_inherited
-                            && self
-                                .inherited
-                                .attr_tainted_custom
-                                .as_ref()
-                                .is_some_and(|set| set.contains(&cid)),
-                    },
-                    Some(CustomPropValue::GuaranteedInvalid) => CustomLookup::GuaranteedInvalid,
-                    None => CustomLookup::Missing(name.to_owned()),
+            None => {
+                if let Some(base) = self.delta_base {
+                    if self.delta_from_inherited
+                        && let Some(missing) = self
+                            .inherited
+                            .missing_theme_causes
+                            .as_ref()
+                            .and_then(|m| m.get(&cid))
+                        && self.env.is_strict_missing_var(missing)
+                    {
+                        return CustomLookup::Missing(missing.clone());
+                    }
+                    match base.values.get(&cid) {
+                        Some(CustomPropValue::Valid(s)) => CustomLookup::Valid {
+                            value: s.clone(),
+                            attr_tainted: self.delta_from_inherited
+                                && self
+                                    .inherited
+                                    .attr_tainted_custom
+                                    .as_ref()
+                                    .is_some_and(|set| set.contains(&cid)),
+                        },
+                        Some(CustomPropValue::GuaranteedInvalid) => CustomLookup::GuaranteedInvalid,
+                        None => CustomLookup::Missing(name.to_owned()),
+                    }
+                } else {
+                    CustomLookup::Missing(name.to_owned())
                 }
             }
-            None => CustomLookup::Missing(name.to_owned()),
         }
     }
 

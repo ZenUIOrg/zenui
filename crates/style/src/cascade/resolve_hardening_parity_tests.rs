@@ -1342,3 +1342,67 @@ fn css_nul_preprocessing_normalizes_style_query_attr_type_star_and_theme_vars() 
         );
     assert!(matches!(err, ResolveError::EvalDepthExceeded { .. }));
 }
+
+#[test]
+fn current_untraced_large_percent_preserves_percent_exact_and_matches_traced() {
+    use super::types::{LengthPercentage, SizeValue};
+
+    let sheet = CompiledSheet::parse_css(
+        ".big { width: 300000%; } @keyframes grow { to { width: 300000%; } }",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let env = Environment::new();
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("big"));
+    let untraced =
+        Resolve::resolve_layers(&layers, &facts, &Inherited::root(&env), None, &env).unwrap();
+    let traced = Resolve::resolve_layers_with_trace(
+        &layers,
+        &facts,
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .unwrap()
+    .style;
+    assert_eq!(untraced.layout.width, traced.layout.width);
+    assert!(matches!(
+        untraced.layout.width,
+        SizeValue::Length(LengthPercentage::Math(_))
+    ));
+    let timeline = super::animate_keyframes::CompiledKeyframeTimeline::compile(
+        &sheet.keyframes()[0],
+        &untraced,
+        &env,
+    );
+    let to_stop = timeline.stops.last().expect("grow keyframe has `to` stop");
+    assert_eq!(to_stop.style.layout.width, traced.layout.width);
+}
+
+#[test]
+fn direct_var_pure_literal_theme_var_still_enforces_max_var_expanded_bytes() {
+    let mut tv = ThemeVars::new();
+    tv.insert("--big", format!("{}red", " ".repeat(70_000)))
+        .unwrap();
+    let env = Environment {
+        theme_vars: Arc::new(tv),
+        ..Environment::new()
+    };
+    let sheet = CompiledSheet::parse_css(
+        ".a { color: var(--big); }",
+        CapabilityMatrix::CURRENT,
+    )
+    .unwrap();
+    let layers = StyleLayers {
+        utilities: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let facts = Facts::standalone(NodeFacts::new("div").with_class("a"));
+    let err = Resolve::resolve_layers(&layers, &facts, &Inherited::root(&env), None, &env)
+        .expect_err("70 KiB direct_var theme substitution must trip MAX_VAR_EXPANDED_BYTES");
+    assert!(matches!(err, ResolveError::EvalDepthExceeded { .. }));
+}

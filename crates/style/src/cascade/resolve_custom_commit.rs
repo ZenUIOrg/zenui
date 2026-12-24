@@ -114,20 +114,23 @@ impl<'a> CustomResolver<'a> {
             Some(SlotState::Done(CustomPropValue::Valid(_))) => false,
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
             | Some(SlotState::Pending { .. }) => true,
-            None if let Some(base) = self.delta_base => {
-                if self.delta_from_inherited
-                    && let Some(missing) = self
-                        .inherited
-                        .missing_theme_causes
-                        .as_ref()
-                        .and_then(|m| m.get(&id))
-                    && self.env.is_strict_missing_var(missing)
-                {
-                    return true;
+            None => {
+                if let Some(base) = self.delta_base {
+                    if self.delta_from_inherited
+                        && let Some(missing) = self
+                            .inherited
+                            .missing_theme_causes
+                            .as_ref()
+                            .and_then(|m| m.get(&id))
+                        && self.env.is_strict_missing_var(missing)
+                    {
+                        return true;
+                    }
+                    !matches!(base.values.get(&id), Some(CustomPropValue::Valid(_)))
+                } else {
+                    true
                 }
-                !matches!(base.values.get(&id), Some(CustomPropValue::Valid(_)))
             }
-            None => true,
         }
     }
 
@@ -185,32 +188,35 @@ impl<'a> CustomResolver<'a> {
             },
             Some(SlotState::Done(CustomPropValue::GuaranteedInvalid))
             | Some(SlotState::Pending { .. }) => VarLookup::GuaranteedInvalid,
-            None if let Some(base) = self.delta_base => {
-                if self.delta_from_inherited
-                    && let Some(missing) = self
-                        .inherited
-                        .missing_theme_causes
-                        .as_ref()
-                        .and_then(|m| m.get(&id))
-                    && self.env.is_strict_missing_var(missing)
-                {
-                    return VarLookup::Missing(missing.clone());
-                }
-                match base.values.get(&id) {
-                    Some(CustomPropValue::Valid(s)) => VarLookup::Valid {
-                        value: s.clone(),
-                        attr_tainted: self.delta_from_inherited
-                            && self
-                                .inherited
-                                .attr_tainted_custom
-                                .as_ref()
-                                .is_some_and(|set| set.contains(&id)),
-                    },
-                    Some(CustomPropValue::GuaranteedInvalid) => VarLookup::GuaranteedInvalid,
-                    None => VarLookup::Missing(name.to_owned()),
+            None => {
+                if let Some(base) = self.delta_base {
+                    if self.delta_from_inherited
+                        && let Some(missing) = self
+                            .inherited
+                            .missing_theme_causes
+                            .as_ref()
+                            .and_then(|m| m.get(&id))
+                        && self.env.is_strict_missing_var(missing)
+                    {
+                        return VarLookup::Missing(missing.clone());
+                    }
+                    match base.values.get(&id) {
+                        Some(CustomPropValue::Valid(s)) => VarLookup::Valid {
+                            value: s.clone(),
+                            attr_tainted: self.delta_from_inherited
+                                && self
+                                    .inherited
+                                    .attr_tainted_custom
+                                    .as_ref()
+                                    .is_some_and(|set| set.contains(&id)),
+                        },
+                        Some(CustomPropValue::GuaranteedInvalid) => VarLookup::GuaranteedInvalid,
+                        None => VarLookup::Missing(name.to_owned()),
+                    }
+                } else {
+                    VarLookup::Missing(name.to_owned())
                 }
             }
-            None => VarLookup::Missing(name.to_owned()),
         }
     }
 

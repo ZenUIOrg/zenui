@@ -1135,6 +1135,7 @@ impl ThemeVars {
                 for raw in self.vars.values() {
                     total_bytes = total_bytes.saturating_add(raw.len());
                     if total_bytes > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES
+                        || raw.len() > super::resolve::MAX_VAR_EXPANDED_BYTES
                         || raw.contains('\0')
                         || has_real_var_or_attr_token(raw)
                         || parse_single_wide_keyword(raw).is_some()
