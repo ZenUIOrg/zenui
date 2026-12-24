@@ -66,9 +66,9 @@ fn classify_corners(
         let oy = cy - ylo;
         if ox > 0.0 && oy > 0.0 && corner_outside_circle(ox, oy, radii.x) {
             out.tl = true;
-            let ix = cx - xhi;
-            let iy = cy - yhi;
-            if ix >= 0.0 && iy >= 0.0 && corner_outside_or_on_circle(ix, iy, radii.x) {
+            let in_x = cx - xhi;
+            let in_y = cy - yhi;
+            if in_x >= 0.0 && in_y >= 0.0 && corner_outside_or_on_circle(in_x, in_y, radii.x) {
                 out.outside = true;
                 return out;
             }
@@ -81,9 +81,9 @@ fn classify_corners(
         let oy = cy - ylo;
         if ox > 0.0 && oy > 0.0 && corner_outside_circle(ox, oy, radii.y) {
             out.tr = true;
-            let ix = xlo - cx;
-            let iy = cy - yhi;
-            if ix >= 0.0 && iy >= 0.0 && corner_outside_or_on_circle(ix, iy, radii.y) {
+            let in_x = xlo - cx;
+            let in_y = cy - yhi;
+            if in_x >= 0.0 && in_y >= 0.0 && corner_outside_or_on_circle(in_x, in_y, radii.y) {
                 out.outside = true;
                 return out;
             }
@@ -96,9 +96,9 @@ fn classify_corners(
         let oy = yhi - cy;
         if ox > 0.0 && oy > 0.0 && corner_outside_circle(ox, oy, radii.z) {
             out.br = true;
-            let ix = xlo - cx;
-            let iy = ylo - cy;
-            if ix >= 0.0 && iy >= 0.0 && corner_outside_or_on_circle(ix, iy, radii.z) {
+            let in_x = xlo - cx;
+            let in_y = ylo - cy;
+            if in_x >= 0.0 && in_y >= 0.0 && corner_outside_or_on_circle(in_x, in_y, radii.z) {
                 out.outside = true;
                 return out;
             }
@@ -111,9 +111,9 @@ fn classify_corners(
         let oy = yhi - cy;
         if ox > 0.0 && oy > 0.0 && corner_outside_circle(ox, oy, radii.w) {
             out.bl = true;
-            let ix = cx - xhi;
-            let iy = ylo - cy;
-            if ix >= 0.0 && iy >= 0.0 && corner_outside_or_on_circle(ix, iy, radii.w) {
+            let in_x = cx - xhi;
+            let in_y = ylo - cy;
+            if in_x >= 0.0 && in_y >= 0.0 && corner_outside_or_on_circle(in_x, in_y, radii.w) {
                 out.outside = true;
                 return out;
             }
