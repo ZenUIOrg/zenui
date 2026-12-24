@@ -384,6 +384,7 @@ pub(super) fn render_frame_with_backdrops(
             max_filter_dims,
             &ctx.resolved_filters,
             &ctx.resolved_backdrops,
+            None,
             ctx.tile_budget,
             root_scene,
             ctx.resources,

@@ -139,7 +139,7 @@ pub(super) fn clamp_filter_blur_sigma(
     requested_sigma.min(max_x).min(max_y).max(0.0)
 }
 
-pub(super) fn resolve_bg_box(
+pub(crate) fn resolve_bg_box(
     border_rect: KurboRect,
     border_widths: [f32; 4],
     padding_widths: [f32; 4],

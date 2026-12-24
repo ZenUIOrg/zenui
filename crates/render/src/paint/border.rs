@@ -31,7 +31,7 @@ pub(super) fn dotted_stroke_params(w: f64) -> ([f64; 2], f64, f32) {
 }
 
 /// 解析四边有效边框宽度 `[top, right, bottom, left]`（ADR-0075 无隐式控件边框，默认 0px）。
-pub(super) fn effective_border_widths(
+pub(crate) fn effective_border_widths(
     _visual: Visual,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,

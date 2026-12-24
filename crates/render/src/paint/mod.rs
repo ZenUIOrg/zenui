@@ -56,8 +56,9 @@ use crate::scene::{
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
-pub(crate) use self::blend::ResolvedFilterSlot;
 use self::blend::{FilterBlurCtx, clamp_filter_blur_sigma};
+pub(crate) use self::blend::{ResolvedFilterSlot, resolve_bg_box};
+pub(crate) use self::border::effective_border_widths;
 use self::clip_stack::{ActiveClipStack, RawClipKind};
 pub(crate) use self::gradient::MAX_FRAME_BG_TILES;
 pub(crate) use self::records::PaintFrame;
@@ -84,6 +85,7 @@ pub(crate) fn encode(
     max_filter_dims: (u32, u32),
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
+    hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     tile_budget: &mut usize,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -125,6 +127,7 @@ pub(crate) fn encode(
         frame,
         Some(&child_spans),
         None,
+        hybrid_actions,
         scale,
         palette,
         scene_w,
@@ -195,6 +198,7 @@ pub(crate) fn encode_filtered_span_offscreen(
         frame,
         Some(child_spans),
         None,
+        None,
         scale,
         palette,
         scene_w,
@@ -226,6 +230,7 @@ pub(super) fn encode_span(
     frame: &PaintFrame,
     child_spans: Option<&[Vec<u32>]>,
     partial: Option<&PartialEncodePlan>,
+    hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     scale: f32,
     palette: RenderPalette,
     scene_w: u32,
@@ -363,6 +368,7 @@ pub(super) fn encode_span(
         frame,
         child_spans,
         partial,
+        hybrid_actions,
         scale,
         palette,
         scene_w,
@@ -396,6 +402,7 @@ fn encode_span_body(
     frame: &PaintFrame,
     child_spans: Option<&[Vec<u32>]>,
     partial: Option<&PartialEncodePlan>,
+    hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     scale: f32,
     palette: RenderPalette,
     scene_w: u32,
@@ -427,6 +434,7 @@ fn encode_span_body(
             child.item_start,
             frame,
             partial,
+            hybrid_actions,
             scale,
             palette,
             scene_w,
@@ -447,6 +455,7 @@ fn encode_span_body(
             frame,
             child_spans,
             partial,
+            hybrid_actions,
             scale,
             palette,
             scene_w,
@@ -470,6 +479,7 @@ fn encode_span_body(
         span.item_end,
         frame,
         partial,
+        hybrid_actions,
         scale,
         palette,
         scene_w,
@@ -490,6 +500,7 @@ fn encode_span_body(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_item(
     item: &DisplayItem,
+    force_foreground_only: bool,
     frame: &PaintFrame,
     scale: f32,
     palette: RenderPalette,
@@ -542,18 +553,26 @@ pub(super) fn encode_item(
                     local_visible_clip_from_components(world.components(), clip_node.world_aabb)
                 }
             };
-            let backdrop_slot = matches!(part, ElementPart::Full | ElementPart::BackdropOnly)
-                .then(|| {
-                    (pt.effects.get(item.effect_id).group_key
-                        == EffectGroupKey::Element(element.paint_key))
-                    .then(|| resolved_backdrops.get(&item.effect_id))
-                    .flatten()
-                })
-                .flatten();
+            let effective_part = if force_foreground_only {
+                ElementPart::ForegroundOnly
+            } else {
+                *part
+            };
+            let backdrop_slot = matches!(
+                effective_part,
+                ElementPart::Full | ElementPart::BackdropOnly
+            )
+            .then(|| {
+                (pt.effects.get(item.effect_id).group_key
+                    == EffectGroupKey::Element(element.paint_key))
+                .then(|| resolved_backdrops.get(&item.effect_id))
+                .flatten()
+            })
+            .flatten();
             paint_item(
                 target,
                 element,
-                *part,
+                effective_part,
                 frame.caret_visible,
                 palette,
                 resources,
@@ -1115,45 +1134,33 @@ fn local_visible_clip_from_components(
     }
 }
 
-/// 计算条目本地坐标到物理像素的完整仿射变换。
 fn world_physical_transform(world: PaintMatrix, scale: f32) -> Affine {
     if world.is_identity() && (scale - 1.0).abs() < f32::EPSILON {
         return Affine::IDENTITY;
     }
-    let [a, b, c, d, tx, ty] = world.components();
-    Affine::new([
-        f64::from(a) * f64::from(scale),
-        f64::from(b) * f64::from(scale),
-        f64::from(c) * f64::from(scale),
-        f64::from(d) * f64::from(scale),
-        f64::from(tx) * f64::from(scale),
-        f64::from(ty) * f64::from(scale),
-    ])
+    let [a, b, c, d, tx, ty] = world.components().map(f64::from);
+    let s = f64::from(scale);
+    Affine::new([a * s, b * s, c * s, d * s, tx * s, ty * s])
 }
 
-/// 内联覆盖式滚动条（坐标位于所属容器本地边框盒或视口，已挂入容器变换、裁剪与效果组）。
 fn paint_scrollbar_local(target: &mut vello_gpu::Scene, bar: Scrollbar, palette: RenderPalette) {
     let (thumb_rgba, track_rgba) = bar
         .colors()
         .unwrap_or((palette.scrollbar_thumb, palette.scrollbar_track));
     if track_rgba[3] > 0 {
-        let track = logical_rect(bar.track());
         target.set_paint(color(track_rgba));
-        target.fill_path(&rounded_path(track, RADIUS));
+        target.fill_path(&rounded_path(logical_rect(bar.track()), RADIUS));
     }
     if thumb_rgba[3] > 0 {
-        let thumb = logical_rect(bar.thumb());
         target.set_paint(color(thumb_rgba));
-        target.fill_path(&rounded_path(thumb, RADIUS));
+        target.fill_path(&rounded_path(logical_rect(bar.thumb()), RADIUS));
     }
 }
 
-/// 文本、文本装饰线与图标共用的绘制颜色：显式/级联文本色优先，否则回落调色板默认前景色。
 fn text_paint(_element: &PaintElement, style: ResolvedStyle, palette: RenderPalette) -> [u8; 4] {
     style.text_color().map_or(palette.text, resolve_color)
 }
 
-/// 解析元素生效的背景底色（ADR-0075 无样式透明默认：仅当 CSS 声明了非透明 `background-color` 时绘制）。
 fn resolve_background_color(
     _element: &PaintElement,
     style: ResolvedStyle,
