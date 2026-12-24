@@ -11,7 +11,9 @@
 //! 7. used-value 修正（`border-style: none|hidden` 边框宽度归零与 `forced-colors` 强制配色）。
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
@@ -71,6 +73,138 @@ pub(super) struct PhysicalCandidate {
     pub(super) expanded: ExpandedDecl,
     pub(super) label: Option<String>,
     pub(super) from_default_sheet: bool,
+}
+
+/// 按 [`StandardProperty`] 枚举下标直接寻址的复用槽位表（消除每元素 `BTreeMap` 节点分配）。
+struct PhysicalSlotTable {
+    slots: Vec<Vec<PhysicalCandidate>>,
+    touched: Vec<StandardProperty>,
+}
+
+impl PhysicalSlotTable {
+    fn new() -> Self {
+        let count = StandardProperty::ALL.len();
+        let mut slots = Vec::with_capacity(count);
+        slots.resize_with(count, Vec::new);
+        Self {
+            slots,
+            touched: Vec::with_capacity(32),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, prop: StandardProperty, cand: PhysicalCandidate) {
+        let slot = &mut self.slots[prop as usize];
+        if slot.is_empty() {
+            self.touched.push(prop);
+        }
+        slot.push(cand);
+    }
+
+    #[inline]
+    fn get(&self, prop: StandardProperty) -> Option<&[PhysicalCandidate]> {
+        let slot = &self.slots[prop as usize];
+        (!slot.is_empty()).then_some(slot.as_slice())
+    }
+
+    #[inline]
+    fn contains_key(&self, prop: StandardProperty) -> bool {
+        !self.slots[prop as usize].is_empty()
+    }
+
+    fn sort_touched(&mut self) {
+        self.touched.sort_unstable();
+    }
+
+    fn clear(&mut self) {
+        for prop in self.touched.drain(..) {
+            let slot = &mut self.slots[prop as usize];
+            slot.clear();
+            if slot.capacity() > 64 {
+                slot.shrink_to(16);
+            }
+        }
+        if self.touched.capacity() > 128 {
+            self.touched.shrink_to(64);
+        }
+    }
+}
+
+/// 线程局部复用求值暂存区（可重入、早退/panic 自动清空）。
+struct CascadeScratch {
+    raw_standard: Vec<RawCandidate>,
+    direction_cands: Vec<RawCandidate>,
+    physical_slots: PhysicalSlotTable,
+}
+
+impl CascadeScratch {
+    fn new() -> Self {
+        Self {
+            raw_standard: Vec::with_capacity(64),
+            direction_cands: Vec::with_capacity(4),
+            physical_slots: PhysicalSlotTable::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.raw_standard.clear();
+        if self.raw_standard.capacity() > 512 {
+            self.raw_standard.shrink_to(128);
+        }
+        self.direction_cands.clear();
+        if self.direction_cands.capacity() > 32 {
+            self.direction_cands.shrink_to(8);
+        }
+        self.physical_slots.clear();
+    }
+}
+
+thread_local! {
+    static CASCADE_SCRATCH: RefCell<CascadeScratch> = RefCell::new(CascadeScratch::new());
+}
+
+enum ScratchLease<'a> {
+    Borrowed(std::cell::RefMut<'a, CascadeScratch>),
+    Owned(Box<CascadeScratch>),
+}
+
+struct ScratchGuard<'a>(ScratchLease<'a>);
+
+impl<'a> ScratchGuard<'a> {
+    fn acquire(cell: &'a RefCell<CascadeScratch>) -> Self {
+        match cell.try_borrow_mut() {
+            Ok(borrow) => Self(ScratchLease::Borrowed(borrow)),
+            Err(_) => Self(ScratchLease::Owned(Box::new(CascadeScratch::new()))),
+        }
+    }
+}
+
+impl Deref for ScratchGuard<'_> {
+    type Target = CascadeScratch;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            ScratchLease::Borrowed(b) => b,
+            ScratchLease::Owned(o) => o,
+        }
+    }
+}
+
+impl DerefMut for ScratchGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.0 {
+            ScratchLease::Borrowed(b) => b,
+            ScratchLease::Owned(o) => o,
+        }
+    }
+}
+
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.deref_mut().clear();
+    }
 }
 
 /// 不带追踪信息的生产求值入口。
@@ -177,10 +311,12 @@ pub(crate) fn resolve_layers_with_trace_inner(
 
 fn validate_inline_for_current(inline: &[InlineDecl]) -> Result<(), ResolveError> {
     for &entry in inline {
-        super::capability_resolve::check_compiled_decl_for_current(
-            entry.decl(),
-            super::capability::RuleTargetContext::INLINE,
-        )?;
+        if !entry.is_checked_current() {
+            super::capability_resolve::check_compiled_decl_for_current(
+                entry.decl(),
+                super::capability::RuleTargetContext::INLINE,
+            )?;
+        }
     }
     Ok(())
 }
@@ -195,10 +331,12 @@ fn collect_inline_candidates(
     for (idx, &entry) in inline.iter().enumerate() {
         let decl = entry.decl();
         if is_current {
-            super::capability_resolve::check_compiled_decl_for_current(
-                decl,
-                super::capability::RuleTargetContext::INLINE,
-            )?;
+            if !entry.is_checked_current() {
+                super::capability_resolve::check_compiled_decl_for_current(
+                    decl,
+                    super::capability::RuleTargetContext::INLINE,
+                )?;
+            }
         } else if !super::capability_resolve::allows_inline_decl_in_full_cascade(decl) {
             continue;
         }
@@ -242,7 +380,39 @@ fn resolve_layers_core(
     parent_style: Option<&ComputedStyle>,
     env: &Environment,
     record_trace: bool,
+    dep_recorder: Option<&mut MatchDepRecorder>,
+) -> Result<CoreResolveResult, ResolveError> {
+    CASCADE_SCRATCH.with(|cell| {
+        let mut scratch = ScratchGuard::acquire(cell);
+        resolve_layers_core_with_scratch(
+            layers,
+            default_counts,
+            ancestor_counts,
+            ephemeral_custom_props,
+            facts,
+            inherited,
+            parent_style,
+            env,
+            record_trace,
+            dep_recorder,
+            &mut scratch,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_layers_core_with_scratch(
+    layers: &StyleLayers<'_>,
+    default_counts: (usize, usize),
+    ancestor_counts: (usize, usize),
+    ephemeral_custom_props: &[(CustomPropId, &str)],
+    facts: &Facts,
+    inherited: &Inherited,
+    parent_style: Option<&ComputedStyle>,
+    env: &Environment,
+    record_trace: bool,
     mut dep_recorder: Option<&mut MatchDepRecorder>,
+    scratch: &mut CascadeScratch,
 ) -> Result<CoreResolveResult, ResolveError> {
     // `CURRENT` 档位下在构层与规则匹配前对全部未审核样式表执行 fail-closed 准入检查。
     let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
@@ -281,7 +451,7 @@ fn resolve_layers_core(
 
     // 阶段 1b：跨样式表收集全部命中规则声明。
     let mut raw_custom: BTreeMap<CustomPropId, Vec<RawCandidate>> = BTreeMap::new();
-    let mut raw_standard: Vec<RawCandidate> = Vec::new();
+    let raw_standard = &mut scratch.raw_standard;
     let mut matched_specificity: BTreeMap<String, CascadeSpecificity> = BTreeMap::new();
 
     for (origin, sheets, default_cnt, ancestor_cnt) in [
@@ -304,7 +474,7 @@ fn resolve_layers_core(
             &prop_defs,
             env,
             &mut raw_custom,
-            &mut raw_standard,
+            raw_standard,
             &mut matched_specificity,
             record_trace,
             dep_recorder.as_deref_mut(),
@@ -320,7 +490,7 @@ fn resolve_layers_core(
             is_current,
             inline_ll,
             &mut raw_custom,
-            &mut raw_standard,
+            raw_standard,
         )?;
     } else if is_current && !layers.inline.is_empty() {
         validate_inline_for_current(layers.inline)?;
@@ -357,13 +527,14 @@ fn resolve_layers_core(
 
     // 阶段 3：求值 `direction`（独立于 `all` 简写，可使用 `var()` 与 `inherit`）。
     let mut tracker = WrittenTracker::new(inherited.written_inherited);
-    let direction_cands: Vec<RawCandidate> = raw_standard
-        .iter()
-        .filter(|c| c.decl.property == PropertyId::Standard(StandardProperty::Direction))
-        .cloned()
-        .collect();
+    let direction_cands = &mut scratch.direction_cands;
+    for c in raw_standard.iter() {
+        if c.decl.property == PropertyId::Standard(StandardProperty::Direction) {
+            direction_cands.push(c.clone());
+        }
+    }
     let (resolved_dir, dir_author_won, dir_trace) = resolve_direction(
-        &direction_cands,
+        direction_cands,
         &custom_state,
         facts,
         inherited,
@@ -377,8 +548,8 @@ fn resolve_layers_core(
     );
 
     // 阶段 4：按已解析的 `direction` 统一展开简写并映射逻辑属性到物理长手。
-    let mut physical_slots: BTreeMap<StandardProperty, Vec<PhysicalCandidate>> = BTreeMap::new();
-    for cand in &raw_standard {
+    let physical_slots = &mut scratch.physical_slots;
+    for cand in raw_standard.iter() {
         let PropertyId::Standard(std_prop) = cand.decl.property else {
             continue;
         };
@@ -391,10 +562,9 @@ fn resolve_layers_core(
             let raw_var_text = cand.decl.value.raw_var_text_ref().map(Cow::Borrowed);
             let direct_var_id = cand.decl.value.direct_var().and_then(|(_, id)| id);
             let has_var_or_attr = cand.decl.value.has_var_or_attr();
-            physical_slots
-                .entry(target)
-                .or_default()
-                .push(PhysicalCandidate {
+            physical_slots.push(
+                target,
+                PhysicalCandidate {
                     key: cand.key,
                     logical_layer: cand.logical_layer,
                     expanded: ExpandedDecl::Direct {
@@ -406,7 +576,8 @@ fn resolve_layers_core(
                     },
                     label: cand.label.clone(),
                     from_default_sheet: cand.from_default_sheet,
-                });
+                },
+            );
             continue;
         }
         let css_val = cand.decl.value.to_css_value_cow();
@@ -418,18 +589,19 @@ fn resolve_layers_core(
                 ExpandedDecl::Direct { target, .. } => *target,
                 ExpandedDecl::PendingShorthand { target, .. } => *target,
             };
-            physical_slots
-                .entry(target)
-                .or_default()
-                .push(PhysicalCandidate {
+            physical_slots.push(
+                target,
+                PhysicalCandidate {
                     key: cand.key,
                     logical_layer: cand.logical_layer,
                     expanded,
                     label: cand.label.clone(),
                     from_default_sheet: cand.from_default_sheet,
-                });
+                },
+            );
         }
     }
+    physical_slots.sort_touched();
 
     let mut style = initial_style_from_inherited(inherited, resolved_dir, is_current);
 
@@ -478,7 +650,7 @@ fn resolve_layers_core(
     };
     let mut cyclic_shorthand_keys: BTreeSet<CascadeKey> = BTreeSet::new();
     let mut pending_shorthand_cache: PendingShorthandCache = BTreeMap::new();
-    if let Some(cands) = physical_slots.get(&StandardProperty::ForcedColorAdjust) {
+    if let Some(cands) = physical_slots.get(StandardProperty::ForcedColorAdjust) {
         let outcome = eval_physical_slot(
             StandardProperty::ForcedColorAdjust,
             cands,
@@ -500,7 +672,7 @@ fn resolve_layers_core(
         )?;
         tracker.record(StandardProperty::ForcedColorAdjust, outcome);
     }
-    if let Some(cands) = physical_slots.get(&StandardProperty::ColorScheme) {
+    if let Some(cands) = physical_slots.get(StandardProperty::ColorScheme) {
         let outcome = eval_physical_slot(
             StandardProperty::ColorScheme,
             cands,
@@ -563,7 +735,7 @@ fn resolve_layers_core(
         used_color_scheme,
         calc: font_size_ctx,
     };
-    if let Some(cands) = physical_slots.get(&StandardProperty::FontSize) {
+    if let Some(cands) = physical_slots.get(StandardProperty::FontSize) {
         let mut font_size_cyclic = false;
         let mut fs_cyclic_key: Option<CascadeKey> = None;
         if custom_state.has_deferred_cycle_targets(true)
@@ -594,7 +766,7 @@ fn resolve_layers_core(
             // 在应用 `font-size` 前预检 `line-height` 分量的 `lh` 环（不短接，确保双环两端均断环），
             // 防止半生效（`font-size` 生效而 `line-height`/`font-family` IACVT）。
             if let Some(key) = fs_shorthand_key
-                && let Some(lh_cands) = physical_slots.get(&StandardProperty::LineHeight)
+                && let Some(lh_cands) = physical_slots.get(StandardProperty::LineHeight)
                 && let Some((raw_lh, wrappers_lh, lh_key, _)) = winning_candidate_var_raw(
                     lh_cands,
                     StandardProperty::LineHeight,
@@ -712,7 +884,7 @@ fn resolve_layers_core(
         used_color_scheme,
         calc: line_height_ctx,
     };
-    if let Some(cands) = physical_slots.get(&StandardProperty::LineHeight) {
+    if let Some(cands) = physical_slots.get(StandardProperty::LineHeight) {
         let mut line_height_cyclic = false;
         let mut lh_cyclic_key: Option<CascadeKey> = None;
         if (custom_state.has_deferred_cycle_targets(false) || !cyclic_shorthand_keys.is_empty())
@@ -870,7 +1042,7 @@ fn resolve_layers_core(
         used_color_scheme,
         calc: elem_calc_ctx,
     };
-    if let Some(cands) = physical_slots.get(&StandardProperty::Color) {
+    if let Some(cands) = physical_slots.get(StandardProperty::Color) {
         let outcome = eval_physical_slot(
             StandardProperty::Color,
             cands,
@@ -937,7 +1109,7 @@ fn resolve_layers_core(
     }
 
     // 阶段 6b：按确定性属性枚举顺序求值其余所有物理长手。
-    for (&prop, cands) in &physical_slots {
+    for &prop in &physical_slots.touched {
         if matches!(
             prop,
             StandardProperty::ColorScheme
@@ -948,6 +1120,7 @@ fn resolve_layers_core(
         ) {
             continue;
         }
+        let cands = &physical_slots.slots[prop as usize];
         let outcome = eval_physical_slot(
             prop,
             cands,
@@ -1014,8 +1187,8 @@ fn resolve_layers_core(
     }
     canonicalize_sparse_blocks(&mut style);
 
-    let container_type_explicit = physical_slots.contains_key(&StandardProperty::ContainerType);
-    let container_name_explicit = physical_slots.contains_key(&StandardProperty::ContainerName);
+    let container_type_explicit = physical_slots.contains_key(StandardProperty::ContainerType);
+    let container_name_explicit = physical_slots.contains_key(StandardProperty::ContainerName);
     // 写入自定义属性槽位与追踪表
     custom_state.commit_into_style(&mut style, &mut prop_traces, record_trace);
     style.finalize_propagation_state(

@@ -14,7 +14,7 @@ use super::facts::{Environment, Facts, ResolveError, StrictMissing};
 use super::property::StandardProperty;
 use super::resolve::PhysicalCandidate;
 use super::resolve_apply::apply_standard_longhand;
-use super::resolve_apply_eval::eval_font_size;
+use super::resolve_apply_eval::eval_font_size_opt_text;
 use super::resolve_attr::has_attr_tainted_url;
 use super::resolve_custom::{
     CustomResolver, reparse_substituted_value, substitute_resolved_vars_checked,
@@ -399,17 +399,18 @@ pub(super) fn eval_physical_slot(
             }
         }
         Some(val) => {
+            let need_text = !is_current || record_trace;
             if prop == StandardProperty::FontSize {
-                if let Some((px, txt)) = eval_font_size(val, calc_ctx) {
+                if let Some((px, txt)) = eval_font_size_opt_text(val, calc_ctx, need_text) {
                     style.text.font_size = px;
                     if record_trace {
-                        applied_text = Some(txt);
+                        applied_text = Some(txt.into_owned());
                     }
                 } else {
                     iacvt = true;
                 }
             } else if let Some(outcome) = apply_standard_longhand(
-                prop, val, style, calc_ctx, color_ctx, facts, inherited, env,
+                prop, val, style, calc_ctx, color_ctx, facts, inherited, env, need_text,
             )? {
                 if prop == StandardProperty::Color {
                     let is_direct_current_color = matches!(

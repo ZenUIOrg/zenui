@@ -1,5 +1,6 @@
 //! 背景图层（`background-image` / `position` / `repeat` / `origin` / `clip` / `attachment`）与 `object-position` 求值辅助。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator};
@@ -1013,7 +1014,8 @@ pub(crate) fn eval_cursor_value(
     value: &CssValue,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
-) -> Option<(CursorVal, String)> {
+    need_text: bool,
+) -> Option<(CursorVal, Cow<'static, str>)> {
     let entries: &[CssValue] = match value {
         CssValue::List {
             separator: ListSeparator::Comma,
@@ -1025,48 +1027,52 @@ pub(crate) fn eval_cursor_value(
     let CssValue::Ident(kw) = last else {
         return None;
     };
-    let lower = kw.to_ascii_lowercase();
-    let cursor = match lower.as_str() {
-        "auto" => CursorVal::Auto,
-        "default" => CursorVal::Default,
-        "none" => CursorVal::None,
-        "context-menu" => CursorVal::ContextMenu,
-        "help" => CursorVal::Help,
-        "pointer" => CursorVal::Pointer,
-        "progress" => CursorVal::Progress,
-        "wait" => CursorVal::Wait,
-        "cell" => CursorVal::Cell,
-        "crosshair" => CursorVal::Crosshair,
-        "text" => CursorVal::Text,
-        "vertical-text" => CursorVal::VerticalText,
-        "alias" => CursorVal::Alias,
-        "copy" => CursorVal::Copy,
-        "move" => CursorVal::Move,
-        "no-drop" => CursorVal::NoDrop,
-        "not-allowed" => CursorVal::NotAllowed,
-        "grab" => CursorVal::Grab,
-        "grabbing" => CursorVal::Grabbing,
-        "all-scroll" => CursorVal::AllScroll,
-        "col-resize" => CursorVal::ColResize,
-        "row-resize" => CursorVal::RowResize,
-        "n-resize" => CursorVal::NResize,
-        "e-resize" => CursorVal::EResize,
-        "s-resize" => CursorVal::SResize,
-        "w-resize" => CursorVal::WResize,
-        "ne-resize" => CursorVal::NeResize,
-        "nw-resize" => CursorVal::NwResize,
-        "se-resize" => CursorVal::SeResize,
-        "sw-resize" => CursorVal::SwResize,
-        "ew-resize" => CursorVal::EwResize,
-        "ns-resize" => CursorVal::NsResize,
-        "nesw-resize" => CursorVal::NeswResize,
-        "nwse-resize" => CursorVal::NwseResize,
-        "zoom-in" => CursorVal::ZoomIn,
-        "zoom-out" => CursorVal::ZoomOut,
+    let lower: Cow<'_, str> = if kw.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(kw.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(kw.as_str())
+    };
+    let (cursor, canon): (CursorVal, &'static str) = match lower.as_ref() {
+        "auto" => (CursorVal::Auto, "auto"),
+        "default" => (CursorVal::Default, "default"),
+        "none" => (CursorVal::None, "none"),
+        "context-menu" => (CursorVal::ContextMenu, "context-menu"),
+        "help" => (CursorVal::Help, "help"),
+        "pointer" => (CursorVal::Pointer, "pointer"),
+        "progress" => (CursorVal::Progress, "progress"),
+        "wait" => (CursorVal::Wait, "wait"),
+        "cell" => (CursorVal::Cell, "cell"),
+        "crosshair" => (CursorVal::Crosshair, "crosshair"),
+        "text" => (CursorVal::Text, "text"),
+        "vertical-text" => (CursorVal::VerticalText, "vertical-text"),
+        "alias" => (CursorVal::Alias, "alias"),
+        "copy" => (CursorVal::Copy, "copy"),
+        "move" => (CursorVal::Move, "move"),
+        "no-drop" => (CursorVal::NoDrop, "no-drop"),
+        "not-allowed" => (CursorVal::NotAllowed, "not-allowed"),
+        "grab" => (CursorVal::Grab, "grab"),
+        "grabbing" => (CursorVal::Grabbing, "grabbing"),
+        "all-scroll" => (CursorVal::AllScroll, "all-scroll"),
+        "col-resize" => (CursorVal::ColResize, "col-resize"),
+        "row-resize" => (CursorVal::RowResize, "row-resize"),
+        "n-resize" => (CursorVal::NResize, "n-resize"),
+        "e-resize" => (CursorVal::EResize, "e-resize"),
+        "s-resize" => (CursorVal::SResize, "s-resize"),
+        "w-resize" => (CursorVal::WResize, "w-resize"),
+        "ne-resize" => (CursorVal::NeResize, "ne-resize"),
+        "nw-resize" => (CursorVal::NwResize, "nw-resize"),
+        "se-resize" => (CursorVal::SeResize, "se-resize"),
+        "sw-resize" => (CursorVal::SwResize, "sw-resize"),
+        "ew-resize" => (CursorVal::EwResize, "ew-resize"),
+        "ns-resize" => (CursorVal::NsResize, "ns-resize"),
+        "nesw-resize" => (CursorVal::NeswResize, "nesw-resize"),
+        "nwse-resize" => (CursorVal::NwseResize, "nwse-resize"),
+        "zoom-in" => (CursorVal::ZoomIn, "zoom-in"),
+        "zoom-out" => (CursorVal::ZoomOut, "zoom-out"),
         _ => return None,
     };
     if prefix.is_empty() {
-        return Some((cursor, lower));
+        return Some((cursor, Cow::Borrowed(canon)));
     }
     let eval_hotspot = |h: &CssValue| -> Option<i32> {
         let v = eval_css_qty(h, calc_ctx)?.to_number()?;
@@ -1082,7 +1088,11 @@ pub(crate) fn eval_cursor_value(
             Some(v.trunc().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
         }
     };
-    let mut parts = Vec::with_capacity(entries.len());
+    let mut parts = if need_text {
+        Vec::with_capacity(entries.len())
+    } else {
+        Vec::new()
+    };
     for entry in prefix {
         let items = space_items(entry)?;
         let img_txt = match items.first()? {
@@ -1097,17 +1107,27 @@ pub(crate) fn eval_cursor_value(
             _ => return None,
         };
         match items {
-            [_] => parts.push(img_txt),
+            [_] => {
+                if need_text {
+                    parts.push(img_txt);
+                }
+            }
             [_, x, y] => {
                 let hx = eval_hotspot(x)?;
                 let hy = eval_hotspot(y)?;
-                parts.push(format!("{img_txt} {hx} {hy}"));
+                if need_text {
+                    parts.push(format!("{img_txt} {hx} {hy}"));
+                }
             }
             _ => return None,
         }
     }
-    parts.push(lower);
-    Some((cursor, parts.join(", ")))
+    if need_text {
+        parts.push(canon.to_owned());
+        Some((cursor, Cow::Owned(parts.join(", "))))
+    } else {
+        Some((cursor, Cow::Borrowed("")))
+    }
 }
 
 /// 求值并规范化 `background-size` / `mask-size`（非负长度/百分比钳制及单值补 `auto`）。

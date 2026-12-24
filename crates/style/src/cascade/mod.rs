@@ -377,15 +377,48 @@ impl Parse {
 }
 
 /// inline 原点的一条统一级联声明（天然携带 `!important` 标记）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct InlineDecl {
     decl: Decl,
+    /// 已在构造入口通过 [`CapabilityMatrix::CURRENT`] 校验（`PartialEq`/`Eq`/`Hash` 忽略此位）。
+    checked_current: bool,
+}
+
+impl PartialEq for InlineDecl {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.decl == other.decl
+    }
+}
+
+impl Eq for InlineDecl {}
+
+impl std::hash::Hash for InlineDecl {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.decl.hash(state);
+    }
 }
 
 impl InlineDecl {
     /// 构造一条统一级联 [`Decl`] 形态的 inline 声明。
     pub const fn from_decl(decl: Decl) -> Self {
-        Self { decl }
+        Self {
+            decl,
+            checked_current: false,
+        }
+    }
+
+    const fn from_checked_decl(decl: Decl, checked_current: bool) -> Self {
+        Self {
+            decl,
+            checked_current,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_checked_current(self) -> bool {
+        self.checked_current
     }
 
     /// 解析 `style="…"` 内联 CSS 文本并按能力矩阵校验，产出带 `!important` 的 [`InlineDecl`] 列表。
@@ -394,9 +427,10 @@ impl InlineDecl {
     ///
     /// 声明语法错误、属性或值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
     pub fn parse_css(input: &str, matrix: CapabilityMatrix) -> Result<Vec<Self>, SheetParseError> {
+        let checked = matrix.profile() == CapabilityProfile::Current;
         Ok(sheet::parse_inline_decls(input, matrix)?
             .into_iter()
-            .map(Self::from_decl)
+            .map(|decl| Self::from_checked_decl(decl, checked))
             .collect())
     }
 
@@ -413,9 +447,10 @@ impl InlineDecl {
         value: &str,
         matrix: CapabilityMatrix,
     ) -> Result<Vec<Self>, SheetParseError> {
+        let checked = matrix.profile() == CapabilityProfile::Current;
         Ok(sheet::parse_single_property_decls(property, value, matrix)?
             .into_iter()
-            .map(Self::from_decl)
+            .map(|decl| Self::from_checked_decl(decl, checked))
             .collect())
     }
 

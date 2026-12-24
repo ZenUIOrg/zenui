@@ -409,6 +409,7 @@ impl CompiledKeyframeTimeline {
                     &dummy_facts,
                     &dummy_inherited,
                     env,
+                    false,
                 ) {
                     Ok(Some(outcome)) => {
                         if prop != StandardProperty::Color {

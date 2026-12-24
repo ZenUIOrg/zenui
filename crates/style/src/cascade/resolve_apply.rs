@@ -1,5 +1,6 @@
 //! 标准 CSS 长手属性求值、[`ComputedStyle`] 写入与规范计算值格式化（布局与绘制分派）。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use zenui_css::value::{CssValue, ListSeparator};
@@ -18,8 +19,9 @@ use super::decl_validate_fn::is_single_string_url_fn;
 use super::facts::{Environment, Facts, ResolveError};
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{
-    eval_align_for_prop, eval_aspect_ratio, eval_border_style, eval_border_width, eval_integer,
-    eval_lp, eval_lp_or_auto, eval_size,
+    eval_align_for_prop_cow, eval_aspect_ratio, eval_border_style_opt_text,
+    eval_border_width_opt_text, eval_integer, eval_lp_opt_text, eval_lp_or_auto_opt_text,
+    eval_size_opt_text,
 };
 use super::resolve_apply_text_fx::apply_typography_and_effects;
 use super::resolve_current_color::{CurrentColorTemplate, compile_current_color_template};
@@ -74,6 +76,33 @@ pub(crate) struct AppliedLonghand {
     pub(crate) current_color_template: Option<CurrentColorTemplate>,
 }
 
+#[inline]
+pub(crate) fn opt_static_text(s: &'static str, need_text: bool) -> String {
+    if need_text {
+        s.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+#[inline]
+pub(crate) fn opt_cow_text(s: Cow<'static, str>, need_text: bool) -> String {
+    if need_text {
+        s.into_owned()
+    } else {
+        String::new()
+    }
+}
+
+#[inline]
+pub(crate) fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 /// 将已代换 `var()` 的标准长手值求值并写入 `style`；返回 `Ok(None)` 表示值对该属性语法非法（IACVT）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_standard_longhand(
@@ -85,6 +114,7 @@ pub(crate) fn apply_standard_longhand(
     facts: &Facts,
     inherited: &Inherited,
     env: &Environment,
+    need_text: bool,
 ) -> Result<Option<AppliedLonghand>, ResolveError> {
     use StandardProperty as P;
     let mut current_color_template: Option<CurrentColorTemplate> = None;
@@ -99,71 +129,77 @@ pub(crate) fn apply_standard_longhand(
                 matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("-webkit-box"));
             AppliedOutcome {
                 color: None,
-                css_text: css_text.to_owned(),
+                css_text: opt_static_text(css_text, need_text),
             }
         }
         P::Position => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.layout.position = match lower.as_str() {
-                "static" => PositionVal::Static,
-                "relative" => PositionVal::Relative,
-                "absolute" => PositionVal::Absolute,
-                "fixed" => PositionVal::Fixed,
-                "sticky" => PositionVal::Sticky,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "static" => (PositionVal::Static, "static"),
+                "relative" => (PositionVal::Relative, "relative"),
+                "absolute" => (PositionVal::Absolute, "absolute"),
+                "fixed" => (PositionVal::Fixed, "fixed"),
+                "sticky" => (PositionVal::Sticky, "sticky"),
                 _ => return Ok(None),
             };
+            style.layout.position = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::BoxSizing => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.layout.box_sizing = match lower.as_str() {
-                "content-box" => super::computed::BoxSizingVal::ContentBox,
-                "border-box" => super::computed::BoxSizingVal::BorderBox,
-                _ => return Ok(None),
+            let (val, canon) = if s.eq_ignore_ascii_case("content-box") {
+                (super::computed::BoxSizingVal::ContentBox, "content-box")
+            } else if s.eq_ignore_ascii_case("border-box") {
+                (super::computed::BoxSizingVal::BorderBox, "border-box")
+            } else {
+                return Ok(None);
             };
+            style.layout.box_sizing = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::Visibility => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.layout.visibility = match lower.as_str() {
-                "visible" => VisibilityVal::Visible,
-                "hidden" => VisibilityVal::Hidden,
-                "collapse" => VisibilityVal::Collapse,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "visible" => (VisibilityVal::Visible, "visible"),
+                "hidden" => (VisibilityVal::Hidden, "hidden"),
+                "collapse" => (VisibilityVal::Collapse, "collapse"),
                 _ => return Ok(None),
             };
+            style.layout.visibility = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::Isolation => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.layout.isolation = match lower.as_str() {
-                "auto" => IsolationVal::Auto,
-                "isolate" => IsolationVal::Isolate,
-                _ => return Ok(None),
+            let (val, canon) = if s.eq_ignore_ascii_case("auto") {
+                (IsolationVal::Auto, "auto")
+            } else if s.eq_ignore_ascii_case("isolate") {
+                (IsolationVal::Isolate, "isolate")
+            } else {
+                return Ok(None);
             };
+            style.layout.isolation = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::ZIndex => {
@@ -171,13 +207,17 @@ pub(crate) fn apply_standard_longhand(
                 style.layout.z_index = ZIndexVal::Auto;
                 AppliedOutcome {
                     color: None,
-                    css_text: "auto".to_owned(),
+                    css_text: opt_static_text("auto", need_text),
                 }
             } else if let Some(n) = eval_integer(value, calc_ctx) {
                 style.layout.z_index = ZIndexVal::Integer(n);
                 AppliedOutcome {
                     color: None,
-                    css_text: n.to_string(),
+                    css_text: if need_text {
+                        n.to_string()
+                    } else {
+                        String::new()
+                    },
                 }
             } else {
                 return Ok(None);
@@ -190,50 +230,56 @@ pub(crate) fn apply_standard_longhand(
             style.layout.order = n;
             AppliedOutcome {
                 color: None,
-                css_text: format_css_number(f64::from(n)),
+                css_text: if need_text {
+                    format_css_number(f64::from(n))
+                } else {
+                    String::new()
+                },
             }
         }
         P::Float => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.layout.float = match lower.as_str() {
-                "none" => FloatVal::None,
-                "left" => FloatVal::Left,
-                "right" => FloatVal::Right,
-                "inline-start" => FloatVal::InlineStart,
-                "inline-end" => FloatVal::InlineEnd,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "none" => (FloatVal::None, "none"),
+                "left" => (FloatVal::Left, "left"),
+                "right" => (FloatVal::Right, "right"),
+                "inline-start" => (FloatVal::InlineStart, "inline-start"),
+                "inline-end" => (FloatVal::InlineEnd, "inline-end"),
                 _ => return Ok(None),
             };
+            style.layout.float = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::Clear => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.layout.clear = match lower.as_str() {
-                "none" => ClearVal::None,
-                "left" => ClearVal::Left,
-                "right" => ClearVal::Right,
-                "both" => ClearVal::Both,
-                "inline-start" => ClearVal::InlineStart,
-                "inline-end" => ClearVal::InlineEnd,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "none" => (ClearVal::None, "none"),
+                "left" => (ClearVal::Left, "left"),
+                "right" => (ClearVal::Right, "right"),
+                "both" => (ClearVal::Both, "both"),
+                "inline-start" => (ClearVal::InlineStart, "inline-start"),
+                "inline-end" => (ClearVal::InlineEnd, "inline-end"),
                 _ => return Ok(None),
             };
+            style.layout.clear = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
 
         // --- Padding（非负） ---
         P::PaddingTop | P::PaddingRight | P::PaddingBottom | P::PaddingLeft => {
-            let Some((lp, txt)) = eval_lp(value, calc_ctx, true) else {
+            let Some((lp, txt)) = eval_lp_opt_text(value, calc_ctx, true, need_text) else {
                 return Ok(None);
             };
             match prop {
@@ -245,13 +291,13 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
 
         // --- Margin（可负、可 auto） ---
         P::MarginTop | P::MarginRight | P::MarginBottom | P::MarginLeft => {
-            let Some((v, txt)) = eval_lp_or_auto(value, calc_ctx, false) else {
+            let Some((v, txt)) = eval_lp_or_auto_opt_text(value, calc_ctx, false, need_text) else {
                 return Ok(None);
             };
             match prop {
@@ -263,13 +309,13 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
 
         // --- Insets（可负、可 auto） ---
         P::Top | P::Right | P::Bottom | P::Left => {
-            let Some((v, txt)) = eval_lp_or_auto(value, calc_ctx, false) else {
+            let Some((v, txt)) = eval_lp_or_auto_opt_text(value, calc_ctx, false, need_text) else {
                 return Ok(None);
             };
             match prop {
@@ -281,18 +327,19 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
 
         // --- Sizing ---
         P::Width | P::Height | P::MinWidth | P::MinHeight | P::FlexBasis => {
-            let Some((sz, txt)) = eval_size(
+            let Some((sz, txt)) = eval_size_opt_text(
                 value,
                 calc_ctx,
                 false,
                 prop == P::FlexBasis,
                 prop != P::FlexBasis,
+                need_text,
             ) else {
                 return Ok(None);
             };
@@ -306,11 +353,12 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::MaxWidth | P::MaxHeight => {
-            let Some((sz, txt)) = eval_size(value, calc_ctx, true, false, true) else {
+            let Some((sz, txt)) = eval_size_opt_text(value, calc_ctx, true, false, true, need_text)
+            else {
                 return Ok(None);
             };
             match prop {
@@ -320,7 +368,7 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::AspectRatio => {
@@ -336,7 +384,7 @@ pub(crate) fn apply_standard_longhand(
 
         // --- Border widths / styles / radii ---
         P::BorderTopWidth | P::BorderRightWidth | P::BorderBottomWidth | P::BorderLeftWidth => {
-            let Some((px, txt)) = eval_border_width(value, calc_ctx) else {
+            let Some((px, txt)) = eval_border_width_opt_text(value, calc_ctx, need_text) else {
                 return Ok(None);
             };
             match prop {
@@ -348,11 +396,11 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle => {
-            let Some((st, txt)) = eval_border_style(value, false) else {
+            let Some((st, txt)) = eval_border_style_opt_text(value, false) else {
                 return Ok(None);
             };
             match prop {
@@ -364,7 +412,7 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::BorderTopLeftRadius
@@ -380,19 +428,25 @@ pub(crate) fn apply_standard_longhand(
             };
             let (rx, ry, txt) = match items {
                 [x] => {
-                    let Some((lp, t)) = eval_lp(x, calc_ctx, true) else {
+                    let Some((lp, t)) = eval_lp_opt_text(x, calc_ctx, true, need_text) else {
                         return Ok(None);
                     };
-                    (lp, lp, t)
+                    (lp, lp, opt_cow_text(t, need_text))
                 }
                 [x, y] => {
-                    let Some((lx, tx)) = eval_lp(x, calc_ctx, true) else {
+                    let Some((lx, tx)) = eval_lp_opt_text(x, calc_ctx, true, need_text) else {
                         return Ok(None);
                     };
-                    let Some((ly, ty)) = eval_lp(y, calc_ctx, true) else {
+                    let Some((ly, ty)) = eval_lp_opt_text(y, calc_ctx, true, need_text) else {
                         return Ok(None);
                     };
-                    let txt = if lx == ly { tx } else { format!("{tx} {ty}") };
+                    let txt = if !need_text {
+                        String::new()
+                    } else if lx == ly {
+                        tx.into_owned()
+                    } else {
+                        format!("{tx} {ty}")
+                    };
                     (lx, ly, txt)
                 }
                 _ => return Ok(None),
@@ -433,33 +487,35 @@ pub(crate) fn apply_standard_longhand(
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.layout.flex_direction = match lower.as_str() {
-                "row" => FlexDirectionVal::Row,
-                "row-reverse" => FlexDirectionVal::RowReverse,
-                "column" => FlexDirectionVal::Column,
-                "column-reverse" => FlexDirectionVal::ColumnReverse,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "row" => (FlexDirectionVal::Row, "row"),
+                "row-reverse" => (FlexDirectionVal::RowReverse, "row-reverse"),
+                "column" => (FlexDirectionVal::Column, "column"),
+                "column-reverse" => (FlexDirectionVal::ColumnReverse, "column-reverse"),
                 _ => return Ok(None),
             };
+            style.layout.flex_direction = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::FlexWrap => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            style.layout.flex_wrap = match lower.as_str() {
-                "nowrap" => FlexWrapVal::Nowrap,
-                "wrap" => FlexWrapVal::Wrap,
-                "wrap-reverse" => FlexWrapVal::WrapReverse,
+            let lower = ascii_lower_cow(s);
+            let (val, canon) = match lower.as_ref() {
+                "nowrap" => (FlexWrapVal::Nowrap, "nowrap"),
+                "wrap" => (FlexWrapVal::Wrap, "wrap"),
+                "wrap-reverse" => (FlexWrapVal::WrapReverse, "wrap-reverse"),
                 _ => return Ok(None),
             };
+            style.layout.flex_wrap = val;
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::FlexGrow | P::FlexShrink => {
@@ -482,7 +538,11 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: format_css_number(clamped),
+                css_text: if need_text {
+                    format_css_number(clamped)
+                } else {
+                    String::new()
+                },
             }
         }
         P::AlignContent
@@ -491,7 +551,7 @@ pub(crate) fn apply_standard_longhand(
         | P::JustifyContent
         | P::JustifyItems
         | P::JustifySelf => {
-            let Some((al, mut txt)) = eval_align_for_prop(prop, value) else {
+            let Some((al, mut txt)) = eval_align_for_prop_cow(prop, value) else {
                 return Ok(None);
             };
             match prop {
@@ -501,16 +561,16 @@ pub(crate) fn apply_standard_longhand(
                 P::JustifyContent => style.layout.justify_content = al,
                 P::JustifyItems => {
                     // CSS Box Alignment 3：`justify-items: legacy` 若父级是 `legacy <dir>` 则沿用，否则计算为 `normal`。
-                    match txt.as_str() {
+                    match txt.as_ref() {
                         "legacy" => {
                             if let Some(leg) = inherited.legacy_justify_items {
                                 style.layout.justify_items = leg.to_align_val();
                                 style.set_legacy_justify_items(Some(leg));
-                                txt = leg.as_css_str().to_owned();
+                                txt = Cow::Borrowed(leg.as_css_str());
                             } else {
                                 style.layout.justify_items = AlignVal::Normal;
                                 style.set_legacy_justify_items(None);
-                                txt = "normal".to_owned();
+                                txt = Cow::Borrowed("normal");
                             }
                         }
                         "legacy left" => {
@@ -536,14 +596,14 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::RowGap | P::ColumnGap => {
             let (gap, txt) = if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("normal"))
             {
-                (GapVal::Normal, "normal".to_owned())
-            } else if let Some((lp, raw_txt)) = eval_lp(value, calc_ctx, true) {
+                (GapVal::Normal, Cow::Borrowed("normal"))
+            } else if let Some((lp, raw_txt)) = eval_lp_opt_text(value, calc_ctx, true, need_text) {
                 (GapVal::Length(lp), raw_txt)
             } else {
                 return Ok(None);
@@ -555,15 +615,15 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: txt,
+                css_text: opt_cow_text(txt, need_text),
             }
         }
         P::OverflowX | P::OverflowY => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            let (v, canon) = match lower.as_str() {
+            let lower = ascii_lower_cow(s);
+            let (v, canon) = match lower.as_ref() {
                 "visible" => (OverflowVal::Visible, "visible"),
                 "hidden" => (OverflowVal::Hidden, "hidden"),
                 "clip" => (OverflowVal::Clip, "clip"),
@@ -578,18 +638,18 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: canon.to_owned(),
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::OverscrollBehaviorX | P::OverscrollBehaviorY => {
             let CssValue::Ident(s) = value else {
                 return Ok(None);
             };
-            let lower = s.to_ascii_lowercase();
-            let v = match lower.as_str() {
-                "auto" => OverscrollVal::Auto,
-                "contain" => OverscrollVal::Contain,
-                "none" => OverscrollVal::None,
+            let lower = ascii_lower_cow(s);
+            let (v, canon) = match lower.as_ref() {
+                "auto" => (OverscrollVal::Auto, "auto"),
+                "contain" => (OverscrollVal::Contain, "contain"),
+                "none" => (OverscrollVal::None, "none"),
                 _ => return Ok(None),
             };
             if prop == P::OverscrollBehaviorX {
@@ -599,7 +659,7 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: None,
-                css_text: lower,
+                css_text: opt_static_text(canon, need_text),
             }
         }
         P::GridAutoFlow => {
@@ -731,7 +791,11 @@ pub(crate) fn apply_standard_longhand(
             style.text.color = c.to_rgba8();
             AppliedOutcome {
                 color: Some(c),
-                css_text: c.to_css_string(),
+                css_text: if need_text {
+                    c.to_css_string()
+                } else {
+                    String::new()
+                },
             }
         }
         P::BackgroundColor => {
@@ -742,7 +806,11 @@ pub(crate) fn apply_standard_longhand(
             style.paint.background_color = c.to_rgba8();
             AppliedOutcome {
                 color: Some(c),
-                css_text: c.to_css_string(),
+                css_text: if need_text {
+                    c.to_css_string()
+                } else {
+                    String::new()
+                },
             }
         }
         P::BorderTopColor | P::BorderRightColor | P::BorderBottomColor | P::BorderLeftColor => {
@@ -760,7 +828,11 @@ pub(crate) fn apply_standard_longhand(
             }
             AppliedOutcome {
                 color: Some(c),
-                css_text: c.to_css_string(),
+                css_text: if need_text {
+                    c.to_css_string()
+                } else {
+                    String::new()
+                },
             }
         }
         P::OutlineColor => {
@@ -771,7 +843,11 @@ pub(crate) fn apply_standard_longhand(
             style.paint.outline_color = c.to_rgba8();
             AppliedOutcome {
                 color: Some(c),
-                css_text: c.to_css_string(),
+                css_text: if need_text {
+                    c.to_css_string()
+                } else {
+                    String::new()
+                },
             }
         }
         P::TextDecorationColor => {
@@ -782,7 +858,11 @@ pub(crate) fn apply_standard_longhand(
             style.text.text_decoration_color = c.to_rgba8();
             AppliedOutcome {
                 color: Some(c),
-                css_text: c.to_css_string(),
+                css_text: if need_text {
+                    c.to_css_string()
+                } else {
+                    String::new()
+                },
             }
         }
         P::AccentColor => {
@@ -790,14 +870,18 @@ pub(crate) fn apply_standard_longhand(
                 style.paint.accent_color = None;
                 AppliedOutcome {
                     color: None,
-                    css_text: "auto".to_owned(),
+                    css_text: opt_static_text("auto", need_text),
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
                 current_color_template = compile_current_color_template(value, color_ctx);
                 style.paint.accent_color = Some(c.to_rgba8());
                 AppliedOutcome {
                     color: Some(c),
-                    css_text: c.to_css_string(),
+                    css_text: if need_text {
+                        c.to_css_string()
+                    } else {
+                        String::new()
+                    },
                 }
             } else {
                 return Ok(None);
@@ -808,18 +892,22 @@ pub(crate) fn apply_standard_longhand(
                 style.paint.caret_color = None;
                 AppliedOutcome {
                     color: None,
-                    css_text: super::resolve_format::format_computed_property_typed(
-                        P::Color,
-                        style,
-                        None,
-                    ),
+                    css_text: if need_text {
+                        super::resolve_format::format_computed_property_typed(P::Color, style, None)
+                    } else {
+                        String::new()
+                    },
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
                 current_color_template = compile_current_color_template(value, color_ctx);
                 style.paint.caret_color = Some(c.to_rgba8());
                 AppliedOutcome {
                     color: Some(c),
-                    css_text: c.to_css_string(),
+                    css_text: if need_text {
+                        c.to_css_string()
+                    } else {
+                        String::new()
+                    },
                 }
             } else {
                 return Ok(None);
@@ -835,20 +923,28 @@ pub(crate) fn apply_standard_longhand(
             };
             if let CssValue::Ident(s) = value
                 && matches!(
-                    s.to_ascii_lowercase().as_str(),
+                    ascii_lower_cow(s).as_ref(),
                     "none" | "context-fill" | "context-stroke"
                 )
             {
                 clear_paint(style);
                 AppliedOutcome {
                     color: None,
-                    css_text: s.to_ascii_lowercase(),
+                    css_text: if need_text {
+                        s.to_ascii_lowercase()
+                    } else {
+                        String::new()
+                    },
                 }
             } else if is_single_string_url_fn(value) {
                 clear_paint(style);
                 AppliedOutcome {
                     color: None,
-                    css_text: serialize_css_value_raw(value),
+                    css_text: if need_text {
+                        serialize_css_value_raw(value)
+                    } else {
+                        String::new()
+                    },
                 }
             } else if let CssValue::List {
                 separator: ListSeparator::Space,
@@ -892,7 +988,11 @@ pub(crate) fn apply_standard_longhand(
                 }
                 AppliedOutcome {
                     color: Some(c),
-                    css_text: c.to_css_string(),
+                    css_text: if need_text {
+                        c.to_css_string()
+                    } else {
+                        String::new()
+                    },
                 }
             } else {
                 return Ok(None);
@@ -909,23 +1009,32 @@ pub(crate) fn apply_standard_longhand(
                     }
                     let clamped = css_clamp_non_neg_unbounded(n);
                     let px = FixedPx::from_f64_px(clamped);
-                    (LengthPercentage::Px(px), format_css_px(clamped))
+                    let txt = if need_text {
+                        format_css_px(clamped)
+                    } else {
+                        String::new()
+                    };
+                    (LengthPercentage::Px(px), txt)
                 } else {
                     let Some(node) = q.to_deferred_node() else {
                         return Ok(None);
                     };
                     let clamped = DeferredMathNode::ClampNonNegative(Box::new(node));
-                    let css = clamped.to_css_string();
+                    let css = if need_text {
+                        clamped.to_css_string()
+                    } else {
+                        String::new()
+                    };
                     let Some(id) = MathLengthId::try_intern(clamped) else {
                         return Ok(None);
                     };
                     (LengthPercentage::Math(id), css)
                 }
             } else {
-                let Some(res) = eval_lp(value, calc_ctx, true) else {
+                let Some((lp, txt)) = eval_lp_opt_text(value, calc_ctx, true, need_text) else {
                     return Ok(None);
                 };
-                res
+                (lp, opt_cow_text(txt, need_text))
             };
             style.paint.stroke_width = lp;
             AppliedOutcome {
@@ -945,6 +1054,7 @@ pub(crate) fn apply_standard_longhand(
                 inherited,
                 env,
                 &mut current_color_template,
+                need_text,
             )?
             else {
                 return Ok(None);
