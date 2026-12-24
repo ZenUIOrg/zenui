@@ -90,9 +90,20 @@ impl Runtime {
                 if !self.settle_round(true)? {
                     return Ok(());
                 }
-                self.settle_quarantined_memos();
+                let had_quarantine = self.settle_quarantined_memos();
                 self.take_flush_faults()?;
                 self.refresh_all_once()?;
+                if had_quarantine {
+                    let mut saved = with_state(|state| state.creation_error.take());
+                    self.settle_post_quarantine_selectors(&mut saved)?;
+                    if let Some(err) = saved {
+                        with_state(|state| {
+                            if state.creation_error.is_none() {
+                                state.creation_error = Some(err);
+                            }
+                        });
+                    }
+                }
             }
             // 第 8 轮恰好收敛时焦点仍然有效；只有确实还有待结算的目标才做兜底清理。
             if self.settle_round(false)? {
@@ -100,9 +111,20 @@ impl Runtime {
                     state.turn.structure_rounds = MAX_SETTLEMENTS as u32 + 1;
                     state.turn.budget_exceeded = true;
                 });
-                self.settle_quarantined_memos();
+                let had_quarantine = self.settle_quarantined_memos();
                 self.take_flush_faults()?;
                 self.refresh_all_once()?;
+                if had_quarantine {
+                    let mut saved = with_state(|state| state.creation_error.take());
+                    self.settle_post_quarantine_selectors(&mut saved)?;
+                    if let Some(err) = saved {
+                        with_state(|state| {
+                            if state.creation_error.is_none() {
+                                state.creation_error = Some(err);
+                            }
+                        });
+                    }
+                }
             }
             Ok(())
         })

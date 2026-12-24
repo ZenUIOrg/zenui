@@ -896,26 +896,30 @@ impl crate::runtime::State {
         Ok((id, generation))
     }
 
+    #[inline]
+    fn enqueue_dirty_memo(&mut self, index: usize, id: u32) {
+        if !self.memos[index].word.in_dirty_queue() {
+            self.memos[index].word.set_in_dirty_queue(true);
+            self.dirty_memos.push(id);
+        }
+    }
+
     fn alloc_memo(&mut self, compute: Rc<dyn MemoCompute>) -> (u32, u32) {
         let deps = self.memo_deps.alloc();
-        let (id, generation, was_in_queue) = if let Some(id) = self.free_memos.pop() {
+        let (id, generation) = if let Some(id) = self.free_memos.pop() {
             let cell = &mut self.memos[id as usize];
             let was_in_queue = cell.word.in_dirty_queue();
             let generation = cell.generation.wrapping_add(1);
             *cell = MemoCell::new(compute, deps);
             cell.generation = generation;
-            cell.word.set_in_dirty_queue(true);
-            (id, generation, was_in_queue)
+            cell.word.set_in_dirty_queue(was_in_queue);
+            (id, generation)
         } else {
             let id = u32::try_from(self.memos.len()).expect("memo arena exhausted");
-            let mut cell = MemoCell::new(compute, deps);
-            cell.word.set_in_dirty_queue(true);
-            self.memos.push(cell);
-            (id, 0, false)
+            self.memos.push(MemoCell::new(compute, deps));
+            (id, 0)
         };
-        if !was_in_queue {
-            self.dirty_memos.push(id);
-        }
+        self.enqueue_dirty_memo(id as usize, id);
         (id, generation)
     }
 
@@ -995,7 +999,7 @@ impl crate::runtime::State {
         if self.memo_deps_unsettled(id) {
             let index = self.memo_index(id);
             self.memos[index].word.set_dirty(true);
-            self.dirty_memos.push(id);
+            self.enqueue_dirty_memo(index, id);
             return Ok(None);
         }
         Ok(cell
@@ -1485,10 +1489,7 @@ impl crate::runtime::State {
             // 依赖变化也是毒化的唯一解药：清除 poison 并允许下一次结算重算。
             self.memos[index].word.set_poisoned(false);
             self.memos[index].word.set_dirty(true);
-            if !self.memos[index].word.in_dirty_queue() {
-                self.memos[index].word.set_in_dirty_queue(true);
-                self.dirty_memos.push(*memo);
-            }
+            self.enqueue_dirty_memo(index, *memo);
             self.memo_panics.remove(memo);
             // 读取该 memo 的绑定也要重新求值：即使 settle 后值相等，绑定
             // 读取本身也是 quarantined memo 的惰性结算路径。

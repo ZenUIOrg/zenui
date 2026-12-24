@@ -463,6 +463,7 @@ impl Runtime {
         with_state(|state| {
             state.dispose_owner(owner);
             state.drop_tree_binding_table(TreeSlot::Window(key));
+            state.reset_committed_cache(TreeSlot::Window(key));
         });
         // 被放弃的 activation 不能把 factory/memo/cleanup 的错误旁路留给
         // 后续 turn：在收尾之后取走并清掉。失败的打开没有 turn 报告可以

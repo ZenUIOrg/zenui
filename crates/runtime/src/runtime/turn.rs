@@ -827,7 +827,7 @@ impl Runtime {
                 state.queue_row_purge(&changes.removed);
             }
         }
-        self.settle_quarantined_memos();
+        let had_quarantine = self.settle_quarantined_memos();
         self.take_flush_faults()?;
         self.state.borrow_mut().value_stage_incomplete = false;
         let refresh = self.refresh_all_once();
@@ -859,13 +859,18 @@ impl Runtime {
             self.clear_invalid_focus();
             return Err(error);
         }
+        // 结构已结算：隔离集合只服务未完成的结构重试，成功一帧即可释放。
+        let mut creation = self.state.borrow_mut().creation_error.take();
+        self.state.borrow_mut().clear_quarantine();
+        // 若本轮曾因 quarantine 跳过幸存 `<For>` 行内的选择器或其上游 memo，
+        // 在结构提交销毁已移除行后补结算一次选择器扇出并刷新其下游绑定。
+        if had_quarantine {
+            self.settle_post_quarantine_selectors(&mut creation)?;
+        }
         self.settle_focus()?;
         // 结构提交与 owner 释放期间记录的创建拒绝在 flush 末尾交付；它不影响
         // 已提交的写入与结构，但必须进入本 turn 的错误通道。
-        let creation = self.state.borrow_mut().creation_error.take();
-        // 结构已结算：隔离集合只服务未完成的结构重试，成功一帧即可释放。
-        // 创建拒绝不影响这个判断：它不改动结构，后续刷新仍从干净隔离集合出发。
-        self.state.borrow_mut().clear_quarantine();
+        let creation = creation.or_else(|| self.state.borrow_mut().creation_error.take());
         if let Some(error) = creation {
             self.clear_invalid_focus();
             return Err(MountError::Creation(error));
@@ -894,10 +899,46 @@ impl Runtime {
         }
     }
 
-    /// flush step 0 + 1：按累计提交计算 quarantine，再结算可达的脏 memo。
-    pub(super) fn settle_quarantined_memos(&mut self) {
+    /// flush step 0 + 1：按累计提交计算 quarantine，再结算可达的脏 memo；
+    /// 返回本轮是否跳过了至少一行被隔离的 `<For>` 行。
+    pub(super) fn settle_quarantined_memos(&mut self) -> bool {
         let quarantined = self.state.borrow().quarantined_rows();
         self.settle_memos(&quarantined);
+        !quarantined.is_empty()
+    }
+
+    /// 结构结算并释放已移除行后，补结算幸存 `<For>` 行内曾被 quarantine 延后的选择器与其上游 memo。
+    pub(super) fn settle_post_quarantine_selectors(
+        &mut self,
+        saved_creation: &mut Option<CreationError>,
+    ) -> Result<(), MountError> {
+        let needs_settle = {
+            let state = self.state.borrow();
+            state.live_selector_count() > 0
+                && (!state.dirty_memos.is_empty() || state.has_pending_selectors())
+        };
+        if !needs_settle {
+            return Ok(());
+        }
+        self.settle_memos(&BTreeSet::new());
+        if let Err(error) = self.take_flush_faults() {
+            if let Some(first) = saved_creation.take() {
+                let mut state = self.state.borrow_mut();
+                if state.creation_error.is_none() {
+                    state.creation_error = Some(first);
+                }
+            }
+            self.clear_invalid_focus();
+            return Err(error);
+        }
+        if let Err(error) = self.refresh_all_once() {
+            self.clear_invalid_focus();
+            return Err(error);
+        }
+        if saved_creation.is_none() {
+            *saved_creation = self.state.borrow_mut().creation_error.take();
+        }
+        Ok(())
     }
 
     /// settle 在 Phase::Memo 中运行；非法写入要像刷新期写入一样冒泡为
@@ -1069,7 +1110,9 @@ impl Runtime {
                 }
                 flips.clear();
                 for (value, reconcile) in pending {
+                    let mark = flips.len();
                     if let Err(_panic) = catch_panic(|| reconcile(&*value, &mut flips)) {
+                        flips.truncate(mark);
                         with_state(|state| state.record_read_fault(ReadFault::ComputedPanicked));
                     }
                 }

@@ -137,8 +137,9 @@ pub fn key_selector<K: ReactiveValue + Eq + Hash>(source: Memo<Option<K>>) -> Ke
         if inner.current.as_ref() == next.as_ref() {
             return;
         }
-        let old = inner.current.take();
+        // 先克隆目标键再消费旧值，防止 `K::clone` panic 时破坏 `inner.current`。
         let new_val = next.clone();
+        let old = inner.current.take();
         if let Some(old_key) = &old {
             emit_key_watchers(&inner.watchers, old_key, false, flips);
         }
