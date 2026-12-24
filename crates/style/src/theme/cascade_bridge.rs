@@ -6,6 +6,8 @@
 //! 使 `bg-primary`、`bg-primary/50`、`style="color: var(--color-card-foreground)"` 与
 //! `Theme::light()`/`dark()`/`high_contrast()`/自定义覆盖保持单一真值源。
 
+use std::sync::{Arc, OnceLock};
+
 use crate::cascade::ThemeVars;
 use crate::token::{
     ColorToken, FontSizeToken, FontWeightToken, LetterSpacingToken, LineHeightToken,
@@ -217,7 +219,39 @@ pub(crate) fn format_rgba_css(rgba: [u8; 4]) -> String {
     }
 }
 
+static CACHED_LIGHT_THEME_VARS: OnceLock<(Theme, Arc<ThemeVars>)> = OnceLock::new();
+static CACHED_DARK_THEME_VARS: OnceLock<(Theme, Arc<ThemeVars>)> = OnceLock::new();
+
 impl Theme {
+    /// 返回与本主题对应的共享 [`ThemeVars`]；未修改的内建浅色/深色主题零分配复用全局预编译缓存。
+    #[must_use]
+    pub fn to_cascade_theme_vars_cached(&self) -> Arc<ThemeVars> {
+        match self.mode() {
+            ThemeMode::Light => {
+                let (canonical, vars) = CACHED_LIGHT_THEME_VARS.get_or_init(|| {
+                    let t = Self::light();
+                    let v = Arc::new(t.to_cascade_theme_vars());
+                    (t, v)
+                });
+                if self == canonical {
+                    return Arc::clone(vars);
+                }
+            }
+            ThemeMode::Dark => {
+                let (canonical, vars) = CACHED_DARK_THEME_VARS.get_or_init(|| {
+                    let t = Self::dark();
+                    let v = Arc::new(t.to_cascade_theme_vars());
+                    (t, v)
+                });
+                if self == canonical {
+                    return Arc::clone(vars);
+                }
+            }
+            ThemeMode::HighContrast | ThemeMode::Custom => {}
+        }
+        Arc::new(self.to_cascade_theme_vars())
+    }
+
     /// 将本主题的语义色与基础公共令牌投影到新的级联 [`ThemeVars`] 中。
     ///
     /// - 全部已填值的 [`ColorToken`] 写入 `--color-<slug>`（供 Tailwind 语义工具类与原始 CSS `var()` 共用）；

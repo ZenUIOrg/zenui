@@ -107,46 +107,7 @@ pub struct LoweredSheet {
     pub unknown: Vec<String>,
 }
 
-/// W3C CSSOM `CSS.escape`（序列化标识符），与 Tailwind 4.3.5 `utils/escape.ts` 完全同构。
-pub fn css_escape_ident(raw: &str) -> String {
-    let b = raw.as_bytes();
-    if !b.is_empty()
-        && raw != "-"
-        && !b[0].is_ascii_digit()
-        && !(b[0] == b'-' && b.get(1).is_some_and(u8::is_ascii_digit))
-        && b.iter()
-            .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
-        return raw.to_owned();
-    }
-    let mut out = String::with_capacity(raw.len() + 8);
-    let first_is_dash = raw.starts_with('-');
-    let single_dash = raw == "-";
-    for (idx, ch) in raw.chars().enumerate() {
-        match ch {
-            '\0' => out.push('\u{FFFD}'),
-            '\x01'..='\x1F' | '\x7F' => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\{:x} ", ch as u32);
-            }
-            c if (idx == 0 && c.is_ascii_digit())
-                || (idx == 1 && first_is_dash && c.is_ascii_digit()) =>
-            {
-                use std::fmt::Write;
-                let _ = write!(out, "\\{:x} ", c as u32);
-            }
-            '-' if single_dash => out.push_str("\\-"),
-            c if !c.is_ascii() || c == '-' || c == '_' || c.is_ascii_alphanumeric() => {
-                out.push(c);
-            }
-            other => {
-                out.push('\\');
-                out.push(other);
-            }
-        }
-    }
-    out
-}
+pub use crate::lower_selector::css_escape_ident;
 
 impl DesignSystem {
     /// 将一组候选类名下沉为 [`LoweredSheet`]（全量 Tailwind 4.3.5 语义，不施加 `CURRENT` 限制）。

@@ -386,7 +386,7 @@ impl RetainedLayout {
         env: &SceneEnv,
     ) -> Environment {
         if self.theme != *env.theme() || self.theme_vars.is_empty() {
-            self.theme_vars = Arc::new(env.theme().to_cascade_theme_vars());
+            self.theme_vars = env.theme().to_cascade_theme_vars_cached();
         }
         build_cascade_environment_with_theme_vars(
             snapshot,
