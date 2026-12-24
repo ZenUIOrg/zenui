@@ -421,15 +421,32 @@ pub(super) fn render_frame_with_backdrops(
     let gf = ctx.glyph_fallbacks;
     let pipes = ctx.pipelines.as_mut().expect("pipelines initialized");
     let src_view = &pipes.s09.backdrop_surfaces[final_surf_idx].view;
-    let src_bg = pipes.make_tex1_bg(device, src_view);
-    pipes.s09.encode_final_blit(
-        queue,
-        encoder,
-        target,
-        &src_bg,
-        u32::from(viewport_phys.0),
-        u32::from(viewport_phys.1),
-    );
+    let src_tex = src_view.texture();
+    let dst_tex = target.texture();
+    if dst_tex.usage().contains(wgpu::TextureUsages::COPY_DST)
+        && src_tex.format() == dst_tex.format()
+    {
+        encoder.copy_texture_to_texture(
+            src_tex.as_image_copy(),
+            dst_tex.as_image_copy(),
+            wgpu::Extent3d {
+                width: u32::from(viewport_phys.0),
+                height: u32::from(viewport_phys.1),
+                depth_or_array_layers: 1,
+            },
+        );
+    } else {
+        let src_bg = pipes.make_tex1_bg(device, src_view);
+        pipes.s09.encode_final_blit(
+            queue,
+            encoder,
+            target,
+            &src_bg,
+            u32::from(viewport_phys.0),
+            u32::from(viewport_phys.1),
+            (dst_tex.width(), dst_tex.height()),
+        );
+    }
     pipes.note_used_level_outputs(out_pages);
     pipes.s09.note_used_backdrop_resources(max_surfs, bd_pages);
 

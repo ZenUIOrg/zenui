@@ -39,8 +39,8 @@ use super::{
 
 pub(crate) use super::motion_transform::{CascadeTransform, PaintMatrix, SampledTransform};
 
-/// 有活动动画时相邻两帧的最大间隔。
-pub const MOTION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// 有活动动画时相邻两帧的最大间隔（支持高刷 240Hz 显示器与 DWM VBlank 驱动）。
+pub const MOTION_FRAME_INTERVAL: Duration = Duration::from_millis(4);
 
 /// 确定性渲染时钟。
 ///

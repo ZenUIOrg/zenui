@@ -668,6 +668,7 @@ impl S09Pipelines {
     }
 
     /// 将最终合成的根 Backdrop 表面 1:1 拷屏至调用方 `target` 渲染目标（使用独占静态 Uniform 缓冲）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_final_blit(
         &self,
         queue: &Queue,
@@ -676,6 +677,7 @@ impl S09Pipelines {
         src_tex_bg: &BindGroup,
         width: u32,
         height: u32,
+        dst_size: (u32, u32),
     ) {
         let mut staging = UniformStaging::new(32);
         let full = AtlasSlot {
@@ -686,7 +688,7 @@ impl S09Pipelines {
         };
         staging.push_affine_sample(
             full,
-            (width, height),
+            dst_size,
             full,
             vello_gpu::kurbo::Affine::IDENTITY,
             EdgeMode::Clamp,

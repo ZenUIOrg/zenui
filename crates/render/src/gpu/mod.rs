@@ -314,7 +314,8 @@ pub struct GpuRenderer {
     resources: vello_gpu::Resources,
     /// 跨帧复用的主场景编码缓冲，通过 `reset`/`reset_and_resize` 避免每帧重新分配 `StripStorage`。
     main_scene: vello_gpu::Scene,
-    depth: TextureView,
+    /// 非持久直接目标使用的精确尺寸深度视图（按需懒分配，避免窗口拖拽缩放时为持久路径白建深度纹理）。
+    depth: Option<(u16, u16, TextureView)>,
     config: RenderTargetConfig,
     device: Device,
     queue: Queue,
@@ -341,16 +342,12 @@ impl GpuRenderer {
         let settings = RenderSettings::default().with_memory_settings(memory);
         let (renderer, resources) =
             vello_gpu::Renderer::new_with(device, queue, &config.vello(), settings);
-        let depth = renderer.create_depth_texture_view(&RenderSize {
-            width: config.width,
-            height: config.height,
-        });
         let main_scene = vello_gpu::Scene::new(config.width.max(1), config.height.max(1));
         Self {
             renderer,
             resources,
             main_scene,
-            depth,
+            depth: None,
             config,
             device: device.clone(),
             queue: queue.clone(),
@@ -361,8 +358,27 @@ impl GpuRenderer {
         }
     }
 
-    /// 调整目标尺寸或格式；格式不变时复用已有的 vello 渲染器与资源，仅重建深度视图，
-    /// 格式变更时重建绑定到新格式的 vello 管线与资源，同时释放滤镜离屏纹理池以便按需重建。
+    /// 确保非持久直接目标的深度视图与目标纹理尺寸严格一致。
+    fn ensure_depth_view(&mut self, width: u16, height: u16) -> TextureView {
+        let matches = self
+            .depth
+            .as_ref()
+            .is_some_and(|(w, h, _)| *w == width && *h == height);
+        if !matches {
+            let view = self
+                .renderer
+                .create_depth_texture_view(&RenderSize { width, height });
+            self.depth = Some((width, height, view));
+        }
+        self.depth
+            .as_ref()
+            .expect("depth view initialized")
+            .2
+            .clone()
+    }
+
+    /// 调整目标尺寸或格式；格式不变时复用已有的 vello 渲染器、资源与滤镜离屏纹理池，
+    /// 仅在格式变更时重建管线与资源。
     pub fn resize(&mut self, config: RenderTargetConfig) {
         if self.config.format != config.format {
             let max_layer_dim =
@@ -374,17 +390,12 @@ impl GpuRenderer {
                 vello_gpu::Renderer::new_with(&self.device, &self.queue, &config.vello(), settings);
             self.renderer = renderer;
             self.resources = resources;
+            self.depth = None;
         }
-        self.depth = self.renderer.create_depth_texture_view(&RenderSize {
-            width: config.width,
-            height: config.height,
-        });
-        if let Some(pipes) = self.filter_pipelines.as_mut() {
-            if pipes.format() != config.format {
-                self.filter_pipelines = None;
-            } else {
-                pipes.release_textures();
-            }
+        if let Some(pipes) = self.filter_pipelines.as_mut()
+            && pipes.format() != config.format
+        {
+            self.filter_pipelines = None;
         }
         self.config = config;
     }
@@ -451,6 +462,10 @@ impl GpuRenderer {
 
         let mut glyph_fallbacks = 0_u64;
         let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
+        let target_tex = target.texture();
+        let depth_w = u16::try_from(target_tex.width()).unwrap_or(self.config.width);
+        let depth_h = u16::try_from(target_tex.height()).unwrap_or(self.config.height);
+        let depth_view = self.ensure_depth_view(depth_w, depth_h);
         if filter_graph::frame_has_active_backdrops(frame) {
             let encoded = backdrop_graph::render_frame_with_backdrops(
                 &self.device,
@@ -461,7 +476,7 @@ impl GpuRenderer {
                 scene.viewport().scale(),
                 frame,
                 target,
-                Some(&self.depth),
+                Some(&depth_view),
                 encoder,
                 &mut self.renderer,
                 &mut self.resources,
@@ -525,7 +540,7 @@ impl GpuRenderer {
                 encoder,
                 RenderTarget {
                     view: target,
-                    depth_view: Some(&self.depth),
+                    depth_view: Some(&depth_view),
                 },
                 &bindings,
                 options,
@@ -717,6 +732,7 @@ impl GpuRenderer {
         let target_view = persistent
             .view()
             .expect("ensure_compatible initialized view");
+        let persistent_depth = persistent.depth_view();
 
         // 任一局部编码前置条件未满足：全帧重建写入持久目标。
         if filter_graph::frame_has_active_backdrops(frame) {
@@ -729,7 +745,7 @@ impl GpuRenderer {
                 scale,
                 frame,
                 target_view,
-                Some(&self.depth),
+                persistent_depth,
                 encoder,
                 &mut self.renderer,
                 &mut self.resources,
@@ -794,7 +810,7 @@ impl GpuRenderer {
                 encoder,
                 RenderTarget {
                     view: target_view,
-                    depth_view: Some(&self.depth),
+                    depth_view: persistent_depth,
                 },
                 &bindings,
                 options,

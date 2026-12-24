@@ -18,14 +18,28 @@ use crate::scene::Damage;
 
 use super::RenderPalette;
 
+/// 持久目标纹理分配的步长桶（像素）：拖拽缩放落在同一 256px 桶内时零 GPU 纹理重建。
+const ALLOC_BUCKET_PX: u32 = 256;
+
+/// 将逻辑物理尺寸向上取整至 256px 步长桶，同时不超过设备 2D 纹理上限。
+fn bucket_dim(dim: u16, max_dim: u32) -> u16 {
+    let min_dim = u32::from(dim.max(1));
+    let cap = max_dim.min(u32::from(u16::MAX)).max(min_dim);
+    let rounded = min_dim.next_multiple_of(ALLOC_BUCKET_PX).min(cap);
+    rounded.max(min_dim) as u16
+}
+
 /// 单窗口 / 单离屏目标的持久纹理与提交事务状态。
 pub struct PersistentTarget {
     texture: Option<Texture>,
     view: Option<TextureView>,
+    depth_view: Option<TextureView>,
     scratch_texture: Option<Texture>,
     scratch_view: Option<TextureView>,
     width: u16,
     height: u16,
+    alloc_width: u16,
+    alloc_height: u16,
     format: Option<TextureFormat>,
     scale_bits: u32,
     palette: Option<RenderPalette>,
@@ -43,10 +57,13 @@ impl PersistentTarget {
         Self {
             texture: None,
             view: None,
+            depth_view: None,
             scratch_texture: None,
             scratch_view: None,
             width: 0,
             height: 0,
+            alloc_width: 0,
+            alloc_height: 0,
             format: None,
             scale_bits: 0,
             palette: None,
@@ -98,6 +115,11 @@ impl PersistentTarget {
         self.view.as_ref()
     }
 
+    /// 与底层持久纹理同分配尺寸的深度视图引用（供渲染管线深度缓冲复用）。
+    pub(crate) fn depth_view(&self) -> Option<&TextureView> {
+        self.depth_view.as_ref()
+    }
+
     /// 立即作废当前持久纹理状态（resize、scale/format/palette 变更、设备丢失或 `present` 失败时调用）。
     pub fn invalidate(&mut self) {
         self.valid = false;
@@ -110,16 +132,19 @@ impl PersistentTarget {
     pub fn drop_texture(&mut self) {
         self.texture = None;
         self.view = None;
+        self.depth_view = None;
         self.scratch_texture = None;
         self.scratch_view = None;
         self.width = 0;
         self.height = 0;
+        self.alloc_width = 0;
+        self.alloc_height = 0;
         self.format = None;
         self.device_epoch = 0;
         self.invalidate();
     }
 
-    /// 懒分配与持久纹理同尺寸同格式的局部编码暂存纹理（仅在首次触发局部编码时分配，全帧路径零显存开销）。
+    /// 懒分配与持久纹理同分配桶尺寸同格式的局部编码暂存纹理（仅在首次触发局部编码时分配，全帧路径零显存开销）。
     ///
     /// 局部编码在暂存纹理上以 `ClearSettings::Rects` 与未截断的原始几何光栅化受影响条目，再按物理像素
     /// 精确矩形通过硬件 `copy_texture_to_texture` 回写持久纹理，彻底避免 `vello_gpu` `split_rect` 在
@@ -132,8 +157,8 @@ impl PersistentTarget {
             let texture = device.create_texture(&TextureDescriptor {
                 label: Some("zenui persistent partial scratch"),
                 size: Extent3d {
-                    width: u32::from(self.width.max(1)),
-                    height: u32::from(self.height.max(1)),
+                    width: u32::from(self.alloc_width.max(1)),
+                    height: u32::from(self.alloc_height.max(1)),
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -186,6 +211,9 @@ impl PersistentTarget {
 
     /// 结合渲染器设备代际 `device_epoch` 确保底层持久纹理与当前设备与参数完全匹配，
     /// 防止调用方跨重建后的 [`super::GpuRenderer`] 误复用旧设备纹理。
+    ///
+    /// 底层纹理与配套深度视图按 256px 桶尺寸分配；在桶内拖拽缩放时只作废逻辑内容并递增
+    /// `generation`，零 GPU 纹理重建，显著降低实时缩放时的驱动同步卡顿。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_compatible_for_epoch(
         &mut self,
@@ -197,17 +225,25 @@ impl PersistentTarget {
         scale: f32,
         palette: RenderPalette,
     ) -> &TextureView {
-        let size_or_fmt_changed = self.texture.is_none()
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let need_grow = width > self.alloc_width || height > self.alloc_height;
+        let need_shrink = (self.alloc_width > 512
+            && u32::from(width.max(1)).saturating_mul(2) < u32::from(self.alloc_width))
+            || (self.alloc_height > 512
+                && u32::from(height.max(1)).saturating_mul(2) < u32::from(self.alloc_height));
+        let need_realloc = self.texture.is_none()
             || self.device_epoch != device_epoch
-            || self.width != width
-            || self.height != height
-            || self.format != Some(format);
-        if size_or_fmt_changed {
+            || self.format != Some(format)
+            || need_grow
+            || need_shrink;
+        if need_realloc {
+            let alloc_w = bucket_dim(width, max_dim);
+            let alloc_h = bucket_dim(height, max_dim);
             let texture = device.create_texture(&TextureDescriptor {
                 label: Some("zenui persistent render target"),
                 size: Extent3d {
-                    width: u32::from(width.max(1)),
-                    height: u32::from(height.max(1)),
+                    width: u32::from(alloc_w),
+                    height: u32::from(alloc_h),
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -220,18 +256,43 @@ impl PersistentTarget {
                 view_formats: &[],
             });
             let view = texture.create_view(&TextureViewDescriptor::default());
+            let depth_view = device
+                .create_texture(&TextureDescriptor {
+                    label: Some("zenui persistent depth"),
+                    size: Extent3d {
+                        width: u32::from(alloc_w),
+                        height: u32::from(alloc_h),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Depth24Plus,
+                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&TextureViewDescriptor::default());
             self.texture = Some(texture);
             self.view = Some(view);
+            self.depth_view = Some(depth_view);
             self.scratch_texture = None;
             self.scratch_view = None;
             self.width = width;
             self.height = height;
+            self.alloc_width = alloc_w;
+            self.alloc_height = alloc_h;
             self.format = Some(format);
             self.device_epoch = device_epoch;
             self.scale_bits = scale.to_bits();
             self.palette = Some(palette);
             self.invalidate();
-        } else if self.scale_bits != scale.to_bits() || self.palette != Some(palette) {
+        } else if self.width != width
+            || self.height != height
+            || self.scale_bits != scale.to_bits()
+            || self.palette != Some(palette)
+        {
+            self.width = width;
+            self.height = height;
             self.scale_bits = scale.to_bits();
             self.palette = Some(palette);
             self.invalidate();

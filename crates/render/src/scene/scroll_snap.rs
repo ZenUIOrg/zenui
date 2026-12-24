@@ -36,8 +36,8 @@ const PROXIMITY_THRESHOLD_RATIO: f32 = 0.30;
 /// 平滑滚动的最短与最长持续时间（毫秒）。
 const SMOOTH_SCROLL_MIN_MS: u64 = 150;
 const SMOOTH_SCROLL_MAX_MS: u64 = 350;
-/// 平滑滚动的帧间隔（与 `MOTION_FRAME_INTERVAL` 对齐）。
-const SMOOTH_SCROLL_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// 平滑滚动的帧间隔（与 `MOTION_FRAME_INTERVAL` 对齐，支持高刷显示器）。
+const SMOOTH_SCROLL_FRAME_INTERVAL: Duration = Duration::from_millis(4);
 
 /// 单个元素的全部 CSS 滚动扩展计算值（稀疏挂载在 [`PaintVisuals`] 上，常态零内存占用）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
