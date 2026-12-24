@@ -24,6 +24,104 @@ fn box_pixel_coverage(pos: vec2<f32>, rect: vec4<f32>) -> f32 {
     return cx * cy;
 }
 
+// 数值稳定的 `sqrt(r^2 - d^2)`（避免大半径 `r > 4096` 时 `r*r - d*d` 的 f32 有效位抵消）。
+fn sqrt_r2_minus_d2(r: f32, d: f32) -> f32 {
+    let ad = abs(d);
+    return sqrt(max((r - ad) * (r + ad), 0.0));
+}
+
+// 单个轴对齐子盒 `[xlo, xhi] × [ylo, yhi]` 相对四角独立圆角矩形的精确圆角分类：
+// - `outside == true`：子盒内侧角已落在某圆角四分之一圆外，整盒与形状交集恒为 0；
+// - `tl/tr/br/bl`：仅当子盒最外侧角真正落在该圆角四分之一圆外时置位，彻底避免对角大半径
+//   （如 `border-radius: 100px 0 100px 0`）因象限 AABB 重叠误触发多角回退。
+struct CornerClass {
+    outside: bool,
+    tl: bool,
+    tr: bool,
+    br: bool,
+    bl: bool,
+};
+
+fn corner_outside_circle(dx: f32, dy: f32, r: f32) -> bool {
+    return dx > r || dy > r || (dx * dx > (r - dy) * (r + dy));
+}
+
+fn corner_outside_or_on_circle(dx: f32, dy: f32, r: f32) -> bool {
+    return dx >= r || dy >= r || (dx * dx >= (r - dy) * (r + dy));
+}
+
+fn classify_corners(
+    xlo: f32,
+    xhi: f32,
+    ylo: f32,
+    yhi: f32,
+    rect: vec4<f32>,
+    radii: vec4<f32>,
+) -> CornerClass {
+    var out = CornerClass(false, false, false, false, false);
+    if radii.x > 0.0 {
+        let cx = rect.x + radii.x;
+        let cy = rect.y + radii.x;
+        let ox = cx - xlo;
+        let oy = cy - ylo;
+        if ox > 0.0 && oy > 0.0 && corner_outside_circle(ox, oy, radii.x) {
+            out.tl = true;
+            let ix = cx - xhi;
+            let iy = cy - yhi;
+            if ix >= 0.0 && iy >= 0.0 && corner_outside_or_on_circle(ix, iy, radii.x) {
+                out.outside = true;
+                return out;
+            }
+        }
+    }
+    if radii.y > 0.0 {
+        let cx = rect.z - radii.y;
+        let cy = rect.y + radii.y;
+        let ox = xhi - cx;
+        let oy = cy - ylo;
+        if ox > 0.0 && oy > 0.0 && corner_outside_circle(ox, oy, radii.y) {
+            out.tr = true;
+            let ix = xlo - cx;
+            let iy = cy - yhi;
+            if ix >= 0.0 && iy >= 0.0 && corner_outside_or_on_circle(ix, iy, radii.y) {
+                out.outside = true;
+                return out;
+            }
+        }
+    }
+    if radii.z > 0.0 {
+        let cx = rect.z - radii.z;
+        let cy = rect.w - radii.z;
+        let ox = xhi - cx;
+        let oy = yhi - cy;
+        if ox > 0.0 && oy > 0.0 && corner_outside_circle(ox, oy, radii.z) {
+            out.br = true;
+            let ix = xlo - cx;
+            let iy = ylo - cy;
+            if ix >= 0.0 && iy >= 0.0 && corner_outside_or_on_circle(ix, iy, radii.z) {
+                out.outside = true;
+                return out;
+            }
+        }
+    }
+    if radii.w > 0.0 {
+        let cx = rect.x + radii.w;
+        let cy = rect.w - radii.w;
+        let ox = cx - xlo;
+        let oy = yhi - cy;
+        if ox > 0.0 && oy > 0.0 && corner_outside_circle(ox, oy, radii.w) {
+            out.bl = true;
+            let ix = cx - xhi;
+            let iy = ylo - cy;
+            if ix >= 0.0 && iy >= 0.0 && corner_outside_or_on_circle(ix, iy, radii.w) {
+                out.outside = true;
+                return out;
+            }
+        }
+    }
+    return out;
+}
+
 // 单条水平扫描线 `y` 在裁剪后像素区间 `[xlo, xhi]` 内与四角独立圆角矩形的精确相交区间 `[lx, rx]`。
 // 无交集时 `rx <= lx`；依赖 CSS 叠角缩减不变量：`r_tl + r_bl <= h`、`r_tr + r_br <= h`、`r_tl + r_tr <= w`、`r_bl + r_br <= w`。
 fn rounded_scanline_interval(
@@ -40,18 +138,18 @@ fn rounded_scanline_interval(
     var lx = xlo;
     if in_tl && y < rect.y + radii.x {
         let dy = rect.y + radii.x - y;
-        lx = max(lx, rect.x + radii.x - sqrt(max(radii.x * radii.x - dy * dy, 0.0)));
+        lx = max(lx, rect.x + radii.x - sqrt_r2_minus_d2(radii.x, dy));
     } else if in_bl && y > rect.w - radii.w {
         let dy = y - (rect.w - radii.w);
-        lx = max(lx, rect.x + radii.w - sqrt(max(radii.w * radii.w - dy * dy, 0.0)));
+        lx = max(lx, rect.x + radii.w - sqrt_r2_minus_d2(radii.w, dy));
     }
     var rx = xhi;
     if in_tr && y < rect.y + radii.y {
         let dy = rect.y + radii.y - y;
-        rx = min(rx, rect.z - radii.y + sqrt(max(radii.y * radii.y - dy * dy, 0.0)));
+        rx = min(rx, rect.z - radii.y + sqrt_r2_minus_d2(radii.y, dy));
     } else if in_br && y > rect.w - radii.z {
         let dy = y - (rect.w - radii.z);
-        rx = min(rx, rect.z - radii.z + sqrt(max(radii.z * radii.z - dy * dy, 0.0)));
+        rx = min(rx, rect.z - radii.z + sqrt_r2_minus_d2(radii.z, dy));
     }
     return vec2<f32>(lx, rx);
 }
@@ -96,11 +194,107 @@ fn gl4_rounded_area(
     return area * yh;
 }
 
-// 像素盒 `[pos - 0.5, pos + 0.5]` 与 `rounded_rect(rect, radii) ∩ clip_rect` 的精确解析面积覆盖率：
-// - 内部像素、直边像素与 `r == 0` 直角像素直接闭式返回 `(xhi - xlo) * (yhi - ylo)`（小数 DPI 零误差）；
-// - 单角像素先在圆弧与 `xlo`/`xhi` 的解析交点处切分 `[ylo, yhi]` 为至多 3 段光滑子区间再做 4 点
-//   Gauss-Legendre 求积，彻底消除大半径半拱切线像素的分段拐点误差（< 0.01 LSB）；
-// - 多角共存的小尺寸像素直接对 `[ylo, yhi]` 做 4 点 Gauss-Legendre 求积。
+// 任意裁剪子盒 `[xlo, xhi] × [ylo, yhi]`（已落入 `rect` 内部）与四角独立圆角矩形的精确面积：
+// - 完全外部直接返回 `0`；无活动圆角直接闭式返回 `(xhi - xlo) * (yhi - ylo)`；
+// - 存在 1..=4 个活动圆角时收集所有圆心切点 `cy` 及圆弧与 `xlo`/`xhi` 的解析 Y 交点，
+//   排序切分为光滑子区间后逐段做 4 点 Gauss-Legendre 求积（全半径与小尺寸多角像素误差 < 0.03 LSB）。
+fn shape_box_area(
+    xlo: f32,
+    xhi: f32,
+    ylo: f32,
+    yhi: f32,
+    rect: vec4<f32>,
+    radii: vec4<f32>,
+) -> f32 {
+    if xhi <= xlo || yhi <= ylo {
+        return 0.0;
+    }
+    let cc = classify_corners(xlo, xhi, ylo, yhi, rect, radii);
+    if cc.outside {
+        return 0.0;
+    }
+    if !(cc.tl || cc.tr || cc.br || cc.bl) {
+        return (xhi - xlo) * (yhi - ylo);
+    }
+
+    var cuts: array<f32, 14>;
+    cuts[0] = ylo;
+    cuts[1] = yhi;
+    var n: u32 = 2u;
+
+    let cs_r = array<f32, 4>(radii.x, radii.y, radii.z, radii.w);
+    let cs_cx = array<f32, 4>(
+        rect.x + radii.x,
+        rect.z - radii.y,
+        rect.z - radii.z,
+        rect.x + radii.w,
+    );
+    let cs_cy = array<f32, 4>(
+        rect.y + radii.x,
+        rect.y + radii.y,
+        rect.w - radii.z,
+        rect.w - radii.w,
+    );
+    let cs_top = array<bool, 4>(true, true, false, false);
+    let cs_act = array<bool, 4>(cc.tl, cc.tr, cc.br, cc.bl);
+
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        if !cs_act[k] {
+            continue;
+        }
+        let r = cs_r[k];
+        let cx = cs_cx[k];
+        let cy = cs_cy[k];
+        let is_top = cs_top[k];
+        if cy > ylo && cy < yhi && n < 14u {
+            cuts[n] = cy;
+            n = n + 1u;
+        }
+        let dx0 = xlo - cx;
+        if abs(dx0) <= r && n < 14u {
+            let s = sqrt_r2_minus_d2(r, dx0);
+            let yc = select(cy + s, cy - s, is_top);
+            if yc > ylo && yc < yhi {
+                cuts[n] = yc;
+                n = n + 1u;
+            }
+        }
+        let dx1 = xhi - cx;
+        if abs(dx1) <= r && n < 14u {
+            let s = sqrt_r2_minus_d2(r, dx1);
+            let yc = select(cy + s, cy - s, is_top);
+            if yc > ylo && yc < yhi {
+                cuts[n] = yc;
+                n = n + 1u;
+            }
+        }
+    }
+
+    for (var i: u32 = 1u; i < n; i = i + 1u) {
+        let key = cuts[i];
+        var j: u32 = i;
+        loop {
+            if j == 0u || cuts[j - 1u] <= key {
+                break;
+            }
+            cuts[j] = cuts[j - 1u];
+            j = j - 1u;
+        }
+        cuts[j] = key;
+    }
+
+    var area = 0.0;
+    for (var i: u32 = 0u; i + 1u < n; i = i + 1u) {
+        let a = cuts[i];
+        let b = cuts[i + 1u];
+        if b - a > 1e-6 {
+            area = area + gl4_rounded_area(a, b, xlo, xhi, rect, radii, cc.tl, cc.tr, cc.br, cc.bl);
+        }
+    }
+    return clamp(area, 0.0, 1.0);
+}
+
+// 像素盒 `[pos - 0.5, pos + 0.5]` 与 `rounded_rect(rect, radii) ∩ clip_rect` 的精确解析面积覆盖率。
 fn shape_coverage_clipped(
     pos: vec2<f32>,
     rect: vec4<f32>,
@@ -114,71 +308,7 @@ fn shape_coverage_clipped(
     let xhi = min(pos.x + 0.5, min(rect.z, clip_rect.z));
     let ylo = max(pos.y - 0.5, max(rect.y, clip_rect.y));
     let yhi = min(pos.y + 0.5, min(rect.w, clip_rect.w));
-    if xhi <= xlo || yhi <= ylo {
-        return 0.0;
-    }
-    let in_tl = radii.x > 0.0 && xlo < rect.x + radii.x && ylo < rect.y + radii.x;
-    let in_tr = radii.y > 0.0 && xhi > rect.z - radii.y && ylo < rect.y + radii.y;
-    let in_br = radii.z > 0.0 && xhi > rect.z - radii.z && yhi > rect.w - radii.z;
-    let in_bl = radii.w > 0.0 && xlo < rect.x + radii.w && yhi > rect.w - radii.w;
-    let active_count = u32(in_tl) + u32(in_tr) + u32(in_br) + u32(in_bl);
-    if active_count == 0u {
-        return (xhi - xlo) * (yhi - ylo);
-    }
-    if active_count == 1u {
-        var cx: f32;
-        var cy: f32;
-        var r: f32;
-        var is_top: bool;
-        if in_tl {
-            r = radii.x;
-            cx = rect.x + r;
-            cy = rect.y + r;
-            is_top = true;
-        } else if in_tr {
-            r = radii.y;
-            cx = rect.z - r;
-            cy = rect.y + r;
-            is_top = true;
-        } else if in_br {
-            r = radii.z;
-            cx = rect.z - r;
-            cy = rect.w - r;
-            is_top = false;
-        } else {
-            r = radii.w;
-            cx = rect.x + r;
-            cy = rect.w - r;
-            is_top = false;
-        }
-        let r2 = r * r;
-        let dx0 = xlo - cx;
-        let dx1 = xhi - cx;
-        let d0 = r2 - dx0 * dx0;
-        let d1 = r2 - dx1 * dx1;
-        let cut_a = select(
-            ylo,
-            clamp(select(cy + sqrt(max(d0, 0.0)), cy - sqrt(max(d0, 0.0)), is_top), ylo, yhi),
-            d0 > 0.0,
-        );
-        let cut_b = select(
-            ylo,
-            clamp(select(cy + sqrt(max(d1, 0.0)), cy - sqrt(max(d1, 0.0)), is_top), ylo, yhi),
-            d1 > 0.0,
-        );
-        let c0 = min(cut_a, cut_b);
-        let c1 = max(cut_a, cut_b);
-        let area =
-            gl4_rounded_area(ylo, c0, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
-            gl4_rounded_area(c0, c1, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl) +
-            gl4_rounded_area(c1, yhi, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl);
-        return clamp(area, 0.0, 1.0);
-    }
-    return clamp(
-        gl4_rounded_area(ylo, yhi, xlo, xhi, rect, radii, in_tl, in_tr, in_br, in_bl),
-        0.0,
-        1.0,
-    );
+    return shape_box_area(xlo, xhi, ylo, yhi, rect, radii);
 }
 
 fn diff_scanline_width(
@@ -210,8 +340,11 @@ fn diff_scanline_width(
 }
 
 // 像素盒内精确集合差面积 `area((shadow \ cutout) ∩ clip_rect ∩ pixel)`（供 `sigma == 0` 锐利外阴影）：
-// - 无圆角交叠时退化为闭式矩形差（小数 DPI 共享边/角零误差、绝无幻影暗边）；
-// - 涉及圆角时按 `[sy0, cy0]`、`[cy0, cy1]`、`[cy1, sy1]` 分段执行扫描线精确区间差求积。
+// - cutout 未相交或被圆角严格排除时直接委托 `shape_box_area`；
+// - 上下非 cutout 带 `[sy0, cy0]` 与 `[cy1, sy1]` 直接走 `shape_box_area` 精确切分求积；
+// - 中段 `[cy0, cy1]` 仅一侧含活动圆角时退化为闭式矩形差或单侧 `shape_box_area`，
+//   双侧均含活动圆角时收集双侧圆心切点、圆弧对 `{sx0, sx1, cx0, cx1}` 边界交点与圆圆交点，
+//   排序切分为光滑子区间逐段 4 点 Gauss-Legendre 求积（全参数域误差 < 0.2 LSB）。
 fn shape_diff_coverage_clipped(
     pos: vec2<f32>,
     s_rect: vec4<f32>,
@@ -236,38 +369,193 @@ fn shape_diff_coverage_clipped(
     let cy0 = select(sy0, max(sy0, c_rect.y), has_cut);
     let cy1 = select(sy0, min(sy1, c_rect.w), has_cut);
     if !(has_cut && cx1 > cx0 && cy1 > cy0) {
-        return shape_coverage_clipped(pos, s_rect, clip_rect, s_radii);
+        return shape_box_area(sx0, sx1, sy0, sy1, s_rect, s_radii);
     }
-    let s_tl = s_radii.x > 0.0 && sx0 < s_rect.x + s_radii.x && sy0 < s_rect.y + s_radii.x;
-    let s_tr = s_radii.y > 0.0 && sx1 > s_rect.z - s_radii.y && sy0 < s_rect.y + s_radii.y;
-    let s_br = s_radii.z > 0.0 && sx1 > s_rect.z - s_radii.z && sy1 > s_rect.w - s_radii.z;
-    let s_bl = s_radii.w > 0.0 && sx0 < s_rect.x + s_radii.w && sy1 > s_rect.w - s_radii.w;
-
-    let c_tl = c_radii.x > 0.0 && cx0 < c_rect.x + c_radii.x && cy0 < c_rect.y + c_radii.x;
-    let c_tr = c_radii.y > 0.0 && cx1 > c_rect.z - c_radii.y && cy0 < c_rect.y + c_radii.y;
-    let c_br = c_radii.z > 0.0 && cx1 > c_rect.z - c_radii.z && cy1 > c_rect.w - c_radii.z;
-    let c_bl = c_radii.w > 0.0 && cx0 < c_rect.x + c_radii.w && cy1 > c_rect.w - c_radii.w;
-
-    if !(s_tl || s_tr || s_br || s_bl || c_tl || c_tr || c_br || c_bl) {
-        return clamp((sx1 - sx0) * (sy1 - sy0) - (cx1 - cx0) * (cy1 - cy0), 0.0, 1.0);
+    let c_cc = classify_corners(cx0, cx1, cy0, cy1, c_rect, c_radii);
+    if c_cc.outside {
+        return shape_box_area(sx0, sx1, sy0, sy1, s_rect, s_radii);
     }
 
     var area = 0.0;
     if cy0 > sy0 {
-        area = area + gl4_rounded_area(sy0, cy0, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl);
-    }
-    if cy1 > cy0 {
-        let ym = 0.5 * (cy0 + cy1);
-        let yh = 0.5 * (cy1 - cy0);
-        let mid =
-            0.3478548451 * diff_scanline_width(ym - 0.8611363116 * yh, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl) +
-            0.6521451549 * diff_scanline_width(ym - 0.3399810436 * yh, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl) +
-            0.6521451549 * diff_scanline_width(ym + 0.3399810436 * yh, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl) +
-            0.3478548451 * diff_scanline_width(ym + 0.8611363116 * yh, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl, cx0, cx1, c_rect, c_radii, c_tl, c_tr, c_br, c_bl);
-        area = area + mid * yh;
+        area = area + shape_box_area(sx0, sx1, sy0, cy0, s_rect, s_radii);
     }
     if sy1 > cy1 {
-        area = area + gl4_rounded_area(cy1, sy1, sx0, sx1, s_rect, s_radii, s_tl, s_tr, s_br, s_bl);
+        area = area + shape_box_area(sx0, sx1, cy1, sy1, s_rect, s_radii);
+    }
+
+    let s_cc = classify_corners(sx0, sx1, cy0, cy1, s_rect, s_radii);
+    if !s_cc.outside {
+        let s_any = s_cc.tl || s_cc.tr || s_cc.br || s_cc.bl;
+        let c_any = c_cc.tl || c_cc.tr || c_cc.br || c_cc.bl;
+        if !s_any && !c_any {
+            area = area + max((sx1 - sx0) * (cy1 - cy0) - (cx1 - cx0) * (cy1 - cy0), 0.0);
+        } else if !s_any {
+            let cut_area = shape_box_area(cx0, cx1, cy0, cy1, c_rect, c_radii);
+            area = area + max((sx1 - sx0) * (cy1 - cy0) - cut_area, 0.0);
+        } else if !c_any {
+            area = area
+                + shape_box_area(sx0, cx0, cy0, cy1, s_rect, s_radii)
+                + shape_box_area(cx1, sx1, cy0, cy1, s_rect, s_radii);
+        } else {
+            var cuts: array<f32, 32>;
+            cuts[0] = cy0;
+            cuts[1] = cy1;
+            var n: u32 = 2u;
+
+            let s_r = array<f32, 4>(s_radii.x, s_radii.y, s_radii.z, s_radii.w);
+            let s_cx = array<f32, 4>(
+                s_rect.x + s_radii.x,
+                s_rect.z - s_radii.y,
+                s_rect.z - s_radii.z,
+                s_rect.x + s_radii.w,
+            );
+            let s_cy = array<f32, 4>(
+                s_rect.y + s_radii.x,
+                s_rect.y + s_radii.y,
+                s_rect.w - s_radii.z,
+                s_rect.w - s_radii.w,
+            );
+            let s_act = array<bool, 4>(s_cc.tl, s_cc.tr, s_cc.br, s_cc.bl);
+
+            let c_r = array<f32, 4>(c_radii.x, c_radii.y, c_radii.z, c_radii.w);
+            let c_cx = array<f32, 4>(
+                c_rect.x + c_radii.x,
+                c_rect.z - c_radii.y,
+                c_rect.z - c_radii.z,
+                c_rect.x + c_radii.w,
+            );
+            let c_cy = array<f32, 4>(
+                c_rect.y + c_radii.x,
+                c_rect.y + c_radii.y,
+                c_rect.w - c_radii.z,
+                c_rect.w - c_radii.w,
+            );
+            let c_act = array<bool, 4>(c_cc.tl, c_cc.tr, c_cc.br, c_cc.bl);
+            let is_top = array<bool, 4>(true, true, false, false);
+            let xs = array<f32, 4>(sx0, sx1, cx0, cx1);
+
+            for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+                if s_act[k] {
+                    let r = s_r[k];
+                    let cx = s_cx[k];
+                    let cy = s_cy[k];
+                    if cy > cy0 && cy < cy1 && n < 32u {
+                        cuts[n] = cy;
+                        n = n + 1u;
+                    }
+                    for (var xi: u32 = 0u; xi < 4u; xi = xi + 1u) {
+                        if xi == 2u && abs(xs[2] - xs[0]) <= 1e-6 {
+                            continue;
+                        }
+                        if xi == 3u && abs(xs[3] - xs[1]) <= 1e-6 {
+                            continue;
+                        }
+                        let dx = xs[xi] - cx;
+                        if abs(dx) <= r && n < 32u {
+                            let s = sqrt_r2_minus_d2(r, dx);
+                            let yc = select(cy + s, cy - s, is_top[k]);
+                            if yc > cy0 && yc < cy1 {
+                                cuts[n] = yc;
+                                n = n + 1u;
+                            }
+                        }
+                    }
+                }
+                if c_act[k] {
+                    let r = c_r[k];
+                    let cx = c_cx[k];
+                    let cy = c_cy[k];
+                    if cy > cy0 && cy < cy1 && n < 32u {
+                        cuts[n] = cy;
+                        n = n + 1u;
+                    }
+                    for (var xi: u32 = 0u; xi < 4u; xi = xi + 1u) {
+                        if xi == 2u && abs(xs[2] - xs[0]) <= 1e-6 {
+                            continue;
+                        }
+                        if xi == 3u && abs(xs[3] - xs[1]) <= 1e-6 {
+                            continue;
+                        }
+                        let dx = xs[xi] - cx;
+                        if abs(dx) <= r && n < 32u {
+                            let s = sqrt_r2_minus_d2(r, dx);
+                            let yc = select(cy + s, cy - s, is_top[k]);
+                            if yc > cy0 && yc < cy1 {
+                                cuts[n] = yc;
+                                n = n + 1u;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 收集活动阴影圆弧与活动 cutout 圆弧的交点 Y 坐标，确保 `diff_scanline_width` 在每个子区间内光滑。
+            for (var si: u32 = 0u; si < 4u; si = si + 1u) {
+                if !s_act[si] {
+                    continue;
+                }
+                for (var ci: u32 = 0u; ci < 4u; ci = ci + 1u) {
+                    if !c_act[ci] {
+                        continue;
+                    }
+                    let dx = c_cx[ci] - s_cx[si];
+                    let dy = c_cy[ci] - s_cy[si];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > 1e-8 {
+                        let d = sqrt(d2);
+                        let sr = s_r[si];
+                        let cr = c_r[ci];
+                        let a = ((sr - cr) * (sr + cr) + d2) / (2.0 * d);
+                        let h2 = (sr - abs(a)) * (sr + abs(a));
+                        if h2 >= 0.0 {
+                            let h = sqrt(h2);
+                            let ym = s_cy[si] + a * (dy / d);
+                            let yoff = h * (dx / d);
+                            let ya = ym + yoff;
+                            if ya > cy0 && ya < cy1 && n < 32u {
+                                cuts[n] = ya;
+                                n = n + 1u;
+                            }
+                            let yb = ym - yoff;
+                            if yb > cy0 && yb < cy1 && n < 32u {
+                                cuts[n] = yb;
+                                n = n + 1u;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (var i: u32 = 1u; i < n; i = i + 1u) {
+                let key = cuts[i];
+                var j: u32 = i;
+                loop {
+                    if j == 0u || cuts[j - 1u] <= key {
+                        break;
+                    }
+                    cuts[j] = cuts[j - 1u];
+                    j = j - 1u;
+                }
+                cuts[j] = key;
+            }
+
+            for (var i: u32 = 0u; i + 1u < n; i = i + 1u) {
+                let a = cuts[i];
+                let b = cuts[i + 1u];
+                if b - a <= 1e-6 {
+                    continue;
+                }
+                let ym = 0.5 * (a + b);
+                let yh = 0.5 * (b - a);
+                let sub =
+                    0.3478548451 * diff_scanline_width(ym - 0.8611363116 * yh, sx0, sx1, s_rect, s_radii, s_cc.tl, s_cc.tr, s_cc.br, s_cc.bl, cx0, cx1, c_rect, c_radii, c_cc.tl, c_cc.tr, c_cc.br, c_cc.bl) +
+                    0.6521451549 * diff_scanline_width(ym - 0.3399810436 * yh, sx0, sx1, s_rect, s_radii, s_cc.tl, s_cc.tr, s_cc.br, s_cc.bl, cx0, cx1, c_rect, c_radii, c_cc.tl, c_cc.tr, c_cc.br, c_cc.bl) +
+                    0.6521451549 * diff_scanline_width(ym + 0.3399810436 * yh, sx0, sx1, s_rect, s_radii, s_cc.tl, s_cc.tr, s_cc.br, s_cc.bl, cx0, cx1, c_rect, c_radii, c_cc.tl, c_cc.tr, c_cc.br, c_cc.bl) +
+                    0.3478548451 * diff_scanline_width(ym + 0.8611363116 * yh, sx0, sx1, s_rect, s_radii, s_cc.tl, s_cc.tr, s_cc.br, s_cc.bl, cx0, cx1, c_rect, c_radii, c_cc.tl, c_cc.tr, c_cc.br, c_cc.bl);
+                area = area + sub * yh;
+            }
+        }
     }
     return clamp(area, 0.0, 1.0);
 }

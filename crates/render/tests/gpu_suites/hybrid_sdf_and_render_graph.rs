@@ -712,7 +712,31 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
     );
 
     // 2. 1.0x DPI 圆角锐利外阴影：完全被 cutout 包裹的子区间（negative spread `-1px` + `dx=1px`）
-    //    在圆角弧交叠处绝不能渗出灰边；右移 10px 交错弧 `(115, 26)` 精确对齐几何面积差。
+    //    在圆角弧交叠处绝不能渗出灰边。
+    let render_sdf = |sc: &Scene, w: u16, h: u16| -> (Pixels, (u32, u32)) {
+        let mut renderer = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, w, h).expect("cfg"),
+        );
+        let mut paint = PaintCache::new();
+        let mut persistent = PersistentTarget::new();
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let stats = renderer
+            .render_prepared_persistent(sc, &mut paint, &mut persistent, &mut encoder)
+            .expect("render sdf");
+        context.queue().submit([encoder.finish()]);
+        persistent.commit_submitted(1, !stats.partial_encode());
+        paint.commit();
+        let counts = renderer.last_sdf_instance_counts();
+        let pixels = Pixels::read(
+            &context,
+            persistent.texture().expect("persistent tex"),
+            w,
+            h,
+        );
+        (pixels, counts)
+    };
+
     let mut app_contained = Runtime::new();
     app_contained
         .mount(|| {
@@ -731,7 +755,8 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
         .expect("mount contained sharp shadow");
     let snap_c = app_contained.presentation().expect("snap_c");
     let sc_c = scene(&snap_c, 160.0, 120.0, 1.0);
-    let px_c = render(&context, &sc_c, wgpu::TextureFormat::Bgra8Unorm, 160, 120);
+    let (px_c, c_counts) = render_sdf(&sc_c, 160, 120);
+    assert!(c_counts.1 >= 1, "contained sharp shadow must run on SDF pipeline");
     // shadow=[22,21,120,79] r=19 完全包含于 cutout=[20,20,120,80] r=20：全画布任意像素必须为纯白！
     for y in 18..85 {
         for x in 18..125 {
@@ -743,7 +768,118 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
         }
     }
 
-    // 3. 大半径半拱（`r = 100`）切线像素 `(105, 10)`：单角解析 Y 切分将覆盖率精度从 ~18 LSB 收紧至 <= 2 LSB。
+    // 3. 大半径 1px 锐利环（`r = 100, spread = 1px`）、交错圆弧（`r = 100, ox = 16 / 20`）
+    //    与中等半径单 cutout 圆弧（`r = 40, ox = 10`）：验证曲边路径解析 Y 切分与圆圆交点精度 <= 2 LSB。
+    {
+        let mut app_ring = Runtime::new();
+        app_ring
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 280px; height: 240px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="ring"
+                            style="position: absolute; left: 20px; top: 20px; width: 240px; height: 200px; border-radius: 100px; background-color: transparent; box-shadow: 0px 0px 0px 1px #000000"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount r100 1px ring");
+        let sc_ring = scene(&app_ring.presentation().expect("snap"), 280.0, 240.0, 1.0);
+        let (px_ring, counts) = render_sdf(&sc_ring, 280, 240);
+        assert!(counts.1 >= 1, "r100 1px ring must execute on SDF pipeline");
+        // 解析精确覆盖率 0.282067 -> 255 * (1 - 0.282067) = 183.07。
+        let p = px_ring.at(112, 20);
+        assert!(
+            (p[0] as i32 - 183).abs() <= 2 && (p[2] as i32 - 183).abs() <= 2,
+            "r=100 1px ring at (112, 20) must match exact ~183, got {p:?}"
+        );
+    }
+    {
+        let mut app_cross = Runtime::new();
+        app_cross
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 260px; height: 240px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="cross16"
+                            style="position: absolute; left: 10px; top: 10px; width: 200px; height: 200px; border-radius: 100px; background-color: transparent; box-shadow: 16px 0px 0px 0px #000000"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount r100 ox=16");
+        let sc_c16 = scene(&app_cross.presentation().expect("snap"), 260.0, 240.0, 1.0);
+        let (px_c16, counts) = render_sdf(&sc_c16, 260, 240);
+        assert!(counts.1 >= 1, "r100 ox=16 must execute on SDF pipeline");
+        // 解析精确覆盖率 0.080259 -> 255 * (1 - 0.080259) = 234.53。
+        let p16 = px_c16.at(118, 10);
+        assert!(
+            (p16[0] as i32 - 235).abs() <= 2 && (p16[2] as i32 - 235).abs() <= 2,
+            "r=100 ox=16 crossing arcs at (118, 10) must match exact ~235, got {p16:?}"
+        );
+
+        let mut app_cross20 = Runtime::new();
+        app_cross20
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 260px; height: 240px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="cross20"
+                            style="position: absolute; left: 10px; top: 10px; width: 200px; height: 200px; border-radius: 100px; background-color: transparent; box-shadow: 20px 0px 0px 0px #000000"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount r100 ox=20");
+        let sc_c20 = scene(&app_cross20.presentation().expect("snap"), 260.0, 240.0, 1.0);
+        let (px_c20, counts20) = render_sdf(&sc_c20, 260, 240);
+        assert!(counts20.1 >= 1, "r100 ox=20 must execute on SDF pipeline");
+        // 解析精确覆盖率 0.100506 -> 255 * (1 - 0.100506) = 229.37（未切分 GL4 会完全丢像素得 255）。
+        let p20 = px_c20.at(120, 10);
+        assert!(
+            (p20[0] as i32 - 229).abs() <= 2 && (p20[2] as i32 - 229).abs() <= 2,
+            "r=100 ox=20 crossing arcs at (120, 10) must match exact ~229 without dropout, got {p20:?}"
+        );
+    }
+    {
+        let mut app_r40 = Runtime::new();
+        app_r40
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 180px; height: 140px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="r40"
+                            style="position: absolute; left: 20px; top: 20px; width: 120px; height: 80px; border-radius: 40px; background-color: transparent; box-shadow: 10px 0px 0px 0px #000000"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount r40 ox=10");
+        let sc_r40 = scene(&app_r40.presentation().expect("snap"), 180.0, 140.0, 1.0);
+        let (px_r40, counts) = render_sdf(&sc_r40, 180, 140);
+        assert!(counts.1 >= 1, "r40 ox=10 must execute on SDF pipeline");
+        // 解析精确覆盖率 0.254993 -> 255 * (1 - 0.254993) = 189.98。
+        let p40 = px_r40.at(104, 20);
+        assert!(
+            (p40[0] as i32 - 190).abs() <= 2 && (p40[2] as i32 - 190).abs() <= 2,
+            "r=40 ox=10 single cutout arc at (104, 20) must match exact ~190, got {p40:?}"
+        );
+    }
+
+    // 4. 大半径半拱（`r = 100`）、对角叶形（`100px 0px 100px 0px`）与 5×5 小圆点（多角共存像素）：
+    //    外角圆判据与通用多角解析 Y 切分保证所有像素误差 <= 2 LSB。
     let mut app_arch = Runtime::new();
     app_arch
         .mount(|| {
@@ -762,12 +898,54 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
         .expect("mount large arch");
     let snap_a = app_arch.presentation().expect("snap_a");
     let sc_a = scene(&snap_a, 240.0, 140.0, 1.0);
-    let px_a = render(&context, &sc_a, wgpu::TextureFormat::Bgra8Unorm, 240, 140);
-    // 像素 (105, 10) 上半左圆弧解析覆盖率 = 0.897654，蓝色 rgb(0, 68, 255) 叠白底：
-    // R = 255*(1-0.897654) ≈ 26, G = 68*0.897654 + 255*0.102346 ≈ 87, B = 255 (BGRA = [255, 87, 26, 255])。
+    let (px_a, arch_counts) = render_sdf(&sc_a, 240, 140);
+    assert!(arch_counts.0 >= 2, "large arch must execute on SDF pipeline");
+    // 像素 (105, 10) 上半左圆弧解析覆盖率 = 0.898281，蓝色 rgb(0, 68, 255) 叠白底：
+    // R = 255*(1-0.898281) ≈ 26, G = 68*0.898281 + 255*0.101719 ≈ 87, B = 255 (BGRA = [255, 87, 26, 255])。
     let tangent_px = px_a.at(105, 10);
     assert!(
         (tangent_px[2] as i32 - 26).abs() <= 2 && (tangent_px[1] as i32 - 87).abs() <= 2,
         "r=100 arch tangential pixel (105, 10) must match analytical coverage ~0.898 (BGRA ~[255,87,26,255]), got {tangent_px:?}"
+    );
+
+    let mut app_leaf = Runtime::new();
+    app_leaf
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 140px; height: 140px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="leaf"
+                        style="position: absolute; left: 10px; top: 10px; width: 100px; height: 100px; border-radius: 100px 0px 100px 0px; background-color: #0044ff"
+                    />
+                    <view
+                        aria:label="dot5"
+                        style="position: absolute; left: 120px; top: 20px; width: 5px; height: 5px; border-radius: 2.5px; background-color: #000000"
+                    />
+                </view>
+            }
+        })
+        .expect("mount leaf and dot");
+    let sc_leaf = scene(&app_leaf.presentation().expect("snap"), 140.0, 140.0, 1.0);
+    let (px_leaf, leaf_counts) = render_sdf(&sc_leaf, 140, 140);
+    assert!(leaf_counts.0 >= 3, "leaf and 5x5 dot must execute on SDF pipeline");
+    // 叶形 (102, 10) 精确覆盖率 0.717933 -> R ≈ 72；(101, 10) 精确覆盖率 0.637674 -> R ≈ 92。
+    let leaf_102 = px_leaf.at(102, 10);
+    let leaf_101 = px_leaf.at(101, 10);
+    assert!(
+        (leaf_102[2] as i32 - 72).abs() <= 2,
+        "100x100 leaf (102, 10) must match exact R≈72, got {leaf_102:?}"
+    );
+    assert!(
+        (leaf_101[2] as i32 - 92).abs() <= 2,
+        "100x100 leaf (101, 10) must match exact R≈92, got {leaf_101:?}"
+    );
+    // 5×5 小圆点顶点像素 (122, 20) 精确覆盖率 0.983233 -> 255*(1 - 0.983233) ≈ 4（未切分多角路径误得 0）。
+    let dot_px = px_leaf.at(122, 20);
+    assert!(
+        (dot_px[0] as i32 - 4).abs() <= 2,
+        "5x5 dot apex pixel (122, 20) must match exact ~4, got {dot_px:?}"
     );
 }
