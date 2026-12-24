@@ -66,6 +66,11 @@ pub(crate) fn empty_spatial_grid_arc() -> Arc<super::spatial_grid::SpatialGrid> 
     Arc::clone(EMPTY.get_or_init(|| Arc::new(super::spatial_grid::SpatialGrid::default())))
 }
 
+pub(crate) fn empty_scroll_container_index_arc() -> Arc<std::collections::HashMap<NodeId, u32>> {
+    static EMPTY: OnceLock<Arc<std::collections::HashMap<NodeId, u32>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(std::collections::HashMap::new())))
+}
+
 use zenui_presentation::NodeId;
 use zenui_style::cascade::FontSmoothingVal;
 
@@ -359,7 +364,8 @@ pub(crate) enum DisplayPayload {
         part: ElementPart,
     },
     /// 内联滚动条（位于所属容器非滚动边框坐标系；窗口根滚动条位于视口坐标系）。
-    Scrollbar(Scrollbar),
+    /// 装箱使 [`DisplayPayload`] 与元素变体保持紧凑（避免所有展示项因滚动条尺寸膨胀两倍）。
+    Scrollbar(Box<Scrollbar>),
 }
 
 /// 按最终 CSS 2.2 Appendix E 绘制顺序排列的一条展示列表项。
@@ -473,21 +479,6 @@ impl PagedItems {
             .flat_map(move |(pi, page)| {
                 let end = if pi < full_pages { page.len() } else { rem };
                 page[..end].iter()
-            })
-    }
-
-    pub(crate) fn iter_rev_prefix(&self, count: usize) -> impl Iterator<Item = &DisplayItem> {
-        let limit = count.min(self.len);
-        let full_pages = limit >> ITEM_PAGE_SHIFT;
-        let rem = limit & ITEM_PAGE_MASK;
-        let total_pages = full_pages + usize::from(rem > 0);
-        self.pages[..total_pages]
-            .iter()
-            .enumerate()
-            .rev()
-            .flat_map(move |(pi, page)| {
-                let end = if pi < full_pages { page.len() } else { rem };
-                page[..end].iter().rev()
             })
     }
 }

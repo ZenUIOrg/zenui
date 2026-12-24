@@ -1621,8 +1621,10 @@ impl WindowHost {
             snapshot_revision: 0,
             title,
             accessibility,
-            accessibility_ids: AccessibilityIds::new(),
-            a11y_published_meta: None,
+            uia_active: cfg!(test),
+            a11y_suppressed: false,
+            accessibility_ids: RefCell::new(AccessibilityIds::new()),
+            a11y_published_meta: RefCell::new(None),
             #[cfg(test)]
             os_composition: None,
             #[cfg(test)]

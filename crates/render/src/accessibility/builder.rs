@@ -1,6 +1,6 @@
 //! 从已提交快照与场景构建平台中立辅助功能树。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotLive,
@@ -34,9 +34,22 @@ pub fn build(
         .iter()
         .map(|element| (element.id(), element.resolved_style().is_css_visible()))
         .collect();
-    let mut name_sources = HashMap::new();
+    // 先按需收集被 `labelled-by` / `described-by` / `error-message` 引用的目标 ID：
+    // 绝大多数界面零关系引用时完全跳过 `collect_name_sources`，避免对整棵树做 O(N×depth) 文本拼接。
+    let mut referenced_targets = HashSet::new();
     for node in snapshot.roots() {
-        collect_name_sources(node, &in_scene_visibility, &mut name_sources);
+        collect_referenced_relation_targets(node, &in_scene_visibility, &mut referenced_targets);
+    }
+    let mut name_sources = HashMap::with_capacity(referenced_targets.len());
+    if !referenced_targets.is_empty() {
+        for node in snapshot.roots() {
+            collect_name_sources(
+                node,
+                &in_scene_visibility,
+                &referenced_targets,
+                &mut name_sources,
+            );
+        }
     }
     let mut builder = TreeBuilder {
         nodes: Vec::new(),
@@ -358,9 +371,34 @@ pub(super) fn relation_text(
     (!text.trim().is_empty()).then(|| text.trim().to_owned())
 }
 
+fn collect_referenced_relation_targets(
+    node: &SnapshotNode,
+    visibility: &HashMap<NodeId, bool>,
+    targets: &mut HashSet<NodeId>,
+) {
+    let SnapshotNode::Element(element) = node else {
+        return;
+    };
+    if !visibility.contains_key(&element.id()) {
+        return;
+    }
+    let semantics = element.semantics();
+    if let Some(relations) = semantics.relations() {
+        targets.extend(relations.labelled_by_all().iter().copied());
+        targets.extend(relations.described_by_all().iter().copied());
+        if let Some(err) = relations.error_message() {
+            targets.insert(err);
+        }
+    }
+    for child in element.children() {
+        collect_referenced_relation_targets(child, visibility, targets);
+    }
+}
+
 pub(super) fn collect_name_sources(
     node: &SnapshotNode,
     visibility: &HashMap<NodeId, bool>,
+    targets: &HashSet<NodeId>,
     sources: &mut HashMap<NodeId, String>,
 ) {
     let SnapshotNode::Element(element) = node else {
@@ -370,11 +408,14 @@ pub(super) fn collect_name_sources(
         // 关闭的 overlay 或 `display: none` 子树整棵不在场景里，后代同样不可见。
         return;
     };
-    if css_visible && let Some(text) = relation_text(element, visibility) {
+    if css_visible
+        && targets.contains(&element.id())
+        && let Some(text) = relation_text(element, visibility)
+    {
         sources.insert(element.id(), text);
     }
     for child in element.children() {
-        collect_name_sources(child, visibility, sources);
+        collect_name_sources(child, visibility, targets, sources);
     }
 }
 

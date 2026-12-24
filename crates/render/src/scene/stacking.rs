@@ -668,7 +668,7 @@ impl<'a> DisplayListBuilder<'a> {
                 local_offset: bar.local_offset,
                 world_paint_bounds: bar.world_paint_bounds,
                 has_filter_op: false,
-                payload: DisplayPayload::Scrollbar(bar.scrollbar),
+                payload: DisplayPayload::Scrollbar(Box::new(bar.scrollbar)),
             });
         }
     }

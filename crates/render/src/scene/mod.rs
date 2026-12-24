@@ -359,6 +359,8 @@ pub struct Scene {
     max_scroll_offset: i32,
     /// 滚动容器（窗口根在前），按发射顺序。
     scroll_containers: Arc<Vec<ScrollContainer>>,
+    /// `NodeId -> scroll_containers` 下标 O(1) 索引（窗口根 `None` 固定位于下标 0）。
+    scroll_container_index: Arc<HashMap<NodeId, u32>>,
     /// 各启用 `scroll-snap-type` 滚动容器收集的吸附目标集合。
     snap_targets: Arc<HashMap<Option<NodeId>, Vec<ScrollSnapTarget>>>,
     /// 覆盖式滚动条（根在前），按发射顺序；命中反向读取。
@@ -606,9 +608,16 @@ impl Scene {
 
     /// 按容器元素身份查找滚动度量；`None` 表示窗口根。
     pub fn scroll_container(&self, node: Option<NodeId>) -> Option<&ScrollContainer> {
-        self.scroll_containers
-            .iter()
-            .find(|container| container.node() == node)
+        match node {
+            None => self
+                .scroll_containers
+                .first()
+                .filter(|c| c.node().is_none()),
+            Some(id) => {
+                let &idx = self.scroll_container_index.get(&id)?;
+                self.scroll_containers.get(idx as usize)
+            }
+        }
     }
 
     /// 返回指定滚动容器收集的全部吸附目标（未启用 `scroll-snap-type` 时为空切片）。
@@ -656,13 +665,6 @@ impl Scene {
         self.display_list
             .items
             .iter_prefix(self.live_display_item_count)
-    }
-
-    /// 仅包含本帧活跃场景条目的展示列表逆序迭代器（供命中与滚动条反向查询）。
-    fn live_display_items_rev_iter(&self) -> impl Iterator<Item = &DisplayItem> {
-        self.display_list
-            .items
-            .iter_rev_prefix(self.live_display_item_count)
     }
 
     /// 按与绘制一致的 CSS 2.2 Appendix E 规则校验单条元素展示项是否在 `point` 命中。
@@ -722,14 +724,23 @@ impl Scene {
     /// [`Scrollbar`] 记录（拖动时宿主经 [`Self::local_scrollbar`] 与 [`Self::scrollbar_local_point`]
     /// 在容器本地坐标系换算 thumb 位移）。
     pub fn scrollbar_at(&self, point: Point) -> Option<Scrollbar> {
+        if self.scrollbars.is_empty() {
+            return None;
+        }
         let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         if !viewport.contains(point) {
             return None;
         }
         let pt = &self.property_trees;
-        for item in self.live_display_items_rev_iter() {
+        for idx in self
+            .display_list
+            .spatial_grid
+            .query_point_rev(point, self.live_display_item_count)
+        {
+            let item = &self.display_list.items[idx as usize];
             match &item.payload {
                 DisplayPayload::Scrollbar(local_bar) => {
+                    let local_bar = **local_bar;
                     if let Some(owner) = local_bar.container() {
                         let Some(element) = self.node(owner) else {
                             continue;
@@ -759,7 +770,7 @@ impl Scene {
                                 bar.container() == local_bar.container()
                                     && bar.axis() == local_bar.axis()
                             })
-                            .or(Some(*local_bar));
+                            .or(Some(local_bar));
                     }
                 }
                 DisplayPayload::Element { element: pe, part } => {
@@ -786,11 +797,11 @@ impl Scene {
         axis: ScrollAxis,
     ) -> Option<Scrollbar> {
         self.live_display_items_iter()
-            .find_map(|item| match item.payload {
+            .find_map(|item| match &item.payload {
                 DisplayPayload::Scrollbar(bar)
                     if bar.container() == container && bar.axis() == axis =>
                 {
-                    Some(bar)
+                    Some(**bar)
                 }
                 _ => None,
             })
@@ -1128,7 +1139,12 @@ impl Scene {
         if !viewport.contains(point) {
             return None;
         }
-        for item in self.live_display_items_rev_iter() {
+        for idx in self
+            .display_list
+            .spatial_grid
+            .query_point_rev(point, self.live_display_item_count)
+        {
+            let item = &self.display_list.items[idx as usize];
             if let DisplayPayload::Element { element: pe, part } = &item.payload
                 && let Some(element) = self.element_item_hits_point(item, pe, *part, point)
             {

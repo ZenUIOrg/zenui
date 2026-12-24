@@ -401,6 +401,8 @@ impl Host {
             window.motion_clock = None;
             window.paint_requested = true;
             window.accessibility.clear();
+            *window.a11y_published_meta.borrow_mut() = None;
+            window.a11y_suppressed = true;
             return Ok(false);
         }
         // 同步 Win32 DWM 标题栏深浅色，避免深色主题窗口保留亮色标题栏。

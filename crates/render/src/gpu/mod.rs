@@ -312,6 +312,8 @@ static NEXT_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
 pub struct GpuRenderer {
     renderer: vello_gpu::Renderer,
     resources: vello_gpu::Resources,
+    /// 跨帧复用的主场景编码缓冲，通过 `reset`/`reset_and_resize` 避免每帧重新分配 `StripStorage`。
+    main_scene: vello_gpu::Scene,
     depth: TextureView,
     config: RenderTargetConfig,
     device: Device,
@@ -343,9 +345,11 @@ impl GpuRenderer {
             width: config.width,
             height: config.height,
         });
+        let main_scene = vello_gpu::Scene::new(config.width.max(1), config.height.max(1));
         Self {
             renderer,
             resources,
+            main_scene,
             depth,
             config,
             device: device.clone(),
@@ -495,7 +499,7 @@ impl GpuRenderer {
         };
 
         let empty_backdrops = HashMap::new();
-        let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+        reset_vello_scene(&mut self.main_scene, self.config.width, self.config.height);
         let encoded = crate::paint::encode(
             frame,
             scene.viewport().scale(),
@@ -504,7 +508,7 @@ impl GpuRenderer {
             &resolved_filters,
             &empty_backdrops,
             &mut tile_budget,
-            &mut vello_scene,
+            &mut self.main_scene,
             &mut self.resources,
         )?;
         glyph_fallbacks += encoded.glyph_fallbacks;
@@ -516,7 +520,7 @@ impl GpuRenderer {
         });
         self.renderer
             .render(
-                &vello_scene,
+                &self.main_scene,
                 &mut self.resources,
                 encoder,
                 RenderTarget {
@@ -635,7 +639,7 @@ impl GpuRenderer {
             };
 
             let empty_backdrops = HashMap::new();
-            let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+            reset_vello_scene(&mut self.main_scene, self.config.width, self.config.height);
             let encoded = crate::paint::encode_partial(
                 frame,
                 &plan,
@@ -645,7 +649,7 @@ impl GpuRenderer {
                 &resolved_filters,
                 &empty_backdrops,
                 &mut tile_budget,
-                &mut vello_scene,
+                &mut self.main_scene,
                 &mut self.resources,
             )?;
             glyph_fallbacks += encoded.glyph_fallbacks;
@@ -660,7 +664,7 @@ impl GpuRenderer {
             });
             self.renderer
                 .render(
-                    &vello_scene,
+                    &self.main_scene,
                     &mut self.resources,
                     encoder,
                     RenderTarget {
@@ -763,7 +767,7 @@ impl GpuRenderer {
         };
 
         let empty_backdrops = HashMap::new();
-        let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
+        reset_vello_scene(&mut self.main_scene, self.config.width, self.config.height);
         let encoded = crate::paint::encode(
             frame,
             scale,
@@ -772,7 +776,7 @@ impl GpuRenderer {
             &resolved_filters,
             &empty_backdrops,
             &mut tile_budget,
-            &mut vello_scene,
+            &mut self.main_scene,
             &mut self.resources,
         )?;
         glyph_fallbacks += encoded.glyph_fallbacks;
@@ -785,7 +789,7 @@ impl GpuRenderer {
         });
         self.renderer
             .render(
-                &vello_scene,
+                &self.main_scene,
                 &mut self.resources,
                 encoder,
                 RenderTarget {
@@ -917,6 +921,18 @@ impl GpuRenderer {
         );
         self.image_uploads += 1;
         Ok(view)
+    }
+}
+
+/// 复用既有 `vello_gpu::Scene` 缓冲，仅在目标尺寸变化时调整分辨率，避免每帧重新分配内部条带存储。
+#[inline]
+pub(super) fn reset_vello_scene(scene: &mut vello_gpu::Scene, width: u16, height: u16) {
+    let w = width.max(1);
+    let h = height.max(1);
+    if scene.width() == w && scene.height() == h {
+        scene.reset();
+    } else {
+        scene.reset_and_resize(w, h);
     }
 }
 

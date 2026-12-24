@@ -525,7 +525,7 @@ impl PaintCache {
                 (DisplayPayload::Scrollbar(nb), Some(DisplayPayload::Scrollbar(pb)))
                     if nb == pb =>
                 {
-                    (DisplayPayload::Scrollbar(*nb), false)
+                    (DisplayPayload::Scrollbar(pb.clone()), false)
                 }
                 _ => {
                     rebuilt += 1;

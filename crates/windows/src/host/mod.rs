@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::c_void;
@@ -23,7 +24,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Accessibility::{
-    HCF_HIGHCONTRASTON, HIGHCONTRASTW, UiaReturnRawElementProvider, UiaRootObjectId,
+    HCF_HIGHCONTRASTON, HIGHCONTRASTW, UiaClientsAreListening, UiaReturnRawElementProvider,
+    UiaRootObjectId,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
@@ -600,11 +602,16 @@ struct WindowHost {
     title: String,
     /// 当前发布的可访问性树；provider 通过弱引用解析，随窗口条目一起释放。
     accessibility: Arc<WindowAccessibility>,
-    /// UIA 运行时 ID 分配器；与发布树一起更新。
-    accessibility_ids: AccessibilityIds,
-    /// 最近一次发布无障碍树时的 `(scene.a11y_generation, window.enabled, window.title)`；
+    /// 是否已有 UIA 客户端（经 `WM_GETOBJECT`）激活本窗口的无障碍树持续发布；
+    /// 生产默认 `false`，无辅助技术监听时每帧提交零 UIA 构建与 COM 事件成本。
+    uia_active: bool,
+    /// 当前窗口因零尺寸（如最小化）显式撤回无障碍发布；下一次非零场景提交时复位。
+    a11y_suppressed: bool,
+    /// UIA 运行时 ID 分配器；与发布树一起更新（`RefCell` 供按需读取懒构建）。
+    accessibility_ids: RefCell<AccessibilityIds>,
+    /// 最近一次发布无障碍树时的 `(scene.build_id, generation, window.enabled, window.title)`；
     /// 全部一致且发布槽非空时直接跳过无障碍树重建与 UIA 发布。
-    a11y_published_meta: Option<(u64, bool, String)>,
+    a11y_published_meta: RefCell<Option<(u64, u64, bool, String)>>,
     /// 测试注入的 OS 组合状态；真实宿主读取 HIMC 的组合串长度。
     #[cfg(test)]
     os_composition: Option<bool>,
@@ -636,6 +643,13 @@ impl WindowHost {
     const fn hwnd(&self) -> HWND {
         self.native.hwnd
     }
+}
+
+/// 查询当前系统是否存在活跃的 UIA 客户端监听；无客户端时跳过无障碍树构建与 COM 事件风暴。
+#[inline]
+pub(in crate::host) fn uia_clients_listening() -> bool {
+    // 安全：只查询系统 UIA 监听状态标志，不解引用外部指针。
+    unsafe { UiaClientsAreListening().as_bool() }
 }
 
 /// 为悬停收敛锁计算窗口级确定性非指针环境签名（刻意排除 `window.hovered`）。

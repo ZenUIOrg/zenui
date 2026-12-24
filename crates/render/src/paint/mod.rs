@@ -569,7 +569,7 @@ pub(super) fn encode_item(
             )?;
         }
         DisplayPayload::Scrollbar(bar) => {
-            paint_scrollbar_local(target, *bar, palette);
+            paint_scrollbar_local(target, **bar, palette);
         }
     }
     target.reset_transform();
@@ -1331,7 +1331,12 @@ pub(super) fn glyphs_offset(
     let format = run.color_glyph_format();
     if format == crate::ColorGlyphFormat::Monochrome {
         let glyphs = run.glyphs().iter().map(positioned);
-        if let Err(error) = fill_glyphs(target, resources, run, glyphs, false) {
+        // 常规无合成倾斜的非锯齿单色字形走 glifo GPU 字形图集（含不支持变换/图集满时自动回退直接轮廓），
+        // 避免每帧在主线程 CPU 展平并上传全屏文本稀疏条带；`font-smoothing: none` 与合成斜切（`glifo`
+        // 图集键不含 `glyph_transform` 斜切矩阵）保持直接轮廓路径。
+        let has_skew = run.skew_degrees().is_finite() && run.skew_degrees() != 0.0;
+        let use_atlas = !matches!(run.font_smoothing(), FontSmoothingVal::None) && !has_skew;
+        if let Err(error) = fill_glyphs(target, resources, run, glyphs, use_atlas) {
             if let Some(glyph) = run.glyphs().get(error.first_skipped.index) {
                 paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
             }
@@ -1341,19 +1346,37 @@ pub(super) fn glyphs_offset(
     }
     let capabilities =
         crate::text::ColorGlyphCapabilities::new(run.font(), run.font_size() * glyph_scale);
-    for glyph in run.glyphs() {
+    let slice = run.glyphs();
+    let mut start = 0usize;
+    while start < slice.len() {
         if let Some(capabilities) = capabilities.as_ref()
-            && capabilities.replace_with_marker(glyph.id)
+            && capabilities.replace_with_marker(slice[start].id)
         {
-            paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
+            paint_glyph_fallback(target, run, slice[start], offset_x, offset_y);
             *glyph_fallbacks += 1;
+            start += 1;
             continue;
         }
-        let single = std::iter::once(positioned(glyph));
-        if fill_glyphs(target, resources, run, single, true).is_err() {
-            paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
-            *glyph_fallbacks += 1;
+        let mut end = start + 1;
+        if let Some(capabilities) = capabilities.as_ref() {
+            while end < slice.len() && !capabilities.replace_with_marker(slice[end].id) {
+                end += 1;
+            }
+        } else {
+            end = slice.len();
         }
+        let batch = slice[start..end].iter().map(positioned);
+        if fill_glyphs(target, resources, run, batch, true).is_err() {
+            // 整批失败时退回逐字形定位坏字形并画确定性占位标记。
+            for glyph in &slice[start..end] {
+                let single = std::iter::once(positioned(glyph));
+                if fill_glyphs(target, resources, run, single, true).is_err() {
+                    paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
+                    *glyph_fallbacks += 1;
+                }
+            }
+        }
+        start = end;
     }
 }
 

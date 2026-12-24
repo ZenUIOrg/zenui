@@ -1241,7 +1241,9 @@ pub(super) fn emit_scroll_container(
         (border_inner.width - gl - gr).max(0.0),
         border_inner.height,
     );
-    std::sync::Arc::make_mut(&mut scene.scroll_containers).push(
+    let containers = std::sync::Arc::make_mut(&mut scene.scroll_containers);
+    let idx = containers.len() as u32;
+    containers.push(
         ScrollContainer::new(
             Some(id),
             rect,
@@ -1258,6 +1260,7 @@ pub(super) fn emit_scroll_container(
         .with_target_reveal(plan.target_local_padding, plan.target_max_offset)
         .with_scroll_style(plan.scroll_style),
     );
+    std::sync::Arc::make_mut(&mut scene.scroll_container_index).insert(id, idx);
     if !css_visible {
         return;
     }

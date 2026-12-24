@@ -115,7 +115,7 @@ pub(super) fn execute_mask_page(
         let dst_accum_size = if dst_is_a { accum_a_size } else { accum_b_size };
 
         // 1. 将本步所有活跃蒙版任务的对应图层光栅化进单张透明 `mask_layer_tex`。
-        let mut mask_scene = vello_gpu::Scene::new(ml_w as u16, ml_h as u16);
+        super::reset_vello_scene(&mut pipes.offscreen_scene, ml_w as u16, ml_h as u16);
         let mut active_indices: Vec<(usize, usize)> = Vec::new();
         for (ti, pt_task) in packed_tasks.iter().enumerate() {
             if content_roles[ti].is_none() {
@@ -154,7 +154,7 @@ pub(super) fn execute_mask_page(
                 slot_base,
                 slot_clip,
                 tile_budget,
-                &mut mask_scene,
+                &mut pipes.offscreen_scene,
             );
             active_indices.push((ti, layer_idx));
             final_accum_is_a[ti] = dst_is_a;
@@ -176,7 +176,7 @@ pub(super) fn execute_mask_page(
                 .view;
             vello
                 .render(
-                    &mask_scene,
+                    &pipes.offscreen_scene,
                     resources,
                     &mut sub_encoder,
                     RenderTarget {
@@ -353,7 +353,8 @@ pub(super) fn render_frame_with_backdrops(
         let root_span = frame.display_list.effect_spans[0];
         ctx.resolve_offscreen_spans_in_range(0, root_span.item_start, root_span.item_end, 0)?;
 
-        let mut vello_scene = vello_gpu::Scene::new(viewport_phys.0, viewport_phys.1);
+        let root_scene = &mut ctx.pipelines.as_mut().expect("pipelines").offscreen_scene;
+        super::reset_vello_scene(root_scene, viewport_phys.0, viewport_phys.1);
         let encoded = crate::paint::encode(
             frame,
             scale,
@@ -362,7 +363,7 @@ pub(super) fn render_frame_with_backdrops(
             &ctx.resolved_filters,
             &ctx.resolved_backdrops,
             ctx.tile_budget,
-            &mut vello_scene,
+            root_scene,
             ctx.resources,
         )?;
         ctx.glyph_fallbacks += encoded.glyph_fallbacks;
@@ -373,7 +374,7 @@ pub(super) fn render_frame_with_backdrops(
         });
         ctx.vello
             .render(
-                &vello_scene,
+                root_scene,
                 ctx.resources,
                 encoder,
                 RenderTarget {
@@ -681,7 +682,8 @@ impl BackdropGraphCtx<'_> {
                 .subtree_has_blend)
             .then_some(self.frame.palette.background);
 
-        let mut vello_scene = vello_gpu::Scene::new(tex_w as u16, tex_h as u16);
+        let chunk_scene = &mut self.pipelines.as_mut().expect("pipelines").offscreen_scene;
+        super::reset_vello_scene(chunk_scene, tex_w as u16, tex_h as u16);
         let encoded = crate::paint::encode_span_range(
             root_span_idx,
             chunk_start,
@@ -700,7 +702,7 @@ impl BackdropGraphCtx<'_> {
             &self.resolved_filters,
             &self.resolved_backdrops,
             self.tile_budget,
-            &mut vello_scene,
+            chunk_scene,
             self.resources,
         )?;
         self.glyph_fallbacks += encoded.glyph_fallbacks;
@@ -721,16 +723,11 @@ impl BackdropGraphCtx<'_> {
             } else {
                 TargetInit::SrcOver
             };
-            let dst_view = &self
-                .pipelines
-                .as_ref()
-                .expect("pipelines")
-                .s09
-                .backdrop_surfaces[target_surf]
-                .view;
+            let pipes = self.pipelines.as_ref().expect("pipelines");
+            let dst_view = &pipes.s09.backdrop_surfaces[target_surf].view;
             self.vello
                 .render(
-                    &vello_scene,
+                    &pipes.offscreen_scene,
                     self.resources,
                     &mut sub_encoder,
                     RenderTarget {

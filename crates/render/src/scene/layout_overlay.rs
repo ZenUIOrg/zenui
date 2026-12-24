@@ -1061,6 +1061,7 @@ pub(super) fn emit_ghost_scene(
         scroll_offset: 0,
         max_scroll_offset: 0,
         scroll_containers: Arc::new(Vec::new()),
+        scroll_container_index: super::paint_record::empty_scroll_container_index_arc(),
         snap_targets: Arc::new(HashMap::new()),
         scrollbars: Arc::new(Vec::new()),
         elements: Arc::new(Vec::new()),

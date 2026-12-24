@@ -323,6 +323,48 @@ fn fill_border_ring(
         f64::from(widths[2]),
         f64::from(widths[3]),
     );
+    // 无圆角矩形边框分解为 4 个互不重叠的 `fill_rect`，直通 `vello_gpu` 零条带矩形快路径，
+    // 既避免 CPU `EvenOdd` 贝塞尔光栅，又保证半透明边框在四角零重复叠加。
+    if outer_corners.is_zero() {
+        target.set_paint(color(paint));
+        if inner_rect.width() <= 0.0 || inner_rect.height() <= 0.0 {
+            target.fill_rect(&outer_rect);
+            return;
+        }
+        if widths[0] > 0.0 {
+            target.fill_rect(&KurboRect::new(
+                outer_rect.x0,
+                outer_rect.y0,
+                outer_rect.x1,
+                inner_rect.y0,
+            ));
+        }
+        if widths[2] > 0.0 {
+            target.fill_rect(&KurboRect::new(
+                outer_rect.x0,
+                inner_rect.y1,
+                outer_rect.x1,
+                outer_rect.y1,
+            ));
+        }
+        if widths[3] > 0.0 {
+            target.fill_rect(&KurboRect::new(
+                outer_rect.x0,
+                inner_rect.y0,
+                inner_rect.x0,
+                inner_rect.y1,
+            ));
+        }
+        if widths[1] > 0.0 {
+            target.fill_rect(&KurboRect::new(
+                inner_rect.x1,
+                inner_rect.y0,
+                outer_rect.x1,
+                inner_rect.y1,
+            ));
+        }
+        return;
+    }
     let mut ring = build_rounded_rect_path(outer_rect, outer_corners);
     if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
         let inner_corners = outer_corners

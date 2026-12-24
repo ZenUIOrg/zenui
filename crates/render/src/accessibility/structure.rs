@@ -314,36 +314,40 @@ fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandS
             .max()
             .unwrap_or(0)
             .max(declared_columns);
-        let row_headers: Vec<NodeId> = cells
-            .iter()
-            .filter(|(index, _, _)| nodes[*index].role == Some(Role::RowHeader))
-            .filter_map(|(index, _, _)| nodes[*index].node_id)
-            .collect();
-        let column_headers: Vec<NodeId> = cells
-            .iter()
-            .filter(|(index, _, _)| nodes[*index].role == Some(Role::ColumnHeader))
-            .filter_map(|(index, _, _)| nodes[*index].node_id)
-            .collect();
+        let mut row_headers: Vec<NodeId> = Vec::new();
+        let mut column_headers: Vec<NodeId> = Vec::new();
+        let mut row_headers_by_row: HashMap<i32, Vec<NodeId>> = HashMap::new();
+        let mut column_headers_by_col: HashMap<i32, Vec<NodeId>> = HashMap::new();
+        for &(index, row, column) in &cells {
+            let Some(node_id) = nodes[index].node_id else {
+                continue;
+            };
+            match nodes[index].role {
+                Some(Role::RowHeader) => {
+                    row_headers.push(node_id);
+                    row_headers_by_row.entry(row).or_default().push(node_id);
+                }
+                Some(Role::ColumnHeader) => {
+                    column_headers.push(node_id);
+                    column_headers_by_col
+                        .entry(column)
+                        .or_default()
+                        .push(node_id);
+                }
+                _ => {}
+            }
+        }
 
-        for (index, row, column) in &cells {
-            let row_headers_in_row: Vec<NodeId> = cells
-                .iter()
-                .filter(|(index, candidate_row, _)| {
-                    candidate_row == row && nodes[*index].role == Some(Role::RowHeader)
-                })
-                .filter_map(|(index, _, _)| nodes[*index].node_id)
-                .collect();
-            let column_headers_in_column: Vec<NodeId> = cells
-                .iter()
-                .filter(|(index, _, candidate_column)| {
-                    candidate_column == column && nodes[*index].role == Some(Role::ColumnHeader)
-                })
-                .filter_map(|(index, _, _)| nodes[*index].node_id)
-                .collect();
-            grid_items[*index] = Some(GridItemInfo::new(*row, *column, table_id));
-            table_items[*index] = Some(TableItemInfo::new(
-                *row,
-                *column,
+        for &(index, row, column) in &cells {
+            let row_headers_in_row = row_headers_by_row.get(&row).cloned().unwrap_or_default();
+            let column_headers_in_column = column_headers_by_col
+                .get(&column)
+                .cloned()
+                .unwrap_or_default();
+            grid_items[index] = Some(GridItemInfo::new(row, column, table_id));
+            table_items[index] = Some(TableItemInfo::new(
+                row,
+                column,
                 row_headers_in_row,
                 column_headers_in_column,
                 table_id,

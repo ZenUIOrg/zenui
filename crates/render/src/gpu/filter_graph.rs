@@ -416,8 +416,8 @@ pub(super) fn execute_filter_graph_into(
                 (a.width, a.height)
             };
 
-            // 3a. 将本页全部 slot 编码进单张 `vello_gpu::Scene` 并光栅化到 `scratch_a`。
-            let mut offscreen_scene = vello_gpu::Scene::new(tex_a_w as u16, tex_a_h as u16);
+            // 3a. 将本页全部 slot 编码进复用的 `vello_gpu::Scene` 并光栅化到 `scratch_a`。
+            super::reset_vello_scene(&mut pipes.offscreen_scene, tex_a_w as u16, tex_a_h as u16);
             for pt in &packed_tasks {
                 let slot_base = Affine::translate((f64::from(pt.slot.x0), f64::from(pt.slot.y0)))
                     * pt.task.slot_base_transform;
@@ -439,7 +439,7 @@ pub(super) fn execute_filter_graph_into(
                     resolved,
                     resolved_backdrops,
                     tile_budget,
-                    &mut offscreen_scene,
+                    &mut pipes.offscreen_scene,
                     resources,
                 )?;
                 *glyph_fallbacks += fallbacks;
@@ -456,7 +456,7 @@ pub(super) fn execute_filter_graph_into(
                 let scratch_a_view = &pipes.scratch_a.as_ref().expect("scratch A").view;
                 vello
                     .render(
-                        &offscreen_scene,
+                        &pipes.offscreen_scene,
                         resources,
                         &mut sub_encoder,
                         RenderTarget {

@@ -457,8 +457,10 @@ fn name_sources_skip_nodes_that_are_not_in_the_committed_scene() {
     );
     let id = element.id();
     let node = SnapshotNode::Element(element);
+    let mut targets = std::collections::HashSet::new();
+    targets.insert(id);
     let mut sources = HashMap::new();
-    collect_name_sources(&node, &HashMap::new(), &mut sources);
+    collect_name_sources(&node, &HashMap::new(), &targets, &mut sources);
     assert!(
         sources.is_empty(),
         "a closed overlay subtree supplies no name or description text"
@@ -466,7 +468,16 @@ fn name_sources_skip_nodes_that_are_not_in_the_committed_scene() {
 
     let mut visible = HashMap::new();
     visible.insert(id, true);
-    collect_name_sources(&node, &visible, &mut sources);
+    // 未被引用的节点不会触发关系文本收集（避免 O(N×depth) 文本拼接）。
+    collect_name_sources(
+        &node,
+        &visible,
+        &std::collections::HashSet::new(),
+        &mut sources,
+    );
+    assert!(sources.is_empty());
+
+    collect_name_sources(&node, &visible, &targets, &mut sources);
     assert_eq!(sources.get(&id).map(String::as_str), Some("Hidden"));
 }
 

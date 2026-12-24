@@ -613,6 +613,8 @@ pub(super) struct FilterPipelines {
     pub(super) scratch_c: Option<PooledTexture>,
     pub(super) level_outputs: Vec<PooledTexture>,
     pub(super) s09: super::mask_pipeline::S09Pipelines,
+    /// 跨帧复用的离屏滤波/蒙版/背景编码缓冲，避免每张图集页新建 `vello_gpu::Scene`。
+    pub(super) offscreen_scene: vello_gpu::Scene,
     idle_frames: u32,
     recent_peak_outputs: usize,
     output_trim_frames: u32,
@@ -775,6 +777,7 @@ impl FilterPipelines {
             scratch_c: None,
             level_outputs: Vec::new(),
             s09,
+            offscreen_scene: vello_gpu::Scene::new(1, 1),
             idle_frames: 0,
             recent_peak_outputs: 0,
             output_trim_frames: 0,

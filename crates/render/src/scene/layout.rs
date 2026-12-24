@@ -160,6 +160,7 @@ pub(super) fn emit(
         scroll_offset,
         max_scroll_offset,
         scroll_containers: Arc::new(Vec::with_capacity(1)),
+        scroll_container_index: super::paint_record::empty_scroll_container_index_arc(),
         snap_targets: Arc::new(HashMap::new()),
         scrollbars: super::paint_record::empty_scrollbars_arc(),
         elements: Arc::new(Vec::with_capacity(est_nodes)),

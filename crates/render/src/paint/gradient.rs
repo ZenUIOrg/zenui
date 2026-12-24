@@ -122,6 +122,26 @@ pub(super) fn paint_background_layers(
         .map(|s| s[bottom_idx % s.len()])
         .unwrap_or(fallback_clip);
 
+    // 纯色单背景快路径（跳过 `ops` 堆分配，覆盖绝大多数 UI 元素）。
+    if images.is_none() && bottom_clip != BackgroundBoxVal::Text {
+        if let Some(rgba) = bg_color {
+            let tinted = with_opacity(rgba, opacity);
+            if tinted[3] > 0 {
+                let (clip_rect, clip_corners) = resolve_bg_box(
+                    border_rect,
+                    border_widths,
+                    padding_widths,
+                    corners,
+                    bottom_clip,
+                );
+                if clip_rect.width() > 0.0 && clip_rect.height() > 0.0 {
+                    fill_box(target, clip_rect, clip_corners, tinted);
+                }
+            }
+        }
+        return;
+    }
+
     let mut ops: Vec<BgLayerOp> = Vec::with_capacity(images.map_or(1, |s| s.len() + 1));
 
     // 1. 最底层：背景底色
