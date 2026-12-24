@@ -283,7 +283,7 @@ impl RetainedCascadeTree {
                     nid,
                 )
                 .unwrap_or_default();
-            let has_cq = element.style_set().has_container_queries();
+            let has_cq = deps.has_container_queries || element.style_set().has_container_queries();
             let has_pres = self_states_has_presence(deps.self_states);
             container_query_count += usize::from(has_cq);
             presence_node_count += usize::from(has_pres);
@@ -1253,7 +1253,7 @@ impl RetainedCascadeTree {
         element: &SnapshotElement,
         deps: &RelationDeps,
     ) {
-        let has_cq = element.style_set().has_container_queries();
+        let has_cq = deps.has_container_queries || element.style_set().has_container_queries();
         let has_pres = self_states_has_presence(deps.self_states);
         if self.node_has_container_queries[idx] != has_cq {
             if has_cq {
@@ -1400,9 +1400,9 @@ impl RetainedCascadeTree {
         }
     }
 
-    /// 将全部声明自身/后代 `@container` 查询的节点（及其子树）与读取过 `cq*` 单位的节点加入脏集，
+    /// 将全部静态主体可能命中 `@container` 查询的节点（及其子树）与读取过 `cq*` 单位的节点加入脏集，
     /// 配合 `clear_container_measures` 确保增量视口重排 Phase 1 从 `container_size == None` 起步，
-    /// 与全量构建两阶段严格一致。
+    /// 与全量构建两阶段严格一致，同时不唤醒同一组件 `css!` 中与 `@container` 规则无关的兄弟节点。
     pub(super) fn enqueue_container_query_nodes(&self, dirty: &mut BTreeSet<CascadeNodeId>) {
         if !self.is_active() {
             return;
@@ -1412,27 +1412,12 @@ impl RetainedCascadeTree {
             return;
         }
         for &nid in self.id_to_node.values() {
-            let idx = nid.index();
-            let own_has_cq = self
-                .node_has_container_queries
-                .get(idx)
-                .copied()
-                .unwrap_or(false);
-            let desc_has_cq = self
-                .node_own_desc_comps
-                .get(idx)
-                .into_iter()
-                .flatten()
-                .chain(self.node_own_desc_utils.get(idx).into_iter().flatten())
-                .any(|sr| {
-                    sr.sheet().try_compiled_ref().ok().flatten().is_some_and(
-                        zenui_style::cascade::CompiledSheet::has_descendant_container_queries,
-                    )
-                });
-            if own_has_cq {
+            if self
+                .tree
+                .node_relation_deps(nid)
+                .is_some_and(|d| d.has_container_queries)
+            {
                 dirty.insert(nid);
-                self.enqueue_subtree(nid, dirty);
-            } else if desc_has_cq {
                 self.enqueue_subtree(nid, dirty);
             }
         }
