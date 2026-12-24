@@ -532,7 +532,8 @@ fn hybrid_sdf_ops_count_and_calc_background_position_fallback() {
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
     let _ = paint.prepare(&sc);
-    let (planned_ops, _) = zenui_render::planned_encode_ops_for_target(&sc, &paint, &persistent, 1.0);
+    let (planned_ops, _) =
+        zenui_render::planned_encode_ops_for_target(&sc, &paint, &persistent, 1.0);
     let mut encoder = context.device().create_command_encoder(&Default::default());
     let stats = renderer
         .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut encoder)

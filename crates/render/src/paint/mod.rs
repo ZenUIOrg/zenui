@@ -32,8 +32,8 @@ pub(crate) use partial::{
 };
 pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
-pub(crate) use scrollbar::{INSET as SCROLLBAR_INSET, RADIUS as SCROLLBAR_RADIUS};
 pub use scrollbar::Scrollbar;
+pub(crate) use scrollbar::{INSET as SCROLLBAR_INSET, RADIUS as SCROLLBAR_RADIUS};
 
 use std::collections::HashMap;
 

@@ -220,19 +220,19 @@ pub(super) fn plan_hybrid_frame(
     let inv_w = 64.0 / phys_w;
     let inv_h = 64.0 / phys_h;
 
-    let (child_spans, span_output_bounds) =
-        if super::filter_graph::frame_has_active_filters(frame) {
-            let tree = super::filter_graph::build_span_tree_and_bounds(frame);
-            (tree.child_spans, Some(tree.span_output_bounds))
-        } else {
-            let mut cs: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
-            for (idx, span) in dl.effect_spans.iter().enumerate() {
-                if let Some(parent) = span.parent_span {
-                    cs[parent as usize].push(idx as u32);
-                }
+    let (child_spans, span_output_bounds) = if super::filter_graph::frame_has_active_filters(frame)
+    {
+        let tree = super::filter_graph::build_span_tree_and_bounds(frame);
+        (tree.child_spans, Some(tree.span_output_bounds))
+    } else {
+        let mut cs: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
+        for (idx, span) in dl.effect_spans.iter().enumerate() {
+            if let Some(parent) = span.parent_span {
+                cs[parent as usize].push(idx as u32);
             }
-            (cs, None)
-        };
+        }
+        (cs, None)
+    };
 
     // 预缓存每个 `ClipId` 的祖先链是否全为轴对齐矩形（O(clips) 均摊）。
     let mut clip_rect_cache: HashMap<u32, bool> = HashMap::new();

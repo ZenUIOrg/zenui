@@ -1063,8 +1063,7 @@ impl Runtime {
                     }
                     continue;
                 }
-                let pending =
-                    with_state(|state| state.take_pending_selectors(&quarantined_owners));
+                let pending = with_state(|state| state.take_pending_selectors(&quarantined_owners));
                 if pending.is_empty() {
                     break;
                 }

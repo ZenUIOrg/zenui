@@ -1360,15 +1360,10 @@ fn current_untraced_large_percent_preserves_percent_exact_and_matches_traced() {
     let facts = Facts::standalone(NodeFacts::new("div").with_class("big"));
     let untraced =
         Resolve::resolve_layers(&layers, &facts, &Inherited::root(&env), None, &env).unwrap();
-    let traced = Resolve::resolve_layers_with_trace(
-        &layers,
-        &facts,
-        &Inherited::root(&env),
-        None,
-        &env,
-    )
-    .unwrap()
-    .style;
+    let traced =
+        Resolve::resolve_layers_with_trace(&layers, &facts, &Inherited::root(&env), None, &env)
+            .unwrap()
+            .style;
     assert_eq!(untraced.layout.width, traced.layout.width);
     assert!(matches!(
         untraced.layout.width,
@@ -1392,11 +1387,8 @@ fn direct_var_pure_literal_theme_var_still_enforces_max_var_expanded_bytes() {
         theme_vars: Arc::new(tv),
         ..Environment::new()
     };
-    let sheet = CompiledSheet::parse_css(
-        ".a { color: var(--big); }",
-        CapabilityMatrix::CURRENT,
-    )
-    .unwrap();
+    let sheet =
+        CompiledSheet::parse_css(".a { color: var(--big); }", CapabilityMatrix::CURRENT).unwrap();
     let layers = StyleLayers {
         utilities: &[&sheet],
         ..StyleLayers::EMPTY

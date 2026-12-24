@@ -191,11 +191,7 @@ fn dirty_memos_does_not_accumulate_duplicates_on_repeated_panic_retry() {
                     ],
                     vec![],
                 ),
-                element(
-                    "text",
-                    vec![semantic_label("out")],
-                    vec![child(panicking)],
-                ),
+                element("text", vec![semantic_label("out")], vec![child(panicking)]),
             ],
         )]))
     })

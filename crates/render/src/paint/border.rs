@@ -361,7 +361,8 @@ fn fill_border_ring(
             true
         } else {
             let [_, b, c, d, _, ty] = item_transform.as_coeffs();
-            let axis_aligned = b.abs() <= 1e-4 && c.abs() <= 1e-4 && d.is_finite() && ty.is_finite();
+            let axis_aligned =
+                b.abs() <= 1e-4 && c.abs() <= 1e-4 && d.is_finite() && ty.is_finite();
             let y_top_ok = widths[0] <= 0.0 || {
                 let y = d * inner_rect.y0 + ty;
                 (y - y.round()).abs() <= 1e-4

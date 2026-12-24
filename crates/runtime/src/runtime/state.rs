@@ -295,9 +295,13 @@ impl State {
             {
                 continue;
             }
-            if self.memos.get(sel.source_memo as usize).is_some_and(|cell| {
-                !cell.word.disposed() && cell.generation == sel.source_generation
-            }) {
+            if self
+                .memos
+                .get(sel.source_memo as usize)
+                .is_some_and(|cell| {
+                    !cell.word.disposed() && cell.generation == sel.source_generation
+                })
+            {
                 live.insert(sel.source_memo);
             }
         }
@@ -935,8 +939,7 @@ impl State {
                 }
             }
             if !invalidated_owners.is_empty() {
-                self.element_ref_binding_version =
-                    self.element_ref_binding_version.wrapping_add(1);
+                self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
                 for owner in invalidated_owners {
                     self.mark_element_changed(owner);
                 }

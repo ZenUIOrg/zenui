@@ -3718,7 +3718,9 @@ fn fast_node_path_preserves_dom_ancestors_across_lifted_overlay_root() {
 
     let scene = host.scene(MAIN).expect("committed scene");
     assert_eq!(
-        scene.node(popup_id).and_then(zenui_render::SceneElement::parent),
+        scene
+            .node(popup_id)
+            .and_then(zenui_render::SceneElement::parent),
         None,
         "lifted <overlay> root has parent() == None in Scene"
     );

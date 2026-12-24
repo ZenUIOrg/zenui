@@ -2172,8 +2172,8 @@ fn topology_delta_slot_reuse_preserves_reverse_deps_and_relation_rebuild_on_new_
     let env = SceneEnv::default();
     let idle = InteractionPaths::default();
     let u1 = app.presentation_update().expect("u1");
-    let _s1 = Scene::build_cached(u1.snapshot(), vp(300.0, 200.0), &env, &idle, &mut cache)
-        .expect("s1");
+    let _s1 =
+        Scene::build_cached(u1.snapshot(), vp(300.0, 200.0), &env, &idle, &mut cache).expect("s1");
 
     // 同一 delta 内移除 a1 并插入 a2（触发 LIFO 槽位复用）：b 仍须保留对 a2 的 reverse_deps。
     app.click_label("swap_a").expect("swap_a");
@@ -2205,7 +2205,14 @@ fn topology_delta_slot_reuse_preserves_reverse_deps_and_relation_rebuild_on_new_
         Some(Color::Literal([0xcc, 0x22, 0x22, 255])),
         "surviving sibling must retain reverse_deps after ABA slot reuse"
     );
-    assert_scene_matches_fresh(&s3, u2.snapshot(), vp(300.0, 200.0), &env, &hover_a2, "aba-hover");
+    assert_scene_matches_fresh(
+        &s3,
+        u2.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &hover_a2,
+        "aba-hover",
+    );
 
     // 同一 delta 内：幸存父元素改 `data-open="true"` 同时新挂载引入 `.pop > .arrow` 新关系轴。
     app.click_label("open_and_pop").expect("open_and_pop");
@@ -2225,7 +2232,14 @@ fn topology_delta_slot_reuse_preserves_reverse_deps_and_relation_rebuild_on_new_
         Some(Color::Literal([0x00, 0xaa, 0x44, 255])),
         "introducing a new relation axis in the same delta must still invalidate surviving descendants"
     );
-    assert_scene_matches_fresh(&s4, u4.snapshot(), vp(300.0, 200.0), &env, &idle, "new-rel-axis");
+    assert_scene_matches_fresh(
+        &s4,
+        u4.snapshot(),
+        vp(300.0, 200.0),
+        &env,
+        &idle,
+        "new-rel-axis",
+    );
 }
 
 #[test]
