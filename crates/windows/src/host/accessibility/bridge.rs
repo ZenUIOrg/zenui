@@ -144,8 +144,11 @@ fn sync_scene_geometries(host: &mut Host, window: &mut WindowHost, snapshot_rev:
         return false;
     };
     let stats = scene.layout_stats();
+    let key = scene.cache_key();
     let geom_key = (
         snapshot_rev,
+        key.env_generation(),
+        key.interaction_generation(),
         scene.viewport(),
         scene.scroll_offset(),
         container_offsets_hash(&window.container_offsets),

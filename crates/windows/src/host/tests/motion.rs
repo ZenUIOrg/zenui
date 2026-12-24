@@ -82,6 +82,103 @@ fn a_transition_schedules_frames_until_it_settles() {
 }
 
 #[test]
+fn disabled_and_closing_windows_cancel_vblank_and_motion_scheduling() {
+    let mut host = open_motion_host();
+    host.render().expect("initial frame");
+    click_label_in(&mut host, MAIN, "Flip");
+    host.render().expect("transition frame");
+    assert!(
+        motion_timer(&host).is_some(),
+        "running transition arms motion timer"
+    );
+
+    // 1. 窗口禁用（例如待决关闭或模态对话框禁用父窗口）：立即撤销 motion_timer 与 vblank_active。
+    with_main(&mut host, |_host, window| {
+        window.vblank_active = true;
+        window.motion_clock = Some(Instant::now());
+        Ok(())
+    });
+    host.set_native_enabled(MAIN, false)
+        .expect("disable window");
+    assert!(
+        !host.windows[MAIN].vblank_active,
+        "disabling window must clear vblank_active"
+    );
+    assert!(
+        host.windows[MAIN].motion_timer.is_none(),
+        "disabling window must cancel motion_timer"
+    );
+    assert!(
+        host.windows[MAIN].motion_clock.is_none(),
+        "disabling window must clear motion_clock"
+    );
+
+    // 禁用期间即便再触发 VBLANK 也不得重排动画或重新激活 vblank_active。
+    with_main(&mut host, |_host, window| {
+        window.vblank_active = true;
+        Ok(())
+    });
+    host.handle_vblank_tick();
+    assert!(
+        !host.windows[MAIN].vblank_active,
+        "handle_vblank_tick must clear vblank_active for disabled window"
+    );
+    assert!(
+        host.windows[MAIN].motion_timer.is_none(),
+        "handle_vblank_tick must not re-arm motion_timer for disabled window"
+    );
+
+    // 2. 重新启用后若进入 close_requested，VBLANK 同样必须立即撤回且不重排。
+    host.set_native_enabled(MAIN, true).expect("enable window");
+    with_main(&mut host, |_host, window| {
+        window.close_requested = true;
+        window.vblank_active = true;
+        window.motion_clock = Some(Instant::now());
+        Ok(())
+    });
+    host.handle_vblank_tick();
+    assert!(
+        !host.windows[MAIN].vblank_active,
+        "handle_vblank_tick must clear vblank_active when close_requested"
+    );
+    assert!(
+        host.windows[MAIN].motion_clock.is_none(),
+        "handle_vblank_tick must clear motion_clock when close_requested"
+    );
+}
+
+#[test]
+fn pointer_update_coalescing_preserves_flags_and_canceled_transitions() {
+    use crate::host::window::try_coalesce_message;
+
+    let hwnd = HWND(0x1234 as *mut c_void);
+    let make_msg = |wparam: usize, x: i16, y: i16| MSG {
+        hwnd,
+        message: WM_POINTERUPDATE,
+        wParam: WPARAM(wparam),
+        lParam: LPARAM(((y as u16 as isize) << 16) | (x as u16 as isize)),
+        time: 100,
+        pt: POINT { x: 1, y: 2 },
+    };
+
+    // 1. 相同 pointer_id 与 HIWORD 标志且未置位 CANCELED：允许合并到最新坐标。
+    let mut a = make_msg((0x0010 << 16) | 7, 10, 20);
+    let b = make_msg((0x0010 << 16) | 7, 30, 40);
+    assert!(try_coalesce_message(&mut a, &b));
+    assert_eq!(a.lParam, b.lParam);
+
+    // 2. 同 pointer_id 但 HIWORD 接触/按键标志变化：禁止合并。
+    let mut c = make_msg((0x0010 << 16) | 7, 10, 20);
+    let d = make_msg((0x0014 << 16) | 7, 30, 40);
+    assert!(!try_coalesce_message(&mut c, &d));
+
+    // 3. 置位 POINTER_MESSAGE_FLAG_CANCELED（0x8000）：禁止合并。
+    let mut e = make_msg((0x8010 << 16) | 7, 10, 20);
+    let f = make_msg((0x8010 << 16) | 7, 30, 40);
+    assert!(!try_coalesce_message(&mut e, &f));
+}
+
+#[test]
 fn an_idle_window_keeps_no_motion_timer() {
     let mut host = open_motion_host();
     host.render().expect("the first frame");

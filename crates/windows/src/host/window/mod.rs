@@ -28,6 +28,8 @@ mod proc;
 pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
 use proc::{pump_loop, run_loop};
+#[cfg(test)]
+pub(super) use proc::try_coalesce_message;
 
 impl Host {
     /// 从一个已声明窗口目录的 Runtime 创建宿主；primary 未打开时由宿主首次显示。
@@ -862,19 +864,30 @@ impl Host {
         self.render_current(window)
     }
 
-    /// 收到 DWM VBlank 节拍：推进所有处于 VBlank 驱动状态的可见动画窗口。
-    fn handle_vblank_tick(&mut self) {
-        self.vblank.observed();
+    /// 收到 DWM VBlank 节拍：推进所有处于 VBlank 驱动状态的可见且可接受输入的动画窗口。
+    ///
+    /// 先完成本轮所有活跃窗口的渲染与 `sync_vblank_state()`，最后才调用 `vblank.observed()` 释放
+    /// 合并位，确保后台 `VBlankPacer` 绝不在本帧尚未返回前提前投递下一条 `host_message::VBLANK`
+    /// 而压制 Win32 硬件输入队列。
+    pub(super) fn handle_vblank_tick(&mut self) {
         let keys: Vec<&'static str> = self
             .windows
             .iter()
-            .filter_map(|(key, window)| {
-                (window.vblank_active && !window.close_requested).then_some(*key)
-            })
+            .filter_map(|(key, window)| window.vblank_active.then_some(*key))
             .collect();
         for key in keys {
             let result = self.with_window(key, |host, window| {
-                if !host.runtime.window_visible(window.ctx) {
+                if window.close_requested
+                    || !window.enabled
+                    || !host.runtime.window_visible(window.ctx)
+                    || !host.runtime.window_accepts_input(window.ctx)
+                {
+                    if let Some(timer) = window.motion_timer.take() {
+                        // 安全：定时器属于本窗口；重复销毁安全。
+                        unsafe {
+                            let _ = KillTimer(Some(window.hwnd()), timer);
+                        }
+                    }
                     window.vblank_active = false;
                     window.motion_clock = None;
                     return Ok(());
@@ -886,15 +899,19 @@ impl Host {
             }
         }
         self.sync_vblank_state();
+        self.vblank.observed();
     }
 
-    /// 按当前存活窗口的 VBlank 订阅汇总启停 DWM VBlank 节拍器。
+    /// 按当前存活且可接受输入窗口的 VBlank 订阅汇总启停 DWM VBlank 节拍器。
     pub(super) fn sync_vblank_state(&mut self) {
         let active = self.show_windows
-            && self
-                .windows
-                .values()
-                .any(|window| window.vblank_active && !window.close_requested);
+            && self.windows.values().any(|window| {
+                window.vblank_active
+                    && !window.close_requested
+                    && window.enabled
+                    && self.runtime.window_visible(window.ctx)
+                    && self.runtime.window_accepts_input(window.ctx)
+            });
         let _ = self.vblank.set_active(active);
     }
 
@@ -1224,6 +1241,7 @@ impl Host {
         // 期间通过线程本地守卫抑制窗口过程重入，同时清零该窗口的槽位。
         let _guard = RoutingSuppressGuard::enter();
         if self.dispatching.is_some() {
+            // 安全：窗口正在关闭且处于重入抑制期内，清零该 HWND 的宿主指针槽位。
             unsafe {
                 SetWindowLongPtrW(window.hwnd(), GWLP_USERDATA, 0);
             }
@@ -1404,9 +1422,20 @@ impl Host {
         window.enabled = enabled;
         if !enabled {
             let was_size_move = std::mem::replace(&mut window.in_size_move, false);
+            if let Some(timer) = window.motion_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
+            let was_vblank = std::mem::replace(&mut window.vblank_active, false);
+            window.motion_clock = None;
             window.clear_pointer_transients();
             if was_size_move {
                 crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+            }
+            if was_vblank {
+                self.sync_vblank_state();
             }
         }
         self.mark_all_windows_dirty();

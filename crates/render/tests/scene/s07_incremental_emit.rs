@@ -1170,3 +1170,82 @@ fn s07_overflow_rounded_full_scrollbar_width_offscreen_shadow_and_focused_hover(
         assert_scene_equivalent(&inc, &ora, &snapshot, "hover while text-input focused");
     }
 }
+
+#[test]
+fn decorative_spinning_icon_skips_relayout_and_keeps_a11y_generation_stable() {
+    use std::time::Duration;
+
+    // 1. 纯装饰旋转图标（如 Button pending 态的 `loader-2 animate-spin`）：
+    //    稳态帧不得反复触发布局重算，且旋转外接框变化不得递增 `a11y_generation`。
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", |_| {
+            view! {
+                <view class="flex flex-row gap-[8px] p-[16px] bg-[#ffffff]">
+                    <button aria:label="Save" class="flex w-fit items-center gap-[8px] px-[12px] h-[36px]">
+                        <icon name="loader-2" class="w-[16px] h-[16px] animate-spin" />
+                        <text>"Saving"</text>
+                    </button>
+                    <view class="w-[80px] h-[36px] bg-[#eeeeee]" />
+                </view>
+            }
+        })
+        .expect("open window");
+    app.refresh().expect("refresh");
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    let viewport = Viewport::new(320.0, 120.0, 1.0).expect("viewport");
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+
+    let s0 = Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("frame 0");
+    assert!(s0.is_animating(), "animate-spin must mark scene animating");
+    let base_a11y = s0.a11y_generation();
+
+    for step in 1..=5 {
+        cache.advance(Duration::from_millis(125));
+        let sc =
+            Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("spin frame");
+        assert!(sc.is_animating());
+        assert_eq!(
+            sc.a11y_generation(),
+            base_a11y,
+            "frame {step}: decorative spinning icon must not bump a11y_generation"
+        );
+        if step >= 2 {
+            assert_eq!(
+                sc.layout_stats().nodes_recomputed(),
+                0,
+                "frame {step}: childless spinning icon must not recompute Taffy layout"
+            );
+            assert_eq!(
+                sc.layout_stats().full_rebuilds(),
+                0,
+                "frame {step}: childless spinning icon must not trigger full rebuild"
+            );
+        }
+    }
+
+    // 2. 带可访问名称的非装饰旋转图标：旋转外接框变化对无障碍树可见，必须递增 `a11y_generation`。
+    let mut app2 = Runtime::new();
+    let window2 = app2
+        .open_window("main", |_| {
+            view! {
+                <view class="flex flex-row p-[16px] bg-[#ffffff]">
+                    <icon name="loader-2" aria:label="Loading" class="w-[16px] h-[16px] animate-spin" />
+                </view>
+            }
+        })
+        .expect("open window 2");
+    app2.refresh().expect("refresh 2");
+    let snap2 = app2.presentation_of(window2).expect("snap2");
+    let mut cache2 = SceneCache::new();
+    let b0 = Scene::build_cached(&snap2, viewport, &env, &paths, &mut cache2).expect("b0");
+    cache2.advance(Duration::from_millis(125));
+    let b1 = Scene::build_cached(&snap2, viewport, &env, &paths, &mut cache2).expect("b1");
+    assert_ne!(
+        b1.a11y_generation(),
+        b0.a11y_generation(),
+        "labeled non-decorative spinning icon changes accessible uia_bounds and must bump a11y_generation"
+    );
+}

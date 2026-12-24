@@ -272,6 +272,8 @@ impl Host {
             let (width, height) = client_size(window.hwnd())?;
             if width == 0 || height == 0 {
                 window.accessibility.clear();
+                *window.a11y_published_meta.borrow_mut() = None;
+                window.a11y_suppressed = true;
                 return Ok(None);
             }
             let scene = self.build_scene_with_reveal(
@@ -1313,6 +1315,14 @@ impl Host {
         // 组合期间不绘制 caret，草稿由 preedit 下划线标识；闪烁只在非组合状态生效。
         let composing = focused_composition(snapshot);
         scene.set_caret_visible(window.caret_visible && !composing);
+        let stats = scene.layout_stats();
+        if saw_full_rebuild
+            || stats.nodes_recomputed() > 0
+            || stats.full_rebuilds() > 0
+            || scene.is_animating()
+        {
+            window.last_geom_sync = None;
+        }
         // 本次构建丢弃了保留布局：delta 断档、缺失或首次构建，绘制记录无法
         // 逐元素证明与已应用帧对应。即使最终场景是后续增量构建（例如输入
         // 路径先构建了一次），下一次呈现也按整个客户区回退（ADR-0042）。
@@ -1577,11 +1587,19 @@ fn schedule_motion_frame_for(
     window: &mut WindowHost,
     scene_delay: Option<Duration>,
 ) {
+    let can_animate = !window.close_requested
+        && window.enabled
+        && host.runtime.window_visible(window.ctx)
+        && host.runtime.window_accepts_input(window.ctx);
     let smooth_delay = window.smooth_scroll.frame_delay();
-    let delay = match (scene_delay, smooth_delay) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
+    let delay = if can_animate {
+        match (scene_delay, smooth_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    } else {
+        None
     };
     let Some(delay) = delay else {
         if let Some(timer) = window.motion_timer.take() {

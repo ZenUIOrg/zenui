@@ -173,7 +173,7 @@ const fn is_batchable_stream_message(message: u32) -> bool {
 }
 
 /// 判断相邻两条消息是否可合并为一条（保留最新坐标或累加滚轮增量）。
-fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
+pub(crate) fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
     if pending.hwnd != incoming.hwnd || pending.message != incoming.message {
         return false;
     }
@@ -183,7 +183,12 @@ fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
             true
         }
         WM_POINTERUPDATE => {
-            if (pending.wParam.0 & 0xFFFF) == (incoming.wParam.0 & 0xFFFF) {
+            // `WM_POINTERUPDATE` 的 `HIWORD(wParam)` 携带 `POINTER_MESSAGE_FLAG_CANCELED`（0x8000）及
+            // 接触/按键位变化：必须要求完整 `wParam` 一致且未置位 CANCELED，严禁吞掉取消或按键跃迁。
+            const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
+            if pending.wParam == incoming.wParam
+                && (pending.wParam.0 & POINTER_MSG_FLAG_CANCELED) == 0
+            {
                 *pending = *incoming;
                 true
             } else {
@@ -222,15 +227,31 @@ fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
 ///
 /// `host` 指向在循环期间不会移动的 `Host`；循环在派发消息时不持有它的引用。
 pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
+    let mut deferred_vblank: Option<MSG> = None;
     loop {
         let mut current = MSG::default();
-        // 安全：标准 Win32 消息循环；窗口由 Host 持有。
-        let result = unsafe { GetMessageW(&mut current, None, 0, 0).0 };
-        if result == -1 {
-            return Err(HostError::MessageLoop);
-        }
-        if result == 0 {
-            return Ok(());
+        if let Some(vblank_msg) = deferred_vblank.take() {
+            current = vblank_msg;
+        } else {
+            // 安全：标准 Win32 消息循环；窗口由 Host 持有。
+            let result = unsafe { GetMessageW(&mut current, None, 0, 0).0 };
+            if result == -1 {
+                return Err(HostError::MessageLoop);
+            }
+            if result == 0 {
+                return Ok(());
+            }
+            // Win32 `GetMessageW` 中投递消息（`PostMessageW(VBLANK)`）优先级高于硬件输入；
+            // 若此刻队列已有待处理硬件输入，先派发该输入（流式消息走合并批），下一轮立刻执行 `VBLANK`，
+            // 既防止持续动画饿死鼠标/键盘输入，又确保本帧呈现立即反映最新输入。
+            if current.message == host_message::VBLANK {
+                let mut input = MSG::default();
+                // 安全：仅取出本线程队列中的硬件输入消息，窗口由 Host 持有。
+                if unsafe { PeekMessageW(&mut input, None, 0, 0, PM_REMOVE | PM_QS_INPUT).0 != 0 } {
+                    deferred_vblank = Some(current);
+                    current = input;
+                }
+            }
         }
         if !is_batchable_stream_message(current.message) {
             // 安全：host 在消息循环期间不移动，且此时不持有它的引用。
@@ -246,6 +267,7 @@ pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
             let _batch = unsafe { MessageBatchGuard::enter(host) };
             let mut dispatched = 0usize;
             loop {
+                let mut deferred_next: Option<MSG> = None;
                 if is_coalescable_message(current.message) {
                     let mut coalesced = 0usize;
                     while coalesced < MAX_MESSAGE_BATCH {
@@ -272,13 +294,22 @@ pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
                         } {
                             break;
                         }
-                        let _ = try_coalesce_message(&mut current, &removed);
+                        if !try_coalesce_message(&mut current, &removed) {
+                            // 若 `PM_REMOVE` 期间嵌套重入改变了队首消息使之不再可合并，保留并顺次派发。
+                            deferred_next = Some(removed);
+                            break;
+                        }
                         coalesced += 1;
                     }
                 }
                 // 安全：host 在消息循环期间不移动且不持有引用。
                 unsafe { dispatch_message(host, &current) };
                 dispatched += 1;
+                if let Some(next_msg) = deferred_next {
+                    // 安全：host 在消息循环期间不移动且不持有引用；刚取出的消息必须保序派发不丢弃。
+                    unsafe { dispatch_message(host, &next_msg) };
+                    dispatched += 1;
+                }
                 // 安全：dispatch_message 已返回，短暂只读宿主状态决定是否继续排空同批流式输入。
                 let can_continue = dispatched < MAX_MESSAGE_BATCH
                     && unsafe {

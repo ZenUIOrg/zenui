@@ -67,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IDI_APPLICATION, IsIconic, IsZoomed, KillTimer,
     LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_UNCHECKED, MSG,
-    PM_NOREMOVE, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, RegisterClassExW,
+    PM_NOREMOVE, PM_QS_INPUT, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, RegisterClassExW,
     RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETCLIENTAREAANIMATION,
     SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
@@ -531,13 +531,16 @@ impl VBlankPacer {
         if let Ok(handle) = std::thread::Builder::new()
             .name(String::from("zenui-dwm-vblank"))
             .spawn(move || {
+                let mut fast_returns: u8 = 0;
                 loop {
                     {
                         let mut guard = shared
                             .state
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        while !guard.closed && (!guard.active || guard.target == 0) {
+                        while !guard.closed
+                            && (!guard.active || guard.pending || guard.target == 0)
+                        {
                             guard = shared
                                 .condvar
                                 .wait(guard)
@@ -547,10 +550,21 @@ impl VBlankPacer {
                             return;
                         }
                     }
-                    // 安全：`DwmFlush` 阻塞至下一次 DWM 垂直同步；无 DWM 环境（如远程/容器）
-                    // 返回错误时退回 4ms 休眠，仍保持 240Hz 上限且不空转。
-                    if unsafe { DwmFlush() }.is_err() {
-                        std::thread::sleep(Duration::from_millis(4));
+                    // 安全：`DwmFlush` 阻塞至下一次 DWM 垂直同步；无 DWM 环境（如远程/锁屏/容器）
+                    // 返回错误或连续瞬时返回（< 500µs）时退回 4ms 休眠，既不拖慢高刷合法同步，也防止空转。
+                    let started = Instant::now();
+                    let ok = unsafe { DwmFlush() }.is_ok();
+                    let elapsed = started.elapsed();
+                    if ok && elapsed >= Duration::from_micros(500) {
+                        fast_returns = 0;
+                    } else if ok {
+                        fast_returns = fast_returns.saturating_add(1);
+                    }
+                    if !ok || fast_returns >= 2 {
+                        let remain = Duration::from_millis(4).saturating_sub(elapsed);
+                        if !remain.is_zero() {
+                            std::thread::sleep(remain);
+                        }
                     }
                     let post_hwnd = {
                         let mut guard = shared
@@ -629,7 +643,12 @@ impl VBlankPacer {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.pending = false;
+        if guard.pending {
+            guard.pending = false;
+            if guard.active && guard.target != 0 {
+                self.shared.condvar.notify_one();
+            }
+        }
     }
 
     fn stop(&mut self) {
@@ -646,6 +665,12 @@ impl VBlankPacer {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+impl Drop for VBlankPacer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -717,8 +742,8 @@ struct WindowHost {
     last_ime_point: Option<POINT>,
     /// 最近一次同步交互路径的输入键 `(snapshot_rev, hovered, pressed, focus)`。
     last_interaction_key: Option<InteractionKey>,
-    /// 最近一次成功回写元素几何时的场景状态 `(snapshot_rev, viewport, scroll_offset, container_hash)`。
-    last_geom_sync: Option<(u64, Viewport, i32, u64)>,
+    /// 最近一次成功回写元素几何时的场景状态 `(snapshot_rev, env_gen, interaction_gen, viewport, scroll_offset, container_hash)`。
+    last_geom_sync: Option<(u64, u64, u64, Viewport, i32, u64)>,
     /// 上次同步场景动画时钟的时刻；空闲时为 `None`，避免空闲帧推进时钟。
     motion_clock: Option<Instant>,
     /// 最近一次同步到 Win32 标题栏的深色状态；变化时再调用 `DwmSetWindowAttribute`。

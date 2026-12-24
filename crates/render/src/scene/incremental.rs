@@ -118,7 +118,7 @@ impl SceneCache {
             Ok((mut scene, raw_records, old_to_new)) => {
                 let a11y_changed = match self.emit_baseline.as_ref() {
                     None => true,
-                    Some(prev) => a11y_surface_changed(&prev.scene, &scene),
+                    Some(prev) => a11y_surface_changed(snapshot, &prev.scene, &scene),
                 };
                 if a11y_changed {
                     self.a11y_generation = self.a11y_generation.wrapping_add(1).max(1);
@@ -1070,10 +1070,14 @@ fn union_non_empty(a: Rect, b: Rect) -> Rect {
 
 /// 精确判定全量发射产出的新旧两帧场景是否在无障碍树可观察表面上发生变化。
 ///
-/// 覆盖 `accessibility::build_tree` 从 `Scene` 读取的全部输入：快照 revision、视口、滚动容器、
-/// 关闭 overlay 节点集合、各元素的 `(id, is_css_visible, focused, uia_bounds)`，以及
-/// `DecorationKind::Selection` 与 `DecorationKind::Caret` 装饰几何。
-pub(super) fn a11y_surface_changed(prev: &Scene, next: &Scene) -> bool {
+/// 覆盖 `accessibility::build` 从 `Scene` 读取的全部输入：快照 revision、视口、滚动容器、
+/// 关闭 overlay 节点集合、各元素的 `(id, is_css_visible, focused)`、非纯装饰元素的 `uia_bounds`，
+/// 以及 `DecorationKind::Selection` 与 `DecorationKind::Caret` 装饰几何。
+pub(super) fn a11y_surface_changed(
+    snapshot: &PresentationSnapshot,
+    prev: &Scene,
+    next: &Scene,
+) -> bool {
     if prev.key.snapshot_revision() != next.key.snapshot_revision()
         || prev.viewport != next.viewport
         || prev.scroll_containers != next.scroll_containers
@@ -1082,11 +1086,24 @@ pub(super) fn a11y_surface_changed(prev: &Scene, next: &Scene) -> bool {
     {
         return true;
     }
-    for (a, b) in prev.elements.iter().zip(next.elements.iter()) {
-        if a.id != b.id
-            || a.resolved.is_css_visible() != b.resolved.is_css_visible()
-            || a.focused != b.focused
-            || a.uia_bounds != b.uia_bounds
+    for (a, b_same_idx) in prev.elements.iter().zip(next.elements.iter()) {
+        // `accessibility::build` 按快照 DOM 序经 `scene.node(id)` 查询，不依赖 `elements` 绘制序；
+        // 当动效（如 `animate-spin` 在 `0% none` 与 `rotate(...)` 间切换）仅改变层叠上下文绘制顺序时，
+        // 回退按 `id` 查找即可精确比对而零误报。
+        let b = if a.id == b_same_idx.id {
+            b_same_idx
+        } else if let Some(found) = next.node(a.id) {
+            found
+        } else {
+            return true;
+        };
+        if a.resolved.is_css_visible() != b.resolved.is_css_visible() || a.focused != b.focused {
+            return true;
+        }
+        if a.uia_bounds != b.uia_bounds
+            && !snapshot
+                .node(a.id)
+                .is_some_and(crate::accessibility::is_decorative_content)
         {
             return true;
         }

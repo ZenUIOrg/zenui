@@ -4481,3 +4481,101 @@ fn lazy_uia_materializes_from_committed_snapshot_and_cancelmode_flushes_size_mov
         "exiting size-move (including WM_CANCELMODE) must flush deferred accessibility tree"
     );
 }
+
+#[test]
+fn ensure_scene_zero_size_suppresses_lazy_uia_resurrection() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    assert!(
+        host.accessibility_tree(MAIN).is_some(),
+        "initial render publishes accessibility tree"
+    );
+
+    // 模拟宿主收到 0x0 客户区（如最小化/收缩退避）并经由 ensure_scene 撤回无障碍发布：
+    // `a11y_suppressed` 与 `a11y_published_meta` 必须同步更新，防止后续惰性查询从 `committed_snapshot` 复活旧树。
+    with_main(&mut host, |_host, window| {
+        window.accessibility.clear();
+        *window.a11y_published_meta.borrow_mut() = None;
+        window.a11y_suppressed = true;
+        Ok(())
+    });
+    assert!(
+        host.accessibility_tree(MAIN).is_none(),
+        "suppressed zero-size window must not lazily resurrect stale accessibility tree"
+    );
+    let hwnd = host.windows[MAIN].hwnd();
+    assert!(
+        host.accessibility_provider(hwnd).is_none(),
+        "WM_GETOBJECT must refuse provider delivery while a11y_suppressed is true"
+    );
+    assert!(
+        host.windows[MAIN].accessibility.tree().is_none(),
+        "WM_GETOBJECT must not resurrect accessibility tree while a11y_suppressed is true"
+    );
+}
+
+#[test]
+fn geometry_sync_retries_after_uncommitted_build_scene() {
+    let mut runtime = Runtime::new();
+    let observed_width = Rc::new(Cell::new(0.0f32));
+    let observed_width_cb = Rc::clone(&observed_width);
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(300, 200), move |_| {
+                let observed = Rc::clone(&observed_width_cb);
+                view! {
+                    <view class="p-[8px] bg-[#ffffff]">
+                        <view
+                            aria:label="HoverCard"
+                            class="w-[100px] h-[40px] hover:w-[200px] bg-[#224488]"
+                            on:resize={move |ev: &mut zenui_runtime::ResizeEvent| {
+                                observed.set(ev.width());
+                            }}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare geometry window");
+
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open geometry host");
+    host.render().expect("frame 1");
+    assert!(
+        (observed_width.get() - 100.0).abs() < 1.0,
+        "initial resize should report 100px, got {}",
+        observed_width.get()
+    );
+
+    // 模拟悬停触发 `build_scene` 更新了 RetainedLayout（nodes_recomputed > 0），但本帧呈现因
+    // `Timeout` / `Occluded` 提前返回未提交 `sync_scene_geometries`；
+    // 下一帧重试时 `nodes_recomputed == 0`，仍必须将新几何（width=200）回写并派发 `on:resize`。
+    let card_id = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snapshot")
+        .find_label("HoverCard")
+        .expect("HoverCard")
+        .id();
+    with_main(&mut host, |host, window| {
+        window.hovered = Some(card_id);
+        let snapshot = host
+            .runtime
+            .presentation_of(window.ctx)
+            .expect("presentation snapshot");
+        let (w, h) = client_size(window.hwnd())?;
+        let _uncommitted = host.build_scene(window, &snapshot, None, w, h, false)?;
+        assert!(
+            window.last_geom_sync.is_none(),
+            "build_scene with recomputed layout must invalidate last_geom_sync"
+        );
+        window.paint_requested = true;
+        Ok(())
+    });
+    host.render().expect("retry commit frame");
+    assert!(
+        (observed_width.get() - 200.0).abs() < 1.0,
+        "retried commit after uncommitted build_scene must deliver on:resize width 200, got {}",
+        observed_width.get()
+    );
+}

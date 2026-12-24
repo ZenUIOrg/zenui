@@ -332,7 +332,7 @@ impl TreeBuilder<'_> {
 
 /// 纯装饰内容叶是否应跳过：没有动作、没有非空名称或替代文本，也没有除
 /// 展示之外的显式角色。`alt=""` 与 `role="presentation"` 是显式装饰标记。
-fn is_decorative_content(element: &SnapshotElement) -> bool {
+pub(crate) fn is_decorative_content(element: &SnapshotElement) -> bool {
     matches!(element.tag(), "icon" | "image")
         && element.semantics().actions().is_empty()
         && element.label().is_none_or(|label| label.trim().is_empty())

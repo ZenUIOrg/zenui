@@ -108,7 +108,25 @@ struct PendingNodeUpdate {
     paint_visuals: Option<Arc<PaintVisuals>>,
     text_ctx: Option<TextContext>,
     layout_roles: (bool, bool, zenui_style::cascade::ContainFlags),
-    layout_differs_from_target: bool,
+}
+
+/// 判定动效期间的包含块/隔离标志变化是否会影响任何节点的布局几何。
+///
+/// `establishes_fixed_cb` / `establishes_abs_cb` 仅影响定位后代与树根的 ICB 归属；
+/// 无 Taffy 子节点的非根叶节点（例如旋转中的 `<icon class="animate-spin">`）不引起布局变化。
+fn layout_roles_affect_layout(
+    tree: &crate::layout::calc_tree::CalcTaffyTree<TextContext>,
+    tnode: TaffyNodeId,
+    new_roles: (bool, bool, zenui_style::cascade::ContainFlags),
+    target_roles: (bool, bool, zenui_style::cascade::ContainFlags),
+) -> bool {
+    if new_roles.2 != target_roles.2 {
+        return true;
+    }
+    if new_roles == target_roles {
+        return false;
+    }
+    tree.parent(tnode).is_none() || tree.children(tnode).map_or(true, |c| !c.is_empty())
 }
 
 /// 主场景构建的预布局统一动效遍（含 Presence 帧初同步与 L2 目标布局缓存）。
@@ -451,7 +469,12 @@ fn run_motion_pass_core(
                     apply_fixed_cb_flags(&anim_computed, &mut new_resolved);
                 }
                 let layout_roles = new_resolved.layout_containment_key();
-                let layout_differs = layout_roles != target_resolved.layout_containment_key();
+                let layout_differs = layout_roles_affect_layout(
+                    &layout.tree,
+                    tnode,
+                    layout_roles,
+                    target_resolved.layout_containment_key(),
+                );
                 if layout_differs {
                     layout_animated_nodes.insert(tnode);
                 }
@@ -483,7 +506,6 @@ fn run_motion_pass_core(
                         paint_visuals: m.target_paint_visuals.clone(),
                         text_ctx: m.target_text.clone(),
                         layout_roles,
-                        layout_differs_from_target: layout_differs,
                     });
                 }
             } else {
@@ -562,8 +584,13 @@ fn run_motion_pass_core(
                     apply_fixed_cb_flags(&anim_computed, &mut new_resolved);
                 }
                 let layout_roles = new_resolved.layout_containment_key();
-                let layout_differs =
-                    base_layout_diff || layout_roles != target_resolved.layout_containment_key();
+                let layout_differs = base_layout_diff
+                    || layout_roles_affect_layout(
+                        &layout.tree,
+                        tnode,
+                        layout_roles,
+                        target_resolved.layout_containment_key(),
+                    );
                 if layout_differs {
                     layout_animated_nodes.insert(tnode);
                 }
@@ -590,7 +617,6 @@ fn run_motion_pass_core(
                         paint_visuals: new_pv,
                         text_ctx: new_text_ctx,
                         layout_roles,
-                        layout_differs_from_target: layout_differs,
                     });
                 }
             }
@@ -738,7 +764,12 @@ fn run_motion_pass_core(
                     }
                     let p_layout_roles = p_res.layout_containment_key();
                     let p_layout_diff = p_base_layout_diff
-                        || p_layout_roles != p_target_res.layout_containment_key();
+                        || layout_roles_affect_layout(
+                            &layout.tree,
+                            pnode,
+                            p_layout_roles,
+                            p_target_res.layout_containment_key(),
+                        );
                     if p_layout_diff {
                         layout_animated_nodes.insert(pnode);
                     }
@@ -772,7 +803,6 @@ fn run_motion_pass_core(
                             paint_visuals: p_pv,
                             text_ctx: None,
                             layout_roles: p_layout_roles,
-                            layout_differs_from_target: p_layout_diff,
                         });
                     }
                 }
@@ -884,9 +914,7 @@ fn run_motion_pass_core(
             continue;
         };
         let was_restored = restored_for_target.contains(&upd.tnode);
-        let style_changed = was_restored
-            || meta.style.as_ref() != Some(&upd.style)
-            || upd.layout_differs_from_target;
+        let style_changed = was_restored || meta.style.as_ref() != Some(&upd.style);
         let order_changed = was_restored || meta.order != upd.order;
         let text_changed = upd.text_ctx.is_some() && (was_restored || meta.text != upd.text_ctx);
         let _ = upd.element_id;
