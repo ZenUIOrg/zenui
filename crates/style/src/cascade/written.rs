@@ -188,6 +188,8 @@ pub struct ResolveOutput {
     /// 本次求值期间是否存在非继承标准属性通过显式 `inherit`（含 `all: inherit` 或 `var()` 展开为
     /// `inherit`）读取了父节点计算样式；供增量级联引擎精准决定是否绕过 `Inherited` 剪枝向该子节点传播。
     pub read_parent_non_inherited: bool,
+    /// 本次求值期间实际读取的视口/DPR 轴掩码（供增量视口重排零漏判精确标脏）。
+    pub viewport_used: super::viewport_deps::ViewportUseFlags,
 }
 
 impl ResolveOutput {
@@ -198,6 +200,7 @@ impl ResolveOutput {
         written_non_default: WrittenProperties,
         inherited_forwarded: WrittenProperties,
         read_parent_non_inherited: bool,
+        viewport_used: super::viewport_deps::ViewportUseFlags,
     ) -> Self {
         Self {
             style,
@@ -206,6 +209,7 @@ impl ResolveOutput {
             written_non_default,
             inherited_forwarded,
             read_parent_non_inherited,
+            viewport_used,
         }
     }
 
@@ -219,6 +223,7 @@ impl ResolveOutput {
             written_non_default: written,
             inherited_forwarded: WrittenProperties::EMPTY,
             read_parent_non_inherited: false,
+            viewport_used: super::viewport_deps::ViewportUseFlags::NONE,
         }
     }
 }
@@ -230,6 +235,7 @@ pub(super) struct CoreResolveResult {
     pub(super) written_non_default: WrittenProperties,
     pub(super) inherited_forwarded: WrittenProperties,
     pub(super) read_parent_non_inherited: bool,
+    pub(super) viewport_used: super::viewport_deps::ViewportUseFlags,
 }
 
 /// 单个属性的级联决胜与计算值追踪记录（供诊断、冲突解释与语料核对使用）。

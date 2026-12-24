@@ -804,6 +804,10 @@ pub(crate) struct CompiledSheetData {
     pub(crate) pseudo_element_mask: super::types::PseudoElementMask,
     /// 本表后代目标规则涉及的伪元素 4 位掩码（供父级向子元素传播如 `selection:*` / `*:before:*`）。
     pub(crate) descendant_pseudo_element_mask: super::types::PseudoElementMask,
+    /// 本表全部规则与文档级规则的 `@media` 视口/DPR 依赖摘要。
+    pub(crate) self_viewport_media: super::viewport_deps::ViewportMediaDeps,
+    /// 本表后代目标规则与文档级规则的 `@media` 视口/DPR 依赖摘要。
+    pub(crate) descendant_viewport_media: super::viewport_deps::ViewportMediaDeps,
 }
 
 /// 拥有所有权的已编译样式表（`Clone` 为 `Arc` 计数增加，支持零全局驻留的直接求值）。
@@ -831,8 +835,50 @@ impl CompiledSheet {
                 descendant_has_container_queries: false,
                 pseudo_element_mask: super::types::PseudoElementMask::NONE,
                 descendant_pseudo_element_mask: super::types::PseudoElementMask::NONE,
+                self_viewport_media: super::viewport_deps::ViewportMediaDeps::default(),
+                descendant_viewport_media: super::viewport_deps::ViewportMediaDeps::default(),
             }),
         }
+    }
+
+    /// 本样式表共享存储的稳定身份键（用于渲染树按唯一表去重索引 `@media` 断点）。
+    #[must_use]
+    pub fn identity_key(&self) -> usize {
+        Arc::as_ptr(&self.data) as usize
+    }
+
+    /// 是否包含任何视口或 DPR 相关的 `@media` 规则（含文档级 `@layer`/`@property`/`@keyframes`）。
+    #[must_use]
+    pub fn has_viewport_media_queries(&self) -> bool {
+        !self.data.self_viewport_media.is_empty()
+    }
+
+    /// 是否包含作用于后代或文档级规则的视口/DPR `@media` 条件。
+    #[must_use]
+    pub fn has_descendant_viewport_media_queries(&self) -> bool {
+        !self.data.descendant_viewport_media.is_empty()
+    }
+
+    /// 按给定初始根字号求值本表自身的排序去重 `@media` 视口/DPR 断点摘要。
+    #[must_use]
+    pub fn evaluate_viewport_media_deps(
+        &self,
+        initial_root_font_size: super::types::FixedPx,
+    ) -> super::viewport_deps::EvaluatedViewportMedia {
+        self.data
+            .self_viewport_media
+            .evaluate(initial_root_font_size)
+    }
+
+    /// 按给定初始根字号求值本表后代传播规则与文档级规则的 `@media` 视口/DPR 断点摘要。
+    #[must_use]
+    pub fn evaluate_descendant_viewport_media_deps(
+        &self,
+        initial_root_font_size: super::types::FixedPx,
+    ) -> super::viewport_deps::EvaluatedViewportMedia {
+        self.data
+            .descendant_viewport_media
+            .evaluate(initial_root_font_size)
     }
 
     /// 本表全部规则涉及的伪元素 4 位掩码。
@@ -1025,6 +1071,8 @@ impl CompiledSheet {
                 descendant_has_container_queries: shared.descendant_has_container_queries,
                 pseudo_element_mask: shared.pseudo_element_mask,
                 descendant_pseudo_element_mask: shared.descendant_pseudo_element_mask,
+                self_viewport_media: shared.self_viewport_media.clone(),
+                descendant_viewport_media: shared.descendant_viewport_media.clone(),
             },
         };
         data.theme_defaults = defaults;
@@ -1315,6 +1363,8 @@ pub(crate) fn parse_inline_as_scope_sheet(
             descendant_has_container_queries: false,
             pseudo_element_mask: super::types::PseudoElementMask::NONE,
             descendant_pseudo_element_mask: super::types::PseudoElementMask::NONE,
+            self_viewport_media: super::viewport_deps::ViewportMediaDeps::default(),
+            descendant_viewport_media: super::viewport_deps::ViewportMediaDeps::default(),
         }),
     })
 }
@@ -1454,6 +1504,13 @@ impl SheetBuilder {
             .map(|(_, _, rule)| rule)
             .collect();
         let meta = finalize_compiled_rules(&mut rules);
+        let (self_viewport_media, descendant_viewport_media) =
+            super::viewport_deps::extract_sheet_viewport_media_deps(
+                &rules,
+                &self.properties,
+                &self.keyframe_conditions,
+                &self.layer_order,
+            );
         CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 rules,
@@ -1470,6 +1527,8 @@ impl SheetBuilder {
                 descendant_has_container_queries: meta.descendant_has_container_queries,
                 pseudo_element_mask: meta.pseudo_element_mask,
                 descendant_pseudo_element_mask: meta.descendant_pseudo_element_mask,
+                self_viewport_media,
+                descendant_viewport_media,
             }),
         }
     }

@@ -1247,6 +1247,13 @@ impl LoweredStaged {
             keyframe_conditions.push(staged.conditions);
             keyframe_layers.push(staged.layer);
         }
+        let (self_viewport_media, descendant_viewport_media) =
+            super::super::viewport_deps::extract_sheet_viewport_media_deps(
+                &rules,
+                &properties,
+                &keyframe_conditions,
+                &self.layers.layer_order,
+            );
         Ok(CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 rules,
@@ -1263,6 +1270,8 @@ impl LoweredStaged {
                 descendant_has_container_queries: meta.descendant_has_container_queries,
                 pseudo_element_mask: meta.pseudo_element_mask,
                 descendant_pseudo_element_mask: meta.descendant_pseudo_element_mask,
+                self_viewport_media,
+                descendant_viewport_media,
             }),
         })
     }

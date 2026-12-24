@@ -55,6 +55,8 @@ pub(crate) struct StyleContainerContext<'a> {
     pub(crate) root_line_height_px: f64,
     pub(crate) outer_cq_w_px: f64,
     pub(crate) outer_cq_h_px: f64,
+    pub(crate) outer_cq_w_is_viewport_fallback: bool,
+    pub(crate) outer_cq_h_is_viewport_fallback: bool,
     pub(crate) color: ColorRgba,
     pub(crate) color_css: Option<&'a str>,
     pub(crate) color_system: Option<CascadeSystemColor>,
@@ -64,6 +66,7 @@ pub(crate) struct StyleContainerContext<'a> {
 }
 
 impl<'a> StyleContainerContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_direct_parent(
         inherited: &'a Inherited,
         attrs: Option<ContainerAttrs<'a>>,
@@ -72,6 +75,7 @@ impl<'a> StyleContainerContext<'a> {
         root_line_height_px: f64,
         outer_cq_w_px: f64,
         outer_cq_h_px: f64,
+        (outer_cq_w_is_viewport_fallback, outer_cq_h_is_viewport_fallback): (bool, bool),
     ) -> Self {
         Self {
             custom_props: inherited.custom_props.as_deref(),
@@ -85,6 +89,8 @@ impl<'a> StyleContainerContext<'a> {
             root_line_height_px,
             outer_cq_w_px,
             outer_cq_h_px,
+            outer_cq_w_is_viewport_fallback,
+            outer_cq_h_is_viewport_fallback,
             color: inherited.color,
             color_css: inherited.color_css.as_deref(),
             color_system: inherited.color_system,
@@ -100,6 +106,7 @@ impl<'a> StyleContainerContext<'a> {
         root_line_height_px: f64,
         outer_cq_w_px: f64,
         outer_cq_h_px: f64,
+        (outer_cq_w_is_viewport_fallback, outer_cq_h_is_viewport_fallback): (bool, bool),
     ) -> Self {
         Self {
             custom_props: snap.custom_props.as_deref(),
@@ -113,6 +120,8 @@ impl<'a> StyleContainerContext<'a> {
             root_line_height_px,
             outer_cq_w_px,
             outer_cq_h_px,
+            outer_cq_w_is_viewport_fallback,
+            outer_cq_h_is_viewport_fallback,
             color: snap.color,
             color_css: snap.color_css.as_deref(),
             color_system: snap.color_system,
@@ -208,6 +217,9 @@ fn build_container_ctxs(
         viewport_height_px: env.viewport_height.to_f64_px(),
         container_width_px: Some(ctx.outer_cq_w_px),
         container_height_px: Some(ctx.outer_cq_h_px),
+        cq_w_is_viewport_fallback: ctx.outer_cq_w_is_viewport_fallback,
+        cq_h_is_viewport_fallback: ctx.outer_cq_h_is_viewport_fallback,
+        track_viewport_use: true,
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: false,
         percent_basis_px: None,

@@ -59,6 +59,13 @@ pub(crate) struct CalcContext {
     pub(crate) container_width_px: Option<f64>,
     /// 最近 `size` 查询容器的 block 尺寸基数（无查询容器时回退为视口高度）。
     pub(crate) container_height_px: Option<f64>,
+    /// `container_width_px` 是否来自无合格内联尺寸容器时的视口宽度回退。
+    pub(crate) cq_w_is_viewport_fallback: bool,
+    /// `container_height_px` 是否来自无合格块级尺寸容器时的视口高度回退。
+    pub(crate) cq_h_is_viewport_fallback: bool,
+    /// 是否向线程局部 [`super::viewport_deps::ViewportUseScope`] 登记本次求值读取的视口轴
+    /// （解析/校验用虚拟上下文设为 `false`，避免污染真实级联依赖）。
+    pub(crate) track_viewport_use: bool,
     /// 系统文本缩放倍数。
     pub(crate) text_scale: f64,
     /// 仅在求值 `font-size` 本身时为 `true`：只缩放绝对长度（`px`/`pt` 等），
@@ -657,25 +664,65 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
         Unit::Rem => Some(EvalQty::Px(value * ctx.root_font_size_px)),
         Unit::Em => Some(EvalQty::Px(value * ctx.elem_font_size_px)),
         Unit::Vw | Unit::Dvw | Unit::Svw | Unit::Lvw => {
+            if ctx.track_viewport_use {
+                super::viewport_deps::record_viewport_use(super::viewport_deps::ViewportUseFlags::WIDTH);
+            }
             Some(EvalQty::Px(value * (ctx.viewport_width_px / 100.0)))
         }
         Unit::Vh | Unit::Dvh | Unit::Svh | Unit::Lvh => {
+            if ctx.track_viewport_use {
+                super::viewport_deps::record_viewport_use(super::viewport_deps::ViewportUseFlags::HEIGHT);
+            }
             Some(EvalQty::Px(value * (ctx.viewport_height_px / 100.0)))
         }
-        Unit::Cqw | Unit::Cqi => ctx
-            .container_width_px
-            .map(|w| EvalQty::Px(value * (w / 100.0))),
-        Unit::Cqh | Unit::Cqb => ctx
-            .container_height_px
-            .map(|h| EvalQty::Px(value * (h / 100.0))),
+        Unit::Cqw | Unit::Cqi => ctx.container_width_px.map(|w| {
+            if ctx.track_viewport_use && ctx.cq_w_is_viewport_fallback {
+                super::viewport_deps::record_viewport_use(super::viewport_deps::ViewportUseFlags::WIDTH);
+            }
+            EvalQty::Px(value * (w / 100.0))
+        }),
+        Unit::Cqh | Unit::Cqb => ctx.container_height_px.map(|h| {
+            if ctx.track_viewport_use && ctx.cq_h_is_viewport_fallback {
+                super::viewport_deps::record_viewport_use(super::viewport_deps::ViewportUseFlags::HEIGHT);
+            }
+            EvalQty::Px(value * (h / 100.0))
+        }),
         Unit::Cqmin => ctx
             .container_width_px
             .zip(ctx.container_height_px)
-            .map(|(w, h)| EvalQty::Px(value * (w.min(h) / 100.0))),
+            .map(|(w, h)| {
+                if ctx.track_viewport_use {
+                    if ctx.cq_w_is_viewport_fallback {
+                        super::viewport_deps::record_viewport_use(
+                            super::viewport_deps::ViewportUseFlags::WIDTH,
+                        );
+                    }
+                    if ctx.cq_h_is_viewport_fallback {
+                        super::viewport_deps::record_viewport_use(
+                            super::viewport_deps::ViewportUseFlags::HEIGHT,
+                        );
+                    }
+                }
+                EvalQty::Px(value * (w.min(h) / 100.0))
+            }),
         Unit::Cqmax => ctx
             .container_width_px
             .zip(ctx.container_height_px)
-            .map(|(w, h)| EvalQty::Px(value * (w.max(h) / 100.0))),
+            .map(|(w, h)| {
+                if ctx.track_viewport_use {
+                    if ctx.cq_w_is_viewport_fallback {
+                        super::viewport_deps::record_viewport_use(
+                            super::viewport_deps::ViewportUseFlags::WIDTH,
+                        );
+                    }
+                    if ctx.cq_h_is_viewport_fallback {
+                        super::viewport_deps::record_viewport_use(
+                            super::viewport_deps::ViewportUseFlags::HEIGHT,
+                        );
+                    }
+                }
+                EvalQty::Px(value * (w.max(h) / 100.0))
+            }),
         // 无头纯 Rust 样式引擎不依赖字体光栅化与字形表；按 CSS Values & Units Level 4
         // 字体度量不可用时的确定性回退比例求值（ch/ex = 0.5em、cap = 0.7em、ic = 1em），
         // 保证跨平台确定性与零字体子系统耦合。
@@ -700,16 +747,42 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
             "mm" => Some(EvalQty::Px(value * (96.0 / 25.4) * abs_scale)),
             "pc" => Some(EvalQty::Px(value * 16.0 * abs_scale)),
             "q" => Some(EvalQty::Px(value * (96.0 / 101.6) * abs_scale)),
-            "vmin" | "svmin" | "lvmin" | "dvmin" => Some(EvalQty::Px(
-                value * (ctx.viewport_width_px.min(ctx.viewport_height_px) / 100.0),
-            )),
-            "vmax" | "svmax" | "lvmax" | "dvmax" => Some(EvalQty::Px(
-                value * (ctx.viewport_width_px.max(ctx.viewport_height_px) / 100.0),
-            )),
+            "vmin" | "svmin" | "lvmin" | "dvmin" => {
+                if ctx.track_viewport_use {
+                    super::viewport_deps::record_viewport_use(
+                        super::viewport_deps::ViewportUseFlags::WIDTH
+                            | super::viewport_deps::ViewportUseFlags::HEIGHT,
+                    );
+                }
+                Some(EvalQty::Px(
+                    value * (ctx.viewport_width_px.min(ctx.viewport_height_px) / 100.0),
+                ))
+            }
+            "vmax" | "svmax" | "lvmax" | "dvmax" => {
+                if ctx.track_viewport_use {
+                    super::viewport_deps::record_viewport_use(
+                        super::viewport_deps::ViewportUseFlags::WIDTH
+                            | super::viewport_deps::ViewportUseFlags::HEIGHT,
+                    );
+                }
+                Some(EvalQty::Px(
+                    value * (ctx.viewport_width_px.max(ctx.viewport_height_px) / 100.0),
+                ))
+            }
             "vi" | "svi" | "lvi" | "dvi" => {
+                if ctx.track_viewport_use {
+                    super::viewport_deps::record_viewport_use(
+                        super::viewport_deps::ViewportUseFlags::WIDTH,
+                    );
+                }
                 Some(EvalQty::Px(value * (ctx.viewport_width_px / 100.0)))
             }
             "vb" | "svb" | "lvb" | "dvb" => {
+                if ctx.track_viewport_use {
+                    super::viewport_deps::record_viewport_use(
+                        super::viewport_deps::ViewportUseFlags::HEIGHT,
+                    );
+                }
                 Some(EvalQty::Px(value * (ctx.viewport_height_px / 100.0)))
             }
             "dppx" | "x" => Some(EvalQty::Dppx(value)),

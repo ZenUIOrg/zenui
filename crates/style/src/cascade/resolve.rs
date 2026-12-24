@@ -288,6 +288,7 @@ pub(crate) fn resolve_layers_with_defaults_inner(
         primary.written_non_default,
         primary.inherited_forwarded,
         primary.read_parent_non_inherited,
+        primary.viewport_used,
     ))
 }
 
@@ -389,8 +390,9 @@ fn resolve_layers_core(
     dep_recorder: Option<&mut MatchDepRecorder>,
 ) -> Result<CoreResolveResult, ResolveError> {
     CASCADE_SCRATCH.with(|cell| {
+        let vp_scope = super::viewport_deps::ViewportUseScope::enter();
         let mut scratch = ScratchGuard::acquire(cell);
-        resolve_layers_core_with_scratch(
+        let mut res = resolve_layers_core_with_scratch(
             layers,
             default_counts,
             ancestor_counts,
@@ -402,7 +404,9 @@ fn resolve_layers_core(
             record_trace,
             dep_recorder,
             &mut scratch,
-        )
+        )?;
+        res.viewport_used = vp_scope.finish();
+        Ok(res)
     })
 }
 
@@ -640,6 +644,8 @@ fn resolve_layers_core_with_scratch(
     let (outer_cq_w, outer_cq_h) = resolve_container_unit_basis_opt(facts, inherited);
     let cq_w_px = outer_cq_w.map_or(env.viewport_width.to_f64_px(), FixedPx::to_f64_px);
     let cq_h_px = outer_cq_h.map_or(env.viewport_height.to_f64_px(), FixedPx::to_f64_px);
+    let cq_w_fallback = outer_cq_w.is_none();
+    let cq_h_fallback = outer_cq_h.is_none();
     let base_calc_ctx = CalcContext {
         root_font_size_px: initial_root_fs_px,
         elem_font_size_px: inherited.font_size.to_f64_px(),
@@ -649,6 +655,9 @@ fn resolve_layers_core_with_scratch(
         viewport_height_px: env.viewport_height.to_f64_px(),
         container_width_px: Some(cq_w_px),
         container_height_px: Some(cq_h_px),
+        cq_w_is_viewport_fallback: cq_w_fallback,
+        cq_h_is_viewport_fallback: cq_h_fallback,
+        track_viewport_use: true,
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -738,6 +747,9 @@ fn resolve_layers_core_with_scratch(
         viewport_height_px: env.viewport_height.to_f64_px(),
         container_width_px: Some(cq_w_px),
         container_height_px: Some(cq_h_px),
+        cq_w_is_viewport_fallback: cq_w_fallback,
+        cq_h_is_viewport_fallback: cq_h_fallback,
+        track_viewport_use: true,
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: true,
         percent_basis_px: Some(inherited.font_size.to_f64_px()),
@@ -876,6 +888,9 @@ fn resolve_layers_core_with_scratch(
         viewport_height_px: env.viewport_height.to_f64_px(),
         container_width_px: Some(cq_w_px),
         container_height_px: Some(cq_h_px),
+        cq_w_is_viewport_fallback: cq_w_fallback,
+        cq_h_is_viewport_fallback: cq_h_fallback,
+        track_viewport_use: true,
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -1005,6 +1020,9 @@ fn resolve_layers_core_with_scratch(
         viewport_height_px: env.viewport_height.to_f64_px(),
         container_width_px: Some(cq_w_px),
         container_height_px: Some(cq_h_px),
+        cq_w_is_viewport_fallback: cq_w_fallback,
+        cq_h_is_viewport_fallback: cq_h_fallback,
+        track_viewport_use: true,
         text_scale: env.text_scale.to_f64(),
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -1226,6 +1244,7 @@ fn resolve_layers_core_with_scratch(
         written_non_default: tracker.non_default,
         inherited_forwarded: tracker.copied_from_parent,
         read_parent_non_inherited: tracker.read_parent_non_inherited,
+        viewport_used: super::viewport_deps::ViewportUseFlags::NONE,
     })
 }
 

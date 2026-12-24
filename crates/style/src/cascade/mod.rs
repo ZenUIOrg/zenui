@@ -102,6 +102,7 @@ pub mod types;
 pub mod value;
 mod value_encode;
 mod value_helpers;
+mod viewport_deps;
 mod written;
 
 pub use animate::AnimateInput;
@@ -133,6 +134,7 @@ pub use computed::{
     filter_ops_has_active,
 };
 pub use deps::{MatchDepRecorder, RelationDeps};
+pub use viewport_deps::{EvaluatedViewportMedia, ViewportUseFlags};
 pub use facts::{
     ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, LogicalSiblingPosition,
     NodeFacts, NodeId, PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
@@ -838,6 +840,34 @@ impl StyleSet {
     /// 是否等于 [`StyleSet::EMPTY`]。
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// 按原点顺序遍历本样式集引用的全部已编译样式表，第二参数标记该表是否位于可向后代传播的作用域层
+    /// （`components` / `utilities` 为 `true`，`base` 为 `false`）。
+    ///
+    /// # Errors
+    ///
+    /// 任意 `scope_css` 懒编译失败时返回 [`SheetParseError`]。
+    pub fn try_for_each_compiled_sheet(
+        self,
+        mut visit: impl FnMut(&CompiledSheet, bool),
+    ) -> Result<(), SheetParseError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        self.with_parts(|parts| {
+            for sheet in parts.base() {
+                if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
+                    visit(compiled, false);
+                }
+            }
+            for sheet in parts.components().iter().chain(parts.utilities()) {
+                if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
+                    visit(compiled, true);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// 检查样式集是否包含至少一张含 `@container` 条件规则的已编译样式表，并显式暴露
