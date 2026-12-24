@@ -273,13 +273,31 @@ impl State {
     /// （包括上游依赖）因此不会进入 worklist，边与订阅保留到结构提交。
     pub(crate) fn live_memo_set(&self, quarantined: &BTreeSet<RowId>) -> BTreeSet<u32> {
         let mut live = BTreeSet::new();
+        let mut quarantined_owners = Vec::new();
         for (slot, tree) in &self.trees {
             if let Some(tree_key) = self.arena_trees.get(slot) {
-                self.collect_node_memos(*tree_key, &tree.nodes, quarantined, &mut live);
+                self.collect_node_memos(
+                    *tree_key,
+                    &tree.nodes,
+                    quarantined,
+                    &mut live,
+                    &mut quarantined_owners,
+                );
             }
         }
         for sel in &self.selectors {
-            if !sel.disposed && sel.source_memo != crate::signal::REJECTED_SOURCE {
+            if sel.disposed || sel.source_memo == crate::signal::REJECTED_SOURCE {
+                continue;
+            }
+            if quarantined_owners
+                .iter()
+                .any(|&q_owner| self.owner_is_within(sel.owner, q_owner))
+            {
+                continue;
+            }
+            if self.memos.get(sel.source_memo as usize).is_some_and(|cell| {
+                !cell.word.disposed() && cell.generation == sel.source_generation
+            }) {
                 live.insert(sel.source_memo);
             }
         }
@@ -556,6 +574,7 @@ impl State {
         nodes: &[MountedNode],
         quarantined: &BTreeSet<RowId>,
         live: &mut BTreeSet<u32>,
+        quarantined_owners: &mut Vec<u32>,
     ) {
         let table = self.nodes.binding_table(tree);
         for node in nodes {
@@ -584,7 +603,13 @@ impl State {
                             }
                         }
                     }
-                    self.collect_node_memos(tree, &self.elements[*id].children, quarantined, live);
+                    self.collect_node_memos(
+                        tree,
+                        &self.elements[*id].children,
+                        quarantined,
+                        live,
+                        quarantined_owners,
+                    );
                 }
                 MountedNode::Component(id) => {
                     self.collect_node_memos(
@@ -592,13 +617,20 @@ impl State {
                         &self.components[*id].children,
                         quarantined,
                         live,
+                        quarantined_owners,
                     );
                 }
                 MountedNode::Show(payload) => {
                     let show = self.nodes.show(*payload);
                     collect_slot_memo(table.and_then(|table| table.read_slot(show.when)), live);
                     if let Some(branch) = &show.active {
-                        self.collect_node_memos(tree, &branch.children, quarantined, live);
+                        self.collect_node_memos(
+                            tree,
+                            &branch.children,
+                            quarantined,
+                            live,
+                            quarantined_owners,
+                        );
                     }
                 }
                 MountedNode::For(payload) => {
@@ -610,9 +642,16 @@ impl State {
                     // 作为 liveness 种子，只有外部消费者能把这些 memo 拉回。
                     for (row, item) in &data.items {
                         if quarantined.contains(row) {
+                            quarantined_owners.push(item.owner);
                             continue;
                         }
-                        self.collect_node_memos(tree, &item.children, quarantined, live);
+                        self.collect_node_memos(
+                            tree,
+                            &item.children,
+                            quarantined,
+                            live,
+                            quarantined_owners,
+                        );
                     }
                 }
             }
@@ -697,6 +736,7 @@ impl State {
             dirty_memos: Vec::new(),
             modal_elements: BTreeSet::new(),
             element_ref_binding_version: 1,
+            active_descendant_owners: Vec::new(),
             committed_caches: BTreeMap::new(),
             inv_walk_stack: Vec::new(),
             inv_walk_seen: Vec::new(),
@@ -881,6 +921,27 @@ impl State {
         self.modal_elements.remove(&slot);
         self.dynamic_classes.remove(&slot);
         self.dynamic_css_styles.remove(&slot);
+        self.active_edit_runs.retain(|&entry| entry != slot);
+        self.active_descendant_owners.retain(|&owner| owner != slot);
+        if !self.active_descendant_owners.is_empty() {
+            let mut invalidated_owners = Vec::new();
+            for &owner in &self.active_descendant_owners {
+                if self
+                    .elements
+                    .get(owner)
+                    .is_some_and(|e| e.active_descendant == Some(id))
+                {
+                    invalidated_owners.push(owner);
+                }
+            }
+            if !invalidated_owners.is_empty() {
+                self.element_ref_binding_version =
+                    self.element_ref_binding_version.wrapping_add(1);
+                for owner in invalidated_owners {
+                    self.mark_element_changed(owner);
+                }
+            }
+        }
         if let Some(element) = self.elements.get_mut(slot) {
             *element = MountedElement {
                 id,
@@ -1820,6 +1881,7 @@ impl State {
             let generation = cell.generation.wrapping_add(1);
             *cell = crate::selector::SelectorCell {
                 disposed: false,
+                owner,
                 generation,
                 source_memo,
                 source_generation,
@@ -1831,6 +1893,7 @@ impl State {
             let slot = u32::try_from(self.selectors.len()).expect("selector arena exhausted");
             self.selectors.push(crate::selector::SelectorCell {
                 disposed: false,
+                owner,
                 generation: 0,
                 source_memo,
                 source_generation,
@@ -1841,6 +1904,27 @@ impl State {
         };
         self.attach_to_owner_id(owner, Resource::Selector(slot, generation));
         Ok((slot, generation))
+    }
+
+    /// 存活选择器数量，用于限制选择器驱动的波次上限并捕获真正环路。
+    pub(crate) fn live_selector_count(&self) -> usize {
+        self.selectors.iter().filter(|sel| !sel.disposed).count()
+    }
+
+    /// 收集当前本轮处于 quarantine 的 `For` 行项 owner，供选择器结算过滤。
+    pub(crate) fn quarantined_for_owners(&self, quarantined: &BTreeSet<RowId>) -> Vec<u32> {
+        if quarantined.is_empty() || self.selectors.is_empty() {
+            return Vec::new();
+        }
+        let mut owners = Vec::new();
+        for for_node in self.nodes.forces.live_values() {
+            for (row, item) in &for_node.items {
+                if quarantined.contains(row) {
+                    owners.push(item.owner);
+                }
+            }
+        }
+        owners
     }
 
     /// 是否存在上游 memo 版本已前进、尚未扇出的选择器。
@@ -1859,21 +1943,36 @@ impl State {
         })
     }
 
-    /// 结算全部上游版本前进的选择器；返回是否有任一选择器执行了扇出更新。
-    pub(crate) fn settle_selectors(&mut self) -> bool {
+    /// 取出全部上游版本已前进的待扇出选择器，把 `reconcile` 执行移出 `State` 借用之外。
+    pub(crate) fn take_pending_selectors(
+        &mut self,
+        quarantined_owners: &[u32],
+    ) -> Vec<(Rc<dyn std::any::Any>, crate::selector::SelectorReconcile)> {
         if self.selectors.is_empty() {
-            return false;
+            return Vec::new();
         }
-        let mut ran = false;
+        let mut pending = Vec::new();
         let len = self.selectors.len();
         for idx in 0..len {
-            let (source_memo, source_gen, last_rev) = {
+            let (source_memo, source_gen, last_rev, sel_owner) = {
                 let sel = &self.selectors[idx];
                 if sel.disposed {
                     continue;
                 }
-                (sel.source_memo, sel.source_generation, sel.last_revision)
+                (
+                    sel.source_memo,
+                    sel.source_generation,
+                    sel.last_revision,
+                    sel.owner,
+                )
             };
+            if !quarantined_owners.is_empty()
+                && quarantined_owners
+                    .iter()
+                    .any(|&q_owner| self.owner_is_within(sel_owner, q_owner))
+            {
+                continue;
+            }
             let Some((rev, value)) = self
                 .memos
                 .get(source_memo as usize)
@@ -1890,10 +1989,20 @@ impl State {
                 continue;
             };
             self.selectors[idx].last_revision = rev;
-            reconcile(self, &*value);
-            ran = true;
+            pending.push((value, reconcile));
         }
-        ran
+        pending
+    }
+
+    /// 应用一批选择器计算出的布尔信号翻转；返回是否有至少一个存活信号值真正变化。
+    pub(crate) fn apply_selector_flips(&mut self, flips: &[(u32, u32, bool)]) -> bool {
+        let mut any_changed = false;
+        for &(id, generation, value) in flips {
+            if self.write_bool_signal_internal(id, generation, value) {
+                any_changed = true;
+            }
+        }
+        any_changed
     }
 
     pub(crate) fn create_owner(&mut self, parent: Option<u32>) -> u32 {

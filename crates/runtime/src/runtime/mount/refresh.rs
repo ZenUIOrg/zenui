@@ -318,11 +318,17 @@ impl Runtime {
         };
         let round = with_state(|state| state.refresh_round);
         let show = guard.data_mut();
-        // 结构阶段刚预刷新过这个分支时，值阶段不再把同一批 binding 求值一次。
+        let show_node = show.node;
+        // 结构阶段刚预刷新过这个分支时，值阶段不再把同一批 binding 求值一次，
+        // 但必须清除节点自身的 `SUBTREE_VALUE` 脏位，避免下拍继续进入空值刷新。
         if show.values_round == round {
+            with_state(|state| {
+                state
+                    .nodes
+                    .clear_dirty(show_node, crate::node::DirtyFlags::SUBTREE_VALUE);
+            });
             return Ok(());
         }
-        let show_node = show.node;
         with_state(|state| {
             state
                 .nodes

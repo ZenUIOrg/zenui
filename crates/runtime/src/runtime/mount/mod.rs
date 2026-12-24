@@ -366,6 +366,7 @@ impl Runtime {
                 with_state(|state| {
                     state.binding_patches.rollback(patch_mark);
                     state.release_root_resources_since(resource_mark, cleanup_mark);
+                    state.reset_committed_cache(TreeSlot::Root);
                     state.dirty_trees.remove(&TreeSlot::Root);
                     state.changed_trees.remove(&TreeSlot::Root);
                     state.phase = Phase::Idle;

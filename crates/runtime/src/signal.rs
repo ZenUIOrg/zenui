@@ -760,7 +760,7 @@ impl crate::runtime::State {
     }
 
     /// 运行时内部选择器结算专用布尔写入：跳过阶段门禁并使用零堆分配共享单例。
-    /// 返回 `true` 表示信号仍存活，`false` 表示已释放或代际过期。
+    /// 返回 `true` 表示信号值确实发生翻转并标脏了下游，`false` 表示值未变或已释放。
     pub(crate) fn write_bool_signal_internal(
         &mut self,
         id: u32,
@@ -779,7 +779,7 @@ impl crate::runtime::State {
             .downcast_ref::<bool>()
             .is_some_and(|current| *current == value)
         {
-            return true;
+            return false;
         }
         let shared = if value {
             Rc::clone(&self.bool_true)
@@ -788,7 +788,7 @@ impl crate::runtime::State {
         };
         let cell = &mut self.signals[index];
         cell.writes = cell.writes.wrapping_add(1);
-        cell.value_bytes = std::mem::size_of::<bool>();
+        cell.value_bytes = erased_value_bytes(&*shared);
         cell.value = shared;
         self.bump(DepKey::Signal(id));
         true
@@ -898,18 +898,24 @@ impl crate::runtime::State {
 
     fn alloc_memo(&mut self, compute: Rc<dyn MemoCompute>) -> (u32, u32) {
         let deps = self.memo_deps.alloc();
-        let (id, generation) = if let Some(id) = self.free_memos.pop() {
+        let (id, generation, was_in_queue) = if let Some(id) = self.free_memos.pop() {
             let cell = &mut self.memos[id as usize];
+            let was_in_queue = cell.word.in_dirty_queue();
             let generation = cell.generation.wrapping_add(1);
             *cell = MemoCell::new(compute, deps);
             cell.generation = generation;
-            (id, generation)
+            cell.word.set_in_dirty_queue(true);
+            (id, generation, was_in_queue)
         } else {
             let id = u32::try_from(self.memos.len()).expect("memo arena exhausted");
-            self.memos.push(MemoCell::new(compute, deps));
-            (id, 0)
+            let mut cell = MemoCell::new(compute, deps);
+            cell.word.set_in_dirty_queue(true);
+            self.memos.push(cell);
+            (id, 0, false)
         };
-        self.dirty_memos.push(id);
+        if !was_in_queue {
+            self.dirty_memos.push(id);
+        }
         (id, generation)
     }
 
@@ -1085,10 +1091,11 @@ impl crate::runtime::State {
         for read in 0..len {
             let id = self.dirty_memos[read];
             let index = self.memo_index(id);
-            let Some(cell) = self.memos.get(index) else {
+            let Some(cell) = self.memos.get_mut(index) else {
                 continue;
             };
             if !cell.word.dirty() || cell.word.disposed() {
+                cell.word.set_in_dirty_queue(false);
                 continue;
             }
             // 保留仍 dirty 的条目（如毒化或暂未消费的惰性 memo），顺带压紧 vec。
@@ -1476,11 +1483,10 @@ impl crate::runtime::State {
             // 不会把下游 memo/binding 拉进 worklist。
             //
             // 依赖变化也是毒化的唯一解药：清除 poison 并允许下一次结算重算。
-            let was_dirty = self.memos[index].word.dirty();
-            let was_poisoned = self.memos[index].word.poisoned();
             self.memos[index].word.set_poisoned(false);
             self.memos[index].word.set_dirty(true);
-            if !was_dirty || was_poisoned {
+            if !self.memos[index].word.in_dirty_queue() {
+                self.memos[index].word.set_in_dirty_queue(true);
                 self.dirty_memos.push(*memo);
             }
             self.memo_panics.remove(memo);

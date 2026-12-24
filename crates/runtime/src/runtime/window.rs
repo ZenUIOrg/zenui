@@ -1669,6 +1669,7 @@ impl Runtime {
             let last_tree = with_state(|state| {
                 state.dispose_owner(window.owner);
                 state.drop_tree_binding_table(TreeSlot::Window(window.key));
+                state.reset_committed_cache(TreeSlot::Window(window.key));
                 if state.focused_window == Some(window.key) {
                     state.focused_window = state.first_visible_window();
                 }

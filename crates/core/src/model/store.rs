@@ -974,7 +974,13 @@ impl<R: Row> Tx<'_, R> {
         };
         if let Some((key, observer)) = single_observer {
             if !observer(self.store.id(), &changes, &updated) {
-                self.store.inner.commits.borrow_mut().remove(&key);
+                let mut commits = self.store.inner.commits.borrow_mut();
+                if commits
+                    .get(&key)
+                    .is_some_and(|existing| Rc::ptr_eq(existing, &observer))
+                {
+                    commits.remove(&key);
+                }
             }
         } else {
             let observers: Vec<(u32, CommitObserver)> = self
@@ -986,16 +992,21 @@ impl<R: Row> Tx<'_, R> {
                 .map(|(key, observer)| (*key, Rc::clone(observer)))
                 .collect();
             if !observers.is_empty() {
-                let mut dead: Vec<u32> = Vec::new();
+                let mut dead: Vec<(u32, CommitObserver)> = Vec::new();
                 for (key, observer) in observers {
                     if !observer(self.store.id(), &changes, &updated) {
-                        dead.push(key);
+                        dead.push((key, observer));
                     }
                 }
                 if !dead.is_empty() {
                     let mut commits = self.store.inner.commits.borrow_mut();
-                    for key in dead {
-                        commits.remove(&key);
+                    for (key, observer) in dead {
+                        if commits
+                            .get(&key)
+                            .is_some_and(|existing| Rc::ptr_eq(existing, &observer))
+                        {
+                            commits.remove(&key);
+                        }
                     }
                 }
             }

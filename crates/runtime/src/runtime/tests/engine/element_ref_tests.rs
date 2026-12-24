@@ -1015,3 +1015,54 @@ fn implicit_creation_in_a_handler_is_rejected_and_leaves_a_stale_handle() {
     app.activate_node(probe).expect("probe click");
     assert_eq!(*stale.borrow(), Some(Err(ElementRefError::Stale)));
 }
+
+#[test]
+fn unmounting_dynamic_active_descendant_target_without_element_ref_clears_relation() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let label_ref = element_ref();
+        let shown = signal(true);
+        view! {
+            <view>
+                <text ref={label_ref} aria:label="heading">"Heading"</text>
+                <view role="combobox" aria:label="combo" labelled-by={label_ref} />
+                <Show when={move || shown.get()}>
+                    <view role="option" aria:label="opt">"Option"</view>
+                </Show>
+                <button aria:label="hide" on:click={move || shown.set(false)}>"Hide"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snap1 = app.presentation().expect("snap1");
+    let combo = labelled(&snap1, "combo");
+    let opt = labelled(&snap1, "opt");
+    app.set_active_descendant_node(combo, Some(opt))
+        .expect("set dynamic active descendant");
+    let snap2 = app.presentation().expect("snap2");
+    assert_eq!(
+        snap2
+            .find_label("combo")
+            .expect("combo")
+            .semantics()
+            .relations()
+            .and_then(|r| r.active_descendant()),
+        Some(opt)
+    );
+
+    // 卸载没有 `ref={}` 的目标选项：不得因 `refs_unchanged` 复用旧快照残留悬空关系。
+    app.click_label("hide").expect("hide opt");
+    let snap3 = app.presentation().expect("snap3");
+    assert!(snap3.find_label("opt").is_none(), "option unmounted");
+    assert_eq!(
+        snap3
+            .find_label("combo")
+            .expect("combo")
+            .semantics()
+            .relations()
+            .and_then(|r| r.active_descendant()),
+        None,
+        "active_descendant must clear immediately when target unmounts"
+    );
+}

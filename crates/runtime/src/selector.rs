@@ -13,16 +13,16 @@ use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::context::with_state;
-use crate::runtime::State;
+use crate::context::{with_state, with_state_of};
 use crate::signal::{Memo, REJECTED_SOURCE, ReactiveValue, Signal, on_cleanup, signal};
 
-/// 选择器内部差异结算回调类型。
-pub(crate) type SelectorReconcile = Rc<dyn Fn(&mut State, &dyn Any)>;
+/// 选择器内部差异结算回调类型：在 `State` 借用之外运行，仅计算待翻转的 `(signal_id, generation, value)` 列表。
+pub(crate) type SelectorReconcile = Rc<dyn Fn(&dyn Any, &mut Vec<(u32, u32, bool)>)>;
 
 /// 运行时内部持有的选择器结算槽位；随所属 owner 释放并回收槽位。
 pub(crate) struct SelectorCell {
     pub(crate) disposed: bool,
+    pub(crate) owner: u32,
     pub(crate) generation: u32,
     pub(crate) source_memo: u32,
     pub(crate) source_generation: u32,
@@ -50,18 +50,17 @@ fn remove_watcher<K: Eq + Hash>(map: &mut HashMap<K, Vec<WatchEntry>>, key: &K, 
     }
 }
 
-fn flip_key_watchers<K: Eq + Hash>(
-    state: &mut State,
-    map: &mut HashMap<K, Vec<WatchEntry>>,
+fn emit_key_watchers<K: Eq + Hash>(
+    map: &HashMap<K, Vec<WatchEntry>>,
     key: &K,
     value: bool,
+    flips: &mut Vec<(u32, u32, bool)>,
 ) {
-    let Some(list) = map.get_mut(key) else {
+    let Some(list) = map.get(key) else {
         return;
     };
-    list.retain(|entry| state.write_bool_signal_internal(entry.id, entry.generation, value));
-    if list.is_empty() {
-        map.remove(key);
+    for entry in list {
+        flips.push((entry.id, entry.generation, value));
     }
 }
 
@@ -73,6 +72,7 @@ pub struct KeySelector<K> {
 }
 
 struct KeySelectorState<K> {
+    runtime: u32,
     current: Option<K>,
     watchers: HashMap<K, Vec<WatchEntry>>,
 }
@@ -89,8 +89,16 @@ impl<K: ReactiveValue + Eq + Hash> KeySelector<K> {
     /// 为指定键创建一个随当前 owner 释放的布尔信号。
     ///
     /// 仅当上游值移入或移出 `key` 时才推进该信号；其余键零求值、零重算。
+    ///
+    /// # Panics
+    ///
+    /// 当前线程未安装创建该选择器的同一个 ZenUI `Runtime` 时 panic。
     pub fn watch(&self, key: K) -> Signal<bool> {
-        let initial = self.state.borrow().current.as_ref() == Some(&key);
+        let (runtime, initial) = {
+            let inner = self.state.borrow();
+            (inner.runtime, inner.current.as_ref() == Some(&key))
+        };
+        with_state_of(runtime, |_| ());
         let sig = signal(initial);
         let src = sig.source();
         if src.id == REJECTED_SOURCE {
@@ -116,11 +124,12 @@ pub fn key_selector<K: ReactiveValue + Eq + Hash>(source: Memo<Option<K>>) -> Ke
     let initial = source.try_get_once().ok().flatten();
     let src = source.source();
     let shared = Rc::new(RefCell::new(KeySelectorState {
+        runtime: src.runtime,
         current: initial,
         watchers: HashMap::new(),
     }));
     let reconcile_shared = Rc::clone(&shared);
-    let reconcile: SelectorReconcile = Rc::new(move |state, value| {
+    let reconcile: SelectorReconcile = Rc::new(move |value, flips| {
         let Some(next) = value.downcast_ref::<Option<K>>() else {
             return;
         };
@@ -131,10 +140,10 @@ pub fn key_selector<K: ReactiveValue + Eq + Hash>(source: Memo<Option<K>>) -> Ke
         let old = inner.current.take();
         let new_val = next.clone();
         if let Some(old_key) = &old {
-            flip_key_watchers(state, &mut inner.watchers, old_key, false);
+            emit_key_watchers(&inner.watchers, old_key, false, flips);
         }
         if let Some(new_key) = &new_val {
-            flip_key_watchers(state, &mut inner.watchers, new_key, true);
+            emit_key_watchers(&inner.watchers, new_key, true, flips);
         }
         inner.current = new_val;
     });
@@ -151,7 +160,8 @@ pub struct SetSelector<K> {
 }
 
 struct SetSelectorState<K> {
-    current: HashSet<K>,
+    runtime: u32,
+    contains: Rc<dyn Fn(&K) -> bool>,
     watchers: HashMap<K, Vec<WatchEntry>>,
 }
 
@@ -165,8 +175,16 @@ impl<K> Clone for SetSelector<K> {
 
 impl<K: ReactiveValue + Eq + Hash> SetSelector<K> {
     /// 为指定键创建一个随当前 owner 释放的成员布尔信号。
+    ///
+    /// # Panics
+    ///
+    /// 当前线程未安装创建该选择器的同一个 ZenUI `Runtime` 时 panic。
     pub fn watch(&self, key: K) -> Signal<bool> {
-        let initial = self.state.borrow().current.contains(&key);
+        let (runtime, initial) = {
+            let inner = self.state.borrow();
+            (inner.runtime, (inner.contains)(&key))
+        };
+        with_state_of(runtime, |_| ());
         let sig = signal(initial);
         let src = sig.source();
         if src.id == REJECTED_SOURCE {
@@ -191,30 +209,38 @@ impl<K: ReactiveValue + Eq + Hash> SetSelector<K> {
 pub fn set_selector<K: ReactiveValue + Eq + Hash + Ord>(
     source: Memo<Arc<BTreeSet<K>>>,
 ) -> SetSelector<K> {
-    let initial: HashSet<K> = source
+    let initial = source
         .try_get_once()
-        .map(|set| set.iter().cloned().collect())
-        .unwrap_or_default();
+        .unwrap_or_else(|_| Arc::new(BTreeSet::new()));
     let src = source.source();
+    let current = Rc::new(RefCell::new(initial));
+    let contains_current = Rc::clone(&current);
+    let contains: Rc<dyn Fn(&K) -> bool> =
+        Rc::new(move |key| contains_current.borrow().contains(key));
     let shared = Rc::new(RefCell::new(SetSelectorState {
-        current: initial,
+        runtime: src.runtime,
+        contains,
         watchers: HashMap::new(),
     }));
     let reconcile_shared = Rc::clone(&shared);
-    let reconcile: SelectorReconcile = Rc::new(move |state, value| {
+    let reconcile: SelectorReconcile = Rc::new(move |value, flips| {
         let Some(next_arc) = value.downcast_ref::<Arc<BTreeSet<K>>>() else {
             return;
         };
-        let mut inner = reconcile_shared.borrow_mut();
-        let SetSelectorState { current, watchers } = &mut *inner;
-        let next_set: HashSet<K> = next_arc.iter().cloned().collect();
-        let old_set = std::mem::replace(current, next_set);
-        for removed in old_set.difference(current) {
-            flip_key_watchers(state, watchers, removed, false);
+        let mut cur = current.borrow_mut();
+        if Arc::ptr_eq(&cur, next_arc) {
+            return;
         }
-        for added in current.difference(&old_set) {
-            flip_key_watchers(state, watchers, added, true);
+        let inner = reconcile_shared.borrow();
+        if !inner.watchers.is_empty() {
+            for removed in cur.difference(next_arc) {
+                emit_key_watchers(&inner.watchers, removed, false, flips);
+            }
+            for added in next_arc.difference(&cur) {
+                emit_key_watchers(&inner.watchers, added, true, flips);
+            }
         }
+        *cur = Arc::clone(next_arc);
     });
     with_state(|state| {
         let _ = state.create_selector(src.id, src.generation, reconcile);
@@ -226,32 +252,38 @@ pub fn set_selector<K: ReactiveValue + Eq + Hash + Ord>(
 pub fn hash_set_selector<K: ReactiveValue + Eq + Hash>(
     source: Memo<Arc<HashSet<K>>>,
 ) -> SetSelector<K> {
-    let initial: HashSet<K> = source
+    let initial = source
         .try_get_once()
-        .map(|set| (*set).clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|_| Arc::new(HashSet::new()));
     let src = source.source();
+    let current = Rc::new(RefCell::new(initial));
+    let contains_current = Rc::clone(&current);
+    let contains: Rc<dyn Fn(&K) -> bool> =
+        Rc::new(move |key| contains_current.borrow().contains(key));
     let shared = Rc::new(RefCell::new(SetSelectorState {
-        current: initial,
+        runtime: src.runtime,
+        contains,
         watchers: HashMap::new(),
     }));
     let reconcile_shared = Rc::clone(&shared);
-    let reconcile: SelectorReconcile = Rc::new(move |state, value| {
+    let reconcile: SelectorReconcile = Rc::new(move |value, flips| {
         let Some(next_arc) = value.downcast_ref::<Arc<HashSet<K>>>() else {
             return;
         };
-        let mut inner = reconcile_shared.borrow_mut();
-        let SetSelectorState { current, watchers } = &mut *inner;
-        if *current == **next_arc {
+        let mut cur = current.borrow_mut();
+        if Arc::ptr_eq(&cur, next_arc) {
             return;
         }
-        let old_set = std::mem::replace(current, (**next_arc).clone());
-        for removed in old_set.difference(current) {
-            flip_key_watchers(state, watchers, removed, false);
+        let inner = reconcile_shared.borrow();
+        if !inner.watchers.is_empty() {
+            for removed in cur.difference(next_arc) {
+                emit_key_watchers(&inner.watchers, removed, false, flips);
+            }
+            for added in next_arc.difference(&cur) {
+                emit_key_watchers(&inner.watchers, added, true, flips);
+            }
         }
-        for added in current.difference(&old_set) {
-            flip_key_watchers(state, watchers, added, true);
-        }
+        *cur = Arc::clone(next_arc);
     });
     with_state(|state| {
         let _ = state.create_selector(src.id, src.generation, reconcile);
@@ -267,6 +299,10 @@ pub struct BitsetSelector {
 
 impl BitsetSelector {
     /// 返回下标 `index` 对应的布尔信号。
+    ///
+    /// # Panics
+    ///
+    /// 当 `index >= self.len()` 时越界 panic。
     #[inline]
     pub fn signal(&self, index: usize) -> Signal<bool> {
         self.signals[index]
@@ -318,10 +354,11 @@ where
     }
     let prev = Rc::new(RefCell::new(initial_words));
     let src = source.source();
-    let reconcile: SelectorReconcile = Rc::new(move |state, value| {
+    let reconcile: SelectorReconcile = Rc::new(move |value, flips| {
         let Some(next_val) = value.downcast_ref::<T>() else {
             return;
         };
+        // 先调用用户闭包，确保 panic 不污染 `prev`。
         let next_words = words_of(next_val);
         let mut prev_words = prev.borrow_mut();
         for (word_idx, prev_word) in prev_words.iter_mut().enumerate() {
@@ -340,8 +377,7 @@ where
                     let entry = entries[index];
                     if entry.id != REJECTED_SOURCE {
                         let is_set = ((next_word >> bit) & 1) != 0;
-                        let _ =
-                            state.write_bool_signal_internal(entry.id, entry.generation, is_set);
+                        flips.push((entry.id, entry.generation, is_set));
                     }
                 }
             }

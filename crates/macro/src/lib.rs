@@ -536,8 +536,8 @@ fn lower_intrinsic(
 /// 把节点包进作用域块。
 ///
 /// 块里生成非工具类 token 的 const 断言，并给节点挂上作用域表与 class token
-/// 表：作用域表引用 `#[component]` 声明的组件级 `static`，class token 表按内容
-/// 驻留，节点块里不再声明任何 `static`。作用域表落在 components 原点，class
+/// 表：作用域表引用 `#[component]` 声明的组件级 `static`，静态 class token 表经
+/// 调用点 `OnceLock` 缓存并按内容驻留。作用域表落在 components 原点，class
 /// token 表落在 utilities 原点；组件与结构节点把两张表传给它们产出的顶层节点。
 fn scoped(
     node: &TokenStream,

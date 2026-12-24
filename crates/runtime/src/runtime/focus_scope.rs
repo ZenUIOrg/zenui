@@ -382,6 +382,14 @@ impl State {
         let changed = !held.active_descendant_dynamic || held.active_descendant != target;
         held.active_descendant = target;
         held.active_descendant_dynamic = true;
+        if target.is_some() {
+            if !self.active_descendant_owners.contains(&element) {
+                self.active_descendant_owners.push(element);
+            }
+        } else {
+            self.active_descendant_owners
+                .retain(|&owner| owner != element);
+        }
         changed
     }
 

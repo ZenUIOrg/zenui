@@ -119,11 +119,13 @@ pub(crate) fn parse_css_inline_value(
     if cacheable {
         INLINE_DECL_CACHE.with(|cache| {
             let mut guard = cache.borrow_mut();
-            if guard.total_entries < MAX_INLINE_DECL_CACHE_ENTRIES {
-                let inner = guard.by_prop.entry(property.into()).or_default();
-                if inner.insert(value.into(), parsed.clone()).is_none() {
-                    guard.total_entries += 1;
-                }
+            if guard.total_entries >= MAX_INLINE_DECL_CACHE_ENTRIES {
+                guard.by_prop.clear();
+                guard.total_entries = 0;
+            }
+            let inner = guard.by_prop.entry(property.into()).or_default();
+            if inner.insert(value.into(), parsed.clone()).is_none() {
+                guard.total_entries += 1;
             }
         });
     }

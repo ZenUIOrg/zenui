@@ -247,14 +247,7 @@ struct RoutedKeyFrame {
     composition_changed: bool,
 }
 
-/// 一棵树最近一次提交时的已发布帧。
-///
-/// 本地帧并不总是已发布：失败的 turn 可能保留未发布的组合移除或文本编辑，
-/// 值阶段的模型写入也可能等到之后的 turn 才发布。turn 报告必须与宿主看到
-/// 的上一次提交比较，而不是与派发前的本地帧比较；每次提交时按仍挂载的
-/// 元素重建这份影子，`route_keydown` 在派发前取、收尾后与新的影子比较。
-/// 重建沿已提交的挂载树线性遍历一次：克隆文本帧与复选值，并把快照渲染的
-/// 其余内容（纯文本节点文本、属性与样式值）哈希成 [`Self::content`]。
+/// 一棵树最近一次提交时的已发布帧影子（由 [`CommittedTreeCache`] 增量维护，结构变更时全量重建）。
 #[derive(Clone, Default)]
 struct CommittedPresentation {
     /// 挂载节点身份与顺序的指纹：值刷新不改变它，Show 分支、For 已挂载
@@ -943,6 +936,8 @@ pub(crate) struct State {
     pub(crate) modal_elements: BTreeSet<usize>,
     /// `ElementRef` 绑定/解绑/释放单调版本号；未变时带引用关系的元素也可复用缓存快照。
     pub(crate) element_ref_binding_version: u64,
+    /// 当前持有动态 `active_descendant` 目标的元素槽位（通常 0-1 个）；目标卸载时用于精确标脏。
+    pub(crate) active_descendant_owners: Vec<usize>,
     /// 每棵树的增量已提交影子缓存。
     committed_caches: BTreeMap<TreeSlot, CommittedTreeCache>,
     /// `invalidate_dependents` 复用工作区（零堆分配下游消费者标脏）。
