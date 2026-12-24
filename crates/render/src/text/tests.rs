@@ -103,7 +103,11 @@ fn shaped_layouts_are_reused_only_for_identical_layout_inputs() {
             ..TextStyle::DEFAULT
         },
     );
-    assert_eq!(total_entries(&shaper), 4, "a different style is a new entry");
+    assert_eq!(
+        total_entries(&shaper),
+        4,
+        "a different style is a new entry"
+    );
 
     for (index, style) in [
         TextStyle {
@@ -1422,10 +1426,7 @@ fn resize_sweep_interval_and_single_line_caches_match_fresh_shaper_bit_for_bit()
                 ..TextStyle::DEFAULT
             },
         ),
-        (
-            LONG_LATIN,
-            TextStyle::DEFAULT,
-        ),
+        (LONG_LATIN, TextStyle::DEFAULT),
         (
             "中英文混合段落 ZenUI 240Hz 窗口缩放测试，验证贪心宽区间缓存与新鲜整形器逐像素完全等价。",
             TextStyle::DEFAULT,

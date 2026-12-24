@@ -845,19 +845,24 @@ mod tests {
     #[test]
     fn dynamic_viewport_units_and_plain_lengths() {
         let env = Environment::default();
-        let inh = Inherited::default();
+        let inherited = Inherited::default();
         let facts = Facts::standalone(NodeFacts::new("view").with_class("box"));
 
-        let plain = resolve_single(".box { width: 120px; padding: 1rem; }", &facts, &inh, &env);
+        let plain = resolve_single(
+            ".box { width: 120px; padding: 1rem; }",
+            &facts,
+            &inherited,
+            &env,
+        );
         assert_eq!(plain.viewport_used, ViewportUseFlags::NONE);
 
-        let vw = resolve_single(".box { width: 50vw; }", &facts, &inh, &env);
+        let vw = resolve_single(".box { width: 50vw; }", &facts, &inherited, &env);
         assert_eq!(vw.viewport_used, ViewportUseFlags::WIDTH);
 
-        let vh = resolve_single(".box { height: 25dvh; }", &facts, &inh, &env);
+        let vh = resolve_single(".box { height: 25dvh; }", &facts, &inherited, &env);
         assert_eq!(vh.viewport_used, ViewportUseFlags::HEIGHT);
 
-        let vmin = resolve_single(".box { margin-left: 10vmin; }", &facts, &inh, &env);
+        let vmin = resolve_single(".box { margin-left: 10vmin; }", &facts, &inherited, &env);
         assert_eq!(
             vmin.viewport_used,
             ViewportUseFlags::WIDTH | ViewportUseFlags::HEIGHT
@@ -877,12 +882,12 @@ mod tests {
         // 未注册自定义属性在父节点仅存原始字符串，不触发视口求值。
         assert_eq!(parent_out.viewport_used, ViewportUseFlags::NONE);
 
-        let child_inh = Inherited::from_parent(&parent_out.style);
+        let child_inherited = Inherited::from_parent(&parent_out.style);
         let child_facts = Facts::standalone(NodeFacts::new("view").with_class("child"));
         let child_out = resolve_single(
             ".child { padding-left: var(--gap); }",
             &child_facts,
-            &child_inh,
+            &child_inherited,
             &env,
         );
         assert_eq!(child_out.viewport_used, ViewportUseFlags::WIDTH);
@@ -980,7 +985,8 @@ mod tests {
         assert!(eval.crossed(800.0, 800.0, 600.0, 900.0, 1.0, 1.0));
 
         // 动态 `@media (min-width: calc(50vh + 10px))` 必须标记双轴动态。
-        let dyn_sheet = compile_full("@media (min-width: calc(50vh + 10px)) { .a { color: red; } }");
+        let dyn_sheet =
+            compile_full("@media (min-width: calc(50vh + 10px)) { .a { color: red; } }");
         let dyn_eval = dyn_sheet.evaluate_viewport_media_deps(FixedPx::from_px_i32(16));
         assert!(dyn_eval.has_dynamic_width_media);
         assert!(dyn_eval.has_dynamic_height_media);
@@ -1005,4 +1011,3 @@ mod tests {
         assert_eq!(slide_tl.viewport_used, ViewportUseFlags::WIDTH);
     }
 }
-

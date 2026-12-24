@@ -583,10 +583,8 @@ impl CustomResolver<'_> {
             || self.env.scaled_root_font_size().to_f64_px(),
             MathF64::to_f64,
         );
-        let (outer_cq_w, outer_cq_h) = super::matcher_conditions::resolve_container_unit_basis_opt(
-            self.facts,
-            self.inherited,
-        );
+        let (outer_cq_w, outer_cq_h) =
+            super::matcher_conditions::resolve_container_unit_basis_opt(self.facts, self.inherited);
         let cq_w = outer_cq_w.map_or(
             self.env.viewport_width.to_f64_px(),
             super::types::FixedPx::to_f64_px,

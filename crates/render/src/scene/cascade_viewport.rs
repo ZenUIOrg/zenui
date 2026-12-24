@@ -275,7 +275,8 @@ impl TreeViewportIndex {
         self.global_summary_dirty = false;
         let mut merged = EvaluatedViewportMedia::default();
         let merge_one = |dst: &mut EvaluatedViewportMedia, src: &EvaluatedViewportMedia| {
-            dst.width_breakpoints.extend_from_slice(&src.width_breakpoints);
+            dst.width_breakpoints
+                .extend_from_slice(&src.width_breakpoints);
             dst.height_breakpoints
                 .extend_from_slice(&src.height_breakpoints);
             dst.dpr_breakpoints.extend_from_slice(&src.dpr_breakpoints);
@@ -319,8 +320,7 @@ impl TreeViewportIndex {
         let width_changed = old_w != new_w;
         let height_changed = old_h != new_h;
         let dpr_changed = old_dpr != new_dpr;
-        let size_changed =
-            old_vp.width() != new_vp.width() || old_vp.height() != new_vp.height();
+        let size_changed = old_vp.width() != new_vp.width() || old_vp.height() != new_vp.height();
 
         if !width_changed && !height_changed && !dpr_changed {
             return ViewportChangeOutcome {

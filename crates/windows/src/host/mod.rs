@@ -725,8 +725,9 @@ struct WindowHost {
     backdrop_config: wgpu::SurfaceConfiguration,
     /// 最近一次同步到 4×4 DComp 底衬表面的背景色；变化时才清屏提交。
     backdrop_color: Option<[u8; 4]>,
-    /// 最近一次成功呈现的 `(物理宽, 物理高, DPI)`，用于 `WM_WINDOWPOSCHANGED` -> `WM_SIZE`/`WM_DPICHANGED` 去重。
-    last_presented_geom: Option<(u32, u32, u32)>,
+    /// 最近一次成功呈现的 `(物理宽, 物理高, DPI, 快照版本, 环境代际, 交互代际)`，
+    /// 用于 `WM_WINDOWPOSCHANGED` -> `WM_SIZE`/`WM_DPICHANGED` 精确去重。
+    last_presented_geom: Option<(u32, u32, u32, u64, u64, u64)>,
     /// 可见且有 `on_drop` 的窗口的 OLE drop target；在 HWND 销毁前撤销。
     drop_target: Option<DropRegistration>,
     native: NativeWindow,

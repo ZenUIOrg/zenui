@@ -83,13 +83,12 @@ impl DCompWindowState {
         // 安全：传入 `None` 以创建无 D3D11 设备依赖的 DComp 设备（兼容 DX12 交换链视觉）。
         let device: IDCompositionDevice = unsafe { DCompositionCreateDevice2(None::<&IUnknown>) }
             .map_err(|error| {
-                HostError::Surface(format!("DCompositionCreateDevice2 failed: {error}"))
-            })?;
+            HostError::Surface(format!("DCompositionCreateDevice2 failed: {error}"))
+        })?;
         // 安全：`hwnd` 由 `NativeWindow` 持有且存活覆盖 `DCompWindowState` 整个生命周期；
         // `topmost = false` 使视觉位于 GDI 重定向位图之上且严格位于原生非客户区标题栏与 HMENU 之下。
-        let target = unsafe { device.CreateTargetForHwnd(hwnd, false) }.map_err(|error| {
-            HostError::Surface(format!("CreateTargetForHwnd failed: {error}"))
-        })?;
+        let target = unsafe { device.CreateTargetForHwnd(hwnd, false) }
+            .map_err(|error| HostError::Surface(format!("CreateTargetForHwnd failed: {error}")))?;
         // 安全：`device` 为有效 COM 对象，创建三个视觉节点。
         let root_visual = unsafe { device.CreateVisual() }
             .map_err(|error| HostError::Surface(format!("CreateVisual(root) failed: {error}")))?;
@@ -103,9 +102,8 @@ impl DCompWindowState {
         })?;
 
         // 安全：`device` 为有效 COM 对象；为 4×4 底衬视觉配置 4096×4096 最近邻硬边缩放。
-        let backdrop_scale = unsafe { device.CreateScaleTransform() }.map_err(|error| {
-            HostError::Surface(format!("CreateScaleTransform failed: {error}"))
-        })?;
+        let backdrop_scale = unsafe { device.CreateScaleTransform() }
+            .map_err(|error| HostError::Surface(format!("CreateScaleTransform failed: {error}")))?;
         // 安全：`backdrop_scale` 为刚创建的有效 COM 对象。
         unsafe {
             backdrop_scale
@@ -122,9 +120,8 @@ impl DCompWindowState {
         .map_err(|error| HostError::Surface(format!("backdrop visual setup failed: {error}")))?;
 
         // 安全：`device` 为有效 COM 对象；为主内容视觉配置 1:1 精确物理像素裁剪矩形与最近邻硬边采样。
-        let content_clip = unsafe { device.CreateRectangleClip() }.map_err(|error| {
-            HostError::Surface(format!("CreateRectangleClip failed: {error}"))
-        })?;
+        let content_clip = unsafe { device.CreateRectangleClip() }
+            .map_err(|error| HostError::Surface(format!("CreateRectangleClip failed: {error}")))?;
         // 安全：`content_clip` 与 `content_visual` 为有效 COM 对象。
         unsafe {
             content_clip
@@ -182,8 +179,9 @@ impl DCompWindowState {
     /// 提交当前挂起的 DComp 视觉树变更（`SetContent` / `SetClip` 不会自动提交）。
     pub(in crate::host) fn commit(&self) -> Result<(), HostError> {
         // 安全：`self.device` 为本结构持有的有效 COM 对象。
-        unsafe { self.device.Commit() }
-            .map_err(|error| HostError::Surface(format!("IDCompositionDevice::Commit failed: {error}")))
+        unsafe { self.device.Commit() }.map_err(|error| {
+            HostError::Surface(format!("IDCompositionDevice::Commit failed: {error}"))
+        })
     }
 
     /// 更新主内容视觉的物理像素裁剪矩形并在尺寸变化时立即提交。
@@ -204,9 +202,7 @@ impl DCompWindowState {
                 .and_then(|()| self.content_clip.SetBottom2(h as f32))
                 .and_then(|()| self.device.Commit())
         }
-        .map_err(|error| {
-            HostError::Surface(format!("DComp clip update/commit failed: {error}"))
-        })?;
+        .map_err(|error| HostError::Surface(format!("DComp clip update/commit failed: {error}")))?;
         self.clipped_size = (w, h);
         Ok(())
     }
@@ -234,7 +230,8 @@ impl ResizeSyncFence {
                 .ok()?
         };
         // 安全：创建无名自动复位内核事件，由 `Drop` 负责 `CloseHandle`。
-        let event = unsafe { CreateEventW(None, false, false, windows_core::PCWSTR::null()) }.ok()?;
+        let event =
+            unsafe { CreateEventW(None, false, false, windows_core::PCWSTR::null()) }.ok()?;
         Some(Self {
             fence,
             event,
@@ -275,9 +272,7 @@ impl ResizeSyncFence {
             let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
             while self.fence.GetCompletedValue() < target {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let remain_ms = remaining
-                    .as_millis()
-                    .min(u128::from(timeout_ms)) as u32;
+                let remain_ms = remaining.as_millis().min(u128::from(timeout_ms)) as u32;
                 if remain_ms == 0 {
                     break;
                 }
@@ -298,7 +293,8 @@ impl Drop for ResizeSyncFence {
 
 /// Phase 1（`WM_NCCALCSIZE`）已渲染完成并提交 GPU 的待呈现帧，等待 Phase 2（`WM_WINDOWPOSCHANGED`）提交。
 ///
-/// 若 `WM_WINDOWPOSCHANGED` 未到达或尺寸被系统钩子改写，直接丢弃本结构即安全释放已获取的后备缓冲。
+/// 始终直写交换链并令 `PersistentTarget` 失效，因此若 `WM_WINDOWPOSCHANGED` 未到达或尺寸被系统钩子改写，
+/// 直接丢弃本结构即可零副作用释放后备缓冲，绝不污染持久渲染目标。
 pub(in crate::host) struct StagedResizeFrame {
     pub(super) frame: wgpu::SurfaceTexture,
     pub(super) width: u32,
@@ -306,7 +302,6 @@ pub(in crate::host) struct StagedResizeFrame {
     pub(super) dpi: u32,
     pub(super) scene: Scene,
     pub(super) snapshot: PresentationSnapshot,
-    pub(super) submitted_full_frame: Option<bool>,
 }
 
 /// 从宿主自管的 `IDCompositionVisual` 创建 `wgpu::Surface`。
@@ -340,9 +335,9 @@ pub(in crate::host) fn backdrop_surface_configuration(
             "the DX12 backdrop surface offers no non-sRGB BGRA format",
         )));
     }
-    let mut config = surface
-        .get_default_config(adapter, 4, 4)
-        .ok_or_else(|| HostError::Surface(String::from("the backdrop surface has no default config")))?;
+    let mut config = surface.get_default_config(adapter, 4, 4).ok_or_else(|| {
+        HostError::Surface(String::from("the backdrop surface has no default config"))
+    })?;
     config.format = wgpu::TextureFormat::Bgra8Unorm;
     config.present_mode = if capabilities
         .present_modes
@@ -452,10 +447,15 @@ impl Host {
                 .presentation_revision_of(window.ctx)
                 .unwrap_or(window.snapshot_revision);
             let rev_matches = window.last_snapshot.is_some() && window.snapshot_revision == rev;
-            if window.last_presented_geom == Some((new_w, new_h, dpi))
-                && !window.paint_requested
-                && rev_matches
-            {
+            let key = (
+                new_w,
+                new_h,
+                dpi,
+                rev,
+                window.env_generation,
+                window.interaction.generation(),
+            );
+            if window.last_presented_geom == Some(key) && !window.paint_requested && rev_matches {
                 return Ok(());
             }
             host.stage_resize_frame(window, new_w, new_h, dpi)
@@ -476,23 +476,23 @@ impl Host {
             .runtime
             .presentation_revision_of(window.ctx)
             .unwrap_or(window.snapshot_revision);
-        let (mut snapshot, delta, snapshot_changed) =
-            if let Some(cached) = window.last_snapshot.as_ref()
-                && window.snapshot_revision == rev
-            {
-                (cached.clone(), None, false)
-            } else {
-                match self.runtime.presentation_update_of(window.ctx) {
-                    Ok(update) => {
-                        let d = update.delta().cloned();
-                        let snap = update.into_snapshot();
-                        let changed = window.last_snapshot.as_ref() != Some(&snap);
-                        (snap, d, changed)
-                    }
-                    Err(zenui_runtime::WindowError::Hidden) => return Ok(()),
-                    Err(error) => return Err(HostError::Snapshot(error)),
+        let (mut snapshot, delta, snapshot_changed) = if let Some(cached) =
+            window.last_snapshot.as_ref()
+            && window.snapshot_revision == rev
+        {
+            (cached.clone(), None, false)
+        } else {
+            match self.runtime.presentation_update_of(window.ctx) {
+                Ok(update) => {
+                    let d = update.delta().cloned();
+                    let snap = update.into_snapshot();
+                    let changed = window.last_snapshot.as_ref() != Some(&snap);
+                    (snap, d, changed)
                 }
-            };
+                Err(zenui_runtime::WindowError::Hidden) => return Ok(()),
+                Err(error) => return Err(HostError::Snapshot(error)),
+            }
+        };
 
         window.defer_row_window_sync = false;
         self.ensure_surface_for_size(window, width, height)?;
@@ -563,58 +563,20 @@ impl Host {
         };
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let swap_exact =
-            window.surface_config.width == width && window.surface_config.height == height;
-        let use_persistent = swap_exact
-            && !window.in_size_move
-            && window
-                .surface_config
-                .usage
-                .contains(wgpu::TextureUsages::COPY_DST);
-        let submitted_full_frame = if use_persistent {
-            let render_stats = match self.renderer.render_prepared_persistent(
-                &scene,
-                &mut window.paint,
-                &mut window.persistent_target,
-                &mut encoder,
-            ) {
-                Ok(s) => s,
-                Err(error) => {
-                    window.persistent_target.invalidate();
-                    if reconfigured {
-                        return Err(HostError::Render(error));
-                    }
-                    self.surface_lost()?;
-                    return Ok(());
-                }
-            };
-            if let Some(persistent_tex) = window.persistent_target.texture() {
-                encoder.copy_texture_to_texture(
-                    persistent_tex.as_image_copy(),
-                    frame.texture.as_image_copy(),
-                    wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                );
+        // `WM_NCCALCSIZE` 预渲染帧始终直写交换链并失效持久目标：尺寸变化本身必为全帧绘制，
+        // 避免在缩放帧上分配临时持久纹理，也确保本帧若在 Phase 2 被丢弃时对持久目标零副作用。
+        window.persistent_target.invalidate();
+        let view = frame.texture.create_view(&Default::default());
+        if let Err(error) =
+            self.renderer
+                .render_prepared(&scene, &mut window.paint, &view, &mut encoder)
+        {
+            if reconfigured {
+                return Err(HostError::Render(error));
             }
-            Some(!render_stats.partial_encode())
-        } else {
-            window.persistent_target.invalidate();
-            let view = frame.texture.create_view(&Default::default());
-            if let Err(error) =
-                self.renderer
-                    .render_prepared(&scene, &mut window.paint, &view, &mut encoder)
-            {
-                if reconfigured {
-                    return Err(HostError::Render(error));
-                }
-                self.surface_lost()?;
-                return Ok(());
-            }
-            None
-        };
+            self.surface_lost()?;
+            return Ok(());
+        }
 
         self.queue.submit([encoder.finish()]);
         if let Some(fence) = self.resize_fence.as_mut() {
@@ -627,7 +589,6 @@ impl Host {
             dpi,
             scene,
             snapshot,
-            submitted_full_frame,
         });
         Ok(())
     }
@@ -674,19 +635,14 @@ impl Host {
                 host.counters.two_phase_commits += 1;
             }
             host.presented_since_rebuild = true;
-            if host.loss_phase == LossPhase::AwaitingPresent
-                && host.loss.clear_if(host.loss_epoch)
+            if host.loss_phase == LossPhase::AwaitingPresent && host.loss.clear_if(host.loss_epoch)
             {
                 host.loss_phase = LossPhase::Clear;
                 host.loss_epoch = 0;
                 host.recovery_attempts = 0;
                 host.attempt_adapter = None;
             }
-            if let Some(was_full) = staged.submitted_full_frame {
-                window
-                    .persistent_target
-                    .commit_submitted(staged.scene.build_id(), was_full);
-            }
+            let scene_rev = staged.snapshot.revision();
             let facts_changed = commit_scene(host, window, &staged.snapshot, staged.scene);
             window.paint.commit();
             window.paint_region = false;
@@ -696,7 +652,14 @@ impl Host {
             }
             window.preserve_press_on_next_rebuild = false;
             window.paint_requested = facts_changed;
-            window.last_presented_geom = Some((staged.width, staged.height, actual_dpi));
+            window.last_presented_geom = Some((
+                staged.width,
+                staged.height,
+                actual_dpi,
+                scene_rev,
+                window.env_generation,
+                window.interaction.generation(),
+            ));
             host.position_ime(window, &staged.snapshot);
             host.adopt_rendered_snapshot(window, staged.snapshot);
             if facts_changed {
@@ -729,11 +692,16 @@ impl Host {
                     .runtime
                     .presentation_revision_of(window.ctx)
                     .unwrap_or(window.snapshot_revision);
-                let rev_matches =
-                    window.last_snapshot.is_some() && window.snapshot_revision == rev;
-                if window.last_presented_geom == Some((w, h, dpi))
-                    && !window.paint_requested
-                    && rev_matches
+                let rev_matches = window.last_snapshot.is_some() && window.snapshot_revision == rev;
+                let key = (
+                    w,
+                    h,
+                    dpi,
+                    rev,
+                    window.env_generation,
+                    window.interaction.generation(),
+                );
+                if window.last_presented_geom == Some(key) && !window.paint_requested && rev_matches
                 {
                     return;
                 }

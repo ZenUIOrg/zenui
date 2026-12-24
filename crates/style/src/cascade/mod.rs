@@ -134,7 +134,6 @@ pub use computed::{
     filter_ops_has_active,
 };
 pub use deps::{MatchDepRecorder, RelationDeps};
-pub use viewport_deps::{EvaluatedViewportMedia, ViewportUseFlags};
 pub use facts::{
     ContainerTypeFact, ElementTree, ElementTreeError, Environment, Facts, LogicalSiblingPosition,
     NodeFacts, NodeId, PseudoStateFlags, ResolveError, SystemColorPalette, ThemeVars,
@@ -177,6 +176,7 @@ pub use value::{
     CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
     DeclParseError, F32Bits, MAX_INTERNED_VALUE_BYTES, NamedColorId, Value, ValuePoolId,
 };
+pub use viewport_deps::{EvaluatedViewportMedia, ViewportUseFlags};
 
 use std::collections::HashMap;
 use std::fmt;

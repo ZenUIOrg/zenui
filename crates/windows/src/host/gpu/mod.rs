@@ -477,7 +477,14 @@ impl Host {
             if let Some(dcomp) = window.dcomp.as_mut() {
                 dcomp.update_clip_and_commit(width, height)?;
             }
-            window.last_presented_geom = Some((width, height, dpi));
+            window.last_presented_geom = Some((
+                width,
+                height,
+                dpi,
+                snapshot.revision(),
+                window.env_generation,
+                window.interaction.generation(),
+            ));
             // 画面与已应用帧一致；场景仍然提交给输入、无障碍与命中使用。
             let facts_changed = commit_scene(self, window, snapshot, scene);
             window.paint.commit();
@@ -615,7 +622,14 @@ impl Host {
             if let Some(dcomp) = window.dcomp.as_mut() {
                 dcomp.update_clip_and_commit(width, height)?;
             }
-            window.last_presented_geom = Some((width, height, dpi));
+            window.last_presented_geom = Some((
+                width,
+                height,
+                dpi,
+                snapshot.revision(),
+                window.env_generation,
+                window.interaction.generation(),
+            ));
             #[cfg(test)]
             {
                 self.counters.presents += 1;
@@ -1062,8 +1076,7 @@ impl Host {
         let generation = self.install_device_callback(&device);
         let first_backdrop_cfg = backdrop_surface_configuration(&adapter, &first_backdrop)?;
         first_backdrop.configure(&device, &first_backdrop_cfg);
-        let first_config =
-            surface_configuration(&adapter, &first_surface, first_w, first_h)?;
+        let first_config = surface_configuration(&adapter, &first_surface, first_w, first_h)?;
         first_surface.configure(&device, &first_config);
         first_dcomp.commit()?;
         let format = first_config.format;

@@ -350,8 +350,9 @@ impl SceneElement {
         if self.local_text.is_empty() || (self.text_origin.x == 0.0 && self.text_origin.y == 0.0) {
             return &self.local_text;
         }
-        self.translated_text
-            .get_or_init(|| super::style_interp::translated_runs_arc(&self.local_text, self.text_origin))
+        self.translated_text.get_or_init(|| {
+            super::style_interp::translated_runs_arc(&self.local_text, self.text_origin)
+        })
     }
 
     /// 图标叶节点的字形与放置；其他元素返回 `None`。

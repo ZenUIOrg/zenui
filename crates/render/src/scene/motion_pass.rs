@@ -1158,8 +1158,7 @@ fn try_run_motion_pass_incremental(
             if has_pseudos {
                 return Ok(None);
             }
-            let has_children =
-                !meta.child_keys.is_empty() || layout.tree.parent(tnode).is_none();
+            let has_children = !meta.child_keys.is_empty() || layout.tree.parent(tnode).is_none();
             if !engine.is_paint_only_incremental_safe(
                 mkey,
                 &cached.style,
@@ -1212,9 +1211,7 @@ fn try_run_motion_pass_incremental(
             .as_deref()
             .and_then(|e| e.motion.as_deref())
             .is_some_and(|m| m.has_any_animation());
-        let kf_map = if needs_kf
-            && let Some(el) = layout.lookup_snapshot_element(snapshot, pk)
-        {
+        let kf_map = if needs_kf && let Some(el) = layout.lookup_snapshot_element(snapshot, pk) {
             layout.cascade.collect_active_keyframes(el, cascade_env)
         } else {
             BTreeMap::new()

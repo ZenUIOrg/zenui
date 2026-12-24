@@ -665,25 +665,33 @@ fn eval_dimension(value: f64, unit: &Unit, ctx: &CalcContext) -> Option<EvalQty>
         Unit::Em => Some(EvalQty::Px(value * ctx.elem_font_size_px)),
         Unit::Vw | Unit::Dvw | Unit::Svw | Unit::Lvw => {
             if ctx.track_viewport_use {
-                super::viewport_deps::record_viewport_use(super::viewport_deps::ViewportUseFlags::WIDTH);
+                super::viewport_deps::record_viewport_use(
+                    super::viewport_deps::ViewportUseFlags::WIDTH,
+                );
             }
             Some(EvalQty::Px(value * (ctx.viewport_width_px / 100.0)))
         }
         Unit::Vh | Unit::Dvh | Unit::Svh | Unit::Lvh => {
             if ctx.track_viewport_use {
-                super::viewport_deps::record_viewport_use(super::viewport_deps::ViewportUseFlags::HEIGHT);
+                super::viewport_deps::record_viewport_use(
+                    super::viewport_deps::ViewportUseFlags::HEIGHT,
+                );
             }
             Some(EvalQty::Px(value * (ctx.viewport_height_px / 100.0)))
         }
         Unit::Cqw | Unit::Cqi => ctx.container_width_px.map(|w| {
             if ctx.track_viewport_use && ctx.cq_w_is_viewport_fallback {
-                super::viewport_deps::record_viewport_use(super::viewport_deps::ViewportUseFlags::WIDTH);
+                super::viewport_deps::record_viewport_use(
+                    super::viewport_deps::ViewportUseFlags::WIDTH,
+                );
             }
             EvalQty::Px(value * (w / 100.0))
         }),
         Unit::Cqh | Unit::Cqb => ctx.container_height_px.map(|h| {
             if ctx.track_viewport_use && ctx.cq_h_is_viewport_fallback {
-                super::viewport_deps::record_viewport_use(super::viewport_deps::ViewportUseFlags::HEIGHT);
+                super::viewport_deps::record_viewport_use(
+                    super::viewport_deps::ViewportUseFlags::HEIGHT,
+                );
             }
             EvalQty::Px(value * (h / 100.0))
         }),

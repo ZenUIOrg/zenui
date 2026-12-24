@@ -9,9 +9,9 @@ use super::*;
 
 use crate::host::clipboard::NativeClipboard;
 use crate::host::gpu::{
-    DCompWindowState, DeviceLossSignal, LossPhase, ResizeSyncFence,
-    backdrop_surface_configuration, create_visual_surface, install_loss_callback, request_backend,
-    schedule_motion_frame, surface_configuration, sync_backdrop_surface, target_config,
+    DCompWindowState, DeviceLossSignal, LossPhase, ResizeSyncFence, backdrop_surface_configuration,
+    create_visual_surface, install_loss_callback, request_backend, schedule_motion_frame,
+    surface_configuration, sync_backdrop_surface, target_config,
 };
 use crate::host::ime::{focused_composition, focused_input};
 use crate::host::input::host_key;
@@ -298,7 +298,12 @@ impl Host {
             Appearance::Dark => &host.theme_dark,
         };
         if let Ok(pal) = zenui_render::RenderPalette::from_theme(initial_theme) {
-            sync_backdrop_surface(&host.device, &host.queue, &mut primary_window, pal.background);
+            sync_backdrop_surface(
+                &host.device,
+                &host.queue,
+                &mut primary_window,
+                pal.background,
+            );
         }
         host.insert_window(primary_window);
         for diagnostic in startup_diagnostics {
@@ -1287,7 +1292,8 @@ impl Host {
         let backdrop_surface =
             unsafe { create_visual_surface(&self._instance, dcomp.backdrop_visual_raw()) }?;
         // 安全：同上。
-        let surface = unsafe { create_visual_surface(&self._instance, dcomp.content_visual_raw()) }?;
+        let surface =
+            unsafe { create_visual_surface(&self._instance, dcomp.content_visual_raw()) }?;
         let backdrop_config = backdrop_surface_configuration(&self.adapter, &backdrop_surface)?;
         backdrop_surface.configure(&self.device, &backdrop_config);
         let config = surface_configuration(&self.adapter, &surface, init_w, init_h)?;

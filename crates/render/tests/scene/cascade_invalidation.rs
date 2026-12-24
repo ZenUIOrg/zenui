@@ -2801,7 +2801,11 @@ fn incremental_viewport_resize_matches_fresh_across_media_units_fixed_cb_and_con
     let s_final =
         Scene::build_cached(snap, vp(900.0, 640.0), &env, &idle, &mut cache).expect("final");
     assert_eq!(
-        s_final.node(banner_id).unwrap().resolved_style().background(),
+        s_final
+            .node(banner_id)
+            .unwrap()
+            .resolved_style()
+            .background(),
         Some(Color::Literal([0x00, 0xaa, 0x44, 255]))
     );
     assert_eq!(
@@ -2867,7 +2871,14 @@ fn pure_static_page_resize_resolves_zero_styles_and_dpr_only_skips_layout() {
         0,
         "page without @media or viewport units must resolve 0 styles on resize"
     );
-    assert_scene_matches_fresh(&resized, snap, vp(960.0, 640.0), &env, &idle, "static-resize");
+    assert_scene_matches_fresh(
+        &resized,
+        snap,
+        vp(960.0, 640.0),
+        &env,
+        &idle,
+        "static-resize",
+    );
 
     let dpr_only_vp = Viewport::new(960.0, 640.0, 2.0).expect("dpr");
     let dpr_only =

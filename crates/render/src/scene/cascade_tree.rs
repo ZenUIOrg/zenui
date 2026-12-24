@@ -37,8 +37,8 @@ mod cascade_topology;
 #[path = "cascade_viewport.rs"]
 mod cascade_viewport;
 
-pub(super) use self::cascade_viewport::ViewportChangeOutcome;
 use self::cascade_viewport::TreeViewportIndex;
+pub(super) use self::cascade_viewport::ViewportChangeOutcome;
 
 /// 交互瞬态伪类位掩码（与 `SCOPE`/`DISABLED` 互斥，就地更新时不触发 `TreeIndex` 重建）。
 const INTERACTION_STATE_BITS: u64 = PseudoStateFlags::HOVER.bits()

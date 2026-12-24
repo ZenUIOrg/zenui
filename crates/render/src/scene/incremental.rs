@@ -565,8 +565,8 @@ pub(super) fn try_incremental_emit(
             || resolved.has_declared_backdrop_filter()
             || resolved.has_declared_mask();
         let target_style = meta.target_resolved.unwrap_or(resolved);
-        let transform_changed =
-            meta.cascade_transform != rec.cascade_transform || resolved.transform() != prev_resolved.transform();
+        let transform_changed = meta.cascade_transform != rec.cascade_transform
+            || resolved.transform() != prev_resolved.transform();
         let can_leaf_transform = !rec.has_children
             && !rec.has_pseudos
             && !rec.is_text_input
@@ -584,7 +584,9 @@ pub(super) fn try_incremental_emit(
             && !prev_resolved.has_declared_backdrop_filter()
             && !resolved.has_declared_mask()
             && !prev_resolved.has_declared_mask()
-            && !base_pt.effects.has_ancestor_filter_outset(rec.self_effect_id)
+            && !base_pt
+                .effects
+                .has_ancestor_filter_outset(rec.self_effect_id)
             && target_style.transform() == rec.target_transform
             && meta.target_cascade_transform == rec.target_cascade_transform
             && rec.own_effect_node.is_some()
@@ -669,6 +671,16 @@ pub(super) fn try_incremental_emit(
             let new_world = parent_world.then(new_local_mat);
             let new_inv_world = new_world.inverse();
             let new_visual_bounds = new_world.map_rect(rec.local_rect);
+            if !leaf_transform_preserves_scroll_extents(
+                layout,
+                &baseline.scene,
+                tnode,
+                prev_el,
+                parent_world,
+                new_visual_bounds,
+            ) {
+                return None;
+            }
             let new_uia_bounds = intersect_rect(
                 new_visual_bounds,
                 base_pt.clips.get(rec.self_clip_id).overflow_world_aabb,
@@ -1206,6 +1218,93 @@ fn has_active_filter_ancestor(pt: &PropertyTrees, mut eid: EffectId) -> bool {
         }
     }
     false
+}
+
+/// 校验 Tier 1C 叶节点变换更新不会改变任何祖先滚动容器或窗口根的 `content_extent` / `max_offset`。
+///
+/// 在全量 `scroll::measure` 中，带声明变换的节点会将其变换后边界正向传播至未裁剪的祖先滚动容器与窗口根。
+/// 仅当父链为纯平移、处于普通内容层、节点与未裁剪祖先均为流内定位，且新旧视觉边界均严格小于每个受影响
+/// 滚动容器与根的内容极限（避免成为或超越极值项）时，原地变换更新才与全量发射严格等价。
+fn leaf_transform_preserves_scroll_extents(
+    layout: &RetainedLayout,
+    scene: &Scene,
+    tnode: TaffyNodeId,
+    prev_el: &super::SceneElement,
+    parent_world: PaintMatrix,
+    new_visual_bounds: Rect,
+) -> bool {
+    if prev_el.layer != super::SceneLayer::Content {
+        return false;
+    }
+    if !parent_world.is_pure_translation() {
+        return false;
+    }
+    let old_vb = prev_el.visual_bounds;
+    if !(old_vb.x.is_finite()
+        && old_vb.y.is_finite()
+        && old_vb.width.is_finite()
+        && old_vb.height.is_finite()
+        && new_visual_bounds.x.is_finite()
+        && new_visual_bounds.y.is_finite()
+        && new_visual_bounds.width.is_finite()
+        && new_visual_bounds.height.is_finite())
+    {
+        return false;
+    }
+    let mut clamped_x = false;
+    let mut clamped_y = false;
+    let mut cur = Some(tnode);
+    while let Some(node) = cur {
+        if let Some(meta) = layout.meta.get(&node) {
+            if meta.style.as_ref().is_some_and(|s| {
+                matches!(
+                    s.position,
+                    taffy::prelude::Position::Absolute | taffy::prelude::Position::Fixed
+                )
+            }) {
+                return false;
+            }
+            if node != tnode
+                && let Some(resolved) = meta.resolved
+            {
+                if let super::build::Kind::Element(ancestor_id) = meta.kind
+                    && let Some(sc) = scene.scroll_container(Some(ancestor_id))
+                {
+                    let sc_right = sc.padding_box().x - sc.offset().x() as f32 + sc.content_width();
+                    let sc_bottom =
+                        sc.padding_box().y - sc.offset().y() as f32 + sc.content_height();
+                    if !clamped_x
+                        && (old_vb.right() + 0.5 >= sc_right
+                            || new_visual_bounds.right() + 0.5 >= sc_right)
+                    {
+                        return false;
+                    }
+                    if !clamped_y
+                        && (old_vb.bottom() + 0.5 >= sc_bottom
+                            || new_visual_bounds.bottom() + 0.5 >= sc_bottom)
+                    {
+                        return false;
+                    }
+                }
+                clamped_x |= resolved.effective_overflow_x().clips() || resolved.contain().layout();
+                clamped_y |= resolved.effective_overflow_y().clips() || resolved.contain().layout();
+                if clamped_x && clamped_y {
+                    return true;
+                }
+            }
+        }
+        cur = layout.tree.parent(node);
+    }
+    if !clamped_y {
+        let dy = prev_el.content_rect.y - prev_el.rect.y;
+        let root_bottom = scene.content_extent().height;
+        if old_vb.bottom() + dy + 0.5 >= root_bottom
+            || new_visual_bounds.bottom() + dy + 0.5 >= root_bottom
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn element_has_filter_op_parts(resolved: ResolvedStyle, visuals: Option<&PaintVisuals>) -> bool {

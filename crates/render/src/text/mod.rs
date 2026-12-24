@@ -692,7 +692,8 @@ fn compute_greedy_width_interval(
             BreakReason::Regular => {
                 let next_line = layout.get(i + 1)?;
                 let mi = line.metrics();
-                let next_unit_adv = conservative_first_break_unit_advance(&next_line, display, style);
+                let next_unit_adv =
+                    conservative_first_break_unit_advance(&next_line, display, style);
                 if next_unit_adv <= 0.0 {
                     return None;
                 }
@@ -703,7 +704,8 @@ fn compute_greedy_width_interval(
             BreakReason::Explicit | BreakReason::None => {}
         }
     }
-    (w_min.is_finite() && w_min <= width && width <= w_max && w_min <= w_max).then_some((w_min, w_max))
+    (w_min.is_finite() && w_min <= width && width <= w_max && w_min <= w_max)
+        .then_some((w_min, w_max))
 }
 
 impl TextShaper {
@@ -1695,7 +1697,9 @@ impl TextShaper {
         if static_indent
             && layout.len() <= 1
             && !shaped.is_truncated()
-            && layout.lines().all(|l| l.break_reason() == BreakReason::None)
+            && layout
+                .lines()
+                .all(|l| l.break_reason() == BreakReason::None)
         {
             let full_advance = layout.lines().next().map_or(0.0, |line| {
                 let m = line.metrics();

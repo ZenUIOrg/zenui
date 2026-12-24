@@ -1402,4 +1402,66 @@ fn s07_tier1c_spinning_leaf_incremental_emit_shrink_damage_and_oracle_parity() {
         p2.elements().len() as u64,
         "spinning parent with children must fall back to full emit"
     );
+
+    // 紧贴滚动容器底缘的旋转叶节点会改变容器正向视觉溢出（content_height / max_offset），
+    // 必须安全回退全量发射，与预言机保持精确一致。
+    let mut app_scroll = Runtime::new();
+    let win_scroll = app_scroll
+        .open_window("main", |_| {
+            view! {
+                <view aria:label="scroller" class="w-[100px] h-[60px] overflow-y-auto bg-[#ffffff]">
+                    <view class="h-[44px]" />
+                    <view aria:label="edge-spin" class="w-[24px] h-[24px] animate-spin bg-[#222222]" />
+                </view>
+            }
+        })
+        .expect("open scroller");
+    app_scroll.refresh().expect("refresh scroller");
+    let snap_scroll = app_scroll
+        .presentation_of(win_scroll)
+        .expect("snap scroller");
+    let scroller_id = snap_scroll
+        .find_label("scroller")
+        .map(SnapshotElement::id)
+        .expect("scroller");
+    let mut cache_scroll = SceneCache::new();
+    let _ = Scene::build_cached(&snap_scroll, viewport, &env, &paths, &mut cache_scroll)
+        .expect("scroll 0");
+    cache_scroll.advance(Duration::from_millis(125));
+    let inc_s1 = Scene::build_cached(&snap_scroll, viewport, &env, &paths, &mut cache_scroll)
+        .expect("scroll 1");
+    let mut ora_scroll_cache = SceneCache::new();
+    let _ = Scene::build_cached(&snap_scroll, viewport, &env, &paths, &mut ora_scroll_cache)
+        .expect("ora scroll 0");
+    ora_scroll_cache.advance(Duration::from_millis(125));
+    let ora_s1 = Scene::build_cached(&snap_scroll, viewport, &env, &paths, &mut ora_scroll_cache)
+        .expect("ora scroll 1");
+    assert_eq!(
+        inc_s1
+            .scroll_container(Some(scroller_id))
+            .expect("sc")
+            .content_height(),
+        ora_s1
+            .scroll_container(Some(scroller_id))
+            .expect("sc")
+            .content_height(),
+        "spinning leaf extending scroll container overflow must match oracle content_height"
+    );
+    assert_eq!(
+        inc_s1
+            .scroll_container(Some(scroller_id))
+            .expect("sc")
+            .max_offset(),
+        ora_s1
+            .scroll_container(Some(scroller_id))
+            .expect("sc")
+            .max_offset(),
+        "spinning leaf extending scroll container overflow must match oracle max_offset"
+    );
+    assert_scene_equivalent(
+        &inc_s1,
+        &ora_s1,
+        &snap_scroll,
+        "spinning leaf at scroll edge",
+    );
 }
