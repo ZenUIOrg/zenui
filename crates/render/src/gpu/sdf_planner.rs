@@ -181,7 +181,7 @@ enum PlannedOpKind {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpPhase {
     PreSdf,
     Vello,
@@ -208,6 +208,9 @@ pub(super) struct SdfPlannerScratch {
     phases: Vec<OpPhase>,
     /// `item_idx -> ops` 下标映射（`u32::MAX` 表示空裁剪未入表），供局部增量规划 O(1) 定位。
     item_to_op: Vec<u32>,
+    /// 本帧所有 `PureSdf`/`SplitSdfAndVello` 算子包围盒相对其 `SpatialGrid` 索引框（`world_paint_bounds * scale`）
+    /// 的最大单侧物理像素外扩量（例如小模糊外阴影的 `pad_px` 余量），供增量邻域查询保守扩框确保零漏召回。
+    max_sdf_overhang_phys: f32,
     cached_meta: Option<CachedPlanMeta>,
     neighbor_query_rects: Vec<Rect>,
     neighbor_candidates: Vec<u32>,
@@ -495,25 +498,58 @@ pub(super) fn plan_hybrid_frame(
 
     scratch.item_to_op.clear();
     scratch.item_to_op.resize(dl.items.len(), u32::MAX);
+    let mut max_overhang_phys = 0.0_f32;
     for (op_idx, op) in scratch.ops.iter().enumerate() {
-        let item_idx = match op {
-            PlannedOpKind::PureSdf { item_idx, .. }
-            | PlannedOpKind::SplitSdfAndVello { item_idx, .. } => Some(*item_idx),
-            PlannedOpKind::VelloOnly { item_idx, .. } => *item_idx,
+        let (item_idx, sdf_bounds) = match op {
+            PlannedOpKind::PureSdf {
+                item_idx, bounds, ..
+            } => (Some(*item_idx), Some(*bounds)),
+            PlannedOpKind::SplitSdfAndVello {
+                item_idx,
+                backdrop_bounds,
+                ..
+            } => (Some(*item_idx), Some(*backdrop_bounds)),
+            PlannedOpKind::VelloOnly { item_idx, .. } => (*item_idx, None),
         };
         if let Some(idx) = item_idx {
             scratch.item_to_op[idx as usize] = op_idx as u32;
+            if let Some(sb) = sdf_bounds
+                && sb[2] > sb[0]
+                && sb[3] > sb[1]
+            {
+                let wb = dl.items[idx as usize].world_paint_bounds;
+                let wb_valid = wb.x.is_finite()
+                    && wb.y.is_finite()
+                    && wb.width.is_finite()
+                    && wb.height.is_finite()
+                    && wb.width > 0.0
+                    && wb.height > 0.0;
+                let sb_valid = sb.iter().all(|v| v.is_finite());
+                let pb = scale_rect_to_phys(wb, scale, vp_rect);
+                if wb_valid && sb_valid && pb[2] > pb[0] && pb[3] > pb[1] {
+                    max_overhang_phys = max_overhang_phys
+                        .max(pb[0] - sb[0])
+                        .max(pb[1] - sb[1])
+                        .max(sb[2] - pb[2])
+                        .max(sb[3] - pb[3]);
+                } else {
+                    // 退化/非有限/未建格条目可能具有非空 SDF 边界：保守放弃增量缓存。
+                    max_overhang_phys = f32::INFINITY;
+                }
+            }
         }
     }
+    scratch.max_sdf_overhang_phys = max_overhang_phys;
     let has_filters = !dl.filtered_span_indices.is_empty() || !resolved_filters.is_empty();
-    scratch.cached_meta = (!has_filters).then_some(CachedPlanMeta {
-        scene_id: frame.scene_id,
-        dl_len: dl.items.len(),
-        scale_bits: scale.to_bits(),
-        palette,
-        viewport_phys,
-        has_filters: false,
-    });
+    scratch.cached_meta =
+        (!has_filters && max_overhang_phys.is_finite()).then_some(CachedPlanMeta {
+            scene_id: frame.scene_id,
+            dl_len: dl.items.len(),
+            scale_bits: scale.to_bits(),
+            palette,
+            viewport_phys,
+            has_filters: false,
+        });
 
     Some(HybridPlan {
         any_vello_work,
@@ -635,7 +671,7 @@ fn try_plan_partial_incremental(
         return None;
     }
 
-    let pad_logical = 2.0 * inv_scale;
+    let pad_logical = (2.0 + scratch.max_sdf_overhang_phys) * inv_scale + 1e-3;
     scratch.neighbor_query_rects.clear();
     scratch.patched_bounds_updates.clear();
 
@@ -1393,6 +1429,25 @@ mod tests {
             [10.0, 10.0, 90.0, 90.0],
             [0.0; 4],
         ));
+        // 任意 NaN/非有限坐标或圆角必须保守返回 false，绝不误判为同心单调环。
+        assert!(!rounded_rect_contains(
+            [f32::NAN, 0.0, 100.0, 100.0],
+            [10.0; 4],
+            [10.0, 10.0, 90.0, 90.0],
+            [10.0; 4],
+        ));
+        assert!(!rounded_rect_contains(
+            [0.0, 0.0, 100.0, 100.0],
+            [f32::NAN, 10.0, 10.0, 10.0],
+            [10.0, 10.0, 90.0, 90.0],
+            [0.0; 4],
+        ));
+        assert!(!rounded_rect_contains(
+            [0.0, 0.0, 100.0, 100.0],
+            [10.0; 4],
+            [10.0, 10.0, 90.0, 90.0],
+            [f32::INFINITY, 0.0, 0.0, 0.0],
+        ));
     }
 
     #[test]
@@ -1569,5 +1624,243 @@ mod tests {
             );
             paint.commit();
         }
+    }
+
+    #[test]
+    fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid_cell_boundary()
+    {
+        use crate::layout::geometry::Viewport;
+        use crate::paint::{PaintCache, plan_partial_encode};
+        use crate::scene::{InteractionPaths, Scene, SceneCache, SceneEnv};
+        use std::time::Duration;
+        use zenui_presentation::{
+            Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement,
+            SnapshotNode, SnapshotSemantics, SnapshotValue,
+        };
+        use zenui_style::cascade::{
+            CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
+        };
+
+        // 构造 `box-shadow: 0 0 2px rgb(0, 0, 0)` 的 SDF 卡片（`left: 133px`，`world_paint_bounds.x = 133 - 5 = 128.0`
+        // 严格落在 `cx = 1` 单元 `[128, 256)`，而 SDF 阴影物理边界 `pad_px = ceil(1 * 3.5) + 2 = 6px`
+        // 探至 `x = 127.0` 越过网格线 1px 进入 `cx = 0`）；将旋转 `VelloOnly` 图标置于 `margin-left: 103px`
+        // 使外接框右缘在 0°->45° 从 ~121.9px 扩至 ~125.7px：不扩框时 `125.7 + 2.0 = 127.7 < 128.0`
+        // 会漏召回 `cx = 1` 的阴影卡片；启用 `max_sdf_overhang_phys` 后扩至 `128.7 >= 128.0` 精确命中。
+        let mut css = String::from(
+            "@keyframes spin { to { transform: rotate(360deg); } }\n\
+             [data-k=\"root\"] { position: relative; padding-top: 40px; width: 800px; height: 400px; background-color: #101010; }\n\
+             [data-kind=\"card\"] { position: absolute; width: 48px; height: 32px; background-color: #203050; border-radius: 6px; }\n\
+             [data-k=\"spin\"] { margin-left: 103px; width: 16px; height: 16px; color: #ffffff; animation: spin 1s linear infinite; }\n\
+             [data-k=\"shadowed\"] { position: absolute; z-index: 1; left: 133px; top: 32px; width: 64px; height: 40px; background-color: #304070; border-radius: 8px; box-shadow: 0 0 2px #000000; }\n",
+        );
+        for i in 0..38_u32 {
+            let x = (i % 6) * 110 + 20;
+            let y = (i / 6) * 52 + 120;
+            css.push_str(&format!(
+                "[data-k=\"c{i}\"] {{ left: {x}px; top: {y}px; }}\n"
+            ));
+        }
+        let sheet = CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).expect("parse css");
+        let sref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern css"));
+        let mut compose = ComposeInput::new();
+        compose.push_scope(sref);
+        let styles = Compose::run(compose).expect("compose");
+
+        let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
+        let attr = |k: &'static str, v: String| SnapshotAttr::new(k, SnapshotValue::Text(v));
+
+        let mut children = Vec::with_capacity(40);
+        children.push(SnapshotNode::Element(
+            SnapshotElement::new(
+                nid(100),
+                "icon",
+                vec![
+                    attr("name", "loader-2".to_owned()),
+                    attr("data-k", "spin".to_owned()),
+                ],
+                None,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            )
+            .with_style_set(styles),
+        ));
+        children.push(SnapshotNode::Element(
+            SnapshotElement::new(
+                nid(101),
+                "view",
+                vec![attr("data-k", "shadowed".to_owned())],
+                None,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            )
+            .with_style_set(styles),
+        ));
+        for i in 0..38_u32 {
+            children.push(SnapshotNode::Element(
+                SnapshotElement::new(
+                    nid(i + 2),
+                    "view",
+                    vec![
+                        attr("data-kind", "card".to_owned()),
+                        attr("data-k", format!("c{i}")),
+                    ],
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(styles),
+            ));
+        }
+        let root = SnapshotNode::Element(
+            SnapshotElement::new(
+                nid(1),
+                "view",
+                vec![attr("data-k", "root".to_owned())],
+                None,
+                SnapshotSemantics::default(),
+                children,
+            )
+            .with_style_set(styles),
+        );
+        let snap = PresentationSnapshot::new(vec![root], None, Appearance::Light, Vec::new(), 1);
+        let viewport = Viewport::new(800.0, 400.0, 1.0).expect("viewport");
+        let env = SceneEnv::default();
+        let paths = InteractionPaths::default();
+        let mut cache = SceneCache::new();
+        let mut paint = PaintCache::new();
+        let mut hot_scratch = SdfPlannerScratch::default();
+        let mut hot_batches = SdfBatchBuffers::default();
+        let empty_filters = HashMap::new();
+
+        let sc0 = Scene::build_cached(&snap, viewport, &env, &paths, &mut cache).expect("sc0");
+        let _ = paint.prepare(&sc0);
+        paint.commit();
+        cache.advance(Duration::from_millis(16));
+        let sc1 = Scene::build_cached(&snap, viewport, &env, &paths, &mut cache).expect("sc1");
+        let _ = paint.prepare(&sc1);
+        let frame1 = paint.frame().expect("frame1");
+        let _ = plan_hybrid_frame(
+            frame1,
+            1.0,
+            frame1.palette,
+            (800, 400),
+            &empty_filters,
+            None,
+            &mut hot_scratch,
+            &mut hot_batches,
+        );
+        let shadowed_item_idx = frame1
+            .display_list
+            .items
+            .iter()
+            .position(|it| (it.world_paint_bounds.x - 128.0).abs() < 1e-3)
+            .expect(
+                "shadowed card must have world_paint_bounds.x == 128.0 in SpatialGrid cell cx=1",
+            );
+        let spin_item_idx = frame1
+            .display_list
+            .items
+            .iter()
+            .position(|it| {
+                matches!(
+                    it.payload,
+                    DisplayPayload::Element { ref element, .. } if element.icon.is_some()
+                )
+            })
+            .expect("spinner icon item");
+        let shadowed_wb = frame1.display_list.items[shadowed_item_idx].world_paint_bounds;
+        let spin_wb = frame1.display_list.items[spin_item_idx].world_paint_bounds;
+        paint.commit();
+        assert!(
+            hot_scratch.max_sdf_overhang_phys >= 1.0,
+            "shadowed SDF card must record >= 1px overhang beyond world_paint_bounds, got {}",
+            hot_scratch.max_sdf_overhang_phys
+        );
+        let shadowed_op_idx = hot_scratch.item_to_op[shadowed_item_idx] as usize;
+        let mut saw_pre = false;
+        let mut saw_post = false;
+        let mut min_spin_right = f32::INFINITY;
+        let mut max_spin_right = f32::NEG_INFINITY;
+
+        // 覆盖 0° -> 45° -> 90°（外接旋转框在 45° 展开探入跨格阴影区间，随后回缩）完整周期。
+        for step in 0..32_u32 {
+            cache.advance(Duration::from_millis(16));
+            let sc = Scene::build_cached(&snap, viewport, &env, &paths, &mut cache).expect("sc");
+            assert!(sc.is_incremental_patch(), "step {step} must stay Tier-1C");
+            let _ = paint.prepare(&sc);
+            let frame = paint.frame().expect("frame");
+            let damage = paint.stats().damage();
+            let partial = plan_partial_encode(frame, damage, 1.0, 800, 400)
+                .expect("spinner frame must produce partial encode plan");
+
+            let hot = plan_hybrid_frame(
+                frame,
+                1.0,
+                frame.palette,
+                (800, 400),
+                &empty_filters,
+                Some(&partial),
+                &mut hot_scratch,
+                &mut hot_batches,
+            )
+            .expect("hot plan");
+
+            let mut cold_scratch = SdfPlannerScratch::default();
+            let mut cold_batches = SdfBatchBuffers::default();
+            let cold = plan_hybrid_frame(
+                frame,
+                1.0,
+                frame.palette,
+                (800, 400),
+                &empty_filters,
+                Some(&partial),
+                &mut cold_scratch,
+                &mut cold_batches,
+            )
+            .expect("cold plan");
+
+            assert_eq!(hot.any_vello_work, cold.any_vello_work, "step {step}");
+            assert_eq!(
+                hot.pure_sdf_ops_count, cold.pure_sdf_ops_count,
+                "step {step}"
+            );
+            assert_eq!(
+                hot_scratch.phases, cold_scratch.phases,
+                "step {step}: per-op Pre/Vello/Post phase assignment must match cold plan"
+            );
+            assert_eq!(
+                hot_scratch.vello_actions, cold_scratch.vello_actions,
+                "step {step}"
+            );
+            assert_eq!(hot_batches.pre_runs, cold_batches.pre_runs, "step {step}");
+            assert_eq!(hot_batches.post_runs, cold_batches.post_runs, "step {step}");
+            assert_eq!(
+                hot_batches.total_quads(),
+                cold_batches.total_quads(),
+                "step {step}"
+            );
+            assert_eq!(
+                hot_batches.total_shadows(),
+                cold_batches.total_shadows(),
+                "step {step}"
+            );
+            let spin_right = frame.display_list.items[spin_item_idx]
+                .world_paint_bounds
+                .right();
+            min_spin_right = min_spin_right.min(spin_right);
+            max_spin_right = max_spin_right.max(spin_right);
+            saw_pre |= cold_scratch.phases[shadowed_op_idx] == OpPhase::PreSdf;
+            saw_post |= cold_scratch.phases[shadowed_op_idx] == OpPhase::PostSdf;
+            paint.commit();
+        }
+        assert!(
+            max_spin_right + 2.0 < 128.0,
+            "unpadded +2px query must stay strictly inside cell cx=0 (< 128.0), got max_spin_right={max_spin_right:.2}"
+        );
+        assert!(
+            saw_pre && saw_post,
+            "test must actually exercise PreSdf <-> PostSdf phase transition across the x=128 grid boundary (saw_pre={saw_pre}, saw_post={saw_post}, spin_right=[{min_spin_right:.2}, {max_spin_right:.2}], shadowed_op={shadowed_op_idx}, spin_op={}, shadowed_wb={shadowed_wb:?}, spin_wb={spin_wb:?})",
+            hot_scratch.item_to_op[spin_item_idx],
+        );
     }
 }

@@ -1752,3 +1752,212 @@ fn windows_boot_shaper_defers_system_scan_for_latin_and_upgrades_lazily_for_cjk_
     assert!(!serif_shaper.system_fonts_deferred);
     assert!(shaped_serif.layout().width() > 0.0);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_boot_shaper_matches_full_system_fonts_across_generics_weights_italics_and_stacks() {
+    let mut full = TextShaper::from_fonts(
+        FontContext::new(),
+        Some(win_boot_fonts::full_default_family()),
+        None,
+        None,
+        None,
+    );
+
+    let sans_generic = FontFamilyId::try_intern("sans-serif").expect("sans-serif");
+    let ui_sans_consolas =
+        FontFamilyId::try_intern("ui-sans-serif, Consolas").expect("ui-sans-serif, Consolas");
+    let ui_mono_consolas = FontFamilyId::try_intern("ui-monospace, Consolas, monospace")
+        .expect("ui-monospace, Consolas, monospace");
+    let ui_mono_courier = FontFamilyId::try_intern("ui-monospace, \"Courier New\", monospace")
+        .expect("ui-monospace, Courier New, monospace");
+    let prefix_roboto = FontFamilyId::try_intern("\"Roboto\", \"Segoe UI\", sans-serif")
+        .expect("Roboto, Segoe UI, sans-serif");
+    let system_ui = FontFamilyId::try_intern("system-ui, sans-serif").expect("system-ui");
+
+    let style_w = |weight, font_style| TextStyle {
+        weight,
+        font_style,
+        ..TextStyle::DEFAULT
+    };
+    let style_f = |font_family, font_style| TextStyle {
+        font_family,
+        font_style,
+        ..TextStyle::DEFAULT
+    };
+    let cases: [(&str, &str, TextStyle, Option<bool>); 18] = [
+        // (标签, 文本, 样式, Some(true)=必须保持延迟 / Some(false)=必须升级全量 / None=视系统文件)
+        (
+            "default-400-n",
+            "Button Ready 123",
+            TextStyle::DEFAULT,
+            Some(true),
+        ),
+        (
+            "default-500-n",
+            "Medium Weight",
+            style_w(500, FontStyleVal::Normal),
+            Some(true),
+        ),
+        (
+            "default-600-n",
+            "Semibold Heading",
+            style_w(600, FontStyleVal::Normal),
+            None,
+        ),
+        (
+            "default-600-i",
+            "Semibold Italic",
+            style_w(600, FontStyleVal::Italic),
+            None,
+        ),
+        (
+            "default-700-i",
+            "Bold Italic",
+            style_w(700, FontStyleVal::Italic),
+            None,
+        ),
+        (
+            "default-350-n",
+            "Semilight 350",
+            style_w(350, FontStyleVal::Normal),
+            Some(false),
+        ),
+        (
+            "default-300-n",
+            "Light 300",
+            style_w(300, FontStyleVal::Normal),
+            Some(false),
+        ),
+        (
+            "default-750-n",
+            "ExtraBold 750",
+            style_w(750, FontStyleVal::Normal),
+            Some(false),
+        ),
+        (
+            "default-900-n",
+            "Black 900",
+            style_w(900, FontStyleVal::Normal),
+            Some(false),
+        ),
+        (
+            "default-oblique",
+            "Oblique Text",
+            TextStyle {
+                font_style: FontStyleVal::Oblique,
+                font_oblique_angle_cdeg: 1400,
+                ..TextStyle::DEFAULT
+            },
+            Some(false),
+        ),
+        (
+            "generic-sans-serif",
+            "Generic Sans Serif",
+            style_f(sans_generic, FontStyleVal::Normal),
+            Some(false),
+        ),
+        (
+            "system-ui",
+            "System UI Label",
+            style_f(system_ui, FontStyleVal::Normal),
+            Some(true),
+        ),
+        (
+            "ui-sans-consolas",
+            "0123456789 code",
+            style_f(ui_sans_consolas, FontStyleVal::Normal),
+            None,
+        ),
+        (
+            "ui-mono-consolas-n",
+            "fn main() {}",
+            style_f(ui_mono_consolas, FontStyleVal::Normal),
+            None,
+        ),
+        (
+            "ui-mono-consolas-i",
+            "fn italic() {}",
+            style_f(ui_mono_consolas, FontStyleVal::Italic),
+            None,
+        ),
+        (
+            "ui-mono-courier",
+            "Courier New Stack",
+            style_f(ui_mono_courier, FontStyleVal::Normal),
+            Some(false),
+        ),
+        (
+            "prefix-roboto",
+            "Installed Prefix Stack",
+            style_f(prefix_roboto, FontStyleVal::Normal),
+            Some(false),
+        ),
+        (
+            "emoji-star-2b50",
+            "Star ⭐",
+            TextStyle::DEFAULT,
+            Some(false),
+        ),
+    ];
+
+    let extract_glyphs = |layout: &Layout<()>| -> Vec<(usize, u32, u32, i32)> {
+        let mut out = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(gr) = item {
+                    let font = gr.run().font();
+                    let font_len = font.data.as_ref().len();
+                    let font_idx = font.index;
+                    for g in gr.positioned_glyphs() {
+                        out.push((font_len, font_idx, g.id, (g.advance * 100.0).round() as i32));
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    for (label, text, style, expect_deferred) in cases {
+        let mut boot = TextShaper::new();
+        let boot_active = boot.system_fonts_deferred;
+        let shaped_boot = boot.shape(text, 320.0, style);
+        let shaped_full = full.shape(text, 320.0, style);
+
+        if let Some(want_deferred) = expect_deferred {
+            if want_deferred {
+                assert_eq!(
+                    boot.system_fonts_deferred, boot_active,
+                    "{label}: expected boot fast path to stay deferred"
+                );
+            } else {
+                assert!(
+                    !boot.system_fonts_deferred,
+                    "{label}: expected escalation to full system fonts"
+                );
+            }
+        }
+
+        let b_layout = shaped_boot.layout();
+        let f_layout = shaped_full.layout();
+        assert_eq!(
+            b_layout.len(),
+            f_layout.len(),
+            "{label}: line count mismatch"
+        );
+        assert!(
+            (b_layout.width() - f_layout.width()).abs() < 1e-3
+                && (b_layout.height() - f_layout.height()).abs() < 1e-3,
+            "{label}: dims mismatch boot=({},{}) vs full=({},{})",
+            b_layout.width(),
+            b_layout.height(),
+            f_layout.width(),
+            f_layout.height()
+        );
+        assert_eq!(
+            extract_glyphs(b_layout),
+            extract_glyphs(f_layout),
+            "{label}: font face / glyph IDs / advances diverged from full FontContext::new()"
+        );
+    }
+}

@@ -71,11 +71,25 @@ impl Host {
                 updates.push((key, show));
             }
         }
+        if updates.is_empty() {
+            return;
+        }
         let focused_key = self.runtime.focused_window().map(|w| w.key());
         let showing_count = updates.iter().filter(|(_, show)| *show).count();
+        let mut clean_pre_rendered: Vec<&'static str> = Vec::new();
         for (key, show) in updates {
             let activate = !show || showing_count <= 1 || focused_key == Some(key);
-            self.set_native_visible(key, show, activate);
+            if self.set_native_visible_inner(key, show, activate, false) {
+                clean_pre_rendered.push(key);
+            }
+        }
+        // 路由关闭期间其它已可见窗口可能收到并跳过了重绘消息；保留本批全部干净预渲染窗口的
+        // 状态，避免多窗口同批首次显示时互相标脏，仅标脏其余窗口。
+        for (&other_key, other) in &mut self.windows {
+            if clean_pre_rendered.contains(&other_key) {
+                continue;
+            }
+            other.paint_requested = true;
         }
     }
 
@@ -101,11 +115,22 @@ impl Host {
         show: bool,
         activate: bool,
     ) {
+        self.set_native_visible_inner(key, show, activate, true);
+    }
+
+    /// 切换原生可见性的内部实现；返回该窗口是否以完全干净的隐藏态预渲染首帧完成揭幕。
+    fn set_native_visible_inner(
+        &mut self,
+        key: &'static str,
+        show: bool,
+        activate: bool,
+        mark_others_dirty: bool,
+    ) -> bool {
         let Some(window) = self.windows.get_mut(key) else {
-            return;
+            return false;
         };
         if window.native.shown == show {
-            return;
+            return false;
         }
         if !show {
             // 隐藏窗口不保留光标语义；实际系统光标由下一次进入其它窗口的
@@ -132,7 +157,7 @@ impl Host {
             }
         });
         let Some(window) = self.windows.get_mut(key) else {
-            return;
+            return false;
         };
         window.native.shown = show;
         let was_pre_rendered = std::mem::take(&mut window.pre_rendered_for_show);
@@ -140,7 +165,8 @@ impl Host {
         // 隐藏保留焦点与偏移；显示按 ADR 不触发显露，因此丢弃待处理请求。
         window.reveal_requested = false;
         window.reveal_node = None;
-        let mut preserved_pre_render = false;
+        let mut preserved_surface = false;
+        let mut clean_pre_render = false;
         if show && was_pre_rendered {
             let cur_size = client_size(hwnd).ok();
             // 安全：HWND 由窗口条目持有，仅读取当前窗口 DPI。
@@ -152,15 +178,23 @@ impl Host {
                         cur_size == Some((pw, ph)) && pdpi == cur_dpi
                     });
             if geom_matches {
-                preserved_pre_render = true;
-                window.paint_region = false;
-                // 安全：首帧已在隐藏态完成呈现并提交至 DComp，清除系统更新区域避免重复 `WM_PAINT`。
-                unsafe {
-                    let _ = ValidateRect(Some(hwnd), None);
+                preserved_surface = true;
+                if !window.paint_requested {
+                    clean_pre_render = true;
+                    window.paint_region = false;
+                    // 安全：首帧已在隐藏态完成呈现并提交至 DComp 且无待决事实重绘，
+                    // 清除系统更新区域避免重复 `WM_PAINT`。
+                    unsafe {
+                        let _ = ValidateRect(Some(hwnd), None);
+                    }
+                } else {
+                    // 预渲染帧触发了 `facts_changed`（如虚拟滚动/浮层回流）：保留已提交表面与缓存，
+                    // 绝不 `ValidateRect`，并补发一次无效化确保后续 `WM_PAINT` 消费第二遍事实。
+                    crate::host::gpu::request_repaint(window);
                 }
             }
         }
-        if !preserved_pre_render {
+        if !preserved_surface {
             window.paint_requested = true;
             if show {
                 // 重新显示后窗口内容不可信：按整个客户区回退重建一帧。
@@ -176,19 +210,22 @@ impl Host {
             window.in_size_move = false;
             window.clear_pointer_transients();
             self.sync_vblank_state();
-        } else if preserved_pre_render {
+        } else if preserved_surface {
             // 隐藏态预渲染期间 `native.shown == false` 使用了定时器回退；显示后立即重挂 VBlank 节拍器。
             let _ = self.with_window(key, |host, win| {
                 schedule_motion_frame(host, win);
                 Ok(())
             });
         }
-        // 路由关闭期间其它窗口可能收到但跳过了重绘消息；保留刚预渲染窗口的干净标记，仅标脏其余窗口。
-        for (&other_key, other) in &mut self.windows {
-            if preserved_pre_render && other_key == key {
-                continue;
+        if mark_others_dirty {
+            // 路由关闭期间其它窗口可能收到但跳过了重绘消息；保留刚完成干净预渲染窗口的状态，仅标脏其余窗口。
+            for (&other_key, other) in &mut self.windows {
+                if clean_pre_render && other_key == key {
+                    continue;
+                }
+                other.paint_requested = true;
             }
-            other.paint_requested = true;
         }
+        clean_pre_render
     }
 }

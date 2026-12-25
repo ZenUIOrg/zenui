@@ -505,7 +505,8 @@ fn push_outer_shadow_instance(
     Some(())
 }
 
-/// 严格充要判定两个轴对齐圆角矩形是否满足集合包含 `inner ⊆ outer`（f64 计算避免边界舍入放宽）。
+/// 严格充要判定两个轴对齐圆角矩形是否满足集合包含 `inner ⊆ outer`（f64 计算避免边界舍入放宽；
+/// 任意 NaN/非有限值一律保守返回 `false`）。
 pub(super) fn rounded_rect_contains(
     outer: [f32; 4],
     outer_r: [f32; 4],
@@ -516,7 +517,15 @@ pub(super) fn rounded_rect_contains(
     let dt = f64::from(inner[1]) - f64::from(outer[1]);
     let dr = f64::from(outer[2]) - f64::from(inner[2]);
     let db = f64::from(outer[3]) - f64::from(inner[3]);
-    if dl < 0.0 || dt < 0.0 || dr < 0.0 || db < 0.0 {
+    if !(dl.is_finite()
+        && dt.is_finite()
+        && dr.is_finite()
+        && db.is_finite()
+        && dl >= 0.0
+        && dt >= 0.0
+        && dr >= 0.0
+        && db >= 0.0)
+    {
         return false;
     }
     let corners = [
@@ -526,11 +535,16 @@ pub(super) fn rounded_rect_contains(
         (dl, db, f64::from(inner_r[3]), f64::from(outer_r[3])),
     ];
     for (dx, dy, ra, rb) in corners {
+        if !(ra.is_finite() && rb.is_finite()) {
+            return false;
+        }
         if rb > ra {
             let diff = rb - ra;
             let qx = (diff - dx).max(0.0);
             let qy = (diff - dy).max(0.0);
-            if qx * qx + qy * qy > diff * diff {
+            let lhs = qx * qx + qy * qy;
+            let rhs = diff * diff;
+            if !lhs.is_finite() || !rhs.is_finite() || lhs > rhs {
                 return false;
             }
         }

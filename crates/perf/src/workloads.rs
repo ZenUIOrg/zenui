@@ -1603,8 +1603,9 @@ fn resize_60f() -> PerfResult<Measurement> {
     })
 }
 
-/// 约 250 元素的按钮工作台页面上，单枚 `animate-spin` 旋转图标连续 60 帧（跨越 1000ms 周期回绕）
-/// 的 Tier-1C 增量变换路径测量：验证零全量重建、零布局重算、零无障碍树重建与极低每帧分配。
+/// 126 个场景元素（60 行样式卡片项与 1 枚带 `animate-spin` 旋转图标的按钮）连续 60 帧
+/// （60Hz / 16.667ms 步进，跨越 1000ms 周期回绕）的 Tier-1C 增量变换路径测量：验证零全量重建、
+/// 零布局重算、零无障碍树重建与极低每帧分配。
 fn spinner_tier1c_60f() -> PerfResult<Measurement> {
     const BUTTONS: usize = 60;
     const FRAMES: usize = 60;
@@ -1685,7 +1686,7 @@ fn spinner_tier1c_60f() -> PerfResult<Measurement> {
         repeats: FRAMES,
         clock_ns: samples.clock_ns,
         notes: vec![String::from(
-            "60 consecutive 60Hz (16.667ms) frames (crossing the 1000ms wrap-around) of an animate-spin icon beside 60 styled buttons on Tier-1C incremental transform patch",
+            "60 consecutive 60Hz (16.667ms) frames (crossing the 1000ms wrap-around) of an animate-spin icon button beside 60 styled card items (126 scene elements) on Tier-1C incremental transform patch",
         )],
     })
 }

@@ -450,8 +450,10 @@ pub(crate) struct TextShaper {
     /// 通过 `TextAssets` 显式登记的字体族白名单；`None` 表示未配置资产（沿用系统集合）。
     registered_fonts: Option<Arc<[String]>>,
     /// Windows 启动快路径是否尚未触发全量 DirectWrite 系统字体枚举（首次遇非拉丁/特殊家族时惰性加载）。
+    #[cfg(windows)]
     system_fonts_deferred: bool,
     /// Windows 启动快路径是否已预注册 `Consolas` 等宽族。
+    #[cfg(windows)]
     boot_has_mono: bool,
     /// 逐 `FontFamilyId` 缓存的 Parley 家族列表。
     family_lists: HashMap<FontFamilyId, Vec<FontFamilyName<'static>>>,
@@ -751,10 +753,7 @@ impl TextShaper {
                 let (fonts, has_mono) = boot.build_context();
                 // 延迟 DirectWrite 全量系统字体扫描至首次遇到非覆盖字符/非内置家族，
                 // 启动阶段仅映射本地 Segoe UI + Consolas，彻底消除 80–200ms 枚举开销。
-                let default_family = Some(vec![
-                    FontFamilyName::Named(Cow::Borrowed("Segoe UI")),
-                    FontFamilyName::Generic(GenericFamily::SansSerif),
-                ]);
+                let default_family = Some(vec![FontFamilyName::Named(Cow::Borrowed("Segoe UI"))]);
                 let mut shaper = Self::from_fonts(fonts, default_family, None, None, None);
                 shaper.system_fonts_deferred = true;
                 shaper.boot_has_mono = has_mono;
@@ -776,12 +775,11 @@ impl TextShaper {
         if !self.system_fonts_deferred {
             return;
         }
+        if style.font_stretch != FixedPercent::HUNDRED {
+            return self.load_system_fonts_now();
+        }
         let mut use_mono = false;
-        let mut need_system = style.weight < 350
-            || style.weight >= 800
-            || style.font_stretch != FixedPercent::HUNDRED;
-
-        if !need_system && style.font_family != FontFamilyId::DEFAULT_SANS {
+        if style.font_family != FontFamilyId::DEFAULT_SANS {
             let mut matched_boot = false;
             for item in style.font_family.families() {
                 match *item {
@@ -796,50 +794,41 @@ impl TextShaper {
                             use_mono = true;
                             break;
                         }
-                        if !win_boot_fonts::is_non_windows_prefix_family(name) {
+                        if !win_boot_fonts::is_synthetic_non_windows_alias(name) {
                             break;
                         }
                     }
+                    // `fontique` Windows DirectWrite 默认未映射 `ui-sans-serif`/`ui-monospace`，
+                    // 完整集合会自动跳过它们继续匹配后续栈项，这里保持完全一致的透传语义。
                     FontFamilyItem::Generic(
-                        GenericFontFamily::SansSerif
-                        | GenericFontFamily::SystemUi
-                        | GenericFontFamily::UiSansSerif,
-                    ) => {
+                        GenericFontFamily::UiSansSerif | GenericFontFamily::UiMonospace,
+                    ) => continue,
+                    FontFamilyItem::Generic(GenericFontFamily::SystemUi) => {
                         matched_boot = true;
                         use_mono = false;
                         break;
                     }
-                    FontFamilyItem::Generic(
-                        GenericFontFamily::Monospace | GenericFontFamily::UiMonospace,
-                    ) if self.boot_has_mono => {
+                    FontFamilyItem::Generic(GenericFontFamily::Monospace) if self.boot_has_mono => {
                         matched_boot = true;
                         use_mono = true;
                         break;
                     }
+                    // `sans-serif` 在 DirectWrite 默认映射到 Arial，其余通用族同理均回退完整系统集合。
                     FontFamilyItem::Generic(_) => break,
                 }
             }
             if !matched_boot {
-                need_system = true;
-            }
-        }
-
-        if !need_system && !display.is_ascii() {
-            let Some(boot) = win_boot_fonts::get() else {
                 return self.load_system_fonts_now();
-            };
-            for ch in display.chars() {
-                if ch.is_ascii() || ch.is_control() || matches!(ch, '\u{00AD}' | '\u{FFFC}') {
-                    continue;
-                }
-                if win_boot_fonts::is_emoji_or_presentation(ch) || !boot.covers_char(use_mono, ch) {
-                    need_system = true;
-                    break;
-                }
             }
         }
 
-        if need_system {
+        let Some(boot) = win_boot_fonts::get() else {
+            return self.load_system_fonts_now();
+        };
+        let Some(face) = boot.face_for(use_mono, style.weight, style.font_style) else {
+            return self.load_system_fonts_now();
+        };
+        if !display.is_ascii() && !win_boot_fonts::WindowsBootFonts::covers_str(face, display) {
             self.load_system_fonts_now();
         }
     }
@@ -918,7 +907,9 @@ impl TextShaper {
             layouts: LayoutContext::new(),
             family,
             registered_fonts,
+            #[cfg(windows)]
             system_fonts_deferred: false,
+            #[cfg(windows)]
             boot_has_mono: false,
             family_lists: HashMap::new(),
             dictionary,

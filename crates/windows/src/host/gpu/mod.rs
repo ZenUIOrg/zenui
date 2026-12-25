@@ -1346,18 +1346,15 @@ impl Host {
             let conv_key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
             window.hover_convergence.unlock_if_key_differs(conv_key);
             // 未锁定当前静止点时，先按上一帧场景重命中指针位置，避免旧 hover 残留。
-            let hover_locked = window
-                .hover_convergence
-                .locked_hover_for(conv_key)
-                .is_some();
-            if !hover_locked {
+            let locked_hover = window.hover_convergence.locked_hover_for(conv_key);
+            if locked_hover.is_none() {
                 self.rehit_hover(window);
             }
             let saved_hovered = window.hovered;
             let initial_candidate = window.hovered;
-            // 仅在可能触发悬停二次收敛或释放按压重算时保存动效检查点；
-            // 已锁定悬停且无按压目标的稳态动画帧零 HashMap 克隆。
-            let motion_cp = if !hover_locked || window.pressed.is_some() {
+            // 仅当锁定悬停明确为 `Some(None)` 且无按压目标时可严格证明 Pass 2 不可达；
+            // `Some(Some(id))` 仍可能因 Pass 1 动画使目标失效而触发 Pass 2，须保留检查点以正确回滚。
+            let motion_cp = if locked_hover != Some(None) || window.pressed.is_some() {
                 Some(window.scene_cache.motion_checkpoint())
             } else {
                 None
