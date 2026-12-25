@@ -62,6 +62,60 @@ pub(super) struct OverlayFeedback {
     pub(super) custom_props: Option<[(CustomPropId, String); 6]>,
 }
 
+/// 生效 `@keyframes` 缓存键：覆盖元素身份、样式集与全部 `@media`/`@supports` 判定环境维度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct KeyframeCacheKey {
+    key: PresentationKey,
+    style_set: zenui_style::cascade::StyleSet,
+    viewport_width: zenui_style::cascade::FixedPx,
+    viewport_height: zenui_style::cascade::FixedPx,
+    device_pixel_ratio: zenui_style::cascade::FixedFactor,
+    initial_root_font_size: zenui_style::cascade::FixedPx,
+    root_font_size: zenui_style::cascade::FixedPx,
+    text_scale: zenui_style::cascade::FixedFactor,
+    direction: zenui_style::cascade::CascadeDirection,
+    media_type: zenui_style::cascade::CascadeMediaType,
+    color_scheme: zenui_style::cascade::ColorSchemePref,
+    reduced_motion: zenui_style::cascade::ReducedMotionPref,
+    contrast: zenui_style::cascade::ContrastPref,
+    forced_colors: zenui_style::cascade::ForcedColorsPref,
+    pointer: zenui_style::cascade::PointerPref,
+    any_pointer: zenui_style::cascade::PointerPref,
+    hover: zenui_style::cascade::HoverPref,
+    any_hover: zenui_style::cascade::HoverPref,
+    capability: zenui_style::cascade::CapabilityMatrix,
+}
+
+impl KeyframeCacheKey {
+    fn new(
+        key: PresentationKey,
+        style_set: zenui_style::cascade::StyleSet,
+        env: &Environment,
+    ) -> Self {
+        Self {
+            key,
+            style_set,
+            viewport_width: env.viewport_width,
+            viewport_height: env.viewport_height,
+            device_pixel_ratio: env.device_pixel_ratio,
+            initial_root_font_size: env.initial_root_font_size,
+            root_font_size: env.root_font_size,
+            text_scale: env.text_scale,
+            direction: env.direction,
+            media_type: env.media_type,
+            color_scheme: env.color_scheme,
+            reduced_motion: env.reduced_motion,
+            contrast: env.contrast,
+            forced_colors: env.forced_colors,
+            pointer: env.pointer,
+            any_pointer: env.any_pointer,
+            hover: env.hover,
+            any_hover: env.any_hover,
+            capability: env.capability,
+        }
+    }
+}
+
 /// 保留在 `RetainedLayout` 中的级联元素树、依赖索引与样式缓存。
 pub(super) struct RetainedCascadeTree {
     tree: Arc<ElementTree>,
@@ -121,6 +175,10 @@ pub(super) struct RetainedCascadeTree {
     computed: HashMap<PresentationKey, CachedComputed>,
     /// 浮层放置阶段回填到 `<overlay>` 根的 `data-side`/`data-align` 与 6 个临时自定义属性。
     overlay_feedback: HashMap<PresentationKey, OverlayFeedback>,
+    /// 按 `(PresentationKey, StyleSet, 媒体环境指纹)` 缓存生效 `@keyframes`，
+    /// 消除持续动画（如 `animate-spin`）逐帧重建与克隆 `BTreeMap<String, KeyframesDef>`。
+    keyframe_cache:
+        std::cell::RefCell<HashMap<KeyframeCacheKey, Arc<BTreeMap<String, KeyframesDef>>>>,
     /// 上一帧生效的交互成员列表（用于对称差增量失效，零全树扫描）。
     last_hover_members: Vec<NodeId>,
     last_press_members: Vec<NodeId>,
@@ -167,6 +225,7 @@ impl RetainedCascadeTree {
             viewport_index: TreeViewportIndex::empty(),
             computed: HashMap::new(),
             overlay_feedback: HashMap::new(),
+            keyframe_cache: std::cell::RefCell::new(HashMap::new()),
             last_hover_members: Vec::new(),
             last_press_members: Vec::new(),
             last_focus_members: Vec::new(),
@@ -347,6 +406,7 @@ impl RetainedCascadeTree {
             viewport_index,
             computed: HashMap::new(),
             overlay_feedback: HashMap::new(),
+            keyframe_cache: std::cell::RefCell::new(HashMap::new()),
             last_hover_members,
             last_press_members,
             last_focus_members,
@@ -481,15 +541,20 @@ impl RetainedCascadeTree {
             .is_some_and(|st| st.contains(PseudoStateFlags::PRESENCE_ENTERING))
     }
 
-    /// 在当前元素可见的全部样式层内按 CSS Cascade 5 层序与条件收集生效的 `@keyframes` 表。
+    /// 在当前元素可见的全部样式层内按 CSS Cascade 5 层序与条件收集生效的 `@keyframes` 表
+    /// （稳态按元素键、样式集与媒体环境指纹 O(1) 缓存复用，零逐帧克隆）。
     pub(super) fn collect_active_keyframes(
         &self,
         element: &SnapshotElement,
         env: &Environment,
-    ) -> BTreeMap<String, KeyframesDef> {
+    ) -> Arc<BTreeMap<String, KeyframesDef>> {
+        let cache_key = KeyframeCacheKey::new(element.key(), element.style_set(), env);
+        if let Some(cached) = self.keyframe_cache.borrow().get(&cache_key) {
+            return Arc::clone(cached);
+        }
         let ancestor_comps = self.ancestor_components(element.key());
         let ancestor_utils = self.ancestor_utilities(element.key());
-        element.style_set().with_parts(|parts| {
+        let collected = element.style_set().with_parts(|parts| {
             let mut base = vec![super::defaults::preflight_base_sheet()];
             for sr in parts.base() {
                 if let Ok(Some(s)) = sr.sheet().try_compiled_ref() {
@@ -544,8 +609,14 @@ impl RetainedCascadeTree {
                 }
                 out.insert(name, def.clone());
             }
-            out
-        })
+            Arc::new(out)
+        });
+        let mut cache = self.keyframe_cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(cache_key, Arc::clone(&collected));
+        collected
     }
 
     /// 临时为指定节点叠加 Presence 瞬态（`STARTING_STYLE` 伪类位与合成 `data-*` 属性）求值计算样式，
@@ -1205,6 +1276,7 @@ impl RetainedCascadeTree {
             &self.node_own_desc_utils[node_id.index()],
         );
         if desc_comps_changed || desc_utils_changed {
+            self.keyframe_cache.borrow_mut().clear();
             let mut stack: Vec<CascadeNodeId> = self.tree.children(node_id).to_vec();
             while let Some(child_id) = stack.pop() {
                 let parent_id = self
@@ -1887,107 +1959,5 @@ fn push_symmetric_diff(old: &[NodeId], new: &[NodeId], out: &mut Vec<NodeId>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::scene::{Scene, SceneCache};
-    use zenui_presentation::{NodeRef, PresentationDelta, SnapshotSemantics};
-    use zenui_style::cascade::{CompiledSheet, Compose, ComposeInput, InlineDecl, Sheet, SheetRef};
-
-    #[test]
-    fn unchanged_container_chain_retained_refresh_never_mutates_element_tree_or_rebuilds_index() {
-        let nid = |slot: u32| NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero gen"));
-        let leaf_sheet = CompiledSheet::parse_css(
-            "@container (min-width: 1px) { view[data-leaf] { opacity: 0.5; } }",
-            CapabilityMatrix::CURRENT,
-        )
-        .expect("leaf cq");
-        let mut compose = ComposeInput::new();
-        compose.push_scope(SheetRef::new(
-            Sheet::try_intern_compiled(leaf_sheet).expect("intern"),
-        ));
-        let leaf_ss = Compose::run(compose).expect("compose");
-
-        let build_chain = |rev: u64, appearance: Appearance| {
-            let mut node = SnapshotNode::Element(
-                SnapshotElement::new(
-                    nid(33),
-                    "view",
-                    vec![SnapshotAttr::new(
-                        "data-leaf",
-                        SnapshotValue::Text(String::new()),
-                    )],
-                    None,
-                    SnapshotSemantics::default(),
-                    Vec::new(),
-                )
-                .with_style_set(leaf_ss)
-                .with_inline_decls(
-                    InlineDecl::parse_css("width: 1px; height: 1px", CapabilityMatrix::CURRENT)
-                        .expect("leaf size"),
-                ),
-            );
-            for slot in (1..=32u32).rev() {
-                node = SnapshotNode::Element(
-                    SnapshotElement::new(
-                        nid(slot),
-                        "view",
-                        Vec::new(),
-                        None,
-                        SnapshotSemantics::default(),
-                        vec![node],
-                    )
-                    .with_inline_decls(
-                        InlineDecl::parse_css(
-                            "container-type: inline-size; width: 100px; height: 10px",
-                            CapabilityMatrix::CURRENT,
-                        )
-                        .expect("container decl"),
-                    ),
-                );
-            }
-            PresentationSnapshot::new(vec![node], None, appearance, Vec::new(), rev)
-        };
-
-        let mut cache = SceneCache::new();
-        let env = SceneEnv::default();
-        let viewport = Viewport::new(200.0, 200.0, 1.0).expect("viewport");
-        let snap1 = build_chain(1, Appearance::Light);
-        let scene1 = Scene::build_cached(
-            &snap1,
-            viewport,
-            &env,
-            &InteractionPaths::default(),
-            &mut cache,
-        )
-        .expect("frame 1");
-        assert_eq!(
-            scene1.node(nid(33)).unwrap().resolved_style().opacity(),
-            0.5
-        );
-
-        // 额外持有一份 `Arc<ElementTree>`：若 Frame 2 增量刷新对 32 个不变容器中的任何一个调用 `node_mut`，
-        // `Arc::make_mut` 都会分配新树并导致 `Arc::ptr_eq` 失败（同时避免 O(N²) `TreeIndex` 重建）。
-        let tree_before = cache.cascade_tree_arc().expect("active cascade tree");
-        let snap2 = build_chain(2, Appearance::Dark);
-        let delta = PresentationDelta::between(&snap1, &snap2).expect("appearance delta");
-        let scene2 = Scene::build_cached_with_delta(
-            &snap2,
-            Some(&delta),
-            viewport,
-            &env,
-            &InteractionPaths::default(),
-            &mut cache,
-        )
-        .expect("frame 2");
-        assert_eq!(scene2.layout_stats().full_rebuilds(), 0);
-        assert_eq!(
-            scene2.node(nid(33)).unwrap().resolved_style().opacity(),
-            0.5
-        );
-        let tree_after = cache.cascade_tree_arc().expect("active cascade tree");
-        assert!(
-            Arc::ptr_eq(&tree_before, &tree_after),
-            "appearance-only retained refresh over unchanged containers must not mutate ElementTree or rebuild TreeIndex"
-        );
-    }
-}
+#[path = "cascade_tree_tests.rs"]
+mod tests;

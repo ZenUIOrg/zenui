@@ -92,6 +92,12 @@ pub(super) fn layout_end_extent(layout: &Layout<()>) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
+/// 单源外联 `break_all_lines` 入口，阻止编译器在 5 个调用点各展开一份 ~76 KiB 内联副本。
+#[inline(never)]
+fn break_all_lines_outlined(layout: &mut Layout<()>, max_advance: Option<f32>) {
+    layout.break_all_lines(max_advance);
+}
+
 /// 对已整形的 `Layout<()>` 应用对齐、缩进与 `text-wrap-style` 断行（全程零 HarfRust 重整形）。
 pub(crate) fn apply_line_breaking(
     layout: &mut Layout<()>,
@@ -107,7 +113,7 @@ pub(crate) fn apply_line_breaking(
 
     let width = container_width.max(0.0);
     // 1. 先跑一次原生贪心断行：确定基准行数 `greedy_lines` 与是否可短路。
-    layout.break_all_lines(Some(width));
+    break_all_lines_outlined(layout, Some(width));
 
     if !wrap_enabled
         || matches!(
@@ -145,7 +151,7 @@ pub(crate) fn apply_line_breaking(
     //    并将紧急断点并回所属词，提取完成后立即恢复真实 `text-indent`。
     let units = extract_opportunity_units(layout, display, indent);
     if units.len() <= 1 {
-        layout.break_all_lines(Some(width));
+        break_all_lines_outlined(layout, Some(width));
         return;
     }
 
@@ -168,7 +174,7 @@ pub(crate) fn apply_line_breaking(
     };
 
     let Some(line_chars) = chosen_char_counts else {
-        layout.break_all_lines(Some(width));
+        break_all_lines_outlined(layout, Some(width));
         return;
     };
 
@@ -184,7 +190,7 @@ pub(crate) fn apply_line_breaking(
         || total_chars != expected_chars
         || !width_safe
     {
-        layout.break_all_lines(Some(width));
+        break_all_lines_outlined(layout, Some(width));
     }
 }
 
@@ -197,7 +203,7 @@ pub(super) fn extract_opportunity_units(
     indent: IndentSpec,
 ) -> Vec<BreakUnit> {
     layout.set_text_indent(0.0, IndentOptions::default());
-    layout.break_all_lines(Some(0.0));
+    break_all_lines_outlined(layout, Some(0.0));
     let mut units: Vec<BreakUnit> = Vec::with_capacity(layout.len());
     let mut pending_start: Option<usize> = None;
     let mut pending_full = 0.0_f32;

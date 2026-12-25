@@ -1693,3 +1693,62 @@ fn resize_sweep_interval_and_single_line_caches_match_fresh_shaper_bit_for_bit()
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_boot_shaper_defers_system_scan_for_latin_and_upgrades_lazily_for_cjk_emoji_and_serif() {
+    // 1. ASCII 与常用拉丁标点（Segoe UI 覆盖）保持延迟枚举，不触发全量 DirectWrite 扫描。
+    let mut shaper = TextShaper::new();
+    let boot_active = shaper.system_fonts_deferred;
+    let shaped_ascii = shaper.shape("Button — Ready…", 240.0, TextStyle::DEFAULT);
+    assert!(
+        shaped_ascii.layout().width() > 0.0,
+        "ASCII + Segoe UI punctuation must shape non-empty width"
+    );
+    assert_eq!(
+        shaper.system_fonts_deferred, boot_active,
+        "Segoe UI-covered Latin text must keep system font scan deferred"
+    );
+
+    // 2. Tailwind 等宽回退栈（ui-monospace / Consolas）同样停留在启动快路径。
+    let mono_id = FontFamilyId::try_intern("ui-monospace, Consolas, monospace").expect("mono");
+    let mono_style = TextStyle {
+        font_family: mono_id,
+        ..TextStyle::DEFAULT
+    };
+    let shaped_mono = shaper.shape("fn main() {}", 240.0, mono_style);
+    assert!(shaped_mono.layout().width() > 0.0);
+    if shaper.boot_has_mono {
+        assert_eq!(
+            shaper.system_fonts_deferred, boot_active,
+            "Consolas mono stack must stay on boot fast path"
+        );
+    }
+
+    // 3. 首次遇到中文 CJK 自动升级到完整系统字体集合并正常整形。
+    let shaped_cjk = shaper.shape("中文界面测试", 240.0, TextStyle::DEFAULT);
+    assert!(
+        !shaper.system_fonts_deferred,
+        "CJK text must trigger lazy full system font load"
+    );
+    assert!(shaped_cjk.layout().width() > 0.0);
+
+    // 4. 首次遇到 Emoji 或显式衬线家族同样触发懒加载。
+    let mut emoji_shaper = TextShaper::new();
+    let shaped_emoji = emoji_shaper.shape("Rocket 🚀", 240.0, TextStyle::DEFAULT);
+    assert!(!emoji_shaper.system_fonts_deferred);
+    assert!(shaped_emoji.layout().width() > 0.0);
+
+    let mut serif_shaper = TextShaper::new();
+    let serif_id = FontFamilyId::try_intern("ui-serif, Georgia, serif").expect("serif");
+    let shaped_serif = serif_shaper.shape(
+        "Serif Heading",
+        240.0,
+        TextStyle {
+            font_family: serif_id,
+            ..TextStyle::DEFAULT
+        },
+    );
+    assert!(!serif_shaper.system_fonts_deferred);
+    assert!(shaped_serif.layout().width() > 0.0);
+}

@@ -153,16 +153,19 @@ fn sync_scene_geometries(host: &mut Host, window: &mut WindowHost, snapshot_rev:
         scene.scroll_offset(),
         container_offsets_hash(&window.container_offsets),
     );
+    // Tier-1A/1B/1C 增量发射已验证所有布局盒与滚动范围严格不变（仅纯绘制或叶变换变化）；
+    // 命中该快路径时跳过 O(N) 元素扫描并保持 `last_geom_sync` 缓存不失效。
+    let pure_visual_patch = scene.is_incremental_patch();
     if window.last_geom_sync == Some(geom_key)
         && stats.nodes_recomputed() == 0
         && stats.full_rebuilds() == 0
-        && !scene.is_animating()
+        && (!scene.is_animating() || pure_visual_patch)
     {
         return false;
     }
-    // 动画仍在推进时不缓存最终静止键，确保动画结束后的首帧静止态（`is_animating: true -> false`）
-    // 仍能把最终几何回写至 runtime。
-    window.last_geom_sync = if scene.is_animating() {
+    // 非增量动画（可能触发布局或非 Tier-1C 滚动扩展变化）仍在推进时不缓存最终静止键，
+    // 确保动画结束后的首帧静止态（`is_animating: true -> false`）仍能把最终几何回写至 runtime。
+    window.last_geom_sync = if scene.is_animating() && !pure_visual_patch {
         None
     } else {
         Some(geom_key)

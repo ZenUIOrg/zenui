@@ -69,7 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_QS_INPUT, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW,
     PostMessageW, RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK,
     SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateAcceleratorW,
     TranslateMessage, WINDOW_EX_STYLE, WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
@@ -783,6 +783,8 @@ struct WindowHost {
     motion_clock: Option<Instant>,
     /// 最近一次同步到 Win32 标题栏的深色状态；变化时再调用 `DwmSetWindowAttribute`。
     last_dark_title_bar: Option<bool>,
+    /// 本窗口是否在 `ShowWindow` 之前已在隐藏态完成首帧呈现与 DComp 提交（零白屏首帧协议）。
+    pre_rendered_for_show: bool,
     close_requested: bool,
     /// 原生 HWND 是否启用；待决关闭的父窗口保持禁用，直到 Deny。
     enabled: bool,

@@ -29,6 +29,14 @@ impl FontAsset {
             data: Blob::new(Arc::new(data.as_ref().to_vec())),
         }
     }
+
+    /// 零拷贝接管已分配的字体字节缓冲，避免大字体文件（如 CJK）启动时二次复制。
+    #[must_use]
+    pub fn from_vec(data: Vec<u8>) -> Self {
+        Self {
+            data: Blob::new(Arc::new(data)),
+        }
+    }
 }
 
 /// 一次缓存构造使用的字体与分词语料。

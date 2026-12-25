@@ -109,7 +109,7 @@ pub fn load_text_assets_from(font: impl AsRef<Path>) -> Result<TextAssets, TextA
             error,
         },
     })?;
-    Ok(TextAssets::new(FONT_FAMILY).with_font(FontAsset::new(bytes)))
+    Ok(TextAssets::new(FONT_FAMILY).with_font(FontAsset::from_vec(bytes)))
 }
 
 /// 按优先级返回字体候选路径：exe 旁的 `assets/`，其次是工作目录的 `assets/`。

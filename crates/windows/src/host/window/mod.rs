@@ -25,6 +25,7 @@ use crate::host::scroll::WheelScroll;
 
 mod class;
 mod proc;
+mod visibility;
 
 pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
@@ -85,11 +86,14 @@ impl Host {
             }
         });
         // 资产在创建任何原生窗口之前注册并校验；坏资产是启动错误，不是绘制错误。
-        // 校验后按窗口树克隆：每个树持有自己的保留布局缓存。
+        // 校验后的首份缓存直接移交给主窗口，消除启动阶段二次解析与系统字体扫描。
         let text_assets = config.text_assets;
-        if let Some(assets) = &text_assets {
-            SceneCache::with_text_assets(assets.clone()).map_err(HostError::TextAssets)?;
-        }
+        let primary_scene_cache = match &text_assets {
+            Some(assets) => {
+                Some(SceneCache::with_text_assets(assets.clone()).map_err(HostError::TextAssets)?)
+            }
+            None => None,
+        };
         // primary 由宿主实现首次打开；已打开时只聚焦。
         runtime.show(primary).map_err(HostError::Open)?;
         // primary 的首次挂载属于它自己的 turn。
@@ -279,7 +283,9 @@ impl Host {
             ole_error: None,
             ole: None,
         };
-        let scene_cache = host.new_scene_cache();
+        let scene_cache = primary_scene_cache.unwrap_or_else(|| host.new_scene_cache());
+        let initial_dark = config.appearance == Appearance::Dark;
+        crate::host::preferences::apply_window_dark_title_bar(hwnd, initial_dark);
         let mut primary_window = WindowHost::new(
             window,
             menu,
@@ -293,6 +299,7 @@ impl Host {
             blink_timer,
             scene_cache,
         );
+        primary_window.last_dark_title_bar = Some(initial_dark);
         let initial_theme = if host.system_preferences.high_contrast() {
             zenui_style::theme::Theme::high_contrast(high_contrast_colors())
         } else {
@@ -465,7 +472,16 @@ impl Host {
         if !self.session_running() {
             return Ok(());
         }
-        if !self.runtime.windows().is_empty() {
+        // 可见宿主在 `sync_windows()` 阶段已于隐藏态预渲染并提交全部待显示窗口的首帧；
+        // 仅在存在未呈现窗口（如隐藏模式或外部尺寸变更重标脏）时补绘，避免重复构建首帧。
+        let needs_initial_render = self.windows.values().any(|window| {
+            !window.close_requested
+                && self.runtime.window_visible(window.ctx)
+                && (window.surface_needs_present
+                    || window.paint_requested
+                    || window.last_presented_geom.is_none())
+        });
+        if needs_initial_render {
             self.render()?;
         }
         // 窗口过程要能在系统自己的拖动/缩放循环里重绘；指针只在循环期间安装。
@@ -1314,6 +1330,8 @@ impl Host {
         surface.configure(&self.device, &config);
         dcomp.commit()?;
         let scene_cache = self.new_scene_cache();
+        let initial_dark = self.runtime.appearance() == Appearance::Dark;
+        crate::host::preferences::apply_window_dark_title_bar(hwnd, initial_dark);
         let mut new_window = WindowHost::new(
             window,
             menu,
@@ -1327,6 +1345,7 @@ impl Host {
             blink_timer,
             scene_cache,
         );
+        new_window.last_dark_title_bar = Some(initial_dark);
         let initial_theme = if self.system_preferences.high_contrast() {
             zenui_style::theme::Theme::high_contrast(high_contrast_colors())
         } else {
@@ -1397,96 +1416,15 @@ impl Host {
                 self.revision = revision;
             }
         }
-        self.sync_visibility();
         self.sync_enabled()?;
         self.sync_drop_targets()?;
         self.sync_accessibility();
         self.update_wake_target();
         self.sync_tray()?;
+        self.sync_hidden_visibility();
+        self.pre_render_pending_shows()?;
+        self.sync_visibility();
         Ok(())
-    }
-
-    /// 运行时可见性与 native `ShowWindow` 状态对齐；隐藏模式从不显示窗口。
-    ///
-    /// 稳态无变化时直接原位检查，零堆分配。
-    pub(super) fn sync_visibility(&mut self) {
-        let mut updates: Vec<(&'static str, bool)> = Vec::new();
-        for (&key, window) in &self.windows {
-            let show = self.show_windows && self.runtime.window_visible(window.ctx);
-            if window.native.shown != show {
-                updates.push((key, show));
-            }
-        }
-        for (key, show) in updates {
-            self.set_native_visible(key, show);
-        }
-    }
-
-    /// 每个原生窗口应有的可见性；隐藏的运行时窗口与 CI 隐藏模式都是 false。
-    #[cfg(test)]
-    pub(super) fn desired_visibility(&self) -> Vec<(&'static str, bool)> {
-        self.windows
-            .iter()
-            .map(|(&key, window)| {
-                (
-                    key,
-                    self.show_windows && self.runtime.window_visible(window.ctx),
-                )
-            })
-            .collect()
-    }
-
-    /// 切换一个窗口的原生可见性；刷新期间清空 USERDATA，避免 ShowWindow
-    /// 同步派发的焦点/尺寸消息重入正被借出的宿主。
-    pub(super) fn set_native_visible(&mut self, key: &'static str, show: bool) {
-        let Some(window) = self.windows.get_mut(key) else {
-            return;
-        };
-        if window.native.shown == show {
-            return;
-        }
-        if !show {
-            // 隐藏窗口不保留光标语义；实际系统光标由下一次进入其它窗口的
-            // `WM_SETCURSOR` 接管，这里只清除宿主缓存。
-            window.cursor = Cursor::Default;
-        }
-        let hwnd = window.hwnd();
-        // ShowWindow 会同步派发激活/焦点消息给同进程的其它窗口；整个调用期间
-        // 清除所有窗口过程的宿主地址，避免重入正在借出的 Host。
-        self.without_routing(None, |_| {
-            // 安全：HWND 由窗口条目持有。
-            unsafe {
-                let _ = ShowWindow(hwnd, if show { SW_SHOW } else { SW_HIDE });
-                if !show && GetCapture() == hwnd {
-                    let _ = ReleaseCapture();
-                }
-            }
-        });
-        let Some(window) = self.windows.get_mut(key) else {
-            return;
-        };
-        window.native.shown = show;
-        window.wheel.reset();
-        // 隐藏保留焦点与偏移；显示按 ADR 不触发显露，因此丢弃待处理请求。
-        window.reveal_requested = false;
-        window.reveal_node = None;
-        window.paint_requested = true;
-        if show {
-            // 重新显示后窗口内容不可信：按整个客户区回退重建一帧。
-            window.paint.invalidate();
-            window.persistent_target.invalidate();
-            window.paint_region = false;
-        }
-        if !show {
-            window.staged_resize_frame = None;
-            window.last_presented_geom = None;
-            window.vblank_active = false;
-            window.in_size_move = false;
-            window.clear_pointer_transients();
-            self.sync_vblank_state();
-        }
-        // 路由关闭期间其它窗口可能收到但跳过了重绘消息；统一标记后重绘。
-        self.mark_all_windows_dirty();
     }
 
     /// 把原生启用状态对齐到运行时输入仲裁；待决关闭的父窗口被禁用。
@@ -1818,6 +1756,7 @@ impl WindowHost {
             last_geom_sync: None,
             motion_clock: None,
             last_dark_title_bar: None,
+            pre_rendered_for_show: false,
             close_requested: false,
             enabled: true,
             scroll_offset: 0,

@@ -152,6 +152,23 @@ impl SpatialGrid {
         }
     }
 
+    /// 网格建表时的逻辑视口尺寸；供增量混合规划器验证物理视口未越出网格索引边界。
+    #[inline]
+    pub(crate) fn covers_logical(&self, logical_w: f32, logical_h: f32) -> bool {
+        self.linear_small || (logical_w <= self.width + 1.0 && logical_h <= self.height + 1.0)
+    }
+
+    /// 判定单个条目从 `old_bounds` 变更到 `new_bounds` 是否跨越了空间网格单元边界；
+    /// 供增量发射在调用 `Arc::make_mut` 前 O(1) 短路，消除纯原地动画（如旋转图标）的网格整表克隆。
+    #[inline]
+    pub(crate) fn footprint_differs(&self, old_bounds: Rect, new_bounds: Rect) -> bool {
+        if self.linear_small || self.cells.is_empty() {
+            return false;
+        }
+        Self::footprint_for(self.width, self.height, self.cols, self.rows, old_bounds)
+            != Self::footprint_for(self.width, self.height, self.cols, self.rows, new_bounds)
+    }
+
     /// 增量更新单个条目的空间足迹：足迹不变时零分配、零修改。
     pub(crate) fn update_item(&mut self, item_idx: u32, old_bounds: Rect, new_bounds: Rect) {
         if self.linear_small || self.cells.is_empty() {

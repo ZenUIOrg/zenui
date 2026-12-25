@@ -11,7 +11,7 @@ use zenui_style::cascade::{
 use crate::paint::{CornerRadii, effective_border_widths, resolve_bg_box};
 use crate::scene::{DisplayItem, PaintElement, PropertyTrees};
 
-use super::sdf_pipeline::{QuadInstance, ShadowInstance};
+use super::sdf_pipeline::{QuadInstance, ShadowInstance, ShadowKind};
 use super::sdf_planner::{
     SdfPayload, circular_phys_radii, intersect_rect4, rgba_to_f32, union_rect4,
 };
@@ -481,16 +481,61 @@ fn push_outer_shadow_instance(
         sb[2] + pad_px,
         sb[3] + pad_px,
     ];
+    let (kind, ring_mode) = if sigma_phys > 1e-4 {
+        (ShadowKind::Blur, 0.0_f32)
+    } else if phys_r <= 1e-6 && cutout_radii.iter().all(|&r| r <= 1e-6) {
+        (ShadowKind::Ring, 1.0_f32)
+    } else if rounded_rect_contains(sb, [phys_r; 4], border_bounds, cutout_radii)
+        || rounded_rect_contains(border_bounds, cutout_radii, sb, [phys_r; 4])
+    {
+        (ShadowKind::Ring, 0.0_f32)
+    } else {
+        (ShadowKind::SharpOffset, 0.0_f32)
+    };
     *overall_bounds = union_rect4(*overall_bounds, intersect_rect4(padded, clip_phys));
     shadows.push(ShadowInstance {
+        kind,
         shadow_bounds: sb,
         clip_rect: clip_phys,
         cutout_bounds: border_bounds,
         cutout_radii,
         color: rgba_to_f32(rgba),
-        params: [phys_r, sigma_phys, pad_px, 0.0],
+        params: [phys_r, sigma_phys, pad_px, ring_mode],
     });
     Some(())
+}
+
+/// 严格充要判定两个轴对齐圆角矩形是否满足集合包含 `inner ⊆ outer`（f64 计算避免边界舍入放宽）。
+pub(super) fn rounded_rect_contains(
+    outer: [f32; 4],
+    outer_r: [f32; 4],
+    inner: [f32; 4],
+    inner_r: [f32; 4],
+) -> bool {
+    let dl = f64::from(inner[0]) - f64::from(outer[0]);
+    let dt = f64::from(inner[1]) - f64::from(outer[1]);
+    let dr = f64::from(outer[2]) - f64::from(inner[2]);
+    let db = f64::from(outer[3]) - f64::from(inner[3]);
+    if dl < 0.0 || dt < 0.0 || dr < 0.0 || db < 0.0 {
+        return false;
+    }
+    let corners = [
+        (dl, dt, f64::from(inner_r[0]), f64::from(outer_r[0])),
+        (dr, dt, f64::from(inner_r[1]), f64::from(outer_r[1])),
+        (dr, db, f64::from(inner_r[2]), f64::from(outer_r[2])),
+        (dl, db, f64::from(inner_r[3]), f64::from(outer_r[3])),
+    ];
+    for (dx, dy, ra, rb) in corners {
+        if rb > ra {
+            let diff = rb - ra;
+            let qx = (diff - dx).max(0.0);
+            let qy = (diff - dy).max(0.0);
+            if qx * qx + qy * qy > diff * diff {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

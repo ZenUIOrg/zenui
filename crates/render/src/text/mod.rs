@@ -449,6 +449,10 @@ pub(crate) struct TextShaper {
     family: Option<Vec<FontFamilyName<'static>>>,
     /// 通过 `TextAssets` 显式登记的字体族白名单；`None` 表示未配置资产（沿用系统集合）。
     registered_fonts: Option<Arc<[String]>>,
+    /// Windows 启动快路径是否尚未触发全量 DirectWrite 系统字体枚举（首次遇非拉丁/特殊家族时惰性加载）。
+    system_fonts_deferred: bool,
+    /// Windows 启动快路径是否已预注册 `Consolas` 等宽族。
+    boot_has_mono: bool,
     /// 逐 `FontFamilyId` 缓存的 Parley 家族列表。
     family_lists: HashMap<FontFamilyId, Vec<FontFamilyName<'static>>>,
     /// 应用提供的分词语料；`None` 表示使用编译进二进制的词典。
@@ -736,17 +740,125 @@ fn compute_greedy_width_interval(
         .then_some((w_min, w_max))
 }
 
+#[cfg(windows)]
+mod win_boot_fonts;
+
 impl TextShaper {
     pub(crate) fn new() -> Self {
         #[cfg(windows)]
-        let default_family = Some(vec![
-            FontFamilyName::Named(Cow::Borrowed("Segoe UI")),
-            FontFamilyName::Named(Cow::Borrowed("Segoe UI Emoji")),
-            FontFamilyName::Generic(GenericFamily::SansSerif),
-        ]);
+        {
+            if let Some(boot) = win_boot_fonts::get() {
+                let (fonts, has_mono) = boot.build_context();
+                // 延迟 DirectWrite 全量系统字体扫描至首次遇到非覆盖字符/非内置家族，
+                // 启动阶段仅映射本地 Segoe UI + Consolas，彻底消除 80–200ms 枚举开销。
+                let default_family = Some(vec![
+                    FontFamilyName::Named(Cow::Borrowed("Segoe UI")),
+                    FontFamilyName::Generic(GenericFamily::SansSerif),
+                ]);
+                let mut shaper = Self::from_fonts(fonts, default_family, None, None, None);
+                shaper.system_fonts_deferred = true;
+                shaper.boot_has_mono = has_mono;
+                return shaper;
+            }
+            let default_family = Some(win_boot_fonts::full_default_family());
+            Self::from_fonts(FontContext::new(), default_family, None, None, None)
+        }
         #[cfg(not(windows))]
-        let default_family = None;
-        Self::from_fonts(FontContext::new(), default_family, None, None, None)
+        {
+            Self::from_fonts(FontContext::new(), None, None, None, None)
+        }
+    }
+
+    /// Windows 启动快路径惰性升级：在首次遇到未覆盖字形、Emoji、非常规字重或非内置字体族时，
+    /// 一次性切换到完整系统 `FontContext::new()` 并清空依赖启动子集的缓存，确保 100% 整形等价。
+    #[cfg(windows)]
+    fn maybe_load_system_fonts(&mut self, display: &str, style: TextStyle) {
+        if !self.system_fonts_deferred {
+            return;
+        }
+        let mut use_mono = false;
+        let mut need_system = style.weight < 350
+            || style.weight >= 800
+            || style.font_stretch != FixedPercent::HUNDRED;
+
+        if !need_system && style.font_family != FontFamilyId::DEFAULT_SANS {
+            let mut matched_boot = false;
+            for item in style.font_family.families() {
+                match *item {
+                    FontFamilyItem::Named(name) => {
+                        if name.eq_ignore_ascii_case("Segoe UI") {
+                            matched_boot = true;
+                            use_mono = false;
+                            break;
+                        }
+                        if self.boot_has_mono && name.eq_ignore_ascii_case("Consolas") {
+                            matched_boot = true;
+                            use_mono = true;
+                            break;
+                        }
+                        if !win_boot_fonts::is_non_windows_prefix_family(name) {
+                            break;
+                        }
+                    }
+                    FontFamilyItem::Generic(
+                        GenericFontFamily::SansSerif
+                        | GenericFontFamily::SystemUi
+                        | GenericFontFamily::UiSansSerif,
+                    ) => {
+                        matched_boot = true;
+                        use_mono = false;
+                        break;
+                    }
+                    FontFamilyItem::Generic(
+                        GenericFontFamily::Monospace | GenericFontFamily::UiMonospace,
+                    ) if self.boot_has_mono => {
+                        matched_boot = true;
+                        use_mono = true;
+                        break;
+                    }
+                    FontFamilyItem::Generic(_) => break,
+                }
+            }
+            if !matched_boot {
+                need_system = true;
+            }
+        }
+
+        if !need_system && !display.is_ascii() {
+            let Some(boot) = win_boot_fonts::get() else {
+                return self.load_system_fonts_now();
+            };
+            for ch in display.chars() {
+                if ch.is_ascii() || ch.is_control() || matches!(ch, '\u{00AD}' | '\u{FFFC}') {
+                    continue;
+                }
+                if win_boot_fonts::is_emoji_or_presentation(ch) || !boot.covers_char(use_mono, ch) {
+                    need_system = true;
+                    break;
+                }
+            }
+        }
+
+        if need_system {
+            self.load_system_fonts_now();
+        }
+    }
+
+    #[cfg(windows)]
+    fn load_system_fonts_now(&mut self) {
+        if !self.system_fonts_deferred {
+            return;
+        }
+        self.system_fonts_deferred = false;
+        self.fonts = FontContext::new();
+        self.family = Some(win_boot_fonts::full_default_family());
+        self.probes.clear();
+        self.metrics.clear();
+        self.prebreak.clear();
+        self.shaped.clear();
+        self.interval_shaped.clear();
+        self.single_line_measured.clear();
+        self.measured.clear();
     }
 
     /// 注册并校验应用资产；失败发生在构造期，不会推迟到绘制。
@@ -806,6 +918,8 @@ impl TextShaper {
             layouts: LayoutContext::new(),
             family,
             registered_fonts,
+            system_fonts_deferred: false,
+            boot_has_mono: false,
             family_lists: HashMap::new(),
             dictionary,
             hyphenator,
@@ -1001,6 +1115,10 @@ impl TextShaper {
         word_spacing_px: f32,
         primary_font: Option<&FontData>,
     ) -> Layout<()> {
+        #[cfg(windows)]
+        if self.system_fonts_deferred {
+            self.maybe_load_system_fonts(display, style);
+        }
         let Self {
             fonts,
             layouts,

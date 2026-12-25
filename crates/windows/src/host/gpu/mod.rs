@@ -630,6 +630,8 @@ impl Host {
                     .commit_submitted(scene.build_id(), was_full);
             }
             self.queue.present(frame);
+            // 立即推进一次非阻塞维护，让 `wgpu-core` 及时回收上一帧延迟释放的临时缓冲与绑定组。
+            let _ = self.device.poll(wgpu::PollType::Poll);
             window.surface_needs_present = false;
             if let Some(dcomp) = window.dcomp.as_mut() {
                 dcomp.update_clip_and_commit(width, height)?;
@@ -1344,16 +1346,22 @@ impl Host {
             let conv_key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
             window.hover_convergence.unlock_if_key_differs(conv_key);
             // 未锁定当前静止点时，先按上一帧场景重命中指针位置，避免旧 hover 残留。
-            if window
+            let hover_locked = window
                 .hover_convergence
                 .locked_hover_for(conv_key)
-                .is_none()
-            {
+                .is_some();
+            if !hover_locked {
                 self.rehit_hover(window);
             }
             let saved_hovered = window.hovered;
             let initial_candidate = window.hovered;
-            let motion_cp = window.scene_cache.motion_checkpoint();
+            // 仅在可能触发悬停二次收敛或释放按压重算时保存动效检查点；
+            // 已锁定悬停且无按压目标的稳态动画帧零 HashMap 克隆。
+            let motion_cp = if !hover_locked || window.pressed.is_some() {
+                Some(window.scene_cache.motion_checkpoint())
+            } else {
+                None
+            };
             let mut convergence = std::mem::take(&mut window.hover_convergence);
             #[cfg(test)]
             let mut total_builds = 0usize;
@@ -1370,10 +1378,8 @@ impl Host {
                     refresh_interaction_paths(snapshot, window, kb_pressed);
                     if first_pass {
                         sync_motion_clock(window, motion_now, motion_delta);
-                    } else {
-                        window
-                            .scene_cache
-                            .restore_motion_checkpoint(motion_cp.clone());
+                    } else if let Some(cp) = motion_cp.as_ref() {
+                        window.scene_cache.restore_motion_checkpoint(cp.clone());
                     }
                     build_once(host_ref, window, first_pass.then_some(delta).flatten())
                 },
@@ -1428,9 +1434,9 @@ impl Host {
                         }
                         window.hovered = candidate;
                         refresh_interaction_paths(snapshot, window, kb_pressed);
-                        window
-                            .scene_cache
-                            .restore_motion_checkpoint(motion_cp.clone());
+                        if let Some(cp) = motion_cp.as_ref() {
+                            window.scene_cache.restore_motion_checkpoint(cp.clone());
+                        }
                         build_once(host_ref, window, None)
                     },
                     |built| host_ref.hover_hit_at(built, point),
@@ -1904,7 +1910,8 @@ pub(super) fn request_backend_inner(
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), HostError> {
     let mut options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
+        // 桌面 UI 优先与 DWM 同卡的低功耗主显适配器，避免唤醒休眠独显（+150–300ms）与跨卡拷贝。
+        power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: surface,
         force_fallback_adapter: false,
         ..Default::default()
@@ -1915,7 +1922,24 @@ pub(super) fn request_backend_inner(
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&options)) else {
             continue;
         };
-        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) {
+        let adapter_limits = adapter.limits();
+        // 限制非采样器描述符上限，避免 DX12 默认按 1_000_000 槽位预分配 32-64 MB GPU 描述符堆。
+        let required_limits = wgpu::Limits {
+            max_non_sampler_bindings: adapter_limits.max_non_sampler_bindings.min(4_096),
+            ..Default::default()
+        };
+        // 有界子分配块（设备/主机上传均按 `gpu-allocator` 4 MiB 下限起步，上限 8 MiB），
+        // 杜绝默认 `Performance` 预提交 128 MiB 设备块 + 64/128 MiB 主机上传块导致静止与动画内存暴涨。
+        let desc = wgpu::DeviceDescriptor {
+            label: Some("zenui host device"),
+            required_features: wgpu::Features::empty(),
+            required_limits,
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+            },
+            ..Default::default()
+        };
+        match pollster::block_on(adapter.request_device(&desc)) {
             Ok((device, queue)) => return Ok((adapter, device, queue)),
             Err(error) => device_error = Some(error.to_string()),
         }

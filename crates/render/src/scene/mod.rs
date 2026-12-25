@@ -510,6 +510,11 @@ impl Scene {
         self.patch_manifest.as_deref()
     }
 
+    /// 增量发射产出的精确脏项清单共享句柄；供 `PaintFrame` 与增量 SDF 规划器零拷贝持有。
+    pub(crate) fn patch_manifest_arc(&self) -> Option<&Arc<ScenePatchManifest>> {
+        self.patch_manifest.as_ref()
+    }
+
     /// 构建该场景的 viewport；scale 未参与布局。
     pub const fn viewport(&self) -> Viewport {
         self.viewport
@@ -653,6 +658,11 @@ impl Scene {
     /// 沿指定滚动轴解析指针下的滚动链，严格遵守每容器的 `overscroll-behavior-{x,y}` 阻断边界。
     pub fn scroll_chain_at_axis(&self, point: Point, axis: ScrollAxis) -> Vec<Option<NodeId>> {
         scroll_snap::scroll_chain_at_axis(self, point, axis)
+    }
+
+    /// 本次场景是否由 Tier-1A/1B/1C 纯视觉/叶变换增量补丁产出（布局几何与滚动范围严格不变）。
+    pub fn is_incremental_patch(&self) -> bool {
+        self.patch_manifest.is_some()
     }
 
     /// 覆盖式滚动条列表（按发射顺序：窗口根在前，元素容器在后；实际绘制与遮挡顺序以

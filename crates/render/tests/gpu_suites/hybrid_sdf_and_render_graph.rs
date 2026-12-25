@@ -963,3 +963,178 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
         "5x5 dot apex pixel (122, 20) must match exact ~4, got {dot_px:?}"
     );
 }
+
+#[test]
+fn hybrid_sdf_analytical_tiny_circle_huge_radius_and_rotating_spinner_partial_parity() {
+    use std::time::Duration;
+
+    let Some(context) = context() else {
+        return;
+    };
+
+    // 1. 解析闭式圆角边界精度验证：
+    //    - 2×2 微圆（r = 1px，单像素含圆角）精确四分圆面积 pi/4 ≈ 0.7854 -> 255*(1 - 0.7854) ≈ 55；
+    //    - 1×1 微圆（r = 0.5px，四角共处同一像素 [50..51]×[20..21]）精确总面积 pi/4 ≈ 0.7854 -> ~55；
+    //    - r = 50_000 极大圆角（有理化 + 泰勒闭式弓形面积，零 float32 灾难性相消）：
+    //      左上角位于 (10, 40)，像素 (100, 40) 距切点 Δx = 90，垂落 y = r - sqrt(r^2 - 90^2) ≈ 0.081，
+    //      覆盖率应非常接近 1 - 0.081 = 0.919 -> 255*(1 - 0.919) ≈ 21（若发生 r^2 - x^2 溢出/相消会退化为 0 或 255）。
+    let mut app_geo = Runtime::new();
+    app_geo
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 240px; height: 140px; background-color: #ffffff; position: relative; overflow: hidden"
+                >
+                    <view
+                        aria:label="dot2"
+                        style="position: absolute; left: 20px; top: 20px; width: 2px; height: 2px; border-radius: 1px; background-color: #000000"
+                    />
+                    <view
+                        aria:label="dot1"
+                        style="position: absolute; left: 50px; top: 20px; width: 1px; height: 1px; border-radius: 0.5px; background-color: #000000"
+                    />
+                    <view
+                        aria:label="huge-r"
+                        style="position: absolute; left: -49890px; top: 40px; width: 100000px; height: 100000px; border-radius: 50000px; background-color: #000000"
+                    />
+                </view>
+            }
+        })
+        .expect("mount extreme sdf geometry");
+    let sc_geo = scene(&app_geo.presentation().expect("snap"), 240.0, 140.0, 1.0);
+    let mut r_geo = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 240, 140).expect("cfg"),
+    );
+    let px_geo = render_into(
+        &context,
+        &mut r_geo,
+        &sc_geo,
+        wgpu::TextureFormat::Bgra8Unorm,
+        240,
+        140,
+    );
+    assert!(
+        r_geo.last_sdf_instance_counts().0 >= 4,
+        "extreme radius shapes must render on SDF quad pipeline"
+    );
+    let p_dot2 = px_geo.at(20, 20);
+    assert!(
+        (p_dot2[0] as i32 - 55).abs() <= 2,
+        "2x2 circle quadrant pixel must match exact pi/4 coverage (~55), got {p_dot2:?}"
+    );
+    let p_dot1 = px_geo.at(50, 20);
+    assert!(
+        (p_dot1[0] as i32 - 55).abs() <= 2,
+        "1x1 circle single-pixel 4-corner sum must match exact pi/4 coverage (~55), got {p_dot1:?}"
+    );
+    // 圆心在 x = -49890 + 50000 = 110, y = 40 + 50000 = 50040；
+    // 在 x = 200（Δx = 90）处，像素 [200..201] 覆盖 Δx ∈ [90, 91]，弓高 ≈ (90.5^2)/(2*50000) = 0.0819，
+    // 覆盖率 ≈ 0.9181 -> 255 * 0.0819 ≈ 21。
+    let p_huge = px_geo.at(200, 40);
+    assert!(
+        (p_huge[0] as i32 - 21).abs() <= 2,
+        "r=50000 analytical corner spandrel at (200, 40) must be cancellation-free (~21), got {p_huge:?}"
+    );
+    // 圆弧顶点正上方 y = 39 必须纯白，顶点内部 y = 41 必须纯黑。
+    assert_eq!(px_geo.at(110, 39), [255, 255, 255, 255]);
+    assert_eq!(px_geo.at(110, 41), [0, 0, 0, 255]);
+
+    // 2. 旋转 `animate-spin` 图标在 SDF 卡片旁连续旋转并跨越 1000ms 回绕：
+    //    验证增量局部规划 + `PersistentTarget` 与冷全帧渲染逐像素一致。
+    let mut app_spin = Runtime::new();
+    app_spin
+        .mount(|| {
+            view! {
+                <view
+                    aria:label="canvas"
+                    style="width: 240px; height: 120px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="card-left"
+                        style="margin-left: 16px; margin-top: 20px; width: 96px; height: 48px; background-color: #1e293b; border-radius: 10px; border: 1px solid #334155; padding: 16px 12px"
+                    >
+                        <icon
+                            name="loader-2"
+                            class="animate-spin"
+                            style="width: 16px; height: 16px; color: #f8fafc"
+                        />
+                    </view>
+                    <view
+                        aria:label="card-right"
+                        style="position: absolute; left: 128px; top: 20px; width: 96px; height: 48px; background-color: #2563eb; border-radius: 10px"
+                    />
+                </view>
+            }
+        })
+        .expect("mount spinner scene");
+
+    let viewport = Viewport::new(240.0, 120.0, 1.0).expect("vp");
+    let mut sc_cache = SceneCache::new();
+    let env = test_env();
+    let paths = InteractionPaths::default();
+    let snap = app_spin.presentation().expect("snap");
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 240, 120).expect("cfg"),
+    );
+    let mut paint = PaintCache::new();
+    let mut persistent = PersistentTarget::new();
+
+    // Frame 0 (`t=0`) 与 Frame 1 (`t=120ms`, `transform: none -> rotate`) 建立持久目标与叶变换树。
+    let s0 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s0");
+    {
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let stats = renderer
+            .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut encoder)
+            .expect("frame 0");
+        context.queue().submit([encoder.finish()]);
+        persistent.commit_submitted(1, !stats.partial_encode());
+        paint.commit();
+    }
+    sc_cache.advance(Duration::from_millis(120));
+    let s1 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s1");
+    {
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let stats = renderer
+            .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut encoder)
+            .expect("frame 1");
+        context.queue().submit([encoder.finish()]);
+        persistent.commit_submitted(2, !stats.partial_encode());
+        paint.commit();
+    }
+
+    // 推进多帧（含跨越 1000ms 周期 `960ms -> 1020ms` 回绕），每帧均走 Tier-1C + partial_encode 且与冷全帧零像素差分。
+    for (frame_idx, step_ms) in [240_u64, 240, 360, 60, 120].into_iter().enumerate() {
+        sc_cache.advance(Duration::from_millis(step_ms));
+        let sc = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("sc");
+        assert!(
+            sc.is_incremental_patch(),
+            "spinner frame {frame_idx} (+{step_ms}ms) must stay on Tier-1C incremental patch"
+        );
+        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let stats = renderer
+            .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut encoder)
+            .expect("spinner partial");
+        context.queue().submit([encoder.finish()]);
+        persistent.commit_submitted(frame_idx as u64 + 3, !stats.partial_encode());
+        paint.commit();
+        assert!(
+            stats.partial_encode(),
+            "spinner frame {frame_idx} (+{step_ms}ms) must take partial encode fast path"
+        );
+        let partial_px = Pixels::read(
+            &context,
+            persistent.texture().expect("persistent tex"),
+            240,
+            120,
+        );
+        let full_px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 240, 120);
+        assert_eq!(
+            partial_px.differing(&full_px),
+            Vec::new(),
+            "spinner partial encode frame {frame_idx} (+{step_ms}ms) must match cold full render pixel-for-pixel"
+        );
+    }
+}

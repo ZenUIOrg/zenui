@@ -31,7 +31,9 @@ pub(crate) struct PaintFrame {
     pub(crate) palette: RenderPalette,
     viewport: Viewport,
     revision: u64,
-    scene_id: u64,
+    pub(crate) scene_id: u64,
+    /// 若本帧经 O(K) 增量清单差分产出，保留原始补丁清单供混合 SDF 规划器复用 O(K) 缓存。
+    pub(crate) patch_manifest: Option<Arc<ScenePatchManifest>>,
     /// 是否由增量补丁清单产出且保持既有 `by_key` / `order` 拓扑不变（`commit` 时 O(1) 复用）。
     preserved_key_order: bool,
 }
@@ -295,6 +297,7 @@ impl PaintCache {
                 caret_visible,
                 revision,
                 scene_id: scene.build_id(),
+                patch_manifest: None,
                 preserved_key_order: true,
             });
             return PaintStats {
@@ -349,6 +352,7 @@ impl PaintCache {
                 palette,
                 revision,
                 scene_id: scene.build_id(),
+                patch_manifest: scene.patch_manifest_arc().map(Arc::clone),
                 preserved_key_order: true,
             });
             return stats;
@@ -401,6 +405,7 @@ impl PaintCache {
             palette,
             revision,
             scene_id: scene.build_id(),
+            patch_manifest: None,
             preserved_key_order: false,
         });
         stats

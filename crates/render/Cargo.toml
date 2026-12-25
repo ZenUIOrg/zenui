@@ -24,6 +24,15 @@ wgpu.workspace = true
 zenui-presentation.workspace = true
 zenui-style.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, features = ["dx12"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan"] }
+
 [dev-dependencies]
 icu_provider.workspace = true
 icu_segmenter.workspace = true

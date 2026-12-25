@@ -349,7 +349,7 @@ pub(super) fn scene_env(
     } else {
         (cached_theme(), None)
     };
-    let mut env = SceneEnv::default()
+    let mut env = SceneEnv::with_base_theme(theme)
         .with_direction(host.direction)
         .with_icons(Arc::clone(&host.icons))
         .with_images(Arc::clone(&host.images))
@@ -370,8 +370,7 @@ pub(super) fn scene_env(
         .with_high_contrast(preferences.high_contrast())
         .with_forced_colors(preferences.forced_colors())
         .with_reduced_motion(preferences.reduced_motion())
-        .with_env_generation(window.env_generation)
-        .with_theme(theme);
+        .with_env_generation(window.env_generation);
     if let Some(palette) = system_colors {
         env = env.with_system_colors(palette);
     }
