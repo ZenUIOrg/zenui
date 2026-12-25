@@ -353,12 +353,16 @@ impl SdfMaskAtlas {
         self.generation
     }
 
-    /// 帧首调用：若上一帧发生图集溢出，在此处安全清空货架与缓存表（不抹零 1 MiB 缓冲）。
+    /// 帧首调用：若上一帧发生图集溢出，清空货架/缓存表并将 CPU/GPU 像素全量归零，
+    /// 确保双线性采样在 1px 保护环外侧 0.5px 处绝不会混入上一代陈旧像素。
     pub(super) fn begin_frame(&mut self) {
         if self.needs_reset {
             self.shelves.clear();
             self.next_y = 0;
-            self.dirty_rect = None;
+            if !self.cpu_pixels.is_empty() {
+                self.cpu_pixels.fill(0);
+            }
+            self.dirty_rect = self.gpu.is_some().then_some([0, 0, ATLAS_DIM, ATLAS_DIM]);
             self.glyph_cache.clear();
             self.icon_cache.clear();
             self.needs_reset = false;
@@ -602,28 +606,30 @@ impl SdfMaskAtlas {
             return Some(AtlasSlot::Empty);
         }
 
-        let min_x = bbox.x0.floor() as i32;
-        let max_x = bbox.x1.ceil() as i32 + 1;
-        let min_y = bbox.y0.floor() as i32;
-        let max_y = bbox.y1.ceil() as i32;
-        let w_i32 = max_x - min_x;
-        let h_i32 = max_y - min_y;
-        if w_i32 <= 0 || h_i32 <= 0 {
+        let min_x = bbox.x0.floor() as i64;
+        let max_x = (bbox.x1.ceil() as i64).saturating_add(1);
+        let min_y = bbox.y0.floor() as i64;
+        let max_y = bbox.y1.ceil() as i64;
+        let w_i64 = max_x.saturating_sub(min_x);
+        let h_i64 = max_y.saturating_sub(min_y);
+        if w_i64 <= 0 || h_i64 <= 0 {
             self.glyph_cache.insert(key, AtlasSlot::Empty);
             return Some(AtlasSlot::Empty);
         }
-        if w_i32 > i32::from(MAX_TILE_DIM)
-            || h_i32 > i32::from(MAX_TILE_DIM)
-            || min_x < i32::from(i16::MIN)
-            || min_x > i32::from(i16::MAX)
-            || min_y < i32::from(i16::MIN)
-            || min_y > i32::from(i16::MAX)
+        if w_i64 > i64::from(MAX_TILE_DIM)
+            || h_i64 > i64::from(MAX_TILE_DIM)
+            || min_x < i64::from(i16::MIN)
+            || min_x > i64::from(i16::MAX)
+            || min_y < i64::from(i16::MIN)
+            || min_y > i64::from(i16::MAX)
         {
             return None;
         }
 
-        let w = w_i32 as u16;
-        let h = h_i32 as u16;
+        let w = w_i64 as u16;
+        let h = h_i64 as u16;
+        let min_x = min_x as i32;
+        let min_y = min_y as i32;
         let (slot_x, slot_y) = self.alloc_tile_with_guard(w, h)?;
         let content_x = slot_x + 1;
         let content_y = slot_y + 1;
@@ -743,27 +749,29 @@ impl SdfMaskAtlas {
             return Some(AtlasSlot::Empty);
         }
 
-        let min_x = clip_x0.floor() as i32;
-        let min_y = clip_y0.floor() as i32;
-        let max_x = clip_x1.ceil() as i32;
-        let max_y = clip_y1.ceil() as i32;
-        let w_i32 = max_x - min_x;
-        let h_i32 = max_y - min_y;
-        if w_i32 <= 0 || h_i32 <= 0 {
+        let min_x = clip_x0.floor() as i64;
+        let min_y = clip_y0.floor() as i64;
+        let max_x = clip_x1.ceil() as i64;
+        let max_y = clip_y1.ceil() as i64;
+        let w_i64 = max_x.saturating_sub(min_x);
+        let h_i64 = max_y.saturating_sub(min_y);
+        if w_i64 <= 0 || h_i64 <= 0 {
             return Some(AtlasSlot::Empty);
         }
-        if w_i32 > i32::from(MAX_TILE_DIM)
-            || h_i32 > i32::from(MAX_TILE_DIM)
-            || min_x < i32::from(i16::MIN)
-            || min_x > i32::from(i16::MAX)
-            || min_y < i32::from(i16::MIN)
-            || min_y > i32::from(i16::MAX)
+        if w_i64 > i64::from(MAX_TILE_DIM)
+            || h_i64 > i64::from(MAX_TILE_DIM)
+            || min_x < i64::from(i16::MIN)
+            || min_x > i64::from(i16::MAX)
+            || min_y < i64::from(i16::MIN)
+            || min_y > i64::from(i16::MAX)
         {
             return None;
         }
 
-        let w = w_i32 as u16;
-        let h = h_i32 as u16;
+        let w = w_i64 as u16;
+        let h = h_i64 as u16;
+        let min_x = min_x as i32;
+        let min_y = min_y as i32;
         let design_stroke = if icon.stroke() == 0.0 {
             0.0
         } else {
@@ -1122,5 +1130,26 @@ mod tests {
             "hinted vs unhinted upem-scaled masks must differ on Tuffy 20px"
         );
         assert!(any_aliased_ink, "aliased glyphs must produce non-empty ink");
+    }
+
+    #[test]
+    fn atlas_reset_zeroes_entire_canvas_beyond_guard_rings() {
+        let mut atlas = SdfMaskAtlas::new();
+        let (x, y) = atlas.alloc_tile_with_guard(16, 16).expect("alloc tile");
+        let stale_off = (usize::from(y) + 20) * (ATLAS_DIM as usize) + usize::from(x) + 20;
+        atlas.cpu_pixels[stale_off] = 255;
+        atlas.needs_reset = true;
+        let gen_before = atlas.generation();
+
+        atlas.begin_frame();
+        assert_eq!(atlas.generation(), gen_before + 1);
+        assert_eq!(
+            atlas.cpu_pixels[stale_off], 0,
+            "atlas reset must clear all stale texels beyond new tile guard rings"
+        );
+        assert!(
+            atlas.cpu_pixels.iter().all(|&b| b == 0),
+            "entire 1 MiB atlas canvas must be zero after reset"
+        );
     }
 }

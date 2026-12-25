@@ -411,22 +411,31 @@ fn fill_border_ring(
         }
     }
     let mut ring = build_rounded_rect_path(outer_rect, outer_corners);
+    let mut needs_outer_clip = false;
     if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
-        let inner_corners = outer_corners
-            .inset(
-                f64::from(widths[0]),
-                f64::from(widths[1]),
-                f64::from(widths[2]),
-                f64::from(widths[3]),
-            )
-            .clamp_overlap(inner_rect.width(), inner_rect.height());
+        let inner_raw = outer_corners.inset(
+            f64::from(widths[0]),
+            f64::from(widths[1]),
+            f64::from(widths[2]),
+            f64::from(widths[3]),
+        );
+        let inner_corners = inner_raw.clamp_overlap(inner_rect.width(), inner_rect.height());
+        // 窄高非等宽圆角盒叠角缩减可能导致内弧半径小于外弧而突出外框；补外框裁剪使 EvenOdd 严格等于 `outer \ inner`。
+        needs_outer_clip = inner_corners != inner_raw;
         let inner_path = build_rounded_rect_path(inner_rect, inner_corners);
         append_path(&mut ring, &inner_path);
+    }
+    if needs_outer_clip {
+        let outer_clip = build_rounded_rect_path(outer_rect, outer_corners);
+        target.push_clip_path(&outer_clip);
     }
     target.set_paint(color(paint));
     target.set_fill_rule(Fill::EvenOdd);
     target.fill_path(&ring);
     target.set_fill_rule(Fill::NonZero);
+    if needs_outer_clip {
+        target.pop_clip();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

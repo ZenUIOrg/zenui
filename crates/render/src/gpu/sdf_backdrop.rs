@@ -265,7 +265,8 @@ fn try_build_element_sdf_backdrop_inner(
                 }
                 border_is_dashed = true;
             } else {
-                // 逐角核验：任一非零圆角要求相邻两条边宽相等，避免内角退化为椭圆。
+                // 逐角核验：任一非零圆角要求相邻两条边宽相等，避免内角退化为椭圆；
+                // 窄高非等宽盒叠角缩减时，着色器通过 `cov_inner = min(cov_inner, cov_outer)` 精确计算 `outer ∩ inner`。
                 let corner_ok = (phys_radii[0] <= 1e-6 || (phys_bw[0] - phys_bw[3]).abs() <= 1e-4)
                     && (phys_radii[1] <= 1e-6 || (phys_bw[0] - phys_bw[1]).abs() <= 1e-4)
                     && (phys_radii[2] <= 1e-6 || (phys_bw[2] - phys_bw[1]).abs() <= 1e-4)

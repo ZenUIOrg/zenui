@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+#[cfg(feature = "dynamic-class")]
 use std::convert::Infallible;
 
 use zenui_presentation::{SnapshotAttr, SnapshotSemantics, SnapshotValue};
@@ -516,6 +517,9 @@ pub(crate) fn compile_dynamic_class_sheet(
     }
     #[cfg(not(feature = "dynamic-class"))]
     {
+        // 关闭 `dynamic-class` 时只允许内置标记类与作用域 `css!` 钩子类，其余动态工具类返回显式能力错误；
+        // 使用独立共享空 `CompiledSheet` 经 `try_intern_compiled_class` 驻留，绝不触碰全局 Tailwind 下沉池
+        // `lowered_class_sheet_pool()`，避免与编译期静态 `class="..."` 互相污染。
         for &tok in &raw_tokens {
             if !is_allowed_unknown(tok) {
                 return Err(StyleMountError::Capability {
@@ -526,12 +530,13 @@ pub(crate) fn compile_dynamic_class_sheet(
                 });
             }
         }
+        static EMPTY_MARKER_COMPILED: std::sync::OnceLock<CompiledSheet> =
+            std::sync::OnceLock::new();
+        let empty = EMPTY_MARKER_COMPILED
+            .get_or_init(CompiledSheet::empty)
+            .clone();
         let refs: Vec<&str> = canonical.iter().map(String::as_str).collect();
-        let sheet = Sheet::try_intern_lowered_class_with(&refs, || {
-            Ok::<_, Infallible>(CompiledSheet::empty())
-        })
-        .expect("infallible closure")
-        .map_err(|_| {
+        let sheet = Sheet::try_intern_compiled_class(&refs, empty).map_err(|_| {
             StyleMountError::Capacity("class token sheet interner reached its capacity limit")
         })?;
         Ok(Some(SheetRef::new(sheet)))

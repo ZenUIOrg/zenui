@@ -13,6 +13,7 @@ use wgpu::{
 };
 
 const BUCKET_PX: u32 = 256;
+const MAX_OPACITY_ATLAS_DIM: u32 = 2048;
 const IDLE_RECLAIM_FRAMES: u32 = 60;
 
 #[derive(Clone, Copy, Debug)]
@@ -66,20 +67,21 @@ impl SdfOpacityScratch {
         self.used_h = 0;
     }
 
-    /// 尝试在 `[max_dim × max_dim]` 约束内为 `(w, h)` 内容分配含 1px 透明保护环的槽位。
+    /// 尝试在 `[max_dim.min(2048) × max_dim.min(2048)]` 约束内为 `(w, h)` 内容分配含 1px 透明保护环的槽位。
     pub(super) fn alloc_slot(&mut self, w: u32, h: u32, max_dim: u32) -> Option<OpacitySlotAlloc> {
+        let cap_dim = max_dim.min(MAX_OPACITY_ATLAS_DIM);
         let alloc_w = w.checked_add(2)?;
         let alloc_h = h.checked_add(2)?;
-        if alloc_w > max_dim || alloc_h > max_dim {
+        if alloc_w > cap_dim || alloc_h > cap_dim {
             return None;
         }
-        // 使用既有已分配宽度（若有）作为首选行宽，否则按 `max_dim.min(2048)` 折行，避免细长纹理。
+        // 使用既有已分配宽度（若有）作为首选行宽，否则按 `cap_dim` 折行，避免细长纹理。
         let target_row_w = self
             .gpu
             .as_ref()
-            .map_or(2048_u32.min(max_dim), |g| g.width)
+            .map_or(cap_dim, |g| g.width)
             .max(alloc_w)
-            .min(max_dim);
+            .min(cap_dim);
 
         let mut best_idx: Option<usize> = None;
         let mut best_waste = u32::MAX;
@@ -106,7 +108,7 @@ impl SdfOpacityScratch {
             shelf.cursor_x += alloc_w;
             (x, y)
         } else {
-            if self.next_y.saturating_add(alloc_h) > max_dim {
+            if self.next_y.saturating_add(alloc_h) > cap_dim {
                 return None;
             }
             let y = self.next_y;
@@ -158,17 +160,22 @@ impl SdfOpacityScratch {
         Some(chosen)
     }
 
-    /// 惰性分配或重建与 `planned_tex_size` 严格一致的 GPU 纹理与最近邻采样绑定组。
+    /// 惰性分配或重建与 `req_size` 严格一致的 GPU 纹理与最近邻采样绑定组。
+    ///
+    /// 显式接受调用方传入的规划尺寸 `req_size`，确保即便 60 帧闲置回收释放了旧纹理后，
+    /// 增量规划快路径再次命中不透明度组时也能立即按原槽位尺寸无损重建 GPU 纹理与绑定组。
     pub(super) fn ensure_gpu(
         &mut self,
         device: &Device,
         format: TextureFormat,
         bgl: &BindGroupLayout,
+        req_size: (u32, u32),
     ) -> Option<(&TextureView, &BindGroup, (u32, u32))> {
-        let (tw, th) = self.planned_tex_size;
+        let (tw, th) = req_size;
         if tw == 0 || th == 0 {
             return None;
         }
+        self.planned_tex_size = req_size;
         self.idle_frames = 0;
         let reuse = self
             .gpu

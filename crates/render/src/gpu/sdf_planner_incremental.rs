@@ -4,7 +4,7 @@ use zenui_style::cascade::BlendModeVal;
 
 use crate::layout::geometry::Rect;
 use crate::paint::{PaintFrame, PartialEncodePlan};
-use crate::scene::{DisplayItem, DisplayPayload, ElementPart, PropertyTrees};
+use crate::scene::{DisplayItem, DisplayPayload, EffectId, ElementPart, PropertyTrees};
 
 use super::super::RenderPalette;
 use super::super::sdf_atlas::SdfMaskAtlas;
@@ -55,6 +55,7 @@ pub(super) fn try_collect_opacity_group(
 
     if group_bounds[2] <= group_bounds[0] || group_bounds[3] <= group_bounds[1] {
         ctx.ops.push(PlannedOpKind::PureSdfOpacityGroup {
+            effect_id: span.effect_id,
             item_start: span.item_start,
             item_end: span.item_end,
             dst_rect: [0.0; 4],
@@ -73,6 +74,7 @@ pub(super) fn try_collect_opacity_group(
     let h = py1.saturating_sub(py0);
     if w == 0 || h == 0 {
         ctx.ops.push(PlannedOpKind::PureSdfOpacityGroup {
+            effect_id: span.effect_id,
             item_start: span.item_start,
             item_end: span.item_end,
             dst_rect: [0.0; 4],
@@ -134,6 +136,7 @@ pub(super) fn try_collect_opacity_group(
     }
 
     ctx.ops.push(PlannedOpKind::PureSdfOpacityGroup {
+        effect_id: span.effect_id,
         item_start: span.item_start,
         item_end: span.item_end,
         dst_rect: [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
@@ -210,6 +213,24 @@ fn try_collect_one_opacity_item(
         }
         ItemLowerResult::SplitSdfAndVello { .. } | ItemLowerResult::VelloOnly => {
             *all_pure = false;
+        }
+    }
+}
+
+fn ancestor_has_gpu_layer(pt: &PropertyTrees, start: EffectId) -> bool {
+    let mut eid = start;
+    loop {
+        let eff = pt.effects.get(eid);
+        if eff.needs_offscreen_slot()
+            || eff.mix_blend_mode != BlendModeVal::Normal
+            || eff.clip_path.is_some()
+            || eff.opacity < 1.0 - 1e-4
+        {
+            return true;
+        }
+        match eff.parent {
+            Some(p) => eid = p,
+            None => return false,
         }
     }
 }
@@ -353,6 +374,7 @@ pub(super) fn try_plan_partial_incremental(
                     },
             } => {
                 if *rec_idx != idx
+                    || ancestor_has_gpu_layer(pt, item.effect_id)
                     || !shadows.is_empty()
                     || !backdrop_quads.is_empty()
                     || fg_prims.len() != 1
@@ -396,11 +418,37 @@ pub(super) fn try_plan_partial_incremental(
                 }
             }
             PlannedOpKind::PureSdfOpacityGroup {
+                effect_id,
                 dst_rect,
                 slot: Some(slot),
+                opacity,
                 children,
                 ..
             } => {
+                // Tier-1B 实时变更了效果组不透明度、组内嵌套子效果或祖先出现新 GPU 图层时退回全量规划，杜绝过期透明度。
+                let eff = pt.effects.get(*effect_id);
+                if eff.needs_offscreen_slot()
+                    || eff.mix_blend_mode != BlendModeVal::Normal
+                    || eff.clip_path.is_some()
+                    || eff.opacity <= 0.0
+                    || eff.opacity >= 1.0 - 1e-4
+                    || (eff.opacity - *opacity).abs() > 1e-6
+                    || eff.parent.is_some_and(|p| ancestor_has_gpu_layer(pt, p))
+                {
+                    return None;
+                }
+                let mut sub_eid = item.effect_id;
+                while sub_eid != *effect_id {
+                    let sub_eff = pt.effects.get(sub_eid);
+                    if sub_eff.needs_offscreen_slot()
+                        || sub_eff.mix_blend_mode != BlendModeVal::Normal
+                        || sub_eff.clip_path.is_some()
+                        || sub_eff.opacity < 1.0 - 1e-4
+                    {
+                        return None;
+                    }
+                    sub_eid = sub_eff.parent?;
+                }
                 let child = scratch.opacity_children_arena[children.clone()]
                     .iter()
                     .find(|c| c.item_idx == idx)?;
@@ -462,7 +510,7 @@ pub(super) fn try_plan_partial_incremental(
         }
     }
 
-    // 2. 仅当存在包围盒变化的补丁项时，校验邻域内无任何 Pre/Vello/Post 阶段翻转。
+    // 2. 仅当存在包围盒变化的补丁项时，校验邻域、全部不透明度组与多补丁两两配对无任何阶段翻转。
     if !scratch.neighbor_query_rects.is_empty() {
         dl.spatial_grid.query_rects(
             &scratch.neighbor_query_rects,
@@ -470,80 +518,132 @@ pub(super) fn try_plan_partial_incremental(
             &mut scratch.neighbor_candidates,
         );
 
+        let validate_pair_against_static = |op_idx: u32,
+                                            is_patched_vello: bool,
+                                            old_b: [f32; 4],
+                                            new_b: [f32; 4],
+                                            other_op_idx: u32|
+         -> bool {
+            if other_op_idx == u32::MAX || other_op_idx == op_idx {
+                return true;
+            }
+            let other_phase = scratch.phases[other_op_idx as usize];
+            if is_patched_vello {
+                match &scratch.ops[other_op_idx as usize] {
+                    PlannedOpKind::VelloOnly { .. } => true,
+                    PlannedOpKind::PureSdf { bounds: ob, .. }
+                    | PlannedOpKind::PureSdfOpacityGroup { dst_rect: ob, .. } => {
+                        if other_op_idx < op_idx && other_phase == OpPhase::PreSdf {
+                            return true;
+                        }
+                        aa_rects_overlap(*ob, old_b) == aa_rects_overlap(*ob, new_b)
+                    }
+                    PlannedOpKind::SplitSdfAndVello {
+                        backdrop_bounds: ob,
+                        ..
+                    } => {
+                        if other_op_idx < op_idx {
+                            return true;
+                        }
+                        aa_rects_overlap(*ob, old_b) == aa_rects_overlap(*ob, new_b)
+                    }
+                }
+            } else {
+                // 补丁项为 `PureSdf`：同阶段（Pre/Pre 或 Post/Post）天然保持展示序，
+                // 其余任意跨阶段（含 Pre↔Post 与 Vello）或混合拆分邻居重叠翻转一律退回全量规划。
+                let patched_phase = scratch.phases[op_idx as usize];
+                match &scratch.ops[other_op_idx as usize] {
+                    PlannedOpKind::PureSdf { bounds: ob, .. }
+                    | PlannedOpKind::PureSdfOpacityGroup { dst_rect: ob, .. } => {
+                        if other_phase == patched_phase && patched_phase != OpPhase::Vello {
+                            return true;
+                        }
+                        aa_rects_overlap(*ob, old_b) == aa_rects_overlap(*ob, new_b)
+                    }
+                    PlannedOpKind::VelloOnly { bounds: ob, .. } => {
+                        aa_rects_overlap(*ob, old_b) == aa_rects_overlap(*ob, new_b)
+                    }
+                    PlannedOpKind::SplitSdfAndVello {
+                        backdrop_bounds,
+                        foreground_bounds,
+                        ..
+                    } => {
+                        aa_rects_overlap(*backdrop_bounds, old_b)
+                            == aa_rects_overlap(*backdrop_bounds, new_b)
+                            && aa_rects_overlap(*foreground_bounds, old_b)
+                                == aa_rects_overlap(*foreground_bounds, new_b)
+                    }
+                }
+            }
+        };
+
         for &(op_idx, new_b) in &scratch.patched_bounds_updates {
             let (is_patched_vello, old_b) = match scratch.ops[op_idx as usize] {
                 PlannedOpKind::VelloOnly { bounds, .. } => (true, bounds),
                 PlannedOpKind::PureSdf { bounds, .. } => (false, bounds),
                 _ => return None,
             };
+            // 2a. 核验 `SpatialGrid` 邻域内全部未同帧移动的邻居。
             for &other_item_idx in &scratch.neighbor_candidates {
                 let other_op_idx = scratch.item_to_op[other_item_idx as usize];
-                if other_op_idx == u32::MAX || other_op_idx == op_idx {
+                if scratch
+                    .patched_bounds_updates
+                    .iter()
+                    .any(|&(p_idx, _)| p_idx == other_op_idx)
+                {
                     continue;
                 }
-                let other_phase = scratch.phases[other_op_idx as usize];
-                if is_patched_vello {
-                    match &scratch.ops[other_op_idx as usize] {
-                        PlannedOpKind::VelloOnly { .. } => {}
-                        PlannedOpKind::PureSdf { bounds: ob, .. }
-                        | PlannedOpKind::PureSdfOpacityGroup { dst_rect: ob, .. } => {
-                            if other_op_idx < op_idx && other_phase == OpPhase::PreSdf {
-                                continue;
-                            }
-                            if aa_rects_overlap(*ob, old_b) != aa_rects_overlap(*ob, new_b) {
-                                return None;
-                            }
-                        }
-                        PlannedOpKind::SplitSdfAndVello {
-                            backdrop_bounds: ob,
-                            ..
-                        } => {
-                            if other_op_idx < op_idx {
-                                continue;
-                            }
-                            if aa_rects_overlap(*ob, old_b) != aa_rects_overlap(*ob, new_b) {
-                                return None;
-                            }
-                        }
-                    }
-                } else {
-                    // 补丁项为 `PureSdf`：仅当其与任何非纯-SDF 邻居的重叠关系发生变化时才可能改变阶段。
-                    let patched_phase = scratch.phases[op_idx as usize];
-                    match &scratch.ops[other_op_idx as usize] {
-                        PlannedOpKind::PureSdf { .. }
-                        | PlannedOpKind::PureSdfOpacityGroup { .. } => {
-                            if other_phase == OpPhase::Vello || patched_phase == OpPhase::Vello {
-                                let ob = match &scratch.ops[other_op_idx as usize] {
-                                    PlannedOpKind::PureSdf { bounds, .. }
-                                    | PlannedOpKind::PureSdfOpacityGroup {
-                                        dst_rect: bounds, ..
-                                    } => *bounds,
-                                    _ => continue,
-                                };
-                                if aa_rects_overlap(ob, old_b) != aa_rects_overlap(ob, new_b) {
-                                    return None;
-                                }
-                            }
-                        }
-                        PlannedOpKind::VelloOnly { bounds: ob, .. } => {
-                            if aa_rects_overlap(*ob, old_b) != aa_rects_overlap(*ob, new_b) {
-                                return None;
-                            }
-                        }
-                        PlannedOpKind::SplitSdfAndVello {
-                            backdrop_bounds,
-                            foreground_bounds,
-                            ..
-                        } => {
-                            if aa_rects_overlap(*backdrop_bounds, old_b)
-                                != aa_rects_overlap(*backdrop_bounds, new_b)
-                                || aa_rects_overlap(*foreground_bounds, old_b)
-                                    != aa_rects_overlap(*foreground_bounds, new_b)
-                            {
-                                return None;
-                            }
-                        }
-                    }
+                if !validate_pair_against_static(
+                    op_idx,
+                    is_patched_vello,
+                    old_b,
+                    new_b,
+                    other_op_idx,
+                ) {
+                    return None;
+                }
+            }
+            // 2b. 直接核验全部非空 `PureSdfOpacityGroup` 的组外接盒（绕过子项阴影外扩与多子项网格空洞）。
+            for &group_op_idx in &scratch.opacity_group_ops {
+                if !validate_pair_against_static(
+                    op_idx,
+                    is_patched_vello,
+                    old_b,
+                    new_b,
+                    group_op_idx,
+                ) {
+                    return None;
+                }
+            }
+        }
+
+        // 2c. 核验同帧同时移动的任意两项 `(i, j)` 在旧/新包围盒下的两两重叠关系，杜绝相互靠近产生 Z-order 反转。
+        let n_patched = scratch.patched_bounds_updates.len();
+        for i in 0..n_patched {
+            let (op_i, new_i) = scratch.patched_bounds_updates[i];
+            let old_i = match scratch.ops[op_i as usize] {
+                PlannedOpKind::VelloOnly { bounds, .. } | PlannedOpKind::PureSdf { bounds, .. } => {
+                    bounds
+                }
+                _ => return None,
+            };
+            let phase_i = scratch.phases[op_i as usize];
+            for j in (i + 1)..n_patched {
+                let (op_j, new_j) = scratch.patched_bounds_updates[j];
+                if op_i == op_j {
+                    continue;
+                }
+                let old_j = match scratch.ops[op_j as usize] {
+                    PlannedOpKind::VelloOnly { bounds, .. }
+                    | PlannedOpKind::PureSdf { bounds, .. } => bounds,
+                    _ => return None,
+                };
+                let phase_j = scratch.phases[op_j as usize];
+                if phase_i == phase_j && phase_i != OpPhase::Vello {
+                    continue;
+                }
+                if aa_rects_overlap(old_i, old_j) != aa_rects_overlap(new_i, new_j) {
+                    return None;
                 }
             }
         }

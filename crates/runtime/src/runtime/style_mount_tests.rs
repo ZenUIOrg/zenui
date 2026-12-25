@@ -52,6 +52,7 @@ fn static_style_attr_populates_non_empty_style_set_and_dynamic_uses_inline_decls
     assert_ne!(el2.inline_decls(), initial_inline.as_slice());
 }
 
+#[cfg(feature = "dynamic-class")]
 #[test]
 fn dynamic_class_toggles_caches_permutations_and_retains_last_on_error() {
     static CACHE: OnceLock<CompiledSheet> = OnceLock::new();
@@ -170,6 +171,7 @@ fn dynamic_class_toggles_caches_permutations_and_retains_last_on_error() {
     }
 }
 
+#[cfg(feature = "dynamic-class")]
 #[test]
 fn dynamic_class_mount_rejects_unknown_tokens_with_full_list_without_panic() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
@@ -189,6 +191,7 @@ fn dynamic_class_mount_rejects_unknown_tokens_with_full_list_without_panic() {
     );
 }
 
+#[cfg(feature = "dynamic-class")]
 #[test]
 fn invalid_dynamic_class_does_not_pollute_thread_or_global_class_pools() {
     static CACHE: OnceLock<CompiledSheet> = OnceLock::new();
@@ -291,6 +294,7 @@ fn inline_style_cached_error_propagates_to_mount_error_without_panic() {
     );
 }
 
+#[cfg(feature = "dynamic-class")]
 #[test]
 fn caller_static_class_beats_child_root_dynamic_class_on_mount_and_refresh() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
@@ -589,6 +593,7 @@ fn single_property_style_rejects_semicolon_smuggling_at_mount_and_refresh() {
     );
 }
 
+#[cfg(feature = "dynamic-class")]
 #[test]
 fn part_context_multi_dynamic_classes_and_caller_inline_precedence() {
     use crate::prelude::*;
@@ -964,4 +969,41 @@ fn override_inlines_beat_component_dynamic_longhands_and_preserve_shorthand_orde
     let (top_after, bottom_after) = resolve_pad(&rt);
     assert!((top_after - 12.0).abs() < 0.1);
     assert!((bottom_after - 30.0).abs() < 0.1);
+}
+
+#[cfg(not(feature = "dynamic-class"))]
+#[test]
+fn without_dynamic_class_feature_markers_and_hooks_stay_isolated_from_lowered_pool() {
+    static HOOK_CACHE: OnceLock<CompiledSheet> = OnceLock::new();
+    static HOOK_SCOPE: Sheet =
+        Sheet::scope_css(&["hidden"], ".hidden { padding: 6px; }", &HOOK_CACHE);
+
+    let mut scoped_compose = ComposeInput::new();
+    scoped_compose.push_scope(SheetRef::new(&HOOK_SCOPE));
+
+    // 1. 内置标记类与作用域 `css!` 钩子类在关闭 `dynamic-class` 时均被允许且复用同一表句柄。
+    let s1 = compile_dynamic_class_sheet("group hidden", &scoped_compose)
+        .expect("marker + scope hook allowed")
+        .expect("non-empty");
+    let s2 = compile_dynamic_class_sheet("hidden group", &scoped_compose)
+        .expect("permuted allowed")
+        .expect("non-empty");
+    assert!(std::ptr::eq(s1.sheet(), s2.sheet()));
+
+    // 2. 绝不写入全局 `lowered_class_sheet_pool()`：探针闭包必须未被命中。
+    let probe =
+        Sheet::try_intern_lowered_class_with(&["hidden"], || Err::<CompiledSheet, _>("miss"));
+    assert!(
+        matches!(probe, Err("miss")),
+        "no-feature dynamic hook must never poison global lowered_class_sheet_pool"
+    );
+
+    // 3. 未在作用域声明的运行期 Tailwind 工具类必须返回显式 Capability 错误。
+    let empty_compose = ComposeInput::new();
+    let err = compile_dynamic_class_sheet("p-4", &empty_compose)
+        .expect_err("runtime utility must fail without dynamic-class feature");
+    assert!(
+        matches!(err, StyleMountError::Capability { ref target, .. } if target == "dynamic-class"),
+        "expected dynamic-class Capability error, got {err:?}"
+    );
 }

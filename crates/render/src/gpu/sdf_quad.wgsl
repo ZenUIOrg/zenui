@@ -51,8 +51,61 @@ fn vs_quad(in: QuadVsIn) -> QuadVsOut {
     return out;
 }
 
-// 闭式等宽圆角矩形中线虚线覆盖率（严格对齐 `paint/border.rs`：`3w` 实段 / `2w` 间断，
-// 自顶边左圆角终点起顺时针累计周长弧长）。
+fn dash_1d_cov(
+    s_val: f32,
+    total_perim: f32,
+    dash_len: f32,
+    period: f32,
+    seam_fused: bool,
+    end_phase: f32,
+) -> f32 {
+    let s = clamp(s_val, 0.0, total_perim);
+    if seam_fused {
+        if s < 1.0 {
+            let dist_prev_gap = s + end_phase;
+            let dist_next_gap = dash_len - s;
+            return clamp(min(dist_prev_gap, dist_next_gap) + 0.5, 0.0, 1.0);
+        }
+        if s > total_perim - 1.0 {
+            let dist_prev_gap = s - (total_perim - end_phase);
+            let dist_next_gap = (total_perim - s) + dash_len;
+            return clamp(min(dist_prev_gap, dist_next_gap) + 0.5, 0.0, 1.0);
+        }
+    } else if end_phase > dash_len + 1e-4 {
+        if s > total_perim - 1.0 {
+            let tail_start = total_perim - end_phase;
+            let tail_dash_end = tail_start + dash_len;
+            let tail_cov = clamp((s - tail_start) + 0.5, 0.0, 1.0)
+                - clamp((s - tail_dash_end) + 0.5, 0.0, 1.0);
+            let wrap_next_cov = clamp((s - total_perim) + 0.5, 0.0, 1.0);
+            return clamp(tail_cov + wrap_next_cov, 0.0, 1.0);
+        }
+        if s < 1.0 {
+            let head_cov = clamp(s + 0.5, 0.0, 1.0) - clamp(s - dash_len + 0.5, 0.0, 1.0);
+            let prev_tail_gap = end_phase - dash_len;
+            let wrap_prev_cov = clamp(0.5 - (s + prev_tail_gap), 0.0, 1.0);
+            return clamp(head_cov + wrap_prev_cov, 0.0, 1.0);
+        }
+    }
+    let phase = s - floor(s / period) * period;
+    let cov = clamp(phase + 0.5, 0.0, 1.0)
+        - clamp(phase - dash_len + 0.5, 0.0, 1.0)
+        + clamp(phase - period + 0.5, 0.0, 1.0);
+    return clamp(cov, 0.0, 1.0);
+}
+
+fn box_cov_1d(p: f32, lo: f32, hi: f32) -> f32 {
+    return clamp(min(p + 0.5, hi) - max(p - 0.5, lo), 0.0, 1.0);
+}
+
+fn corner_dash_crosses(s_corner: f32, period: f32, dash_len: f32) -> bool {
+    let ph = s_corner - floor(s_corner / period) * period;
+    return ph > 1e-4 && ph < dash_len - 1e-4;
+}
+
+// 闭式等宽圆角矩形中线虚线覆盖率（严格对齐 `paint/border.rs`：`3w` 实段 / `2w` 间断、
+// `Cap::Butt` + `Join::Miter`）：圆角弧段沿弧长求值，尖角及直边区域对四条正交直边
+// 分别求半宽条带 × 端帽/斜切延伸 × 1D 虚线覆盖并取并集，消除尖角 Voronoi 误判并精确抗锯齿。
 fn dashed_ring_coverage(pos: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, w: f32) -> f32 {
     let half = 0.5 * w;
     let mx0 = bounds.x + half;
@@ -61,6 +114,9 @@ fn dashed_ring_coverage(pos: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, w: 
     let my1 = bounds.w - half;
     let mw = max(mx1 - mx0, 0.0);
     let mh = max(my1 - my0, 0.0);
+    if mw <= 1e-4 || mh <= 1e-4 {
+        return 1.0;
+    }
 
     var mr = max(radii - vec4<f32>(half), vec4<f32>(0.0));
     let sum_top = mr.x + mr.y;
@@ -100,97 +156,81 @@ fn dashed_ring_coverage(pos: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, w: 
     let end_phase = total_perim - floor(total_perim / period) * period;
     let seam_fused = end_phase > 1e-4 && end_phase <= dash_len + 1e-4;
 
-    // 尖角外侧象限遵循 `kurbo` `Join::Miter` 与 `Cap::Butt` 语义：
-    // 若虚线实段跨越拐角（含闭合路径首尾融合拐角），整块外侧斜切拐角全额填充；若间断跨越则全额留空。
-    if mr.x <= 1e-6 && pos.x < mx0 && pos.y < my0 {
-        if seam_fused {
-            return 1.0;
-        }
-        return clamp((pos.x - mx0) + 0.5, 0.0, 1.0);
-    }
-    if mr.y <= 1e-6 && pos.x > mx1 && pos.y < my0 {
-        let ph_c = s_tr - floor(s_tr / period) * period;
-        if ph_c > 1e-4 && ph_c < dash_len - 1e-4 {
-            return 1.0;
-        }
-        if ph_c > dash_len + 1e-4 {
-            return 0.0;
-        }
-        if ph_c <= 1e-4 {
-            return clamp((pos.y - my0) + 0.5, 0.0, 1.0);
-        }
-        return clamp((mx1 - pos.x) + 0.5, 0.0, 1.0);
-    }
-    if mr.z <= 1e-6 && pos.x > mx1 && pos.y > my1 {
-        let ph_c = s_br - floor(s_br / period) * period;
-        if ph_c > 1e-4 && ph_c < dash_len - 1e-4 {
-            return 1.0;
-        }
-        if ph_c > dash_len + 1e-4 {
-            return 0.0;
-        }
-        if ph_c <= 1e-4 {
-            return clamp((mx1 - pos.x) + 0.5, 0.0, 1.0);
-        }
-        return clamp((my1 - pos.y) + 0.5, 0.0, 1.0);
-    }
-    if mr.w <= 1e-6 && pos.x < mx0 && pos.y > my1 {
-        let ph_c = s_bl - floor(s_bl / period) * period;
-        if ph_c > 1e-4 && ph_c < dash_len - 1e-4 {
-            return 1.0;
-        }
-        if ph_c > dash_len + 1e-4 {
-            return 0.0;
-        }
-        if ph_c <= 1e-4 {
-            return clamp((my1 - pos.y) + 0.5, 0.0, 1.0);
-        }
-        return clamp((pos.x - mx0) + 0.5, 0.0, 1.0);
-    }
-
-    var s = 0.0;
+    // 1. 圆角弧段（`mr > 0`）：直接按精确弧长求虚线相位。
     if mr.x > 1e-6 && pos.x < mx0 + mr.x && pos.y < my0 + mr.x {
-        let dx = (mx0 + mr.x) - pos.x;
-        let dy = (my0 + mr.x) - pos.y;
-        s = s_tl + mr.x * atan2(dy, dx);
-    } else if mr.y > 1e-6 && pos.x > mx1 - mr.y && pos.y < my0 + mr.y {
-        let dx = pos.x - (mx1 - mr.y);
-        let dy = (my0 + mr.y) - pos.y;
-        s = s_tr + mr.y * atan2(dx, dy);
-    } else if mr.z > 1e-6 && pos.x > mx1 - mr.z && pos.y > my1 - mr.z {
-        let dx = pos.x - (mx1 - mr.z);
-        let dy = pos.y - (my1 - mr.z);
-        s = s_br + mr.z * atan2(dy, dx);
-    } else if mr.w > 1e-6 && pos.x < mx0 + mr.w && pos.y > my1 - mr.w {
-        let dx = (mx0 + mr.w) - pos.x;
-        let dy = pos.y - (my1 - mr.w);
-        s = s_bl + mr.w * atan2(dx, dy);
-    } else {
-        let d_top = abs(pos.y - my0);
-        let d_right = abs(pos.x - mx1);
-        let d_bot = abs(pos.y - my1);
-        let d_left = abs(pos.x - mx0);
-        let min_d = min(min(d_top, d_right), min(d_bot, d_left));
-        if d_top <= min_d {
-            s = clamp(pos.x - (mx0 + mr.x), 0.0, l_top);
-        } else if d_right <= min_d {
-            s = s_right + clamp(pos.y - (my0 + mr.y), 0.0, l_right);
-        } else if d_bot <= min_d {
-            s = s_bot + clamp((mx1 - mr.z) - pos.x, 0.0, l_bot);
-        } else {
-            s = s_left + clamp((my1 - mr.w) - pos.y, 0.0, l_left);
+        let s = s_tl + mr.x * atan2((my0 + mr.x) - pos.y, (mx0 + mr.x) - pos.x);
+        return dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+    }
+    if mr.y > 1e-6 && pos.x > mx1 - mr.y && pos.y < my0 + mr.y {
+        let s = s_tr + mr.y * atan2(pos.x - (mx1 - mr.y), (my0 + mr.y) - pos.y);
+        return dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+    }
+    if mr.z > 1e-6 && pos.x > mx1 - mr.z && pos.y > my1 - mr.z {
+        let s = s_br + mr.z * atan2(pos.x - (mx1 - mr.z), pos.y - (my1 - mr.z));
+        return dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+    }
+    if mr.w > 1e-6 && pos.x < mx0 + mr.w && pos.y > my1 - mr.w {
+        let s = s_bl + mr.w * atan2((mx0 + mr.w) - pos.x, pos.y - (my1 - mr.w));
+        return dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+    }
+
+    // 2. 四条正交直边各自求半宽条带 × 端帽/斜切延伸 × 1D 虚线覆盖并取并集（`max`）。
+    let miter_tl = mr.x <= 1e-6 && seam_fused;
+    let miter_tr = mr.y <= 1e-6 && corner_dash_crosses(s_tr, period, dash_len);
+    let miter_br = mr.z <= 1e-6 && corner_dash_crosses(s_br, period, dash_len);
+    let miter_bl = mr.w <= 1e-6 && corner_dash_crosses(s_bl, period, dash_len);
+
+    var best = 0.0;
+
+    let top_perp = box_cov_1d(pos.y, my0 - half, my0 + half);
+    if top_perp > 0.0 {
+        let lo = (mx0 + mr.x) - select(0.0, half, miter_tl);
+        let hi = (mx1 - mr.y) + select(0.0, half, miter_tr);
+        let along = box_cov_1d(pos.x, lo, hi);
+        if along > 0.0 {
+            let s = clamp(pos.x - (mx0 + mr.x), 0.0, l_top);
+            let d = dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+            best = max(best, top_perp * along * d);
         }
     }
 
-    if seam_fused && (s < 0.5 || s > total_perim - 0.5) {
-        return 1.0;
+    let right_perp = box_cov_1d(pos.x, mx1 - half, mx1 + half);
+    if right_perp > 0.0 {
+        let lo = (my0 + mr.y) - select(0.0, half, miter_tr);
+        let hi = (my1 - mr.z) + select(0.0, half, miter_br);
+        let along = box_cov_1d(pos.y, lo, hi);
+        if along > 0.0 {
+            let s = s_right + clamp(pos.y - (my0 + mr.y), 0.0, l_right);
+            let d = dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+            best = max(best, right_perp * along * d);
+        }
     }
 
-    let phase = s - floor(s / period) * period;
-    let cov = clamp(phase + 0.5, 0.0, 1.0)
-        - clamp(phase - dash_len + 0.5, 0.0, 1.0)
-        + clamp(phase - period + 0.5, 0.0, 1.0);
-    return clamp(cov, 0.0, 1.0);
+    let bot_perp = box_cov_1d(pos.y, my1 - half, my1 + half);
+    if bot_perp > 0.0 {
+        let lo = (mx0 + mr.w) - select(0.0, half, miter_bl);
+        let hi = (mx1 - mr.z) + select(0.0, half, miter_br);
+        let along = box_cov_1d(pos.x, lo, hi);
+        if along > 0.0 {
+            let s = s_bot + clamp((mx1 - mr.z) - pos.x, 0.0, l_bot);
+            let d = dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+            best = max(best, bot_perp * along * d);
+        }
+    }
+
+    let left_perp = box_cov_1d(pos.x, mx0 - half, mx0 + half);
+    if left_perp > 0.0 {
+        let lo = (my0 + mr.x) - select(0.0, half, miter_tl);
+        let hi = (my1 - mr.w) + select(0.0, half, miter_bl);
+        let along = box_cov_1d(pos.y, lo, hi);
+        if along > 0.0 {
+            let s = s_left + clamp((my1 - mr.w) - pos.y, 0.0, l_left);
+            let d = dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+            best = max(best, left_perp * along * d);
+        }
+    }
+
+    return clamp(best, 0.0, 1.0);
 }
 
 @fragment
@@ -218,8 +258,8 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
         return bg_pm * cov_outer;
     }
 
-    // `bw = [top, right, bottom, left]`；逐角内角半径严格遵循 CSS `max(0, r - w)` + 叠角等比缩减
-    // （CPU 侧保证每个非零圆角处相邻水平/垂直边宽相等，支持 `CardHeader.border-b`、`CardFooter.border-t`、`ButtonGroup`）。
+    // `bw = [top, right, bottom, left]`；逐角内角半径严格遵循 CSS `max(0, r - w)` + 叠角等比缩减，
+    // 再以 `min(cov_inner, cov_outer)` 计算解析交集 `outer ∩ inner`（防止窄高非等宽圆角盒内框溢出外框）。
     let inner_rect = vec4<f32>(
         in.bounds.x + bw.w,
         in.bounds.y + bw.x,
@@ -238,7 +278,10 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let f_lft = select(1.0, ih / sum_lft, sum_lft > 0.0);
     let f_rgt = select(1.0, ih / sum_rgt, sum_rgt > 0.0);
     inner_radii = inner_radii * clamp(min(min(f_top, f_bot), min(f_lft, f_rgt)), 0.0, 1.0);
-    let cov_inner = shape_coverage_clipped(pos, inner_rect, in.clip_rect, inner_radii);
+    let cov_inner = min(
+        shape_coverage_clipped(pos, inner_rect, in.clip_rect, inner_radii),
+        cov_outer,
+    );
     let cov_ring = clamp(cov_outer - cov_inner, 0.0, 1.0);
 
     // `ring` 与 `inner` 在像素内严格互不相交（`outer = ring ⊔ inner`）：

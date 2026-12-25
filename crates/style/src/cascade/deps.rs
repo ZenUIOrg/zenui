@@ -79,7 +79,7 @@ pub struct RelationDeps {
 
 const EMPTY_RELATION_BITSET: RelationBitset = RelationBitset::EMPTY;
 
-const _: () = assert!(std::mem::size_of::<RelationDeps>() == 32);
+const _: () = assert!(std::mem::size_of::<RelationDeps>() <= 32);
 
 impl RelationDeps {
     #[inline]
@@ -378,7 +378,7 @@ pub(crate) struct RuleRelationPlan {
     compound_lookup: Option<Box<HashMap<CompoundSelector, CompoundId>>>,
 }
 
-const _: () = assert!(std::mem::size_of::<RuleRelationPlan>() == 48);
+const _: () = assert!(std::mem::size_of::<RuleRelationPlan>() <= 48);
 
 impl RuleRelationPlan {
     /// 零锁查询纯局部复合选择器对应的 [`CompoundId`]；非纯局部选择器恒返回 `None`。

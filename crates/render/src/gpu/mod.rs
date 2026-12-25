@@ -425,9 +425,11 @@ impl GpuRenderer {
         } else {
             self.sdf_atlas.bind_group()
         };
-        let opacity_gpu = if self.sdf_batches.has_opacity() && plan.opacity_tex_size.is_some() {
+        let opacity_gpu = if self.sdf_batches.has_opacity()
+            && let Some(req_size) = plan.opacity_tex_size
+        {
             self.sdf_opacity
-                .ensure_gpu(&self.device, self.config.format, sdf.layer_bgl())
+                .ensure_gpu(&self.device, self.config.format, sdf.layer_bgl(), req_size)
         } else {
             self.sdf_opacity.note_idle_frame();
             None
@@ -534,15 +536,15 @@ impl GpuRenderer {
             let post_clear = (!pre_handles_clear && !plan.any_vello_work).then_some(bg_clear);
             let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
             let atlas_bg = self.sdf_atlas.bind_group();
-            let layer_bg = self
-                .sdf_batches
-                .has_opacity()
-                .then(|| {
-                    self.sdf_opacity
-                        .ensure_gpu(&self.device, self.config.format, sdf.layer_bgl())
-                        .map(|(_, bg, _)| bg)
-                })
-                .flatten();
+            let layer_bg = if self.sdf_batches.has_opacity()
+                && let Some(req_size) = plan.opacity_tex_size
+            {
+                self.sdf_opacity
+                    .ensure_gpu(&self.device, self.config.format, sdf.layer_bgl(), req_size)
+                    .map(|(_, bg, _)| bg)
+            } else {
+                None
+            };
             sdf.encode_runs(
                 encoder,
                 target_view,
@@ -854,10 +856,15 @@ impl GpuRenderer {
                 } else {
                     self.sdf_atlas.bind_group()
                 };
-                let opacity_gpu = if self.sdf_batches.has_opacity() && h.opacity_tex_size.is_some()
+                let opacity_gpu = if self.sdf_batches.has_opacity()
+                    && let Some(req_size) = h.opacity_tex_size
                 {
-                    self.sdf_opacity
-                        .ensure_gpu(&self.device, self.config.format, sdf.layer_bgl())
+                    self.sdf_opacity.ensure_gpu(
+                        &self.device,
+                        self.config.format,
+                        sdf.layer_bgl(),
+                        req_size,
+                    )
                 } else {
                     self.sdf_opacity.note_idle_frame();
                     None

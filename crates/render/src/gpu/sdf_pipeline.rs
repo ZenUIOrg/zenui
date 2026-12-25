@@ -1218,6 +1218,9 @@ impl SdfPipelines {
                     if range.start >= range.end {
                         continue;
                     }
+                    let Some(bg) = layer_bg else {
+                        continue;
+                    };
                     if active_pipe != 6 {
                         rp.set_pipeline(
                             self.layer_blit_pipeline
@@ -1227,7 +1230,7 @@ impl SdfPipelines {
                         active_pipe = 6;
                     }
                     if active_bg1 != 2 {
-                        rp.set_bind_group(1, layer_bg.expect("layer bind group ready"), &[]);
+                        rp.set_bind_group(1, bg, &[]);
                         active_bg1 = 2;
                     }
                     if active_vb != 4 {

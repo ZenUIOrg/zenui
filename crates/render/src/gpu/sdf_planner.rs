@@ -191,6 +191,7 @@ enum PlannedOpKind {
     },
     /// 整个非嵌套 `0 < opacity < 1` 效果组均由 SDF 渲染进 `SdfOpacityScratch` 再按 Z-order 贴回。
     PureSdfOpacityGroup {
+        effect_id: EffectId,
         item_start: u32,
         item_end: u32,
         dst_rect: [f32; 4],
@@ -248,6 +249,8 @@ pub(super) struct SdfPlannerScratch {
     phases: Vec<OpPhase>,
     /// `item_idx -> ops` 下标映射（`u32::MAX` 表示空裁剪未入表），供局部增量规划 O(1) 定位。
     item_to_op: Vec<u32>,
+    /// 本帧全部非空 `PureSdfOpacityGroup` 在 `ops` 中的下标，供增量局部规划绕过 `SpatialGrid` 网格空洞直接核验组外接盒。
+    opacity_group_ops: Vec<u32>,
     max_sdf_overhang_phys: f32,
     cached_meta: Option<CachedPlanMeta>,
     neighbor_query_rects: Vec<Rect>,
@@ -536,6 +539,7 @@ pub(super) fn plan_hybrid_frame(
                 slot,
                 opacity,
                 children,
+                ..
             } => {
                 let selected = range_selected(*item_start, *item_end);
                 match phase {
@@ -629,6 +633,7 @@ pub(super) fn plan_hybrid_frame(
                 slot,
                 opacity,
                 children,
+                ..
             } if range_selected(*item_start, *item_end) => {
                 if let (Some(slot), Some(tex_size)) = (*slot, opacity_tex_size) {
                     emit_opacity_group(
@@ -678,6 +683,7 @@ pub(super) fn plan_hybrid_frame(
         }
     };
 
+    scratch.opacity_group_ops.clear();
     for (op_idx, op) in scratch.ops.iter().enumerate() {
         match op {
             PlannedOpKind::PureSdf {
@@ -698,7 +704,7 @@ pub(super) fn plan_hybrid_frame(
                 if !dst_rect.iter().all(|v| v.is_finite()) {
                     max_overhang_phys = f32::INFINITY;
                 } else if dst_rect[2] > dst_rect[0] && dst_rect[3] > dst_rect[1] {
-                    // 不透明度组外接盒向外取整至多 1px。
+                    scratch.opacity_group_ops.push(op_idx as u32);
                     max_overhang_phys = max_overhang_phys.max(2.0);
                 }
             }

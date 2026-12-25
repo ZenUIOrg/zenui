@@ -347,8 +347,33 @@ fn try_build_element_sdf_foreground_inner(
                 bg.resolve_with_current(sel_text_rgba, || palette.selection, resolve_color)
             });
         if !selection_rects.is_empty() && selection_bg[3] > 0 && text_stage_non_empty {
-            for r in disjoint_rect_union(&selection_rects) {
-                let b = map_kurbo_rect(r, sx, sy, tx, ty);
+            let pieces = disjoint_rect_union(&selection_rects);
+            let mapped: Vec<[f32; 4]> = pieces
+                .iter()
+                .map(|&r| map_kurbo_rect(r, sx, sy, tx, ty))
+                .collect();
+            // 多段选区若存在非整数物理边界共享同一像素（如多行小数行高拼接），逐段预乘混合会在接缝处
+            // 产生双混偏暗；此时退回 Vello 单路径 `NonZero` 并集填充，保证 0-LSB 严格一致。
+            if mapped.len() > 1 {
+                let is_int = |v: f32| (v - v.round()).abs() <= 1e-4;
+                for i in 0..mapped.len() {
+                    let a = mapped[i];
+                    let a_int = is_int(a[0]) && is_int(a[1]) && is_int(a[2]) && is_int(a[3]);
+                    if a_int {
+                        continue;
+                    }
+                    for &b in &mapped[(i + 1)..] {
+                        if a[0] < b[2] + 1.0
+                            && a[2] > b[0] - 1.0
+                            && a[1] < b[3] + 1.0
+                            && a[3] > b[1] - 1.0
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+            for b in mapped {
                 text_stage_bounds = union_rect4(text_stage_bounds, b);
                 push_quad(
                     quads,
@@ -435,14 +460,14 @@ fn try_build_element_sdf_foreground_inner(
                 );
                 match kind {
                     DecorationKind::AccessKey => {
-                        if text_stage_non_empty && palette.text[3] > 0 {
+                        if text_stage_non_empty && text_rgba[3] > 0 {
                             let b = map_kurbo_rect(dr, sx, sy, tx, ty);
                             text_stage_bounds = union_rect4(text_stage_bounds, b);
                             push_quad(
                                 quads,
                                 prims,
                                 &mut overall,
-                                solid_quad(b, text_clip_phys, palette.text),
+                                solid_quad(b, text_clip_phys, text_rgba),
                             )?;
                         }
                     }
@@ -517,9 +542,9 @@ fn try_build_element_sdf_foreground_inner(
                             if !(px.is_finite() && py.is_finite()) {
                                 return None;
                             }
-                            let px_floor = px.floor();
-                            let frac_x = (px - px_floor) as f32;
-                            let subpixel_x = ((frac_x * 4.0).round() as u8).min(3);
+                            let px_q = (px * 4.0).round();
+                            let px_floor = (px_q * 0.25).floor();
+                            let subpixel_x = ((px_q - px_floor * 4.0) as u8).min(3);
                             let py_base = match smoothing {
                                 GlyphSmoothingMode::HintedSmooth => py.round(),
                                 GlyphSmoothingMode::UnhintedSmooth
