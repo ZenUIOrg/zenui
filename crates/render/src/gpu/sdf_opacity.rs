@@ -49,7 +49,6 @@ pub(super) struct SdfOpacityScratch {
     next_y: u32,
     used_w: u32,
     used_h: u32,
-    planned_tex_size: (u32, u32),
     gpu: Option<OpacityGpuTexture>,
     idle_frames: u32,
 }
@@ -138,10 +137,10 @@ impl SdfOpacityScratch {
         format: TextureFormat,
     ) -> Option<(u32, u32)> {
         if self.used_w == 0 || self.used_h == 0 {
-            self.planned_tex_size = (0, 0);
             return None;
         }
-        let bucket = |v: u32| v.max(1).next_multiple_of(BUCKET_PX).min(max_dim).max(v);
+        let cap_dim = max_dim.min(MAX_OPACITY_ATLAS_DIM);
+        let bucket = |v: u32| v.max(1).next_multiple_of(BUCKET_PX).min(cap_dim).max(v);
         let req_w = bucket(self.used_w);
         let req_h = bucket(self.used_h);
         let chosen = match &self.gpu {
@@ -156,7 +155,6 @@ impl SdfOpacityScratch {
             }
             _ => (req_w, req_h),
         };
-        self.planned_tex_size = chosen;
         Some(chosen)
     }
 
@@ -175,7 +173,6 @@ impl SdfOpacityScratch {
         if tw == 0 || th == 0 {
             return None;
         }
-        self.planned_tex_size = req_size;
         self.idle_frames = 0;
         let reuse = self
             .gpu
@@ -242,7 +239,6 @@ impl SdfOpacityScratch {
             self.idle_frames = self.idle_frames.saturating_add(1);
             if self.idle_frames >= IDLE_RECLAIM_FRAMES {
                 self.gpu = None;
-                self.planned_tex_size = (0, 0);
                 self.idle_frames = 0;
             }
         }
@@ -251,7 +247,6 @@ impl SdfOpacityScratch {
     /// 目标格式变化时立即释放纹理（等待下次按需重建）。
     pub(super) fn clear_for_format_change(&mut self) {
         self.gpu = None;
-        self.planned_tex_size = (0, 0);
         self.idle_frames = 0;
     }
 }

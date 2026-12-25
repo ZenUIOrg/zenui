@@ -835,7 +835,7 @@ fn collect_ops_in_span(span_idx: u32, ancestor_forces_vello: bool, ctx: &mut Col
         return;
     }
 
-    // Blocker B1：非嵌套纯 `0 < opacity < 1` 效果组尝试整体降级为 `PureSdfOpacityGroup`（零 Vello）。
+    // 非嵌套纯 `0 < opacity < 1` 效果组尝试整体降级为 `PureSdfOpacityGroup`（零 Vello）。
     let is_simple_opacity = !ancestor_forces_vello
         && eff.opacity > 0.0
         && eff.opacity < 1.0

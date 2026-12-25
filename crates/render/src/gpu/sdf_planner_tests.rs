@@ -251,7 +251,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
         &mut hot_batches,
     )
     .expect("p1");
-    // Stage 2: 旋转 `loader-2` 图标完全走 `R8Unorm` 仿射精灵，整帧零 Vello！
+    // 旋转 `loader-2` 图标完全走 `R8Unorm` 仿射精灵，整帧零 Vello。
     assert!(
         !p1.any_vello_work,
         "rotating Lucide spinner + SDF cards must be 100% Zero-Vello"

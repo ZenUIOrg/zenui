@@ -224,7 +224,7 @@ fn ancestor_has_gpu_layer(pt: &PropertyTrees, start: EffectId) -> bool {
         if eff.needs_offscreen_slot()
             || eff.mix_blend_mode != BlendModeVal::Normal
             || eff.clip_path.is_some()
-            || eff.opacity < 1.0 - 1e-4
+            || eff.opacity < 1.0
         {
             return true;
         }
@@ -431,7 +431,7 @@ pub(super) fn try_plan_partial_incremental(
                     || eff.mix_blend_mode != BlendModeVal::Normal
                     || eff.clip_path.is_some()
                     || eff.opacity <= 0.0
-                    || eff.opacity >= 1.0 - 1e-4
+                    || eff.opacity >= 1.0
                     || (eff.opacity - *opacity).abs() > 1e-6
                     || eff.parent.is_some_and(|p| ancestor_has_gpu_layer(pt, p))
                 {
@@ -443,7 +443,7 @@ pub(super) fn try_plan_partial_incremental(
                     if sub_eff.needs_offscreen_slot()
                         || sub_eff.mix_blend_mode != BlendModeVal::Normal
                         || sub_eff.clip_path.is_some()
-                        || sub_eff.opacity < 1.0 - 1e-4
+                        || sub_eff.opacity < 1.0
                     {
                         return None;
                     }
@@ -655,8 +655,24 @@ pub(super) fn try_plan_partial_incremental(
     }
     for &(op_idx, new_b) in &scratch.patched_bounds_updates {
         match &mut scratch.ops[op_idx as usize] {
-            PlannedOpKind::VelloOnly { bounds, .. } | PlannedOpKind::PureSdf { bounds, .. } => {
+            PlannedOpKind::VelloOnly { bounds, .. } => {
                 *bounds = new_b;
+            }
+            PlannedOpKind::PureSdf {
+                item_idx, bounds, ..
+            } => {
+                *bounds = new_b;
+                if new_b[2] > new_b[0] && new_b[3] > new_b[1] {
+                    let item = &dl.items[*item_idx as usize];
+                    let wb = crate::scene::effective_paint_bounds(pt, item);
+                    let item_phys = scale_rect_to_phys(wb, scale, vp_rect);
+                    let overhang = (item_phys[0] - new_b[0])
+                        .max(item_phys[1] - new_b[1])
+                        .max(new_b[2] - item_phys[2])
+                        .max(new_b[3] - item_phys[3])
+                        .max(0.0);
+                    scratch.max_sdf_overhang_phys = scratch.max_sdf_overhang_phys.max(overhang);
+                }
             }
             _ => {}
         }

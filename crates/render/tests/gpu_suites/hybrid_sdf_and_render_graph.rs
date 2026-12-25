@@ -1826,3 +1826,296 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
         }
     }
 }
+
+#[test]
+fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
+    let Some(context) = context() else {
+        return;
+    };
+
+    // 1. 圆角虚线右下角弧长顺时针连续性（`100×100, border: 2px dashed 蓝色, border-radius: 10px`）：
+    //    右侧直边末端 `(98, 89)` 与右下圆弧起点 `(98, 90)` 同处实线段（相位约 3.6–4.2），绝不可因 `atan2` 反向跳变为空隙。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 120px; height: 120px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="br-arc"
+                        style="position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; border: 2px dashed #0000ff; border-radius: 10px; background-color: transparent"
+                    />
+                </view>
+            }
+        })
+        .expect("mount br-arc");
+        let sc = scene(&app.presentation().expect("snap"), 120.0, 120.0, 1.0);
+        let mut r = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 120, 120).expect("cfg"),
+        );
+        let px = render_into(
+            &context,
+            &mut r,
+            &sc,
+            wgpu::TextureFormat::Bgra8Unorm,
+            120,
+            120,
+        );
+        assert!(
+            !r.vello_initialized(),
+            "rounded 2px dashed box must stay Zero-Vello"
+        );
+        let br_start = px.at(98, 90);
+        assert!(
+            br_start[0] > 200 && br_start[2] < 80,
+            "BR arc start (98, 90) must stay inside continuous blue dash, got {br_start:?}"
+        );
+    }
+
+    // 2. 奇数直径正圆虚线（`21×21, border: 2px dashed 蓝色, border-radius: 10.5px`）：
+    //    顶切点 `(10, 0)` 位于零长直边中线交界，圆角象限闭区间划分确保无 0 覆盖率针孔。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 40px; height: 40px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="odd-circle"
+                        style="position: absolute; left: 0px; top: 0px; width: 21px; height: 21px; border: 2px dashed #0000ff; border-radius: 10.5px; background-color: transparent"
+                    />
+                </view>
+            }
+        })
+        .expect("mount odd-circle");
+        let sc = scene(&app.presentation().expect("snap"), 40.0, 40.0, 1.0);
+        let mut r = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 40, 40).expect("cfg"),
+        );
+        let px = render_into(
+            &context,
+            &mut r,
+            &sc,
+            wgpu::TextureFormat::Bgra8Unorm,
+            40,
+            40,
+        );
+        assert!(
+            !r.vello_initialized(),
+            "odd-diameter rounded-full dashed circle must stay Zero-Vello"
+        );
+        // 顶切点 `(10, 0)` 恰在 `s=0` 实段起缝（左半为间隙 `59.19..59.69`，右半为首段实线 `0..0.5` -> 精确 50% 覆盖）；
+        // 左右切点 `(20, 10)`（`s≈14.92`）与 `(0, 10)`（`s≈44.77`）均位于实段中段 -> 满实蓝（均无 0 覆盖针孔）。
+        let top_tangent = px.at(10, 0);
+        assert!(
+            top_tangent[0] > 250
+                && (i16::from(top_tangent[1]) - 128).abs() <= 6
+                && (i16::from(top_tangent[2]) - 128).abs() <= 6,
+            "odd-diameter circle top seam tangent (10, 0) must be exact ~50% blue (no pinhole), got {top_tangent:?}"
+        );
+        let right_tangent = px.at(20, 10);
+        assert!(
+            right_tangent[0] > 240 && right_tangent[2] < 20,
+            "odd-diameter circle right tangent (20, 10) must be solid blue (no pinhole), got {right_tangent:?}"
+        );
+        let left_tangent = px.at(0, 10);
+        assert!(
+            left_tangent[0] > 240 && left_tangent[2] < 20,
+            "odd-diameter circle left tangent (0, 10) must be solid blue (no pinhole), got {left_tangent:?}"
+        );
+    }
+
+    // 3. 1.25x 分数 DPI 尖角虚线内边缘无二次抗锯齿衰减（`100×60, border: 2px dashed 蓝色, bg: 红色`）：
+    //    内边界像素 `(5, 2)` 应精确为 50% 蓝 + 50% 红（BGRA ≈ `[128, 0, 128, 255]`），而非 `[64, 0, 191, 255]`。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 120px; height: 80px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="frac-dash"
+                        style="position: absolute; left: 0px; top: 0px; width: 100px; height: 60px; border: 2px dashed #0000ff; background-color: #ff0000"
+                    />
+                </view>
+            }
+        })
+        .expect("mount frac-dash");
+        let sc = scene(&app.presentation().expect("snap"), 120.0, 80.0, 1.25);
+        let mut r = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 150, 100).expect("cfg"),
+        );
+        let px = render_into(
+            &context,
+            &mut r,
+            &sc,
+            wgpu::TextureFormat::Bgra8Unorm,
+            150,
+            100,
+        );
+        assert!(
+            !r.vello_initialized(),
+            "1.25x DPI sharp dashed box must stay Zero-Vello"
+        );
+        let edge_px = px.at(5, 2);
+        assert!(
+            (i16::from(edge_px[0]) - 128).abs() <= 4
+                && edge_px[1] <= 2
+                && (i16::from(edge_px[2]) - 128).abs() <= 4,
+            "1.25x DPI dashed inner edge (5, 2) must be exact 50/50 blue/red [128, 0, 128], got {edge_px:?}"
+        );
+    }
+
+    // 4. 1.25x 分数 DPI 圆角虚线切点无 50% 缺口（`96×60, border: 2px dashed 蓝色, border-radius: 6px`）：
+    //    物理切点 `(112, 1)` 处于实线中段，必须保持 100% 实蓝（绝不出现半透缺口）。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 120px; height: 80px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="frac-rounded-dash"
+                        style="position: absolute; left: 0px; top: 0px; width: 96px; height: 60px; border: 2px dashed #0000ff; border-radius: 6px; background-color: transparent"
+                    />
+                </view>
+            }
+        })
+        .expect("mount frac-rounded-dash");
+        let sc = scene(&app.presentation().expect("snap"), 120.0, 80.0, 1.25);
+        let mut r = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 150, 100).expect("cfg"),
+        );
+        let px = render_into(
+            &context,
+            &mut r,
+            &sc,
+            wgpu::TextureFormat::Bgra8Unorm,
+            150,
+            100,
+        );
+        assert!(
+            !r.vello_initialized(),
+            "1.25x DPI rounded dashed box must stay Zero-Vello"
+        );
+        let tangent_px = px.at(112, 1);
+        assert!(
+            tangent_px[0] > 245 && tangent_px[1] < 10 && tangent_px[2] < 10,
+            "1.25x DPI rounded dashed tangent (112, 1) must stay solid blue without 50% notch, got {tangent_px:?}"
+        );
+    }
+
+    // 5. 尖角虚线端帽与斜切验证：
+    //    - `78×78, border: 3px dashed 蓝色`：右上角空隙 `(76, 0)` 必须纯白（无幽灵蓝点），右端帽 `(76, 1)` 精确 50% 覆盖；
+    //    - `32×32, border: 2.9px dashed 蓝色`（`l_top=29.1, period=14.5, ph=0.10 < 0.5`）：斜切延伸区 `(121, 0)` 必须全实蓝（无变暗欠填充）。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 140px; height: 100px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="butt-78"
+                        style="position: absolute; left: 0px; top: 0px; width: 78px; height: 78px; border: 3px dashed #0000ff; background-color: transparent"
+                    />
+                    <view
+                        aria:label="miter-32"
+                        style="position: absolute; left: 90px; top: 0px; width: 32px; height: 32px; border: 2.9px dashed #0000ff; background-color: transparent"
+                    />
+                </view>
+            }
+        })
+        .expect("mount butt-78 and miter-32");
+        let sc = scene(&app.presentation().expect("snap"), 140.0, 100.0, 1.0);
+        let mut r = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 140, 100).expect("cfg"),
+        );
+        let px = render_into(
+            &context,
+            &mut r,
+            &sc,
+            wgpu::TextureFormat::Bgra8Unorm,
+            140,
+            100,
+        );
+        assert!(
+            !r.vello_initialized(),
+            "sharp 3px dashed butt-cap and miter boxes must stay Zero-Vello"
+        );
+        assert_eq!(
+            px.at(76, 0),
+            [255, 255, 255, 255],
+            "78x78 3px dashed empty corner gap (76, 0) must stay pure white without phantom ink"
+        );
+        let butt_px = px.at(76, 1);
+        assert!(
+            butt_px[0] > 250
+                && (i16::from(butt_px[1]) - 128).abs() <= 6
+                && (i16::from(butt_px[2]) - 128).abs() <= 6,
+            "78x78 3px dashed right butt-cap (76, 1) must be ~50% blue over white, got {butt_px:?}"
+        );
+        let miter_px = px.at(121, 0);
+        assert!(
+            miter_px[0] > 245 && miter_px[1] < 15 && miter_px[2] < 15,
+            "32x32 2.9px dashed outer miter (ph=0.10) at (121, 0) must be full solid blue, got {miter_px:?}"
+        );
+    }
+
+    // 6. 1.25x 分数 DPI 窄高圆角非等宽边框（`100×12, border-top-left/right-radius: 12px, border-bottom: 2px solid 蓝色, bg: 红色`）：
+    //    `inner_clip` 精确求交 `outer ∩ inner`，保持 Zero-Vello 且像素 `(0, 12)` 蓝红覆盖与解析面积一致（无 32 LSB 误差）。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view
+                    aria:label="root"
+                    style="width: 120px; height: 32px; background-color: #ffffff; position: relative"
+                >
+                    <view
+                        aria:label="narrow-125"
+                        style="position: absolute; left: 0px; top: 0px; width: 100px; height: 12px; border-top-left-radius: 12px; border-top-right-radius: 12px; border-bottom: 2px solid #0000ff; background-color: #ff0000"
+                    />
+                </view>
+            }
+        })
+        .expect("mount narrow-125");
+        let sc = scene(&app.presentation().expect("snap"), 120.0, 32.0, 1.25);
+        let mut r = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 150, 40).expect("cfg"),
+        );
+        let px = render_into(
+            &context,
+            &mut r,
+            &sc,
+            wgpu::TextureFormat::Bgra8Unorm,
+            150,
+            40,
+        );
+        assert!(
+            !r.vello_initialized(),
+            "1.25x DPI narrow rounded-t-xl border-b-2 must stay Zero-Vello"
+        );
+        // 像素 `(0, 12)`：白≈0.214、红≈0.372、蓝≈0.414 -> BGRA ≈ `[160, 55, 150, 255]`（旧算法错算出 B≈128, R≈182）。
+        let seam_px = px.at(0, 12);
+        assert!(
+            seam_px[0] >= 148 && seam_px[0] <= 172 && seam_px[2] >= 138 && seam_px[2] <= 162,
+            "1.25x DPI narrow rounded border seam (0, 12) must match exact outer ∩ inner area, got {seam_px:?}"
+        );
+    }
+}

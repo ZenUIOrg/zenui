@@ -246,7 +246,9 @@ fn try_build_element_sdf_backdrop_inner(
                 border_widths[3] * sx,
             ];
             if saw_dashed {
-                // 虚线要求四边等宽、各向同性缩放、非亚像素周期、中线非退化且总周长在 `MAX_BORDER_DASHES` 内。
+                // 虚线要求四边等宽、各向同性缩放、非亚像素周期、对边条带不重叠（`ow, oh >= 2w`）、
+                // 每个非零圆角满足 `mr >= half`（使直边与相邻垂直条带在圆角处完全不相交），
+                // 且含圆角弧长在内的总周长在 `MAX_BORDER_DASHES` 预算内。
                 if active_count != 4 || !uniform_scale {
                     return None;
                 }
@@ -258,21 +260,92 @@ fn try_build_element_sdf_backdrop_inner(
                 {
                     return None;
                 }
+                let half = 0.5 * w0;
                 let mid_w = (border_bounds[2] - border_bounds[0]) - w0;
                 let mid_h = (border_bounds[3] - border_bounds[1]) - w0;
-                if mid_w <= 1e-3 || mid_h <= 1e-3 || 2.0 * (mid_w + mid_h) > 4096.0 * 5.0 * w0 {
+                if mid_w < w0 || mid_h < w0 {
+                    return None;
+                }
+                let mut mr = phys_radii.map(|r| (r - half).max(0.0));
+                let s_top = mr[0] + mr[1];
+                let s_bot = mr[3] + mr[2];
+                let s_lft = mr[0] + mr[3];
+                let s_rgt = mr[1] + mr[2];
+                let mf = [
+                    if s_top > 0.0 { mid_w / s_top } else { 1.0 },
+                    if s_bot > 0.0 { mid_w / s_bot } else { 1.0 },
+                    if s_lft > 0.0 { mid_h / s_lft } else { 1.0 },
+                    if s_rgt > 0.0 { mid_h / s_rgt } else { 1.0 },
+                ]
+                .into_iter()
+                .fold(1.0_f32, f32::min)
+                .clamp(0.0, 1.0);
+                for r in &mut mr {
+                    *r *= mf;
+                }
+                // 若存在 `0 < r < w` 的微圆角（`0 < mr < half` 或原始圆角非零但 `r <= half` 导致内角尖而外角圆），回退 Vello。
+                for i in 0..4 {
+                    if phys_radii[i] > 1e-6 && mr[i] < half - 1e-4 {
+                        return None;
+                    }
+                }
+                let l_top = (mid_w - mr[0] - mr[1]).max(0.0);
+                let l_right = (mid_h - mr[1] - mr[2]).max(0.0);
+                let l_bot = (mid_w - mr[2] - mr[3]).max(0.0);
+                let l_left = (mid_h - mr[3] - mr[0]).max(0.0);
+                let total_perim = l_top
+                    + l_right
+                    + l_bot
+                    + l_left
+                    + std::f32::consts::FRAC_PI_2 * (mr[0] + mr[1] + mr[2] + mr[3]);
+                if !total_perim.is_finite() || total_perim > 4096.0 * 5.0 * w0 {
                     return None;
                 }
                 border_is_dashed = true;
             } else {
                 // 逐角核验：任一非零圆角要求相邻两条边宽相等，避免内角退化为椭圆；
-                // 窄高非等宽盒叠角缩减时，着色器通过 `cov_inner = min(cov_inner, cov_outer)` 精确计算 `outer ∩ inner`。
+                // 若叠角缩减压小了带非零相邻边框宽度的内角半径（内外圆弧在内盒内真实相交），回退 Vello；
+                // 其余窄高非等宽盒（如 `rounded-t-xl border-b-2`）由着色器 `inner_clip` 精确求交，保持 Zero-Vello。
                 let corner_ok = (phys_radii[0] <= 1e-6 || (phys_bw[0] - phys_bw[3]).abs() <= 1e-4)
                     && (phys_radii[1] <= 1e-6 || (phys_bw[0] - phys_bw[1]).abs() <= 1e-4)
                     && (phys_radii[2] <= 1e-6 || (phys_bw[2] - phys_bw[1]).abs() <= 1e-4)
                     && (phys_radii[3] <= 1e-6 || (phys_bw[2] - phys_bw[3]).abs() <= 1e-4);
                 if !corner_ok {
                     return None;
+                }
+                let iw =
+                    ((border_bounds[2] - phys_bw[1]) - (border_bounds[0] + phys_bw[3])).max(0.0);
+                let ih =
+                    ((border_bounds[3] - phys_bw[2]) - (border_bounds[1] + phys_bw[0])).max(0.0);
+                if iw > 0.0 && ih > 0.0 {
+                    let ir_raw = [
+                        (phys_radii[0] - phys_bw[0]).max(0.0),
+                        (phys_radii[1] - phys_bw[0]).max(0.0),
+                        (phys_radii[2] - phys_bw[2]).max(0.0),
+                        (phys_radii[3] - phys_bw[2]).max(0.0),
+                    ];
+                    let s_top = ir_raw[0] + ir_raw[1];
+                    let s_bot = ir_raw[3] + ir_raw[2];
+                    let s_lft = ir_raw[0] + ir_raw[3];
+                    let s_rgt = ir_raw[1] + ir_raw[2];
+                    let f = [
+                        if s_top > 0.0 { iw / s_top } else { 1.0 },
+                        if s_bot > 0.0 { iw / s_bot } else { 1.0 },
+                        if s_lft > 0.0 { ih / s_lft } else { 1.0 },
+                        if s_rgt > 0.0 { ih / s_rgt } else { 1.0 },
+                    ]
+                    .into_iter()
+                    .fold(1.0_f32, f32::min)
+                    .clamp(0.0, 1.0);
+                    if f < 1.0 - 1e-6 {
+                        let crosses_inner = (ir_raw[0] > 1e-6 && phys_bw[0] > 0.0)
+                            || (ir_raw[1] > 1e-6 && phys_bw[0] > 0.0)
+                            || (ir_raw[2] > 1e-6 && phys_bw[2] > 0.0)
+                            || (ir_raw[3] > 1e-6 && phys_bw[2] > 0.0);
+                        if crosses_inner {
+                            return None;
+                        }
+                    }
                 }
             }
             border_rgba = c;
