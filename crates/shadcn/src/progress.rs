@@ -18,11 +18,10 @@ use zenui_macro::{component, recipe, view};
 use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
 use zenui_ui::{
-    Progress as UiProgress, ProgressIndicator as UiProgressIndicator,
+    Progress as UiProgress, ProgressContext, ProgressIndicator as UiProgressIndicator,
     ProgressLabel as UiProgressLabel, ProgressTrack as UiProgressTrack,
     ProgressValue as UiProgressValue,
 };
-pub use zenui_ui::{ProgressContext, ProgressReading, ProgressStatus};
 use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr};
 
 /// `Progress` 根容器的编译期 nova 配方表（`Origin::Components`）。

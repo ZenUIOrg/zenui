@@ -279,6 +279,8 @@ fn avatar_image_rejects_blank_src_and_initials_handles_cjk_and_latin() {
     assert_eq!(avatar_initials("Ada Lovelace"), "AL");
     assert_eq!(avatar_initials("Grace"), "G");
     assert_eq!(avatar_initials("林徽因"), "林");
+    assert_eq!(avatar_initials("张 伟"), "张伟");
+    assert_eq!(avatar_initials("ß"), "SS");
     assert_eq!(avatar_initials("a ß"), "AS");
     assert_eq!(avatar_initials("   "), "");
 

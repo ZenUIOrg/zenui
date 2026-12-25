@@ -37,10 +37,9 @@ pub use alert::{
 };
 pub use aspect_ratio::{AspectRatio, aspect_ratio_recipe};
 pub use avatar::{
-    Avatar, AvatarBadge, AvatarContext, AvatarFallback, AvatarGroup, AvatarGroupCount, AvatarImage,
-    AvatarLoadingStatus, AvatarSize, AvatarStatus, avatar_badge_recipe, avatar_fallback_recipe,
-    avatar_group_count_recipe, avatar_group_recipe, avatar_image_recipe, avatar_initials,
-    avatar_recipe,
+    Avatar, AvatarBadge, AvatarFallback, AvatarGroup, AvatarGroupCount, AvatarImage, AvatarSize,
+    avatar_badge_recipe, avatar_fallback_recipe, avatar_group_count_recipe, avatar_group_recipe,
+    avatar_image_recipe, avatar_recipe,
 };
 pub use badge::{Badge, BadgeVariant, badge_variants, badge_variants_part};
 pub use button::{Button, ButtonSize, ButtonVariant, button_variants, button_variants_part};
@@ -73,10 +72,10 @@ pub use marker::{
     marker_variants, marker_variants_part,
 };
 pub use progress::{
-    Progress, ProgressContext, ProgressIndicator, ProgressLabel, ProgressReading, ProgressStatus,
-    ProgressTrack, ProgressValue, progress_indicator_recipe, progress_label_recipe,
-    progress_recipe, progress_track_recipe, progress_value_recipe,
+    Progress, ProgressIndicator, ProgressLabel, ProgressTrack, ProgressValue,
+    progress_indicator_recipe, progress_label_recipe, progress_recipe, progress_track_recipe,
+    progress_value_recipe,
 };
-pub use separator::{Separator, SeparatorOrientation, separator_recipe};
+pub use separator::{Separator, separator_recipe};
 pub use skeleton::{Skeleton, skeleton_recipe};
 pub use spinner::{Spinner, spinner_recipe};

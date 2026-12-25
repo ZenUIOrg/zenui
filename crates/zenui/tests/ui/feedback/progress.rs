@@ -147,9 +147,10 @@ fn reactive_progress_transitions_cleanly_between_determinate_complete_and_indete
     assert_eq!(animation(ind), BuiltinAnimationVal::None);
 
     // 推进到 100% -> complete。
-    runtime
+    let report = runtime
         .click_node(label_id(&runtime, "to-100"))
         .expect("100");
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
     let snap = snapshot(&runtime);
     let root = element(&snap, "Upload");
     assert_eq!(attr_text(root, "value"), Some("100"));
@@ -160,9 +161,10 @@ fn reactive_progress_transitions_cleanly_between_determinate_complete_and_indete
     assert_eq!(direct_text(element(&snap, "Pct")).as_deref(), Some("100%"));
 
     // 切到不确定态 -> 清除 RangeValue 与 value，启用 pulse 35% 占位条。
-    runtime
+    let report = runtime
         .click_node(label_id(&runtime, "to-indet"))
         .expect("indet");
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
     let snap = snapshot(&runtime);
     let root = element(&snap, "Upload");
     assert_eq!(
@@ -186,7 +188,8 @@ fn reactive_progress_transitions_cleanly_between_determinate_complete_and_indete
     assert_eq!(direct_text(element(&snap, "Pct")).as_deref(), Some(""));
 
     // 切回确定态 75%。
-    runtime.click_node(label_id(&runtime, "to-75")).expect("75");
+    let report = runtime.click_node(label_id(&runtime, "to-75")).expect("75");
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
     let snap = snapshot(&runtime);
     let root = element(&snap, "Upload");
     assert_eq!(attr_text(root, "value"), Some("75"));
@@ -194,9 +197,10 @@ fn reactive_progress_transitions_cleanly_between_determinate_complete_and_indete
     assert_eq!(direct_text(element(&snap, "Pct")).as_deref(), Some("75%"));
 
     // 写入 NaN 回落到 min (0)。
-    runtime
+    let report = runtime
         .click_node(label_id(&runtime, "to-nan"))
         .expect("nan");
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
     let snap = snapshot(&runtime);
     assert_eq!(attr_text(element(&snap, "Upload"), "value"), Some("0"));
 }
@@ -298,9 +302,10 @@ fn progress_read_erased_sources_custom_children_and_negative_zero_update_reactiv
     );
 
     // Read<Option<f64>> -> None：必须响应式切换为不确定态并清除 RangeValue。
-    runtime
+    let report = runtime
         .click_node(label_id(&runtime, "opt-none"))
         .expect("none");
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
     let snap = snapshot(&runtime);
     let opt_el = element(&snap, "ReadOpt");
     assert_eq!(
@@ -314,9 +319,10 @@ fn progress_read_erased_sources_custom_children_and_negative_zero_update_reactiv
     );
 
     // Read<Option<f64>> -> Some(100.0)：恢复 RangeValue 并置 data-complete=true。
-    runtime
+    let report = runtime
         .click_node(label_id(&runtime, "opt-100"))
         .expect("100");
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
     let snap = snapshot(&runtime);
     let opt_el = element(&snap, "ReadOpt");
     assert_eq!(attr_text(opt_el, "value"), Some("100"));
@@ -331,9 +337,10 @@ fn progress_read_erased_sources_custom_children_and_negative_zero_update_reactiv
     );
 
     // Read<f64> -> 80.0：NumberProp::Read 响应式更新 value 与填充宽度。
-    runtime
+    let report = runtime
         .click_node(label_id(&runtime, "num-80"))
         .expect("80");
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
     let snap = snapshot(&runtime);
     assert_eq!(attr_text(element(&snap, "ReadNum"), "value"), Some("80"));
     assert_eq!(

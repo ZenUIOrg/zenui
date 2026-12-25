@@ -373,6 +373,7 @@ mod tests {
             ResolveInput::new(
                 sep_set,
                 &marker_facts
+                    .clone()
                     .with_pseudo_element(Some(zenui_style::cascade::CascadePseudoElement::Before)),
                 &Inherited::root(&hc_env),
                 &hc_env,
@@ -382,9 +383,87 @@ mod tests {
         )
         .expect("marker ::before hc")
         .style;
+        let after_hc = Resolve::run_with_written(
+            ResolveInput::new(
+                sep_set,
+                &marker_facts
+                    .with_pseudo_element(Some(zenui_style::cascade::CascadePseudoElement::After)),
+                &Inherited::root(&hc_env),
+                &hc_env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_parent_style(&marker_out),
+        )
+        .expect("marker ::after hc")
+        .style;
         assert_eq!(
             before_hc.paint.background_color,
             hc_env.system_colors.button_border
         );
+        assert_eq!(
+            after_hc.paint.background_color,
+            hc_env.system_colors.button_border
+        );
+
+        // RTL 下逻辑 before:me-1 / after:ms-1 镜像为 margin-left: 4px 与 margin-right: 4px。
+        let mut rtl_env = env.clone();
+        rtl_env.direction = zenui_style::cascade::CascadeDirection::Rtl;
+        let mut rtl_marker_node = attach(
+            attach(
+                NodeFacts::new("view")
+                    .with_attr("data-slot", "marker")
+                    .with_attr("data-variant", "separator"),
+                base,
+            ),
+            sep_sheet,
+        );
+        rtl_marker_node.direction = Some(zenui_style::cascade::CascadeDirection::Rtl);
+        let rtl_facts = Facts::standalone(rtl_marker_node);
+        let rtl_marker_out = Resolve::run_with_written(ResolveInput::new(
+            sep_set,
+            &rtl_facts,
+            &Inherited::root(&rtl_env),
+            &rtl_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("marker root rtl")
+        .style;
+        let before_rtl = Resolve::run_with_written(
+            ResolveInput::new(
+                sep_set,
+                &rtl_facts
+                    .clone()
+                    .with_pseudo_element(Some(zenui_style::cascade::CascadePseudoElement::Before)),
+                &Inherited::root(&rtl_env),
+                &rtl_env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_parent_style(&rtl_marker_out),
+        )
+        .expect("marker ::before rtl")
+        .style;
+        let after_rtl = Resolve::run_with_written(
+            ResolveInput::new(
+                sep_set,
+                &rtl_facts
+                    .with_pseudo_element(Some(zenui_style::cascade::CascadePseudoElement::After)),
+                &Inherited::root(&rtl_env),
+                &rtl_env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_parent_style(&rtl_marker_out),
+        )
+        .expect("marker ::after rtl")
+        .style;
+        assert!(matches!(
+            before_rtl.layout.margin.left,
+            zenui_style::cascade::LengthPercentageOrAuto::Value(LengthPercentage::Px(px))
+                if (px.to_f64_px() - 4.0).abs() < 0.05
+        ));
+        assert!(matches!(
+            after_rtl.layout.margin.right,
+            zenui_style::cascade::LengthPercentageOrAuto::Value(LengthPercentage::Px(px))
+                if (px.to_f64_px() - 4.0).abs() < 0.05
+        ));
     }
 }

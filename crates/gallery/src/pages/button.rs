@@ -261,7 +261,7 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
                         <Button size={ButtonSize::Sm}>"Small"</Button>
                         <Button size={ButtonSize::Default}>"Default"</Button>
                         <Button size={ButtonSize::Lg}>"Large"</Button>
-                        <Separator orientation={zenui::shadcn::SeparatorOrientation::Vertical} class="h-6" />
+                        <Separator orientation={zenui::ui::SeparatorOrientation::Vertical} class="h-6" />
                         <Button variant={ButtonVariant::Outline} size={ButtonSize::IconXs} aria:label="Icon XS">
                             <icon name="plus" />
                         </Button>

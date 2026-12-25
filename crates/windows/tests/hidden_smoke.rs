@@ -4978,12 +4978,13 @@ fn shadcn_display_primitives_publish_windows_uia_and_live_regions() {
 fn shadcn_batch2_primitives_publish_windows_uia_contracts() {
     use zenui_presentation::SnapshotOrientation;
     use zenui_shadcn::{
-        AspectRatio, Avatar, AvatarFallback, AvatarImage, AvatarLoadingStatus, Button, ButtonGroup,
+        AspectRatio, Avatar, AvatarFallback, AvatarImage, Button, ButtonGroup,
         ButtonGroupSeparator, ButtonGroupText, Empty, EmptyHeader, EmptyTitle, Item, ItemContent,
         ItemGroup, ItemTitle, Marker, MarkerContent, MarkerIcon, MarkerVariant, Progress,
-        ProgressLabel, ProgressReading, ProgressValue, Separator, SeparatorOrientation,
+        ProgressLabel, ProgressValue, Separator,
     };
     use zenui_style::vocabulary::Role;
+    use zenui_ui::{AvatarLoadingStatus, ProgressReading, SeparatorOrientation};
 
     let info = zenui_render::ImageInfo::new(4, 4)
         .expect("valid image")

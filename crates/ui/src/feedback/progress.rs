@@ -361,13 +361,14 @@ impl From<&ProgressContext> for ProgressContext {
     }
 }
 
-/// 夹取到 `[min, max]`；非有限值按 `min` 处理。
+/// 夹取到 `[min, max]`；非有限值按 `min` 处理，并把 `-0.0` 归一为 `0.0`。
 pub(super) fn clamp_in_range(value: f64, min: f64, max: f64) -> f64 {
-    if value.is_finite() {
+    let clamped = if value.is_finite() {
         value.clamp(min, max)
     } else {
         min
-    }
+    };
+    if clamped == 0.0 { 0.0 } else { clamped }
 }
 
 /// 夹取到 `[0, max]`；非有限值按 `0.0` 处理。
@@ -376,13 +377,14 @@ pub(super) fn clamp_progress(value: f64, max: f64) -> f64 {
     clamp_in_range(value, 0.0, max)
 }
 
-/// 夹取后的值在 `[min, max]` 中占的百分比（`0.0..=100.0`）。
+/// 夹取后的值在 `[min, max]` 中占的百分比（`0.0..=100.0`），并把 `-0.0` 归一为 `0.0`。
 pub(super) fn percent_in_range(value: f64, min: f64, max: f64) -> f64 {
     let span = max - min;
     if !min.is_finite() || !max.is_finite() || max <= min || !span.is_finite() {
         return 0.0;
     }
-    (clamp_in_range(value, min, max) - min) / span * 100.0
+    let pct = (clamp_in_range(value, min, max) - min) / span * 100.0;
+    if pct == 0.0 { 0.0 } else { pct }
 }
 
 /// 夹取后的值占 `[0, max]` 的百分比（`0.0..=100.0`）。

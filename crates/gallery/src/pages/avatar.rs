@@ -2,10 +2,11 @@
 
 use zenui::prelude::*;
 use zenui::shadcn::{
-    Avatar, AvatarBadge, AvatarFallback, AvatarGroup, AvatarGroupCount, AvatarImage,
-    AvatarLoadingStatus, AvatarSize, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card,
-    CardAction, CardContent, CardDescription, CardHeader, CardTitle, avatar_initials,
+    Avatar, AvatarBadge, AvatarFallback, AvatarGroup, AvatarGroupCount, AvatarImage, AvatarSize,
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
+    CardDescription, CardHeader, CardTitle,
 };
+use zenui::ui::{AvatarLoadingStatus, avatar_initials};
 
 /// `zenui::shadcn::Avatar` 交互工作台页面。
 #[component]

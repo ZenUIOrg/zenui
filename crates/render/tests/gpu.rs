@@ -9802,13 +9802,14 @@ fn shadcn_display_primitives_render_visible_pixels_across_light_dark_and_high_co
 fn shadcn_batch2_structure_and_feedback_render_across_light_dark_and_high_contrast() {
     use zenui::shadcn::{
         AspectRatio, Avatar, AvatarBadge, AvatarFallback, AvatarGroup, AvatarGroupCount,
-        AvatarImage, AvatarLoadingStatus, AvatarSize, Button, ButtonGroup, ButtonGroupSeparator,
-        ButtonGroupText, ButtonSize, ButtonVariant, Empty, EmptyContent, EmptyDescription,
-        EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle, Item, ItemActions, ItemContent,
-        ItemDescription, ItemGroup, ItemMedia, ItemMediaVariant, ItemTitle, ItemVariant, Marker,
-        MarkerContent, MarkerIcon, MarkerVariant, Progress, ProgressIndicator, ProgressLabel,
-        ProgressTrack, ProgressValue, Separator,
+        AvatarImage, AvatarSize, Button, ButtonGroup, ButtonGroupSeparator, ButtonGroupText,
+        ButtonSize, ButtonVariant, Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia,
+        EmptyMediaVariant, EmptyTitle, Item, ItemActions, ItemContent, ItemDescription, ItemGroup,
+        ItemMedia, ItemMediaVariant, ItemTitle, ItemVariant, Marker, MarkerContent, MarkerIcon,
+        MarkerVariant, Progress, ProgressIndicator, ProgressLabel, ProgressTrack, ProgressValue,
+        Separator,
     };
+    use zenui::ui::AvatarLoadingStatus;
 
     let Some(context) = context() else {
         return;

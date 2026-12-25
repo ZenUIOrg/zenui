@@ -188,7 +188,7 @@ impl MeterOptions {
         self
     }
 
-    /// 设置高度档位；与 `Progress` 共用尺寸刻度。
+    /// 设置轨道高度档位（`Small` 4px / `Medium` 8px / `Large` 12px）。
     #[must_use]
     pub fn size(mut self, size: ProgressSize) -> Self {
         self.size = size;

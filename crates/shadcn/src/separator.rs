@@ -11,8 +11,7 @@ use zenui_macro::{component, recipe, view};
 )]
 use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
-use zenui_ui::Separator as UiSeparator;
-pub use zenui_ui::SeparatorOrientation;
+use zenui_ui::{Separator as UiSeparator, SeparatorOrientation};
 use zenui_view::{ClassInput, PartContext, PartRenderer, attr};
 
 /// `Separator` 的编译期 nova 配方表（`Origin::Components`）。

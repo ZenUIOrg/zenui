@@ -3,8 +3,9 @@
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
-    CardDescription, CardHeader, CardTitle, Separator, SeparatorOrientation,
+    CardDescription, CardHeader, CardTitle, Separator,
 };
+use zenui::ui::SeparatorOrientation;
 
 /// `zenui::shadcn::Separator` 交互工作台页面。
 #[component]

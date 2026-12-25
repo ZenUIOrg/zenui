@@ -4,10 +4,10 @@
 //! - 导出部件：`Avatar`、`AvatarImage`、`AvatarFallback`、`AvatarBadge`、`AvatarGroup`、
 //!   `AvatarGroupCount` 以及尺寸枚举 [`AvatarSize`]；
 //! - `Avatar`、`AvatarImage` 与 `AvatarFallback` 委托给无样式 [`zenui_ui::Avatar`] /
-//!   [`zenui_ui::AvatarImage`] / [`zenui_ui::AvatarFallback`]，共享显式 [`AvatarContext`] /
-//!   [`AvatarStatus`] 同步 `data-loading-status` 与可见性切换；
+//!   [`zenui_ui::AvatarImage`] / [`zenui_ui::AvatarFallback`]，共享显式 [`zenui_ui::AvatarContext`] /
+//!   [`zenui_ui::AvatarStatus`] 同步 `data-loading-status` 与可见性切换；
 //! - `Avatar` 通过 `after:` 伪元素描边 + `mix-blend-darken`/`dark:after:mix-blend-lighten`
-//!   提供柔和内环，高对比度下自动补 1px 系统边框；`AvatarBadge` 使用逻辑 `end-0` 在 RTL 下自动镜像；
+//!   提供柔和内环，高对比度下自动补 1px 系统边框并隐藏 `::after` 避免双边框；`AvatarBadge` 使用逻辑 `end-0` 在 RTL 下自动镜像；
 //! - `AvatarGroupCount` 经 `group-has-data-[size=lg]/avatar-group:*` 与 `sm` 条件自适应同组尺寸。
 
 use zenui_macro::{component, recipe, view};
@@ -19,8 +19,8 @@ use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
 use zenui_ui::{
     Avatar as UiAvatar, AvatarFallback as UiAvatarFallback, AvatarImage as UiAvatarImage,
+    AvatarStatus,
 };
-pub use zenui_ui::{AvatarContext, AvatarLoadingStatus, AvatarStatus, avatar_initials};
 use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr};
 
 /// shadcn `Avatar` 的 3 种尺寸档位（镜像 `data-size="sm" | "default" | "lg"`）。

@@ -206,7 +206,9 @@ impl From<&AvatarContext> for AvatarStatus {
     }
 }
 
-/// 从名称推导 1–2 个首字母：首词与末词的首字符，按 Unicode 大写；单个词或 CJK 只取首字符。
+/// 从名称推导 1–2 个首字母：按空白分词取首词与末词（仅 1 词时只取首词）的首字符，
+/// 按 Unicode 规则转为大写并最多截断为 2 个 Unicode 标量值（如 `"Ada Lovelace"` → `"AL"`、
+/// `"林徽因"` → `"林"`、`"张 伟"` → `"张伟"`、`"ß"` → `"SS"`、`"a ß"` → `"AS"`）。
 #[must_use]
 pub fn avatar_initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
