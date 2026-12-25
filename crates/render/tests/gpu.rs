@@ -9658,6 +9658,130 @@ fn shadcn_button_renders_all_six_variants_across_light_dark_high_contrast_and_ri
     );
 }
 
+#[test]
+fn shadcn_display_primitives_render_visible_pixels_across_light_dark_and_high_contrast() {
+    use zenui::shadcn::{
+        Alert, AlertAction, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant,
+        Button, ButtonSize, Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader,
+        CardTitle, Kbd, KbdGroup, Label, Skeleton, Spinner,
+    };
+
+    let Some(context) = context() else {
+        return;
+    };
+
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex flex-col gap-3 p-4 bg-background w-full h-full">
+                <Card aria:label="GpuCard" class="w-[520px]">
+                    <CardHeader>
+                        <CardTitle>"Release Status"</CardTitle>
+                        <CardDescription>"Nova display primitives GPU readback"</CardDescription>
+                        <CardAction>
+                            <Badge aria:label="GpuBadgeDef" variant={BadgeVariant::Default}>"Live"</Badge>
+                        </CardAction>
+                    </CardHeader>
+                    <CardContent class="flex flex-row items-center gap-2">
+                        <Badge aria:label="GpuBadgeSec" variant={BadgeVariant::Secondary}>"Secondary"</Badge>
+                        <Badge aria:label="GpuBadgeDest" variant={BadgeVariant::Destructive}>"Destructive"</Badge>
+                        <Badge aria:label="GpuBadgeOut" variant={BadgeVariant::Outline}>"Outline"</Badge>
+                        <KbdGroup>
+                            <Kbd aria:label="GpuKbd">"Ctrl"</Kbd>
+                        </KbdGroup>
+                        <Label aria:label="GpuLabel">"Field"</Label>
+                        <Skeleton aria:label="GpuSkel" class="h-4 w-20 animate-none" />
+                        <Spinner aria:label="GpuSpin" />
+                    </CardContent>
+                    <CardFooter>
+                        <text class="text-xs text-muted-foreground">"Footer"</text>
+                    </CardFooter>
+                </Card>
+
+                <Alert aria:label="GpuAlert" variant={AlertVariant::Destructive} class="w-[520px]">
+                    <icon name="circle-alert" />
+                    <AlertTitle>"Alert Heading"</AlertTitle>
+                    <AlertDescription>"Alert body copy"</AlertDescription>
+                    <AlertAction>
+                        <Button size={ButtonSize::Xs}>"Fix"</Button>
+                    </AlertAction>
+                </Alert>
+            </view>
+        }
+    })
+    .expect("mount shadcn display GPU fixture");
+
+    let snap = app.presentation().expect("snapshot");
+    let targets = [
+        "GpuCard",
+        "GpuBadgeDef",
+        "GpuBadgeSec",
+        "GpuBadgeDest",
+        "GpuBadgeOut",
+        "GpuKbd",
+        "GpuLabel",
+        "GpuSkel",
+        "GpuSpin",
+        "GpuAlert",
+    ];
+    let viewport = Viewport::new(560.0, 280.0, 1.0).expect("viewport");
+    let light_env = SceneEnv::default().with_theme(zenui::style::theme::Theme::light());
+    let dark_env = SceneEnv::default().with_theme(zenui::style::theme::Theme::dark());
+    let hc_env = SceneEnv::default()
+        .with_theme(zenui::style::theme::Theme::light())
+        .with_high_contrast(true)
+        .with_forced_colors(true);
+
+    let mut light_bg = None;
+    let mut dark_bg = None;
+
+    for (name, env) in [
+        ("light", &light_env),
+        ("dark", &dark_env),
+        ("high_contrast", &hc_env),
+    ] {
+        let sc = Scene::build_with(&snap, viewport, env, &InteractionPaths::default())
+            .expect("build display primitives scene");
+        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 560, 280);
+        let bg_pixel = px.at(2, 2);
+        if name == "light" {
+            light_bg = Some(bg_pixel);
+        } else if name == "dark" {
+            dark_bg = Some(bg_pixel);
+        }
+
+        for label in targets {
+            let id = snap.find_label(label).expect(label).id();
+            let rect = sc.node(id).expect(label).rect();
+            assert!(
+                rect.width >= 14.0 && rect.height >= 14.0,
+                "{name}/{label} must have visible layout rect: {rect:?}"
+            );
+            let x0 = rect.x.max(0.0) as u32;
+            let y0 = rect.y.max(0.0) as u32;
+            let x1 = rect.right().min(560.0) as u32;
+            let y1 = rect.bottom().min(280.0) as u32;
+            let mut non_bg = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if px.at(x, y) != bg_pixel {
+                        non_bg += 1;
+                    }
+                }
+            }
+            assert!(
+                non_bg > 8,
+                "{name}/{label} must paint visible pixels (got {non_bg} non-bg pixels in {rect:?})"
+            );
+        }
+    }
+
+    assert_ne!(
+        light_bg, dark_bg,
+        "Light and Dark themes must paint distinct backgrounds"
+    );
+}
+
 #[path = "gpu_suites/containment_and_will_change.rs"]
 mod containment_and_will_change;
 #[path = "gpu_suites/hybrid_sdf_and_render_graph.rs"]

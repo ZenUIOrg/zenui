@@ -1,0 +1,115 @@
+//! shadcn `--base ui-sdk`（nova 风格）的 `Spinner` 皮肤部件与配方表。
+//!
+//! 对齐 shadcn `bases/ui-sdk/ui/spinner.tsx`：
+//! - 默认渲染内建 Lucide `loader-2`（`Loader2Icon`）图标，附带 `data-slot="spinner"`、
+//!   `role="status"`（UIA 映射 `ControlType::StatusBar` + `LiveRegion::Polite`）与默认
+//!   `aria:label="Loading"`；
+//! - 调用方可通过 `aria:label="..."` 覆盖播报名称、通过 `aria:hidden={true}` 转为纯装饰图标、
+//!   通过 `class`（如 `size-6 text-primary`）覆盖尺寸与颜色，或通过 `render` 替换为任意自定义图标。
+
+use zenui_macro::{component, recipe, view};
+#[allow(
+    unused_imports,
+    reason = "the component macro rewrites the signature to the configured macro root"
+)]
+use zenui_runtime::{MountPlan, MountResult};
+use zenui_style::cascade::Sheet;
+use zenui_style::vocabulary::Role;
+use zenui_view::{ClassInput, PartContext, PartRenderer, attr, semantic_label, semantic_role};
+
+/// `Spinner` 的编译期 nova 配方表（`Origin::Components`）。
+#[must_use]
+pub fn spinner_recipe() -> &'static Sheet {
+    recipe!(
+        root = ::zenui_runtime;
+        "size-4 animate-spin"
+    )
+}
+
+/// shadcn nova 皮肤的 `Spinner` 旋转指示器部件。
+#[component(root = ::zenui_runtime)]
+pub fn Spinner(
+    #[optional] class: ClassInput,
+    #[optional] render: Option<PartRenderer>,
+) -> MountResult<MountPlan> {
+    let part = PartContext::new()
+        .attr(attr("data-slot", "spinner"))
+        .attr(semantic_role(Role::Status))
+        .attr(semantic_label("Loading"))
+        .sheet(spinner_recipe())
+        .class_input(class);
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <icon name="loader-2" part={part} /> }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use zenui_style::cascade::{
+        BuiltinAnimationVal, Compose, ComposeInput, Environment, Facts, Inherited,
+        LengthPercentage, NodeFacts, Resolve, ResolveInput, SizeValue, ThemeGeneration,
+    };
+    use zenui_style::theme::Theme;
+
+    use super::spinner_recipe;
+
+    fn size_px(value: SizeValue) -> f64 {
+        match value {
+            SizeValue::Length(LengthPercentage::Px(px)) => px.to_f64_px(),
+            other => panic!("expected px size, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spinner_recipe_sets_size_4_and_spin_with_utility_override() {
+        assert!(spinner_recipe().is_compiled());
+        let mut env = Environment::new();
+        env.theme_vars = Arc::new(Theme::light().to_cascade_theme_vars());
+
+        let mut facts = NodeFacts::new("icon").with_attr("data-slot", "spinner");
+        for &tok in spinner_recipe().tokens().unwrap_or(&[]) {
+            facts = facts.with_class(tok);
+        }
+        let set = Compose::run(ComposeInput::new().with_recipe(spinner_recipe())).unwrap();
+        let style = Resolve::run_with_written(ResolveInput::new(
+            set,
+            &Facts::standalone(facts.clone()),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("resolve spinner")
+        .style;
+        assert!((size_px(style.layout.width) - 16.0).abs() < 0.05);
+        assert!((size_px(style.layout.height) - 16.0).abs() < 0.05);
+        assert_eq!(
+            style
+                .effects
+                .as_deref()
+                .map_or(BuiltinAnimationVal::None, |e| e.builtin_animation),
+            BuiltinAnimationVal::Spin
+        );
+
+        let caller_sheet = zenui_macro::recipe!(root = ::zenui_runtime; "size-6");
+        let override_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(spinner_recipe())
+                .with_caller(caller_sheet),
+        )
+        .unwrap();
+        let overridden = Resolve::run_with_written(ResolveInput::new(
+            override_set,
+            &Facts::standalone(facts.with_class("size-6")),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("resolve sized spinner")
+        .style;
+        assert!((size_px(overridden.layout.width) - 24.0).abs() < 0.05);
+        assert!((size_px(overridden.layout.height) - 24.0).abs() < 0.05);
+    }
+}

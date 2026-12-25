@@ -1,7 +1,8 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::ui::Label;
+use zenui::shadcn::Label;
+use zenui::ui::Button;
 
 #[component]
 fn Counter() -> MountResult<MountPlan> {
@@ -56,9 +57,16 @@ fn the_ui_layer_is_reachable_through_the_facade() {
     use zenui::ui::behavior as _;
 
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.mount(|| view! { <Label text="Hello from ui" /> })
-        .expect("mount");
-    assert_eq!(app.texts(), vec!["Hello from ui"]);
+    app.mount(|| {
+        view! {
+            <view>
+                <Label>"Hello from shadcn"</Label>
+                <Button>"Hello from ui"</Button>
+            </view>
+        }
+    })
+    .expect("mount");
+    assert_eq!(app.texts(), vec!["Hello from shadcn", "Hello from ui"]);
 }
 
 #[test]

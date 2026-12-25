@@ -4864,3 +4864,112 @@ fn shadcn_button_windows_host_keyboard_active_and_accessibility_smoke() {
     post_close(&host);
     host.run().expect("close host");
 }
+
+#[test]
+fn shadcn_display_primitives_publish_windows_uia_and_live_regions() {
+    use zenui_shadcn::{
+        Alert, AlertAction, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant,
+        Button, Card, CardContent, CardHeader, CardTitle, Kbd, KbdGroup, Label, Skeleton, Spinner,
+    };
+    use zenui_style::vocabulary::Role;
+
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("Shadcn Display Smoke")
+                    .sized(640, 420),
+                |_| {
+                    let label_ref = element_ref();
+                    view! {
+                        <view class="flex flex-col gap-3 p-4 bg-background">
+                            <Card>
+                                <CardHeader>
+                                    <CardTitle>"Overview"</CardTitle>
+                                </CardHeader>
+                                <CardContent class="flex flex-row items-center gap-2">
+                                    <Badge aria:label="StatusBadge" variant={BadgeVariant::Secondary}>"Ready"</Badge>
+                                    <KbdGroup>
+                                        <Kbd>"Ctrl"</Kbd>
+                                        <Kbd>"K"</Kbd>
+                                    </KbdGroup>
+                                    <Skeleton class="h-4 w-24 animate-none" />
+                                    <Spinner />
+                                    <Spinner aria:label="HiddenDecorSpinner" aria:hidden={true} />
+                                </CardContent>
+                            </Card>
+                            <Alert variant={AlertVariant::Destructive}>
+                                <icon name="circle-alert" />
+                                <AlertTitle>"Connection lost"</AlertTitle>
+                                <AlertDescription>"Retrying shortly."</AlertDescription>
+                                <AlertAction>
+                                    <Button aria:label="RetryAlert">"Retry"</Button>
+                                </AlertAction>
+                            </Alert>
+                            <Label ref={label_ref}>"Workspace Name"</Label>
+                            <text-input labelled-by={label_ref} />
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare display primitives window");
+    runtime.show(MAIN).expect("show window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open hidden host");
+    host.render().expect("render initial frame");
+
+    let tree = host.accessibility_tree(MAIN).expect("published a11y tree");
+    let alert = tree
+        .iter()
+        .find(|n| n.role() == Some(Role::Alert))
+        .expect("Alert node in Windows UIA tree");
+    assert_eq!(alert.control_type(), ControlType::Pane);
+    assert_eq!(
+        format!("{:?}", alert.live_region()),
+        "Some(Assertive)",
+        "shadcn Alert must project Assertive live region"
+    );
+
+    let spinner = tree.find_name("Loading").expect("Spinner status node");
+    assert_eq!(spinner.control_type(), ControlType::StatusBar);
+    assert_eq!(format!("{:?}", spinner.live_region()), "Some(Polite)");
+    assert!(
+        tree.find_name("HiddenDecorSpinner").is_none(),
+        "aria:hidden Spinner must not enter Windows UIA tree"
+    );
+    assert!(
+        tree.iter().all(|n| n.role() != Some(Role::Spacer)),
+        "Skeleton must not enter Windows UIA tree"
+    );
+
+    assert_eq!(
+        tree.find_name("Ctrl").expect("Ctrl Kbd").control_type(),
+        ControlType::Text
+    );
+    assert_eq!(
+        tree.find_name("K").expect("K Kbd").control_type(),
+        ControlType::Text
+    );
+    assert_eq!(
+        tree.find_name("Workspace Name")
+            .filter(|n| n.control_type() == ControlType::Edit)
+            .or_else(|| tree
+                .iter()
+                .find(|n| n.name() == "Workspace Name" && n.control_type() == ControlType::Edit))
+            .expect("text-input named via shadcn Label")
+            .control_type(),
+        ControlType::Edit
+    );
+    assert_eq!(
+        tree.find_name("RetryAlert")
+            .expect("AlertAction button")
+            .control_type(),
+        ControlType::Button
+    );
+
+    post_close(&host);
+    host.run().expect("close host");
+}

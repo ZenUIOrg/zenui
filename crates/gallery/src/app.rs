@@ -8,7 +8,10 @@ use zenui::shadcn::{Button, ButtonSize, ButtonVariant, Separator};
 use zenui::ui::AnnouncerHost;
 use zenui::ui::behavior::announce::Announcer;
 
-use crate::pages::{ButtonPage, IconsPage, Page, PageSection};
+use crate::pages::{
+    AlertPage, BadgePage, ButtonPage, CardPage, IconsPage, KbdPage, LabelPage, Page, PageSection,
+    SkeletonPage, SpinnerPage,
+};
 
 /// 可见 gallery 的窗口目录键。
 pub const GALLERY_WINDOW: &str = "gallery";
@@ -137,7 +140,14 @@ pub fn GalleryApp(
     });
     let root_font_size = memo(move || text_scale.get().root_font_size().to_owned());
     let is_icons = memo(move || page.get() == Page::Icons);
+    let is_alert = memo(move || page.get() == Page::Alert);
+    let is_badge = memo(move || page.get() == Page::Badge);
     let is_button = memo(move || page.get() == Page::Button);
+    let is_card = memo(move || page.get() == Page::Card);
+    let is_kbd = memo(move || page.get() == Page::Kbd);
+    let is_label = memo(move || page.get() == Page::Label);
+    let is_skeleton = memo(move || page.get() == Page::Skeleton);
+    let is_spinner = memo(move || page.get() == Page::Spinner);
 
     let toggle_theme = move || {
         let next = !dark.get();
@@ -172,18 +182,27 @@ pub fn GalleryApp(
 
                 <Separator />
 
-                <view class="flex flex-col gap-1 bg-transparent">
-                    <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
-                        {PageSection::Foundations.title()}
-                    </text>
-                    <SidebarNavItem page={Page::Icons} active_page={page} />
-                </view>
+                <view class="flex-1 min-h-0 overflow-y-auto flex flex-col gap-5 bg-transparent">
+                    <view class="flex flex-col gap-1 bg-transparent">
+                        <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+                            {PageSection::Foundations.title()}
+                        </text>
+                        <SidebarNavItem page={Page::Icons} active_page={page} />
+                    </view>
 
-                <view class="flex flex-col gap-1 bg-transparent">
-                    <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
-                        {PageSection::Components.title()}
-                    </text>
-                    <SidebarNavItem page={Page::Button} active_page={page} />
+                    <view class="flex flex-col gap-1 bg-transparent">
+                        <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+                            {PageSection::Components.title()}
+                        </text>
+                        <SidebarNavItem page={Page::Alert} active_page={page} />
+                        <SidebarNavItem page={Page::Badge} active_page={page} />
+                        <SidebarNavItem page={Page::Button} active_page={page} />
+                        <SidebarNavItem page={Page::Card} active_page={page} />
+                        <SidebarNavItem page={Page::Kbd} active_page={page} />
+                        <SidebarNavItem page={Page::Label} active_page={page} />
+                        <SidebarNavItem page={Page::Skeleton} active_page={page} />
+                        <SidebarNavItem page={Page::Spinner} active_page={page} />
+                    </view>
                 </view>
             </view>
 
@@ -238,8 +257,29 @@ pub fn GalleryApp(
                     <Show when={is_icons}>
                         <IconsPage />
                     </Show>
+                    <Show when={is_alert}>
+                        <AlertPage />
+                    </Show>
+                    <Show when={is_badge}>
+                        <BadgePage />
+                    </Show>
                     <Show when={is_button}>
                         <ButtonPage />
+                    </Show>
+                    <Show when={is_card}>
+                        <CardPage />
+                    </Show>
+                    <Show when={is_kbd}>
+                        <KbdPage />
+                    </Show>
+                    <Show when={is_label}>
+                        <LabelPage />
+                    </Show>
+                    <Show when={is_skeleton}>
+                        <SkeletonPage />
+                    </Show>
+                    <Show when={is_spinner}>
+                        <SpinnerPage />
                     </Show>
                 </view>
             </view>
@@ -538,5 +578,55 @@ mod tests {
             Some("rtl"),
             "Button page RTL toggle must propagate dir=\"rtl\""
         );
+    }
+
+    #[test]
+    fn display_primitives_gallery_pages_navigate_interact_and_build_scenes() {
+        let mut runtime = Runtime::new();
+        let window = open_gallery_window(&mut runtime).expect("open gallery window");
+        let viewport = Viewport::new(1280.0, 840.0, 1.0).expect("viewport");
+        let light_env = SceneEnv::default().with_icons(crate::gallery_icons());
+        let dark_rtl_env = SceneEnv::default()
+            .with_icons(crate::gallery_icons())
+            .with_theme(zenui::style::theme::Theme::dark())
+            .with_direction(zenui_render::Direction::Rtl);
+
+        let pages = [
+            (Page::Card, "Card page", "Card size sm"),
+            (
+                Page::Badge,
+                "Badge page",
+                "Select badge variant destructive",
+            ),
+            (Page::Alert, "Alert page", "Toggle destructive alert"),
+            (Page::Kbd, "Kbd page", "Toggle tooltip surface preview"),
+            (Page::Label, "Label page", "Toggle group disabled"),
+            (Page::Skeleton, "Skeleton page", "Toggle skeleton pulse"),
+            (Page::Spinner, "Spinner page", "Toggle busy button"),
+        ];
+
+        for (page, nav_label, interactive_label) in pages {
+            assert_eq!(Page::from_name(page.name()), Some(page));
+            runtime.click_label(nav_label).expect(nav_label);
+            runtime
+                .click_label(interactive_label)
+                .expect(interactive_label);
+
+            let snap = runtime.presentation_of(window).expect("page snapshot");
+            let light =
+                Scene::build_with(&snap, viewport, &light_env, &InteractionPaths::default())
+                    .expect("light scene builds cleanly");
+            assert!(
+                light.elements().len() > 15,
+                "{page:?} light scene must render rich element tree"
+            );
+            let dark_rtl =
+                Scene::build_with(&snap, viewport, &dark_rtl_env, &InteractionPaths::default())
+                    .expect("dark RTL scene builds cleanly");
+            assert!(
+                dark_rtl.elements().len() > 15,
+                "{page:?} dark RTL scene must render rich element tree"
+            );
+        }
     }
 }

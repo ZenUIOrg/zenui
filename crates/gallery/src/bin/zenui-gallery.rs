@@ -4,7 +4,7 @@
 //! - `--rtl`：以 `Direction::Rtl` 启动宿主并同步顶栏 RTL 开关，实测 `:dir(rtl)` 与 `rtl:-scale-x-100`。
 //! - `--dark`：以深色外观启动窗口。
 //! - `--high-contrast`：以高对比度系统偏好启动窗口。
-//! - `--page=<icons|button>`：指定初始打开的页面（默认 `icons`）。
+//! - `--page=<icons|alert|badge|button|card|kbd|label|skeleton|spinner>`：指定初始打开的页面（默认 `icons`）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

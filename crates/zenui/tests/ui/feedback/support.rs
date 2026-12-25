@@ -48,10 +48,6 @@ pub(super) fn bg(element: &SnapshotElement) -> [u8; 4] {
     resolved(element).paint.background_color.0
 }
 
-pub(super) fn text_color(element: &SnapshotElement) -> [u8; 4] {
-    resolved(element).text.color.0
-}
-
 pub(super) fn radius_px(element: &SnapshotElement) -> f32 {
     match resolved(element).paint.border_radius.top_left {
         LengthPercentage::Px(px) => px.to_f32_px(),

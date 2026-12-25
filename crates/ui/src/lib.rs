@@ -36,7 +36,6 @@ mod feedback;
 mod field;
 mod file_picker;
 mod form;
-mod kbd;
 pub mod listbox;
 pub mod menu;
 mod number_input;
@@ -66,10 +65,13 @@ mod visually_hidden;
 #[cfg(test)]
 mod test_seam;
 
+#[cfg(test)]
 use zenui_macro::{component, view};
+#[cfg(test)]
 use zenui_runtime::once;
 // 组件签名在展开期被宏改写成配置根下的同名类型；这里的导入只服务源码
 // 签名的可读性，实际解析由宏生成的路径完成。
+#[cfg(test)]
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
@@ -130,12 +132,10 @@ pub use drop_zone::{
     DropZone, DropZoneAccept, DropZoneController, DropZoneHandler, DropZoneOptions, DropZoneReport,
 };
 pub use feedback::{
-    Alert, AlertOptions, AlertVariant, Avatar, AvatarFit, AvatarImageState, AvatarImageStateProp,
-    AvatarOptions, AvatarSize, Badge, BadgeContent, BadgeOptions, BadgeTone, CountProp, Image,
+    Avatar, AvatarFit, AvatarImageState, AvatarImageStateProp, AvatarOptions, AvatarSize, Image,
     ImageOptions, ImageRadius, ImageSource, Meter, MeterOptions, NumberProp, Progress,
     ProgressOptions, ProgressSize, ProgressTone, ProgressValue, Separator, SeparatorOptions,
-    SeparatorOrientation, Skeleton, SkeletonOptions, SkeletonShape, Spinner, SpinnerOptions,
-    SpinnerSize, SpinnerTone,
+    SeparatorOrientation,
 };
 pub use field::{Field, FieldContext, FieldControl, FieldFlag, FieldOptions, FieldSubmitHandler};
 pub use file_picker::{
@@ -146,7 +146,6 @@ pub use form::{
     Form, FormCancelHandler, FormController, FormField, FormOptions, FormRejectHandler,
     FormResetHandler, FormSubmitHandler,
 };
-pub use kbd::{Kbd, KbdKeys};
 pub use listbox::{
     ListEntry, ListGroup, ListOption, ListSelection, ListSelectionChange, Listbox, ListboxOptions,
 };
@@ -292,29 +291,25 @@ pub(crate) fn ui_element_with_ref(
     node
 }
 
-/// 最小的文本组件：把一段文本渲染为 `text` 元素。
-///
-/// 它是组件层与 facade 连通性的证明；带交互与变体的基础组件由组件层
-/// 自身扩展，不把行为写回 facade。
-#[component(root = ::zenui_runtime)]
-pub fn Label(text: impl Into<String>) -> MountResult<MountPlan> {
-    let text = text.into();
-    view! {
-        root = ::zenui_runtime;
-        <text>{once(text)}</text>
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use zenui_runtime::Runtime;
 
+    #[component(root = ::zenui_runtime)]
+    fn ProofText(text: impl Into<String>) -> MountResult<MountPlan> {
+        let text = text.into();
+        view! {
+            root = ::zenui_runtime;
+            <text>{once(text)}</text>
+        }
+    }
+
     #[test]
     fn the_proof_component_mounts_through_the_internal_macro_root() {
         let mut runtime = Runtime::new();
         runtime
-            .mount(|| view! { root = ::zenui_runtime; <Label text="label" /> })
+            .mount(|| view! { root = ::zenui_runtime; <ProofText text="label" /> })
             .expect("mount");
         assert_eq!(runtime.texts(), vec!["label"]);
     }
