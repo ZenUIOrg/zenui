@@ -252,8 +252,8 @@ mod tests {
     use std::sync::Arc;
 
     use zenui_style::cascade::{
-        Compose, ComposeInput, DisplayVal, ElementTree, Environment, Facts, Inherited,
-        LengthPercentage, NodeFacts, Resolve, ResolveInput, Sheet, ThemeGeneration,
+        Compose, ComposeInput, DisplayVal, ElementTree, Environment, Facts, ForcedColorsPref,
+        Inherited, LengthPercentage, NodeFacts, Resolve, ResolveInput, Sheet, ThemeGeneration,
     };
     use zenui_style::theme::Theme;
     use zenui_style::token::ColorToken;
@@ -409,5 +409,91 @@ mod tests {
                 title_out.style.text.font_size.to_f64_px()
             );
         }
+    }
+
+    #[test]
+    fn card_without_footer_cover_image_radii_and_forced_colors_border_resolve() {
+        let env = themed_env(Theme::light());
+        let card_set = Compose::run(ComposeInput::new().with_recipe(card_recipe())).unwrap();
+
+        let mut tree = ElementTree::new();
+        let root_id = tree.add_node(None, NodeFacts::new("view")).expect("root");
+        let card_facts = attach_recipe_classes(
+            NodeFacts::new("view")
+                .with_attr("data-slot", "card")
+                .with_attr("data-size", CardSize::Default.as_str()),
+            card_recipe(),
+        );
+        let card_id = tree.add_node(Some(root_id), card_facts).expect("card");
+        let first_img = tree
+            .add_node(Some(card_id), NodeFacts::new("image"))
+            .expect("first image");
+        let _body = tree
+            .add_node(Some(card_id), NodeFacts::new("view"))
+            .expect("body");
+        let last_img = tree
+            .add_node(Some(card_id), NodeFacts::new("image"))
+            .expect("last image");
+        let tree = Arc::new(tree);
+
+        let card_out = Resolve::run_with_written(ResolveInput::new(
+            card_set,
+            &Facts::in_tree(Arc::clone(&tree), card_id),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("resolve cover card")
+        .style;
+        assert!(
+            lp_px(card_out.layout.padding.top).abs() < 0.05,
+            "has-[>image:first-child]:pt-0 must zero top padding"
+        );
+        assert!(
+            (lp_px(card_out.layout.padding.bottom) - 16.0).abs() < 0.05,
+            "Card without CardFooter must preserve bottom --card-spacing (16px)"
+        );
+        assert!(card_out.layout.border_width.top.to_f64_px().abs() < 0.01);
+
+        let card_inherited = Inherited::from_parent(&card_out);
+        let first_style = Resolve::run_with_written(ResolveInput::new(
+            card_set,
+            &Facts::in_tree(Arc::clone(&tree), first_img),
+            &card_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("resolve first image")
+        .style;
+        assert!(lp_px(first_style.paint.border_radius.top_left) > 8.0);
+        assert!(lp_px(first_style.paint.border_radius.top_right) > 8.0);
+
+        let last_style = Resolve::run_with_written(ResolveInput::new(
+            card_set,
+            &Facts::in_tree(Arc::clone(&tree), last_img),
+            &card_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("resolve last image")
+        .style;
+        assert!(lp_px(last_style.paint.border_radius.bottom_left) > 8.0);
+        assert!(lp_px(last_style.paint.border_radius.bottom_right) > 8.0);
+
+        let mut hc_env = env.clone();
+        hc_env.forced_colors = ForcedColorsPref::Active;
+        let hc_card = Resolve::run_with_written(ResolveInput::new(
+            card_set,
+            &Facts::in_tree(Arc::clone(&tree), card_id),
+            &Inherited::root(&hc_env),
+            &hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("resolve hc card")
+        .style;
+        assert!(
+            (hc_card.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05,
+            "forced-colors Card must draw a 1px system border"
+        );
     }
 }

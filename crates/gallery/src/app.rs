@@ -613,6 +613,69 @@ mod tests {
                 .expect(interactive_label);
 
             let snap = runtime.presentation_of(window).expect("page snapshot");
+            match page {
+                Page::Card => {
+                    let card = snap.find_label("Playground card").expect("playground card");
+                    assert_eq!(
+                        card.attr("data-size").and_then(|a| a.as_text()),
+                        Some("sm"),
+                        "clicking Card size sm must flip data-size to sm"
+                    );
+                }
+                Page::Badge => {
+                    let badge = snap
+                        .find_label("Playground badge")
+                        .expect("playground badge");
+                    assert_eq!(
+                        badge.attr("data-variant").and_then(|a| a.as_text()),
+                        Some("destructive"),
+                        "clicking destructive variant must flip Playground badge data-variant"
+                    );
+                }
+                Page::Alert => {
+                    let alert = snap
+                        .find_label("Playground alert")
+                        .expect("playground alert");
+                    assert_eq!(
+                        alert.attr("data-variant").and_then(|a| a.as_text()),
+                        Some("destructive"),
+                        "clicking Toggle destructive alert must flip Playground alert data-variant"
+                    );
+                }
+                Page::Kbd => {
+                    assert!(
+                        snap.find_label("Tooltip Kbd Ctrl").is_none(),
+                        "toggling Tooltip Surface Preview off must unmount tooltip preview"
+                    );
+                }
+                Page::Label => {
+                    let group = snap
+                        .find_label("Disabled group container")
+                        .expect("group container");
+                    assert_eq!(
+                        group.attr("data-disabled").and_then(|a| a.as_bool()),
+                        Some(true),
+                        "toggling group disabled must publish boolean data-disabled on group"
+                    );
+                }
+                Page::Skeleton => {
+                    assert!(
+                        runtime
+                            .texts()
+                            .iter()
+                            .any(|t| t == "Pulse: Off (animate-none)"),
+                        "toggling skeleton pulse must update toggle button label"
+                    );
+                }
+                Page::Spinner => {
+                    assert!(
+                        runtime.texts().iter().any(|t| t == "Start Busy"),
+                        "toggling busy button off must flip label to Start Busy"
+                    );
+                }
+                Page::Icons | Page::Button => {}
+            }
+
             let light =
                 Scene::build_with(&snap, viewport, &light_env, &InteractionPaths::default())
                     .expect("light scene builds cleanly");
@@ -628,5 +691,38 @@ mod tests {
                 "{page:?} dark RTL scene must render rich element tree"
             );
         }
+
+        // 在展示页上再验证顶栏 Text Scale 100% -> 125% 缩放同步。
+        runtime.click_label("Card page").expect("back to Card page");
+        let card_100_snap = runtime.presentation_of(window).expect("card 100%");
+        let card_100 = Scene::build_with(
+            &card_100_snap,
+            viewport,
+            &light_env,
+            &InteractionPaths::default(),
+        )
+        .expect("card 100% scene");
+        let card_id = card_100_snap
+            .find_label("Playground card")
+            .expect("playground card")
+            .id();
+        let h100 = card_100.node(card_id).expect("card node").rect().height;
+
+        runtime
+            .click_label("Cycle text scale")
+            .expect("scale card page to 125%");
+        let card_125_snap = runtime.presentation_of(window).expect("card 125%");
+        let card_125 = Scene::build_with(
+            &card_125_snap,
+            viewport,
+            &light_env,
+            &InteractionPaths::default(),
+        )
+        .expect("card 125% scene");
+        let h125 = card_125.node(card_id).expect("card node 125").rect().height;
+        assert!(
+            h125 > h100 + 8.0,
+            "125% text scale must grow rem-based Card height ({h100} -> {h125})"
+        );
     }
 }

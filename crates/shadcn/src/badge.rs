@@ -70,15 +70,15 @@ fn badge_variant_sheet(variant: BadgeVariant) -> &'static Sheet {
     match variant {
         BadgeVariant::Default => recipe!(
             root = ::zenui_runtime;
-            "bg-primary text-primary-foreground [&[role=link]]:hover:bg-primary/80 forced-colors:border-border"
+            "bg-primary text-primary-foreground [&[role=link]]:hover:bg-primary/80"
         ),
         BadgeVariant::Secondary => recipe!(
             root = ::zenui_runtime;
-            "bg-secondary text-secondary-foreground [&[role=link]]:hover:bg-secondary/80 forced-colors:border-border"
+            "bg-secondary text-secondary-foreground [&[role=link]]:hover:bg-secondary/80"
         ),
         BadgeVariant::Destructive => recipe!(
             root = ::zenui_runtime;
-            "bg-destructive/10 [&[role=link]]:hover:bg-destructive/20 focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40 text-destructive dark:bg-destructive/20 forced-colors:border-border"
+            "bg-destructive/10 [&[role=link]]:hover:bg-destructive/20 focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40 text-destructive dark:bg-destructive/20"
         ),
         BadgeVariant::Outline => recipe!(
             root = ::zenui_runtime;
@@ -138,11 +138,13 @@ mod tests {
     use std::sync::Arc;
 
     use zenui_style::cascade::{
-        CascadeDirection, Compose, ComposeInput, ElementTree, Environment, Facts, ForcedColorsPref,
-        Inherited, LengthPercentage, NodeFacts, PointerEventsVal, PseudoStateFlags, Resolve,
-        ResolveInput, SizeValue, TextDecorationLineFlags, ThemeGeneration,
+        CascadeDirection, ColorRgba, Compose, ComposeInput, ElementTree, Environment, Facts,
+        ForcedColorsPref, Inherited, LengthPercentage, NodeFacts, PointerEventsVal,
+        PseudoStateFlags, Resolve, ResolveInput, SizeValue, TextDecorationLineFlags,
+        ThemeGeneration,
     };
     use zenui_style::theme::Theme;
+    use zenui_style::token::ColorToken;
 
     use super::{BadgeVariant, badge_variants};
 
@@ -214,7 +216,73 @@ mod tests {
             );
         }
 
+        let theme = Theme::light();
+        let token = |tok: ColorToken| theme.color(tok).expect("theme token");
+
         let default_idle = resolve_badge(BadgeVariant::Default, |f| f, &env);
+        assert_eq!(
+            default_idle.paint.background_color.0,
+            token(ColorToken::Primary)
+        );
+        assert_eq!(
+            default_idle.text.color.0,
+            token(ColorToken::PrimaryForeground)
+        );
+
+        let secondary_idle = resolve_badge(BadgeVariant::Secondary, |f| f, &env);
+        assert_eq!(
+            secondary_idle.paint.background_color.0,
+            token(ColorToken::Secondary)
+        );
+        assert_eq!(
+            secondary_idle.text.color.0,
+            token(ColorToken::SecondaryForeground)
+        );
+        assert_ne!(
+            secondary_idle.paint.background_color,
+            default_idle.paint.background_color
+        );
+
+        let destructive_idle = resolve_badge(BadgeVariant::Destructive, |f| f, &env);
+        assert_eq!(
+            destructive_idle.text.color.0,
+            token(ColorToken::Destructive)
+        );
+        assert!(destructive_idle.paint.background_color.alpha() > 0);
+        assert_ne!(
+            destructive_idle.paint.background_color,
+            default_idle.paint.background_color
+        );
+        assert_ne!(
+            destructive_idle.paint.background_color,
+            secondary_idle.paint.background_color
+        );
+
+        let outline_idle = resolve_badge(BadgeVariant::Outline, |f| f, &env);
+        assert_eq!(outline_idle.paint.background_color, ColorRgba::TRANSPARENT);
+        assert_eq!(outline_idle.text.color.0, token(ColorToken::Foreground));
+        assert_eq!(
+            outline_idle.paint.border_color.top.0,
+            token(ColorToken::Border)
+        );
+
+        let ghost_idle = resolve_badge(BadgeVariant::Ghost, |f| f, &env);
+        assert_eq!(ghost_idle.paint.background_color, ColorRgba::TRANSPARENT);
+        let ghost_hover = resolve_badge(
+            BadgeVariant::Ghost,
+            |f| f.with_states(PseudoStateFlags::HOVER),
+            &env,
+        );
+        assert_eq!(
+            ghost_hover.paint.background_color.0,
+            token(ColorToken::Muted)
+        );
+        assert_eq!(ghost_hover.text.color.0, token(ColorToken::MutedForeground));
+
+        let link_idle = resolve_badge(BadgeVariant::Link, |f| f, &env);
+        assert_eq!(link_idle.paint.background_color, ColorRgba::TRANSPARENT);
+        assert_eq!(link_idle.text.color.0, token(ColorToken::Primary));
+
         let default_hover_plain = resolve_badge(
             BadgeVariant::Default,
             |f| f.with_states(PseudoStateFlags::HOVER),
@@ -251,11 +319,14 @@ mod tests {
 
         let mut hc_env = env.clone();
         hc_env.forced_colors = ForcedColorsPref::Active;
-        let hc_default = resolve_badge(BadgeVariant::Default, |f| f, &hc_env);
-        assert!(
-            hc_default.paint.border_color.top.alpha() > 0,
-            "forced-colors Default badge must keep a visible system border"
-        );
+        for variant in BadgeVariant::ALL {
+            let hc_style = resolve_badge(variant, |f| f, &hc_env);
+            assert!(
+                (hc_style.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05
+                    && hc_style.paint.border_color.top.alpha() == 255,
+                "forced-colors {variant:?} badge must keep an opaque 1px system border via border border-transparent"
+            );
+        }
     }
 
     #[test]
@@ -309,22 +380,20 @@ mod tests {
                 resolved.layout.padding
             );
 
-            if dir == CascadeDirection::Ltr {
-                // 直接子 `<icon>` 经 `[&>icon]:size-3!` 与 `[&>icon]:pointer-events-none` 自动生效。
-                let icon_set = Compose::run(ComposeInput::new().with_recipe(sheets[0])).unwrap();
-                let icon_style = Resolve::run_with_written(ResolveInput::new(
-                    icon_set,
-                    &Facts::in_tree(Arc::clone(&tree), icon_id),
-                    &Inherited::from_parent(&resolved),
-                    &env,
-                    ThemeGeneration::INITIAL,
-                ))
-                .expect("resolve icon")
-                .style;
-                assert!((size_px(icon_style.layout.width) - 12.0).abs() < 0.05);
-                assert!((size_px(icon_style.layout.height) - 12.0).abs() < 0.05);
-                assert_eq!(icon_style.props.pointer_events, PointerEventsVal::None);
-            }
+            // 直接子 `<icon>` 在 LTR 与 RTL 下均经 `[&>icon]:size-3!` 与 `[&>icon]:pointer-events-none` 生效。
+            let icon_set = Compose::run(ComposeInput::new().with_recipe(sheets[0])).unwrap();
+            let icon_style = Resolve::run_with_written(ResolveInput::new(
+                icon_set,
+                &Facts::in_tree(Arc::clone(&tree), icon_id),
+                &Inherited::from_parent(&resolved),
+                &env,
+                ThemeGeneration::INITIAL,
+            ))
+            .expect("resolve icon")
+            .style;
+            assert!((size_px(icon_style.layout.width) - 12.0).abs() < 0.05);
+            assert!((size_px(icon_style.layout.height) - 12.0).abs() < 0.05);
+            assert_eq!(icon_style.props.pointer_events, PointerEventsVal::None);
         }
     }
 }

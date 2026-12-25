@@ -163,21 +163,23 @@ pub(crate) mod cascade_probe {
 
 use zenui::prelude::*;
 use zenui::shadcn::Label;
+use zenui::ui::Button;
 use zenui::ui::behavior::kernel::ChangeReason;
 
 #[test]
-fn label_mounts_through_the_public_component_path() {
+fn ui_and_shadcn_mount_through_public_facade_paths() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
                 <view>
-                    <Label>"ui"</Label>
+                    <Label>"shadcn"</Label>
+                    <Button>"ui"</Button>
                 </view>
             }
         })
         .expect("mount");
-    assert_eq!(runtime.texts(), vec!["ui"]);
+    assert_eq!(runtime.texts(), vec!["shadcn", "ui"]);
 }
 
 #[test]

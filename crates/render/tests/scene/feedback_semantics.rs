@@ -17,7 +17,7 @@ use zenui::ui::{
     Separator, SeparatorOptions, SeparatorOrientation,
 };
 use zenui_render::{
-    InteractionPaths, Scene, SceneCache, SceneEnv, Viewport, accessibility,
+    FontAsset, InteractionPaths, Scene, SceneCache, SceneEnv, TextAssets, Viewport, accessibility,
     accessibility::{ControlType, LiveRegion},
 };
 
@@ -234,6 +234,90 @@ fn card_and_alert_auto_grid_geometry_and_destructive_descendant_tint_resolve_cle
     assert_ne!(
         desc_color.0, muted_fg,
         "Destructive AlertDescription must override text-muted-foreground with destructive/90"
+    );
+}
+
+#[test]
+fn kbd_shapes_with_app_text_assets_and_label_matches_boolean_data_disabled_end_to_end() {
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(|| {
+            view! {
+                <view class="flex flex-col gap-3 p-4">
+                    <KbdGroup>
+                        <Kbd aria:label="AssetKbdCtrl">"Ctrl"</Kbd>
+                        <Kbd aria:label="AssetKbdK">"K"</Kbd>
+                    </KbdGroup>
+
+                    <view class="group" data:disabled={true}>
+                        <Label aria:label="BoolGroupLabel">"Group Field"</Label>
+                    </view>
+
+                    <view class="flex flex-row gap-2">
+                        <Button
+                            class="peer"
+                            disabled={true}
+                            focusable_when_disabled={true}
+                        >
+                            "Soft Disabled Peer"
+                        </Button>
+                        <Label aria:label="SoftPeerLabel">"Peer Field"</Label>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount kbd & boolean data-disabled label fixture");
+
+    let snap = runtime.presentation().expect("snapshot");
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(zenui_test_support::TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("tuffy text assets");
+    let env = SceneEnv::default().with_theme(zenui::style::theme::Theme::light());
+    let scene = Scene::build_cached(
+        &snap,
+        viewport(),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene with non-system-fallback TextAssets builds cleanly");
+
+    for (kbd_label, expected_text) in [("AssetKbdCtrl", "Ctrl"), ("AssetKbdK", "K")] {
+        let kbd_el = snap.find_label(kbd_label).expect(kbd_label);
+        let node = scene.node(kbd_el.id()).expect("kbd scene node");
+        assert!(
+            !node.text().is_empty(),
+            "Kbd `{expected_text}` must shape non-empty glyph runs under system_fallback=false TextAssets"
+        );
+        assert!(
+            node.text()
+                .iter()
+                .all(|run| run.font().data.as_ref() == zenui_test_support::TUFFY),
+            "Kbd `{expected_text}` must shape with the registered TextAssets font"
+        );
+    }
+
+    let group_label_id = snap.find_label("BoolGroupLabel").expect("group label").id();
+    let group_label_style = scene
+        .node(group_label_id)
+        .expect("group label node")
+        .computed_style();
+    assert!(
+        (group_label_style.paint.opacity.to_f64() - 0.5).abs() < 1e-4,
+        "group boolean data:disabled={{true}} must dim shadcn Label via group-data-[disabled=]"
+    );
+
+    let peer_label_id = snap.find_label("SoftPeerLabel").expect("peer label").id();
+    let peer_label_style = scene
+        .node(peer_label_id)
+        .expect("peer label node")
+        .computed_style();
+    assert!(
+        (peer_label_style.paint.opacity.to_f64() - 0.5).abs() < 1e-4,
+        "soft-disabled peer Button (data-disabled=\"\") must dim shadcn Label via peer-data-[disabled=]"
+    );
+    assert_eq!(
+        peer_label_style.props.cursor,
+        zenui::style::cascade::CursorVal::NotAllowed
     );
 }
 

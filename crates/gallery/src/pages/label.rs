@@ -13,14 +13,6 @@ pub fn LabelPage() -> MountResult<MountPlan> {
     let peer_disabled = signal(false);
     let label_ref = element_ref();
 
-    let group_attr = memo(move || {
-        if group_disabled.get() {
-            String::from("true")
-        } else {
-            String::from("false")
-        }
-    });
-
     view! {
         <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
             <Card>
@@ -55,8 +47,9 @@ pub fn LabelPage() -> MountResult<MountPlan> {
                     </view>
 
                     <view
+                        aria:label="Disabled group container"
                         class="group flex flex-col gap-2 p-4 rounded-lg border border-border bg-card"
-                        data:disabled={group_attr}
+                        data:disabled={group_disabled}
                     >
                         <Label ref={label_ref} aria:label="Group field label">
                             <icon name="mail" class="size-3.5 text-muted-foreground" />

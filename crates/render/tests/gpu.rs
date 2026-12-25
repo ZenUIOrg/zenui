@@ -9773,6 +9773,22 @@ fn shadcn_display_primitives_render_visible_pixels_across_light_dark_and_high_co
                 non_bg > 8,
                 "{name}/{label} must paint visible pixels (got {non_bg} non-bg pixels in {rect:?})"
             );
+
+            if name == "high_contrast" && label == "GpuCard" {
+                let mut border_non_bg = 0u32;
+                for x in (x0 + 16)..x1.saturating_sub(16) {
+                    if px.at(x, y0) != bg_pixel || px.at(x, y0 + 1) != bg_pixel {
+                        border_non_bg += 1;
+                    }
+                    if y1 > 1 && (px.at(x, y1 - 1) != bg_pixel || px.at(x, y1 - 2) != bg_pixel) {
+                        border_non_bg += 1;
+                    }
+                }
+                assert!(
+                    border_non_bg > 40,
+                    "high_contrast/GpuCard must paint its outer forced-colors:border perimeter (got {border_non_bg})"
+                );
+            }
         }
     }
 

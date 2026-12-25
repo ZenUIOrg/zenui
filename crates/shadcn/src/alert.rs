@@ -186,7 +186,8 @@ mod tests {
 
     use zenui_style::cascade::{
         CascadeDirection, Compose, ComposeInput, DisplayVal, ElementTree, Environment, Facts,
-        Inherited, LengthPercentage, NodeFacts, Resolve, ResolveInput, ThemeGeneration,
+        Inherited, LengthPercentage, LengthPercentageOrAuto, NodeFacts, PseudoStateFlags, Resolve,
+        ResolveInput, SizeValue, TextDecorationLineFlags, ThemeGeneration,
     };
     use zenui_style::theme::Theme;
     use zenui_style::token::ColorToken;
@@ -279,5 +280,149 @@ mod tests {
                 resolved.layout.padding
             );
         }
+    }
+
+    #[test]
+    fn alert_icon_sizing_paragraph_spacing_and_link_hover_resolve() {
+        let env = themed_env(Theme::light());
+        let [base, var_sheet] = alert_variants(AlertVariant::Default);
+        let alert_set =
+            Compose::run(ComposeInput::new().with_recipe(base).with_recipe(var_sheet)).unwrap();
+        let desc_set =
+            Compose::run(ComposeInput::new().with_recipe(alert_description_recipe())).unwrap();
+        let caller_size6 = zenui_macro::recipe!(root = ::zenui_runtime; "size-6");
+        let sized_icon_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(base)
+                .with_caller(caller_size6),
+        )
+        .unwrap();
+
+        let mut tree = ElementTree::new();
+        let root_id = tree.add_node(None, NodeFacts::new("view")).expect("root");
+        let mut alert_facts = NodeFacts::new("view")
+            .with_attr("role", "alert")
+            .with_attr("data-slot", "alert")
+            .with_attr("data-variant", "default");
+        for &tok in base
+            .tokens()
+            .unwrap_or(&[])
+            .iter()
+            .chain(var_sheet.tokens().unwrap_or(&[]))
+        {
+            alert_facts = alert_facts.with_class(tok);
+        }
+        let alert_id = tree.add_node(Some(root_id), alert_facts).expect("alert");
+        let default_icon = tree
+            .add_node(Some(alert_id), NodeFacts::new("icon"))
+            .expect("default icon");
+        let explicit_icon = tree
+            .add_node(Some(alert_id), NodeFacts::new("icon").with_class("size-6"))
+            .expect("explicit icon");
+
+        let mut desc_facts = NodeFacts::new("view").with_attr("data-slot", "alert-description");
+        for &tok in alert_description_recipe().tokens().unwrap_or(&[]) {
+            desc_facts = desc_facts.with_class(tok);
+        }
+        let desc_id = tree.add_node(Some(alert_id), desc_facts).expect("desc");
+        let first_p = tree
+            .add_node(Some(desc_id), NodeFacts::new("text"))
+            .expect("first p");
+        let link_p = tree
+            .add_node(
+                Some(desc_id),
+                NodeFacts::new("text")
+                    .with_attr("role", "link")
+                    .with_states(PseudoStateFlags::HOVER),
+            )
+            .expect("link p");
+        let tree = Arc::new(tree);
+
+        let alert_style = Resolve::run_with_written(ResolveInput::new(
+            alert_set,
+            &Facts::in_tree(Arc::clone(&tree), alert_id),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("alert")
+        .style;
+        let alert_inherited = Inherited::from_parent(&alert_style);
+
+        let default_icon_style = Resolve::run_with_written(ResolveInput::new(
+            alert_set,
+            &Facts::in_tree(Arc::clone(&tree), default_icon),
+            &alert_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("default icon")
+        .style;
+        let size_px = |v: SizeValue| match v {
+            SizeValue::Length(LengthPercentage::Px(px)) => px.to_f64_px(),
+            other => panic!("expected px size, got {other:?}"),
+        };
+        assert!((size_px(default_icon_style.layout.width) - 16.0).abs() < 0.05);
+
+        let explicit_icon_style = Resolve::run_with_written(ResolveInput::new(
+            sized_icon_set,
+            &Facts::in_tree(Arc::clone(&tree), explicit_icon),
+            &alert_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("explicit icon")
+        .style;
+        assert!((size_px(explicit_icon_style.layout.width) - 24.0).abs() < 0.05);
+
+        let desc_style = Resolve::run_with_written(ResolveInput::new(
+            desc_set,
+            &Facts::in_tree(Arc::clone(&tree), desc_id),
+            &alert_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("desc")
+        .style;
+        let desc_inherited = Inherited::from_parent(&desc_style);
+
+        let first_p_style = Resolve::run_with_written(ResolveInput::new(
+            desc_set,
+            &Facts::in_tree(Arc::clone(&tree), first_p),
+            &desc_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("first p")
+        .style;
+        assert!(
+            matches!(first_p_style.layout.margin.bottom, LengthPercentageOrAuto::Value(LengthPercentage::Px(px)) if (px.to_f64_px() - 16.0).abs() < 0.05),
+            "first text child in AlertDescription must apply mb-4 (16px), got {:?}",
+            first_p_style.layout.margin.bottom
+        );
+
+        let link_p_style = Resolve::run_with_written(ResolveInput::new(
+            desc_set,
+            &Facts::in_tree(Arc::clone(&tree), link_p),
+            &desc_inherited,
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("link p")
+        .style;
+        assert!(
+            matches!(link_p_style.layout.margin.bottom, LengthPercentageOrAuto::Value(LengthPercentage::Px(px)) if px.to_f64_px().abs() < 0.05),
+            "last text child in AlertDescription must keep 0px bottom margin"
+        );
+        assert!(
+            link_p_style
+                .text
+                .text_decoration_line
+                .contains(TextDecorationLineFlags::UNDERLINE)
+        );
+        assert_eq!(
+            link_p_style.text.color.0,
+            Theme::light().color(ColorToken::Foreground).expect("fg")
+        );
     }
 }

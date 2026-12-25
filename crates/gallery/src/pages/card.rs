@@ -1,5 +1,4 @@
-//! `Card` 交互工作台：尺寸切换（Default / Sm）、页眉动作区、页脚与分割线、
-//! 全幅封面图圆角与多态 `render` 预览。
+//! `Card` 交互工作台：尺寸切换（Default / Sm）、页眉动作区、页脚与分割线实时预览。
 
 use zenui::prelude::*;
 use zenui::shadcn::{

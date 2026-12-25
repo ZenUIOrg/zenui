@@ -35,16 +35,16 @@ pub fn KbdPage() -> MountResult<MountPlan> {
                         </KbdGroup>
 
                         <KbdGroup>
-                            <Kbd>
+                            <Kbd aria:label="Arrow Up">
                                 <icon name="arrow-up" />
                             </Kbd>
-                            <Kbd>
+                            <Kbd aria:label="Arrow Down">
                                 <icon name="arrow-down" />
                             </Kbd>
-                            <Kbd>
+                            <Kbd aria:label="Arrow Left">
                                 <icon name="arrow-left" />
                             </Kbd>
-                            <Kbd>
+                            <Kbd aria:label="Arrow Right">
                                 <icon name="arrow-right" />
                             </Kbd>
                         </KbdGroup>
@@ -61,9 +61,10 @@ pub fn KbdPage() -> MountResult<MountPlan> {
 
                         <Button
                             aria:label="Toggle tooltip surface preview"
-                            variant={ButtonVariant::Secondary}
+                            variant={ButtonVariant::Outline}
                             size={ButtonSize::Sm}
                             aria:pressed={tooltip_preview}
+                            class="aria-pressed:bg-primary aria-pressed:text-primary-foreground aria-pressed:border-primary"
                             on:click={move || tooltip_preview.set(!tooltip_preview.get())}
                         >
                             "Tooltip Surface Preview"

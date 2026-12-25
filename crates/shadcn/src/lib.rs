@@ -4,8 +4,9 @@
 //! 编译期下沉的 Tailwind 4.3.5 级联 [`Sheet`](zenui_style::cascade::Sheet)
 //! （`Origin::Components`）组成；组件把 `data-slot`、变体 `data-*`、配方表与
 //! 调用方 `class`（`Origin::Utilities`）交给底层无样式原语（`zenui-ui`）或
-//! 调用方自定义 `render` 元素。行为、键盘、焦点与可访问性语义全部属于 `zenui-ui`
-//! 与 `zenui-runtime`，本 crate 不复制也不覆盖它们。
+//! 调用方自定义 `render` 元素。交互行为、键盘与焦点状态机全部属于 `zenui-ui`
+//! 与 `zenui-runtime`，本 crate 不复制也不覆盖它们；纯展示与结构原语在皮肤部件上
+//! 直接发布静态 WAI-ARIA 角色、默认标签或装饰隐藏属性。
 //!
 //! 公共规范路径只有 facade 的 `zenui::shadcn`。
 

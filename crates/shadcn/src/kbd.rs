@@ -21,7 +21,7 @@ use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr, semantic
 pub fn kbd_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "pointer-events-none flex w-fit items-center justify-center select-none bg-muted text-muted-foreground in-data-[slot=tooltip-content]:bg-background/20 in-data-[slot=tooltip-content]:text-background dark:in-data-[slot=tooltip-content]:bg-background/10 h-5 min-w-5 gap-1 rounded-sm px-1 font-[sans-serif] text-xs font-medium forced-colors:border forced-colors:border-border [&_icon:not([class*='size-'])]:size-3"
+        "pointer-events-none flex w-fit items-center justify-center select-none bg-muted text-muted-foreground in-data-[slot=tooltip-content]:bg-background/20 in-data-[slot=tooltip-content]:text-background dark:in-data-[slot=tooltip-content]:bg-background/10 h-5 min-w-5 gap-1 rounded-sm px-1 text-xs font-medium forced-colors:border forced-colors:border-border [&_icon:not([class*='size-'])]:size-3"
     )
 }
 
@@ -80,8 +80,9 @@ mod tests {
     use std::sync::Arc;
 
     use zenui_style::cascade::{
-        Compose, ComposeInput, ElementTree, Environment, Facts, Inherited, LengthPercentage,
-        NodeFacts, PointerEventsVal, Resolve, ResolveInput, SizeValue, ThemeGeneration,
+        ColorSchemePref, Compose, ComposeInput, ElementTree, Environment, Facts, FontFamilyId,
+        ForcedColorsPref, Inherited, LengthPercentage, NodeFacts, PointerEventsVal, Resolve,
+        ResolveInput, SizeValue, ThemeGeneration,
     };
     use zenui_style::theme::Theme;
 
@@ -129,8 +130,30 @@ mod tests {
         .expect("standalone kbd")
         .style;
         assert_eq!(standalone.props.pointer_events, PointerEventsVal::None);
+        assert_eq!(
+            standalone.text.font_family,
+            FontFamilyId::DEFAULT_SANS,
+            "Kbd must inherit the app's configured font family instead of overriding with generic sans-serif"
+        );
         assert!((size_px(standalone.layout.height) - 20.0).abs() < 0.05);
         assert!((size_px(standalone.layout.min_width) - 20.0).abs() < 0.05);
+        assert!(standalone.layout.border_width.top.to_f64_px().abs() < 0.01);
+
+        let mut hc_env = env.clone();
+        hc_env.forced_colors = ForcedColorsPref::Active;
+        let hc_style = Resolve::run_with_written(ResolveInput::new(
+            set,
+            &Facts::standalone(make_kbd_facts()),
+            &Inherited::root(&hc_env),
+            &hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hc kbd")
+        .style;
+        assert!(
+            (hc_style.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05,
+            "forced-colors Kbd must paint a 1px system border"
+        );
 
         let mut tree = ElementTree::new();
         let tooltip = tree
@@ -157,6 +180,22 @@ mod tests {
         assert_ne!(
             standalone.text.color, inside_tooltip.text.color,
             "in-data-[slot=tooltip-content] must switch Kbd foreground"
+        );
+
+        let mut dark_env = themed_env(Theme::dark());
+        dark_env.color_scheme = ColorSchemePref::Dark;
+        let dark_inside_tooltip = Resolve::run_with_written(ResolveInput::new(
+            set,
+            &Facts::in_tree(Arc::clone(&tree), kbd_in_tip),
+            &Inherited::root(&dark_env),
+            &dark_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("dark tooltip kbd")
+        .style;
+        assert_ne!(
+            inside_tooltip.paint.background_color, dark_inside_tooltip.paint.background_color,
+            "dark:in-data-[slot=tooltip-content]:bg-background/10 must resolve a distinct dark tooltip surface"
         );
     }
 }
