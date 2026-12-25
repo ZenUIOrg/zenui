@@ -31,9 +31,9 @@ pub use separator::{Separator, SeparatorOrientation};
 /// 数值 prop 的读源。
 ///
 /// `disabled` 一类布尔 prop 的数值版本：接受静态 `f64`、`Signal<f64>`、
-/// `Memo<f64>` 或已有的 `Read<f64>`。signal 与 memo 保留类型化读取，组件
-/// 派生值随它们失效；裸 `Read<f64>` 是挂载期的一次性读取，不建立后续更新
-/// 依赖。读取失败时按 `0.0` 处理，展示组件不把未知值伪造为非零进度。
+/// `Memo<f64>` 或类型擦除的 `Read<f64>`。在响应式派生（`memo`）内读取时均
+/// 注册依赖并随源更新；读取失败（如源已释放）时安全回落为 `0.0`，不 panic，
+/// 也不把未知值伪造为非零进度。
 #[derive(Clone, Debug)]
 pub enum NumberProp {
     /// 静态值。
@@ -42,18 +42,18 @@ pub enum NumberProp {
     Signal(Signal<f64>),
     /// 响应式 memo；读取注册依赖。
     Memo(Memo<f64>),
-    /// 类型擦除读源；组件按挂载时值读取，不追踪后续更新。
+    /// 类型擦除读源；读取注册依赖。
     Read(Read<f64>),
 }
 
 impl NumberProp {
-    /// 当前数值；失效读源按零处理。
+    /// 当前数值；失效读源安全回落为零，不 panic。
     pub(crate) fn get(&self) -> f64 {
         match self {
             Self::Static(value) => *value,
-            Self::Signal(signal) => signal.get(),
-            Self::Memo(memo) => memo.get(),
-            Self::Read(read) => read.clone().read_once().unwrap_or(0.0),
+            Self::Signal(signal) => signal.try_get().unwrap_or(0.0),
+            Self::Memo(memo) => memo.try_get().unwrap_or(0.0),
+            Self::Read(read) => read.clone().read_tracked().unwrap_or(0.0),
         }
     }
 }

@@ -189,8 +189,8 @@ mod tests {
     use crate::button::{ButtonSize, ButtonVariant, button_variants};
 
     use super::{
-        ButtonGroupOrientation, button_group_separator_recipe, button_group_text_recipe,
-        button_group_variants,
+        ButtonGroupOrientation, SeparatorOrientation, button_group_separator_recipe,
+        button_group_text_recipe, button_group_variants,
     };
 
     fn attach(mut facts: NodeFacts, sheet: &'static Sheet) -> NodeFacts {
@@ -388,6 +388,126 @@ mod tests {
         assert!(
             lp_px(vl.paint.border_radius.bottom_left) > 4.0,
             "trailing [popover] sibling must not flatten the last real button's bottom radius"
+        );
+
+        // 单子项 ButtonGroup 保留四角圆角与全部边框；嵌套 ButtonGroup 自动获得 gap-2 (8px)。
+        let mut stree = ElementTree::new();
+        let sroot = stree.add_node(None, NodeFacts::new("view")).expect("root");
+        let sgroup = stree
+            .add_node(
+                Some(sroot),
+                attach(
+                    attach(
+                        NodeFacts::new("view")
+                            .with_attr("role", "group")
+                            .with_attr("data-slot", "button-group")
+                            .with_attr("data-orientation", "horizontal"),
+                        bg_base,
+                    ),
+                    bg_horiz,
+                ),
+            )
+            .expect("single group");
+        let only_btn = stree
+            .add_node(Some(sgroup), make_vbtn())
+            .expect("only button");
+        let nested_outer = stree
+            .add_node(
+                Some(sroot),
+                attach(
+                    attach(
+                        NodeFacts::new("view")
+                            .with_attr("role", "group")
+                            .with_attr("data-slot", "button-group")
+                            .with_attr("data-orientation", "horizontal"),
+                        bg_base,
+                    ),
+                    bg_horiz,
+                ),
+            )
+            .expect("nested outer");
+        let _nested_inner = stree
+            .add_node(
+                Some(nested_outer),
+                NodeFacts::new("view").with_attr("data-slot", "button-group"),
+            )
+            .expect("nested inner");
+        let stree = Arc::new(stree);
+        let only_out = Resolve::run_with_written(
+            ResolveInput::new(
+                btn_set,
+                &Facts::in_tree(Arc::clone(&stree), only_btn),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_ancestor_components(&group_desc),
+        )
+        .expect("single button")
+        .style;
+        assert!(lp_px(only_out.paint.border_radius.top_left) > 4.0);
+        assert!(lp_px(only_out.paint.border_radius.top_right) > 4.0);
+        assert!(only_out.layout.border_width.left.to_f64_px() >= 1.0);
+
+        let nested_out = Resolve::run_with_written(ResolveInput::new(
+            group_set,
+            &Facts::in_tree(Arc::clone(&stree), nested_outer),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("nested group")
+        .style;
+        assert!(
+            (lp_px(nested_out.layout.column_gap.to_length_percentage()) - 8.0).abs() < 0.05,
+            "nested ButtonGroup must resolve gap-2 (8px)"
+        );
+
+        // ButtonGroupSeparator 覆盖 bg-input 与高对比度 ButtonBorder。
+        let sep_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(crate::separator::separator_recipe(
+                    SeparatorOrientation::Vertical,
+                ))
+                .with_recipe(button_group_separator_recipe()),
+        )
+        .unwrap();
+        let sep_facts = attach(
+            attach(
+                NodeFacts::new("view")
+                    .with_attr("data-slot", "button-group-separator")
+                    .with_attr("data-orientation", "vertical"),
+                crate::separator::separator_recipe(SeparatorOrientation::Vertical),
+            ),
+            button_group_separator_recipe(),
+        );
+        let sep_out = Resolve::run_with_written(ResolveInput::new(
+            sep_set,
+            &Facts::standalone(sep_facts.clone()),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("button group separator")
+        .style;
+        assert_eq!(
+            sep_out.paint.background_color.0,
+            theme.color(ColorToken::Input).expect("input")
+        );
+        let mut hc_env = env.clone();
+        hc_env.forced_colors = zenui_style::cascade::ForcedColorsPref::Active;
+        let sep_hc = Resolve::run_with_written(ResolveInput::new(
+            sep_set,
+            &Facts::standalone(sep_facts),
+            &Inherited::root(&hc_env),
+            &hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hc button group separator")
+        .style;
+        assert_eq!(
+            sep_hc.paint.background_color,
+            hc_env.system_colors.button_border
         );
 
         // ButtonGroupText 显式采用 border-border 而非 currentColor。

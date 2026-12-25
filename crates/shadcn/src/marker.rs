@@ -310,5 +310,81 @@ mod tests {
             link_out.text.color.0,
             theme.color(ColorToken::Foreground).expect("fg")
         );
+
+        // Separator 变体的 ::before / ::after 弹性 1px 细线在 LTR、RTL 与 forced-colors 下均正确解析。
+        let sep_set =
+            Compose::run(ComposeInput::new().with_recipe(base).with_recipe(sep_sheet)).unwrap();
+        let marker_facts = Facts::in_tree(Arc::clone(&tree), marker_id);
+        let marker_out = Resolve::run_with_written(ResolveInput::new(
+            sep_set,
+            &marker_facts,
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("marker root")
+        .style;
+        let expected_border = theme.color(ColorToken::Border).expect("border");
+
+        let before_ltr = Resolve::run_with_written(
+            ResolveInput::new(
+                sep_set,
+                &marker_facts
+                    .clone()
+                    .with_pseudo_element(Some(zenui_style::cascade::CascadePseudoElement::Before)),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_parent_style(&marker_out),
+        )
+        .expect("marker ::before ltr")
+        .style;
+        let after_ltr = Resolve::run_with_written(
+            ResolveInput::new(
+                sep_set,
+                &marker_facts
+                    .clone()
+                    .with_pseudo_element(Some(zenui_style::cascade::CascadePseudoElement::After)),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_parent_style(&marker_out),
+        )
+        .expect("marker ::after ltr")
+        .style;
+        assert_eq!(before_ltr.paint.background_color.0, expected_border);
+        assert_eq!(after_ltr.paint.background_color.0, expected_border);
+        assert!(matches!(
+            before_ltr.layout.margin.right,
+            zenui_style::cascade::LengthPercentageOrAuto::Value(LengthPercentage::Px(px))
+                if (px.to_f64_px() - 4.0).abs() < 0.05
+        ));
+        assert!(matches!(
+            after_ltr.layout.margin.left,
+            zenui_style::cascade::LengthPercentageOrAuto::Value(LengthPercentage::Px(px))
+                if (px.to_f64_px() - 4.0).abs() < 0.05
+        ));
+
+        let mut hc_env = env.clone();
+        hc_env.forced_colors = zenui_style::cascade::ForcedColorsPref::Active;
+        let before_hc = Resolve::run_with_written(
+            ResolveInput::new(
+                sep_set,
+                &marker_facts
+                    .with_pseudo_element(Some(zenui_style::cascade::CascadePseudoElement::Before)),
+                &Inherited::root(&hc_env),
+                &hc_env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_parent_style(&marker_out),
+        )
+        .expect("marker ::before hc")
+        .style;
+        assert_eq!(
+            before_hc.paint.background_color,
+            hc_env.system_colors.button_border
+        );
     }
 }

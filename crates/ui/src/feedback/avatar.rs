@@ -70,27 +70,26 @@ impl Default for AvatarStatus {
 }
 
 impl AvatarStatus {
+    /// 读取当前加载状态并在响应式派生中注册依赖；失效读源安全回落为 `Idle`。
+    fn current_tracked(&self) -> AvatarLoadingStatus {
+        match self {
+            Self::Static(status) => *status,
+            Self::Signal(signal) => signal.try_get().unwrap_or(AvatarLoadingStatus::Idle),
+            Self::Memo(value) => value.try_get().unwrap_or(AvatarLoadingStatus::Idle),
+            Self::Read(read) => read
+                .clone()
+                .read_tracked()
+                .unwrap_or(AvatarLoadingStatus::Idle),
+        }
+    }
+
     /// 供 `data-loading-status` 使用的字符串读源。
     pub(crate) fn status_attr(&self) -> Read<String> {
         match self {
             Self::Static(status) => Read::Static(status.as_str().to_owned()),
-            Self::Signal(signal) => {
-                let signal = *signal;
-                Read::from(memo(move || signal.get().as_str().to_owned()))
-            }
-            Self::Memo(value) => {
-                let value = *value;
-                Read::from(memo(move || value.get().as_str().to_owned()))
-            }
-            Self::Read(read) => {
-                let read = read.clone();
-                Read::from(memo(move || {
-                    read.clone()
-                        .read_once()
-                        .unwrap_or(AvatarLoadingStatus::Idle)
-                        .as_str()
-                        .to_owned()
-                }))
+            _ => {
+                let status = self.clone();
+                Read::from(memo(move || status.current_tracked().as_str().to_owned()))
             }
         }
     }
@@ -99,18 +98,10 @@ impl AvatarStatus {
     pub(crate) fn is_loaded(&self) -> Read<bool> {
         match self {
             Self::Static(status) => Read::Static(*status == AvatarLoadingStatus::Loaded),
-            Self::Signal(signal) => {
-                let signal = *signal;
-                Read::from(memo(move || signal.get() == AvatarLoadingStatus::Loaded))
-            }
-            Self::Memo(value) => {
-                let value = *value;
-                Read::from(memo(move || value.get() == AvatarLoadingStatus::Loaded))
-            }
-            Self::Read(read) => {
-                let read = read.clone();
+            _ => {
+                let status = self.clone();
                 Read::from(memo(move || {
-                    read.clone().read_once().ok() == Some(AvatarLoadingStatus::Loaded)
+                    status.current_tracked() == AvatarLoadingStatus::Loaded
                 }))
             }
         }
@@ -120,18 +111,10 @@ impl AvatarStatus {
     pub(crate) fn image_hidden(&self) -> Read<bool> {
         match self {
             Self::Static(status) => Read::Static(*status != AvatarLoadingStatus::Loaded),
-            Self::Signal(signal) => {
-                let signal = *signal;
-                Read::from(memo(move || signal.get() != AvatarLoadingStatus::Loaded))
-            }
-            Self::Memo(value) => {
-                let value = *value;
-                Read::from(memo(move || value.get() != AvatarLoadingStatus::Loaded))
-            }
-            Self::Read(read) => {
-                let read = read.clone();
+            _ => {
+                let status = self.clone();
                 Read::from(memo(move || {
-                    read.clone().read_once().ok() != Some(AvatarLoadingStatus::Loaded)
+                    status.current_tracked() != AvatarLoadingStatus::Loaded
                 }))
             }
         }
@@ -143,30 +126,10 @@ impl AvatarStatus {
         match self {
             Self::Static(AvatarLoadingStatus::Loaded) => Read::Static(src),
             Self::Static(_) => Read::Static(String::new()),
-            Self::Signal(signal) => {
-                let signal = *signal;
+            _ => {
+                let status = self.clone();
                 Read::from(memo(move || {
-                    if signal.get() == AvatarLoadingStatus::Loaded {
-                        src.clone()
-                    } else {
-                        String::new()
-                    }
-                }))
-            }
-            Self::Memo(value) => {
-                let value = *value;
-                Read::from(memo(move || {
-                    if value.get() == AvatarLoadingStatus::Loaded {
-                        src.clone()
-                    } else {
-                        String::new()
-                    }
-                }))
-            }
-            Self::Read(read) => {
-                let read = read.clone();
-                Read::from(memo(move || {
-                    if read.clone().read_once().ok() == Some(AvatarLoadingStatus::Loaded) {
+                    if status.current_tracked() == AvatarLoadingStatus::Loaded {
                         src.clone()
                     } else {
                         String::new()
@@ -252,14 +215,12 @@ pub fn avatar_initials(name: &str) -> String {
         .last()
         .filter(|_| words.len() > 1)
         .and_then(|word| word.chars().next());
-    let mut initials = String::new();
-    for character in first.into_iter().chain(last) {
-        initials.extend(character.to_uppercase());
-        if initials.chars().count() >= 2 {
-            break;
-        }
-    }
-    initials
+    first
+        .into_iter()
+        .chain(last)
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect()
 }
 
 /// 根容器上的结构互斥规则：当同级存在 `Loaded` 的 `AvatarImage` 时自动隐藏同级 `AvatarFallback`，

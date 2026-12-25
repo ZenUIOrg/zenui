@@ -679,5 +679,84 @@ mod tests {
             .style;
             assert!((desc_out.text.font_size.to_f64_px() - expected_desc_font).abs() < 0.05);
         }
+
+        // 相邻 ItemContent 自动 flex-none；菜单内的 ItemSize::Xs 去除内边距 (p-0)。
+        let [base, def_var, xs_size] = item_variants(ItemVariant::Default, ItemSize::Xs);
+        let xs_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(base)
+                .with_recipe(def_var)
+                .with_recipe(xs_size),
+        )
+        .unwrap();
+        let content_set =
+            Compose::run(ComposeInput::new().with_recipe(item_content_recipe())).unwrap();
+        let mut mtree = ElementTree::new();
+        let mroot = mtree.add_node(None, NodeFacts::new("view")).expect("root");
+        let menu = mtree
+            .add_node(
+                Some(mroot),
+                NodeFacts::new("view").with_attr("data-slot", "dropdown-menu-content"),
+            )
+            .expect("menu");
+        let xs_item = mtree
+            .add_node(
+                Some(menu),
+                attach(
+                    attach(
+                        attach(
+                            NodeFacts::new("view")
+                                .with_attr("data-slot", "item")
+                                .with_attr("data-variant", "default")
+                                .with_attr("data-size", "xs"),
+                            base,
+                        ),
+                        def_var,
+                    ),
+                    xs_size,
+                ),
+            )
+            .expect("xs item");
+        let _c1 = mtree
+            .add_node(
+                Some(xs_item),
+                attach(
+                    NodeFacts::new("view").with_attr("data-slot", "item-content"),
+                    item_content_recipe(),
+                ),
+            )
+            .expect("c1");
+        let c2 = mtree
+            .add_node(
+                Some(xs_item),
+                attach(
+                    NodeFacts::new("view").with_attr("data-slot", "item-content"),
+                    item_content_recipe(),
+                ),
+            )
+            .expect("c2");
+        let mtree = Arc::new(mtree);
+        let xs_out = Resolve::run_with_written(ResolveInput::new(
+            xs_set,
+            &Facts::in_tree(Arc::clone(&mtree), xs_item),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("xs in dropdown")
+        .style;
+        assert!(lp_px(xs_out.layout.padding.top).abs() < 0.05);
+        assert!(lp_px(xs_out.layout.padding.left).abs() < 0.05);
+        let c2_out = Resolve::run_with_written(ResolveInput::new(
+            content_set,
+            &Facts::in_tree(Arc::clone(&mtree), c2),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("second item-content")
+        .style;
+        assert_eq!(c2_out.layout.flex_grow.to_f32(), 0.0);
+        assert_eq!(c2_out.layout.flex_shrink.to_f32(), 0.0);
     }
 }

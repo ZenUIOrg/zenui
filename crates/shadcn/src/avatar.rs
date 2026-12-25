@@ -54,7 +54,7 @@ impl AvatarSize {
 pub fn avatar_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/avatar relative flex shrink-0 select-none size-8 rounded-full after:rounded-full data-[size=lg]:size-10 data-[size=sm]:size-6 after:absolute after:inset-0 after:border after:border-border after:mix-blend-darken dark:after:mix-blend-lighten forced-colors:border forced-colors:border-border"
+        "group/avatar relative flex shrink-0 select-none size-8 rounded-full after:rounded-full data-[size=lg]:size-10 data-[size=sm]:size-6 after:absolute after:inset-0 after:border after:border-border after:mix-blend-darken dark:after:mix-blend-lighten forced-colors:after:hidden forced-colors:border forced-colors:border-border"
     )
 }
 
@@ -488,5 +488,40 @@ mod tests {
             "RTL AvatarBadge end-0 must resolve to left: 0px"
         );
         assert!((rtl_badge.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05);
+
+        // forced-colors 下 Avatar 根保持 1px 系统边框且隐藏 ::after，避免 2px 双边框。
+        let av_facts = attach(
+            NodeFacts::new("view")
+                .with_attr("data-slot", "avatar")
+                .with_attr("data-size", "default"),
+            avatar_recipe(),
+        );
+        let hc_avatar = Resolve::run_with_written(ResolveInput::new(
+            avatar_set,
+            &Facts::standalone(av_facts.clone()),
+            &Inherited::root(&rtl_hc),
+            &rtl_hc,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hc avatar")
+        .style;
+        assert!((hc_avatar.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05);
+        let hc_after = Resolve::run_with_written(
+            ResolveInput::new(
+                avatar_set,
+                &Facts::standalone(av_facts)
+                    .with_pseudo_element(Some(zenui_style::cascade::CascadePseudoElement::After)),
+                &Inherited::root(&rtl_hc),
+                &rtl_hc,
+                ThemeGeneration::INITIAL,
+            )
+            .with_parent_style(&hc_avatar),
+        )
+        .expect("hc avatar ::after")
+        .style;
+        assert_eq!(
+            hc_after.layout.display,
+            zenui_style::cascade::DisplayVal::None
+        );
     }
 }

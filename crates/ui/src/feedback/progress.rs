@@ -76,9 +76,9 @@ impl ProgressReading {
         match self {
             Self::Determinate(prop) => Some(prop.get()),
             Self::Indeterminate => None,
-            Self::DynamicOption(read) => read.clone().read_once().ok().flatten(),
-            Self::SignalOption(signal) => signal.get(),
-            Self::MemoOption(memo) => memo.get(),
+            Self::DynamicOption(read) => read.clone().read_tracked().ok().flatten(),
+            Self::SignalOption(signal) => signal.try_get().ok().flatten(),
+            Self::MemoOption(memo) => memo.try_get().ok().flatten(),
         }
     }
 
@@ -206,7 +206,11 @@ impl ProgressContext {
     }
 
     fn validate(&self, component: &'static str) -> Result<(), MountError> {
-        if !self.min.is_finite() || !self.max.is_finite() || self.min >= self.max {
+        if !self.min.is_finite()
+            || !self.max.is_finite()
+            || self.min >= self.max
+            || !(self.max - self.min).is_finite()
+        {
             return Err(MountError::Component(component));
         }
         Ok(())
@@ -374,10 +378,11 @@ pub(super) fn clamp_progress(value: f64, max: f64) -> f64 {
 
 /// 夹取后的值在 `[min, max]` 中占的百分比（`0.0..=100.0`）。
 pub(super) fn percent_in_range(value: f64, min: f64, max: f64) -> f64 {
-    if !min.is_finite() || !max.is_finite() || max <= min {
+    let span = max - min;
+    if !min.is_finite() || !max.is_finite() || max <= min || !span.is_finite() {
         return 0.0;
     }
-    (clamp_in_range(value, min, max) - min) / (max - min) * 100.0
+    (clamp_in_range(value, min, max) - min) / span * 100.0
 }
 
 /// 夹取后的值占 `[0, max]` 的百分比（`0.0..=100.0`）。
@@ -399,12 +404,14 @@ pub(super) fn status_of(raw: Option<f64>, min: f64, max: f64) -> ProgressStatus 
 }
 
 fn format_number(value: f64) -> String {
-    format!("{value}")
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    format!("{normalized}")
 }
 
 fn format_css_percent(pct: f64) -> String {
     let rounded = (pct * 1e4).round() / 1e4;
-    format!("{rounded}%")
+    let normalized = if rounded == 0.0 { 0.0 } else { rounded };
+    format!("{normalized}%")
 }
 
 fn resolve_context(

@@ -25,7 +25,7 @@ pub fn separator_recipe(orientation: SeparatorOrientation) -> &'static Sheet {
         ),
         SeparatorOrientation::Vertical => recipe!(
             root = ::zenui_runtime;
-            "bg-border forced-colors:bg-[ButtonBorder] shrink-0 data-[orientation=vertical]:h-full data-[orientation=vertical]:w-px data-[orientation=vertical]:self-stretch"
+            "bg-border forced-colors:bg-[ButtonBorder] shrink-0 data-[orientation=vertical]:w-px data-[orientation=vertical]:self-stretch"
         ),
     }
 }
@@ -70,8 +70,8 @@ mod tests {
     use std::sync::Arc;
 
     use zenui_style::cascade::{
-        AlignVal, Compose, ComposeInput, Environment, Facts, FixedPercent, Inherited,
-        LengthPercentage, NodeFacts, Resolve, ResolveInput, SizeValue, ThemeGeneration,
+        AlignVal, Compose, ComposeInput, Environment, Facts, FixedPercent, ForcedColorsPref,
+        Inherited, LengthPercentage, NodeFacts, Resolve, ResolveInput, SizeValue, ThemeGeneration,
     };
     use zenui_style::theme::Theme;
     use zenui_style::token::ColorToken;
@@ -125,9 +125,38 @@ mod tests {
                 }
                 SeparatorOrientation::Vertical => {
                     assert!((size_px(style.layout.width) - 1.0).abs() < 0.05);
+                    assert_eq!(
+                        style.layout.height,
+                        SizeValue::Auto,
+                        "vertical separator keeps height: auto so Flexbox self-stretch works in auto-height rows"
+                    );
                     assert_eq!(style.layout.align_self, AlignVal::Stretch);
                 }
             }
+
+            // forced-colors: active 下保持可见 ButtonBorder，不坍缩为 Canvas。
+            let mut hc_env = env.clone();
+            hc_env.forced_colors = ForcedColorsPref::Active;
+            let mut hc_facts = NodeFacts::new("view")
+                .with_attr("data-slot", "separator")
+                .with_attr("data-orientation", orientation.as_str());
+            for &tok in sheet.tokens().unwrap_or(&[]) {
+                hc_facts = hc_facts.with_class(tok);
+            }
+            let hc_style = Resolve::run_with_written(ResolveInput::new(
+                set,
+                &Facts::standalone(hc_facts),
+                &Inherited::root(&hc_env),
+                &hc_env,
+                ThemeGeneration::INITIAL,
+            ))
+            .expect("resolve forced-colors separator")
+            .style;
+            assert_eq!(
+                hc_style.paint.background_color,
+                hc_env.system_colors.button_border
+            );
+            assert_ne!(hc_style.paint.background_color, hc_env.system_colors.canvas);
         }
         assert_eq!(SeparatorOrientation::Horizontal.as_str(), "horizontal");
         assert_eq!(SeparatorOrientation::Vertical.as_str(), "vertical");

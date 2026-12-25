@@ -359,6 +359,10 @@ fn image_and_avatar_images_publish_names_without_exposing_content() {
                     <AvatarImage src="logo" alt="Static Default Ada" />
                     <AvatarFallback>"SDA"</AvatarFallback>
                 </Avatar>
+                <Avatar>
+                    <AvatarFallback>"RFA"</AvatarFallback>
+                    <AvatarImage src="logo" alt="Reverse Default Ada" />
+                </Avatar>
                 <button aria:label="load-ok" on:click={move || status.set(AvatarLoadingStatus::Loaded)}>"ok"</button>
                 <button aria:label="load-err" on:click={move || status.set(AvatarLoadingStatus::Error)}>"err"</button>
             </view>
@@ -397,6 +401,16 @@ fn image_and_avatar_images_publish_names_without_exposing_content() {
     assert!(
         tree.find_name("SDA").is_none(),
         "static Avatar with loaded AvatarImage must auto-hide sibling AvatarFallback even when status is omitted"
+    );
+    assert_eq!(
+        tree.find_name("Reverse Default Ada")
+            .expect("reverse-order static AvatarImage")
+            .control_type(),
+        ControlType::Image
+    );
+    assert!(
+        tree.find_name("RFA").is_none(),
+        "reverse-order AvatarFallback immediately before loaded AvatarImage must also auto-hide"
     );
     assert!(
         tree.find_name("logo").is_none(),
@@ -465,6 +479,12 @@ fn batch2_aspect_ratio_button_group_item_marker_and_reactive_progress_geometry_a
                     <MarkerIcon aria:label="HiddenMarkerIcon"><icon name="star" /></MarkerIcon>
                     <MarkerContent>"Divider Title"</MarkerContent>
                 </Marker>
+
+                <view class="flex flex-row items-center gap-4">
+                    <text>"Docs"</text>
+                    <Separator aria:label="AutoRowVertSep" orientation={SeparatorOrientation::Vertical} />
+                    <text>"API"</text>
+                </view>
             </view>
         }
     }
@@ -506,6 +526,20 @@ fn batch2_aspect_ratio_button_group_item_marker_and_reactive_progress_geometry_a
             zenui::style::cascade::LengthPercentage::Px(px) if px.to_f64_px() > 4.0
         ),
         "last Button in ButtonGroup must preserve its trailing outer radius"
+    );
+
+    // 2.5 无固定高度 flex 行内的垂直 Separator 必须借 self-stretch 拉满行高而非坍缩为 0px。
+    let vsep_rect = scene
+        .node(
+            snap.find_label("AutoRowVertSep")
+                .expect("AutoRowVertSep")
+                .id(),
+        )
+        .expect("AutoRowVertSep node")
+        .rect();
+    assert!(
+        (vsep_rect.width - 1.0).abs() < 0.5 && vsep_rect.height >= 12.0,
+        "vertical Separator in an auto-height flex row must stretch to row height, got {vsep_rect:?}"
     );
 
     // 3. 无障碍树：ProgressBar (determinate 65%)、Group、List、MarkerIcon aria-hidden 跳过。

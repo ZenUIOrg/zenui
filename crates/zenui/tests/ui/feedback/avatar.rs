@@ -7,8 +7,8 @@ use zenui::shadcn::{
 };
 use zenui::style::cascade::DisplayVal;
 use zenui::ui::{
-    Avatar as UiAvatar, AvatarFallback as UiAvatarFallback, AvatarImage as UiAvatarImage,
-    AvatarLoadingStatus, avatar_initials,
+    Avatar as UiAvatar, AvatarContext, AvatarFallback as UiAvatarFallback,
+    AvatarImage as UiAvatarImage, AvatarLoadingStatus, avatar_initials,
 };
 
 use super::support::{children, direct_text, element, resolved, snapshot, width};
@@ -175,10 +175,111 @@ fn shadcn_avatar_six_part_family_publishes_slots_sizes_badge_and_group() {
 }
 
 #[test]
+fn avatar_read_erased_source_and_fnonce_render_track_all_four_states() {
+    struct NonCloneToken(&'static str);
+
+    #[component]
+    fn ReadDrivenAvatar() -> MountResult<MountPlan> {
+        let status_sig = signal(AvatarLoadingStatus::Idle);
+        let read_status: Read<AvatarLoadingStatus> = Read::from(status_sig);
+        let ctx = AvatarContext::new(read_status);
+        let img_ctx = ctx.clone();
+        let fb_ctx = ctx.clone();
+        let img_tok = NonCloneToken("img-once");
+        let fb_tok = NonCloneToken("fb-once");
+        view! {
+            <view>
+                <UiAvatar aria:label="ReadRoot" status={ctx}>
+                    <UiAvatarImage
+                        src="read-ada"
+                        alt="Read Ada"
+                        status={img_ctx}
+                        render={move |part| {
+                            let tag = img_tok.0;
+                            view! { <image data:once-tag={tag} part={part} /> }
+                        }}
+                    />
+                    <UiAvatarFallback
+                        aria:label="ReadFb"
+                        status={fb_ctx}
+                        render={move |part| {
+                            let tag = fb_tok.0;
+                            view! { <view data:once-tag={tag} part={part} /> }
+                        }}
+                    >
+                        "RA"
+                    </UiAvatarFallback>
+                </UiAvatar>
+                <button aria:label="to-loading" on:click={move || status_sig.set(AvatarLoadingStatus::Loading)}>"loading"</button>
+                <button aria:label="to-loaded" on:click={move || status_sig.set(AvatarLoadingStatus::Loaded)}>"loaded"</button>
+                <button aria:label="to-error" on:click={move || status_sig.set(AvatarLoadingStatus::Error)}>"error"</button>
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| view! { <ReadDrivenAvatar /> })
+        .expect("mount read-driven avatar");
+
+    let snap = snapshot(&runtime);
+    let root = element(&snap, "ReadRoot");
+    assert_eq!(attr_text(root, "data-loading-status"), Some("idle"));
+    let kids = children(root);
+    assert_eq!(attr_text(kids[0], "data-once-tag"), Some("img-once"));
+    assert_eq!(attr_text(kids[1], "data-once-tag"), Some("fb-once"));
+    assert_eq!(attr_text(kids[0], "name"), Some(""));
+    assert_eq!(resolved(kids[0]).layout.display, DisplayVal::None);
+    assert_ne!(resolved(kids[1]).layout.display, DisplayVal::None);
+
+    runtime.click_label("to-loading").expect("loading");
+    assert_eq!(
+        attr_text(
+            element(&snapshot(&runtime), "ReadRoot"),
+            "data-loading-status"
+        ),
+        Some("loading")
+    );
+
+    runtime.click_label("to-loaded").expect("loaded");
+    let snap = snapshot(&runtime);
+    let root = element(&snap, "ReadRoot");
+    assert_eq!(attr_text(root, "data-loading-status"), Some("loaded"));
+    let kids = children(root);
+    assert_eq!(attr_text(kids[0], "name"), Some("read-ada"));
+    assert_eq!(
+        kids[0].semantics().state(SnapshotState::AriaHidden),
+        Some(false)
+    );
+    assert_ne!(resolved(kids[0]).layout.display, DisplayVal::None);
+    assert_eq!(
+        kids[1].semantics().state(SnapshotState::AriaHidden),
+        Some(true)
+    );
+    assert_eq!(resolved(kids[1]).layout.display, DisplayVal::None);
+
+    runtime.click_label("to-error").expect("error");
+    let snap = snapshot(&runtime);
+    let root = element(&snap, "ReadRoot");
+    assert_eq!(attr_text(root, "data-loading-status"), Some("error"));
+    let kids = children(root);
+    assert_eq!(attr_text(kids[0], "name"), Some(""));
+    assert_eq!(resolved(kids[0]).layout.display, DisplayVal::None);
+    assert_ne!(resolved(kids[1]).layout.display, DisplayVal::None);
+
+    runtime.click_label("to-loaded").expect("loaded again");
+    let snap = snapshot(&runtime);
+    let kids = children(element(&snap, "ReadRoot"));
+    assert_eq!(attr_text(kids[0], "name"), Some("read-ada"));
+    assert_ne!(resolved(kids[0]).layout.display, DisplayVal::None);
+}
+
+#[test]
 fn avatar_image_rejects_blank_src_and_initials_handles_cjk_and_latin() {
     assert_eq!(avatar_initials("Ada Lovelace"), "AL");
     assert_eq!(avatar_initials("Grace"), "G");
     assert_eq!(avatar_initials("林徽因"), "林");
+    assert_eq!(avatar_initials("a ß"), "AS");
     assert_eq!(avatar_initials("   "), "");
 
     let mut runtime = Runtime::with_clock(FakeClock::new());
