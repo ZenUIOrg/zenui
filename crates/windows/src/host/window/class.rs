@@ -66,6 +66,37 @@ impl NativeWindow {
         if let Some(menu) = menu.as_mut() {
             menu.assigned_to_window();
         }
+        // `CW_USEDEFAULT` 可能把窗口落到与主屏 DPI 不同的副屏；趁隐藏态按窗口实际 DPI 修正客户区尺寸。
+        // 安全：HWND 由上方 `CreateWindowExW` 成功创建且尚未移交或销毁。
+        let win_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        if win_dpi != dpi.max(96) {
+            let win_scale = win_dpi as f32 / 96.0;
+            let mut adj = RECT {
+                left: 0,
+                top: 0,
+                right: (width as f32 * win_scale) as i32,
+                bottom: (height as f32 * win_scale) as i32,
+            };
+            // 安全：`adj` 为有效栈上可写 `RECT`，窗口样式与 DPI 均已校验。
+            if unsafe {
+                AdjustWindowRectExForDpi(&mut adj, style, menu.is_some(), ex_style, win_dpi)
+            }
+            .is_ok()
+            {
+                // 安全：HWND 有效且仍处于隐藏态，仅同步外框尺寸以匹配当前监视器 DPI。
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        adj.right - adj.left,
+                        adj.bottom - adj.top,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+        }
         Ok((Self { hwnd, shown: false }, menu))
     }
 }

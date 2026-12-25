@@ -134,6 +134,10 @@ pub const WORKLOADS: &[Workload] = &[
         run: resize_60f,
     },
     Workload {
+        name: "spinner_tier1c_60f",
+        run: spinner_tier1c_60f,
+    },
+    Workload {
         name: "memory_soak",
         run: memory_soak,
     },
@@ -1595,6 +1599,94 @@ fn resize_60f() -> PerfResult<Measurement> {
         clock_ns: samples.clock_ns,
         notes: vec![String::from(
             "60 continuous width steps (820..=1115 px, crossing lg: 1024px once) on a ~540-element responsive layout with fixed sidebar, vw blocks, fixed badge, wrapping prose, and flex-wrap cards",
+        )],
+    })
+}
+
+/// 126 个场景元素（60 行样式卡片项与 1 枚带 `animate-spin` 旋转图标的按钮）连续 60 帧
+/// （60Hz / 16.667ms 步进，跨越 1000ms 周期回绕）的 Tier-1C 增量变换路径测量：验证零全量重建、
+/// 零布局重算、零无障碍树重建与极低每帧分配。
+fn spinner_tier1c_60f() -> PerfResult<Measurement> {
+    const BUTTONS: usize = 60;
+    const FRAMES: usize = 60;
+
+    let mut app = Runtime::new();
+    let store = app
+        .setup(Store::new)
+        .map_err(|error| fail(error.to_string()))?;
+    let window = app
+        .open_window("main", move |_| {
+            let rows = memo(move || store.rows(Filter::All));
+            view! {
+                <view class="flex flex-col gap-3 p-4 w-full h-full bg-[#101010] text-[#e5e5e5]">
+                    <view class="flex flex-row items-center gap-2">
+                        <button
+                            aria:label="seed"
+                            class="h-[32px] px-3 rounded-md bg-[#2563eb] text-[#ffffff] flex flex-row items-center gap-2"
+                            on:click={move || {
+                                let mut tx = Transaction::new();
+                                for index in 0..BUTTONS {
+                                    tx = tx.write(store.insert(format!("Action {index:02}")));
+                                }
+                                let _ = tx.finish();
+                            }}
+                        >
+                            <icon name="loader-2" class="w-4 h-4 animate-spin" />
+                            <text>"Loading"</text>
+                        </button>
+                    </view>
+                    <view class="flex flex-row flex-wrap gap-2">
+                        <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                            {move |row: RowView<TodoRow>| {
+                                let label = row.get().title.clone();
+                                view! {
+                                    <view class="h-[32px] px-3 rounded-md border border-[#333333] bg-[#1e1e1e] flex flex-row items-center gap-1.5">
+                                        <text>{once(label)}</text>
+                                    </view>
+                                }
+                            }}
+                        </For>
+                    </view>
+                </view>
+            }
+        })
+        .map_err(|error| fail(error.to_string()))?;
+    app.click_label("seed")
+        .map_err(|error| fail(error.to_string()))?;
+    let mut harness = WindowHarness::new(app, window, true)?;
+    harness.enable_a11y()?;
+
+    let samples = SampleSet::run(|| {
+        repeat(FRAMES, || {
+            harness.advance_motion(std::time::Duration::from_micros(16_667));
+            harness.measure_scene()
+        })
+    })?;
+    Ok(Measurement {
+        counters: samples.max,
+        limits: limits(&[
+            ("changed_turns", 0),
+            ("snapshot_roots_built", 0),
+            ("snapshot_nodes_rebuilt", 0),
+            ("snapshot_nodes_copied", 0),
+            ("bindings_evaluated", 0),
+            ("memo_recomputed", 0),
+            ("scene_builds", 1),
+            ("layout_full_rebuilds", 0),
+            ("layout_nodes_recomputed", 0),
+            ("styles_resolved", 0),
+            // 单枚旋转叶节点走 Tier-1C 原地更新，跨越 1000ms 周期回绕全程零全量发射、零 UIA 重建。
+            ("nodes_emitted", 2),
+            ("records_compared", 2),
+            ("ops_encoded", 16),
+            ("uia_nodes_built", 0),
+            ("allocations", 512),
+        ]),
+        times_ns: samples.times_ns,
+        repeats: FRAMES,
+        clock_ns: samples.clock_ns,
+        notes: vec![String::from(
+            "60 consecutive 60Hz (16.667ms) frames (crossing the 1000ms wrap-around) of an animate-spin icon button beside 60 styled card items (126 scene elements) on Tier-1C incremental transform patch",
         )],
     })
 }

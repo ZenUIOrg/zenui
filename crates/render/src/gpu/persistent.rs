@@ -48,7 +48,12 @@ pub struct PersistentTarget {
     valid: bool,
     uncommitted_dirty: Damage,
     last_committed_scene_id: Option<u64>,
+    /// 连续未复用 `scratch_texture` 的全帧计数；达到阈值后自动释放闲置暂存纹理。
+    frames_since_scratch_used: u32,
 }
+
+/// 连续超过该数量的全帧未触发局部编码时自动回收 `scratch_texture`（与 `FilterPipelines` 同周期）。
+const SCRATCH_IDLE_RECLAIM_FRAMES: u32 = 60;
 
 impl PersistentTarget {
     /// 创建初始无效的持久目标；首帧必然执行全帧构建。
@@ -72,6 +77,7 @@ impl PersistentTarget {
             valid: false,
             uncommitted_dirty: Damage::none(),
             last_committed_scene_id: None,
+            frames_since_scratch_used: 0,
         }
     }
 
@@ -160,15 +166,17 @@ impl PersistentTarget {
         self.alloc_height = 0;
         self.format = None;
         self.device_epoch = 0;
+        self.frames_since_scratch_used = 0;
         self.invalidate();
     }
 
     /// 懒分配与持久纹理同分配桶尺寸同格式的局部编码暂存纹理（仅在首次触发局部编码时分配，全帧路径零显存开销）。
     ///
-    /// 局部编码在暂存纹理上以 `ClearSettings::Rects` 与未截断的原始几何光栅化受影响条目，再按物理像素
+    /// 局部编码在暂存纹理上以硬件 `LoadOp::Clear` 与未截断的原始几何光栅化受影响条目，再按物理像素
     /// 精确矩形通过硬件 `copy_texture_to_texture` 回写持久纹理，彻底避免 `vello_gpu` `split_rect` 在
     /// 非整数缩放边界截断大矩形时产生的 1 LSB 浮点插值差异。
     pub(crate) fn ensure_scratch(&mut self, device: &Device) -> (&Texture, &TextureView) {
+        self.frames_since_scratch_used = 0;
         if self.scratch_texture.is_none() {
             let format = self
                 .format
@@ -324,6 +332,14 @@ impl PersistentTarget {
             self.valid = true;
             self.uncommitted_dirty = Damage::none();
             self.last_committed_scene_id = Some(scene_id);
+        }
+        if was_full_frame && self.scratch_texture.is_some() {
+            self.frames_since_scratch_used = self.frames_since_scratch_used.saturating_add(1);
+            if self.frames_since_scratch_used >= SCRATCH_IDLE_RECLAIM_FRAMES {
+                self.scratch_texture = None;
+                self.scratch_view = None;
+                self.frames_since_scratch_used = 0;
+            }
         }
     }
 

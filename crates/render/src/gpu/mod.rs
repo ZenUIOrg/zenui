@@ -246,12 +246,28 @@ impl GpuContext {
     pub fn new() -> Result<Self, RenderError> {
         pollster::block_on(async {
             let adapter = wgpu::Instance::default()
-                .request_adapter(&Default::default())
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    ..Default::default()
+                })
                 .await
                 .map_err(|_| RenderError::NoAdapter)?;
+            let required_limits = wgpu::Limits {
+                max_non_sampler_bindings: adapter.limits().max_non_sampler_bindings.min(4_096),
+                ..Default::default()
+            };
+            let desc = wgpu::DeviceDescriptor {
+                label: Some("zenui render device"),
+                required_features: wgpu::Features::empty(),
+                required_limits,
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+                },
+                ..Default::default()
+            };
             let (device, queue) =
                 adapter
-                    .request_device(&Default::default())
+                    .request_device(&desc)
                     .await
                     .map_err(|error| RenderError::NoDevice {
                         message: error.to_string(),
@@ -343,6 +359,20 @@ pub struct GpuRenderer {
     last_sdf_stats: (u32, u32),
 }
 
+/// 构造面向桌面 UI 的低显存 `vello_gpu` 内存预算：
+/// - 将默认 `4096×4096`（64 MiB）字形图集缩减为 `1024×1024`（4 MiB，最多 4 页按需自动扩容），
+///   同步缩小 CPU 侧字形录制场景；
+/// - 将中间图层纹理起步下限降至 `256px`（按需扩至设备上限），避免小不透明层默认占满 `512²` 同时保持 4K/5K 宽层兼容。
+fn vello_memory_settings(device: &Device) -> MemorySettings {
+    let max_layer_dim = u16::try_from(device.limits().max_texture_dimension_2d).unwrap_or(u16::MAX);
+    let mut memory = MemorySettings::default();
+    memory.layers_config.min_texture_size = SizeU16::new(256);
+    memory.layers_config.max_texture_size = SizeU16::new(max_layer_dim);
+    memory.glyph_atlas_config.atlas_size = (1024, 1024);
+    memory.glyph_atlas_config.max_atlases = 4;
+    memory
+}
+
 impl GpuRenderer {
     /// 为目标配置创建渲染器；视图必须与该配置的格式和尺寸一致。
     pub fn new(context: &GpuContext, config: RenderTargetConfig) -> Self {
@@ -351,11 +381,8 @@ impl GpuRenderer {
 
     /// 用已有的 device/queue 创建渲染器；surface 宿主可复用它的适配器。
     pub fn from_parts(device: &Device, queue: &Queue, config: RenderTargetConfig) -> Self {
-        let max_layer_dim =
-            u16::try_from(device.limits().max_texture_dimension_2d).unwrap_or(u16::MAX);
-        let mut memory = MemorySettings::default();
-        memory.layers_config.max_texture_size = SizeU16::new(max_layer_dim);
-        let settings = RenderSettings::default().with_memory_settings(memory);
+        let settings =
+            RenderSettings::default().with_memory_settings(vello_memory_settings(device));
         let (renderer, resources) =
             vello_gpu::Renderer::new_with(device, queue, &config.vello(), settings);
         let main_scene = vello_gpu::Scene::new(config.width.max(1), config.height.max(1));
@@ -403,11 +430,8 @@ impl GpuRenderer {
     /// 仅在格式变更时重建管线与资源。
     pub fn resize(&mut self, config: RenderTargetConfig) {
         if self.config.format != config.format {
-            let max_layer_dim =
-                u16::try_from(self.device.limits().max_texture_dimension_2d).unwrap_or(u16::MAX);
-            let mut memory = MemorySettings::default();
-            memory.layers_config.max_texture_size = SizeU16::new(max_layer_dim);
-            let settings = RenderSettings::default().with_memory_settings(memory);
+            let settings =
+                RenderSettings::default().with_memory_settings(vello_memory_settings(&self.device));
             let (renderer, resources) =
                 vello_gpu::Renderer::new_with(&self.device, &self.queue, &config.vello(), settings);
             self.renderer = renderer;
@@ -508,15 +532,12 @@ impl GpuRenderer {
             };
             *glyph_fallbacks += encoded.glyph_fallbacks;
             let mut options = RenderOptions::default();
-            options.target_init = match partial {
-                Some(p) => TargetInit::Clear(ClearSettings::Rects {
-                    color: crate::paint::color(palette.background),
-                    rects: &p.clear_rects,
-                }),
-                None => TargetInit::Clear(ClearSettings::Viewport {
-                    color: crate::paint::color(palette.background),
-                }),
-            };
+            // 局部编码目标始终为独立 `scratch_texture` 且仅按 `plan.clear_rects` 回写持久纹理，
+            // 统一使用硬件 `LoadOp::Clear`（`ClearSettings::Viewport`），免去 `ClearSettings::Rects`
+            // 每帧调用 `create_buffer_init` 分配顶点缓冲与额外清屏 pass 的开销。
+            options.target_init = TargetInit::Clear(ClearSettings::Viewport {
+                color: crate::paint::color(palette.background),
+            });
             self.renderer
                 .render(
                     &self.main_scene,
@@ -600,15 +621,9 @@ impl GpuRenderer {
             options.target_init = if has_pre {
                 TargetInit::SrcOver
             } else {
-                match partial {
-                    Some(p) => TargetInit::Clear(ClearSettings::Rects {
-                        color: crate::paint::color(palette.background),
-                        rects: &p.clear_rects,
-                    }),
-                    None => TargetInit::Clear(ClearSettings::Viewport {
-                        color: crate::paint::color(palette.background),
-                    }),
-                }
+                TargetInit::Clear(ClearSettings::Viewport {
+                    color: crate::paint::color(palette.background),
+                })
             };
             self.renderer
                 .render(
@@ -780,8 +795,8 @@ impl GpuRenderer {
     }
 
     /// 用事务性持久目标 [`PersistentTarget`] 编码本帧：前置条件全部满足时走 damage-closed 局部编码
-    /// （在暂存纹理以物理像素对齐 `ClearSettings::Rects` 与 `depth_view: None` 光栅化受影响条目，
-    /// 再按 `clear_rects` 经硬件 `copy_texture_to_texture` 精确回写持久纹理），否则无缝回退整帧渲染。
+    /// （在暂存纹理上以硬件 `LoadOp::Clear` 与 `depth_view: None` 光栅化受影响条目，
+    /// 再按物理像素对齐的 `clear_rects` 经硬件 `copy_texture_to_texture` 精确回写持久纹理），否则无缝回退整帧渲染。
     ///
     /// 调用方须在 `queue.submit` 成功后调用 [`PersistentTarget::commit_submitted`]，
     /// 并在 `present` 失败 / 设备丢失 / 尺寸或缩放变化时调用 [`PersistentTarget::invalidate`]。

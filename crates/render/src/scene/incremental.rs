@@ -1068,7 +1068,13 @@ pub(super) fn try_incremental_emit(
                     .or_insert((old_eff_b, new_eff_b));
             }
         }
-        if !grid_dirty.is_empty() {
+        if grid_dirty.iter().any(|&(_, old_b, new_b)| {
+            baseline
+                .scene
+                .display_list
+                .spatial_grid
+                .footprint_differs(old_b, new_b)
+        }) {
             let grid_mut = Arc::make_mut(&mut baseline.scene.display_list.spatial_grid);
             for (item_idx, old_b, new_b) in grid_dirty {
                 grid_mut.update_item(item_idx, old_b, new_b);
@@ -1146,10 +1152,97 @@ fn update_container_bounds_for_patched(
     prepared: &[PreparedNodePatch],
     dirty_items: &HashMap<u32, (Rect, Rect)>,
 ) {
-    let pt = Arc::make_mut(&mut scene.property_trees);
-    let chunks = Arc::make_mut(&mut scene.display_list.chunks);
-    let spans = Arc::make_mut(&mut scene.display_list.effect_spans);
-    let items = &scene.display_list.items;
+    // 快速路径：若本帧全部变更条目均为 Tier 1C 独立叶效果节点、无滤镜外扩，且其新旧包围盒
+    // 严格落在父效果节点既有 `subtree_world_bounds` 的内部（既不扩界也不触及父边界导致收缩），
+    // 则父级及以上所有祖先效果节点的 `subtree_world_bounds` 数学上严格不变，跳过 O(N) `finalize()` 与全 span 扫描。
+    let all_interior_leaves = !prepared.is_empty() && {
+        let mut exact_items = 0usize;
+        let mut ok = true;
+        for patch in prepared {
+            if !patch.can_shrink_bounds {
+                ok = false;
+                break;
+            }
+            let Some(rec) = records.get(&patch.tnode) else {
+                ok = false;
+                break;
+            };
+            let Some(own_eid) = rec.own_effect_node else {
+                ok = false;
+                break;
+            };
+            exact_items += rec.item_count as usize;
+            let node = scene.property_trees.effects.get(own_eid);
+            if node.world_filter_outset.iter().any(|&v| v > 0.0)
+                || node.has_active_filter()
+                || node.has_active_backdrop_filter()
+            {
+                ok = false;
+                break;
+            }
+            // 校验 `own_eid` 确为叶效果段且其全部直属展示项即 `rec.item_indices`，避免漏更新子效果或父效果。
+            let span_idx = scene
+                .display_list
+                .effect_to_span
+                .get(own_eid.0 as usize)
+                .copied()
+                .unwrap_or(u32::MAX);
+            if span_idx == u32::MAX {
+                ok = false;
+                break;
+            }
+            let span = scene.display_list.effect_spans[span_idx as usize];
+            if span.item_end.saturating_sub(span.item_start) != u32::from(rec.item_count)
+                || scene
+                    .display_list
+                    .effect_spans
+                    .get(span_idx as usize + 1)
+                    .is_some_and(|next| next.parent_span == Some(span_idx))
+            {
+                ok = false;
+                break;
+            }
+            if !(0..(rec.item_count as usize)).all(|slot| {
+                scene.display_list.items[rec.item_indices[slot] as usize].effect_id == own_eid
+            }) {
+                ok = false;
+                break;
+            }
+            let old_wb = node.own_world_bounds;
+            let new_wb = if rec.item_count > 0 {
+                patch.new_world_paint_bounds
+            } else {
+                Rect::new(0.0, 0.0, 0.0, 0.0)
+            };
+            if let Some(parent_eid) = node.parent {
+                let parent_node = scene.property_trees.effects.get(parent_eid);
+                if parent_node.world_filter_outset.iter().any(|&v| v > 0.0) {
+                    ok = false;
+                    break;
+                }
+                let pb = parent_node.subtree_world_bounds;
+                let new_inside = new_wb.width <= 0.0
+                    || new_wb.height <= 0.0
+                    || (pb.width > 0.0 && pb.height > 0.0 && rect_contains(pb, new_wb));
+                let old_strictly_interior = old_wb.width <= 0.0
+                    || old_wb.height <= 0.0
+                    || (pb.width > 0.0
+                        && pb.height > 0.0
+                        && old_wb.x > pb.x
+                        && old_wb.y > pb.y
+                        && old_wb.right() < pb.right()
+                        && old_wb.bottom() < pb.bottom());
+                if !new_inside || !old_strictly_interior {
+                    ok = false;
+                    break;
+                }
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        ok && exact_items == dirty_items.len()
+    };
 
     let find_chunk = |chunks: &[PaintChunk], item_idx: u32| -> Option<usize> {
         chunks
@@ -1164,6 +1257,49 @@ fn update_container_bounds_for_patched(
             })
             .ok()
     };
+
+    if all_interior_leaves {
+        let pt = Arc::make_mut(&mut scene.property_trees);
+        let chunks = Arc::make_mut(&mut scene.display_list.chunks);
+        let spans = Arc::make_mut(&mut scene.display_list.effect_spans);
+        let items = &scene.display_list.items;
+        let effect_to_span = &scene.display_list.effect_to_span;
+        for patch in prepared {
+            let Some(rec) = records.get(&patch.tnode) else {
+                continue;
+            };
+            if let Some(own_eid) = rec.own_effect_node {
+                let wb = if rec.item_count > 0 {
+                    patch.new_world_paint_bounds
+                } else {
+                    Rect::new(0.0, 0.0, 0.0, 0.0)
+                };
+                pt.effects.set_own_world_bounds(own_eid, wb);
+                if let Some(&span_idx) = effect_to_span.get(own_eid.0 as usize)
+                    && span_idx != u32::MAX
+                {
+                    spans[span_idx as usize].world_bounds = wb;
+                }
+            }
+            for slot in 0..(rec.item_count as usize) {
+                let item_idx = rec.item_indices[slot];
+                if let Some(chunk_idx) = find_chunk(chunks, item_idx) {
+                    let c = &mut chunks[chunk_idx];
+                    let mut acc = Rect::new(0.0, 0.0, 0.0, 0.0);
+                    for idx in c.item_start..c.item_end {
+                        acc = union_non_empty(acc, items[idx as usize].world_paint_bounds);
+                    }
+                    c.world_bounds = acc;
+                }
+            }
+        }
+        return;
+    }
+
+    let pt = Arc::make_mut(&mut scene.property_trees);
+    let chunks = Arc::make_mut(&mut scene.display_list.chunks);
+    let spans = Arc::make_mut(&mut scene.display_list.effect_spans);
+    let items = &scene.display_list.items;
 
     // Tier 1C 独立叶效果节点直接覆写 `own_world_bounds` 并精确重算其仅含自身条目的 `PaintChunk`，
     // 使旋转图标外接框收缩时与全量发射保持 100% 一致。

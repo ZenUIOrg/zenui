@@ -24,6 +24,7 @@ fn the_workload_list_is_available_from_a_debug_build() {
     assert!(names.contains(&"data_grid_10k_20col"), "{names:?}");
     assert!(names.contains(&"hover_1k"), "{names:?}");
     assert!(names.contains(&"resize_60f"), "{names:?}");
+    assert!(names.contains(&"spinner_tier1c_60f"), "{names:?}");
     assert!(names.contains(&"memory_soak"), "{names:?}");
 }
 

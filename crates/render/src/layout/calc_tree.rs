@@ -441,6 +441,14 @@ impl<NodeContext> Default for CalcTaffyTree<NodeContext> {
     }
 }
 
+type MeasureCallback<'b, NodeContext> = &'b mut dyn FnMut(
+    LayoutInput,
+    NodeId,
+    Option<&mut NodeContext>,
+    &Style,
+    &CalcArena,
+) -> LayoutOutput;
+
 impl<NodeContext> CalcTaffyTree<NodeContext> {
     /// 创建空布局树。
     pub(crate) fn new() -> Self {
@@ -981,7 +989,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         &mut self,
         root: NodeId,
         available_space: Size<AvailableSpace>,
-        measure_function: MeasureFn,
+        mut measure_function: MeasureFn,
     ) -> TaffyResult<()>
     where
         MeasureFn: FnMut(
@@ -992,7 +1000,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             &CalcArena,
         ) -> LayoutOutput,
     {
-        self.compute_layout_inner(root, available_space, None, measure_function)
+        self.compute_layout_inner(root, available_space, None, &mut measure_function)
     }
 
     /// 以显式视口尺寸与方向作为 `position: fixed` 初始包含块运行页面根或独立 overlay 布局与像素取整。
@@ -1006,7 +1014,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         available_space: Size<AvailableSpace>,
         fixed_icb: Size<f32>,
         fixed_icb_direction: TaffyDirection,
-        measure_function: MeasureFn,
+        mut measure_function: MeasureFn,
     ) -> TaffyResult<()>
     where
         MeasureFn: FnMut(
@@ -1021,26 +1029,17 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             root,
             available_space,
             Some((fixed_icb, fixed_icb_direction)),
-            measure_function,
+            &mut measure_function,
         )
     }
 
-    fn compute_layout_inner<MeasureFn>(
+    fn compute_layout_inner(
         &mut self,
         root: NodeId,
         available_space: Size<AvailableSpace>,
         fixed_icb: Option<(Size<f32>, TaffyDirection)>,
-        measure_function: MeasureFn,
-    ) -> TaffyResult<()>
-    where
-        MeasureFn: FnMut(
-            LayoutInput,
-            NodeId,
-            Option<&mut NodeContext>,
-            &Style,
-            &CalcArena,
-        ) -> LayoutOutput,
-    {
+        measure_function: MeasureCallback<'_, NodeContext>,
+    ) -> TaffyResult<()> {
         let root_idx = self
             .slot_index(root)
             .ok_or(TaffyError::InvalidInputNode(root))?;
@@ -1076,7 +1075,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 }
 
-struct CalcTaffyView<'a, NodeContext, MeasureFn> {
+struct CalcTaffyView<'a, 'b, NodeContext> {
     tree: &'a mut CalcTaffyTree<NodeContext>,
     root_id: Option<NodeId>,
     root_available_space: Size<AvailableSpace>,
@@ -1088,14 +1087,10 @@ struct CalcTaffyView<'a, NodeContext, MeasureFn> {
     hide_children_of: Option<NodeId>,
     /// 当前外层块容器的边缘外边距贴合标记，供替换叶子 `height: stretch` 精确对齐 `resolve_stretch_height`。
     block_adjoining_edges: taffy::Line<bool>,
-    measure_function: MeasureFn,
+    measure_function: MeasureCallback<'b, NodeContext>,
 }
 
-impl<NodeContext, MeasureFn> CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> CalcTaffyView<'_, '_, NodeContext> {
     fn slot_idx(&self, id: NodeId) -> usize {
         self.tree
             .slot_index(id)
@@ -1430,11 +1425,7 @@ where
     }
 }
 
-impl<NodeContext, MeasureFn> TraversePartialTree for CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> TraversePartialTree for CalcTaffyView<'_, '_, NodeContext> {
     type ChildIter<'a>
         = std::iter::Copied<std::slice::Iter<'a, NodeId>>
     where
@@ -1473,17 +1464,9 @@ where
     }
 }
 
-impl<NodeContext, MeasureFn> TraverseTree for CalcTaffyView<'_, NodeContext, MeasureFn> where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput
-{
-}
+impl<NodeContext> TraverseTree for CalcTaffyView<'_, '_, NodeContext> {}
 
-impl<NodeContext, MeasureFn> LayoutPartialTree for CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> LayoutPartialTree for CalcTaffyView<'_, '_, NodeContext> {
     type CoreContainerStyle<'a>
         = NodeStyleRef<'a>
     where
@@ -1509,11 +1492,7 @@ where
     }
 }
 
-impl<NodeContext, MeasureFn> LayoutContainingBlock for CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> LayoutContainingBlock for CalcTaffyView<'_, '_, NodeContext> {
     type OofItemStyle<'a>
         = &'a Style
     where
@@ -1543,11 +1522,7 @@ where
     }
 }
 
-impl<NodeContext, MeasureFn> CacheTree for CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> CacheTree for CalcTaffyView<'_, '_, NodeContext> {
     fn cache_get(&mut self, node_id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         let idx = self.slot_idx(node_id);
         self.tree.slots[idx].cache.get(input)
@@ -1564,11 +1539,7 @@ where
     }
 }
 
-impl<NodeContext, MeasureFn> LayoutBlockContainer for CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> LayoutBlockContainer for CalcTaffyView<'_, '_, NodeContext> {
     type BlockContainerStyle<'a>
         = NodeStyleRef<'a>
     where
@@ -1597,11 +1568,7 @@ where
     }
 }
 
-impl<NodeContext, MeasureFn> LayoutFlexboxContainer for CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> LayoutFlexboxContainer for CalcTaffyView<'_, '_, NodeContext> {
     type FlexboxContainerStyle<'a>
         = NodeStyleRef<'a>
     where
@@ -1621,11 +1588,7 @@ where
     }
 }
 
-impl<NodeContext, MeasureFn> LayoutGridContainer for CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> LayoutGridContainer for CalcTaffyView<'_, '_, NodeContext> {
     type GridContainerStyle<'a>
         = NodeStyleRef<'a>
     where
@@ -1651,11 +1614,7 @@ where
     }
 }
 
-impl<NodeContext, MeasureFn> RoundTree for CalcTaffyView<'_, NodeContext, MeasureFn>
-where
-    MeasureFn:
-        FnMut(LayoutInput, NodeId, Option<&mut NodeContext>, &Style, &CalcArena) -> LayoutOutput,
-{
+impl<NodeContext> RoundTree for CalcTaffyView<'_, '_, NodeContext> {
     fn get_unrounded_layout(&self, node: NodeId) -> Layout {
         let idx = self.slot_idx(node);
         self.tree.slots[idx].unrounded_layout

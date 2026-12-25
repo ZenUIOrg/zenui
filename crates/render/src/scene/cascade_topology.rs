@@ -58,6 +58,13 @@ impl RetainedCascadeTree {
         }
 
         // 2. 前置安全检查（未做任何树写入前完成，发现不适用场景零成本回退）。
+        if !removed_keys.is_empty()
+            || !inserted_elements.is_empty()
+            || !changed_elements.is_empty()
+            || !modified_parents.is_empty()
+        {
+            self.keyframe_cache.borrow_mut().clear();
+        }
         let mut removed_element_nids: Vec<CascadeNodeId> = Vec::new();
         let mut removed_key_set: HashSet<PresentationKey> =
             HashSet::with_capacity(removed_keys.len());

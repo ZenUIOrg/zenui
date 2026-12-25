@@ -832,7 +832,7 @@ pub fn interpolate_property_into(
     dst: &mut ComputedStyle,
 ) -> bool {
     if t == 0.0 || t == 1.0 {
-        if can_interpolate_continuously(from, to, prop) || allow_discrete {
+        if allow_discrete || can_interpolate_continuously(from, to, prop) {
             copy_property_value(if t == 0.0 { from } else { to }, prop, dst);
             return true;
         }

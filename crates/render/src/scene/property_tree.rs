@@ -10,6 +10,75 @@
 
 use std::sync::Arc;
 
+/// 写时复制（COW）分页向量：每页 64 项，增量修改 `K` 个节点最多复制 `K` 页，
+/// 避免单帧叶变换/不透明度补丁触发整棵 `TransformTree` / `EffectTree` O(N) 深拷贝。
+#[derive(Clone, Debug)]
+struct PagedVec<T> {
+    pages: Vec<Arc<Vec<T>>>,
+    len: usize,
+}
+
+const PT_PAGE_SHIFT: usize = 6;
+const PT_PAGE_SIZE: usize = 1 << PT_PAGE_SHIFT;
+const PT_PAGE_MASK: usize = PT_PAGE_SIZE - 1;
+
+impl<T: Clone> PagedVec<T> {
+    fn from_single(item: T) -> Self {
+        let mut page = Vec::with_capacity(PT_PAGE_SIZE);
+        page.push(item);
+        Self {
+            pages: vec![Arc::new(page)],
+            len: 1,
+        }
+    }
+
+    #[inline]
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, item: T) {
+        let page_idx = self.len >> PT_PAGE_SHIFT;
+        if page_idx == self.pages.len() {
+            let mut page = Vec::with_capacity(PT_PAGE_SIZE);
+            page.push(item);
+            self.pages.push(Arc::new(page));
+        } else {
+            Arc::make_mut(&mut self.pages[page_idx]).push(item);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> &T {
+        &self.pages[index >> PT_PAGE_SHIFT][index & PT_PAGE_MASK]
+    }
+
+    #[inline]
+    fn get_mut(&mut self, index: usize) -> &mut T {
+        &mut Arc::make_mut(&mut self.pages[index >> PT_PAGE_SHIFT])[index & PT_PAGE_MASK]
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.pages
+            .iter_mut()
+            .flat_map(|page| Arc::make_mut(page).iter_mut())
+    }
+}
+
+impl<T: PartialEq> PartialEq for PagedVec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len || self.pages.len() != other.pages.len() {
+            return false;
+        }
+        self.pages
+            .iter()
+            .zip(other.pages.iter())
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+    }
+}
+
 use zenui_presentation::NodeId;
 use zenui_style::cascade::{
     BlendModeVal, FilterOp, IsolationVal, MaskLayers, filter_ops_has_active,
@@ -70,16 +139,16 @@ pub(crate) struct TransformNode {
     pub(crate) is_slide_target: bool,
 }
 
-/// 扁平化变换树（按拓扑序追加，父节点下标恒小于子节点）。
+/// 扁平化变换树（按拓扑序追加，父节点下标恒小于子节点；分页 COW 避免叶变换动画全树拷贝）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TransformTree {
-    nodes: Vec<TransformNode>,
+    nodes: PagedVec<TransformNode>,
 }
 
 impl TransformTree {
     pub(crate) fn new() -> Self {
         Self {
-            nodes: vec![TransformNode {
+            nodes: PagedVec::from_single(TransformNode {
                 parent: None,
                 owner: None,
                 local: PaintMatrix::IDENTITY,
@@ -89,7 +158,7 @@ impl TransformTree {
                 has_declared_transform: false,
                 is_scroll_node: false,
                 is_slide_target: false,
-            }],
+            }),
         }
     }
 
@@ -130,8 +199,10 @@ impl TransformTree {
         is_scroll_node: bool,
         is_slide_target: bool,
     ) -> TransformId {
-        let world = self.nodes[parent.0 as usize].world.then(local);
-        let target_world = self.nodes[target_parent.0 as usize]
+        let world = self.nodes.get(parent.0 as usize).world.then(local);
+        let target_world = self
+            .nodes
+            .get(target_parent.0 as usize)
             .target_world
             .then(target_local);
         let inv_world = world.inverse();
@@ -151,7 +222,7 @@ impl TransformTree {
     }
 
     pub(crate) fn get(&self, id: TransformId) -> &TransformNode {
-        &self.nodes[id.0 as usize]
+        self.nodes.get(id.0 as usize)
     }
 
     /// 就地更新叶节点独立 `TransformNode` 的局部矩阵并重算 `world` / `inv_world`（保留 `target_world`）。
@@ -160,12 +231,16 @@ impl TransformTree {
         id: TransformId,
         new_local: PaintMatrix,
     ) -> (PaintMatrix, Option<PaintMatrix>) {
-        let parent_world = self.nodes[id.0 as usize]
+        let parent_world = self
+            .nodes
+            .get(id.0 as usize)
             .parent
-            .map_or(PaintMatrix::IDENTITY, |p| self.nodes[p.0 as usize].world);
+            .map_or(PaintMatrix::IDENTITY, |p| {
+                self.nodes.get(p.0 as usize).world
+            });
         let world = parent_world.then(new_local);
         let inv_world = world.inverse();
-        let node = &mut self.nodes[id.0 as usize];
+        let node = self.nodes.get_mut(id.0 as usize);
         node.local = new_local;
         node.world = world;
         node.inv_world = inv_world;
@@ -174,7 +249,7 @@ impl TransformTree {
 
     /// 计算绑定到 `(transform_id, local_offset)` 的元素完整世界矩阵（`world * translate(local_offset)`）。
     pub(crate) fn world_with_offset(&self, id: TransformId, local_offset: Point) -> PaintMatrix {
-        let base = self.nodes[id.0 as usize].world;
+        let base = self.nodes.get(id.0 as usize).world;
         if local_offset.x == 0.0 && local_offset.y == 0.0 {
             base
         } else {
@@ -188,7 +263,7 @@ impl TransformTree {
         id: TransformId,
         local_offset: Point,
     ) -> PaintMatrix {
-        let base = self.nodes[id.0 as usize].target_world;
+        let base = self.nodes.get(id.0 as usize).target_world;
         if local_offset.x == 0.0 && local_offset.y == 0.0 {
             base
         } else {
@@ -203,7 +278,7 @@ impl TransformTree {
         local_offset: Point,
         scene_point: Point,
     ) -> Option<Point> {
-        let inv = self.nodes[id.0 as usize].inv_world?;
+        let inv = self.nodes.get(id.0 as usize).inv_world?;
         let p = inv.map_point(scene_point);
         let lx = p.x - local_offset.x;
         let ly = p.y - local_offset.y;
@@ -218,7 +293,7 @@ impl TransformTree {
             rect.width,
             rect.height,
         );
-        self.nodes[id.0 as usize].world.map_rect(shifted)
+        self.nodes.get(id.0 as usize).world.map_rect(shifted)
     }
 }
 
@@ -282,10 +357,10 @@ pub(crate) struct ClipNode {
     pub(crate) is_empty: bool,
 }
 
-/// 扁平化裁剪树（DOM 裁剪层级，完全正交于层叠绘制顺序）。
+/// 扁平化裁剪树（DOM 裁剪层级，完全正交于层叠绘制顺序；`Arc` 共享避免增量动画重复克隆）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClipTree {
-    nodes: Vec<ClipNode>,
+    nodes: Arc<Vec<ClipNode>>,
 }
 
 impl ClipTree {
@@ -293,7 +368,7 @@ impl ClipTree {
         let vp = Rect::new(0.0, 0.0, viewport.width(), viewport.height());
         let is_empty = vp.width <= 0.0 || vp.height <= 0.0;
         Self {
-            nodes: vec![ClipNode {
+            nodes: Arc::new(vec![ClipNode {
                 parent: None,
                 depth: 0,
                 transform_id: TransformId::ROOT,
@@ -306,7 +381,7 @@ impl ClipTree {
                 own_world_aabb: vp,
                 shape_empty: is_empty,
                 is_empty,
-            }],
+            }]),
         }
     }
 
@@ -321,7 +396,8 @@ impl ClipTree {
         is_clip_path: bool,
         owner_effect: Option<EffectId>,
     ) -> ClipId {
-        let p = &self.nodes[parent.0 as usize];
+        let nodes = Arc::make_mut(&mut self.nodes);
+        let p = &nodes[parent.0 as usize];
         let depth = p.depth.saturating_add(1);
         let shape_empty = shape.is_empty();
         let own_world = if shape_empty {
@@ -343,8 +419,8 @@ impl ClipTree {
         };
         let is_empty =
             p.is_empty || shape_empty || world_aabb.width <= 0.0 || world_aabb.height <= 0.0;
-        let id = ClipId(self.nodes.len() as u32);
-        self.nodes.push(ClipNode {
+        let id = ClipId(nodes.len() as u32);
+        nodes.push(ClipNode {
             parent: Some(parent),
             depth,
             transform_id,
@@ -913,16 +989,16 @@ impl EffectNode {
     }
 }
 
-/// 扁平化效果树（按拓扑序追加，父节点下标恒小于子节点）。
+/// 扁平化效果树（按拓扑序追加，父节点下标恒小于子节点；分页 COW 避免叶动画全树拷贝）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EffectTree {
-    nodes: Vec<EffectNode>,
+    nodes: PagedVec<EffectNode>,
 }
 
 impl EffectTree {
     pub(crate) fn new() -> Self {
         Self {
-            nodes: vec![EffectNode {
+            nodes: PagedVec::from_single(EffectNode {
                 parent: None,
                 depth: 0,
                 group_key: EffectGroupKey::Root,
@@ -946,7 +1022,7 @@ impl EffectTree {
                 world_filter_outset: [0.0; 4],
                 subtree_world_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
                 empty_clip: false,
-            }],
+            }),
         }
     }
 
@@ -956,7 +1032,7 @@ impl EffectTree {
         parent: EffectId,
         mut spec: EffectNodeSpec,
     ) -> EffectId {
-        let p_depth = self.nodes[parent.0 as usize].depth;
+        let p_depth = self.nodes.get(parent.0 as usize).depth;
         let opacity = spec.opacity.clamp(0.0, 1.0);
         let empty_clip = spec.clip_path.as_ref().is_some_and(|cp| cp.is_empty);
         let filter_outset = spec
@@ -1048,16 +1124,16 @@ impl EffectTree {
     }
 
     pub(crate) fn get(&self, id: EffectId) -> &EffectNode {
-        &self.nodes[id.0 as usize]
+        self.nodes.get(id.0 as usize)
     }
 
     pub(crate) fn get_mut(&mut self, id: EffectId) -> &mut EffectNode {
-        &mut self.nodes[id.0 as usize]
+        self.nodes.get_mut(id.0 as usize)
     }
 
     /// 标记某个效果节点直接包含滤镜绘制项（如模糊 `box-shadow` / `text-shadow`）。
     pub(crate) fn mark_has_filter(&mut self, id: EffectId) {
-        let node = &mut self.nodes[id.0 as usize];
+        let node = self.nodes.get_mut(id.0 as usize);
         node.own_has_filter = true;
         node.subtree_has_filter = true;
     }
@@ -1067,7 +1143,7 @@ impl EffectTree {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let node = &mut self.nodes[id.0 as usize];
+        let node = self.nodes.get_mut(id.0 as usize);
         node.own_world_bounds = union_non_empty(node.own_world_bounds, rect);
         node.subtree_world_bounds = union_non_empty(node.subtree_world_bounds, rect);
     }
@@ -1079,7 +1155,7 @@ impl EffectTree {
         } else {
             rect
         };
-        let node = &mut self.nodes[id.0 as usize];
+        let node = self.nodes.get_mut(id.0 as usize);
         node.own_world_bounds = canonical;
         node.subtree_world_bounds = canonical;
     }
@@ -1093,7 +1169,7 @@ impl EffectTree {
     /// - Backdrop Root 边界（`is_backdrop_root == true`）吸收后代的 `backdrop-filter` 依赖，
     ///   仅将本节点自身的活跃 `backdrop-filter` 向上传播给外层 Backdrop Root。
     pub(crate) fn finalize(&mut self, transforms: &TransformTree) {
-        for node in &mut self.nodes {
+        for node in self.nodes.iter_mut() {
             let has_own_filter = node.has_active_filter();
             let has_own_backdrop = node.has_active_backdrop_filter();
             node.subtree_has_filter = node.own_has_filter || has_own_filter;
@@ -1116,34 +1192,42 @@ impl EffectTree {
             }
         }
         for idx in (1..self.nodes.len()).rev() {
-            let parent = self.nodes[idx].parent;
-            let world_outset = self.nodes[idx].world_filter_outset;
-            if world_outset.iter().any(|&v| v > 0.0) {
-                let [wl, wt, wr, wb] = world_outset;
-                let b = &mut self.nodes[idx].subtree_world_bounds;
-                if b.width > 0.0 && b.height > 0.0 {
-                    *b = Rect::new(b.x - wl, b.y - wt, b.width + wl + wr, b.height + wt + wb);
+            let (parent, has_filter, escapes_blend, escapes_backdrop, bounds) = {
+                let node = self.nodes.get_mut(idx);
+                let world_outset = node.world_filter_outset;
+                if world_outset.iter().any(|&v| v > 0.0) {
+                    let [wl, wt, wr, wb] = world_outset;
+                    let b = &mut node.subtree_world_bounds;
+                    if b.width > 0.0 && b.height > 0.0 {
+                        *b = Rect::new(b.x - wl, b.y - wt, b.width + wl + wr, b.height + wt + wb);
+                    }
                 }
-            }
-            let invisible = self.nodes[idx].is_invisible();
-            let has_filter = self.nodes[idx].subtree_has_filter;
-            let self_blends = self.nodes[idx].mix_blend_mode != BlendModeVal::Normal;
-            let escapes_blend = if self.nodes[idx].isolation {
-                self_blends
-            } else {
-                self.nodes[idx].subtree_has_blend || self_blends
+                let invisible = node.is_invisible();
+                let has_filter = node.subtree_has_filter;
+                let self_blends = node.mix_blend_mode != BlendModeVal::Normal;
+                let escapes_blend = if node.isolation {
+                    self_blends
+                } else {
+                    node.subtree_has_blend || self_blends
+                };
+                let self_has_backdrop = !invisible && node.has_active_backdrop_filter();
+                let escapes_backdrop = if invisible {
+                    false
+                } else if node.is_backdrop_root {
+                    self_has_backdrop
+                } else {
+                    node.subtree_has_backdrop_filter || self_has_backdrop
+                };
+                (
+                    node.parent,
+                    has_filter,
+                    escapes_blend,
+                    escapes_backdrop,
+                    node.subtree_world_bounds,
+                )
             };
-            let self_has_backdrop = !invisible && self.nodes[idx].has_active_backdrop_filter();
-            let escapes_backdrop = if invisible {
-                false
-            } else if self.nodes[idx].is_backdrop_root {
-                self_has_backdrop
-            } else {
-                self.nodes[idx].subtree_has_backdrop_filter || self_has_backdrop
-            };
-            let bounds = self.nodes[idx].subtree_world_bounds;
             if let Some(pid) = parent {
-                let p = &mut self.nodes[pid.0 as usize];
+                let p = self.nodes.get_mut(pid.0 as usize);
                 p.subtree_has_filter |= has_filter;
                 p.subtree_has_blend |= escapes_blend;
                 p.subtree_has_backdrop_filter |= escapes_backdrop;
@@ -1157,13 +1241,13 @@ impl EffectTree {
     /// 增量更新既有效果节点的组不透明度（用于 Tier 1B 在 `(0, 1)` 开区间或预分配 Backdrop Root
     /// `will-change` 节点在 `(0, 1]` 区间内连续更新）。
     pub(crate) fn set_opacity(&mut self, id: EffectId, opacity: f32) {
-        self.nodes[id.0 as usize].opacity = opacity.clamp(0.0, 1.0);
+        self.nodes.get_mut(id.0 as usize).opacity = opacity.clamp(0.0, 1.0);
     }
 
     /// 判断 `id` 或其任一祖先效果节点是否不可见（`opacity <= 0` 或空 `clip-path`）。
     pub(crate) fn is_effectively_invisible(&self, mut id: EffectId) -> bool {
         loop {
-            let node = &self.nodes[id.0 as usize];
+            let node = self.nodes.get(id.0 as usize);
             if node.is_invisible() {
                 return true;
             }
@@ -1177,7 +1261,7 @@ impl EffectTree {
     /// 判断 `id` 或其任一祖先效果节点是否存在非零世界空间滤镜外扩（供可见性与 damage O(1) 快路径分支使用）。
     pub(crate) fn has_ancestor_filter_outset(&self, mut id: EffectId) -> bool {
         while id != EffectId::ROOT {
-            let node = &self.nodes[id.0 as usize];
+            let node = self.nodes.get(id.0 as usize);
             if node.world_filter_outset.iter().any(|&v| v > 0.0) {
                 return true;
             }

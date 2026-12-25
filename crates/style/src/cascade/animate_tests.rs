@@ -1131,3 +1131,62 @@ fn border_style_width_zeroing_across_interpolate_and_keyframes() {
         "unwritten currentColor border sides must follow upper color keyframe layer"
     );
 }
+
+#[test]
+fn transform_none_to_rotate_follows_css_transforms_at_t0_and_interpolates_across_wrap() {
+    use super::super::sheet::CompiledSheet;
+    use super::super::{CapabilityMatrix, Facts, Inherited, NodeFacts, Resolve, StyleLayers};
+
+    let env = Environment::default();
+    let sheet = CompiledSheet::parse_css(
+        "@keyframes spin { to { transform: rotate(360deg); } } .s { animation: spin 1s linear infinite; }",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse spin");
+    let layers = StyleLayers {
+        components: &[&sheet],
+        ..StyleLayers::EMPTY
+    };
+    let base = Resolve::resolve_layers(
+        &layers,
+        &Facts::standalone(NodeFacts::new("view").with_class("s")),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve base");
+    let tl = CompiledKeyframeTimeline::compile(&sheet.keyframes()[0], &base, &env);
+    let layer = base
+        .effects
+        .as_deref()
+        .and_then(|e| e.motion.as_deref())
+        .expect("motion")
+        .resolved_animations()[0]
+        .clone();
+    // CSS Transforms 1：精确 `t == 0.0`（`0ms`/`1000ms`）保持 `transform: none` 以释放 OOF 包含块；
+    // 任意 `(0, 1)` 进度（含跨周期 `1008ms`）持续插值产出非空 `Rotate(...)` 算子列表。
+    for elapsed_ms in [0.0_f64, 1000.0_f64] {
+        let mut out = base.clone();
+        evaluate_keyframe_timeline(&tl, &base, &layer, elapsed_ms, &env, &mut out);
+        assert_eq!(
+            out.effects
+                .as_deref()
+                .and_then(|e| e.transform_ops.as_deref()),
+            None,
+            "elapsed={elapsed_ms}ms must evaluate to transform: none per CSS Transforms 1"
+        );
+    }
+    for elapsed_ms in [16.0_f64, 992.0_f64, 1008.0_f64] {
+        let mut out = base.clone();
+        evaluate_keyframe_timeline(&tl, &base, &layer, elapsed_ms, &env, &mut out);
+        assert!(
+            matches!(
+                out.effects
+                    .as_deref()
+                    .and_then(|e| e.transform_ops.as_deref()),
+                Some([Transform2dOp::Rotate(_)])
+            ),
+            "elapsed={elapsed_ms}ms must interpolate active Rotate op"
+        );
+    }
+}

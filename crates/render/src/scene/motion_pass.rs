@@ -388,9 +388,9 @@ fn run_motion_pass_core(
                 .and_then(|e| e.motion.as_deref())
                 .is_some_and(|m| m.has_any_animation());
             let kf_map = if needs_kf {
-                layout.cascade.collect_active_keyframes(el, cascade_env)
+                Some(layout.cascade.collect_active_keyframes(el, cascade_env))
             } else {
-                BTreeMap::new()
+                None
             };
 
             let mut outcome = engine.evaluate_node(NodeMotionInput {
@@ -399,7 +399,7 @@ fn run_motion_pass_core(
                 starting_before: starting_before.as_ref(),
                 parent_delta,
                 written_explicit,
-                keyframes: if needs_kf { &kf_map } else { &empty_kf },
+                keyframes: kf_map.as_deref().unwrap_or(&empty_kf),
                 env: cascade_env,
                 now_ms,
                 animations_enabled,
@@ -426,8 +426,8 @@ fn run_motion_pass_core(
                             .as_deref()
                             .and_then(|e| e.motion.as_deref())
                             .is_some_and(|m| m.has_any_animation());
-                        let base_kf = if base_needs_kf && !needs_kf {
-                            layout.cascade.collect_active_keyframes(el, cascade_env)
+                        let base_kf = if base_needs_kf && kf_map.is_none() {
+                            Some(layout.cascade.collect_active_keyframes(el, cascade_env))
                         } else {
                             kf_map
                         };
@@ -437,7 +437,11 @@ fn run_motion_pass_core(
                             starting_before: None,
                             parent_delta,
                             written_explicit,
-                            keyframes: if base_needs_kf { &base_kf } else { &empty_kf },
+                            keyframes: if base_needs_kf {
+                                base_kf.as_deref().unwrap_or(&empty_kf)
+                            } else {
+                                &empty_kf
+                            },
                             env: cascade_env,
                             now_ms,
                             animations_enabled,
@@ -671,9 +675,9 @@ fn run_motion_pass_core(
                         .and_then(|e| e.motion.as_deref())
                         .is_some_and(|m| m.has_any_animation());
                     let p_kf_map = if p_needs_kf {
-                        layout.cascade.collect_active_keyframes(el, cascade_env)
+                        Some(layout.cascade.collect_active_keyframes(el, cascade_env))
                     } else {
-                        BTreeMap::new()
+                        None
                     };
                     let p_out = engine.evaluate_node(NodeMotionInput {
                         key: MotionKey::Pseudo(el.id(), slot),
@@ -681,7 +685,7 @@ fn run_motion_pass_core(
                         starting_before: None,
                         parent_delta: Some((base_target.as_ref(), anim_computed.as_ref())),
                         written_explicit: p_written_exp,
-                        keyframes: if p_needs_kf { &p_kf_map } else { &empty_kf },
+                        keyframes: p_kf_map.as_deref().unwrap_or(&empty_kf),
                         env: cascade_env,
                         now_ms,
                         animations_enabled,
@@ -1212,9 +1216,9 @@ fn try_run_motion_pass_incremental(
             .and_then(|e| e.motion.as_deref())
             .is_some_and(|m| m.has_any_animation());
         let kf_map = if needs_kf && let Some(el) = layout.lookup_snapshot_element(snapshot, pk) {
-            layout.cascade.collect_active_keyframes(el, cascade_env)
+            Some(layout.cascade.collect_active_keyframes(el, cascade_env))
         } else {
-            BTreeMap::new()
+            None
         };
 
         let outcome = engine.evaluate_node(NodeMotionInput {
@@ -1223,7 +1227,7 @@ fn try_run_motion_pass_incremental(
             starting_before: None,
             parent_delta: None,
             written_explicit,
-            keyframes: if needs_kf { &kf_map } else { &empty_kf },
+            keyframes: kf_map.as_deref().unwrap_or(&empty_kf),
             env: cascade_env,
             now_ms,
             animations_enabled,

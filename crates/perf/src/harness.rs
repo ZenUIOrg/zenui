@@ -299,6 +299,11 @@ impl WindowHarness {
         self.viewport = viewport;
     }
 
+    /// 推进渲染器确定性动效时钟；不触发运行时 turn，供连续旋转/过渡负载使用。
+    pub fn advance_motion(&mut self, delta: Duration) {
+        self.cache.advance(delta);
+    }
+
     /// 设置悬停目标与对应到根的命中路径；不触发运行时 turn，供增量悬停负载使用。
     pub fn set_hovered_path(&mut self, hovered: Option<NodeId>, hover_path: Vec<NodeId>) {
         self.env = self.env.clone().with_hovered(hovered);
@@ -373,6 +378,7 @@ impl WindowHarness {
     {
         let before = Metrics::read(&self.app);
         let allocations_before = alloc::allocations();
+        let live_before = alloc::live_bytes();
         let previous_revision = self.last_revision;
         let started = Instant::now();
 
@@ -432,6 +438,13 @@ impl WindowHarness {
         );
         put(
             &mut counters,
+            "live_bytes_growth",
+            alloc::live_bytes().saturating_sub(live_before),
+        );
+        put(&mut counters, "live_bytes", alloc::live_bytes());
+        put(&mut counters, "peak_bytes", alloc::peak_bytes());
+        put(
+            &mut counters,
             "changed_turns",
             u64::from(update.snapshot().revision() != previous_revision),
         );
@@ -487,6 +500,7 @@ impl WindowHarness {
     pub fn measure_scene(&mut self) -> PerfResult<TurnSample> {
         let started = Instant::now();
         let allocations_before = alloc::allocations();
+        let live_before = alloc::live_bytes();
         let snapshot = self
             .app
             .presentation_of(self.window)
@@ -501,14 +515,12 @@ impl WindowHarness {
             zenui_render::planned_encode_ops(&scene, &self.paint, self.viewport.scale());
         self.paint.commit();
         let uia_nodes_built = self.sync_a11y(&snapshot, &scene);
+        let scene_elements = scene.elements().len() as u64;
+        drop(scene);
         let elapsed = started.elapsed();
         let mut counters = Counters::new();
         put(&mut counters, "scene_builds", 1);
-        put(
-            &mut counters,
-            "scene_elements",
-            scene.elements().len() as u64,
-        );
+        put(&mut counters, "scene_elements", scene_elements);
         put(
             &mut counters,
             "layout_nodes_recomputed",
@@ -548,6 +560,13 @@ impl WindowHarness {
             "allocations",
             alloc::allocations().saturating_sub(allocations_before),
         );
+        put(
+            &mut counters,
+            "live_bytes_growth",
+            alloc::live_bytes().saturating_sub(live_before),
+        );
+        put(&mut counters, "live_bytes", alloc::live_bytes());
+        put(&mut counters, "peak_bytes", alloc::peak_bytes());
         put(&mut counters, "changed_turns", 0);
         put(&mut counters, "snapshot_roots_built", 0);
         put(&mut counters, "snapshot_nodes_rebuilt", 0);
@@ -629,6 +648,7 @@ impl MultiWindowHarness {
     {
         let before = Metrics::read(&self.app);
         let allocations_before = alloc::allocations();
+        let live_before = alloc::live_bytes();
         let started = Instant::now();
 
         action(&mut self.app)?;
@@ -728,6 +748,13 @@ impl MultiWindowHarness {
             "allocations",
             alloc::allocations().saturating_sub(allocations_before),
         );
+        put(
+            &mut counters,
+            "live_bytes_growth",
+            alloc::live_bytes().saturating_sub(live_before),
+        );
+        put(&mut counters, "live_bytes", alloc::live_bytes());
+        put(&mut counters, "peak_bytes", alloc::peak_bytes());
         put(&mut counters, "changed_turns", u64::from(revised > 0));
         put(&mut counters, "windows_revised", revised);
         put(&mut counters, "windows_unchanged", unchanged);

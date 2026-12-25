@@ -76,6 +76,30 @@ impl Default for SceneEnv {
 }
 
 impl SceneEnv {
+    /// 直接以指定主题构造呈现环境，避免热路径先构造再丢弃一份默认 `Theme::light()`。
+    pub fn with_base_theme(theme: Theme) -> Self {
+        Self {
+            hovered: None,
+            pressed: None,
+            drag_over: None,
+            focus_visible: false,
+            access_keys_visible: false,
+            scroll_offset: 0,
+            scroll_offsets: Arc::default(),
+            text_scale_percent: 100,
+            high_contrast: false,
+            forced_colors: false,
+            system_colors: None,
+            reduced_motion: false,
+            env_generation: 0,
+            overlay_roots: Arc::default(),
+            direction: Direction::Ltr,
+            theme,
+            icons: Arc::new(IconRegistry::new()),
+            images: Arc::new(ImageRegistry::new()),
+        }
+    }
+
     /// 命中测试的最上层元素；容器也可以被命中，只有控件会使用它。
     pub const fn with_hovered(mut self, node: Option<NodeId>) -> Self {
         self.hovered = node;

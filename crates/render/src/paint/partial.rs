@@ -6,7 +6,7 @@
 //!    非 `Normal` `background-blend-mode` 保守回退全帧编码；
 //! 3. 所有与物理像素脏区（含 ±1px 抗锯齿边缘召回余量）相交的展示项与滤镜效果组（含被裁剪盒的
 //!    滤镜外溢祖先与嵌套子滤镜）均完整纳入；
-//! 4. 局部编码在懒分配的同尺寸暂存纹理上以 `ClearSettings::Rects` 与 `depth_view: None`
+//! 4. 局部编码在懒分配的同尺寸暂存纹理上以硬件 `LoadOp::Clear` 与 `depth_view: None`
 //!    用原始未截断几何光栅化受影响条目，再按 `clear_rects` 经硬件 `copy_texture_to_texture`
 //!    精确回写持久纹理，彻底杜绝脏区外双混与非整数缩放边界 1 LSB 舍入漂移。
 //!
@@ -28,13 +28,13 @@ use super::clip_stack::ActiveClipStack;
 use super::records::PaintFrame;
 
 /// 局部编码允许的最大物理脏矩形个数（超过则直接回退全帧，避免复杂裁剪路径拖慢光栅化）。
-const MAX_PARTIAL_DAMAGE_RECTS: usize = 8;
+const MAX_PARTIAL_DAMAGE_RECTS: usize = 16;
 /// 局部编码允许的最大脏区面积占比（超过视口 60% 时全帧渲染更省开销）。
 const MAX_PARTIAL_AREA_RATIO: f64 = 0.60;
 
 /// 一次已通过全部前置条件检查的局部编码执行计划。
 pub(crate) struct PartialEncodePlan {
-    /// 传给 `vello_gpu::ClearSettings::Rects` 及硬件逐矩形回写持久纹理的整数物理像素脏矩形集合。
+    /// 硬件逐矩形将暂存纹理回写至持久纹理时使用的整数物理像素脏矩形集合。
     pub(crate) clear_rects: Vec<RectU16>,
     /// 按 CSS 2.2 Appendix E 绘制顺序升序排列的待编码展示项下标。
     pub(crate) included_items: Vec<u32>,
