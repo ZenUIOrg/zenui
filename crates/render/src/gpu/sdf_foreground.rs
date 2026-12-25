@@ -670,15 +670,12 @@ fn try_build_element_sdf_foreground_inner(
                 let extra_mode = match outline_style {
                     BorderStyleVal::Solid | BorderStyleVal::Auto => 0.0_f32,
                     BorderStyleVal::Dashed => {
-                        if !uniform_scale || phys_w_x * 5.0 < 1.5 {
-                            return None;
-                        }
-                        let mid_w = (ob[2] - ob[0]) - phys_w_x;
-                        let mid_h = (ob[3] - ob[1]) - phys_w_x;
-                        if mid_w <= 1e-3
-                            || mid_h <= 1e-3
-                            || 2.0 * (mid_w + mid_h) > 4096.0 * 5.0 * phys_w_x
-                        {
+                        if !super::sdf_backdrop::can_lower_sdf_dashed_ring(
+                            ob,
+                            out_radii,
+                            phys_w_x,
+                            uniform_scale,
+                        ) {
                             return None;
                         }
                         3.0_f32

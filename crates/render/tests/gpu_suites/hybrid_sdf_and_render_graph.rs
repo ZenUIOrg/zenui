@@ -1595,7 +1595,7 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
     }
 
     // 3. 窄高非等宽圆角盒（`100×12, border-top-left/right-radius: 12px, border-bottom: 2px solid 蓝, bg: 红`）：
-    //    着色器按精确交集 `cov_inner = min(cov_inner, cov_outer)` 计算 `outer \ inner`，保持 Zero-Vello，
+    //    着色器通过 `inner_clip` 精确计算 `outer ∩ inner` 并保持 Zero-Vello，
     //    顶角弧像素 `(3, 3)` 保持正确红白抗锯齿（绝不溢出满红或漏出蓝边）。
     {
         let mut app_narrow = Runtime::new();
@@ -2074,6 +2074,25 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             miter_px[0] > 245 && miter_px[1] < 15 && miter_px[2] < 15,
             "32x32 2.9px dashed outer miter (ph=0.10) at (121, 0) must be full solid blue, got {miter_px:?}"
         );
+        // 斜切仅填满外侧 `half × half` 方块，绝不可向内侧空隙溢出：
+        // TR `(119, 0)` 与 TL `(90, 2)` 必须纯白，`(120, 0)` 精确约 55% 蓝覆盖（BGRA ≈ `[255, 115, 115, 255]`）。
+        assert_eq!(
+            px.at(119, 0),
+            [255, 255, 255, 255],
+            "miter-32 inner-adjacent TR gap (119, 0) must stay pure white without miter spill"
+        );
+        assert_eq!(
+            px.at(90, 2),
+            [255, 255, 255, 255],
+            "miter-32 inner-adjacent TL gap (90, 2) must stay pure white without seam miter spill"
+        );
+        let tr_edge = px.at(120, 0);
+        assert!(
+            tr_edge[0] > 250
+                && (i16::from(tr_edge[1]) - 115).abs() <= 10
+                && (i16::from(tr_edge[2]) - 115).abs() <= 10,
+            "miter-32 TR partial dash pixel (120, 0) must be ~55% blue over white, got {tr_edge:?}"
+        );
     }
 
     // 6. 1.25x 分数 DPI 窄高圆角非等宽边框（`100×12, border-top-left/right-radius: 12px, border-bottom: 2px solid 蓝色, bg: 红色`）：
@@ -2116,6 +2135,143 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         assert!(
             seam_px[0] >= 148 && seam_px[0] <= 172 && seam_px[2] >= 138 && seam_px[2] <= 162,
             "1.25x DPI narrow rounded border seam (0, 12) must match exact outer ∩ inner area, got {seam_px:?}"
+        );
+    }
+
+    // 7. 不对称大圆角虚线象限隔离 + 共享虚线外轮廓准入回退 + `r == w` 弧心 `safe_atan2` 零 NaN 校验：
+    //    - `100×16` 不对称圆角虚线盒（`16px 16px 0 0` 与 `1.25x` 下 `14px 14px 2px 2px`）底边空隙绝不被顶角弧劫持；
+    //    - `7×7, outline: 4px dashed 红色, outline-offset: -4px`（`mid < w`）经共享守卫退回 Vello，中心 `(3, 3)` 为实红；
+    //    - `40×40, border: 3px dashed 蓝色, border-radius: 3px`（`1.5x`, `r == w`）弧心像素 `(4, 4)` 保持 Zero-Vello 且无 NaN。
+    {
+        let mut app_asym = Runtime::new();
+        app_asym
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 120px; height: 40px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="asym-t"
+                            style="position: absolute; left: 0px; top: 0px; width: 100px; height: 16px; border: 2px dashed #0000ff; border-top-left-radius: 16px; border-top-right-radius: 16px; background-color: transparent"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount asym-t");
+        let sc = scene(&app_asym.presentation().expect("snap"), 120.0, 40.0, 1.0);
+        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 120, 40);
+        assert_eq!(
+            px.at(13, 14),
+            [255, 255, 255, 255],
+            "100x16 rounded-t-2xl dashed bottom-border gap (13, 14) must not be hijacked by TL arc"
+        );
+
+        let mut app_asym_125 = Runtime::new();
+        app_asym_125
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 120px; height: 32px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="asym-125"
+                            style="position: absolute; left: 0px; top: 0px; width: 100px; height: 16px; border: 2px dashed #0000ff; border-top-left-radius: 14px; border-top-right-radius: 14px; border-bottom-right-radius: 2px; border-bottom-left-radius: 2px; background-color: transparent"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount asym-125");
+        let sc125 = scene(
+            &app_asym_125.presentation().expect("snap"),
+            120.0,
+            32.0,
+            1.25,
+        );
+        let px125 = render(&context, &sc125, wgpu::TextureFormat::Bgra8Unorm, 150, 40);
+        assert_eq!(
+            px125.at(6, 17),
+            [255, 255, 255, 255],
+            "1.25x 100x16 asymmetric rounded dashed bottom gap (6, 17) must stay pure white"
+        );
+
+        let mut app_out = Runtime::new();
+        app_out
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 32px; height: 32px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="tight-outline"
+                            style="position: absolute; left: 4px; top: 4px; width: 7px; height: 7px; outline: 4px dashed #ff0000; outline-offset: -4px; background-color: transparent"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount tight-outline");
+        let sc_out = scene(&app_out.presentation().expect("snap"), 32.0, 32.0, 1.0);
+        let mut r_out = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 32, 32).expect("cfg"),
+        );
+        let px_out = render_into(
+            &context,
+            &mut r_out,
+            &sc_out,
+            wgpu::TextureFormat::Bgra8Unorm,
+            32,
+            32,
+        );
+        assert!(
+            r_out.vello_initialized(),
+            "7x7 4px dashed outline with mid < w must fall back to Vello via shared guard"
+        );
+        assert_eq!(
+            px_out.at(7, 7),
+            [0, 0, 255, 255],
+            "7x7 4px dashed outline center (7, 7) must render solid red"
+        );
+
+        let mut app_r_eq_w = Runtime::new();
+        app_r_eq_w
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 60px; height: 60px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="r-eq-w"
+                            style="position: absolute; left: 0px; top: 0px; width: 40px; height: 40px; border: 3px dashed #0000ff; border-radius: 3px; background-color: transparent"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount r-eq-w");
+        let sc_rw = scene(&app_r_eq_w.presentation().expect("snap"), 60.0, 60.0, 1.5);
+        let mut r_rw = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 90, 90).expect("cfg"),
+        );
+        let px_rw = render_into(
+            &context,
+            &mut r_rw,
+            &sc_rw,
+            wgpu::TextureFormat::Bgra8Unorm,
+            90,
+            90,
+        );
+        assert!(
+            !r_rw.vello_initialized(),
+            "1.5x 40x40 r==w dashed box must stay Zero-Vello"
+        );
+        let center_px = px_rw.at(4, 4);
+        assert!(
+            center_px[0] > 240 && center_px[3] == 255,
+            "1.5x r==w arc-center pixel (4, 4) must produce valid blue/white AA without atan2(0,0) NaN, got {center_px:?}"
         );
     }
 }

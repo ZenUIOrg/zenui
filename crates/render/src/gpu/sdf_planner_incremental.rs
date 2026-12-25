@@ -665,13 +665,21 @@ pub(super) fn try_plan_partial_incremental(
                 if new_b[2] > new_b[0] && new_b[3] > new_b[1] {
                     let item = &dl.items[*item_idx as usize];
                     let wb = crate::scene::effective_paint_bounds(pt, item);
-                    let item_phys = scale_rect_to_phys(wb, scale, vp_rect);
-                    let overhang = (item_phys[0] - new_b[0])
-                        .max(item_phys[1] - new_b[1])
-                        .max(new_b[2] - item_phys[2])
-                        .max(new_b[3] - item_phys[3])
-                        .max(0.0);
-                    scratch.max_sdf_overhang_phys = scratch.max_sdf_overhang_phys.max(overhang);
+                    let wb_valid = wb.x.is_finite()
+                        && wb.y.is_finite()
+                        && wb.width.is_finite()
+                        && wb.height.is_finite();
+                    if wb_valid {
+                        let item_phys = scale_rect_to_phys(wb, scale, vp_rect);
+                        let overhang = (item_phys[0] - new_b[0])
+                            .max(item_phys[1] - new_b[1])
+                            .max(new_b[2] - item_phys[2])
+                            .max(new_b[3] - item_phys[3])
+                            .max(0.0);
+                        scratch.max_sdf_overhang_phys = scratch.max_sdf_overhang_phys.max(overhang);
+                    } else {
+                        scratch.max_sdf_overhang_phys = f32::INFINITY;
+                    }
                 }
             }
             _ => {}

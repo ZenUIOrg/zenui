@@ -51,6 +51,8 @@ fn vs_quad(in: QuadVsIn) -> QuadVsOut {
     return out;
 }
 
+// 精确闭式 1D 闭合环虚线像素覆盖率：对 `[s - 0.5, s + 0.5]` 枚举至多 3 段相邻虚线
+// 并在 `0 / total_perim` 处按闭合环语义精确回绕，兼容任意 `w >= 0.3`（含极短 `seam_fused` 缝）。
 fn dash_1d_cov(
     s_val: f32,
     total_perim: f32,
@@ -60,38 +62,69 @@ fn dash_1d_cov(
     end_phase: f32,
 ) -> f32 {
     let s = clamp(s_val, 0.0, total_perim);
-    if seam_fused {
-        if s < 1.0 {
-            let dist_prev_gap = s + end_phase;
-            let dist_next_gap = dash_len - s;
-            return clamp(min(dist_prev_gap, dist_next_gap) + 0.5, 0.0, 1.0);
+    let q0 = s - 0.5;
+    let q1 = s + 0.5;
+    let k0 = floor(s / period);
+    var acc = 0.0;
+    for (var dk: i32 = -1; dk <= 1; dk = dk + 1) {
+        let k = k0 + f32(dk);
+        let k_start = k * period;
+        if k < 0.0 {
+            if k > -1.5 {
+                let s_last = floor(max(total_perim - 1e-4, 0.0) / period) * period;
+                if !seam_fused {
+                    let a = s_last - total_perim;
+                    let b = min(s_last + dash_len, total_perim) - total_perim;
+                    acc = acc + max(min(q1, b) - max(q0, a), 0.0);
+                } else {
+                    // `seam_fused` 时尾段与 `k = 0` 合并（由 `k = 0` 扩展至 `-end_phase`），
+                    // 仅需补检查再前一段 `s_last - period` 以精确处理 `w >= 0.3` 极窄周期。
+                    let s_prev = s_last - period;
+                    if s_prev >= -1e-4 {
+                        let a = s_prev - total_perim;
+                        let b = (s_prev + dash_len) - total_perim;
+                        acc = acc + max(min(q1, b) - max(q0, a), 0.0);
+                    }
+                }
+            }
+            continue;
         }
-        if s > total_perim - 1.0 {
-            let dist_prev_gap = s - (total_perim - end_phase);
-            let dist_next_gap = (total_perim - s) + dash_len;
-            return clamp(min(dist_prev_gap, dist_next_gap) + 0.5, 0.0, 1.0);
+        if k_start >= total_perim - 1e-4 {
+            if k_start < total_perim + period - 1e-4 && !seam_fused {
+                acc = acc + max(min(q1, total_perim + dash_len) - max(q0, total_perim), 0.0);
+            }
+            continue;
         }
-    } else if end_phase > dash_len + 1e-4 {
-        if s > total_perim - 1.0 {
-            let tail_start = total_perim - end_phase;
-            let tail_dash_end = tail_start + dash_len;
-            let tail_cov = clamp((s - tail_start) + 0.5, 0.0, 1.0)
-                - clamp((s - tail_dash_end) + 0.5, 0.0, 1.0);
-            let wrap_next_cov = clamp((s - total_perim) + 0.5, 0.0, 1.0);
-            return clamp(tail_cov + wrap_next_cov, 0.0, 1.0);
+        var a = k_start;
+        var b = min(k_start + dash_len, total_perim);
+        if seam_fused && k < 0.5 {
+            a = -end_phase;
         }
-        if s < 1.0 {
-            let head_cov = clamp(s + 0.5, 0.0, 1.0) - clamp(s - dash_len + 0.5, 0.0, 1.0);
-            let prev_tail_gap = end_phase - dash_len;
-            let wrap_prev_cov = clamp(0.5 - (s + prev_tail_gap), 0.0, 1.0);
-            return clamp(head_cov + wrap_prev_cov, 0.0, 1.0);
+        if seam_fused && b >= total_perim - 1e-4 {
+            b = total_perim + dash_len;
         }
+        acc = acc + max(min(q1, b) - max(q0, a), 0.0);
     }
-    let phase = s - floor(s / period) * period;
-    let cov = clamp(phase + 0.5, 0.0, 1.0)
-        - clamp(phase - dash_len + 0.5, 0.0, 1.0)
-        + clamp(phase - period + 0.5, 0.0, 1.0);
-    return clamp(cov, 0.0, 1.0);
+    return clamp(acc, 0.0, 1.0);
+}
+
+fn safe_atan2(dy: f32, dx: f32) -> f32 {
+    return select(atan2(dy, dx), 0.7853981634, abs(dx) <= 1e-6 && abs(dy) <= 1e-6);
+}
+
+fn rect_overlap_area(
+    px0: f32,
+    px1: f32,
+    py0: f32,
+    py1: f32,
+    rx0: f32,
+    rx1: f32,
+    ry0: f32,
+    ry1: f32,
+) -> f32 {
+    let w = max(min(px1, rx1) - max(px0, rx0), 0.0);
+    let h = max(min(py1, ry1) - max(py0, ry0), 0.0);
+    return w * h;
 }
 
 fn corner_dash_crosses(s_corner: f32, period: f32, dash_len: f32) -> bool {
@@ -100,8 +133,8 @@ fn corner_dash_crosses(s_corner: f32, period: f32, dash_len: f32) -> bool {
 }
 
 // 计算 1D 查询区间 `[u_lo, u_hi]` 与单条直边虚线集合的交集总长度（精确闭式，O(1) 至多 3 段）：
-// 尖角 `Cap::Butt` 严格截断于 `[0, edge_len]`，无跨角回绕；尖角 `Join::Miter` 向外延伸 `±half`；
-// 圆角切点（`start_is_rounded`/`end_is_rounded`）沿切线平滑跨越 0.5px 抗锯齿带宽，避免接缝缺口。
+// 尖角直边严格以 `Cap::Butt` 截断于 `[0, edge_len]`（外角斜切方块由调用方按严格互不相交的
+// `half × half` 外象限单独累加，绝不向邻边内侧溢出）；圆角切点沿切线平滑跨越 0.5px 抗锯齿带宽。
 fn straight_edge_dash_len_1d(
     u_lo: f32,
     u_hi: f32,
@@ -109,9 +142,6 @@ fn straight_edge_dash_len_1d(
     s_edge_start: f32,
     start_is_rounded: bool,
     end_is_rounded: bool,
-    miter_start: bool,
-    miter_end: bool,
-    half: f32,
     total_perim: f32,
     dash_len: f32,
     period: f32,
@@ -121,12 +151,8 @@ fn straight_edge_dash_len_1d(
     if u_hi <= u_lo {
         return 0.0;
     }
-    let dom_lo = select(select(0.0, -half, miter_start), -0.5, start_is_rounded);
-    let dom_hi = select(
-        select(edge_len, edge_len + half, miter_end),
-        edge_len + 0.5,
-        end_is_rounded,
-    );
+    let dom_lo = select(0.0, -0.5, start_is_rounded);
+    let dom_hi = select(edge_len, edge_len + 0.5, end_is_rounded);
     let q0 = max(u_lo, dom_lo);
     let q1 = min(u_hi, dom_hi);
     if q1 <= q0 {
@@ -163,15 +189,6 @@ fn straight_edge_dash_len_1d(
         let s_b = min(k_start + dash_len, total_perim);
         var a = s_a - s_edge_start;
         var b = s_b - s_edge_start;
-        if miter_start && ((a < -1e-4 && b > 1e-4) || (is_loop_start && seam_fused && k < 0.5)) {
-            a = min(a, -half);
-        }
-        if miter_end
-            && ((a < edge_len - 1e-4 && b > edge_len + 1e-4)
-                || (is_loop_end && seam_fused && s_b >= total_perim - 1e-4))
-        {
-            b = max(b, edge_len + half);
-        }
         if start_is_rounded && is_loop_start && seam_fused && k < 0.5 {
             a = min(a, -end_phase);
         }
@@ -185,9 +202,9 @@ fn straight_edge_dash_len_1d(
 
 // 闭式等宽圆角矩形虚线像素覆盖面积 `cov_bd ∈ [0, cov_ring]`（严格对齐 `paint/border.rs`：
 // `3w` 实段 / `2w` 间断、`Cap::Butt` + `Join::Miter`）：
-// - 圆角弧象限采用闭区间划分并直接按精确弧长乘 `cov_ring`（消除奇数直径 `rounded-full` 切线空洞）；
-// - 直边与尖角采用四条带容斥定理 `Area(H ∪ V) = A(H) + A(V) - A(H ∩ V)`，杜绝分数 DPI 二次衰减、
-//   端帽双重抗锯齿、空隙幽灵像素与尖角斜切变暗。
+// - 圆角弧象限采用闭区间 + 径向环带门控 + `safe_atan2` 划分（消除奇数直径切线空洞与 `atan2(0,0)`）；
+// - 直边采用四条带容斥定理 `Area(H ∪ V) = A(H) + A(V) - A(H ∩ V)`，尖角斜切单独累加与直边严格互不相交的
+//   外角 `half × half` 方块，杜绝分数 DPI 二次衰减、端帽双重抗锯齿、邻边溢出与外角斜切变暗。
 fn dashed_border_coverage(
     pos: vec2<f32>,
     bounds: vec4<f32>,
@@ -250,26 +267,46 @@ fn dashed_border_coverage(
     let r_br = mr.z > 1e-6;
     let r_bl = mr.w > 1e-6;
 
-    // 1. 圆角弧象限（闭区间划分覆盖零长直边切线，顺时针弧长严格单调递增）。
+    // 1. 圆角弧象限（闭区间 + 径向环带下界 + `safe_atan2`，顺时针弧长严格单调递增）。
     if r_tl && pos.x <= mx0 + mr.x && pos.y <= my0 + mr.x {
-        let s = s_tl + mr.x * atan2((my0 + mr.x) - pos.y, (mx0 + mr.x) - pos.x);
-        return cov_ring * dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+        let dx = (mx0 + mr.x) - pos.x;
+        let dy = (my0 + mr.x) - pos.y;
+        let r_min = max(mr.x - half - 0.75, 0.0);
+        if dx * dx + dy * dy >= r_min * r_min {
+            let s = s_tl + mr.x * safe_atan2(dy, dx);
+            return cov_ring * dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+        }
     }
     if r_tr && pos.x >= mx1 - mr.y && pos.y <= my0 + mr.y {
-        let s = s_tr + mr.y * atan2(pos.x - (mx1 - mr.y), (my0 + mr.y) - pos.y);
-        return cov_ring * dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+        let dx = pos.x - (mx1 - mr.y);
+        let dy = (my0 + mr.y) - pos.y;
+        let r_min = max(mr.y - half - 0.75, 0.0);
+        if dx * dx + dy * dy >= r_min * r_min {
+            let s = s_tr + mr.y * safe_atan2(dx, dy);
+            return cov_ring * dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+        }
     }
     if r_br && pos.x >= mx1 - mr.z && pos.y >= my1 - mr.z {
-        let s = s_br + mr.z * atan2(pos.y - (my1 - mr.z), pos.x - (mx1 - mr.z));
-        return cov_ring * dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+        let dx = pos.x - (mx1 - mr.z);
+        let dy = pos.y - (my1 - mr.z);
+        let r_min = max(mr.z - half - 0.75, 0.0);
+        if dx * dx + dy * dy >= r_min * r_min {
+            let s = s_br + mr.z * safe_atan2(dy, dx);
+            return cov_ring * dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+        }
     }
     if r_bl && pos.x <= mx0 + mr.w && pos.y >= my1 - mr.w {
-        let s = s_bl + mr.w * atan2((mx0 + mr.w) - pos.x, pos.y - (my1 - mr.w));
-        return cov_ring * dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+        let dx = (mx0 + mr.w) - pos.x;
+        let dy = pos.y - (my1 - mr.w);
+        let r_min = max(mr.w - half - 0.75, 0.0);
+        if dx * dx + dy * dy >= r_min * r_min {
+            let s = s_bl + mr.w * safe_atan2(dx, dy);
+            return cov_ring * dash_1d_cov(s, total_perim, dash_len, period, seam_fused, end_phase);
+        }
     }
 
-    // 2. 四条正交直边及尖角区域的精确 2D 容斥面积（CPU 侧已保证 `ow, oh >= 2w` 且圆角满足 `mr >= half`，
-    //    故对边条带互不相交、圆角邻边在圆角区域互不重叠，仅尖角存在单组正交交集）。
+    // 2. 四条正交直边及尖角区域的精确 2D 容斥面积（CPU 侧共享校验已保证 `ow, oh >= 2w`、
+    //    `mr >= half` 与象限不相交，故对边条带互不重叠，四个外角斜切方块亦与全部 `[0, edge_len]` 条带严格互不相交）。
     let px0 = max(pos.x - 0.5, max(bounds.x, clip_rect.x));
     let px1 = min(pos.x + 0.5, min(bounds.z, clip_rect.z));
     let py0 = max(pos.y - 0.5, max(bounds.y, clip_rect.y));
@@ -313,9 +350,6 @@ fn dashed_border_coverage(
             0.0,
             r_tl,
             r_tr,
-            miter_tl,
-            miter_tr,
-            half,
             total_perim,
             dash_len,
             period,
@@ -332,9 +366,6 @@ fn dashed_border_coverage(
             s_bot,
             r_br,
             r_bl,
-            miter_br,
-            miter_bl,
-            half,
             total_perim,
             dash_len,
             period,
@@ -351,9 +382,6 @@ fn dashed_border_coverage(
             s_left,
             r_bl,
             r_tl,
-            miter_bl,
-            miter_tl,
-            half,
             total_perim,
             dash_len,
             period,
@@ -370,9 +398,6 @@ fn dashed_border_coverage(
             s_right,
             r_tr,
             r_br,
-            miter_tr,
-            miter_br,
-            half,
             total_perim,
             dash_len,
             period,
@@ -390,9 +415,6 @@ fn dashed_border_coverage(
             0.0,
             r_tl,
             r_tr,
-            miter_tl,
-            miter_tr,
-            half,
             total_perim,
             dash_len,
             period,
@@ -406,9 +428,6 @@ fn dashed_border_coverage(
             s_left,
             r_bl,
             r_tl,
-            miter_bl,
-            miter_tl,
-            half,
             total_perim,
             dash_len,
             period,
@@ -425,9 +444,6 @@ fn dashed_border_coverage(
             0.0,
             r_tl,
             r_tr,
-            miter_tl,
-            miter_tr,
-            half,
             total_perim,
             dash_len,
             period,
@@ -441,9 +457,6 @@ fn dashed_border_coverage(
             s_right,
             r_tr,
             r_br,
-            miter_tr,
-            miter_br,
-            half,
             total_perim,
             dash_len,
             period,
@@ -460,9 +473,6 @@ fn dashed_border_coverage(
             s_bot,
             r_br,
             r_bl,
-            miter_br,
-            miter_bl,
-            half,
             total_perim,
             dash_len,
             period,
@@ -476,9 +486,6 @@ fn dashed_border_coverage(
             s_left,
             r_bl,
             r_tl,
-            miter_bl,
-            miter_tl,
-            half,
             total_perim,
             dash_len,
             period,
@@ -495,9 +502,6 @@ fn dashed_border_coverage(
             s_bot,
             r_br,
             r_bl,
-            miter_br,
-            miter_bl,
-            half,
             total_perim,
             dash_len,
             period,
@@ -511,9 +515,6 @@ fn dashed_border_coverage(
             s_right,
             r_tr,
             r_br,
-            miter_tr,
-            miter_br,
-            half,
             total_perim,
             dash_len,
             period,
@@ -521,6 +522,20 @@ fn dashed_border_coverage(
             end_phase,
         );
         area = area - ox * oy;
+    }
+
+    // 四个尖角外侧 `half × half` 斜切方块与全部 `[0, edge_len]` 直边严格互不相交，直接累加面积。
+    if miter_tl {
+        area = area + rect_overlap_area(px0, px1, py0, py1, bounds.x, mx0, bounds.y, my0);
+    }
+    if miter_tr {
+        area = area + rect_overlap_area(px0, px1, py0, py1, mx1, bounds.z, bounds.y, my0);
+    }
+    if miter_br {
+        area = area + rect_overlap_area(px0, px1, py0, py1, mx1, bounds.z, my1, bounds.w);
+    }
+    if miter_bl {
+        area = area + rect_overlap_area(px0, px1, py0, py1, bounds.x, mx0, my1, bounds.w);
     }
 
     return clamp(area, 0.0, cov_ring);
