@@ -9,6 +9,11 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Win32 host with a DX12 surface for ZenUI presentation snapshots"
 
+[features]
+default = ["complex-scripts"]
+# 转发 `zenui-render/complex-scripts` 复杂文字整形能力。
+complex-scripts = ["zenui-render/complex-scripts"]
+
 [dependencies]
 # 文本资产类型跨平台转发；模板在非 Windows 上也要能加载并校验资产。
 zenui-render.workspace = true

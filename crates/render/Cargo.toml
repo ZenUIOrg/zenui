@@ -9,6 +9,11 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Platform-neutral Taffy/Parley scene construction for ZenUI presentation snapshots"
 
+[features]
+default = ["complex-scripts"]
+# 启用阿拉伯/印度/东南亚等复杂文字整形与 ICU 正规化表（约 3.65 MB）；默认开启以保证全语种完整度。
+complex-scripts = ["parley/complex-scripts"]
+
 [dependencies]
 # CBDT/CBLC 位图字形以 PNG 存储；glifo 只有启用 `png` 才能解码，
 # 关闭时这些字形会退化为轮廓或被跳过。vello_gpu 的 `text` feature 不转
@@ -19,6 +24,7 @@ parley.workspace = true
 skrifa.workspace = true
 pollster.workspace = true
 taffy.workspace = true
+vello_common.workspace = true
 vello_gpu.workspace = true
 wgpu.workspace = true
 zenui-presentation.workspace = true

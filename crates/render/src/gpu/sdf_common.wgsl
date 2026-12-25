@@ -8,6 +8,8 @@ struct ViewportUniform {
     scale_size: vec4<f32>,
     // [cap_steps (=16u), 0, 0, 0]：运行时 uniform 迭代次数，防止 FXC 静态展开高斯/积分循环。
     params: vec4<u32>,
+    // 预乘背景清屏色，供零 scratch 局部裁剪清屏管线直接复用同一视口 UBO。
+    clear_color: vec4<f32>,
 };
 
 @group(0) @binding(0)

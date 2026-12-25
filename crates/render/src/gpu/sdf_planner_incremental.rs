@@ -1,0 +1,1015 @@
+//! 混合 SDF 规划器的 O(K) 增量局部规划、不透明度组收集与批次发射子模块。
+
+use zenui_style::cascade::BlendModeVal;
+
+use crate::layout::geometry::Rect;
+use crate::paint::{PaintFrame, PartialEncodePlan};
+use crate::scene::{DisplayItem, DisplayPayload, EffectId, ElementPart, PropertyTrees};
+
+use super::super::RenderPalette;
+use super::super::sdf_atlas::SdfMaskAtlas;
+use super::super::sdf_foreground::{ForegroundPrim, try_build_element_sdf_foreground};
+use super::super::sdf_opacity::OpacitySlotAlloc;
+use super::super::sdf_pipeline::{
+    LayerBlitInstance, QuadInstance, SdfBatchBuffers, SdfPassTarget, ShadowInstance, SpriteInstance,
+};
+use super::{
+    CollectCtx, HybridPlan, ItemLowerResult, OpPhase, OpacityChildItem, PlannedOpKind, SdfPayload,
+    SdfPlannerScratch, aa_rects_overlap, collect_ancestor_clips, element_has_visible_backdrop,
+    intersect_rect4, scale_rect_to_phys, try_lower_item_to_sdf, union_rect4,
+};
+
+/// 尝试将整个非嵌套 `0 < opacity < 1` 效果组降级为单个 `PureSdfOpacityGroup`。
+/// 若组内任一可见项需要 Vello 或离屏槽位分配失败，则原子回滚全部暂存槽位并返回 `false`。
+pub(super) fn try_collect_opacity_group(
+    span_idx: u32,
+    opacity: f32,
+    ctx: &mut CollectCtx<'_>,
+) -> bool {
+    let dl = &ctx.frame.display_list;
+    let span = dl.effect_spans[span_idx as usize];
+    let sh_start = ctx.shadows_arena.len();
+    let q_start = ctx.quads_arena.len();
+    let sp_start = ctx.sprites_arena.len();
+    let fg_start = ctx.fg_prims_arena.len();
+    let child_start = ctx.opacity_children_arena.len();
+    let ops_count_before = *ctx.pure_sdf_ops_count;
+
+    let mut group_bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let mut all_pure = true;
+    collect_opacity_group_items(span_idx, ctx, &mut group_bounds, &mut all_pure);
+    if !all_pure {
+        ctx.shadows_arena.truncate(sh_start);
+        ctx.quads_arena.truncate(q_start);
+        ctx.sprites_arena.truncate(sp_start);
+        ctx.fg_prims_arena.truncate(fg_start);
+        ctx.opacity_children_arena.truncate(child_start);
+        *ctx.pure_sdf_ops_count = ops_count_before;
+        return false;
+    }
+
+    if group_bounds[2] <= group_bounds[0] || group_bounds[3] <= group_bounds[1] {
+        ctx.ops.push(PlannedOpKind::PureSdfOpacityGroup {
+            effect_id: span.effect_id,
+            item_start: span.item_start,
+            item_end: span.item_end,
+            dst_rect: [0.0; 4],
+            slot: None,
+            opacity,
+            children: child_start..ctx.opacity_children_arena.len(),
+        });
+        return true;
+    }
+
+    let px0 = group_bounds[0].floor().max(0.0) as u32;
+    let py0 = group_bounds[1].floor().max(0.0) as u32;
+    let px1 = group_bounds[2].ceil().min(ctx.vp_rect[2]) as u32;
+    let py1 = group_bounds[3].ceil().min(ctx.vp_rect[3]) as u32;
+    let w = px1.saturating_sub(px0);
+    let h = py1.saturating_sub(py0);
+    if w == 0 || h == 0 {
+        ctx.ops.push(PlannedOpKind::PureSdfOpacityGroup {
+            effect_id: span.effect_id,
+            item_start: span.item_start,
+            item_end: span.item_end,
+            dst_rect: [0.0; 4],
+            slot: None,
+            opacity,
+            children: child_start..ctx.opacity_children_arena.len(),
+        });
+        return true;
+    }
+
+    let Some(slot) = ctx.opacity_scratch.alloc_slot(w, h, ctx.max_tex_dim) else {
+        ctx.shadows_arena.truncate(sh_start);
+        ctx.quads_arena.truncate(q_start);
+        ctx.sprites_arena.truncate(sp_start);
+        ctx.fg_prims_arena.truncate(fg_start);
+        ctx.opacity_children_arena.truncate(child_start);
+        *ctx.pure_sdf_ops_count = ops_count_before;
+        return false;
+    };
+
+    // 将本组全部原语按精确整数像素偏移平移进离屏槽位 `[slot.x..slot.x+w, slot.y..slot.y+h]`。
+    let dx = (slot.x as f32) - (px0 as f32);
+    let dy = (slot.y as f32) - (py0 as f32);
+    let slot_clip = [
+        slot.x as f32,
+        slot.y as f32,
+        (slot.x + w) as f32,
+        (slot.y + h) as f32,
+    ];
+    for s in &mut ctx.shadows_arena[sh_start..] {
+        shift_rect4(&mut s.shadow_bounds, dx, dy);
+        shift_rect4(&mut s.cutout_bounds, dx, dy);
+        shift_rect4(&mut s.clip_rect, dx, dy);
+        s.clip_rect = intersect_rect4(s.clip_rect, slot_clip);
+    }
+    for q in &mut ctx.quads_arena[q_start..] {
+        shift_rect4(&mut q.bounds, dx, dy);
+        shift_rect4(&mut q.clip_rect, dx, dy);
+        q.clip_rect = intersect_rect4(q.clip_rect, slot_clip);
+        // Mode 2.0 线性渐变常量 `s0 = p0·g`，平移 `(dx, dy)` 后须同步补偿 `dx*gx + dy*gy`。
+        if q.extra[0] > 1.5 && q.extra[0] < 2.5 {
+            q.extra[3] += dx * q.extra[1] + dy * q.extra[2];
+        }
+    }
+    for sp in &mut ctx.sprites_arena[sp_start..] {
+        sp.origin_axis_x[0] += dx;
+        sp.origin_axis_x[1] += dy;
+        shift_rect4(&mut sp.clip_rect, dx, dy);
+        sp.clip_rect = intersect_rect4(sp.clip_rect, slot_clip);
+    }
+    for child in &mut ctx.opacity_children_arena[child_start..] {
+        if let SdfPayload::Scrollbar { quads } = &mut child.payload {
+            for q in quads.iter_mut().flatten() {
+                shift_rect4(&mut q.bounds, dx, dy);
+                shift_rect4(&mut q.clip_rect, dx, dy);
+                q.clip_rect = intersect_rect4(q.clip_rect, slot_clip);
+            }
+        }
+    }
+
+    ctx.ops.push(PlannedOpKind::PureSdfOpacityGroup {
+        effect_id: span.effect_id,
+        item_start: span.item_start,
+        item_end: span.item_end,
+        dst_rect: [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
+        slot: Some(slot),
+        opacity,
+        children: child_start..ctx.opacity_children_arena.len(),
+    });
+    true
+}
+
+fn collect_opacity_group_items(
+    span_idx: u32,
+    ctx: &mut CollectCtx<'_>,
+    group_bounds: &mut [f32; 4],
+    all_pure: &mut bool,
+) {
+    if !*all_pure {
+        return;
+    }
+    let dl = &ctx.frame.display_list;
+    let pt = &ctx.frame.property_trees;
+    let span = dl.effect_spans[span_idx as usize];
+    if pt.effects.get(span.effect_id).is_invisible() || span.item_start >= span.item_end {
+        return;
+    }
+    let mut cursor = span.item_start;
+    for &child_idx in &ctx.child_spans[span_idx as usize] {
+        let child = dl.effect_spans[child_idx as usize];
+        for idx in cursor..child.item_start {
+            try_collect_one_opacity_item(idx, ctx, group_bounds, all_pure);
+            if !*all_pure {
+                return;
+            }
+        }
+        collect_opacity_group_items(child_idx, ctx, group_bounds, all_pure);
+        if !*all_pure {
+            return;
+        }
+        cursor = child.item_end;
+    }
+    for idx in cursor..span.item_end {
+        try_collect_one_opacity_item(idx, ctx, group_bounds, all_pure);
+        if !*all_pure {
+            return;
+        }
+    }
+}
+
+fn try_collect_one_opacity_item(
+    idx: u32,
+    ctx: &mut CollectCtx<'_>,
+    group_bounds: &mut [f32; 4],
+    all_pure: &mut bool,
+) {
+    if ctx
+        .partial
+        .is_none_or(|p| !p.items_in_range(idx, idx + 1).is_empty())
+    {
+        *ctx.pure_sdf_ops_count += 1;
+    }
+    let pt = &ctx.frame.property_trees;
+    let item = &ctx.frame.display_list.items[idx as usize];
+    if pt.clips.get(item.clip_id).is_empty {
+        return;
+    }
+    match try_lower_item_to_sdf(idx, ctx) {
+        ItemLowerResult::EmptyClip => {}
+        ItemLowerResult::PureSdf { bounds, payload } => {
+            *group_bounds = union_rect4(*group_bounds, bounds);
+            ctx.opacity_children_arena.push(OpacityChildItem {
+                item_idx: idx,
+                payload,
+            });
+        }
+        ItemLowerResult::SplitSdfAndVello { .. } | ItemLowerResult::VelloOnly => {
+            *all_pure = false;
+        }
+    }
+}
+
+fn ancestor_has_gpu_layer(pt: &PropertyTrees, start: EffectId) -> bool {
+    let mut eid = start;
+    loop {
+        let eff = pt.effects.get(eid);
+        if eff.needs_offscreen_slot()
+            || eff.mix_blend_mode != BlendModeVal::Normal
+            || eff.clip_path.is_some()
+            || eff.opacity < 1.0
+        {
+            return true;
+        }
+        match eff.parent {
+            Some(p) => eid = p,
+            None => return false,
+        }
+    }
+}
+
+pub(super) fn item_forces_vello_direct(pt: &PropertyTrees, item: &DisplayItem) -> bool {
+    let mut eid = item.effect_id;
+    loop {
+        let eff = pt.effects.get(eid);
+        if eff.needs_offscreen_slot()
+            || eff.mix_blend_mode != BlendModeVal::Normal
+            || eff.clip_path.is_some()
+        {
+            return true;
+        }
+        match eff.parent {
+            Some(p) => eid = p,
+            None => break,
+        }
+    }
+    let world = pt
+        .transforms
+        .world_with_offset(item.transform_id, item.local_offset);
+    let [ma, mb, mc, md, _, _] = world.components();
+    let is_axis_pos = mb.is_finite()
+        && mc.is_finite()
+        && ma.is_finite()
+        && md.is_finite()
+        && mb.abs() < 1e-5
+        && mc.abs() < 1e-5
+        && ma > 1e-5
+        && md > 1e-5;
+    if !is_axis_pos {
+        // 旋转/镜像但非纯图标元素必然直通 Vello。
+        match &item.payload {
+            DisplayPayload::Element { element, part } => {
+                if matches!(part, ElementPart::BackdropOnly)
+                    || element.icon.is_none()
+                    || (matches!(part, ElementPart::Full)
+                        && element_has_visible_backdrop(element, pt, item))
+                {
+                    return true;
+                }
+            }
+            DisplayPayload::Scrollbar(_) => return true,
+        }
+    }
+    false
+}
+
+/// O(K) 局部增量混合规划：支持三类原地动画补丁（`VelloOnly`、独立 `PureSdf` 单精灵图标、
+/// 以及 `PureSdfOpacityGroup` 内的单精灵旋转图标），其余情况退回全量规划刷新缓存。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_plan_partial_incremental(
+    frame: &PaintFrame,
+    plan: &PartialEncodePlan,
+    manifest: &crate::scene::ScenePatchManifest,
+    scale: f32,
+    palette: RenderPalette,
+    vp_rect: [f32; 4],
+    opacity_tex_size: (u32, u32),
+    atlas: &mut SdfMaskAtlas,
+    scratch: &mut SdfPlannerScratch,
+    batches: &mut SdfBatchBuffers,
+) -> Option<HybridPlan> {
+    let dl = &frame.display_list;
+    let pt = &frame.property_trees;
+    let inv_scale = 1.0 / scale;
+    if manifest.patched_items.is_empty()
+        || scratch.item_to_op.len() != dl.items.len()
+        || !dl
+            .spatial_grid
+            .covers_logical(vp_rect[2] * inv_scale, vp_rect[3] * inv_scale)
+    {
+        return None;
+    }
+
+    let pad_logical = (2.0 + scratch.max_sdf_overhang_phys) * inv_scale + 1e-3;
+    scratch.neighbor_query_rects.clear();
+    scratch.patched_bounds_updates.clear();
+    scratch.patched_sprite_updates.clear();
+
+    let mut tmp_quads: Vec<QuadInstance> = Vec::new();
+    let mut tmp_sprites: Vec<SpriteInstance> = Vec::new();
+    let mut tmp_prims: Vec<ForegroundPrim> = Vec::new();
+
+    for patch in &manifest.patched_items {
+        let idx = patch.item_idx;
+        let op_idx = *scratch.item_to_op.get(idx as usize)?;
+        if op_idx == u32::MAX {
+            return None;
+        }
+        let item = dl.items.get(idx as usize)?;
+        if pt.clips.get(item.clip_id).is_empty
+            || pt.effects.is_effectively_invisible(item.effect_id)
+        {
+            return None;
+        }
+
+        match &scratch.ops[op_idx as usize] {
+            PlannedOpKind::VelloOnly {
+                item_idx: Some(rec_idx),
+                bounds: old_b,
+                ..
+            } => {
+                if *rec_idx != idx || !item_forces_vello_direct(pt, item) {
+                    return None;
+                }
+                let wb = crate::scene::effective_paint_bounds(pt, item);
+                if !(wb.x.is_finite()
+                    && wb.y.is_finite()
+                    && wb.width.is_finite()
+                    && wb.height.is_finite())
+                {
+                    return None;
+                }
+                let new_b = scale_rect_to_phys(wb, scale, vp_rect);
+                if *old_b != new_b {
+                    push_query_rect(
+                        &mut scratch.neighbor_query_rects,
+                        *old_b,
+                        inv_scale,
+                        pad_logical,
+                    );
+                    push_query_rect(
+                        &mut scratch.neighbor_query_rects,
+                        new_b,
+                        inv_scale,
+                        pad_logical,
+                    );
+                    scratch.patched_bounds_updates.push((op_idx, new_b));
+                }
+            }
+            PlannedOpKind::PureSdf {
+                item_idx: rec_idx,
+                bounds: old_b,
+                payload:
+                    SdfPayload::Element {
+                        shadows,
+                        backdrop_quads,
+                        fg_prims,
+                    },
+            } => {
+                if *rec_idx != idx
+                    || ancestor_has_gpu_layer(pt, item.effect_id)
+                    || !shadows.is_empty()
+                    || !backdrop_quads.is_empty()
+                    || fg_prims.len() != 1
+                {
+                    return None;
+                }
+                let ForegroundPrim::Sprite(sprite_idx) = scratch.fg_prims_arena[fg_prims.start]
+                else {
+                    return None;
+                };
+                let (new_sprite, new_b) = rebuild_single_icon_sprite(
+                    item,
+                    frame,
+                    scale,
+                    palette,
+                    vp_rect,
+                    atlas,
+                    &mut scratch.clip_rect_cache,
+                    &mut scratch.rounded_clips_tmp,
+                    &mut tmp_quads,
+                    &mut tmp_sprites,
+                    &mut tmp_prims,
+                )?;
+                scratch
+                    .patched_sprite_updates
+                    .push((sprite_idx, new_sprite));
+                if *old_b != new_b {
+                    push_query_rect(
+                        &mut scratch.neighbor_query_rects,
+                        *old_b,
+                        inv_scale,
+                        pad_logical,
+                    );
+                    push_query_rect(
+                        &mut scratch.neighbor_query_rects,
+                        new_b,
+                        inv_scale,
+                        pad_logical,
+                    );
+                    scratch.patched_bounds_updates.push((op_idx, new_b));
+                }
+            }
+            PlannedOpKind::PureSdfOpacityGroup {
+                effect_id,
+                dst_rect,
+                slot: Some(slot),
+                opacity,
+                children,
+                ..
+            } => {
+                // Tier-1B 实时变更了效果组不透明度、组内嵌套子效果或祖先出现新 GPU 图层时退回全量规划，杜绝过期透明度。
+                let eff = pt.effects.get(*effect_id);
+                if eff.needs_offscreen_slot()
+                    || eff.mix_blend_mode != BlendModeVal::Normal
+                    || eff.clip_path.is_some()
+                    || eff.opacity <= 0.0
+                    || eff.opacity >= 1.0
+                    || (eff.opacity - *opacity).abs() > 1e-6
+                    || eff.parent.is_some_and(|p| ancestor_has_gpu_layer(pt, p))
+                {
+                    return None;
+                }
+                let mut sub_eid = item.effect_id;
+                while sub_eid != *effect_id {
+                    let sub_eff = pt.effects.get(sub_eid);
+                    if sub_eff.needs_offscreen_slot()
+                        || sub_eff.mix_blend_mode != BlendModeVal::Normal
+                        || sub_eff.clip_path.is_some()
+                        || sub_eff.opacity < 1.0
+                    {
+                        return None;
+                    }
+                    sub_eid = sub_eff.parent?;
+                }
+                let child = scratch.opacity_children_arena[children.clone()]
+                    .iter()
+                    .find(|c| c.item_idx == idx)?;
+                let SdfPayload::Element {
+                    shadows,
+                    backdrop_quads,
+                    fg_prims,
+                } = &child.payload
+                else {
+                    return None;
+                };
+                if !shadows.is_empty() || !backdrop_quads.is_empty() || fg_prims.len() != 1 {
+                    return None;
+                }
+                let ForegroundPrim::Sprite(sprite_idx) = scratch.fg_prims_arena[fg_prims.start]
+                else {
+                    return None;
+                };
+                let (mut new_sprite, new_b) = rebuild_single_icon_sprite(
+                    item,
+                    frame,
+                    scale,
+                    palette,
+                    vp_rect,
+                    atlas,
+                    &mut scratch.clip_rect_cache,
+                    &mut scratch.rounded_clips_tmp,
+                    &mut tmp_quads,
+                    &mut tmp_sprites,
+                    &mut tmp_prims,
+                )?;
+                // 新旋转外接框必须仍落在既有离屏槽位边界内，避免改变组尺寸或邻居重叠。
+                if new_b[2] > new_b[0]
+                    && new_b[3] > new_b[1]
+                    && (new_b[0] < dst_rect[0]
+                        || new_b[1] < dst_rect[1]
+                        || new_b[2] > dst_rect[2]
+                        || new_b[3] > dst_rect[3])
+                {
+                    return None;
+                }
+                let dx = (slot.x as f32) - dst_rect[0];
+                let dy = (slot.y as f32) - dst_rect[1];
+                let slot_clip = [
+                    slot.x as f32,
+                    slot.y as f32,
+                    (slot.x + slot.w) as f32,
+                    (slot.y + slot.h) as f32,
+                ];
+                new_sprite.origin_axis_x[0] += dx;
+                new_sprite.origin_axis_x[1] += dy;
+                shift_rect4(&mut new_sprite.clip_rect, dx, dy);
+                new_sprite.clip_rect = intersect_rect4(new_sprite.clip_rect, slot_clip);
+                scratch
+                    .patched_sprite_updates
+                    .push((sprite_idx, new_sprite));
+            }
+            _ => return None,
+        }
+    }
+
+    // 2. 仅当存在包围盒变化的补丁项时，校验邻域、全部不透明度组与多补丁两两配对无任何阶段翻转。
+    if !scratch.neighbor_query_rects.is_empty() {
+        dl.spatial_grid.query_rects(
+            &scratch.neighbor_query_rects,
+            dl.items.len(),
+            &mut scratch.neighbor_candidates,
+        );
+
+        let validate_pair_against_static = |op_idx: u32,
+                                            is_patched_vello: bool,
+                                            old_b: [f32; 4],
+                                            new_b: [f32; 4],
+                                            other_op_idx: u32|
+         -> bool {
+            if other_op_idx == u32::MAX || other_op_idx == op_idx {
+                return true;
+            }
+            let other_phase = scratch.phases[other_op_idx as usize];
+            if is_patched_vello {
+                match &scratch.ops[other_op_idx as usize] {
+                    PlannedOpKind::VelloOnly { .. } => true,
+                    PlannedOpKind::PureSdf { bounds: ob, .. }
+                    | PlannedOpKind::PureSdfOpacityGroup { dst_rect: ob, .. } => {
+                        if other_op_idx < op_idx && other_phase == OpPhase::PreSdf {
+                            return true;
+                        }
+                        aa_rects_overlap(*ob, old_b) == aa_rects_overlap(*ob, new_b)
+                    }
+                    PlannedOpKind::SplitSdfAndVello {
+                        backdrop_bounds: ob,
+                        ..
+                    } => {
+                        if other_op_idx < op_idx {
+                            return true;
+                        }
+                        aa_rects_overlap(*ob, old_b) == aa_rects_overlap(*ob, new_b)
+                    }
+                }
+            } else {
+                // 补丁项为 `PureSdf`：同阶段（Pre/Pre 或 Post/Post）天然保持展示序，
+                // 其余任意跨阶段（含 Pre↔Post 与 Vello）或混合拆分邻居重叠翻转一律退回全量规划。
+                let patched_phase = scratch.phases[op_idx as usize];
+                match &scratch.ops[other_op_idx as usize] {
+                    PlannedOpKind::PureSdf { bounds: ob, .. }
+                    | PlannedOpKind::PureSdfOpacityGroup { dst_rect: ob, .. } => {
+                        if other_phase == patched_phase && patched_phase != OpPhase::Vello {
+                            return true;
+                        }
+                        aa_rects_overlap(*ob, old_b) == aa_rects_overlap(*ob, new_b)
+                    }
+                    PlannedOpKind::VelloOnly { bounds: ob, .. } => {
+                        aa_rects_overlap(*ob, old_b) == aa_rects_overlap(*ob, new_b)
+                    }
+                    PlannedOpKind::SplitSdfAndVello {
+                        backdrop_bounds,
+                        foreground_bounds,
+                        ..
+                    } => {
+                        aa_rects_overlap(*backdrop_bounds, old_b)
+                            == aa_rects_overlap(*backdrop_bounds, new_b)
+                            && aa_rects_overlap(*foreground_bounds, old_b)
+                                == aa_rects_overlap(*foreground_bounds, new_b)
+                    }
+                }
+            }
+        };
+
+        for &(op_idx, new_b) in &scratch.patched_bounds_updates {
+            let (is_patched_vello, old_b) = match scratch.ops[op_idx as usize] {
+                PlannedOpKind::VelloOnly { bounds, .. } => (true, bounds),
+                PlannedOpKind::PureSdf { bounds, .. } => (false, bounds),
+                _ => return None,
+            };
+            // 2a. 核验 `SpatialGrid` 邻域内全部未同帧移动的邻居。
+            for &other_item_idx in &scratch.neighbor_candidates {
+                let other_op_idx = scratch.item_to_op[other_item_idx as usize];
+                if scratch
+                    .patched_bounds_updates
+                    .iter()
+                    .any(|&(p_idx, _)| p_idx == other_op_idx)
+                {
+                    continue;
+                }
+                if !validate_pair_against_static(
+                    op_idx,
+                    is_patched_vello,
+                    old_b,
+                    new_b,
+                    other_op_idx,
+                ) {
+                    return None;
+                }
+            }
+            // 2b. 直接核验全部非空 `PureSdfOpacityGroup` 的组外接盒（绕过子项阴影外扩与多子项网格空洞）。
+            for &group_op_idx in &scratch.opacity_group_ops {
+                if !validate_pair_against_static(
+                    op_idx,
+                    is_patched_vello,
+                    old_b,
+                    new_b,
+                    group_op_idx,
+                ) {
+                    return None;
+                }
+            }
+        }
+
+        // 2c. 核验同帧同时移动的任意两项 `(i, j)` 在旧/新包围盒下的两两重叠关系，杜绝相互靠近产生 Z-order 反转。
+        let n_patched = scratch.patched_bounds_updates.len();
+        for i in 0..n_patched {
+            let (op_i, new_i) = scratch.patched_bounds_updates[i];
+            let old_i = match scratch.ops[op_i as usize] {
+                PlannedOpKind::VelloOnly { bounds, .. } | PlannedOpKind::PureSdf { bounds, .. } => {
+                    bounds
+                }
+                _ => return None,
+            };
+            let phase_i = scratch.phases[op_i as usize];
+            for j in (i + 1)..n_patched {
+                let (op_j, new_j) = scratch.patched_bounds_updates[j];
+                if op_i == op_j {
+                    continue;
+                }
+                let old_j = match scratch.ops[op_j as usize] {
+                    PlannedOpKind::VelloOnly { bounds, .. }
+                    | PlannedOpKind::PureSdf { bounds, .. } => bounds,
+                    _ => return None,
+                };
+                let phase_j = scratch.phases[op_j as usize];
+                if phase_i == phase_j && phase_i != OpPhase::Vello {
+                    continue;
+                }
+                if aa_rects_overlap(old_i, old_j) != aa_rects_overlap(new_i, new_j) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // 3. 验证全部通过：提交原地精灵矩阵与包围盒更新，按 `plan.included_items` O(K) 发射实例。
+    for &(sprite_idx, new_sprite) in &scratch.patched_sprite_updates {
+        scratch.sprites_arena[sprite_idx] = new_sprite;
+    }
+    for &(op_idx, new_b) in &scratch.patched_bounds_updates {
+        match &mut scratch.ops[op_idx as usize] {
+            PlannedOpKind::VelloOnly { bounds, .. } => {
+                *bounds = new_b;
+            }
+            PlannedOpKind::PureSdf {
+                item_idx, bounds, ..
+            } => {
+                *bounds = new_b;
+                if new_b[2] > new_b[0] && new_b[3] > new_b[1] {
+                    let item = &dl.items[*item_idx as usize];
+                    let wb = crate::scene::effective_paint_bounds(pt, item);
+                    let wb_valid = wb.x.is_finite()
+                        && wb.y.is_finite()
+                        && wb.width.is_finite()
+                        && wb.height.is_finite();
+                    if wb_valid {
+                        let item_phys = scale_rect_to_phys(wb, scale, vp_rect);
+                        let overhang = (item_phys[0] - new_b[0])
+                            .max(item_phys[1] - new_b[1])
+                            .max(new_b[2] - item_phys[2])
+                            .max(new_b[3] - item_phys[3])
+                            .max(0.0);
+                        scratch.max_sdf_overhang_phys = scratch.max_sdf_overhang_phys.max(overhang);
+                    } else {
+                        scratch.max_sdf_overhang_phys = f32::INFINITY;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut any_vello_work = false;
+    let mut pure_sdf_ops_count = 0_u64;
+    scratch.emitted_group_ops.clear();
+    let tex_opt = (opacity_tex_size.0 > 0 && opacity_tex_size.1 > 0).then_some(opacity_tex_size);
+
+    for &item_idx in &plan.included_items {
+        let item = &dl.items[item_idx as usize];
+        if !pt.effects.is_effectively_invisible(item.effect_id) {
+            pure_sdf_ops_count += 1;
+        }
+        let op_idx = scratch.item_to_op[item_idx as usize];
+        if op_idx == u32::MAX {
+            continue;
+        }
+        let phase = scratch.phases[op_idx as usize];
+        match &scratch.ops[op_idx as usize] {
+            PlannedOpKind::PureSdf { payload, .. } => match phase {
+                OpPhase::PreSdf => emit_payload(
+                    batches,
+                    SdfPassTarget::Pre,
+                    payload,
+                    &scratch.shadows_arena,
+                    &scratch.quads_arena,
+                    &scratch.sprites_arena,
+                    &scratch.fg_prims_arena,
+                ),
+                OpPhase::PostSdf => {}
+                OpPhase::Vello => any_vello_work = true,
+            },
+            PlannedOpKind::PureSdfOpacityGroup {
+                dst_rect,
+                slot,
+                opacity,
+                children,
+                ..
+            } => {
+                if scratch.emitted_group_ops.contains(&op_idx) {
+                    continue;
+                }
+                scratch.emitted_group_ops.push(op_idx);
+                match phase {
+                    OpPhase::PreSdf => {
+                        if let (Some(slot), Some(tex_size)) = (*slot, tex_opt) {
+                            emit_opacity_group(
+                                batches,
+                                SdfPassTarget::Pre,
+                                *dst_rect,
+                                slot,
+                                *opacity,
+                                tex_size,
+                                &scratch.opacity_children_arena[children.clone()],
+                                &scratch.shadows_arena,
+                                &scratch.quads_arena,
+                                &scratch.sprites_arena,
+                                &scratch.fg_prims_arena,
+                            );
+                        }
+                    }
+                    OpPhase::PostSdf => {}
+                    OpPhase::Vello => any_vello_work = true,
+                }
+            }
+            PlannedOpKind::SplitSdfAndVello { payload, .. } => {
+                if phase == OpPhase::PreSdf {
+                    emit_payload(
+                        batches,
+                        SdfPassTarget::Pre,
+                        payload,
+                        &scratch.shadows_arena,
+                        &scratch.quads_arena,
+                        &scratch.sprites_arena,
+                        &scratch.fg_prims_arena,
+                    );
+                }
+                any_vello_work = true;
+            }
+            PlannedOpKind::VelloOnly { .. } => {
+                any_vello_work = true;
+            }
+        }
+    }
+
+    scratch.emitted_group_ops.clear();
+    for &item_idx in &plan.included_items {
+        let op_idx = scratch.item_to_op[item_idx as usize];
+        if op_idx == u32::MAX || scratch.phases[op_idx as usize] != OpPhase::PostSdf {
+            continue;
+        }
+        match &scratch.ops[op_idx as usize] {
+            PlannedOpKind::PureSdf { payload, .. } => emit_payload(
+                batches,
+                SdfPassTarget::Post,
+                payload,
+                &scratch.shadows_arena,
+                &scratch.quads_arena,
+                &scratch.sprites_arena,
+                &scratch.fg_prims_arena,
+            ),
+            PlannedOpKind::PureSdfOpacityGroup {
+                dst_rect,
+                slot,
+                opacity,
+                children,
+                ..
+            } => {
+                if scratch.emitted_group_ops.contains(&op_idx) {
+                    continue;
+                }
+                scratch.emitted_group_ops.push(op_idx);
+                if let (Some(slot), Some(tex_size)) = (*slot, tex_opt) {
+                    emit_opacity_group(
+                        batches,
+                        SdfPassTarget::Post,
+                        *dst_rect,
+                        slot,
+                        *opacity,
+                        tex_size,
+                        &scratch.opacity_children_arena[children.clone()],
+                        &scratch.shadows_arena,
+                        &scratch.quads_arena,
+                        &scratch.sprites_arena,
+                        &scratch.fg_prims_arena,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(HybridPlan {
+        any_vello_work,
+        pure_sdf_ops_count,
+        opacity_tex_size: batches.has_opacity().then_some(tex_opt).flatten(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_single_icon_sprite(
+    item: &DisplayItem,
+    frame: &PaintFrame,
+    scale: f32,
+    palette: RenderPalette,
+    vp_rect: [f32; 4],
+    atlas: &mut SdfMaskAtlas,
+    clip_rect_cache: &mut [u8],
+    rounded_clips_tmp: &mut Vec<([f32; 4], [f32; 4])>,
+    tmp_quads: &mut Vec<QuadInstance>,
+    tmp_sprites: &mut Vec<SpriteInstance>,
+    tmp_prims: &mut Vec<ForegroundPrim>,
+) -> Option<(SpriteInstance, [f32; 4])> {
+    let pt = &frame.property_trees;
+    let DisplayPayload::Element { element, part } = &item.payload else {
+        return None;
+    };
+    if matches!(part, ElementPart::BackdropOnly)
+        || element.icon.is_none()
+        || (matches!(part, ElementPart::Full) && element_has_visible_backdrop(element, pt, item))
+    {
+        return None;
+    }
+    rounded_clips_tmp.clear();
+    if !collect_ancestor_clips(
+        &pt.clips,
+        &pt.transforms,
+        item.clip_id,
+        scale,
+        clip_rect_cache,
+        rounded_clips_tmp,
+    ) {
+        return None;
+    }
+    let clip_node = pt.clips.get(item.clip_id);
+    let clip_phys = intersect_rect4(
+        [
+            clip_node.world_aabb.x * scale,
+            clip_node.world_aabb.y * scale,
+            clip_node.world_aabb.right() * scale,
+            clip_node.world_aabb.bottom() * scale,
+        ],
+        vp_rect,
+    );
+    if clip_phys[2] <= clip_phys[0] || clip_phys[3] <= clip_phys[1] {
+        return None;
+    }
+    let world = pt
+        .transforms
+        .world_with_offset(item.transform_id, item.local_offset);
+    let [ma, mb, mc, md, mtx, mty] = world.components();
+    if !(ma.is_finite()
+        && mb.is_finite()
+        && mc.is_finite()
+        && md.is_finite()
+        && mtx.is_finite()
+        && mty.is_finite())
+    {
+        return None;
+    }
+    let world_phys = [
+        ma * scale,
+        mb * scale,
+        mc * scale,
+        md * scale,
+        mtx * scale,
+        mty * scale,
+    ];
+    let is_axis_pos = mb.abs() < 1e-5 && mc.abs() < 1e-5 && ma > 1e-5 && md > 1e-5;
+    tmp_quads.clear();
+    tmp_sprites.clear();
+    tmp_prims.clear();
+    let (range, bounds) = try_build_element_sdf_foreground(
+        element,
+        frame.caret_visible,
+        world_phys,
+        is_axis_pos,
+        clip_phys,
+        rounded_clips_tmp,
+        palette,
+        atlas,
+        tmp_quads,
+        tmp_sprites,
+        tmp_prims,
+    )?;
+    if range.len() != 1 || tmp_sprites.len() != 1 || !tmp_quads.is_empty() {
+        return None;
+    }
+    Some((tmp_sprites[0], bounds))
+}
+
+#[inline]
+fn push_query_rect(out: &mut Vec<Rect>, b: [f32; 4], inv_scale: f32, pad_logical: f32) {
+    if b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1] {
+        out.push(Rect::new(
+            b[0] * inv_scale - pad_logical,
+            b[1] * inv_scale - pad_logical,
+            (b[2] - b[0]) * inv_scale + 2.0 * pad_logical,
+            (b[3] - b[1]) * inv_scale + 2.0 * pad_logical,
+        ));
+    }
+}
+
+#[inline]
+fn shift_rect4(r: &mut [f32; 4], dx: f32, dy: f32) {
+    r[0] += dx;
+    r[1] += dy;
+    r[2] += dx;
+    r[3] += dy;
+}
+
+pub(super) fn emit_payload(
+    batches: &mut SdfBatchBuffers,
+    target: SdfPassTarget,
+    payload: &SdfPayload,
+    shadows_arena: &[ShadowInstance],
+    quads_arena: &[QuadInstance],
+    sprites_arena: &[SpriteInstance],
+    fg_prims_arena: &[ForegroundPrim],
+) {
+    match payload {
+        SdfPayload::Element {
+            shadows,
+            backdrop_quads,
+            fg_prims,
+        } => {
+            for &s in &shadows_arena[shadows.clone()] {
+                batches.push_shadow_to(target, s);
+            }
+            for &q in &quads_arena[backdrop_quads.clone()] {
+                batches.push_quad_to(target, q);
+            }
+            for &prim in &fg_prims_arena[fg_prims.clone()] {
+                match prim {
+                    ForegroundPrim::Quad(qi) => batches.push_quad_to(target, quads_arena[qi]),
+                    ForegroundPrim::Sprite(si) => batches.push_sprite_to(target, sprites_arena[si]),
+                }
+            }
+        }
+        SdfPayload::Scrollbar { quads } => {
+            for q in quads.iter().flatten() {
+                batches.push_quad_to(target, *q);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_opacity_group(
+    batches: &mut SdfBatchBuffers,
+    main_target: SdfPassTarget,
+    dst_rect: [f32; 4],
+    slot: OpacitySlotAlloc,
+    opacity: f32,
+    tex_size: (u32, u32),
+    children: &[OpacityChildItem],
+    shadows_arena: &[ShadowInstance],
+    quads_arena: &[QuadInstance],
+    sprites_arena: &[SpriteInstance],
+    fg_prims_arena: &[ForegroundPrim],
+) {
+    for child in children {
+        emit_payload(
+            batches,
+            SdfPassTarget::Opacity,
+            &child.payload,
+            shadows_arena,
+            quads_arena,
+            sprites_arena,
+            fg_prims_arena,
+        );
+    }
+    let tw = tex_size.0.max(1) as f32;
+    let th = tex_size.1.max(1) as f32;
+    let uv_rect = [
+        slot.x as f32 / tw,
+        slot.y as f32 / th,
+        (slot.x + slot.w) as f32 / tw,
+        (slot.y + slot.h) as f32 / th,
+    ];
+    batches.push_layer_blit_to(
+        main_target,
+        LayerBlitInstance {
+            dst_rect,
+            uv_rect,
+            clip_rect: dst_rect,
+            params: [opacity, 0.0, 0.0, 0.0],
+        },
+    );
+}

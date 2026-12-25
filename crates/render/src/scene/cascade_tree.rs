@@ -357,10 +357,8 @@ impl RetainedCascadeTree {
             node_has_sibling_rel.push(deps.has_sibling_relation_selectors);
             node_has_sibling_pos.push(deps.has_sibling_position_selectors);
             node_has_complex_has.push(deps.has_complex_has_selectors);
-            node_has_adjacent_sib_bits
-                .push(!deps.prev_sibling_bits.is_empty() || !deps.next_sibling_bits.is_empty());
-            node_has_general_sib_bits
-                .push(!deps.preceding_bits.is_empty() || !deps.following_bits.is_empty());
+            node_has_adjacent_sib_bits.push(deps.has_adjacent_sibling_bits());
+            node_has_general_sib_bits.push(deps.has_general_sibling_bits());
             node_has_container_queries.push(has_cq);
             node_effective_has_cq.push(effective_cq);
             node_has_presence.push(has_pres);
@@ -456,6 +454,7 @@ impl RetainedCascadeTree {
         if sheets.is_empty() {
             return;
         }
+        self.keyframe_cache.borrow_mut().clear();
         self.viewport_index.note_prepended_ancestor_sheets(sheets);
         let mut extra_pseudo = PseudoElementMask::NONE;
         for sr in sheets {
@@ -481,6 +480,7 @@ impl RetainedCascadeTree {
         if sheets.is_empty() {
             return;
         }
+        self.keyframe_cache.borrow_mut().clear();
         self.viewport_index.note_prepended_ancestor_sheets(sheets);
         let mut extra_pseudo = PseudoElementMask::NONE;
         for sr in sheets {
@@ -1397,10 +1397,8 @@ impl RetainedCascadeTree {
         }
         self.node_self_states[idx] = deps.self_states;
         self.node_has_structural[idx] = deps.has_structural_selectors;
-        self.node_has_adjacent_sib_bits[idx] =
-            !deps.prev_sibling_bits.is_empty() || !deps.next_sibling_bits.is_empty();
-        self.node_has_general_sib_bits[idx] =
-            !deps.preceding_bits.is_empty() || !deps.following_bits.is_empty();
+        self.node_has_adjacent_sib_bits[idx] = deps.has_adjacent_sibling_bits();
+        self.node_has_general_sib_bits[idx] = deps.has_general_sibling_bits();
     }
 
     /// 当非拓扑增量变更修改了某个节点的动态 `class` 关系订阅时，原位重建树级关系位集索引。

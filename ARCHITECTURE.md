@@ -59,8 +59,8 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui-presentation` | runtime→renderer 的呈现输出契约：节点身份、快照、delta/update、文本编辑状态、语义与行带 | `zenui-style` |
 | `zenui-view` | 应用/宏→runtime 的输入契约：`MountPlan`、属性、事件、`For`/`Show`、`Read`、`HandlerOutcome`、挂载错误 | `zenui-core`、`zenui-style`、`zenui-presentation` |
 | `zenui-macro` | `view!`、`component`、`css!` 与 `recipe!` 的过程宏实现 | `zenui-style`、`zenui-css`、`zenui-tailwind` |
-| `zenui-runtime` | headless 引擎：状态、挂载、turn、输入、焦点、文本、窗口、会话、菜单、托盘、任务、观察与诊断 | `zenui-core`、`zenui-style`、`zenui-tailwind`、`zenui-presentation`、`zenui-view` |
-| `zenui-render` | 平台无关布局、文本、场景、绘制入口与 GPU 设备；Taffy/Parley/glifo/skrifa/vello_gpu 只在这里接入 | `zenui-presentation`、`zenui-style`；Taffy、Parley、glifo、skrifa、vello_gpu、wgpu |
+| `zenui-runtime` | headless 引擎：状态、挂载、turn、输入、焦点、文本、窗口、会话、菜单、托盘、任务、观察与诊断 | `zenui-core`、`zenui-style`、`zenui-tailwind`（受默认开启的 `dynamic-class` feature 门控）、`zenui-presentation`、`zenui-view` |
+| `zenui-render` | 平台无关布局、文本、场景、绘制入口与 GPU 设备；Taffy/Parley/glifo/skrifa/vello_common/vello_gpu 只在这里接入 | `zenui-presentation`、`zenui-style`；Taffy、Parley（复杂脚本由默认开启的 `complex-scripts` feature 控制）、glifo、skrifa、vello_common、vello_gpu、wgpu |
 | `zenui-host` | 宿主能力契约：剪贴板、文件对话框、托盘、上下文菜单、系统偏好；不含 Win32 | `zenui-runtime` |
 | `zenui-windows` | Win32/DX12 宿主；唯一平台 unsafe crate | `zenui-runtime`、`zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-style`；`windows`、`windows-core`、`wgpu`、`pollster` |
 | `zenui-behavior` | 行为层：状态机、类型化命令、注入时钟与 locale/格式化契约 | `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime` |
@@ -124,7 +124,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 7. **契约方向**（[ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)、[ADR-0029](docs/adr/0029-presentation-contract.md)、[ADR-0030](docs/adr/0030-view-contract.md)、[ADR-0031](docs/adr/0031-host-contract.md)、[ADR-0081](docs/adr/0081-presentation-carries-the-interned-style-set-handle.md)）：presentation 是纯数据，不含几何、闭包或运行时状态，快照携带的 `StyleSet` 是 `zenui-style` 驻留表里的句柄、注册表不在 presentation；view 不依赖 runtime，也不携带 runtime 句柄；host 不含 Win32 类型、不调用 OS；facade 不依赖 render、host 或 windows；runtime 不依赖 renderer、host 或平台 crate。
 8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[ADR-0055](docs/adr/0055-ui-crate-and-facade.md)、[ADR-0068](docs/adr/0068-shadcn-skin-crate-and-second-public-path.md)、[facade 规范路径](docs/internals/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::ui`、`zenui::shadcn`、`zenui::prelude` 是模块入口；宏默认生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数，内部 crate 用显式宏根把同一组路径指向 `::zenui_runtime`；`zenui::ui` 是内部组件/行为 crate 的唯一公共路径，`zenui::shadcn` 是内部皮肤 crate 的唯一公共路径。根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
 9. **稳定性与发布**（[ADR-0032](docs/adr/0032-public-api-tiers.md)）：Tier 1/2/3 按 crate 划分；公共报告/诊断类型优先 `#[non_exhaustive]`；sealed trait 只用于明确不允许下游实现的内部扩展点；`doc(hidden)` 不是可见性或 semver 边界；1.0 前全部 crate `publish = false`。
-10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 2 个：`crates/runtime/src/runtime/state.rs` 2,977、`crates/core/src/txn.rs` 2,621）。顶层集成测试目标按层分配：behavior 11、scene 5、property 1、ui 4、sdk 6、uia 2、windows 5、gallery 3、perf 2、engine 10，合计上限 49（当前 36 个）；每个目标必须在 `xtask` 的 `TEST_TARGETS` 登记所属层，未登记目标、失效登记项与超过层上限都让 `check-architecture` 失败。GPU、UIA 与 hidden smoke 在同一串行批次执行（`--test-threads=1`，不并行共享显示与合成资源）；`zenui-test-support` 只允许出现在 dev-dependencies。`size-report` 报告行数热点、每层目标占用与上限；`check-architecture` 同时编译只依赖公共 facade 的最小 consumer。当前 SDK 生产文件 812 个、502,908 行，38 个超过 1,500 行。
+10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 2 个：`crates/runtime/src/runtime/state.rs` 2,977、`crates/core/src/txn.rs` 2,621）。顶层集成测试目标按层分配：behavior 11、scene 5、property 1、ui 4、sdk 6、uia 2、windows 5、gallery 3、perf 2、engine 10，合计上限 49（当前 36 个）；每个目标必须在 `xtask` 的 `TEST_TARGETS` 登记所属层，未登记目标、失效登记项与超过层上限都让 `check-architecture` 失败。GPU、UIA 与 hidden smoke 在同一串行批次执行（`--test-threads=1`，不并行共享显示与合成资源）；`zenui-test-support` 只允许出现在 dev-dependencies。`size-report` 报告行数热点、每层目标占用与上限；`check-architecture` 同时编译只依赖公共 facade 的最小 consumer。当前 SDK 生产文件 819 个、507,870 行，37 个超过 1,500 行。
 
 ## 刻意不存在
 
@@ -133,7 +133,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 - 没有 `utils`/`common` 这类无领域归属的模块；新模块必须属于既有词汇、契约、引擎或平台层。
 - 没有为所有平台预先抽象；`zenui-host` 只定义已存在的宿主能力，新平台实现同一组 trait。
 - 不在 runtime 中暴露 renderer 或平台类型；不在 facade 中保留实现逻辑、状态机或 renderer/host 依赖。
-- 1.0 前不发布任何 crate。除 `zenui-runtime` 的非默认 `test-support` feature（只由 dev-only 的 `zenui-test-support` 启用）外，内部 crate 不引入 feature flag；未来若引入，默认 feature 由 facade 拥有。
+- 1.0 前不发布任何 crate。除 `zenui-runtime` 的非默认 `test-support` feature（只由 dev-only 的 `zenui-test-support` 启用）以及供纯静态/拉丁应用裁剪二进制的默认开启 feature（`zenui` 拥有并转发 `dynamic-class`，`zenui-windows` / `zenui-render` 拥有并转发 `complex-scripts`）外，内部 crate 不额外引入 feature flag。
 - 不把 `doc(hidden)` 当作公共面裁剪或 semver 边界；隐藏项仍可被依赖，稳定性承诺只来自 Tier 与规范路径。
 
 ## 公共 API 分层

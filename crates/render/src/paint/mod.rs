@@ -58,13 +58,14 @@ use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
 use self::blend::{FilterBlurCtx, clamp_filter_blur_sigma};
 pub(crate) use self::blend::{ResolvedFilterSlot, resolve_bg_box};
-pub(crate) use self::border::effective_border_widths;
+pub(crate) use self::border::{effective_border_widths, outline_outer_corners};
 use self::clip_stack::{ActiveClipStack, RawClipKind};
 pub(crate) use self::gradient::MAX_FRAME_BG_TILES;
 pub(crate) use self::records::PaintFrame;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 pub(crate) use self::shape::{CornerRadii, build_rounded_rect_path};
+pub(crate) use self::text_effects::disjoint_rect_union;
 use self::text_effects::{
     TextShadowMask, build_cutout_path, build_union_path, paint_text_decorations_and_selection,
     paint_text_shadows,

@@ -11,22 +11,28 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+#[cfg(feature = "dynamic-class")]
 use std::convert::Infallible;
 
 use zenui_presentation::{SnapshotAttr, SnapshotSemantics, SnapshotValue};
+#[cfg(not(feature = "dynamic-class"))]
+use zenui_style::cascade::CompiledSheet;
 use zenui_style::cascade::{
     CapabilityMatrix, Compose, ComposeInput, DeclInternError, Environment, Facts, Inherited,
     InlineDecl, NodeFacts, OverflowVal, PropertyId, Resolve, ResolveInput, Sheet, SheetParseError,
     SheetRef, StandardProperty, StyleSet, StyleSetInternError, ThemeGeneration,
 };
-use zenui_tailwind::is_builtin_marker_class;
+use zenui_style::is_builtin_marker_class;
+#[cfg(feature = "dynamic-class")]
 use zenui_tailwind::lower::LowerError;
+#[cfg(feature = "dynamic-class")]
 use zenui_tailwind::utility::DesignSystem;
 use zenui_view::{CssInlineStyle, CssStyleValue, PartInline, Read, StyleMountError};
 
 use super::*;
 
 /// 线程局部动态 class 编译缓存的条目上限，避免异常动态输入导致内存无界增长。
+#[cfg(feature = "dynamic-class")]
 const MAX_RUNTIME_CLASS_CACHE_ENTRIES: usize = 4_096;
 
 /// 单次动态 `class={expr}` 求值允许的最大字节数与 token 数，防止畸形输入在切分阶段触发超大分配。
@@ -331,17 +337,20 @@ pub(crate) fn split_and_fold_inline_styles(
     Ok(seeds)
 }
 
+#[cfg(feature = "dynamic-class")]
 #[derive(Clone)]
 struct CachedClassCompilation {
     sheet: &'static Sheet,
     unknown: Vec<String>,
 }
 
+#[cfg(feature = "dynamic-class")]
 struct RuntimeClassCache {
     ds: DesignSystem,
     entries: HashMap<Vec<String>, CachedClassCompilation>,
 }
 
+#[cfg(feature = "dynamic-class")]
 impl RuntimeClassCache {
     fn new() -> Self {
         Self {
@@ -410,6 +419,7 @@ impl RuntimeClassCache {
     }
 }
 
+#[cfg(feature = "dynamic-class")]
 fn collect_disallowed_unknown(
     raw_tokens: &[&str],
     unknown_list: &[String],
@@ -429,6 +439,7 @@ fn collect_disallowed_unknown(
     bad
 }
 
+#[cfg(feature = "dynamic-class")]
 thread_local! {
     static CLASS_CACHE: RefCell<RuntimeClassCache> = RefCell::new(RuntimeClassCache::new());
 }
@@ -495,12 +506,41 @@ pub(crate) fn compile_dynamic_class_sheet(
                 .any(|scope| scope.sheet().declares_hook_runtime(tok))
     };
 
-    let compiled = CLASS_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .compile_or_get(&canonical, &raw_tokens, is_allowed_unknown)
-    })?;
-    Ok(Some(SheetRef::new(compiled.sheet)))
+    #[cfg(feature = "dynamic-class")]
+    {
+        let compiled = CLASS_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .compile_or_get(&canonical, &raw_tokens, is_allowed_unknown)
+        })?;
+        Ok(Some(SheetRef::new(compiled.sheet)))
+    }
+    #[cfg(not(feature = "dynamic-class"))]
+    {
+        // 关闭 `dynamic-class` 时只允许内置标记类与作用域 `css!` 钩子类，其余动态工具类返回显式能力错误；
+        // 使用独立共享空 `CompiledSheet` 经 `try_intern_compiled_class` 驻留，绝不触碰全局 Tailwind 下沉池
+        // `lowered_class_sheet_pool()`，避免与编译期静态 `class="..."` 互相污染。
+        for &tok in &raw_tokens {
+            if !is_allowed_unknown(tok) {
+                return Err(StyleMountError::Capability {
+                    target: String::from("dynamic-class"),
+                    message: format!(
+                        "runtime Tailwind class `{tok}` requires the `dynamic-class` feature"
+                    ),
+                });
+            }
+        }
+        static EMPTY_MARKER_COMPILED: std::sync::OnceLock<CompiledSheet> =
+            std::sync::OnceLock::new();
+        let empty = EMPTY_MARKER_COMPILED
+            .get_or_init(CompiledSheet::empty)
+            .clone();
+        let refs: Vec<&str> = canonical.iter().map(String::as_str).collect();
+        let sheet = Sheet::try_intern_compiled_class(&refs, empty).map_err(|_| {
+            StyleMountError::Capacity("class token sheet interner reached its capacity limit")
+        })?;
+        Ok(Some(SheetRef::new(sheet)))
+    }
 }
 
 /// 按非递减槽位顺序把多条动态 class 表插入 `base_compose` 并驻留 [`StyleSet`]。

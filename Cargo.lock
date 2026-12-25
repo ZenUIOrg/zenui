@@ -2508,6 +2508,7 @@ dependencies = [
  "pollster",
  "skrifa",
  "taffy",
+ "vello_common",
  "vello_cpu",
  "vello_gpu",
  "wgpu",

@@ -2326,6 +2326,7 @@ dependencies = [
  "pollster",
  "skrifa",
  "taffy",
+ "vello_common",
  "vello_gpu",
  "wgpu",
  "zenui-presentation",

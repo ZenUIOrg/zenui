@@ -11,7 +11,7 @@ description = "Interactive visible ZenUI component gallery"
 
 [dependencies]
 zenui.workspace = true
-zenui-render.workspace = true
+zenui-render = { workspace = true, features = ["complex-scripts"] }
 
 [target.'cfg(windows)'.dependencies]
 zenui-windows.workspace = true

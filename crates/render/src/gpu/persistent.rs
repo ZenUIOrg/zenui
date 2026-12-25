@@ -91,6 +91,11 @@ impl PersistentTarget {
         self.valid && self.texture.is_some()
     }
 
+    /// 是否已懒分配局部编码暂存纹理（纯 SDF 局部提交与全帧路径均保持 `false`）。
+    pub const fn has_scratch_texture(&self) -> bool {
+        self.scratch_texture.is_some()
+    }
+
     /// 检查当前持久纹理是否有效且与给定物理尺寸、缩放比和调色板兼容（供 CPU 侧规划精确匹配 GPU 路径）。
     pub(crate) fn is_compatible_for_plan(
         &self,
@@ -212,6 +217,18 @@ impl PersistentTarget {
     /// 获取 `(scratch_texture, persistent_texture)` 对，用于将局部编码结果精确拷回持久纹理。
     pub(crate) fn scratch_and_target(&self) -> Option<(&Texture, &Texture)> {
         Some((self.scratch_texture.as_ref()?, self.texture.as_ref()?))
+    }
+
+    /// 纯 SDF 零 `scratch` 局部提交帧通知本帧未触碰暂存纹理；连续 60 帧闲置后自动释放既有 `scratch_texture`。
+    pub(crate) fn note_scratch_unused(&mut self) {
+        if self.scratch_texture.is_some() {
+            self.frames_since_scratch_used = self.frames_since_scratch_used.saturating_add(1);
+            if self.frames_since_scratch_used >= SCRATCH_IDLE_RECLAIM_FRAMES {
+                self.scratch_texture = None;
+                self.scratch_view = None;
+                self.frames_since_scratch_used = 0;
+            }
+        }
     }
 
     /// 确保底层持久纹理与当前 `(width, height, format, scale, palette)` 完全匹配；

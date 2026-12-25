@@ -41,7 +41,7 @@ fn load_boot_fonts() -> Option<WindowsBootFonts> {
     let fonts_dir = PathBuf::from(sys_root).join("Fonts");
     let read_blob = |name: &str| -> Option<Blob<u8>> {
         let bytes = std::fs::read(fonts_dir.join(name)).ok()?;
-        if bytes.is_empty() {
+        if bytes.is_empty() || FontRef::from_index(&bytes, 0).is_err() {
             return None;
         }
         Some(Blob::new(Arc::new(bytes)))
@@ -71,7 +71,7 @@ pub(super) fn get() -> Option<&'static WindowsBootFonts> {
 }
 
 impl WindowsBootFonts {
-    pub(super) fn build_context(&self) -> (FontContext, bool) {
+    pub(super) fn build_context(&self) -> Option<(FontContext, bool)> {
         let mut collection = Collection::new(CollectionOptions {
             shared: false,
             system_fonts: false,
@@ -85,22 +85,22 @@ impl WindowsBootFonts {
         // 严格镜像 `fontique` 的 Windows DirectWrite 默认通用族映射：
         // `SystemUi -> Segoe UI`、`Monospace -> Consolas`，不将 `SansSerif`（DWrite 默认为 Arial）
         // 或未映射的 `UiSansSerif`/`UiMonospace` 篡改指向启动子集。
-        if let Some(id) = collection.family_id("Segoe UI") {
-            collection.set_generic_families(GenericFamily::SystemUi, std::iter::once(id));
-        }
+        // 若系统 `segoeui.ttf` 损坏导致未注册出 `Segoe UI` 家族，立即回退完整 DirectWrite 枚举。
+        let sans_id = collection.family_id("Segoe UI")?;
+        collection.set_generic_families(GenericFamily::SystemUi, std::iter::once(sans_id));
         let has_mono = if let Some(id) = collection.family_id("Consolas") {
             collection.set_generic_families(GenericFamily::Monospace, std::iter::once(id));
             true
         } else {
             false
         };
-        (
+        Some((
             FontContext {
                 collection,
                 source_cache: Default::default(),
             },
             has_mono,
-        )
+        ))
     }
 
     /// 返回按 CSS Fonts 4 规则与完整 DirectWrite 集合精确同面匹配的启动字形 blob；
@@ -151,17 +151,25 @@ impl WindowsBootFonts {
         }
     }
 
-    /// 单次解析目标字形 `cmap`，校验 `display` 中的全部非 ASCII 字符均由该静态字形覆盖且非 Emoji。
-    pub(super) fn covers_str(face: &Blob<u8>, display: &str) -> bool {
+    /// 单次解析目标字形 `cmap`，校验 `display` 中的全部非 ASCII 字符均由该静态字形以非 `.notdef`
+    /// 字形覆盖且非 Emoji；`U+FFFC` 仅在确实对应 `inline_boxes` 制表占位符时豁免，字面量 `U+FFFC` 仍参与校验。
+    pub(super) fn covers_str(
+        face: &Blob<u8>,
+        display: &str,
+        inline_boxes: &[parley::InlineBox],
+    ) -> bool {
         let Ok(font) = FontRef::from_index(face.data(), 0) else {
             return false;
         };
         let charmap = font.charmap();
-        for ch in display.chars() {
-            if ch.is_ascii() || ch.is_control() || matches!(ch, '\u{00AD}' | '\u{FFFC}') {
+        for (byte_idx, ch) in display.char_indices() {
+            if ch.is_ascii() || ch.is_control() || ch == '\u{00AD}' {
                 continue;
             }
-            if is_emoji_or_presentation(ch) || charmap.map(ch).is_none() {
+            if ch == '\u{FFFC}' && inline_boxes.iter().any(|b| b.index == byte_idx) {
+                continue;
+            }
+            if is_emoji_or_presentation(ch) || charmap.map(ch).is_none_or(|gid| gid.to_u32() == 0) {
                 return false;
             }
         }

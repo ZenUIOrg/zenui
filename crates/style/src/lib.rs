@@ -24,6 +24,22 @@ pub mod vocabulary;
 pub use cursor::Cursor;
 pub use motion::PaintTransform;
 
+/// 判断类名是否为 Tailwind 4.3.5 内置选择器标记类（不产生独立声明，只作为 `group-*`/`peer-*`
+/// 祖先或前驱匹配锚点）。
+#[must_use]
+pub fn is_builtin_marker_class(token: &str) -> bool {
+    if matches!(token, "group" | "peer") {
+        return true;
+    }
+    if let Some(rest) = token.strip_prefix("group/") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = token.strip_prefix("peer/") {
+        return !rest.is_empty();
+    }
+    false
+}
+
 use crate::token::ColorToken;
 
 /// 图像内容在内容盒内的适配方式；对应 CSS `object-fit`。

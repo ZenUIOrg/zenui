@@ -28,9 +28,9 @@ impl TreeRelationFacts {
                 continue;
             }
             active_compounds.union_with(&deps.all_relation_compounds());
-            tree_ancestor_deps.union_with(&deps.ancestor_bits);
-            tree_child_deps.union_with(&deps.child_bits);
-            tree_descendant_deps.union_with(&deps.descendant_bits);
+            tree_ancestor_deps.union_with(deps.ancestor_bits());
+            tree_child_deps.union_with(deps.child_bits());
+            tree_descendant_deps.union_with(deps.descendant_bits());
         }
         if active_compounds.is_empty() {
             return None;
@@ -77,10 +77,10 @@ impl TreeRelationFacts {
         for &i in &preorder {
             let deps = &node_deps[i];
             let id = NodeId::from_index(i);
-            if !deps.parent_bits.is_empty()
+            if !deps.parent_bits().is_empty()
                 && let Some(parent) = nodes[i].parent
             {
-                for bit in deps.parent_bits.iter_ones() {
+                for bit in deps.parent_bits().iter_ones() {
                     parent_subscribers
                         .entry((parent, bit))
                         .or_default()
@@ -88,7 +88,7 @@ impl TreeRelationFacts {
                 }
             }
             if let Some(coord) = sibling_coords[i] {
-                if (!deps.preceding_bits.is_empty() || !deps.following_bits.is_empty())
+                if deps.has_general_sibling_bits()
                     && let Some(p) = coord.parent
                 {
                     let segs = parent_tracked_segments.entry(p).or_default();
@@ -96,24 +96,24 @@ impl TreeRelationFacts {
                         segs.push(coord.segment);
                     }
                 }
-                if !deps.preceding_bits.is_empty() {
+                if !deps.preceding_bits().is_empty() {
                     let tracked = segment_tracked_bits
                         .entry((coord.parent, coord.segment))
                         .or_default();
-                    tracked.union_with(&deps.preceding_bits);
-                    for bit in deps.preceding_bits.iter_ones() {
+                    tracked.union_with(deps.preceding_bits());
+                    for bit in deps.preceding_bits().iter_ones() {
                         preceding_subscribers
                             .entry((coord.parent, coord.segment, bit))
                             .or_default()
                             .push((coord.ordinal, id));
                     }
                 }
-                if !deps.following_bits.is_empty() {
+                if !deps.following_bits().is_empty() {
                     let tracked = segment_tracked_bits
                         .entry((coord.parent, coord.segment))
                         .or_default();
-                    tracked.union_with(&deps.following_bits);
-                    for bit in deps.following_bits.iter_ones() {
+                    tracked.union_with(deps.following_bits());
+                    for bit in deps.following_bits().iter_ones() {
                         following_subscribers
                             .entry((coord.parent, coord.segment, bit))
                             .or_default()
@@ -180,7 +180,7 @@ impl TreeRelationFacts {
                 .enumerate()
                 .map(|(i, d)| {
                     if nodes[i].alive {
-                        d.ancestor_bits.clone()
+                        d.ancestor_bits().clone()
                     } else {
                         RelationBitset::EMPTY
                     }
@@ -271,7 +271,7 @@ impl TreeRelationFacts {
                 let matched = self.own[idx].bitand(&self.tree_child_deps);
                 for bit in matched.iter_ones() {
                     if adjust_count(&mut self.child_counts[pi], bit, false)
-                        && self.node_deps[pi].child_bits.contains(bit)
+                        && self.node_deps[pi].child_bits().contains(bit)
                     {
                         dirty_out.insert(parent);
                     }
@@ -287,7 +287,7 @@ impl TreeRelationFacts {
                     if ai < self.descendant_counts.len() {
                         for bit in matched.iter_ones() {
                             if adjust_count(&mut self.descendant_counts[ai], bit, false)
-                                && self.node_deps[ai].descendant_bits.contains(bit)
+                                && self.node_deps[ai].descendant_bits().contains(bit)
                             {
                                 dirty_out.insert(ancestor);
                             }
@@ -300,10 +300,10 @@ impl TreeRelationFacts {
                 }
             }
         }
-        if !self.node_deps[idx].parent_bits.is_empty()
+        if !self.node_deps[idx].parent_bits().is_empty()
             && let Some(parent) = node.parent
         {
-            for bit in self.node_deps[idx].parent_bits.iter_ones() {
+            for bit in self.node_deps[idx].parent_bits().iter_ones() {
                 if let Some(list) = self.parent_subscribers.get_mut(&(parent, bit)) {
                     list.retain(|&child| child != id);
                     if list.is_empty() {
@@ -358,18 +358,18 @@ impl TreeRelationFacts {
         // 1. 校验所有新增/更新依赖均已被当前 `active_entries` 与轴开关覆盖。
         let track_ancestors = !self.ancestors.is_empty();
         for (_, deps) in updated_deps {
-            if !deps.ancestor_bits.is_empty() && !track_ancestors {
+            if !deps.ancestor_bits().is_empty() && !track_ancestors {
                 return false;
             }
-            if !deps.child_bits.is_empty() {
-                for bit in deps.child_bits.iter_ones() {
+            if !deps.child_bits().is_empty() {
+                for bit in deps.child_bits().iter_ones() {
                     if !self.tree_child_deps.contains(bit) {
                         return false;
                     }
                 }
             }
-            if !deps.descendant_bits.is_empty() {
-                for bit in deps.descendant_bits.iter_ones() {
+            if !deps.descendant_bits().is_empty() {
+                for bit in deps.descendant_bits().iter_ones() {
                     if !self.tree_descendant_deps.contains(bit) {
                         return false;
                     }
@@ -407,12 +407,12 @@ impl TreeRelationFacts {
         // 3. 应用全部更新后的 `node_deps`（若已有存活节点变更了 `parent_bits` 或 `ancestor_bits`，同步登记）。
         for (nid, deps) in updated_deps {
             let i = nid.index();
-            let old_parent_bits = self.node_deps[i].parent_bits.clone();
-            if old_parent_bits != deps.parent_bits
+            let old_parent_bits = self.node_deps[i].parent_bits().clone();
+            if old_parent_bits != *deps.parent_bits()
                 && let Some(parent) = nodes[i].parent
             {
                 for bit in old_parent_bits.iter_ones() {
-                    if !deps.parent_bits.contains(bit)
+                    if !deps.parent_bits().contains(bit)
                         && let Some(list) = self.parent_subscribers.get_mut(&(parent, bit))
                     {
                         list.retain(|&c| c != *nid);
@@ -421,7 +421,7 @@ impl TreeRelationFacts {
                         }
                     }
                 }
-                for bit in deps.parent_bits.iter_ones() {
+                for bit in deps.parent_bits().iter_ones() {
                     if !old_parent_bits.contains(bit) {
                         let list = self.parent_subscribers.entry((parent, bit)).or_default();
                         if !list.contains(nid) {
@@ -430,11 +430,11 @@ impl TreeRelationFacts {
                     }
                 }
             }
-            if track_ancestors && !deps.ancestor_bits.is_empty() {
+            if track_ancestors && !deps.ancestor_bits().is_empty() {
                 let mut cur = Some(*nid);
                 while let Some(an) = cur {
                     let ai = an.index();
-                    self.subtree_ancestor_deps[ai].union_with(&deps.ancestor_bits);
+                    self.subtree_ancestor_deps[ai].union_with(deps.ancestor_bits());
                     cur = nodes[ai].parent;
                 }
             }
@@ -475,7 +475,7 @@ impl TreeRelationFacts {
                 let matched = self.own[i].bitand(&self.tree_child_deps);
                 for bit in matched.iter_ones() {
                     if adjust_count(&mut self.child_counts[pi], bit, true)
-                        && self.node_deps[pi].child_bits.contains(bit)
+                        && self.node_deps[pi].child_bits().contains(bit)
                     {
                         dirty_out.insert(parent);
                     }
@@ -489,7 +489,7 @@ impl TreeRelationFacts {
                         let ai = ancestor.index();
                         for bit in matched.iter_ones() {
                             if adjust_count(&mut self.descendant_counts[ai], bit, true)
-                                && self.node_deps[ai].descendant_bits.contains(bit)
+                                && self.node_deps[ai].descendant_bits().contains(bit)
                             {
                                 dirty_out.insert(ancestor);
                             }
@@ -558,7 +558,7 @@ impl TreeRelationFacts {
             *ord += 1;
 
             let deps = &self.node_deps[ci];
-            if !deps.preceding_bits.is_empty() || !deps.following_bits.is_empty() {
+            if deps.has_general_sibling_bits() {
                 dirty_out.insert(child);
                 if !new_segs.contains(&coord.segment) {
                     new_segs.push(coord.segment);
@@ -567,18 +567,18 @@ impl TreeRelationFacts {
                     .segment_tracked_bits
                     .entry((coord.parent, coord.segment))
                     .or_default();
-                if !deps.preceding_bits.is_empty() {
-                    tracked.union_with(&deps.preceding_bits);
-                    for bit in deps.preceding_bits.iter_ones() {
+                if !deps.preceding_bits().is_empty() {
+                    tracked.union_with(deps.preceding_bits());
+                    for bit in deps.preceding_bits().iter_ones() {
                         self.preceding_subscribers
                             .entry((coord.parent, coord.segment, bit))
                             .or_default()
                             .push((coord.ordinal, child));
                     }
                 }
-                if !deps.following_bits.is_empty() {
-                    tracked.union_with(&deps.following_bits);
-                    for bit in deps.following_bits.iter_ones() {
+                if !deps.following_bits().is_empty() {
+                    tracked.union_with(deps.following_bits());
+                    for bit in deps.following_bits().iter_ones() {
                         self.following_subscribers
                             .entry((coord.parent, coord.segment, bit))
                             .or_default()

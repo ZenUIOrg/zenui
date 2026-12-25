@@ -855,4 +855,103 @@ mod tests {
             "125% text scale must grow rem-based Card height ({h100} -> {h125})"
         );
     }
+
+    #[test]
+    fn gallery_card_and_button_pages_stay_zero_vello_and_zero_scratch() {
+        use zenui_render::{
+            GpuContext, GpuRenderer, PaintCache, PersistentTarget, RenderError, RenderTargetConfig,
+            SceneCache, wgpu,
+        };
+
+        let context = match GpuContext::new() {
+            Ok(ctx) => ctx,
+            Err(RenderError::NoAdapter | RenderError::NoDevice { .. }) => return,
+            Err(error) => panic!("unexpected GPU context error: {error}"),
+        };
+
+        let mut runtime = Runtime::new();
+        let window = open_gallery_window_with(
+            &mut runtime,
+            GalleryLaunchOptions::new().initial_page(Page::Card),
+        )
+        .expect("open gallery on Card page");
+        let viewport = Viewport::new(1280.0, 840.0, 1.0).expect("viewport");
+        let env = SceneEnv::default()
+            .with_icons(crate::gallery_icons())
+            .with_images(crate::gallery_images());
+        let paths = InteractionPaths::default();
+        let mut sc_cache = SceneCache::new();
+        let mut renderer = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 1280, 840).expect("cfg"),
+        );
+        let mut paint = PaintCache::new();
+        let mut persistent = PersistentTarget::new();
+
+        // 1. 真实 `zenui-gallery --page=card`（含侧栏、顶栏、CardHeader border-b、Badge、虚线预览区与按钮）
+        let card_snap = runtime.presentation_of(window).expect("card snapshot");
+        let card_scene = Scene::build_cached(&card_snap, viewport, &env, &paths, &mut sc_cache)
+            .expect("card scene");
+        {
+            let mut encoder = context.device().create_command_encoder(&Default::default());
+            let stats = renderer
+                .render_prepared_persistent(&card_scene, &mut paint, &mut persistent, &mut encoder)
+                .expect("render gallery Card page");
+            context.queue().submit([encoder.finish()]);
+            persistent.commit_submitted(1, !stats.partial_encode());
+            paint.commit();
+        }
+        assert!(
+            !renderer.vello_initialized(),
+            "real GalleryApp Page::Card must render 100% Zero-Vello"
+        );
+        assert!(
+            renderer.last_sdf_sprite_count() > 0,
+            "real GalleryApp Page::Card must rasterize text/icons through R8Unorm SDF atlas"
+        );
+        assert!(
+            !persistent.has_scratch_texture(),
+            "real GalleryApp Page::Card must not allocate persistent scratch_texture"
+        );
+
+        // 2. 切换至真实 `zenui-gallery --page=button`（含 6 个 opacity-50 旋转 loader-2 按钮与 ButtonGroup）
+        //    先推进 200ms 待侧栏导航按钮 150ms `transition-all` 结束后建立稳态基线，再连续推进 16ms 旋转帧。
+        runtime
+            .click_label("Button page")
+            .expect("open Button page");
+        let btn_snap = runtime.presentation_of(window).expect("button snapshot");
+        for (idx, step_ms) in [0_u64, 200, 120, 16, 16, 16].into_iter().enumerate() {
+            if step_ms > 0 {
+                sc_cache.advance(Duration::from_millis(step_ms));
+            }
+            let btn_scene = Scene::build_cached(&btn_snap, viewport, &env, &paths, &mut sc_cache)
+                .expect("button scene");
+            let mut encoder = context.device().create_command_encoder(&Default::default());
+            let stats = renderer
+                .render_prepared_persistent(&btn_scene, &mut paint, &mut persistent, &mut encoder)
+                .expect("render gallery Button page");
+            context.queue().submit([encoder.finish()]);
+            persistent.commit_submitted(idx as u64 + 2, !stats.partial_encode());
+            paint.commit();
+            if step_ms == 16 {
+                assert!(
+                    btn_scene.is_incremental_patch(),
+                    "Button page spinner tick (+16ms) must take Tier-1C incremental patch (stats={:?})",
+                    btn_scene.layout_stats()
+                );
+                assert!(
+                    stats.partial_encode(),
+                    "Button page spinner tick (+16ms) must take pure-SDF partial encode"
+                );
+            }
+        }
+        assert!(
+            !renderer.vello_initialized(),
+            "real GalleryApp Page::Button (with 6 spinning opacity-50 buttons) must render 100% Zero-Vello"
+        );
+        assert!(
+            !persistent.has_scratch_texture(),
+            "real GalleryApp Page::Button pure-SDF partial ticks must never allocate scratch_texture"
+        );
+    }
 }

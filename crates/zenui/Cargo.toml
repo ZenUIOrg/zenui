@@ -19,6 +19,11 @@ zenui-shadcn.workspace = true
 zenui-style.workspace = true
 zenui-ui.workspace = true
 
+[features]
+default = ["dynamic-class"]
+# 转发 `zenui-runtime/dynamic-class`；纯静态 `class="..."` / `recipe!` 应用可关闭以裁剪运行期 Tailwind 编译器。
+dynamic-class = ["zenui-runtime/dynamic-class"]
+
 [dev-dependencies]
 zenui-demo.workspace = true
 trybuild.workspace = true
