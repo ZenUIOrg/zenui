@@ -53,26 +53,15 @@ pub(crate) enum RelationAxis {
 }
 
 /// 规则、样式表或节点汇总后的关系与状态依赖位（Tier-1 纯度，不暴露 `zenui-css` 类型）。
+///
+/// 8 条关系轴位集按 `axis_mask` 经 popcount 下标紧凑存放于稀疏切片中：
+/// 无关系位集的常规规则/节点仅占 32 字节且零堆分配，单轴（如 `dark:`）仅分配 40 字节堆槽。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelationDeps {
     /// 主体自身读取的伪类状态位（`:hover`/`:active`/`:focus`/`:checked` 等）。
     pub self_states: PseudoStateFlags,
-    /// 直接父节点复合位（`A > B`）。
-    pub parent_bits: RelationBitset,
-    /// 祖先复合位（`A B`）。
-    pub ancestor_bits: RelationBitset,
-    /// 相邻前序兄弟复合位（`A + B`）。
-    pub prev_sibling_bits: RelationBitset,
-    /// 通用前序兄弟复合位（`A ~ B`）。
-    pub preceding_bits: RelationBitset,
-    /// 直接子节点复合位（`:has(> C)`）。
-    pub child_bits: RelationBitset,
-    /// 后代复合位（`:has(C)`）。
-    pub descendant_bits: RelationBitset,
-    /// 相邻后序兄弟复合位（`:has(+ C)`）。
-    pub next_sibling_bits: RelationBitset,
-    /// 通用后序兄弟复合位（`:has(~ C)`）。
-    pub following_bits: RelationBitset,
+    /// 按 `RelationAxis as u8` 严格升序存放的非空关系轴位集（长度恒等于 `axis_mask.count_ones()`）。
+    axes: Box<[RelationBitset]>,
     /// 是否包含需要结构匹配器记录咨询节点反向边的复杂选择器（多组合符链、`:nth-*`、`:empty` 等）。
     pub has_structural_selectors: bool,
     /// 是否包含 `@container` 条件规则。
@@ -84,69 +73,198 @@ pub struct RelationDeps {
     pub has_sibling_position_selectors: bool,
     /// 是否声明了无法经位集回答的复杂 `:has(...)` 选择器（供拓扑增删精确标脏祖先链）。
     pub has_complex_has_selectors: bool,
+    /// 第 `axis as u8` 位置 1 当且仅当 `axes` 中存在对应非空位集（供 O(1) 零解引用快筛）。
+    axis_mask: u8,
 }
 
+const EMPTY_RELATION_BITSET: RelationBitset = RelationBitset::EMPTY;
+
+const _: () = assert!(std::mem::size_of::<RelationDeps>() == 32);
+
 impl RelationDeps {
+    #[inline]
+    const fn axis_bit(axis: RelationAxis) -> u8 {
+        1_u8 << (axis as u8)
+    }
+
+    #[inline]
+    const fn axis_slot(&self, axis: RelationAxis) -> Option<usize> {
+        let bit = Self::axis_bit(axis);
+        if (self.axis_mask & bit) == 0 {
+            return None;
+        }
+        Some((self.axis_mask & (bit - 1)).count_ones() as usize)
+    }
+
+    #[inline]
+    fn axis_bits(&self, axis: RelationAxis) -> &RelationBitset {
+        match self.axis_slot(axis) {
+            Some(idx) => &self.axes[idx],
+            None => &EMPTY_RELATION_BITSET,
+        }
+    }
+
+    /// 直接父节点复合位（`A > B`）。
+    #[inline]
+    pub fn parent_bits(&self) -> &RelationBitset {
+        self.axis_bits(RelationAxis::Parent)
+    }
+
+    /// 祖先复合位（`A B`）。
+    #[inline]
+    pub fn ancestor_bits(&self) -> &RelationBitset {
+        self.axis_bits(RelationAxis::Ancestor)
+    }
+
+    /// 相邻前序兄弟复合位（`A + B`）。
+    #[inline]
+    pub fn prev_sibling_bits(&self) -> &RelationBitset {
+        self.axis_bits(RelationAxis::PrevSibling)
+    }
+
+    /// 通用前序兄弟复合位（`A ~ B`）。
+    #[inline]
+    pub fn preceding_bits(&self) -> &RelationBitset {
+        self.axis_bits(RelationAxis::Preceding)
+    }
+
+    /// 直接子节点复合位（`:has(> C)`）。
+    #[inline]
+    pub fn child_bits(&self) -> &RelationBitset {
+        self.axis_bits(RelationAxis::Child)
+    }
+
+    /// 后代复合位（`:has(C)`）。
+    #[inline]
+    pub fn descendant_bits(&self) -> &RelationBitset {
+        self.axis_bits(RelationAxis::Descendant)
+    }
+
+    /// 相邻后序兄弟复合位（`:has(+ C)`）。
+    #[inline]
+    pub fn next_sibling_bits(&self) -> &RelationBitset {
+        self.axis_bits(RelationAxis::NextSibling)
+    }
+
+    /// 通用后序兄弟复合位（`:has(~ C)`）。
+    #[inline]
+    pub fn following_bits(&self) -> &RelationBitset {
+        self.axis_bits(RelationAxis::Following)
+    }
+
+    /// O(1) 检查是否订阅了相邻兄弟位（`prev_sibling_bits` 或 `next_sibling_bits`）。
+    #[inline]
+    pub const fn has_adjacent_sibling_bits(&self) -> bool {
+        (self.axis_mask
+            & (Self::axis_bit(RelationAxis::PrevSibling)
+                | Self::axis_bit(RelationAxis::NextSibling)))
+            != 0
+    }
+
+    /// O(1) 检查是否订阅了通用兄弟位（`preceding_bits` 或 `following_bits`）。
+    #[inline]
+    pub const fn has_general_sibling_bits(&self) -> bool {
+        (self.axis_mask
+            & (Self::axis_bit(RelationAxis::Preceding) | Self::axis_bit(RelationAxis::Following)))
+            != 0
+    }
+
     /// 按位合并另一份依赖摘要。
     pub fn union_with(&mut self, other: &Self) {
         self.self_states = self.self_states.union(other.self_states);
-        self.parent_bits.union_with(&other.parent_bits);
-        self.ancestor_bits.union_with(&other.ancestor_bits);
-        self.prev_sibling_bits.union_with(&other.prev_sibling_bits);
-        self.preceding_bits.union_with(&other.preceding_bits);
-        self.child_bits.union_with(&other.child_bits);
-        self.descendant_bits.union_with(&other.descendant_bits);
-        self.next_sibling_bits.union_with(&other.next_sibling_bits);
-        self.following_bits.union_with(&other.following_bits);
         self.has_structural_selectors |= other.has_structural_selectors;
         self.has_container_queries |= other.has_container_queries;
         self.has_sibling_relation_selectors |= other.has_sibling_relation_selectors;
         self.has_sibling_position_selectors |= other.has_sibling_position_selectors;
         self.has_complex_has_selectors |= other.has_complex_has_selectors;
+
+        if other.axis_mask == 0 {
+            return;
+        }
+        if self.axis_mask == 0 {
+            self.axis_mask = other.axis_mask;
+            self.axes = other.axes.clone();
+            return;
+        }
+        if (self.axis_mask & other.axis_mask) == other.axis_mask {
+            let mut m = other.axis_mask;
+            let mut oi = 0usize;
+            while m != 0 {
+                let tz = m.trailing_zeros() as u8;
+                let bit = 1_u8 << tz;
+                let si = (self.axis_mask & (bit - 1)).count_ones() as usize;
+                self.axes[si].union_with(&other.axes[oi]);
+                oi += 1;
+                m &= m - 1;
+            }
+            return;
+        }
+        let merged_mask = self.axis_mask | other.axis_mask;
+        let mut merged = Vec::with_capacity(merged_mask.count_ones() as usize);
+        let mut m = merged_mask;
+        let mut si = 0usize;
+        let mut oi = 0usize;
+        while m != 0 {
+            let tz = m.trailing_zeros() as u8;
+            let bit = 1_u8 << tz;
+            let in_self = (self.axis_mask & bit) != 0;
+            let in_other = (other.axis_mask & bit) != 0;
+            match (in_self, in_other) {
+                (true, true) => {
+                    let mut bs = self.axes[si].clone();
+                    bs.union_with(&other.axes[oi]);
+                    merged.push(bs);
+                    si += 1;
+                    oi += 1;
+                }
+                (true, false) => {
+                    merged.push(self.axes[si].clone());
+                    si += 1;
+                }
+                (false, true) => {
+                    merged.push(other.axes[oi].clone());
+                    oi += 1;
+                }
+                (false, false) => unreachable!("bit comes from merged_mask"),
+            }
+            m &= m - 1;
+        }
+        self.axes = merged.into_boxed_slice();
+        self.axis_mask = merged_mask;
     }
 
     /// 汇总八条关系轴引用的全部 [`CompoundId`] 位集。
     pub fn all_relation_compounds(&self) -> RelationBitset {
         let mut out = RelationBitset::EMPTY;
-        out.union_with(&self.parent_bits);
-        out.union_with(&self.ancestor_bits);
-        out.union_with(&self.prev_sibling_bits);
-        out.union_with(&self.preceding_bits);
-        out.union_with(&self.child_bits);
-        out.union_with(&self.descendant_bits);
-        out.union_with(&self.next_sibling_bits);
-        out.union_with(&self.following_bits);
+        for bits in &self.axes {
+            out.union_with(bits);
+        }
         out
     }
 
     /// 检查指定关系轴是否订阅了 `id`。
     #[inline]
     pub(crate) fn contains_axis(&self, axis: RelationAxis, id: CompoundId) -> bool {
-        match axis {
-            RelationAxis::Parent => self.parent_bits.contains(id),
-            RelationAxis::Ancestor => self.ancestor_bits.contains(id),
-            RelationAxis::PrevSibling => self.prev_sibling_bits.contains(id),
-            RelationAxis::Preceding => self.preceding_bits.contains(id),
-            RelationAxis::Child => self.child_bits.contains(id),
-            RelationAxis::Descendant => self.descendant_bits.contains(id),
-            RelationAxis::NextSibling => self.next_sibling_bits.contains(id),
-            RelationAxis::Following => self.following_bits.contains(id),
-        }
+        self.axis_slot(axis)
+            .is_some_and(|idx| self.axes[idx].contains(id))
     }
 
     /// 向指定关系轴登记一个复合选择器位。
     pub(crate) fn insert_axis(&mut self, axis: RelationAxis, id: CompoundId) {
-        let bits = match axis {
-            RelationAxis::Parent => &mut self.parent_bits,
-            RelationAxis::Ancestor => &mut self.ancestor_bits,
-            RelationAxis::PrevSibling => &mut self.prev_sibling_bits,
-            RelationAxis::Preceding => &mut self.preceding_bits,
-            RelationAxis::Child => &mut self.child_bits,
-            RelationAxis::Descendant => &mut self.descendant_bits,
-            RelationAxis::NextSibling => &mut self.next_sibling_bits,
-            RelationAxis::Following => &mut self.following_bits,
-        };
-        bits.insert(id);
+        let bit = Self::axis_bit(axis);
+        let slot = (self.axis_mask & (bit - 1)).count_ones() as usize;
+        if (self.axis_mask & bit) != 0 {
+            self.axes[slot].insert(id);
+            return;
+        }
+        let mut next = Vec::with_capacity(self.axes.len() + 1);
+        next.extend_from_slice(&self.axes[..slot]);
+        let mut bs = RelationBitset::EMPTY;
+        bs.insert(id);
+        next.push(bs);
+        next.extend_from_slice(&self.axes[slot..]);
+        self.axes = next.into_boxed_slice();
+        self.axis_mask |= bit;
     }
 }
 
@@ -231,11 +349,12 @@ impl PreparedRuleRelationPlan {
             has_complex_has_selectors: self.has_complex_has_selectors,
             ..RelationDeps::default()
         };
-        let mut compound_lookup: HashMap<CompoundSelector, CompoundId> = HashMap::new();
+        let mut compound_lookup: Option<Box<HashMap<CompoundSelector, CompoundId>>> = None;
         for (axis, staged_idx) in self.staged_axes {
             let cid = committed_ids[staged_idx];
             deps.insert_axis(axis, cid);
             compound_lookup
+                .get_or_insert_with(|| Box::new(HashMap::new()))
                 .entry(staged_compounds[staged_idx].clone())
                 .or_insert(cid);
         }
@@ -253,18 +372,23 @@ pub(crate) struct RuleRelationPlan {
     pub(crate) deps: RelationDeps,
     /// 规则包含可按节点静态主体细粒度剪枝的子分支或回环自重入路径；为 `false` 时走 O(1) 并集快路径。
     pub(crate) has_filterable_subbranches: bool,
-    /// 本规则引用的规范纯局部复合选择器到已驻留 [`CompoundId`] 的 O(1) 映射（零锁查询）。
-    compound_lookup: HashMap<CompoundSelector, CompoundId>,
+    /// 本规则引用的规范纯局部复合选择器到已驻留 [`CompoundId`] 的 O(1) 映射（零锁查询；无关系轴时零分配）。
+    /// 90%+ 规则无关系轴，装箱可将每条 `CompiledRule` 的内联占位从 48 B 降至 8 B 并保留 O(1) 最坏复杂度。
+    #[allow(clippy::box_collection)]
+    compound_lookup: Option<Box<HashMap<CompoundSelector, CompoundId>>>,
 }
+
+const _: () = assert!(std::mem::size_of::<RuleRelationPlan>() == 48);
 
 impl RuleRelationPlan {
     /// 零锁查询纯局部复合选择器对应的 [`CompoundId`]；非纯局部选择器恒返回 `None`。
     pub(crate) fn lookup_compound_id(&self, comp: &CompoundSelector) -> Option<CompoundId> {
-        if self.compound_lookup.is_empty() {
+        let lookup = self.compound_lookup.as_deref()?;
+        if lookup.is_empty() {
             return None;
         }
         let canonical = try_canonicalize_local_compound(comp)?;
-        self.compound_lookup.get(&canonical).copied()
+        lookup.get(&canonical).copied()
     }
 
     /// 针对具体节点的静态事实重跑统一分析器，将本规则对该节点的精确有效依赖合并入 `out`。
@@ -277,7 +401,7 @@ impl RuleRelationPlan {
         out: &mut RelationDeps,
     ) {
         let mut sink = QueryDepsSink {
-            lookup: &self.compound_lookup,
+            lookup: self.compound_lookup.as_deref(),
             out,
         };
         analyze_selector_list_core(
@@ -343,7 +467,7 @@ impl DepsSink for PrepareDepsSink<'_> {
 }
 
 struct QueryDepsSink<'a> {
-    lookup: &'a HashMap<CompoundSelector, CompoundId>,
+    lookup: Option<&'a HashMap<CompoundSelector, CompoundId>>,
     out: &'a mut RelationDeps,
 }
 
@@ -375,7 +499,7 @@ impl DepsSink for QueryDepsSink<'_> {
     fn mark_filterable_subbranches(&mut self) {}
 
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector) {
-        if let Some(&cid) = self.lookup.get(&canonical) {
+        if let Some(&cid) = self.lookup.and_then(|map| map.get(&canonical)) {
             self.out.insert_axis(axis, cid);
         } else {
             // 剪枝后的复合选择器未在原计划中驻留时回退到结构依赖，与 matcher 的结构匹配回退对齐。
@@ -1199,7 +1323,7 @@ impl TreeRelationFacts {
                             self.ancestors[ci].insert(bit);
                         }
                     }
-                    if self.node_deps[ci].ancestor_bits.intersects(&d) {
+                    if self.node_deps[ci].ancestor_bits().intersects(&d) {
                         dirty_out.insert(cur);
                     }
                     // 若 `cur` 自身已置位某位，其后代的 `ancestors` 仍可见该位，不再向下传播该位。
@@ -1232,7 +1356,7 @@ impl TreeRelationFacts {
             for bit in relevant.iter_ones() {
                 let added = self.own[idx].contains(bit);
                 let flipped = adjust_count(&mut self.child_counts[pi], bit, added);
-                if flipped && self.node_deps[pi].child_bits.contains(bit) {
+                if flipped && self.node_deps[pi].child_bits().contains(bit) {
                     dirty_out.insert(parent);
                 }
             }
@@ -1248,7 +1372,7 @@ impl TreeRelationFacts {
                     for bit in relevant.iter_ones() {
                         let added = self.own[idx].contains(bit);
                         let flipped = adjust_count(&mut self.descendant_counts[ai], bit, added);
-                        if flipped && self.node_deps[ai].descendant_bits.contains(bit) {
+                        if flipped && self.node_deps[ai].descendant_bits().contains(bit) {
                             dirty_out.insert(ancestor);
                         }
                     }
@@ -1263,14 +1387,14 @@ impl TreeRelationFacts {
         // 5. 相邻兄弟（`+` 与 `:has(+ C)`，O(1)）。
         if let Some(next_sib) = node.next_sibling
             && self.node_deps[next_sib.index()]
-                .prev_sibling_bits
+                .prev_sibling_bits()
                 .intersects(&delta)
         {
             dirty_out.insert(next_sib);
         }
         if let Some(prev_sib) = node.prev_sibling
             && self.node_deps[prev_sib.index()]
-                .next_sibling_bits
+                .next_sibling_bits()
                 .intersects(&delta)
         {
             dirty_out.insert(prev_sib);

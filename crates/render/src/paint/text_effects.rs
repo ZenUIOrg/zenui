@@ -511,7 +511,7 @@ pub(super) fn filter_selection_rects_for_decorations(
 ///
 /// 对常规单调无重叠多行/双向选区走 `O(N)` 零排序快路径；存在重叠时走坐标压缩 + 覆盖计数线段树
 /// Y 扫描线（`O((N + M) log N)`）并合并纵向连续同宽行带，消除大行数选区 `O(N²)` 退化。
-pub(super) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
+pub(crate) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
     let nz = |v: f64| if v == 0.0 { 0.0 } else { v };
     let valid: Vec<KurboRect> = rects
         .iter()

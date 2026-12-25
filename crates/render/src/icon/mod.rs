@@ -144,6 +144,7 @@ struct IconPathInner {
     commands: Arc<[IconCommand]>,
     fill: bool,
     design_path: OnceLock<BezPath>,
+    fingerprint: OnceLock<u64>,
 }
 
 /// 一条图标子路径：描边轮廓或填充区域。
@@ -211,8 +212,23 @@ impl IconPath {
                 commands: commands.into_iter().collect::<Vec<_>>().into(),
                 fill,
                 design_path: OnceLock::new(),
+                fingerprint: OnceLock::new(),
             }),
         }
+    }
+
+    /// 惰性缓存的路径结构指纹，供 GPU 图标图集 O(1) 索引。
+    pub(crate) fn fingerprint(&self) -> u64 {
+        *self.inner.fingerprint.get_or_init(|| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            self.inner.fill.hash(&mut hasher);
+            self.inner.commands.len().hash(&mut hasher);
+            for cmd in self.inner.commands.iter() {
+                cmd.hash(&mut hasher);
+            }
+            hasher.finish()
+        })
     }
 
     /// 路径命令，按声明顺序。
@@ -300,6 +316,15 @@ impl IconShape {
     /// 是否没有任何子路径。
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty()
+    }
+
+    /// 图标形状的确定性内容指纹（配合结构相等校验供 GPU 图集无 ABA 命中）。
+    pub(crate) fn content_hash(&self) -> u64 {
+        let mut acc = 0xcbf2_9ce4_8422_2325_u64 ^ (self.paths.len() as u64);
+        for path in self.paths.iter() {
+            acc = acc.wrapping_mul(0x0100_0000_01b3) ^ path.fingerprint();
+        }
+        acc
     }
 
     /// 从单条 SVG 2 路径数据字符串（`d="..."`）构造描边图标字形。

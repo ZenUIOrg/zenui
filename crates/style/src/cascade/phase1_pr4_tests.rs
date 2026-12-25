@@ -145,14 +145,14 @@ fn canonical_local_compound_shares_id_between_tailwind_and_handwritten_css() {
     .expect("reordered");
 
     assert_eq!(
-        s1.relation_deps().ancestor_bits,
-        s2.relation_deps().ancestor_bits
+        s1.relation_deps().ancestor_bits(),
+        s2.relation_deps().ancestor_bits()
     );
     assert_eq!(
-        s1.relation_deps().ancestor_bits,
-        s3.relation_deps().ancestor_bits
+        s1.relation_deps().ancestor_bits(),
+        s3.relation_deps().ancestor_bits()
     );
-    assert_eq!(s1.relation_deps().ancestor_bits.iter_ones().count(), 1);
+    assert_eq!(s1.relation_deps().ancestor_bits().iter_ones().count(), 1);
     const { assert!(MAX_INTERNED_RELATION_COMPOUNDS >= 4_096) };
 }
 
@@ -1073,14 +1073,14 @@ fn comma_separated_selector_list_filters_branch_deps_independently() {
         !shell_deps.has_sibling_relation_selectors,
         "non-sibling branch `.row-shell` must not inherit sibling flag from `.inner-a:hover + .inner-b`"
     );
-    assert!(shell_deps.prev_sibling_bits.is_empty());
+    assert!(shell_deps.prev_sibling_bits().is_empty());
 
     let inner_b_deps = sheet.effective_deps_for_node(&NodeFacts::new("view").with_class("inner-b"));
     assert!(
         inner_b_deps.has_sibling_relation_selectors,
         "matching sibling branch `.inner-b` must keep sibling flag"
     );
-    assert!(!inner_b_deps.prev_sibling_bits.is_empty());
+    assert!(!inner_b_deps.prev_sibling_bits().is_empty());
 }
 
 #[test]

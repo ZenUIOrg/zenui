@@ -50,21 +50,7 @@ pub fn default_theme_vars() -> Arc<ThemeVars> {
     }))
 }
 
-/// 判断类名是否为 Tailwind 4.3.5 内置选择器标记类（不产生独立声明，只作为 `group-*`/`peer-*`
-/// 祖先或前驱匹配锚点）。
-#[must_use]
-pub fn is_builtin_marker_class(token: &str) -> bool {
-    if matches!(token, "group" | "peer") {
-        return true;
-    }
-    if let Some(rest) = token.strip_prefix("group/") {
-        return !rest.is_empty();
-    }
-    if let Some(rest) = token.strip_prefix("peer/") {
-        return !rest.is_empty();
-    }
-    false
-}
+pub use zenui_style::is_builtin_marker_class;
 
 fn zenui_semantic_color_pairs() -> &'static [(String, String)] {
     static PAIRS: OnceLock<Vec<(String, String)>> = OnceLock::new();

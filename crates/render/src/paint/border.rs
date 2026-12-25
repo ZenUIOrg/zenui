@@ -320,7 +320,7 @@ pub(super) fn paint_outline(
     }
 }
 
-fn outline_outer_corners(
+pub(crate) fn outline_outer_corners(
     outer: KurboRect,
     border_corners: CornerRadii,
     offset: f64,

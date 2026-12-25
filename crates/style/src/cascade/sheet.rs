@@ -320,6 +320,8 @@ pub(crate) struct CompiledRule {
     pub(crate) plan: RuleRelationPlan,
 }
 
+const _: () = assert!(std::mem::size_of::<CompiledRule>() <= 160);
+
 /// 已解析的一条条件化 `@property` 登记。
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPropertyRule {

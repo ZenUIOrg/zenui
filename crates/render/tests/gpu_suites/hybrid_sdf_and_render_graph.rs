@@ -1138,3 +1138,306 @@ fn hybrid_sdf_analytical_tiny_circle_huge_radius_and_rotating_spinner_partial_pa
         );
     }
 }
+
+#[test]
+fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial_parity() {
+    use std::time::Duration;
+
+    let Some(context) = context() else {
+        return;
+    };
+
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 320, 220).expect("cfg"),
+    );
+
+    // 1. 空场景（零绘制图元，仅视口清屏）：走纯 SDF 清屏快路径，绝不初始化 `vello_gpu`。
+    {
+        let mut app_empty = Runtime::new();
+        app_empty
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="empty-root"
+                        style="width: 320px; height: 220px; background-color: transparent"
+                    />
+                }
+            })
+            .expect("mount empty scene");
+        let sc_empty = scene(&app_empty.presentation().expect("snap"), 320.0, 220.0, 1.0);
+        let px_empty = render_into(
+            &context,
+            &mut renderer,
+            &sc_empty,
+            wgpu::TextureFormat::Bgra8Unorm,
+            320,
+            220,
+        );
+        assert!(
+            !renderer.vello_initialized(),
+            "empty viewport clear must never initialize vello_gpu"
+        );
+        assert_eq!(px_empty.at(160, 110), BLUE_BGRA);
+    }
+
+    // 2. 卡片（圆角 overflow-hidden + 仅底边 border-b 页眉）、徽章胶囊（overflow-hidden rounded-full）、
+    //    圆角虚线边框、轮廓焦点环与单色字形图集：整帧 100% 走原生 SDF + R8Unorm 图集，零 Vello 初始化。
+    {
+        let mut app_ui = Runtime::new();
+        app_ui
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="root"
+                        style="width: 320px; height: 220px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="card"
+                            style="position: absolute; left: 12px; top: 12px; width: 180px; height: 110px; background-color: #f8fafc; border-radius: 12px; border: 1px solid #94a3b8; overflow: hidden"
+                        >
+                            <view
+                                aria:label="card-header"
+                                style="width: 100%; height: 40px; border-top-left-radius: 12px; border-top-right-radius: 12px; border-bottom: 2px solid #0f172a; padding: 8px 12px"
+                            >
+                                <text style="color: #0f172a; font-size: 16px">"Card Title"</text>
+                            </view>
+                            <view
+                                aria:label="badge"
+                                style="margin-left: 12px; margin-top: 12px; width: 84px; height: 26px; border-radius: 9999px; background-color: #0f172a; overflow: hidden; padding: 4px 10px"
+                            >
+                                <text style="color: #ffffff; font-size: 12px">"Badge"</text>
+                            </view>
+                        </view>
+                        <view
+                            aria:label="dashed-box"
+                            style="position: absolute; left: 208px; top: 16px; width: 92px; height: 76px; border-radius: 10px; border: 2px dashed #2563eb; background-color: #eff6ff"
+                        />
+                        <view
+                            aria:label="focus-ring-box"
+                            style="position: absolute; left: 20px; top: 146px; width: 100px; height: 40px; border-radius: 8px; background-color: #1e293b; outline: 2px solid #f59e0b; outline-offset: 2px"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount card/badge/dashed/outline scene");
+        let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+        let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+        let sc_ui = Scene::build_cached(
+            &app_ui.presentation().expect("snap"),
+            Viewport::new(320.0, 220.0, 1.0).expect("vp"),
+            &test_env(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("sc_ui");
+        let px_ui = render_into(
+            &context,
+            &mut renderer,
+            &sc_ui,
+            wgpu::TextureFormat::Bgra8Unorm,
+            320,
+            220,
+        );
+        assert!(
+            !renderer.vello_initialized(),
+            "Card + CardHeader(border-b) + Badge + dashed border + outline + monochrome text must stay 100% Zero-Vello"
+        );
+        assert!(
+            renderer.last_sdf_sprite_count() > 0,
+            "monochrome glyphs must rasterize through R8Unorm SDF sprite atlas"
+        );
+        assert!(
+            renderer.last_sdf_instance_counts().0 >= 5,
+            "cards, borders, dashed box, and outline must execute on SDF quad pipeline"
+        );
+        // 核验页眉 2px 底边框可见（card top=12, header height=40 => 底边在 y=50..52）。
+        let header_border = px_ui.at(100, 51);
+        assert!(
+            header_border[0] < 60 && header_border[2] < 40,
+            "CardHeader bottom border must render dark slate, got {header_border:?}"
+        );
+        // 核验虚线盒顶边存在蓝色像素（dashed-box left=208, top=16）。
+        let mut blue_dash_pixels = 0usize;
+        for x in 220..285 {
+            let p = px_ui.at(x, 16);
+            if p[0] > 200 && p[2] < 80 {
+                blue_dash_pixels += 1;
+            }
+        }
+        assert!(
+            (10..60).contains(&blue_dash_pixels),
+            "dashed border top edge must alternate blue dashes and gaps, got {blue_dash_pixels} blue pixels"
+        );
+        // 核验琥珀色外轮廓像素存在（focus-ring-box top=146, offset=2, width=2 => y=142..144）。
+        let outline_px = px_ui.at(70, 143);
+        assert!(
+            outline_px[2] > 220 && outline_px[1] > 140 && outline_px[0] < 40,
+            "outline must render amber outside focus-ring-box, got {outline_px:?}"
+        );
+    }
+
+    // 3. 隔离 `opacity: 0.5` 按钮内旋转 `loader-2` 图标 + 文本：
+    //    连续推进多帧（跨越 1000ms 周期回绕）验证：
+    //    - 零 Vello 初始化 (`!vello_initialized()`);
+    //    - 零 `scratch_texture` 分配 (`!persistent.has_scratch_texture()`);
+    //    - 每帧走 Tier-1C + `partial_encode` 且与冷全帧 0-LSB 逐像素一致；
+    //    - 图标像素确实在相邻帧发生旋转位移（非空白/静止假阳性）。
+    {
+        let mut app_op = Runtime::new();
+        app_op
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="canvas"
+                        style="width: 320px; height: 220px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="pending-button"
+                            style="margin-left: 24px; margin-top: 24px; width: 136px; height: 36px; border-radius: 8px; background-color: #0f172a; opacity: 0.5; display: flex; flex-direction: row; align-items: center; gap: 8px; padding: 0px 12px"
+                        >
+                            <icon
+                                name="loader-2"
+                                class="animate-spin"
+                                style="width: 16px; height: 16px; color: #ffffff"
+                            />
+                            <text style="color: #ffffff; font-size: 14px">"Saving..."</text>
+                        </view>
+                        <view
+                            aria:label="neighbor-card"
+                            style="position: absolute; left: 184px; top: 24px; width: 112px; height: 64px; border-radius: 10px; background-color: #2563eb"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount opacity spinner button");
+        let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+        let mut sc_cache = SceneCache::with_text_assets(assets).expect("cache");
+        let viewport = Viewport::new(320.0, 220.0, 1.0).expect("vp");
+        let env = test_env();
+        let paths = InteractionPaths::default();
+        let snap = app_op.presentation().expect("snap");
+        let mut paint = PaintCache::new();
+        let mut persistent = PersistentTarget::new();
+
+        // Frame 0 & Frame 1 建立持久目标与旋转叶变换基线。
+        let s0 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s0");
+        {
+            let mut encoder = context.device().create_command_encoder(&Default::default());
+            let stats = renderer
+                .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut encoder)
+                .expect("opacity frame 0");
+            context.queue().submit([encoder.finish()]);
+            persistent.commit_submitted(1, !stats.partial_encode());
+            paint.commit();
+        }
+        sc_cache.advance(Duration::from_millis(120));
+        let s1 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s1");
+        {
+            let mut encoder = context.device().create_command_encoder(&Default::default());
+            let stats = renderer
+                .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut encoder)
+                .expect("opacity frame 1");
+            context.queue().submit([encoder.finish()]);
+            persistent.commit_submitted(2, !stats.partial_encode());
+            paint.commit();
+        }
+        let mut prev_partial_px = Pixels::read(
+            &context,
+            persistent.texture().expect("persistent tex"),
+            320,
+            220,
+        );
+        let mut saw_frame_pixel_motion = false;
+
+        for (frame_idx, step_ms) in [180_u64, 220, 300, 150, 210].into_iter().enumerate() {
+            sc_cache.advance(Duration::from_millis(step_ms));
+            let sc = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("sc");
+            assert!(
+                sc.is_incremental_patch(),
+                "opacity spinner frame {frame_idx} (+{step_ms}ms) must stay on Tier-1C"
+            );
+            let mut encoder = context.device().create_command_encoder(&Default::default());
+            let stats = renderer
+                .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut encoder)
+                .expect("opacity spinner partial");
+            context.queue().submit([encoder.finish()]);
+            persistent.commit_submitted(frame_idx as u64 + 3, !stats.partial_encode());
+            paint.commit();
+
+            assert!(
+                stats.partial_encode(),
+                "opacity spinner frame {frame_idx} (+{step_ms}ms) must take partial encode fast path"
+            );
+            assert!(
+                !renderer.vello_initialized(),
+                "opacity spinner frame {frame_idx} must remain 100% Zero-Vello"
+            );
+            assert!(
+                !persistent.has_scratch_texture(),
+                "pure-SDF partial present must never allocate persistent scratch_texture"
+            );
+
+            let partial_px = Pixels::read(
+                &context,
+                persistent.texture().expect("persistent tex"),
+                320,
+                220,
+            );
+            let full_px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 320, 220);
+            assert_eq!(
+                partial_px.differing(&full_px),
+                Vec::new(),
+                "opacity spinner partial frame {frame_idx} (+{step_ms}ms) must match cold full render pixel-for-pixel"
+            );
+            if !partial_px.differing(&prev_partial_px).is_empty() {
+                saw_frame_pixel_motion = true;
+            }
+            prev_partial_px = partial_px;
+        }
+        assert!(
+            saw_frame_pixel_motion,
+            "spinning icon inside opacity group must visibly rotate across animation frames"
+        );
+    }
+
+    // 4. 在同一 `GpuRenderer` 实例上渲染含 CSS `filter: blur(2px)` 的场景：
+    //    验证 `vello_gpu` 按需惰性初始化（false -> true）且产出有效模糊像素。
+    {
+        let mut app_blur = Runtime::new();
+        app_blur
+            .mount(|| {
+                view! {
+                    <view
+                        aria:label="blur-root"
+                        style="width: 320px; height: 220px; background-color: #ffffff; position: relative"
+                    >
+                        <view
+                            aria:label="blurred"
+                            style="position: absolute; left: 40px; top: 40px; width: 60px; height: 60px; background-color: #000000; filter: blur(2px)"
+                        />
+                    </view>
+                }
+            })
+            .expect("mount blur fallback");
+        let sc_blur = scene(&app_blur.presentation().expect("snap"), 320.0, 220.0, 1.0);
+        let px_blur = render_into(
+            &context,
+            &mut renderer,
+            &sc_blur,
+            wgpu::TextureFormat::Bgra8Unorm,
+            320,
+            220,
+        );
+        assert!(
+            renderer.vello_initialized(),
+            "CSS filter: blur must lazily initialize vello_gpu on demand"
+        );
+        // 模糊外扩到边界外 1px (39, 70) 必须呈现非纯白非纯黑的灰阶抗锯齿过渡。
+        let fringe = px_blur.at(39, 70);
+        assert!(
+            fringe[0] > 20 && fringe[0] < 245,
+            "lazy vello fallback must render real blurred fringe at (39, 70), got {fringe:?}"
+        );
+    }
+}

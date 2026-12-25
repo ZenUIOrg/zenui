@@ -749,8 +749,9 @@ impl TextShaper {
     pub(crate) fn new() -> Self {
         #[cfg(windows)]
         {
-            if let Some(boot) = win_boot_fonts::get() {
-                let (fonts, has_mono) = boot.build_context();
+            if let Some(boot) = win_boot_fonts::get()
+                && let Some((fonts, has_mono)) = boot.build_context()
+            {
                 // 延迟 DirectWrite 全量系统字体扫描至首次遇到非覆盖字符/非内置家族，
                 // 启动阶段仅映射本地 Segoe UI + Consolas，彻底消除 80–200ms 枚举开销。
                 let default_family = Some(vec![FontFamilyName::Named(Cow::Borrowed("Segoe UI"))]);
@@ -771,7 +772,12 @@ impl TextShaper {
     /// Windows 启动快路径惰性升级：在首次遇到未覆盖字形、Emoji、非常规字重或非内置字体族时，
     /// 一次性切换到完整系统 `FontContext::new()` 并清空依赖启动子集的缓存，确保 100% 整形等价。
     #[cfg(windows)]
-    fn maybe_load_system_fonts(&mut self, display: &str, style: TextStyle) {
+    fn maybe_load_system_fonts(
+        &mut self,
+        display: &str,
+        style: TextStyle,
+        inline_boxes: &[InlineBox],
+    ) {
         if !self.system_fonts_deferred {
             return;
         }
@@ -828,7 +834,9 @@ impl TextShaper {
         let Some(face) = boot.face_for(use_mono, style.weight, style.font_style) else {
             return self.load_system_fonts_now();
         };
-        if !display.is_ascii() && !win_boot_fonts::WindowsBootFonts::covers_str(face, display) {
+        if !display.is_ascii()
+            && !win_boot_fonts::WindowsBootFonts::covers_str(face, display, inline_boxes)
+        {
             self.load_system_fonts_now();
         }
     }
@@ -1108,7 +1116,7 @@ impl TextShaper {
     ) -> Layout<()> {
         #[cfg(windows)]
         if self.system_fonts_deferred {
-            self.maybe_load_system_fonts(display, style);
+            self.maybe_load_system_fonts(display, style, inline_boxes);
         }
         let Self {
             fonts,

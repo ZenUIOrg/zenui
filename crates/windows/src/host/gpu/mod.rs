@@ -1305,6 +1305,7 @@ impl Host {
         let requested_scroll = window.scroll_offset;
         let kb_pressed = self.runtime.keyboard_pressed_node(Some(window.ctx));
         let mut saw_full_rebuild = false;
+        let mut saw_geom_invalidation = false;
         let mut build_once = |host: &Self,
                               win: &mut WindowHost,
                               pass_delta: Option<&PresentationDelta>|
@@ -1324,8 +1325,13 @@ impl Host {
                 &mut win.scene_cache,
             )
             .map_err(HostError::Scene)?;
-            // 若试探 Pass 1 触发了保留树重建，Pass 2 会表现为增量刷新，但绘制缓存仍须全量失效。
-            saw_full_rebuild |= built.layout_stats().full_rebuilds() > 0;
+            // 若试探 Pass 1 触发了保留树重建或任意布局/非增量动效重算，即使 Pass 2 表现为增量刷新，
+            // 仍须使对应缓存失效；稳态 Tier-1C 纯视觉增量动画则保留 `last_geom_sync` 跳过 O(N) 几何回写。
+            let built_stats = built.layout_stats();
+            saw_full_rebuild |= built_stats.full_rebuilds() > 0;
+            saw_geom_invalidation |= built_stats.full_rebuilds() > 0
+                || built_stats.nodes_recomputed() > 0
+                || (built.is_animating() && !built.is_incremental_patch());
             Ok(built)
         };
         let mut oscillation_to_record: Option<(
@@ -1505,9 +1511,10 @@ impl Host {
         scene.set_caret_visible(window.caret_visible && !composing);
         let stats = scene.layout_stats();
         if saw_full_rebuild
+            || saw_geom_invalidation
             || stats.nodes_recomputed() > 0
             || stats.full_rebuilds() > 0
-            || scene.is_animating()
+            || (scene.is_animating() && !scene.is_incremental_patch())
         {
             window.last_geom_sync = None;
         }

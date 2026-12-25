@@ -222,8 +222,8 @@ fn nested_is_where_not_branch_filtering_prunes_unrelated_sibling_deps() {
 
     let shell_deps = sheet.effective_deps_for_node(&NodeFacts::new("view").with_class("row-shell"));
     assert!(!shell_deps.has_sibling_relation_selectors);
-    assert!(shell_deps.prev_sibling_bits.is_empty());
-    assert!(shell_deps.preceding_bits.is_empty());
+    assert!(shell_deps.prev_sibling_bits().is_empty());
+    assert!(shell_deps.preceding_bits().is_empty());
 
     for cls in ["inner-b", "b", "d"] {
         let deps = sheet.effective_deps_for_node(&NodeFacts::new("view").with_class(cls));
@@ -232,7 +232,7 @@ fn nested_is_where_not_branch_filtering_prunes_unrelated_sibling_deps() {
             "matching sibling branch `.{cls}` must retain sibling flag"
         );
         assert!(
-            !deps.prev_sibling_bits.is_empty() || !deps.preceding_bits.is_empty(),
+            !deps.prev_sibling_bits().is_empty() || !deps.preceding_bits().is_empty(),
             "matching sibling branch `.{cls}` must retain sibling relation bits"
         );
     }
@@ -245,14 +245,14 @@ fn nested_is_where_not_branch_filtering_prunes_unrelated_sibling_deps() {
     let shell_not =
         not_sheet.effective_deps_for_node(&NodeFacts::new("view").with_class("row-shell"));
     assert!(!shell_not.has_sibling_relation_selectors);
-    assert!(shell_not.prev_sibling_bits.is_empty());
+    assert!(shell_not.prev_sibling_bits().is_empty());
     let both_not = not_sheet.effective_deps_for_node(
         &NodeFacts::new("view")
             .with_class("row-shell")
             .with_class("inner-b"),
     );
     assert!(both_not.has_sibling_relation_selectors);
-    assert!(!both_not.prev_sibling_bits.is_empty());
+    assert!(!both_not.prev_sibling_bits().is_empty());
 
     // 嵌套于非主体或回环伪类内的兄弟组合符与 `:has(+/~)` 也应一致上报 `has_sibling_relation_selectors`。
     for (css, cls) in [

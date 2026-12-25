@@ -13,15 +13,24 @@ pub const TAILWIND_COMMIT: &str = "30cfc528020405fb69c28d3904758c3cb0e4fd96";
 
 const PROPERTY_ORDER: &str = include_str!("../data/property-order.tsv");
 const VARIANT_ORDER: &str = include_str!("../data/variant-order.tsv");
+#[cfg(test)]
 const VARIANT_COMPARE: &str = include_str!("../data/variant-compare.tsv");
+#[cfg(test)]
 const RULE_SORT: &str = include_str!("../data/rule-sort.tsv");
+#[cfg(test)]
 const NATURAL_COMPARE: &str = include_str!("../data/natural-compare.tsv");
+#[cfg(test)]
 const BREAKPOINT_COMPARE: &str = include_str!("../data/breakpoint-compare.tsv");
+#[cfg(test)]
 const VARIANT_RANK: &str = include_str!("../data/variant-rank.tsv");
+#[cfg(test)]
 const REFERENCE_VECTORS: &str = include_str!("../data/reference-vectors.tsv");
+#[cfg(test)]
 const NATURAL_COMPARE_VECTORS: &str = include_str!("../data/natural-compare-vectors.tsv");
+#[cfg(test)]
 const CLASS_ORDER_VECTORS: &str = include_str!("../data/class-order-vectors.tsv");
 const THEME: &str = include_str!("../data/theme.tsv");
+#[cfg(test)]
 const PREFLIGHT: &str = include_str!("../data/preflight.tsv");
 const STATIC_UTILITIES: &str = include_str!("../data/static-utilities.tsv");
 #[cfg(test)]
@@ -269,6 +278,7 @@ pub mod variant_order {
 /// 行的 `guard` 成立即命中（`-` 恒成立，`else` 表示同一步里前面的行都没有命中）；
 /// 命中后按 `kind` 处理；没有命中任何行时接着看同一步的下一行，行用完时继续到
 /// 最后一行记的 `exit`。字段含义与求值规则见 `data/README.md`。
+#[cfg(test)]
 pub mod decisions {
     use super::{
         BREAKPOINT_COMPARE, NATURAL_COMPARE, RULE_SORT, Table, VARIANT_COMPARE, VARIANT_RANK,
@@ -466,6 +476,7 @@ pub mod theme {
 }
 
 /// `preflight.css`：base 层的声明与 ZenUI 采用的子集。
+#[cfg(test)]
 pub mod preflight {
     use super::{PREFLIGHT, Table};
     use std::sync::OnceLock;
@@ -518,6 +529,7 @@ pub mod preflight {
 }
 
 /// Tailwind 自带测试里的参考向量。
+#[cfg(test)]
 pub mod vectors {
     use super::{CLASS_ORDER_VECTORS, NATURAL_COMPARE_VECTORS, REFERENCE_VECTORS, Table};
     use std::sync::OnceLock;

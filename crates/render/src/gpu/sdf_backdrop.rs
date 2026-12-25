@@ -12,13 +12,11 @@ use crate::paint::{CornerRadii, effective_border_widths, resolve_bg_box};
 use crate::scene::{DisplayItem, PaintElement, PropertyTrees};
 
 use super::sdf_pipeline::{QuadInstance, ShadowInstance, ShadowKind};
-use super::sdf_planner::{
-    SdfPayload, circular_phys_radii, intersect_rect4, rgba_to_f32, union_rect4,
-};
+use super::sdf_planner::{circular_phys_radii, intersect_rect4, rgba_to_f32, union_rect4};
 use super::{RenderPalette, resolve_color};
 
 /// 尝试将元素的背景/圆角/边框/外阴影降级为原生 GPU SDF 实例列表并追加至复用暂存缓冲；
-/// 不支持的特性返回 `None` 并无损回滚追加内容，交由 Vello 处理。
+/// 不支持的特性或超出祖先圆角裁剪时返回 `None` 并无损回滚追加内容，交由 Vello 处理。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_build_element_sdf_backdrop(
     element: &PaintElement,
@@ -27,12 +25,13 @@ pub(super) fn try_build_element_sdf_backdrop(
     tx: f32,
     ty: f32,
     clip_phys: [f32; 4],
+    rounded_clips: &[([f32; 4], [f32; 4])],
     palette: RenderPalette,
     pt: &PropertyTrees,
     item: &DisplayItem,
     shadows_arena: &mut Vec<ShadowInstance>,
     quads_arena: &mut Vec<QuadInstance>,
-) -> Option<(SdfPayload, [f32; 4])> {
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, [f32; 4])> {
     let shadow_start = shadows_arena.len();
     let quad_start = quads_arena.len();
     let Some(overall_bounds) = try_build_element_sdf_backdrop_inner(
@@ -52,9 +51,42 @@ pub(super) fn try_build_element_sdf_backdrop(
         quads_arena.truncate(quad_start);
         return None;
     };
+    if !rounded_clips.is_empty() {
+        for q in &quads_arena[quad_start..] {
+            if !all_rounded_clips_contain(rounded_clips, q.bounds, q.radii) {
+                shadows_arena.truncate(shadow_start);
+                quads_arena.truncate(quad_start);
+                return None;
+            }
+        }
+        for s in &shadows_arena[shadow_start..] {
+            let pad = s.params[2];
+            let sb = [
+                s.shadow_bounds[0] - pad,
+                s.shadow_bounds[1] - pad,
+                s.shadow_bounds[2] + pad,
+                s.shadow_bounds[3] + pad,
+            ];
+            let sr = if s.params[1] > 1e-4 {
+                [0.0; 4]
+            } else {
+                [s.params[0]; 4]
+            };
+            let check_bounds = if s.params[1] > 1e-4 {
+                sb
+            } else {
+                s.shadow_bounds
+            };
+            if !all_rounded_clips_contain(rounded_clips, check_bounds, sr) {
+                shadows_arena.truncate(shadow_start);
+                quads_arena.truncate(quad_start);
+                return None;
+            }
+        }
+    }
     let shadows = shadow_start..shadows_arena.len();
     let quads = quad_start..quads_arena.len();
-    Some((SdfPayload::Element { shadows, quads }, overall_bounds))
+    Some((shadows, quads, overall_bounds))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -155,10 +187,14 @@ fn try_build_element_sdf_backdrop_inner(
         )?;
     }
 
-    // 2. 校验并提取边框参数（仅接受纯 `Solid` 统一色边框；圆角边框还要求四边等宽，防止内角变椭圆）。
+    // 2. 校验并提取边框参数：
+    //    - 实线边框（`Solid | Auto`）：统一色，每个非零圆角处相邻水平/垂直边宽相等（允许
+    //      `CardHeader.border-b`、`CardFooter.border-t`、`ButtonGroup` 单边/三边圆角边框）；
+    //    - 虚线边框（`Dashed`）：四边等宽同色、各向同性缩放、非亚像素周期且中线盒非退化。
     let has_any_border = border_widths.iter().any(|&w| w > 0.0);
     let mut border_rgba = [0_u8; 4];
     let mut phys_bw = [0.0_f32; 4];
+    let mut border_is_dashed = false;
     if has_any_border {
         let styles: [BorderStyleVal; 4] = visuals
             .and_then(|v| v.border_styles)
@@ -176,12 +212,18 @@ fn try_build_element_sdf_backdrop_inner(
             }
         };
         let mut active_color: Option<[u8; 4]> = None;
+        let mut saw_solid = false;
+        let mut saw_dashed = false;
+        let mut active_count = 0_u8;
         for side in 0..4 {
             if border_widths[side] <= 0.0 || styles[side].suppresses_border_width() {
                 continue;
             }
-            if !matches!(styles[side], BorderStyleVal::Solid | BorderStyleVal::Auto) {
-                return None;
+            active_count += 1;
+            match styles[side] {
+                BorderStyleVal::Solid | BorderStyleVal::Auto => saw_solid = true,
+                BorderStyleVal::Dashed => saw_dashed = true,
+                _ => return None,
             }
             if let Some(prev) = active_color {
                 if prev != colors[side] {
@@ -190,6 +232,9 @@ fn try_build_element_sdf_backdrop_inner(
             } else {
                 active_color = Some(colors[side]);
             }
+        }
+        if saw_solid && saw_dashed {
+            return None;
         }
         if let Some(c) = active_color
             && c[3] > 0
@@ -200,13 +245,32 @@ fn try_build_element_sdf_backdrop_inner(
                 border_widths[2] * sy,
                 border_widths[3] * sx,
             ];
-            let has_radius = phys_radii.iter().any(|&r| r > 0.0);
-            if has_radius {
+            if saw_dashed {
+                // 虚线要求四边等宽、各向同性缩放、非亚像素周期、中线非退化且总周长在 `MAX_BORDER_DASHES` 内。
+                if active_count != 4 || !uniform_scale {
+                    return None;
+                }
                 let w0 = phys_bw[0];
                 if (phys_bw[1] - w0).abs() > 1e-4
                     || (phys_bw[2] - w0).abs() > 1e-4
                     || (phys_bw[3] - w0).abs() > 1e-4
+                    || w0 * 5.0 < 1.5
                 {
+                    return None;
+                }
+                let mid_w = (border_bounds[2] - border_bounds[0]) - w0;
+                let mid_h = (border_bounds[3] - border_bounds[1]) - w0;
+                if mid_w <= 1e-3 || mid_h <= 1e-3 || 2.0 * (mid_w + mid_h) > 4096.0 * 5.0 * w0 {
+                    return None;
+                }
+                border_is_dashed = true;
+            } else {
+                // 逐角核验：任一非零圆角要求相邻两条边宽相等，避免内角退化为椭圆。
+                let corner_ok = (phys_radii[0] <= 1e-6 || (phys_bw[0] - phys_bw[3]).abs() <= 1e-4)
+                    && (phys_radii[1] <= 1e-6 || (phys_bw[0] - phys_bw[1]).abs() <= 1e-4)
+                    && (phys_radii[2] <= 1e-6 || (phys_bw[2] - phys_bw[1]).abs() <= 1e-4)
+                    && (phys_radii[3] <= 1e-6 || (phys_bw[2] - phys_bw[3]).abs() <= 1e-4);
+                if !corner_ok {
                     return None;
                 }
             }
@@ -305,7 +369,7 @@ fn try_build_element_sdf_backdrop_inner(
                 border_widths: phys_bw,
                 bg_color: [0.0; 4],
                 border_or_bg2: rgba_to_f32(border_rgba),
-                extra: [0.0; 4],
+                extra: [if border_is_dashed { 3.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             });
             overall_bounds = union_rect4(overall_bounds, intersect_rect4(border_bounds, clip_phys));
         }
@@ -349,7 +413,7 @@ fn try_build_element_sdf_backdrop_inner(
                 border_widths: phys_bw,
                 bg_color: [0.0; 4],
                 border_or_bg2: rgba_to_f32(border_rgba),
-                extra: [0.0; 4],
+                extra: [if border_is_dashed { 3.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             });
             overall_bounds = union_rect4(overall_bounds, intersect_rect4(border_bounds, clip_phys));
         }
@@ -357,10 +421,14 @@ fn try_build_element_sdf_backdrop_inner(
         && border_bounds[2] > border_bounds[0]
         && border_bounds[3] > border_bounds[1]
     {
-        let mode = if bottom_clip == BackgroundBoxVal::PaddingBox {
-            1.0_f32
-        } else {
-            0.0_f32
+        let mode = match (
+            border_is_dashed,
+            bottom_clip == BackgroundBoxVal::PaddingBox,
+        ) {
+            (false, false) => 0.0_f32,
+            (false, true) => 1.0_f32,
+            (true, false) => 3.0_f32,
+            (true, true) => 4.0_f32,
         };
         if border_rgba[3] == 0 && bottom_clip == BackgroundBoxVal::PaddingBox {
             let (bg_r, bg_c) = resolve_bg_box(
@@ -503,6 +571,31 @@ fn push_outer_shadow_instance(
         params: [phys_r, sigma_phys, pad_px, ring_mode],
     });
     Some(())
+}
+
+/// 校验单个物理图元 `(bounds, radii)` 是否被全部祖先圆形圆角裁剪严格包含（允许 1e-4 px 矩阵浮点误差，
+/// 对应 8-bit 像素覆盖率 < 0.03 LSB 即严格 0-LSB 等价；完全退化空框直接放行）。
+pub(super) fn all_rounded_clips_contain(
+    rounded_clips: &[([f32; 4], [f32; 4])],
+    bounds: [f32; 4],
+    radii: [f32; 4],
+) -> bool {
+    if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
+        return true;
+    }
+    const EPS: f32 = 1e-4;
+    for &(outer, outer_r) in rounded_clips {
+        let relaxed = [
+            outer[0] - EPS,
+            outer[1] - EPS,
+            outer[2] + EPS,
+            outer[3] + EPS,
+        ];
+        if !rounded_rect_contains(relaxed, outer_r, bounds, radii) {
+            return false;
+        }
+    }
+    true
 }
 
 /// 严格充要判定两个轴对齐圆角矩形是否满足集合包含 `inner ⊆ outer`（f64 计算避免边界舍入放宽；
