@@ -23,7 +23,8 @@ const SOURCE: &str = r#"//! 最小公共 SDK consumer：只依赖 `zenui`。
 )]
 
 use zenui::prelude::*;
-use zenui::ui::Label;
+use zenui::shadcn::Label;
+use zenui::ui::Button;
 
 /// 引用四个契约模块与 facade 根的类型，验证路径仍然解析。
 pub fn canonical_paths() {
@@ -39,9 +40,14 @@ pub fn canonical_paths() {
     use zenui::ui::behavior as _;
 }
 
-/// 组件层只经 facade 进入 consumer；`Label` 是当前的最小证明组件。
+/// 组件层与皮肤层只经 facade 进入 consumer，同时证明 `zenui::ui` 与 `zenui::shadcn` 两条公共路径。
 pub fn ui_component() -> MountResult<MountPlan> {
-    view! { <Label text="ui" /> }
+    view! {
+        <view>
+            <Label>"shadcn"</Label>
+            <Button>"ui"</Button>
+        </view>
+    }
 }
 
 /// 一个最小组件：`view!` 的展开只生成 facade 契约路径。

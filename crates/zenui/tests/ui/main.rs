@@ -162,22 +162,24 @@ pub(crate) mod cascade_probe {
 }
 
 use zenui::prelude::*;
-use zenui::ui::Label;
+use zenui::shadcn::Label;
+use zenui::ui::Button;
 use zenui::ui::behavior::kernel::ChangeReason;
 
 #[test]
-fn label_mounts_through_the_public_component_path() {
+fn ui_and_shadcn_mount_through_public_facade_paths() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
                 <view>
-                    <Label text="ui" />
+                    <Label>"shadcn"</Label>
+                    <Button>"ui"</Button>
                 </view>
             }
         })
         .expect("mount");
-    assert_eq!(runtime.texts(), vec!["ui"]);
+    assert_eq!(runtime.texts(), vec!["shadcn", "ui"]);
 }
 
 #[test]
@@ -187,7 +189,7 @@ fn the_behavior_layer_stays_below_the_component_path() {
 
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
-        .mount(|| view! { <Label text="nested" /> })
+        .mount(|| view! { <Label>"nested"</Label> })
         .expect("mount");
     assert_eq!(runtime.texts(), vec!["nested"]);
 }

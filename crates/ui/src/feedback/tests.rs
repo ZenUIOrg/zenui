@@ -1,7 +1,6 @@
 //! 展示组件的取值归一与文本派生契约。
 
 use super::avatar::initials_of;
-use super::badge::count_text;
 use super::progress::{clamp_progress, percent_of};
 
 #[test]
@@ -18,14 +17,6 @@ fn progress_values_clamp_and_non_finite_values_become_zero() {
     assert_eq!(percent_of(50.0, 200.0), 25.0);
     assert_eq!(percent_of(-5.0, 100.0), 0.0);
     assert_eq!(percent_of(500.0, 100.0), 100.0);
-}
-
-#[test]
-fn count_badges_cap_at_the_configured_maximum() {
-    assert_eq!(count_text(0, 99), "0");
-    assert_eq!(count_text(99, 99), "99");
-    assert_eq!(count_text(100, 99), "99+");
-    assert_eq!(count_text(7, 1), "1+");
 }
 
 #[test]

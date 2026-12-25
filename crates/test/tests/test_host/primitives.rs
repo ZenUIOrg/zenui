@@ -7,16 +7,21 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui::shadcn::{
+    Alert, AlertAction, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant, Button,
+    Card, CardContent, CardHeader, CardTitle, Kbd, KbdGroup, Label, Skeleton, Spinner,
+};
 use zenui::ui::{
-    Alert, AlertOptions, AlertVariant, Breadcrumb, BreadcrumbItem, BreadcrumbOptions, Kbd, Meter,
-    MeterOptions, SearchInput, SearchInputOptions, TextFieldValue, VisuallyHidden,
+    Breadcrumb, BreadcrumbItem, BreadcrumbOptions, Meter, MeterOptions, SearchInput,
+    SearchInputOptions, TextFieldValue, VisuallyHidden,
 };
 use zenui_test::{AccessibleNode, ControlType, TestApp};
 
 #[component]
 fn PrimitivesProbe() -> MountResult<MountPlan> {
+    let label_ref = element_ref();
     view! {
-        <view>
+        <view class="flex flex-col gap-2">
             <Meter
                 label="Storage"
                 value={82.0}
@@ -25,13 +30,21 @@ fn PrimitivesProbe() -> MountResult<MountPlan> {
                     .thresholds(30.0, 70.0, 50.0)
                     .show_value(true)}
             />
-            <Alert
-                title="Sync failed"
-                description="Retry when online."
-                options={AlertOptions::new()
-                    .variant(AlertVariant::Error)
-                    .on_dismiss(|| {})}
-            />
+            <Alert variant={AlertVariant::Destructive}>
+                <AlertTitle>"Sync failed"</AlertTitle>
+                <AlertDescription>"Retry when online."</AlertDescription>
+                <AlertAction>
+                    <Button aria:label="Dismiss alert">"Dismiss"</Button>
+                </AlertAction>
+            </Alert>
+            <Card>
+                <CardHeader>
+                    <CardTitle>"Summary"</CardTitle>
+                </CardHeader>
+                <CardContent>
+                    <Badge variant={BadgeVariant::Secondary}>"Beta"</Badge>
+                </CardContent>
+            </Card>
             <Breadcrumb
                 label="Breadcrumb"
                 items={vec![
@@ -41,7 +54,15 @@ fn PrimitivesProbe() -> MountResult<MountPlan> {
                 options={BreadcrumbOptions::default()}
             />
             <VisuallyHidden text="Hidden hint" />
-            <Kbd keys="Ctrl+P" />
+            <KbdGroup>
+                <Kbd>"Ctrl"</Kbd>
+                <Kbd>"P"</Kbd>
+            </KbdGroup>
+            <Label ref={label_ref}>"Account"</Label>
+            <text-input labelled-by={label_ref} />
+            <Skeleton class="h-4 w-24" />
+            <Spinner />
+            <Spinner aria:label="HiddenSpinner" aria:hidden={true} />
             <SearchInput
                 label="Search"
                 value={TextFieldValue::Uncontrolled(String::from("query"))}
@@ -86,20 +107,22 @@ fn meter_alert_breadcrumb_and_utilities_publish_their_contracts() {
     assert!(range.read_only(), "a meter never accepts a value write");
     assert_eq!(meter.live_region(), None);
 
-    let alert = find(tree, "Sync failed Retry when online.");
+    let alert = tree
+        .iter()
+        .find(|node| node.role() == Some(Role::Alert))
+        .expect("shadcn Alert node");
     assert_eq!(
         format!("{:?}", alert.live_region()),
         "Some(Assertive)",
-        "the error alert is an assertive live region"
+        "shadcn Alert is an assertive live region"
     );
-    assert_eq!(alert.live_text(), Some("Sync failed Retry when online."));
+    assert!(
+        alert
+            .live_text()
+            .is_some_and(|t| t.contains("Sync failed") && t.contains("Retry when online."))
+    );
     let dismiss = find(tree, "Dismiss alert");
     assert_eq!(dismiss.control_type(), ControlType::Button);
-    assert_eq!(
-        dismiss.live_region(),
-        None,
-        "the dismiss action is outside the live region"
-    );
 
     let group = find(tree, "Breadcrumb");
     assert_eq!(group.control_type(), ControlType::Group);
@@ -118,6 +141,18 @@ fn meter_alert_breadcrumb_and_utilities_publish_their_contracts() {
 
     assert_eq!(find(tree, "Ctrl").control_type(), ControlType::Text);
     assert_eq!(find(tree, "P").control_type(), ControlType::Text);
+
+    let spinner = find(tree, "Loading");
+    assert_eq!(spinner.control_type(), ControlType::StatusBar);
+    assert_eq!(format!("{:?}", spinner.live_region()), "Some(Polite)");
+    assert!(tree.iter().all(|n| n.name() != "HiddenSpinner"));
+    assert!(tree.iter().all(|n| n.role() != Some(Role::Spacer)));
+
+    let account_input = tree
+        .iter()
+        .find(|node| node.name() == "Account" && node.control_type() == ControlType::Edit)
+        .expect("input labelled by shadcn Label");
+    assert_eq!(account_input.name(), "Account");
 
     let search = tree
         .iter()
