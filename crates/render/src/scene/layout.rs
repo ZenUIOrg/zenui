@@ -14,7 +14,7 @@
 //! 视口与最终矩形的交集，并在放置后补算子树内的滚动容器。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotElement};
@@ -52,7 +52,7 @@ use super::stacking::{
 use super::style::{Intrinsic, visual};
 use super::style_interp::{
     LocalRuns, content_clip, expand_for_text_overflow_effects, paint_bounds,
-    placeholder_text_decorations, text_decorations, translated_runs_arc,
+    placeholder_text_decorations, text_decorations,
 };
 use super::text_decoration::{
     PropagatedDecorationDraw, PropagatedDecorationSpec, add_edit_decorations,
@@ -982,7 +982,6 @@ impl Emitter<'_> {
             cursor = Cursor::NotAllowed;
         }
         let local_runs = local_runs.into_arc();
-        let scene_runs = translated_runs_arc(&local_runs, border_origin);
         let has_scene_decorations =
             !local_propagated.is_empty() || !local_decorations.is_empty() || caret.is_some();
         if has_scene_decorations {
@@ -1093,7 +1092,7 @@ impl Emitter<'_> {
                 is_placeholder_text,
                 decorations: local_decorations,
                 propagated_decorations: local_propagated,
-                text: local_runs,
+                text: Arc::clone(&local_runs),
                 caret,
                 icon: local_icon,
                 image: local_image,
@@ -1128,7 +1127,9 @@ impl Emitter<'_> {
             pointer_pressed,
             focused,
             cursor,
-            text: scene_runs,
+            local_text: local_runs,
+            text_origin: border_origin,
+            translated_text: OnceLock::new(),
             caret_stops: caret_stops.map(Arc::from),
             word_ranges: word_ranges.map(Arc::from),
             placement: None,
@@ -1165,7 +1166,11 @@ impl Emitter<'_> {
                 scene_element_idx,
                 self_tid,
                 self_local_offset,
+                (self_tid != parent_tid && self_local_offset == Point::ZERO).then_some(self_tid),
+                pos_in_parent,
+                local_ref_box,
                 self_clip_id,
+                child_content_clip,
                 self_effect_id,
                 creates_stacking_context.then_some(self_effect_id),
                 local_rect,
@@ -1186,6 +1191,9 @@ impl Emitter<'_> {
                 cursor_control,
                 own_prop_spec.clone(),
                 meta.cascade_transform.clone(),
+                target_style.transform(),
+                meta.target_cascade_transform.clone(),
+                target_paint_visuals,
                 paint_visuals,
             ),
         );

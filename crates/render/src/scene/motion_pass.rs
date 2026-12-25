@@ -148,6 +148,7 @@ pub(super) fn apply_pre_layout_motion(
     // 直接只评估受影响节点，彻底消除静态悬停与 60fps 颜色/不透明度过渡时的全树 O(N) 扫描。
     if !layout_recomputed
         && !layout.last_layout_was_full
+        && !layout.keyframes_media_crossed
         && layout.overlays.is_empty()
         && !layout.any_presence_nodes
         && motion.presence.is_empty()
@@ -1157,11 +1158,12 @@ fn try_run_motion_pass_incremental(
             if has_pseudos {
                 return Ok(None);
             }
-            let has_children = !meta.child_keys.is_empty();
+            let has_children = !meta.child_keys.is_empty() || layout.tree.parent(tnode).is_none();
             if !engine.is_paint_only_incremental_safe(
                 mkey,
                 &cached.style,
                 has_children,
+                cascade_env,
                 animations_enabled,
             ) {
                 return Ok(None);
@@ -1204,13 +1206,24 @@ fn try_run_motion_pass_incremental(
         let cur_tr = meta.cascade_transform.clone();
         let cur_pv = meta.paint_visuals.clone();
 
+        let needs_kf = base_target
+            .effects
+            .as_deref()
+            .and_then(|e| e.motion.as_deref())
+            .is_some_and(|m| m.has_any_animation());
+        let kf_map = if needs_kf && let Some(el) = layout.lookup_snapshot_element(snapshot, pk) {
+            layout.cascade.collect_active_keyframes(el, cascade_env)
+        } else {
+            BTreeMap::new()
+        };
+
         let outcome = engine.evaluate_node(NodeMotionInput {
             key: MotionKey::Element(id),
             target: &base_target,
             starting_before: None,
             parent_delta: None,
             written_explicit,
-            keyframes: &empty_kf,
+            keyframes: if needs_kf { &kf_map } else { &empty_kf },
             env: cascade_env,
             now_ms,
             animations_enabled,
@@ -1245,6 +1258,7 @@ fn try_run_motion_pass_incremental(
                 &mut res,
                 &mut cur,
             );
+            apply_fixed_cb_flags(&outcome.animated, &mut res);
             res.text.direction = res.direction();
             res.text.align = physical_text_align(owner_logical_align, res.direction());
             if let Some(intrinsic) = intrinsic_opt

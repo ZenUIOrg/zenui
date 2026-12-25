@@ -1,6 +1,6 @@
 //! 场景元素几何载荷、缓存键与命中路径类型。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zenui_presentation::NodeId;
 use zenui_style::Cursor;
@@ -87,7 +87,10 @@ pub struct SceneElement {
     pub(super) focused: bool,
     /// 已解析的光标：声明值、角色/固有默认、祖先继承与禁用覆盖的结果。
     pub(super) cursor: Cursor,
-    pub(super) text: Arc<[TextRun]>,
+    /// 本地坐标下已整形的文本 run（零拷贝共享自 `PaintElement::text`）；场景坐标版本按需懒物化。
+    pub(super) local_text: Arc<[TextRun]>,
+    pub(super) text_origin: Point,
+    pub(super) translated_text: OnceLock<Arc<[TextRun]>>,
     pub(super) caret_stops: Option<Arc<[CaretStop]>>,
     /// 显示映射下的词区间（值字符偏移，半开、按逻辑顺序）。空白与硬换行
     /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
@@ -342,9 +345,14 @@ impl SceneElement {
 
     /// 绘制在该元素盒内的文本 run，包含按钮标题等裸文本子节点。
     ///
-    /// 元素完全在 viewport 外时为空；几何和样式仍可查询。
+    /// 元素完全在 viewport 外时为空；几何和样式仍可查询。场景坐标版本首次访问时按需懒物化。
     pub fn text(&self) -> &[TextRun] {
-        &self.text
+        if self.local_text.is_empty() || (self.text_origin.x == 0.0 && self.text_origin.y == 0.0) {
+            return &self.local_text;
+        }
+        self.translated_text.get_or_init(|| {
+            super::style_interp::translated_runs_arc(&self.local_text, self.text_origin)
+        })
     }
 
     /// 图标叶节点的字形与放置；其他元素返回 `None`。

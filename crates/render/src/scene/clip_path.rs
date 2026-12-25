@@ -810,16 +810,14 @@ fn clip_chain_has_aa_edge(clips: &ClipTree, transforms: &TransformTree, mut id: 
     false
 }
 
-/// 将元素本地保守墨迹范围映射到世界空间，并叠加非轴对齐/曲面裁剪抗锯齿余量与裁剪 AABB 交集。
-pub(super) fn compute_world_paint_bounds(
+/// 使用显式世界变换矩阵将元素本地保守墨迹范围映射到世界空间，并叠加非轴对齐/曲面裁剪抗锯齿余量与裁剪 AABB 交集。
+pub(super) fn compute_world_paint_bounds_with_matrix(
+    world_mat: super::motion::PaintMatrix,
     transforms: &TransformTree,
     clips: &ClipTree,
-    tid: TransformId,
-    local_offset: Point,
     clip_id: ClipId,
     local_bounds: Rect,
 ) -> Rect {
-    let world_mat = transforms.world_with_offset(tid, local_offset);
     let mapped = world_mat.map_rect(local_bounds);
     let aa = world_mat.world_aa_margin();
     let inflated = if aa > 0.0 && mapped.width > 0.0 && mapped.height > 0.0 {
@@ -855,6 +853,19 @@ pub(super) fn compute_world_paint_bounds(
         clip_aabb
     };
     intersect_rect(inflated, eff_clip)
+}
+
+/// 将元素本地保守墨迹范围映射到世界空间，并叠加非轴对齐/曲面裁剪抗锯齿余量与裁剪 AABB 交集。
+pub(super) fn compute_world_paint_bounds(
+    transforms: &TransformTree,
+    clips: &ClipTree,
+    tid: TransformId,
+    local_offset: Point,
+    clip_id: ClipId,
+    local_bounds: Rect,
+) -> Rect {
+    let world_mat = transforms.world_with_offset(tid, local_offset);
+    compute_world_paint_bounds_with_matrix(world_mat, transforms, clips, clip_id, local_bounds)
 }
 
 #[cfg(test)]

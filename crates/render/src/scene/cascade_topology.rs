@@ -194,6 +194,7 @@ impl RetainedCascadeTree {
                 self.container_query_count = self.container_query_count.saturating_sub(1);
                 self.node_has_container_queries[idx] = false;
             }
+            self.node_effective_has_cq[idx] = false;
             if self.node_has_presence[idx] {
                 self.presence_node_count = self.presence_node_count.saturating_sub(1);
                 self.node_has_presence[idx] = false;
@@ -220,6 +221,7 @@ impl RetainedCascadeTree {
             self.node_ancestor_utils[idx].clear();
             self.node_own_pseudo_mask[idx] = PseudoElementMask::NONE;
             self.node_pseudo_mask[idx] = PseudoElementMask::NONE;
+            self.viewport_index.remove_node(nid);
 
             let was_container = Arc::make_mut(&mut self.tree).remove_node_in_topology(nid, dirty);
             any_was_container |= was_container;
@@ -275,6 +277,12 @@ impl RetainedCascadeTree {
             self.node_own_pseudo_mask[idx] = own_mask;
             self.node_pseudo_mask[idx] = effective_mask;
             self.node_consulted[idx].clear();
+            self.viewport_index.register_node_sheets(
+                nid,
+                element.style_set(),
+                &self.node_own_desc_comps[idx],
+                &self.node_own_desc_utils[idx],
+            );
             inserted_nids.push(nid);
         }
 
@@ -334,16 +342,14 @@ impl RetainedCascadeTree {
             Vec::with_capacity(inserted_nids.len());
         for (&nid, &(_, _, element)) in inserted_nids.iter().zip(inserted_elements.iter()) {
             let idx = nid.index();
-            let deps = element
-                .style_set()
-                .try_effective_deps_for_tree_node_with_ancestors(
-                    &self.node_ancestor_comps[idx],
-                    &self.node_ancestor_utils[idx],
-                    &self.tree,
-                    nid,
-                )
-                .unwrap_or_default();
-            self.update_node_dep_flags(idx, element, &deps);
+            let (deps, effective_cq) = Self::effective_deps_and_cq(
+                element,
+                &self.node_ancestor_comps[idx],
+                &self.node_ancestor_utils[idx],
+                &self.tree,
+                nid,
+            );
+            self.update_node_dep_flags(idx, element, &deps, effective_cq);
             updated_deps.push((nid, deps));
             dirty.insert(nid);
         }
@@ -471,6 +477,7 @@ impl RetainedCascadeTree {
             self.node_has_adjacent_sib_bits.resize(min_len, false);
             self.node_has_general_sib_bits.resize(min_len, false);
             self.node_has_container_queries.resize(min_len, false);
+            self.node_effective_has_cq.resize(min_len, false);
             self.node_has_presence.resize(min_len, false);
             self.node_consulted.resize_with(min_len, Vec::new);
             self.node_own_desc_comps.resize_with(min_len, Vec::new);
@@ -481,6 +488,7 @@ impl RetainedCascadeTree {
                 .resize(min_len, PseudoElementMask::NONE);
             self.node_pseudo_mask
                 .resize(min_len, PseudoElementMask::NONE);
+            self.viewport_index.ensure_capacity(min_len);
         }
     }
 

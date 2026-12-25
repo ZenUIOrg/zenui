@@ -15,8 +15,8 @@ use zenui_style::cascade::{
     ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal, GridAutoFlowVal,
     GridLinePlacement, Inherited, MatchDepRecorder, ObjectFitVal, PositionVal, Resolve,
     ResolveError, ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty,
-    ThemeGeneration, Transform2dOp, TransitionEasing, TransitionPropertyMask, WebkitBoxOrientVal,
-    WrittenProperties, ZIndexVal,
+    ThemeGeneration, Transform2dOp, TransitionEasing, TransitionPropertyMask, ViewportUseFlags,
+    WebkitBoxOrientVal, WrittenProperties, ZIndexVal,
 };
 use zenui_style::{Color, ContainerType, Cursor, Direction, ObjectFit, PaintTransform};
 
@@ -57,6 +57,8 @@ pub(super) struct CascadeOverlayResult {
     pub(super) paint_visuals: Option<Arc<PaintVisuals>>,
     /// 本元素的 CSS `order`（仅 Flex/Grid 容器用于布局与绘制排序）。
     pub(super) order: i32,
+    /// 本次级联求值动态读取的视口/DPR 轴标志。
+    pub(super) viewport_used: ViewportUseFlags,
 }
 
 /// 为该元素运行 [`Resolve::run_with_extra_inline_and_deps`] 并叠加到布局/绘制样式上。
@@ -132,6 +134,7 @@ pub(super) fn apply_cascade_overlay(
     let written = out.written;
     let written_explicit = out.written_explicit.without(out.inherited_forwarded);
     let read_parent_non_inherited = out.read_parent_non_inherited;
+    let viewport_used = out.viewport_used;
     Ok(Some(CascadeOverlayResult {
         style: Arc::new(out.style),
         read_parent_non_inherited,
@@ -140,6 +143,7 @@ pub(super) fn apply_cascade_overlay(
         cascade_transform,
         paint_visuals,
         order,
+        viewport_used,
     }))
 }
 

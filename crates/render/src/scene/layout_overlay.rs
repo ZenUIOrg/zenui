@@ -888,7 +888,13 @@ pub(super) fn finalize_full_emit(
     );
     scene.display_list = display_list;
     scene.live_display_item_count = scene.display_list.items.len();
-    {
+    let order_unchanged = old_to_new.len() == scene.elements.len()
+        && scene.node_index.len() == scene.elements.len()
+        && old_to_new
+            .iter()
+            .enumerate()
+            .all(|(i, &mapped)| mapped == Some(i as u32));
+    if !order_unchanged {
         let idx_map = Arc::make_mut(&mut scene.node_index);
         idx_map.clear();
         idx_map.reserve(scene.elements.len());
@@ -1376,7 +1382,7 @@ pub(super) fn emit_ghost_scene(
             SceneLayer::Content,
         )?;
     }
-    let (display_list, _) = assemble_display_list(
+    let (display_list, old_to_new) = assemble_display_list(
         &collected,
         Arc::make_mut(&mut scene.property_trees),
         Arc::make_mut(&mut scene.elements),
@@ -1384,7 +1390,13 @@ pub(super) fn emit_ghost_scene(
     );
     scene.display_list = display_list;
     scene.live_display_item_count = scene.display_list.items.len();
-    {
+    let order_unchanged = old_to_new.len() == scene.elements.len()
+        && scene.node_index.len() == scene.elements.len()
+        && old_to_new
+            .iter()
+            .enumerate()
+            .all(|(i, &mapped)| mapped == Some(i as u32));
+    if !order_unchanged {
         let idx_map = Arc::make_mut(&mut scene.node_index);
         idx_map.clear();
         idx_map.reserve(scene.elements.len());

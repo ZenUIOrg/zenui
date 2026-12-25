@@ -18,7 +18,7 @@ use zenui_style::cascade::{
     Facts, FixedFactor, FixedPx, ForcedColorsPref, Inherited, KeyframesDef, LogicalSiblingPosition,
     MatchDepRecorder, NodeFacts, NodeId as CascadeNodeId, PseudoElementMask, PseudoStateFlags,
     ReducedMotionPref, RelationDeps, Resolve, ResolveInput, SheetRef, StyleLayers,
-    SystemColorPalette, ThemeGeneration, ThemeVars,
+    SystemColorPalette, ThemeGeneration, ThemeVars, ViewportUseFlags,
 };
 use zenui_style::theme::ThemeMode;
 use zenui_style::token::ColorToken;
@@ -34,6 +34,11 @@ use super::style::Intrinsic;
 
 #[path = "cascade_topology.rs"]
 mod cascade_topology;
+#[path = "cascade_viewport.rs"]
+mod cascade_viewport;
+
+use self::cascade_viewport::TreeViewportIndex;
+pub(super) use self::cascade_viewport::ViewportChangeOutcome;
 
 /// 交互瞬态伪类位掩码（与 `SCOPE`/`DISABLED` 互斥，就地更新时不触发 `TreeIndex` 重建）。
 const INTERACTION_STATE_BITS: u64 = PseudoStateFlags::HOVER.bits()
@@ -82,6 +87,9 @@ pub(super) struct RetainedCascadeTree {
     node_has_general_sib_bits: Vec<bool>,
     /// 每节点是否含 `@container` 查询（配合 `container_query_count` 做 O(1) 判定）。
     node_has_container_queries: Vec<bool>,
+    /// 每节点按静态主体过滤后的有效 `@container` 依赖（独立于可选 `TreeRelationFacts`，
+    /// 确保无关系选择器树在视口/DPR 增量重置时同样精确唤醒容器查询节点且不误醒无关兄弟）。
+    node_effective_has_cq: Vec<bool>,
     /// 每节点是否含 Presence 入场/退场依赖（配合 `presence_node_count` 做 O(1) 判定）。
     node_has_presence: Vec<bool>,
     container_query_count: usize,
@@ -107,6 +115,8 @@ pub(super) struct RetainedCascadeTree {
     node_own_pseudo_mask: Vec<PseudoElementMask>,
     /// 每节点自身与祖先传播工具类表合并后的有效伪元素 4 位掩码（供 O(1) 短路跳过）。
     node_pseudo_mask: Vec<PseudoElementMask>,
+    /// 增量视口/DPR 依赖索引（编译期 `@media` 断点表 + 运行期动态视口轴集合）。
+    viewport_index: TreeViewportIndex,
     /// 已解析的级联计算样式缓存（按 `PresentationKey` 索引）。
     computed: HashMap<PresentationKey, CachedComputed>,
     /// 浮层放置阶段回填到 `<overlay>` 根的 `data-side`/`data-align` 与 6 个临时自定义属性。
@@ -138,6 +148,7 @@ impl RetainedCascadeTree {
             node_has_adjacent_sib_bits: Vec::new(),
             node_has_general_sib_bits: Vec::new(),
             node_has_container_queries: Vec::new(),
+            node_effective_has_cq: Vec::new(),
             node_has_presence: Vec::new(),
             container_query_count: 0,
             presence_node_count: 0,
@@ -153,6 +164,7 @@ impl RetainedCascadeTree {
             node_ancestor_utils: Vec::new(),
             node_own_pseudo_mask: Vec::new(),
             node_pseudo_mask: Vec::new(),
+            viewport_index: TreeViewportIndex::empty(),
             computed: HashMap::new(),
             overlay_feedback: HashMap::new(),
             last_hover_members: Vec::new(),
@@ -211,6 +223,7 @@ impl RetainedCascadeTree {
         let mut node_ancestor_utils: Vec<Vec<SheetRef>> = Vec::with_capacity(len);
         let mut node_own_pseudo_mask: Vec<PseudoElementMask> = Vec::with_capacity(len);
         let mut node_pseudo_mask: Vec<PseudoElementMask> = Vec::with_capacity(len);
+        let mut viewport_index = TreeViewportIndex::new(cascade_env.initial_root_font_size, len);
         for (i, element) in elements_by_node.iter().enumerate() {
             let nid = key_to_node[&node_to_key[i]];
             let own_comps = element.style_set().descendant_component_sheets();
@@ -234,6 +247,7 @@ impl RetainedCascadeTree {
                 combine_pseudo_mask(own_mask, &ancestor_comps),
                 &ancestor_utils,
             );
+            viewport_index.register_node_sheets(nid, element.style_set(), &own_comps, &own);
             node_own_desc_comps.push(own_comps);
             node_ancestor_comps.push(ancestor_comps);
             node_own_desc_utils.push(own);
@@ -251,6 +265,7 @@ impl RetainedCascadeTree {
         let mut node_has_adjacent_sib_bits: Vec<bool> = Vec::with_capacity(len);
         let mut node_has_general_sib_bits: Vec<bool> = Vec::with_capacity(len);
         let mut node_has_container_queries: Vec<bool> = Vec::with_capacity(len);
+        let mut node_effective_has_cq: Vec<bool> = Vec::with_capacity(len);
         let mut node_has_presence: Vec<bool> = Vec::with_capacity(len);
         let mut container_query_count = 0usize;
         let mut presence_node_count = 0usize;
@@ -264,16 +279,14 @@ impl RetainedCascadeTree {
                 None => 0,
             };
             node_depth.push(depth);
-            let deps = element
-                .style_set()
-                .try_effective_deps_for_tree_node_with_ancestors(
-                    &node_ancestor_comps[i],
-                    &node_ancestor_utils[i],
-                    &tree,
-                    nid,
-                )
-                .unwrap_or_default();
-            let has_cq = element.style_set().has_container_queries();
+            let (deps, effective_cq) = Self::effective_deps_and_cq(
+                element,
+                &node_ancestor_comps[i],
+                &node_ancestor_utils[i],
+                &tree,
+                nid,
+            );
+            let has_cq = effective_cq || element.style_set().has_container_queries();
             let has_pres = self_states_has_presence(deps.self_states);
             container_query_count += usize::from(has_cq);
             presence_node_count += usize::from(has_pres);
@@ -290,6 +303,7 @@ impl RetainedCascadeTree {
             node_has_general_sib_bits
                 .push(!deps.preceding_bits.is_empty() || !deps.following_bits.is_empty());
             node_has_container_queries.push(has_cq);
+            node_effective_has_cq.push(effective_cq);
             node_has_presence.push(has_pres);
             node_deps.push(deps);
         }
@@ -314,6 +328,7 @@ impl RetainedCascadeTree {
             node_has_adjacent_sib_bits,
             node_has_general_sib_bits,
             node_has_container_queries,
+            node_effective_has_cq,
             node_has_presence,
             container_query_count,
             presence_node_count,
@@ -329,6 +344,7 @@ impl RetainedCascadeTree {
             node_ancestor_utils,
             node_own_pseudo_mask,
             node_pseudo_mask,
+            viewport_index,
             computed: HashMap::new(),
             overlay_feedback: HashMap::new(),
             last_hover_members,
@@ -380,6 +396,7 @@ impl RetainedCascadeTree {
         if sheets.is_empty() {
             return;
         }
+        self.viewport_index.note_prepended_ancestor_sheets(sheets);
         let mut extra_pseudo = PseudoElementMask::NONE;
         for sr in sheets {
             if let Ok(Some(c)) = sr.sheet().try_compiled_ref() {
@@ -404,6 +421,7 @@ impl RetainedCascadeTree {
         if sheets.is_empty() {
             return;
         }
+        self.viewport_index.note_prepended_ancestor_sheets(sheets);
         let mut extra_pseudo = PseudoElementMask::NONE;
         for sr in sheets {
             if let Ok(Some(c)) = sr.sheet().try_compiled_ref() {
@@ -717,7 +735,7 @@ impl RetainedCascadeTree {
         self.computed.get(&key)
     }
 
-    /// 写入某元素的计算样式与本次结构依赖边，并在容器类型或名称变化时同步回 `NodeFacts`
+    /// 写入某元素的计算样式、结构依赖边与动态视口读取标志，并在容器类型或名称变化时同步回 `NodeFacts`
     /// （保留树级关系位集索引）；返回 `(旧缓存条目, 容器元数据是否变化)`。
     pub(super) fn set_computed_cached(
         &mut self,
@@ -725,6 +743,7 @@ impl RetainedCascadeTree {
         style: Arc<ComputedStyle>,
         read_parent_non_inherited: bool,
         dep_recorder: Option<MatchDepRecorder>,
+        viewport_used: ViewportUseFlags,
     ) -> (Option<CachedComputed>, bool) {
         let container_type = match style.props.container_type {
             ContainerTypeVal::Normal => ContainerTypeFact::Normal,
@@ -755,6 +774,8 @@ impl RetainedCascadeTree {
             if let Some(recorder) = dep_recorder {
                 self.record_match_deps(node_id, recorder);
             }
+            self.viewport_index
+                .record_dynamic_flags(node_id, viewport_used);
         }
         let prev = self.computed.insert(
             key,
@@ -764,6 +785,32 @@ impl RetainedCascadeTree {
             },
         );
         (prev, container_meta_changed)
+    }
+
+    /// 视口/DPR 变化时增量收集全部受 `@media` 断点跨越与动态视口单位影响的节点。
+    pub(super) fn collect_viewport_dirty(
+        &mut self,
+        old_vp: Viewport,
+        new_vp: Viewport,
+        dirty: &mut BTreeSet<CascadeNodeId>,
+    ) -> ViewportChangeOutcome {
+        let tree = &self.tree;
+        let key_to_node = &self.key_to_node;
+        self.viewport_index.collect_dirty_on_viewport_change(
+            old_vp,
+            new_vp,
+            |root, out| {
+                let mut stack: Vec<CascadeNodeId> = tree.children(root).to_vec();
+                while let Some(child) = stack.pop() {
+                    out.insert(child);
+                    stack.extend_from_slice(tree.children(child));
+                }
+            },
+            |out| {
+                out.extend(key_to_node.values().copied());
+            },
+            dirty,
+        )
     }
 
     fn record_match_deps(&mut self, subject: CascadeNodeId, recorder: MatchDepRecorder) {
@@ -1150,6 +1197,13 @@ impl RetainedCascadeTree {
         if desc_utils_changed {
             self.node_own_desc_utils[node_id.index()] = new_own_desc;
         }
+        self.viewport_index.unregister_node_sheets(node_id);
+        self.viewport_index.register_node_sheets(
+            node_id,
+            element.style_set(),
+            &self.node_own_desc_comps[node_id.index()],
+            &self.node_own_desc_utils[node_id.index()],
+        );
         if desc_comps_changed || desc_utils_changed {
             let mut stack: Vec<CascadeNodeId> = self.tree.children(node_id).to_vec();
             while let Some(child_id) = stack.pop() {
@@ -1180,17 +1234,15 @@ impl RetainedCascadeTree {
                 stack.extend_from_slice(self.tree.children(child_id));
             }
         }
-        let new_deps = element
-            .style_set()
-            .try_effective_deps_for_tree_node_with_ancestors(
-                &self.node_ancestor_comps[node_id.index()],
-                &self.node_ancestor_utils[node_id.index()],
-                &self.tree,
-                node_id,
-            )
-            .unwrap_or_default();
         let idx = node_id.index();
-        self.update_node_dep_flags(idx, element, &new_deps);
+        let (new_deps, effective_cq) = Self::effective_deps_and_cq(
+            element,
+            &self.node_ancestor_comps[idx],
+            &self.node_ancestor_utils[idx],
+            &self.tree,
+            node_id,
+        );
+        self.update_node_dep_flags(idx, element, &new_deps, effective_cq);
         let deps_changed = match self.tree.node_relation_deps(node_id) {
             Some(old) => *old != new_deps,
             None => !new_deps.all_relation_compounds().is_empty(),
@@ -1198,13 +1250,37 @@ impl RetainedCascadeTree {
         deps_changed || desc_comps_changed || desc_utils_changed
     }
 
-    fn update_node_dep_flags(
+    pub(super) fn effective_deps_and_cq(
+        element: &SnapshotElement,
+        ancestor_comps: &[SheetRef],
+        ancestor_utils: &[SheetRef],
+        tree: &ElementTree,
+        nid: CascadeNodeId,
+    ) -> (RelationDeps, bool) {
+        match element
+            .style_set()
+            .try_effective_deps_for_tree_node_with_ancestors(
+                ancestor_comps,
+                ancestor_utils,
+                tree,
+                nid,
+            ) {
+            Ok(deps) => {
+                let cq = deps.has_container_queries;
+                (deps, cq)
+            }
+            Err(_) => (RelationDeps::default(), true),
+        }
+    }
+
+    pub(super) fn update_node_dep_flags(
         &mut self,
         idx: usize,
         element: &SnapshotElement,
         deps: &RelationDeps,
+        effective_cq: bool,
     ) {
-        let has_cq = element.style_set().has_container_queries();
+        let has_cq = effective_cq || element.style_set().has_container_queries();
         let has_pres = self_states_has_presence(deps.self_states);
         if self.node_has_container_queries[idx] != has_cq {
             if has_cq {
@@ -1214,6 +1290,7 @@ impl RetainedCascadeTree {
             }
             self.node_has_container_queries[idx] = has_cq;
         }
+        self.node_effective_has_cq[idx] = effective_cq;
         if self.node_has_presence[idx] != has_pres {
             if has_pres {
                 self.presence_node_count += 1;
@@ -1268,16 +1345,14 @@ impl RetainedCascadeTree {
         for element in snapshot.elements() {
             if let Some(&nid) = self.key_to_node.get(&element.key()) {
                 let idx = nid.index();
-                let deps = element
-                    .style_set()
-                    .try_effective_deps_for_tree_node_with_ancestors(
-                        &self.node_ancestor_comps[idx],
-                        &self.node_ancestor_utils[idx],
-                        &self.tree,
-                        nid,
-                    )
-                    .unwrap_or_default();
-                self.update_node_dep_flags(idx, element, &deps);
+                let (deps, effective_cq) = Self::effective_deps_and_cq(
+                    element,
+                    &self.node_ancestor_comps[idx],
+                    &self.node_ancestor_utils[idx],
+                    &self.tree,
+                    nid,
+                );
+                self.update_node_dep_flags(idx, element, &deps, effective_cq);
                 node_deps[idx] = deps;
             }
         }
@@ -1328,7 +1403,7 @@ impl RetainedCascadeTree {
         }
     }
 
-    /// 清除全部容器节点上缓存的测量尺寸（用于条件循环报错后强制下次重算）。
+    /// 清除全部容器节点上缓存的测量尺寸（用于条件循环报错或增量视口变更后重置两阶段基线）。
     pub(super) fn clear_container_measures(&mut self) {
         if !self.is_active() {
             return;
@@ -1347,6 +1422,30 @@ impl RetainedCascadeTree {
             let tree = Arc::make_mut(&mut self.tree);
             for node_id in to_clear {
                 tree.set_container_size(node_id, None);
+            }
+        }
+    }
+
+    /// 将全部静态主体可能命中 `@container` 查询的节点（及其子树）与读取过 `cq*` 单位的节点加入脏集，
+    /// 配合 `clear_container_measures` 确保增量视口重排 Phase 1 从 `container_size == None` 起步，
+    /// 与全量构建两阶段严格一致，同时不唤醒同一组件 `css!` 中与 `@container` 规则无关的兄弟节点。
+    pub(super) fn enqueue_container_query_nodes(&self, dirty: &mut BTreeSet<CascadeNodeId>) {
+        if !self.is_active() {
+            return;
+        }
+        self.viewport_index.enqueue_container_unit_nodes(dirty);
+        if !self.has_any_container_queries() {
+            return;
+        }
+        for &nid in self.id_to_node.values() {
+            if self
+                .node_effective_has_cq
+                .get(nid.index())
+                .copied()
+                .unwrap_or(false)
+            {
+                dirty.insert(nid);
+                self.enqueue_subtree(nid, dirty);
             }
         }
     }

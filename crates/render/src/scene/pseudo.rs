@@ -20,7 +20,7 @@ use zenui_style::cascade::{
     Inherited, LengthPercentageOrAuto, MatchDepRecorder, PseudoElementMask, Resolve, ResolveInput,
     ResolveOutput, StandardProperty, TextAlignVal, TextDecorationLineFlags, TextDecorationStyleVal,
     TextDecorationThicknessVal, TextOverflowVal, TextShadowLayer, ThemeGeneration,
-    WrittenProperties,
+    ViewportUseFlags, WrittenProperties,
 };
 use zenui_style::{Color, Direction, TextDecoration};
 
@@ -230,12 +230,13 @@ pub(super) struct PseudoNodeEntry {
     pub(super) text_content: String,
 }
 
-/// 元素级伪元素解析结果（生成盒 + `::placeholder` / `::selection` 覆写）。
+/// 元素级伪元素解析结果（生成盒 + `::placeholder` / `::selection` 覆写 + 动态视口读取位）。
 pub(super) struct ResolvedPseudos {
     pub(super) before: Option<ResolvedPseudoBox>,
     pub(super) after: Option<ResolvedPseudoBox>,
     pub(super) placeholder: Option<PlaceholderVisual>,
     pub(super) selection: Option<SelectionVisual>,
+    pub(super) viewport_used: ViewportUseFlags,
 }
 
 /// 计算 `<text-input>` 当前显示文本应使用的 [`TextStyle`]（占位符激活时直接复用已合成的 `::placeholder` 排版覆写）。
@@ -290,8 +291,15 @@ pub(super) fn refresh_animated_inline_pseudos(
         cascade_env,
     };
 
+    let mut ignored_vp = ViewportUseFlags::NONE;
     if has_ph {
-        let fresh_ph = resolve_placeholder_visual(&ctx, owner_resolved, owner_logical_align, None)?;
+        let fresh_ph = resolve_placeholder_visual(
+            &ctx,
+            owner_resolved,
+            owner_logical_align,
+            None,
+            &mut ignored_vp,
+        )?;
         if paint_visuals
             .as_deref()
             .and_then(|v| v.placeholder_visual.as_ref())
@@ -302,7 +310,7 @@ pub(super) fn refresh_animated_inline_pseudos(
         }
     }
     if has_sel {
-        let fresh_sel = resolve_selection_visual(&ctx, None)?;
+        let fresh_sel = resolve_selection_visual(&ctx, None, &mut ignored_vp)?;
         if paint_visuals
             .as_deref()
             .and_then(|v| v.selection_visual.as_ref())
@@ -442,6 +450,7 @@ pub(super) fn resolve_pseudo_elements(
         cascade_env,
     };
 
+    let mut viewport_used = ViewportUseFlags::NONE;
     let allow_boxes = !intrinsic.is_leaf();
     let before = if allow_boxes && mask.contains(PseudoElementMask::BEFORE) {
         resolve_generated_box(
@@ -451,6 +460,7 @@ pub(super) fn resolve_pseudo_elements(
             owner_logical_align,
             calcs,
             dep_recorder.as_deref_mut(),
+            &mut viewport_used,
         )?
     } else {
         None
@@ -463,6 +473,7 @@ pub(super) fn resolve_pseudo_elements(
             owner_logical_align,
             calcs,
             dep_recorder.as_deref_mut(),
+            &mut viewport_used,
         )?
     } else {
         None
@@ -474,17 +485,23 @@ pub(super) fn resolve_pseudo_elements(
                 owner_resolved,
                 owner_logical_align,
                 dep_recorder.as_deref_mut(),
+                &mut viewport_used,
             )?
         } else {
             None
         };
     let selection = if mask.contains(PseudoElementMask::SELECTION) {
-        resolve_selection_visual(&ctx, dep_recorder)?
+        resolve_selection_visual(&ctx, dep_recorder, &mut viewport_used)?
     } else {
         None
     };
 
-    if before.is_none() && after.is_none() && placeholder.is_none() && selection.is_none() {
+    if before.is_none()
+        && after.is_none()
+        && placeholder.is_none()
+        && selection.is_none()
+        && viewport_used.is_empty()
+    {
         return Ok(None);
     }
     Ok(Some(ResolvedPseudos {
@@ -492,6 +509,7 @@ pub(super) fn resolve_pseudo_elements(
         after,
         placeholder,
         selection,
+        viewport_used,
     }))
 }
 
@@ -517,8 +535,10 @@ fn resolve_generated_box(
     owner_logical_align: TextAlignVal,
     calcs: &mut CalcArena,
     dep_recorder: Option<&mut MatchDepRecorder>,
+    viewport_used: &mut ViewportUseFlags,
 ) -> Result<Option<ResolvedPseudoBox>, SceneError> {
     let out = ctx.run(slot.to_cascade(), dep_recorder)?;
+    *viewport_used |= out.viewport_used;
     // CSS Generated Content：仅当 `content` 为文本值（含空串 `""`）且 `display != none` 时生成盒。
     let ContentVal::Text(content_text) = &out.style.props.content_val else {
         return Ok(None);
@@ -668,8 +688,10 @@ fn resolve_placeholder_visual(
     owner_resolved: ResolvedStyle,
     owner_logical_align: TextAlignVal,
     dep_recorder: Option<&mut MatchDepRecorder>,
+    viewport_used: &mut ViewportUseFlags,
 ) -> Result<Option<PlaceholderVisual>, SceneError> {
     let out = ctx.run(CascadePseudoElement::Placeholder, dep_recorder)?;
+    *viewport_used |= out.viewport_used;
     let raw_exp = out.written_explicit;
     if raw_exp.is_empty() {
         return Ok(None);
@@ -717,8 +739,10 @@ fn resolve_placeholder_visual(
 fn resolve_selection_visual(
     ctx: &PseudoResolveCtx<'_>,
     dep_recorder: Option<&mut MatchDepRecorder>,
+    viewport_used: &mut ViewportUseFlags,
 ) -> Result<Option<SelectionVisual>, SceneError> {
     let out = ctx.run(CascadePseudoElement::Selection, dep_recorder)?;
+    *viewport_used |= out.viewport_used;
     let raw_exp = out.written_explicit;
     if raw_exp.is_empty() {
         return Ok(None);

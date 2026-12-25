@@ -35,7 +35,8 @@ impl Host {
         let Some(mut snapshot) = window.last_snapshot.take() else {
             return Ok(());
         };
-        let result = self.apply_row_windows(window, &mut snapshot, pending);
+        let target_size = client_size(window.hwnd())?;
+        let result = self.apply_row_windows(window, &mut snapshot, pending, target_size);
         match result {
             Ok(scene) => {
                 let facts_changed = commit_scene(self, window, &snapshot, scene);
@@ -729,9 +730,6 @@ impl Host {
 
     /// 捕获丢失（例如系统抢走指针）：结束按压与 thumb 拖动，释放 runtime 捕获。
     pub(super) fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        if std::mem::replace(&mut window.in_size_move, false) {
-            crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
-        }
         let drag = if let Some(drag) = window.scrollbar_drag.take() {
             if drag.scrolled
                 && let Some(node) = drag.target
@@ -766,14 +764,14 @@ impl Host {
             window.paint_requested = true;
         }
         self.refresh_cursor(window);
+        if window.in_size_move {
+            self.leave_size_move_window(window)?;
+        }
         Ok(())
     }
 
     /// 焦点丢失：清除按住瞬态、thumb 拖动与组合，并让下一帧不再绘制按下状态。
     pub(super) fn focus_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        if std::mem::replace(&mut window.in_size_move, false) {
-            crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
-        }
         window.char_suppression = None;
         // 失焦后 Alt 的按下状态不再可信；助记符不能停在显示状态。
         if window.access_keys_visible {
@@ -801,12 +799,16 @@ impl Host {
         }
         let _ = self.runtime.release_pointer_capture_of(window.ctx);
         window.pointer_buttons = PointerButtons::NONE;
-        let cancelled = self.cancel_compositions(window)?;
+        let cancel_result = self.cancel_compositions(window);
+        let cancelled = cancel_result.as_ref().copied().unwrap_or(false);
         if cancelled || was_pressed || was_dragging || was_keyboard_pressed {
             window.paint_requested = true;
         }
         self.refresh_cursor(window);
-        Ok(())
+        if window.in_size_move {
+            self.leave_size_move_window(window)?;
+        }
+        cancel_result.map(|_| ())
     }
 
     /// 目标消息窗口的快捷键表，以及本次按键是否必须让给编辑器或 IME。

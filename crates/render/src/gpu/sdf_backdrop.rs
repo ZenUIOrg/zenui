@@ -17,7 +17,8 @@ use super::sdf_planner::{
 };
 use super::{RenderPalette, resolve_color};
 
-/// 尝试将元素的背景/圆角/边框/外阴影降级为原生 GPU SDF 实例列表；不支持的特性返回 `None` 交由 Vello。
+/// 尝试将元素的背景/圆角/边框/外阴影降级为原生 GPU SDF 实例列表并追加至复用暂存缓冲；
+/// 不支持的特性返回 `None` 并无损回滚追加内容，交由 Vello 处理。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_build_element_sdf_backdrop(
     element: &PaintElement,
@@ -29,7 +30,47 @@ pub(super) fn try_build_element_sdf_backdrop(
     palette: RenderPalette,
     pt: &PropertyTrees,
     item: &DisplayItem,
+    shadows_arena: &mut Vec<ShadowInstance>,
+    quads_arena: &mut Vec<QuadInstance>,
 ) -> Option<(SdfPayload, [f32; 4])> {
+    let shadow_start = shadows_arena.len();
+    let quad_start = quads_arena.len();
+    let Some(overall_bounds) = try_build_element_sdf_backdrop_inner(
+        element,
+        sx,
+        sy,
+        tx,
+        ty,
+        clip_phys,
+        palette,
+        pt,
+        item,
+        shadows_arena,
+        quads_arena,
+    ) else {
+        shadows_arena.truncate(shadow_start);
+        quads_arena.truncate(quad_start);
+        return None;
+    };
+    let shadows = shadow_start..shadows_arena.len();
+    let quads = quad_start..quads_arena.len();
+    Some((SdfPayload::Element { shadows, quads }, overall_bounds))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_build_element_sdf_backdrop_inner(
+    element: &PaintElement,
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+    clip_phys: [f32; 4],
+    palette: RenderPalette,
+    pt: &PropertyTrees,
+    item: &DisplayItem,
+    shadows: &mut Vec<ShadowInstance>,
+    quads: &mut Vec<QuadInstance>,
+) -> Option<[f32; 4]> {
     // 带 `backdrop-filter` 的元素回退到 Vello 路径。
     if pt.effects.get(item.effect_id).has_active_backdrop_filter() {
         return None;
@@ -54,7 +95,6 @@ pub(super) fn try_build_element_sdf_backdrop(
     let border_bounds = [bx0, by0, bx1, by1];
 
     // 1. 解析外阴影（拒绝 `inset` 阴影及非等径模糊阴影）。
-    let mut shadows = Vec::new();
     let mut overall_bounds = [
         f32::INFINITY,
         f32::INFINITY,
@@ -89,7 +129,7 @@ pub(super) fn try_build_element_sdf_backdrop(
                 ty,
                 uniform_scale,
                 clip_phys,
-                &mut shadows,
+                shadows,
                 &mut overall_bounds,
             )?;
         }
@@ -110,7 +150,7 @@ pub(super) fn try_build_element_sdf_backdrop(
             ty,
             uniform_scale,
             clip_phys,
-            &mut shadows,
+            shadows,
             &mut overall_bounds,
         )?;
     }
@@ -204,7 +244,6 @@ pub(super) fn try_build_element_sdf_backdrop(
     }
 
     let bg_rgba = style.background().map(resolve_color).filter(|c| c[3] > 0);
-    let mut quads = Vec::new();
 
     if let Some(imgs) = images {
         if imgs.len() != 1 {
@@ -371,7 +410,7 @@ pub(super) fn try_build_element_sdf_backdrop(
     if overall_bounds[2] <= overall_bounds[0] || overall_bounds[3] <= overall_bounds[1] {
         overall_bounds = [0.0; 4];
     }
-    Some((SdfPayload::Element { shadows, quads }, overall_bounds))
+    Some(overall_bounds)
 }
 
 #[allow(clippy::too_many_arguments)]

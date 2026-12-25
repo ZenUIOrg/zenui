@@ -23,7 +23,7 @@ use zenui_style::cascade::motion_ir::{
 };
 use zenui_style::cascade::{
     CapabilityMatrix, CompiledSheet, ComputedStyle, DisplayVal, Environment, KeyframesDef,
-    StandardProperty, WrittenProperties,
+    StandardProperty, ViewportUseFlags, WrittenProperties,
 };
 
 use super::pseudo::PseudoSlot;
@@ -217,12 +217,17 @@ impl MotionEngine {
         &self.active_keys
     }
 
-    /// 只读判定节点在本帧是否可以安全走 O(K) 纯绘制增量动效路径（无布局/文本/继承/`fixed-cb`/`display` 动画）。
+    /// 只读判定节点在本帧是否可以安全走 O(K) 纯绘制/叶变换增量动效路径（无布局/文本/继承/`display` 动画）。
+    ///
+    /// 对严格叶节点（`!has_children`），纯 2D 变换（`transform`/`translate`/`scale`/`rotate`）
+    /// 与持续运行中的纯绘制/纯变换 `@keyframes`（如 `<icon class="animate-spin">`）同样安全，
+    /// 因为无后代节点可受 `position: fixed` 包含块变化影响。
     pub(super) fn is_paint_only_incremental_safe(
         &self,
         key: MotionKey,
         target: &Arc<ComputedStyle>,
         has_children: bool,
+        env: &Environment,
         animations_enabled: bool,
     ) -> bool {
         if target.layout.display == DisplayVal::None {
@@ -230,17 +235,28 @@ impl MotionEngine {
         }
         let motion_opt = target.effects.as_deref().and_then(|e| e.motion.as_deref());
         let has_anim_decl = motion_opt.is_some_and(MotionStyle::has_any_animation);
-        if has_anim_decl {
-            return false;
-        }
         let is_prop_safe = |prop: AnimatableProp| -> bool {
             let cat = anim_category(prop);
             if cat.contains(AnimCategoryFlags::LAYOUT)
                 || cat.contains(AnimCategoryFlags::TEXT)
                 || cat.contains(AnimCategoryFlags::DISCRETE)
-                || cat.contains(AnimCategoryFlags::AFFECTS_FIXED_CB)
             {
                 return false;
+            }
+            if cat.contains(AnimCategoryFlags::AFFECTS_FIXED_CB) {
+                let is_leaf_transform = !has_children
+                    && matches!(
+                        prop,
+                        AnimatableProp::Standard(
+                            StandardProperty::Transform
+                                | StandardProperty::Translate
+                                | StandardProperty::Scale
+                                | StandardProperty::Rotate
+                        )
+                    );
+                if !is_leaf_transform {
+                    return false;
+                }
             }
             if matches!(prop, AnimatableProp::Standard(StandardProperty::Display)) {
                 return false;
@@ -254,8 +270,35 @@ impl MotionEngine {
             true
         };
         if let Some(state) = self.nodes.get(&key) {
-            if state.last_display_none || !state.animations.is_empty() {
+            if state.last_display_none {
                 return false;
+            }
+            if has_anim_decl || !state.animations.is_empty() {
+                // 仅放行已在运行、目标样式未变且全部关键帧属性均属于安全纯绘制/叶变换集合的叶节点动画。
+                if has_children
+                    || !animations_enabled
+                    || state.last_target != *target
+                    || state.animations.is_empty()
+                    || !has_anim_decl
+                {
+                    return false;
+                }
+                for inst in &state.animations {
+                    if !inst.cached_timeline.animated_custom.is_empty()
+                        || env_affects_keyframe_timeline(
+                            &inst.cached_env,
+                            env,
+                            inst.cached_timeline.viewport_used,
+                        )
+                        || !all_animatable_standard_props()
+                            .iter()
+                            .copied()
+                            .filter(|&sp| inst.cached_timeline.animated_standard.contains(sp))
+                            .all(|sp| is_prop_safe(AnimatableProp::Standard(sp)))
+                    {
+                        return false;
+                    }
+                }
             }
             if !state.transitions.keys().all(|&p| is_prop_safe(p)) {
                 return false;
@@ -271,6 +314,9 @@ impl MotionEngine {
                 }
             }
             return true;
+        }
+        if has_anim_decl {
+            return false;
         }
         let has_trans = motion_opt.is_some_and(MotionStyle::has_any_transition);
         if !has_trans {
@@ -755,7 +801,11 @@ impl MotionEngine {
                     let mut cloned = existing.clone();
                     if cloned.cached_base != *target
                         || cloned.cached_kf != *kf
-                        || cloned.cached_env != *input.env
+                        || env_affects_keyframe_timeline(
+                            &cloned.cached_env,
+                            input.env,
+                            cloned.cached_timeline.viewport_used,
+                        )
                     {
                         cloned.cached_base = Arc::clone(target);
                         cloned.cached_kf = kf.clone();
@@ -926,6 +976,91 @@ impl MotionEngine {
             finite_deadline_ms,
         }
     }
+}
+
+/// 判断环境变化是否会影响已编译的关键帧时间线：未读取视口/DPR 轴的 `@keyframes`（如 `spin`）
+/// 在窗口拖拽缩放期间跳过重编译；使用穷举字段解构确保新增 `Environment` 字段不会静默漏检。
+fn env_affects_keyframe_timeline(
+    old: &Environment,
+    new: &Environment,
+    used: ViewportUseFlags,
+) -> bool {
+    if old == new {
+        return false;
+    }
+    let Environment {
+        viewport_width: old_vw,
+        viewport_height: old_vh,
+        device_pixel_ratio: old_dpr,
+        initial_root_font_size: old_init_fs,
+        root_font_size: old_root_fs,
+        text_scale: old_text_scale,
+        direction: old_dir,
+        media_type: old_media,
+        color_scheme: old_scheme,
+        reduced_motion: old_rm,
+        contrast: old_contrast,
+        forced_colors: old_fc,
+        pointer: old_ptr,
+        any_pointer: old_any_ptr,
+        hover: old_hover,
+        any_hover: old_any_hover,
+        system_colors: old_sys,
+        default_root_color: old_drc,
+        theme_vars: old_tv,
+        capability: old_cap,
+        strict_theme_tokens: old_strict,
+        registered_fonts: old_fonts,
+    } = old;
+    let Environment {
+        viewport_width: new_vw,
+        viewport_height: new_vh,
+        device_pixel_ratio: new_dpr,
+        initial_root_font_size: new_init_fs,
+        root_font_size: new_root_fs,
+        text_scale: new_text_scale,
+        direction: new_dir,
+        media_type: new_media,
+        color_scheme: new_scheme,
+        reduced_motion: new_rm,
+        contrast: new_contrast,
+        forced_colors: new_fc,
+        pointer: new_ptr,
+        any_pointer: new_any_ptr,
+        hover: new_hover,
+        any_hover: new_any_hover,
+        system_colors: new_sys,
+        default_root_color: new_drc,
+        theme_vars: new_tv,
+        capability: new_cap,
+        strict_theme_tokens: new_strict,
+        registered_fonts: new_fonts,
+    } = new;
+    if (used.contains(ViewportUseFlags::WIDTH) && old_vw != new_vw)
+        || (used.contains(ViewportUseFlags::HEIGHT) && old_vh != new_vh)
+        || (used.contains(ViewportUseFlags::DPR) && old_dpr != new_dpr)
+    {
+        return true;
+    }
+    old_init_fs != new_init_fs
+        || old_root_fs != new_root_fs
+        || old_text_scale != new_text_scale
+        || old_dir != new_dir
+        || old_media != new_media
+        || old_scheme != new_scheme
+        || old_rm != new_rm
+        || old_contrast != new_contrast
+        || old_fc != new_fc
+        || old_ptr != new_ptr
+        || old_any_ptr != new_any_ptr
+        || old_hover != new_hover
+        || old_any_hover != new_any_hover
+        || old_sys != new_sys
+        || old_drc != new_drc
+        || old_tv != new_tv
+        || old_cap != new_cap
+        || old_strict != new_strict
+        || old_fonts != new_fonts
 }
 
 /// 收集两个 [`ComputedStyle`] 间发生变化的全部可动画属性（标准物理长手 + 已注册自定义属性）。

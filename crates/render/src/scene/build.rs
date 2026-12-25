@@ -18,7 +18,8 @@ use zenui_presentation::{
 };
 use zenui_style::Cursor;
 use zenui_style::cascade::{
-    ComputedStyle, Environment, MatchDepRecorder, StandardProperty, ThemeVars, WrittenProperties,
+    ComputedStyle, Environment, MatchDepRecorder, StandardProperty, ThemeVars, ViewportUseFlags,
+    WrittenProperties,
 };
 use zenui_style::vocabulary::Role;
 
@@ -134,6 +135,8 @@ pub(super) struct ElementLayout {
     pub(super) intrinsic_aspect_ratio: Option<f32>,
     /// 逻辑化物理对齐前的原始 `TextAlignVal`（供 S06 预布局动效重投影复用）。
     pub(super) owner_logical_align: zenui_style::cascade::TextAlignVal,
+    /// 本元素及其伪元素本次级联解析实际读取的动态视口/DPR 轴标志。
+    pub(super) viewport_used: ViewportUseFlags,
 }
 
 /// 解析一个元素。
@@ -238,6 +241,7 @@ pub(super) fn element_layout(
         cascade_transform,
         mut paint_visuals,
         order,
+        mut viewport_used,
     ) = match cascade_overlay {
         Some(res) => (
             Some((res.style, res.read_parent_non_inherited)),
@@ -246,6 +250,7 @@ pub(super) fn element_layout(
             res.cascade_transform,
             res.paint_visuals,
             res.order,
+            res.viewport_used,
         ),
         None => (
             None,
@@ -254,6 +259,7 @@ pub(super) fn element_layout(
             None,
             None,
             0,
+            ViewportUseFlags::NONE,
         ),
     };
     let (pseudo_before, pseudo_after) = if let Some((ref primary, _)) = cascade_computed
@@ -268,6 +274,7 @@ pub(super) fn element_layout(
             calcs,
             dep_recorder,
         )? {
+        viewport_used |= pseudos.viewport_used;
         merge_pseudo_paint_visuals(&mut paint_visuals, pseudos.placeholder, pseudos.selection);
         (pseudos.before, pseudos.after)
     } else {
@@ -381,6 +388,7 @@ pub(super) fn element_layout(
         written_explicit,
         intrinsic_aspect_ratio,
         owner_logical_align,
+        viewport_used,
     })
 }
 
@@ -663,8 +671,13 @@ impl<'a> Builder<'a> {
         let key = element.key();
         let computed = layout.cascade_computed.as_ref().map(|(c, _)| Arc::clone(c));
         if let Some((style, read_parent_non_inherited)) = layout.cascade_computed {
-            self.cascade
-                .set_computed_cached(key, style, read_parent_non_inherited, dep_recorder);
+            self.cascade.set_computed_cached(
+                key,
+                style,
+                read_parent_non_inherited,
+                dep_recorder,
+                layout.viewport_used,
+            );
         }
         let node = match layout.intrinsic {
             Intrinsic::TextInput => {

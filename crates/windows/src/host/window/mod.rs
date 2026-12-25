@@ -9,8 +9,9 @@ use super::*;
 
 use crate::host::clipboard::NativeClipboard;
 use crate::host::gpu::{
-    DeviceLossSignal, LossPhase, create_surface, install_loss_callback, request_backend,
-    surface_configuration, target_config,
+    DCompWindowState, DeviceLossSignal, LossPhase, ResizeSyncFence, backdrop_surface_configuration,
+    create_visual_surface, install_loss_callback, request_backend, schedule_motion_frame,
+    surface_configuration, sync_backdrop_surface, target_config,
 };
 use crate::host::ime::{focused_composition, focused_input};
 use crate::host::input::host_key;
@@ -114,29 +115,42 @@ impl Host {
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
-            // DirectComposition 视觉承载交换链：DWM 合成视觉内容而不是缩放
-            // 上一帧，窗口缩放（尤其快速拖动）时文字不会先拉伸再回弹。
-            // 代价是 RenderDoc 无法抓取这类交换链。
+            // 宿主经 `SurfaceTargetUnsafe::CompositionVisual` 直接管理 DirectComposition 视觉树，
+            // 并设置 `DontWait` 防止 `get_current_texture()` 在 240Hz 拖拽缩放下阻塞等待帧延迟对象。
             backend_options: wgpu::BackendOptions {
                 dx12: wgpu::Dx12BackendOptions {
                     presentation_system: wgpu::Dx12SwapchainKind::DxgiFromVisual,
+                    latency_waitable_object: wgpu::Dx12UseFrameLatencyWaitableObject::DontWait,
                     ..Default::default()
                 },
                 ..Default::default()
             },
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let surface = create_surface(&instance, hwnd, hinstance)?;
+        let (init_w, init_h) = client_size(hwnd)?;
+        let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
+        // 安全：`dcomp` 最终装入 `WindowHost` 并声明在 `surface`/`backdrop_surface` 之后，严格晚于二者释放。
+        let backdrop_surface =
+            unsafe { create_visual_surface(&instance, dcomp.backdrop_visual_raw()) }?;
+        // 安全：同上。
+        let surface = unsafe { create_visual_surface(&instance, dcomp.content_visual_raw()) }?;
         let (adapter, device, queue) = request_backend(&instance, &surface)?;
+        let adapter_is_warp = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let resize_fence = ResizeSyncFence::new(&device);
         // 回调在配置与渲染器创建之前安装：staging 期间的丢失也必须进入信号，
         // 而不是在第一次取纹理时被当成 API misuse。
         let loss = Arc::new(DeviceLossSignal::new());
         install_loss_callback(&device, &loss, 1);
-        let surface_config = surface_configuration(&adapter, &surface, hwnd)?;
+        let backdrop_config = backdrop_surface_configuration(&adapter, &backdrop_surface)?;
+        backdrop_surface.configure(&device, &backdrop_config);
+        let surface_config = surface_configuration(&adapter, &surface, init_w, init_h)?;
         surface.configure(&device, &surface_config);
+        dcomp.commit()?;
         let format = surface_config.format;
         let target = target_config(format, surface_config.width, surface_config.height)?;
         let renderer = GpuRenderer::from_parts(&device, &queue, target);
+        let theme_light = zenui_style::theme::Theme::light();
+        let theme_dark = zenui_style::theme::Theme::dark();
 
         // worker 只向当前存在的一个 HWND 投递一条合并后的消息；runtime 访问留在
         // UI 线程，关闭标志阻止宿主析构后的迟到投递。
@@ -198,10 +212,14 @@ impl Host {
             runtime,
             _instance: instance,
             adapter,
+            adapter_is_warp,
+            resize_fence,
             device,
             queue,
             renderer,
             renderer_target: target,
+            theme_light,
+            theme_dark,
             text_assets,
             format,
             hinstance,
@@ -262,16 +280,36 @@ impl Host {
             ole: None,
         };
         let scene_cache = host.new_scene_cache();
-        host.insert_window(WindowHost::new(
+        let mut primary_window = WindowHost::new(
             window,
             menu,
             primary_info.window,
             primary_info.spec.title().to_owned(),
+            dcomp,
+            backdrop_surface,
+            backdrop_config,
             surface,
             surface_config,
             blink_timer,
             scene_cache,
-        ));
+        );
+        let initial_theme = if host.system_preferences.high_contrast() {
+            zenui_style::theme::Theme::high_contrast(high_contrast_colors())
+        } else {
+            match config.appearance {
+                Appearance::Light => host.theme_light.clone(),
+                Appearance::Dark => host.theme_dark.clone(),
+            }
+        };
+        if let Ok(pal) = zenui_render::RenderPalette::from_theme(&initial_theme) {
+            sync_backdrop_surface(
+                &host.device,
+                &host.queue,
+                &mut primary_window,
+                pal.background,
+            );
+        }
+        host.insert_window(primary_window);
         for diagnostic in startup_diagnostics {
             host.push_diagnostic(HostDiagnostic::runtime_diagnostic(None, diagnostic));
         }
@@ -352,6 +390,8 @@ impl Host {
         // 已提交场景仍可读（隐藏诊断与滚动读数），但显示后的第一帧必须
         // 从当前快照重建，不能复用隐藏前的退出记录或旧树。
         if let Some(window) = self.windows.get_mut(ctx.key()) {
+            window.staged_resize_frame = None;
+            window.last_presented_geom = None;
             window.scene_cache.clear_overlay_animations();
             window.smooth_scroll.clear();
             window.vblank_active = false;
@@ -873,10 +913,16 @@ impl Host {
         let keys: Vec<&'static str> = self
             .windows
             .iter()
-            .filter_map(|(key, window)| window.vblank_active.then_some(*key))
+            .filter_map(|(key, window)| {
+                (window.vblank_active && !window.in_size_move).then_some(*key)
+            })
             .collect();
         for key in keys {
             let result = self.with_window(key, |host, window| {
+                if window.in_size_move {
+                    window.vblank_active = false;
+                    return Ok(());
+                }
                 if window.close_requested
                     || !window.enabled
                     || !host.runtime.window_visible(window.ctx)
@@ -907,6 +953,7 @@ impl Host {
         let active = self.show_windows
             && self.windows.values().any(|window| {
                 window.vblank_active
+                    && !window.in_size_move
                     && !window.close_requested
                     && window.enabled
                     && self.runtime.window_visible(window.ctx)
@@ -915,8 +962,35 @@ impl Host {
         let _ = self.vblank.set_active(active);
     }
 
-    /// 切换窗口的 `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` 模态缩放标志；进入模态循环时解除批处理
-    /// 重绘抑制，退出缩放时补发延后的无障碍发布。
+    /// 统一退出模态缩放清理（供 `WM_EXITSIZEMOVE`、`WM_CANCELMODE`、`WM_CAPTURECHANGED` 与 `WM_KILLFOCUS` 共用）：
+    /// 释放残留暂存帧、补发延后无障碍树、将过分配的 512px 分桶交换链收缩回精确客户区并恢复动效节拍。
+    pub(super) fn leave_size_move_window(
+        &mut self,
+        window: &mut WindowHost,
+    ) -> Result<(), HostError> {
+        let was_active = std::mem::replace(&mut window.in_size_move, false);
+        window.staged_resize_frame = None;
+        if was_active {
+            crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+        }
+        let needs_shrink = client_size(window.hwnd()).ok().is_some_and(|(w, h)| {
+            w > 0
+                && h > 0
+                && (window.surface_config.width != w || window.surface_config.height != h)
+        });
+        if needs_shrink && !window.close_requested {
+            window.last_presented_geom = None;
+            window.paint_requested = true;
+            self.render_current(window)?;
+        } else if was_active || window.scene.as_ref().is_some_and(Scene::is_animating) {
+            schedule_motion_frame(self, window);
+        }
+        Ok(())
+    }
+
+    /// 切换窗口的 `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE` 模态缩放标志：
+    /// - 进入模态循环时解除批处理重绘抑制、暂停独立 VBlank 节拍（保留 `motion_clock`）；
+    /// - 退出模态循环或 `WM_CANCELMODE` 时调用 [`Self::leave_size_move_window`] 完成收缩与节拍恢复。
     pub(super) fn set_in_size_move(&mut self, hwnd: HWND, active: bool) {
         if active {
             self.in_message_batch = false;
@@ -924,12 +998,23 @@ impl Host {
         let Some(key) = self.key_for(hwnd) else {
             return;
         };
-        if let Some(window) = self.windows.get_mut(key) {
-            let was_active = window.in_size_move;
-            window.in_size_move = active;
-            if was_active && !active {
-                crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+        if active {
+            if let Some(window) = self.windows.get_mut(key) {
+                window.in_size_move = true;
+                if let Some(timer) = window.motion_timer.take() {
+                    // 安全：定时器属于本窗口；重复销毁安全。
+                    unsafe {
+                        let _ = KillTimer(Some(window.hwnd()), timer);
+                    }
+                }
+                window.vblank_active = false;
             }
+            self.sync_vblank_state();
+            return;
+        }
+        let result = self.with_window(key, |host, window| host.leave_size_move_window(window));
+        if let Err(error) = result {
+            self.deferred_error.get_or_insert(error);
         }
     }
 
@@ -1207,8 +1292,17 @@ impl Host {
         // 安全：HWND 在窗口条目析构前有效；定时器随窗口销毁。
         let blink_timer = unsafe { SetTimer(Some(hwnd), CARET_BLINK_TIMER, CARET_BLINK_MS, None) };
         let blink_timer = (blink_timer != 0).then_some(blink_timer);
-        let surface = create_surface(&self._instance, hwnd, self.hinstance)?;
-        let config = surface_configuration(&self.adapter, &surface, hwnd)?;
+        let (init_w, init_h) = client_size(hwnd)?;
+        let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
+        // 安全：`dcomp` 装入 `WindowHost` 后严格晚于 `backdrop_surface`/`surface` 释放。
+        let backdrop_surface =
+            unsafe { create_visual_surface(&self._instance, dcomp.backdrop_visual_raw()) }?;
+        // 安全：同上。
+        let surface =
+            unsafe { create_visual_surface(&self._instance, dcomp.content_visual_raw()) }?;
+        let backdrop_config = backdrop_surface_configuration(&self.adapter, &backdrop_surface)?;
+        backdrop_surface.configure(&self.device, &backdrop_config);
+        let config = surface_configuration(&self.adapter, &surface, init_w, init_h)?;
         if config.format != self.format {
             // 零窗口恢复时用旧格式建了过渡 renderer；窗口的 surface 格式可能
             // 不同，必须在第一次绘制前换到新格式。
@@ -1218,17 +1312,33 @@ impl Host {
             self.renderer_target = target;
         }
         surface.configure(&self.device, &config);
+        dcomp.commit()?;
         let scene_cache = self.new_scene_cache();
-        self.insert_window(WindowHost::new(
+        let mut new_window = WindowHost::new(
             window,
             menu,
             info.window,
             info.spec.title().to_owned(),
+            dcomp,
+            backdrop_surface,
+            backdrop_config,
             surface,
             config,
             blink_timer,
             scene_cache,
-        ));
+        );
+        let initial_theme = if self.system_preferences.high_contrast() {
+            zenui_style::theme::Theme::high_contrast(high_contrast_colors())
+        } else {
+            match self.runtime.appearance() {
+                Appearance::Light => self.theme_light.clone(),
+                Appearance::Dark => self.theme_dark.clone(),
+            }
+        };
+        if let Ok(pal) = zenui_render::RenderPalette::from_theme(&initial_theme) {
+            sync_backdrop_surface(&self.device, &self.queue, &mut new_window, pal.background);
+        }
+        self.insert_window(new_window);
         Ok(WindowAdd::Added)
     }
 
@@ -1368,6 +1478,8 @@ impl Host {
             window.paint_region = false;
         }
         if !show {
+            window.staged_resize_frame = None;
+            window.last_presented_geom = None;
             window.vblank_active = false;
             window.in_size_move = false;
             window.clear_pointer_transients();
@@ -1422,6 +1534,7 @@ impl Host {
         window.enabled = enabled;
         if !enabled {
             let was_size_move = std::mem::replace(&mut window.in_size_move, false);
+            window.staged_resize_frame = None;
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -1645,6 +1758,9 @@ impl WindowHost {
         menu: Option<WindowMenu>,
         ctx: WindowCtx,
         title: String,
+        dcomp: DCompWindowState,
+        backdrop_surface: wgpu::Surface<'static>,
+        backdrop_config: wgpu::SurfaceConfiguration,
         surface: wgpu::Surface<'static>,
         surface_config: wgpu::SurfaceConfiguration,
         blink_timer: Option<usize>,
@@ -1656,8 +1772,15 @@ impl WindowHost {
             ctx.activation_id(),
         ));
         Self {
+            staged_resize_frame: None,
             surface: Some(surface),
+            backdrop_surface: Some(backdrop_surface),
+            dcomp: Some(dcomp),
             surface_config,
+            backdrop_config,
+            backdrop_color: None,
+            last_presented_geom: None,
+            surface_needs_present: true,
             drop_target: None,
             native,
             menu,

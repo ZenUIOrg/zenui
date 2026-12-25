@@ -76,6 +76,8 @@ pub struct CompiledKeyframeTimeline {
     pub animated_custom: Vec<CustomPropId>,
     /// 预计算的动画影响类别并集（用于渲染器 O(1) 判断是否涉及布局或文本重排）。
     pub categories: AnimCategoryFlags,
+    /// 本时间线停点预编译期间实际读取的视口轴（无视口单位时缩放期间无需重编时间线）。
+    pub viewport_used: super::viewport_deps::ViewportUseFlags,
 }
 
 /// 单次关键帧时间线采样结果。
@@ -224,6 +226,7 @@ impl CompiledKeyframeTimeline {
             }
         }
 
+        let vp_scope = super::viewport_deps::ViewportUseScope::enter();
         let dir = base_style.props.direction;
         let used_scheme =
             compute_used_color_scheme(base_style.props.color_scheme.as_deref(), env.color_scheme);
@@ -562,6 +565,7 @@ impl CompiledKeyframeTimeline {
             animated_standard,
             animated_custom,
             categories,
+            viewport_used: vp_scope.finish(),
         }
     }
 }

@@ -5,9 +5,10 @@
 //! 直接复用全部几何；收到与已应用 revision 连续的 `PresentationDelta` 时，
 //! 只把实际改变布局输入的节点标记为脏并让 Taffy 的缓存跳过干净子树。
 //!
-//! 正确性优先：delta 与保留树无法逐键对应、根 key 序列变化、viewport 或
-//! text scale 变化时丢弃保留树全量重建，并由 `LayoutStats` 计数。全量构建
-//! 与保留构建发射同一份 `Scene`；保留只减少重排，不缩短元素列表。
+//! 正确性优先：delta 与保留树无法逐键对应、根 key 序列变化、direction 或
+//! text scale 变化时丢弃保留树全量重建，并由 `LayoutStats` 计数；viewport 与
+//! DPR 变化走增量视口依赖索引与就地重排，零全量重建。全量构建与保留构建
+//! 发射同一份 `Scene`；保留只减少重排，不缩短元素列表。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -238,6 +239,8 @@ pub(super) struct RetainedLayout {
     pub(super) last_layout_was_full: bool,
     /// 当前级联树内是否存在任意 Presence 入场/退场节点（为假时跳过全树 Presence 扫描）。
     pub(super) any_presence_nodes: bool,
+    /// 本帧视口变化是否跨过了包裹 `@keyframes` 的 `@media` 断点。
+    pub(super) keyframes_media_crossed: bool,
 }
 
 /// 快照的 key 索引；保留构建按 key 定位节点与父节点。
@@ -375,6 +378,7 @@ impl RetainedLayout {
             last_style_dirty_nodes: Vec::new(),
             last_layout_was_full: true,
             any_presence_nodes,
+            keyframes_media_crossed: false,
         };
         Ok((state, nodes_recomputed, styles_resolved))
     }
@@ -398,10 +402,11 @@ impl RetainedLayout {
         )
     }
 
-    /// 同一快照根下的重建：只重解析焦点与交互路径实际影响的样式。
+    /// 同一快照根下的重建：增量处理视口/DPR 变更、焦点与交互路径影响的样式。
     ///
     /// 外观切换会重解析全部元素（颜色可以来自 `dark:` 声明），但只有解析
-    /// 后的 Taffy 样式真的变化时才弄脏节点。返回 `(失效布局节点数, 样式解析次数)`。
+    /// 后的 Taffy 样式真的变化时才弄脏节点；视口逻辑尺寸变化时只更新合成根
+    /// 并增量重解析真正依赖视口/跨断点的元素。返回 `(失效布局节点数, 样式解析次数)`。
     pub(super) fn refresh(
         &mut self,
         snapshot: &PresentationSnapshot,
@@ -413,14 +418,65 @@ impl RetainedLayout {
     ) -> Result<(u64, u64), SceneError> {
         self.last_style_dirty_nodes.clear();
         self.last_layout_was_full = false;
+        self.keyframes_media_crossed = false;
         let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
-        let styles_resolved =
+        let (styles_resolved, viewport_size_changed) =
             self.refresh_styles(snapshot, viewport, env, paths, motion, &mut invalidated)?;
-        if !invalidated.is_empty() {
+        if !invalidated.is_empty() || viewport_size_changed {
             compute_layout(&mut self.tree, self.root, viewport, shaper)?;
         }
         self.record_inputs(snapshot, env, paths);
         Ok((invalidated.len() as u64, styles_resolved))
+    }
+
+    /// 增量应用视口或 DPR 变化：更新合成根尺寸、收集受 `@media` 断点跨越与动态视口轴影响的
+    /// 级联脏节点，返回视口逻辑宽/高是否发生变化（纯 DPR 变更返回 `false` 以跳过 Taffy 重排）。
+    pub(super) fn apply_viewport_change(
+        &mut self,
+        viewport: Viewport,
+        env: &SceneEnv,
+        dirty: &mut BTreeSet<zenui_style::cascade::NodeId>,
+    ) -> Result<bool, SceneError> {
+        if self.viewport == viewport {
+            return Ok(false);
+        }
+        let old_vp = self.viewport;
+        self.viewport = viewport;
+        let size_changed =
+            old_vp.width() != viewport.width() || old_vp.height() != viewport.height();
+        self.last_layout_was_full = true;
+        if self.cascade.is_active() {
+            let outcome = self.cascade.collect_viewport_dirty(old_vp, viewport, dirty);
+            if outcome.keyframes_media_crossed {
+                self.keyframes_media_crossed = true;
+            }
+        }
+        if size_changed {
+            let mut style = crate::layout::root_style(viewport, env.direction());
+            if let Some(ghost_w) = self.ghost_root_width {
+                style.size.width = taffy::style::Dimension::length(ghost_w);
+            }
+            self.tree
+                .set_style(self.root, style)
+                .map_err(layout_error)?;
+            self.target_layout_dirty = true;
+        }
+        if size_changed || !dirty.is_empty() {
+            let has_containers =
+                self.cascade.has_any_container_queries() || !self.measures.is_empty();
+            if has_containers {
+                self.size_conditions = true;
+                // 保持与全量 `Scene::build_with` 两阶段 `@container` 语义严格一致：
+                // 视口尺寸或跨越 DPR `@media` 断点前先清空上一帧缓存的容器实测尺寸并唤醒容器查询节点，
+                // 杜绝 Phase 1 沿用陈旧 `container_size` 造成内容定宽容器滞回或 `cq*` 基准漂移。
+                self.measures.clear();
+                self.cascade.clear_container_measures();
+                self.cascade.enqueue_container_query_nodes(dirty);
+            } else if size_changed {
+                self.size_conditions = false;
+            }
+        }
+        Ok(size_changed)
     }
 
     /// 记录本次构建的样式环境，供下一次构建只重解析真正变化的节点。
@@ -453,10 +509,10 @@ impl RetainedLayout {
         }
     }
 
-    /// 重解析由外观、焦点与交互路径驱动的样式。
+    /// 重解析由视口、外观、焦点与交互路径驱动的样式。
     ///
-    /// 外观变化可以来自 `dark:` 声明，因此重解析全部元素；其余输入只影响
-    /// 焦点节点与路径成员。解析结果只有 Taffy 输入变化时才计入失效。
+    /// 外观变化可以来自 `dark:` 声明，因此重解析全部元素；视口变化仅重解析跨断点或
+    /// 依赖变化视口轴的元素；其余输入只影响焦点节点与路径成员。返回 `(样式解析次数, 视口逻辑尺寸是否变化)`。
     fn refresh_styles(
         &mut self,
         snapshot: &PresentationSnapshot,
@@ -465,7 +521,8 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         motion: &Motion,
         invalidated: &mut HashSet<TaffyNodeId>,
-    ) -> Result<u64, SceneError> {
+    ) -> Result<(u64, bool), SceneError> {
+        let viewport_changed = self.viewport != viewport;
         let global_changed = self.snapshot.appearance() != snapshot.appearance()
             || self.theme != *env.theme()
             || self.icons != *env.icons()
@@ -483,21 +540,35 @@ impl RetainedLayout {
             || self.pressed != env.pressed()
             || self.drag_over != env.drag_over();
 
+        let mut vp_dirty = BTreeSet::new();
+        let viewport_size_changed = if viewport_changed {
+            self.apply_viewport_change(viewport, env, &mut vp_dirty)?
+        } else {
+            false
+        };
+
         if self.cascade.is_active() {
-            if !global_changed && !focus_changed && !paths_changed && !pointer_changed {
-                return Ok(0);
+            if !viewport_changed
+                && !global_changed
+                && !focus_changed
+                && !paths_changed
+                && !pointer_changed
+            {
+                return Ok((0, false));
             }
             let cascade_env = self.cascade_env_for(snapshot, viewport, env);
             if !global_changed {
-                return self.refresh_cascade_incremental(
+                let resolved = self.refresh_cascade_incremental(
                     snapshot,
                     viewport,
                     env,
                     paths,
                     motion,
                     &cascade_env,
+                    vp_dirty,
                     invalidated,
-                );
+                )?;
+                return Ok((resolved, viewport_size_changed));
             }
             let mut ignored_dirty = BTreeSet::new();
             self.last_layout_was_full = true;
@@ -508,7 +579,7 @@ impl RetainedLayout {
                 &cascade_env,
                 &mut ignored_dirty,
             );
-            return self.refresh_all_top_down(
+            let resolved = self.refresh_all_top_down(
                 snapshot,
                 viewport,
                 env,
@@ -516,9 +587,10 @@ impl RetainedLayout {
                 motion,
                 &cascade_env,
                 invalidated,
-            );
+            )?;
+            return Ok((resolved, viewport_size_changed));
         }
-        Ok(0)
+        Ok((0, viewport_size_changed))
     }
 
     /// 应用一个与已应用 revision 连续的 delta。
@@ -547,11 +619,15 @@ impl RetainedLayout {
         if root_keys != self.root_keys {
             return Ok(None);
         }
-        // 有界回收 `CalcArena`：若增量变更反复驻留大量不同 `calc()` 表达式导致表膨胀，
-        // 回退全量重建以清空历史无效槽位。
+        // 在线紧凑回收 `CalcArena`：拖拽或动画期间只回收历史失效槽位，不再触发全量重建；
+        // 仅当活跃条目本身仍超出硬安全上限时才回退全量重建。
         if self.calc_arena_oversized() {
-            return Ok(None);
+            self.compact_calc_arena();
+            if self.calc_arena_hard_oversized() {
+                return Ok(None);
+            }
         }
+        self.keyframes_media_crossed = false;
 
         let was_cascade_active = self.cascade.is_active();
         let snapshot_has_cascade = !snapshot.roots().is_empty();
@@ -687,6 +763,11 @@ impl RetainedLayout {
         });
         let row_bands_changed = !self.snapshot.row_bands_eq(snapshot);
 
+        let mut vp_dirty = BTreeSet::new();
+        let old_vp = self.viewport;
+        let viewport_size_changed = self.apply_viewport_change(viewport, env, &mut vp_dirty)?;
+        let viewport_changed = self.viewport != old_vp;
+
         if was_cascade_active
             && snapshot_has_cascade
             && !global_changed
@@ -697,7 +778,9 @@ impl RetainedLayout {
         {
             let cascade_env = self.cascade_env_for(snapshot, viewport, env);
             self.last_style_dirty_nodes.clear();
-            self.last_layout_was_full = false;
+            if !viewport_changed && vp_dirty.is_empty() {
+                self.last_layout_was_full = false;
+            }
             self.size_conditions =
                 self.cascade.has_any_container_queries() || !self.measures.is_empty();
             self.any_presence_nodes = self.cascade.has_any_presence();
@@ -709,12 +792,13 @@ impl RetainedLayout {
                 paths,
                 motion,
                 &cascade_env,
+                vp_dirty,
                 &mut invalidated,
             )?
             else {
                 return Ok(None);
             };
-            if !invalidated.is_empty() {
+            if !invalidated.is_empty() || viewport_size_changed {
                 compute_layout(&mut self.tree, self.root, viewport, shaper)?;
             }
             self.record_inputs(snapshot, env, paths);
@@ -893,7 +977,7 @@ impl RetainedLayout {
                 &mut invalidated,
             )?;
         }
-        if !invalidated.is_empty() || created > 0 {
+        if !invalidated.is_empty() || created > 0 || viewport_size_changed {
             self.target_layout_dirty = true;
             compute_layout(&mut self.tree, self.root, viewport, shaper)?;
         }
@@ -1240,10 +1324,38 @@ impl RetainedLayout {
         self.target_overlay_rects.clear();
     }
 
-    /// 判断保留布局树中的 `CalcArena` 是否已超出有界复用阈值，需要回退全量重建以清空历史槽位。
+    /// 判断保留布局树中的 `CalcArena` 是否已超出紧凑回收阈值。
     pub(super) fn calc_arena_oversized(&self) -> bool {
         self.tree.calc_arena_len() > 4096
             && self.tree.calc_arena_len() > self.nodes.len().saturating_mul(4)
+    }
+
+    /// 紧凑回收后的硬安全上限（仅当活跃条目本身极端庞大时回退全量重建）。
+    pub(super) fn calc_arena_hard_oversized(&self) -> bool {
+        self.tree.calc_arena_len() > 65_536
+            && self.tree.calc_arena_len() > self.nodes.len().saturating_mul(16)
+    }
+
+    /// 在线紧凑回收 `CalcArena`，同步重映射 `tree` 与 `meta` 中所有活跃 `Style` / `PreGutterBox` 句柄。
+    pub(super) fn compact_calc_arena(&mut self) {
+        let meta = &mut self.meta;
+        self.tree.compact_calc_arena(|old, new| {
+            for entry in meta.values_mut() {
+                if let Some(style) = entry.style.as_mut() {
+                    old.remap_style(new, style);
+                }
+                if let Some(target_style) = entry.target_style.as_mut() {
+                    old.remap_style(new, target_style);
+                }
+                if let Some(pgb) = entry.pre_gutter_box.as_mut() {
+                    old.remap_lp(new, &mut pgb.pad_l);
+                    old.remap_lp(new, &mut pgb.pad_r);
+                    old.remap_dim(new, &mut pgb.width);
+                    old.remap_lpa(new, &mut pgb.min_width);
+                    old.remap_lpa(new, &mut pgb.max_width);
+                }
+            }
+        });
     }
 
     /// 一个元素样式解析时的尺寸环境。

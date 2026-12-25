@@ -770,7 +770,7 @@ fn a_focus_change_restyles_without_relayout() {
 }
 
 #[test]
-fn a_viewport_or_scale_change_rebuilds_fully() {
+fn a_viewport_or_scale_change_updates_incrementally_with_full_parity() {
     let snapshot = sample(7, "left", 120.0, false);
     let mut cache = SceneCache::new();
     let _ = build_cached(
@@ -783,11 +783,13 @@ fn a_viewport_or_scale_change_rebuilds_fully() {
     let resized = Viewport::new(500.0, 400.0, 1.0).expect("viewport");
     let stats =
         assert_full_equals_retained(&mut cache, &snapshot, None, resized, &SceneEnv::default());
-    assert_eq!(stats.full_rebuilds(), 1);
+    assert_eq!(stats.full_rebuilds(), 0);
+    assert_eq!(stats.styles_resolved(), 0);
     let scaled = Viewport::new(500.0, 400.0, 1.5).expect("viewport");
     let stats =
         assert_full_equals_retained(&mut cache, &snapshot, None, scaled, &SceneEnv::default());
-    assert_eq!(stats.full_rebuilds(), 1);
+    assert_eq!(stats.full_rebuilds(), 0);
+    assert_eq!(stats.styles_resolved(), 0);
 }
 
 #[test]

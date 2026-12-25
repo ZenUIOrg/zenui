@@ -2623,3 +2623,560 @@ fn windowed_for_empty_transitions_invalidate_non_has_structural_dependents() {
         "win-empty-1-to-0",
     );
 }
+
+#[test]
+fn incremental_viewport_resize_matches_fresh_across_media_units_fixed_cb_and_containers() {
+    use zenui::prelude::*;
+
+    #[component]
+    fn VpPropBox() -> MountResult<MountPlan> {
+        css! {
+            @property --vp-pad {
+                syntax: "<length>";
+                inherits: true;
+                initial-value: 1vw;
+            }
+            .vp-prop {
+                padding-left: var(--vp-pad);
+                height: 20px;
+                background-color: #123456;
+            }
+        }
+        view! { <view aria:label="vp-prop-box" class="vp-prop" /> }
+    }
+
+    #[component]
+    fn ResizeOracleView() -> MountResult<MountPlan> {
+        css! {
+            .shell {
+                display: flex;
+                flex-direction: row;
+                width: 100%;
+                min-height: 100%;
+            }
+            .sidebar {
+                width: 200px;
+                flex-shrink: 0;
+                container-type: inline-size;
+                background-color: #111111;
+            }
+            .sidebar-badge {
+                width: 80px;
+                height: 24px;
+                background-color: #222222;
+            }
+            @container (min-width: 180px) {
+                .sidebar-badge {
+                    background-color: #336699;
+                }
+            }
+            .fixed-toast {
+                position: fixed;
+                right: 12px;
+                bottom: 16px;
+                width: 120px;
+                height: 36px;
+                background-color: #aa2244;
+            }
+            .main {
+                flex-grow: 1;
+                container-type: inline-size;
+                padding: 16px;
+                --dyn-gap: 2vw;
+            }
+            .static-card {
+                width: 100%;
+                height: 40px;
+                background-color: #444444;
+            }
+            .media-banner {
+                width: 100%;
+                height: 32px;
+                background-color: #555555;
+            }
+            @media (min-width: 768px) {
+                .media-banner {
+                    background-color: #00aa44;
+                    height: 48px;
+                }
+            }
+            @media (min-height: 620px) {
+                .media-banner {
+                    border-width: 2px;
+                    border-color: #ffffff;
+                }
+            }
+            @media (orientation: portrait) {
+                .static-card {
+                    border-width: 3px;
+                    border-color: #ffaa00;
+                }
+            }
+            .vw-box {
+                width: calc(50% + var(--dyn-gap));
+                height: 10vh;
+                background-color: #2288cc;
+            }
+            .fluid-cq {
+                height: 28px;
+                background-color: #666666;
+            }
+            @container (min-width: 500px) {
+                .fluid-cq {
+                    background-color: #9933cc;
+                }
+            }
+        }
+        view! {
+            <view class="shell">
+                <view aria:label="sidebar" class="sidebar">
+                    <view aria:label="sidebar-badge" class="sidebar-badge" />
+                    <view aria:label="fixed-toast" class="fixed-toast" />
+                </view>
+                <view aria:label="main" class="main">
+                    <view aria:label="static-card" class="static-card" />
+                    <view aria:label="media-banner" class="media-banner" />
+                    <view aria:label="vw-box" class="vw-box" />
+                    <VpPropBox />
+                    <view aria:label="fluid-cq" class="fluid-cq" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ResizeOracleView /> }).expect("mount");
+    let u0 = app.presentation_update().expect("u0");
+    let snap = u0.snapshot();
+    let toast_id = snap.find_label("fixed-toast").expect("toast").id();
+    let banner_id = snap.find_label("media-banner").expect("banner").id();
+    let vw_id = snap.find_label("vw-box").expect("vw").id();
+    let cq_id = snap.find_label("fluid-cq").expect("cq").id();
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+
+    // 初始帧（700×600，1.0x，横屏，< 768px，main 宽 500 - 32 = 468px < 500px）
+    let s0 = Scene::build_cached(snap, vp(700.0, 600.0), &env, &idle, &mut cache).expect("s0");
+    assert_eq!(s0.layout_stats().full_rebuilds(), 1);
+    assert_eq!(
+        s0.node(banner_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x55, 0x55, 0x55, 255]))
+    );
+
+    // 1. 同侧微小宽度变化（700 -> 720）：未跨任何 @media 断点，仅 vw-box 重解析，fixed-toast 随新视口右移。
+    let s1 = Scene::build_cached(snap, vp(720.0, 600.0), &env, &idle, &mut cache).expect("s1");
+    assert_eq!(s1.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s1.layout_stats().styles_resolved() < snap.elements().count() as u64,
+        "steady-state width resize must only re-resolve vw-dependent elements, saw {}",
+        s1.layout_stats().styles_resolved()
+    );
+    assert!(
+        (s1.node(toast_id).unwrap().rect().right() - (720.0 - 12.0)).abs() < 1.0,
+        "position: fixed inside fixed-width sidebar must follow viewport width"
+    );
+    assert_scene_matches_fresh(&s1, snap, vp(720.0, 600.0), &env, &idle, "vp-720x600");
+
+    // 2. 跨越 @media (min-width: 768px) 与 @container (min-width: 500px) 断点（720 -> 768 -> 769 -> 767）
+    for (w, h, scale, tag) in [
+        (767.0, 600.0, 1.0, "vp-767x600"),
+        (768.0, 600.0, 1.0, "vp-768x600"),
+        (769.0, 600.0, 1.0, "vp-769x600"),
+        (767.0, 600.0, 1.0, "vp-767-back"),
+        (820.0, 600.0, 1.0, "vp-820-cq"),
+        (820.0, 600.0, 2.0, "vp-dpr-2x"),
+        (820.0, 600.0, 1.0, "vp-dpr-1x"),
+        (500.0, 800.0, 1.0, "vp-portrait"),
+        (900.0, 640.0, 1.0, "vp-landscape"),
+    ] {
+        let next_vp = Viewport::new(w, h, scale).expect("vp");
+        let sc = Scene::build_cached(snap, next_vp, &env, &idle, &mut cache).expect(tag);
+        assert_eq!(sc.layout_stats().full_rebuilds(), 0, "{tag}");
+        assert_scene_matches_fresh(&sc, snap, next_vp, &env, &idle, tag);
+    }
+
+    // 3. 验证最终 900×640 下各动态节点状态与几何严格正确。
+    let s_final =
+        Scene::build_cached(snap, vp(900.0, 640.0), &env, &idle, &mut cache).expect("final");
+    assert_eq!(
+        s_final
+            .node(banner_id)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x00, 0xaa, 0x44, 255]))
+    );
+    assert_eq!(
+        s_final.node(cq_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x99, 0x33, 0xcc, 255]))
+    );
+    assert!((s_final.node(vw_id).unwrap().rect().height - 64.0).abs() < 1.0);
+    assert!((s_final.node(toast_id).unwrap().rect().right() - (900.0 - 12.0)).abs() < 1.0);
+    assert!((s_final.node(toast_id).unwrap().rect().bottom() - (640.0 - 16.0)).abs() < 1.0);
+
+    // 4. 200 步连续拖拽（含 `calc(50% + 2vw)`），验证 `CalcArena` 在线紧凑回收全程零全量重建。
+    for step in 0..200 {
+        let w = 780.0 + (step as f32) * 1.5;
+        let h = 580.0 + ((step % 40) as f32);
+        let drag_vp = vp(w, h);
+        let sc = Scene::build_cached(snap, drag_vp, &env, &idle, &mut cache).expect("drag");
+        assert_eq!(
+            sc.layout_stats().full_rebuilds(),
+            0,
+            "step {step} must never trigger full rebuild"
+        );
+    }
+    let last_vp = vp(780.0 + 199.0 * 1.5, 580.0 + 39.0);
+    let sc_last = Scene::build_cached(snap, last_vp, &env, &idle, &mut cache).expect("last");
+    assert_scene_matches_fresh(&sc_last, snap, last_vp, &env, &idle, "after-200-step-drag");
+}
+
+#[test]
+fn pure_static_page_resize_resolves_zero_styles_and_dpr_only_skips_layout() {
+    use zenui::prelude::*;
+
+    #[component]
+    fn StaticPage() -> MountResult<MountPlan> {
+        css! {
+            .wrap { display: flex; flex-direction: column; padding: 12px; gap: 8px; }
+            .row { display: flex; flex-direction: row; gap: 8px; }
+            .card { flex-grow: 1; height: 48px; background-color: #20242c; }
+        }
+        view! {
+            <view class="wrap">
+                <view class="row">
+                    <view aria:label="c1" class="card"><text>"Hello"</text></view>
+                    <view aria:label="c2" class="card"><text>"World"</text></view>
+                </view>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <StaticPage /> }).expect("mount");
+    let u0 = app.presentation_update().expect("u0");
+    let snap = u0.snapshot();
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+
+    let _ = Scene::build_cached(snap, vp(800.0, 600.0), &env, &idle, &mut cache).expect("init");
+    let resized =
+        Scene::build_cached(snap, vp(960.0, 640.0), &env, &idle, &mut cache).expect("resize");
+    assert_eq!(resized.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        resized.layout_stats().styles_resolved(),
+        0,
+        "page without @media or viewport units must resolve 0 styles on resize"
+    );
+    assert_scene_matches_fresh(
+        &resized,
+        snap,
+        vp(960.0, 640.0),
+        &env,
+        &idle,
+        "static-resize",
+    );
+
+    let dpr_only_vp = Viewport::new(960.0, 640.0, 2.0).expect("dpr");
+    let dpr_only =
+        Scene::build_cached(snap, dpr_only_vp, &env, &idle, &mut cache).expect("dpr-only");
+    assert_eq!(dpr_only.layout_stats().full_rebuilds(), 0);
+    assert_eq!(dpr_only.layout_stats().styles_resolved(), 0);
+    assert_eq!(dpr_only.layout_stats().nodes_recomputed(), 0);
+    assert_scene_matches_fresh(&dpr_only, snap, dpr_only_vp, &env, &idle, "dpr-only");
+}
+
+#[test]
+fn incremental_viewport_resize_handles_non_root_cb_oof_replaced_image_container_hysteresis_and_drag_over()
+ {
+    use zenui::prelude::*;
+
+    // 1. 非根包含块托管 OOF 后代 + 无缓存 `<image>` 替换叶（fixed 与 vw）+ `@media (aspect-ratio)` 零视口。
+    #[component]
+    fn NonRootCbAndImageView() -> MountResult<MountPlan> {
+        css! {
+            .rel-cb { position: relative; width: 100%; height: 120px; }
+            .fixed-wrap { width: 200px; height: 100px; }
+            .abs-child { position: absolute; right: 10px; top: 10px; width: 50px; height: 20px; background-color: #112233; }
+            .img-row { width: 200px; height: 40px; display: flex; flex-direction: row; }
+            .vw-img { width: 10vw; height: 20px; }
+            .fixed-img { position: fixed; right: 12px; bottom: 16px; width: 24px; height: 24px; }
+            .ratio-box { width: 40px; height: 20px; background-color: #333333; }
+            @media (orientation: landscape) { .ratio-box { background-color: #00ff00; } }
+        }
+        view! {
+            <view class="flex flex-col">
+                <view aria:label="rel-cb" class="rel-cb">
+                    <view class="fixed-wrap">
+                        <view class="fixed-wrap">
+                            <view aria:label="abs-child" class="abs-child" />
+                        </view>
+                    </view>
+                </view>
+                <view class="fixed-wrap">
+                    <view class="img-row">
+                        <image aria:label="vw-img" class="vw-img" />
+                        <view aria:label="img-sib" class="w-[40px] h-[20px]" />
+                    </view>
+                </view>
+                <view class="fixed-wrap">
+                    <view class="fixed-wrap">
+                        <image aria:label="fixed-img" class="fixed-img" />
+                    </view>
+                </view>
+                <view aria:label="ratio-box" class="ratio-box" />
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NonRootCbAndImageView /> })
+        .expect("mount");
+    let u0 = app.presentation_update().expect("u0");
+    let snap = u0.snapshot();
+    let abs_id = snap.find_label("abs-child").expect("abs").id();
+    let vw_img_id = snap.find_label("vw-img").expect("vw-img").id();
+    let sib_id = snap.find_label("img-sib").expect("img-sib").id();
+    let fixed_img_id = snap.find_label("fixed-img").expect("fixed-img").id();
+    let ratio_id = snap.find_label("ratio-box").expect("ratio").id();
+
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let idle = InteractionPaths::default();
+
+    let _ = Scene::build_cached(snap, vp(700.0, 600.0), &env, &idle, &mut cache).expect("700");
+    let s900 = Scene::build_cached(snap, vp(900.0, 600.0), &env, &idle, &mut cache).expect("900");
+    assert_eq!(s900.layout_stats().full_rebuilds(), 0);
+    assert!(
+        (s900.node(abs_id).unwrap().rect().x - 840.0).abs() < 1.0,
+        "non-root CB hoisted abs child must move to x=840, got {:?}",
+        s900.node(abs_id).unwrap().rect()
+    );
+    assert!(
+        (s900.node(vw_img_id).unwrap().rect().width - 90.0).abs() < 1.0
+            && (s900.node(sib_id).unwrap().rect().x - 90.0).abs() < 1.0,
+        "replaced <image> with 10vw must dirty parent container cache"
+    );
+    assert!(
+        (s900.node(fixed_img_id).unwrap().rect().right() - (900.0 - 12.0)).abs() < 1.0,
+        "fixed <image> inside fixed-size wrapper must follow viewport"
+    );
+    assert_scene_matches_fresh(
+        &s900,
+        snap,
+        vp(900.0, 600.0),
+        &env,
+        &idle,
+        "non-root-cb-900",
+    );
+
+    // 零视口 -> 竖屏 -> 零视口 -> 横屏：验证 `@media (min-aspect-ratio: 1/1)` 全程与预言机等价。
+    for (w, h, tag) in [
+        (0.0, 0.0, "ar-0x0"),
+        (0.0, 100.0, "ar-0x100"),
+        (0.0, 0.0, "ar-back-0x0"),
+        (800.0, 600.0, "ar-800x600"),
+    ] {
+        let sc = Scene::build_cached(snap, vp(w, h), &env, &idle, &mut cache).expect(tag);
+        assert_eq!(sc.layout_stats().full_rebuilds(), 0, "{tag}");
+        assert_scene_matches_fresh(&sc, snap, vp(w, h), &env, &idle, tag);
+    }
+    assert_eq!(
+        Scene::build_cached(snap, vp(0.0, 100.0), &env, &idle, &mut cache)
+            .expect("0x100")
+            .node(ratio_id)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x33, 0x33, 0x33, 255]))
+    );
+
+    // 2. 无关系选择器、无 `@media` 的纯 `vw` 驱动内容定宽 `@container` 滞回对拍
+    //    （直接覆盖 `TreeRelationFacts == None` 路径，且验证同表无关兄弟不被唤醒）。
+    #[component]
+    fn RelationFreeVwContainerHysteresisView() -> MountResult<MountPlan> {
+        css! {
+            .outer { display: flex; flex-direction: column; }
+            .cq-box { container-type: inline-size; align-self: flex-start; }
+            .driver { width: 25vw; height: 10px; }
+            .hyst-child { width: 100px; height: 20px; background-color: #111111; }
+            .unrelated-a { width: 40px; height: 10px; }
+            .unrelated-b { width: 40px; height: 10px; }
+            .unrelated-c { width: 40px; height: 10px; }
+            @container (min-width: 150px) { .hyst-child { width: 200px; background-color: #00ff00; } }
+        }
+        view! {
+            <view class="outer">
+                <view aria:label="cq-box" class="cq-box">
+                    <view aria:label="driver" class="driver" />
+                    <view aria:label="hyst-child" class="hyst-child" />
+                </view>
+                <view class="unrelated-a" />
+                <view class="unrelated-b" />
+                <view class="unrelated-c" />
+            </view>
+        }
+    }
+
+    let mut app2 = Runtime::new();
+    app2.mount(|| view! { <RelationFreeVwContainerHysteresisView /> })
+        .expect("mount2");
+    let u2 = app2.presentation_update().expect("u2");
+    let snap2 = u2.snapshot();
+    let hyst_id = snap2.find_label("hyst-child").expect("hyst").id();
+    let cq_box_id = snap2.find_label("cq-box").expect("cq-box").id();
+
+    let mut cache2 = SceneCache::new();
+    let s_wide =
+        Scene::build_cached(snap2, vp(800.0, 600.0), &env, &idle, &mut cache2).expect("wide");
+    assert_scene_matches_fresh(&s_wide, snap2, vp(800.0, 600.0), &env, &idle, "hyst-wide");
+    assert!((s_wide.node(hyst_id).unwrap().rect().width - 200.0).abs() < 1.0);
+    assert_eq!(
+        s_wide.node(hyst_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xff, 0x00, 255]))
+    );
+
+    // 缩回 400×600（driver = 25vw = 100px < 150px）：不得滞回在 200px 绿色态，且同表无关兄弟跳过重求值。
+    let s_narrow =
+        Scene::build_cached(snap2, vp(400.0, 600.0), &env, &idle, &mut cache2).expect("narrow");
+    assert_eq!(s_narrow.layout_stats().full_rebuilds(), 0);
+    assert!(
+        s_narrow.layout_stats().styles_resolved() < snap2.elements().count() as u64,
+        "unrelated siblings in same css! sheet must not be woken on container resize, saw {}",
+        s_narrow.layout_stats().styles_resolved()
+    );
+    assert_scene_matches_fresh(
+        &s_narrow,
+        snap2,
+        vp(400.0, 600.0),
+        &env,
+        &idle,
+        "hyst-narrow-400",
+    );
+    assert!((s_narrow.node(cq_box_id).unwrap().rect().width - 100.0).abs() < 1.0);
+    assert!((s_narrow.node(hyst_id).unwrap().rect().width - 100.0).abs() < 1.0);
+    assert_eq!(
+        s_narrow
+            .node(hyst_id)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255]))
+    );
+
+    // 3. 同一无关系选择器树在纯 DPR 变化与重新放大回 800×600 时仍保持零全量重建与预言机等价。
+    let vp_400_2x = Viewport::new(400.0, 600.0, 2.0).expect("400-2x");
+    let s_dpr = Scene::build_cached(snap2, vp_400_2x, &env, &idle, &mut cache2).expect("dpr-2x");
+    assert_eq!(s_dpr.layout_stats().full_rebuilds(), 0);
+    assert_eq!(s_dpr.layout_stats().styles_resolved(), 0);
+    assert_scene_matches_fresh(&s_dpr, snap2, vp_400_2x, &env, &idle, "hyst-dpr-2x");
+
+    let s_wide_again =
+        Scene::build_cached(snap2, vp(800.0, 600.0), &env, &idle, &mut cache2).expect("wide-2");
+    assert_eq!(s_wide_again.layout_stats().full_rebuilds(), 0);
+    assert_scene_matches_fresh(
+        &s_wide_again,
+        snap2,
+        vp(800.0, 600.0),
+        &env,
+        &idle,
+        "hyst-wide-again",
+    );
+    assert!((s_wide_again.node(hyst_id).unwrap().rect().width - 200.0).abs() < 1.0);
+    assert_eq!(
+        s_wide_again
+            .node(hyst_id)
+            .unwrap()
+            .resolved_style()
+            .background(),
+        Some(Color::Literal([0x00, 0xff, 0x00, 255]))
+    );
+
+    // 4. 运行时动态注入属性 `[data-drag-over]` 门控的 `@container` 规则在建树时属性尚未存在，
+    //    随后经 `sync_interaction_incremental` 注入并缩放视口时不得滞回在旧容器宽度。
+    #[component]
+    fn DragOverContainerHysteresisView() -> MountResult<MountPlan> {
+        css! {
+            .outer { display: flex; flex-direction: column; }
+            .cq-box { container-type: inline-size; align-self: flex-start; }
+            .driver { width: 25vw; height: 10px; }
+            .drop-zone { width: 100px; height: 20px; background-color: #111111; }
+            @container (min-width: 150px) {
+                .drop-zone[data-drag-over] { width: 200px; background-color: #00ff00; }
+            }
+        }
+        view! {
+            <view class="outer">
+                <view aria:label="cq-box" class="cq-box">
+                    <view aria:label="driver" class="driver" />
+                    <view aria:label="drop-zone" class="drop-zone" />
+                </view>
+            </view>
+        }
+    }
+
+    let mut app3 = Runtime::new();
+    app3.mount(|| view! { <DragOverContainerHysteresisView /> })
+        .expect("mount3");
+    let u3 = app3.presentation_update().expect("u3");
+    let snap3 = u3.snapshot();
+    let drop_id = snap3.find_label("drop-zone").expect("drop").id();
+    let cq3_id = snap3.find_label("cq-box").expect("cq3").id();
+    let drag_env = SceneEnv::default().with_drag_over(Some(drop_id));
+
+    let mut cache3 = SceneCache::new();
+    // 帧 1：无拖拽态建树（此时 `data-drag-over` 缺席）。
+    let d1 = Scene::build_cached(snap3, vp(800.0, 600.0), &env, &idle, &mut cache3).expect("d1");
+    assert!((d1.node(drop_id).unwrap().rect().width - 100.0).abs() < 1.0);
+    // 帧 2：拖拽进入，原地注入 `data-drag-over` 并命中 `@container (min-width: 150px)`。
+    let d2 =
+        Scene::build_cached(snap3, vp(800.0, 600.0), &drag_env, &idle, &mut cache3).expect("d2");
+    assert_eq!(d2.layout_stats().full_rebuilds(), 0);
+    assert!((d2.node(drop_id).unwrap().rect().width - 200.0).abs() < 1.0);
+    assert_eq!(
+        d2.node(drop_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x00, 0xff, 0x00, 255]))
+    );
+    assert_scene_matches_fresh(
+        &d2,
+        snap3,
+        vp(800.0, 600.0),
+        &drag_env,
+        &idle,
+        "drag-cq-wide",
+    );
+    // 帧 3：保持拖拽态并将视口缩至 400×600（driver = 100px < 150px），必须退回 100px 基准态。
+    let d3 =
+        Scene::build_cached(snap3, vp(400.0, 600.0), &drag_env, &idle, &mut cache3).expect("d3");
+    assert_eq!(d3.layout_stats().full_rebuilds(), 0);
+    assert!((d3.node(cq3_id).unwrap().rect().width - 100.0).abs() < 1.0);
+    assert!((d3.node(drop_id).unwrap().rect().width - 100.0).abs() < 1.0);
+    assert_eq!(
+        d3.node(drop_id).unwrap().resolved_style().background(),
+        Some(Color::Literal([0x11, 0x11, 0x11, 255]))
+    );
+    assert_scene_matches_fresh(
+        &d3,
+        snap3,
+        vp(400.0, 600.0),
+        &drag_env,
+        &idle,
+        "drag-cq-narrow",
+    );
+    // 帧 4：再放大回 800×600，重新激活 200px 绿色态并与预言机一致。
+    let d4 =
+        Scene::build_cached(snap3, vp(800.0, 600.0), &drag_env, &idle, &mut cache3).expect("d4");
+    assert_eq!(d4.layout_stats().full_rebuilds(), 0);
+    assert!((d4.node(drop_id).unwrap().rect().width - 200.0).abs() < 1.0);
+    assert_scene_matches_fresh(
+        &d4,
+        snap3,
+        vp(800.0, 600.0),
+        &drag_env,
+        &idle,
+        "drag-cq-wide-again",
+    );
+}

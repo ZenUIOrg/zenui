@@ -11,7 +11,11 @@ use std::ptr;
 
 use taffy::compute::BlockContext;
 use taffy::geometry::Size;
-use taffy::prelude::{AvailableSpace, Display, Layout, NodeId, Style};
+use taffy::prelude::{
+    AvailableSpace, Dimension, Display, GridTemplateComponent, Layout, LengthPercentage,
+    LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction, NodeId, Style,
+    TrackSizingFunction,
+};
 use taffy::style::{ContainingBlockClaims, CoreStyle, Direction as TaffyDirection};
 use taffy::tree::traits::CacheTree;
 use taffy::tree::{
@@ -242,6 +246,131 @@ impl CalcArena {
         };
         taffy::prelude::LengthPercentageAuto::calc(self.intern(entry))
     }
+
+    /// 递归把旧 `CalcArena` 中索引为 `idx` 的条目迁入新表并返回新条目索引。
+    fn compact_entry(&self, new_arena: &mut CalcArena, idx: usize) -> Option<usize> {
+        let &entry = self.entries.get(idx)?;
+        let remapped = match entry {
+            CalcEntry::Linear { .. } | CalcEntry::Math(_) => entry,
+            CalcEntry::Offset {
+                base_px_raw,
+                percent_raw,
+                inner_idx,
+                clamp_non_neg,
+            } => {
+                let new_inner = match inner_idx {
+                    Some(inner) => Some(self.compact_entry(new_arena, inner)?),
+                    None => None,
+                };
+                CalcEntry::Offset {
+                    base_px_raw,
+                    percent_raw,
+                    inner_idx: new_inner,
+                    clamp_non_neg,
+                }
+            }
+        };
+        let ptr = new_arena.intern(remapped);
+        ((ptr as usize) >> 3).checked_sub(1)
+    }
+
+    fn remap_calc_ptr(&self, new_arena: &mut CalcArena, ptr: *const ()) -> *const () {
+        let Some(old_idx) = ((ptr as usize) >> 3).checked_sub(1) else {
+            return ptr;
+        };
+        match self.compact_entry(new_arena, old_idx) {
+            Some(new_idx) => ptr::without_provenance::<()>((new_idx + 1) << 3),
+            None => ptr,
+        }
+    }
+
+    pub(crate) fn remap_lp(&self, new_arena: &mut CalcArena, lp: &mut LengthPercentage) {
+        let raw = lp.into_raw();
+        if raw.is_plain_calc() {
+            *lp = LengthPercentage::calc(self.remap_calc_ptr(new_arena, raw.calc_value()));
+        }
+    }
+
+    pub(crate) fn remap_lpa(&self, new_arena: &mut CalcArena, lpa: &mut LengthPercentageAuto) {
+        let raw = lpa.into_raw();
+        if raw.is_plain_calc() {
+            *lpa = LengthPercentageAuto::calc(self.remap_calc_ptr(new_arena, raw.calc_value()));
+        }
+    }
+
+    pub(crate) fn remap_dim(&self, new_arena: &mut CalcArena, dim: &mut Dimension) {
+        let raw = dim.into_raw();
+        if raw.is_plain_calc() {
+            *dim = Dimension::calc(self.remap_calc_ptr(new_arena, raw.calc_value()));
+        }
+    }
+
+    fn remap_track(&self, new_arena: &mut CalcArena, track: &mut TrackSizingFunction) {
+        let min_raw = track.min.into_raw();
+        if min_raw.is_plain_calc() {
+            track.min =
+                MinTrackSizingFunction::calc(self.remap_calc_ptr(new_arena, min_raw.calc_value()));
+        }
+        let max_raw = track.max.into_raw();
+        if max_raw.is_plain_calc() {
+            track.max =
+                MaxTrackSizingFunction::calc(self.remap_calc_ptr(new_arena, max_raw.calc_value()));
+        } else if max_raw.is_fit_content_calc() {
+            track.max = MaxTrackSizingFunction::fit_content_calc(
+                self.remap_calc_ptr(new_arena, max_raw.calc_value()),
+            );
+        }
+    }
+
+    /// 把单份 `taffy::Style` 内的全部 calc 标签指针重映射到紧凑新表。
+    pub(crate) fn remap_style(&self, new_arena: &mut CalcArena, style: &mut Style) {
+        self.remap_dim(new_arena, &mut style.size.width);
+        self.remap_dim(new_arena, &mut style.size.height);
+        self.remap_lpa(new_arena, &mut style.min_size.width);
+        self.remap_lpa(new_arena, &mut style.min_size.height);
+        self.remap_lpa(new_arena, &mut style.max_size.width);
+        self.remap_lpa(new_arena, &mut style.max_size.height);
+        self.remap_lpa(new_arena, &mut style.margin.left);
+        self.remap_lpa(new_arena, &mut style.margin.right);
+        self.remap_lpa(new_arena, &mut style.margin.top);
+        self.remap_lpa(new_arena, &mut style.margin.bottom);
+        self.remap_lpa(new_arena, &mut style.inset.left);
+        self.remap_lpa(new_arena, &mut style.inset.right);
+        self.remap_lpa(new_arena, &mut style.inset.top);
+        self.remap_lpa(new_arena, &mut style.inset.bottom);
+        self.remap_lp(new_arena, &mut style.padding.left);
+        self.remap_lp(new_arena, &mut style.padding.right);
+        self.remap_lp(new_arena, &mut style.padding.top);
+        self.remap_lp(new_arena, &mut style.padding.bottom);
+        self.remap_lp(new_arena, &mut style.border.left);
+        self.remap_lp(new_arena, &mut style.border.right);
+        self.remap_lp(new_arena, &mut style.border.top);
+        self.remap_lp(new_arena, &mut style.border.bottom);
+        self.remap_lp(new_arena, &mut style.gap.width);
+        self.remap_lp(new_arena, &mut style.gap.height);
+        self.remap_dim(new_arena, &mut style.flex_basis);
+        for comp in style
+            .grid_template_rows
+            .iter_mut()
+            .chain(style.grid_template_columns.iter_mut())
+        {
+            match comp {
+                GridTemplateComponent::Single(track) => self.remap_track(new_arena, track),
+                GridTemplateComponent::Repeat(rep) => {
+                    for track in &mut rep.tracks {
+                        self.remap_track(new_arena, track);
+                    }
+                }
+            }
+        }
+        for track in style
+            .grid_auto_rows
+            .iter_mut()
+            .chain(style.grid_auto_columns.iter_mut())
+        {
+            self.remap_track(new_arena, track);
+        }
+    }
 }
 
 /// 对 `items` 中参与流内排序的槽位按 `order` 稳定重排，同时把不参与流内排序的项
@@ -302,6 +431,8 @@ pub(crate) struct CalcTaffyTree<NodeContext = ()> {
     slots: Vec<NodeSlot<NodeContext>>,
     free: Vec<usize>,
     calcs: CalcArena,
+    /// 全树所有槽位 `hoisted_children` 的总条目数（供 `hoisted_bases` 在无脱离流定位节点时 O(1) 短路）。
+    hoisted_total_count: usize,
 }
 
 impl<NodeContext> Default for CalcTaffyTree<NodeContext> {
@@ -317,7 +448,13 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slots: Vec::new(),
             free: Vec::new(),
             calcs: CalcArena::default(),
+            hoisted_total_count: 0,
         }
+    }
+
+    /// 全树当前被包含块托管的脱离流定位节点总数。
+    pub(crate) const fn total_hoisted_count(&self) -> usize {
+        self.hoisted_total_count
     }
 
     /// 可变访问本树的 `calc()` 驻留表，用于在构建 `Style` 时驻留数学长度。
@@ -328,6 +465,21 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     /// 当前 `calc()` 驻留表条目数量。
     pub(crate) fn calc_arena_len(&self) -> usize {
         self.calcs.len()
+    }
+
+    /// 在线紧凑回收 `CalcArena`：仅保留活跃节点与外部样式元数据仍在引用的 calc 条目并原子重映射句柄。
+    pub(crate) fn compact_calc_arena(
+        &mut self,
+        remap_external: impl FnOnce(&CalcArena, &mut CalcArena),
+    ) {
+        let mut new_arena = CalcArena::default();
+        for slot in &mut self.slots {
+            if slot.live {
+                self.calcs.remap_style(&mut new_arena, &mut slot.style);
+            }
+        }
+        remap_external(&self.calcs, &mut new_arena);
+        self.calcs = new_arena;
     }
 
     fn detach_from_parent(&mut self, child: NodeId, new_parent: NodeId) {
@@ -417,6 +569,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     fn clear_hoisted_children_idx(&mut self, cb_idx: usize) {
         let cb_id = Self::encode_id(cb_idx, self.slots[cb_idx].generation);
         let prev = std::mem::take(&mut self.slots[cb_idx].hoisted_children);
+        self.hoisted_total_count = self.hoisted_total_count.saturating_sub(prev.len());
         for child in prev {
             if let Some(child_idx) = self.slot_index(child)
                 && self.slots[child_idx].hoisted_by == Some(cb_id)
@@ -431,9 +584,12 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         if let Some(old_cb) = self.slots[child_idx].hoisted_by.take()
             && let Some(old_cb_idx) = self.slot_index(old_cb)
         {
+            let before = self.slots[old_cb_idx].hoisted_children.len();
             self.slots[old_cb_idx]
                 .hoisted_children
                 .retain(|&c| c != child_id);
+            let removed = before.saturating_sub(self.slots[old_cb_idx].hoisted_children.len());
+            self.hoisted_total_count = self.hoisted_total_count.saturating_sub(removed);
             if self.slots[child_idx].parent.is_none() {
                 self.mark_dirty_idx(old_cb_idx);
             }
@@ -450,13 +606,17 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 && old_cb != cb_id
                 && let Some(old_cb_idx) = self.slot_index(old_cb)
             {
+                let before = self.slots[old_cb_idx].hoisted_children.len();
                 self.slots[old_cb_idx]
                     .hoisted_children
                     .retain(|&c| c != child);
+                let removed = before.saturating_sub(self.slots[old_cb_idx].hoisted_children.len());
+                self.hoisted_total_count = self.hoisted_total_count.saturating_sub(removed);
             }
             self.slots[child_idx].hoisted_by = Some(cb_id);
             if !self.slots[cb_idx].hoisted_children.contains(&child) {
                 self.slots[cb_idx].hoisted_children.push(child);
+                self.hoisted_total_count += 1;
             }
         }
     }
@@ -795,11 +955,14 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         Ok(&self.slot(node)?.final_layout)
     }
 
-    fn mark_dirty_idx(&mut self, mut idx: usize) {
+    fn mark_dirty_idx(&mut self, start_idx: usize) {
+        let mut idx = start_idx;
         loop {
             match self.slots[idx].cache.clear() {
-                ClearState::AlreadyEmpty => break,
-                ClearState::Cleared => {
+                // 替换叶子（如 `<image>`）绕过 `compute_cached_layout`，自身缓存恒为空；
+                // 起点为 `AlreadyEmpty` 时仍必须继续清理父级容器缓存，祖先均参与缓存故遇空即可早停。
+                ClearState::AlreadyEmpty if idx != start_idx => break,
+                ClearState::AlreadyEmpty | ClearState::Cleared => {
                     let Some(parent) = self.slots[idx].parent else {
                         break;
                     };
@@ -885,6 +1048,14 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             && self.slots[root_idx].last_fixed_icb != Some(icb)
         {
             self.mark_dirty_idx(root_idx);
+            // 视口 ICB 变更时沿祖先链标脏全部挂接在根节点的 `position: fixed` / 根绝对定位后代，
+            // 确保位于定宽侧栏等未变子树内的固定定位元素能重新冒泡并按新视口 ICB 重排。
+            let hoisted = self.slots[root_idx].hoisted_children.clone();
+            for child in hoisted {
+                if let Some(cidx) = self.slot_index(child) {
+                    self.mark_dirty_idx(cidx);
+                }
+            }
             self.slots[root_idx].last_fixed_icb = Some(icb);
         }
         let mut view = CalcTaffyView {
@@ -1021,6 +1192,31 @@ where
                 view.tree.clear_hoisted_children_idx(idx);
                 view.tree.detach_hoisted_idx(idx);
                 return compute_hidden_layout(view, node_id);
+            }
+            // 任意包含块在 `PerformLayout` 缓存未命中并即将重排子节点前，沿每个已托管 OOF 后代
+            // 的祖先链向上清缓存至本包含块（不含本节点），确保定宽缓存子树内的 `position: absolute` /
+            // `position: fixed` 后代在非根包含块尺寸变化时同样重新冒泡并按新包含块重排。
+            if inputs.run_mode == RunMode::PerformLayout
+                && has_children
+                && !view.tree.slots[idx].hoisted_children.is_empty()
+            {
+                let hoisted = view.tree.slots[idx].hoisted_children.clone();
+                for child in hoisted {
+                    let start_cidx = view.tree.slot_index(child);
+                    let mut cur = start_cidx;
+                    while let Some(cidx) = cur {
+                        if cidx == idx {
+                            break;
+                        }
+                        let state = view.tree.slots[cidx].cache.clear();
+                        if matches!(state, ClearState::AlreadyEmpty) && Some(cidx) != start_cidx {
+                            break;
+                        }
+                        cur = view.tree.slots[cidx]
+                            .parent
+                            .and_then(|p| view.tree.slot_index(p));
+                    }
+                }
             }
             let compute_as_empty = |view: &mut Self, axis: RequestedAxis| -> LayoutOutput {
                 let empty_inputs = LayoutInput {

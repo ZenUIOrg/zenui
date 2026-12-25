@@ -7,7 +7,7 @@
 //! 它自己控制的尺寸，场景返回显式循环错误，而不是继续迭代或静默震荡。
 //!
 //! 条件只改变样式与几何，不改变 Node ID、快照或业务状态；resize 只是新的
-//! viewport 输入，保留布局按现有规则全量重建。
+//! viewport 输入，保留布局增量更新合成根并按实际容器尺寸变化重解析受影响条件。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use zenui_presentation::{
 use zenui_style::ContainerType;
 use zenui_style::cascade::{
     CascadePseudoElement, CompiledSheet, ComputedStyle, Environment, MatchDepRecorder,
-    PseudoElementMask,
+    PseudoElementMask, ViewportUseFlags,
 };
 
 use crate::SceneError;
@@ -48,6 +48,7 @@ struct VerifiedCondition {
     size_context: SizeContext,
     cascade_computed: Option<(Arc<ComputedStyle>, bool)>,
     dep_recorder: Option<MatchDepRecorder>,
+    viewport_used: ViewportUseFlags,
 }
 
 /// 解析一个元素的尺寸环境：当前视口 + 最近合格容器的测量。
@@ -289,10 +290,15 @@ impl RetainedLayout {
             let Some(applied) = self.meta.get(&node).map(|meta| meta.size_context) else {
                 continue;
             };
+            let container_dims_equal = applied.container_width == context.container_width
+                && applied.container_height == context.container_height;
             if !ancestor_refreshed
-                && applied == context
+                && container_dims_equal
                 && !(cascade_cq && (measures_changed || cascade_measures_changed))
             {
+                if let Some(meta) = self.meta.get_mut(&node) {
+                    meta.size_context = context;
+                }
                 continue;
             }
             self.refresh_element(
@@ -363,6 +369,7 @@ impl RetainedLayout {
                         style,
                         read_parent_non_inherited,
                         update.dep_recorder,
+                        update.viewport_used,
                     );
                 }
                 if let Some(meta) = self.meta.get_mut(&update.node) {
@@ -442,10 +449,15 @@ impl RetainedLayout {
             let Some(applied) = self.meta.get(&node).map(|meta| meta.size_context) else {
                 continue;
             };
+            let container_dims_equal = applied.container_width == context.container_width
+                && applied.container_height == context.container_height;
             if !ancestor_refreshed
-                && applied == context
+                && container_dims_equal
                 && !(cascade_cq && (measures_changed || cascade_measures_changed))
             {
+                if let Some(meta) = self.meta.get_mut(&node) {
+                    meta.size_context = context;
+                }
                 continue;
             }
             self.refresh_element(
@@ -508,6 +520,7 @@ impl RetainedLayout {
                         style,
                         read_parent_non_inherited,
                         update.dep_recorder,
+                        update.viewport_used,
                     );
                 }
                 if let Some(meta) = self.meta.get_mut(&update.node) {
@@ -579,6 +592,7 @@ impl RetainedLayout {
                 size_context: context,
                 cascade_computed: fresh.cascade_computed,
                 dep_recorder,
+                viewport_used: fresh.viewport_used,
             }));
         }
         let container = nearest_container(&self.nodes, &self.meta, index, element.key());

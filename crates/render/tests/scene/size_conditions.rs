@@ -515,8 +515,8 @@ fn resize_re_resolves_container_conditions_without_changing_identities() {
         .expect("narrow");
     assert_eq!(
         narrow.layout_stats().full_rebuilds(),
-        1,
-        "viewport is a rebuild input"
+        0,
+        "viewport resize incrementally reuses retained layout while re-resolving container queries"
     );
     assert_column(&narrow);
     assert_eq!(

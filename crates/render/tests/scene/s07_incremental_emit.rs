@@ -85,6 +85,11 @@ fn assert_scene_equivalent(
             "{label}: element[{idx}] rect diverged"
         );
         assert_eq!(
+            inc.target_visual_bounds(),
+            ora.target_visual_bounds(),
+            "{label}: element[{idx}] target_visual_bounds diverged"
+        );
+        assert_eq!(
             inc.content_rect(),
             ora.content_rect(),
             "{label}: element[{idx}] content_rect diverged"
@@ -193,7 +198,32 @@ fn assert_scene_equivalent(
             b.scrollbar_width(),
             "{label}: scroll_containers[{i}] scrollbar_width diverged"
         );
+        assert_eq!(
+            a.content_width(),
+            b.content_width(),
+            "{label}: scroll_containers[{i}] content_width diverged"
+        );
+        assert_eq!(
+            a.content_height(),
+            b.content_height(),
+            "{label}: scroll_containers[{i}] content_height diverged"
+        );
+        assert_eq!(
+            a.max_offset(),
+            b.max_offset(),
+            "{label}: scroll_containers[{i}] max_offset diverged"
+        );
+        assert_eq!(
+            incremental.scroll_snap_targets(a.node()),
+            oracle.scroll_snap_targets(b.node()),
+            "{label}: scroll_containers[{i}] snap_targets diverged"
+        );
     }
+    assert_eq!(
+        incremental.scroll_snap_targets(None),
+        oracle.scroll_snap_targets(None),
+        "{label}: root snap_targets diverged"
+    );
     assert_eq!(
         incremental.decorations(),
         oracle.decorations(),
@@ -1248,4 +1278,321 @@ fn decorative_spinning_icon_skips_relayout_and_keeps_a11y_generation_stable() {
         b0.a11y_generation(),
         "labeled non-decorative spinning icon changes accessible uia_bounds and must bump a11y_generation"
     );
+}
+
+#[test]
+fn s07_tier1c_spinning_leaf_incremental_emit_shrink_damage_and_oracle_parity() {
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", |_| {
+            view! {
+                <view class="flex flex-col gap-[8px] p-[16px] bg-[#ffffff]">
+                    <view class="flex flex-row items-center gap-[8px]">
+                        <icon name="loader-2" class="w-[16px] h-[16px] animate-spin" />
+                        <text>"Loading..."</text>
+                    </view>
+                    <view class="flex flex-row flex-wrap gap-[4px]">
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                        <view class="w-[24px] h-[24px] bg-[#eeeeee]" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("open window");
+    app.refresh().expect("refresh");
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    let viewport = Viewport::new(400.0, 200.0, 1.0).expect("viewport");
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+
+    let mut cache = SceneCache::new();
+    let mut paint = PaintCache::new();
+    let s0 = Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("frame 0");
+    let _ = paint.prepare(&s0);
+    paint.commit();
+    let base_a11y = s0.a11y_generation();
+
+    // 45° (grow) -> 90° (shrink!) -> 135° (grow) -> 180° (shrink!) -> 225° (grow)
+    for step in 1..=5 {
+        cache.advance(Duration::from_millis(125));
+        let inc =
+            Scene::build_cached(&snapshot, viewport, &env, &paths, &mut cache).expect("spin frame");
+        let st = paint.prepare(&inc);
+        paint.commit();
+
+        assert_eq!(
+            inc.a11y_generation(),
+            base_a11y,
+            "step {step}: decorative spinning icon must not bump a11y_generation"
+        );
+        if step >= 2 {
+            assert_eq!(
+                inc.layout_stats().full_rebuilds(),
+                0,
+                "step {step}: Tier 1C leaf spin must not trigger full rebuild"
+            );
+            assert_eq!(
+                inc.layout_stats().nodes_recomputed(),
+                0,
+                "step {step}: Tier 1C leaf spin must not recompute layout"
+            );
+            assert_eq!(
+                inc.layout_stats().nodes_emitted(),
+                1,
+                "step {step}: Tier 1C leaf spin must emit only the 1 spinning icon, got {}",
+                inc.layout_stats().nodes_emitted()
+            );
+            assert!(
+                !st.full_rebuild(),
+                "step {step}: PaintCache must stay incremental"
+            );
+            assert_eq!(
+                st.records_compared(),
+                1,
+                "step {step}: PaintCache must compare only 1 patched item"
+            );
+            let dmg = damage_union(st.damage()).expect("spinning icon must emit local damage");
+            assert!(
+                dmg.width < 80.0 && dmg.height < 80.0,
+                "step {step}: damage must stay tightly local around the 16x16 icon, got {dmg:?}"
+            );
+        }
+
+        // 与无增量发射基线的同时间戳独立场景做逐元素几何对比。
+        let mut oracle_cache = SceneCache::new();
+        let _ = Scene::build_cached(&snapshot, viewport, &env, &paths, &mut oracle_cache)
+            .expect("oracle 0");
+        oracle_cache.advance(Duration::from_millis(125 * step));
+        let ora = Scene::build_cached(&snapshot, viewport, &env, &paths, &mut oracle_cache)
+            .expect("oracle frame");
+        assert_scene_equivalent(&inc, &ora, &snapshot, &format!("tier1c spin step {step}"));
+        for (idx, (a, b)) in inc.elements().iter().zip(ora.elements().iter()).enumerate() {
+            assert_eq!(
+                a.world_transform_components(),
+                b.world_transform_components(),
+                "step {step}: element[{idx}] world_transform diverged"
+            );
+            assert_eq!(
+                a.inv_world_transform_components(),
+                b.inv_world_transform_components(),
+                "step {step}: element[{idx}] inv_world_transform diverged"
+            );
+            assert_eq!(
+                a.visual_bounds(),
+                b.visual_bounds(),
+                "step {step}: element[{idx}] visual_bounds diverged"
+            );
+            assert_eq!(
+                a.uia_bounds(),
+                b.uia_bounds(),
+                "step {step}: element[{idx}] uia_bounds diverged"
+            );
+            assert_eq!(
+                a.paint_bounds(),
+                b.paint_bounds(),
+                "step {step}: element[{idx}] paint_bounds diverged"
+            );
+        }
+    }
+
+    // 带子元素的旋转容器必须安全回退全量发射（子元素受变换影响），且与预言机一致。
+    let mut app_parent = Runtime::new();
+    let win_parent = app_parent
+        .open_window("main", |_| {
+            view! {
+                <view class="flex flex-row p-[16px] bg-[#ffffff]">
+                    <view class="w-[32px] h-[32px] animate-spin bg-[#111111]">
+                        <view class="w-[8px] h-[8px] bg-[#ff0000]" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("open parent");
+    app_parent.refresh().expect("refresh parent");
+    let snap_parent = app_parent.presentation_of(win_parent).expect("snap parent");
+    let mut cache_parent = SceneCache::new();
+    let _ = Scene::build_cached(&snap_parent, viewport, &env, &paths, &mut cache_parent)
+        .expect("parent 0");
+    cache_parent.advance(Duration::from_millis(125));
+    let _ = Scene::build_cached(&snap_parent, viewport, &env, &paths, &mut cache_parent)
+        .expect("parent 1");
+    cache_parent.advance(Duration::from_millis(125));
+    let p2 = Scene::build_cached(&snap_parent, viewport, &env, &paths, &mut cache_parent)
+        .expect("parent 2");
+    assert_eq!(
+        p2.layout_stats().nodes_emitted(),
+        p2.elements().len() as u64,
+        "spinning parent with children must fall back to full emit"
+    );
+
+    // 紧贴滚动容器底缘（含容器带 `-translate-y-[20px]` 偏移）的旋转叶节点会改变容器正向视觉溢出，
+    // 在 step >= 2（已拥有独立 TransformNode/EffectNode 的稳态旋转帧）仍必须安全回退全量发射。
+    for (tag, translated) in [
+        ("scroll-edge-plain", false),
+        ("scroll-edge-translated", true),
+    ] {
+        let mut app_scroll = Runtime::new();
+        let win_scroll = app_scroll
+            .open_window("main", move |_| {
+                if translated {
+                    view! {
+                        <view class="flex flex-col bg-[#ffffff]">
+                            <view class="h-[60px]" />
+                            <view aria:label="scroller" class="w-[100px] h-[60px] overflow-y-auto -translate-y-[20px] bg-[#ffffff]">
+                                <view class="h-[44px]" />
+                                <view aria:label="edge-spin" class="w-[24px] h-[24px] animate-spin bg-[#222222]" />
+                            </view>
+                        </view>
+                    }
+                } else {
+                    view! {
+                        <view aria:label="scroller" class="w-[100px] h-[60px] overflow-y-auto bg-[#ffffff]">
+                            <view class="h-[44px]" />
+                            <view aria:label="edge-spin" class="w-[24px] h-[24px] animate-spin bg-[#222222]" />
+                        </view>
+                    }
+                }
+            })
+            .expect("open scroller");
+        app_scroll.refresh().expect("refresh scroller");
+        let snap_scroll = app_scroll
+            .presentation_of(win_scroll)
+            .expect("snap scroller");
+        let mut cache_scroll = SceneCache::new();
+        let _ = Scene::build_cached(&snap_scroll, viewport, &env, &paths, &mut cache_scroll)
+            .expect("scroll 0");
+        for step in 1..=3 {
+            cache_scroll.advance(Duration::from_millis(125));
+            let inc_s =
+                Scene::build_cached(&snap_scroll, viewport, &env, &paths, &mut cache_scroll)
+                    .expect("scroll step");
+            let mut ora_scroll_cache = SceneCache::new();
+            let _ =
+                Scene::build_cached(&snap_scroll, viewport, &env, &paths, &mut ora_scroll_cache)
+                    .expect("ora 0");
+            ora_scroll_cache.advance(Duration::from_millis(125 * step));
+            let ora_s =
+                Scene::build_cached(&snap_scroll, viewport, &env, &paths, &mut ora_scroll_cache)
+                    .expect("ora step");
+            if step >= 2 {
+                assert_eq!(
+                    inc_s.layout_stats().nodes_emitted(),
+                    inc_s.elements().len() as u64,
+                    "{tag} step {step}: scroll-edge spin must fall back to full emit"
+                );
+            }
+            assert_scene_equivalent(&inc_s, &ora_s, &snap_scroll, &format!("{tag} step {step}"));
+        }
+    }
+
+    // `scroll-snap-align` 旋转叶节点在 step >= 2 必须回退全量以刷新 `Scene::scroll_snap_targets`。
+    {
+        let mut app_snap = Runtime::new();
+        let win_snap = app_snap
+            .open_window("main", |_| {
+                view! {
+                    <view aria:label="snap-scroller" class="w-[200px] h-[200px] overflow-y-auto snap-y snap-mandatory bg-[#ffffff]">
+                        <view class="h-[20px]" />
+                        <view aria:label="snap-spin" class="w-[40px] h-[40px] snap-start animate-spin bg-[#222222]" />
+                        <view class="h-[300px]" />
+                    </view>
+                }
+            })
+            .expect("open snap");
+        app_snap.refresh().expect("refresh snap");
+        let snap_s = app_snap.presentation_of(win_snap).expect("snap_s");
+        let mut cache_snap = SceneCache::new();
+        let _ = Scene::build_cached(&snap_s, viewport, &env, &paths, &mut cache_snap).expect("0");
+        for step in 1..=3 {
+            cache_snap.advance(Duration::from_millis(125));
+            let inc_sn = Scene::build_cached(&snap_s, viewport, &env, &paths, &mut cache_snap)
+                .expect("snap step");
+            let mut ora_snap_cache = SceneCache::new();
+            let _ = Scene::build_cached(&snap_s, viewport, &env, &paths, &mut ora_snap_cache)
+                .expect("ora 0");
+            ora_snap_cache.advance(Duration::from_millis(125 * step));
+            let ora_sn = Scene::build_cached(&snap_s, viewport, &env, &paths, &mut ora_snap_cache)
+                .expect("ora step");
+            if step >= 2 {
+                assert_eq!(
+                    inc_sn.layout_stats().nodes_emitted(),
+                    inc_sn.elements().len() as u64,
+                    "snap-start leaf spin step {step} must fall back to full emit"
+                );
+            }
+            assert_scene_equivalent(&inc_sn, &ora_sn, &snap_s, &format!("snap-spin step {step}"));
+        }
+    }
+
+    // `transform-origin` 过渡启动帧（当前采样原点仍为旧值但目标原点已变）必须更新 `target_visual_bounds`。
+    {
+        #[component]
+        fn OriginShiftLeaf() -> MountResult<MountPlan> {
+            css! {
+                .leaf {
+                    width: 40px;
+                    height: 40px;
+                    transform: rotate(45deg);
+                    transform-origin: 0px 0px;
+                    transition-property: transform-origin;
+                    transition-duration: 200ms;
+                    transition-delay: 100ms;
+                    background-color: #222222;
+                }
+                .leaf:hover {
+                    transform-origin: 40px 40px;
+                }
+            }
+            view! {
+                <view class="p-[40px] bg-[#ffffff]">
+                    <view aria:label="origin-leaf" class="leaf" />
+                </view>
+            }
+        }
+        let mut app_o = Runtime::new();
+        let win_o = app_o
+            .open_window("main", |_| view! { <OriginShiftLeaf /> })
+            .expect("open origin");
+        app_o.refresh().expect("refresh origin");
+        let snap_o = app_o.presentation_of(win_o).expect("snap origin");
+        let leaf_id = snap_o.find_label("origin-leaf").expect("leaf").id();
+        let mut cache_o = SceneCache::new();
+        let base_o = Scene::build_cached(&snap_o, viewport, &env, &paths, &mut cache_o)
+            .expect("origin base");
+        let env_h = SceneEnv::default().with_hovered(Some(leaf_id));
+        let paths_h =
+            InteractionPaths::new(path_to_root(&snap_o, leaf_id), Vec::new(), Vec::new(), 1);
+        let inc_o = Scene::build_cached(&snap_o, viewport, &env_h, &paths_h, &mut cache_o)
+            .expect("origin hover");
+        let ora_target =
+            Scene::build_with(&snap_o, viewport, &env_h, &paths_h).expect("origin target oracle");
+        assert_eq!(
+            inc_o.layout_stats().nodes_emitted(),
+            inc_o.elements().len() as u64,
+            "transform-origin transition start frame must fall back to full emit so target_visual_bounds updates"
+        );
+        assert_eq!(
+            inc_o.node(leaf_id).unwrap().visual_bounds(),
+            base_o.node(leaf_id).unwrap().visual_bounds(),
+            "during transition-delay, current visual_bounds stays at 0px 0px origin"
+        );
+        assert_ne!(
+            base_o.node(leaf_id).unwrap().target_visual_bounds(),
+            ora_target.node(leaf_id).unwrap().target_visual_bounds(),
+            "hovering must shift target_visual_bounds"
+        );
+        assert_eq!(
+            inc_o.node(leaf_id).unwrap().target_visual_bounds(),
+            ora_target.node(leaf_id).unwrap().target_visual_bounds(),
+            "incremental frame must publish updated 40px 40px target_visual_bounds"
+        );
+    }
 }

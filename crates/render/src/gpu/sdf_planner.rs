@@ -10,6 +10,7 @@
 //! 3. 不满足轴对齐正缩放、纯矩形裁剪、非隔离效果组或简单 SDF 几何条件的条目无缝退回 `vello_gpu`。
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use zenui_style::cascade::BorderStyleVal;
 
@@ -55,6 +56,14 @@ impl Default for ExactRectMask {
 }
 
 impl ExactRectMask {
+    #[inline]
+    fn clear(&mut self) {
+        self.tiles = [0_u64; 64];
+        for band in &mut self.bands {
+            band.clear();
+        }
+    }
+
     #[inline]
     fn rect_to_tiles(rect: [f32; 4], inv_w: f32, inv_h: f32) -> Option<(u64, usize, usize)> {
         if !(rect[0].is_finite()
@@ -138,11 +147,11 @@ impl ExactRectMask {
     }
 }
 
-/// 单个可走 SDF 原生管线的元素/滚动条载荷（在分类通过后才真正打包写入 `SdfBatchBuffers`）。
+/// 单个可走 SDF 原生管线的元素/滚动条载荷（切片索引指向复用暂存缓冲，零逐元素堆分配）。
 pub(super) enum SdfPayload {
     Element {
-        shadows: Vec<ShadowInstance>,
-        quads: Vec<QuadInstance>,
+        shadows: Range<usize>,
+        quads: Range<usize>,
     },
     Scrollbar {
         quads: [Option<QuadInstance>; 2],
@@ -179,14 +188,28 @@ enum OpPhase {
     PostSdf,
 }
 
-/// 混合规划输出：Vello 每条目动作表、纯 SDF 短路精准操作计数与本帧是否需要启动 `vello_gpu` 渲染。
-pub(super) struct HybridPlan {
+/// 跨帧复用的混合规划暂存缓冲，彻底消除逐帧逐元素 `Vec`/`HashMap` 与 `ExactRectMask` 堆分配。
+#[derive(Default)]
+pub(super) struct SdfPlannerScratch {
+    shadows_arena: Vec<ShadowInstance>,
+    quads_arena: Vec<QuadInstance>,
+    ops: Vec<PlannedOpKind>,
+    phases: Vec<OpPhase>,
+    blocked_pre: ExactRectMask,
+    blocked_post: ExactRectMask,
+    clip_rect_cache: Vec<u8>,
+    child_spans: Vec<Vec<u32>>,
     pub(super) vello_actions: Vec<HybridVelloAction>,
+}
+
+/// 混合规划输出：纯 SDF 短路精准操作计数与本帧是否需要启动 `vello_gpu` 渲染（每条目动作表写入 `scratch.vello_actions`）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HybridPlan {
     pub(super) any_vello_work: bool,
     pub(super) pure_sdf_ops_count: u64,
 }
 
-/// 规划整帧或局部编码的 `Pre-SDF -> Single Vello -> Post-SDF` 三阶段绘制方案并填充 `batches`。
+/// 规划整帧或局部编码的 `Pre-SDF -> Single Vello -> Post-SDF` 三阶段绘制方案并填充 `batches` 与 `scratch.vello_actions`。
 ///
 /// 返回 `None` 表示当前帧存在根级未隔离 `mix-blend-mode` 等必须直通 Vello 的条件。
 #[allow(clippy::too_many_arguments)]
@@ -197,6 +220,7 @@ pub(super) fn plan_hybrid_frame(
     viewport_phys: (u16, u16),
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     partial: Option<&PartialEncodePlan>,
+    scratch: &mut SdfPlannerScratch,
     batches: &mut SdfBatchBuffers,
 ) -> Option<HybridPlan> {
     batches.clear();
@@ -220,51 +244,66 @@ pub(super) fn plan_hybrid_frame(
     let inv_w = 64.0 / phys_w;
     let inv_h = 64.0 / phys_h;
 
-    let (child_spans, span_output_bounds) = if super::filter_graph::frame_has_active_filters(frame)
-    {
-        let tree = super::filter_graph::build_span_tree_and_bounds(frame);
-        (tree.child_spans, Some(tree.span_output_bounds))
+    let filter_tree = if super::filter_graph::frame_has_active_filters(frame) {
+        Some(super::filter_graph::build_span_tree_and_bounds(frame))
     } else {
-        let mut cs: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
+        let span_count = dl.effect_spans.len();
+        if scratch.child_spans.len() < span_count {
+            scratch.child_spans.resize_with(span_count, Vec::new);
+        }
+        for v in &mut scratch.child_spans[..span_count] {
+            v.clear();
+        }
         for (idx, span) in dl.effect_spans.iter().enumerate() {
             if let Some(parent) = span.parent_span {
-                cs[parent as usize].push(idx as u32);
+                scratch.child_spans[parent as usize].push(idx as u32);
             }
         }
-        (cs, None)
+        None
+    };
+    let (child_spans_slice, span_output_bounds): (&[Vec<u32>], Option<&[Rect]>) = match &filter_tree
+    {
+        Some(tree) => (&tree.child_spans, Some(tree.span_output_bounds.as_slice())),
+        None => (&scratch.child_spans[..dl.effect_spans.len()], None),
     };
 
-    // 预缓存每个 `ClipId` 的祖先链是否全为轴对齐矩形（O(clips) 均摊）。
-    let mut clip_rect_cache: HashMap<u32, bool> = HashMap::new();
-    let mut ops: Vec<PlannedOpKind> = Vec::with_capacity(dl.items.len());
+    // 预缓存每个 `ClipId` 的祖先链是否全为轴对齐矩形（O(clips) 致密数组，零哈希零分配）。
+    scratch.clip_rect_cache.clear();
+    scratch.clip_rect_cache.resize(pt.clips.len(), 0);
+    scratch.shadows_arena.clear();
+    scratch.quads_arena.clear();
+    scratch.ops.clear();
     let mut pure_sdf_ops_count = 0_u64;
     collect_ops_in_span(
         0,
         false,
         frame,
-        &child_spans,
-        span_output_bounds.as_deref(),
+        child_spans_slice,
+        span_output_bounds,
         partial,
         scale,
         palette,
         vp_rect,
         resolved_filters,
-        &mut clip_rect_cache,
-        &mut ops,
+        &mut scratch.clip_rect_cache,
+        &mut scratch.shadows_arena,
+        &mut scratch.quads_arena,
+        &mut scratch.ops,
         &mut pure_sdf_ops_count,
     );
 
     // Phase 1（前向扫描）：贪心将不被任何先前 Vello/非-Pre 条目遮挡的 SDF 图元推入 Pre-SDF。
-    let mut phases = vec![OpPhase::Vello; ops.len()];
-    let mut blocked_pre = ExactRectMask::default();
-    for (i, op) in ops.iter().enumerate() {
+    scratch.phases.clear();
+    scratch.phases.resize(scratch.ops.len(), OpPhase::Vello);
+    scratch.blocked_pre.clear();
+    for (i, op) in scratch.ops.iter().enumerate() {
         match op {
             PlannedOpKind::PureSdf { bounds, .. } => {
-                if !blocked_pre.intersects(*bounds, inv_w, inv_h) {
-                    phases[i] = OpPhase::PreSdf;
+                if !scratch.blocked_pre.intersects(*bounds, inv_w, inv_h) {
+                    scratch.phases[i] = OpPhase::PreSdf;
                 } else {
-                    phases[i] = OpPhase::Vello;
-                    blocked_pre.mark(*bounds, inv_w, inv_h);
+                    scratch.phases[i] = OpPhase::Vello;
+                    scratch.blocked_pre.mark(*bounds, inv_w, inv_h);
                 }
             }
             PlannedOpKind::SplitSdfAndVello {
@@ -272,34 +311,37 @@ pub(super) fn plan_hybrid_frame(
                 foreground_bounds,
                 ..
             } => {
-                if !blocked_pre.intersects(*backdrop_bounds, inv_w, inv_h) {
-                    phases[i] = OpPhase::PreSdf;
-                    blocked_pre.mark(*foreground_bounds, inv_w, inv_h);
+                if !scratch
+                    .blocked_pre
+                    .intersects(*backdrop_bounds, inv_w, inv_h)
+                {
+                    scratch.phases[i] = OpPhase::PreSdf;
+                    scratch.blocked_pre.mark(*foreground_bounds, inv_w, inv_h);
                 } else {
-                    phases[i] = OpPhase::Vello;
-                    blocked_pre.mark(*backdrop_bounds, inv_w, inv_h);
-                    blocked_pre.mark(*foreground_bounds, inv_w, inv_h);
+                    scratch.phases[i] = OpPhase::Vello;
+                    scratch.blocked_pre.mark(*backdrop_bounds, inv_w, inv_h);
+                    scratch.blocked_pre.mark(*foreground_bounds, inv_w, inv_h);
                 }
             }
             PlannedOpKind::VelloOnly { bounds, .. } => {
-                phases[i] = OpPhase::Vello;
-                blocked_pre.mark(*bounds, inv_w, inv_h);
+                scratch.phases[i] = OpPhase::Vello;
+                scratch.blocked_pre.mark(*bounds, inv_w, inv_h);
             }
         }
     }
 
     // Phase 2（后向扫描）：将未被任何后续 Vello 条目遮挡的剩余纯 SDF 条目（如顶层滚动条/卡片）推入 Post-SDF。
-    let mut blocked_post = ExactRectMask::default();
-    for (i, op) in ops.iter().enumerate().rev() {
+    scratch.blocked_post.clear();
+    for (i, op) in scratch.ops.iter().enumerate().rev() {
         match op {
             PlannedOpKind::PureSdf { bounds, .. } => {
-                if phases[i] == OpPhase::PreSdf {
+                if scratch.phases[i] == OpPhase::PreSdf {
                     continue;
                 }
-                if !blocked_post.intersects(*bounds, inv_w, inv_h) {
-                    phases[i] = OpPhase::PostSdf;
+                if !scratch.blocked_post.intersects(*bounds, inv_w, inv_h) {
+                    scratch.phases[i] = OpPhase::PostSdf;
                 } else {
-                    blocked_post.mark(*bounds, inv_w, inv_h);
+                    scratch.blocked_post.mark(*bounds, inv_w, inv_h);
                 }
             }
             PlannedOpKind::SplitSdfAndVello {
@@ -307,20 +349,23 @@ pub(super) fn plan_hybrid_frame(
                 foreground_bounds,
                 ..
             } => {
-                if phases[i] != OpPhase::PreSdf {
-                    blocked_post.mark(*backdrop_bounds, inv_w, inv_h);
+                if scratch.phases[i] != OpPhase::PreSdf {
+                    scratch.blocked_post.mark(*backdrop_bounds, inv_w, inv_h);
                 }
-                blocked_post.mark(*foreground_bounds, inv_w, inv_h);
+                scratch.blocked_post.mark(*foreground_bounds, inv_w, inv_h);
             }
             PlannedOpKind::VelloOnly { bounds, .. } => {
-                blocked_post.mark(*bounds, inv_w, inv_h);
+                scratch.blocked_post.mark(*bounds, inv_w, inv_h);
             }
         }
     }
 
     // Phase 3：生成与全帧/局部编码完全一致的 `vello_actions`，先集中发射全部 Pre-SDF 再集中发射
     // 全部 Post-SDF，确保两阶段在共用实例缓冲中的索引各自连续、不互相拆断合批绘制段。
-    let mut vello_actions = vec![HybridVelloAction::Full; dl.items.len()];
+    scratch.vello_actions.clear();
+    scratch
+        .vello_actions
+        .resize(dl.items.len(), HybridVelloAction::Full);
     let mut any_vello_work = false;
     let item_selected = |idx: u32| -> bool {
         match partial {
@@ -329,7 +374,7 @@ pub(super) fn plan_hybrid_frame(
         }
     };
 
-    for (op, &phase) in ops.iter().zip(phases.iter()) {
+    for (op, &phase) in scratch.ops.iter().zip(scratch.phases.iter()) {
         match op {
             PlannedOpKind::PureSdf {
                 item_idx, payload, ..
@@ -337,13 +382,19 @@ pub(super) fn plan_hybrid_frame(
                 let selected = item_selected(*item_idx);
                 match phase {
                     OpPhase::PreSdf => {
-                        vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
+                        scratch.vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
                         if selected {
-                            emit_payload(batches, false, payload);
+                            emit_payload(
+                                batches,
+                                false,
+                                payload,
+                                &scratch.shadows_arena,
+                                &scratch.quads_arena,
+                            );
                         }
                     }
                     OpPhase::PostSdf => {
-                        vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
+                        scratch.vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
                     }
                     OpPhase::Vello => {
                         if selected {
@@ -357,9 +408,15 @@ pub(super) fn plan_hybrid_frame(
             } => {
                 let selected = item_selected(*item_idx);
                 if phase == OpPhase::PreSdf {
-                    vello_actions[*item_idx as usize] = HybridVelloAction::ForegroundOnly;
+                    scratch.vello_actions[*item_idx as usize] = HybridVelloAction::ForegroundOnly;
                     if selected {
-                        emit_payload(batches, false, payload);
+                        emit_payload(
+                            batches,
+                            false,
+                            payload,
+                            &scratch.shadows_arena,
+                            &scratch.quads_arena,
+                        );
                         any_vello_work = true;
                     }
                 } else if selected {
@@ -376,31 +433,42 @@ pub(super) fn plan_hybrid_frame(
         }
     }
 
-    for (op, &phase) in ops.iter().zip(phases.iter()) {
+    for (op, &phase) in scratch.ops.iter().zip(scratch.phases.iter()) {
         if phase == OpPhase::PostSdf
             && let PlannedOpKind::PureSdf {
                 item_idx, payload, ..
             } = op
             && item_selected(*item_idx)
         {
-            emit_payload(batches, true, payload);
+            emit_payload(
+                batches,
+                true,
+                payload,
+                &scratch.shadows_arena,
+                &scratch.quads_arena,
+            );
         }
     }
 
     Some(HybridPlan {
-        vello_actions,
         any_vello_work,
         pure_sdf_ops_count,
     })
 }
 
-fn emit_payload(batches: &mut SdfBatchBuffers, is_post: bool, payload: &SdfPayload) {
+fn emit_payload(
+    batches: &mut SdfBatchBuffers,
+    is_post: bool,
+    payload: &SdfPayload,
+    shadows_arena: &[ShadowInstance],
+    quads_arena: &[QuadInstance],
+) {
     match payload {
         SdfPayload::Element { shadows, quads } => {
-            for &s in shadows {
+            for &s in &shadows_arena[shadows.clone()] {
                 batches.push_shadow(is_post, s);
             }
-            for &q in quads {
+            for &q in &quads_arena[quads.clone()] {
                 batches.push_quad(is_post, q);
             }
         }
@@ -424,7 +492,9 @@ fn collect_ops_in_span(
     palette: RenderPalette,
     vp_rect: [f32; 4],
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
-    clip_rect_cache: &mut HashMap<u32, bool>,
+    clip_rect_cache: &mut [u8],
+    shadows_arena: &mut Vec<ShadowInstance>,
+    quads_arena: &mut Vec<QuadInstance>,
     ops: &mut Vec<PlannedOpKind>,
     pure_sdf_ops_count: &mut u64,
 ) {
@@ -484,6 +554,8 @@ fn collect_ops_in_span(
                 palette,
                 vp_rect,
                 clip_rect_cache,
+                shadows_arena,
+                quads_arena,
                 ops,
                 pure_sdf_ops_count,
             );
@@ -500,6 +572,8 @@ fn collect_ops_in_span(
             vp_rect,
             resolved_filters,
             clip_rect_cache,
+            shadows_arena,
+            quads_arena,
             ops,
             pure_sdf_ops_count,
         );
@@ -515,6 +589,8 @@ fn collect_ops_in_span(
             palette,
             vp_rect,
             clip_rect_cache,
+            shadows_arena,
+            quads_arena,
             ops,
             pure_sdf_ops_count,
         );
@@ -530,7 +606,9 @@ fn classify_display_item(
     scale: f32,
     palette: RenderPalette,
     vp_rect: [f32; 4],
-    clip_rect_cache: &mut HashMap<u32, bool>,
+    clip_rect_cache: &mut [u8],
+    shadows_arena: &mut Vec<ShadowInstance>,
+    quads_arena: &mut Vec<QuadInstance>,
     ops: &mut Vec<PlannedOpKind>,
     pure_sdf_ops_count: &mut u64,
 ) {
@@ -672,7 +750,17 @@ fn classify_display_item(
                 return;
             }
             let Some((payload, backdrop_bounds)) = try_build_element_sdf_backdrop(
-                element, sx, sy, tx, ty, clip_phys, palette, pt, item,
+                element,
+                sx,
+                sy,
+                tx,
+                ty,
+                clip_phys,
+                palette,
+                pt,
+                item,
+                shadows_arena,
+                quads_arena,
             ) else {
                 ops.push(PlannedOpKind::VelloOnly {
                     item_idx: Some(idx),
@@ -752,13 +840,16 @@ fn clip_chain_is_pure_axis_rect(
     clips: &ClipTree,
     transforms: &TransformTree,
     clip_id: ClipId,
-    cache: &mut HashMap<u32, bool>,
+    cache: &mut [u8],
 ) -> bool {
     if clip_id == ClipId::ROOT {
         return true;
     }
-    if let Some(&cached) = cache.get(&clip_id.0) {
-        return cached;
+    let idx = clip_id.0 as usize;
+    if let Some(&cached) = cache.get(idx)
+        && cached != 0
+    {
+        return cached == 2;
     }
     let node = clips.get(clip_id);
     let own_ok = !node.is_clip_path
@@ -777,7 +868,9 @@ fn clip_chain_is_pure_axis_rect(
         && node
             .parent
             .is_none_or(|p| clip_chain_is_pure_axis_rect(clips, transforms, p, cache));
-    cache.insert(clip_id.0, ok);
+    if let Some(slot) = cache.get_mut(idx) {
+        *slot = if ok { 2 } else { 1 };
+    }
     ok
 }
 

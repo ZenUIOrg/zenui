@@ -385,40 +385,55 @@ fn eval_container_query(
             };
             let outer_cq_w = snap.outer_cq_w.map_or(vw, FixedPx::to_f64_px);
             let outer_cq_h = snap.outer_cq_h.map_or(vh, FixedPx::to_f64_px);
-            StyleContainerContext::from_snapshot(snap, root_fs, root_lh, outer_cq_w, outer_cq_h)
+            StyleContainerContext::from_snapshot(
+                snap,
+                root_fs,
+                root_lh,
+                outer_cq_w,
+                outer_cq_h,
+                (snap.outer_cq_w.is_none(), snap.outer_cq_h.is_none()),
+            )
         } else {
             if !inherited.from_parent {
                 return false;
             }
-            let (outer_cq_w, outer_cq_h) = if is_contiguous_in_tree(facts, inherited) {
-                (
-                    inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
-                    inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
-                )
-            } else {
-                match &facts.inner {
-                    FactsInner::InTree { tree, node } => {
-                        let start_parent = if facts.pseudo_element.is_some() {
-                            tree.parent(*node)
-                        } else {
-                            tree.parent(*node).and_then(|p| tree.parent(p))
-                        };
-                        let (tree_w, tree_h) = find_outer_cq_basis_opt(facts, start_parent);
-                        (
-                            tree_w
-                                .or(inherited.parent_outer_cq_w)
-                                .map_or(vw, FixedPx::to_f64_px),
-                            tree_h
-                                .or(inherited.parent_outer_cq_h)
-                                .map_or(vh, FixedPx::to_f64_px),
-                        )
-                    }
-                    FactsInner::Standalone { .. } => (
+            let (outer_cq_w, outer_cq_h, outer_cq_fallback) =
+                if is_contiguous_in_tree(facts, inherited) {
+                    (
                         inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
                         inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
-                    ),
-                }
-            };
+                        (
+                            inherited.parent_outer_cq_w.is_none(),
+                            inherited.parent_outer_cq_h.is_none(),
+                        ),
+                    )
+                } else {
+                    match &facts.inner {
+                        FactsInner::InTree { tree, node } => {
+                            let start_parent = if facts.pseudo_element.is_some() {
+                                tree.parent(*node)
+                            } else {
+                                tree.parent(*node).and_then(|p| tree.parent(p))
+                            };
+                            let (tree_w, tree_h) = find_outer_cq_basis_opt(facts, start_parent);
+                            let eff_w = tree_w.or(inherited.parent_outer_cq_w);
+                            let eff_h = tree_h.or(inherited.parent_outer_cq_h);
+                            (
+                                eff_w.map_or(vw, FixedPx::to_f64_px),
+                                eff_h.map_or(vh, FixedPx::to_f64_px),
+                                (eff_w.is_none(), eff_h.is_none()),
+                            )
+                        }
+                        FactsInner::Standalone { .. } => (
+                            inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
+                            inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
+                            (
+                                inherited.parent_outer_cq_w.is_none(),
+                                inherited.parent_outer_cq_h.is_none(),
+                            ),
+                        ),
+                    }
+                };
             let attrs = inherited
                 .parent_attrs
                 .as_deref()
@@ -434,6 +449,7 @@ fn eval_container_query(
                 root_lh,
                 outer_cq_w,
                 outer_cq_h,
+                outer_cq_fallback,
             )
         };
         (None, Some(style_ctx))
@@ -468,6 +484,10 @@ fn eval_container_query(
                     container.root_line_height_px,
                     container.outer_cq_w_px,
                     container.outer_cq_h_px,
+                    (
+                        container.outer_cq_w_is_viewport_fallback,
+                        container.outer_cq_h_is_viewport_fallback,
+                    ),
                 ))
             } else {
                 inherited
@@ -482,6 +502,10 @@ fn eval_container_query(
                             container.root_line_height_px,
                             container.outer_cq_w_px,
                             container.outer_cq_h_px,
+                            (
+                                container.outer_cq_w_is_viewport_fallback,
+                                container.outer_cq_h_is_viewport_fallback,
+                            ),
                         )
                     })
             }
@@ -511,6 +535,8 @@ struct ResolvedContainer {
     root_line_height_px: f64,
     outer_cq_w_px: f64,
     outer_cq_h_px: f64,
+    outer_cq_w_is_viewport_fallback: bool,
+    outer_cq_h_is_viewport_fallback: bool,
 }
 
 fn container_name_entry_matches(entry: &str, target: &str) -> bool {
@@ -693,13 +719,15 @@ fn find_outer_cq_basis(
     facts: &Facts,
     start_parent: Option<super::facts::NodeId>,
     env: &Environment,
-) -> (f64, f64) {
+) -> (f64, f64, bool, bool) {
     let vw = env.viewport_width.to_f64_px();
     let vh = env.viewport_height.to_f64_px();
     let (cq_w, cq_h) = find_outer_cq_basis_opt(facts, start_parent);
     (
         cq_w.map_or(vw, FixedPx::to_f64_px),
         cq_h.map_or(vh, FixedPx::to_f64_px),
+        cq_w.is_none(),
+        cq_h.is_none(),
     )
 }
 
@@ -762,6 +790,8 @@ fn resolve_from_resolved_containers(
             root_line_height_px,
             outer_cq_w_px: entry.outer_cq_w.map_or(vw, FixedPx::to_f64_px),
             outer_cq_h_px: entry.outer_cq_h.map_or(vh, FixedPx::to_f64_px),
+            outer_cq_w_is_viewport_fallback: entry.outer_cq_w.is_none(),
+            outer_cq_h_is_viewport_fallback: entry.outer_cq_h.is_none(),
         },
         is_direct_parent,
     )))
@@ -850,7 +880,12 @@ fn find_nearest_container(
         let (w, h) = ancestor.facts.container_size?;
         let (font_size_px, line_height_px) =
             resolve_container_font_metrics(&ancestor.facts, false, inherited, filter, env);
-        let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, ancestor.parent, env);
+        let (
+            outer_cq_w_px,
+            outer_cq_h_px,
+            outer_cq_w_is_viewport_fallback,
+            outer_cq_h_is_viewport_fallback,
+        ) = find_outer_cq_basis(facts, ancestor.parent, env);
         return Some((
             ResolvedContainer {
                 width_px: w.to_f64_px(),
@@ -861,6 +896,8 @@ fn find_nearest_container(
                 root_line_height_px,
                 outer_cq_w_px,
                 outer_cq_h_px,
+                outer_cq_w_is_viewport_fallback,
+                outer_cq_h_is_viewport_fallback,
             },
             false,
         ));
@@ -887,7 +924,12 @@ fn find_nearest_container(
             FactsInner::InTree { tree, node } => tree.parent(*node),
             FactsInner::Standalone { .. } => None,
         };
-        let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, start_parent, env);
+        let (
+            outer_cq_w_px,
+            outer_cq_h_px,
+            outer_cq_w_is_viewport_fallback,
+            outer_cq_h_is_viewport_fallback,
+        ) = find_outer_cq_basis(facts, start_parent, env);
         return Some((
             ResolvedContainer {
                 width_px,
@@ -898,6 +940,8 @@ fn find_nearest_container(
                 root_line_height_px,
                 outer_cq_w_px,
                 outer_cq_h_px,
+                outer_cq_w_is_viewport_fallback,
+                outer_cq_h_is_viewport_fallback,
             },
             true,
         ));
@@ -918,7 +962,12 @@ fn find_nearest_container(
         filter,
         env,
     );
-    let (outer_cq_w_px, outer_cq_h_px) = find_outer_cq_basis(facts, ancestor.parent, env);
+    let (
+        outer_cq_w_px,
+        outer_cq_h_px,
+        outer_cq_w_is_viewport_fallback,
+        outer_cq_h_is_viewport_fallback,
+    ) = find_outer_cq_basis(facts, ancestor.parent, env);
     Some((
         ResolvedContainer {
             width_px: w.to_f64_px(),
@@ -929,6 +978,8 @@ fn find_nearest_container(
             root_line_height_px,
             outer_cq_w_px,
             outer_cq_h_px,
+            outer_cq_w_is_viewport_fallback,
+            outer_cq_h_is_viewport_fallback,
         },
         is_inherited_parent,
     ))
@@ -991,22 +1042,6 @@ pub(crate) fn resolve_container_unit_basis_opt(
     (cq_w, cq_h)
 }
 
-/// 解析当前元素的 CSS Containment 3 容器查询长度单位基数（O(1) 索引查询，`cqw`/`cqi` 与 `cqh`/`cqb` 独立按轴查找，
-/// 找不到对应查询容器时回退为小视口宽高）。
-pub(crate) fn resolve_container_unit_basis(
-    facts: &Facts,
-    inherited: &Inherited,
-    env: &Environment,
-) -> (f64, f64) {
-    let vw = env.viewport_width.to_f64_px();
-    let vh = env.viewport_height.to_f64_px();
-    let (cq_w, cq_h) = resolve_container_unit_basis_opt(facts, inherited);
-    (
-        cq_w.map_or(vw, FixedPx::to_f64_px),
-        cq_h.map_or(vh, FixedPx::to_f64_px),
-    )
-}
-
 fn eval_container_feature(
     feat: &ContainerFeature,
     size_container: Option<ResolvedContainer>,
@@ -1052,6 +1087,10 @@ fn eval_container_feature(
                         (container.root_font_size_px, container.root_line_height_px),
                         (container.font_size_px, container.line_height_px),
                         (container.outer_cq_w_px, container.outer_cq_h_px),
+                        (
+                            container.outer_cq_w_is_viewport_fallback,
+                            container.outer_cq_h_is_viewport_fallback,
+                        ),
                         env,
                     ) else {
                         return TriBool::Unknown;
@@ -1166,6 +1205,9 @@ fn eval_container_length_px(
         viewport_height_px: env.viewport_height.to_f64_px(),
         container_width_px: Some(container.outer_cq_w_px),
         container_height_px: Some(container.outer_cq_h_px),
+        cq_w_is_viewport_fallback: container.outer_cq_w_is_viewport_fallback,
+        cq_h_is_viewport_fallback: container.outer_cq_h_is_viewport_fallback,
+        track_viewport_use: true,
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -1178,6 +1220,7 @@ pub(super) fn eval_aspect_ratio_value(
     root_font_metrics: (f64, f64),
     elem_font_metrics: (f64, f64),
     cq_basis_px: (f64, f64),
+    cq_viewport_fallback: (bool, bool),
     env: &Environment,
 ) -> Option<(f64, f64)> {
     let ctx = super::calc_eval::CalcContext {
@@ -1189,6 +1232,9 @@ pub(super) fn eval_aspect_ratio_value(
         viewport_height_px: env.viewport_height.to_f64_px(),
         container_width_px: Some(cq_basis_px.0),
         container_height_px: Some(cq_basis_px.1),
+        cq_w_is_viewport_fallback: cq_viewport_fallback.0,
+        cq_h_is_viewport_fallback: cq_viewport_fallback.1,
+        track_viewport_use: true,
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,

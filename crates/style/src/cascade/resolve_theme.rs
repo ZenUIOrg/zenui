@@ -583,10 +583,15 @@ impl CustomResolver<'_> {
             || self.env.scaled_root_font_size().to_f64_px(),
             MathF64::to_f64,
         );
-        let (cq_w, cq_h) = super::matcher_conditions::resolve_container_unit_basis(
-            self.facts,
-            self.inherited,
-            self.env,
+        let (outer_cq_w, outer_cq_h) =
+            super::matcher_conditions::resolve_container_unit_basis_opt(self.facts, self.inherited);
+        let cq_w = outer_cq_w.map_or(
+            self.env.viewport_width.to_f64_px(),
+            super::types::FixedPx::to_f64_px,
+        );
+        let cq_h = outer_cq_h.map_or(
+            self.env.viewport_height.to_f64_px(),
+            super::types::FixedPx::to_f64_px,
         );
         CalcContext {
             root_font_size_px: root_fs,
@@ -604,6 +609,9 @@ impl CustomResolver<'_> {
             viewport_height_px: self.env.viewport_height.to_f64_px(),
             container_width_px: Some(cq_w),
             container_height_px: Some(cq_h),
+            cq_w_is_viewport_fallback: outer_cq_w.is_none(),
+            cq_h_is_viewport_fallback: outer_cq_h.is_none(),
+            track_viewport_use: true,
             text_scale: self.env.text_scale.to_f64(),
             scale_absolute_lengths: false,
             percent_basis_px: None,

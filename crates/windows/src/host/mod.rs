@@ -5,7 +5,6 @@ use std::ffi::c_void;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
-use std::num::NonZeroIsize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -67,22 +66,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IDI_APPLICATION, IsIconic, IsZoomed, KillTimer,
     LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_UNCHECKED, MSG,
-    PM_NOREMOVE, PM_QS_INPUT, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETCLIENTAREAANIMATION,
-    SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP,
+    NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_QS_INPUT, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateAcceleratorW,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOWPOS, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETDPISCALEDSIZE, WM_GETOBJECT,
     WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITMENU,
     WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL,
-    WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_NCCALCSIZE, WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER,
+    WM_POINTERHWHEEL, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use windows::core::{HSTRING, PCWSTR, w};
@@ -128,7 +128,9 @@ use crate::host::preferences::{
 use self::cursor::CursorResources;
 #[cfg(test)]
 use crate::host::dialog::file_dialog_ole_error;
-use crate::host::gpu::{DeviceLossSignal, LossPhase};
+use crate::host::gpu::{
+    DCompWindowState, DeviceLossSignal, LossPhase, ResizeSyncFence, StagedResizeFrame,
+};
 pub use crate::host::gpu::{DeviceLostError, GpuAdapterInfo};
 #[cfg(test)]
 use crate::host::gpu::{MAX_RECOVERY_ATTEMPTS, viewport_scale_changed};
@@ -711,10 +713,24 @@ pub(super) struct InteractionKey {
 
 /// 一个窗口的全部宿主状态；`Host` 为每个存活窗口持有一个条目。
 struct WindowHost {
-    // 字段顺序是安全约束：surface 必须先于 HWND 释放，因为它的安全契约
-    // 要求创建 surface 的 HWND 在 surface 存活期间保持有效。
+    // 字段顺序是严格安全约束（Rust 按声明顺序自上而下析构）：
+    // 1. `staged_resize_frame` 先释放已借出的交换链后备缓冲；
+    // 2. `surface` 与 `backdrop_surface` 先于 `dcomp` 释放；
+    // 3. `dcomp` 释放 `IDCompositionTarget` 与视觉节点，必须先于 `native`（`DestroyWindow(hwnd)`）释放。
+    staged_resize_frame: Option<StagedResizeFrame>,
     surface: Option<wgpu::Surface<'static>>,
+    backdrop_surface: Option<wgpu::Surface<'static>>,
+    dcomp: Option<DCompWindowState>,
     surface_config: wgpu::SurfaceConfiguration,
+    backdrop_config: wgpu::SurfaceConfiguration,
+    /// 最近一次同步到 4×4 DComp 底衬表面的背景色；变化时才清屏提交。
+    backdrop_color: Option<[u8; 4]>,
+    /// 最近一次成功呈现的 `(物理宽, 物理高, DPI, 快照版本, 环境代际, 交互代际)`，
+    /// 用于 `WM_WINDOWPOSCHANGED` -> `WM_SIZE`/`WM_DPICHANGED` 精确去重。
+    last_presented_geom: Option<(u32, u32, u32, u64, u64, u64)>,
+    /// 主交换链自创建或 `surface.configure` 重配后尚未成功 `present` 过一帧；
+    /// 为真时禁止 `render_snapshot` 走空帧跳过分支，确保新分配的后备缓冲必然被绘制并呈现。
+    surface_needs_present: bool,
     /// 可见且有 `on_drop` 的窗口的 OLE drop target；在 HWND 销毁前撤销。
     drop_target: Option<DropRegistration>,
     native: NativeWindow,
@@ -938,6 +954,8 @@ fn window_non_pointer_env_sig(
 struct RenderCounters {
     scene_builds: usize,
     presents: usize,
+    resize_reconfigures: usize,
+    two_phase_commits: usize,
 }
 
 /// 可恢复诊断的保留上限；最旧的先丢弃。
@@ -948,10 +966,17 @@ pub struct Host {
     runtime: Runtime,
     _instance: wgpu::Instance,
     adapter: wgpu::Adapter,
+    /// 当前适配器是否为软件 WARP；WARP 与隐藏窗口走常规 `WM_SIZE` 路径不做 `WM_NCCALCSIZE` 围栏等待。
+    adapter_is_warp: bool,
+    /// 绑定当前 DX12 `device` 的可复用缩放围栏；声明在 `device` 之前保证先于设备释放。
+    resize_fence: Option<ResizeSyncFence>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: GpuRenderer,
     renderer_target: RenderTargetConfig,
+    /// 缓存内建浅色与深色主题，避免每帧重复构造完整 token 表。
+    theme_light: zenui_style::theme::Theme,
+    theme_dark: zenui_style::theme::Theme,
     /// 建窗之前已校验的文本资产；每个窗口树据此构造自己的场景缓存。
     text_assets: Option<TextAssets>,
     format: wgpu::TextureFormat,

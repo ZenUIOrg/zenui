@@ -229,6 +229,9 @@ fn media_calc_ctx(env: &Environment) -> CalcContext {
         viewport_height_px: vh,
         container_width_px: Some(vw),
         container_height_px: Some(vh),
+        cq_w_is_viewport_fallback: true,
+        cq_h_is_viewport_fallback: true,
+        track_viewport_use: true,
         text_scale: 1.0,
         scale_absolute_lengths: false,
         percent_basis_px: None,
@@ -237,7 +240,7 @@ fn media_calc_ctx(env: &Environment) -> CalcContext {
 
 /// `@media` 查询中的长度换算：`rem`/`em` 均按未乘 `text_scale` 的初始根字号计算（ADR-0075），
 /// `cqw`..`cqmax` 按小视口宽高解析，直接复用 `calc_eval::eval_length_px`。
-fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
+pub(super) fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
     let ctx = media_calc_ctx(env);
     eval_length_px(value, &ctx).map(|px| if px.is_nan() { 0.0 } else { px })
 }
@@ -245,7 +248,7 @@ fn eval_query_length_px(value: &CssValue, env: &Environment) -> Option<f64> {
 /// 求值 `@media` 分辨率值（`dppx` / `x` / `dpi` / `dpcm` 或 `calc(...)`）：
 /// 拒绝无单位 `0`、负字面量与 `infinite` 关键字（返回 `None` → `Unknown`）；
 /// `calc()` 负值或 `NaN` 钳制为 `0dppx`，`+inf` 保留以支持 `(resolution < calc(1dppx / 0))`。
-fn eval_media_resolution_dppx(value: &CssValue, env: &Environment) -> Option<f64> {
+pub(super) fn eval_media_resolution_dppx(value: &CssValue, env: &Environment) -> Option<f64> {
     match value {
         CssValue::Dimension { value: n, unit } => {
             if !n.is_finite() || *n < 0.0 {
@@ -287,7 +290,7 @@ fn eval_media_integer(value: &CssValue, env: &Environment) -> Option<i32> {
     }
 }
 
-fn eval_media_number(value: &CssValue, env: &Environment) -> Option<f64> {
+pub(super) fn eval_media_number(value: &CssValue, env: &Environment) -> Option<f64> {
     match value {
         CssValue::Number(n) => n.is_finite().then_some(*n),
         CssValue::Calc(_) => {
@@ -321,6 +324,7 @@ fn eval_media_feature(feat: &MediaFeature, env: &Environment) -> TriBool {
                 (base_rem, base_rem * 1.2),
                 (base_rem, base_rem * 1.2),
                 (vw, vh),
+                (true, true),
                 env,
             ) else {
                 return TriBool::Unknown;

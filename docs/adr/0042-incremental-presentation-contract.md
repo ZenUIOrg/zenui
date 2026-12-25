@@ -1,7 +1,7 @@
 ---
 status: superseded-in-part
 date: 2026-12-01
-superseded_by: [0078]
+superseded_by: [0078, 0094]
 ---
 
 # 增量呈现契约：快照结构共享、保留布局与 damage

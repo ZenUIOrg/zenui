@@ -523,7 +523,10 @@ pub(super) fn plan_subtree(
 pub(super) fn hoisted_bases(
     layout: &RetainedLayout,
 ) -> Result<HashMap<TaffyNodeId, TaffyNodeId>, super::SceneError> {
-    let mut bases = HashMap::new();
+    if layout.tree.total_hoisted_count() == 0 {
+        return Ok(HashMap::new());
+    }
+    let mut bases = HashMap::with_capacity(layout.tree.total_hoisted_count());
     for node in layout
         .meta
         .keys()

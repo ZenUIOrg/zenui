@@ -151,9 +151,9 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         motion: &Motion,
         cascade_env: &Environment,
+        mut dirty: BTreeSet<CascadeNodeId>,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<u64, SceneError> {
-        let mut dirty: BTreeSet<CascadeNodeId> = BTreeSet::new();
         self.cascade
             .sync_interaction_incremental(snapshot, env, paths, cascade_env, &mut dirty);
         if dirty.is_empty() {
@@ -185,9 +185,9 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         motion: &Motion,
         cascade_env: &Environment,
+        mut dirty: BTreeSet<CascadeNodeId>,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<Option<u64>, SceneError> {
-        let mut dirty: BTreeSet<CascadeNodeId> = BTreeSet::new();
         let mut need_relation_rebuild = false;
         let mut candidates: Vec<PresentationKey> = delta
             .changed()
@@ -385,6 +385,7 @@ impl RetainedLayout {
                     style,
                     read_parent_non_inherited,
                     Some(dep_recorder),
+                    fresh.viewport_used,
                 );
                 if container_meta_changed {
                     self.size_conditions = true;
@@ -645,8 +646,13 @@ impl RetainedLayout {
             dep_recorder.as_mut(),
         )?;
         if let Some((style, read_parent_non_inherited)) = fresh.cascade_computed {
-            self.cascade
-                .set_computed_cached(key, style, read_parent_non_inherited, dep_recorder);
+            self.cascade.set_computed_cached(
+                key,
+                style,
+                read_parent_non_inherited,
+                dep_recorder,
+                fresh.viewport_used,
+            );
         }
         let target_unchanged = meta.target_style.as_ref() == Some(&fresh.style)
             && meta.target_order == fresh.order
@@ -762,8 +768,13 @@ impl RetainedLayout {
             dep_recorder.as_mut(),
         )?;
         if let Some((style, read_parent_non_inherited)) = fresh.cascade_computed {
-            self.cascade
-                .set_computed_cached(key, style, read_parent_non_inherited, dep_recorder);
+            self.cascade.set_computed_cached(
+                key,
+                style,
+                read_parent_non_inherited,
+                dep_recorder,
+                fresh.viewport_used,
+            );
         }
         let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
         let new_style = fresh.style;
@@ -1004,26 +1015,32 @@ impl super::SceneCache {
         paths: &InteractionPaths,
     ) -> Result<super::LayoutStats, SceneError> {
         if let Some(state) = self.layout.as_mut()
-            && state.viewport == viewport
             && state.text_scale == env.text_scale_percent()
             && state.direction == env.direction()
         {
             if state.snapshot.revision() == snapshot.revision() {
-                if state.snapshot == *snapshot && !state.calc_arena_oversized() {
-                    return match state.refresh(
-                        snapshot,
-                        viewport,
-                        env,
-                        paths,
-                        &self.motion,
-                        &mut self.shaper,
-                    ) {
-                        Ok((nodes, styles)) => Ok(super::LayoutStats::incremental(nodes, styles)),
-                        Err(err) => {
-                            self.layout = None;
-                            Err(err)
-                        }
-                    };
+                if state.snapshot == *snapshot {
+                    if state.calc_arena_oversized() {
+                        state.compact_calc_arena();
+                    }
+                    if !state.calc_arena_hard_oversized() {
+                        return match state.refresh(
+                            snapshot,
+                            viewport,
+                            env,
+                            paths,
+                            &self.motion,
+                            &mut self.shaper,
+                        ) {
+                            Ok((nodes, styles)) => {
+                                Ok(super::LayoutStats::incremental(nodes, styles))
+                            }
+                            Err(err) => {
+                                self.layout = None;
+                                Err(err)
+                            }
+                        };
+                    }
                 }
                 self.layout = None;
             } else if let Some(delta) = delta {
