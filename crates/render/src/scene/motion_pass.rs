@@ -74,12 +74,15 @@ fn apply_fixed_cb_flags(anim_computed: &ComputedStyle, resolved: &mut ResolvedSt
     }
 }
 
-/// 预布局动效遍汇总（驱动 `Scene::is_animating`、`frame_delay`、退出幽灵存活与 S07 增量发射脏集）。
+/// 预布局动效遍汇总（驱动 `Scene::is_animating`、`frame_delay`、退出幽灵存活、合成器离载与 S07 增量发射脏集）。
 #[derive(Clone, Debug, Default)]
 pub(super) struct PreLayoutMotionSummary {
     pub(super) has_running_finite: bool,
     pub(super) has_running_infinite: bool,
+    pub(super) has_unoffloadable_infinite: bool,
     pub(super) finite_deadline_ms: Option<f64>,
+    /// 本帧满足线性无限旋转时间线前提的候选节点事实（在发射后交由 `compositor` 校验几何/遮挡/裁剪）。
+    pub(super) compositor_spins: Vec<super::compositor::CompositorSpinFact>,
     /// 本次动效遍实际修改了绘制/布局输出的 Taffy 节点集合（供 S07 增量发射纳入脏集）。
     pub(super) motion_updated_nodes: Vec<TaffyNodeId>,
     /// 本次是否走了 O(K) 增量动效快路径（无拓扑卸载，结束时跳过 `last_seen` 全表裁剪）。
@@ -87,9 +90,20 @@ pub(super) struct PreLayoutMotionSummary {
 }
 
 impl PreLayoutMotionSummary {
-    fn merge(&mut self, finite: bool, infinite: bool, deadline: Option<f64>) {
+    fn merge(
+        &mut self,
+        finite: bool,
+        infinite: bool,
+        unoffloadable_infinite: bool,
+        deadline: Option<f64>,
+        compositor_spin: Option<super::compositor::CompositorSpinFact>,
+    ) {
         self.has_running_finite |= finite;
         self.has_running_infinite |= infinite;
+        self.has_unoffloadable_infinite |= unoffloadable_infinite;
+        if let Some(spin) = compositor_spin {
+            self.compositor_spins.push(spin);
+        }
         if let Some(d) = deadline {
             self.finite_deadline_ms = Some(self.finite_deadline_ms.map_or(d, |cur| cur.max(d)));
         }
@@ -455,7 +469,9 @@ fn run_motion_pass_core(
             summary.merge(
                 outcome.has_running_finite,
                 outcome.has_running_infinite,
+                outcome.has_unoffloadable_infinite,
                 outcome.finite_deadline_ms,
+                outcome.compositor_spin,
             );
             let anim_computed = Arc::clone(&outcome.animated);
             descend_children = anim_computed.layout.display != DisplayVal::None;
@@ -693,7 +709,9 @@ fn run_motion_pass_core(
                     summary.merge(
                         p_out.has_running_finite,
                         p_out.has_running_infinite,
+                        p_out.has_unoffloadable_infinite,
                         p_out.finite_deadline_ms,
+                        p_out.compositor_spin,
                     );
                     let p_diff = p_out.animated != p_target_c;
                     let (p_st, p_ord, mut p_res, p_tr, p_pv, p_base_layout_diff) = if !p_diff {
@@ -1235,7 +1253,9 @@ fn try_run_motion_pass_incremental(
         summary.merge(
             outcome.has_running_finite,
             outcome.has_running_infinite,
+            outcome.has_unoffloadable_infinite,
             outcome.finite_deadline_ms,
+            outcome.compositor_spin,
         );
 
         let (new_resolved, new_tr, new_pv) = if outcome.animated == base_target {

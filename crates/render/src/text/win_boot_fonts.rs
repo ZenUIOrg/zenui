@@ -1,15 +1,15 @@
-//! Windows 启动期零 DirectWrite 扫描最小字体集（Segoe UI + Consolas）。
+//! Windows 启动期零 DirectWrite 扫描惰性字体集（Segoe UI + Consolas）。
 //!
-//! 仅在首次创建默认系统 `TextShaper` 时读取一次本地 `%SystemRoot%\Fonts\` 下的
-//! Segoe UI（Regular/Semibold/Bold × Normal/Italic）与 Consolas（Regular/Bold × Normal/Italic）
-//! 静态字形文件并跨窗口共享；通用族映射严格对齐 `fontique` 的 Windows DirectWrite 默认表
-//! （仅绑定 `SystemUi -> Segoe UI` 与 `Monospace -> Consolas`，不覆写 `SansSerif`/`Ui*`）。
-//! 当遇到未覆盖字形（如 CJK、Emoji）、非常规字重/斜体/拉伸、非内置家族或可能由宿主安装的
-//! 前缀族名时，由上层一次性切换至完整系统 `FontContext::new()`，确保启动快路径与全量系统集合
-//! 100% 整形等价。
+//! 启动阶段仅读取常规与半粗两个最常见字形文件（`segoeui.ttf` + `seguisb.ttf`），其余
+//! Segoe UI（Bold/Italic/Semibold Italic/Bold Italic）与 Consolas（Regular/Bold × Normal/Italic）
+//! 字形面按需惰性读盘并注册进局部 `Collection`，跨窗口经进程级 `OnceLock` 共享。
+//! 通用族映射严格对齐 `fontique` 的 Windows DirectWrite 默认表（仅绑定 `SystemUi -> Segoe UI`
+//! 与 `Monospace -> Consolas`，不覆写 `SansSerif`/`Ui*`）。遇到未覆盖字形（如 CJK、Emoji）、
+//! 非常规字重/斜体/拉伸、非内置家族或可能已安装的前缀族名时，由上层一次性切换至完整系统
+//! `FontContext::new()`，确保启动快路径与全量系统集合 100% 整形等价。
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use parley::fontique::{Blob, Collection, CollectionOptions, GenericFamily};
@@ -17,101 +17,107 @@ use parley::{FontContext, FontFamilyName};
 use skrifa::{FontRef, MetadataProvider};
 use zenui_style::cascade::FontStyleVal;
 
-const SANS_400_N: usize = 0;
-const SANS_600_N: usize = 1;
-const SANS_700_N: usize = 2;
-const SANS_400_I: usize = 3;
-const SANS_600_I: usize = 4;
-const SANS_700_I: usize = 5;
+pub(super) const SANS_400_N: usize = 0;
+pub(super) const SANS_600_N: usize = 1;
+pub(super) const SANS_700_N: usize = 2;
+pub(super) const SANS_400_I: usize = 3;
+pub(super) const SANS_600_I: usize = 4;
+pub(super) const SANS_700_I: usize = 5;
 
-const MONO_400_N: usize = 0;
-const MONO_700_N: usize = 1;
-const MONO_400_I: usize = 2;
-const MONO_700_I: usize = 3;
+pub(super) const MONO_400_N: usize = 6;
+pub(super) const MONO_700_N: usize = 7;
+pub(super) const MONO_400_I: usize = 8;
+pub(super) const MONO_700_I: usize = 9;
+
+const FACE_COUNT: usize = 10;
+
+const FACE_FILES: [&str; FACE_COUNT] = [
+    "segoeui.ttf",
+    "seguisb.ttf",
+    "segoeuib.ttf",
+    "segoeuii.ttf",
+    "seguisbi.ttf",
+    "segoeuiz.ttf",
+    "consola.ttf",
+    "consolab.ttf",
+    "consolai.ttf",
+    "consolaz.ttf",
+];
 
 pub(super) struct WindowsBootFonts {
-    sans: [Option<Blob<u8>>; 6],
-    mono: [Option<Blob<u8>>; 4],
+    fonts_dir: PathBuf,
+    faces: [OnceLock<Option<Blob<u8>>>; FACE_COUNT],
 }
 
 static BOOT_FONTS: OnceLock<Option<WindowsBootFonts>> = OnceLock::new();
 
-fn load_boot_fonts() -> Option<WindowsBootFonts> {
+fn read_validated_face(fonts_dir: &Path, name: &str) -> Option<Blob<u8>> {
+    let bytes = std::fs::read(fonts_dir.join(name)).ok()?;
+    if bytes.is_empty() || FontRef::from_index(&bytes, 0).is_err() {
+        return None;
+    }
+    Some(Blob::new(Arc::new(bytes)))
+}
+
+fn init_boot_fonts() -> Option<WindowsBootFonts> {
     let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
     let fonts_dir = PathBuf::from(sys_root).join("Fonts");
-    let read_blob = |name: &str| -> Option<Blob<u8>> {
-        let bytes = std::fs::read(fonts_dir.join(name)).ok()?;
-        if bytes.is_empty() || FontRef::from_index(&bytes, 0).is_err() {
-            return None;
-        }
-        Some(Blob::new(Arc::new(bytes)))
-    };
-
     // 必须存在常规字重 `segoeui.ttf`，否则回退标准 DirectWrite 全量枚举。
-    let regular = read_blob("segoeui.ttf")?;
-    let sans = [
-        Some(regular),
-        read_blob("seguisb.ttf"),
-        read_blob("segoeuib.ttf"),
-        read_blob("segoeuii.ttf"),
-        read_blob("seguisbi.ttf"),
-        read_blob("segoeuiz.ttf"),
-    ];
-    let mono = [
-        read_blob("consola.ttf"),
-        read_blob("consolab.ttf"),
-        read_blob("consolai.ttf"),
-        read_blob("consolaz.ttf"),
-    ];
-    Some(WindowsBootFonts { sans, mono })
+    let regular = read_validated_face(&fonts_dir, FACE_FILES[SANS_400_N])?;
+    let faces: [OnceLock<Option<Blob<u8>>>; FACE_COUNT] = std::array::from_fn(|_| OnceLock::new());
+    let _ = faces[SANS_400_N].set(Some(regular));
+    Some(WindowsBootFonts { fonts_dir, faces })
 }
 
 pub(super) fn get() -> Option<&'static WindowsBootFonts> {
-    BOOT_FONTS.get_or_init(load_boot_fonts).as_ref()
+    BOOT_FONTS.get_or_init(init_boot_fonts).as_ref()
 }
 
 impl WindowsBootFonts {
-    pub(super) fn build_context(&self) -> Option<(FontContext, bool)> {
+    /// 按需惰性读取并缓存单个静态字形文件，避免启动阶段一次性读入全部 10 个 `.ttf`。
+    pub(super) fn face_blob(&self, idx: usize) -> Option<&Blob<u8>> {
+        self.faces[idx]
+            .get_or_init(|| read_validated_face(&self.fonts_dir, FACE_FILES[idx]))
+            .as_ref()
+    }
+
+    /// 构建最小启动 `FontContext`：仅注册 `segoeui.ttf`（400）与 `seguisb.ttf`（600），
+    /// 返回 `(FontContext, registered_mask)`，其余面在首次请求时再惰性注册。
+    pub(super) fn build_context(&self) -> Option<(FontContext, u16)> {
         let mut collection = Collection::new(CollectionOptions {
             shared: false,
             system_fonts: false,
         });
-        for blob in self.sans.iter().flatten() {
-            collection.register_fonts(blob.clone(), None);
-        }
-        for blob in self.mono.iter().flatten() {
-            collection.register_fonts(blob.clone(), None);
+        let regular = self.face_blob(SANS_400_N)?;
+        collection.register_fonts(regular.clone(), None);
+        let mut registered_mask: u16 = 1 << SANS_400_N;
+        if let Some(semibold) = self.face_blob(SANS_600_N) {
+            collection.register_fonts(semibold.clone(), None);
+            registered_mask |= 1 << SANS_600_N;
         }
         // 严格镜像 `fontique` 的 Windows DirectWrite 默认通用族映射：
-        // `SystemUi -> Segoe UI`、`Monospace -> Consolas`，不将 `SansSerif`（DWrite 默认为 Arial）
-        // 或未映射的 `UiSansSerif`/`UiMonospace` 篡改指向启动子集。
+        // `SystemUi -> Segoe UI`；`Monospace -> Consolas` 在首次请求等宽字形时惰性绑定。
         // 若系统 `segoeui.ttf` 损坏导致未注册出 `Segoe UI` 家族，立即回退完整 DirectWrite 枚举。
         let sans_id = collection.family_id("Segoe UI")?;
         collection.set_generic_families(GenericFamily::SystemUi, std::iter::once(sans_id));
-        let has_mono = if let Some(id) = collection.family_id("Consolas") {
-            collection.set_generic_families(GenericFamily::Monospace, std::iter::once(id));
-            true
-        } else {
-            false
-        };
         Some((
             FontContext {
                 collection,
                 source_cache: Default::default(),
             },
-            has_mono,
+            registered_mask,
         ))
     }
 
-    /// 返回按 CSS Fonts 4 规则与完整 DirectWrite 集合精确同面匹配的启动字形 blob；
-    /// 若请求字重/样式可能落到未预载的静态字形面（如 Semilight 350、Black 900、Oblique 或缺失斜体），
-    /// 返回 `None` 触发全量系统字体加载以保证 100% 整形等价。
-    pub(super) fn face_for(
+    /// 解析当前请求在完整 DirectWrite 集合下对应的静态字形下标集合：
+    /// 返回 `(target_face_idx, required_face_indices)`；若请求可能命中未预载字形面
+    /// （如 Semilight 350、Black 900、Oblique 或缺失斜体/粗体），返回 `None` 触发全量枚举。
+    pub(super) fn resolve_face_indices(
         &self,
         mono: bool,
         weight: u16,
         font_style: FontStyleVal,
-    ) -> Option<&Blob<u8>> {
+    ) -> Option<(usize, [usize; 2], usize)> {
         let is_italic = match font_style {
             FontStyleVal::Normal => false,
             FontStyleVal::Italic => true,
@@ -125,9 +131,10 @@ impl WindowsBootFonts {
             } else {
                 (MONO_400_N, MONO_700_N)
             };
-            let reg = self.mono[reg_idx].as_ref()?;
-            let bold = self.mono[bold_idx].as_ref()?;
-            Some(if weight <= 500 { reg } else { bold })
+            self.face_blob(reg_idx)?;
+            self.face_blob(bold_idx)?;
+            let target = if weight <= 500 { reg_idx } else { bold_idx };
+            Some((target, [reg_idx, bold_idx], 2))
         } else {
             // 完整 Windows Segoe UI 含 300/350/400/600/700/900；仅 `[400, 700]` 区间在 CSS Fonts 4
             // 下严格落入预载的 `{400, 600, 700}` 三档（`<400` 选 Semilight/Light，`>700` 选 Black）。
@@ -140,15 +147,54 @@ impl WindowsBootFonts {
                 (SANS_400_N, SANS_600_N, SANS_700_N)
             };
             // CSS Fonts 4 匹配：`400..=500 -> 400`，`501..=600 -> 600`，`601..=700 -> 700`。
-            let target_idx = if weight <= 500 {
+            let target = if weight <= 500 {
                 r_idx
             } else if weight <= 600 {
                 sb_idx
             } else {
                 b_idx
             };
-            self.sans[target_idx].as_ref()
+            self.face_blob(target)?;
+            Some((target, [target, target], 1))
         }
+    }
+
+    /// 确保目标字形面已注册进当前窗口的 `FontContext`；首次注册 `Consolas` 时同步绑定
+    /// `GenericFamily::Monospace`，确保 `font-mono` 与完整 DirectWrite 集合行为完全一致。
+    pub(super) fn ensure_registered(
+        &self,
+        fonts: &mut FontContext,
+        registered_mask: &mut u16,
+        indices: &[usize],
+        mono: bool,
+    ) -> bool {
+        let mut added_any = false;
+        for &idx in indices {
+            let bit = 1_u16 << idx;
+            if (*registered_mask & bit) != 0 {
+                continue;
+            }
+            let Some(blob) = self.face_blob(idx) else {
+                return false;
+            };
+            fonts.collection.register_fonts(blob.clone(), None);
+            *registered_mask |= bit;
+            added_any = true;
+        }
+        if mono && added_any {
+            let Some(mono_id) = fonts.collection.family_id("Consolas") else {
+                return false;
+            };
+            fonts
+                .collection
+                .set_generic_families(GenericFamily::Monospace, std::iter::once(mono_id));
+        }
+        true
+    }
+
+    /// 校验系统是否可加载至少一个 `Consolas` 常规字形面（供 `boot_has_mono` 惰性探测）。
+    pub(super) fn has_mono_regular(&self) -> bool {
+        self.face_blob(MONO_400_N).is_some()
     }
 
     /// 单次解析目标字形 `cmap`，校验 `display` 中的全部非 ASCII 字符均由该静态字形以非 `.notdef`
@@ -178,7 +224,8 @@ impl WindowsBootFonts {
 }
 
 /// 仅跳过绝不可在 Windows 上作为具名系统字体安装的合成平台关键字前缀；
-/// 任何真实可安装字体（如 Roboto、Noto Sans、Liberation Mono、Menlo、Courier New）均不跳过。
+/// 任何真实可安装字体（如 Roboto、Noto Sans、Liberation Mono、Menlo、Courier New）均不默认跳过，
+/// 仅在宿主经 Windows 注册表核实对应家族未安装时由 `absent_prefixes` 白名单显式放行。
 pub(super) fn is_synthetic_non_windows_alias(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),

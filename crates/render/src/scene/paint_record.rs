@@ -584,6 +584,8 @@ pub(crate) struct DisplayList {
     pub(crate) effect_to_span: Arc<[u32]>,
     /// 2D 均匀网格空间索引（按 `effective_paint_bounds` 建索引，供 O(K) damage 查询与局部编码召回）。
     pub(crate) spatial_grid: Arc<super::spatial_grid::SpatialGrid>,
+    /// 缓存的索引结构合法性标志（在 `rebuild_derived_indices` 中一次计算，避免每帧 O(N) 重扫）。
+    pub(crate) well_formed: bool,
 }
 
 impl Default for DisplayList {
@@ -597,6 +599,7 @@ impl Default for DisplayList {
             backdrop_span_indices: empty_u32_arc(),
             effect_to_span: empty_u32_arc(),
             spatial_grid: empty_spatial_grid_arc(),
+            well_formed: true,
         }
     }
 }
@@ -608,8 +611,14 @@ impl DisplayList {
         let &idx = self.effect_to_span.get(eid.0 as usize)?;
         (idx != u32::MAX).then_some(idx)
     }
-    /// 校验展示列表内部索引范围单调且无越界，防止损坏状态绕过完整帧回退。
-    pub(crate) fn is_well_formed(&self) -> bool {
+
+    /// 校验展示列表内部索引范围单调且无越界，防止损坏状态绕过完整帧回退（O(1) 读取缓存标志）。
+    #[inline]
+    pub(crate) const fn is_well_formed(&self) -> bool {
+        self.well_formed
+    }
+
+    fn compute_well_formed(&self) -> bool {
         let n_items = self.items.len() as u32;
         let n_chunks = self.chunks.len() as u32;
         for chunk in self.chunks.iter() {
@@ -697,5 +706,6 @@ impl DisplayList {
             &self.items,
             pt,
         ));
+        self.well_formed = self.compute_well_formed();
     }
 }

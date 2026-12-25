@@ -452,9 +452,13 @@ pub(crate) struct TextShaper {
     /// Windows 启动快路径是否尚未触发全量 DirectWrite 系统字体枚举（首次遇非拉丁/特殊家族时惰性加载）。
     #[cfg(windows)]
     system_fonts_deferred: bool,
-    /// Windows 启动快路径是否已预注册 `Consolas` 等宽族。
+    /// Windows 启动快路径已注册进局部 `Collection` 的字形面位掩码（按需惰性注册，启动仅读 2 面）。
     #[cfg(windows)]
-    boot_has_mono: bool,
+    boot_registered_mask: u16,
+    /// 宿主经 Windows 注册表核实未安装的等宽前缀家族（如 `SFMono-Regular`/`Menlo`/`Monaco`），
+    /// 允许 Tailwind `font-mono` 在未安装这些字体时安全命中 `Consolas` 而零 DirectWrite 扫描。
+    #[cfg(windows)]
+    verified_absent_families: Arc<[String]>,
     /// 逐 `FontFamilyId` 缓存的 Parley 家族列表。
     family_lists: HashMap<FontFamilyId, Vec<FontFamilyName<'static>>>,
     /// 应用提供的分词语料；`None` 表示使用编译进二进制的词典。
@@ -749,24 +753,31 @@ impl TextShaper {
     pub(crate) fn new() -> Self {
         #[cfg(windows)]
         {
-            if let Some(boot) = win_boot_fonts::get()
-                && let Some((fonts, has_mono)) = boot.build_context()
-            {
-                // 延迟 DirectWrite 全量系统字体扫描至首次遇到非覆盖字符/非内置家族，
-                // 启动阶段仅映射本地 Segoe UI + Consolas，彻底消除 80–200ms 枚举开销。
-                let default_family = Some(vec![FontFamilyName::Named(Cow::Borrowed("Segoe UI"))]);
-                let mut shaper = Self::from_fonts(fonts, default_family, None, None, None);
-                shaper.system_fonts_deferred = true;
-                shaper.boot_has_mono = has_mono;
-                return shaper;
-            }
-            let default_family = Some(win_boot_fonts::full_default_family());
-            Self::from_fonts(FontContext::new(), default_family, None, None, None)
+            Self::new_windows(Arc::from([] as [String; 0]))
         }
         #[cfg(not(windows))]
         {
             Self::from_fonts(FontContext::new(), None, None, None, None)
         }
+    }
+
+    /// 使用宿主经 Windows 注册表核实未安装的字体家族白名单构建启动快路径整形器。
+    #[cfg(windows)]
+    pub(crate) fn new_windows(verified_absent_families: Arc<[String]>) -> Self {
+        if let Some(boot) = win_boot_fonts::get()
+            && let Some((fonts, registered_mask)) = boot.build_context()
+        {
+            // 延迟 DirectWrite 全量系统字体扫描至首次遇到非覆盖字符/非内置家族，
+            // 启动阶段仅读取 `segoeui.ttf` + `seguisb.ttf`，其余 Segoe UI/Consolas 字形面按需惰性注册。
+            let default_family = Some(vec![FontFamilyName::Named(Cow::Borrowed("Segoe UI"))]);
+            let mut shaper = Self::from_fonts(fonts, default_family, None, None, None);
+            shaper.system_fonts_deferred = true;
+            shaper.boot_registered_mask = registered_mask;
+            shaper.verified_absent_families = verified_absent_families;
+            return shaper;
+        }
+        let default_family = Some(win_boot_fonts::full_default_family());
+        Self::from_fonts(FontContext::new(), default_family, None, None, None)
     }
 
     /// Windows 启动快路径惰性升级：在首次遇到未覆盖字形、Emoji、非常规字重或非内置字体族时，
@@ -784,6 +795,9 @@ impl TextShaper {
         if style.font_stretch != FixedPercent::HUNDRED {
             return self.load_system_fonts_now();
         }
+        let Some(boot) = win_boot_fonts::get() else {
+            return self.load_system_fonts_now();
+        };
         let mut use_mono = false;
         if style.font_family != FontFamilyId::DEFAULT_SANS {
             let mut matched_boot = false;
@@ -795,12 +809,17 @@ impl TextShaper {
                             use_mono = false;
                             break;
                         }
-                        if self.boot_has_mono && name.eq_ignore_ascii_case("Consolas") {
+                        if name.eq_ignore_ascii_case("Consolas") && boot.has_mono_regular() {
                             matched_boot = true;
                             use_mono = true;
                             break;
                         }
-                        if !win_boot_fonts::is_synthetic_non_windows_alias(name) {
+                        let verified_absent = self
+                            .verified_absent_families
+                            .iter()
+                            .any(|absent| absent.eq_ignore_ascii_case(name));
+                        if !verified_absent && !win_boot_fonts::is_synthetic_non_windows_alias(name)
+                        {
                             break;
                         }
                     }
@@ -814,7 +833,9 @@ impl TextShaper {
                         use_mono = false;
                         break;
                     }
-                    FontFamilyItem::Generic(GenericFontFamily::Monospace) if self.boot_has_mono => {
+                    FontFamilyItem::Generic(GenericFontFamily::Monospace)
+                        if boot.has_mono_regular() =>
+                    {
                         matched_boot = true;
                         use_mono = true;
                         break;
@@ -828,15 +849,25 @@ impl TextShaper {
             }
         }
 
-        let Some(boot) = win_boot_fonts::get() else {
+        let Some((target_idx, req_indices, req_len)) =
+            boot.resolve_face_indices(use_mono, style.weight, style.font_style)
+        else {
             return self.load_system_fonts_now();
         };
-        let Some(face) = boot.face_for(use_mono, style.weight, style.font_style) else {
+        let Some(face) = boot.face_blob(target_idx) else {
             return self.load_system_fonts_now();
         };
         if !display.is_ascii()
             && !win_boot_fonts::WindowsBootFonts::covers_str(face, display, inline_boxes)
         {
+            return self.load_system_fonts_now();
+        }
+        if !boot.ensure_registered(
+            &mut self.fonts,
+            &mut self.boot_registered_mask,
+            &req_indices[..req_len],
+            use_mono,
+        ) {
             self.load_system_fonts_now();
         }
     }
@@ -918,7 +949,9 @@ impl TextShaper {
             #[cfg(windows)]
             system_fonts_deferred: false,
             #[cfg(windows)]
-            boot_has_mono: false,
+            boot_registered_mask: 0,
+            #[cfg(windows)]
+            verified_absent_families: Arc::from([] as [String; 0]),
             family_lists: HashMap::new(),
             dictionary,
             hyphenator,
@@ -949,7 +982,7 @@ impl TextShaper {
         let space_advance = space_layout.calculate_content_widths().max.max(1.0);
         let mut hyphen_layout = self.build_raw("-", probe_style, &[], &[], 0.0, None);
         let hyphen_advance = hyphen_layout.calculate_content_widths().max.max(0.0);
-        hyphen_layout.break_all_lines(None);
+        line_break::break_all_lines_outlined(&mut hyphen_layout, None);
         let primary_font = hyphen_layout
             .lines()
             .next()

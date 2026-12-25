@@ -204,7 +204,7 @@ pub(super) fn find_hyphen_breaks(
     // 1. 零重整形读取每个簇的精确前进宽，并构建 f64 前缀和使任意子串宽度查询为 O(1)。
     layout.set_alignment(Alignment::Start, AlignmentOptions::default());
     layout.set_text_indent(0.0, parley::IndentOptions::default());
-    layout.break_all_lines(None);
+    super::line_break::break_all_lines_outlined(layout, None);
 
     let mut char_adv = vec![0.0_f64; display.len()];
     for line in layout.lines() {

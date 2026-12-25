@@ -706,6 +706,84 @@ fn try_build_element_sdf_foreground_inner(
     Some(overall)
 }
 
+/// 经单源图标着色规则解析后的单色矢量图标绘制参数（`emit_icon_sprite` 与合成器离载共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedIconSpritePaint {
+    pub(crate) rgba: [u8; 4],
+    pub(crate) fill_explicit: bool,
+    pub(crate) stroke_explicit: bool,
+    pub(crate) has_fill: bool,
+    pub(crate) has_stroke: bool,
+}
+
+/// 解析图标的单色精灵着色参数：
+/// - `Ok(Some(paint))`：可作为单色矢量精灵光栅化；
+/// - `Ok(None)`：全透明无可见像素；
+/// - `Err(())`：多色或半透明多路径重叠，须回退 Vello。
+pub(crate) fn resolve_icon_sprite_paint(
+    icon: &IconElement,
+    style: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+    palette: RenderPalette,
+) -> Result<Option<ResolvedIconSpritePaint>, ()> {
+    let base_color = style.text_color().map_or(palette.text, resolve_color);
+    let fill_override = visuals.map_or(&IconPaint::Unset, |v| &v.fill);
+    let stroke_override = visuals.map_or(&IconPaint::Unset, |v| &v.stroke);
+    let fill_paint = fill_override.resolve_with_current(base_color, resolve_color);
+    let stroke_paint = stroke_override.resolve_with_current(base_color, resolve_color);
+    let fill_explicit = !matches!(fill_override, IconPaint::Unset);
+    let stroke_explicit = !matches!(stroke_override, IconPaint::Unset);
+
+    let mut active_color: Option<[u8; 4]> = None;
+    let mut draw_ops = 0_u32;
+    let mut has_fill = false;
+    let mut has_stroke = false;
+    for path in icon.shape().paths() {
+        let should_fill = path.is_filled() || fill_explicit;
+        let should_stroke = !path.is_filled() || stroke_explicit;
+        if should_fill
+            && let Some(fp) = fill_paint
+            && fp[3] > 0
+        {
+            if let Some(prev) = active_color
+                && prev != fp
+            {
+                return Err(());
+            }
+            active_color = Some(fp);
+            has_fill = true;
+            draw_ops += 1;
+        }
+        if should_stroke
+            && icon.stroke() > 0.0
+            && let Some(sp) = stroke_paint
+            && sp[3] > 0
+        {
+            if let Some(prev) = active_color
+                && prev != sp
+            {
+                return Err(());
+            }
+            active_color = Some(sp);
+            has_stroke = true;
+            draw_ops += 1;
+        }
+    }
+    let Some(icon_rgba) = active_color else {
+        return Ok(None);
+    };
+    if draw_ops > 1 && icon_rgba[3] < 255 {
+        return Err(());
+    }
+    Ok(Some(ResolvedIconSpritePaint {
+        rgba: icon_rgba,
+        fill_explicit,
+        stroke_explicit,
+        has_fill,
+        has_stroke,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_icon_sprite(
     icon: &IconElement,
@@ -743,63 +821,20 @@ fn emit_icon_sprite(
         return None;
     }
 
-    let base_color = style.text_color().map_or(palette.text, resolve_color);
-    let fill_override = visuals.map_or(&IconPaint::Unset, |v| &v.fill);
-    let stroke_override = visuals.map_or(&IconPaint::Unset, |v| &v.stroke);
-    let fill_paint = fill_override.resolve_with_current(base_color, resolve_color);
-    let stroke_paint = stroke_override.resolve_with_current(base_color, resolve_color);
-    let fill_explicit = !matches!(fill_override, IconPaint::Unset);
-    let stroke_explicit = !matches!(stroke_override, IconPaint::Unset);
-
-    let mut active_color: Option<[u8; 4]> = None;
-    let mut draw_ops = 0_u32;
-    let mut has_fill = false;
-    let mut has_stroke = false;
-    for path in icon.shape().paths() {
-        let should_fill = path.is_filled() || fill_explicit;
-        let should_stroke = !path.is_filled() || stroke_explicit;
-        if should_fill
-            && let Some(fp) = fill_paint
-            && fp[3] > 0
-        {
-            if let Some(prev) = active_color
-                && prev != fp
-            {
-                return None;
-            }
-            active_color = Some(fp);
-            has_fill = true;
-            draw_ops += 1;
-        }
-        if should_stroke
-            && icon.stroke() > 0.0
-            && let Some(sp) = stroke_paint
-            && sp[3] > 0
-        {
-            if let Some(prev) = active_color
-                && prev != sp
-            {
-                return None;
-            }
-            active_color = Some(sp);
-            has_stroke = true;
-            draw_ops += 1;
-        }
-    }
-    let Some(icon_rgba) = active_color else {
-        return Some([0.0; 4]);
+    let paint = match resolve_icon_sprite_paint(icon, style, visuals, palette) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Some([0.0; 4]),
+        Err(()) => return None,
     };
-    if draw_ops > 1 && icon_rgba[3] < 255 {
-        return None;
-    }
+    let icon_rgba = paint.rgba;
 
     let slot = atlas.get_or_rasterize_icon(
         icon,
         phys_s,
-        fill_explicit,
-        stroke_explicit,
-        has_fill,
-        has_stroke,
+        paint.fill_explicit,
+        paint.stroke_explicit,
+        paint.has_fill,
+        paint.has_stroke,
     )?;
     let AtlasSlot::Occupied(ar) = slot else {
         return Some([0.0; 4]);

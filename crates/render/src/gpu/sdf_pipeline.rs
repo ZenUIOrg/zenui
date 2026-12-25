@@ -1,7 +1,8 @@
 //! 原生 GPU 实例化 SDF 渲染管线（`#![forbid(unsafe_code)]`）。
 //!
-//! 按需懒编译七条独立极简实例化管线（零动态数组、零循环展开爆炸）：
-//! - `quad_pipeline`：闭式四角独立圆角矩形、实线/虚线边框环与 2-stop sRGB 线性渐变；
+//! 按需懒编译八条独立极简实例化管线（零动态数组、零循环展开爆炸）：
+//! - `quad_pipeline`：闭式四角独立圆角矩形、实线边框环与 2-stop sRGB 线性渐变；
+//! - `quad_dashed_pipeline`：虚线边框特化管线（仅当帧内存在虚线边框时按需编译，零启动编译开销）；
 //! - `shadow_ring_pipeline`：闭式单调包含锐利外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
 //! - `shadow_blur_pipeline`：解析高斯误差函数模糊圆角外阴影（uniform 步长防 FXC 展开）；
 //! - `shadow_sharp_offset_pipeline`：偏移圆角锐利外阴影（自适应轴无数组求积，仅极罕见场景按需编译）；
@@ -32,6 +33,10 @@ use super::sdf_atlas::SdfMaskAtlas;
 const WGSL_SDF_QUAD: &str = concat!(
     include_str!("sdf_common.wgsl"),
     include_str!("sdf_quad.wgsl")
+);
+const WGSL_SDF_QUAD_DASHED: &str = concat!(
+    include_str!("sdf_common.wgsl"),
+    include_str!("sdf_quad_dashed.wgsl")
 );
 const WGSL_SDF_SHADOW_RING: &str = concat!(
     include_str!("sdf_common.wgsl"),
@@ -199,6 +204,15 @@ const LAYER_BLIT_ATTRS: [VertexAttribute; 4] = [
     },
 ];
 
+/// 圆角矩形渲染管线分流类别（未出现虚线边框时永不编译虚线特化 PSO）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuadKind {
+    /// 纯色、实线边框或 2-stop 线性渐变（`mode <= 2.5`）。
+    Basic,
+    /// 闭合环精确解析虚线边框（`mode > 2.5`）。
+    Dashed,
+}
+
 /// 外阴影渲染管线分流类别（同类型连续实例自动合批，未用到的类别永不编译 PSO）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShadowKind {
@@ -261,7 +275,7 @@ pub(super) struct LayerBlitInstance {
 /// 单个 SDF 阶段内的保序合批绘制段（保持阴影、矩形、精灵与不透明度贴回之间的精确 Z-order）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SdfDrawRun {
-    Quads(Range<u32>),
+    Quads { kind: QuadKind, range: Range<u32> },
     Shadows { kind: ShadowKind, range: Range<u32> },
     Sprites(Range<u32>),
     LayerBlits(Range<u32>),
@@ -330,13 +344,25 @@ impl SdfBatchBuffers {
         let idx = self.quad_count;
         self.quad_count += 1;
         pack_quad(&mut self.quad_bytes, inst);
+        let kind = if inst.extra[0] > 2.5 {
+            QuadKind::Dashed
+        } else {
+            QuadKind::Basic
+        };
         let runs = self.runs_mut(target);
-        if let Some(SdfDrawRun::Quads(range)) = runs.last_mut()
+        if let Some(SdfDrawRun::Quads {
+            kind: last_kind,
+            range,
+        }) = runs.last_mut()
+            && *last_kind == kind
             && range.end == idx
         {
             range.end = idx + 1;
         } else {
-            runs.push(SdfDrawRun::Quads(idx..(idx + 1)));
+            runs.push(SdfDrawRun::Quads {
+                kind,
+                range: idx..(idx + 1),
+            });
         }
     }
 
@@ -468,13 +494,26 @@ fn create_quad_pipeline(
     device: &Device,
     layout: &PipelineLayout,
     format: TextureFormat,
+    kind: QuadKind,
 ) -> RenderPipeline {
+    let (shader_label, pipe_label, wgsl) = match kind {
+        QuadKind::Basic => (
+            "zenui sdf quad shader",
+            "zenui sdf quad pipeline",
+            WGSL_SDF_QUAD,
+        ),
+        QuadKind::Dashed => (
+            "zenui sdf quad dashed shader",
+            "zenui sdf quad dashed pipeline",
+            WGSL_SDF_QUAD_DASHED,
+        ),
+    };
     let module = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("zenui sdf quad shader"),
-        source: ShaderSource::Wgsl(WGSL_SDF_QUAD.into()),
+        label: Some(shader_label),
+        source: ShaderSource::Wgsl(wgsl.into()),
     });
     device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("zenui sdf quad pipeline"),
+        label: Some(pipe_label),
         layout: Some(layout),
         vertex: VertexState {
             module: &module,
@@ -703,6 +742,7 @@ pub(super) struct SdfPipelines {
     sprite_layout: PipelineLayout,
     layer_layout: PipelineLayout,
     quad_pipeline: Option<RenderPipeline>,
+    quad_dashed_pipeline: Option<RenderPipeline>,
     shadow_ring_pipeline: Option<RenderPipeline>,
     shadow_blur_pipeline: Option<RenderPipeline>,
     shadow_sharp_offset_pipeline: Option<RenderPipeline>,
@@ -812,6 +852,7 @@ impl SdfPipelines {
             sprite_layout,
             layer_layout,
             quad_pipeline: None,
+            quad_dashed_pipeline: None,
             shadow_ring_pipeline: None,
             shadow_blur_pipeline: None,
             shadow_sharp_offset_pipeline: None,
@@ -850,10 +891,18 @@ impl SdfPipelines {
     fn ensure_pipelines_for_runs(&mut self, device: &Device, runs: &[SdfDrawRun]) {
         for run in runs {
             match run {
-                SdfDrawRun::Quads(range) if range.start < range.end => {
-                    if self.quad_pipeline.is_none() {
-                        self.quad_pipeline =
-                            Some(create_quad_pipeline(device, &self.layout, self.format));
+                SdfDrawRun::Quads { kind, range } if range.start < range.end => {
+                    let slot = match kind {
+                        QuadKind::Basic => &mut self.quad_pipeline,
+                        QuadKind::Dashed => &mut self.quad_dashed_pipeline,
+                    };
+                    if slot.is_none() {
+                        *slot = Some(create_quad_pipeline(
+                            device,
+                            &self.layout,
+                            self.format,
+                            *kind,
+                        ));
                     }
                 }
                 SdfDrawRun::Shadows { kind, range } if range.start < range.end => {
@@ -1119,20 +1168,32 @@ impl SdfPipelines {
         layer_bg: Option<&'a BindGroup>,
     ) {
         rp.set_bind_group(0, vp_bg, &[]);
-        // `0 = None, 1 = Quad, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit`
+        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed`
         let mut active_pipe = 0_u8;
         let mut active_vb = 0_u8;
         // `0 = None, 1 = Atlas, 2 = Layer`
         let mut active_bg1 = 0_u8;
         for run in runs {
             match run {
-                SdfDrawRun::Quads(range) => {
+                SdfDrawRun::Quads { kind, range } => {
                     if range.start >= range.end {
                         continue;
                     }
-                    if active_pipe != 1 {
-                        rp.set_pipeline(self.quad_pipeline.as_ref().expect("quad pipeline ready"));
-                        active_pipe = 1;
+                    let (pipe_id, pipe) = match kind {
+                        QuadKind::Basic => (
+                            1_u8,
+                            self.quad_pipeline.as_ref().expect("quad pipeline ready"),
+                        ),
+                        QuadKind::Dashed => (
+                            7_u8,
+                            self.quad_dashed_pipeline
+                                .as_ref()
+                                .expect("quad dashed pipeline ready"),
+                        ),
+                    };
+                    if active_pipe != pipe_id {
+                        rp.set_pipeline(pipe);
+                        active_pipe = pipe_id;
                     }
                     if active_vb != 1 {
                         rp.set_vertex_buffer(

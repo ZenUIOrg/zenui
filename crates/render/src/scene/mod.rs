@@ -20,6 +20,9 @@ mod cascade_bridge_conv;
 mod cascade_invalidation;
 mod cascade_tree;
 mod clip_path;
+mod compositor;
+#[cfg(test)]
+mod compositor_tests;
 mod conditions;
 mod damage;
 mod defaults;
@@ -54,6 +57,11 @@ mod text_decoration;
 mod view;
 
 pub use caret::CaretMotion;
+pub use compositor::{
+    CompositorAnimation, CompositorAnimationId, CompositorClip, CompositorMotionPlan,
+    CompositorOffloadLayer, CompositorSpriteSpec, MAX_COMPOSITOR_LAYERS, MAX_COMPOSITOR_SPRITE_DIM,
+    RasterizedCompositorSprite,
+};
 pub use damage::Damage;
 use element::CaretStop;
 pub use element::{HitChain, HitChainLevel, SceneElement, SceneKey};
@@ -217,6 +225,20 @@ impl SceneCache {
     pub fn new() -> Self {
         Self {
             shaper: TextShaper::new(),
+            layout: None,
+            motion: Motion::new(),
+            emit_baseline: None,
+            a11y_generation: 0,
+        }
+    }
+
+    /// 使用宿主经 Windows 注册表核实未安装的字体家族白名单创建文本布局缓存，
+    /// 使 Tailwind `font-mono` 在未安装 macOS 前缀字体时无需触发全量 DirectWrite 扫描。
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_verified_absent_fonts(verified_absent_families: Arc<[String]>) -> Self {
+        Self {
+            shaper: TextShaper::new_windows(verified_absent_families),
             layout: None,
             motion: Motion::new(),
             emit_baseline: None,
@@ -397,6 +419,8 @@ pub struct Scene {
     animating: bool,
     /// 有活动动画时的下一帧延迟；空闲时为 `None`。
     frame_delay: Option<Duration>,
+    /// 本帧场景的平台无关硬件合成器离载计划（无限匀速旋转纯矢量图标等）。
+    compositor_plan: CompositorMotionPlan,
     /// 正在退出、仍以绘制记录存在的 overlay 根；按退出开始顺序。
     exiting_overlay_roots: Vec<NodeId>,
     /// 本帧完成进入动画（或首次呈现时直接到达最终状态）的 overlay 根。
@@ -663,6 +687,39 @@ impl Scene {
     /// 本次场景是否由 Tier-1A/1B/1C 纯视觉/叶变换增量补丁产出（布局几何与滚动范围严格不变）。
     pub fn is_incremental_patch(&self) -> bool {
         self.patch_manifest.is_some()
+    }
+
+    /// 本帧场景的硬件合成器离载计划（宿主可据此把合格的无限匀速旋转图标交由原生合成器驱动）。
+    pub fn compositor_plan(&self) -> &CompositorMotionPlan {
+        &self.compositor_plan
+    }
+
+    /// 当宿主已实际兑现 `realized` 列表中的离载图层时，返回下一次仍须由 CPU 驱动的帧延迟；
+    /// 若本帧全部活跃动画均由已兑现图层与离屏裁剪覆盖，返回 `None` 允许宿主停表休眠。
+    pub fn cpu_frame_delay(&self, realized: &[CompositorAnimationId]) -> Option<Duration> {
+        if !self.animating {
+            return None;
+        }
+        if self.compositor_plan.covers_all_animations(realized) {
+            return None;
+        }
+        self.frame_delay
+    }
+
+    /// 根据宿主实际兑现的离载图层集合，返回主交换链渲染时应省略的有序展示项下标列表。
+    pub fn omitted_display_items(&self, realized: &[CompositorAnimationId]) -> Vec<u32> {
+        if realized.is_empty() || self.compositor_plan.layers().is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(realized.len().min(self.compositor_plan.layers().len()));
+        for layer in self.compositor_plan.layers() {
+            if realized.contains(&layer.id) {
+                out.push(layer.item_index);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// 覆盖式滚动条列表（按发射顺序：窗口根在前，元素容器在后；实际绘制与遮挡顺序以

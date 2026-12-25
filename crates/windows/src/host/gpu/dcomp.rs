@@ -19,8 +19,9 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
-    DCompositionCreateDevice2, IDCompositionDevice, IDCompositionRectangleClip,
-    IDCompositionScaleTransform, IDCompositionTarget, IDCompositionVisual,
+    DCOMPOSITION_FRAME_STATISTICS, DCompositionCreateDevice2, IDCompositionDevice,
+    IDCompositionRectangleClip, IDCompositionScaleTransform, IDCompositionTarget,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
@@ -75,6 +76,8 @@ pub(in crate::host) struct StagedWindowPresentation {
 /// 再为同一 `HWND` 创建新目标，避免 `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`。
 /// 内部字段将 `device` 置于末尾，使子视觉与目标对象按声明顺序先于设备释放。
 pub(in crate::host) struct DCompWindowState {
+    offload_root_clip: IDCompositionRectangleClip,
+    offload_root_visual: IDCompositionVisual,
     content_clip: IDCompositionRectangleClip,
     content_visual: IDCompositionVisual,
     _backdrop_scale: IDCompositionScaleTransform,
@@ -111,6 +114,10 @@ impl DCompWindowState {
         // 安全：`device` 为有效 COM 对象。
         let content_visual = unsafe { device.CreateVisual() }.map_err(|error| {
             HostError::Surface(format!("CreateVisual(content) failed: {error}"))
+        })?;
+        // 安全：`device` 为有效 COM 对象，创建位于主内容之上的硬件离载动画根视觉。
+        let offload_root_visual = unsafe { device.CreateVisual() }.map_err(|error| {
+            HostError::Surface(format!("CreateVisual(offload_root) failed: {error}"))
         })?;
 
         // 安全：`device` 为有效 COM 对象；为 4×4 底衬视觉配置 4096 倍最近邻硬边缩放（覆盖 16384×16384 物理像素）。
@@ -151,16 +158,36 @@ impl DCompWindowState {
         }
         .map_err(|error| HostError::Surface(format!("content visual setup failed: {error}")))?;
 
-        // 安全：按底衬在下、主内容在上的顺序挂接视觉树并设为窗口目标根。
+        // 安全：`device` 为有效 COM 对象；为离载动画根视觉配置与客户区一致的物理像素裁剪矩形。
+        let offload_root_clip = unsafe { device.CreateRectangleClip() }.map_err(|error| {
+            HostError::Surface(format!("CreateRectangleClip(offload) failed: {error}"))
+        })?;
+        // 安全：`offload_root_clip` 与 `offload_root_visual` 为有效 COM 对象。
+        unsafe {
+            offload_root_clip
+                .SetLeft2(0.0)
+                .and_then(|()| offload_root_clip.SetTop2(0.0))
+                .and_then(|()| offload_root_clip.SetRight2(w as f32))
+                .and_then(|()| offload_root_clip.SetBottom2(h as f32))
+                .and_then(|()| offload_root_visual.SetClip(&offload_root_clip))
+        }
+        .map_err(|error| {
+            HostError::Surface(format!("offload root visual setup failed: {error}"))
+        })?;
+
+        // 安全：按底衬在下、主内容居中、硬件离载层在上的顺序挂接视觉树并设为窗口目标根。
         unsafe {
             root_visual
                 .AddVisual(&backdrop_visual, false, None::<&IDCompositionVisual>)
                 .and_then(|()| root_visual.AddVisual(&content_visual, true, &backdrop_visual))
+                .and_then(|()| root_visual.AddVisual(&offload_root_visual, true, &content_visual))
                 .and_then(|()| target.SetRoot(&root_visual))
         }
         .map_err(|error| HostError::Surface(format!("DComp visual tree attach failed: {error}")))?;
 
         Ok(Self {
+            offload_root_clip,
+            offload_root_visual,
             content_clip,
             content_visual,
             _backdrop_scale: backdrop_scale,
@@ -170,6 +197,22 @@ impl DCompWindowState {
             device,
             clipped_size: (w, h),
         })
+    }
+
+    /// 窗口持有的 `IDCompositionDevice` COM 对象（供离载图层创建视觉、裁剪、变换与动画）。
+    pub(in crate::host) fn device(&self) -> &IDCompositionDevice {
+        &self.device
+    }
+
+    /// 位于主内容视觉之上、裁剪到精确客户区的硬件离载根视觉。
+    pub(in crate::host) fn offload_root_visual(&self) -> &IDCompositionVisual {
+        &self.offload_root_visual
+    }
+
+    /// 查询 DWM 合成器帧统计信息（提供与 `SetAbsoluteBeginTime` 同源的 QPC 下一帧时间戳）。
+    pub(in crate::host) fn frame_statistics(&self) -> Option<DCOMPOSITION_FRAME_STATISTICS> {
+        // 安全：`self.device` 为本结构持有的有效 COM 对象。
+        unsafe { self.device.GetFrameStatistics() }.ok()
     }
 
     /// 供 `wgpu::SurfaceTargetUnsafe::CompositionVisual` 使用的主内容视觉原始 COM 指针。
@@ -196,25 +239,35 @@ impl DCompWindowState {
         })
     }
 
-    /// 更新主内容视觉的物理像素裁剪矩形并在尺寸变化时立即提交。
-    pub(in crate::host) fn update_clip_and_commit(
+    /// 更新客户区裁剪并在尺寸变化或 `force_commit` 为真（如离载视觉树变更）时提交单次 `Commit`。
+    pub(in crate::host) fn update_clip_and_commit_with_force(
         &mut self,
         width: u32,
         height: u32,
+        force_commit: bool,
     ) -> Result<(), HostError> {
         let w = width.max(1);
         let h = height.max(1);
-        if self.clipped_size == (w, h) {
+        let size_changed = self.clipped_size != (w, h);
+        if !size_changed && !force_commit {
             return Ok(());
         }
-        // 安全：`content_clip` 与 `device` 为本结构持有的有效 COM 对象。
-        unsafe {
-            self.content_clip
-                .SetRight2(w as f32)
-                .and_then(|()| self.content_clip.SetBottom2(h as f32))
-                .and_then(|()| self.device.Commit())
-        }
-        .map_err(|error| HostError::Surface(format!("DComp clip update/commit failed: {error}")))?;
+        // 安全：`content_clip`、`offload_root_clip` 与 `device` 均为本结构持有的有效 COM 对象。
+        let res = unsafe {
+            let clip_res = if size_changed {
+                self.content_clip
+                    .SetRight2(w as f32)
+                    .and_then(|()| self.content_clip.SetBottom2(h as f32))
+                    .and_then(|()| self.offload_root_clip.SetRight2(w as f32))
+                    .and_then(|()| self.offload_root_clip.SetBottom2(h as f32))
+            } else {
+                Ok(())
+            };
+            clip_res.and_then(|()| self.device.Commit())
+        };
+        res.map_err(|error| {
+            HostError::Surface(format!("DComp clip update/commit failed: {error}"))
+        })?;
         self.clipped_size = (w, h);
         Ok(())
     }
@@ -325,6 +378,7 @@ pub(in crate::host) struct StagedResizeFrame {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) dpi: u32,
+    pub(in crate::host) dcomp_force_commit: bool,
     pub(in crate::host) scene: Scene,
     pub(in crate::host) snapshot: PresentationSnapshot,
 }
@@ -603,6 +657,9 @@ impl Host {
             scene.palette().background,
         );
 
+        // 任何尺寸变更（拖拽缩放、最大化、还原、贴靠或程序化缩放）均在 Phase 1 暂存清空离载层
+        // 并按无省略绘制主交换链，待 Phase 2 随 `present` 原子提交，避免旧离载视觉残留与双绘。
+        let offload_stage = window.offload.stage_empty(window.dcomp.as_ref());
         let _stats = window.paint.prepare(&scene);
         let target = target_config(self.format, width, height)?;
         if self.renderer_target != target {
@@ -626,7 +683,9 @@ impl Host {
                     window.last_presented_geom = None;
                     self.current_surface(window)?
                         .configure(&self.device, &window.surface_config);
-                    if let Some(dcomp) = window.dcomp.as_ref() {
+                    if !offload_stage.dcomp_dirty
+                        && let Some(dcomp) = window.dcomp.as_ref()
+                    {
                         let _ = dcomp.commit();
                     }
                     reconfigured = true;
@@ -676,6 +735,7 @@ impl Host {
             width,
             height,
             dpi,
+            dcomp_force_commit: offload_stage.dcomp_dirty,
             scene,
             snapshot,
         });
@@ -730,7 +790,12 @@ impl Host {
             host.queue.present(staged.frame);
             window.surface_needs_present = false;
             if let Some(dcomp) = window.dcomp.as_mut() {
-                dcomp.update_clip_and_commit(staged.width, staged.height)?;
+                dcomp.update_clip_and_commit_with_force(
+                    staged.width,
+                    staged.height,
+                    staged.dcomp_force_commit,
+                )?;
+                window.offload.mark_committed();
             }
             #[cfg(test)]
             {
@@ -764,6 +829,7 @@ impl Host {
                 window.interaction.generation(),
             ));
             host.position_ime(window, &staged.snapshot);
+            host.sync_caret_blink_timer(window, &staged.snapshot);
             host.adopt_rendered_snapshot(window, staged.snapshot);
             if facts_changed {
                 request_repaint(window);

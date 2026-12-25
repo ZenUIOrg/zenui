@@ -728,6 +728,15 @@ impl Motion {
                 delay.min(MOTION_FRAME_INTERVAL)
             }));
         }
+        let base_unoffloadable = deadline.is_some()
+            || pre_summary.has_running_finite
+            || pre_summary.has_unoffloadable_infinite
+            || !scene.exiting_overlay_roots.is_empty();
+        scene.compositor_plan = super::compositor::build_compositor_plan(
+            scene,
+            &pre_summary.compositor_spins,
+            base_unoffloadable,
+        );
     }
 }
 

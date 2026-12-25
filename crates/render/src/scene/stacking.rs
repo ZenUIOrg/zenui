@@ -692,6 +692,7 @@ impl<'a> DisplayListBuilder<'a> {
                 backdrop_span_indices: super::paint_record::empty_u32_arc(),
                 effect_to_span: super::paint_record::empty_u32_arc(),
                 spatial_grid: super::paint_record::empty_spatial_grid_arc(),
+                well_formed: true,
             },
             self.element_order,
         )

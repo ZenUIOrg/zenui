@@ -34,8 +34,41 @@ pub(crate) struct PaintFrame {
     pub(crate) scene_id: u64,
     /// 若本帧经 O(K) 增量清单差分产出，保留原始补丁清单供混合 SDF 规划器复用 O(K) 缓存。
     pub(crate) patch_manifest: Option<Arc<ScenePatchManifest>>,
+    /// 已交由原生硬件合成器独立绘制、本帧主交换链应省略的有序展示项下标列表。
+    pub(crate) omitted_items: Arc<[u32]>,
     /// 是否由增量补丁清单产出且保持既有 `by_key` / `order` 拓扑不变（`commit` 时 O(1) 复用）。
     preserved_key_order: bool,
+}
+
+impl PaintFrame {
+    /// 判断指定展示项下标是否已交由硬件合成器离载而应从主交换链省略。
+    #[inline]
+    pub(crate) fn is_omitted(&self, item_idx: u32) -> bool {
+        !self.omitted_items.is_empty() && self.omitted_items.binary_search(&item_idx).is_ok()
+    }
+}
+
+fn empty_omitted_arc() -> Arc<[u32]> {
+    static EMPTY: std::sync::OnceLock<Arc<[u32]>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [u32; 0])))
+}
+
+fn normalize_omitted_items(omitted_items: &[u32]) -> Arc<[u32]> {
+    if omitted_items.is_empty() {
+        return empty_omitted_arc();
+    }
+    if omitted_items.windows(2).all(|w| w[0] < w[1]) {
+        return Arc::from(omitted_items);
+    }
+    let mut sorted = omitted_items.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    Arc::from(sorted)
+}
+
+#[inline]
+fn contains_sorted(slice: &[u32], idx: u32) -> bool {
+    !slice.is_empty() && slice.binary_search(&idx).is_ok()
 }
 
 /// 一次 `prepare` 的计数与 damage（ADR-0042 / ADR-0078）。
@@ -120,6 +153,7 @@ struct Applied {
     caret_visible: bool,
     revision: u64,
     scene_id: u64,
+    omitted_items: Arc<[u32]>,
 }
 
 /// 每窗口的绘制记录缓存；随窗口建立与释放，设备丢失不改变内容。
@@ -131,7 +165,7 @@ pub struct PaintCache {
     applied: Option<Applied>,
     frame: Option<PaintFrame>,
     stats: PaintStats,
-    prepared: Option<(u64, RenderPalette, bool)>,
+    prepared: Option<(u64, RenderPalette, bool, Arc<[u32]>)>,
 }
 
 impl PaintCache {
@@ -162,17 +196,27 @@ impl PaintCache {
     /// 主题派生调色板、布局全量重建、revision 回退或内部不一致都按整个
     /// 客户区回退。
     pub fn prepare(&mut self, scene: &Scene) -> PaintStats {
+        self.prepare_with_omissions(scene, &[])
+    }
+
+    /// 用场景与主交换链省略项列表相对已应用记录准备待编码帧，返回 damage 与计数。
+    ///
+    /// 处于 `omitted_items` 中的展示项已交由原生硬件合成器独立绘制，不会触发主交换链脏区；
+    /// 任何刚进入或刚退出 `omitted_items` 的展示项会自动并入保守 damage，确保挂载与卸载零残留。
+    pub fn prepare_with_omissions(&mut self, scene: &Scene, omitted_items: &[u32]) -> PaintStats {
         let palette = scene.palette();
         let caret_visible = scene.caret_visible();
-        if let Some((id, prepared_palette, prepared_caret)) = self.prepared
+        let omitted = normalize_omitted_items(omitted_items);
+        if let Some((id, prepared_palette, prepared_caret, ref prepared_omitted)) = self.prepared
             && id == scene.build_id()
             && prepared_palette == palette
             && prepared_caret == caret_visible
+            && prepared_omitted.as_ref() == omitted.as_ref()
         {
             return self.stats.clone();
         }
-        let stats = self.prepare_inner(scene, palette);
-        self.prepared = Some((scene.build_id(), palette, caret_visible));
+        let stats = self.prepare_inner(scene, palette, Arc::clone(&omitted));
+        self.prepared = Some((scene.build_id(), palette, caret_visible, omitted));
         self.stats = stats.clone();
         stats
     }
@@ -204,6 +248,7 @@ impl PaintCache {
             prev.caret_visible = frame.caret_visible;
             prev.revision = frame.revision;
             prev.scene_id = frame.scene_id;
+            prev.omitted_items = frame.omitted_items;
             self.prepared = None;
             return;
         }
@@ -231,6 +276,7 @@ impl PaintCache {
             caret_visible: frame.caret_visible,
             revision: frame.revision,
             scene_id: frame.scene_id,
+            omitted_items: frame.omitted_items,
         });
         self.prepared = None;
     }
@@ -253,7 +299,12 @@ impl PaintCache {
         };
     }
 
-    fn prepare_inner(&mut self, scene: &Scene, palette: RenderPalette) -> PaintStats {
+    fn prepare_inner(
+        &mut self,
+        scene: &Scene,
+        palette: RenderPalette,
+        omitted_items: Arc<[u32]>,
+    ) -> PaintStats {
         let viewport = scene.viewport();
         let offset = scene.scroll_offset();
         let caret_visible = scene.caret_visible();
@@ -262,8 +313,8 @@ impl PaintCache {
         let dl = scene.display_list();
         let revision = scene.cache_key().snapshot_revision();
 
-        // 同一份已提交场景的重复准备（如 WM_PAINT 暴露或纯 caret 闪烁）：
-        // 复用既有属性树、展示列表与 `by_key`/`order` 索引，纯闪烁仅计算 caret 脏区。
+        // 同一份已提交场景的重复准备（如 WM_PAINT 暴露、纯 caret 闪烁或合成器离载切换）：
+        // 复用既有属性树、展示列表与 `by_key`/`order` 索引。
         if let Some(applied) = &self.applied
             && applied.scene_id == scene.build_id()
             && applied.viewport == viewport
@@ -271,6 +322,7 @@ impl PaintCache {
             && applied.offset == offset
         {
             let mut damage = Damage::none();
+            let mut any_omission_delta = false;
             if applied.caret_visible != caret_visible {
                 for rect in caret_rects(
                     &applied.display_list.items,
@@ -279,6 +331,39 @@ impl PaintCache {
                 ) {
                     damage.push(&rect, viewport);
                 }
+            }
+            if applied.omitted_items.as_ref() != omitted_items.as_ref() {
+                any_omission_delta = true;
+                for &idx in applied.omitted_items.iter() {
+                    if !contains_sorted(&omitted_items, idx)
+                        && let Some(item) = applied.display_list.items.get(idx as usize)
+                        && !applied
+                            .property_trees
+                            .effects
+                            .is_effectively_invisible(item.effect_id)
+                    {
+                        damage.push(
+                            &effective_paint_bounds(applied.property_trees.as_ref(), item),
+                            viewport,
+                        );
+                    }
+                }
+                for &idx in omitted_items.iter() {
+                    if !contains_sorted(&applied.omitted_items, idx)
+                        && let Some(item) = applied.display_list.items.get(idx as usize)
+                        && !applied
+                            .property_trees
+                            .effects
+                            .is_effectively_invisible(item.effect_id)
+                    {
+                        damage.push(
+                            &effective_paint_bounds(applied.property_trees.as_ref(), item),
+                            viewport,
+                        );
+                    }
+                }
+            }
+            if applied.caret_visible != caret_visible || any_omission_delta {
                 expand_backdrop_damage(
                     applied.property_trees.as_ref(),
                     &applied.display_list,
@@ -298,6 +383,7 @@ impl PaintCache {
                 revision,
                 scene_id: scene.build_id(),
                 patch_manifest: None,
+                omitted_items,
                 preserved_key_order: true,
             });
             return PaintStats {
@@ -328,8 +414,9 @@ impl PaintCache {
             && dl.is_well_formed()
             && !patched_items_have_non_finite_geometry(manifest, &dl.items, pt)
         {
+            let omissions_unchanged = applied.omitted_items.as_ref() == omitted_items.as_ref();
             let (damage, next_dl, rebuilt, compared) =
-                self.diff_incremental(applied, viewport, pt, dl, manifest);
+                self.diff_incremental(applied, viewport, pt, dl, manifest, &omitted_items);
             let damaged = damaged_elements_via_grid(scene, &damage);
             let damage_area = damage.area();
             let stats = PaintStats {
@@ -352,7 +439,10 @@ impl PaintCache {
                 palette,
                 revision,
                 scene_id: scene.build_id(),
-                patch_manifest: scene.patch_manifest_arc().map(Arc::clone),
+                patch_manifest: omissions_unchanged
+                    .then(|| scene.patch_manifest_arc().map(Arc::clone))
+                    .flatten(),
+                omitted_items,
                 preserved_key_order: true,
             });
             return stats;
@@ -376,7 +466,7 @@ impl PaintCache {
             let count = dl.items.len() as u64;
             (Damage::full(viewport), dl.clone(), count, count)
         } else {
-            let (d, built, r) = self.diff(viewport, offset, caret_visible, pt, dl);
+            let (d, built, r) = self.diff(viewport, offset, caret_visible, pt, dl, &omitted_items);
             (d, built, r, dl.items.len() as u64)
         };
         let damaged_elements = if full {
@@ -406,6 +496,7 @@ impl PaintCache {
             revision,
             scene_id: scene.build_id(),
             patch_manifest: None,
+            omitted_items,
             preserved_key_order: false,
         });
         stats
@@ -419,16 +510,19 @@ impl PaintCache {
         next_pt: &PropertyTrees,
         next_dl: &DisplayList,
         manifest: &ScenePatchManifest,
+        next_omitted: &[u32],
     ) -> (Damage, DisplayList, u64, u64) {
         let prev_pt = applied.property_trees.as_ref();
         let prev_items = &applied.display_list.items;
+        let prev_omitted = &applied.omitted_items;
         let mut damage = Damage::none();
         let mut rebuilt = 0_u64;
         let compared = manifest.patched_items.len() as u64;
         let mut items = next_dl.items.clone();
 
         for patch in &manifest.patched_items {
-            let idx = patch.item_idx as usize;
+            let idx_u32 = patch.item_idx;
+            let idx = idx_u32 as usize;
             let prev = &prev_items[idx];
             let next = &next_dl.items[idx];
             debug_assert_eq!(prev.key, next.key);
@@ -463,8 +557,10 @@ impl PaintCache {
                 items.set(idx, reused);
             }
 
-            let prev_vis = !prev_pt.effects.is_effectively_invisible(prev.effect_id);
-            let next_vis = !next_pt.effects.is_effectively_invisible(next.effect_id);
+            let prev_vis = !prev_pt.effects.is_effectively_invisible(prev.effect_id)
+                && !contains_sorted(prev_omitted, idx_u32);
+            let next_vis = !next_pt.effects.is_effectively_invisible(next.effect_id)
+                && !contains_sorted(next_omitted, idx_u32);
             if !prev_vis && !next_vis {
                 continue;
             }
@@ -492,6 +588,26 @@ impl PaintCache {
             }
         }
 
+        // 补入未出现在 `patched_items` 中但进入或退出 `omitted_items` 的项的脏区。
+        if prev_omitted.as_ref() != next_omitted {
+            for &idx_u32 in prev_omitted.iter() {
+                if !contains_sorted(next_omitted, idx_u32)
+                    && let Some(item) = next_dl.items.get(idx_u32 as usize)
+                    && !next_pt.effects.is_effectively_invisible(item.effect_id)
+                {
+                    damage.push(&effective_paint_bounds(next_pt, item), viewport);
+                }
+            }
+            for &idx_u32 in next_omitted.iter() {
+                if !contains_sorted(prev_omitted, idx_u32)
+                    && let Some(item) = prev_items.get(idx_u32 as usize)
+                    && !prev_pt.effects.is_effectively_invisible(item.effect_id)
+                {
+                    damage.push(&effective_paint_bounds(prev_pt, item), viewport);
+                }
+            }
+        }
+
         expand_backdrop_damage(next_pt, next_dl, viewport, &mut damage);
 
         let built = DisplayList {
@@ -503,6 +619,7 @@ impl PaintCache {
             backdrop_span_indices: Arc::clone(&next_dl.backdrop_span_indices),
             effect_to_span: Arc::clone(&next_dl.effect_to_span),
             spatial_grid: Arc::clone(&next_dl.spatial_grid),
+            well_formed: next_dl.well_formed,
         };
         (damage, built, rebuilt, compared)
     }
@@ -515,6 +632,7 @@ impl PaintCache {
         caret_visible: bool,
         next_pt: &PropertyTrees,
         next_dl: &DisplayList,
+        next_omitted: &[u32],
     ) -> (Damage, DisplayList, u64) {
         let applied = self
             .applied
@@ -522,6 +640,7 @@ impl PaintCache {
             .expect("the caller checked the baseline");
         let prev_pt = applied.property_trees.as_ref();
         let prev_items = &applied.display_list.items;
+        let prev_omitted = &applied.omitted_items;
         let mut damage = Damage::none();
         if applied.offset != offset {
             damage.absorb(&Damage::full(viewport), viewport);
@@ -533,9 +652,10 @@ impl PaintCache {
         let mut clip_eq_memo: HashMap<(ClipId, ClipId), bool> = HashMap::new();
         let mut effect_eq_memo: HashMap<(EffectId, EffectId), bool> = HashMap::new();
 
-        for next in next_dl.items.iter() {
+        for (next_idx, next) in next_dl.items.iter().enumerate() {
             current_keys.insert(next.key);
-            let prev = applied.by_key.get(&next.key).map(|&idx| &prev_items[idx]);
+            let prev_entry = applied.by_key.get(&next.key).copied();
+            let prev = prev_entry.map(|idx| &prev_items[idx]);
             let (payload, content_changed) = match (&next.payload, prev.map(|p| &p.payload)) {
                 (
                     DisplayPayload::Element {
@@ -563,7 +683,8 @@ impl PaintCache {
                 }
             };
 
-            let next_vis = !next_pt.effects.is_effectively_invisible(next.effect_id);
+            let next_vis = !next_pt.effects.is_effectively_invisible(next.effect_id)
+                && !contains_sorted(next_omitted, next_idx as u32);
             match prev {
                 None => {
                     if next_vis {
@@ -571,9 +692,11 @@ impl PaintCache {
                     }
                 }
                 Some(prev) => {
-                    let prev_vis = !prev_pt.effects.is_effectively_invisible(prev.effect_id);
+                    let prev_idx = prev_entry.expect("prev exists");
+                    let prev_vis = !prev_pt.effects.is_effectively_invisible(prev.effect_id)
+                        && !contains_sorted(prev_omitted, prev_idx as u32);
                     if !prev_vis && !next_vis {
-                        // 始终位于 `opacity: 0` 或空 `clip-path` 子树内：不产出可见 damage。
+                        // 始终不可见或始终交由硬件合成器省略：不产出主交换链 damage。
                     } else if prev_vis != next_vis {
                         if prev_vis {
                             damage.push(&effective_paint_bounds(prev_pt, prev), viewport);
@@ -627,7 +750,9 @@ impl PaintCache {
                 && let Some(&idx) = applied.by_key.get(&key)
             {
                 let prev = &prev_items[idx];
-                if !prev_pt.effects.is_effectively_invisible(prev.effect_id) {
+                if !prev_pt.effects.is_effectively_invisible(prev.effect_id)
+                    && !contains_sorted(prev_omitted, idx as u32)
+                {
                     damage.push(&effective_paint_bounds(prev_pt, prev), viewport);
                 }
                 if matches!(key, DisplayItemKey::Scrollbar(_, _)) {
@@ -663,13 +788,17 @@ impl PaintCache {
                     for &k in &[p_key, n_key] {
                         if let Some(&pi) = applied.by_key.get(k) {
                             let prev = &prev_items[pi];
-                            if !prev_pt.effects.is_effectively_invisible(prev.effect_id) {
+                            if !prev_pt.effects.is_effectively_invisible(prev.effect_id)
+                                && !contains_sorted(prev_omitted, pi as u32)
+                            {
                                 damage.push(&effective_paint_bounds(prev_pt, prev), viewport);
                             }
                         }
                         if let Some(&ni) = next_by_key.get(k) {
                             let next = &items[ni];
-                            if !next_pt.effects.is_effectively_invisible(next.effect_id) {
+                            if !next_pt.effects.is_effectively_invisible(next.effect_id)
+                                && !contains_sorted(next_omitted, ni as u32)
+                            {
                                 damage.push(&effective_paint_bounds(next_pt, next), viewport);
                             }
                         }
@@ -701,6 +830,7 @@ impl PaintCache {
             backdrop_span_indices: Arc::clone(&next_dl.backdrop_span_indices),
             effect_to_span: Arc::clone(&next_dl.effect_to_span),
             spatial_grid: Arc::clone(&next_dl.spatial_grid),
+            well_formed: next_dl.well_formed,
         };
         (damage, built, rebuilt)
     }

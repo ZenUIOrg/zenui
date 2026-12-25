@@ -221,7 +221,7 @@ fn planned_encode_ops_with_damage(
             );
         }
         return (
-            u64::from(span.item_end.saturating_sub(span.item_start)),
+            count_non_omitted_in_range(&frame.omitted_items, span.item_start, span.item_end),
             false,
         );
     }
@@ -235,6 +235,7 @@ fn planned_encode_ops_with_damage(
         span_idx: u32,
         child_spans: &[Vec<u32>],
         resolved_filter_spans: &HashSet<u32>,
+        omitted: &[u32],
         dl: &crate::scene::DisplayList,
         pt: &crate::scene::PropertyTrees,
     ) -> u64 {
@@ -252,17 +253,42 @@ fn planned_encode_ops_with_damage(
         let mut cursor = span.item_start;
         for &child_idx in &child_spans[span_idx as usize] {
             let child = dl.effect_spans[child_idx as usize];
-            ops += u64::from(child.item_start.saturating_sub(cursor));
-            ops += count_full_span(child_idx, child_spans, resolved_filter_spans, dl, pt);
+            ops += count_non_omitted_in_range(omitted, cursor, child.item_start);
+            ops += count_full_span(
+                child_idx,
+                child_spans,
+                resolved_filter_spans,
+                omitted,
+                dl,
+                pt,
+            );
             cursor = child.item_end;
         }
-        ops += u64::from(span.item_end.saturating_sub(cursor));
+        ops += count_non_omitted_in_range(omitted, cursor, span.item_end);
         ops
     }
     (
-        count_full_span(0, &child_spans, &resolved_filters, dl, pt),
+        count_full_span(
+            0,
+            &child_spans,
+            &resolved_filters,
+            &frame.omitted_items,
+            dl,
+            pt,
+        ),
         false,
     )
+}
+
+#[inline]
+fn count_non_omitted_in_range(omitted: &[u32], start: u32, end: u32) -> u64 {
+    let total = u64::from(end.saturating_sub(start));
+    if omitted.is_empty() || total == 0 {
+        return total;
+    }
+    let lo = omitted.partition_point(|&idx| idx < start);
+    let hi = omitted.partition_point(|&idx| idx < end);
+    total.saturating_sub((hi - lo) as u64)
 }
 
 /// 校验全部前置条件并规划一次 damage-closed 局部编码；任一条件不满足返回 `None` 走全帧回退。
@@ -356,6 +382,9 @@ pub(crate) fn plan_partial_encode(
     // 3. 精确过滤与物理脏区相交（含 ±1px AA 召回）的绘制项，并检查顶层未建 GPU 图层的 `background-blend-mode`。
     let mut included_items: Vec<u32> = Vec::with_capacity(candidates.len());
     for item_idx in candidates {
+        if frame.is_omitted(item_idx) {
+            continue;
+        }
         let item = &dl.items[item_idx as usize];
         if pt.effects.is_effectively_invisible(item.effect_id) {
             continue;
@@ -833,6 +862,9 @@ pub(super) fn encode_item_range(
 ) -> Result<(), RenderError> {
     let dl = &frame.display_list;
     let mut emit_idx = |item_idx: u32| -> Result<(), RenderError> {
+        if frame.is_omitted(item_idx) {
+            return Ok(());
+        }
         *ops_encoded += 1;
         let action = hybrid_actions
             .and_then(|actions| actions.get(item_idx as usize).copied())

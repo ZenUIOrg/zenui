@@ -236,3 +236,144 @@ fn an_idle_window_keeps_no_motion_timer() {
         "idle frames never schedule animation frames"
     );
 }
+
+#[test]
+fn on_demand_caret_blink_timer_only_arms_for_focused_text_input() {
+    let mut host = open_motion_host();
+    host.render().expect("initial button frame");
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "non-editable focused page must keep caret blink timer disarmed (0 Hz idle)"
+    );
+
+    let mut rt = Runtime::new();
+    rt.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new(MAIN).primary().sized(240, 120), |_| {
+            let value = signal(String::from("abc"));
+            view! {
+                <view class="p-4 bg-background">
+                    <text-input
+                        aria:label="Edit box"
+                        value={value}
+                    />
+                </view>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("declare edit window");
+    let mut edit_host = Host::open(rt, HostConfig::hidden()).expect("open edit host");
+    edit_host.render().expect("unfocused frame");
+    assert!(
+        edit_host.windows[MAIN].blink_timer.is_none(),
+        "unfocused text-input must not arm caret blink timer"
+    );
+
+    let input_id = edit_host
+        .scene(MAIN)
+        .expect("scene")
+        .elements()
+        .iter()
+        .find(|el| el.visual() == zenui_render::Visual::TextInput)
+        .expect("text input element")
+        .id();
+    edit_host
+        .runtime
+        .focus_node(input_id)
+        .expect("focus text input");
+    edit_host.render().expect("focused frame");
+    assert!(
+        edit_host.windows[MAIN].blink_timer.is_some(),
+        "focused editable text-input must arm caret blink timer"
+    );
+
+    edit_host.runtime.blur().expect("blur");
+    edit_host.render().expect("blurred frame");
+    assert!(
+        edit_host.windows[MAIN].blink_timer.is_none(),
+        "blurring text-input must disarm caret blink timer"
+    );
+}
+
+#[test]
+fn compositor_offload_stage_and_clear_lifecycle_preserves_readback() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(200, 140), |_| {
+                view! {
+                    <view class="w-full h-full flex items-center justify-center bg-background">
+                        <icon name="loader-2" class="size-6 animate-spin text-foreground" />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare spin window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open spin host");
+    host.render().expect("initial frame");
+
+    // 隐藏宿主默认不启用 DComp 离载，因此自动回退常规动画路径。
+    assert_eq!(host.windows[MAIN].offload.active_count(), 0);
+    let scene = host.scene(MAIN).expect("scene").clone();
+    assert_eq!(scene.compositor_plan().layers().len(), 1);
+
+    // 硬件 DX12 环境下显式驱动一次离载挂载、纯移动保持、非模态缩放原子卸载与清理生命周期。
+    if !host.adapter_is_warp {
+        let hwnd = host.windows[MAIN].hwnd();
+        with_main(&mut host, |host, window| {
+            let stage = window.offload.sync_stage(
+                &host._instance,
+                &host.adapter,
+                &host.device,
+                &host.queue,
+                window.dcomp.as_ref(),
+                &scene,
+                true,
+            );
+            assert_eq!(window.offload.active_count(), 1);
+            assert_eq!(stage.omitted_items.len(), 1);
+            assert_eq!(scene.cpu_frame_delay(window.offload.realized_ids()), None);
+            if let Some(dcomp) = window.dcomp.as_ref() {
+                dcomp.commit()?;
+                window.offload.mark_committed();
+            }
+            Ok(())
+        });
+
+        // 1. 纯标题栏移动（`WM_ENTERSIZEMOVE` 不伴随 `WM_NCCALCSIZE`）：不得提前卸载 DComp 图层导致闪烁空白。
+        host.set_in_size_move(hwnd, true);
+        assert_eq!(
+            host.windows[MAIN].offload.active_count(),
+            1,
+            "entering size-move for pure window move must keep DComp offload attached"
+        );
+        host.set_in_size_move(hwnd, false);
+
+        // 2. 非模态尺寸变化（最大化/贴靠/程序化缩放的 `stage_resize_frame`）：
+        //    Phase 1 必须原子暂存清空离载图层并恢复主交换链绘制，避免旧视觉残留与静帧双绘。
+        with_main(&mut host, |host, window| {
+            host.stage_resize_frame(window, 240, 160, 96)?;
+            assert_eq!(window.offload.active_count(), 0);
+            assert!(window.offload.realized_ids().is_empty());
+            let staged = window
+                .staged_resize_frame
+                .as_ref()
+                .expect("staged resize frame");
+            assert!(staged.dcomp_force_commit);
+            assert!(
+                staged
+                    .scene
+                    .cpu_frame_delay(window.offload.realized_ids())
+                    .is_some()
+            );
+            window.staged_resize_frame = None;
+            window.offload.clear(window.dcomp.as_ref());
+            Ok(())
+        });
+    }
+
+    // 离屏读回始终渲染完整场景，不受 DComp 省略影响。
+    let frame = host.read_frame(MAIN).expect("readback frame");
+    assert!(frame.width() > 0 && frame.height() > 0);
+}
