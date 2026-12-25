@@ -239,15 +239,6 @@ impl DCompWindowState {
         })
     }
 
-    /// 更新主内容与离载根视觉的物理像素裁剪矩形并在尺寸变化时立即提交。
-    pub(in crate::host) fn update_clip_and_commit(
-        &mut self,
-        width: u32,
-        height: u32,
-    ) -> Result<(), HostError> {
-        self.update_clip_and_commit_with_force(width, height, false)
-    }
-
     /// 更新客户区裁剪并在尺寸变化或 `force_commit` 为真（如离载视觉树变更）时提交单次 `Commit`。
     pub(in crate::host) fn update_clip_and_commit_with_force(
         &mut self,
@@ -387,6 +378,7 @@ pub(in crate::host) struct StagedResizeFrame {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) dpi: u32,
+    pub(in crate::host) dcomp_force_commit: bool,
     pub(in crate::host) scene: Scene,
     pub(in crate::host) snapshot: PresentationSnapshot,
 }
@@ -665,6 +657,9 @@ impl Host {
             scene.palette().background,
         );
 
+        // 任何尺寸变更（拖拽缩放、最大化、还原、贴靠或程序化缩放）均在 Phase 1 暂存清空离载层
+        // 并按无省略绘制主交换链，待 Phase 2 随 `present` 原子提交，避免旧离载视觉残留与双绘。
+        let offload_stage = window.offload.stage_empty(window.dcomp.as_ref());
         let _stats = window.paint.prepare(&scene);
         let target = target_config(self.format, width, height)?;
         if self.renderer_target != target {
@@ -688,7 +683,9 @@ impl Host {
                     window.last_presented_geom = None;
                     self.current_surface(window)?
                         .configure(&self.device, &window.surface_config);
-                    if let Some(dcomp) = window.dcomp.as_ref() {
+                    if !offload_stage.dcomp_dirty
+                        && let Some(dcomp) = window.dcomp.as_ref()
+                    {
                         let _ = dcomp.commit();
                     }
                     reconfigured = true;
@@ -738,6 +735,7 @@ impl Host {
             width,
             height,
             dpi,
+            dcomp_force_commit: offload_stage.dcomp_dirty,
             scene,
             snapshot,
         });
@@ -792,7 +790,12 @@ impl Host {
             host.queue.present(staged.frame);
             window.surface_needs_present = false;
             if let Some(dcomp) = window.dcomp.as_mut() {
-                dcomp.update_clip_and_commit(staged.width, staged.height)?;
+                dcomp.update_clip_and_commit_with_force(
+                    staged.width,
+                    staged.height,
+                    staged.dcomp_force_commit,
+                )?;
+                window.offload.mark_committed();
             }
             #[cfg(test)]
             {

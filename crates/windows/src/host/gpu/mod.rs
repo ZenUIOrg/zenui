@@ -473,7 +473,12 @@ impl Host {
             window,
             scene.palette().background,
         );
-        let allow_offload = self.show_windows && !self.adapter_is_warp && !window.in_size_move;
+        let allow_offload = self.show_windows
+            && !self.adapter_is_warp
+            && !window.in_size_move
+            && window.enabled
+            && !window.close_requested
+            && self.runtime.window_accepts_input(window.ctx);
         let offload_stage = window.offload.sync_stage(
             &self._instance,
             &self.adapter,
@@ -585,7 +590,9 @@ impl Host {
                     }
                     self.current_surface(window)?
                         .configure(&self.device, &window.surface_config);
-                    if let Some(dcomp) = window.dcomp.as_ref() {
+                    if !offload_stage.dcomp_dirty
+                        && let Some(dcomp) = window.dcomp.as_ref()
+                    {
                         dcomp.commit()?;
                     }
                     reconfigured = true;

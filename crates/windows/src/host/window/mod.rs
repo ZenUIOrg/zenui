@@ -407,6 +407,12 @@ impl Host {
         if let Some(window) = self.windows.get_mut(ctx.key()) {
             window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
+            if let Some(timer) = window.blink_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
             window.last_presented_geom = None;
             window.scene_cache.clear_overlay_animations();
             window.smooth_scroll.clear();
@@ -1028,8 +1034,8 @@ impl Host {
         if active {
             if let Some(window) = self.windows.get_mut(key) {
                 window.in_size_move = true;
-                // 进入系统模态拖拽前卸载硬件离载层，缩放期间统一走两阶段主交换链，退出缩放后自动重新挂回。
-                window.offload.clear(window.dcomp.as_ref());
+                // 纯标题栏移动不触发 `WM_NCCALCSIZE`，保留 DComp 离载视觉随窗口一起平移避免闪烁；
+                // 一旦发生实际尺寸变化，由 `stage_resize_frame` + `commit_staged_resize` 原子卸载。
                 if let Some(timer) = window.motion_timer.take() {
                     // 安全：定时器属于本窗口；重复销毁安全。
                     unsafe {
@@ -1523,10 +1529,15 @@ impl Host {
                 }
             }
             let was_vblank = std::mem::replace(&mut window.vblank_active, false);
+            let had_offload = !window.offload.realized_ids().is_empty();
             window.motion_clock = None;
             window.clear_pointer_transients();
             if was_size_move {
                 crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
+            }
+            if had_offload {
+                // 模态禁用窗口期间停止硬件离载旋转，交由紧随的重绘原子交回主交换链静帧，避免时钟漂移。
+                crate::host::gpu::request_repaint(window);
             }
             if was_vblank {
                 self.sync_vblank_state();

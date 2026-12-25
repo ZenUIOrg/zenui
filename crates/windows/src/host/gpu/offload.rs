@@ -76,6 +76,7 @@ struct ActiveOffloadLayer {
     sprite: CompositorSpriteSpec,
     tile: AtlasTile,
     epoch_start_ms: f64,
+    phase_deg: f32,
     deg_per_sec: f32,
     period_sec: f64,
     offset_px: (f32, f32),
@@ -294,6 +295,7 @@ impl CompositorOffloadHost {
         }
 
         // 5. 重建本窗口离载视觉子树（挂入 `offload_root_visual`，待主交换链 `present` 后原子 `Commit`）。
+        let had_existing = !self.active_layers.is_empty();
         let mut next_layers: Vec<ActiveOffloadLayer> = Vec::with_capacity(desired.len());
         let mut old_layers = std::mem::take(&mut self.active_layers);
         for (layer, &tile) in desired.iter().zip(desired_tiles.iter()) {
@@ -310,7 +312,7 @@ impl CompositorOffloadHost {
                     for l in &next_layers {
                         l.detach_content();
                     }
-                    return self.stage_empty(Some(dc));
+                    return self.stage_empty_with_prior(Some(dc), had_existing);
                 }
             }
         }
@@ -341,7 +343,7 @@ impl CompositorOffloadHost {
             for l in &next_layers {
                 l.detach_content();
             }
-            return self.stage_empty(Some(dc));
+            return self.stage_empty_with_prior(Some(dc), had_existing || !next_layers.is_empty());
         }
 
         self.active_layers = next_layers;
@@ -357,8 +359,20 @@ impl CompositorOffloadHost {
         }
     }
 
-    fn stage_empty(&mut self, dcomp: Option<&DCompWindowState>) -> OffloadStageResult {
-        let had_active = !self.active_layers.is_empty();
+    /// 暂存清空离载视觉子树（不提前调用 `dcomp.commit()`），供缩放两阶段同步在 Phase 2 随主帧原子提交。
+    pub(in crate::host) fn stage_empty(
+        &mut self,
+        dcomp: Option<&DCompWindowState>,
+    ) -> OffloadStageResult {
+        self.stage_empty_with_prior(dcomp, false)
+    }
+
+    fn stage_empty_with_prior(
+        &mut self,
+        dcomp: Option<&DCompWindowState>,
+        had_prior_attached: bool,
+    ) -> OffloadStageResult {
+        let had_active = had_prior_attached || !self.active_layers.is_empty();
         for layer in &self.active_layers {
             layer.detach_content();
         }
@@ -394,19 +408,27 @@ impl CompositorOffloadHost {
         }
         for (cur, want) in self.active_layers.iter().zip(desired.iter()) {
             let CompositorAnimation::LinearInfiniteRotate {
+                start_deg,
                 deg_per_sec,
                 period_sec,
-                ..
             } = want.animation;
+            let want_phase = layer_phase_deg(start_deg, deg_per_sec, want.sample_time_ms);
             let (ox, oy) = compute_sprite_offset_px(want, cur.tile);
             let px = want.pivot_world.x * want.dpi_scale;
             let py = want.pivot_world.y * want.dpi_scale;
             if cur.id != want.id
                 || cur.item_index != want.item_index
                 || cur.sprite != want.sprite
-                || (cur.epoch_start_ms - want.epoch_start_ms).abs() > 0.5
-                || (cur.deg_per_sec - deg_per_sec).abs() > 1e-3
-                || (cur.period_sec - period_sec).abs() > 1e-6
+                || !animation_identity_matches(
+                    cur.epoch_start_ms,
+                    cur.phase_deg,
+                    cur.deg_per_sec,
+                    cur.period_sec,
+                    want.epoch_start_ms,
+                    want_phase,
+                    deg_per_sec,
+                    period_sec,
+                )
                 || (cur.offset_px.0 - ox).abs() > 1e-3
                 || (cur.offset_px.1 - oy).abs() > 1e-3
                 || (cur.pivot_px.0 - px).abs() > 1e-3
@@ -439,9 +461,17 @@ impl CompositorOffloadHost {
                 deg_per_sec,
                 period_sec,
             } = want.animation;
-            let anim_same = (cur.epoch_start_ms - want.epoch_start_ms).abs() <= 0.5
-                && (cur.deg_per_sec - deg_per_sec).abs() <= 1e-3
-                && (cur.period_sec - period_sec).abs() <= 1e-6;
+            let want_phase = layer_phase_deg(start_deg, deg_per_sec, want.sample_time_ms);
+            let anim_same = animation_identity_matches(
+                cur.epoch_start_ms,
+                cur.phase_deg,
+                cur.deg_per_sec,
+                cur.period_sec,
+                want.epoch_start_ms,
+                want_phase,
+                deg_per_sec,
+                period_sec,
+            );
             let (ox, oy) = compute_sprite_offset_px(want, tile);
             let px = want.pivot_world.x * want.dpi_scale;
             let py = want.pivot_world.y * want.dpi_scale;
@@ -466,6 +496,7 @@ impl CompositorOffloadHost {
                             if res.is_ok() {
                                 cur._animation = anim;
                                 cur.epoch_start_ms = want.epoch_start_ms;
+                                cur.phase_deg = want_phase;
                                 cur.deg_per_sec = deg_per_sec;
                                 cur.period_sec = period_sec;
                             }
@@ -633,6 +664,7 @@ impl CompositorOffloadHost {
                 cfg.height = dim;
                 surface.configure(device, cfg);
                 let Some(sc) = extract_dx12_swap_chain(surface) else {
+                    self.drop_atlas_swapchain();
                     return false;
                 };
                 self.atlas_swap_chain = Some(sc);
@@ -665,9 +697,16 @@ impl CompositorOffloadHost {
                         surface.configure(device, cfg);
                         self.atlas_swap_chain = extract_dx12_swap_chain(surface);
                     }
+                    if self.atlas_swap_chain.is_none() {
+                        self.drop_atlas_swapchain();
+                        return false;
+                    }
                     reconfigured = true;
                 }
-                _ => return false,
+                _ => {
+                    self.drop_atlas_swapchain();
+                    return false;
+                }
             }
         };
         queue.write_texture(
@@ -689,6 +728,17 @@ impl CompositorOffloadHost {
         queue.present(frame);
         let _ = device.poll(wgpu::PollType::Poll);
         true
+    }
+
+    fn drop_atlas_swapchain(&mut self) {
+        for layer in &self.active_layers {
+            layer.detach_content();
+        }
+        self.atlas_swap_chain = None;
+        self.atlas_surface = None;
+        self.atlas_config = None;
+        self.atlas_anchor_visual = None;
+        self.atlas_dirty = true;
     }
 }
 
@@ -793,6 +843,33 @@ fn apply_rect_clip(
     }
 }
 
+fn layer_phase_deg(start_deg: f32, deg_per_sec: f32, sample_time_ms: f64) -> f32 {
+    (f64::from(start_deg) - f64::from(deg_per_sec) * (sample_time_ms / 1000.0)).rem_euclid(360.0)
+        as f32
+}
+
+fn circular_angle_diff_deg(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn animation_identity_matches(
+    cur_epoch_ms: f64,
+    cur_phase_deg: f32,
+    cur_deg_per_sec: f32,
+    cur_period_sec: f64,
+    want_epoch_ms: f64,
+    want_phase_deg: f32,
+    want_deg_per_sec: f32,
+    want_period_sec: f64,
+) -> bool {
+    (cur_epoch_ms - want_epoch_ms).abs() <= 0.5
+        && circular_angle_diff_deg(cur_phase_deg, want_phase_deg) <= 0.1
+        && (cur_deg_per_sec - want_deg_per_sec).abs() <= 1e-3
+        && (cur_period_sec - want_period_sec).abs() <= 1e-6
+}
+
 fn build_or_update_layer(
     device: &IDCompositionDevice,
     swap_chain: &IDXGISwapChain3,
@@ -806,15 +883,23 @@ fn build_or_update_layer(
         deg_per_sec,
         period_sec,
     } = layer.animation;
+    let want_phase = layer_phase_deg(start_deg, deg_per_sec, layer.sample_time_ms);
     let (ox, oy) = compute_sprite_offset_px(layer, tile);
     let px = layer.pivot_world.x * layer.dpi_scale;
     let py = layer.pivot_world.y * layer.dpi_scale;
 
     let anim = match reusable {
         Some(prev)
-            if (prev.epoch_start_ms - layer.epoch_start_ms).abs() <= 0.5
-                && (prev.deg_per_sec - deg_per_sec).abs() <= 1e-3
-                && (prev.period_sec - period_sec).abs() <= 1e-6 =>
+            if animation_identity_matches(
+                prev.epoch_start_ms,
+                prev.phase_deg,
+                prev.deg_per_sec,
+                prev.period_sec,
+                layer.epoch_start_ms,
+                want_phase,
+                deg_per_sec,
+                period_sec,
+            ) =>
         {
             prev.detach_content();
             prev._animation
@@ -887,6 +972,7 @@ fn build_or_update_layer(
             sprite: layer.sprite.clone(),
             tile,
             epoch_start_ms: layer.epoch_start_ms,
+            phase_deg: want_phase,
             deg_per_sec,
             period_sec,
             offset_px: (ox, oy),
@@ -989,4 +1075,45 @@ pub(in crate::host) fn schedule_motion_frame_for(
         return;
     }
     window.motion_timer = Some(timer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_identity_detects_static_base_rotation_and_handles_wrap_around() {
+        let p0 = layer_phase_deg(0.0, 360.0, 0.0);
+        let p_later_same = layer_phase_deg(90.0, 360.0, 250.0);
+        assert!(animation_identity_matches(
+            0.0,
+            p0,
+            360.0,
+            1.0,
+            0.0,
+            p_later_same,
+            360.0,
+            1.0
+        ));
+
+        // 对同一旋转图标叠加上静态 `rotate-90` 时，`epoch_start_ms`/`deg_per_sec`/`period_sec`
+        // 均未变化，但相位偏移 90° 必须触发动画重建。
+        let p_rotated_90 = layer_phase_deg(180.0, 360.0, 250.0);
+        assert!(!animation_identity_matches(
+            0.0,
+            p0,
+            360.0,
+            1.0,
+            0.0,
+            p_rotated_90,
+            360.0,
+            1.0
+        ));
+
+        // 0° / 359.95° 跨圆周零点边界保持等价。
+        assert!(circular_angle_diff_deg(359.95, 0.02) <= 0.1);
+        assert!(animation_identity_matches(
+            0.0, 359.95, 360.0, 1.0, 0.0, 0.02, 360.0, 1.0
+        ));
+    }
 }

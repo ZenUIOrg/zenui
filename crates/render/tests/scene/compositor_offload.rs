@@ -1,5 +1,6 @@
-//! 验收：平台无关硬件合成器动效离载规划、单一隔离不透明度组 0-LSB 精确底衬校验、
-//! 遮挡退回、圆角裁剪提取、减少动态关闭与 `PaintCache::prepare_with_omissions` 省略脏区契约。
+//! 验收：平台无关硬件合成器动效离载规划、单一隔离不透明度组精确底衬校验（≤ 1 LSB）、
+//! 遮挡与 `backdrop-filter` 退回、`transform-box` 枢轴、离屏扫掠守卫、关键帧停点线性校验、
+//! 圆角裁剪提取、减少动态关闭与 `PaintCache::prepare_with_omissions` 省略脏区契约。
 
 #![allow(unused_braces)]
 
@@ -24,12 +25,12 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("nonzero generation"))
 }
 
-fn icon_node(slot: u32, name: &str, classes: &str) -> SnapshotNode {
+fn icon_node_with_css(slot: u32, name: &str, classes: &str, css: &str) -> SnapshotNode {
     SnapshotNode::Element(tw_fixture::element(
         node(slot),
         "icon",
         classes,
-        "",
+        css,
         vec![SnapshotAttr::new(
             "name",
             SnapshotValue::Text(name.to_owned()),
@@ -38,6 +39,10 @@ fn icon_node(slot: u32, name: &str, classes: &str) -> SnapshotNode {
         SnapshotSemantics::default(),
         Vec::new(),
     ))
+}
+
+fn icon_node(slot: u32, name: &str, classes: &str) -> SnapshotNode {
+    icon_node_with_css(slot, name, classes, "")
 }
 
 fn view_node(slot: u32, classes: &str, css: &str, children: Vec<SnapshotNode>) -> SnapshotNode {
@@ -341,4 +346,283 @@ fn paint_cache_omissions_damage_on_mount_suppress_steady_and_damage_on_unmount()
         !st_unmount.damage().is_empty(),
         "leaving omitted_items must damage spinner area to restore main swapchain pixels"
     );
+}
+
+#[test]
+fn stepped_and_intermediate_stop_spin_keyframes_are_rejected() {
+    #[component]
+    fn SteppedSpinApp() -> MountResult<MountPlan> {
+        css! {
+            @keyframes step-spin {
+                0% { transform: rotate(0deg); animation-timing-function: steps(12, end); }
+                100% { transform: rotate(360deg); }
+            }
+            @keyframes kink-spin {
+                0% { transform: rotate(0deg); }
+                12.5% { transform: rotate(200deg); }
+                25% { transform: rotate(90deg); }
+                50% { transform: rotate(180deg); }
+                75% { transform: rotate(270deg); }
+                100% { transform: rotate(360deg); }
+            }
+            .step-icon {
+                width: 20px;
+                height: 20px;
+                animation: step-spin 1s linear infinite;
+            }
+            .kink-icon {
+                width: 20px;
+                height: 20px;
+                animation: kink-spin 1s linear infinite;
+            }
+        }
+        view! {
+            <view class="flex flex-row gap-6 items-center justify-center bg-background" style="width: 300px; height: 120px">
+                <icon name="loader-2" class="step-icon text-foreground" />
+                <icon name="loader-2" class="kink-icon text-foreground" />
+            </view>
+        }
+    }
+
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(|| view! { <SteppedSpinApp /> })
+        .expect("mount stepped spin");
+    let snapshot = runtime.presentation().expect("snapshot");
+    let mut cache = SceneCache::new();
+    let scene = build(&mut cache, &snapshot, &SceneEnv::default());
+    let plan = scene.compositor_plan();
+    assert!(
+        plan.layers().is_empty(),
+        "stepped and intermediate-stop spin keyframes must NOT offload as linear continuous spin"
+    );
+    assert!(
+        plan.has_unoffloadable_cpu_animation(),
+        "stepped and intermediate-stop spin keyframes must remain on CPU animation loop"
+    );
+    assert!(scene.cpu_frame_delay(&[]).is_some());
+}
+
+#[test]
+fn backdrop_filter_under_opacity_group_or_sampling_spinner_rejects_offload() {
+    // 1. `opacity-50` 旋转图标位于 `backdrop-invert` 容器之上：底衬色非恒定纯白，必须拒绝。
+    let under_backdrop = PresentationSnapshot::new(
+        vec![view_node(
+            1,
+            "flex items-center justify-center bg-white",
+            "width: 300px; height: 200px",
+            vec![view_node(
+                2,
+                "flex items-center justify-center p-6",
+                "backdrop-filter: invert(1)",
+                vec![view_node(
+                    3,
+                    "flex items-center justify-center p-2 opacity-50",
+                    "",
+                    vec![icon_node(
+                        4,
+                        "loader-2",
+                        "size-4 animate-spin text-foreground",
+                    )],
+                )],
+            )],
+        )],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let mut cache1 = SceneCache::new();
+    let scene1 = build(&mut cache1, &under_backdrop, &SceneEnv::default());
+    assert!(
+        scene1.compositor_plan().layers().is_empty(),
+        "opacity-group spinner over backdrop-filter must be rejected"
+    );
+    assert!(scene1.compositor_plan().has_unoffloadable_cpu_animation());
+
+    // 2. 后绘相邻兄弟带 `backdrop-filter: blur(16px)`：虽边框盒距图标 6px 不重叠，但模糊输入域覆盖图标，必须拒绝。
+    let adjacent_blur = PresentationSnapshot::new(
+        vec![view_node(
+            1,
+            "relative bg-background",
+            "width: 300px; height: 200px",
+            vec![
+                icon_node_with_css(
+                    2,
+                    "loader-2",
+                    "animate-spin text-foreground",
+                    "position: absolute; left: 40px; top: 40px; width: 16px; height: 16px",
+                ),
+                view_node(
+                    3,
+                    "bg-white/30",
+                    "position: absolute; left: 64px; top: 30px; width: 80px; height: 60px; backdrop-filter: blur(16px)",
+                    Vec::new(),
+                ),
+            ],
+        )],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let mut cache2 = SceneCache::new();
+    let scene2 = build(&mut cache2, &adjacent_blur, &SceneEnv::default());
+    assert!(
+        scene2.compositor_plan().layers().is_empty(),
+        "spinner inside later backdrop-filter blur input outset must stay in main swapchain"
+    );
+    assert!(scene2.compositor_plan().has_unoffloadable_cpu_animation());
+}
+
+#[test]
+fn transform_box_content_box_computes_exact_pivot_at_zero_and_quarter_turn() {
+    let snapshot = PresentationSnapshot::new(
+        vec![view_node(
+            1,
+            "relative bg-background",
+            "width: 300px; height: 200px",
+            vec![icon_node_with_css(
+                2,
+                "loader-2",
+                "animate-spin text-foreground",
+                "position: absolute; left: 40px; top: 50px; width: 32px; height: 16px; padding-left: 16px; transform-box: content-box; transform-origin: 50% 50%",
+            )],
+        )],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let env = SceneEnv::default();
+    let mut cache = SceneCache::new();
+    let s0 = build(&mut cache, &snapshot, &env);
+    let l0 = &s0.compositor_plan().layers()[0];
+    // 边框盒 `[40..72, 50..66]`，左侧 `padding-left: 16px`，`content-box` 中心为 `(40 + 16 + 8, 50 + 8) = (64, 58)`。
+    assert!(
+        (l0.pivot_world.x - 64.0).abs() < 1e-3,
+        "got {:?}",
+        l0.pivot_world
+    );
+    assert!(
+        (l0.pivot_world.y - 58.0).abs() < 1e-3,
+        "got {:?}",
+        l0.pivot_world
+    );
+
+    // 推进 250ms（90°）后，世界枢轴与未旋转原点必须保持完全不变，不随旋转相位漂移。
+    cache.advance(Duration::from_millis(250));
+    let s1 = build(&mut cache, &snapshot, &env);
+    let l1 = &s1.compositor_plan().layers()[0];
+    assert!(
+        (l1.pivot_world.x - 64.0).abs() < 1e-3,
+        "got {:?}",
+        l1.pivot_world
+    );
+    assert!(
+        (l1.pivot_world.y - 58.0).abs() < 1e-3,
+        "got {:?}",
+        l1.pivot_world
+    );
+    assert!(
+        (l1.icon_origin_world.x - l0.icon_origin_world.x).abs() < 1e-3
+            && (l1.icon_origin_world.y - l0.icon_origin_world.y).abs() < 1e-3,
+        "unrotated icon origin must stay invariant across spin angles"
+    );
+}
+
+#[test]
+fn offscreen_spinner_sweeping_into_viewport_via_translate_or_origin_is_not_frozen() {
+    // Case A：祖先平移把 `0°` 位置移到 `[-16..0]`（首帧离屏），但 `45°` 角会扫入视口正区间。
+    let ancestor_translated = PresentationSnapshot::new(
+        vec![view_node(
+            1,
+            "relative bg-background",
+            "width: 600px; height: 400px",
+            vec![view_node(
+                2,
+                "relative",
+                "transform: translateX(100px)",
+                vec![icon_node_with_css(
+                    3,
+                    "loader-2",
+                    "animate-spin text-foreground",
+                    "position: absolute; left: -116px; top: 100px; width: 16px; height: 16px",
+                )],
+            )],
+        )],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    // Case B：偏心 `transform-origin: 80px 8px`，`0°` 处于 `[-40..-24]` 离屏，但 `180°` 会扫入视口 `[104..120]`。
+    let off_center_origin = PresentationSnapshot::new(
+        vec![view_node(
+            1,
+            "relative bg-background",
+            "width: 600px; height: 400px",
+            vec![icon_node_with_css(
+                2,
+                "loader-2",
+                "animate-spin text-foreground",
+                "position: absolute; left: -40px; top: 100px; width: 16px; height: 16px; transform-origin: 80px 8px",
+            )],
+        )],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    for (label, snap) in [
+        ("ancestor translateX", ancestor_translated),
+        ("off-center transform-origin", off_center_origin),
+    ] {
+        let mut cache = SceneCache::new();
+        let scene = build(&mut cache, &snap, &SceneEnv::default());
+        assert!(
+            scene.compositor_plan().offscreen_covered().is_empty(),
+            "{label} spinner sweeping into viewport must NOT be marked OffscreenCovered"
+        );
+        assert!(
+            scene.cpu_frame_delay(&[]).is_some(),
+            "{label} spinner must keep CPU animation active so it rotates into view"
+        );
+    }
+}
+
+#[test]
+fn overlapping_sweep_spinners_reject_earlier_layer_for_independence() {
+    let snapshot = PresentationSnapshot::new(
+        vec![view_node(
+            1,
+            "relative bg-background",
+            "width: 300px; height: 200px",
+            vec![
+                icon_node_with_css(
+                    2,
+                    "loader-2",
+                    "animate-spin text-foreground",
+                    "position: absolute; left: 40px; top: 40px; width: 16px; height: 16px",
+                ),
+                icon_node_with_css(
+                    3,
+                    "loader-2",
+                    "animate-spin text-primary",
+                    "position: absolute; left: 58px; top: 40px; width: 16px; height: 16px",
+                ),
+            ],
+        )],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let mut cache = SceneCache::new();
+    let scene = build(&mut cache, &snapshot, &SceneEnv::default());
+    let plan = scene.compositor_plan();
+    // 两个 16×16 图标间距 2px，0° 时彼此不相交，但 45° 保守扫掠盒相交：早绘节点退回 CPU，晚绘节点保留。
+    assert_eq!(plan.layers().len(), 1);
+    assert_eq!(plan.layers()[0].id, CompositorAnimationId(node(3)));
+    assert!(plan.has_unoffloadable_cpu_animation());
 }

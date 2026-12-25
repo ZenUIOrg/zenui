@@ -318,8 +318,9 @@ fn compositor_offload_stage_and_clear_lifecycle_preserves_readback() {
     let scene = host.scene(MAIN).expect("scene").clone();
     assert_eq!(scene.compositor_plan().layers().len(), 1);
 
-    // 硬件 DX12 环境下显式驱动一次离载挂载与卸载生命周期，验证零 COM 报错、零 CPU 唤醒判定与读回完整。
+    // 硬件 DX12 环境下显式驱动一次离载挂载、纯移动保持、非模态缩放原子卸载与清理生命周期。
     if !host.adapter_is_warp {
+        let hwnd = host.windows[MAIN].hwnd();
         with_main(&mut host, |host, window| {
             let stage = window.offload.sync_stage(
                 &host._instance,
@@ -335,9 +336,39 @@ fn compositor_offload_stage_and_clear_lifecycle_preserves_readback() {
             assert_eq!(scene.cpu_frame_delay(window.offload.realized_ids()), None);
             if let Some(dcomp) = window.dcomp.as_ref() {
                 dcomp.commit()?;
+                window.offload.mark_committed();
             }
-            window.offload.clear(window.dcomp.as_ref());
+            Ok(())
+        });
+
+        // 1. 纯标题栏移动（`WM_ENTERSIZEMOVE` 不伴随 `WM_NCCALCSIZE`）：不得提前卸载 DComp 图层导致闪烁空白。
+        host.set_in_size_move(hwnd, true);
+        assert_eq!(
+            host.windows[MAIN].offload.active_count(),
+            1,
+            "entering size-move for pure window move must keep DComp offload attached"
+        );
+        host.set_in_size_move(hwnd, false);
+
+        // 2. 非模态尺寸变化（最大化/贴靠/程序化缩放的 `stage_resize_frame`）：
+        //    Phase 1 必须原子暂存清空离载图层并恢复主交换链绘制，避免旧视觉残留与静帧双绘。
+        with_main(&mut host, |host, window| {
+            host.stage_resize_frame(window, 240, 160, 96)?;
             assert_eq!(window.offload.active_count(), 0);
+            assert!(window.offload.realized_ids().is_empty());
+            let staged = window
+                .staged_resize_frame
+                .as_ref()
+                .expect("staged resize frame");
+            assert!(staged.dcomp_force_commit);
+            assert!(
+                staged
+                    .scene
+                    .cpu_frame_delay(window.offload.realized_ids())
+                    .is_some()
+            );
+            window.staged_resize_frame = None;
+            window.offload.clear(window.dcomp.as_ref());
             Ok(())
         });
     }

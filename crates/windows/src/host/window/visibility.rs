@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DwmFlush, DwmIsCompositionEnabled, DwmSetWindowAttribute,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW,
-    RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    REG_EXPAND_SZ, REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
 };
 use windows::core::PWSTR;
 
@@ -62,22 +62,38 @@ fn probe_absent_mono_prefixes() -> Arc<[String]> {
         }
     };
 
-    // 若无法打开系统注册表字体表，保守返回空集合（绝不猜测）。
-    if !scan_registry_fonts(HKEY_LOCAL_MACHINE, &mut check_name) {
-        return Arc::from([] as [String; 0]);
+    // 64 位与 32 位注册表视图均需完整枚举成功；任一意外错误（含权限拒绝或值名超长截断）均保守返回空集合（绝不猜测）。
+    for sam in [KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY] {
+        match scan_registry_fonts(HKEY_LOCAL_MACHINE, sam, &mut check_name) {
+            Ok(true) => {}
+            _ => return Arc::from([] as [String; 0]),
+        }
+        // `HKCU\...\Fonts` 在无用户级安装字体时合法不存在（`ERROR_FILE_NOT_FOUND` -> `Ok(false)`），
+        // 其余任何打开或枚举错误一律保守回退空集合。
+        if scan_registry_fonts(HKEY_CURRENT_USER, sam, &mut check_name).is_err() {
+            return Arc::from([] as [String; 0]);
+        }
     }
-    let _ = scan_registry_fonts(HKEY_CURRENT_USER, &mut check_name);
 
     let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-    scan_font_dir(&PathBuf::from(sys_root).join("Fonts"), &mut check_name);
-    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-        scan_font_dir(
+    if !scan_font_dir(
+        &PathBuf::from(sys_root).join("Fonts"),
+        &mut check_name,
+        true,
+    ) {
+        return Arc::from([] as [String; 0]);
+    }
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA")
+        && !scan_font_dir(
             &PathBuf::from(local_app)
                 .join("Microsoft")
                 .join("Windows")
                 .join("Fonts"),
             &mut check_name,
-        );
+            false,
+        )
+    {
+        return Arc::from([] as [String; 0]);
     }
 
     let mut absent = Vec::with_capacity(3);
@@ -93,7 +109,15 @@ fn probe_absent_mono_prefixes() -> Arc<[String]> {
     Arc::from(absent)
 }
 
-fn scan_registry_fonts(root: HKEY, on_lower_name: &mut impl FnMut(&str)) -> bool {
+/// 枚举单个注册表字体键下的全部值名与字符串路径值：
+/// - `Ok(true)`：成功完整枚举到 `ERROR_NO_MORE_ITEMS`；
+/// - `Ok(false)`：键合法不存在（`ERROR_FILE_NOT_FOUND`）；
+/// - `Err(())`：任一打开或枚举异常（含 `ERROR_MORE_DATA` / `ERROR_ACCESS_DENIED`），调用方须保守放弃白名单。
+fn scan_registry_fonts(
+    root: HKEY,
+    sam: REG_SAM_FLAGS,
+    on_lower_name: &mut impl FnMut(&str),
+) -> Result<bool, ()> {
     let mut hkey = HKEY::default();
     // 安全：以只读权限打开标准 Windows 字体注册表键，成功后必定在退出前调用 `RegCloseKey`。
     let status = unsafe {
@@ -101,59 +125,88 @@ fn scan_registry_fonts(root: HKEY, on_lower_name: &mut impl FnMut(&str)) -> bool
             root,
             w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"),
             Some(0),
-            KEY_READ,
+            sam,
             &mut hkey,
         )
     };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
     if status != ERROR_SUCCESS {
-        return false;
+        return Err(());
     }
 
-    let mut buf = [0_u16; 512];
+    let mut name_buf = [0_u16; 512];
+    let mut data_buf = [0_u8; 1024];
     let mut index = 0_u32;
+    let mut result = Ok(true);
     loop {
-        let mut len = buf.len() as u32;
-        // 安全：`hkey` 为有效只读键，`buf` 长度由 `len` 准确传入，仅枚举键下值名。
+        let mut name_len = name_buf.len() as u32;
+        let mut data_len = data_buf.len() as u32;
+        let mut value_type = 0_u32;
+        // 安全：`hkey` 为有效只读键，`name_buf`/`data_buf` 长度分别由 `name_len`/`data_len` 准确传入。
         let err = unsafe {
             RegEnumValueW(
                 hkey,
                 index,
-                Some(PWSTR(buf.as_mut_ptr())),
-                &mut len,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
                 None,
-                None,
-                None,
-                None,
+                Some(&mut value_type),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
             )
         };
         if err == ERROR_NO_MORE_ITEMS {
             break;
         }
-        if err == ERROR_SUCCESS {
-            let name = String::from_utf16_lossy(&buf[..len as usize]);
-            on_lower_name(&name.to_ascii_lowercase());
-        }
-        index = index.saturating_add(1);
-        if index == u32::MAX {
+        if err != ERROR_SUCCESS {
+            result = Err(());
             break;
         }
+        let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        on_lower_name(&name.to_ascii_lowercase());
+        if (value_type == REG_SZ.0 || value_type == REG_EXPAND_SZ.0) && data_len >= 2 {
+            let u16_count = (data_len as usize) / 2;
+            let mut u16_data = Vec::with_capacity(u16_count);
+            for &chunk in data_buf[..u16_count * 2].as_chunks::<2>().0 {
+                let code = u16::from_le_bytes(chunk);
+                if code == 0 {
+                    break;
+                }
+                u16_data.push(code);
+            }
+            let path_val = String::from_utf16_lossy(&u16_data);
+            on_lower_name(&path_val.to_ascii_lowercase());
+        }
+        let Some(next) = index.checked_add(1) else {
+            result = Err(());
+            break;
+        };
+        index = next;
     }
     // 安全：`hkey` 由本函数打开，此处唯一关闭。
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    true
+    result
 }
 
-fn scan_font_dir(dir: &Path, on_lower_name: &mut impl FnMut(&str)) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+fn scan_font_dir(dir: &Path, on_lower_name: &mut impl FnMut(&str), required: bool) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) if !required && err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
         if let Some(name) = entry.file_name().to_str() {
             on_lower_name(&name.to_ascii_lowercase());
         }
     }
+    true
 }
 
 /// RAII 守卫：在预渲染首次 `ShowWindow` 期间临时启用 `DWMWA_CLOAK = 1`，

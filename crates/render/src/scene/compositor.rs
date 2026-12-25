@@ -8,11 +8,11 @@
 //!    5 点采样严格线性且单周期净转角为 `±360°`（支持无限周期无缝衔接）；
 //! 2. **零遮挡与裁剪可表达性**：以旋转枢轴为圆心构造保守扫掠包围盒 `sweep_bounds_world`，
 //!    经 `SpatialGrid` 校验无任何后续非空展示项覆盖其上方，并提取可由硬件表达的祖先矩形/圆角裁剪链；
-//! 3. **单一隔离不透明度组 0-LSB 精确恒等式**：当旋转图标位于单一 `0 < α < 1` 隔离不透明度组
+//! 3. **单一隔离不透明度组精确代数恒等式（8 位量化误差 ≤ 1 LSB）**：当旋转图标位于单一 `0 < α < 1` 隔离不透明度组
 //!    （如 `aria-disabled:opacity-50` 的 pending 按钮）内且该组下方在 `sweep_bounds_world` 内为
 //!    单一均匀不透明纯色底衬 `P` 时，主交换链省略该图标并由合成器以有效颜色
 //!    `C_eff = round(α·S_rgb + (1 - α)·P)`、原 alpha `S_a` 执行 `SrcOver`，对任意按钮内部背景 `B`
-//!    与任意抗锯齿覆盖率 `S_a ∈ [0, 1]` 数学上与 CSS Compositing Level 1 隔离组合成严格 0-LSB 等价；
+//!    与任意抗锯齿覆盖率 `S_a ∈ [0, 1]` 在实数域与 CSS Compositing Level 1 隔离组合成严格等价（经 8 位通道量化误差 ≤ 1 LSB）；
 //! 4. **全量场景保真**：`Scene::display_list` 始终保持完整，命中测试、UIA 与离屏读回零改变；
 //!    仅当宿主实际兑现部分或全部图层时，通过 `PaintCache::prepare_with_omissions` 省略对应主交换链项。
 
@@ -26,7 +26,10 @@ use zenui_style::cascade::motion_ir::{
     AnimationDirectionVal, AnimationFillModeVal, AnimationIterationCountVal, AnimationPlayStateVal,
     EasingFunction, MotionFloat, ResolvedAnimationLayer,
 };
-use zenui_style::cascade::{BlendModeVal, ComputedStyle, StandardProperty, Transform2dOp};
+use zenui_style::cascade::{
+    BlendModeVal, ComputedStyle, FixedPercent, LengthPercentage, StandardProperty, Transform2dOp,
+    TransformBoxVal,
+};
 
 use crate::gpu::sdf_atlas::can_rasterize_compositor_icon;
 use crate::gpu::sdf_foreground::resolve_icon_sprite_paint;
@@ -37,7 +40,7 @@ use crate::paint::{CornerRadii, effective_border_widths};
 
 use super::incremental::effective_paint_bounds;
 use super::paint_record::{DisplayItem, DisplayPayload, ElementPart, PaintElement};
-use super::paint_visuals::compute_transform_origin;
+use super::paint_visuals::{compute_transform_origin, transform_reference_box_with_insets};
 use super::property_tree::{ClipId, ClipShape, EffectId, PropertyTrees};
 use super::{Scene, intersect_rect};
 
@@ -204,12 +207,17 @@ pub(super) struct CompositorSpinFact {
 }
 
 /// 编译期一次性识别关键帧时间线是否为纯线性 `±360°` 单轴旋转；
-/// 返回 `Some((start_deg_at_0, delta_deg))`，其余返回 `None`。
+/// 逐停点校验 `timing_override` 仅允许 `None` 或 `LINEAR`，并在所有停点及相邻区间中点
+/// 验证旋转角严格落在 `a0 + delta * p`（`|delta| == 360°`）且无非旋转变换，杜绝 `steps(...)`
+/// 或中间停点混叠误判。返回 `Some((start_deg_at_0, delta_deg))`，其余返回 `None`。
 pub(super) fn classify_linear_spin_timeline(
     timeline: &CompiledKeyframeTimeline,
     base: &ComputedStyle,
 ) -> Option<(f32, f32)> {
-    if !timeline.animated_custom.is_empty() || timeline.animated_standard.is_empty() {
+    if !timeline.animated_custom.is_empty()
+        || timeline.animated_standard.is_empty()
+        || timeline.stops.is_empty()
+    {
         return None;
     }
     for &prop in all_animatable_standard_props() {
@@ -225,10 +233,36 @@ pub(super) fn classify_linear_spin_timeline(
     {
         return None;
     }
+    // 禁止任何停点声明非匀速段级缓动（如 `steps(4/8/12, end)` / `ease-in-out`）。
+    for stop in &timeline.stops {
+        if let Some(easing) = stop.timing_override.as_ref()
+            && *easing != EasingFunction::LINEAR
+        {
+            return None;
+        }
+    }
 
+    // 构造覆盖全部停点与每段区间中点的完备探测集（停点段内均已证明为线性缓动，故端点+中点构成充要判定）。
+    let mut offsets: Vec<f64> = Vec::with_capacity(timeline.stops.len() * 2 + 4);
+    offsets.push(0.0);
+    offsets.push(1.0);
+    for stop in &timeline.stops {
+        offsets.push(stop.offset().clamp(0.0, 1.0));
+    }
+    offsets.sort_by(|a, b| a.total_cmp(b));
+    offsets.dedup_by(|a, b| (*a - *b).abs() <= 1e-7);
+
+    let mut probes: Vec<f64> = Vec::with_capacity(offsets.len() * 2);
+    for w in offsets.windows(2) {
+        probes.push(w[0]);
+        probes.push(0.5 * (w[0] + w[1]));
+    }
+    probes.push(*offsets.last()?);
+
+    const PROBE_DURATION_MS: i32 = 1_000_000;
     let probe_layer = ResolvedAnimationLayer {
         name: Arc::from("spin-probe"),
-        duration_ms: 1000,
+        duration_ms: PROBE_DURATION_MS,
         delay_ms: 0,
         easing: EasingFunction::LINEAR,
         iteration_count: AnimationIterationCountVal::Finite(MotionFloat::from_f64(1.0)),
@@ -237,23 +271,27 @@ pub(super) fn classify_linear_spin_timeline(
         play_state: AnimationPlayStateVal::Running,
     };
 
-    let mut samples = [0.0_f64; 5];
-    for (idx, t_ms) in [0.0_f64, 250.0, 500.0, 750.0, 1000.0]
-        .into_iter()
-        .enumerate()
-    {
+    let eval_at = |p: f64| -> Option<f64> {
         let mut out = base.clone();
-        evaluate_keyframe_timeline_layer(timeline, base, &probe_layer, t_ms, &mut out);
-        samples[idx] = extract_pure_rotation_deg(&out)?;
-    }
+        evaluate_keyframe_timeline_layer(
+            timeline,
+            base,
+            &probe_layer,
+            p * f64::from(PROBE_DURATION_MS),
+            &mut out,
+        );
+        extract_pure_rotation_deg(&out)
+    };
 
-    let a0 = samples[0];
-    let delta = samples[4] - a0;
+    let a0 = eval_at(0.0)?;
+    let a1 = eval_at(1.0)?;
+    let delta = a1 - a0;
     if (delta.abs() - 360.0).abs() > 1e-2 {
         return None;
     }
-    for (k, &actual) in samples.iter().enumerate().take(4).skip(1) {
-        let expected = a0 + delta * (k as f64) * 0.25;
+    for &p in &probes {
+        let actual = eval_at(p)?;
+        let expected = a0 + delta * p;
         if (actual - expected).abs() > 1e-2 {
             return None;
         }
@@ -319,6 +357,29 @@ pub(super) fn build_compositor_plan(
 
     layers.sort_unstable_by_key(|l| l.item_index);
 
+    // 独立性约束：若两个已接受离载图层的保守扫掠盒相交，仅保留绘制顺序在后的图层并退回在前的图层
+    // 至 CPU 主路径，避免单一图层退化或隔离不透明度底衬假设被早绘旋转图层破坏。
+    if layers.len() > 1 {
+        let mut keep = vec![true; layers.len()];
+        for i in 0..layers.len() {
+            for j in (i + 1)..layers.len() {
+                let inter =
+                    intersect_rect(layers[i].sweep_bounds_world, layers[j].sweep_bounds_world);
+                if inter.width > 0.0 && inter.height > 0.0 {
+                    keep[i] = false;
+                    has_unoffloadable = true;
+                    break;
+                }
+            }
+        }
+        let mut idx = 0_usize;
+        layers.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
+
     CompositorMotionPlan {
         layers: if layers.is_empty() {
             empty_layers_arc()
@@ -382,23 +443,86 @@ fn evaluate_spin_candidate(
         }
     }
     let Some(item_idx) = matched_idx else {
-        let clip_aabb = pt.clips.get(scene_el.clip_id).world_aabb;
+        let clip_node = pt.clips.get(scene_el.clip_id);
+        if clip_node.is_empty || pt.effects.is_effectively_invisible(scene_el.effect_id) {
+            return CandidateResult::OffscreenCovered(id);
+        }
         let vp = Rect::new(0.0, 0.0, scene.viewport.width(), scene.viewport.height());
-        let vis_clip = intersect_rect(clip_aabb, vp);
+        let vis_clip = intersect_rect(clip_node.world_aabb, vp);
         if vis_clip.width <= 0.0 || vis_clip.height <= 0.0 {
             return CandidateResult::OffscreenCovered(id);
         }
+        // 按真实世界变换矩阵、`transform-box` 与 `transform-origin` 计算全角度保守扫掠盒，
+        // 避免带祖先平移或偏心 `transform-origin` 的离屏节点在旋转进入视口时被错误冻眠。
+        let world = scene_el.world_transform_matrix();
+        let [a, b, c, d, tx, ty] = world.components();
+        let (sin_e, cos_e) = spin.start_deg.to_radians().sin_cos();
+        if !(a.is_finite()
+            && b.is_finite()
+            && c.is_finite()
+            && d.is_finite()
+            && tx.is_finite()
+            && ty.is_finite())
+            || (a - cos_e).abs() > 1e-3
+            || (b - sin_e).abs() > 1e-3
+            || (c + sin_e).abs() > 1e-3
+            || (d - cos_e).abs() > 1e-3
+        {
+            return CandidateResult::Reject;
+        }
         let el_rect = scene_el.rect();
-        let half_diag = 0.5 * el_rect.width.hypot(el_rect.height) + 4.0;
-        let center = Point::new(
-            el_rect.x + el_rect.width * 0.5,
-            el_rect.y + el_rect.height * 0.5,
+        let content_rect = scene_el.css_content_rect;
+        let fx = scene_el.computed.effects.as_deref();
+        let ref_box = match fx.map_or(TransformBoxVal::ViewBox, |e| e.transform_box) {
+            TransformBoxVal::ContentBox | TransformBoxVal::FillBox => Rect::new(
+                content_rect.x - el_rect.x,
+                content_rect.y - el_rect.y,
+                content_rect.width,
+                content_rect.height,
+            ),
+            TransformBoxVal::BorderBox | TransformBoxVal::StrokeBox | TransformBoxVal::ViewBox => {
+                Rect::new(0.0, 0.0, el_rect.width, el_rect.height)
+            }
+        };
+        let half = LengthPercentage::Percent(FixedPercent::from_f64_percent(50.0));
+        let (ox, oy) = fx.and_then(|e| e.transform_origin).unwrap_or((half, half));
+        let local_origin = Point::new(
+            ref_box.x + ox.resolve_px(ref_box.width),
+            ref_box.y + oy.resolve_px(ref_box.height),
         );
+        let pivot_world = world.map_point(local_origin);
+        let unrotated_origin = Point::new(
+            pivot_world.x - local_origin.x,
+            pivot_world.y - local_origin.y,
+        );
+        let mut sweep_src = Rect::new(
+            unrotated_origin.x,
+            unrotated_origin.y,
+            el_rect.width,
+            el_rect.height,
+        );
+        if let Some(icon) = scene_el.icon() {
+            let ir = icon.rect();
+            let hs = icon.stroke_width() * 0.5;
+            let icon_x0 = unrotated_origin.x + ir.x - hs;
+            let icon_y0 = unrotated_origin.y + ir.y - hs;
+            let icon_x1 = unrotated_origin.x + ir.x + ir.width + hs;
+            let icon_y1 = unrotated_origin.y + ir.y + ir.height + hs;
+            let x0 = sweep_src.x.min(icon_x0);
+            let y0 = sweep_src.y.min(icon_y0);
+            let x1 = sweep_src.right().max(icon_x1);
+            let y1 = sweep_src.bottom().max(icon_y1);
+            sweep_src = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        }
+        let max_r = max_corner_distance(sweep_src, pivot_world) + 4.0;
+        if !max_r.is_finite() {
+            return CandidateResult::Reject;
+        }
         let conservative = Rect::new(
-            center.x - half_diag,
-            center.y - half_diag,
-            2.0 * half_diag,
-            2.0 * half_diag,
+            pivot_world.x - max_r,
+            pivot_world.y - max_r,
+            2.0 * max_r,
+            2.0 * max_r,
         );
         let inter = intersect_rect(conservative, vis_clip);
         return if inter.width <= 0.0 || inter.height <= 0.0 {
@@ -515,8 +639,38 @@ fn evaluate_spin_candidate(
             return CandidateResult::Reject;
         }
     }
+    // 7b. 检查绘制顺序在后的 `backdrop-filter` 反向输入采样域（如 `backdrop-blur` 毛玻璃外扩核）：
+    //     即便其自身边框盒不与扫掠盒相交，若模糊采样核覆盖了本图标，也必须留在主交换链中参与背景滤波。
+    for &span_idx in dl.backdrop_span_indices.iter() {
+        let span = dl.effect_spans[span_idx as usize];
+        if span.item_start <= item_idx {
+            continue;
+        }
+        let eff = pt.effects.get(span.effect_id);
+        if eff.is_invisible() || pt.clips.get(eff.clip_id).is_empty {
+            continue;
+        }
+        let Some(bf) = eff.backdrop_filter.as_deref() else {
+            continue;
+        };
+        let world = pt
+            .transforms
+            .world_with_offset(eff.transform_id, eff.local_offset);
+        let border_world = world.map_rect(bf.border_rect);
+        let [wl, wt, wr, wb] = bf.world_input_outset;
+        let input_world = Rect::new(
+            border_world.x - wl,
+            border_world.y - wt,
+            border_world.width + wl + wr,
+            border_world.height + wt + wb,
+        );
+        let inter = intersect_rect(input_world, sweep_bounds_world);
+        if inter.width > 0.0 && inter.height > 0.0 {
+            return CandidateResult::Reject;
+        }
+    }
 
-    // 8. 效果树检查与单一隔离不透明度组 0-LSB 精确底衬色推导。
+    // 8. 效果树检查与单一隔离不透明度组精确底衬色推导（8 位量化误差 ≤ 1 LSB）。
     let Some(effective_tint_srgb) = resolve_effective_tint_for_effects(
         scene,
         item.effect_id,
@@ -645,7 +799,21 @@ fn verify_pure_spin_transform(
     {
         return None;
     }
-    let ref_box = Rect::new(0.0, 0.0, border_box.width, border_box.height);
+    // `is_pure_icon_element` 已保证四边边框宽度均为 0；按 `transform-box` 与 `pe.padding`
+    // 复用与 `layout.rs` 单源一致的参考盒求解，确保 `content-box`/`fill-box` 枢轴零偏移。
+    let border_local = Rect::new(0.0, 0.0, border_box.width, border_box.height);
+    let padding_rect = taffy::Rect {
+        top: pe.padding[0],
+        right: pe.padding[1],
+        bottom: pe.padding[2],
+        left: pe.padding[3],
+    };
+    let ref_box = transform_reference_box_with_insets(
+        border_local,
+        taffy::Rect::zero(),
+        padding_rect,
+        pe.paint_visuals.as_deref(),
+    );
     let local_origin = compute_transform_origin(ref_box, pe.paint_visuals.as_deref());
     let pivot_world = world.map_point(local_origin);
     let unrotated_origin_world = Point::new(
@@ -809,6 +977,7 @@ fn resolve_effective_tint_for_effects(
     loop {
         let eff = pt.effects.get(cur);
         if eff.needs_offscreen_slot()
+            || eff.has_active_backdrop_filter()
             || eff.mix_blend_mode != BlendModeVal::Normal
             || eff.clip_path.is_some()
         {
@@ -843,7 +1012,7 @@ fn resolve_effective_tint_for_effects(
     ))
 }
 
-/// 隔离不透明度组 0-LSB 恒等配色公式：`C_eff = round(α·S_rgb + (1 - α)·P)`，保留原 alpha `S_a`。
+/// 隔离不透明度组精确代数等效配色公式：`C_eff = round(α·S_rgb + (1 - α)·P)`，保留原 alpha `S_a`（8 位量化误差 ≤ 1 LSB）。
 pub(crate) fn blend_opacity_group_effective_tint(
     icon_rgba: [u8; 4],
     group_alpha: f32,
@@ -937,6 +1106,7 @@ fn uniform_solid_fill_covering(
     loop {
         let eff = pt.effects.get(cur_e);
         if eff.needs_offscreen_slot()
+            || eff.has_active_backdrop_filter()
             || eff.mix_blend_mode != BlendModeVal::Normal
             || eff.clip_path.is_some()
             || eff.opacity < 1.0 - 1e-6
