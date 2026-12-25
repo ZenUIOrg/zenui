@@ -1,7 +1,7 @@
 //! DirectComposition 硬件合成器动效离载引擎与帧节拍调度。
 //!
 //! 将 `zenui-render` 经严格视觉等价契约筛出的无限匀速旋转矢量图标（含单一隔离不透明度组
-//! 0-LSB 等效色烘焙）交由 Windows DirectComposition 在零 CPU 唤醒、零 `d3d11.dll` 依赖下
+//! 精确代数等效色烘焙，8 位量化误差 ≤ 1 LSB）交由 Windows DirectComposition 在零 CPU 唤醒、零 `d3d11.dll` 依赖下
 //! 以显示器原生刷新率（60–360Hz）独立旋转：
 //!
 //! 1. **零 D3D11 单图集共享交换链**：仅在首次挂载离载图层时惰性创建一张 `128×128`（按需扩至
@@ -162,7 +162,9 @@ impl CompositorOffloadHost {
 
     /// 彻底卸除全部离载视觉与共享图集交换链（设备丢失、窗口隐藏/最小化、模态缩放与销毁前调用）。
     pub(in crate::host) fn clear(&mut self, dcomp: Option<&DCompWindowState>) {
-        let had_any = !self.active_layers.is_empty() || self.atlas_surface.is_some();
+        let had_any = !self.active_layers.is_empty()
+            || self.atlas_surface.is_some()
+            || self.dcomp_commit_pending;
         for layer in &self.active_layers {
             layer.detach_content();
         }
@@ -412,7 +414,13 @@ impl CompositorOffloadHost {
                 deg_per_sec,
                 period_sec,
             } = want.animation;
-            let want_phase = layer_phase_deg(start_deg, deg_per_sec, want.sample_time_ms);
+            let want_phase = layer_phase_deg(
+                start_deg,
+                deg_per_sec,
+                period_sec,
+                want.sample_time_ms,
+                want.epoch_start_ms,
+            );
             let (ox, oy) = compute_sprite_offset_px(want, cur.tile);
             let px = want.pivot_world.x * want.dpi_scale;
             let py = want.pivot_world.y * want.dpi_scale;
@@ -461,7 +469,13 @@ impl CompositorOffloadHost {
                 deg_per_sec,
                 period_sec,
             } = want.animation;
-            let want_phase = layer_phase_deg(start_deg, deg_per_sec, want.sample_time_ms);
+            let want_phase = layer_phase_deg(
+                start_deg,
+                deg_per_sec,
+                period_sec,
+                want.sample_time_ms,
+                want.epoch_start_ms,
+            );
             let anim_same = animation_identity_matches(
                 cur.epoch_start_ms,
                 cur.phase_deg,
@@ -843,9 +857,21 @@ fn apply_rect_clip(
     }
 }
 
-fn layer_phase_deg(start_deg: f32, deg_per_sec: f32, sample_time_ms: f64) -> f32 {
-    (f64::from(start_deg) - f64::from(deg_per_sec) * (sample_time_ms / 1000.0)).rem_euclid(360.0)
-        as f32
+fn layer_phase_deg(
+    start_deg: f32,
+    deg_per_sec: f32,
+    period_sec: f64,
+    sample_time_ms: f64,
+    epoch_start_ms: f64,
+) -> f32 {
+    let rate_f64 = if period_sec > 0.0 {
+        let sign = if deg_per_sec < 0.0 { -1.0 } else { 1.0 };
+        sign * (360.0 / period_sec)
+    } else {
+        f64::from(deg_per_sec)
+    };
+    let elapsed_sec = (sample_time_ms - epoch_start_ms) / 1000.0;
+    (f64::from(start_deg) - rate_f64 * elapsed_sec).rem_euclid(360.0) as f32
 }
 
 fn circular_angle_diff_deg(a: f32, b: f32) -> f32 {
@@ -883,7 +909,13 @@ fn build_or_update_layer(
         deg_per_sec,
         period_sec,
     } = layer.animation;
-    let want_phase = layer_phase_deg(start_deg, deg_per_sec, layer.sample_time_ms);
+    let want_phase = layer_phase_deg(
+        start_deg,
+        deg_per_sec,
+        period_sec,
+        layer.sample_time_ms,
+        layer.epoch_start_ms,
+    );
     let (ox, oy) = compute_sprite_offset_px(layer, tile);
     let px = layer.pivot_world.x * layer.dpi_scale;
     let py = layer.pivot_world.y * layer.dpi_scale;
@@ -1083,8 +1115,8 @@ mod tests {
 
     #[test]
     fn phase_identity_detects_static_base_rotation_and_handles_wrap_around() {
-        let p0 = layer_phase_deg(0.0, 360.0, 0.0);
-        let p_later_same = layer_phase_deg(90.0, 360.0, 250.0);
+        let p0 = layer_phase_deg(0.0, 360.0, 1.0, 0.0, 0.0);
+        let p_later_same = layer_phase_deg(90.0, 360.0, 1.0, 250.0, 0.0);
         assert!(animation_identity_matches(
             0.0,
             p0,
@@ -1098,7 +1130,7 @@ mod tests {
 
         // 对同一旋转图标叠加上静态 `rotate-90` 时，`epoch_start_ms`/`deg_per_sec`/`period_sec`
         // 均未变化，但相位偏移 90° 必须触发动画重建。
-        let p_rotated_90 = layer_phase_deg(180.0, 360.0, 250.0);
+        let p_rotated_90 = layer_phase_deg(180.0, 360.0, 1.0, 250.0, 0.0);
         assert!(!animation_identity_matches(
             0.0,
             p0,
@@ -1108,6 +1140,17 @@ mod tests {
             p_rotated_90,
             360.0,
             1.0
+        ));
+
+        // 非二进制精确周期（如 0.7s）长时运行（10 小时）亦无 f32 角速度累积漂移。
+        let period = 0.7_f64;
+        let rate_f32 = (360.0 / period) as f32;
+        let t_10h_ms = 36_000_000.0_f64;
+        let start_at_10h = ((360.0 / period) * (t_10h_ms / 1000.0)).rem_euclid(360.0) as f32;
+        let p_long_0 = layer_phase_deg(0.0, rate_f32, period, 0.0, 0.0);
+        let p_long_10h = layer_phase_deg(start_at_10h, rate_f32, period, t_10h_ms, 0.0);
+        assert!(animation_identity_matches(
+            0.0, p_long_0, rate_f32, period, 0.0, p_long_10h, rate_f32, period
         ));
 
         // 0° / 359.95° 跨圆周零点边界保持等价。

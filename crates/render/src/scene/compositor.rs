@@ -5,7 +5,7 @@
 //! 唤醒下以显示器原生刷新率独立旋转：
 //!
 //! 1. **线性旋转时间线识别**：仅在编译关键帧时间线时判定一次，确认属性仅触及纯 2D 旋转、
-//!    5 点采样严格线性且单周期净转角为 `±360°`（支持无限周期无缝衔接）；
+//!    所有停点无非匀速缓动覆写且全停点及区间中点严格线性、单周期净转角为 `±360°`（支持无限周期无缝衔接）；
 //! 2. **零遮挡与裁剪可表达性**：以旋转枢轴为圆心构造保守扫掠包围盒 `sweep_bounds_world`，
 //!    经 `SpatialGrid` 校验无任何后续非空展示项覆盖其上方，并提取可由硬件表达的祖先矩形/圆角裁剪链；
 //! 3. **单一隔离不透明度组精确代数恒等式（8 位量化误差 ≤ 1 LSB）**：当旋转图标位于单一 `0 < α < 1` 隔离不透明度组
@@ -443,8 +443,33 @@ fn evaluate_spin_candidate(
         }
     }
     let Some(item_idx) = matched_idx else {
+        if pt.effects.is_effectively_invisible(scene_el.effect_id) {
+            return CandidateResult::OffscreenCovered(id);
+        }
+        // 若存在祖先滤镜外扩（如 `drop-shadow` 可把裁剪/离屏内容投影进视口）或本元素自带阴影/外轮廓/滤镜，
+        // 绝不归类为 `OffscreenCovered`，以免旋转后外扩墨迹进入视口却被误冻眠。
+        let fx = scene_el.computed.effects.as_deref();
+        let has_ink_bleed = pt.effects.has_ancestor_filter_outset(scene_el.effect_id)
+            || scene_el.resolved.shadow().is_some()
+            || (scene_el.resolved.outline_width() > 0.0
+                && !matches!(
+                    scene_el.computed.paint.outline_style,
+                    zenui_style::cascade::BorderStyleVal::None
+                ))
+            || scene_el
+                .computed
+                .paint
+                .box_shadow
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            || fx
+                .and_then(|e| e.filter_ops.as_deref())
+                .is_some_and(|f| !f.is_empty());
+        if has_ink_bleed {
+            return CandidateResult::Reject;
+        }
         let clip_node = pt.clips.get(scene_el.clip_id);
-        if clip_node.is_empty || pt.effects.is_effectively_invisible(scene_el.effect_id) {
+        if clip_node.is_empty {
             return CandidateResult::OffscreenCovered(id);
         }
         let vp = Rect::new(0.0, 0.0, scene.viewport.width(), scene.viewport.height());
@@ -472,7 +497,6 @@ fn evaluate_spin_candidate(
         }
         let el_rect = scene_el.rect();
         let content_rect = scene_el.css_content_rect;
-        let fx = scene_el.computed.effects.as_deref();
         let ref_box = match fx.map_or(TransformBoxVal::ViewBox, |e| e.transform_box) {
             TransformBoxVal::ContentBox | TransformBoxVal::FillBox => Rect::new(
                 content_rect.x - el_rect.x,
@@ -502,12 +526,16 @@ fn evaluate_spin_candidate(
             el_rect.height,
         );
         if let Some(icon) = scene_el.icon() {
+            // `SceneElement::icon` 的矩形位于场景布局坐标系（已叠加 `el_rect.x/y`），
+            // 须先扣回元素本地坐标再叠到 `unrotated_origin` 上，避免重复加偏移量。
             let ir = icon.rect();
+            let local_icon_x = ir.x - el_rect.x;
+            let local_icon_y = ir.y - el_rect.y;
             let hs = icon.stroke_width() * 0.5;
-            let icon_x0 = unrotated_origin.x + ir.x - hs;
-            let icon_y0 = unrotated_origin.y + ir.y - hs;
-            let icon_x1 = unrotated_origin.x + ir.x + ir.width + hs;
-            let icon_y1 = unrotated_origin.y + ir.y + ir.height + hs;
+            let icon_x0 = unrotated_origin.x + local_icon_x - hs;
+            let icon_y0 = unrotated_origin.y + local_icon_y - hs;
+            let icon_x1 = unrotated_origin.x + local_icon_x + ir.width + hs;
+            let icon_y1 = unrotated_origin.y + local_icon_y + ir.height + hs;
             let x0 = sweep_src.x.min(icon_x0);
             let y0 = sweep_src.y.min(icon_y0);
             let x1 = sweep_src.right().max(icon_x1);
@@ -961,7 +989,7 @@ fn item_draws_any_pixels(item: &DisplayItem, pt: &PropertyTrees) -> bool {
 /// 解析祖先效果树下的合成器有效直通 sRGB 颜色：
 /// - 无透明祖先：直接返回 `icon_rgba`；
 /// - 单一非嵌套 `0 < α < 1` 隔离不透明度组：校验该组下方在 `sweep_bounds` 内为单一均匀不透明纯色 `P`，
-///   返回 0-LSB 精确等效色 `C_eff = round(α·S_rgb + (1 - α)·P)`、原 alpha `S_a`；
+///   返回精确代数等效色 `C_eff = round(α·S_rgb + (1 - α)·P)`、原 alpha `S_a`（8 位量化误差 ≤ 1 LSB）；
 /// - 嵌套不透明度组、滤镜、混合模式、蒙版、`clip-path` 或非均匀底衬：返回 `None` 退回主渲染路径。
 fn resolve_effective_tint_for_effects(
     scene: &Scene,

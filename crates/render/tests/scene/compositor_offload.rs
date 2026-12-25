@@ -626,3 +626,112 @@ fn overlapping_sweep_spinners_reject_earlier_layer_for_independence() {
     assert_eq!(plan.layers()[0].id, CompositorAnimationId(node(3)));
     assert!(plan.has_unoffloadable_cpu_animation());
 }
+
+#[test]
+fn scrolled_offscreen_spinners_classify_as_offscreen_covered_with_zero_cpu_delay() {
+    for (label, css) in [
+        (
+            "positive y=2000",
+            "position: absolute; left: 100px; top: 2000px; width: 16px; height: 16px",
+        ),
+        (
+            "negative y=-2000",
+            "position: absolute; left: 100px; top: -2000px; width: 16px; height: 16px",
+        ),
+    ] {
+        let snapshot = PresentationSnapshot::new(
+            vec![view_node(
+                1,
+                "relative bg-background",
+                "width: 600px; height: 400px",
+                vec![icon_node_with_css(
+                    2,
+                    "loader-2",
+                    "animate-spin text-foreground",
+                    css,
+                )],
+            )],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            1,
+        );
+        let mut cache = SceneCache::new();
+        let scene = build(&mut cache, &snapshot, &SceneEnv::default());
+        let plan = scene.compositor_plan();
+        assert!(
+            plan.layers().is_empty(),
+            "{label} offscreen spinner must not allocate a DComp layer"
+        );
+        assert_eq!(
+            plan.offscreen_covered(),
+            &[CompositorAnimationId(node(2))],
+            "{label} genuinely offscreen spinner must be classified as OffscreenCovered"
+        );
+        assert_eq!(
+            scene.cpu_frame_delay(&[]),
+            None,
+            "{label} offscreen spinner must sleep at 0 Hz CPU"
+        );
+    }
+}
+
+#[test]
+fn offscreen_spinner_with_outline_or_ancestor_drop_shadow_bleed_is_not_frozen() {
+    // 1. 自带宽外轮廓的离屏旋转图标：0° 刚好在视口外，45° 旋转后外轮廓进入视口。
+    let outlined = PresentationSnapshot::new(
+        vec![view_node(
+            1,
+            "relative bg-background",
+            "width: 600px; height: 400px",
+            vec![view_node(
+                2,
+                "relative",
+                "transform: translate(-30px, 100px)",
+                vec![icon_node_with_css(
+                    3,
+                    "loader-2",
+                    "animate-spin text-foreground",
+                    "position: absolute; left: 0px; top: 0px; width: 16px; height: 16px; outline: 12px solid red",
+                )],
+            )],
+        )],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    // 2. 祖先带 `filter: drop-shadow(50px 0px 0px red)` 的离屏偏心旋转图标：180° 时阴影投射进视口。
+    let filtered_ancestor = PresentationSnapshot::new(
+        vec![view_node(
+            1,
+            "relative bg-background",
+            "width: 600px; height: 400px; filter: drop-shadow(50px 0px 0px red)",
+            vec![icon_node_with_css(
+                2,
+                "loader-2",
+                "animate-spin text-foreground",
+                "position: absolute; left: -70px; top: 100px; width: 16px; height: 16px; transform-origin: 30px 8px",
+            )],
+        )],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    for (label, snap) in [
+        ("outline bleed", outlined),
+        ("ancestor drop-shadow", filtered_ancestor),
+    ] {
+        let mut cache = SceneCache::new();
+        let scene = build(&mut cache, &snap, &SceneEnv::default());
+        assert!(
+            scene.compositor_plan().offscreen_covered().is_empty(),
+            "{label} offscreen spinner must NOT be frozen as OffscreenCovered"
+        );
+        assert!(
+            scene.cpu_frame_delay(&[]).is_some(),
+            "{label} offscreen spinner must keep CPU animation active"
+        );
+    }
+}

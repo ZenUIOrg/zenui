@@ -83,16 +83,17 @@ fn probe_absent_mono_prefixes() -> Arc<[String]> {
     ) {
         return Arc::from([] as [String; 0]);
     }
-    if let Some(local_app) = std::env::var_os("LOCALAPPDATA")
-        && !scan_font_dir(
-            &PathBuf::from(local_app)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Fonts"),
-            &mut check_name,
-            false,
-        )
-    {
+    let Some(local_app) = std::env::var_os("LOCALAPPDATA") else {
+        return Arc::from([] as [String; 0]);
+    };
+    if !scan_font_dir(
+        &PathBuf::from(local_app)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts"),
+        &mut check_name,
+        false,
+    ) {
         return Arc::from([] as [String; 0]);
     }
 
@@ -202,9 +203,8 @@ fn scan_font_dir(dir: &Path, on_lower_name: &mut impl FnMut(&str), required: boo
         let Ok(entry) = entry else {
             return false;
         };
-        if let Some(name) = entry.file_name().to_str() {
-            on_lower_name(&name.to_ascii_lowercase());
-        }
+        let name = entry.file_name();
+        on_lower_name(&name.to_string_lossy().to_ascii_lowercase());
     }
     true
 }

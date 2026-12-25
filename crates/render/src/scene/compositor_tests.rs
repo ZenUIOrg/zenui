@@ -1,6 +1,6 @@
 use super::compositor::blend_opacity_group_effective_tint;
 
-/// 验证单一隔离不透明度组 0-LSB 精确恒等式：
+/// 验证单一隔离不透明度组精确代数恒等式（8 位量化误差 ≤ 1 LSB）：
 /// 对全部 6 种典型 shadcn 按钮内部背景（含透明、半透明 destructive 与不透明深色）
 /// 以及全部 256 级抗锯齿覆盖率 `S_a ∈ 0..=255`，合成器直接以 `(C_eff * S_a, S_a)`
 /// 对未含图标的主交换链像素 `M` 执行 `SrcOver`，与 CSS Compositing 1 隔离组合成严格 ≤ 1 LSB。

@@ -413,6 +413,13 @@ impl Host {
                     let _ = KillTimer(Some(window.hwnd()), timer);
                 }
             }
+            if let Some(timer) = window.motion_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
+            window.motion_clock = None;
             window.last_presented_geom = None;
             window.scene_cache.clear_overlay_animations();
             window.smooth_scroll.clear();
