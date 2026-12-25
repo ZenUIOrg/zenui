@@ -4,7 +4,7 @@
 //! - `--rtl`：以 `Direction::Rtl` 启动宿主并同步顶栏 RTL 开关，实测 `:dir(rtl)` 与 `rtl:-scale-x-100`。
 //! - `--dark`：以深色外观启动窗口。
 //! - `--high-contrast`：以高对比度系统偏好启动窗口。
-//! - `--page=<icons|alert|badge|button|card|kbd|label|skeleton|spinner>`：指定初始打开的页面（默认 `icons`）。
+//! - `--page=<icons|alert|aspect-ratio|avatar|badge|button|button-group|card|empty|item|kbd|label|marker|progress|separator|skeleton|spinner>`：指定初始打开的页面（默认 `icons`）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -36,8 +36,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .initial_rtl(rtl),
     )?;
 
-    let mut config =
-        zenui_windows::HostConfig::visible().with_icons(zenui_gallery::gallery_icons());
+    let mut config = zenui_windows::HostConfig::visible()
+        .with_icons(zenui_gallery::gallery_icons())
+        .with_images(zenui_gallery::gallery_images());
     if dark {
         config = config.with_appearance(zenui::presentation::Appearance::Dark);
     }

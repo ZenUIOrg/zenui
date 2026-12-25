@@ -8,8 +8,12 @@
 
 use zenui::prelude::*;
 use zenui::shadcn::{
-    Alert, AlertAction, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant, Button,
-    Card, CardContent, CardHeader, CardTitle, Kbd, KbdGroup, Label, Skeleton, Spinner,
+    Alert, AlertAction, AlertDescription, AlertTitle, AlertVariant, AspectRatio, Avatar,
+    AvatarFallback, AvatarImage, AvatarLoadingStatus, Badge, BadgeVariant, Button, ButtonGroup,
+    ButtonGroupSeparator, ButtonGroupText, Card, CardContent, CardHeader, CardTitle, Empty,
+    EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle, Item, ItemContent,
+    ItemGroup, ItemTitle, Kbd, KbdGroup, Label, Marker, MarkerContent, MarkerIcon, MarkerVariant,
+    Progress, ProgressLabel, ProgressValue, Separator, SeparatorOrientation, Skeleton, Spinner,
 };
 use zenui::ui::{
     Breadcrumb, BreadcrumbItem, BreadcrumbOptions, Meter, MeterOptions, SearchInput,
@@ -20,8 +24,44 @@ use zenui_test::{AccessibleNode, ControlType, TestApp};
 #[component]
 fn PrimitivesProbe() -> MountResult<MountPlan> {
     let label_ref = element_ref();
+    let progress_label_ref = element_ref();
     view! {
         <view class="flex flex-col gap-2">
+            <Progress labelled-by={progress_label_ref} value={64.0}>
+                <ProgressLabel ref={progress_label_ref} value={64.0}>"Bundle Sync"</ProgressLabel>
+                <ProgressValue value={64.0} />
+            </Progress>
+            <Separator orientation={SeparatorOrientation::Horizontal} />
+            <Separator decorative={true} />
+            <Avatar status={AvatarLoadingStatus::Error}>
+                <AvatarImage src="missing-key" alt="Hidden Portrait" status={AvatarLoadingStatus::Error} />
+                <AvatarFallback status={AvatarLoadingStatus::Error}>"AL"</AvatarFallback>
+            </Avatar>
+            <ButtonGroup aria:label="Toolbar Actions">
+                <ButtonGroupText>"Mode"</ButtonGroupText>
+                <Button>"Run"</Button>
+                <ButtonGroupSeparator decorative={true} />
+                <Button>"Stop"</Button>
+            </ButtonGroup>
+            <ItemGroup aria:label="Recent Items">
+                <Item>
+                    <ItemContent>
+                        <ItemTitle>"First Item"</ItemTitle>
+                    </ItemContent>
+                </Item>
+            </ItemGroup>
+            <Empty>
+                <EmptyHeader>
+                    <EmptyMedia variant={EmptyMediaVariant::Icon}><icon name="folder" /></EmptyMedia>
+                    <EmptyTitle>"Empty State"</EmptyTitle>
+                    <EmptyDescription>"Nothing here yet."</EmptyDescription>
+                </EmptyHeader>
+            </Empty>
+            <Marker variant={MarkerVariant::Border}>
+                <MarkerIcon aria:label="HiddenMarker"><icon name="star" /></MarkerIcon>
+                <MarkerContent>"Section Marker"</MarkerContent>
+            </Marker>
+            <AspectRatio ratio={16.0 / 9.0} class="w-40" />
             <Meter
                 label="Storage"
                 value={82.0}
@@ -159,4 +199,30 @@ fn meter_alert_breadcrumb_and_utilities_publish_their_contracts() {
         .find(|node| node.name() == "Search" && node.control_type() == ControlType::Edit)
         .expect("the search input");
     assert_eq!(search.value(), Some("query"));
+
+    // 结构与反馈原语：Progress、Separator、Avatar 回退、ButtonGroup、ItemGroup、Marker。
+    let progress = find(tree, "Bundle Sync");
+    assert_eq!(progress.control_type(), ControlType::ProgressBar);
+    let pr = progress.range_value().expect("progress range");
+    assert_eq!(pr.value(), 64.0);
+    assert!(pr.read_only());
+    assert!(
+        tree.iter().all(|n| n.name() != "64%"),
+        "ProgressValue aria-hidden prevents duplicate percentage reading"
+    );
+
+    let seps: Vec<_> = tree
+        .iter()
+        .filter(|n| n.control_type() == ControlType::Separator)
+        .collect();
+    assert_eq!(seps.len(), 1, "only semantic Separator enters a11y tree");
+
+    assert!(tree.iter().all(|n| n.name() != "Hidden Portrait"));
+    assert_eq!(find(tree, "AL").name(), "AL");
+    assert_eq!(
+        find(tree, "Toolbar Actions").control_type(),
+        ControlType::Group
+    );
+    assert_eq!(find(tree, "Recent Items").control_type(), ControlType::List);
+    assert!(tree.iter().all(|n| n.name() != "HiddenMarker"));
 }

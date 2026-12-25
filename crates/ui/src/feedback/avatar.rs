@@ -1,275 +1,251 @@
-//! `Avatar`：圆形图像与首字母/图标回退。
+//! 无样式部件化 `Avatar` 原语（对齐 `@ui-sdk/core/avatar`）：提供 `Avatar`、`AvatarImage`、
+//! `AvatarFallback`、显式 [`AvatarContext`] 与 [`AvatarStatus`]，零内建视觉样式。
+//!
+//! - 各部件通过显式 [`AvatarStatus`] / [`AvatarContext`] 同步 `data-loading-status`
+//!   （`"idle" | "loading" | "loaded" | "error"`）与互斥可见性（严格遵循 ADR-0066，不引入隐式线程上下文）；
+//! - `AvatarImage` 在非 `Loaded` 状态自动发布 `aria-hidden="true"` 并经结构隐藏规则脱出布局与绘制；
+//! - `AvatarFallback` 在 `Loaded` 状态自动发布 `aria-hidden="true"` 并脱出布局与绘制；
+//! - 支持任意 `render: Option<PartRenderer>` 与 `children`，在 `Loading ↔ Loaded ↔ Error` 任意次切换时
+//!   不重消费 `FnOnce` 渲染器，也不丢弃子节点状态。
 
-use zenui_macro::component;
+use zenui_macro::{component, view};
+use zenui_runtime::{Memo, Read, Signal, memo};
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{MountPlan, MountResult};
-
-use zenui_runtime::{Memo, Read, Signal, memo};
 use zenui_style::cascade::Sheet;
-use zenui_style::vocabulary::Role;
-use zenui_view::{ChildrenFactory, PlanNode, attr, semantic_label, semantic_role, show};
+use zenui_style::vocabulary::AttrKey;
+use zenui_view::{Children, PartContext, PartRenderer, attr, semantic_label, semantic_state};
 
-use super::{require_icon, require_label};
+use super::require_icon;
 
-/// 头像的尺寸档位。
+/// 头像图像的加载状态（镜像 `@ui-sdk/core/avatar` 的 `AvatarLoadingStatus`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AvatarSize {
-    /// 24×24 逻辑点。
-    Small,
-    /// 32×32 逻辑点，默认。
+pub enum AvatarLoadingStatus {
+    /// 尚未提供图像源或处于空闲态（显示回退内容）。
     #[default]
-    Medium,
-    /// 40×40 逻辑点。
-    Large,
-    /// 48×48 逻辑点。
-    XLarge,
-}
-
-/// 图像在圆形内容盒内的适配方式。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AvatarFit {
-    /// 等比铺满并裁剪，默认。
-    #[default]
-    Cover,
-    /// 等比完整放入。
-    Contain,
-    /// 拉伸到内容盒。
-    Fill,
-    /// 保持自然尺寸并裁剪。
-    None,
-    /// 比内容盒小时保持自然尺寸，否则等比放入。
-    ScaleDown,
-}
-
-/// 头像图像的加载状态。
-///
-/// `Loading` 与 `Failed` 都显示首字母或回退图标；图像只在 `Ready` 时发布。
-/// 状态只改变容器内容，不改变头像尺寸或名称。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum AvatarImageState {
-    /// 解码或加载中：显示回退内容，避免空白圆框。
+    Idle,
+    /// 图像解码或加载中（显示回退内容，隐藏图像叶）。
     Loading,
-    /// 就绪：显示注册表中的命名图像，默认。
-    #[default]
-    Ready,
-    /// 解码或加载失败：回到首字母或回退图标。
-    Failed,
+    /// 图像已就绪（显示图像叶，隐藏回退内容）。
+    Loaded,
+    /// 图像解码或加载失败（显示回退内容，隐藏图像叶）。
+    Error,
 }
 
-/// 头像图像状态的读源：静态值、响应式 signal 或 memo。
-///
-/// 状态变化走条件分支替换：新分支先挂载并预刷新，成功后才释放旧分支，
-/// 因此图像与回退内容之间不会出现空白帧。
-#[derive(Clone, Debug)]
-pub enum AvatarImageStateProp {
-    /// 静态状态。
-    Static(AvatarImageState),
-    /// 响应式 signal；读取注册依赖。
-    Signal(Signal<AvatarImageState>),
-    /// 响应式 memo；读取注册依赖。
-    Memo(Memo<AvatarImageState>),
-}
+impl AvatarLoadingStatus {
+    /// 全部 4 种加载状态（固定顺序，供测试与 gallery 遍历）。
+    pub const ALL: [Self; 4] = [Self::Idle, Self::Loading, Self::Loaded, Self::Error];
 
-impl Default for AvatarImageStateProp {
-    fn default() -> Self {
-        Self::Static(AvatarImageState::Ready)
+    /// 写入 `data-loading-status` 的规范文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Loading => "loading",
+            Self::Loaded => "loaded",
+            Self::Error => "error",
+        }
     }
 }
 
-impl AvatarImageStateProp {
-    fn ready_read(&self) -> Read<bool> {
+/// 头像加载状态的静态或响应式读源。
+#[derive(Clone, Debug)]
+pub enum AvatarStatus {
+    /// 静态状态。
+    Static(AvatarLoadingStatus),
+    /// 响应式 signal；读取注册依赖。
+    Signal(Signal<AvatarLoadingStatus>),
+    /// 响应式 memo；读取注册依赖。
+    Memo(Memo<AvatarLoadingStatus>),
+    /// 类型擦除读源。
+    Read(Read<AvatarLoadingStatus>),
+}
+
+impl Default for AvatarStatus {
+    fn default() -> Self {
+        Self::Static(AvatarLoadingStatus::Idle)
+    }
+}
+
+impl AvatarStatus {
+    /// 供 `data-loading-status` 使用的字符串读源。
+    pub(crate) fn status_attr(&self) -> Read<String> {
         match self {
-            Self::Static(state) => Read::Static(*state == AvatarImageState::Ready),
+            Self::Static(status) => Read::Static(status.as_str().to_owned()),
             Self::Signal(signal) => {
                 let signal = *signal;
-                Read::from(memo(move || signal.get() == AvatarImageState::Ready))
+                Read::from(memo(move || signal.get().as_str().to_owned()))
             }
             Self::Memo(value) => {
                 let value = *value;
-                Read::from(memo(move || value.get() == AvatarImageState::Ready))
+                Read::from(memo(move || value.get().as_str().to_owned()))
+            }
+            Self::Read(read) => {
+                let read = read.clone();
+                Read::from(memo(move || {
+                    read.clone()
+                        .read_once()
+                        .unwrap_or(AvatarLoadingStatus::Idle)
+                        .as_str()
+                        .to_owned()
+                }))
+            }
+        }
+    }
+
+    /// 图像是否已就绪（`true` 表示 `Loaded`）。
+    pub(crate) fn is_loaded(&self) -> Read<bool> {
+        match self {
+            Self::Static(status) => Read::Static(*status == AvatarLoadingStatus::Loaded),
+            Self::Signal(signal) => {
+                let signal = *signal;
+                Read::from(memo(move || signal.get() == AvatarLoadingStatus::Loaded))
+            }
+            Self::Memo(value) => {
+                let value = *value;
+                Read::from(memo(move || value.get() == AvatarLoadingStatus::Loaded))
+            }
+            Self::Read(read) => {
+                let read = read.clone();
+                Read::from(memo(move || {
+                    read.clone().read_once().ok() == Some(AvatarLoadingStatus::Loaded)
+                }))
+            }
+        }
+    }
+
+    /// 是否应隐藏图像叶（非 `Loaded` 时隐藏）。
+    pub(crate) fn image_hidden(&self) -> Read<bool> {
+        match self {
+            Self::Static(status) => Read::Static(*status != AvatarLoadingStatus::Loaded),
+            Self::Signal(signal) => {
+                let signal = *signal;
+                Read::from(memo(move || signal.get() != AvatarLoadingStatus::Loaded))
+            }
+            Self::Memo(value) => {
+                let value = *value;
+                Read::from(memo(move || value.get() != AvatarLoadingStatus::Loaded))
+            }
+            Self::Read(read) => {
+                let read = read.clone();
+                Read::from(memo(move || {
+                    read.clone().read_once().ok() != Some(AvatarLoadingStatus::Loaded)
+                }))
+            }
+        }
+    }
+
+    /// 仅在 `Loaded` 状态下向 `image` 叶发布注册表键 `src`；
+    /// `Idle` / `Loading` / `Error` 下发布空串，避免尚未注册或解码失败的图像触发 `UnknownImage`。
+    pub(crate) fn image_name(&self, src: String) -> Read<String> {
+        match self {
+            Self::Static(AvatarLoadingStatus::Loaded) => Read::Static(src),
+            Self::Static(_) => Read::Static(String::new()),
+            Self::Signal(signal) => {
+                let signal = *signal;
+                Read::from(memo(move || {
+                    if signal.get() == AvatarLoadingStatus::Loaded {
+                        src.clone()
+                    } else {
+                        String::new()
+                    }
+                }))
+            }
+            Self::Memo(value) => {
+                let value = *value;
+                Read::from(memo(move || {
+                    if value.get() == AvatarLoadingStatus::Loaded {
+                        src.clone()
+                    } else {
+                        String::new()
+                    }
+                }))
+            }
+            Self::Read(read) => {
+                let read = read.clone();
+                Read::from(memo(move || {
+                    if read.clone().read_once().ok() == Some(AvatarLoadingStatus::Loaded) {
+                        src.clone()
+                    } else {
+                        String::new()
+                    }
+                }))
             }
         }
     }
 }
 
-impl From<AvatarImageState> for AvatarImageStateProp {
-    fn from(value: AvatarImageState) -> Self {
+impl From<AvatarLoadingStatus> for AvatarStatus {
+    fn from(value: AvatarLoadingStatus) -> Self {
         Self::Static(value)
     }
 }
 
-impl From<Signal<AvatarImageState>> for AvatarImageStateProp {
-    fn from(value: Signal<AvatarImageState>) -> Self {
+impl From<Signal<AvatarLoadingStatus>> for AvatarStatus {
+    fn from(value: Signal<AvatarLoadingStatus>) -> Self {
         Self::Signal(value)
     }
 }
 
-impl From<Memo<AvatarImageState>> for AvatarImageStateProp {
-    fn from(value: Memo<AvatarImageState>) -> Self {
+impl From<Memo<AvatarLoadingStatus>> for AvatarStatus {
+    fn from(value: Memo<AvatarLoadingStatus>) -> Self {
         Self::Memo(value)
     }
 }
 
-/// `Avatar` 的图像、回退内容、尺寸与加载状态。
-///
-/// `image` 是当前场景图像注册表里的内容名；组件不读取像素、不解码，也不在
-/// UI 线程等待。`initials` 覆盖从 `name` 推导的首字母；`fallback_icon`
-/// 优先于首字母，适合没有姓名的账号。`image_state` 决定显示图像还是回退
-/// 内容；加载与失败都回到同一份回退，尺寸保持不变。
+impl From<Read<AvatarLoadingStatus>> for AvatarStatus {
+    fn from(value: Read<AvatarLoadingStatus>) -> Self {
+        Self::Read(value)
+    }
+}
+
+/// 显式类型化头像上下文：用于在 `Avatar`、`AvatarImage` 与 `AvatarFallback` 之间共享加载状态。
 #[derive(Clone, Debug, Default)]
-pub struct AvatarOptions {
-    size: AvatarSize,
-    fit: AvatarFit,
-    image: Option<&'static str>,
-    initials: Option<String>,
-    fallback_icon: Option<&'static str>,
-    image_state: AvatarImageStateProp,
+pub struct AvatarContext {
+    status: AvatarStatus,
 }
 
-impl AvatarOptions {
-    /// 全部使用默认值的选项。
-    pub fn new() -> Self {
-        Self::default()
+impl AvatarContext {
+    /// 以静态或响应式状态源构造头像上下文。
+    pub fn new(status: impl Into<AvatarStatus>) -> Self {
+        Self {
+            status: status.into(),
+        }
     }
 
-    /// 设置尺寸。
-    #[must_use]
-    pub fn size(mut self, size: AvatarSize) -> Self {
-        self.size = size;
-        self
+    /// 静态 `Idle` 上下文（仅展示回退内容）。
+    pub fn idle() -> Self {
+        Self::new(AvatarLoadingStatus::Idle)
     }
 
-    /// 设置图像适配方式；只在提供了 `image` 时生效。
-    #[must_use]
-    pub fn fit(mut self, fit: AvatarFit) -> Self {
-        self.fit = fit;
-        self
+    /// 静态 `Loaded` 上下文（图像已就绪）。
+    pub fn loaded() -> Self {
+        Self::new(AvatarLoadingStatus::Loaded)
     }
 
-    /// 使用注册表中的命名图像；组件只发布 `image` 叶节点。
-    #[must_use]
-    pub fn image(mut self, image: &'static str) -> Self {
-        self.image = Some(image);
-        self
-    }
-
-    /// 覆盖从名称推导的首字母。
-    #[must_use]
-    pub fn initials(mut self, initials: impl Into<String>) -> Self {
-        self.initials = Some(initials.into());
-        self
-    }
-
-    /// 用内建或注册图标代替首字母。
-    #[must_use]
-    pub fn fallback_icon(mut self, icon: &'static str) -> Self {
-        self.fallback_icon = Some(icon);
-        self
-    }
-
-    /// 设置图像加载状态；加载与失败回退到首字母或回退图标。
-    ///
-    /// 只有提供了 `image` 时生效。状态接受静态值、`Signal` 或 `Memo`，同一
-    /// 个头像可以随解码完成切换内容，不需要重新挂载组件。
-    #[must_use]
-    pub fn image_state(mut self, state: impl Into<AvatarImageStateProp>) -> Self {
-        self.image_state = state.into();
-        self
+    /// 取出共享的加载状态读源。
+    pub fn status(&self) -> AvatarStatus {
+        self.status.clone()
     }
 }
 
-/// 用户或对象的圆形头像。
-///
-/// `name` 是必需的可访问名称，也是首字母回退的来源。图像就绪时发布一个
-/// 装饰性的 `image` 叶节点（组件不做解码）；加载中、解码失败或没有图像时
-/// 依次使用显式首字母、从名称推导的首字母或显式回退图标。状态分支替换先
-/// 挂载新分支再释放旧分支，不经过空白帧。容器始终发布 `image` 角色与名称，
-/// 因此 UIA 看到的是带名称的 Image 控制类型，内部叶节点不重复播报。
-///
-/// 首字母取首个词与末个词的首字符并大写；单个词只取首字符，CJK 名称因此
-/// 保持一个字符。名称或图像名称为空白在挂载期拒绝。
-#[component(root = ::zenui_runtime)]
-pub fn Avatar(name: impl Into<String>, options: AvatarOptions) -> MountResult<MountPlan> {
-    let name = name.into();
-    require_label(&name, "Avatar")?;
-    if let Some(image) = options.image {
-        require_icon(image, "Avatar")?;
-    }
-    if let Some(icon) = options.fallback_icon {
-        require_icon(icon, "Avatar")?;
-    }
-    let attrs = vec![
-        semantic_role(Role::Image),
-        semantic_label(Read::Static(name.clone())),
-    ];
-    let fallback = match options.fallback_icon {
-        Some(icon) => AvatarFallback::Icon(icon),
-        None => AvatarFallback::Initials(
-            options
-                .initials
-                .filter(|initials| !initials.trim().is_empty())
-                .unwrap_or_else(|| initials_of(&name)),
-        ),
-    };
-    let size = options.size;
-    let children = if let Some(image) = options.image {
-        let fit = options.fit;
-        let image_branch: ChildrenFactory =
-            (move || Ok(MountPlan::new(vec![image_node(image, fit)]))).into();
-        let fallback_branch: ChildrenFactory =
-            (move || Ok(MountPlan::new(vec![fallback_node(fallback.clone(), size)]))).into();
-        vec![show(
-            options.image_state.ready_read(),
-            image_branch,
-            Some(fallback_branch),
-        )]
-    } else {
-        vec![fallback_node(fallback, size)]
-    };
-    let element = crate::ui_element("view", attrs, container_styles(size), Vec::new(), children);
-    Ok(MountPlan::new(vec![element]))
-}
-
-/// 没有图像或图像尚未就绪时显示的内容。
-#[derive(Clone, Debug)]
-enum AvatarFallback {
-    /// 内建或注册图标。
-    Icon(&'static str),
-    /// 首字母文本；作为容器的直接文本叶，不新增文本元素。
-    Initials(String),
-}
-
-/// 图像叶；圆形内容盒与名称仍由容器拥有，叶节点保持装饰性。
-fn image_node(name: &'static str, fit: AvatarFit) -> PlanNode {
-    crate::ui_element(
-        "image",
-        vec![attr("name", name)],
-        image_styles(fit),
-        Vec::new(),
-        Vec::new(),
-    )
-}
-
-fn fallback_node(fallback: AvatarFallback, size: AvatarSize) -> PlanNode {
-    match fallback {
-        AvatarFallback::Icon(name) => crate::ui_element(
-            "icon",
-            vec![attr("name", name)],
-            fallback_icon_styles(size),
-            Vec::new(),
-            Vec::new(),
-        ),
-        // 首字母直接作为容器的文本叶：颜色与字号从容器继承，辅助功能树不会
-        // 多出一个重复的文本节点，名称仍只来自容器上的 `name`。
-        AvatarFallback::Initials(initials) => PlanNode::Text(Read::Static(initials)),
+impl From<AvatarContext> for AvatarStatus {
+    fn from(value: AvatarContext) -> Self {
+        value.status
     }
 }
 
-/// 从名称推导 1–2 个首字母：首词与末词的首字符，按 Unicode 大写。
-pub(super) fn initials_of(name: &str) -> String {
+impl From<&AvatarContext> for AvatarStatus {
+    fn from(value: &AvatarContext) -> Self {
+        value.status.clone()
+    }
+}
+
+/// 从名称推导 1–2 个首字母：首词与末词的首字符，按 Unicode 大写；单个词或 CJK 只取首字符。
+#[must_use]
+pub fn avatar_initials(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     let first = words.first().and_then(|word| word.chars().next());
     let last = words
@@ -286,34 +262,96 @@ pub(super) fn initials_of(name: &str) -> String {
     initials
 }
 
-fn container_styles(size: AvatarSize) -> [&'static Sheet; 2] {
-    let specific = match size {
-        AvatarSize::Small => crate::ui_recipe!("w-6 h-6 text-xs"),
-        AvatarSize::Medium => crate::ui_recipe!("w-8 h-8 text-sm"),
-        AvatarSize::Large => crate::ui_recipe!("w-10 h-10 text-base"),
-        AvatarSize::XLarge => crate::ui_recipe!("w-12 h-12 text-lg"),
-    };
-    [
-        specific,
-        crate::ui_recipe!(
-            "flex rounded-full overflow-hidden bg-muted text-foreground items-center justify-center font-medium"
-        ),
-    ]
+/// 根容器上的结构互斥规则：当同级存在 `Loaded` 的 `AvatarImage` 时自动隐藏同级 `AvatarFallback`，
+/// 使静态 `<Avatar><AvatarImage src="..." /><AvatarFallback>...</AvatarFallback></Avatar>` 即使
+/// 未显式共享 `status` 也不会同时展示图像与回退内容（不含任何视觉样式）。
+fn root_visibility_sheet() -> &'static Sheet {
+    crate::ui_recipe!(
+        "[&>[data-avatar-part=image][data-loading-status=loaded]~[data-avatar-part=fallback]]:hidden! [&>[data-avatar-part=fallback]:has(+[data-avatar-part=image][data-loading-status=loaded])]:hidden!"
+    )
 }
 
-fn fallback_icon_styles(size: AvatarSize) -> &'static Sheet {
-    match size {
-        AvatarSize::Small | AvatarSize::Medium => crate::ui_recipe!("w-4 h-4"),
-        AvatarSize::Large | AvatarSize::XLarge => crate::ui_recipe!("w-6 h-6"),
-    }
+/// 非 `Loaded` 状态下从布局/绘制中隐藏图像叶的结构规则（不含视觉样式）。
+fn image_visibility_sheet() -> &'static Sheet {
+    crate::ui_recipe!(
+        "data-[loading-status=idle]:hidden! data-[loading-status=loading]:hidden! data-[loading-status=error]:hidden!"
+    )
 }
 
-fn image_styles(fit: AvatarFit) -> &'static Sheet {
-    match fit {
-        AvatarFit::Cover => crate::ui_recipe!("w-full h-full rounded-full object-cover"),
-        AvatarFit::Contain => crate::ui_recipe!("w-full h-full rounded-full object-contain"),
-        AvatarFit::Fill => crate::ui_recipe!("w-full h-full rounded-full object-fill"),
-        AvatarFit::None => crate::ui_recipe!("w-full h-full rounded-full object-none"),
-        AvatarFit::ScaleDown => crate::ui_recipe!("w-full h-full rounded-full object-scale-down"),
+/// `Loaded` 状态下从布局/绘制中隐藏回退内容的结构规则（不含视觉样式）。
+fn fallback_visibility_sheet() -> &'static Sheet {
+    crate::ui_recipe!("data-[loading-status=loaded]:hidden!")
+}
+
+/// 无样式 `Avatar` 根部件：发布 `data-loading-status` 并承载图像与回退子节点。
+#[component(root = ::zenui_runtime)]
+pub fn Avatar(
+    #[optional] status: Option<AvatarStatus>,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
+) -> MountResult<MountPlan> {
+    let status = status.unwrap_or_default();
+    let mut part = PartContext::new()
+        .attr(attr("data-loading-status", status.status_attr()))
+        .sheet(root_visibility_sheet());
+    if let Some(children) = children {
+        part = part.children(children);
     }
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <view part={part} /> }
+}
+
+/// 无样式 `AvatarImage` 部件：绑定注册表图像键 `src`，仅在 `Loaded` 状态可见并参与辅助功能树。
+///
+/// 空白 `src` 在挂载期返回 `MountError::Component("AvatarImage")`。独立使用且未传 `status` 时
+/// 默认视为 `AvatarLoadingStatus::Loaded`；与 `AvatarFallback` 配合时传入共享的 `Signal` 或
+/// [`AvatarContext`] 即可在 `Loading`/`Loaded`/`Error` 间无缝切换。
+#[component(root = ::zenui_runtime)]
+pub fn AvatarImage(
+    src: impl Into<String>,
+    #[optional] alt: Option<String>,
+    #[optional] status: Option<AvatarStatus>,
+    #[optional] render: Option<PartRenderer>,
+) -> MountResult<MountPlan> {
+    let src = src.into();
+    require_icon(&src, "AvatarImage")?;
+    let status = status.unwrap_or(AvatarStatus::Static(AvatarLoadingStatus::Loaded));
+    let mut part = PartContext::new()
+        .attr(attr("data-avatar-part", "image"))
+        .attr(attr("name", status.image_name(src)))
+        .attr(attr("data-loading-status", status.status_attr()))
+        .attr(semantic_state(AttrKey::AriaHidden, status.image_hidden()))
+        .sheet(image_visibility_sheet());
+    if let Some(alt) = alt.filter(|text| !text.trim().is_empty()) {
+        part = part.attr(semantic_label(Read::Static(alt)));
+    }
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <image part={part} /> }
+}
+
+/// 无样式 `AvatarFallback` 部件：仅在非 `Loaded` 状态可见（`Idle`/`Loading`/`Error`），
+/// 图像就绪后自动隐藏并退出辅助功能树。
+#[component(root = ::zenui_runtime)]
+pub fn AvatarFallback(
+    #[optional] status: Option<AvatarStatus>,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
+) -> MountResult<MountPlan> {
+    let status = status.unwrap_or_default();
+    let mut part = PartContext::new()
+        .attr(attr("data-avatar-part", "fallback"))
+        .attr(attr("data-loading-status", status.status_attr()))
+        .attr(semantic_state(AttrKey::AriaHidden, status.is_loaded()))
+        .sheet(fallback_visibility_sheet());
+    if let Some(children) = children {
+        part = part.children(children);
+    }
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <view part={part} /> }
 }

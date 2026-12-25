@@ -1,223 +1,192 @@
-//! `Avatar` 的首字母回退、图像叶、图标回退、尺寸与名称。
+//! `Avatar` 的无样式部件原语（`zenui::ui`）与 nova 6 部件皮肤家族（`zenui::shadcn`）。
 
 use zenui::prelude::*;
-use zenui::style::cascade::ObjectFitVal;
-use zenui::ui::{Avatar, AvatarFit, AvatarImageState, AvatarOptions, AvatarSize};
+use zenui::shadcn::{
+    Avatar as ShadcnAvatar, AvatarBadge, AvatarFallback as ShadcnAvatarFallback, AvatarGroup,
+    AvatarGroupCount, AvatarImage as ShadcnAvatarImage, AvatarSize,
+};
+use zenui::style::cascade::DisplayVal;
+use zenui::ui::{
+    Avatar as UiAvatar, AvatarFallback as UiAvatarFallback, AvatarImage as UiAvatarImage,
+    AvatarLoadingStatus, avatar_initials,
+};
 
 use super::support::{children, direct_text, element, resolved, snapshot, width};
 
-#[test]
-fn an_avatar_without_an_image_derives_initials_and_publishes_an_image_name() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| {
-            view! {
-                <Avatar
-                    name="Ada Lovelace"
-                    options={AvatarOptions::default().size(AvatarSize::Large)}
-                />
-            }
-        })
-        .expect("mount");
-    let presenting = snapshot(&runtime);
-    let avatar = element(&presenting, "Ada Lovelace");
-    assert_eq!(avatar.semantics().role(), Some(Role::Image));
-    assert_eq!(avatar.label(), Some("Ada Lovelace"));
-    assert!(
-        children(avatar).is_empty(),
-        "initials are a direct text leaf, not a nested element"
-    );
-    assert_eq!(direct_text(avatar).as_deref(), Some("AL"));
-    assert_eq!(width(avatar), Some(px(40.0)), "large avatars are 40 points");
-    assert_eq!(
-        resolved(avatar).text.font_size.to_f32_px(),
-        16.0,
-        "large avatars use text-base"
-    );
+fn attr_text<'a>(el: &'a SnapshotElement, name: &str) -> Option<&'a str> {
+    el.attr(name).and_then(SnapshotAttr::as_text)
 }
 
 #[test]
-fn an_image_avatar_composes_a_decorative_image_leaf_with_its_fit() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| {
-            view! {
-                <Avatar
-                    name="Grace"
-                    options={AvatarOptions::default()
-                        .image("grace-avatar")
-                        .fit(AvatarFit::Contain)}
-                />
-            }
-        })
-        .expect("mount");
-    let presenting = snapshot(&runtime);
-    let avatar = element(&presenting, "Grace");
-    let image = children(avatar);
-    assert_eq!(image.len(), 1);
-    assert_eq!(image[0].tag(), "image");
-    assert_eq!(
-        image[0].attr("name").and_then(|attr| attr.as_text()),
-        Some("grace-avatar"),
-        "the component publishes the registry name and decodes nothing"
-    );
-    assert_eq!(image[0].label(), None, "the container owns the name");
-    assert_eq!(resolved(image[0]).paint.object_fit, ObjectFitVal::Contain);
-}
-
-#[test]
-fn an_explicit_icon_fallback_replaces_initials() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    runtime
-        .mount(|| {
-            view! {
-                <Avatar
-                    name="Team"
-                    options={AvatarOptions::default().fallback_icon("eye")}
-                />
-            }
-        })
-        .expect("mount");
-    let presenting = snapshot(&runtime);
-    let avatar = element(&presenting, "Team");
-    let fallbacks = children(avatar);
-    assert_eq!(fallbacks.len(), 1);
-    assert_eq!(fallbacks[0].tag(), "icon");
-    assert_eq!(
-        fallbacks[0].attr("name").and_then(|attr| attr.as_text()),
-        Some("eye")
-    );
-    assert_eq!(
-        fallbacks[0].label(),
-        None,
-        "the fallback icon is decorative"
-    );
-}
-
-#[test]
-fn a_loading_image_avatar_shows_initials_and_swaps_to_the_image_when_ready() {
-    /// 组件 setup 持有加载状态，按钮模拟解码完成与失败。
+fn unstyled_avatar_switches_between_loading_loaded_error_and_loaded_with_zero_visual_styles() {
     #[component]
-    fn SwappingAvatar() -> MountResult<MountPlan> {
-        let state = signal(AvatarImageState::Loading);
-        let ready = state;
-        let failed = state;
+    fn ReactiveAvatar() -> MountResult<MountPlan> {
+        let status = signal(AvatarLoadingStatus::Loading);
         view! {
             <view>
-                <Avatar
-                    name="Grace Hopper"
-                    options={AvatarOptions::default()
-                        .image("grace-avatar")
-                        .image_state(state)}
-                />
-                <button aria:label="ready" on:click={move || ready.set(AvatarImageState::Ready)}>
-                    "ready"
-                </button>
-                <button aria:label="fail" on:click={move || failed.set(AvatarImageState::Failed)}>
-                    "fail"
-                </button>
+                <UiAvatar aria:label="UiRoot" status={status}>
+                    <UiAvatarImage src="grace-avatar" alt="Grace Hopper" status={status} />
+                    <UiAvatarFallback aria:label="UiFallback" status={status}>
+                        {once(avatar_initials("Grace Hopper"))}
+                    </UiAvatarFallback>
+                </UiAvatar>
+                <button aria:label="mark-loaded" on:click={move || status.set(AvatarLoadingStatus::Loaded)}>"loaded"</button>
+                <button aria:label="mark-error" on:click={move || status.set(AvatarLoadingStatus::Error)}>"error"</button>
             </view>
         }
     }
 
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
-        .mount(|| view! { <SwappingAvatar /> })
-        .expect("mount");
-    let presenting = snapshot(&runtime);
-    let avatar = element(&presenting, "Grace Hopper");
-    assert_eq!(
-        direct_text(avatar).as_deref(),
-        Some("GH"),
-        "loading falls back to initials instead of an empty circle"
-    );
-    assert!(children(avatar).is_empty(), "no image leaf while loading");
+        .mount(|| view! { <ReactiveAvatar /> })
+        .expect("mount reactive avatar");
 
-    let size = width(avatar);
-    runtime.click_label("ready").expect("mark ready");
-    let presenting = snapshot(&runtime);
-    let avatar = element(&presenting, "Grace Hopper");
-    let image = children(avatar);
-    assert_eq!(image.len(), 1);
-    assert_eq!(image[0].tag(), "image");
+    // 初始 Loading：图像隐藏且 aria-hidden="true"，回退可见显示 "GH"，根零视觉样式。
+    let snap = snapshot(&runtime);
+    let root = element(&snap, "UiRoot");
+    assert_eq!(attr_text(root, "data-loading-status"), Some("loading"));
+    let root_style = resolved(root);
     assert_eq!(
-        image[0].attr("name").and_then(|attr| attr.as_text()),
-        Some("grace-avatar")
+        root_style.paint.background_color.alpha(),
+        0,
+        "unstyled ui::Avatar root must carry zero visual background"
     );
-    assert_eq!(direct_text(avatar), None, "the fallback is released");
-    assert_eq!(width(avatar), size, "the size is stable");
-
-    runtime.click_label("fail").expect("mark failed");
-    let presenting = snapshot(&runtime);
-    let avatar = element(&presenting, "Grace Hopper");
-    assert!(children(avatar).is_empty());
     assert_eq!(
-        direct_text(avatar).as_deref(),
-        Some("GH"),
-        "a failed image returns to the same fallback"
+        root_style.layout.border_width.top.to_f64_px(),
+        0.0,
+        "unstyled ui::Avatar root must carry zero border"
     );
-    assert_eq!(avatar.semantics().role(), Some(Role::Image));
-    assert_eq!(avatar.label(), Some("Grace Hopper"));
+    let kids = children(root);
+    assert_eq!(kids.len(), 2);
+    let img = kids[0];
+    let fb = kids[1];
+    assert_eq!(img.tag(), "image");
+    assert_eq!(
+        attr_text(img, "name"),
+        Some(""),
+        "non-Loaded AvatarImage withholds registry key so Scene does not fail with UnknownImage before load"
+    );
+    assert_eq!(img.label(), Some("Grace Hopper"));
+    assert_eq!(img.semantics().state(SnapshotState::AriaHidden), Some(true));
+    assert_eq!(resolved(img).layout.display, DisplayVal::None);
+    assert_eq!(fb.semantics().state(SnapshotState::AriaHidden), Some(false));
+    assert_ne!(resolved(fb).layout.display, DisplayVal::None);
+    assert_eq!(direct_text(fb).as_deref(), Some("GH"));
 
-    runtime.click_label("ready").expect("recover");
-    let presenting = snapshot(&runtime);
-    let avatar = element(&presenting, "Grace Hopper");
-    assert_eq!(children(avatar)[0].tag(), "image", "the image comes back");
-    assert_eq!(direct_text(avatar), None);
-    assert_eq!(width(avatar), size);
+    // 切到 Loaded：图像显露且非 aria-hidden，回退隐藏且 aria-hidden="true"。
+    runtime.click_label("mark-loaded").expect("mark loaded");
+    let snap = snapshot(&runtime);
+    let root = element(&snap, "UiRoot");
+    assert_eq!(attr_text(root, "data-loading-status"), Some("loaded"));
+    let kids = children(root);
+    assert_eq!(attr_text(kids[0], "name"), Some("grace-avatar"));
+    assert_eq!(
+        kids[0].semantics().state(SnapshotState::AriaHidden),
+        Some(false)
+    );
+    assert_ne!(resolved(kids[0]).layout.display, DisplayVal::None);
+    assert_eq!(
+        kids[1].semantics().state(SnapshotState::AriaHidden),
+        Some(true)
+    );
+    assert_eq!(resolved(kids[1]).layout.display, DisplayVal::None);
+
+    // 切到 Error：重新隐藏图像、恢复回退。
+    runtime.click_label("mark-error").expect("mark error");
+    let snap = snapshot(&runtime);
+    let root = element(&snap, "UiRoot");
+    assert_eq!(attr_text(root, "data-loading-status"), Some("error"));
+    let kids = children(root);
+    assert_eq!(
+        kids[0].semantics().state(SnapshotState::AriaHidden),
+        Some(true)
+    );
+    assert_eq!(resolved(kids[0]).layout.display, DisplayVal::None);
+    assert_eq!(
+        kids[1].semantics().state(SnapshotState::AriaHidden),
+        Some(false)
+    );
+    assert_ne!(resolved(kids[1]).layout.display, DisplayVal::None);
+
+    // 再次恢复 Loaded：稳定节点复用允许任意次数来回切换。
+    runtime.click_label("mark-loaded").expect("recover loaded");
+    let snap = snapshot(&runtime);
+    let root = element(&snap, "UiRoot");
+    assert_eq!(attr_text(root, "data-loading-status"), Some("loaded"));
+    let kids = children(root);
+    assert_eq!(attr_text(kids[0], "name"), Some("grace-avatar"));
+    assert_eq!(
+        kids[0].semantics().state(SnapshotState::AriaHidden),
+        Some(false)
+    );
+    assert_ne!(resolved(kids[0]).layout.display, DisplayVal::None);
+    assert_eq!(resolved(kids[1]).layout.display, DisplayVal::None);
 }
 
 #[test]
-fn a_failed_image_avatar_prefers_the_explicit_fallback_icon() {
+fn shadcn_avatar_six_part_family_publishes_slots_sizes_badge_and_group() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
-                <Avatar
-                    name="Team"
-                    options={AvatarOptions::default()
-                        .image("team-avatar")
-                        .fallback_icon("eye")
-                        .image_state(AvatarImageState::Failed)}
-                />
+                <AvatarGroup aria:label="TeamGroup">
+                    <ShadcnAvatar aria:label="AvSm" size={AvatarSize::Sm}>
+                        <ShadcnAvatarImage src="ada" alt="Ada" />
+                        <ShadcnAvatarFallback>"AL"</ShadcnAvatarFallback>
+                        <AvatarBadge aria:label="BadgeSm" />
+                    </ShadcnAvatar>
+                    <ShadcnAvatar aria:label="AvDef" size={AvatarSize::Default}>
+                        <ShadcnAvatarImage src="grace" alt="Grace" />
+                        <ShadcnAvatarFallback>"GH"</ShadcnAvatarFallback>
+                    </ShadcnAvatar>
+                    <ShadcnAvatar aria:label="AvLg" size={AvatarSize::Lg}>
+                        <ShadcnAvatarFallback status={AvatarLoadingStatus::Error}>"LT"</ShadcnAvatarFallback>
+                    </ShadcnAvatar>
+                    <AvatarGroupCount aria:label="GroupMore">"+5"</AvatarGroupCount>
+                </AvatarGroup>
             }
         })
-        .expect("mount");
-    let presenting = snapshot(&runtime);
-    let avatar = element(&presenting, "Team");
-    let fallback = children(avatar);
-    assert_eq!(fallback.len(), 1);
-    assert_eq!(fallback[0].tag(), "icon");
+        .expect("mount shadcn avatar group");
+
+    let snap = snapshot(&runtime);
     assert_eq!(
-        fallback[0].attr("name").and_then(|attr| attr.as_text()),
-        Some("eye")
+        attr_text(element(&snap, "TeamGroup"), "data-slot"),
+        Some("avatar-group")
     );
-    assert_eq!(fallback[0].label(), None, "the container owns the name");
+    assert_eq!(
+        attr_text(element(&snap, "GroupMore"), "data-slot"),
+        Some("avatar-group-count")
+    );
+    assert_eq!(
+        attr_text(element(&snap, "BadgeSm"), "data-slot"),
+        Some("avatar-badge")
+    );
+
+    for (label, expected_size, expected_px) in [
+        ("AvSm", "sm", 24.0),
+        ("AvDef", "default", 32.0),
+        ("AvLg", "lg", 40.0),
+    ] {
+        let av = element(&snap, label);
+        assert_eq!(attr_text(av, "data-slot"), Some("avatar"));
+        assert_eq!(attr_text(av, "data-size"), Some(expected_size));
+        assert_eq!(width(av), Some(px(expected_px)));
+    }
 }
 
 #[test]
-fn an_empty_name_or_empty_image_key_is_rejected() {
-    let mut runtime = Runtime::with_clock(FakeClock::new());
-    let error = runtime
-        .mount(|| {
-            view! { <Avatar name="  " options={AvatarOptions::default()} /> }
-        })
-        .expect_err("an unnamed avatar is not an image");
-    assert!(
-        matches!(error, MountError::Component("Avatar")),
-        "{error:?}"
-    );
+fn avatar_image_rejects_blank_src_and_initials_handles_cjk_and_latin() {
+    assert_eq!(avatar_initials("Ada Lovelace"), "AL");
+    assert_eq!(avatar_initials("Grace"), "G");
+    assert_eq!(avatar_initials("林徽因"), "林");
+    assert_eq!(avatar_initials("   "), "");
 
     let mut runtime = Runtime::with_clock(FakeClock::new());
-    let error = runtime
-        .mount(|| {
-            view! {
-                <Avatar name="Grace" options={AvatarOptions::default().image(" ")} />
-            }
-        })
-        .expect_err("an empty image key is not a scene key");
+    let err = runtime
+        .mount(|| view! { <UiAvatarImage src="   " /> })
+        .expect_err("blank src must be rejected");
     assert!(
-        matches!(error, MountError::Component("Avatar")),
-        "{error:?}"
+        matches!(err, MountError::Component("AvatarImage")),
+        "{err:?}"
     );
 }

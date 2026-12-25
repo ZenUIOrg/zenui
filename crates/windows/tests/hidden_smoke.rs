@@ -4973,3 +4973,136 @@ fn shadcn_display_primitives_publish_windows_uia_and_live_regions() {
     post_close(&host);
     host.run().expect("close host");
 }
+
+#[test]
+fn shadcn_batch2_primitives_publish_windows_uia_contracts() {
+    use zenui_presentation::SnapshotOrientation;
+    use zenui_shadcn::{
+        AspectRatio, Avatar, AvatarFallback, AvatarImage, AvatarLoadingStatus, Button, ButtonGroup,
+        ButtonGroupSeparator, ButtonGroupText, Empty, EmptyHeader, EmptyTitle, Item, ItemContent,
+        ItemGroup, ItemTitle, Marker, MarkerContent, MarkerIcon, MarkerVariant, Progress,
+        ProgressLabel, ProgressReading, ProgressValue, Separator, SeparatorOrientation,
+    };
+    use zenui_style::vocabulary::Role;
+
+    let info = zenui_render::ImageInfo::new(4, 4)
+        .expect("valid image")
+        .with_alpha(zenui_render::ImageAlphaMode::Straight);
+    let asset = zenui_render::ImageAsset::from_pixels(info, [10u8, 120, 240, 255].repeat(16))
+        .expect("asset");
+    let images = zenui_render::ImageRegistry::new().with("uia-avatar", asset);
+
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("Shadcn Batch 2 Smoke")
+                    .sized(640, 480),
+                |_| {
+                    let det_label = element_ref();
+                    let indet_label = element_ref();
+                    view! {
+                        <view class="flex flex-col gap-3 p-4 bg-background">
+                            <Progress labelled-by={det_label} value={42.0}>
+                                <ProgressLabel ref={det_label} value={42.0}>"Upload Task"</ProgressLabel>
+                                <ProgressValue value={42.0} />
+                            </Progress>
+                            <Progress labelled-by={indet_label} value={ProgressReading::indeterminate()}>
+                                <ProgressLabel ref={indet_label} value={ProgressReading::indeterminate()}>"Pending Task"</ProgressLabel>
+                                <ProgressValue value={ProgressReading::indeterminate()} />
+                            </Progress>
+                            <Separator orientation={SeparatorOrientation::Vertical} />
+                            <Separator decorative={true} />
+                            <Avatar status={AvatarLoadingStatus::Loaded}>
+                                <AvatarImage src="uia-avatar" alt="Ada Portrait" status={AvatarLoadingStatus::Loaded} />
+                                <AvatarFallback status={AvatarLoadingStatus::Loaded}>"AL"</AvatarFallback>
+                            </Avatar>
+                            <ButtonGroup aria:label="Action Bar">
+                                <ButtonGroupText>"Env"</ButtonGroupText>
+                                <Button>"Prod"</Button>
+                                <ButtonGroupSeparator decorative={true} />
+                                <Button>"Stage"</Button>
+                            </ButtonGroup>
+                            <ItemGroup aria:label="Deploy Items">
+                                <Item>
+                                    <ItemContent>
+                                        <ItemTitle>"Release v2"</ItemTitle>
+                                    </ItemContent>
+                                </Item>
+                            </ItemGroup>
+                            <Marker variant={MarkerVariant::Separator}>
+                                <MarkerIcon aria:label="DecorMarkerIcon"><icon name="star" /></MarkerIcon>
+                                <MarkerContent>"Changelog"</MarkerContent>
+                            </Marker>
+                            <Empty>
+                                <EmptyHeader>
+                                    <EmptyTitle>"Empty Workspace"</EmptyTitle>
+                                </EmptyHeader>
+                            </Empty>
+                            <AspectRatio ratio={16.0 / 9.0} class="w-40" />
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare batch2 smoke window");
+    runtime.show(MAIN).expect("show window");
+    let mut host =
+        Host::open(runtime, HostConfig::hidden().with_images(images)).expect("open hidden host");
+    host.render().expect("render batch2 frame");
+
+    let tree = host.accessibility_tree(MAIN).expect("published a11y tree");
+
+    // Determinate ProgressBar with read-only RangeValue; ProgressValue hidden.
+    let upload = tree
+        .iter()
+        .find(|n| n.name() == "Upload Task" && n.control_type() == ControlType::ProgressBar)
+        .expect("determinate ProgressBar in Windows UIA");
+    let range = upload.range_value().expect("determinate RangeValue");
+    assert_eq!(range.value(), 42.0);
+    assert!(range.read_only());
+    assert!(tree.find_name("42%").is_none());
+
+    // Indeterminate ProgressBar with no RangeValue.
+    let pending = tree
+        .iter()
+        .find(|n| n.name() == "Pending Task" && n.control_type() == ControlType::ProgressBar)
+        .expect("indeterminate ProgressBar in Windows UIA");
+    assert_eq!(pending.range_value(), None);
+    assert_eq!(pending.indeterminate(), Some(true));
+
+    // Semantic vertical Separator published; decorative Separators skipped.
+    let seps: Vec<_> = tree
+        .iter()
+        .filter(|n| n.control_type() == ControlType::Separator)
+        .collect();
+    assert_eq!(seps.len(), 1);
+    assert_eq!(seps[0].orientation(), Some(SnapshotOrientation::Vertical));
+    assert!(tree.iter().all(|n| n.role() != Some(Role::Spacer)));
+
+    // Loaded AvatarImage exposed as Image; Fallback hidden.
+    let avatar_img = tree.find_name("Ada Portrait").expect("AvatarImage in UIA");
+    assert_eq!(avatar_img.control_type(), ControlType::Image);
+    assert!(tree.find_name("AL").is_none());
+
+    // ButtonGroup -> Group, ItemGroup -> List, MarkerIcon skipped.
+    assert_eq!(
+        tree.find_name("Action Bar")
+            .expect("ButtonGroup")
+            .control_type(),
+        ControlType::Group
+    );
+    assert_eq!(
+        tree.find_name("Deploy Items")
+            .expect("ItemGroup")
+            .control_type(),
+        ControlType::List
+    );
+    assert!(tree.find_name("DecorMarkerIcon").is_none());
+
+    post_close(&host);
+    host.run().expect("close host");
+}

@@ -17,12 +17,16 @@ mod progress;
 mod separator;
 
 pub use avatar::{
-    Avatar, AvatarFit, AvatarImageState, AvatarImageStateProp, AvatarOptions, AvatarSize,
+    Avatar, AvatarContext, AvatarFallback, AvatarImage, AvatarLoadingStatus, AvatarStatus,
+    avatar_initials,
 };
 pub use image::{Image, ImageOptions, ImageRadius, ImageSource};
-pub use meter::{Meter, MeterOptions};
-pub use progress::{Progress, ProgressOptions, ProgressSize, ProgressTone, ProgressValue};
-pub use separator::{Separator, SeparatorOptions, SeparatorOrientation};
+pub use meter::{Meter, MeterOptions, ProgressSize};
+pub use progress::{
+    Progress, ProgressContext, ProgressIndicator, ProgressLabel, ProgressReading, ProgressStatus,
+    ProgressTrack, ProgressValue,
+};
+pub use separator::{Separator, SeparatorOrientation};
 
 /// 数值 prop 的读源。
 ///

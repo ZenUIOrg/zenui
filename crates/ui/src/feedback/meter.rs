@@ -14,15 +14,52 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult};
 
 use zenui_runtime::{MountError, Read, memo};
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, Length, token::ColorToken};
 use zenui_view::{PlanNode, keyed_attr, semantic_label, semantic_role, semantic_text, style_css};
 
-use super::progress::{
-    ProgressSize, container_styles, fill_common_styles, number_text, track_styles,
-    value_text_styles,
-};
 use super::{NumberProp, require_label};
+
+/// 测量条的高度档位。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProgressSize {
+    /// 小号：4 逻辑点。
+    Small,
+    /// 中号：8 逻辑点，默认。
+    #[default]
+    Medium,
+    /// 大号：12 逻辑点。
+    Large,
+}
+
+fn number_text(value: f64) -> String {
+    format!("{value}")
+}
+
+fn track_styles(size: ProgressSize) -> [&'static Sheet; 2] {
+    let specific = match size {
+        ProgressSize::Small => crate::ui_recipe!("h-1"),
+        ProgressSize::Medium => crate::ui_recipe!("h-2"),
+        ProgressSize::Large => crate::ui_recipe!("h-3"),
+    };
+    [
+        specific,
+        crate::ui_recipe!("w-full overflow-hidden rounded-full bg-muted"),
+    ]
+}
+
+fn container_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col gap-1 w-full")
+}
+
+fn value_text_styles() -> &'static Sheet {
+    crate::ui_recipe!("text-xs text-muted-foreground text-end")
+}
+
+fn fill_common_styles() -> &'static Sheet {
+    crate::ui_recipe!("h-full rounded-full")
+}
 
 /// 可选阈值的三个边界；三个值必须同时提供。
 #[derive(Clone, Copy, Debug, PartialEq)]
