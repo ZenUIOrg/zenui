@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use super::super::sdf_atlas::SdfMaskAtlas;
 use super::super::sdf_backdrop::rounded_rect_contains;
 use super::super::sdf_opacity::SdfOpacityScratch;
-use super::super::sdf_pipeline::{SdfDrawRun, ShadowKind};
+use super::super::sdf_pipeline::{QuadKind, SdfDrawRun, ShadowKind};
 use super::*;
 
 #[test]
@@ -45,20 +45,32 @@ fn sdf_batch_buffers_coalesce_adjacent_runs_and_preserve_interleaved_z_order() {
         kind: ShadowKind::Ring,
         ..s_blur
     };
+    let q_dashed = QuadInstance {
+        extra: [3.0, 0.0, 0.0, 0.0],
+        ..q
+    };
     buf.push_quad_to(SdfPassTarget::Pre, q);
     buf.push_quad_to(SdfPassTarget::Pre, q);
+    buf.push_quad_to(SdfPassTarget::Pre, q_dashed);
     buf.push_shadow_to(SdfPassTarget::Pre, s_blur);
     buf.push_shadow_to(SdfPassTarget::Pre, s_blur);
     buf.push_shadow_to(SdfPassTarget::Pre, s_ring);
     buf.push_quad_to(SdfPassTarget::Pre, q);
     buf.push_quad_to(SdfPassTarget::Post, q);
 
-    assert_eq!(buf.total_quads(), 4);
+    assert_eq!(buf.total_quads(), 5);
     assert_eq!(buf.total_shadows(), 3);
     assert_eq!(
         buf.pre_runs,
         vec![
-            SdfDrawRun::Quads(0..2),
+            SdfDrawRun::Quads {
+                kind: QuadKind::Basic,
+                range: 0..2,
+            },
+            SdfDrawRun::Quads {
+                kind: QuadKind::Dashed,
+                range: 2..3,
+            },
             SdfDrawRun::Shadows {
                 kind: ShadowKind::Blur,
                 range: 0..2,
@@ -67,10 +79,19 @@ fn sdf_batch_buffers_coalesce_adjacent_runs_and_preserve_interleaved_z_order() {
                 kind: ShadowKind::Ring,
                 range: 2..3,
             },
-            SdfDrawRun::Quads(2..3),
+            SdfDrawRun::Quads {
+                kind: QuadKind::Basic,
+                range: 3..4,
+            },
         ]
     );
-    assert_eq!(buf.post_runs, vec![SdfDrawRun::Quads(3..4)]);
+    assert_eq!(
+        buf.post_runs,
+        vec![SdfDrawRun::Quads {
+            kind: QuadKind::Basic,
+            range: 4..5,
+        }]
+    );
 }
 
 #[test]

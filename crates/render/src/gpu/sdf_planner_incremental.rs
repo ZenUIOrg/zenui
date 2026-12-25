@@ -191,6 +191,9 @@ fn try_collect_one_opacity_item(
     group_bounds: &mut [f32; 4],
     all_pure: &mut bool,
 ) {
+    if ctx.frame.is_omitted(idx) {
+        return;
+    }
     if ctx
         .partial
         .is_none_or(|p| !p.items_in_range(idx, idx + 1).is_empty())
@@ -311,13 +314,15 @@ pub(super) fn try_plan_partial_incremental(
     scratch.neighbor_query_rects.clear();
     scratch.patched_bounds_updates.clear();
     scratch.patched_sprite_updates.clear();
-
-    let mut tmp_quads: Vec<QuadInstance> = Vec::new();
-    let mut tmp_sprites: Vec<SpriteInstance> = Vec::new();
-    let mut tmp_prims: Vec<ForegroundPrim> = Vec::new();
+    scratch.incremental_tmp_quads.clear();
+    scratch.incremental_tmp_sprites.clear();
+    scratch.incremental_tmp_prims.clear();
 
     for patch in &manifest.patched_items {
         let idx = patch.item_idx;
+        if frame.is_omitted(idx) {
+            continue;
+        }
         let op_idx = *scratch.item_to_op.get(idx as usize)?;
         if op_idx == u32::MAX {
             return None;
@@ -394,9 +399,9 @@ pub(super) fn try_plan_partial_incremental(
                     atlas,
                     &mut scratch.clip_rect_cache,
                     &mut scratch.rounded_clips_tmp,
-                    &mut tmp_quads,
-                    &mut tmp_sprites,
-                    &mut tmp_prims,
+                    &mut scratch.incremental_tmp_quads,
+                    &mut scratch.incremental_tmp_sprites,
+                    &mut scratch.incremental_tmp_prims,
                 )?;
                 scratch
                     .patched_sprite_updates
@@ -476,9 +481,9 @@ pub(super) fn try_plan_partial_incremental(
                     atlas,
                     &mut scratch.clip_rect_cache,
                     &mut scratch.rounded_clips_tmp,
-                    &mut tmp_quads,
-                    &mut tmp_sprites,
-                    &mut tmp_prims,
+                    &mut scratch.incremental_tmp_quads,
+                    &mut scratch.incremental_tmp_sprites,
+                    &mut scratch.incremental_tmp_prims,
                 )?;
                 // 新旋转外接框必须仍落在既有离屏槽位边界内，避免改变组尺寸或邻居重叠。
                 if new_b[2] > new_b[0]

@@ -1,0 +1,1080 @@
+//! 平台无关的硬件合成器动效离载规划器（`#![forbid(unsafe_code)]`）。
+//!
+//! 将满足严格视觉等价契约的无限匀速旋转纯矢量图标（如 `animate-spin`）抽象为
+//! [`CompositorOffloadLayer`] 描述，供原生平台合成器（Windows DirectComposition）在零 CPU
+//! 唤醒下以显示器原生刷新率独立旋转：
+//!
+//! 1. **线性旋转时间线识别**：仅在编译关键帧时间线时判定一次，确认属性仅触及纯 2D 旋转、
+//!    5 点采样严格线性且单周期净转角为 `±360°`（支持无限周期无缝衔接）；
+//! 2. **零遮挡与裁剪可表达性**：以旋转枢轴为圆心构造保守扫掠包围盒 `sweep_bounds_world`，
+//!    经 `SpatialGrid` 校验无任何后续非空展示项覆盖其上方，并提取可由硬件表达的祖先矩形/圆角裁剪链；
+//! 3. **单一隔离不透明度组 0-LSB 精确恒等式**：当旋转图标位于单一 `0 < α < 1` 隔离不透明度组
+//!    （如 `aria-disabled:opacity-50` 的 pending 按钮）内且该组下方在 `sweep_bounds_world` 内为
+//!    单一均匀不透明纯色底衬 `P` 时，主交换链省略该图标并由合成器以有效颜色
+//!    `C_eff = round(α·S_rgb + (1 - α)·P)`、原 alpha `S_a` 执行 `SrcOver`，对任意按钮内部背景 `B`
+//!    与任意抗锯齿覆盖率 `S_a ∈ [0, 1]` 数学上与 CSS Compositing Level 1 隔离组合成严格 0-LSB 等价；
+//! 4. **全量场景保真**：`Scene::display_list` 始终保持完整，命中测试、UIA 与离屏读回零改变；
+//!    仅当宿主实际兑现部分或全部图层时，通过 `PaintCache::prepare_with_omissions` 省略对应主交换链项。
+
+use std::sync::{Arc, OnceLock};
+
+use zenui_presentation::NodeId;
+use zenui_style::cascade::animate::{
+    CompiledKeyframeTimeline, all_animatable_standard_props, evaluate_keyframe_timeline_layer,
+};
+use zenui_style::cascade::motion_ir::{
+    AnimationDirectionVal, AnimationFillModeVal, AnimationIterationCountVal, AnimationPlayStateVal,
+    EasingFunction, MotionFloat, ResolvedAnimationLayer,
+};
+use zenui_style::cascade::{BlendModeVal, ComputedStyle, StandardProperty, Transform2dOp};
+
+use crate::gpu::sdf_atlas::can_rasterize_compositor_icon;
+use crate::gpu::sdf_foreground::resolve_icon_sprite_paint;
+use crate::gpu::{RenderPalette, resolve_color};
+use crate::icon::{ICON_DESIGN_SIZE, IconElement};
+use crate::layout::geometry::{Point, Rect};
+use crate::paint::{CornerRadii, effective_border_widths};
+
+use super::incremental::effective_paint_bounds;
+use super::paint_record::{DisplayItem, DisplayPayload, ElementPart, PaintElement};
+use super::paint_visuals::compute_transform_origin;
+use super::property_tree::{ClipId, ClipShape, EffectId, PropertyTrees};
+use super::{Scene, intersect_rect};
+
+/// 单个合成器离载精灵允许的最大内容物理边长（像素）；超限退回主渲染路径。
+pub const MAX_COMPOSITOR_SPRITE_DIM: u16 = 128;
+/// 单窗口同时允许离载的硬件合成图层预算上限。
+pub const MAX_COMPOSITOR_LAYERS: usize = 32;
+
+/// 平台无关的合成器离载动画稳定标识（对应存活元素 `NodeId`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CompositorAnimationId(pub NodeId);
+
+/// 硬件合成器可原生执行的周期动画曲线。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CompositorAnimation {
+    /// 线性无限匀速旋转：`angle(t) = start_deg + deg_per_sec * t`，每 `period_sec` 周期无漂移重复。
+    LinearInfiniteRotate {
+        /// 采样时刻 `sample_time_ms` 对应的旋转角度（度，顺时针，y 向下）。
+        start_deg: f32,
+        /// 恒定角速度（度/秒，正向为正、反向为负）。
+        deg_per_sec: f32,
+        /// 单周期时长（秒，`> 0.0`）。
+        period_sec: f64,
+    },
+}
+
+/// 可由硬件合成器原生表达的祖先世界空间矩形/圆角裁剪。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompositorClip {
+    /// 世界逻辑像素矩形。
+    pub rect_world: Rect,
+    /// 四角均匀圆角半径 `[tl, tr, br, bl]`（逻辑像素；全零表示纯轴对齐矩形）。
+    pub radii: [f32; 4],
+}
+
+/// 静态 0° 合成器离载精灵描述（与 `SdfMaskAtlas` 共享单源光栅化契约）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompositorSpriteSpec {
+    /// 图标几何与路径载荷（本地未旋转坐标系）。
+    pub icon: IconElement,
+    /// 是否显式声明了 `fill`。
+    pub fill_explicit: bool,
+    /// 是否显式声明了 `stroke`。
+    pub stroke_explicit: bool,
+    /// 是否绘制填充子路径。
+    pub has_fill: bool,
+    /// 是否绘制描边子路径。
+    pub has_stroke: bool,
+    /// 合成器有效直通 sRGB 颜色 `[r, g, b, a]`（单一隔离不透明度组已烘焙 `C_eff`，原 alpha 不变）。
+    pub effective_tint_srgb: [u8; 4],
+    /// 构建本场景时的窗口 DPI 缩放比。
+    pub dpi_scale: f32,
+}
+
+/// 经 `rasterize_compositor_icon_bgra` 光栅化后的静态预乘 `BGRA8` 精灵瓦片（含四周 1px 透明保护环）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RasterizedCompositorSprite {
+    /// 图标内容物理宽（像素，不含保护环）。
+    pub width: u16,
+    /// 图标内容物理高（像素，不含保护环）。
+    pub height: u16,
+    /// 内容左上角相对 `icon_origin_world * dpi_scale` 的整数物理偏移 X。
+    pub bearing_x: i16,
+    /// 内容左上角相对 `icon_origin_world * dpi_scale` 的整数物理偏移 Y。
+    pub bearing_y: i16,
+    /// 含四周 1px 透明保护环的预乘 BGRA8 像素缓冲，尺寸 `(width + 2) * (height + 2) * 4`。
+    pub premul_bgra: Vec<u8>,
+}
+
+/// 单条可交由原生硬件合成器独立驱动的离载动画图层描述。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompositorOffloadLayer {
+    /// 稳定身份标识，供宿主跨帧复用视觉与动画对象。
+    pub id: CompositorAnimationId,
+    /// 对应 `DisplayList` 的展示项下标（宿主兑现后在主交换链中省略该项）。
+    pub item_index: u32,
+    /// 图标 24×24 设计盒左上角在世界逻辑坐标中的未旋转位置（与 `emit_icon_sprite` 同源）。
+    pub icon_origin_world: Point,
+    /// 旋转枢轴在世界逻辑坐标中的位置（已解析的 `transform-origin`）。
+    pub pivot_world: Point,
+    /// 旋转全角度保守外接包围盒（世界逻辑像素）。
+    pub sweep_bounds_world: Rect,
+    /// 窗口 DPI 缩放比。
+    pub dpi_scale: f32,
+    /// 静态 0° 精灵描述。
+    pub sprite: CompositorSpriteSpec,
+    /// 从外到内的祖先裁剪链（纯矩形已折叠，圆角裁剪完整保留）。
+    pub clip_chain: Arc<[CompositorClip]>,
+    /// 硬件动画曲线参数。
+    pub animation: CompositorAnimation,
+    /// 本动画扣除初始延迟后的稳定起算时刻（毫秒，用于跨滚动/缩放免重建动画）。
+    pub epoch_start_ms: f64,
+    /// `start_deg` 对应的 `SceneCache::ticker` 采样时刻（毫秒）。
+    pub sample_time_ms: f64,
+}
+
+/// 本帧场景的硬件合成器离载计划。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompositorMotionPlan {
+    layers: Arc<[CompositorOffloadLayer]>,
+    offscreen_covered: Arc<[CompositorAnimationId]>,
+    has_unoffloadable_cpu_animation: bool,
+}
+
+fn empty_layers_arc() -> Arc<[CompositorOffloadLayer]> {
+    static EMPTY: OnceLock<Arc<[CompositorOffloadLayer]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [CompositorOffloadLayer; 0])))
+}
+
+fn empty_ids_arc() -> Arc<[CompositorAnimationId]> {
+    static EMPTY: OnceLock<Arc<[CompositorAnimationId]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [CompositorAnimationId; 0])))
+}
+
+impl Default for CompositorMotionPlan {
+    fn default() -> Self {
+        Self::idle(false)
+    }
+}
+
+impl CompositorMotionPlan {
+    /// 无离载候选图层时的零分配构造。
+    pub(crate) fn idle(has_unoffloadable_cpu_animation: bool) -> Self {
+        Self {
+            layers: empty_layers_arc(),
+            offscreen_covered: empty_ids_arc(),
+            has_unoffloadable_cpu_animation,
+        }
+    }
+
+    /// 可交由硬件合成器驱动的可见图层（按 `DisplayList` 绘制顺序升序排列）。
+    pub fn layers(&self) -> &[CompositorOffloadLayer] {
+        &self.layers
+    }
+
+    /// 已完全滚出视口或透明不可见的合格旋转节点（无需建立合成图层，也不必唤醒 CPU）。
+    pub fn offscreen_covered(&self) -> &[CompositorAnimationId] {
+        &self.offscreen_covered
+    }
+
+    /// 是否存在无法离载、仍必须由 CPU 定时驱动的活跃动画（有限过渡/关键帧、overlay 进出场或不合格无限动画）。
+    pub const fn has_unoffloadable_cpu_animation(&self) -> bool {
+        self.has_unoffloadable_cpu_animation
+    }
+
+    /// 当宿主已兑现 `realized` 列表中的图层时，是否覆盖了本帧全部活动动画（可停表休眠）。
+    pub fn covers_all_animations(&self, realized: &[CompositorAnimationId]) -> bool {
+        if self.has_unoffloadable_cpu_animation {
+            return false;
+        }
+        self.layers.iter().all(|layer| realized.contains(&layer.id))
+    }
+}
+
+/// 动效引擎为单个合格的线性无限旋转节点产出的时间线事实（仅在编译/评估阶段传递）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CompositorSpinFact {
+    pub(super) node_id: NodeId,
+    pub(super) epoch_start_ms: f64,
+    pub(super) sample_time_ms: f64,
+    pub(super) start_deg: f32,
+    pub(super) deg_per_sec: f32,
+    pub(super) period_sec: f64,
+}
+
+/// 编译期一次性识别关键帧时间线是否为纯线性 `±360°` 单轴旋转；
+/// 返回 `Some((start_deg_at_0, delta_deg))`，其余返回 `None`。
+pub(super) fn classify_linear_spin_timeline(
+    timeline: &CompiledKeyframeTimeline,
+    base: &ComputedStyle,
+) -> Option<(f32, f32)> {
+    if !timeline.animated_custom.is_empty() || timeline.animated_standard.is_empty() {
+        return None;
+    }
+    for &prop in all_animatable_standard_props() {
+        if timeline.animated_standard.contains(prop)
+            && !matches!(prop, StandardProperty::Transform | StandardProperty::Rotate)
+        {
+            return None;
+        }
+    }
+    // 要求基础样式不含静态非零平移或缩放，保证采样结果可纯粹归约为绕固定枢轴旋转。
+    if let Some(eff) = base.effects.as_deref()
+        && (eff.translate.is_some() || eff.scale.is_some())
+    {
+        return None;
+    }
+
+    let probe_layer = ResolvedAnimationLayer {
+        name: Arc::from("spin-probe"),
+        duration_ms: 1000,
+        delay_ms: 0,
+        easing: EasingFunction::LINEAR,
+        iteration_count: AnimationIterationCountVal::Finite(MotionFloat::from_f64(1.0)),
+        direction: AnimationDirectionVal::Normal,
+        fill_mode: AnimationFillModeVal::Forwards,
+        play_state: AnimationPlayStateVal::Running,
+    };
+
+    let mut samples = [0.0_f64; 5];
+    for (idx, t_ms) in [0.0_f64, 250.0, 500.0, 750.0, 1000.0]
+        .into_iter()
+        .enumerate()
+    {
+        let mut out = base.clone();
+        evaluate_keyframe_timeline_layer(timeline, base, &probe_layer, t_ms, &mut out);
+        samples[idx] = extract_pure_rotation_deg(&out)?;
+    }
+
+    let a0 = samples[0];
+    let delta = samples[4] - a0;
+    if (delta.abs() - 360.0).abs() > 1e-2 {
+        return None;
+    }
+    for (k, &actual) in samples.iter().enumerate().take(4).skip(1) {
+        let expected = a0 + delta * (k as f64) * 0.25;
+        if (actual - expected).abs() > 1e-2 {
+            return None;
+        }
+    }
+    Some((a0 as f32, delta as f32))
+}
+
+fn extract_pure_rotation_deg(style: &ComputedStyle) -> Option<f64> {
+    let Some(eff) = style.effects.as_deref() else {
+        return Some(0.0);
+    };
+    if eff.translate.is_some() || eff.scale.is_some() {
+        return None;
+    }
+    let mut angle = 0.0_f64;
+    if let Some(rot) = eff.rotate {
+        angle += rot.to_f64_deg();
+    }
+    if let Some(ops) = eff.transform_ops.as_deref() {
+        for &op in ops.iter() {
+            match op {
+                Transform2dOp::Rotate(deg) => angle += deg.to_f64_deg(),
+                _ => return None,
+            }
+        }
+    }
+    angle.is_finite().then_some(angle)
+}
+
+/// 在全量或增量发射完成后，基于最终属性树、展示列表与空间网格构建 [`CompositorMotionPlan`]。
+pub(super) fn build_compositor_plan(
+    scene: &Scene,
+    spins: &[CompositorSpinFact],
+    base_unoffloadable: bool,
+) -> CompositorMotionPlan {
+    if spins.is_empty() {
+        return CompositorMotionPlan::idle(base_unoffloadable);
+    }
+    let dpi_scale = scene.viewport.scale();
+    if !(dpi_scale.is_finite() && dpi_scale > 0.0) {
+        return CompositorMotionPlan::idle(true);
+    }
+
+    let mut has_unoffloadable = base_unoffloadable;
+    let mut layers = Vec::with_capacity(spins.len().min(MAX_COMPOSITOR_LAYERS));
+    let mut offscreen_covered = Vec::new();
+    let mut candidates = Vec::new();
+    let mut bg_candidates = Vec::new();
+
+    for &spin in spins {
+        match evaluate_spin_candidate(scene, spin, dpi_scale, &mut candidates, &mut bg_candidates) {
+            CandidateResult::Layer(layer) => {
+                if layers.len() < MAX_COMPOSITOR_LAYERS {
+                    layers.push(layer);
+                } else {
+                    has_unoffloadable = true;
+                }
+            }
+            CandidateResult::OffscreenCovered(id) => offscreen_covered.push(id),
+            CandidateResult::Reject => has_unoffloadable = true,
+        }
+    }
+
+    layers.sort_unstable_by_key(|l| l.item_index);
+
+    CompositorMotionPlan {
+        layers: if layers.is_empty() {
+            empty_layers_arc()
+        } else {
+            Arc::from(layers)
+        },
+        offscreen_covered: if offscreen_covered.is_empty() {
+            empty_ids_arc()
+        } else {
+            Arc::from(offscreen_covered)
+        },
+        has_unoffloadable_cpu_animation: has_unoffloadable,
+    }
+}
+
+enum CandidateResult {
+    Layer(CompositorOffloadLayer),
+    OffscreenCovered(CompositorAnimationId),
+    Reject,
+}
+
+fn evaluate_spin_candidate(
+    scene: &Scene,
+    spin: CompositorSpinFact,
+    dpi_scale: f32,
+    candidates: &mut Vec<u32>,
+    bg_candidates: &mut Vec<u32>,
+) -> CandidateResult {
+    let pt = &scene.property_trees;
+    let dl = &scene.display_list;
+    let id = CompositorAnimationId(spin.node_id);
+
+    // 1. 节点必须存在且为严格叶节点（无子元素、无生成伪元素）。
+    let Some(scene_el) = scene.node(spin.node_id) else {
+        return CandidateResult::Reject;
+    };
+    if scene_el.visual() != super::Visual::Icon || scene_el.icon().is_none() {
+        return CandidateResult::Reject;
+    }
+    if scene
+        .elements
+        .iter()
+        .any(|e| e.parent() == Some(spin.node_id))
+        || scene
+            .pseudo_elements
+            .iter()
+            .any(|p| p.owner() == spin.node_id)
+    {
+        return CandidateResult::Reject;
+    }
+
+    // 2. 在活跃展示列表中定位唯一条目；若因离屏裁剪未入展示列表，确认扫掠范围确与裁剪/视口无交。
+    let mut matched_idx: Option<u32> = None;
+    for idx in 0..scene.live_display_item_count {
+        let item = &dl.items[idx];
+        if item.owner_id == Some(spin.node_id) {
+            if matched_idx.is_some() {
+                return CandidateResult::Reject;
+            }
+            matched_idx = Some(idx as u32);
+        }
+    }
+    let Some(item_idx) = matched_idx else {
+        let clip_aabb = pt.clips.get(scene_el.clip_id).world_aabb;
+        let vp = Rect::new(0.0, 0.0, scene.viewport.width(), scene.viewport.height());
+        let vis_clip = intersect_rect(clip_aabb, vp);
+        if vis_clip.width <= 0.0 || vis_clip.height <= 0.0 {
+            return CandidateResult::OffscreenCovered(id);
+        }
+        let el_rect = scene_el.rect();
+        let half_diag = 0.5 * el_rect.width.hypot(el_rect.height) + 4.0;
+        let center = Point::new(
+            el_rect.x + el_rect.width * 0.5,
+            el_rect.y + el_rect.height * 0.5,
+        );
+        let conservative = Rect::new(
+            center.x - half_diag,
+            center.y - half_diag,
+            2.0 * half_diag,
+            2.0 * half_diag,
+        );
+        let inter = intersect_rect(conservative, vis_clip);
+        return if inter.width <= 0.0 || inter.height <= 0.0 {
+            CandidateResult::OffscreenCovered(id)
+        } else {
+            CandidateResult::Reject
+        };
+    };
+
+    let item = &dl.items[item_idx as usize];
+    if item.scene_element_idx.is_none() || item.has_filter_op {
+        return CandidateResult::Reject;
+    }
+    let DisplayPayload::Element {
+        element: pe,
+        part: ElementPart::Full,
+    } = &item.payload
+    else {
+        return CandidateResult::Reject;
+    };
+
+    // 3. 严格纯图标前景载荷校验（无背景、无边框、无阴影、无外轮廓、无文本/装饰/图像/光标）。
+    let Some(icon) = pe.icon.as_ref() else {
+        return CandidateResult::Reject;
+    };
+    if !is_pure_icon_element(pe, pt, item) {
+        return CandidateResult::Reject;
+    }
+    if pt.effects.is_effectively_invisible(item.effect_id) {
+        return CandidateResult::OffscreenCovered(id);
+    }
+
+    // 4. 校验图标单色着色与光栅化瓦片尺寸预算。
+    let paint = match resolve_icon_sprite_paint(
+        icon,
+        pe.resolved,
+        pe.paint_visuals.as_deref(),
+        scene.palette,
+    ) {
+        Ok(Some(p)) => p,
+        Ok(None) => return CandidateResult::OffscreenCovered(id),
+        Err(()) => return CandidateResult::Reject,
+    };
+
+    // 5. 校验变换树：祖先恒为纯平移，自身世界矩阵严格匹配 R(start_deg) 绕固定枢轴旋转。
+    let Some((pivot_world, unrotated_origin_world)) =
+        verify_pure_spin_transform(pt, item, scene_el.rect(), pe, spin.start_deg)
+    else {
+        return CandidateResult::Reject;
+    };
+    let icon_rect = icon.rect();
+    let icon_side = ICON_DESIGN_SIZE * icon.scale();
+    let icon_origin_world = Point::new(
+        unrotated_origin_world.x + icon_rect.x + (icon_rect.width - icon_side) * 0.5,
+        unrotated_origin_world.y + icon_rect.y + (icon_rect.height - icon_side) * 0.5,
+    );
+
+    // 6. 计算全角度保守扫掠包围盒并提取祖先裁剪链。
+    let half_stroke = icon.stroke_width() * 0.5;
+    let icon_world_box = Rect::new(
+        unrotated_origin_world.x + icon_rect.x - half_stroke,
+        unrotated_origin_world.y + icon_rect.y - half_stroke,
+        icon_rect.width + 2.0 * half_stroke,
+        icon_rect.height + 2.0 * half_stroke,
+    );
+    let max_radius = max_corner_distance(icon_world_box, pivot_world) + 2.0 / dpi_scale;
+    if !max_radius.is_finite() || max_radius <= 0.0 {
+        return CandidateResult::Reject;
+    }
+    let sweep_bounds_world = Rect::new(
+        pivot_world.x - max_radius,
+        pivot_world.y - max_radius,
+        2.0 * max_radius,
+        2.0 * max_radius,
+    );
+
+    let Some(clip_chain) = collect_compositor_clip_chain(pt, item.clip_id) else {
+        return CandidateResult::Reject;
+    };
+    if clip_chain.is_empty() {
+        return CandidateResult::OffscreenCovered(id);
+    }
+    let clip_node = pt.clips.get(item.clip_id);
+    if clip_node.is_empty {
+        return CandidateResult::OffscreenCovered(id);
+    }
+    let vp = Rect::new(0.0, 0.0, scene.viewport.width(), scene.viewport.height());
+    let visible_sweep =
+        intersect_rect(intersect_rect(sweep_bounds_world, clip_node.world_aabb), vp);
+    if visible_sweep.width <= 0.0 || visible_sweep.height <= 0.0 {
+        return CandidateResult::OffscreenCovered(id);
+    }
+
+    // 7. 零上方遮挡检查：展示列表中任意 `other_idx > item_idx` 且非空绘制项与扫掠盒相交即拒绝。
+    candidates.clear();
+    dl.spatial_grid
+        .query_rects(&[sweep_bounds_world], dl.items.len(), candidates);
+    for &other_idx in candidates.iter() {
+        if other_idx <= item_idx {
+            continue;
+        }
+        let other = &dl.items[other_idx as usize];
+        if pt.effects.is_effectively_invisible(other.effect_id)
+            || pt.clips.get(other.clip_id).is_empty
+        {
+            continue;
+        }
+        let other_bounds = effective_paint_bounds(pt, other);
+        let inter = intersect_rect(other_bounds, sweep_bounds_world);
+        if inter.width <= 0.0 || inter.height <= 0.0 {
+            continue;
+        }
+        if item_draws_any_pixels(other, pt) {
+            return CandidateResult::Reject;
+        }
+    }
+
+    // 8. 效果树检查与单一隔离不透明度组 0-LSB 精确底衬色推导。
+    let Some(effective_tint_srgb) = resolve_effective_tint_for_effects(
+        scene,
+        item.effect_id,
+        sweep_bounds_world,
+        paint.rgba,
+        bg_candidates,
+    ) else {
+        return CandidateResult::Reject;
+    };
+
+    let sprite = CompositorSpriteSpec {
+        icon: icon.clone(),
+        fill_explicit: paint.fill_explicit,
+        stroke_explicit: paint.stroke_explicit,
+        has_fill: paint.has_fill,
+        has_stroke: paint.has_stroke,
+        effective_tint_srgb,
+        dpi_scale,
+    };
+    match can_rasterize_compositor_icon(&sprite, MAX_COMPOSITOR_SPRITE_DIM) {
+        Some(true) => {}
+        Some(false) => return CandidateResult::OffscreenCovered(id),
+        None => return CandidateResult::Reject,
+    }
+
+    CandidateResult::Layer(CompositorOffloadLayer {
+        id,
+        item_index: item_idx,
+        icon_origin_world,
+        pivot_world,
+        sweep_bounds_world,
+        dpi_scale,
+        sprite,
+        clip_chain: Arc::from(clip_chain),
+        animation: CompositorAnimation::LinearInfiniteRotate {
+            start_deg: spin.start_deg,
+            deg_per_sec: spin.deg_per_sec,
+            period_sec: spin.period_sec,
+        },
+        epoch_start_ms: spin.epoch_start_ms,
+        sample_time_ms: spin.sample_time_ms,
+    })
+}
+
+fn is_pure_icon_element(pe: &PaintElement, pt: &PropertyTrees, item: &DisplayItem) -> bool {
+    if !pe.text.is_empty()
+        || !pe.decorations.is_empty()
+        || !pe.propagated_decorations.is_empty()
+        || pe.caret.is_some()
+        || pe.image.is_some()
+        || pe.checkbox_native_indicator
+        || !pe.resolved.is_css_visible()
+    {
+        return false;
+    }
+    if pt.effects.get(item.effect_id).has_active_backdrop_filter() {
+        return false;
+    }
+    let style = pe.resolved;
+    let visuals = pe.paint_visuals.as_deref();
+    if style.background().is_some() || style.shadow().is_some() {
+        return false;
+    }
+    if effective_border_widths(pe.visual, style, visuals)
+        .iter()
+        .any(|&w| w > 0.0)
+    {
+        return false;
+    }
+    if style.outline_width() > 0.0
+        && !matches!(
+            visuals.map_or(zenui_style::cascade::BorderStyleVal::Solid, |v| {
+                v.outline_style
+            }),
+            zenui_style::cascade::BorderStyleVal::None
+        )
+    {
+        return false;
+    }
+    if let Some(v) = visuals {
+        if v.box_shadows.as_ref().is_some_and(|s| !s.is_empty()) {
+            return false;
+        }
+        if v.bg_layers
+            .as_ref()
+            .and_then(|l| l.images.as_deref())
+            .is_some_and(|i| !i.is_empty())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_pure_spin_transform(
+    pt: &PropertyTrees,
+    item: &DisplayItem,
+    border_box: Rect,
+    pe: &PaintElement,
+    expected_deg: f32,
+) -> Option<(Point, Point)> {
+    let tnode = pt.transforms.get(item.transform_id);
+    if let Some(parent_id) = tnode.parent
+        && !pt.transforms.get(parent_id).world.is_pure_translation()
+    {
+        return None;
+    }
+    let world = pt
+        .transforms
+        .world_with_offset(item.transform_id, item.local_offset);
+    let [a, b, c, d, tx, ty] = world.components();
+    if !(a.is_finite()
+        && b.is_finite()
+        && c.is_finite()
+        && d.is_finite()
+        && tx.is_finite()
+        && ty.is_finite())
+    {
+        return None;
+    }
+    let (sin_e, cos_e) = expected_deg.to_radians().sin_cos();
+    if (a - cos_e).abs() > 1e-3
+        || (b - sin_e).abs() > 1e-3
+        || (c + sin_e).abs() > 1e-3
+        || (d - cos_e).abs() > 1e-3
+    {
+        return None;
+    }
+    let ref_box = Rect::new(0.0, 0.0, border_box.width, border_box.height);
+    let local_origin = compute_transform_origin(ref_box, pe.paint_visuals.as_deref());
+    let pivot_world = world.map_point(local_origin);
+    let unrotated_origin_world = Point::new(
+        pivot_world.x - local_origin.x,
+        pivot_world.y - local_origin.y,
+    );
+    Some((pivot_world, unrotated_origin_world))
+}
+
+fn max_corner_distance(rect: Rect, pivot: Point) -> f32 {
+    let corners = [
+        (rect.x, rect.y),
+        (rect.right(), rect.y),
+        (rect.right(), rect.bottom()),
+        (rect.x, rect.bottom()),
+    ];
+    corners
+        .into_iter()
+        .map(|(cx, cy)| (cx - pivot.x).hypot(cy - pivot.y))
+        .fold(0.0_f32, f32::max)
+}
+
+/// 沿 `ClipTree` 向上提取可由硬件合成器表达的矩形/圆角裁剪链（外层在前，内层在后）；
+/// 遇 `ClipPath`、非纯平移裁剪变换或非等轴椭圆圆角返回 `None`。
+fn collect_compositor_clip_chain(
+    pt: &PropertyTrees,
+    clip_id: ClipId,
+) -> Option<Vec<CompositorClip>> {
+    let mut rev_clips = Vec::new();
+    let mut cur = clip_id;
+    loop {
+        let node = pt.clips.get(cur);
+        if node.is_empty {
+            return Some(Vec::new());
+        }
+        let tr = pt
+            .transforms
+            .world_with_offset(node.transform_id, node.local_offset);
+        let shift = tr.pure_translation()?;
+        match &node.shape {
+            ClipShape::Rect(r) => {
+                let wr = Rect::new(r.x + shift.x, r.y + shift.y, r.width, r.height);
+                rev_clips.push(CompositorClip {
+                    rect_world: wr,
+                    radii: [0.0; 4],
+                });
+            }
+            ClipShape::RoundedRect { rect, radii } => {
+                let wr = Rect::new(rect.x + shift.x, rect.y + shift.y, rect.width, rect.height);
+                let flat_r = uniform_circular_radii(*radii)?;
+                rev_clips.push(CompositorClip {
+                    rect_world: wr,
+                    radii: flat_r,
+                });
+            }
+            ClipShape::ClipPath(_) => return None,
+        }
+        match node.parent {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    rev_clips.reverse();
+    // 折叠相邻纯轴对齐矩形，减少不必要的外层裁剪视觉节点。
+    let mut collapsed: Vec<CompositorClip> = Vec::with_capacity(rev_clips.len());
+    for clip in rev_clips {
+        let is_rect = clip.radii == [0.0; 4];
+        if is_rect
+            && let Some(last) = collapsed.last_mut()
+            && last.radii == [0.0; 4]
+        {
+            let inter = intersect_rect(last.rect_world, clip.rect_world);
+            if inter.width <= 0.0 || inter.height <= 0.0 {
+                return Some(Vec::new());
+            }
+            last.rect_world = inter;
+            continue;
+        }
+        collapsed.push(clip);
+    }
+    Some(collapsed)
+}
+
+fn uniform_circular_radii(radii: CornerRadii) -> Option<[f32; 4]> {
+    let corners = [radii.tl, radii.tr, radii.br, radii.bl];
+    let mut out = [0.0_f32; 4];
+    for (i, (rx, ry)) in corners.into_iter().enumerate() {
+        if !(rx.is_finite() && ry.is_finite() && rx >= 0.0 && ry >= 0.0) {
+            return None;
+        }
+        if (rx - ry).abs() > 1e-3 {
+            return None;
+        }
+        out[i] = rx as f32;
+    }
+    Some(out)
+}
+
+fn item_draws_any_pixels(item: &DisplayItem, pt: &PropertyTrees) -> bool {
+    match &item.payload {
+        DisplayPayload::Scrollbar(_) => true,
+        DisplayPayload::Element { element: pe, part } => {
+            if !pe.resolved.is_css_visible() {
+                return false;
+            }
+            let has_outline = pe.resolved.outline_width() > 0.0
+                && !matches!(
+                    pe.paint_visuals
+                        .as_deref()
+                        .map_or(zenui_style::cascade::BorderStyleVal::Solid, |v| {
+                            v.outline_style
+                        }),
+                    zenui_style::cascade::BorderStyleVal::None
+                );
+            let has_fg = !pe.text.is_empty()
+                || pe.icon.is_some()
+                || pe.image.is_some()
+                || !pe.decorations.is_empty()
+                || !pe.propagated_decorations.is_empty()
+                || pe.caret.is_some()
+                || pe.checkbox_native_indicator
+                || has_outline;
+            let has_bg = pe.resolved.background().is_some()
+                || pe.resolved.shadow().is_some()
+                || effective_border_widths(pe.visual, pe.resolved, pe.paint_visuals.as_deref())
+                    .iter()
+                    .any(|&w| w > 0.0)
+                || pt.effects.get(item.effect_id).has_active_backdrop_filter()
+                || pe.paint_visuals.as_deref().is_some_and(|v| {
+                    v.box_shadows.as_ref().is_some_and(|s| !s.is_empty())
+                        || v.bg_layers
+                            .as_ref()
+                            .and_then(|l| l.images.as_deref())
+                            .is_some_and(|i| !i.is_empty())
+                });
+            match part {
+                ElementPart::Full => has_fg || has_bg,
+                ElementPart::BackdropOnly => has_bg,
+                ElementPart::ForegroundOnly => has_fg,
+            }
+        }
+    }
+}
+
+/// 解析祖先效果树下的合成器有效直通 sRGB 颜色：
+/// - 无透明祖先：直接返回 `icon_rgba`；
+/// - 单一非嵌套 `0 < α < 1` 隔离不透明度组：校验该组下方在 `sweep_bounds` 内为单一均匀不透明纯色 `P`，
+///   返回 0-LSB 精确等效色 `C_eff = round(α·S_rgb + (1 - α)·P)`、原 alpha `S_a`；
+/// - 嵌套不透明度组、滤镜、混合模式、蒙版、`clip-path` 或非均匀底衬：返回 `None` 退回主渲染路径。
+fn resolve_effective_tint_for_effects(
+    scene: &Scene,
+    start_eid: EffectId,
+    sweep_bounds: Rect,
+    icon_rgba: [u8; 4],
+    bg_candidates: &mut Vec<u32>,
+) -> Option<[u8; 4]> {
+    let pt = &scene.property_trees;
+    let dl = &scene.display_list;
+    let mut opacity_group: Option<(EffectId, f32)> = None;
+    let mut cur = start_eid;
+    loop {
+        let eff = pt.effects.get(cur);
+        if eff.needs_offscreen_slot()
+            || eff.mix_blend_mode != BlendModeVal::Normal
+            || eff.clip_path.is_some()
+        {
+            return None;
+        }
+        if eff.opacity < 1.0 - 1e-6 {
+            if eff.opacity <= 0.0 || opacity_group.is_some() {
+                return None;
+            }
+            opacity_group = Some((cur, eff.opacity));
+        }
+        match eff.parent {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+
+    let Some((group_eid, alpha)) = opacity_group else {
+        return Some(icon_rgba);
+    };
+
+    // 组外底衬起点必须为不透明画布清屏色。
+    if scene.palette.background[3] != 255 {
+        return None;
+    }
+    let group_span_idx = dl.span_of_effect(group_eid)?;
+    let group_start = dl.effect_spans[group_span_idx as usize].item_start;
+    let backdrop =
+        resolve_uniform_opaque_backdrop_before(scene, group_start, sweep_bounds, bg_candidates)?;
+    Some(blend_opacity_group_effective_tint(
+        icon_rgba, alpha, backdrop,
+    ))
+}
+
+/// 隔离不透明度组 0-LSB 恒等配色公式：`C_eff = round(α·S_rgb + (1 - α)·P)`，保留原 alpha `S_a`。
+pub(crate) fn blend_opacity_group_effective_tint(
+    icon_rgba: [u8; 4],
+    group_alpha: f32,
+    backdrop_opaque_rgba: [u8; 4],
+) -> [u8; 4] {
+    let a = group_alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let mix = |s: u8, p: u8| -> u8 {
+        (a * f32::from(s) + inv * f32::from(p))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        mix(icon_rgba[0], backdrop_opaque_rgba[0]),
+        mix(icon_rgba[1], backdrop_opaque_rgba[1]),
+        mix(icon_rgba[2], backdrop_opaque_rgba[2]),
+        icon_rgba[3],
+    ]
+}
+
+fn resolve_uniform_opaque_backdrop_before(
+    scene: &Scene,
+    group_item_start: u32,
+    sweep_bounds: Rect,
+    bg_candidates: &mut Vec<u32>,
+) -> Option<[u8; 4]> {
+    let pt = &scene.property_trees;
+    let dl = &scene.display_list;
+    let mut color = scene.palette.background;
+    if color[3] != 255 {
+        return None;
+    }
+
+    bg_candidates.clear();
+    dl.spatial_grid
+        .query_rects(&[sweep_bounds], group_item_start as usize, bg_candidates);
+
+    for &idx in bg_candidates.iter() {
+        if idx >= group_item_start {
+            continue;
+        }
+        let item = &dl.items[idx as usize];
+        if pt.effects.is_effectively_invisible(item.effect_id)
+            || pt.clips.get(item.clip_id).is_empty
+        {
+            continue;
+        }
+        let eff_bounds = effective_paint_bounds(pt, item);
+        let inter = intersect_rect(eff_bounds, sweep_bounds);
+        if inter.width <= 0.0 || inter.height <= 0.0 {
+            continue;
+        }
+        if !item_draws_any_pixels(item, pt) {
+            continue;
+        }
+        let fill = uniform_solid_fill_covering(item, pt, sweep_bounds, scene.palette)?;
+        if fill[3] > 0 {
+            color = src_over_opaque(color, fill);
+        }
+    }
+    Some(color)
+}
+
+/// 校验单个展示项在 `target` 区域内是否严格贡献一块单一均匀纯色（无边框、阴影、渐变、圆角边、
+/// 裁剪边或任何前景内容穿入 `target`）；若成立返回其直通 RGBA（透明返回 `[0; 4]`），否则返回 `None`。
+fn uniform_solid_fill_covering(
+    item: &DisplayItem,
+    pt: &PropertyTrees,
+    target: Rect,
+    palette: RenderPalette,
+) -> Option<[u8; 4]> {
+    let DisplayPayload::Element { element: pe, part } = &item.payload else {
+        return None;
+    };
+    if matches!(part, ElementPart::ForegroundOnly) {
+        return None;
+    }
+    // 要求无前景内容、无滤镜/混合/蒙版/内阴影/背景图层，且祖先不透明度全为 1.0。
+    // 外阴影与非负偏移外轮廓严格绘制在边框盒外部，不侵入本元素平坦内部安全区。
+    if !pe.text.is_empty()
+        || pe.icon.is_some()
+        || pe.image.is_some()
+        || !pe.decorations.is_empty()
+        || !pe.propagated_decorations.is_empty()
+        || pe.caret.is_some()
+        || pe.checkbox_native_indicator
+    {
+        return None;
+    }
+    let mut cur_e = item.effect_id;
+    loop {
+        let eff = pt.effects.get(cur_e);
+        if eff.needs_offscreen_slot()
+            || eff.mix_blend_mode != BlendModeVal::Normal
+            || eff.clip_path.is_some()
+            || eff.opacity < 1.0 - 1e-6
+        {
+            return None;
+        }
+        match eff.parent {
+            Some(p) => cur_e = p,
+            None => break,
+        }
+    }
+    let mut pad_inset = [0.0_f32; 4];
+    if pe.resolved.outline_width() > 0.0
+        && pe.resolved.outline_offset() < 0.0
+        && !matches!(
+            pe.paint_visuals
+                .as_deref()
+                .map_or(zenui_style::cascade::BorderStyleVal::Solid, |v| {
+                    v.outline_style
+                }),
+            zenui_style::cascade::BorderStyleVal::None
+        )
+    {
+        return None;
+    }
+    if let Some(v) = pe.paint_visuals.as_deref() {
+        if v.box_shadows
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|sh| sh.inset))
+        {
+            return None;
+        }
+        match v.bg_clip {
+            zenui_style::cascade::BackgroundBoxVal::BorderBox
+            | zenui_style::cascade::BackgroundBoxVal::PaddingBox => {}
+            zenui_style::cascade::BackgroundBoxVal::ContentBox => {
+                pad_inset = pe.padding;
+            }
+            zenui_style::cascade::BackgroundBoxVal::Text
+            | zenui_style::cascade::BackgroundBoxVal::BorderArea
+            | zenui_style::cascade::BackgroundBoxVal::BorderAreaText => return None,
+        }
+        if let Some(layers) = v.bg_layers.as_ref() {
+            if layers.images.as_deref().is_some_and(|i| !i.is_empty()) {
+                return None;
+            }
+            if let Some(clips) = layers.clips.as_deref() {
+                for &clip in clips {
+                    match clip {
+                        zenui_style::cascade::BackgroundBoxVal::BorderBox
+                        | zenui_style::cascade::BackgroundBoxVal::PaddingBox => {}
+                        zenui_style::cascade::BackgroundBoxVal::ContentBox => {
+                            pad_inset = pe.padding;
+                        }
+                        zenui_style::cascade::BackgroundBoxVal::Text
+                        | zenui_style::cascade::BackgroundBoxVal::BorderArea
+                        | zenui_style::cascade::BackgroundBoxVal::BorderAreaText => return None,
+                    }
+                }
+            }
+        }
+    }
+
+    let shift = pt
+        .transforms
+        .world_with_offset(item.transform_id, item.local_offset)
+        .pure_translation()?;
+    let box_world = Rect::new(
+        pe.rect.x + shift.x,
+        pe.rect.y + shift.y,
+        pe.rect.width,
+        pe.rect.height,
+    );
+    let bw = effective_border_widths(pe.visual, pe.resolved, pe.paint_visuals.as_deref());
+    let radii = CornerRadii::resolve(
+        pe.resolved,
+        pe.paint_visuals.as_deref(),
+        vello_gpu::kurbo::Rect::new(
+            0.0,
+            0.0,
+            f64::from(pe.rect.width),
+            f64::from(pe.rect.height),
+        ),
+    );
+    let max_r_x = radii.tl.0.max(radii.tr.0).max(radii.br.0).max(radii.bl.0) as f32;
+    let max_r_y = radii.tl.1.max(radii.tr.1).max(radii.br.1).max(radii.bl.1) as f32;
+
+    // 校验 `target` 严格落在本元素无边框、无圆角曲面的平坦内部区，且不被任何祖先裁剪边缘切割。
+    let safe_x0 = box_world.x + (bw[3] + pad_inset[3]).max(max_r_x) + 1.0;
+    let safe_y0 = box_world.y + (bw[0] + pad_inset[0]).max(max_r_y) + 1.0;
+    let safe_x1 = box_world.right() - (bw[1] + pad_inset[1]).max(max_r_x) - 1.0;
+    let safe_y1 = box_world.bottom() - (bw[2] + pad_inset[2]).max(max_r_y) - 1.0;
+    if target.x < safe_x0
+        || target.y < safe_y0
+        || target.right() > safe_x1
+        || target.bottom() > safe_y1
+    {
+        return None;
+    }
+
+    // 校验该底衬元素的每一级祖先裁剪都完整包含 `target`（连同圆角安全内缩）。
+    let clips = collect_compositor_clip_chain(pt, item.clip_id)?;
+    for clip in &clips {
+        let mr = clip.radii.into_iter().fold(0.0_f32, f32::max);
+        if target.x < clip.rect_world.x + mr + 1.0
+            || target.y < clip.rect_world.y + mr + 1.0
+            || target.right() > clip.rect_world.right() - mr - 1.0
+            || target.bottom() > clip.rect_world.bottom() - mr - 1.0
+        {
+            return None;
+        }
+    }
+
+    let bg_rgba = match pe.resolved.background() {
+        Some(c) => resolve_color(c),
+        None => {
+            // 若背景未设置且存在任何边框，上面已确认 `target` 位于边框内侧安全区，因此此处透明无贡献。
+            let _ = palette;
+            [0, 0, 0, 0]
+        }
+    };
+    Some(bg_rgba)
+}
+
+#[inline]
+fn src_over_opaque(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+    if src[3] == 255 {
+        return src;
+    }
+    if src[3] == 0 {
+        return dst;
+    }
+    let a = u32::from(src[3]);
+    let inv = 255 - a;
+    [
+        ((u32::from(src[0]) * a + u32::from(dst[0]) * inv + 127) / 255) as u8,
+        ((u32::from(src[1]) * a + u32::from(dst[1]) * inv + 127) / 255) as u8,
+        ((u32::from(src[2]) * a + u32::from(dst[2]) * inv + 127) / 255) as u8,
+        255,
+    ]
+}

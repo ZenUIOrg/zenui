@@ -92,9 +92,9 @@ pub(super) fn layout_end_extent(layout: &Layout<()>) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-/// 单源外联 `break_all_lines` 入口，阻止编译器在 5 个调用点各展开一份 ~76 KiB 内联副本。
+/// 单源外联 `break_all_lines` 入口，阻止编译器在多处调用点各展开一份内联副本。
 #[inline(never)]
-fn break_all_lines_outlined(layout: &mut Layout<()>, max_advance: Option<f32>) {
+pub(super) fn break_all_lines_outlined(layout: &mut Layout<()>, max_advance: Option<f32>) {
     layout.break_all_lines(max_advance);
 }
 

@@ -682,96 +682,25 @@ impl SdfMaskAtlas {
         has_fill_paint: bool,
         has_stroke_paint: bool,
     ) -> Option<AtlasSlot> {
-        let icon_scale = icon.scale();
-        if !(icon_scale.is_finite()
-            && icon_scale > 0.0
-            && phys_scale.is_finite()
-            && phys_scale > 0.0)
-        {
-            return None;
-        }
-        let design_to_phys = icon_scale * phys_scale;
-        if !(design_to_phys.is_finite() && design_to_phys > 0.0) {
-            return None;
-        }
-
-        let rect = icon.rect();
-        let side = ICON_DESIGN_SIZE * icon_scale;
-        let origin_x = rect.x + (rect.width - side) * 0.5;
-        let origin_y = rect.y + (rect.height - side) * 0.5;
-        let half = icon.stroke_width() * 0.5;
-        let clip_x0 = ((rect.x - half) - origin_x) * phys_scale;
-        let clip_y0 = ((rect.y - half) - origin_y) * phys_scale;
-        let clip_x1 = ((rect.right() + half) - origin_x) * phys_scale;
-        let clip_y1 = ((rect.bottom() + half) - origin_y) * phys_scale;
-        if !(clip_x0.is_finite()
-            && clip_y0.is_finite()
-            && clip_x1.is_finite()
-            && clip_y1.is_finite())
-        {
-            return None;
-        }
-
-        // 确认所有子路径膨胀半线宽后均落入标准内容裁剪盒内；超界自定义图标回退 Vello 保持精确裁边。
-        let clip_design_x0 = f64::from(clip_x0 / design_to_phys);
-        let clip_design_y0 = f64::from(clip_y0 / design_to_phys);
-        let clip_design_x1 = f64::from(clip_x1 / design_to_phys);
-        let clip_design_y1 = f64::from(clip_y1 / design_to_phys);
-        let half_design = f64::from(icon.stroke()) * 0.5;
-        let mut has_any_draw = false;
-        for path in icon.shape().paths() {
-            let should_fill = path.is_filled() || fill_explicit;
-            let should_stroke = !path.is_filled() || stroke_explicit;
-            let draw_fill = should_fill && has_fill_paint;
-            let draw_stroke = should_stroke && icon.stroke() > 0.0 && has_stroke_paint;
-            if !draw_fill && !draw_stroke {
-                continue;
-            }
-            let bez = path.design_bez_path();
-            if bez.elements().is_empty() {
-                continue;
-            }
-            let pad = if draw_stroke { half_design } else { 0.0 };
-            let bb = bez.bounding_box();
-            if !(bb.x0.is_finite() && bb.y0.is_finite() && bb.x1.is_finite() && bb.y1.is_finite()) {
-                return None;
-            }
-            if bb.x0 - pad < clip_design_x0 - 1e-3
-                || bb.y0 - pad < clip_design_y0 - 1e-3
-                || bb.x1 + pad > clip_design_x1 + 1e-3
-                || bb.y1 + pad > clip_design_y1 + 1e-3
-            {
-                return None;
-            }
-            has_any_draw = true;
-        }
-        if !has_any_draw {
+        let Some(metrics) = compute_icon_tile_metrics(
+            icon,
+            phys_scale,
+            fill_explicit,
+            stroke_explicit,
+            has_fill_paint,
+            has_stroke_paint,
+            MAX_TILE_DIM,
+        )?
+        else {
             return Some(AtlasSlot::Empty);
-        }
-
-        let min_x = clip_x0.floor() as i64;
-        let min_y = clip_y0.floor() as i64;
-        let max_x = clip_x1.ceil() as i64;
-        let max_y = clip_y1.ceil() as i64;
-        let w_i64 = max_x.saturating_sub(min_x);
-        let h_i64 = max_y.saturating_sub(min_y);
-        if w_i64 <= 0 || h_i64 <= 0 {
-            return Some(AtlasSlot::Empty);
-        }
-        if w_i64 > i64::from(MAX_TILE_DIM)
-            || h_i64 > i64::from(MAX_TILE_DIM)
-            || min_x < i64::from(i16::MIN)
-            || min_x > i64::from(i16::MAX)
-            || min_y < i64::from(i16::MIN)
-            || min_y > i64::from(i16::MAX)
-        {
-            return None;
-        }
-
-        let w = w_i64 as u16;
-        let h = h_i64 as u16;
-        let min_x = min_x as i32;
-        let min_y = min_y as i32;
+        };
+        let IconTileMetrics {
+            design_to_phys,
+            min_x,
+            min_y,
+            w,
+            h,
+        } = metrics;
         let design_stroke = if icon.stroke() == 0.0 {
             0.0
         } else {
@@ -799,65 +728,25 @@ impl SdfMaskAtlas {
         let content_x = slot_x + 1;
         let content_y = slot_y + 1;
 
-        let transform = Affine::translate((-f64::from(min_x), -f64::from(min_y)))
-            * Affine::scale(f64::from(design_to_phys));
-        let stroke_style = Stroke::new(f64::from(design_stroke))
-            .with_caps(Cap::Round)
-            .with_join(Join::Round);
-
-        let mut first_op = true;
-        for path in icon.shape().paths() {
-            let bez = path.design_bez_path();
-            if bez.elements().is_empty() {
-                continue;
-            }
-            let should_fill = path.is_filled() || fill_explicit;
-            let should_stroke = !path.is_filled() || stroke_explicit;
-            if should_fill && has_fill_paint {
-                self.strip_gen.reset(w, h);
-                self.strip_storage.clear();
-                self.strip_gen.generate_filled_path(
-                    bez.elements().iter().copied(),
-                    Fill::NonZero,
-                    transform,
-                    None,
-                    &mut self.strip_storage,
-                    None,
-                );
-                blit_strips_to_atlas(
-                    &mut self.cpu_pixels,
-                    &self.strip_storage,
-                    content_x,
-                    content_y,
-                    w,
-                    h,
-                    !first_op,
-                );
-                first_op = false;
-            }
-            if should_stroke && design_stroke > 0.0 && has_stroke_paint {
-                self.strip_gen.reset(w, h);
-                self.strip_storage.clear();
-                self.strip_gen.generate_stroked_path(
-                    bez.elements().iter().copied(),
-                    &stroke_style,
-                    transform,
-                    None,
-                    &mut self.strip_storage,
-                    None,
-                );
-                blit_strips_to_atlas(
-                    &mut self.cpu_pixels,
-                    &self.strip_storage,
-                    content_x,
-                    content_y,
-                    w,
-                    h,
-                    !first_op,
-                );
-                first_op = false;
-            }
-        }
+        rasterize_icon_to_plane(
+            icon,
+            design_to_phys,
+            design_stroke,
+            fill_explicit,
+            stroke_explicit,
+            has_fill_paint,
+            has_stroke_paint,
+            min_x,
+            min_y,
+            w,
+            h,
+            &mut self.strip_gen,
+            &mut self.strip_storage,
+            &mut self.cpu_pixels,
+            ATLAS_DIM as usize,
+            content_x,
+            content_y,
+        );
 
         let rect = AtlasRect {
             x: content_x,
@@ -1000,9 +889,31 @@ fn blit_strips_to_atlas(
     h: u16,
     src_over: bool,
 ) {
+    blit_strips_to_plane(
+        cpu_pixels,
+        ATLAS_DIM as usize,
+        storage,
+        dst_x,
+        dst_y,
+        w,
+        h,
+        src_over,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_strips_to_plane(
+    cpu_pixels: &mut [u8],
+    stride: usize,
+    storage: &StripStorage,
+    dst_x: u16,
+    dst_y: u16,
+    w: u16,
+    h: u16,
+    src_over: bool,
+) {
     let tile_bounds = RectU16::new(0, 0, w.div_ceil(4), h.div_ceil(4));
     let alphas = &storage.alphas;
-    let stride = ATLAS_DIM as usize;
     let ox = usize::from(dst_x);
     let oy = usize::from(dst_y);
     let wu = usize::from(w);
@@ -1057,6 +968,282 @@ fn blit_strips_to_atlas(
             }
         },
     );
+}
+
+#[derive(Clone, Copy)]
+struct IconTileMetrics {
+    design_to_phys: f32,
+    min_x: i32,
+    min_y: i32,
+    w: u16,
+    h: u16,
+}
+
+/// 校验并计算矢量图标未旋转物理瓦片尺寸与偏移（`SdfMaskAtlas` 与合成器精灵单源共用）。
+///
+/// 返回 `None` 表示越界、非有限或超限须回退；`Some(None)` 表示无可见像素；`Some(Some(m))` 表示可光栅化。
+#[allow(clippy::too_many_arguments)]
+fn compute_icon_tile_metrics(
+    icon: &IconElement,
+    phys_scale: f32,
+    fill_explicit: bool,
+    stroke_explicit: bool,
+    has_fill_paint: bool,
+    has_stroke_paint: bool,
+    max_dim: u16,
+) -> Option<Option<IconTileMetrics>> {
+    let icon_scale = icon.scale();
+    if !(icon_scale.is_finite() && icon_scale > 0.0 && phys_scale.is_finite() && phys_scale > 0.0) {
+        return None;
+    }
+    let design_to_phys = icon_scale * phys_scale;
+    if !(design_to_phys.is_finite() && design_to_phys > 0.0) {
+        return None;
+    }
+
+    let rect = icon.rect();
+    let side = ICON_DESIGN_SIZE * icon_scale;
+    let origin_x = rect.x + (rect.width - side) * 0.5;
+    let origin_y = rect.y + (rect.height - side) * 0.5;
+    let half = icon.stroke_width() * 0.5;
+    let clip_x0 = ((rect.x - half) - origin_x) * phys_scale;
+    let clip_y0 = ((rect.y - half) - origin_y) * phys_scale;
+    let clip_x1 = ((rect.right() + half) - origin_x) * phys_scale;
+    let clip_y1 = ((rect.bottom() + half) - origin_y) * phys_scale;
+    if !(clip_x0.is_finite() && clip_y0.is_finite() && clip_x1.is_finite() && clip_y1.is_finite()) {
+        return None;
+    }
+
+    let clip_design_x0 = f64::from(clip_x0 / design_to_phys);
+    let clip_design_y0 = f64::from(clip_y0 / design_to_phys);
+    let clip_design_x1 = f64::from(clip_x1 / design_to_phys);
+    let clip_design_y1 = f64::from(clip_y1 / design_to_phys);
+    let half_design = f64::from(icon.stroke()) * 0.5;
+    let mut has_any_draw = false;
+    for path in icon.shape().paths() {
+        let should_fill = path.is_filled() || fill_explicit;
+        let should_stroke = !path.is_filled() || stroke_explicit;
+        let draw_fill = should_fill && has_fill_paint;
+        let draw_stroke = should_stroke && icon.stroke() > 0.0 && has_stroke_paint;
+        if !draw_fill && !draw_stroke {
+            continue;
+        }
+        let bez = path.design_bez_path();
+        if bez.elements().is_empty() {
+            continue;
+        }
+        let pad = if draw_stroke { half_design } else { 0.0 };
+        let bb = bez.bounding_box();
+        if !(bb.x0.is_finite() && bb.y0.is_finite() && bb.x1.is_finite() && bb.y1.is_finite()) {
+            return None;
+        }
+        if bb.x0 - pad < clip_design_x0 - 1e-3
+            || bb.y0 - pad < clip_design_y0 - 1e-3
+            || bb.x1 + pad > clip_design_x1 + 1e-3
+            || bb.y1 + pad > clip_design_y1 + 1e-3
+        {
+            return None;
+        }
+        has_any_draw = true;
+    }
+    if !has_any_draw {
+        return Some(None);
+    }
+
+    let min_x = clip_x0.floor() as i64;
+    let min_y = clip_y0.floor() as i64;
+    let max_x = clip_x1.ceil() as i64;
+    let max_y = clip_y1.ceil() as i64;
+    let w_i64 = max_x.saturating_sub(min_x);
+    let h_i64 = max_y.saturating_sub(min_y);
+    if w_i64 <= 0 || h_i64 <= 0 {
+        return Some(None);
+    }
+    if w_i64 > i64::from(max_dim)
+        || h_i64 > i64::from(max_dim)
+        || min_x < i64::from(i16::MIN)
+        || min_x > i64::from(i16::MAX)
+        || min_y < i64::from(i16::MIN)
+        || min_y > i64::from(i16::MAX)
+    {
+        return None;
+    }
+    Some(Some(IconTileMetrics {
+        design_to_phys,
+        min_x: min_x as i32,
+        min_y: min_y as i32,
+        w: w_i64 as u16,
+        h: h_i64 as u16,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_icon_to_plane(
+    icon: &IconElement,
+    design_to_phys: f32,
+    design_stroke: f32,
+    fill_explicit: bool,
+    stroke_explicit: bool,
+    has_fill_paint: bool,
+    has_stroke_paint: bool,
+    min_x: i32,
+    min_y: i32,
+    w: u16,
+    h: u16,
+    strip_gen: &mut StripGenerator,
+    strip_storage: &mut StripStorage,
+    plane: &mut [u8],
+    plane_stride: usize,
+    dst_x: u16,
+    dst_y: u16,
+) {
+    let transform = Affine::translate((-f64::from(min_x), -f64::from(min_y)))
+        * Affine::scale(f64::from(design_to_phys));
+    let stroke_style = Stroke::new(f64::from(design_stroke))
+        .with_caps(Cap::Round)
+        .with_join(Join::Round);
+    let mut first_op = true;
+    for path in icon.shape().paths() {
+        let bez = path.design_bez_path();
+        if bez.elements().is_empty() {
+            continue;
+        }
+        let should_fill = path.is_filled() || fill_explicit;
+        let should_stroke = !path.is_filled() || stroke_explicit;
+        if should_fill && has_fill_paint {
+            strip_gen.reset(w, h);
+            strip_storage.clear();
+            strip_gen.generate_filled_path(
+                bez.elements().iter().copied(),
+                Fill::NonZero,
+                transform,
+                None,
+                strip_storage,
+                None,
+            );
+            blit_strips_to_plane(
+                plane,
+                plane_stride,
+                strip_storage,
+                dst_x,
+                dst_y,
+                w,
+                h,
+                !first_op,
+            );
+            first_op = false;
+        }
+        if should_stroke && design_stroke > 0.0 && has_stroke_paint {
+            strip_gen.reset(w, h);
+            strip_storage.clear();
+            strip_gen.generate_stroked_path(
+                bez.elements().iter().copied(),
+                &stroke_style,
+                transform,
+                None,
+                strip_storage,
+                None,
+            );
+            blit_strips_to_plane(
+                plane,
+                plane_stride,
+                strip_storage,
+                dst_x,
+                dst_y,
+                w,
+                h,
+                !first_op,
+            );
+            first_op = false;
+        }
+    }
+}
+
+/// 校验合成器离载图标是否满足物理瓦片尺寸与轮廓裁剪守卫（单源复用 `SdfMaskAtlas` 判定）。
+pub(crate) fn can_rasterize_compositor_icon(
+    sprite: &crate::scene::CompositorSpriteSpec,
+    max_dim: u16,
+) -> Option<bool> {
+    compute_icon_tile_metrics(
+        &sprite.icon,
+        sprite.dpi_scale,
+        sprite.fill_explicit,
+        sprite.stroke_explicit,
+        sprite.has_fill,
+        sprite.has_stroke,
+        max_dim,
+    )
+    .map(|opt| opt.is_some())
+}
+
+/// 为原生平台合成器（如 DirectComposition）将未旋转 0° 矢量图标光栅化为带 1px 透明保护环的
+/// 预乘 `BGRA8` 像素瓦片，覆盖率与着色舍入同源对齐 `SdfMaskAtlas` 与 `sdf_sprite.wgsl`。
+pub fn rasterize_compositor_icon_bgra(
+    sprite: &crate::scene::CompositorSpriteSpec,
+) -> Option<crate::scene::RasterizedCompositorSprite> {
+    let metrics = compute_icon_tile_metrics(
+        &sprite.icon,
+        sprite.dpi_scale,
+        sprite.fill_explicit,
+        sprite.stroke_explicit,
+        sprite.has_fill,
+        sprite.has_stroke,
+        crate::scene::MAX_COMPOSITOR_SPRITE_DIM,
+    )??;
+    let pw = usize::from(metrics.w) + 2;
+    let ph = usize::from(metrics.h) + 2;
+    let mut alpha_plane = vec![0_u8; pw * ph];
+    let mut strip_gen = StripGenerator::new(metrics.w, metrics.h, Level::new());
+    let mut strip_storage = StripStorage::default();
+    let design_stroke = if sprite.icon.stroke() == 0.0 {
+        0.0
+    } else {
+        sprite.icon.stroke()
+    };
+    rasterize_icon_to_plane(
+        &sprite.icon,
+        metrics.design_to_phys,
+        design_stroke,
+        sprite.fill_explicit,
+        sprite.stroke_explicit,
+        sprite.has_fill,
+        sprite.has_stroke,
+        metrics.min_x,
+        metrics.min_y,
+        metrics.w,
+        metrics.h,
+        &mut strip_gen,
+        &mut strip_storage,
+        &mut alpha_plane,
+        pw,
+        1,
+        1,
+    );
+
+    let [r, g, b, tint_a] = sprite.effective_tint_srgb;
+    let mut premul_bgra = vec![0_u8; pw * ph * 4];
+    for (i, &cov) in alpha_plane.iter().enumerate() {
+        if cov == 0 || tint_a == 0 {
+            continue;
+        }
+        let a_eff = ((u32::from(cov) * u32::from(tint_a) + 127) / 255) as u8;
+        if a_eff == 0 {
+            continue;
+        }
+        let off = i * 4;
+        premul_bgra[off] = ((u32::from(b) * u32::from(a_eff) + 127) / 255) as u8;
+        premul_bgra[off + 1] = ((u32::from(g) * u32::from(a_eff) + 127) / 255) as u8;
+        premul_bgra[off + 2] = ((u32::from(r) * u32::from(a_eff) + 127) / 255) as u8;
+        premul_bgra[off + 3] = a_eff;
+    }
+
+    Some(crate::scene::RasterizedCompositorSprite {
+        width: metrics.w,
+        height: metrics.h,
+        bearing_x: metrics.min_x as i16,
+        bearing_y: metrics.min_y as i16,
+        premul_bgra,
+    })
 }
 
 #[cfg(test)]

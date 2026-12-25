@@ -5,12 +5,15 @@
 //! 丢失回调只置位信号并投递合并消息，恢复在 UI 线程按代际与丢失序号推进。
 
 pub(super) mod dcomp;
+pub(super) mod offload;
 
 pub(super) use dcomp::{
     DCompWindowState, ResizeSyncFence, StagedResizeFrame, StagedWindowPresentation,
     backdrop_surface_configuration, bucket_512, create_visual_surface, surface_configuration,
     sync_backdrop_surface,
 };
+pub(in crate::host) use offload::schedule_motion_frame;
+pub(super) use offload::{CompositorOffloadHost, schedule_motion_frame_for};
 
 use super::*;
 
@@ -21,7 +24,7 @@ use crate::host::scroll::{
     PendingRowWindows, adopt_container_offsets, adopt_scroll_offset, apply_smooth_scroll_updates,
     pending_row_windows,
 };
-use crate::host::window::{MOTION_TIMER, host_window_ex_style};
+use crate::host::window::host_window_ex_style;
 
 /// 请求下一条宿主回合重绘；事实处理器不能在渲染中递归构建下一帧。
 pub(in crate::host) fn request_repaint(window: &WindowHost) {
@@ -400,8 +403,15 @@ impl Host {
         window.staged_resize_frame = None;
         let (width, height) = client_size(window.hwnd())?;
         if width == 0 || height == 0 {
-            // 零尺寸（如最小化）没有可呈现的帧；撤销动画定时器并清空同步时钟，
+            // 零尺寸（如最小化）没有可呈现的帧；撤销动画/光标定时器、卸除离载视觉并清空同步时钟，
             // 避免最小化期间空转或恢复后因陈旧时钟产生大幅跳帧。
+            window.offload.clear(window.dcomp.as_ref());
+            if let Some(timer) = window.blink_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -429,6 +439,9 @@ impl Host {
         }
         let scene =
             self.build_scene_with_reveal(window, snapshot, delta, width, height, snapshot_changed)?;
+        if !self.presented_since_rebuild {
+            crate::host::window::trace_startup("render:build_scene_done");
+        }
         // 行带几何来自第一遍；行窗口结构 turn 在场景构建之外应用，只有真的
         // 变化时才用运行时的新快照建第二遍。行带顶端锚定在内容起点，两遍
         // 场景的偏移一致且精确。
@@ -460,10 +473,25 @@ impl Host {
             window,
             scene.palette().background,
         );
+        let allow_offload = self.show_windows && !self.adapter_is_warp && !window.in_size_move;
+        let offload_stage = window.offload.sync_stage(
+            &self._instance,
+            &self.adapter,
+            &self.device,
+            &self.queue,
+            window.dcomp.as_ref(),
+            &scene,
+            allow_offload,
+        );
+        if !self.presented_since_rebuild {
+            crate::host::window::trace_startup("render:offload_sync_done");
+        }
         // 调色板由场景按 `SceneEnv` 主题派生；它也是绘制记录的失效输入。
-        // 先按已应用记录产出 damage，再决定是否呈现：零 damage 的帧不重建
+        // 先按已应用记录与主交换链省略项产出 damage，再决定是否呈现：零 damage 的帧不重建
         // 记录，也不请求重绘。被跳过的帧不推进基线，下一次绘制重试同一份。
-        let stats = window.paint.prepare(&scene);
+        let stats = window
+            .paint
+            .prepare_with_omissions(&scene, &offload_stage.omitted_items);
         let swap_exact =
             window.surface_config.width == width && window.surface_config.height == height;
         let use_persistent = swap_exact
@@ -475,13 +503,19 @@ impl Host {
         if stats.damage().is_empty()
             && !window.paint_region
             && !window.surface_needs_present
+            && !offload_stage.needs_fence_sync
             && (!use_persistent
                 || (window.persistent_target.is_valid()
                     && !window.persistent_target.has_uncommitted_dirty()))
             && self.idle_frame_presentable()
         {
             if let Some(dcomp) = window.dcomp.as_mut() {
-                dcomp.update_clip_and_commit(width, height)?;
+                dcomp.update_clip_and_commit_with_force(
+                    width,
+                    height,
+                    offload_stage.dcomp_dirty,
+                )?;
+                window.offload.mark_committed();
             }
             window.last_presented_geom = Some((
                 width,
@@ -509,6 +543,7 @@ impl Host {
             // 场景可能携带不改变像素的更新（例如焦点几何边界）；候选窗口
             // 位置仍按最新场景结算。
             self.position_ime(window, snapshot);
+            self.sync_caret_blink_timer(window, snapshot);
             schedule_motion_frame(self, window);
             return Ok(true);
         }
@@ -534,7 +569,8 @@ impl Host {
                     schedule_motion_frame_for(
                         self,
                         window,
-                        scene.is_animating().then(|| scene.frame_delay()).flatten(),
+                        scene.cpu_frame_delay(window.offload.realized_ids()),
+                        scene.is_animating(),
                     );
                     return Ok(false);
                 }
@@ -580,9 +616,10 @@ impl Host {
                     .usage
                     .contains(wgpu::TextureUsages::COPY_DST);
             let submitted_full_frame = if use_persistent {
-                let render_stats = match self.renderer.render_prepared_persistent(
+                let render_stats = match self.renderer.render_prepared_persistent_with_omissions(
                     &scene,
                     &mut window.paint,
+                    &offload_stage.omitted_items,
                     &mut window.persistent_target,
                     &mut encoder,
                 ) {
@@ -611,10 +648,13 @@ impl Host {
             } else {
                 window.persistent_target.invalidate();
                 let view = frame.texture.create_view(&Default::default());
-                if let Err(error) =
-                    self.renderer
-                        .render_prepared(&scene, &mut window.paint, &view, &mut encoder)
-                {
+                if let Err(error) = self.renderer.render_prepared_with_omissions(
+                    &scene,
+                    &mut window.paint,
+                    &offload_stage.omitted_items,
+                    &view,
+                    &mut encoder,
+                ) {
                     if reconfigured {
                         return Err(HostError::Render(error));
                     }
@@ -624,18 +664,32 @@ impl Host {
                 None
             };
             self.queue.submit([encoder.finish()]);
+            if !self.presented_since_rebuild {
+                crate::host::window::trace_startup("render:encode_submit_done");
+            }
             if let Some(was_full) = submitted_full_frame {
                 window
                     .persistent_target
                     .commit_submitted(scene.build_id(), was_full);
             }
+            if offload_stage.needs_fence_sync
+                && !self.adapter_is_warp
+                && let Some(fence) = self.resize_fence.as_mut()
+            {
+                fence.signal_and_wait(&self.queue, 4);
+            }
             self.queue.present(frame);
+            if let Some(dcomp) = window.dcomp.as_mut() {
+                dcomp.update_clip_and_commit_with_force(
+                    width,
+                    height,
+                    offload_stage.dcomp_dirty,
+                )?;
+                window.offload.mark_committed();
+            }
             // 立即推进一次非阻塞维护，让 `wgpu-core` 及时回收上一帧延迟释放的临时缓冲与绑定组。
             let _ = self.device.poll(wgpu::PollType::Poll);
             window.surface_needs_present = false;
-            if let Some(dcomp) = window.dcomp.as_mut() {
-                dcomp.update_clip_and_commit(width, height)?;
-            }
             window.last_presented_geom = Some((
                 width,
                 height,
@@ -674,6 +728,7 @@ impl Host {
                 request_repaint(window);
             }
             self.position_ime(window, snapshot);
+            self.sync_caret_blink_timer(window, snapshot);
             schedule_motion_frame(self, window);
             return Ok(true);
         }
@@ -1066,6 +1121,7 @@ impl Host {
         //（销毁旧 `IDCompositionTarget`）与旧围栏，否则同一 HWND 重建目标会报 `WINDOW_ALREADY_COMPOSED`。
         for window in self.windows.values_mut() {
             window.staged_resize_frame = None;
+            window.offload.clear(window.dcomp.as_ref());
             window.surface = None;
             window.backdrop_surface = None;
             window.dcomp = None;
@@ -1187,6 +1243,7 @@ impl Host {
                     "the device is lost; a surface cannot be created on it",
                 )));
             }
+            window.offload.clear(window.dcomp.as_ref());
             window.backdrop_surface = None;
             window.dcomp = None;
             window.backdrop_color = None;
@@ -1761,91 +1818,6 @@ fn sync_motion_clock(window: &mut WindowHost, now: Instant, delta: Duration) {
         window.scene_cache.advance(delta);
     }
     window.motion_clock = Some(now);
-}
-
-/// 按已提交场景的动画状态与平滑滚动追踪器安排或撤销下一帧。
-///
-/// 可见窗口处于活跃动画或平滑滚动区间（`delay <= 20ms`）时交由 DWM VBlank 节拍器按显示器
-/// 原生刷新率（60–360Hz）驱动，摆脱 Win32 `WM_TIMER` ~15.6ms 的硬件时钟粒度限制；
-/// 长延迟（如 `animation-delay` 等待期）与隐藏测试宿主继续使用 `WM_TIMER`。
-pub(in crate::host) fn schedule_motion_frame(host: &mut Host, window: &mut WindowHost) {
-    let scene_delay = window
-        .scene
-        .as_ref()
-        .filter(|scene| scene.is_animating())
-        .and_then(Scene::frame_delay);
-    schedule_motion_frame_for(host, window, scene_delay);
-}
-
-fn schedule_motion_frame_for(
-    host: &mut Host,
-    window: &mut WindowHost,
-    scene_delay: Option<Duration>,
-) {
-    let can_animate = !window.close_requested
-        && window.enabled
-        && host.runtime.window_visible(window.ctx)
-        && host.runtime.window_accepts_input(window.ctx);
-    let smooth_delay = window.smooth_scroll.frame_delay();
-    let delay = if can_animate {
-        match (scene_delay, smooth_delay) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
-    } else {
-        None
-    };
-    let Some(delay) = delay else {
-        if let Some(timer) = window.motion_timer.take() {
-            // 安全：定时器属于本窗口；重复销毁安全。
-            unsafe {
-                let _ = KillTimer(Some(window.hwnd()), timer);
-            }
-        }
-        window.vblank_active = false;
-        window.motion_clock = None;
-        host.sync_vblank_state();
-        return;
-    };
-    // 模态拖拽缩放期间暂停独立 VBlank / `WM_TIMER` 节拍，避免与 `WM_NCCALCSIZE` 抢帧；
-    // 保留 `window.motion_clock`，使动画在缩放帧内平滑推进，并在 `WM_EXITSIZEMOVE` 恢复节拍。
-    if window.in_size_move {
-        if let Some(timer) = window.motion_timer.take() {
-            // 安全：定时器属于本窗口；重复销毁安全。
-            unsafe {
-                let _ = KillTimer(Some(window.hwnd()), timer);
-            }
-        }
-        window.vblank_active = false;
-        host.sync_vblank_state();
-        return;
-    }
-    if host.show_windows
-        && window.native.shown
-        && delay <= Duration::from_millis(20)
-        && host.vblank.set_active(true)
-    {
-        if let Some(timer) = window.motion_timer.take() {
-            // 安全：定时器属于本窗口；重复销毁安全。
-            unsafe {
-                let _ = KillTimer(Some(window.hwnd()), timer);
-            }
-        }
-        window.vblank_active = true;
-        return;
-    }
-    window.vblank_active = false;
-    host.sync_vblank_state();
-    let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
-    // 安全：HWND 在窗口条目析构前有效；同一 id 重复设置替换现有定时器。
-    let timer = unsafe { SetTimer(Some(window.hwnd()), MOTION_TIMER, millis, None) };
-    if timer == 0 {
-        window.motion_timer = None;
-        window.motion_clock = None;
-        return;
-    }
-    window.motion_timer = Some(timer);
 }
 
 /// 当前 device 使用的适配器诊断信息。

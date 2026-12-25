@@ -178,6 +178,7 @@ pub(super) fn emit(
         patch_manifest: None,
         animating: false,
         frame_delay: None,
+        compositor_plan: super::compositor::CompositorMotionPlan::default(),
         exiting_overlay_roots: Vec::new(),
         entered_overlay_roots: Vec::new(),
         exited_overlay_roots: Vec::new(),

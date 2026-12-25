@@ -13,9 +13,9 @@ mod filter_schedule;
 mod mask_pipeline;
 mod palette;
 mod persistent;
-mod sdf_atlas;
+pub(crate) mod sdf_atlas;
 mod sdf_backdrop;
-mod sdf_foreground;
+pub(crate) mod sdf_foreground;
 mod sdf_opacity;
 mod sdf_pipeline;
 mod sdf_planner;
@@ -23,6 +23,7 @@ mod vello_state;
 
 pub use palette::RenderPalette;
 pub use persistent::PersistentTarget;
+pub use sdf_atlas::rasterize_compositor_icon_bgra;
 pub(crate) use sdf_planner::HybridVelloAction;
 
 use std::collections::{HashMap, HashSet};
@@ -589,7 +590,19 @@ impl GpuRenderer {
         target: &TextureView,
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
-        let mut stats = paint.prepare(scene);
+        self.render_prepared_with_omissions(scene, paint, &[], target, encoder)
+    }
+
+    /// 用窗口保留的绘制记录编码完整帧，并跳过已交由原生硬件合成器绘制的 `omitted_items`。
+    pub fn render_prepared_with_omissions(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        omitted_items: &[u32],
+        target: &TextureView,
+        encoder: &mut CommandEncoder,
+    ) -> Result<PaintStats, RenderError> {
+        let mut stats = paint.prepare_with_omissions(scene, omitted_items);
         let frame = paint.frame().ok_or_else(|| RenderError::Render {
             message: String::from("the paint cache has no prepared frame"),
         })?;
@@ -718,7 +731,19 @@ impl GpuRenderer {
         persistent: &mut PersistentTarget,
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
-        let mut stats = paint.prepare(scene);
+        self.render_prepared_persistent_with_omissions(scene, paint, &[], persistent, encoder)
+    }
+
+    /// 用事务性持久目标编码本帧，并跳过已交由原生硬件合成器绘制的 `omitted_items`。
+    pub fn render_prepared_persistent_with_omissions(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        omitted_items: &[u32],
+        persistent: &mut PersistentTarget,
+        encoder: &mut CommandEncoder,
+    ) -> Result<PaintStats, RenderError> {
+        let mut stats = paint.prepare_with_omissions(scene, omitted_items);
         let frame = paint.frame().ok_or_else(|| RenderError::Render {
             message: String::from("the paint cache has no prepared frame"),
         })?;

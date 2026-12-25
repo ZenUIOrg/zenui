@@ -1,10 +1,205 @@
-//! 原生窗口可见性同步与零白屏隐藏态预渲染协议。
+//! 原生窗口可见性同步、零白屏隐藏态预渲染协议、启动追踪与注册表字体缺席核验。
 //!
 //! 负责将运行时窗口可见状态同步至 Win32 `ShowWindow`，并在可见宿主首次揭幕前
-//! 于隐藏态完成首帧渲染、交换链提交与有界 GPU 围栏等待，避免首次 `ShowWindow`
-//! 闪出未合成白帧或阻塞消息循环触发 DWM 幽灵窗口。
+//! 于隐藏态完成首帧渲染、交换链提交、DComp 视觉提交与有界 GPU 围栏等待，同时借助
+//! `DWMWA_CLOAK` + `DwmFlush()` 确保首次揭幕零白屏闪烁。
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAK, DwmFlush, DwmIsCompositionEnabled, DwmSetWindowAttribute,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW,
+    RegOpenKeyExW,
+};
+use windows::core::PWSTR;
 
 use super::*;
+
+/// 环境变量 `ZENUI_STARTUP_TRACE=1` 开启时向 stderr 输出零开销毫秒级启动阶段时间戳。
+pub(in crate::host) fn trace_startup(stage: &str) {
+    static START: OnceLock<Option<Instant>> = OnceLock::new();
+    let start =
+        START.get_or_init(|| std::env::var_os("ZENUI_STARTUP_TRACE").map(|_| Instant::now()));
+    if let Some(t0) = start {
+        eprintln!(
+            "[zenui-startup] {:>7.2}ms {stage}",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
+/// 进程级一次性核验 Windows 注册表（`HKLM` + `HKCU` `Fonts`）与字体目录中是否安装了
+/// Tailwind `--font-mono` 的 macOS 前缀族（`SFMono-Regular`/`Menlo`/`Monaco`）。
+///
+/// 仅在注册表键可读且两个注册表视图与系统/用户字体目录均确认缺席时，才将该族名加入
+/// 启动快路径安全跳过白名单，确保 `font-mono` 在标准 Windows 上零 DirectWrite 扫描命中
+/// `Consolas` 且对任何已安装字体 0 误判。
+pub(in crate::host) fn verified_absent_mono_prefixes() -> Arc<[String]> {
+    static ABSENT: OnceLock<Arc<[String]>> = OnceLock::new();
+    Arc::clone(ABSENT.get_or_init(probe_absent_mono_prefixes))
+}
+
+fn probe_absent_mono_prefixes() -> Arc<[String]> {
+    let mut found_sfmono = false;
+    let mut found_menlo = false;
+    let mut found_monaco = false;
+
+    let mut check_name = |lower: &str| {
+        if lower.contains("sfmono") || lower.contains("sf mono") || lower.contains("sf-mono") {
+            found_sfmono = true;
+        }
+        if lower.contains("menlo") {
+            found_menlo = true;
+        }
+        if lower.contains("monaco") {
+            found_monaco = true;
+        }
+    };
+
+    // 若无法打开系统注册表字体表，保守返回空集合（绝不猜测）。
+    if !scan_registry_fonts(HKEY_LOCAL_MACHINE, &mut check_name) {
+        return Arc::from([] as [String; 0]);
+    }
+    let _ = scan_registry_fonts(HKEY_CURRENT_USER, &mut check_name);
+
+    let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    scan_font_dir(&PathBuf::from(sys_root).join("Fonts"), &mut check_name);
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        scan_font_dir(
+            &PathBuf::from(local_app)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+            &mut check_name,
+        );
+    }
+
+    let mut absent = Vec::with_capacity(3);
+    if !found_sfmono {
+        absent.push(String::from("SFMono-Regular"));
+    }
+    if !found_menlo {
+        absent.push(String::from("Menlo"));
+    }
+    if !found_monaco {
+        absent.push(String::from("Monaco"));
+    }
+    Arc::from(absent)
+}
+
+fn scan_registry_fonts(root: HKEY, on_lower_name: &mut impl FnMut(&str)) -> bool {
+    let mut hkey = HKEY::default();
+    // 安全：以只读权限打开标准 Windows 字体注册表键，成功后必定在退出前调用 `RegCloseKey`。
+    let status = unsafe {
+        RegOpenKeyExW(
+            root,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
+
+    let mut buf = [0_u16; 512];
+    let mut index = 0_u32;
+    loop {
+        let mut len = buf.len() as u32;
+        // 安全：`hkey` 为有效只读键，`buf` 长度由 `len` 准确传入，仅枚举键下值名。
+        let err = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if err == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if err == ERROR_SUCCESS {
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            on_lower_name(&name.to_ascii_lowercase());
+        }
+        index = index.saturating_add(1);
+        if index == u32::MAX {
+            break;
+        }
+    }
+    // 安全：`hkey` 由本函数打开，此处唯一关闭。
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    true
+}
+
+fn scan_font_dir(dir: &Path, on_lower_name: &mut impl FnMut(&str)) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            on_lower_name(&name.to_ascii_lowercase());
+        }
+    }
+}
+
+/// RAII 守卫：在预渲染首次 `ShowWindow` 期间临时启用 `DWMWA_CLOAK = 1`，
+/// 确保在 DWM 合成锁存 `content_surface` 前不露出空白窗口，且在任何退出路径必定解除隐藏。
+struct DwmCloakGuard {
+    hwnd: HWND,
+    active: bool,
+}
+
+impl DwmCloakGuard {
+    fn engage(hwnd: HWND) -> Self {
+        // 安全：查询系统 DWM 合成开关并在可用时为有效 `hwnd` 设置 `DWMWA_CLOAK = 1`。
+        let active = unsafe {
+            if DwmIsCompositionEnabled().is_ok_and(|enabled| enabled.as_bool()) {
+                let cloak: u32 = 1;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    (&raw const cloak).cast(),
+                    size_of::<u32>() as u32,
+                )
+                .is_ok()
+            } else {
+                false
+            }
+        };
+        Self { hwnd, active }
+    }
+}
+
+impl Drop for DwmCloakGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let uncloak: u32 = 0;
+            // 安全：`hwnd` 在守卫存活期间由窗口条目持有，解除 `DWMWA_CLOAK` 原子揭幕首帧。
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_CLOAK,
+                    (&raw const uncloak).cast(),
+                    size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
 
 impl Host {
     /// 先隐藏所有不再可见的原生窗口，再为待显示窗口预渲染首帧。
@@ -22,8 +217,8 @@ impl Host {
     }
 
     /// 零白屏首帧协议：在 `ShowWindow(SW_SHOW)` 之前于隐藏态为待显示窗口完成首帧构建、
-    /// 交换链呈现与 DirectComposition 提交；仅在可见宿主（`show_windows == true`）启用，
-    /// 隐藏模式与无头测试路径保持零变更。
+    /// 交换链呈现、DirectComposition 提交与有界 GPU 围栏等待；仅在可见宿主
+    /// （`show_windows == true`）启用，隐藏模式与无头测试路径保持零变更。
     pub(super) fn pre_render_pending_shows(&mut self) -> Result<(), HostError> {
         if !self.show_windows {
             return Ok(());
@@ -40,16 +235,30 @@ impl Host {
         if pending.is_empty() {
             return Ok(());
         }
+        trace_startup("pre_render:start");
         self.drain_scroll_requests();
         let mut any_presented = false;
         for key in &pending {
             self.render_key(key)?;
+            // 若首帧触发了 `facts_changed`（如初始锚点/行窗口回流），在 `ShowWindow` 之前
+            // 立即收敛至多一次，避免首次显示后立刻陷入二次渲染阻塞。
+            if self
+                .windows
+                .get(key)
+                .is_some_and(|w| w.paint_requested && !w.close_requested)
+            {
+                self.render_key(key)?;
+            }
             if let Some(window) = self.windows.get_mut(key) {
+                if let Some(dcomp) = window.dcomp.as_ref() {
+                    let _ = dcomp.commit();
+                }
                 let ready = !window.surface_needs_present && window.last_presented_geom.is_some();
                 window.pre_rendered_for_show = ready;
                 any_presented |= ready;
             }
         }
+        trace_startup("pre_render:render_done");
         // 硬件 DX12 下等待极短有界围栏（首帧通常 < 1ms），确保首帧翻转包已落入 DWM 合成再揭幕。
         if any_presented
             && !self.adapter_is_warp
@@ -57,6 +266,7 @@ impl Host {
         {
             fence.signal_and_wait(&self.queue, 8);
         }
+        trace_startup("pre_render:fence_done");
         Ok(())
     }
 
@@ -133,11 +343,18 @@ impl Host {
             return false;
         }
         if !show {
-            // 隐藏窗口不保留光标语义；实际系统光标由下一次进入其它窗口的
-            // `WM_SETCURSOR` 接管，这里只清除宿主缓存。
+            // 隐藏窗口不保留光标语义、硬件离载视觉与闪烁定时器；重新显示后按新几何重新同步。
             window.cursor = Cursor::Default;
+            window.offload.clear(window.dcomp.as_ref());
+            if let Some(timer) = window.blink_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
         }
         let hwnd = window.hwnd();
+        let will_cloak = show && window.pre_rendered_for_show;
         let cmd = if !show {
             SW_HIDE
         } else if activate {
@@ -145,6 +362,10 @@ impl Host {
         } else {
             SW_SHOWNA
         };
+        let cloak_guard = will_cloak.then(|| DwmCloakGuard::engage(hwnd));
+        if show {
+            trace_startup("show:before_ShowWindow");
+        }
         // ShowWindow 会同步派发激活/焦点消息给同进程的其它窗口；整个调用期间
         // 清除所有窗口过程的宿主地址，避免重入正在借出的 Host。
         self.without_routing(None, |_| {
@@ -156,6 +377,22 @@ impl Host {
                 }
             }
         });
+        if show {
+            trace_startup("show:after_ShowWindow");
+        }
+        if cloak_guard.as_ref().is_some_and(|g| g.active) {
+            if let Some(window) = self.windows.get(key)
+                && let Some(dcomp) = window.dcomp.as_ref()
+            {
+                let _ = dcomp.commit();
+            }
+            // 安全：等待一次 DWM 合成回扫使已提交的主内容表面在解除 `DWMWA_CLOAK` 前完成锁存，消除首帧白闪。
+            unsafe {
+                let _ = DwmFlush();
+            }
+            drop(cloak_guard);
+            trace_startup("show:uncloaked");
+        }
         let Some(window) = self.windows.get_mut(key) else {
             return false;
         };

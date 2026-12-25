@@ -129,7 +129,8 @@ use self::cursor::CursorResources;
 #[cfg(test)]
 use crate::host::dialog::file_dialog_ole_error;
 use crate::host::gpu::{
-    DCompWindowState, DeviceLossSignal, LossPhase, ResizeSyncFence, StagedResizeFrame,
+    CompositorOffloadHost, DCompWindowState, DeviceLossSignal, LossPhase, ResizeSyncFence,
+    StagedResizeFrame,
 };
 pub use crate::host::gpu::{DeviceLostError, GpuAdapterInfo};
 #[cfg(test)]
@@ -715,9 +716,11 @@ pub(super) struct InteractionKey {
 struct WindowHost {
     // 字段顺序是严格安全约束（Rust 按声明顺序自上而下析构）：
     // 1. `staged_resize_frame` 先释放已借出的交换链后备缓冲；
-    // 2. `surface` 与 `backdrop_surface` 先于 `dcomp` 释放；
-    // 3. `dcomp` 释放 `IDCompositionTarget` 与视觉节点，必须先于 `native`（`DestroyWindow(hwnd)`）释放。
+    // 2. `offload` 先解除并释放离载视觉与共享图集交换链；
+    // 3. `surface` 与 `backdrop_surface` 先于 `dcomp` 释放；
+    // 4. `dcomp` 释放 `IDCompositionTarget` 与视觉节点，必须先于 `native`（`DestroyWindow(hwnd)`）释放。
     staged_resize_frame: Option<StagedResizeFrame>,
+    offload: CompositorOffloadHost,
     surface: Option<wgpu::Surface<'static>>,
     backdrop_surface: Option<wgpu::Surface<'static>>,
     dcomp: Option<DCompWindowState>,

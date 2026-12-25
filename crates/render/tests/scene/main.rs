@@ -9,6 +9,7 @@ mod anchor_facts;
 mod cascade_invalidation;
 mod cascade_render;
 mod color_glyphs;
+mod compositor_offload;
 mod containment_and_will_change;
 mod cursor;
 mod damage;

@@ -18,8 +18,8 @@ use zenui_style::cascade::animate::{
     property_differs, resync_animated_border_widths, resync_animated_current_color,
 };
 use zenui_style::cascade::motion_ir::{
-    AnimationIterationCountVal, AnimationPlayStateVal, EasingFunction, MotionStyle,
-    ResolvedAnimationLayer, TransitionBehaviorVal,
+    AnimationDirectionVal, AnimationIterationCountVal, AnimationPlayStateVal, EasingFunction,
+    MotionStyle, ResolvedAnimationLayer, TransitionBehaviorVal,
 };
 use zenui_style::cascade::{
     CapabilityMatrix, CompiledSheet, ComputedStyle, DisplayVal, Environment, KeyframesDef,
@@ -114,6 +114,8 @@ struct ActiveKeyframeInstance {
     cached_kf: KeyframesDef,
     cached_env: Environment,
     cached_timeline: Arc<CompiledKeyframeTimeline>,
+    /// 编译期识别的纯线性 `±360°` 单轴旋转参数 `(start_deg_at_0, delta_deg)`。
+    cached_linear_spin: Option<(f32, f32)>,
 }
 
 /// 单个元素或伪元素的完整动效状态。
@@ -148,6 +150,10 @@ pub(super) struct NodeMotionOutcome {
     pub(super) has_running_infinite: bool,
     /// 有限动效的最大结束时间戳（毫秒），供计算 `frame_delay`。
     pub(super) finite_deadline_ms: Option<f64>,
+    /// 本节点是否满足硬件合成器线性无限旋转离载时间线前提。
+    pub(super) compositor_spin: Option<super::compositor::CompositorSpinFact>,
+    /// 是否存在无法交由硬件合成器离载的运行中无限关键帧动画。
+    pub(super) has_unoffloadable_infinite: bool,
 }
 
 /// 单节点求值输入。
@@ -505,6 +511,8 @@ impl MotionEngine {
                 has_running_finite: false,
                 has_running_infinite: false,
                 finite_deadline_ms: None,
+                compositor_spin: None,
+                has_unoffloadable_infinite: false,
             };
         }
 
@@ -577,6 +585,8 @@ impl MotionEngine {
                 has_running_finite: false,
                 has_running_infinite: false,
                 finite_deadline_ms: None,
+                compositor_spin: None,
+                has_unoffloadable_infinite: false,
             };
         }
 
@@ -776,6 +786,8 @@ impl MotionEngine {
                 has_running_finite: false,
                 has_running_infinite: false,
                 finite_deadline_ms: None,
+                compositor_spin: None,
+                has_unoffloadable_infinite: false,
             };
         }
 
@@ -810,24 +822,32 @@ impl MotionEngine {
                         cloned.cached_base = Arc::clone(target);
                         cloned.cached_kf = kf.clone();
                         cloned.cached_env = input.env.clone();
-                        cloned.cached_timeline =
+                        let timeline =
                             Arc::new(CompiledKeyframeTimeline::compile(kf, target, input.env));
+                        cloned.cached_linear_spin =
+                            super::compositor::classify_linear_spin_timeline(&timeline, target);
+                        cloned.cached_timeline = timeline;
                     }
                     cloned
                 }
-                None => ActiveKeyframeInstance {
-                    name: Arc::clone(&layer.name),
-                    layer_idx,
-                    start_ms: now_ms,
-                    paused_elapsed_ms: (layer.play_state == AnimationPlayStateVal::Paused)
-                        .then_some(0.0),
-                    cached_base: Arc::clone(target),
-                    cached_kf: kf.clone(),
-                    cached_env: input.env.clone(),
-                    cached_timeline: Arc::new(CompiledKeyframeTimeline::compile(
-                        kf, target, input.env,
-                    )),
-                },
+                None => {
+                    let timeline =
+                        Arc::new(CompiledKeyframeTimeline::compile(kf, target, input.env));
+                    let cached_linear_spin =
+                        super::compositor::classify_linear_spin_timeline(&timeline, target);
+                    ActiveKeyframeInstance {
+                        name: Arc::clone(&layer.name),
+                        layer_idx,
+                        start_ms: now_ms,
+                        paused_elapsed_ms: (layer.play_state == AnimationPlayStateVal::Paused)
+                            .then_some(0.0),
+                        cached_base: Arc::clone(target),
+                        cached_kf: kf.clone(),
+                        cached_env: input.env.clone(),
+                        cached_timeline: timeline,
+                        cached_linear_spin,
+                    }
+                }
             };
             match (layer.play_state, inst.paused_elapsed_ms) {
                 (AnimationPlayStateVal::Paused, None) => {
@@ -875,6 +895,8 @@ impl MotionEngine {
                 has_running_finite: false,
                 has_running_infinite: false,
                 finite_deadline_ms: None,
+                compositor_spin: None,
+                has_unoffloadable_infinite: false,
             };
         }
 
@@ -968,12 +990,70 @@ impl MotionEngine {
             self.active_keys.remove(&key);
         }
 
+        let compositor_spin = if let MotionKey::Element(node_id) = key
+            && inherited_cats.is_empty()
+            && state.transitions.is_empty()
+            && active_anim_layers.len() == 1
+            && has_running_infinite
+            && !has_running_finite
+        {
+            let (layer, inst_idx) = &active_anim_layers[0];
+            let inst = &state.animations[*inst_idx];
+            if layer.play_state == AnimationPlayStateVal::Running
+                && layer.iteration_count == AnimationIterationCountVal::Infinite
+                && layer.easing == EasingFunction::LINEAR
+                && matches!(
+                    layer.direction,
+                    AnimationDirectionVal::Normal | AnimationDirectionVal::Reverse
+                )
+                && layer.duration_ms > 0
+                && let Some((base_a0, base_delta)) = inst.cached_linear_spin
+            {
+                let elapsed = inst
+                    .paused_elapsed_ms
+                    .unwrap_or_else(|| (now_ms - inst.start_ms).max(0.0));
+                let active_elapsed = elapsed - f64::from(layer.delay_ms);
+                if active_elapsed >= 0.0 && active_elapsed.is_finite() {
+                    let period_ms = f64::from(layer.duration_ms);
+                    let period_sec = period_ms / 1000.0;
+                    let frac = (active_elapsed / period_ms).rem_euclid(1.0);
+                    let (start_deg, deg_per_sec) = match layer.direction {
+                        AnimationDirectionVal::Normal => (
+                            (f64::from(base_a0) + f64::from(base_delta) * frac) as f32,
+                            (f64::from(base_delta) / period_sec) as f32,
+                        ),
+                        AnimationDirectionVal::Reverse => (
+                            (f64::from(base_a0) + f64::from(base_delta) * (1.0 - frac)) as f32,
+                            (-f64::from(base_delta) / period_sec) as f32,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    Some(super::compositor::CompositorSpinFact {
+                        node_id,
+                        epoch_start_ms: inst.start_ms + f64::from(layer.delay_ms),
+                        sample_time_ms: now_ms,
+                        start_deg,
+                        deg_per_sec,
+                        period_sec,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         NodeMotionOutcome {
             animated,
             categories: cats,
             has_running_finite,
             has_running_infinite,
             finite_deadline_ms,
+            has_unoffloadable_infinite: has_running_infinite && compositor_spin.is_none(),
+            compositor_spin,
         }
     }
 }

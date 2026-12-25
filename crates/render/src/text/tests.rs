@@ -1718,7 +1718,7 @@ fn windows_boot_shaper_defers_system_scan_for_latin_and_upgrades_lazily_for_cjk_
     };
     let shaped_mono = shaper.shape("fn main() {}", 240.0, mono_style);
     assert!(shaped_mono.layout().width() > 0.0);
-    if shaper.boot_has_mono {
+    if win_boot_fonts::get().is_some_and(|b| b.has_mono_regular()) {
         assert_eq!(
             shaper.system_fonts_deferred, boot_active,
             "Consolas mono stack must stay on boot fast path"

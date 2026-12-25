@@ -253,6 +253,7 @@ pub(super) struct SdfPlannerScratch {
     opacity_group_ops: Vec<u32>,
     max_sdf_overhang_phys: f32,
     cached_meta: Option<CachedPlanMeta>,
+    cached_omitted: Vec<u32>,
     neighbor_query_rects: Vec<Rect>,
     neighbor_candidates: Vec<u32>,
     patched_bounds_updates: Vec<(u32, [f32; 4])>,
@@ -263,6 +264,9 @@ pub(super) struct SdfPlannerScratch {
     /// `0 = unvisited, 1 = rejected, 2 = pure axis rect, 3 = axis-aligned + circular rounded clips`
     clip_rect_cache: Vec<u8>,
     rounded_clips_tmp: Vec<([f32; 4], [f32; 4])>,
+    incremental_tmp_quads: Vec<QuadInstance>,
+    incremental_tmp_sprites: Vec<SpriteInstance>,
+    incremental_tmp_prims: Vec<ForegroundPrim>,
     child_spans: Vec<Vec<u32>>,
     pub(super) vello_actions: Vec<HybridVelloAction>,
 }
@@ -327,6 +331,7 @@ pub(super) fn plan_hybrid_frame(
         && meta.format == format
         && meta.atlas_generation == atlas.generation()
         && meta.caret_visible == frame.caret_visible
+        && scratch.cached_omitted.as_slice() == frame.omitted_items.as_ref()
         && let Some(fast) = try_plan_partial_incremental(
             frame,
             plan,
@@ -487,6 +492,11 @@ pub(super) fn plan_hybrid_frame(
     scratch
         .vello_actions
         .resize(dl.items.len(), HybridVelloAction::Full);
+    for &idx in frame.omitted_items.iter() {
+        if let Some(slot) = scratch.vello_actions.get_mut(idx as usize) {
+            *slot = HybridVelloAction::Skip;
+        }
+    }
     let mut any_vello_work = false;
     let item_selected = |idx: u32| -> bool {
         match partial {
@@ -728,6 +738,10 @@ pub(super) fn plan_hybrid_frame(
     scratch.max_sdf_overhang_phys = max_overhang_phys;
     let has_filters = !dl.filtered_span_indices.is_empty() || !resolved_filters.is_empty();
     let final_opacity_size = batches.has_opacity().then_some(opacity_tex_size).flatten();
+    scratch.cached_omitted.clear();
+    scratch
+        .cached_omitted
+        .extend_from_slice(&frame.omitted_items);
     scratch.cached_meta =
         (!has_filters && max_overhang_phys.is_finite()).then_some(CachedPlanMeta {
             scene_id: frame.scene_id,
@@ -877,6 +891,9 @@ enum ItemLowerResult {
 }
 
 fn classify_display_item(idx: u32, forces_vello: bool, ctx: &mut CollectCtx<'_>) {
+    if ctx.frame.is_omitted(idx) {
+        return;
+    }
     if ctx
         .partial
         .is_none_or(|p| !p.items_in_range(idx, idx + 1).is_empty())
