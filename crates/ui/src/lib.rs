@@ -132,10 +132,10 @@ pub use drop_zone::{
     DropZone, DropZoneAccept, DropZoneController, DropZoneHandler, DropZoneOptions, DropZoneReport,
 };
 pub use feedback::{
-    Avatar, AvatarFit, AvatarImageState, AvatarImageStateProp, AvatarOptions, AvatarSize, Image,
+    Avatar, AvatarContext, AvatarFallback, AvatarImage, AvatarLoadingStatus, AvatarStatus, Image,
     ImageOptions, ImageRadius, ImageSource, Meter, MeterOptions, NumberProp, Progress,
-    ProgressOptions, ProgressSize, ProgressTone, ProgressValue, Separator, SeparatorOptions,
-    SeparatorOrientation,
+    ProgressContext, ProgressIndicator, ProgressLabel, ProgressReading, ProgressSize,
+    ProgressStatus, ProgressTrack, ProgressValue, Separator, SeparatorOrientation, avatar_initials,
 };
 pub use field::{Field, FieldContext, FieldControl, FieldFlag, FieldOptions, FieldSubmitHandler};
 pub use file_picker::{

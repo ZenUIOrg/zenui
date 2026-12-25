@@ -9,11 +9,12 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
-use zenui::shadcn::{Separator, SeparatorOrientation};
+use zenui::shadcn::Separator;
 use zenui::style::cascade::{
     ComputedStyle, Environment, Facts, FixedPx, Inherited, LengthPercentage,
     LengthPercentageOrAuto, NodeFacts, Resolve, ResolveInput, SizeValue, ThemeGeneration,
 };
+use zenui::ui::SeparatorOrientation;
 use zenui::view::{Attr, PartContext, attr, semantic_label};
 
 /// 把快照元素对应的 `style_set` 与 `data-*` 属性喂给真实 Cascade 引擎计算。

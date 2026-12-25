@@ -9,8 +9,9 @@ use zenui::ui::AnnouncerHost;
 use zenui::ui::behavior::announce::Announcer;
 
 use crate::pages::{
-    AlertPage, BadgePage, ButtonPage, CardPage, IconsPage, KbdPage, LabelPage, Page, PageSection,
-    SkeletonPage, SpinnerPage,
+    AlertPage, AspectRatioPage, AvatarPage, BadgePage, ButtonGroupPage, ButtonPage, CardPage,
+    EmptyPage, IconsPage, ItemPage, KbdPage, LabelPage, MarkerPage, Page, PageSection,
+    ProgressPage, SeparatorPage, SkeletonPage, SpinnerPage,
 };
 
 /// 可见 gallery 的窗口目录键。
@@ -141,11 +142,19 @@ pub fn GalleryApp(
     let root_font_size = memo(move || text_scale.get().root_font_size().to_owned());
     let is_icons = memo(move || page.get() == Page::Icons);
     let is_alert = memo(move || page.get() == Page::Alert);
+    let is_aspect_ratio = memo(move || page.get() == Page::AspectRatio);
+    let is_avatar = memo(move || page.get() == Page::Avatar);
     let is_badge = memo(move || page.get() == Page::Badge);
     let is_button = memo(move || page.get() == Page::Button);
+    let is_button_group = memo(move || page.get() == Page::ButtonGroup);
     let is_card = memo(move || page.get() == Page::Card);
+    let is_empty = memo(move || page.get() == Page::Empty);
+    let is_item = memo(move || page.get() == Page::Item);
     let is_kbd = memo(move || page.get() == Page::Kbd);
     let is_label = memo(move || page.get() == Page::Label);
+    let is_marker = memo(move || page.get() == Page::Marker);
+    let is_progress = memo(move || page.get() == Page::Progress);
+    let is_separator = memo(move || page.get() == Page::Separator);
     let is_skeleton = memo(move || page.get() == Page::Skeleton);
     let is_spinner = memo(move || page.get() == Page::Spinner);
 
@@ -195,11 +204,19 @@ pub fn GalleryApp(
                             {PageSection::Components.title()}
                         </text>
                         <SidebarNavItem page={Page::Alert} active_page={page} />
+                        <SidebarNavItem page={Page::AspectRatio} active_page={page} />
+                        <SidebarNavItem page={Page::Avatar} active_page={page} />
                         <SidebarNavItem page={Page::Badge} active_page={page} />
                         <SidebarNavItem page={Page::Button} active_page={page} />
+                        <SidebarNavItem page={Page::ButtonGroup} active_page={page} />
                         <SidebarNavItem page={Page::Card} active_page={page} />
+                        <SidebarNavItem page={Page::Empty} active_page={page} />
+                        <SidebarNavItem page={Page::Item} active_page={page} />
                         <SidebarNavItem page={Page::Kbd} active_page={page} />
                         <SidebarNavItem page={Page::Label} active_page={page} />
+                        <SidebarNavItem page={Page::Marker} active_page={page} />
+                        <SidebarNavItem page={Page::Progress} active_page={page} />
+                        <SidebarNavItem page={Page::Separator} active_page={page} />
                         <SidebarNavItem page={Page::Skeleton} active_page={page} />
                         <SidebarNavItem page={Page::Spinner} active_page={page} />
                     </view>
@@ -260,20 +277,44 @@ pub fn GalleryApp(
                     <Show when={is_alert}>
                         <AlertPage />
                     </Show>
+                    <Show when={is_aspect_ratio}>
+                        <AspectRatioPage />
+                    </Show>
+                    <Show when={is_avatar}>
+                        <AvatarPage />
+                    </Show>
                     <Show when={is_badge}>
                         <BadgePage />
                     </Show>
                     <Show when={is_button}>
                         <ButtonPage />
                     </Show>
+                    <Show when={is_button_group}>
+                        <ButtonGroupPage />
+                    </Show>
                     <Show when={is_card}>
                         <CardPage />
+                    </Show>
+                    <Show when={is_empty}>
+                        <EmptyPage />
+                    </Show>
+                    <Show when={is_item}>
+                        <ItemPage />
                     </Show>
                     <Show when={is_kbd}>
                         <KbdPage />
                     </Show>
                     <Show when={is_label}>
                         <LabelPage />
+                    </Show>
+                    <Show when={is_marker}>
+                        <MarkerPage />
+                    </Show>
+                    <Show when={is_progress}>
+                        <ProgressPage />
+                    </Show>
+                    <Show when={is_separator}>
+                        <SeparatorPage />
                     </Show>
                     <Show when={is_skeleton}>
                         <SkeletonPage />
@@ -585,14 +626,26 @@ mod tests {
         let mut runtime = Runtime::new();
         let window = open_gallery_window(&mut runtime).expect("open gallery window");
         let viewport = Viewport::new(1280.0, 840.0, 1.0).expect("viewport");
-        let light_env = SceneEnv::default().with_icons(crate::gallery_icons());
+        let light_env = SceneEnv::default()
+            .with_icons(crate::gallery_icons())
+            .with_images(crate::gallery_images());
         let dark_rtl_env = SceneEnv::default()
             .with_icons(crate::gallery_icons())
+            .with_images(crate::gallery_images())
             .with_theme(zenui::style::theme::Theme::dark())
             .with_direction(zenui_render::Direction::Rtl);
 
         let pages = [
+            (Page::AspectRatio, "Aspect Ratio page", "Aspect ratio 4:3"),
+            (Page::Avatar, "Avatar page", "Avatar status error"),
+            (
+                Page::ButtonGroup,
+                "Button Group page",
+                "ButtonGroup vertical",
+            ),
             (Page::Card, "Card page", "Card size sm"),
+            (Page::Empty, "Empty page", "Empty media default"),
+            (Page::Item, "Item page", "Item size xs"),
             (
                 Page::Badge,
                 "Badge page",
@@ -601,6 +654,9 @@ mod tests {
             (Page::Alert, "Alert page", "Toggle destructive alert"),
             (Page::Kbd, "Kbd page", "Toggle tooltip surface preview"),
             (Page::Label, "Label page", "Toggle group disabled"),
+            (Page::Marker, "Marker page", "Marker variant border"),
+            (Page::Progress, "Progress page", "Progress 100%"),
+            (Page::Separator, "Separator page", "Separator vertical"),
             (Page::Skeleton, "Skeleton page", "Toggle skeleton pulse"),
             (Page::Spinner, "Spinner page", "Toggle busy button"),
         ];
@@ -614,12 +670,56 @@ mod tests {
 
             let snap = runtime.presentation_of(window).expect("page snapshot");
             match page {
+                Page::AspectRatio => {
+                    assert!(
+                        runtime.texts().iter().any(|t| t == "--ratio: 4 / 3"),
+                        "clicking 4:3 preset must update AspectRatio telemetry"
+                    );
+                }
+                Page::Avatar => {
+                    let av = snap
+                        .find_label("Playground avatar")
+                        .expect("playground avatar");
+                    assert_eq!(
+                        av.attr("data-loading-status").and_then(|a| a.as_text()),
+                        Some("error"),
+                        "clicking Avatar status error must flip data-loading-status to error"
+                    );
+                }
+                Page::ButtonGroup => {
+                    let bg = snap
+                        .find_label("Playground button group")
+                        .expect("playground button group");
+                    assert_eq!(
+                        bg.attr("data-orientation").and_then(|a| a.as_text()),
+                        Some("vertical"),
+                        "clicking ButtonGroup vertical must flip data-orientation to vertical"
+                    );
+                }
                 Page::Card => {
                     let card = snap.find_label("Playground card").expect("playground card");
                     assert_eq!(
                         card.attr("data-size").and_then(|a| a.as_text()),
                         Some("sm"),
                         "clicking Card size sm must flip data-size to sm"
+                    );
+                }
+                Page::Empty => {
+                    let media = snap
+                        .find_label("Playground empty media")
+                        .expect("playground empty media");
+                    assert_eq!(
+                        media.attr("data-variant").and_then(|a| a.as_text()),
+                        Some("default"),
+                        "clicking Empty media default must switch EmptyMedia to default variant"
+                    );
+                }
+                Page::Item => {
+                    let item = snap.find_label("Playground item").expect("playground item");
+                    assert_eq!(
+                        item.attr("data-size").and_then(|a| a.as_text()),
+                        Some("xs"),
+                        "clicking Item size xs must flip Playground item data-size to xs"
                     );
                 }
                 Page::Badge => {
@@ -656,6 +756,36 @@ mod tests {
                         group.attr("data-disabled").and_then(|a| a.as_bool()),
                         Some(true),
                         "toggling group disabled must publish boolean data-disabled on group"
+                    );
+                }
+                Page::Marker => {
+                    let marker = snap
+                        .find_label("Playground marker")
+                        .expect("playground marker");
+                    assert_eq!(
+                        marker.attr("data-variant").and_then(|a| a.as_text()),
+                        Some("border"),
+                        "clicking Marker variant border must flip Playground marker to border"
+                    );
+                }
+                Page::Progress => {
+                    let prog = snap
+                        .find_label("Playground progress")
+                        .expect("playground progress");
+                    assert_eq!(
+                        prog.attr("data-complete").and_then(|a| a.as_bool()),
+                        Some(true),
+                        "clicking Progress 100% must publish data-complete on Playground progress"
+                    );
+                }
+                Page::Separator => {
+                    let sep = snap
+                        .find_label("Playground separator")
+                        .expect("playground separator");
+                    assert_eq!(
+                        sep.attr("data-orientation").and_then(|a| a.as_text()),
+                        Some("vertical"),
+                        "clicking Separator vertical must flip Playground separator to vertical"
                     );
                 }
                 Page::Skeleton => {

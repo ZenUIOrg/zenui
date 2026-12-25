@@ -3,22 +3,38 @@
 //! 随新能力与 `zenui-shadcn` 组件交付逐页扩展，按 `Foundations` / `Components` 分组组织。
 
 mod alert;
+mod aspect_ratio;
+mod avatar;
 mod badge;
 mod button;
+mod button_group;
 mod card;
+mod empty;
 mod icons;
+mod item;
 mod kbd;
 mod label;
+mod marker;
+mod progress;
+mod separator;
 mod skeleton;
 mod spinner;
 
 pub(crate) use alert::AlertPage;
+pub(crate) use aspect_ratio::AspectRatioPage;
+pub(crate) use avatar::AvatarPage;
 pub(crate) use badge::BadgePage;
 pub(crate) use button::ButtonPage;
+pub(crate) use button_group::ButtonGroupPage;
 pub(crate) use card::CardPage;
+pub(crate) use empty::EmptyPage;
 pub(crate) use icons::IconsPage;
+pub(crate) use item::ItemPage;
 pub(crate) use kbd::KbdPage;
 pub(crate) use label::LabelPage;
+pub(crate) use marker::MarkerPage;
+pub(crate) use progress::ProgressPage;
+pub(crate) use separator::SeparatorPage;
 pub(crate) use skeleton::SkeletonPage;
 pub(crate) use spinner::SpinnerPage;
 
@@ -49,16 +65,32 @@ pub enum Page {
     Icons,
     /// `zenui::shadcn::Alert`（Default/Destructive、自动图标双列网格与 AlertAction）。
     Alert,
+    /// `zenui::shadcn::AspectRatio`（`--ratio` 自定义属性驱动 `aspect-(--ratio)` 比例容器）。
+    AspectRatio,
+    /// `zenui::shadcn::Avatar`（Sm/Default/Lg、4 态加载切换、AvatarBadge 与 AvatarGroup）。
+    Avatar,
     /// `zenui::shadcn::Badge`（6 变体、逻辑光学图标留白、aria-invalid 与多态链接）。
     Badge,
     /// `zenui::shadcn::Button`（6 变体 × 8 尺寸、状态矩阵、光学图标留白、表单与多态 `render`）。
     Button,
+    /// `zenui::shadcn::ButtonGroup`（水平/垂直拼接、逻辑边去双边框、嵌套分组与分隔线）。
+    ButtonGroup,
     /// `zenui::shadcn::Card`（Default/Sm 间距变量、7 部件组合与页眉动作网格）。
     Card,
+    /// `zenui::shadcn::Empty`（6 部件空状态容器、Icon/Default 媒体槽与操作区）。
+    Empty,
+    /// `zenui::shadcn::Item`（10 部件列表项、3 变体 × 3 尺寸、3 媒体槽与多态链接）。
+    Item,
     /// `zenui::shadcn::Kbd` / `KbdGroup`（按键帽、组合与 tooltip 浮层反色）。
     Kbd,
     /// `zenui::shadcn::Label`（无障碍 `labelled-by`、`group-data-[disabled=true]` 与 `peer-disabled`）。
     Label,
+    /// `zenui::shadcn::Marker`（Default / Separator 伪元素分割线 / Border 章节标题）。
+    Marker,
+    /// `zenui::shadcn::Progress`（确定值/不确定态、ProgressLabel/Value 与自定义轨道）。
+    Progress,
+    /// `zenui::shadcn::Separator`（水平/垂直 1px 分隔线、装饰模式与工具类覆写）。
+    Separator,
     /// `zenui::shadcn::Skeleton`（脉冲占位、圆角/尺寸覆写与无障碍跳过）。
     Skeleton,
     /// `zenui::shadcn::Spinner`（`loader-2` 旋转指示器、尺寸/色彩覆写与自定义 `render`）。
@@ -67,14 +99,22 @@ pub enum Page {
 
 impl Page {
     /// 当前全部页面。
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 17] = [
         Self::Icons,
         Self::Alert,
+        Self::AspectRatio,
+        Self::Avatar,
         Self::Badge,
         Self::Button,
+        Self::ButtonGroup,
         Self::Card,
+        Self::Empty,
+        Self::Item,
         Self::Kbd,
         Self::Label,
+        Self::Marker,
+        Self::Progress,
+        Self::Separator,
         Self::Skeleton,
         Self::Spinner,
     ];
@@ -85,11 +125,19 @@ impl Page {
         match name.trim().to_ascii_lowercase().as_str() {
             "icons" => Some(Self::Icons),
             "alert" => Some(Self::Alert),
+            "aspect-ratio" | "aspect_ratio" => Some(Self::AspectRatio),
+            "avatar" => Some(Self::Avatar),
             "badge" => Some(Self::Badge),
             "button" => Some(Self::Button),
+            "button-group" | "button_group" => Some(Self::ButtonGroup),
             "card" => Some(Self::Card),
+            "empty" => Some(Self::Empty),
+            "item" => Some(Self::Item),
             "kbd" => Some(Self::Kbd),
             "label" => Some(Self::Label),
+            "marker" => Some(Self::Marker),
+            "progress" => Some(Self::Progress),
+            "separator" => Some(Self::Separator),
             "skeleton" => Some(Self::Skeleton),
             "spinner" => Some(Self::Spinner),
             _ => None,
@@ -101,11 +149,19 @@ impl Page {
         match self {
             Self::Icons => PageSection::Foundations,
             Self::Alert
+            | Self::AspectRatio
+            | Self::Avatar
             | Self::Badge
             | Self::Button
+            | Self::ButtonGroup
             | Self::Card
+            | Self::Empty
+            | Self::Item
             | Self::Kbd
             | Self::Label
+            | Self::Marker
+            | Self::Progress
+            | Self::Separator
             | Self::Skeleton
             | Self::Spinner => PageSection::Components,
         }
@@ -116,11 +172,19 @@ impl Page {
         match self {
             Self::Icons => "icons",
             Self::Alert => "alert",
+            Self::AspectRatio => "aspect-ratio",
+            Self::Avatar => "avatar",
             Self::Badge => "badge",
             Self::Button => "button",
+            Self::ButtonGroup => "button-group",
             Self::Card => "card",
+            Self::Empty => "empty",
+            Self::Item => "item",
             Self::Kbd => "kbd",
             Self::Label => "label",
+            Self::Marker => "marker",
+            Self::Progress => "progress",
+            Self::Separator => "separator",
             Self::Skeleton => "skeleton",
             Self::Spinner => "spinner",
         }
@@ -131,11 +195,19 @@ impl Page {
         match self {
             Self::Icons => "Icons",
             Self::Alert => "Alert",
+            Self::AspectRatio => "Aspect Ratio",
+            Self::Avatar => "Avatar",
             Self::Badge => "Badge",
             Self::Button => "Button",
+            Self::ButtonGroup => "Button Group",
             Self::Card => "Card",
+            Self::Empty => "Empty",
+            Self::Item => "Item",
             Self::Kbd => "Kbd",
             Self::Label => "Label",
+            Self::Marker => "Marker",
+            Self::Progress => "Progress",
+            Self::Separator => "Separator",
             Self::Skeleton => "Skeleton",
             Self::Spinner => "Spinner",
         }
@@ -146,11 +218,19 @@ impl Page {
         match self {
             Self::Icons => "star",
             Self::Alert => "triangle-alert",
+            Self::AspectRatio => "image",
+            Self::Avatar => "user",
             Self::Badge => "shield",
             Self::Button => "sliders-horizontal",
+            Self::ButtonGroup => "container",
             Self::Card => "credit-card",
+            Self::Empty => "folder",
+            Self::Item => "menu",
             Self::Kbd => "terminal",
             Self::Label => "file-text",
+            Self::Marker => "target",
+            Self::Progress => "gauge",
+            Self::Separator => "minus",
             Self::Skeleton => "panels-top-left",
             Self::Spinner => "loader-2",
         }
@@ -163,20 +243,44 @@ impl Page {
             Self::Alert => {
                 "Default & destructive alerts with icon auto-grid, AlertAction & role=\"alert\""
             }
+            Self::AspectRatio => {
+                "CSS --ratio driven aspect-(--ratio) containers for widescreen, classic, and square media"
+            }
+            Self::Avatar => {
+                "Unstyled-core AvatarImage/Fallback loading lifecycle, Sm/Default/Lg, AvatarBadge & AvatarGroup"
+            }
             Self::Badge => {
                 "6 shadcn nova variants, optical icon padding, aria-invalid & polymorphic links"
             }
             Self::Button => {
                 "6 shadcn nova variants, 8 sizes, aria-disabled/pending, form types & polymorphic render"
             }
+            Self::ButtonGroup => {
+                "Horizontal & vertical grouped actions with logical seam flattening, text prefix & separators"
+            }
             Self::Card => {
                 "7-part Card layout with --card-spacing (default/sm), @container header & footer"
+            }
+            Self::Empty => {
+                "6-part empty state container with Icon/Default media slots, borders & action layout"
+            }
+            Self::Item => {
+                "10-part Item & ItemGroup list rows across 3 variants × 3 sizes, 3 media styles & polymorphic links"
             }
             Self::Kbd => {
                 "Keycaps & KbdGroup with role=\"kbd\" and tooltip-content adaptive surface"
             }
             Self::Label => {
                 "Accessible field labels with group-data-[disabled=true] & peer-disabled states"
+            }
+            Self::Marker => {
+                "Default, ::before/::after Separator & Border section markers with MarkerIcon and MarkerContent"
+            }
+            Self::Progress => {
+                "Determinate & indeterminate Progress with ProgressLabel, ProgressValue, Track & Indicator"
+            }
+            Self::Separator => {
+                "Horizontal & vertical 1px separators with semantic role=\"separator\" and decorative spacer mode"
             }
             Self::Skeleton => {
                 "Pulse loading placeholders skipped by assistive tech with utility overrides"

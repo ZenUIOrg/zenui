@@ -49,7 +49,7 @@
 
 - [视图语法参考](reference/视图语法参考.md)：`view!` 的标签、属性、事件、数据位与条件语法。
 - [动作组件](reference/动作组件.md)：无样式 `zenui::ui::Button`、`zenui::shadcn::Button`（6 变体 × 8 尺寸含图标按钮）、`ToggleButton` 与 `Link` 的 props、禁用/加载、多态 `render`、键盘与 UIA。
-- [反馈与展示组件](reference/反馈与展示组件.md)：`zenui::shadcn` 的 `Card`、`Badge`、`Alert`、`Kbd`/`KbdGroup`、`Label`、`Skeleton`、`Spinner` 部件与 nova 配方，以及 `zenui::ui` 的 `Progress`、`Meter`、`Separator`、`Avatar`、`Image`、`VisuallyHidden` 语义、动画与 UIA 映射。
+- [反馈与展示组件](reference/反馈与展示组件.md)：无样式 `zenui::ui` 部件原语（`Separator`、`Avatar`、`Progress`）与 `Meter`/`Image`/`VisuallyHidden`，以及 `zenui::shadcn` 的 `Card`、`Badge`、`Alert`、`Kbd`/`KbdGroup`、`Label`、`Skeleton`、`Spinner`、`Separator`、`Avatar`、`Progress`、`Empty`、`Item`、`Marker`、`AspectRatio`、`ButtonGroup` 部件与 nova 配方。
 - [布局参考](reference/布局参考.md)：flex、二维网格、尺寸与约束、绝对定位、包含块与 aspect-ratio 的当前行为。
 - [文本排版参考](reference/文本排版参考.md)：truncate、line-clamp、装饰线、字距与断行规则，以及 caret/selection/UIA 的显示映射。
 - [彩色字形与 Emoji](reference/彩色字形与Emoji.md)：COLR/CPAL 与 CBDT/CBLC 的格式识别、应用交付字体、显式替换、缓存身份与 UIA 边界。

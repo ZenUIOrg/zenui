@@ -257,10 +257,10 @@ let accent = theme.color(ColorToken::Primary)?;
 | 文本字段族 | 颜色、间距、圆角、字号、边框宽度 | 标签、描述与错误文本读取 foreground/muted/destructive；无效边框使用 destructive token |
 | 导航与折叠（`Tabs`/`Accordion`/`Collapsible`/`SegmentedControl`/`Toolbar`/`Pagination`） | 颜色、间距、字号、动效 | 选中态与焦点环来自颜色 token；展开/切换声明 CSS 过渡 |
 | 浮层与面板（`Popover`/`Popconfirm`/`ToastHost`/`Dialog`/`Sheet`/`Drawer`/`Menu`） | 颜色、间距、圆角、阴影、z 层级、动效 | 表面、边框与阴影全部来自主题变量；模态遮罩使用 `color.overlay`；进入/退出走同一 `MotionEngine` |
-| 反馈与展示（`zenui::shadcn::{Card, Badge, Alert, Kbd, Label, Skeleton, Spinner}` 与 `zenui::ui::{Progress, Meter, Separator, Avatar, Image}`） | 颜色、间距、圆角、字号、边框、尺寸 | `zenui::shadcn` 部件通过 `recipe!` 读取 `card`/`muted`/`primary`/`secondary`/`destructive`/`border` 等语义变量；`zenui::ui` 展示原语按值/阈值选择语义 token；循环动画声明 Tailwind `animate-*` |
+| 反馈、媒体与结构展示（`zenui::shadcn::{Separator, Avatar, Progress, Card, Badge, Alert, Kbd, Label, Skeleton, Spinner, Empty, Item, Marker, AspectRatio, ButtonGroup}` 与 `zenui::ui::{Meter, Image}`） | 颜色、间距、圆角、字号、边框、尺寸 | `zenui::shadcn` 部件通过 `recipe!` 读取 `card`/`muted`/`primary`/`secondary`/`destructive`/`border`/`input` 等语义变量（无样式 `zenui::ui::{Separator, Avatar, Progress}` 零视觉样式）；`Meter` 按值/阈值选择语义 token；循环动画声明 Tailwind `animate-*` |
 | 表格、树与滑块 | 颜色、间距、圆角、字号、z 层级、动效 | 行状态（选中/禁用/斑马纹）来自 token；滑块轨道与 thumb 只使用控件/强调色 token |
 
-Windows 高对比度同时映射为 `prefers-contrast: more` 与 `forced-colors: active`（携带实时 `GetSysColor` 系统调色板）；通用颜色由引擎统一重映射（含 `border border-transparent` 自动转为不透明系统边框），仅依靠无边框表面或阴影区分边界的纯展示部件（如 `Card`、`Kbd` 与 `Skeleton`）通过 `forced-colors:border forced-colors:border-border` 显式保留系统边框轮廓。
+Windows 高对比度同时映射为 `prefers-contrast: more` 与 `forced-colors: active`（携带实时 `GetSysColor` 系统调色板）；通用颜色由引擎统一重映射（含 `border border-transparent` 自动转为不透明系统边框），仅依靠无边框表面或阴影区分边界的纯展示部件（如 `Card`、`Kbd`、`Skeleton`、`Avatar`、`AvatarBadge`、`AvatarGroupCount`、`EmptyMediaVariant::Icon` 与 `ProgressTrack`）通过 `forced-colors:border forced-colors:border-border` 显式保留系统边框轮廓，1px 细线（`Separator`、`ButtonGroupSeparator`、`MarkerVariant::Separator`）通过 `forced-colors:bg-[ButtonBorder]` 保持可见，`ProgressIndicator` 通过 `forced-colors:bg-[Highlight]` 保证填充条对比度。
 
 ## 迁移边界
 

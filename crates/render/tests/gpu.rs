@@ -9798,6 +9798,204 @@ fn shadcn_display_primitives_render_visible_pixels_across_light_dark_and_high_co
     );
 }
 
+#[test]
+fn shadcn_batch2_structure_and_feedback_render_across_light_dark_and_high_contrast() {
+    use zenui::shadcn::{
+        AspectRatio, Avatar, AvatarBadge, AvatarFallback, AvatarGroup, AvatarGroupCount,
+        AvatarImage, AvatarSize, Button, ButtonGroup, ButtonGroupSeparator, ButtonGroupText,
+        ButtonSize, ButtonVariant, Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia,
+        EmptyMediaVariant, EmptyTitle, Item, ItemActions, ItemContent, ItemDescription, ItemGroup,
+        ItemMedia, ItemMediaVariant, ItemTitle, ItemVariant, Marker, MarkerContent, MarkerIcon,
+        MarkerVariant, Progress, ProgressIndicator, ProgressLabel, ProgressTrack, ProgressValue,
+        Separator,
+    };
+    use zenui::ui::AvatarLoadingStatus;
+
+    let Some(context) = context() else {
+        return;
+    };
+
+    let mut pixels = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            pixels.extend_from_slice(&[(x * 8) as u8, (y * 8) as u8, 200, 255]);
+        }
+    }
+    let info = zenui_render::ImageInfo::new(32, 32)
+        .expect("valid image")
+        .with_alpha(zenui_render::ImageAlphaMode::Straight);
+    let avatar_asset = zenui_render::ImageAsset::from_pixels(info, pixels).expect("avatar asset");
+    let images = zenui_render::ImageRegistry::new().with("gpu-avatar", avatar_asset);
+
+    let mut app = Runtime::new();
+    app.mount(|| {
+        let prog_label = element_ref();
+        view! {
+            <view class="flex flex-col gap-3 p-4 bg-background w-full h-full">
+                <view class="flex flex-row items-center gap-4 bg-transparent">
+                    <AvatarGroup>
+                        <Avatar aria:label="GpuAvatarImg" size={AvatarSize::Lg} status={AvatarLoadingStatus::Loaded}>
+                            <AvatarImage src="gpu-avatar" alt="Ada" status={AvatarLoadingStatus::Loaded} />
+                            <AvatarFallback status={AvatarLoadingStatus::Loaded}>"AL"</AvatarFallback>
+                            <AvatarBadge aria:label="GpuAvatarBadge" />
+                        </Avatar>
+                        <Avatar aria:label="GpuAvatarFb" size={AvatarSize::Lg} status={AvatarLoadingStatus::Error}>
+                            <AvatarFallback status={AvatarLoadingStatus::Error}>"GH"</AvatarFallback>
+                        </Avatar>
+                        <AvatarGroupCount aria:label="GpuAvatarCount">"+3"</AvatarGroupCount>
+                    </AvatarGroup>
+
+                    <ButtonGroup aria:label="GpuBtnGroup">
+                        <ButtonGroupText>"https://"</ButtonGroupText>
+                        <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>"Build"</Button>
+                        <ButtonGroupSeparator />
+                        <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>"Ship"</Button>
+                    </ButtonGroup>
+
+                    <AspectRatio aria:label="GpuAspect" ratio={16.0 / 9.0} class="w-24 rounded-md overflow-hidden bg-muted">
+                        <image name="gpu-avatar" class="size-full object-cover" />
+                    </AspectRatio>
+                </view>
+
+                <Separator aria:label="GpuSep" />
+
+                <Progress labelled-by={prog_label} value={65.0} custom_track={true} class="w-[520px]">
+                    <ProgressLabel ref={prog_label} value={65.0}>"Upload"</ProgressLabel>
+                    <ProgressValue value={65.0} />
+                    <ProgressTrack aria:label="GpuProgTrack" value={65.0} class="h-2.5">
+                        <ProgressIndicator aria:label="GpuProgInd" value={65.0} />
+                    </ProgressTrack>
+                </Progress>
+
+                <Marker aria:label="GpuMarker" variant={MarkerVariant::Separator} class="w-[520px]">
+                    <MarkerIcon><icon name="star" /></MarkerIcon>
+                    <MarkerContent>"Section Divider"</MarkerContent>
+                </Marker>
+
+                <view class="grid grid-cols-2 gap-3 w-[520px] bg-transparent">
+                    <ItemGroup>
+                        <Item aria:label="GpuItem" variant={ItemVariant::Outline}>
+                            <ItemMedia variant={ItemMediaVariant::Icon}><icon name="shield" /></ItemMedia>
+                            <ItemContent>
+                                <ItemTitle>"Security"</ItemTitle>
+                                <ItemDescription>"Protected"</ItemDescription>
+                            </ItemContent>
+                            <ItemActions>
+                                <Button variant={ButtonVariant::Outline} size={ButtonSize::Xs}>"Edit"</Button>
+                            </ItemActions>
+                        </Item>
+                    </ItemGroup>
+
+                    <Empty aria:label="GpuEmpty" class="border p-3 gap-2">
+                        <EmptyHeader>
+                            <EmptyMedia aria:label="GpuEmptyMedia" variant={EmptyMediaVariant::Icon}>
+                                <icon name="folder" />
+                            </EmptyMedia>
+                            <EmptyTitle>"Empty"</EmptyTitle>
+                            <EmptyDescription>"No files"</EmptyDescription>
+                        </EmptyHeader>
+                        <EmptyContent>
+                            <Button size={ButtonSize::Xs}>"New"</Button>
+                        </EmptyContent>
+                    </Empty>
+                </view>
+            </view>
+        }
+    })
+    .expect("mount batch2 GPU fixture");
+
+    let snap = app.presentation().expect("snapshot");
+    let targets = [
+        "GpuAvatarImg",
+        "GpuAvatarFb",
+        "GpuAvatarCount",
+        "GpuBtnGroup",
+        "GpuAspect",
+        "GpuProgTrack",
+        "GpuProgInd",
+        "GpuMarker",
+        "GpuItem",
+        "GpuEmpty",
+        "GpuEmptyMedia",
+    ];
+    let viewport = Viewport::new(560.0, 360.0, 1.0).expect("viewport");
+    let light_env = SceneEnv::default()
+        .with_images(images.clone())
+        .with_theme(zenui::style::theme::Theme::light());
+    let dark_env = SceneEnv::default()
+        .with_images(images.clone())
+        .with_theme(zenui::style::theme::Theme::dark());
+    let hc_env = SceneEnv::default()
+        .with_images(images)
+        .with_theme(zenui::style::theme::Theme::light())
+        .with_high_contrast(true)
+        .with_forced_colors(true);
+
+    let mut light_bg = None;
+    let mut dark_bg = None;
+
+    for (name, env) in [
+        ("light", &light_env),
+        ("dark", &dark_env),
+        ("high_contrast", &hc_env),
+    ] {
+        let sc = Scene::build_with(&snap, viewport, env, &InteractionPaths::default())
+            .expect("build batch2 scene");
+        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 560, 360);
+        let bg_pixel = px.at(2, 2);
+        if name == "light" {
+            light_bg = Some(bg_pixel);
+        } else if name == "dark" {
+            dark_bg = Some(bg_pixel);
+        }
+
+        // 1px Separator 也必须画出可见像素。
+        let sep_rect = sc
+            .node(snap.find_label("GpuSep").expect("GpuSep").id())
+            .expect("GpuSep node")
+            .rect();
+        assert!(sep_rect.width > 100.0 && sep_rect.height >= 1.0);
+        let sep_y = sep_rect.y.max(0.0) as u32;
+        let sep_non_bg = (sep_rect.x.max(0.0) as u32..sep_rect.right().min(560.0) as u32)
+            .filter(|&x| px.at(x, sep_y) != bg_pixel)
+            .count();
+        assert!(
+            sep_non_bg > 50,
+            "{name}/GpuSep must paint visible 1px border line (got {sep_non_bg})"
+        );
+
+        for label in targets {
+            let id = snap.find_label(label).expect(label).id();
+            let rect = sc.node(id).expect(label).rect();
+            assert!(
+                rect.width >= 8.0 && rect.height >= 8.0,
+                "{name}/{label} must have visible layout rect: {rect:?}"
+            );
+            let x0 = rect.x.max(0.0) as u32;
+            let y0 = rect.y.max(0.0) as u32;
+            let x1 = rect.right().min(560.0) as u32;
+            let y1 = rect.bottom().min(360.0) as u32;
+            let mut non_bg = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if px.at(x, y) != bg_pixel {
+                        non_bg += 1;
+                    }
+                }
+            }
+            assert!(
+                non_bg > 12,
+                "{name}/{label} must paint visible pixels (got {non_bg} non-bg pixels in {rect:?})"
+            );
+        }
+    }
+
+    assert_ne!(
+        light_bg, dark_bg,
+        "Light and Dark themes must paint distinct backgrounds"
+    );
+}
+
 #[path = "gpu_suites/containment_and_will_change.rs"]
 mod containment_and_will_change;
 #[path = "gpu_suites/hybrid_sdf_and_render_graph.rs"]
