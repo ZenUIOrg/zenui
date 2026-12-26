@@ -707,7 +707,11 @@ pub(super) fn read_css_value(
                     };
                     let total_args = args.len() + *remaining;
                     let valid_kw = match name.as_str() {
-                        "clamp" => total_args == 2 && kw == "none",
+                        "clamp" => {
+                            total_args == 2
+                                && kw == "none"
+                                && !args.iter().any(|a| matches!(a, CalcMathArg::Keyword(_)))
+                        }
                         "round" => {
                             args.is_empty()
                                 && (2..=3).contains(&total_args)

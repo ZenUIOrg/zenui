@@ -347,32 +347,41 @@ impl Sheet {
         // 预占槽位，再释放表池锁执行 `compile()`：
         // - 避免跨 `compile()` 持锁引发锁序倒挂；
         // - 并发满池竞态绝不在失败前污染底层三张全局池；
-        // - 同 key 并发竞争只允许首个线程执行 `compile()`，其余线程等待结果复用，杜绝失败分支泄漏三池条目；
-        // - RAII 守卫保证 `compile()` 返回 `Err` 或 panic 时必定归还预留槽位并唤醒等待线程。
+        // - 同 key 跨线程并发只允许首个线程执行 `compile()`，其余线程等待结果复用，杜绝失败分支泄漏三池条目；
+        // - 同线程同 key 重入时不自等条件变量，复用外层预占槽位直接编译并交接槽位计数，避免重入死锁与双重扣减；
+        // - RAII 守卫保证 `compile()` 返回 `Err` 或 panic 时必定归还尚未消费的预留槽位并唤醒等待线程。
+        let current_thread = std::thread::current().id();
         let key_owned: Vec<String> = canonical.iter().map(|s| (*s).to_owned()).collect();
-        let mut reservation = loop {
+        let mut reservation: Option<PoolReservationGuard<'_>> = loop {
             let wait_flight = {
                 let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
                 if let Some(&sheet) = state.entries.get(lookup_key) {
                     return Ok(Ok(sheet));
                 }
-                if let Some(flight) = state.in_flight.get(&key_owned) {
-                    Some(Arc::clone(flight))
+                if let Some(entry) = state.in_flight.get(&key_owned) {
+                    if entry.flight.owner == current_thread {
+                        break None;
+                    }
+                    Some(Arc::clone(&entry.flight))
                 } else {
                     if state.entries.len().saturating_add(state.reserved) >= limit {
                         return Ok(Err(SheetInternError::Capacity { limit }));
                     }
                     state.reserved += 1;
-                    let flight = Arc::new(InFlightCompile::new());
-                    state
-                        .in_flight
-                        .insert(key_owned.clone(), Arc::clone(&flight));
-                    break PoolReservationGuard {
+                    let flight = Arc::new(InFlightCompile::new(current_thread));
+                    state.in_flight.insert(
+                        key_owned.clone(),
+                        InFlightEntry {
+                            flight: Arc::clone(&flight),
+                            slot_consumed: false,
+                        },
+                    );
+                    break Some(PoolReservationGuard {
                         pool,
-                        key: key_owned,
+                        key: key_owned.clone(),
                         flight,
                         active: true,
-                    };
+                    });
                 }
             };
             if let Some(flight) = wait_flight {
@@ -382,12 +391,20 @@ impl Sheet {
 
         let compiled = compile()?;
 
-        let sheet = {
+        let (sheet, finish_flight) = {
             let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
-            reservation.active = false;
-            state.reserved = state.reserved.saturating_sub(1);
-            state.in_flight.remove(&reservation.key);
-            if let Some(&existing) = state.entries.get(lookup_key) {
+            let finish_flight = if let Some(guard) = reservation.as_mut() {
+                guard.active = false;
+                if let Some(removed) = state.in_flight.remove(&guard.key)
+                    && !removed.slot_consumed
+                {
+                    state.reserved = state.reserved.saturating_sub(1);
+                }
+                Some(Arc::clone(&guard.flight))
+            } else {
+                None
+            };
+            let sheet = if let Some(&existing) = state.entries.get(lookup_key) {
                 existing
             } else {
                 let leaked_strs: Vec<&'static str> = canonical
@@ -407,10 +424,20 @@ impl Sheet {
                 state
                     .entries
                     .insert(InternedTokens(leaked_tokens), static_sheet);
+                if reservation.is_none()
+                    && let Some(in_flight) = state.in_flight.get_mut(&key_owned)
+                    && !in_flight.slot_consumed
+                {
+                    in_flight.slot_consumed = true;
+                    state.reserved = state.reserved.saturating_sub(1);
+                }
                 static_sheet
-            }
+            };
+            (sheet, finish_flight)
         };
-        reservation.flight.finish();
+        if let Some(flight) = finish_flight {
+            flight.finish();
+        }
         Ok(Ok(sheet))
     }
 
@@ -837,13 +864,15 @@ fn dedup_sorted_str_slice(slice: &mut [&str]) -> usize {
 }
 
 struct InFlightCompile {
+    owner: std::thread::ThreadId,
     done: Mutex<bool>,
     cvar: Condvar,
 }
 
 impl InFlightCompile {
-    fn new() -> Self {
+    fn new(owner: std::thread::ThreadId) -> Self {
         Self {
+            owner,
             done: Mutex::new(false),
             cvar: Condvar::new(),
         }
@@ -863,10 +892,15 @@ impl InFlightCompile {
     }
 }
 
+struct InFlightEntry {
+    flight: Arc<InFlightCompile>,
+    slot_consumed: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct ClassSheetPool {
     entries: HashMap<InternedTokens, &'static Sheet>,
-    in_flight: HashMap<Vec<String>, Arc<InFlightCompile>>,
+    in_flight: HashMap<Vec<String>, InFlightEntry>,
     reserved: usize,
 }
 
@@ -893,8 +927,11 @@ impl Drop for PoolReservationGuard<'_> {
         if self.active {
             {
                 let mut state = self.pool.write().unwrap_or_else(PoisonError::into_inner);
-                state.reserved = state.reserved.saturating_sub(1);
-                state.in_flight.remove(&self.key);
+                if let Some(removed) = state.in_flight.remove(&self.key)
+                    && !removed.slot_consumed
+                {
+                    state.reserved = state.reserved.saturating_sub(1);
+                }
             }
             self.flight.finish();
         }

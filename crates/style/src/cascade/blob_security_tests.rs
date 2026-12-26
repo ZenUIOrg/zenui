@@ -1179,3 +1179,287 @@ fn condition_and_property_and_value_parser_parity_invariants_enforced() {
     );
     assert!(CustomPropId::lookup_existing(s_bad_var_raw).is_none());
 }
+
+#[test]
+fn property_union_dedup_custom_prop_budget_media_diag_and_clamp() {
+    use super::super::blob_codec::MAGIC_INLINE;
+    use super::super::blob_decode::{decode_compiled_sheet_with_mode, decode_inline_decls};
+    use super::super::capability::SelectorCheckMode;
+    use super::super::sheet::SheetParseError;
+    use super::super::{Environment, Facts, NodeFacts, Resolve, StyleLayers};
+
+    // 1. Oversized invalid `@media` feature keyword diagnostic must stay bounded (`<= 256` B).
+    let huge_kw = "x".repeat(2 << 20);
+    let mut w_med = BlobWriter::new();
+    w_med.write_bytes(&MAGIC_SHEET);
+    w_med.write_u32(BLOB_ABI_HASH);
+    w_med.write_u8(1);
+    w_med.write_varint(2);
+    for s in ["--sec-media-diag", huge_kw.as_str()] {
+        w_med.write_varint(s.len());
+        w_med.write_bytes(s.as_bytes());
+    }
+    w_med.write_varint(1);
+    w_med.write_varint(0);
+    w_med.write_varint(0);
+    w_med.write_varint(1);
+    w_med.write_u8(0);
+    w_med.write_opt_varint(None);
+    w_med.write_opt_varint(None);
+    w_med.write_varint(1);
+    w_med.write_u8(1);
+    w_med.write_varint(0);
+    w_med.write_bool(false);
+    w_med.write_varint(0);
+    w_med.write_varint(1);
+    w_med.write_u8(0);
+    w_med.write_varint(1);
+    w_med.write_bool(false);
+    w_med.write_u8(0);
+    w_med.write_bool(true);
+    w_med.write_u8(0);
+    w_med.write_u8(8);
+    w_med.write_varint(1);
+    w_med.write_varint(1);
+    w_med.write_u8(1 << 6);
+    w_med.write_varint(0);
+    w_med.write_u8(0);
+    for _ in 0..5 {
+        w_med.write_varint(0);
+    }
+    match decode_compiled_sheet_with_mode(w_med.as_slice(), SelectorCheckMode::Strict, true) {
+        Err(SheetParseError::Capability(err)) => {
+            assert!(err.target.len() <= 256, "len {}", err.target.len());
+            assert!(err.target.contains("orientation"));
+        }
+        other => panic!("expected bounded capability error, got {other:?}"),
+    }
+
+    // 2. `@property` `Union` typed-component bitmask dedup (CURRENT TransformList, FULL_CASCADE Number#, resolve-time).
+    let tf_init = format!("{}bad", "translate(1px) ".repeat(4_000));
+    let mut w_tf = BlobWriter::new();
+    w_tf.write_bytes(&MAGIC_SHEET);
+    w_tf.write_u32(BLOB_ABI_HASH);
+    w_tf.write_u8(1);
+    w_tf.write_varint(2);
+    for s in ["--sec-tf-union", tf_init.as_str()] {
+        w_tf.write_varint(s.len());
+        w_tf.write_bytes(s.as_bytes());
+    }
+    w_tf.write_varint(1);
+    w_tf.write_varint(0);
+    w_tf.write_varint(0);
+    w_tf.write_varint(0);
+    w_tf.write_varint(1);
+    w_tf.write_varint(0);
+    w_tf.write_u8(17);
+    w_tf.write_varint(100_000);
+    for _ in 0..100_000 {
+        w_tf.write_u8(15);
+    }
+    w_tf.write_bool(false);
+    w_tf.write_opt_varint(Some(1));
+    w_tf.write_varint(0);
+    w_tf.write_opt_varint(None);
+    for _ in 0..4 {
+        w_tf.write_varint(0);
+    }
+    let t_tf = std::time::Instant::now();
+    let err_tf = decode_compiled_sheet(w_tf.as_slice())
+        .unwrap_err()
+        .to_string();
+    assert!(err_tf.contains("does not match the declared"), "{err_tf}");
+    assert!(t_tf.elapsed() < std::time::Duration::from_secs(5));
+    assert!(CustomPropId::lookup_existing("--sec-tf-union").is_none());
+
+    let num_hash_init = format!("{}x", "1,".repeat(16_383));
+    let mut w_nh = BlobWriter::new();
+    w_nh.write_bytes(&MAGIC_SHEET);
+    w_nh.write_u32(BLOB_ABI_HASH);
+    w_nh.write_u8(0);
+    w_nh.write_varint(2);
+    for s in ["--sec-nh-union", num_hash_init.as_str()] {
+        w_nh.write_varint(s.len());
+        w_nh.write_bytes(s.as_bytes());
+    }
+    w_nh.write_varint(1);
+    w_nh.write_varint(0);
+    w_nh.write_varint(0);
+    w_nh.write_varint(0);
+    w_nh.write_varint(1);
+    w_nh.write_varint(0);
+    w_nh.write_u8(17);
+    w_nh.write_varint(100_000);
+    for _ in 0..100_000 {
+        w_nh.write_u8(18);
+        w_nh.write_u8(1);
+        w_nh.write_u8(5);
+    }
+    w_nh.write_bool(false);
+    w_nh.write_opt_varint(Some(1));
+    w_nh.write_varint(0);
+    w_nh.write_opt_varint(None);
+    for _ in 0..4 {
+        w_nh.write_varint(0);
+    }
+    let t_nh = std::time::Instant::now();
+    let err_nh = decode_compiled_sheet(w_nh.as_slice())
+        .unwrap_err()
+        .to_string();
+    assert!(err_nh.contains("FULL_CASCADE"), "{err_nh}");
+    assert!(t_nh.elapsed() < std::time::Duration::from_secs(5));
+    assert!(CustomPropId::lookup_existing("--sec-nh-union").is_none());
+
+    let big_idents = vec!["ok"; 2_048].join(" ");
+    let mut w_res = BlobWriter::new();
+    w_res.write_bytes(&MAGIC_SHEET);
+    w_res.write_u32(BLOB_ABI_HASH);
+    w_res.write_u8(1);
+    w_res.write_varint(4);
+    for s in ["--sec-res-union", "box", "ok", big_idents.as_str()] {
+        w_res.write_varint(s.len());
+        w_res.write_bytes(s.as_bytes());
+    }
+    w_res.write_varint(1);
+    w_res.write_varint(0);
+    w_res.write_varint(1);
+    w_res.write_u8(1);
+    w_res.write_bool(false);
+    w_res.write_varint(3);
+    w_res.write_varint(3);
+    w_res.write_u8(12);
+    w_res.write_u8(0);
+    w_res.write_varint(2_048);
+    for _ in 0..2_048 {
+        w_res.write_u8(2);
+        w_res.write_varint(2);
+    }
+    w_res.write_varint(1);
+    w_res.write_u8(0);
+    w_res.write_opt_varint(None);
+    w_res.write_opt_varint(None);
+    w_res.write_varint(1);
+    w_res.write_u8(0);
+    w_res.write_varint(1);
+    w_res.write_u8(1);
+    w_res.write_varint(1);
+    w_res.write_bool(false);
+    w_res.write_varint(0);
+    w_res.write_varint(0);
+    w_res.write_varint(1);
+    w_res.write_u8(1 << 6);
+    w_res.write_varint(0);
+    w_res.write_u8(14);
+    w_res.write_varint(0);
+    w_res.write_varint(1);
+    w_res.write_varint(0);
+    w_res.write_u8(17);
+    w_res.write_varint(100_001);
+    for _ in 0..100_000 {
+        w_res.write_u8(1);
+    }
+    w_res.write_u8(18);
+    w_res.write_u8(0);
+    w_res.write_u8(10);
+    w_res.write_bool(false);
+    w_res.write_opt_varint(Some(2));
+    w_res.write_varint(0);
+    w_res.write_opt_varint(None);
+    for _ in 0..4 {
+        w_res.write_varint(0);
+    }
+    let decoded_res = decode_compiled_sheet(w_res.as_slice()).expect("valid union sheet");
+    let t_res = std::time::Instant::now();
+    let env = Environment::default();
+    let node = NodeFacts::new("view").with_classes(["box"]);
+    let facts = Facts::standalone(node);
+    let resolved = Resolve::resolve_layers(
+        &StyleLayers {
+            components: &[&decoded_res],
+            ..StyleLayers::EMPTY
+        },
+        &facts,
+        &Default::default(),
+        None,
+        &env,
+    )
+    .expect("resolve decoded union sheet");
+    assert!(t_res.elapsed() < std::time::Duration::from_secs(5));
+    let pid = CustomPropId::lookup_existing("--sec-res-union").unwrap();
+    let resolved_text = resolved
+        .slots
+        .as_deref()
+        .and_then(|s| s.values.get(&pid))
+        .and_then(|v| v.as_valid());
+    assert_eq!(resolved_text, Some(big_idents.as_str()));
+
+    // 3. `read_custom_prop_table` must charge Phase-2 custom name bytes against the 64 MiB ceiling.
+    let n_names = 65_536usize;
+    let pad = "p".repeat(1_000);
+    let mut w_cp = BlobWriter::new();
+    w_cp.write_bytes(&MAGIC_SHEET);
+    w_cp.write_u32(BLOB_ABI_HASH);
+    w_cp.write_u8(0);
+    w_cp.write_varint(n_names + 1);
+    w_cp.write_varint(1);
+    w_cp.write_bytes(b"0");
+    let mut first_cp_name = String::new();
+    for i in 0..n_names {
+        let name = format!("--sec-cp-{i:06}-{pad}");
+        assert!(name.len() <= 1_024);
+        if i == 0 {
+            first_cp_name = name.clone();
+        }
+        w_cp.write_varint(name.len());
+        w_cp.write_bytes(name.as_bytes());
+    }
+    w_cp.write_varint(n_names);
+    for i in 0..n_names {
+        w_cp.write_varint(i + 1);
+    }
+    for _ in 0..6 {
+        w_cp.write_varint(0);
+    }
+    w_cp.write_varint(n_names);
+    for i in 0..n_names {
+        w_cp.write_varint(i);
+        w_cp.write_varint(0);
+    }
+    let err_cp = decode_compiled_sheet(w_cp.as_slice())
+        .unwrap_err()
+        .to_string();
+    assert!(err_cp.contains("budget"), "{err_cp}");
+    assert!(CustomPropId::lookup_existing(&first_cp_name).is_none());
+
+    // 4. `CalcExpr::MathFn("clamp")` rejects forged 2-keyword `clamp(none, none)`.
+    let mut w_clamp = BlobWriter::new();
+    w_clamp.write_bytes(&MAGIC_INLINE);
+    w_clamp.write_u32(BLOB_ABI_HASH);
+    w_clamp.write_varint(2);
+    for s in ["clamp", "none"] {
+        w_clamp.write_varint(s.len());
+        w_clamp.write_bytes(s.as_bytes());
+    }
+    w_clamp.write_varint(0);
+    w_clamp.write_varint(1);
+    w_clamp.write_u8(0);
+    w_clamp.write_opt_varint(None);
+    w_clamp.write_u8(9);
+    w_clamp.write_u8(14);
+    w_clamp.write_varint(0);
+    w_clamp.write_varint(2);
+    w_clamp.write_u8(0);
+    w_clamp.write_varint(1);
+    w_clamp.write_u8(0);
+    w_clamp.write_varint(1);
+    w_clamp.write_varint(1);
+    w_clamp.write_bool(false);
+    w_clamp.write_u8(0);
+    w_clamp.write_u16(StandardProperty::Width as u16);
+    w_clamp.write_u8(13);
+    w_clamp.write_varint(0);
+    let err_clamp = decode_inline_decls(w_clamp.as_slice())
+        .unwrap_err()
+        .to_string();
+    assert!(err_clamp.contains("CalcMathArg::Keyword"), "{err_clamp}");
+}

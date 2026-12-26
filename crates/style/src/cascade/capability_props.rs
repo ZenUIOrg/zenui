@@ -72,8 +72,10 @@ pub(crate) fn check_full_cascade_property_and_value(
         return Err(CapabilityError::new(property, status));
     }
     if !is_valid_full_cascade_decl(std_prop, value, Some(raw_value)) {
+        let prop_diag = super::property_syntax::truncate_diag_text(property, 128);
+        let val_diag = super::property_syntax::truncate_diag_text(raw_value, 128);
         return Err(CapabilityError::new(
-            format!("{property}: {raw_value}"),
+            format!("{prop_diag}: {val_diag}"),
             CapabilityStatus::Unsupported {
                 reason: "invalid CSS value for property in full cascade",
                 suggestion: "check the CSS value grammar for this property",

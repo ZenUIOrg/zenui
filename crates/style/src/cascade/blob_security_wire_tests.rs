@@ -1338,4 +1338,53 @@ fn bounded_validation_cache_style_query_transient_large_collections_and_singlefl
     assert!(tf2.join().unwrap().unwrap().is_ok());
     assert_eq!(err_sf_pool.read().unwrap().len(), 1);
     assert_eq!(err_sf_pool.read().unwrap().reserved(), 0);
+
+    // 7c. Same-thread same-key reentrancy must return promptly with exact reservation cleanup.
+    let re_pool = RwLock::new(ClassSheetPool::default());
+    let mut inner_ptr: Option<*const Sheet> = None;
+    let outer = Sheet::try_intern_class_in_pool_with_limit(&re_pool, 1, &["reenter-ok"], || {
+        let inner =
+            Sheet::try_intern_class_in_pool_with_limit(&re_pool, 1, &["reenter-ok"], || {
+                Ok::<_, std::convert::Infallible>(CompiledSheet::empty())
+            })
+            .unwrap()
+            .unwrap();
+        inner_ptr = Some(std::ptr::from_ref(inner));
+        Ok::<_, std::convert::Infallible>(CompiledSheet::empty())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(inner_ptr, Some(std::ptr::from_ref(outer)));
+    assert_eq!(re_pool.read().unwrap().len(), 1);
+    assert_eq!(re_pool.read().unwrap().reserved(), 0);
+
+    let re_err_pool = RwLock::new(ClassSheetPool::default());
+    let re_outer_err: Result<Result<&'static Sheet, _>, ()> =
+        Sheet::try_intern_class_in_pool_with_limit(&re_err_pool, 1, &["reenter-err"], || {
+            let inner = Sheet::try_intern_class_in_pool_with_limit(
+                &re_err_pool,
+                1,
+                &["reenter-err"],
+                || Ok::<_, std::convert::Infallible>(CompiledSheet::empty()),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!inner.is_empty());
+            Err(())
+        });
+    assert!(re_outer_err.is_err());
+    assert_eq!(re_err_pool.read().unwrap().len(), 1);
+    assert_eq!(re_err_pool.read().unwrap().reserved(), 0);
+
+    let pub_re = Sheet::try_intern_compiled_class_with(&["sec-reenter-pub"], || {
+        let inner = Sheet::try_intern_compiled_class_with(&["sec-reenter-pub"], || {
+            Ok::<_, std::convert::Infallible>(CompiledSheet::empty())
+        })
+        .unwrap()
+        .unwrap();
+        Ok::<_, std::convert::Infallible>(inner.compiled_ref().unwrap().clone())
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!pub_re.is_empty());
 }

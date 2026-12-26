@@ -1226,7 +1226,11 @@ pub(crate) fn is_full_cascade_transform_fn(v: &CssValue) -> bool {
     let CssValue::Function { name, args } = v else {
         return false;
     };
-    match name.to_ascii_lowercase().as_str() {
+    let mut buf = [0u8; 16];
+    let Some(lower) = super::property_syntax::ascii_lower_stack(name, &mut buf) else {
+        return false;
+    };
+    match lower {
         "translate" => (1..=2).contains(&args.len()) && args.iter().all(|a| is_lp(a, false)),
         "translatex" | "translatey" => args.len() == 1 && is_lp(&args[0], false),
         "translatez" => args.len() == 1 && is_len(&args[0], false),

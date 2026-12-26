@@ -37,6 +37,53 @@ pub(super) struct SyntaxComponentRef<'a> {
     pub(super) multiplier: SyntaxMultiplier,
 }
 
+impl SyntaxComponentRef<'_> {
+    /// 为 45 种内置 `(type, multiplier)` 组合分配 `0..45` 唯一位掩码，供多分支 `Union` 去重，
+    /// 保证每个内置组合在单次校验中最多求值一次（`LiteralIdent` 走 O(1) `RawInitFacts`）。
+    #[inline]
+    pub(super) const fn typed_dedup_bit(self) -> Option<u64> {
+        let dt_idx: u32 = match self.data_type {
+            SyntaxDataTypeRef::Length => 0,
+            SyntaxDataTypeRef::Percentage => 1,
+            SyntaxDataTypeRef::LengthPercentage => 2,
+            SyntaxDataTypeRef::Color => 3,
+            SyntaxDataTypeRef::Number => 4,
+            SyntaxDataTypeRef::Integer => 5,
+            SyntaxDataTypeRef::Angle => 6,
+            SyntaxDataTypeRef::Time => 7,
+            SyntaxDataTypeRef::Resolution => 8,
+            SyntaxDataTypeRef::CustomIdent => 9,
+            SyntaxDataTypeRef::String => 10,
+            SyntaxDataTypeRef::Url => 11,
+            SyntaxDataTypeRef::Image => 12,
+            SyntaxDataTypeRef::TransformFunction => 13,
+            SyntaxDataTypeRef::TransformList => 14,
+            SyntaxDataTypeRef::LiteralIdent(_) => return None,
+        };
+        let mult_idx: u32 = match self.multiplier {
+            SyntaxMultiplier::Single => 0,
+            SyntaxMultiplier::Plus => 1,
+            SyntaxMultiplier::Hash => 2,
+        };
+        Some(1u64 << (dt_idx * 3 + mult_idx))
+    }
+}
+
+/// 零堆分配栈上 ASCII 小写折叠：仅接受长度 `<= N` 的纯 ASCII 标识符，供热路径函数名匹配复用。
+#[inline]
+pub(crate) fn ascii_lower_stack<'b, const N: usize>(
+    s: &str,
+    buf: &'b mut [u8; N],
+) -> Option<&'b str> {
+    if s.len() > N || !s.is_ascii() {
+        return None;
+    }
+    for (dst, &b) in buf.iter_mut().zip(s.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..s.len()]).ok()
+}
+
 impl<'a> SyntaxDataTypeRef<'a> {
     pub(super) fn from_owned(dt: &'a SyntaxDataType) -> Self {
         match dt {
@@ -212,6 +259,7 @@ pub(super) fn visit_public_syntax_components<'a>(
     let mut stack = vec![syntax];
     let mut count = 0usize;
     let mut matched = false;
+    let mut seen_typed: u64 = 0;
     while let Some(node) = stack.pop() {
         match node {
             PropertySyntax::Union(branches) => {
@@ -233,26 +281,38 @@ pub(super) fn visit_public_syntax_components<'a>(
                     return None;
                 }
                 count += 1;
-                if !matched
-                    && on_comp(SyntaxComponentRef {
-                        data_type,
-                        multiplier,
-                    })
-                {
-                    matched = true;
+                let comp = SyntaxComponentRef {
+                    data_type,
+                    multiplier,
+                };
+                if !matched {
+                    let should_eval = comp.typed_dedup_bit().is_none_or(|bit| {
+                        let fresh = (seen_typed & bit) == 0;
+                        seen_typed |= bit;
+                        fresh
+                    });
+                    if should_eval && on_comp(comp) {
+                        matched = true;
+                    }
                 }
             }
             PropertySyntax::Universal => return None,
             atom => {
                 let data_type = SyntaxDataTypeRef::from_public_atom(atom)?;
                 count += 1;
-                if !matched
-                    && on_comp(SyntaxComponentRef {
-                        data_type,
-                        multiplier: SyntaxMultiplier::Single,
-                    })
-                {
-                    matched = true;
+                let comp = SyntaxComponentRef {
+                    data_type,
+                    multiplier: SyntaxMultiplier::Single,
+                };
+                if !matched {
+                    let should_eval = comp.typed_dedup_bit().is_none_or(|bit| {
+                        let fresh = (seen_typed & bit) == 0;
+                        seen_typed |= bit;
+                        fresh
+                    });
+                    if should_eval && on_comp(comp) {
+                        matched = true;
+                    }
                 }
             }
         }
@@ -260,7 +320,7 @@ pub(super) fn visit_public_syntax_components<'a>(
     if count == 0 { None } else { Some(matched) }
 }
 
-pub(super) fn truncate_diag_text(s: &str, max_bytes: usize) -> Cow<'_, str> {
+pub(crate) fn truncate_diag_text(s: &str, max_bytes: usize) -> Cow<'_, str> {
     if s.len() <= max_bytes {
         Cow::Borrowed(s)
     } else {
@@ -283,4 +343,95 @@ pub(super) fn summarize_public_syntax_for_diag(syntax: &PropertySyntax) -> Strin
         },
         other => format!("{other:?}"),
     }
+}
+
+/// 检测记号流中是否含仅依赖本元素 `font-size` 的字体相对长度单位（`em`/`ex`/`ch`/`cap`/`ic`）。
+pub(crate) fn contains_font_relative_unit(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(|t| {
+        matches!(
+            &t.token,
+            CssToken::Dimension { unit, .. }
+                if ["em", "ex", "ch", "cap", "ic"]
+                    .iter()
+                    .any(|u| unit.eq_ignore_ascii_case(u))
+        )
+    })
+}
+
+/// 检测记号流中是否含依赖 `:root` 计算 `font-size` 的根字体相对长度单位（`rem`/`rex`/`rch`/`rcap`/`ric`）。
+pub(crate) fn contains_root_font_relative_unit(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(|t| {
+        matches!(
+            &t.token,
+            CssToken::Dimension { unit, .. }
+                if ["rem", "rex", "rch", "rcap", "ric"]
+                    .iter()
+                    .any(|u| unit.eq_ignore_ascii_case(u))
+        )
+    })
+}
+
+/// 检测记号流中是否含依赖本元素计算 `line-height` 的 `lh` 单位。
+pub(crate) fn contains_lh_unit(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(|t| {
+        matches!(
+            &t.token,
+            CssToken::Dimension { unit, .. } if unit.eq_ignore_ascii_case("lh")
+        )
+    })
+}
+
+/// 检测记号流中是否含依赖根元素计算 `line-height` 的 `rlh` 单位。
+pub(crate) fn contains_rlh_unit(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(|t| {
+        matches!(
+            &t.token,
+            CssToken::Dimension { unit, .. } if unit.eq_ignore_ascii_case("rlh")
+        )
+    })
+}
+
+/// 检测记号流中是否包含依赖使用态 `color-scheme` 的表达式（`light-dark(` 或系统色关键字）。
+pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    tokens.iter().any(|t| match &t.token {
+        CssToken::Function(name) => name.eq_ignore_ascii_case("light-dark"),
+        CssToken::Ident(name) => {
+            zenui_css::value::SystemColor::from_css(name).is_some()
+                || name.eq_ignore_ascii_case("-webkit-link")
+                || name.eq_ignore_ascii_case("-webkit-activelink")
+        }
+        _ => false,
+    })
+}
+
+/// 判定原始文本是否为单个严格 `<integer>` 记号（拒绝 `1.0`、`1e2` 等非整数词法）。
+pub(crate) fn is_strict_integer_raw(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    let mut non_ws = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, CssToken::Whitespace));
+    let Some(first) = non_ws.next() else {
+        return false;
+    };
+    if non_ws.next().is_some() {
+        return false;
+    }
+    matches!(first.token, CssToken::Number { is_int: true, .. })
 }

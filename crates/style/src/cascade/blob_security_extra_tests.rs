@@ -1098,10 +1098,10 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
         w_pu.write_varint(0);
     }
     let err_pu = decode_compiled_sheet(w_pu.as_slice()).unwrap_err();
+    let err_pu_msg = err_pu.to_string();
     assert!(
-        err_pu.to_string().len() < 1_024,
-        "error diagnostic must be bounded, got len {}",
-        err_pu.to_string().len()
+        err_pu_msg.len() < 1_024 && err_pu_msg.contains("does not match the declared"),
+        "error diagnostic must be bounded and hit initial-value mismatch, got: {err_pu_msg}"
     );
     assert!(CustomPropId::lookup_existing(s_prop_oom).is_none());
 
@@ -1135,7 +1135,13 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
         w_pq.write_varint(0);
     }
     let t_pq = std::time::Instant::now();
-    assert!(decode_compiled_sheet(w_pq.as_slice()).is_err());
+    let err_pq = decode_compiled_sheet(w_pq.as_slice())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_pq.contains("does not match the declared"),
+        "expected initial-value mismatch, got: {err_pq}"
+    );
     assert!(
         t_pq.elapsed() < std::time::Duration::from_secs(5),
         "100k Union branches must tokenize initial-value once, took {:?}",

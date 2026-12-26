@@ -459,6 +459,7 @@ fn match_local_compound_budget(
                     let branch = &list[*idx];
                     *idx += 1;
                     if branch.tail.is_empty()
+                        && branch.head.pseudo_element.is_none()
                         && budget.take_step()
                         && element_matches_tag(branch.head.element.as_ref(), &node.tag)
                     {

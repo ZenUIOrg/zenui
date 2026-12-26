@@ -418,7 +418,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
 
     let td_count = r.read_count_with_extra::<(usize, Arc<str>)>(
         MAX_INTERNED_PROPERTIES,
-        std::mem::size_of::<(CustomPropId, Arc<str>)>(),
+        std::mem::size_of::<(CustomPropId, Arc<str>)>().saturating_add(32),
     )?;
     let mut seen_defaults = vec![false; custom_names.len()];
     let mut staged_defaults = Vec::with_capacity(td_count);
@@ -703,7 +703,10 @@ fn read_custom_prop_table<'a>(
     r: &mut BlobReader<'a>,
     strings: &mut StringTable<'a>,
 ) -> Result<Vec<&'a str>, SheetParseError> {
+    // 计入 Phase 1 (`seen`/`used_custom`/`seen_defaults`) 与 Phase 2 (`PROP_INTERNER` 桶表 + `PROP_NAMES` + `custom_ids`) 固定开销。
     let extra = 24usize
+        .saturating_add(48)
+        .saturating_add(std::mem::size_of::<&str>())
         .saturating_add(std::mem::size_of::<bool>().saturating_mul(2))
         .saturating_add(std::mem::size_of::<CustomPropId>());
     let count = r.read_count_with_extra::<&str>(MAX_INTERNED_PROPERTIES, extra)?;
@@ -727,6 +730,7 @@ fn read_custom_prop_table<'a>(
                 "duplicate custom property name in compiled style blob table",
             ));
         }
+        r.charge_bytes(name.len())?;
         out.push(name);
     }
     Ok(out)
