@@ -171,6 +171,37 @@ impl BlobWriter {
     }
 }
 
+/// 字符串表包装器：记录每个条目的引用状态，在 Phase 1 末拒绝未引用填充串以阻断预算膨胀。
+pub(crate) struct StringTable<'a> {
+    items: Vec<&'a str>,
+    used: Vec<bool>,
+}
+
+impl<'a> StringTable<'a> {
+    pub(crate) fn new(items: Vec<&'a str>) -> Self {
+        let used = vec![false; items.len()];
+        Self { items, used }
+    }
+
+    pub(crate) fn get(&mut self, idx: usize) -> Result<&'a str, SheetParseError> {
+        let s =
+            self.items.get(idx).copied().ok_or_else(|| {
+                BlobReader::err("string index out of range in compiled style blob")
+            })?;
+        self.used[idx] = true;
+        Ok(s)
+    }
+
+    pub(crate) fn ensure_all_used(&self) -> Result<(), SheetParseError> {
+        if self.used.iter().any(|&u| !u) {
+            return Err(BlobReader::err(
+                "unreferenced string table entry in compiled style blob",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// 严格定界、零 `unsafe` 且带累计堆分配字节预算的二进制游标读取器。
 pub(crate) struct BlobReader<'a> {
     data: &'a [u8],
@@ -333,27 +364,24 @@ impl<'a> BlobReader<'a> {
         Ok(n)
     }
 
-    pub(crate) fn read_owned_str(&mut self, strings: &[&str]) -> Result<String, SheetParseError> {
+    pub(crate) fn read_owned_str(
+        &mut self,
+        strings: &mut StringTable<'_>,
+    ) -> Result<String, SheetParseError> {
         let idx = self.read_varint()?;
-        let s = strings
-            .get(idx)
-            .copied()
-            .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
+        let s = strings.get(idx)?;
         self.charge_bytes(s.len())?;
         Ok(s.to_owned())
     }
 
     pub(crate) fn read_opt_owned_str(
         &mut self,
-        strings: &[&str],
+        strings: &mut StringTable<'_>,
     ) -> Result<Option<String>, SheetParseError> {
         match self.read_opt_varint()? {
             None => Ok(None),
             Some(idx) => {
-                let s = strings
-                    .get(idx)
-                    .copied()
-                    .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
+                let s = strings.get(idx)?;
                 self.charge_bytes(s.len())?;
                 Ok(Some(s.to_owned()))
             }
@@ -362,15 +390,12 @@ impl<'a> BlobReader<'a> {
 
     pub(crate) fn read_opt_arc_str(
         &mut self,
-        strings: &[&str],
+        strings: &mut StringTable<'_>,
     ) -> Result<Option<Arc<str>>, SheetParseError> {
         match self.read_opt_varint()? {
             None => Ok(None),
             Some(idx) => {
-                let s = strings
-                    .get(idx)
-                    .copied()
-                    .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
+                let s = strings.get(idx)?;
                 self.charge_bytes(s.len().saturating_add(16))?;
                 Ok(Some(Arc::<str>::from(s)))
             }
@@ -379,15 +404,12 @@ impl<'a> BlobReader<'a> {
 
     pub(crate) fn read_opt_box_str(
         &mut self,
-        strings: &[&str],
+        strings: &mut StringTable<'_>,
     ) -> Result<Option<Box<str>>, SheetParseError> {
         match self.read_opt_varint()? {
             None => Ok(None),
             Some(idx) => {
-                let s = strings
-                    .get(idx)
-                    .copied()
-                    .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
+                let s = strings.get(idx)?;
                 self.charge_bytes(s.len())?;
                 Ok(Some(Box::<str>::from(s)))
             }

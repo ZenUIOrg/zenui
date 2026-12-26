@@ -1257,7 +1257,6 @@ impl StagedBlobPoolEntry {
         value: CssValue,
         canonical_raw: &str,
         author_raw: &str,
-        blob_has_var_or_attr: bool,
     ) -> Result<Self, DeclInternError> {
         use std::fmt::Write;
         if canonical_raw.len() > MAX_INTERNED_VALUE_BYTES
@@ -1283,10 +1282,10 @@ impl StagedBlobPoolEntry {
             canonical_raw.len(),
             author_raw.len()
         );
-        let has_var_or_attr = blob_has_var_or_attr
-            || css_value_contains_var(&value)
+        let has_var_or_attr = css_value_contains_var(&value)
             || css_value_contains_attr(&value)
-            || super::resolve_var::has_real_var_or_attr_token(author_raw);
+            || super::resolve_var::has_real_var_or_attr_token(author_raw)
+            || super::resolve_var::has_real_var_or_attr_token(canonical_raw);
         Ok(Self {
             key,
             entry: PoolEntry::Custom {
@@ -1304,6 +1303,27 @@ impl StagedBlobPoolEntry {
 
     pub(crate) fn encoded_key_len(&self) -> usize {
         self.key.len()
+    }
+
+    pub(crate) fn direct_var_bytes(&self) -> usize {
+        match &self.entry {
+            PoolEntry::Css {
+                direct_var: Some((name, _)),
+                ..
+            } => name.len(),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn has_var_or_attr(&self) -> bool {
+        match &self.entry {
+            PoolEntry::Css {
+                has_var_or_attr, ..
+            }
+            | PoolEntry::Custom {
+                has_var_or_attr, ..
+            } => *has_var_or_attr,
+        }
     }
 
     pub(crate) fn css_value(&self) -> &CssValue {

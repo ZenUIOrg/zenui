@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use super::super::blob_codec::{BLOB_ABI_HASH, BlobWriter, MAGIC_INLINE, MAGIC_SHEET};
-use super::super::capability::CapabilityMatrix;
+use super::super::capability::{CapabilityMatrix, SelectorCheckMode};
 use super::super::computed::Inherited;
 use super::super::facts::{ElementTree, Environment, Facts, NodeFacts, PseudoStateFlags};
 use super::super::property::{CustomPropId, StandardProperty};
 use super::super::sheet::{CompiledSheet, StyleLayers};
 use super::super::{InlineDecl, encode_compiled_sheet, encode_inline_decls};
 use super::security_tests::{build_zci1_with_pool_value, build_zcs1_single_rule};
-use super::{decode_compiled_sheet, decode_inline_decls};
+use super::{decode_compiled_sheet, decode_compiled_sheet_with_mode, decode_inline_decls};
 use crate::cascade::Resolve;
 
 #[test]
@@ -662,4 +662,317 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
     }
     assert!(decode_inline_decls(w_dup.as_slice()).is_err());
     assert!(CustomPropId::lookup_existing(s_dup).is_none());
+}
+
+#[test]
+fn descendant_filter_budget_blocks_forged_fanout_and_preserves_valid_multi_site_roundtrips() {
+    // 1. Anchor-position 65× `:is(.a, .x) > .big` with `label = Some("a")` and `checked_current = true` (Strict!)
+    let s_anchor = "--sec-df-anchor-strict-65";
+    let big = "b".repeat(4_096);
+    let mut w_anchor = BlobWriter::new();
+    w_anchor.write_bytes(&MAGIC_SHEET);
+    w_anchor.write_u32(BLOB_ABI_HASH);
+    w_anchor.write_u8(1); // checked_current = true
+    w_anchor.write_varint(4);
+    for s in [s_anchor, "a", "x", &big] {
+        w_anchor.write_varint(s.len());
+        w_anchor.write_bytes(s.as_bytes());
+    }
+    w_anchor.write_varint(1);
+    w_anchor.write_varint(0); // s_anchor
+    w_anchor.write_varint(0); // pool
+    w_anchor.write_varint(1); // 1 rule
+    w_anchor.write_u8(0); // match_subject_directly = false
+    w_anchor.write_opt_varint(None); // layer
+    w_anchor.write_opt_varint(Some(1)); // label = Some("a")
+    w_anchor.write_varint(1); // 1 ComplexSelector
+    // head: 65 copies of :is(.a, .x)
+    w_anchor.write_u8(0);
+    w_anchor.write_varint(65);
+    for _ in 0..65 {
+        w_anchor.write_u8(4); // PseudoClass
+        w_anchor.write_u8(52); // Is
+        w_anchor.write_varint(2); // 2 branches: .a, .x
+        for cls_idx in [1usize, 2] {
+            w_anchor.write_u8(0);
+            w_anchor.write_varint(1);
+            w_anchor.write_u8(1); // Class
+            w_anchor.write_varint(cls_idx);
+            w_anchor.write_bool(false);
+            w_anchor.write_varint(0);
+        }
+    }
+    w_anchor.write_bool(false);
+    // tail: Child `>` + 400 copies of Class(big)
+    w_anchor.write_varint(1);
+    w_anchor.write_u8(1); // Child
+    w_anchor.write_u8(0);
+    w_anchor.write_varint(400);
+    for _ in 0..400 {
+        w_anchor.write_u8(1);
+        w_anchor.write_varint(3); // big
+    }
+    w_anchor.write_bool(false);
+    w_anchor.write_varint(0); // conditions
+    w_anchor.write_varint(1); // 1 decl referencing s_anchor
+    w_anchor.write_u8(1 << 6);
+    w_anchor.write_varint(0);
+    w_anchor.write_u8(0);
+    for _ in 0..5 {
+        w_anchor.write_varint(0);
+    }
+    let anchor_bytes = w_anchor.into_bytes();
+    let err_strict =
+        decode_compiled_sheet_with_mode(&anchor_bytes, SelectorCheckMode::Strict, true).expect_err(
+            "anchor-position 65x fanout bomb must fail decoded memory budget in Strict",
+        );
+    assert!(
+        format!("{err_strict:?}").contains("budget"),
+        "expected budget error, got {err_strict:?}"
+    );
+    assert!(CustomPropId::lookup_existing(s_anchor).is_none());
+
+    // 2. Nested `:is(65× :is(.A .B, .B))` bomb via public FULL_CASCADE encode -> decode
+    let big_a = "a".repeat(8_000);
+    let big_b = "b".repeat(8_000);
+    let nested_site = format!(":is(.{big_a} .{big_b}, .{big_b})");
+    let nested_css = format!(":is({}) {{ color: red; }}", nested_site.repeat(65));
+    let nested_sheet = CompiledSheet::parse_css(&nested_css, CapabilityMatrix::FULL_CASCADE)
+        .expect("nested 65-site CSS parses");
+    let nested_blob = encode_compiled_sheet(&nested_sheet);
+    let err_nested = decode_compiled_sheet(&nested_blob)
+        .expect_err("nested 65-site fanout bomb must hit decoded memory budget");
+    assert!(
+        format!("{err_nested:?}").contains("budget"),
+        "expected budget error, got {err_nested:?}"
+    );
+
+    // 3. Valid FULL_CASCADE 7 direct mixed sites with 4 KiB class names round-trips cleanly
+    let valid_a = "a".repeat(4_096);
+    let valid_b = "b".repeat(4_096);
+    let valid_site = format!(":is(.{valid_a} .{valid_b}, .{valid_b})");
+    let valid_7_css = format!("{} {{ color: red; }}", valid_site.repeat(7));
+    let valid_7 = CompiledSheet::parse_css(&valid_7_css, CapabilityMatrix::FULL_CASCADE)
+        .expect("valid 7-site FULL_CASCADE parses");
+    let valid_7_blob = encode_compiled_sheet(&valid_7);
+    let decoded_7 = decode_compiled_sheet(&valid_7_blob)
+        .expect("valid 7-site FULL_CASCADE must not be overcharged past budget");
+    assert_eq!(encode_compiled_sheet(&decoded_7), valid_7_blob);
+
+    // 4. Valid FULL_CASCADE 7 mixed sites + 2,000 class simples round-trips cleanly
+    let mut classes = String::new();
+    for i in 0..2_000 {
+        use std::fmt::Write as _;
+        let _ = write!(classes, ".c{i}");
+    }
+    let valid_many_css = format!(
+        ".t{}{classes} {{ padding-top: 4px; }}",
+        ":is(.a .b,.c)".repeat(7)
+    );
+    let valid_many = CompiledSheet::parse_css(&valid_many_css, CapabilityMatrix::FULL_CASCADE)
+        .expect("valid 7-site + 2000-class FULL_CASCADE parses");
+    let valid_many_blob = encode_compiled_sheet(&valid_many);
+    let decoded_many = decode_compiled_sheet(&valid_many_blob)
+        .expect("valid 7-site + 2000-class FULL_CASCADE must decode");
+    assert_eq!(encode_compiled_sheet(&decoded_many), valid_many_blob);
+}
+
+#[test]
+fn non_ascii_whitespace_custom_prop_roundtrips_and_comment_only_custom_rejected() {
+    // 1. Valid CSS Syntax Level 3 non-ASCII whitespace identifiers (`U+00A0`, `U+3000`)
+    for matrix in [CapabilityMatrix::CURRENT, CapabilityMatrix::FULL_CASCADE] {
+        for ch in ['\u{00A0}', '\u{3000}'] {
+            let sheet_css = format!(".box {{ --nbsp: {ch}; }}");
+            let sheet =
+                CompiledSheet::parse_css(&sheet_css, matrix).expect("non-ASCII custom prop parses");
+            let blob = encode_compiled_sheet(&sheet);
+            let dec = decode_compiled_sheet(&blob)
+                .expect("non-ASCII whitespace custom prop ZCS1 must round-trip");
+            assert_eq!(encode_compiled_sheet(&dec), blob);
+
+            let inline_css = format!("--nbsp: {ch}");
+            let inline =
+                InlineDecl::parse_css(&inline_css, matrix).expect("non-ASCII inline prop parses");
+            let iblob = encode_inline_decls(&inline);
+            let idec = decode_inline_decls(&iblob)
+                .expect("non-ASCII whitespace custom prop ZCI1 must round-trip");
+            assert_eq!(idec, inline);
+        }
+    }
+
+    // 2. Forged comment-only `"/*c*/"` and ASCII-whitespace-only `"   "` Custom pool entries rejected
+    for (sentinel, bad_raw) in [
+        ("--sec-cust-comment-only", "/*c*/"),
+        ("--sec-cust-ascii-ws", "   "),
+    ] {
+        let mut w = BlobWriter::new();
+        w.write_bytes(&MAGIC_INLINE);
+        w.write_u32(BLOB_ABI_HASH);
+        w.write_varint(3);
+        for s in [sentinel, bad_raw, "x"] {
+            w.write_varint(s.len());
+            w.write_bytes(s.as_bytes());
+        }
+        w.write_varint(1);
+        w.write_varint(0);
+        w.write_varint(1);
+        w.write_u8(1); // Custom
+        w.write_bool(false);
+        w.write_varint(1); // raw = bad_raw
+        w.write_varint(1); // author_raw = bad_raw
+        w.write_u8(2); // Ident("x")
+        w.write_varint(2);
+        w.write_varint(1);
+        w.write_bool(false);
+        w.write_u8(1 << 6);
+        w.write_varint(0);
+        w.write_u8(14);
+        w.write_varint(0);
+        assert!(decode_inline_decls(w.as_slice()).is_err());
+        assert!(CustomPropId::lookup_existing(sentinel).is_none());
+    }
+}
+
+#[test]
+fn raw_ast_consistency_color_raw_unused_strings_and_full_pool_tag_coverage() {
+    // 1. Patching `raw` string in encoded `color: var(--a)` to `var(--b)` must be rejected
+    let decls = InlineDecl::parse_css("color: var(--a)", CapabilityMatrix::CURRENT)
+        .expect("parse var(--a)");
+    let mut patched = encode_inline_decls(&decls);
+    let needle = b"var(--a)";
+    let pos = patched
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("raw var(--a) in string table");
+    patched[pos..pos + needle.len()].copy_from_slice(b"var(--b)");
+    assert!(
+        decode_inline_decls(&patched).is_err(),
+        "forged raw disagreeing with wire CssValue::Var must be rejected"
+    );
+
+    // 2. Forged `fallback_raw` disagreeing with decoded `fallback` AST (when pool `raw = None`)
+    let s_fb = "--sec-forged-fb-raw";
+    let b_fb = build_zci1_with_pool_value(
+        s_fb,
+        &["--a", "2px"],
+        false,
+        StandardProperty::Width,
+        11,
+        |w| {
+            w.write_u8(8); // CssValue::Var
+            w.write_varint(1); // "--a"
+            w.write_bool(true); // has fallback
+            w.write_u8(6); // Dimension 1px (disagrees with fallback_raw "2px"!)
+            w.write_f64(1.0);
+            w.write_u8(0); // Unit::Px
+            w.write_opt_varint(Some(2)); // "2px"
+        },
+    );
+    assert!(decode_inline_decls(&b_fb).is_err());
+    assert!(CustomPropId::lookup_existing(s_fb).is_none());
+
+    // 3. Forged `PoolEntry::Custom` where `author_raw` disagrees with `raw`
+    let s_auth_diff = "--sec-cust-author-disagree";
+    let mut w_auth = BlobWriter::new();
+    w_auth.write_bytes(&MAGIC_INLINE);
+    w_auth.write_u32(BLOB_ABI_HASH);
+    w_auth.write_varint(3);
+    for s in [s_auth_diff, "1px", "2px"] {
+        w_auth.write_varint(s.len());
+        w_auth.write_bytes(s.as_bytes());
+    }
+    w_auth.write_varint(1);
+    w_auth.write_varint(0);
+    w_auth.write_varint(1);
+    w_auth.write_u8(1); // Custom
+    w_auth.write_bool(false);
+    w_auth.write_varint(1); // raw = "1px"
+    w_auth.write_varint(2); // author_raw = "2px"
+    w_auth.write_u8(6); // Dimension 1px
+    w_auth.write_f64(1.0);
+    w_auth.write_u8(0);
+    w_auth.write_varint(1);
+    w_auth.write_bool(false);
+    w_auth.write_u8(1 << 6);
+    w_auth.write_varint(0);
+    w_auth.write_u8(14);
+    w_auth.write_varint(0);
+    assert!(decode_inline_decls(w_auth.as_slice()).is_err());
+    assert!(CustomPropId::lookup_existing(s_auth_diff).is_none());
+
+    // 4. Forged `CssColor::Named` with mismatched `raw` text rejected
+    let s_col_raw = "--sec-bad-color-raw";
+    let b_col_raw = build_zci1_with_pool_value(
+        s_col_raw,
+        &["not-a-color"],
+        false,
+        StandardProperty::Color,
+        13,
+        |w| {
+            w.write_u8(7); // Color
+            w.write_u8(1); // Named
+            w.write_u8(0); // first named color
+            w.write_opt_varint(Some(1)); // "not-a-color"
+        },
+    );
+    assert!(decode_inline_decls(&b_col_raw).is_err());
+    assert!(CustomPropId::lookup_existing(s_col_raw).is_none());
+
+    // 5. Unreferenced string table padding entry rejected in ZCS1 and ZCI1
+    let s_pad_zci = "--sec-unused-str-zci";
+    let mut w_pad = BlobWriter::new();
+    w_pad.write_bytes(&MAGIC_INLINE);
+    w_pad.write_u32(BLOB_ABI_HASH);
+    w_pad.write_varint(2);
+    for s in [s_pad_zci, "dead-padding"] {
+        w_pad.write_varint(s.len());
+        w_pad.write_bytes(s.as_bytes());
+    }
+    w_pad.write_varint(1);
+    w_pad.write_varint(0);
+    w_pad.write_varint(0); // pool
+    w_pad.write_varint(1);
+    w_pad.write_bool(false);
+    w_pad.write_u8(1 << 6);
+    w_pad.write_varint(0);
+    w_pad.write_u8(0);
+    assert!(decode_inline_decls(w_pad.as_slice()).is_err());
+    assert!(CustomPropId::lookup_existing(s_pad_zci).is_none());
+
+    // 6. Full tag-13 (Complex) rejection coverage for Var and Calc + tag-10 non-Ident rejection
+    let s_t13_var = "--sec-tag13-var";
+    let b_t13_var = build_zci1_with_pool_value(
+        s_t13_var,
+        &["--x"],
+        false,
+        StandardProperty::Color,
+        13,
+        |w| {
+            w.write_u8(8); // Var
+            w.write_varint(1);
+            w.write_bool(false);
+            w.write_opt_varint(None);
+        },
+    );
+    assert!(decode_inline_decls(&b_t13_var).is_err());
+    assert!(CustomPropId::lookup_existing(s_t13_var).is_none());
+
+    let s_t13_calc = "--sec-tag13-calc";
+    let b_t13_calc =
+        build_zci1_with_pool_value(s_t13_calc, &[], false, StandardProperty::Width, 13, |w| {
+            w.write_u8(9); // Calc
+            w.write_u8(0); // Number(1.0)
+            w.write_f64(1.0);
+        });
+    assert!(decode_inline_decls(&b_t13_calc).is_err());
+    assert!(CustomPropId::lookup_existing(s_t13_calc).is_none());
+
+    let s_t10_num = "--sec-tag10-non-ident";
+    let b_t10_num =
+        build_zci1_with_pool_value(s_t10_num, &[], false, StandardProperty::Width, 10, |w| {
+            w.write_u8(4); // Number(1.0) on tag 10 Ident!
+            w.write_f64(1.0);
+        });
+    assert!(decode_inline_decls(&b_t10_num).is_err());
+    assert!(CustomPropId::lookup_existing(s_t10_num).is_none());
 }

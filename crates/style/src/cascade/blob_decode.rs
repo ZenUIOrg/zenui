@@ -11,15 +11,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use zenui_css::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
+use zenui_css::lexer::{CssToken, tokenize};
 use zenui_css::parser::{LayerOrderDecl, RuleCondition};
 use zenui_css::selector::{PseudoClass, SelectorList, SimpleSelector};
-use zenui_css::value::CssValue;
+use zenui_css::value::{
+    CssValue, ListSeparator, canonicalize_raw_tokens, parse_value, validate_declaration_value_str,
+};
 
 use super::InlineDecl;
 use super::blob_codec::{
     BLOB_ABI_HASH, BlobReader, MAGIC_INLINE, MAGIC_SHEET, MAX_BLOB_COLLECTION_LEN,
     MAX_CURRENT_LOWERED_SELECTOR_DEPTH, MAX_CURRENT_STRICT_SELECTOR_DEPTH,
-    MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH, u8_to_compact_unit, u8_to_sys_color, u8_to_wide_kw,
+    MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH, StringTable, u8_to_compact_unit, u8_to_sys_color,
+    u8_to_wide_kw,
 };
 use super::capability::{
     CapabilityMatrix, RuleTargetContext, SelectorCheckMode, layer_unsupported_error,
@@ -40,7 +44,10 @@ use super::sheet::{
     CompiledPropertyRule, CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef,
     KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError, next_sheet_identity_id,
 };
-use super::sheet_descendant::{finalize_compiled_rules, selector_descendant_filter_charge_bytes};
+use super::sheet_descendant::{
+    DescendantSelectorFilter, build_rule_descendant_filter_budgeted, compound_ast_bytes,
+    finalize_compiled_rules_with_precomputed_filters,
+};
 use super::value::{
     CompactColor, Decl, DeclInternError, F32Bits, MAX_INTERNED_VALUES, NamedColorId, PoolValueTag,
     StagedBlobPoolEntry, Value, ValuePoolId, parse_custom_css_wide_keyword,
@@ -92,6 +99,8 @@ struct StagedRule {
     layer: Option<Arc<str>>,
     label: Option<String>,
     selector: SelectorList,
+    targets_descendants: bool,
+    descendant_filter: Option<Arc<DescendantSelectorFilter>>,
     conditions: Arc<[Arc<RuleCondition>]>,
     decls: Vec<StagedDecl>,
 }
@@ -121,21 +130,71 @@ pub(super) fn bad(msg: &'static str) -> SheetParseError {
     SheetParseError::Parse(msg.to_owned())
 }
 
-fn str_at<'a>(strings: &'a [&'a str], idx: usize) -> Result<&'a str, SheetParseError> {
-    strings
-        .get(idx)
-        .copied()
-        .ok_or_else(|| bad("string index out of range in compiled style blob"))
-}
-
 fn opt_str_at<'a>(
-    strings: &'a [&'a str],
+    strings: &mut StringTable<'a>,
     idx: Option<usize>,
 ) -> Result<Option<&'a str>, SheetParseError> {
     match idx {
         None => Ok(None),
-        Some(i) => Ok(Some(str_at(strings, i)?)),
+        Some(i) => Ok(Some(strings.get(i)?)),
     }
+}
+
+/// 按 CSS Syntax Level 3 词法规则校验自定义属性原文：
+/// 必须至少包含一个非空白记号（允许 `U+00A0` 等非 ASCII 标识符、拒绝 `""`/`"   "`/`"/*c*/"`），
+/// 且不能为已折叠为内联 `Value::Wide` 的 CSS 全局关键字，并满足 `<declaration-value>` 语法。
+fn validate_non_empty_custom_raw(raw: &str) -> Result<(), SheetParseError> {
+    let tokens = tokenize(raw)
+        .map_err(|_| bad("invalid custom property raw value syntax in compiled style blob"))?;
+    if !tokens
+        .iter()
+        .any(|tok| !matches!(tok.token, CssToken::Whitespace))
+    {
+        return Err(bad(
+            "empty custom property must use inline Value::Empty in compiled style blob",
+        ));
+    }
+    if parse_custom_css_wide_keyword(raw).is_some() {
+        return Err(bad(
+            "CSS-wide keyword custom property must use inline Value::Wide in compiled style blob",
+        ));
+    }
+    validate_declaration_value_str(raw, false, true)
+        .map_err(|_| bad("invalid custom property raw value syntax in compiled style blob"))
+}
+
+/// 校验池项携带的原文 `raw` 与线载 `CssValue` AST 语义严格一致，防止伪造载荷令
+/// `direct_var`/AST 快路径与原文替换路径出现分叉。
+fn validate_raw_matches_css_value(
+    raw: &str,
+    value: &CssValue,
+    allow_empty_comma_raw_tokens: bool,
+) -> Result<(), SheetParseError> {
+    validate_declaration_value_str(raw, false, true)
+        .map_err(|_| bad("invalid pooled declaration raw text syntax in compiled style blob"))?;
+    let matches = match parse_value(raw) {
+        Ok(parsed) => {
+            parsed == *value
+                || (allow_empty_comma_raw_tokens
+                    && matches!(
+                        (&parsed, value),
+                        (
+                            CssValue::List {
+                                separator: ListSeparator::Comma,
+                                items,
+                            },
+                            CssValue::RawTokens(raw_s),
+                        ) if items.iter().any(|i| matches!(i, CssValue::Empty)) && raw_s == raw
+                    ))
+        }
+        Err(_) => matches!(value, CssValue::RawTokens(raw_s) if raw_s == raw),
+    };
+    if !matches {
+        return Err(bad(
+            "pooled raw text disagrees with decoded CssValue AST in compiled style blob",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_layer_name(name: &str) -> Result<(), SheetParseError> {
@@ -197,9 +256,9 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         ));
     }
 
-    let strings = read_string_table(&mut r)?;
-    let custom_names = read_custom_prop_table(&mut r, &strings)?;
-    let pool_entries = read_pool_table(&mut r, &strings)?;
+    let mut strings = read_string_table(&mut r)?;
+    let custom_names = read_custom_prop_table(&mut r, &mut strings)?;
+    let pool_entries = read_pool_table(&mut r, &mut strings)?;
     let mut used_custom = vec![false; custom_names.len()];
     let mut used_pool = vec![false; pool_entries.len()];
     let selector_policy = if checked_current {
@@ -231,7 +290,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     for _ in 0..rule_count {
         staged_rules.push(read_staged_rule(
             &mut r,
-            &strings,
+            &mut strings,
             selector_policy,
             &pool_entries,
             &mut used_custom,
@@ -248,7 +307,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     for _ in 0..prop_count {
         staged_props.push(read_staged_property_rule(
             &mut r,
-            &strings,
+            &mut strings,
             &mut used_custom,
         )?);
     }
@@ -263,7 +322,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     for _ in 0..kf_count {
         staged_kfs.push(read_staged_keyframes(
             &mut r,
-            &strings,
+            &mut strings,
             &pool_entries,
             &mut used_custom,
             &mut used_pool,
@@ -273,16 +332,16 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     let lo_count = r.read_count::<LayerOrderDecl>(MAX_PARSED_RULES_PER_SHEET)?;
     let mut layer_order = Vec::with_capacity(lo_count);
     for _ in 0..lo_count {
-        let name = r.read_owned_str(&strings)?;
+        let name = r.read_owned_str(&mut strings)?;
         validate_layer_name(&name)?;
-        let conditions = read_conditions(&mut r, &strings)?;
+        let conditions = read_conditions(&mut r, &mut strings)?;
         layer_order.push(LayerOrderDecl { name, conditions });
     }
 
     let hook_count = r.read_count::<String>(MAX_BLOB_COLLECTION_LEN)?;
     let mut hooks = Vec::with_capacity(hook_count);
     for _ in 0..hook_count {
-        let hook = r.read_owned_str(&strings)?;
+        let hook = r.read_owned_str(&mut strings)?;
         if hook.is_empty() {
             return Err(bad("empty class hook in compiled style blob"));
         }
@@ -307,7 +366,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         }
         seen_defaults[p_idx] = true;
         *slot = true;
-        let val = str_at(&strings, r.read_varint()?)?;
+        let val = strings.get(r.read_varint()?)?;
         if val.len() > super::value::MAX_INTERNED_VALUE_BYTES {
             return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
         }
@@ -316,6 +375,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     }
     r.expect_eof()?;
 
+    strings.ensure_all_used()?;
     if used_custom.iter().any(|&u| !u) {
         return Err(bad(
             "unreferenced custom property entry in compiled style blob",
@@ -362,15 +422,19 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         }
     }
 
-    // Phase 1 单源重建关系复合表与预备计划（仍在零全局锁阶段，超限即零污染返回）。
+    // Phase 1 单源重建关系复合表与预备计划（仍在零全局锁阶段，同步计费并在超限时零污染返回）。
     let mut staged_relations = StagedRelationCompounds::default();
     let mut prepared_plans = Vec::with_capacity(staged_rules.len());
     for sr in &staged_rules {
+        let prev_compounds = staged_relations.as_slice().len();
         prepared_plans.push(staged_relations.stage_rule(
             &sr.selector,
             &sr.conditions,
             sr.match_subject_directly,
         )?);
+        for comp in &staged_relations.as_slice()[prev_compounds..] {
+            r.charge_bytes(compound_ast_bytes(comp).saturating_mul(2))?;
+        }
     }
 
     // Phase 2: 单次三池原子提交（固定锁序 PROP_INTERNER -> VALUE_POOL -> RELATION_POOL）
@@ -393,12 +457,12 @@ pub(crate) fn decode_compiled_sheet_with_mode(
             layer: sr.layer,
             label: sr.label,
             match_subject_directly: sr.match_subject_directly,
-            targets_descendants: false,
-            descendant_filter: None,
+            targets_descendants: sr.targets_descendants,
+            descendant_filter: sr.descendant_filter,
             plan,
         });
     }
-    let meta = finalize_compiled_rules(&mut rules);
+    let meta = finalize_compiled_rules_with_precomputed_filters(&mut rules);
 
     let properties: Vec<CompiledPropertyRule> = staged_props
         .into_iter()
@@ -491,9 +555,9 @@ pub(crate) fn decode_inline_decls_checked(
     if r.read_u32()? != BLOB_ABI_HASH {
         return Err(bad("ABI hash mismatch in compiled inline style blob"));
     }
-    let strings = read_string_table(&mut r)?;
-    let custom_names = read_custom_prop_table(&mut r, &strings)?;
-    let pool_entries = read_pool_table(&mut r, &strings)?;
+    let mut strings = read_string_table(&mut r)?;
+    let custom_names = read_custom_prop_table(&mut r, &mut strings)?;
+    let pool_entries = read_pool_table(&mut r, &mut strings)?;
     let mut used_custom = vec![false; custom_names.len()];
     let mut used_pool = vec![false; pool_entries.len()];
 
@@ -514,6 +578,7 @@ pub(crate) fn decode_inline_decls_checked(
     }
     r.expect_eof()?;
 
+    strings.ensure_all_used()?;
     if used_custom.iter().any(|&u| !u) {
         return Err(bad(
             "unreferenced custom property entry in compiled inline blob",
@@ -544,8 +609,9 @@ pub(crate) fn decode_inline_decls_checked(
         .collect())
 }
 
-fn read_string_table<'a>(r: &mut BlobReader<'a>) -> Result<Vec<&'a str>, SheetParseError> {
-    let count = r.read_count::<&str>(MAX_BLOB_COLLECTION_LEN)?;
+fn read_string_table<'a>(r: &mut BlobReader<'a>) -> Result<StringTable<'a>, SheetParseError> {
+    let count =
+        r.read_count_with_extra::<&str>(MAX_BLOB_COLLECTION_LEN, std::mem::size_of::<bool>())?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let len = r.read_varint()?;
@@ -554,12 +620,12 @@ fn read_string_table<'a>(r: &mut BlobReader<'a>) -> Result<Vec<&'a str>, SheetPa
             .map_err(|_| bad("invalid UTF-8 in compiled style blob string table"))?;
         out.push(s);
     }
-    Ok(out)
+    Ok(StringTable::new(out))
 }
 
 fn read_custom_prop_table<'a>(
     r: &mut BlobReader<'a>,
-    strings: &'a [&'a str],
+    strings: &mut StringTable<'a>,
 ) -> Result<Vec<&'a str>, SheetParseError> {
     let extra = 24usize
         .saturating_add(std::mem::size_of::<bool>().saturating_mul(2))
@@ -568,7 +634,7 @@ fn read_custom_prop_table<'a>(
     let mut out = Vec::with_capacity(count);
     let mut seen: HashSet<&'a str> = HashSet::with_capacity(count);
     for _ in 0..count {
-        let name = str_at(strings, r.read_varint()?)?;
+        let name = strings.get(r.read_varint()?)?;
         if !PropertyId::is_valid_custom_name(name) {
             return Err(SheetParseError::Intern(DeclInternError::UnknownProperty(
                 name.to_owned(),
@@ -591,7 +657,7 @@ fn read_custom_prop_table<'a>(
 
 fn read_pool_table(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
 ) -> Result<Vec<StagedBlobPoolEntry>, SheetParseError> {
     let extra = std::mem::size_of::<bool>().saturating_add(std::mem::size_of::<ValuePoolId>());
     let count = r.read_count_with_extra::<StagedBlobPoolEntry>(MAX_INTERNED_VALUES, extra)?;
@@ -605,36 +671,30 @@ fn read_pool_table(
                     // `prepare_css` 保留 `raw` 副本并编码进 `key`，预先按 2× 计费防 OOM。
                     r.charge_bytes(raw_str.len().saturating_mul(2).saturating_add(32))?;
                 }
-                let value = read_css_value(r, strings)?;
+                let value = read_css_value(r, strings, raw.is_none())?;
+                if let Some(raw_str) = raw {
+                    validate_raw_matches_css_value(raw_str, &value, true)?;
+                }
                 let entry = StagedBlobPoolEntry::prepare_css(value, raw)?;
-                r.charge_bytes(entry.encoded_key_len())?;
+                r.charge_bytes(
+                    entry
+                        .encoded_key_len()
+                        .saturating_add(entry.direct_var_bytes()),
+                )?;
                 entry
             }
             1 => {
-                let has_var_or_attr = r.read_bool()?;
-                let raw = str_at(strings, r.read_varint()?)?;
-                let author_raw = str_at(strings, r.read_varint()?)?;
-                // 规范编码中空值与 CSS 全局关键字均折叠为内联 `Value::Empty`/`Value::Wide`，
-                // 拒绝绕过折叠或夹带畸形词法/替换函数的伪造 `Custom` 池条目。
-                if raw.trim().is_empty()
-                    || author_raw.trim().is_empty()
-                    || parse_custom_css_wide_keyword(raw).is_some()
-                    || parse_custom_css_wide_keyword(author_raw).is_some()
-                {
-                    return Err(bad(
-                        "empty or CSS-wide custom property must use inline Value in compiled style blob",
-                    ));
-                }
-                zenui_css::value::validate_declaration_value_str(raw, false, true).map_err(
-                    |_| bad("invalid custom property raw value syntax in compiled style blob"),
-                )?;
+                let blob_has_var_or_attr = r.read_bool()?;
+                let raw = strings.get(r.read_varint()?)?;
+                let author_raw = strings.get(r.read_varint()?)?;
+                validate_non_empty_custom_raw(raw)?;
                 if author_raw != raw {
-                    zenui_css::value::validate_declaration_value_str(author_raw, false, true)
-                        .map_err(|_| {
-                            bad(
-                                "invalid custom property author_raw value syntax in compiled style blob",
-                            )
-                        })?;
+                    validate_non_empty_custom_raw(author_raw)?;
+                    if canonicalize_raw_tokens(author_raw).ok().as_deref() != Some(raw) {
+                        return Err(bad(
+                            "custom property author_raw disagrees with canonical raw in compiled style blob",
+                        ));
+                    }
                 }
                 // `prepare_custom` 会将 `raw` 与 `author_raw` 分别复制进字段及复合去重键（2×）。
                 let est = raw
@@ -643,14 +703,19 @@ fn read_pool_table(
                     .saturating_mul(2)
                     .saturating_add(64);
                 r.charge_bytes(est)?;
-                let value = read_css_value(r, strings)?;
+                let value = read_css_value(r, strings, false)?;
                 if matches!(value, CssValue::Empty | CssValue::Wide(_)) {
                     return Err(bad(
                         "empty or CSS-wide custom property must use inline Value in compiled style blob",
                     ));
                 }
-                let entry =
-                    StagedBlobPoolEntry::prepare_custom(value, raw, author_raw, has_var_or_attr)?;
+                validate_raw_matches_css_value(raw, &value, false)?;
+                let entry = StagedBlobPoolEntry::prepare_custom(value, raw, author_raw)?;
+                if entry.has_var_or_attr() != blob_has_var_or_attr {
+                    return Err(bad(
+                        "custom property has_var_or_attr flag disagrees with decoded value in compiled style blob",
+                    ));
+                }
                 let extra_key = entry
                     .encoded_key_len()
                     .saturating_sub(raw.len().saturating_add(author_raw.len()));
@@ -823,7 +888,7 @@ fn read_f32_bits(r: &mut BlobReader<'_>) -> Result<F32Bits, SheetParseError> {
 
 fn read_staged_rule(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     selector_policy: SelectorDecodePolicy,
     pool_entries: &[StagedBlobPoolEntry],
     used_custom: &mut [bool],
@@ -839,16 +904,14 @@ fn read_staged_rule(
         validate_layer_name(l)?;
     }
     let label = r.read_opt_owned_str(strings)?;
-    let sel_before = r.decoded_bytes();
     let selector = read_selector_list(r, strings, selector_policy)?;
-    let sel_bytes = r.decoded_bytes().saturating_sub(sel_before);
-    if !match_subject_directly {
-        let filter_bytes =
-            selector_descendant_filter_charge_bytes(&selector, label.as_deref(), sel_bytes);
-        if filter_bytes > 0 {
-            r.charge_bytes(filter_bytes)?;
-        }
-    }
+    let (targets_descendants, descendant_filter) = if match_subject_directly {
+        (false, None)
+    } else {
+        build_rule_descendant_filter_budgeted(&selector, label.as_deref(), &mut |bytes| {
+            r.charge_bytes(bytes)
+        })?
+    };
     let conditions = read_conditions(r, strings)?;
     let decl_count = r.read_count_with_extra::<StagedDecl>(
         MAX_BLOB_COLLECTION_LEN,
@@ -863,6 +926,8 @@ fn read_staged_rule(
         layer,
         label,
         selector,
+        targets_descendants,
+        descendant_filter,
         conditions,
         decls,
     })
@@ -870,7 +935,7 @@ fn read_staged_rule(
 
 fn read_staged_property_rule(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     used_custom: &mut [bool],
 ) -> Result<StagedPropertyRule, SheetParseError> {
     let prop_idx = r.read_varint()?;
@@ -904,7 +969,7 @@ fn read_staged_property_rule(
 
 fn read_property_syntax_atom(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     tag: u8,
     allow_transform_list: bool,
 ) -> Result<PropertySyntax, SheetParseError> {
@@ -946,7 +1011,7 @@ fn read_property_syntax_atom(
 
 fn read_property_syntax_component(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     tag: u8,
 ) -> Result<PropertySyntax, SheetParseError> {
     if tag == 18 {
@@ -966,7 +1031,7 @@ fn read_property_syntax_component(
 
 fn read_property_syntax(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
 ) -> Result<PropertySyntax, SheetParseError> {
     match r.read_u8()? {
         0 => Ok(PropertySyntax::Universal),
@@ -990,7 +1055,7 @@ fn read_property_syntax(
 
 fn read_staged_keyframes(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     pool_entries: &[StagedBlobPoolEntry],
     used_custom: &mut [bool],
     used_pool: &mut [bool],

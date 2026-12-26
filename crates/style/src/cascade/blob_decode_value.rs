@@ -6,20 +6,24 @@
 
 use zenui_css::value::{
     CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
-    ListSeparator, Unit, named_color_by_index,
+    ListSeparator, SystemColor, Unit, lookup_named_color, named_color_by_index, parse_value,
+    validate_declaration_value_str,
 };
 
 use super::super::blob_codec::{
     BlobReader, MAX_BLOB_COLLECTION_LEN, MAX_MATH_FN_ARGS, MAX_SINGLE_CALC_DEPTH,
-    MAX_SINGLE_CALC_OPS, MAX_VALUE_NESTING_DEPTH, MAX_VALUE_STACK_FRAMES, UNIT_OTHER_TAG,
-    tag_to_fixed_unit, u8_to_calc_const, u8_to_color_space, u8_to_css_sys_color, u8_to_css_wide_kw,
-    u8_to_hue_method, u8_to_list_sep,
+    MAX_SINGLE_CALC_OPS, MAX_VALUE_NESTING_DEPTH, MAX_VALUE_STACK_FRAMES, StringTable,
+    UNIT_OTHER_TAG, tag_to_fixed_unit, u8_to_calc_const, u8_to_color_space, u8_to_css_sys_color,
+    u8_to_css_wide_kw, u8_to_hue_method, u8_to_list_sep,
 };
 use super::super::property::PropertyId;
 use super::super::sheet::SheetParseError;
 use super::bad;
 
-fn read_unit(r: &mut BlobReader<'_>, strings: &[&str]) -> Result<Unit, SheetParseError> {
+fn read_unit(
+    r: &mut BlobReader<'_>,
+    strings: &mut StringTable<'_>,
+) -> Result<Unit, SheetParseError> {
     let tag = r.read_u8()?;
     if tag == UNIT_OTHER_TAG {
         let s = r.read_owned_str(strings)?;
@@ -30,6 +34,21 @@ fn read_unit(r: &mut BlobReader<'_>, strings: &[&str]) -> Result<Unit, SheetPars
     } else {
         tag_to_fixed_unit(tag).ok_or_else(|| bad("invalid Unit tag in compiled style blob"))
     }
+}
+
+fn validate_var_fallback_raw(fb_raw: &str, fb: &CssValue) -> Result<(), SheetParseError> {
+    validate_declaration_value_str(fb_raw, false, true)
+        .map_err(|_| bad("invalid var() fallback_raw syntax in compiled style blob"))?;
+    let matches = match parse_value(fb_raw) {
+        Ok(parsed) => parsed == *fb,
+        Err(_) => matches!(fb, CssValue::RawTokens(raw_s) if raw_s == fb_raw),
+    };
+    if !matches {
+        return Err(bad(
+            "var() fallback_raw disagrees with decoded fallback AST in compiled style blob",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_var_name(name: &str) -> Result<(), SheetParseError> {
@@ -216,7 +235,8 @@ fn leave_calc_op(calc_seg_stack: &mut [CalcSeg]) {
 
 pub(super) fn read_css_value(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
+    validate_fallback_raw: bool,
 ) -> Result<CssValue, SheetParseError> {
     let mut frames: Vec<ValueFrame> = Vec::new();
     let mut value_depth = 0usize;
@@ -614,10 +634,13 @@ pub(super) fn read_css_value(
                 (ValueFrame::CssVar { name }, DecodedNode::Val(fb)) => {
                     value_depth -= 1;
                     let fallback_raw = r.read_opt_owned_str(strings)?;
-                    if fallback_raw.is_none() {
+                    let Some(ref fb_raw) = fallback_raw else {
                         return Err(bad(
                             "var() with fallback requires fallback_raw in compiled style blob",
                         ));
+                    };
+                    if validate_fallback_raw {
+                        validate_var_fallback_raw(fb_raw, &fb)?;
                     }
                     completed = DecodedNode::Val(CssValue::Var {
                         name,
@@ -803,10 +826,13 @@ pub(super) fn read_css_value(
                 (ValueFrame::CalcVar { name }, DecodedNode::Val(fb)) => {
                     value_depth -= 1;
                     let fallback_raw = r.read_opt_owned_str(strings)?;
-                    if fallback_raw.is_none() {
+                    let Some(ref fb_raw) = fallback_raw else {
                         return Err(bad(
                             "calc var() with fallback requires fallback_raw in compiled style blob",
                         ));
+                    };
+                    if validate_fallback_raw {
+                        validate_var_fallback_raw(fb_raw, &fb)?;
                     }
                     completed = DecodedNode::Calc(CalcExpr::Var {
                         name,
@@ -923,7 +949,7 @@ pub(super) fn read_css_value(
 
 fn read_css_color_start(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     frames: &mut Vec<ValueFrame>,
     value_depth: &mut usize,
 ) -> Result<Option<CssColor>, SheetParseError> {
@@ -937,21 +963,56 @@ fn read_css_color_start(
             let (name, rgba) = named_color_by_index(idx)
                 .ok_or_else(|| bad("invalid CssColor::Named index in compiled style blob"))?;
             let raw = r.read_opt_box_str(strings)?;
+            if let Some(ref raw_s) = raw
+                && (raw_s.as_ref() == name
+                    || lookup_named_color(&raw_s.to_ascii_lowercase()) != Some((name, rgba)))
+            {
+                return Err(bad(
+                    "invalid CssColor::Named raw text in compiled style blob",
+                ));
+            }
             Ok(Some(CssColor::Named { name, rgba, raw }))
         }
         2 => {
             let raw = r.read_opt_box_str(strings)?;
+            if let Some(ref raw_s) = raw
+                && (raw_s.as_ref() == "currentcolor" || !raw_s.eq_ignore_ascii_case("currentcolor"))
+            {
+                return Err(bad(
+                    "invalid CssColor::CurrentColor raw text in compiled style blob",
+                ));
+            }
             Ok(Some(CssColor::CurrentColor(raw)))
         }
         3 => {
             let color = u8_to_css_sys_color(r.read_u8()?)
                 .ok_or_else(|| bad("invalid CssColor::System tag"))?;
             let raw = r.read_opt_box_str(strings)?;
+            if let Some(ref raw_s) = raw
+                && (raw_s.as_ref() == color.canonical_lower()
+                    || SystemColor::from_css(&raw_s.to_ascii_lowercase()) != Some(color))
+            {
+                return Err(bad(
+                    "invalid CssColor::System raw text in compiled style blob",
+                ));
+            }
             Ok(Some(CssColor::System { color, raw }))
         }
         4 => {
             let active = r.read_bool()?;
             let raw = r.read_opt_box_str(strings)?;
+            let canonical = if active {
+                "-webkit-activelink"
+            } else {
+                "-webkit-link"
+            };
+            if let Some(ref raw_s) = raw
+                && (raw_s.as_ref() == canonical || !raw_s.eq_ignore_ascii_case(canonical))
+            {
+                return Err(bad(
+                    "invalid CssColor::WebkitLink raw text in compiled style blob",
+                ));
+            }
             Ok(Some(CssColor::WebkitLink { active, raw }))
         }
         5 => {

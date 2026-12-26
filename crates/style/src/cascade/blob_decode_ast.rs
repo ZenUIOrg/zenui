@@ -19,7 +19,7 @@ use zenui_css::selector::{
 
 use super::super::blob_codec::{
     BlobReader, MAX_BLOB_COLLECTION_LEN, MAX_CONDITION_NESTING_DEPTH, MAX_PSEUDO_ELEMENT_CHAIN,
-    MAX_SELECTOR_STACK_FRAMES, check_bounded_depth, u8_to_attr_case, u8_to_attr_ns,
+    MAX_SELECTOR_STACK_FRAMES, StringTable, check_bounded_depth, u8_to_attr_case, u8_to_attr_ns,
     u8_to_combinator, u8_to_media_type, u8_to_range_op, u8_to_text_dir,
 };
 use super::super::property::PropertyId;
@@ -36,7 +36,7 @@ pub(super) struct SelectorDecodePolicy {
 
 pub(super) fn read_conditions(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
 ) -> Result<Arc<[Arc<RuleCondition>]>, SheetParseError> {
     let count = r.read_count_with_extra::<Arc<RuleCondition>>(
         MAX_BLOB_COLLECTION_LEN,
@@ -58,7 +58,7 @@ pub(super) fn read_conditions(
 
 fn read_media_query_list(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
 ) -> Result<MediaQueryList, SheetParseError> {
     let count = r.read_count::<MediaQuery>(zenui_css::at_rule::MAX_MEDIA_QUERIES_PER_LIST)?;
     let mut queries = Vec::with_capacity(count);
@@ -95,7 +95,7 @@ fn read_media_query_list(
 
 fn read_media_condition(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     depth: usize,
     features: &mut Vec<MediaFeature>,
 ) -> Result<MediaCondition, SheetParseError> {
@@ -103,9 +103,26 @@ fn read_media_condition(
         0 => {
             let before = r.decoded_bytes();
             let feat = read_media_feature(r, strings)?;
-            // `features` 在前序解码期间同步派生，按真实结构体尺寸与内部增量对克隆副本计费，阻断克隆放大。
+            // `features` 在前序解码期间同步派生，且视口媒体特征会在 Phase 2 额外克隆至
+            // `self_viewport_media` 与 `descendant_viewport_media`，一并按真实增量记账。
             let inner_delta = r.decoded_bytes().saturating_sub(before);
-            r.charge_bytes(std::mem::size_of::<MediaFeature>().saturating_add(inner_delta))?;
+            let viewport_clones = if matches!(
+                feat,
+                MediaFeature::Width { .. }
+                    | MediaFeature::Height { .. }
+                    | MediaFeature::AspectRatio { .. }
+                    | MediaFeature::Resolution { .. }
+                    | MediaFeature::DevicePixelRatio { .. }
+            ) {
+                inner_delta.saturating_mul(2)
+            } else {
+                0
+            };
+            r.charge_bytes(
+                std::mem::size_of::<MediaFeature>()
+                    .saturating_add(inner_delta)
+                    .saturating_add(viewport_clones),
+            )?;
             features.push(feat.clone());
             Ok(MediaCondition::Feature(feat))
         }
@@ -150,7 +167,7 @@ fn read_media_condition(
 
 fn read_media_feature(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
 ) -> Result<MediaFeature, SheetParseError> {
     let tag = r.read_u8()?;
     let read_op = |r: &mut BlobReader<'_>| {
@@ -159,35 +176,35 @@ fn read_media_feature(
     match tag {
         0 => Ok(MediaFeature::Width {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         1 => Ok(MediaFeature::Height {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         2 => Ok(MediaFeature::AspectRatio {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         3 => Ok(MediaFeature::Resolution {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         4 => Ok(MediaFeature::Color {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         5 => Ok(MediaFeature::Monochrome {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         6 => Ok(MediaFeature::ColorIndex {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         7 => Ok(MediaFeature::DevicePixelRatio {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         8 => Ok(MediaFeature::Orientation(r.read_owned_str(strings)?)),
         9 => Ok(MediaFeature::PrefersColorScheme(r.read_owned_str(strings)?)),
@@ -203,7 +220,7 @@ fn read_media_feature(
         17 => {
             let name = r.read_owned_str(strings)?;
             let value = if r.read_bool()? {
-                Some(read_css_value(r, strings)?)
+                Some(read_css_value(r, strings, true)?)
             } else {
                 None
             };
@@ -215,7 +232,7 @@ fn read_media_feature(
 
 fn read_container_query_list(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
 ) -> Result<ContainerQueryList, SheetParseError> {
     let count =
         r.read_count::<ContainerQuery>(zenui_css::at_rule::MAX_CONTAINER_QUERIES_PER_LIST)?;
@@ -258,7 +275,7 @@ fn read_container_query_list(
 
 fn read_container_condition(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     depth: usize,
     features: &mut Vec<ContainerFeature>,
 ) -> Result<ContainerCondition, SheetParseError> {
@@ -308,7 +325,7 @@ fn read_container_condition(
 
 fn read_container_feature(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     depth: usize,
 ) -> Result<ContainerFeature, SheetParseError> {
     let read_op = |r: &mut BlobReader<'_>| {
@@ -317,16 +334,16 @@ fn read_container_feature(
     match r.read_u8()? {
         0 => Ok(ContainerFeature::InlineSize {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         1 => Ok(ContainerFeature::BlockSize {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         2 => Ok(ContainerFeature::Orientation(r.read_owned_str(strings)?)),
         3 => Ok(ContainerFeature::AspectRatio {
             op: read_op(r)?,
-            value: read_css_value(r, strings)?,
+            value: read_css_value(r, strings, true)?,
         }),
         4 => Ok(ContainerFeature::Boolean(r.read_owned_str(strings)?)),
         5 => {
@@ -342,7 +359,7 @@ fn read_container_feature(
 
 fn read_style_condition(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     depth: usize,
 ) -> Result<StyleCondition, SheetParseError> {
     match r.read_u8()? {
@@ -401,7 +418,7 @@ fn read_style_condition(
 
 fn read_supports_condition(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
 ) -> Result<SupportsCondition, SheetParseError> {
     enum SupportsFrame {
         Not,
@@ -579,7 +596,7 @@ fn read_opt_leading_combinator(
 
 fn read_non_empty_str(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     err_msg: &'static str,
 ) -> Result<String, SheetParseError> {
     let s = r.read_owned_str(strings)?;
@@ -591,7 +608,7 @@ fn read_non_empty_str(
 
 fn read_attr_selector(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
 ) -> Result<AttributeSelector, SheetParseError> {
     let namespace = u8_to_attr_ns(r.read_u8()?).ok_or_else(|| bad("invalid AttrNamespace tag"))?;
     let case_sensitivity =
@@ -621,7 +638,7 @@ fn read_attr_selector(
 
 pub(super) fn read_selector_list(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     policy: SelectorDecodePolicy,
 ) -> Result<SelectorList, SheetParseError> {
     let root_count = r.read_count::<ComplexSelector>(MAX_BLOB_COLLECTION_LEN)?;
@@ -1070,7 +1087,7 @@ pub(super) fn read_selector_list(
 
 fn read_pseudo_class_step(
     r: &mut BlobReader<'_>,
-    strings: &[&str],
+    strings: &mut StringTable<'_>,
     policy: SelectorDecodePolicy,
     scope: &mut SelScope,
     frames: &mut Vec<SelFrame>,

@@ -9,7 +9,8 @@
 use std::sync::Arc;
 
 use zenui_css::selector::{
-    Combinator, ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SimpleSelector,
+    AttrMatcher, Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass,
+    PseudoElement, RelativeSelector, SelectorList, SimpleSelector,
 };
 
 use super::deps::RelationDeps;
@@ -324,17 +325,159 @@ fn replace_compound_at(
     cloned
 }
 
+enum SelectorByteItem<'a> {
+    Complex(&'a ComplexSelector),
+    Compound(&'a CompoundSelector),
+    PseudoElem(&'a PseudoElement),
+}
+
+fn selector_inner_heap_bytes(first: SelectorByteItem<'_>) -> usize {
+    let mut stack = vec![first];
+    let mut total = 0usize;
+    while let Some(item) = stack.pop() {
+        match item {
+            SelectorByteItem::Complex(c) => {
+                total = total.saturating_add(
+                    c.tail
+                        .len()
+                        .saturating_mul(std::mem::size_of::<(Combinator, CompoundSelector)>()),
+                );
+                stack.push(SelectorByteItem::Compound(&c.head));
+                for (_, comp) in &c.tail {
+                    stack.push(SelectorByteItem::Compound(comp));
+                }
+            }
+            SelectorByteItem::Compound(comp) => {
+                if let Some(el) = &comp.element {
+                    match el {
+                        ElementSelector::Tag(s)
+                        | ElementSelector::AnyNamespaceTag(s)
+                        | ElementSelector::NoNamespaceTag(s) => {
+                            total = total.saturating_add(s.len());
+                        }
+                        ElementSelector::Universal
+                        | ElementSelector::AnyNamespaceUniversal
+                        | ElementSelector::NoNamespaceUniversal => {}
+                    }
+                }
+                total = total.saturating_add(
+                    comp.simples
+                        .len()
+                        .saturating_mul(std::mem::size_of::<SimpleSelector>()),
+                );
+                for s in &comp.simples {
+                    match s {
+                        SimpleSelector::Class(name) | SimpleSelector::Id(name) => {
+                            total = total.saturating_add(name.len());
+                        }
+                        SimpleSelector::Attribute(attr) => {
+                            total = total.saturating_add(attr.name.len());
+                            if let Some(m) = &attr.matcher {
+                                let v = match m {
+                                    AttrMatcher::Exact(v)
+                                    | AttrMatcher::Includes(v)
+                                    | AttrMatcher::Prefix(v)
+                                    | AttrMatcher::Suffix(v)
+                                    | AttrMatcher::Substring(v)
+                                    | AttrMatcher::DashMatch(v) => v,
+                                };
+                                total = total.saturating_add(v.len());
+                            }
+                        }
+                        SimpleSelector::PseudoClass(pc) => match pc {
+                            PseudoClass::Vendor(v) => total = total.saturating_add(v.len()),
+                            PseudoClass::Lang(langs) => {
+                                total = total.saturating_add(
+                                    langs.len().saturating_mul(std::mem::size_of::<String>()),
+                                );
+                                for l in langs {
+                                    total = total.saturating_add(l.len());
+                                }
+                            }
+                            PseudoClass::Not(list)
+                            | PseudoClass::Is(list)
+                            | PseudoClass::Where(list)
+                            | PseudoClass::NthChildOf(_, list)
+                            | PseudoClass::NthLastChildOf(_, list) => {
+                                total = total.saturating_add(
+                                    list.len()
+                                        .saturating_mul(std::mem::size_of::<ComplexSelector>()),
+                                );
+                                for sub in list {
+                                    stack.push(SelectorByteItem::Complex(sub));
+                                }
+                            }
+                            PseudoClass::Has(rels) => {
+                                total = total.saturating_add(
+                                    rels.len()
+                                        .saturating_mul(std::mem::size_of::<RelativeSelector>()),
+                                );
+                                for r in rels {
+                                    stack.push(SelectorByteItem::Complex(&r.selector));
+                                }
+                            }
+                            PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+                                total =
+                                    total.saturating_add(std::mem::size_of::<CompoundSelector>());
+                                stack.push(SelectorByteItem::Compound(inner));
+                            }
+                            _ => {}
+                        },
+                        SimpleSelector::Nesting => {}
+                    }
+                }
+                if let Some(pe) = &comp.pseudo_element {
+                    stack.push(SelectorByteItem::PseudoElem(pe));
+                }
+            }
+            SelectorByteItem::PseudoElem(pe) => match pe {
+                PseudoElement::Other(s) => total = total.saturating_add(s.len()),
+                PseudoElement::Slotted(inner) => {
+                    total = total.saturating_add(std::mem::size_of::<CompoundSelector>());
+                    stack.push(SelectorByteItem::Compound(inner));
+                }
+                PseudoElement::Chained(a, b) => {
+                    total = total
+                        .saturating_add(std::mem::size_of::<PseudoElement>().saturating_mul(2));
+                    stack.push(SelectorByteItem::PseudoElem(a));
+                    stack.push(SelectorByteItem::PseudoElem(b));
+                }
+                PseudoElement::Before
+                | PseudoElement::After
+                | PseudoElement::Placeholder
+                | PseudoElement::Selection => {}
+            },
+        }
+    }
+    total
+}
+
+/// 迭代计算完整克隆一个 `ComplexSelector` 的精确堆字节占用（零调用栈递归）。
+pub(crate) fn complex_ast_bytes(complex: &ComplexSelector) -> usize {
+    std::mem::size_of::<ComplexSelector>().saturating_add(selector_inner_heap_bytes(
+        SelectorByteItem::Complex(complex),
+    ))
+}
+
+/// 迭代计算完整克隆一个 `CompoundSelector` 的精确堆字节占用（零调用栈递归）。
+pub(crate) fn compound_ast_bytes(comp: &CompoundSelector) -> usize {
+    std::mem::size_of::<CompoundSelector>()
+        .saturating_add(selector_inner_heap_bytes(SelectorByteItem::Compound(comp)))
+}
+
 /// 迭代将复杂选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的析取复杂选择器（零调用栈递归）。
 ///
 /// 每个输出项均严格保证 `satisfies(complex_always_reach(c, label), need_desc, need_anchor)`；
-/// 额外扇出预算耗尽时提前停止继续扇出，绝不回退到未剪枝混合选择器。
-fn prune_complex_for_need(
+/// 额外扇出预算耗尽时提前停止继续扇出，绝不回退到未剪枝混合选择器；
+/// 每次克隆前先向 `charge` 记账，超限时零污染中止。
+fn prune_complex_for_need_budgeted<E>(
     root: &ComplexSelector,
     label: Option<&str>,
     need_desc: bool,
     need_anchor: bool,
     extra_budget: &mut usize,
-) -> Vec<ComplexSelector> {
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Vec<ComplexSelector>, E> {
     enum CompChildKind {
         IsOrWhere { is_where: bool, next_branch: usize },
         NthOf { next_branch: usize },
@@ -393,6 +536,7 @@ fn prune_complex_for_need(
                         }
                     } else {
                         for replacement in sub {
+                            charge(complex_ast_bytes(complex))?;
                             out.push(replace_compound_at(complex, cur_pos, replacement));
                         }
                     }
@@ -402,6 +546,7 @@ fn prune_complex_for_need(
                         *need_desc,
                         *need_anchor,
                     ) {
+                        charge(complex_ast_bytes(complex))?;
                         returned = Some(PruneRes::Complex(vec![(*complex).clone()]));
                         stack.pop();
                         continue;
@@ -497,6 +642,7 @@ fn prune_complex_for_need(
                                     *extra_budget += 1;
                                 }
                             } else {
+                                charge(compound_ast_bytes(comp))?;
                                 let mut cloned = (*comp).clone();
                                 cloned.simples[s_idx] = SimpleSelector::PseudoClass(if *is_where {
                                     PseudoClass::Where(branches)
@@ -536,6 +682,7 @@ fn prune_complex_for_need(
                                     *extra_budget += 1;
                                 }
                             } else {
+                                charge(compound_ast_bytes(comp))?;
                                 let mut cloned = (*comp).clone();
                                 cloned.simples.push(SimpleSelector::PseudoClass(
                                     PseudoClass::Where(branches),
@@ -550,6 +697,7 @@ fn prune_complex_for_need(
                                 }
                             } else {
                                 for h in sub {
+                                    charge(compound_ast_bytes(comp))?;
                                     let mut cloned = (*comp).clone();
                                     cloned.simples[s_idx] = SimpleSelector::PseudoClass(
                                         PseudoClass::HostSelector(Box::new(h)),
@@ -565,6 +713,7 @@ fn prune_complex_for_need(
                                 }
                             } else {
                                 for h in sub {
+                                    charge(compound_ast_bytes(comp))?;
                                     let mut cloned = (*comp).clone();
                                     cloned.simples[s_idx] = SimpleSelector::PseudoClass(
                                         PseudoClass::HostContext(Box::new(h)),
@@ -577,6 +726,7 @@ fn prune_complex_for_need(
                     }
                 } else if *idx == 0 {
                     if satisfies(compound_always_reach(comp, label), *need_desc, *need_anchor) {
+                        charge(compound_ast_bytes(comp))?;
                         returned = Some(PruneRes::Compound(vec![(*comp).clone()]));
                         stack.pop();
                         continue;
@@ -717,10 +867,10 @@ fn prune_complex_for_need(
         }
     }
 
-    match returned {
+    Ok(match returned {
         Some(PruneRes::Complex(v)) => v,
         _ => Vec::new(),
-    }
+    })
 }
 
 /// 样式表构建完成后的汇总元信息（单源产出，供 `SheetBuilder` 与 `LoweredStaged` 共用）。
@@ -753,65 +903,93 @@ fn selector_list_pseudo_mask(list: &SelectorList) -> super::types::PseudoElement
     mask
 }
 
-/// 预估规则在 Phase 2 `finalize_compiled_rules` 构建后代剪枝视图时需克隆的堆字节上界。
+/// 单源构造规则的后代目标标记与有界剪枝视图，并在每次真实克隆前向 `charge` 精确记账。
 ///
-/// 常规全同规则不构建剪枝视图，返回 `0`；仅当规则同时混合后代分支与非后代分支时，按顶层克隆（1×）
-/// 及单分支多点混合扇出上界（最多 `1 + MAX_DESCENDANT_FILTER_EXTRA_BRANCHES`）向解码预算记账。
-pub(crate) fn selector_descendant_filter_charge_bytes(
+/// `blob_decode` 在 Phase 1 直接调用本函数并将结果随 `StagedRule` 透传到 Phase 2，
+/// 消除启发式估算的双面偏差（既杜绝嵌套/锚点多站点低估 OOM，又避免有效多站点选择器被指数误杀）。
+pub(crate) fn build_rule_descendant_filter_budgeted<E>(
     selector: &SelectorList,
     label: Option<&str>,
-    sel_bytes: usize,
-) -> usize {
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<(bool, Option<Arc<DescendantSelectorFilter>>), E> {
     let mut any_desc = false;
     let mut all_pure_desc = !selector.selectors.is_empty();
-    let mut max_mixed_sites = 0usize;
     for complex in &selector.selectors {
         let may_desc = complex_targets_descendants(complex, label);
         let always_desc = may_desc && complex_always_reach(complex, label).0;
         any_desc |= may_desc;
         all_pure_desc &= always_desc;
-        if may_desc && !always_desc {
-            let mut sites = 0usize;
-            for comp in std::iter::once(&complex.head).chain(complex.tail.iter().map(|(_, c)| c)) {
-                for s in &comp.simples {
-                    if let SimpleSelector::PseudoClass(
-                        PseudoClass::Is(inner)
-                        | PseudoClass::Where(inner)
-                        | PseudoClass::NthChildOf(_, inner)
-                        | PseudoClass::NthLastChildOf(_, inner),
-                    ) = s
-                    {
-                        let mut sub_any = false;
-                        let mut sub_all = !inner.is_empty();
-                        for b in inner {
-                            let m = complex_targets_descendants(b, label);
-                            let a = m && complex_always_reach(b, label).0;
-                            sub_any |= m;
-                            sub_all &= a;
-                        }
-                        if sub_any && !sub_all {
-                            sites = sites.saturating_add(1);
-                        }
-                    }
-                }
-            }
-            max_mixed_sites = max_mixed_sites.max(sites);
-        }
     }
     if !(any_desc && !all_pure_desc) {
-        return 0;
+        return Ok((any_desc, None));
     }
-    let factor = if max_mixed_sites <= 1 {
-        1
+    let mut pruned_selectors = Vec::new();
+    let mut original_specs = Vec::new();
+    let mut extra_budget = MAX_DESCENDANT_FILTER_EXTRA_BRANCHES;
+    for complex in &selector.selectors {
+        if !complex_targets_descendants(complex, label) {
+            continue;
+        }
+        let orig_spec = CascadeSpecificity::from_css(complex.specificity());
+        if complex_always_reach(complex, label).0 {
+            charge(
+                complex_ast_bytes(complex)
+                    .saturating_add(std::mem::size_of::<CascadeSpecificity>()),
+            )?;
+            pruned_selectors.push(complex.clone());
+            original_specs.push(orig_spec);
+        } else {
+            let sub = prune_complex_for_need_budgeted(
+                complex,
+                label,
+                true,
+                false,
+                &mut extra_budget,
+                charge,
+            )?;
+            charge(
+                sub.len()
+                    .saturating_mul(std::mem::size_of::<CascadeSpecificity>()),
+            )?;
+            for b in sub {
+                pruned_selectors.push(b);
+                original_specs.push(orig_spec);
+            }
+        }
+    }
+    if pruned_selectors.is_empty() {
+        Ok((false, None))
     } else {
-        (1usize << max_mixed_sites.min(7)).min(1 + MAX_DESCENDANT_FILTER_EXTRA_BRANCHES)
-    };
-    sel_bytes.saturating_mul(factor)
+        charge(std::mem::size_of::<DescendantSelectorFilter>().saturating_add(16))?;
+        Ok((
+            true,
+            Some(Arc::new(DescendantSelectorFilter {
+                selector: SelectorList {
+                    selectors: pruned_selectors,
+                },
+                original_specificities: Arc::from(original_specs),
+            })),
+        ))
+    }
 }
 
 /// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、按分支剪枝视图、
 /// 后代 `@container` 合取标记与伪元素 4 位掩码。
 pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> FinalizedSheetMeta {
+    finalize_compiled_rules_inner(rules, false)
+}
+
+/// 复用 Phase 1 已预算构造的后代目标标记与剪枝视图完成表级汇总（供 `blob_decode` Phase 2 调用）。
+pub(crate) fn finalize_compiled_rules_with_precomputed_filters(
+    rules: &mut [CompiledRule],
+) -> FinalizedSheetMeta {
+    finalize_compiled_rules_inner(rules, true)
+}
+
+fn finalize_compiled_rules_inner(
+    rules: &mut [CompiledRule],
+    reuse_precomputed_filters: bool,
+) -> FinalizedSheetMeta {
     use super::types::PseudoElementMask;
     let mut deps = RelationDeps::default();
     let mut targets_descendants = false;
@@ -827,54 +1005,16 @@ pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> FinalizedSh
             continue;
         }
         pseudo_element_mask = pseudo_element_mask.union(selector_list_pseudo_mask(&rule.selector));
-        let label = rule.label.as_deref();
-        let mut any_desc = false;
-        let mut all_pure_desc = !rule.selector.selectors.is_empty();
-        for complex in &rule.selector.selectors {
-            let may_desc = complex_targets_descendants(complex, label);
-            let always_desc = may_desc && complex_always_reach(complex, label).0;
-            any_desc |= may_desc;
-            all_pure_desc &= always_desc;
+        if !reuse_precomputed_filters {
+            let Ok((rule_targets_desc, filter)) = build_rule_descendant_filter_budgeted(
+                &rule.selector,
+                rule.label.as_deref(),
+                &mut |_| Ok::<(), std::convert::Infallible>(()),
+            );
+            rule.targets_descendants = rule_targets_desc;
+            rule.descendant_filter = filter;
         }
-        let (rule_targets_desc, filter) = if any_desc && !all_pure_desc {
-            let mut pruned_selectors = Vec::new();
-            let mut original_specs = Vec::new();
-            let mut extra_budget = MAX_DESCENDANT_FILTER_EXTRA_BRANCHES;
-            for complex in &rule.selector.selectors {
-                if !complex_targets_descendants(complex, label) {
-                    continue;
-                }
-                let orig_spec = CascadeSpecificity::from_css(complex.specificity());
-                if complex_always_reach(complex, label).0 {
-                    pruned_selectors.push(complex.clone());
-                    original_specs.push(orig_spec);
-                } else {
-                    for b in prune_complex_for_need(complex, label, true, false, &mut extra_budget)
-                    {
-                        pruned_selectors.push(b);
-                        original_specs.push(orig_spec);
-                    }
-                }
-            }
-            if pruned_selectors.is_empty() {
-                (false, None)
-            } else {
-                (
-                    true,
-                    Some(Arc::new(DescendantSelectorFilter {
-                        selector: SelectorList {
-                            selectors: pruned_selectors,
-                        },
-                        original_specificities: Arc::from(original_specs),
-                    })),
-                )
-            }
-        } else {
-            (any_desc, None)
-        };
-        rule.targets_descendants = rule_targets_desc;
-        rule.descendant_filter = filter;
-        if rule_targets_desc {
+        if rule.targets_descendants {
             targets_descendants = true;
             if rule.plan.deps.has_container_queries {
                 descendant_has_container_queries = true;
