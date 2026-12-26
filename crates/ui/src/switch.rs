@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use zenui_behavior::kernel::{
     Behavior, ChangeDetails, ChangeReason, ChangeSource, Command, resolve_source,
@@ -37,7 +37,7 @@ use zenui_view::{
     on_keydown, semantic_role, semantic_state,
 };
 
-use crate::control::{BoolChange, BoolProp, ContextSlot};
+use crate::control::{BoolChange, BoolProp, ContextSlot, ControllerSlot};
 
 /// 开关的值来源：非受控初值或受控布尔读源。
 #[derive(Clone, Debug)]
@@ -119,7 +119,7 @@ impl From<Read<bool>> for SwitchValue {
 /// 仅持有弱引用；卸载后调用安全返回 `false` / `None` / `Err(Unbound)`。
 #[derive(Clone, Default)]
 pub struct SwitchController {
-    inner: Rc<RefCell<Weak<SwitchCore>>>,
+    inner: ControllerSlot<SwitchCore>,
 }
 
 impl fmt::Debug for SwitchController {
@@ -138,18 +138,18 @@ impl SwitchController {
 
     /// 控制器是否绑定到存活的开关实例。
     pub fn is_attached(&self) -> bool {
-        self.inner.borrow().upgrade().is_some()
+        self.inner.is_attached()
     }
 
     /// 读取当前开关状态；未绑定时返回 `None`。
     pub fn checked(&self) -> Option<bool> {
-        let core = self.inner.borrow().upgrade()?;
+        let core = self.inner.get()?;
         Some(core.current_checked())
     }
 
     /// 切换开关；被禁用、只读或取消时返回 `false`。
     pub fn toggle(&self) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return false;
         };
         core.activate(
@@ -161,7 +161,7 @@ impl SwitchController {
 
     /// 命令式设置目标开关状态；被禁用、只读或取消时返回 `false`。
     pub fn set_checked(&self, checked: bool) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return false;
         };
         core.activate(
@@ -173,18 +173,18 @@ impl SwitchController {
 
     /// 将焦点移动到开关根元素。
     pub fn focus(&self) -> Result<(), ElementRefError> {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return Err(ElementRefError::Unbound);
         };
         core.root.focus()
     }
 
-    fn attach(&self, core: &Rc<SwitchCore>) {
-        *self.inner.borrow_mut() = Rc::downgrade(core);
+    fn attach(&self, core: &Rc<SwitchCore>) -> u64 {
+        self.inner.attach(core)
     }
 
-    fn detach(&self) {
-        *self.inner.borrow_mut() = Weak::new();
+    fn detach(&self, token: u64) {
+        self.inner.detach(token);
     }
 }
 
@@ -210,6 +210,7 @@ struct SwitchMutable {
 struct SwitchCore {
     behavior: ToggleBehavior<()>,
     state: Signal<ToggleState<()>>,
+    checked_read: Read<bool>,
     source: SwitchValue,
     disabled: BoolProp,
     disabled_read: Read<bool>,
@@ -244,11 +245,20 @@ impl SwitchCore {
             initial_toggle,
         );
         let state = signal(behavior.initial());
+        let checked_read = if controlled {
+            let source = checked.clone();
+            Read::from(memo(move || source.read_tracked()))
+        } else {
+            Read::from(memo(move || {
+                state.try_get().is_ok_and(|s| s.value().is_on())
+            }))
+        };
         let disabled_read = disabled.as_fail_closed_read();
         let read_only_read = read_only.as_fail_closed_read();
         Self {
             behavior,
             state,
+            checked_read,
             source: checked,
             disabled,
             disabled_read,
@@ -272,15 +282,7 @@ impl SwitchCore {
     }
 
     fn checked_read(&self) -> Read<bool> {
-        if self.source.is_controlled() {
-            let source = self.source.clone();
-            Read::from(memo(move || source.read_tracked()))
-        } else {
-            let state = self.state;
-            Read::from(memo(move || {
-                state.try_get().is_ok_and(|s| s.value().is_on())
-            }))
-        }
+        self.checked_read.clone()
     }
 
     fn apply_step(&self, state: ToggleState<()>, event: ToggleEvent) -> Option<ToggleState<()>> {
@@ -357,8 +359,10 @@ impl SwitchCore {
         };
         let reason = override_reason.unwrap_or(base_reason);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
-        if let Some(handler) = &self.on_checked_change {
-            handler.emit(target_value, details.clone());
+        if let Some(handler) = &self.on_checked_change
+            && !handler.emit(target_value, details.clone())
+        {
+            return false;
         }
         if details.is_canceled() {
             return false;
@@ -472,9 +476,9 @@ pub fn Switch(
     };
     let core = ctx.slot.get().ok_or(MountError::Component("Switch"))?;
     if let Some(ctrl) = controller {
-        ctrl.attach(&core);
+        let token = ctrl.attach(&core);
         let mut cx = mount_cx()?;
-        cx.on_cleanup(move || ctrl.detach())?;
+        cx.on_cleanup(move || ctrl.detach(token))?;
     }
 
     let checked_read = core.checked_read();

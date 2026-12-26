@@ -1681,3 +1681,241 @@ fn polymorphic_button_selection_controls_ignore_modified_enter_and_space_and_pre
         "Radio must not select on modified Enter/Space"
     );
 }
+
+#[test]
+fn selection_controls_show_swap_rollback_initial_show_tab_stop_reentrant_cb_and_cached_reads() {
+    use zenui::ui::StringChange;
+
+    // 1. `<Show>` 分支替换与失败拟议回滚不得解除 Checkbox/Switch/RadioGroup 控制器绑定或破坏宿主同步。
+    type EventSnapshot = (CheckedState, bool, Option<String>);
+    let cb_ctrl = CheckboxController::new();
+    let sw_ctrl = SwitchController::new();
+    let rg_ctrl = RadioGroupController::new();
+    let read_from_event: Rc<RefCell<Vec<EventSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let cb_ctrl = cb_ctrl.clone();
+        let sw_ctrl = sw_ctrl.clone();
+        let rg_ctrl = rg_ctrl.clone();
+        let read_from_event = Rc::clone(&read_from_event);
+        move || {
+            let swap = signal(false);
+            let trigger_fail = signal(false);
+            let show_a = signal(false);
+            let cb_ctx = CheckboxContext::new(false);
+            let sw_ctx = SwitchContext::new(false);
+            let rg_ctx = RadioGroupContext::new(None::<String>);
+            let (cb1, cb2, cb3) = (cb_ctrl.clone(), cb_ctrl.clone(), cb_ctrl.clone());
+            let (sw1, sw2, sw3) = (sw_ctrl.clone(), sw_ctrl.clone(), sw_ctrl.clone());
+            let (rg1, rg2, rg3) = (rg_ctrl.clone(), rg_ctrl.clone(), rg_ctrl.clone());
+            let swap_show = zenui::view::Children::from(move || {
+                let (cb1, sw1, rg1) = (cb1.clone(), sw1.clone(), rg1.clone());
+                let (cb2, sw2, rg2) = (cb2.clone(), sw2.clone(), rg2.clone());
+                Ok(MountPlan::new(vec![zenui::view::show(
+                    swap,
+                    move || {
+                        let (c, s, r) = (cb2.clone(), sw2.clone(), rg2.clone());
+                        view! {
+                            <view>
+                                <Checkbox context={cb_ctx} controller={c} aria:label="CbNew" />
+                                <Switch context={sw_ctx} controller={s} aria:label="SwNew" />
+                                <RadioGroup context={rg_ctx} controller={r} aria:label="RgNew">
+                                    <Radio context={rg_ctx} value="a" aria:label="NewA" />
+                                    <Radio context={rg_ctx} value="b" aria:label="NewB" />
+                                </RadioGroup>
+                            </view>
+                        }
+                    },
+                    Some(zenui::view::ChildrenFactory::from(move || {
+                        let (c, s, r) = (cb1.clone(), sw1.clone(), rg1.clone());
+                        view! {
+                            <view>
+                                <Checkbox context={cb_ctx} controller={c} aria:label="CbOld" />
+                                <Switch context={sw_ctx} controller={s} aria:label="SwOld" />
+                                <RadioGroup context={rg_ctx} controller={r} aria:label="RgOld">
+                                    <Show when={move || show_a.get()}>
+                                        <Radio context={rg_ctx} value="a" aria:label="OldA" />
+                                    </Show>
+                                    <Show when={move || true}>
+                                        <Radio context={rg_ctx} value="b" aria:label="OldB" />
+                                    </Show>
+                                </RadioGroup>
+                            </view>
+                        }
+                    })),
+                )]))
+            });
+            let fail_show = zenui::view::Children::from(move || {
+                let (cb3, sw3, rg3) = (cb3.clone(), sw3.clone(), rg3.clone());
+                Ok(MountPlan::new(vec![zenui::view::show(
+                    trigger_fail,
+                    move || {
+                        let (c, s, r) = (cb3.clone(), sw3.clone(), rg3.clone());
+                        view! {
+                            <view>
+                                <Checkbox context={cb_ctx} controller={c} aria:label="CbFail" />
+                                <Switch context={sw_ctx} controller={s} aria:label="SwFail" />
+                                <RadioGroup context={rg_ctx} controller={r} aria:label="RgFail">
+                                    <Radio context={rg_ctx} value="" aria:label="InvalidEmptyRadio" />
+                                </RadioGroup>
+                            </view>
+                        }
+                    },
+                    None,
+                )]))
+            });
+            let reads = Rc::clone(&read_from_event);
+            view! {
+                <view>
+                    <button aria:label="DoSwap" on:click={move |_| swap.set(true)}>"Swap"</button>
+                    <button aria:label="DoFail" on:click={move |_| trigger_fail.set(!trigger_fail.get())}>"Fail"</button>
+                    <button aria:label="ShowA" on:click={move |_| show_a.set(true)}>"ShowA"</button>
+                    <button
+                        aria:label="ReadCachedInEvent"
+                        on:click={move |_| {
+                            // 事件阶段调用无参 Read 访问器不得触发 CreationError，且读到真实最新值。
+                            let s = cb_ctx.state().read_once().unwrap();
+                            let w = sw_ctx.checked().read_once().unwrap();
+                            let r = rg_ctx.value().read_once().unwrap();
+                            reads.borrow_mut().push((s, w, r));
+                        }}
+                    >"ReadCached"</button>
+                    {swap_show}
+                    {fail_show}
+                    <button
+                        aria:label="DriveControllers"
+                        on:click={move |_| {
+                            assert!(cb_ctrl.is_attached());
+                            assert!(sw_ctrl.is_attached());
+                            assert!(rg_ctrl.is_attached());
+                            assert!(cb_ctrl.toggle());
+                            assert!(sw_ctrl.toggle());
+                            assert!(rg_ctrl.set_value("b"));
+                        }}
+                    >"Drive"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    // 1a. 初始 `<Show when={true}>` 子节点 `OldB` 订阅 `core.root.track_subtree_structure()`；
+    // 同 turn 展开前置 `ShowA` 后绝不能留下双 tab stop（`OldA` 与 `OldB` 同时 `tab-index=true`）。
+    rt.click_label("ShowA").expect("show a");
+    let snap_ab = rt.presentation().expect("snap ab");
+    assert_eq!(
+        labeled(&snap_ab, "OldA")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "OldA should take sole tab stop in the same turn"
+    );
+    assert_eq!(
+        labeled(&snap_ab, "OldB")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false),
+        "OldB under initial Show(true) must lose tab stop in the same turn (no dual tab stop)"
+    );
+
+    // 1b. `<Show>` 替换分支后三个控制器仍保持绑定，失败拟议分支回滚后亦不解除绑定。
+    let swap_rep = rt.click_label("DoSwap").expect("swap");
+    assert!(swap_rep.errors().is_empty(), "{:?}", swap_rep.errors());
+    assert!(cb_ctrl.is_attached() && sw_ctrl.is_attached() && rg_ctrl.is_attached());
+
+    let fail_rep = rt.click_label("DoFail").expect("fail speculative");
+    assert!(!fail_rep.errors().is_empty());
+    assert!(
+        cb_ctrl.is_attached() && sw_ctrl.is_attached() && rg_ctrl.is_attached(),
+        "failed speculative branch rollback must not detach surviving controllers"
+    );
+    // 关闭失败的拟议分支，使后续 Drive/Read 回合能干净验证零 CreationError。
+    let _ = rt.click_label("DoFail").expect("clear speculative fail");
+
+    let drive_rep = rt.click_label("DriveControllers").expect("drive");
+    assert!(drive_rep.errors().is_empty(), "{:?}", drive_rep.errors());
+    let read_rep = rt.click_label("ReadCachedInEvent").expect("read cached");
+    assert!(
+        read_rep.errors().is_empty(),
+        "calling cached Context::state/checked/value inside event handler must not produce CreationError: {:?}",
+        read_rep.errors()
+    );
+    assert_eq!(
+        *read_from_event.borrow(),
+        vec![(CheckedState::Checked, true, Some(String::from("b")))]
+    );
+
+    // 2. 重入共享回调（BoolChange / StringChange）fail-closed：内部调用返回 false 且不静默提交。
+    let cb_b = CheckboxController::new();
+    let sw_b = SwitchController::new();
+    let rg_b = RadioGroupController::new();
+    let nested_results: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut reent_rt = Runtime::with_clock(FakeClock::new());
+    reent_rt
+        .mount({
+            let cb_b = cb_b.clone();
+            let sw_b = sw_b.clone();
+            let rg_b = rg_b.clone();
+            let nested_results = Rc::clone(&nested_results);
+            move || {
+                let shared_cb = BoolChange::new({
+                    let cb_b = cb_b.clone();
+                    let res = Rc::clone(&nested_results);
+                    move |_, _| {
+                        res.borrow_mut().push(cb_b.set_checked(CheckedState::Checked));
+                    }
+                });
+                let shared_sw = BoolChange::new({
+                    let sw_b = sw_b.clone();
+                    let res = Rc::clone(&nested_results);
+                    move |_, _| {
+                        res.borrow_mut().push(sw_b.set_checked(true));
+                    }
+                });
+                let shared_rg = StringChange::new({
+                    let rg_b = rg_b.clone();
+                    let res = Rc::clone(&nested_results);
+                    move |_, _| {
+                        res.borrow_mut().push(rg_b.set_value("y"));
+                    }
+                });
+                let rg_ctx_a = RadioGroupContext::builder("x")
+                    .on_value_change(shared_rg.clone())
+                    .build();
+                let rg_ctx_b = RadioGroupContext::builder("x")
+                    .on_value_change(shared_rg)
+                    .build();
+                let shared_cb_a = shared_cb.clone();
+                let shared_sw_a = shared_sw.clone();
+                view! {
+                    <view>
+                        <Checkbox checked={false} on_checked_change={shared_cb_a} aria:label="ReentCbA" />
+                        <Checkbox checked={false} controller={cb_b} on_checked_change={shared_cb} aria:label="ReentCbB" />
+                        <Switch checked={false} on_checked_change={shared_sw_a} aria:label="ReentSwA" />
+                        <Switch checked={false} controller={sw_b} on_checked_change={shared_sw} aria:label="ReentSwB" />
+                        <RadioGroup context={rg_ctx_a} aria:label="ReentRgA">
+                            <Radio context={rg_ctx_a} value="x" aria:label="ReentRgAX" />
+                            <Radio context={rg_ctx_a} value="y" aria:label="ReentRgAY" />
+                        </RadioGroup>
+                        <RadioGroup context={rg_ctx_b} controller={rg_b} aria:label="ReentRgB">
+                            <Radio context={rg_ctx_b} value="x" aria:label="ReentRgBX" />
+                            <Radio context={rg_ctx_b} value="y" aria:label="ReentRgBY" />
+                        </RadioGroup>
+                    </view>
+                }
+            }
+        })
+        .expect("mount reentrant");
+
+    reent_rt.click_label("ReentCbA").expect("click cb a");
+    reent_rt.click_label("ReentSwA").expect("click sw a");
+    reent_rt.click_label("ReentRgAY").expect("click rg ay");
+    assert_eq!(
+        *nested_results.borrow(),
+        vec![false, false, false],
+        "reentrant shared callbacks must fail closed and refuse to commit"
+    );
+    assert_eq!(checked(&reent_rt, "ReentCbB"), Some(false));
+    assert_eq!(checked(&reent_rt, "ReentSwB"), Some(false));
+    assert_eq!(selected(&reent_rt, "ReentRgBY"), Some(false));
+}

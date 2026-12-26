@@ -237,3 +237,86 @@ fn the_public_slider_follows_the_rtl_environment_for_layout_and_values() {
         "ArrowLeft increases in RTL"
     );
 }
+
+#[test]
+fn slider_pointer_projects_against_padded_track_box_and_capture_outside_track() {
+    use zenui::ui::{
+        Slider as UiSlider, SliderContext, SliderControl, SliderIndicator, SliderThumb, SliderTrack,
+    };
+
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            let ctx = SliderContext::builder(0.0)
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .build();
+            // 控制区宽 264px，左右各 32px 内边距；内部轨道真实宽 200px（x ∈ [32, 232]）。
+            view! {
+                <view style="position: relative; width: 320px; height: 120px">
+                    <UiSlider context={ctx} style="width: 264px; height: 40px">
+                        <SliderControl
+                            context={ctx}
+                            aria:label="PaddedCtrl"
+                            style="width: 264px; height: 40px; padding-left: 32px; padding-right: 32px; display: flex; align-items: center"
+                        >
+                            <SliderTrack
+                                context={ctx}
+                                aria:label="PaddedTrack"
+                                style="width: 200px; height: 8px"
+                            >
+                                <SliderIndicator context={ctx} />
+                                <SliderThumb context={ctx} index={0usize} aria:label="PaddedThumb" style="width: 16px; height: 16px" />
+                            </SliderTrack>
+                        </SliderControl>
+                    </UiSlider>
+                </view>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show");
+    let mut win = app.window(main).expect("window");
+
+    let track_rect = {
+        let snap = win.snapshot().expect("snap");
+        let track_id = snap.find_label("PaddedTrack").expect("track").id();
+        win.scene()
+            .expect("scene")
+            .node(track_id)
+            .expect("node")
+            .rect()
+    };
+    let mid_y = track_rect.y + track_rect.height * 0.5;
+
+    // 1. 点击轨道 25% 位置（若错误使用控制区 264px 盒则会算成 ~31%）。
+    win.pointer_down(track_rect.x + track_rect.width * 0.25, mid_y)
+        .expect("down 25%");
+    assert_eq!(
+        win.value("PaddedThumb").expect("v25").as_deref(),
+        Some("25"),
+        "clicking 25% of padded SliderTrack must map to 25, not control-box fraction"
+    );
+    // 2. 捕获后拖出轨道与控制区右侧外，仍按缓存轨道坐标系夹取到 100。
+    win.pointer_move(track_rect.x + track_rect.width + 40.0, mid_y + 30.0)
+        .expect("move outside");
+    win.pointer_up(track_rect.x + track_rect.width + 40.0, mid_y + 30.0)
+        .expect("up outside");
+    assert_eq!(
+        win.value("PaddedThumb").expect("v100").as_deref(),
+        Some("100")
+    );
+
+    // 3. 点击控制区左侧 padding（轨道起点以左，未直接命中 SliderTrack）：仍按轨道矩形夹取到 0。
+    win.pointer_down(track_rect.x - 16.0, mid_y)
+        .expect("down left padding");
+    win.pointer_up(track_rect.x - 16.0, mid_y)
+        .expect("up left padding");
+    assert_eq!(
+        win.value("PaddedThumb").expect("v0").as_deref(),
+        Some("0"),
+        "clicking left padding of SliderControl must clamp to 0 via track rect"
+    );
+}

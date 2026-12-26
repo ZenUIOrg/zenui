@@ -970,3 +970,199 @@ fn toggle_group_replacement_for_reorder_reentrant_disabled_and_live_poison_gates
         Some(false)
     );
 }
+
+#[test]
+fn toggle_group_show_swap_rollback_set_values_member_cancel_reentrant_cb_and_cached_read() {
+    use zenui::ui::{BoolChange, StringsChange};
+
+    // 1. `<Show>` 分支替换与失败拟议回滚保持 Toggle/ToggleGroup 控制器与宿主同步存活，
+    // 且事件中读取缓存的 `ctx.values()` 零 CreationError。
+    let solo_ctrl = ToggleController::new();
+    let grp_ctrl = ToggleGroupController::new();
+    let event_reads: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let solo_ctrl = solo_ctrl.clone();
+        let grp_ctrl = grp_ctrl.clone();
+        let event_reads = Rc::clone(&event_reads);
+        move || {
+            let swap = signal(false);
+            let fail = signal(false);
+            let ctx = ToggleGroupContext::builder(ToggleGroupValue::single("a"))
+                .multiple(true)
+                .build();
+            let (s1, s2, s3) = (solo_ctrl.clone(), solo_ctrl.clone(), solo_ctrl.clone());
+            let (g1, g2, g3) = (grp_ctrl.clone(), grp_ctrl.clone(), grp_ctrl.clone());
+            let swap_show = zenui::view::Children::from(move || {
+                let (s1, g1) = (s1.clone(), g1.clone());
+                let (s2, g2) = (s2.clone(), g2.clone());
+                Ok(MountPlan::new(vec![zenui::view::show(
+                    swap,
+                    move || {
+                        let (s, g) = (s2.clone(), g2.clone());
+                        view! {
+                            <view>
+                                <Toggle pressed={false} controller={s} aria:label="SoloNew">"N"</Toggle>
+                                <ToggleGroup context={ctx} controller={g} aria:label="GrpNew">
+                                    <Toggle group={ctx} value={String::from("a")} aria:label="NewA">"A"</Toggle>
+                                    <Toggle group={ctx} value={String::from("b")} aria:label="NewB">"B"</Toggle>
+                                </ToggleGroup>
+                            </view>
+                        }
+                    },
+                    Some(zenui::view::ChildrenFactory::from(move || {
+                        let (s, g) = (s1.clone(), g1.clone());
+                        view! {
+                            <view>
+                                <Toggle pressed={false} controller={s} aria:label="SoloOld">"O"</Toggle>
+                                <ToggleGroup context={ctx} controller={g} aria:label="GrpOld">
+                                    <Toggle group={ctx} value={String::from("a")} aria:label="OldA">"A"</Toggle>
+                                    <Toggle group={ctx} value={String::from("b")} aria:label="OldB">"B"</Toggle>
+                                </ToggleGroup>
+                            </view>
+                        }
+                    })),
+                )]))
+            });
+            let fail_show = zenui::view::Children::from(move || {
+                let (s3, g3) = (s3.clone(), g3.clone());
+                Ok(MountPlan::new(vec![zenui::view::show(
+                    fail,
+                    move || {
+                        let (s, g) = (s3.clone(), g3.clone());
+                        view! {
+                            <view>
+                                <Toggle pressed={false} controller={s} aria:label="SoloFail">"F"</Toggle>
+                                <ToggleGroup context={ctx} controller={g} aria:label="GrpFail">
+                                    <Toggle group={ctx} value={String::from("")} aria:label="BadEmpty">"Bad"</Toggle>
+                                </ToggleGroup>
+                            </view>
+                        }
+                    },
+                    None,
+                )]))
+            });
+            let reads = Rc::clone(&event_reads);
+            view! {
+                <view>
+                    <button aria:label="SwapTg" on:click={move |_| swap.set(true)}>"Swap"</button>
+                    <button aria:label="FailTg" on:click={move |_| fail.set(!fail.get())}>"Fail"</button>
+                    <button
+                        aria:label="ReadTgValues"
+                        on:click={move |_| {
+                            reads.borrow_mut().push(ctx.values().read_once().unwrap());
+                        }}
+                    >"Read"</button>
+                    {swap_show}
+                    {fail_show}
+                    <button
+                        aria:label="DriveTg"
+                        on:click={move |_| {
+                            assert!(solo_ctrl.is_attached() && grp_ctrl.is_attached());
+                            assert!(solo_ctrl.toggle());
+                            assert!(grp_ctrl.set_values(&[String::from("a"), String::from("b")]));
+                        }}
+                    >"Drive"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    let swap_rep = rt.click_label("SwapTg").expect("swap");
+    assert!(swap_rep.errors().is_empty(), "{:?}", swap_rep.errors());
+    let fail_rep = rt.click_label("FailTg").expect("fail");
+    assert!(!fail_rep.errors().is_empty());
+    assert!(solo_ctrl.is_attached() && grp_ctrl.is_attached());
+    let _ = rt.click_label("FailTg").expect("clear fail");
+
+    let drive_rep = rt.click_label("DriveTg").expect("drive");
+    assert!(drive_rep.errors().is_empty(), "{:?}", drive_rep.errors());
+    let read_rep = rt.click_label("ReadTgValues").expect("read");
+    assert!(
+        read_rep.errors().is_empty(),
+        "cached ToggleGroupContext::values() in event handler must not produce CreationError: {:?}",
+        read_rep.errors()
+    );
+    assert_eq!(
+        *event_reads.borrow(),
+        vec![vec![String::from("a"), String::from("b")]]
+    );
+
+    // 2. `ToggleGroupController::set_values` 按文档序先调成员 `on_pressed_change` 再调组 `on_value_change`，
+    // 成员取消或重入回调均 fail-closed 中止提交。
+    let call_order: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let cancel_b = Rc::new(Cell::new(true));
+    let cancel_ctrl = ToggleGroupController::new();
+    let set_results: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut cb_rt = Runtime::with_clock(FakeClock::new());
+    cb_rt
+        .mount({
+            let call_order = Rc::clone(&call_order);
+            let cancel_b = Rc::clone(&cancel_b);
+            let cancel_ctrl = cancel_ctrl.clone();
+            let set_results = Rc::clone(&set_results);
+            move || {
+                let order_g = Rc::clone(&call_order);
+                let ctx = ToggleGroupContext::builder(ToggleGroupValue::default())
+                    .multiple(true)
+                    .on_value_change(StringsChange::new(move |_, _| {
+                        order_g.borrow_mut().push("group");
+                    }))
+                    .build();
+                let order_a = Rc::clone(&call_order);
+                let order_b = Rc::clone(&call_order);
+                let cb_flag = Rc::clone(&cancel_b);
+                let ctrl_run = cancel_ctrl.clone();
+                let res = Rc::clone(&set_results);
+                view! {
+                    <view>
+                        <ToggleGroup context={ctx} controller={cancel_ctrl} aria:label="OrderGroup">
+                            <Toggle
+                                group={ctx}
+                                value={String::from("a")}
+                                aria:label="OrdA"
+                                on_pressed_change={BoolChange::new(move |_, _| {
+                                    order_a.borrow_mut().push("item:a");
+                                })}
+                            >"A"</Toggle>
+                            <Toggle
+                                group={ctx}
+                                value={String::from("b")}
+                                aria:label="OrdB"
+                                on_pressed_change={BoolChange::new(move |_, details| {
+                                    order_b.borrow_mut().push("item:b");
+                                    if cb_flag.get() {
+                                        details.cancel();
+                                    }
+                                })}
+                            >"B"</Toggle>
+                        </ToggleGroup>
+                        <button
+                            aria:label="CallSetValues"
+                            on:click={move |_| {
+                                let ok = ctrl_run
+                                    .set_values(&[String::from("b"), String::from("a")]);
+                                res.borrow_mut().push(ok);
+                            }}
+                        >"Set"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount set_values cancel");
+
+    cb_rt.click_label("CallSetValues").expect("canceled set");
+    assert_eq!(*set_results.borrow(), vec![false]);
+    assert_eq!(*call_order.borrow(), vec!["item:a", "item:b"]);
+    assert!(!snapshot(&cb_rt).find_label("OrdA").expect("a").pressed());
+    assert!(!snapshot(&cb_rt).find_label("OrdB").expect("b").pressed());
+
+    call_order.borrow_mut().clear();
+    cancel_b.set(false);
+    cb_rt.click_label("CallSetValues").expect("accepted set");
+    assert_eq!(*set_results.borrow(), vec![false, true]);
+    assert_eq!(*call_order.borrow(), vec!["item:a", "item:b", "group"]);
+    assert!(snapshot(&cb_rt).find_label("OrdA").expect("a").pressed());
+    assert!(snapshot(&cb_rt).find_label("OrdB").expect("b").pressed());
+}

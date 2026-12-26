@@ -1416,6 +1416,7 @@ fn owner_is_being_replaced_and_subtree_structure_tracking_zero_leak() {
                     })),
                 )]))
             });
+            let reversed = Cell::new(false);
             view! {
                 <view>
                     <RecordOwner slot={Rc::clone(&owner_sibling)} />
@@ -1433,7 +1434,10 @@ fn owner_is_being_replaced_and_subtree_structure_tracking_zero_leak() {
                     </view>
                     <button aria:label="do-swap" on:click={move || swap.set(true)}>"Swap"</button>
                     <button aria:label="do-reorder" on:click={move || {
-                        let _ = store_reorder.reorder(&[id_b, id_a]);
+                        let next = !reversed.get();
+                        reversed.set(next);
+                        let order = if next { [id_b, id_a] } else { [id_a, id_b] };
+                        let _ = store_reorder.reorder(&order);
                     }}>"Reorder"</button>
                     <button aria:label="toggle-watched" on:click={move || show_watched.set(!show_watched.get())}>"Toggle"</button>
                 </view>
@@ -1461,19 +1465,247 @@ fn owner_is_being_replaced_and_subtree_structure_tracking_zero_leak() {
         "unrelated sibling SubtreeStructure watcher must not be woken"
     );
 
-    // 3. 反复挂载/卸载后不残留 `subtree_structure_watchers` 或 `reverse` 条目。
+    // 3. 反复挂载/卸载后外层观察者按 ElementRef 槽位持续存活，重挂后继续唤醒且零存储增长。
     app.click_label("toggle-watched").expect("unmount watched");
     let baseline = app.storage_report();
-    assert!(
-        app.state.borrow().subtree_structure_watchers.len() == 1,
-        "only unrelated_root watcher should remain"
+    assert_eq!(
+        app.state.borrow().subtree_structure.watchers.len(),
+        2,
+        "outer watcher stays registered by ElementRef slot while alive"
     );
     for _ in 0..3 {
         app.click_label("toggle-watched").expect("remount watched");
+        let after_remount_w = watched_runs.get();
+        app.click_label("do-reorder")
+            .expect("reorder after remount");
+        assert!(
+            watched_runs.get() > after_remount_w,
+            "remounted watched root must resume waking SubtreeStructure watcher on For reorder"
+        );
         app.click_label("toggle-watched").expect("unmount watched");
         let after = app.storage_report();
         assert_eq!(after.dep_entries, baseline.dep_entries);
         assert_eq!(after.consumer_edges, baseline.consumer_edges);
-        assert_eq!(app.state.borrow().subtree_structure_watchers.len(), 1);
+        assert_eq!(app.state.borrow().subtree_structure.watchers.len(), 2);
     }
+}
+
+#[test]
+fn subtree_structure_initial_show_structural_consumer_sibling_error_and_owner_cleanup() {
+    use zenui_core::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Item {
+        key: &'static str,
+    }
+    impl Row for Item {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllItems;
+    impl FilterSpec<Item> for AllItems {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui_core::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &Item) -> bool {
+            true
+        }
+    }
+    #[component]
+    fn NestedWatcher() -> MountResult<MountPlan> {
+        let local_root = element_ref();
+        let text = memo(move || {
+            local_root.track_subtree_structure();
+            String::from("nested-watcher")
+        });
+        view! {
+            <view ref={local_root}>
+                <text>{text}</text>
+            </view>
+        }
+    }
+    #[component]
+    fn FailingBranch() -> MountResult<MountPlan> {
+        Err(MountError::Component("boom"))
+    }
+
+    let schema = SchemaBuilder::new()
+        .filter(AllItems)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (id_a, _) = store.insert(Item { key: "a" }).expect("a");
+    let (id_b, _) = store.insert(Item { key: "b" }).expect("b");
+    let rows = store.rows(AllItems).expect("rows");
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let store_rev = store.clone();
+        let rows = rows.clone();
+        move || {
+            let root_ref = element_ref();
+            let ref_a = element_ref();
+            let ref_b = element_ref();
+            let show_nested = signal(true);
+            let show_fail = signal(false);
+            let show_extra = signal(false);
+            let show_target = signal(true);
+            let ref_extra = element_ref();
+            let target_ref = element_ref();
+            let target_status = memo(move || {
+                target_ref.track_subtree_structure();
+                if matches!(
+                    target_ref.compare_document_order(target_ref),
+                    Ok(Some(std::cmp::Ordering::Equal))
+                ) {
+                    String::from("target=mounted")
+                } else {
+                    String::from("target=unmounted")
+                }
+            });
+            // 挂在 `<Show when={true}>` 内，首次预刷新时 `root_ref` 尚未绑定。
+            let order_text = memo(move || {
+                root_ref.track_subtree_structure();
+                match ref_a.compare_document_order(ref_b) {
+                    Ok(Some(std::cmp::Ordering::Less)) => String::from("order=a<b"),
+                    Ok(Some(std::cmp::Ordering::Greater)) => String::from("order=b<a"),
+                    _ => String::from("order=unbound"),
+                }
+            });
+            let is_a_first = memo(move || {
+                root_ref.track_subtree_structure();
+                matches!(
+                    ref_a.compare_document_order(ref_b),
+                    Ok(Some(std::cmp::Ordering::Less))
+                )
+            });
+            let extra_text = memo(move || {
+                root_ref.track_subtree_structure();
+                match ref_extra.compare_document_order(ref_a) {
+                    Ok(Some(std::cmp::Ordering::Less)) => String::from("extra<a"),
+                    Ok(Some(std::cmp::Ordering::Greater)) => String::from("a<extra"),
+                    _ => String::from("extra=none"),
+                }
+            });
+            let store_click = store_rev.clone();
+            let rows_view = rows.clone();
+            view! {
+                <view>
+                    <view ref={root_ref}>
+                        <Show when={move || true}>
+                            <text>{order_text}</text>
+                        </Show>
+                        <Show
+                            when={is_a_first}
+                            fallback={move || view! { <text>"branch=b-first"</text> }}
+                        >
+                            <text>"branch=a-first"</text>
+                        </Show>
+                        <Show when={move || show_extra.get()}>
+                            <button ref={ref_extra} aria:label="Extra">"Extra"</button>
+                        </Show>
+                        <text>{extra_text}</text>
+                        <For each={rows_view} key={|r: &Item| r.key}>
+                            {move |row: RowView<Item>| {
+                                let target = if row.key() == "a" { ref_a } else { ref_b };
+                                view! { <button ref={target}>{once(row.key().to_owned())}</button> }
+                            }}
+                        </For>
+                    </view>
+                    <Show when={move || show_nested.get()}>
+                        <NestedWatcher />
+                    </Show>
+                    <Show when={move || show_fail.get()}>
+                        <FailingBranch />
+                    </Show>
+                    <text>{target_status}</text>
+                    <Show when={move || show_target.get()}>
+                        <view ref={target_ref} />
+                    </Show>
+                    <button
+                        aria:label="toggle-target"
+                        on:click={move || show_target.set(!show_target.get())}
+                    >"ToggleTarget"</button>
+                    <button
+                        aria:label="flip-order"
+                        on:click={move || {
+                            let _ = store_click.reorder(&[id_b, id_a]);
+                        }}
+                    >"Flip"</button>
+                    <button
+                        aria:label="commit-and-fail"
+                        on:click={move || {
+                            show_extra.set(true);
+                            show_fail.set(true);
+                        }}
+                    >"CommitAndFail"</button>
+                    <button
+                        aria:label="hide-nested"
+                        on:click={move || show_nested.set(false)}
+                    >"HideNested"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    // 1. 初始挂载期 `<Show when={true}>` 子树在 `bind_element_ref` 补派发后立即收敛为真实文档序。
+    assert!(
+        app.texts().iter().any(|t| t == "order=a<b"),
+        "initial mount must flush bind_element_ref watchers: {:?}",
+        app.texts()
+    );
+    assert!(app.texts().iter().any(|t| t == "branch=a-first"));
+    assert!(app.texts().iter().any(|t| t == "target=mounted"));
+    assert_eq!(app.state.borrow().subtree_structure.watchers.len(), 3);
+
+    // 1b. 被观察的 ElementRef 卸载/重挂时，外层存活观察者在同一 turn 立即感知 Unbound 与重新挂载。
+    app.click_label("toggle-target").expect("unmount target");
+    assert!(
+        app.texts().iter().any(|t| t == "target=unmounted"),
+        "surviving outer watcher must recompute to unmounted in the same turn: {:?}",
+        app.texts()
+    );
+    app.click_label("toggle-target").expect("remount target");
+    assert!(
+        app.texts().iter().any(|t| t == "target=mounted"),
+        "surviving outer watcher must recompute to mounted after remount: {:?}",
+        app.texts()
+    );
+
+    // 2. `<For>` 重排在同一 turn 内不仅刷新值文本，还驱动依赖 `SubtreeStructure` 的 `<Show>` 切分支。
+    app.click_label("flip-order").expect("flip order");
+    assert!(
+        app.texts().iter().any(|t| t == "order=b<a"),
+        "order text must update in same turn: {:?}",
+        app.texts()
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "branch=b-first"),
+        "structural Show driven by SubtreeStructure watcher must switch in same turn: {:?}",
+        app.texts()
+    );
+
+    // 3. 兄弟 `<Show>` 返回 typed MountError 时，前序已提交分支的子树结构通知不得被吞掉。
+    let err_report = app.click_label("commit-and-fail").expect("commit and fail");
+    assert!(!err_report.errors().is_empty());
+    assert!(
+        app.texts().iter().any(|t| t == "extra<a"),
+        "committed sibling Show must still wake SubtreeStructure watchers despite sibling MountError: {:?}",
+        app.texts()
+    );
+
+    // 4. 嵌套 owner 卸载后，其局部 ElementRef 观察者与 watchers 集合彻底回收。
+    app.click_label("hide-nested").expect("hide nested");
+    assert_eq!(
+        app.state.borrow().subtree_structure.watchers.len(),
+        2,
+        "disposing nested owner must release its SubtreeStructure watcher slot"
+    );
 }

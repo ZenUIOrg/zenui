@@ -893,11 +893,9 @@ pub(crate) struct State {
     pub(crate) structure_staging: u32,
     /// 当前 `<Show>` 分支切换或 `<For>` 行替换窗口中即将被原子替换释放的旧 owner 根。
     pub(crate) outgoing_staging_owners: Vec<u32>,
-    /// 正在订阅子树结构变更（`<Show>` 切分支、`<For>` 增删或重排）的元素节点集合；
-    /// 为空时结构刷新走 O(1) 快路径。
-    pub(crate) subtree_structure_watchers: BTreeSet<NodeRef>,
-    /// 本轮结构阶段已提交、等待所有刷新守卫归还后统一派发子树结构失效的节点列表。
-    pub(crate) pending_subtree_structure_nodes: Vec<NodeRef>,
+    /// 按 `ElementRef` 槽位维护的子树结构观察者集合与待派发通知队列；
+    /// 观察者集合为空时结构刷新走 O(1) 快路径。
+    pub(crate) subtree_structure: element_ref::SubtreeStructureState,
     /// 非 turn 的公开刷新收集的额外失败树；由 `RefreshReport::errors` 交付。
     ///
     /// turn 内的多树失败进入该 turn 的报告（`TurnReport::errors`），不走
@@ -1115,17 +1113,6 @@ pub(crate) struct State {
     unmounts: u64,
     /// 文本编辑谱系归约的有界记录；测试据此刻画分类顺序，不是公开 API。
     text_trace: VecDeque<TextTrace>,
-}
-
-/// 拟议结构的回滚标记：补丁日志位置 + 当前树的 dirty 标记。
-///
-/// 被拒绝的 Show 分支或 For 行不可见，因此它们产生的补丁和“树已变化”
-/// 标记都必须回到拟议之前的状态，revision 不能因未提交的结构推进。
-#[derive(Clone, Copy)]
-struct SpeculationMark {
-    patches: BindingPatchMark,
-    tree: Option<TreeSlot>,
-    was_dirty: bool,
 }
 
 /// 一个已打开的焦点作用域。

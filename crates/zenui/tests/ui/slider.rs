@@ -1489,6 +1489,7 @@ fn slider_controlled_commit_live_disposal_poison_and_drag_lifecycle_regressions(
                             dis.set(false);
                         }}>"Reset"</button>
                         <button aria:label="HideControl" on:click={move |_| show_control.set(false)}>"HideCtrl"</button>
+                        <button aria:label="ShowControl" on:click={move |_| show_control.set(true)}>"ShowCtrl"</button>
                         <Slider context={ctx} aria:label="EdgeRoot">
                             <Show when={move || show_control.get()}>
                                 <SliderControl context={ctx} aria:label="EdgeControl">
@@ -1612,6 +1613,42 @@ fn slider_controlled_commit_live_disposal_poison_and_drag_lifecycle_regressions(
             .and_then(SnapshotAttr::as_bool),
         Some(false),
         "surviving Slider root must clear data-dragging in same turn when SliderControl unmounts"
+    );
+
+    // 3c. 重挂 SliderControl 后再次拖拽同一个 thumb 0：不得命中 dragging_thumb 等值写跳过，
+    // `data-dragging` 必须重新发布为 `true` 并在抬起后清零。
+    edge_rt
+        .click_label("ShowControl")
+        .expect("remount control after mid-drag unmount");
+    let remounted_ctrl = element(&snapshot(&edge_rt), "EdgeControl").id();
+    let _ = edge_rt.dispatch_pointer(pointer_input(
+        &edge_rt,
+        PointerEventKind::Down,
+        120.0,
+        12.0,
+        Some(hit(remounted_ctrl, TRACK)),
+        80,
+    ));
+    assert_eq!(
+        element(&snapshot(&edge_rt), "EdgeRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "remounted SliderControl dragging same thumb 0 must publish data-dragging=true"
+    );
+    let _ = edge_rt.dispatch_pointer(pointer_input(
+        &edge_rt,
+        PointerEventKind::Up,
+        120.0,
+        12.0,
+        Some(hit(remounted_ctrl, TRACK)),
+        90,
+    ));
+    assert_eq!(
+        element(&snapshot(&edge_rt), "EdgeRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
     );
 }
 
@@ -1814,4 +1851,235 @@ fn slider_thumb_count_invariants_for_each_thumb_interleaving_and_duplicate_thumb
     );
     assert!(snapshot(&swap_thumb_rt).find_label("ThumbNew").is_some());
     assert!(snapshot(&swap_thumb_rt).find_label("ThumbOld").is_none());
+
+    // 4. 越界 SliderThumb 索引（无论定长还是动态 Vec）在挂载期显式拒绝，不挂载幽灵 thumb。
+    let mut oob_fixed_rt = Runtime::with_clock(FakeClock::new());
+    let oob_fixed_err = oob_fixed_rt
+        .mount(|| {
+            let ctx = SliderContext::new((20.0, 80.0));
+            view! {
+                <Slider context={ctx}>
+                    <SliderControl context={ctx}>
+                        <SliderTrack context={ctx}>
+                            <SliderThumb context={ctx} index={0usize} aria:label="T0" />
+                            <SliderThumb context={ctx} index={1usize} aria:label="T1" />
+                            <SliderThumb context={ctx} index={2usize} aria:label="T2Oob" />
+                        </SliderTrack>
+                    </SliderControl>
+                </Slider>
+            }
+        })
+        .expect_err("out-of-range SliderThumb index on fixed slider must fail");
+    assert!(matches!(
+        oob_fixed_err,
+        MountError::Component("SliderThumb")
+    ));
+
+    let mut oob_dyn_rt = Runtime::with_clock(FakeClock::new());
+    let oob_dyn_err = oob_dyn_rt
+        .mount(|| {
+            let vals = signal(vec![50.0]);
+            let ctx = SliderContext::new(vals);
+            view! {
+                <Slider context={ctx}>
+                    <SliderControl context={ctx}>
+                        <SliderTrack context={ctx}>
+                            <SliderThumb context={ctx} index={0usize} aria:label="DT0" />
+                            <SliderThumb context={ctx} index={1usize} aria:label="DT1Oob" />
+                        </SliderTrack>
+                    </SliderControl>
+                </Slider>
+            }
+        })
+        .expect_err("out-of-range SliderThumb index on dynamic slider must fail");
+    assert!(matches!(oob_dyn_err, MountError::Component("SliderThumb")));
+
+    // 5. SliderController + SliderControl 跨 `<Show>` 替换与失败拟议回滚保持存活，
+    // 事件中调用缓存的 `ctx.values()` 零 CreationError，重入 `SliderChange` fail-closed。
+    let s_ctrl = SliderController::new();
+    let event_vals: Rc<RefCell<Vec<Vec<f64>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut life_rt = Runtime::with_clock(FakeClock::new());
+    life_rt
+        .mount({
+            let s_ctrl = s_ctrl.clone();
+            let event_vals = Rc::clone(&event_vals);
+            move || {
+                let swap = signal(false);
+                let fail = signal(false);
+                let ctx = SliderContext::new(40.0);
+                let bad = SliderContext::builder(0.0).min(10.0).max(0.0).build();
+                let (c1, c2, c3) = (s_ctrl.clone(), s_ctrl.clone(), s_ctrl.clone());
+                let swap_show = zenui::view::Children::from(move || {
+                    let (c1, c2) = (c1.clone(), c2.clone());
+                    Ok(MountPlan::new(vec![zenui::view::show(
+                        swap,
+                        move || {
+                            let c = c2.clone();
+                            view! {
+                                <Slider context={ctx} controller={c} aria:label="SNewRoot">
+                                    <SliderControl context={ctx} aria:label="SNewCtrl">
+                                        <SliderTrack context={ctx}>
+                                            <SliderThumb context={ctx} index={0usize} aria:label="SNewThumb" />
+                                        </SliderTrack>
+                                    </SliderControl>
+                                </Slider>
+                            }
+                        },
+                        Some(zenui::view::ChildrenFactory::from(move || {
+                            let c = c1.clone();
+                            view! {
+                                <Slider context={ctx} controller={c} aria:label="SOldRoot">
+                                    <SliderControl context={ctx} aria:label="SOldCtrl">
+                                        <SliderTrack context={ctx}>
+                                            <SliderThumb context={ctx} index={0usize} aria:label="SOldThumb" />
+                                        </SliderTrack>
+                                    </SliderControl>
+                                </Slider>
+                            }
+                        })),
+                    )]))
+                });
+                let fail_show = zenui::view::Children::from(move || {
+                    let c3 = c3.clone();
+                    Ok(MountPlan::new(vec![zenui::view::show(
+                        fail,
+                        move || {
+                            let c = c3.clone();
+                            view! {
+                                <view>
+                                    <Slider context={ctx} controller={c} aria:label="SFailRoot">
+                                        <SliderControl context={ctx} aria:label="SFailCtrl" />
+                                    </Slider>
+                                    <Slider context={bad} />
+                                </view>
+                            }
+                        },
+                        None,
+                    )]))
+                });
+                let vals_sink = Rc::clone(&event_vals);
+                view! {
+                    <view>
+                        <button aria:label="SwapSlider" on:click={move |_| swap.set(true)}>"Swap"</button>
+                        <button aria:label="FailSlider" on:click={move |_| fail.set(!fail.get())}>"Fail"</button>
+                        <button
+                            aria:label="ReadSliderVals"
+                            on:click={move |_| {
+                                vals_sink.borrow_mut().push(ctx.values().read_once().unwrap());
+                            }}
+                        >"Read"</button>
+                        {swap_show}
+                        {fail_show}
+                    </view>
+                }
+            }
+        })
+        .expect("mount slider lifecycle");
+
+    assert!(
+        life_rt
+            .click_label("SwapSlider")
+            .expect("swap")
+            .errors()
+            .is_empty()
+    );
+    assert!(
+        !life_rt
+            .click_label("FailSlider")
+            .expect("fail")
+            .errors()
+            .is_empty()
+    );
+    let _ = life_rt.click_label("FailSlider").expect("clear fail");
+    assert!(
+        s_ctrl.is_attached(),
+        "SliderController must stay attached after Show swap and failed speculative rollback"
+    );
+    let ctrl_id = element(&snapshot(&life_rt), "SNewCtrl").id();
+    let _ = life_rt.dispatch_pointer(pointer_input(
+        &life_rt,
+        PointerEventKind::Down,
+        150.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        10,
+    ));
+    assert_eq!(
+        element(&snapshot(&life_rt), "SNewRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "failed speculative SliderControl rollback must not wipe surviving control_alives"
+    );
+    let _ = life_rt.dispatch_pointer(pointer_input(
+        &life_rt,
+        PointerEventKind::Up,
+        150.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        20,
+    ));
+    let read_rep = life_rt.click_label("ReadSliderVals").expect("read vals");
+    assert!(
+        read_rep.errors().is_empty(),
+        "cached SliderContext::values() inside event handler must not produce CreationError: {:?}",
+        read_rep.errors()
+    );
+    assert_eq!(*event_vals.borrow(), vec![vec![75.0]]);
+
+    // 6. 重入共享 SliderChange fail-closed。
+    let ctrl_b = SliderController::new();
+    let nested_ok = Rc::new(Cell::new(true));
+    let mut reent_s = Runtime::with_clock(FakeClock::new());
+    reent_s
+        .mount({
+            let ctrl_b = ctrl_b.clone();
+            let nested_ok = Rc::clone(&nested_ok);
+            move || {
+                let shared = SliderChange::new({
+                    let ctrl_b = ctrl_b.clone();
+                    let nested_ok = Rc::clone(&nested_ok);
+                    move |_, _| {
+                        nested_ok.set(ctrl_b.set_values(&[80.0]));
+                    }
+                });
+                let ctx_a = SliderContext::builder(10.0)
+                    .on_value_change(shared.clone())
+                    .build();
+                let ctx_b = SliderContext::builder(20.0)
+                    .on_value_change(shared)
+                    .build();
+                view! {
+                    <view>
+                        <Slider context={ctx_a}>
+                            <SliderControl context={ctx_a}>
+                                <SliderTrack context={ctx_a}>
+                                    <SliderThumb context={ctx_a} index={0usize} aria:label="ReentSA" />
+                                </SliderTrack>
+                            </SliderControl>
+                        </Slider>
+                        <Slider context={ctx_b} controller={ctrl_b}>
+                            <SliderControl context={ctx_b}>
+                                <SliderTrack context={ctx_b}>
+                                    <SliderThumb context={ctx_b} index={0usize} aria:label="ReentSB" />
+                                </SliderTrack>
+                            </SliderControl>
+                        </Slider>
+                    </view>
+                }
+            }
+        })
+        .expect("mount reentrant slider");
+
+    let sa = element(&snapshot(&reent_s), "ReentSA").id();
+    reent_s.focus_node(sa).expect("focus sa");
+    reent_s.keydown_node(sa, Key::ArrowRight).expect("step sa");
+    assert!(
+        !nested_ok.get(),
+        "reentrant SliderChange set_values must return false"
+    );
+    assert_eq!(
+        element(&snapshot(&reent_s), "ReentSB").text_value(),
+        Some("20")
+    );
 }

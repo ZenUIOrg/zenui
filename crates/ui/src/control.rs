@@ -3,12 +3,14 @@
 //! 组件宏只接受具体 props 类型；本模块提供零开销包装类型，把字面量、`Once`、
 //! `Signal`、`Memo`、`Read` 与闭包归一为组件内部使用的响应式读源和可取消变化回调。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use zenui_behavior::kernel::ChangeDetails;
-use zenui_runtime::{Memo, Once, Read, Signal, memo, signal};
+use zenui_runtime::{
+    DeadlineRegistration, Memo, Once, OpenObservation, Read, Signal, memo, signal,
+};
 use zenui_style::Direction;
 
 /// 布尔 prop 读源：统一承载静态字面量、`Once<bool>`、`Signal<bool>`、`Memo<bool>` 与 `Read<bool>`。
@@ -253,9 +255,13 @@ impl BoolChange {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn emit(&self, value: bool, details: ChangeDetails) {
+    #[must_use]
+    pub(crate) fn emit(&self, value: bool, details: ChangeDetails) -> bool {
         if let Ok(mut f) = self.0.try_borrow_mut() {
             f(value, details);
+            true
+        } else {
+            false
         }
     }
 }
@@ -284,9 +290,13 @@ impl StringChange {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn emit(&self, value: String, details: ChangeDetails) {
+    #[must_use]
+    pub(crate) fn emit(&self, value: String, details: ChangeDetails) -> bool {
         if let Ok(mut f) = self.0.try_borrow_mut() {
             f(value, details);
+            true
+        } else {
+            false
         }
     }
 }
@@ -317,9 +327,13 @@ impl StringsChange {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn emit(&self, values: Vec<String>, details: ChangeDetails) {
+    #[must_use]
+    pub(crate) fn emit(&self, values: Vec<String>, details: ChangeDetails) -> bool {
         if let Ok(mut f) = self.0.try_borrow_mut() {
             f(values, details);
+            true
+        } else {
+            false
         }
     }
 }
@@ -366,12 +380,113 @@ impl<T: 'static> Clone for ContextSlot<T> {
 
 impl<T: 'static> ContextSlot<T> {
     pub(crate) fn new(value: T) -> Self {
+        Self::from_rc(Rc::new(value))
+    }
+
+    pub(crate) fn from_rc(value: Rc<T>) -> Self {
         Self {
-            signal: signal(PtrRc(Rc::new(value))),
+            signal: signal(PtrRc(value)),
         }
     }
 
     pub(crate) fn get(self) -> Option<Rc<T>> {
         self.signal.try_get_once().ok().map(|ptr| ptr.0)
+    }
+}
+
+struct ControllerSlotInner<T> {
+    next_token: u64,
+    entries: Vec<(u64, Weak<T>)>,
+}
+
+/// 令牌化弱引用控制器槽位：支持 `<Show>` 替换分支先挂后卸与失败拟议回滚，
+/// 旧实例或被回滚实例的 `detach(token)` 只移除自己的令牌，绝不覆盖存活的新实例。
+pub(crate) struct ControllerSlot<T> {
+    inner: Rc<RefCell<ControllerSlotInner<T>>>,
+}
+
+impl<T> Clone for ControllerSlot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> Default for ControllerSlot<T> {
+    fn default() -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(ControllerSlotInner {
+                next_token: 1,
+                entries: Vec::new(),
+            })),
+        }
+    }
+}
+
+impl<T> ControllerSlot<T> {
+    pub(crate) fn attach(&self, core: &Rc<T>) -> u64 {
+        let mut inner = self.inner.borrow_mut();
+        inner.entries.retain(|(_, w)| w.strong_count() > 0);
+        let token = inner.next_token;
+        inner.next_token = token.wrapping_add(1).max(1);
+        inner.entries.push((token, Rc::downgrade(core)));
+        token
+    }
+
+    pub(crate) fn detach(&self, token: u64) {
+        let mut inner = self.inner.borrow_mut();
+        inner
+            .entries
+            .retain(|(id, w)| *id != token && w.strong_count() > 0);
+    }
+
+    pub(crate) fn get(&self) -> Option<Rc<T>> {
+        let inner = self.inner.borrow();
+        inner.entries.iter().rev().find_map(|(_, w)| w.upgrade())
+    }
+
+    pub(crate) fn is_attached(&self) -> bool {
+        self.get().is_some()
+    }
+}
+
+/// 令牌化组成员同步宿主栈（供 `RadioGroupCore` / `ToggleGroupCore` 复用）：
+/// `<Show>` 替换分支或拟议回滚时，旧容器 cleanup 只注销自己的宿主令牌，不破坏新容器的同步通道。
+#[derive(Default)]
+pub(crate) struct RosterSyncSlot {
+    next_token: Cell<u64>,
+    entries: RefCell<Vec<(u64, DeadlineRegistration, OpenObservation)>>,
+}
+
+impl RosterSyncSlot {
+    pub(crate) fn register(&self, reg: DeadlineRegistration, obs: OpenObservation) -> u64 {
+        let token = self.next_token.get().wrapping_add(1).max(1);
+        self.next_token.set(token);
+        self.entries.borrow_mut().push((token, reg, obs));
+        token
+    }
+
+    pub(crate) fn unregister(&self, token: u64) {
+        let removed = {
+            let mut entries = self.entries.borrow_mut();
+            entries
+                .iter()
+                .position(|(id, _, _)| *id == token)
+                .map(|idx| entries.remove(idx))
+        };
+        if let Some((_, reg, obs)) = removed {
+            reg.unregister();
+            drop(obs);
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Ok(entries) = self.entries.try_borrow()
+            && let Some((_, reg, obs)) = entries.last()
+        {
+            let _ = obs.request();
+            let _ = reg.note_schedule_changed();
+        }
     }
 }

@@ -75,6 +75,80 @@ pub(super) fn derive_structure(
     derive_tree_levels(nodes);
     derive_set_positions(nodes);
     derive_tables(nodes, bands);
+    derive_radio_groups(nodes);
+}
+
+/// 单选组容器派生：当 `RadioGroup` 的 `Radio` 成员被布局 `<view>` 包裹时，
+/// 仍由 `RadioGroup` 拥有 UIA `Selection`，中间纯布局包装器让位而不误成为选择容器。
+fn derive_radio_groups(nodes: &mut [AccessibleNode]) {
+    fn is_semantic_selection_container(role: Option<Role>) -> bool {
+        matches!(
+            role,
+            Some(
+                Role::RadioGroup
+                    | Role::Table
+                    | Role::Grid
+                    | Role::Listbox
+                    | Role::List
+                    | Role::TabList
+                    | Role::Tree
+            )
+        )
+    }
+
+    fn scan_radios(
+        nodes: &[AccessibleNode],
+        current: usize,
+        radios: &mut Vec<usize>,
+        wrappers: &mut Vec<usize>,
+    ) {
+        for &child in &nodes[current].children {
+            let role = nodes[child].role;
+            if is_semantic_selection_container(role) {
+                continue;
+            }
+            if role == Some(Role::Radio) && nodes[child].selected.is_some() {
+                radios.push(child);
+                continue;
+            }
+            let before = radios.len();
+            scan_radios(nodes, child, radios, wrappers);
+            if radios.len() > before {
+                wrappers.push(child);
+            }
+        }
+    }
+
+    let groups: Vec<usize> = (1..nodes.len())
+        .filter(|&index| nodes[index].role == Some(Role::RadioGroup))
+        .collect();
+    if groups.is_empty() {
+        return;
+    }
+    let mut overrides: Vec<Option<bool>> = vec![None; nodes.len()];
+    for group in groups {
+        let mut radios = Vec::new();
+        let mut wrappers = Vec::new();
+        scan_radios(nodes, group, &mut radios, &mut wrappers);
+        if radios.is_empty() {
+            continue;
+        }
+        overrides[group] = Some(true);
+        for wrapper in wrappers {
+            let has_other_selected = nodes[wrapper]
+                .children
+                .iter()
+                .any(|&child| nodes[child].selected.is_some() && !radios.contains(&child));
+            if !has_other_selected {
+                overrides[wrapper] = Some(false);
+            }
+        }
+    }
+    for (node, ov) in nodes.iter_mut().zip(overrides) {
+        if let Some(container) = ov {
+            node.selection_container = container;
+        }
+    }
 }
 
 /// 树项层级：显式 `level` 优先，否则按树项祖先数派生一基层级。
@@ -773,6 +847,40 @@ mod tests {
             "row selection keeps the table's structural default"
         );
         assert!(nodes[2].is_selection_item());
+    }
+
+    #[test]
+    fn a_radio_group_with_layout_wrapped_radios_stays_the_sole_selection_container() {
+        let rg = StructureSpec::role(Role::RadioGroup)
+            .child(StructureSpec {
+                role: None,
+                level: None,
+                selected: None,
+                bands: Vec::new(),
+                children: vec![StructureSpec::role(Role::Radio).selected(true)],
+            })
+            .child(StructureSpec {
+                role: None,
+                level: None,
+                selected: None,
+                bands: Vec::new(),
+                children: vec![StructureSpec::role(Role::Radio).selected(false)],
+            });
+        let (mut nodes, bands) = structure_nodes(&[rg]);
+        // 模拟 builder.rs 的直接子节点初筛：两个包裹 <view> 原本被标为 selection_container。
+        nodes[2].selection_container = true;
+        nodes[4].selection_container = true;
+        derive_structure(&mut nodes, &bands);
+        assert!(
+            nodes[1].is_selection_container(),
+            "RadioGroup must own Selection even when radios sit under layout views"
+        );
+        assert!(
+            !nodes[2].is_selection_container() && !nodes[4].is_selection_container(),
+            "intermediate layout wrappers must defer Selection ownership to RadioGroup"
+        );
+        assert!(nodes[3].is_selection_item());
+        assert!(nodes[5].is_selection_item());
     }
 
     #[test]

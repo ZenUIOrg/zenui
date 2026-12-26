@@ -339,4 +339,16 @@ fn high_precision_huge_span_and_irrational_step_grid_invariants() {
             "thumb {idx} violates bounds: value={v}, bounds=({lo}, {hi})"
         );
     }
+
+    // 6. 非有限值保护：+∞ 夹取到 max_on_grid，-∞ 与 NaN 退回 min。
+    let finite_r = SliderRange {
+        min: 10.0,
+        max: 90.0,
+        step: 5.0,
+        large_step: 20.0,
+        min_steps_between_thumbs: 0,
+    };
+    assert_eq!(finite_r.snap(f64::INFINITY), 90.0);
+    assert_eq!(finite_r.snap(f64::NEG_INFINITY), 10.0);
+    assert_eq!(finite_r.snap(f64::NAN), 10.0);
 }

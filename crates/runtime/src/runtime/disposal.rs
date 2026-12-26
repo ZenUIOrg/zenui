@@ -94,6 +94,20 @@ impl State {
                             disposed_sources.push(DepKey::Memo(memo));
                         }
                     }
+                    Resource::ElementRef(slot, generation) => {
+                        if let Some(cell) = self.element_refs.get_mut(slot as usize)
+                            && cell.generation == generation
+                            && !cell.disposed
+                        {
+                            cell.disposed = true;
+                            if !cell.bindings.is_empty() {
+                                self.element_ref_binding_version =
+                                    self.element_ref_binding_version.wrapping_add(1);
+                            }
+                            cell.bindings.clear();
+                            disposed_sources.push(DepKey::SubtreeStructure(slot));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -152,7 +166,7 @@ impl State {
                         if empty {
                             self.reverse.remove(&dep);
                             if let DepKey::SubtreeStructure(watched) = dep {
-                                self.subtree_structure_watchers.remove(&watched);
+                                self.subtree_structure.watchers.remove(&watched);
                             }
                         }
                     }
@@ -165,6 +179,16 @@ impl State {
                         self.free_memos.push(memo);
                     }
                 }
+                DepKey::SubtreeStructure(slot) => {
+                    self.subtree_structure.watchers.remove(&slot);
+                    self.unlink_consumers(key);
+                    self.write_epochs.remove(&key);
+                    if let Some(cell) = self.element_refs.get(slot as usize)
+                        && cell.generation != u32::MAX
+                    {
+                        self.free_element_refs.push(slot);
+                    }
+                }
                 _ => {}
             }
         }
@@ -172,7 +196,10 @@ impl State {
         for disposal in batch.iter_mut() {
             for resource in std::mem::take(&mut disposal.resources) {
                 match resource {
-                    Resource::Node(_) | Resource::Signal(_, _) | Resource::Memo(_, _) => {}
+                    Resource::Node(_)
+                    | Resource::Signal(_, _)
+                    | Resource::Memo(_, _)
+                    | Resource::ElementRef(_, _) => {}
                     Resource::Selector(slot, generation) => {
                         let Some(cell) = self.selectors.get_mut(slot as usize) else {
                             continue;
@@ -187,9 +214,6 @@ impl State {
                         if cell.generation != u32::MAX {
                             self.free_selectors.push(slot);
                         }
-                    }
-                    Resource::ElementRef(slot, generation) => {
-                        self.release_element_ref(slot, generation);
                     }
                     Resource::Event(event) => {
                         if let Some(cell) = self.events.get_mut(event) {

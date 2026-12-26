@@ -5141,8 +5141,12 @@ fn shadcn_batch3a_selection_toggle_slider_windows_uia_smoke() {
                             <Switch aria:label="UiaSwOn" size={SwitchSize::Default} checked={true} />
                             <Switch aria:label="UiaSwOff" size={SwitchSize::Sm} checked={false} />
                             <RadioGroup aria:label="UiaRadioGroup" context={radio_ctx}>
-                                <RadioGroupItem context={radio_ctx} value="free" aria:label="UiaRadioFree" />
-                                <RadioGroupItem context={radio_ctx} value="pro" aria:label="UiaRadioPro" />
+                                <view class="flex items-center gap-2" aria:label="UiaRadioRowFree">
+                                    <RadioGroupItem context={radio_ctx} value="free" aria:label="UiaRadioFree" />
+                                </view>
+                                <view class="flex items-center gap-2" aria:label="UiaRadioRowPro">
+                                    <RadioGroupItem context={radio_ctx} value="pro" aria:label="UiaRadioPro" />
+                                </view>
                             </RadioGroup>
                             <Toggle aria:label="UiaToggleOn" pressed={true}>"Pin"</Toggle>
                             <Toggle
@@ -5220,9 +5224,27 @@ fn shadcn_batch3a_selection_toggle_slider_windows_uia_smoke() {
     assert_eq!(sw_off.toggle_state(), Some(false));
 
     // 3. RadioGroup Selection + RadioButton SelectionItem WITHOUT spurious TogglePattern
+    //    (even when wrapped inside intermediate layout `<view>` rows).
     let rg = tree.find_name("UiaRadioGroup").expect("UiaRadioGroup");
     assert_eq!(rg.control_type(), ControlType::Group);
-    assert!(rg.is_selection_container());
+    assert!(
+        rg.is_selection_container(),
+        "RadioGroup must expose Selection even when radios are wrapped in layout views"
+    );
+    assert!(
+        !tree
+            .find_name("UiaRadioRowFree")
+            .expect("UiaRadioRowFree")
+            .is_selection_container(),
+        "layout wrapper row must not steal Selection container from RadioGroup"
+    );
+    assert!(
+        !tree
+            .find_name("UiaRadioRowPro")
+            .expect("UiaRadioRowPro")
+            .is_selection_container(),
+        "layout wrapper row must not steal Selection container from RadioGroup"
+    );
     assert_eq!(rg.multi_selectable(), None);
     let r_free = tree.find_name("UiaRadioFree").expect("UiaRadioFree");
     let r_pro = tree.find_name("UiaRadioPro").expect("UiaRadioPro");

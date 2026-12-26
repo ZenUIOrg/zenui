@@ -325,21 +325,28 @@ impl<T: ReactiveValue> Memo<T> {
                 Ok(state.memo_value(self.id))
             }),
             Err(panic) => {
-                with_state_of(self.runtime, |state| {
+                let is_cycle = with_state_of(self.runtime, |state| {
                     state.abort_memo(self.id, panic, previous);
                     let index = state.memo_index(self.id);
-                    if track && state.phase == Phase::Memo && !state.memos[index].word.cycle() {
+                    let is_cycle = state.memos[index].word.cycle();
+                    if track && state.phase == Phase::Memo && !is_cycle {
                         state.note_dep(DepKey::Memo(self.id));
                     }
+                    is_cycle
                 });
+                let fault = if is_cycle {
+                    zenui_view::ReadFault::GraphCycle
+                } else {
+                    zenui_view::ReadFault::ComputedPanicked
+                };
                 if fault_on_poison {
-                    return Err(zenui_view::ReadFault::ComputedPanicked);
+                    return Err(fault);
                 }
                 match with_state_of(self.runtime, |state| {
                     state.memo_try_ready_mode::<T>(self.id, self.generation, track, false)
                 })? {
                     Some(value) => Ok(value),
-                    None => Err(zenui_view::ReadFault::ComputedPanicked),
+                    None => Err(fault),
                 }
             }
         }
@@ -982,7 +989,11 @@ impl crate::runtime::State {
                     value.downcast_ref::<T>().expect("memo value type").clone(),
                 ));
             }
-            return Err(zenui_view::ReadFault::ComputedPanicked);
+            return Err(if is_cycle {
+                zenui_view::ReadFault::GraphCycle
+            } else {
+                zenui_view::ReadFault::ComputedPanicked
+            });
         }
         let cell = &self.memos[index];
         if cell.word.dirty() {
@@ -1220,28 +1231,7 @@ impl crate::runtime::State {
         }
         cell.value = Some(Rc::from(value));
 
-        // 旧依赖边先整体摘除，再安装本轮依赖：区间内容随后整体替换，
-        // 同一个来源在旧、新集合里都出现时不会重复登记。
-        let list = cell.word.list();
-        let old_len = self.memo_deps.len(list);
-        for offset in 0..old_len {
-            let key = self.memo_deps.entry(list, offset);
-            let empty = self.reverse.get_mut(&key).is_some_and(|dependents| {
-                dependents.remove(&id);
-                dependents.is_empty()
-            });
-            if empty && let DepKey::SubtreeStructure(watched) = key {
-                self.reverse.remove(&key);
-                self.subtree_structure_watchers.remove(&watched);
-            }
-        }
-        for key in &deps {
-            self.reverse.entry(*key).or_default().insert(id);
-            if let DepKey::SubtreeStructure(watched) = *key {
-                self.subtree_structure_watchers.insert(watched);
-            }
-        }
-        self.memo_deps.replace(list, &deps);
+        self.replace_memo_deps(id, &deps);
         // 毒化恢复（即使恢复后与旧缓存值相等）也须唤醒严格读下游 memo，使其从安全态恢复。
         if changed || was_poisoned {
             self.invalidate_dependents(DepKey::Memo(id));
@@ -1258,18 +1248,46 @@ impl crate::runtime::State {
         }
     }
 
+    /// 用新依赖集合原子替换 memo 的反向边与 `SubtreeStructure` 观察者登记。
+    fn replace_memo_deps(&mut self, id: u32, deps: &[DepKey]) {
+        let index = self.memo_index(id);
+        let list = self.memos[index].word.list();
+        let old_len = self.memo_deps.len(list);
+        for offset in 0..old_len {
+            let key = self.memo_deps.entry(list, offset);
+            let empty = self.reverse.get_mut(&key).is_some_and(|dependents| {
+                dependents.remove(&id);
+                dependents.is_empty()
+            });
+            if empty && let DepKey::SubtreeStructure(watched) = key {
+                self.reverse.remove(&key);
+                self.subtree_structure.watchers.remove(&watched);
+            }
+        }
+        for key in deps {
+            self.reverse.entry(*key).or_default().insert(id);
+            if let DepKey::SubtreeStructure(watched) = *key {
+                self.subtree_structure.watchers.insert(watched);
+            }
+        }
+        self.memo_deps.replace(list, deps);
+    }
+
     /// compute panic 后恢复求值栈与 phase，并把 memo 标为毒化。
     ///
     /// 类型擦除的计算闭包始终保留在 `MemoCell`；最后已提交值留在 `value`
-    /// 中，[`Memo::get`] 在毒化期间返回它，依赖变化后再重新求值。
+    /// 中，[`Memo::get`] 在毒化期间返回它；panic 前已读取的合法依赖会被保留，
+    /// 使首次计算即 panic 的 memo 在上游恢复后也能自动重试摆脱毒化。
     pub(crate) fn abort_memo(&mut self, id: u32, panic: PanicInfo, previous_phase: Phase) {
         self.phase = previous_phase;
-        if matches!(self.computing.last(), Some((top, _)) if *top == id) {
-            self.computing.pop();
+        let captured_deps = if matches!(self.computing.last(), Some((top, _)) if *top == id) {
+            self.computing.pop().map(|(_, deps)| deps)
+        } else if let Some(pos) = self.computing.iter().rposition(|(memo, _)| *memo == id) {
+            // 防御性恢复：嵌套 panic 可能已经弹出更深的栈项；摘除并取出当前 memo 的部分依赖。
+            Some(self.computing.remove(pos).1)
         } else {
-            // 防御性恢复：嵌套 panic 可能已经弹出更深的栈项；不要留下该 memo。
-            self.computing.retain(|(memo, _)| *memo != id);
-        }
+            None
+        };
         let index = self.memo_index(id);
         let cell = &mut self.memos[index];
         cell.word.set_computing(false);
@@ -1277,6 +1295,29 @@ impl crate::runtime::State {
         cell.word.set_poisoned(true);
         cell.word.set_recovering_poison(false);
         self.memo_panics.insert(id, panic);
+        if let Some(deps) = captured_deps {
+            let filtered: Vec<DepKey> = deps
+                .into_iter()
+                .filter(|dep| match *dep {
+                    DepKey::Memo(m) => {
+                        m != id
+                            && self
+                                .memos
+                                .get(m as usize)
+                                .is_some_and(|c| !c.word.cycle() && !c.word.disposed())
+                    }
+                    DepKey::Signal(s) => self.signals.get(s as usize).is_some_and(|c| !c.disposed),
+                    DepKey::SubtreeStructure(slot) => self
+                        .element_refs
+                        .get(slot as usize)
+                        .is_some_and(|c| !c.disposed),
+                    _ => true,
+                })
+                .collect();
+            if !filtered.is_empty() {
+                self.replace_memo_deps(id, &filtered);
+            }
+        }
         // 依赖它的绑定在下一帧读到 typed fault，同时唤醒非环路下游 memo（如 fail-closed
         // 严格读包装 memo）在同一轮重算并进入安全态。
         self.mark_consumers_dirty(DepKey::Memo(id));

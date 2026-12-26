@@ -1231,9 +1231,10 @@ impl Runtime {
             mount_failure.get_or_insert(error);
         }
         if let Some(error) = mount_failure {
-            // 拟议窗口没有提交：丢弃预挂载行和它们的补丁/dirty 标记。
-            with_state(|state| state.rollback_speculation(speculation));
+            // 先释放拟议预挂载行（释放过程中可能记录 `release_element_ref_binding`），
+            // 再统一回滚补丁、dirty 标记与待派发子树结构队列。
             self.release_items(&mut fresh);
+            with_state(|state| state.rollback_speculation(speculation));
             // 保留行不是拟议结构：它们里面的结构触发仍要在这一帧继续求值。
             let _ = self.refresh_committed_for_rows(for_node);
             return Err(error);

@@ -21,7 +21,8 @@ pub enum ReadValue<T> {
 pub enum ReadFault {
     /// 行已经不存在；绑定保留最后一次成功值。
     FieldMissing(FieldError),
-    /// memo 计算 panic 且没有最后已提交值。
+    /// memo 计算 panic：常规读取在没有最后已提交值时返回此 fault；
+    /// 严格读（`try_get_strict` / `read_tracked_strict` / `read_once_strict`）在 memo 毒化期间即使仍有旧缓存值也返回此 fault。
     ComputedPanicked,
     /// memo 读取形成环。
     GraphCycle,

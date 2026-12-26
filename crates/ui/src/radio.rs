@@ -27,9 +27,9 @@ use zenui_behavior::roving::collection::{
 };
 use zenui_macro::{component, view};
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, DeadlineRegistration, DeadlineSource, DeadlineSourceError, ElementRef,
-    ElementRefError, FocusEvent, Key, KeyEvent, Memo, MountError, Once, OpenObservation, Owner,
-    PreparedDeadlines, Read, Signal, element_ref, memo, mount_cx, signal,
+    ChangeEvent, ClickEvent, DeadlineSource, DeadlineSourceError, ElementRef, ElementRefError,
+    FocusEvent, Key, KeyEvent, Memo, MountError, Once, Owner, PreparedDeadlines, Read, Signal,
+    element_ref, memo, mount_cx, signal,
 };
 #[allow(
     unused_imports,
@@ -42,7 +42,9 @@ use zenui_view::{
     on_keydown, semantic_role, semantic_state, semantic_text,
 };
 
-use crate::control::{BoolProp, ContextSlot, DirectionProp, StringChange};
+use crate::control::{
+    BoolProp, ContextSlot, ControllerSlot, DirectionProp, RosterSyncSlot, StringChange,
+};
 
 /// 单选组方向与键盘导航轴。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -201,7 +203,7 @@ impl From<Read<String>> for RadioValue {
 /// 单选组命令式控制器（镜像 `@ui-sdk` `createRadioGroupController()`）。
 #[derive(Clone, Default)]
 pub struct RadioGroupController {
-    inner: Rc<RefCell<Weak<RadioGroupCore>>>,
+    inner: ControllerSlot<RadioGroupCore>,
 }
 
 impl fmt::Debug for RadioGroupController {
@@ -220,18 +222,18 @@ impl RadioGroupController {
 
     /// 控制器是否绑定到存活的单选组实例。
     pub fn is_attached(&self) -> bool {
-        self.inner.borrow().upgrade().is_some()
+        self.inner.is_attached()
     }
 
     /// 读取当前选中值；未绑定或未选中时返回 `None`。
     pub fn value(&self) -> Option<String> {
-        let core = self.inner.borrow().upgrade()?;
+        let core = self.inner.get()?;
         core.current_value()
     }
 
     /// 命令式选中指定值；被禁用、只读、项不存在或被回调取消时返回 `false`。
     pub fn set_value(&self, value: impl Into<String>) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return false;
         };
         core.select(
@@ -243,18 +245,18 @@ impl RadioGroupController {
 
     /// 将焦点移动到指定成员，或当前持有 tab stop 的成员。
     pub fn focus(&self, value: Option<&str>) -> Result<(), ElementRefError> {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return Err(ElementRefError::Unbound);
         };
         core.focus_member(value)
     }
 
-    fn attach(&self, core: &Rc<RadioGroupCore>) {
-        *self.inner.borrow_mut() = Rc::downgrade(core);
+    fn attach(&self, core: &Rc<RadioGroupCore>) -> u64 {
+        self.inner.attach(core)
     }
 
-    fn detach(&self) {
-        *self.inner.borrow_mut() = Weak::new();
+    fn detach(&self, token: u64) {
+        self.inner.detach(token);
     }
 }
 
@@ -270,6 +272,7 @@ struct RadioGroupCore {
     root: ElementRef,
     source: RadioValue,
     local_value: Signal<Option<String>>,
+    value_read: Read<Option<String>>,
     /// 记住的焦点落点（随交互与聚焦变化更新）。
     remembered_stop: Signal<Option<String>>,
     /// 成员列表变更修订号，驱动各成员 `tab-index` 派生自动刷新。
@@ -289,8 +292,7 @@ struct RadioGroupCore {
     on_value_change: Option<StringChange>,
     next_id: RefCell<u64>,
     items: RefCell<Vec<RegisteredRadio>>,
-    deadline_reg: RefCell<Option<DeadlineRegistration>>,
-    roster_obs: RefCell<Option<OpenObservation>>,
+    roster_sync: RosterSyncSlot,
 }
 
 struct RadioRosterSyncSource {
@@ -338,12 +340,20 @@ impl DeadlineSource for RadioRosterSyncSource {
 impl RadioGroupCore {
     fn from_builder(builder: RadioGroupContextBuilder) -> Self {
         let initial = builder.value.read_once();
+        let local_value = signal(initial.clone());
+        let value_read = if builder.value.is_controlled() {
+            let source = builder.value.clone();
+            Read::from(memo(move || source.read_tracked()))
+        } else {
+            Read::from(local_value)
+        };
         let disabled_read = builder.disabled.as_fail_closed_read();
         let read_only_read = builder.read_only.as_fail_closed_read();
         Self {
             root: element_ref(),
             source: builder.value,
-            local_value: signal(initial.clone()),
+            local_value,
+            value_read,
             remembered_stop: signal(initial),
             roster_version: signal(0),
             roster_epoch: Cell::new(0),
@@ -359,8 +369,7 @@ impl RadioGroupCore {
             on_value_change: builder.on_value_change,
             next_id: RefCell::new(1),
             items: RefCell::new(Vec::new()),
-            deadline_reg: RefCell::new(None),
-            roster_obs: RefCell::new(None),
+            roster_sync: RosterSyncSlot::default(),
         }
     }
 
@@ -381,12 +390,7 @@ impl RadioGroupCore {
     }
 
     fn notify_roster_changed(&self) {
-        if let Some(obs) = self.roster_obs.borrow().as_ref() {
-            let _ = obs.request();
-        }
-        if let Some(reg) = self.deadline_reg.borrow().as_ref() {
-            let _ = reg.note_schedule_changed();
-        }
+        self.roster_sync.notify();
     }
 
     fn sync_document_order(&self) {
@@ -568,8 +572,10 @@ impl RadioGroupCore {
             return false;
         }
         let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
-        if let Some(handler) = &self.on_value_change {
-            handler.emit(value.to_owned(), details.clone());
+        if let Some(handler) = &self.on_value_change
+            && !handler.emit(value.to_owned(), details.clone())
+        {
+            return false;
         }
         if details.is_canceled() {
             return false;
@@ -736,10 +742,9 @@ impl RadioGroupContext {
 
     /// 响应式读取当前选中值。
     pub fn value(&self) -> Read<Option<String>> {
-        let Some(core) = self.slot.get() else {
-            return Read::Static(None);
-        };
-        Read::from(memo(move || core.value_tracked()))
+        self.slot
+            .get()
+            .map_or(Read::Static(None), |c| c.value_read.clone())
     }
 
     /// 判断给定成员值当前是否被选中（响应式）。
@@ -870,29 +875,25 @@ pub fn RadioGroup(
         core: Rc::downgrade(&core),
         due: false,
     })?;
-    *core.deadline_reg.borrow_mut() = Some(reg);
     let obs_core = Rc::downgrade(&core);
     let obs = cx.observe_open(Read::Static(false), move |_| {
         if let Some(core) = obs_core.upgrade() {
             core.flush_roster_sync();
         }
     })?;
-    *core.roster_obs.borrow_mut() = Some(obs);
+    let host_token = core.roster_sync.register(reg, obs);
     if core.needs_roster_sync() {
         core.notify_roster_changed();
     }
     let cleanup_core = Rc::downgrade(&core);
     cx.on_cleanup(move || {
         if let Some(core) = cleanup_core.upgrade() {
-            if let Some(reg) = core.deadline_reg.borrow_mut().take() {
-                reg.unregister();
-            }
-            core.roster_obs.borrow_mut().take();
+            core.roster_sync.unregister(host_token);
         }
     })?;
     if let Some(ctrl) = controller {
-        ctrl.attach(&core);
-        cx.on_cleanup(move || ctrl.detach())?;
+        let token = ctrl.attach(&core);
+        cx.on_cleanup(move || ctrl.detach(token))?;
     }
     let mut part = PartContext::new()
         .bind(core.root)

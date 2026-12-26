@@ -656,8 +656,7 @@ impl State {
             structure_write_scopes: Vec::new(),
             structure_staging: 0,
             outgoing_staging_owners: Vec::new(),
-            subtree_structure_watchers: BTreeSet::new(),
-            pending_subtree_structure_nodes: Vec::new(),
+            subtree_structure: element_ref::SubtreeStructureState::default(),
             refresh_errors: Vec::new(),
             todo_store: todo_store.clone(),
             store_readers,
@@ -1022,9 +1021,6 @@ impl State {
     /// Show/For payload 持有用户 factory；它们随 payload 一起登记到
     /// `pending_value_drops`，在 State 借用之外析构。
     pub(super) fn retire_node(&mut self, node: NodeRef) {
-        if self.subtree_structure_watchers.remove(&node) {
-            self.unlink_consumers(DepKey::SubtreeStructure(node));
-        }
         if let Some(tree) = self.nodes.tree_of(node) {
             self.binding_patches.remove_node(tree, node);
             self.unregister_node_consumers(tree, node);
@@ -1621,15 +1617,10 @@ impl State {
                 hit = true;
                 match consumer.kind() {
                     crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
-                        self.dirty_value_nodes.insert((tree, node));
-                        self.nodes
-                            .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
-                        self.invalidate_ancestor_show_values_round(node);
+                        self.mark_value_node_dirty(tree, node);
                     }
                     crate::node::ConsumerKind::Structural => {
-                        self.dirty_structure_nodes.insert((tree, node));
-                        self.nodes
-                            .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+                        self.invalidate_structure_node(tree, node);
                     }
                 }
             }
@@ -1651,9 +1642,7 @@ impl State {
             }
             let node = consumer.node();
             if let Some(tree) = self.nodes.tree_of(node) {
-                self.dirty_value_nodes.insert((tree, node));
-                self.nodes
-                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+                self.mark_value_node_dirty(tree, node);
             }
         }
         self.consumer_edges.insert(key, edges);
@@ -1667,14 +1656,10 @@ impl State {
     ) {
         match kind {
             crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
-                self.dirty_value_nodes.insert((tree, node));
-                self.nodes
-                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+                self.mark_value_node_dirty(tree, node);
             }
             crate::node::ConsumerKind::Structural => {
-                self.dirty_structure_nodes.insert((tree, node));
-                self.nodes
-                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+                self.invalidate_structure_node(tree, node);
             }
         }
     }
@@ -1748,6 +1733,7 @@ impl State {
         self.dirty_value_nodes.insert((tree, node));
         self.nodes
             .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+        self.invalidate_ancestor_show_values_round(node);
     }
 
     /// 取走一个结构触发节点的脏标记。
@@ -1755,10 +1741,38 @@ impl State {
         self.dirty_structure_nodes.remove(&(tree, node))
     }
 
+    /// 仅保留结构脏标记与 `structure_round`（用于失败/fault 后的延后重试，不在同一轮死循环）。
     pub(crate) fn mark_structure_node_dirty(&mut self, tree: TreeKey, node: NodeRef) {
         self.dirty_structure_nodes.insert((tree, node));
         self.nodes
             .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+    }
+
+    /// 响应式依赖变化引起的结构失效：标脏并清除本轮 `structure_round` 跳过标记，
+    /// 使由 `SubtreeStructure` 观察者新触发的 `<Show>`/`<For>` 能在同一 turn 内立即收敛。
+    pub(crate) fn invalidate_structure_node(&mut self, tree: TreeKey, node: NodeRef) {
+        self.mark_structure_node_dirty(tree, node);
+        self.subtree_structure.structure_invalidation_epoch = self
+            .subtree_structure
+            .structure_invalidation_epoch
+            .wrapping_add(1);
+        if let Ok(slot) = self.nodes.get(node)
+            && slot.payload != NO_PAYLOAD
+        {
+            match slot.kind {
+                Some(NodeKindTag::Show) => {
+                    if let Some(show) = self.nodes.show_mut_opt(slot.payload) {
+                        show.structure_round = u64::MAX;
+                    }
+                }
+                Some(NodeKindTag::For) => {
+                    if let Some(for_node) = self.nodes.for_node_mut_opt(slot.payload) {
+                        for_node.structure_round = u64::MAX;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 刷新期发生跳过、fault 保留或 panic 后按剩余脏集无条件修复至根节点的祖先链标志。

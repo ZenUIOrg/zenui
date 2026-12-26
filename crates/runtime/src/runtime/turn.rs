@@ -835,6 +835,9 @@ impl Runtime {
         consumed: usize,
         saved_creation: &mut Option<CreationError>,
     ) -> Result<(), MountError> {
+        // 初始挂载或元素绑定变化可能已经把受观察的 `ElementRef` 槽位排入队列；
+        // 在本轮 memo 结算前先派发失效，确保 `<Show when={true}>` 子树在首次挂载即可收敛。
+        self.state.borrow_mut().flush_subtree_structure_changes();
         let had_quarantine = self.settle_quarantined_memos();
         if let Err(error) = self.take_flush_faults() {
             if let Some(first) = saved_creation.take() {
@@ -1239,49 +1242,85 @@ impl Runtime {
             let mut panicked: Option<PanicInfo> = None;
 
             if has_dirty_structure {
-                let taken = with_state(|state| {
-                    state.building_tree = Some(key);
-                    state.take_tree(key)
-                });
-                let Some(tree) = taken else {
-                    with_state(|state| {
-                        state.refresh_focus = None;
-                        state.refresh_focus_id = None;
-                        state.building_tree = previous_tree;
-                        state.phase = previous_phase;
+                let max_passes = TurnBudget::DEFAULT.structure_rounds.max(1) as usize;
+                let mut pass = 0usize;
+                loop {
+                    let taken = with_state(|state| {
+                        state.building_tree = Some(key);
+                        state.take_tree(key)
                     });
-                    return Ok(false);
-                };
-                let mut guard = TreeRefreshGuard::new(key, tree, previous_phase, previous_tree);
-                let step1 = catch_panic(std::panic::AssertUnwindSafe(|| {
-                    self.refresh_structure_nodes(guard.nodes())
-                }));
-                guard.restore();
-                with_state(|state| {
-                    if !state.dirty_structure_nodes.is_empty()
-                        || !state.dirty_value_nodes.is_empty()
-                    {
-                        state.repropagate_dirty_flags();
-                    }
-                });
-                match step1 {
-                    Ok(res) => {
-                        structure_result = res;
-                        // 所有刷新守卫均已归还，树已完整提交；此时派发子树结构失效并在
-                        // 值阶段前结算相关 memo，保证 `compare_document_order` 读到最新序。
-                        let woke_watchers =
-                            with_state(|state| state.flush_subtree_structure_changes());
-                        if woke_watchers {
+                    let Some(tree) = taken else {
+                        with_state(|state| {
+                            state.refresh_focus = None;
+                            state.refresh_focus_id = None;
+                            state.building_tree = previous_tree;
+                            state.phase = previous_phase;
+                        });
+                        return Ok(false);
+                    };
+                    let mut guard = TreeRefreshGuard::new(key, tree, previous_phase, previous_tree);
+                    let step1 = catch_panic(std::panic::AssertUnwindSafe(|| {
+                        self.refresh_structure_nodes(guard.nodes())
+                    }));
+                    guard.restore();
+                    with_state(|state| {
+                        if !state.dirty_structure_nodes.is_empty()
+                            || !state.dirty_value_nodes.is_empty()
+                        {
+                            state.repropagate_dirty_flags();
+                        }
+                    });
+                    match step1 {
+                        Ok(res) => {
+                            if structure_result.is_ok() {
+                                structure_result = res;
+                            }
+                            // 所有刷新守卫均已归还，树已完整提交；此时派发子树结构失效并在
+                            // 值阶段前结算相关 memo，保证 `compare_document_order` 读到最新序。
+                            let (woke_watchers, before_struct_epoch) = with_state(|state| {
+                                let epoch = state.subtree_structure.structure_invalidation_epoch;
+                                (state.flush_subtree_structure_changes(), epoch)
+                            });
+                            if !woke_watchers {
+                                break;
+                            }
                             let quarantined = with_state(|state| state.quarantined_rows());
                             self.settle_memos(&quarantined);
+                            // 仅当观察者结算确实新失效了本树的结构消费者（如 `<Show when={ordered}>`）
+                            // 才进入下一轮有界结构收敛，避免重跑同轮已失败的兄弟结构节点。
+                            let triggered_more_structure = with_state(|state| {
+                                state.subtree_structure.structure_invalidation_epoch
+                                    != before_struct_epoch
+                                    && !state.dirty_structure_nodes.is_empty()
+                                    && state.tree(key).is_some_and(|tree| {
+                                        state.any_node_dirty(
+                                            &tree.nodes,
+                                            crate::node::DirtyFlags::SUBTREE_STRUCTURE,
+                                        )
+                                    })
+                            });
+                            if !triggered_more_structure {
+                                break;
+                            }
+                            pass += 1;
+                            if pass >= max_passes {
+                                with_state(|state| state.turn.budget_exceeded = true);
+                                if structure_result.is_ok() {
+                                    structure_result = Err(MountError::BudgetExceeded);
+                                }
+                                break;
+                            }
                         }
-                    }
-                    Err(panic) => {
-                        with_state(|state| {
-                            state.pending_subtree_structure_nodes.clear();
-                            state.value_stage_incomplete = true;
-                        });
-                        panicked = Some(panic);
+                        Err(panic) => {
+                            with_state(|state| {
+                                // 先标脏已提交前序兄弟对应的子树观察者（不在 panic 展开中
+                                // 运行 settle_memos），留待下一次刷新恢复一致性。
+                                state.flush_subtree_structure_changes();
+                                state.value_stage_incomplete = true;
+                            });
+                            panicked = Some(panic);
+                            break;
+                        }
                     }
                 }
             }

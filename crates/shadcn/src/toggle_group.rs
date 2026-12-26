@@ -154,6 +154,9 @@ pub fn ToggleGroup(
 }
 
 /// shadcn nova 皮肤的 `ToggleGroupItem` 切换组成员。
+///
+/// `spacing` 与 `style_config.spacing` 只作为 `data-spacing` 透传标注，实际拼接圆角与去双边框由祖先
+/// [`ToggleGroup`] 的 `spacing`（`group-data-[spacing=0]/toggle-group`）与 `--gap` 控制。
 #[allow(
     clippy::too_many_arguments,
     reason = "component props are passed as named builder fields via view!"

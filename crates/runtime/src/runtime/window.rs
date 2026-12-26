@@ -453,6 +453,7 @@ impl Runtime {
         owner: u32,
         tree: Option<Vec<MountedNode>>,
         pending_mark: usize,
+        subtree_mark: element_ref::SubtreeStructureMark,
     ) {
         with_state(|state| state.abort_window(key, activation, owner));
         if let Some(mut nodes) = tree {
@@ -476,6 +477,7 @@ impl Runtime {
             state.structure_write_scopes.clear();
             state.refresh_errors.clear();
             state.turn.pending_errors.truncate(pending_mark);
+            state.subtree_structure.truncate(subtree_mark);
             state.prune_store_readers();
         });
         // 被放弃的挂载是最后一棵树时，之后没有绑定会再运行刷新 step 0 与
@@ -778,8 +780,9 @@ impl Runtime {
             // 失败的窗口挂载回滚本次挂载记录的补丁，不把已释放节点的
             // 记录留给后续消费者。
             let patch_mark = with_state(|state| state.binding_patches.mark());
-            // 失败的打开只撤销本次操作追加的暂存错误。
+            // 失败的打开只撤销本次操作追加的暂存错误与子树结构通知。
             let pending_mark = with_state(|state| state.turn.pending_errors.len());
+            let subtree_mark = with_state(|state| state.subtree_structure.mark());
             with_state(|state| {
                 state.fault = None;
                 state.write_error = None;
@@ -798,18 +801,18 @@ impl Runtime {
                 Ok(Ok(plan)) => plan,
                 Ok(Err(error)) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None, pending_mark);
+                    self.abort_open(key, activation, owner, None, pending_mark, subtree_mark);
                     return Err(WindowError::Mount(error));
                 }
                 Err(panic) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None, pending_mark);
+                    self.abort_open(key, activation, owner, None, pending_mark, subtree_mark);
                     return Err(WindowError::Mount(MountError::Panic(panic)));
                 }
             };
             if let Some(id) = with_state(|state| state.missing_command_handler(key)) {
                 with_state(|state| state.binding_patches.rollback(patch_mark));
-                self.abort_open(key, activation, owner, None, pending_mark);
+                self.abort_open(key, activation, owner, None, pending_mark, subtree_mark);
                 return Err(WindowError::Command(CommandError::MissingHandler(id)));
             }
             let tree = match with_tree_context(TreeSlot::Window(key), || {
@@ -818,13 +821,20 @@ impl Runtime {
                 Ok(tree) => tree,
                 Err(error) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None, pending_mark);
+                    self.abort_open(key, activation, owner, None, pending_mark, subtree_mark);
                     return Err(WindowError::Mount(error));
                 }
             };
             if let Some(fault) = with_state(|state| state.fault.take()) {
                 with_state(|state| state.binding_patches.rollback(patch_mark));
-                self.abort_open(key, activation, owner, Some(tree), pending_mark);
+                self.abort_open(
+                    key,
+                    activation,
+                    owner,
+                    Some(tree),
+                    pending_mark,
+                    subtree_mark,
+                );
                 return Err(WindowError::Mount(MountError::Context {
                     operation: fault.operation,
                     phase: fault.phase,
@@ -859,7 +869,7 @@ impl Runtime {
                         .remove(&TreeSlot::Window(key))
                         .map(|tree| tree.nodes)
                 });
-                self.abort_open(key, activation, owner, nodes, pending_mark);
+                self.abort_open(key, activation, owner, nodes, pending_mark, subtree_mark);
                 return Err(WindowError::Mount(error));
             }
             with_state(|state| state.focused_window = Some(key));

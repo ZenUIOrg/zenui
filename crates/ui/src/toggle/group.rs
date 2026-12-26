@@ -1,20 +1,6 @@
-//! 无样式部件化 `Toggle` 与 `ToggleGroup` 原语（对齐 `@ui-sdk/core/toggle`）：
-//! 提供 [`Toggle`]、[`ToggleGroup`]、[`ToggleGroupContext`]、[`ToggleController`]、
-//! [`ToggleGroupController`]、[`ToggleValue`] 与 [`ToggleGroupValue`]，零内建视觉样式。
-//!
-//! 职责边界：
-//! - **零双桥接原生 `<button>`**：继承 `zenui-runtime` 内建的 `Enter` keydown / `Space`
-//!   keydown `:active` → keyup 激活、`Blur`/`Escape` 取消与 `aria-disabled` 阻断，
-//!   不再叠加旧版 `Pressable` 状态机；
-//! - **独立与分组双态合一**：未传入 `group` 时 [`Toggle`] 独立持有受控/非受控按下态；
-//!   传入显式 [`ToggleGroupContext`] 时由组统一拥有单选/多选按下集合（复用
-//!   `zenui_behavior::toggle_group::ToggleGroupModel`）、文档序归整与 roving tab stop；
-//! - **组内取消链**：成员自身的 `on_pressed_change` 先于组的 `on_value_change` 运行，
-//!   在成员回调中调用 `details.cancel()` 会同时阻止组值变化；
-//! - **整组禁用仍可发现**：`ToggleGroup` 禁用时成员保留 `aria-disabled` 与 roving 焦点，
-//!   对齐 `@ui-sdk/core/toggle/toggle-group.ts` 与 APG 工具栏约定。
+//! `ToggleGroup` 值来源、状态机、显式上下文、控制器与容器原语。
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::fmt;
 use std::rc::{Rc, Weak};
@@ -27,9 +13,8 @@ use zenui_behavior::toggle_group::{
 };
 use zenui_macro::{component, view};
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, DeadlineRegistration, DeadlineSource, DeadlineSourceError, ElementRef,
-    ElementRefError, FocusEvent, Key, KeyEvent, Memo, MountError, Once, OpenObservation, Owner,
-    PreparedDeadlines, Read, Signal, element_ref, memo, mount_cx, signal,
+    DeadlineSource, DeadlineSourceError, ElementRef, ElementRefError, Key, Memo, MountError, Once,
+    Owner, PreparedDeadlines, Read, Signal, element_ref, memo, mount_cx, signal,
 };
 #[allow(
     unused_imports,
@@ -37,87 +22,11 @@ use zenui_runtime::{
 )]
 use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_view::{
-    Children, PartContext, PartRenderer, attr, element, element_with_ref, keyed_attr, on_change,
-    on_click, on_focus, on_keydown, semantic_role, semantic_state,
+use zenui_view::{Children, PartContext, PartRenderer, attr, keyed_attr, semantic_role};
+
+use crate::control::{
+    BoolChange, BoolProp, ContextSlot, ControllerSlot, DirectionProp, RosterSyncSlot, StringsChange,
 };
-
-use crate::control::{BoolChange, BoolProp, ContextSlot, DirectionProp, StringsChange};
-
-/// 独立 [`Toggle`] 的按下值来源：非受控初值或受控布尔读源。
-#[derive(Clone, Debug)]
-pub struct ToggleValue(ToggleValueSource);
-
-#[derive(Clone, Debug)]
-enum ToggleValueSource {
-    Uncontrolled(bool),
-    Controlled(Read<bool>),
-}
-
-impl Default for ToggleValue {
-    fn default() -> Self {
-        Self(ToggleValueSource::Uncontrolled(false))
-    }
-}
-
-impl ToggleValue {
-    /// 构造受控布尔读源。
-    pub fn controlled(pressed: impl Into<Read<bool>>) -> Self {
-        Self(ToggleValueSource::Controlled(pressed.into()))
-    }
-
-    fn is_controlled(&self) -> bool {
-        matches!(self.0, ToggleValueSource::Controlled(_))
-    }
-
-    fn read_once(&self) -> bool {
-        match &self.0 {
-            ToggleValueSource::Uncontrolled(v) => *v,
-            ToggleValueSource::Controlled(r) => r.clone().read_once().unwrap_or(false),
-        }
-    }
-
-    fn read_tracked(&self) -> bool {
-        match &self.0 {
-            ToggleValueSource::Uncontrolled(v) => *v,
-            ToggleValueSource::Controlled(r) => r.clone().read_tracked().unwrap_or(false),
-        }
-    }
-}
-
-impl From<bool> for ToggleValue {
-    fn from(value: bool) -> Self {
-        Self(ToggleValueSource::Uncontrolled(value))
-    }
-}
-
-impl From<Once<bool>> for ToggleValue {
-    fn from(value: Once<bool>) -> Self {
-        Self::from(value.into_inner())
-    }
-}
-
-impl From<Signal<bool>> for ToggleValue {
-    fn from(signal: Signal<bool>) -> Self {
-        Self::controlled(Read::from(signal))
-    }
-}
-
-impl From<Memo<bool>> for ToggleValue {
-    fn from(memo: Memo<bool>) -> Self {
-        Self::controlled(Read::from(memo))
-    }
-}
-
-impl From<Read<bool>> for ToggleValue {
-    fn from(read: Read<bool>) -> Self {
-        match read {
-            Read::Static(v) => Self::from(v),
-            Read::Once(v) => Self::from(v.into_inner()),
-            other @ Read::Dynamic(_) => Self::controlled(other),
-        }
-    }
-}
 
 /// [`ToggleGroup`] 的值来源：非受控初始按下键集合或受控字符串列表读源。
 #[derive(Clone, Debug)]
@@ -207,134 +116,10 @@ impl From<Read<Vec<String>>> for ToggleGroupValue {
     }
 }
 
-/// 独立 [`Toggle`] 命令式控制器（镜像 `@ui-sdk` `createToggleController()`）。
-#[derive(Clone, Default)]
-pub struct ToggleController {
-    inner: Rc<RefCell<Weak<StandaloneToggleCore>>>,
-}
-
-impl fmt::Debug for ToggleController {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ToggleController")
-            .field("attached", &self.is_attached())
-            .finish()
-    }
-}
-
-impl ToggleController {
-    /// 创建尚未绑定的切换按钮控制器。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 控制器是否绑定到存活的切换按钮。
-    pub fn is_attached(&self) -> bool {
-        self.inner.borrow().upgrade().is_some()
-    }
-
-    /// 读取当前按下态。
-    pub fn is_pressed(&self) -> Option<bool> {
-        Some(self.inner.borrow().upgrade()?.current_pressed())
-    }
-
-    /// 命令式设置目标按下态；禁用或回调取消时返回 `false`。
-    pub fn set_pressed(&self, pressed: bool) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
-            return false;
-        };
-        core.apply_pressed(
-            pressed,
-            ChangeReason::Imperative,
-            Some(ChangeSource::Programmatic),
-        )
-    }
-
-    /// 切换当前按下态。
-    pub fn toggle(&self) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
-            return false;
-        };
-        let next = !core.current_pressed();
-        core.apply_pressed(
-            next,
-            ChangeReason::Imperative,
-            Some(ChangeSource::Programmatic),
-        )
-    }
-
-    /// 将焦点移动到按钮元素。
-    pub fn focus(&self) -> Result<(), ElementRefError> {
-        let Some(core) = self.inner.borrow().upgrade() else {
-            return Err(ElementRefError::Unbound);
-        };
-        core.root.focus()
-    }
-
-    fn attach(&self, core: &Rc<StandaloneToggleCore>) {
-        *self.inner.borrow_mut() = Rc::downgrade(core);
-    }
-
-    fn detach(&self) {
-        *self.inner.borrow_mut() = Weak::new();
-    }
-}
-
-struct StandaloneToggleCore {
-    source: ToggleValue,
-    local: Signal<bool>,
-    disabled: BoolProp,
-    on_pressed_change: Option<BoolChange>,
-    root: ElementRef,
-}
-
-impl StandaloneToggleCore {
-    fn current_pressed(&self) -> bool {
-        if self.source.is_controlled() {
-            self.source.read_once()
-        } else {
-            self.local.try_get_once().unwrap_or(false)
-        }
-    }
-
-    fn pressed_read(&self) -> Read<bool> {
-        if self.source.is_controlled() {
-            let source = self.source.clone();
-            Read::from(memo(move || source.read_tracked()))
-        } else {
-            Read::from(self.local)
-        }
-    }
-
-    fn apply_pressed(
-        &self,
-        next: bool,
-        reason: ChangeReason,
-        source: Option<ChangeSource>,
-    ) -> bool {
-        if self.disabled.read_once_or(true) {
-            return false;
-        }
-        if self.current_pressed() == next {
-            return false;
-        }
-        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
-        if let Some(handler) = &self.on_pressed_change {
-            handler.emit(next, details.clone());
-        }
-        if details.is_canceled() {
-            return false;
-        }
-        if !self.source.is_controlled() {
-            self.local.set(next);
-        }
-        true
-    }
-}
-
 /// [`ToggleGroup`] 命令式控制器（镜像 `@ui-sdk` `createToggleGroupController()`）。
 #[derive(Clone, Default)]
 pub struct ToggleGroupController {
-    inner: Rc<RefCell<Weak<ToggleGroupCore>>>,
+    inner: ControllerSlot<ToggleGroupCore>,
 }
 
 impl fmt::Debug for ToggleGroupController {
@@ -353,25 +138,24 @@ impl ToggleGroupController {
 
     /// 控制器是否绑定到存活的切换组。
     pub fn is_attached(&self) -> bool {
-        self.inner.borrow().upgrade().is_some()
+        self.inner.is_attached()
     }
 
     /// 读取当前按下的值列表（按成员文档序）。
     pub fn values(&self) -> Option<Vec<String>> {
-        Some(self.inner.borrow().upgrade()?.current_values())
+        Some(self.inner.get()?.current_values())
     }
 
     /// 查询某键当前是否被按下。
     pub fn is_pressed(&self, value: &str) -> bool {
         self.inner
-            .borrow()
-            .upgrade()
+            .get()
             .is_some_and(|core| core.current_values().iter().any(|v| v == value))
     }
 
     /// 命令式设置按下值集合（`&[]` 在 `deselectable = false` 时同样允许清空）。
     pub fn set_values(&self, values: &[String]) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return false;
         };
         core.set_values(
@@ -383,7 +167,7 @@ impl ToggleGroupController {
 
     /// 命令式切换指定成员。
     pub fn toggle(&self, value: &str) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return false;
         };
         core.press_item(
@@ -396,18 +180,18 @@ impl ToggleGroupController {
 
     /// 将焦点移动到指定成员，或当前持有组 tab stop 的成员。
     pub fn focus(&self, value: Option<&str>) -> Result<(), ElementRefError> {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return Err(ElementRefError::Unbound);
         };
         core.focus_item(value)
     }
 
-    fn attach(&self, core: &Rc<ToggleGroupCore>) {
-        *self.inner.borrow_mut() = Rc::downgrade(core);
+    fn attach(&self, core: &Rc<ToggleGroupCore>) -> u64 {
+        self.inner.attach(core)
     }
 
-    fn detach(&self) {
-        *self.inner.borrow_mut() = Weak::new();
+    fn detach(&self, token: u64) {
+        self.inner.detach(token);
     }
 }
 
@@ -420,10 +204,12 @@ struct RegisteredToggleItem {
     owner: Owner,
 }
 
-struct ToggleGroupCore {
-    root: ElementRef,
+pub(super) struct ToggleGroupCore {
+    pub(super) root: ElementRef,
     source: ToggleGroupValue,
     local_values: Signal<Vec<String>>,
+    /// 缓存的响应式值读源（仅持有 `Weak<ToggleGroupCore>`，无循环引用且跨阶段安全）。
+    values_read: OnceCell<Read<Vec<String>>>,
     /// 成员与 tab stop 变更修订号，驱动各成员 `tab-index` 响应式更新。
     stop_version: Signal<u64>,
     /// 挂载/卸载期纯本地递增的成员列表代际（不触碰 Signal::set，避免挂载/cleanup 期违例）。
@@ -432,19 +218,18 @@ struct ToggleGroupCore {
     synced_epoch: Cell<u64>,
     /// 用户是否已显式聚焦或交互过；为 `false` 时初始 tab stop 优先落到首个已按下的启用项。
     has_explicit_stop: Cell<bool>,
-    multiple: bool,
+    pub(super) multiple: bool,
     deselectable: bool,
-    disabled: BoolProp,
-    disabled_read: Read<bool>,
-    orientation: ToggleGroupOrientation,
-    direction: DirectionProp,
+    pub(super) disabled: BoolProp,
+    pub(super) disabled_read: Read<bool>,
+    pub(super) orientation: ToggleGroupOrientation,
+    pub(super) direction: DirectionProp,
     loop_focus: bool,
     on_value_change: Option<StringsChange>,
     next_id: RefCell<u64>,
     items: RefCell<Vec<RegisteredToggleItem>>,
     model: RefCell<ToggleGroupModel>,
-    deadline_reg: RefCell<Option<DeadlineRegistration>>,
-    roster_obs: RefCell<Option<OpenObservation>>,
+    roster_sync: RosterSyncSlot,
 }
 
 struct ToggleRosterSyncSource {
@@ -518,6 +303,7 @@ impl ToggleGroupCore {
             root: element_ref(),
             source: value,
             local_values: signal(initial),
+            values_read: OnceCell::new(),
             stop_version: signal(0),
             roster_epoch: Cell::new(0),
             synced_epoch: Cell::new(0),
@@ -533,18 +319,12 @@ impl ToggleGroupCore {
             next_id: RefCell::new(1),
             items: RefCell::new(Vec::new()),
             model: RefCell::new(model),
-            deadline_reg: RefCell::new(None),
-            roster_obs: RefCell::new(None),
+            roster_sync: RosterSyncSlot::default(),
         }
     }
 
     fn notify_roster_changed(&self) {
-        if let Some(obs) = self.roster_obs.borrow().as_ref() {
-            let _ = obs.request();
-        }
-        if let Some(reg) = self.deadline_reg.borrow().as_ref() {
-            let _ = reg.note_schedule_changed();
-        }
+        self.roster_sync.notify();
     }
 
     fn sync_document_order(&self) {
@@ -580,6 +360,21 @@ impl ToggleGroupCore {
             .iter()
             .filter(|item| !item.owner.is_being_replaced())
             .map(|item| (item.value.clone(), item.disabled.clone()))
+            .collect()
+    }
+
+    fn active_item_callbacks(&self) -> Vec<(String, BoolProp, Option<BoolChange>)> {
+        self.items
+            .borrow()
+            .iter()
+            .filter(|item| !item.owner.is_being_replaced())
+            .map(|item| {
+                (
+                    item.value.clone(),
+                    item.disabled.clone(),
+                    item.on_pressed_change.clone(),
+                )
+            })
             .collect()
     }
 
@@ -626,7 +421,7 @@ impl ToggleGroupCore {
         out
     }
 
-    fn current_values(&self) -> Vec<String> {
+    pub(super) fn current_values(&self) -> Vec<String> {
         let raw = if self.source.is_controlled() {
             self.source.read_once()
         } else {
@@ -635,7 +430,7 @@ impl ToggleGroupCore {
         self.normalize_registered(raw)
     }
 
-    fn values_tracked(&self) -> Vec<String> {
+    pub(super) fn values_tracked(&self) -> Vec<String> {
         self.root.track_subtree_structure();
         let _ = self.stop_version.try_get();
         let raw = if self.source.is_controlled() {
@@ -699,7 +494,7 @@ impl ToggleGroupCore {
         }
     }
 
-    fn register(
+    pub(super) fn register(
         &self,
         value: String,
         element: ElementRef,
@@ -739,7 +534,7 @@ impl ToggleGroupCore {
         Ok(id)
     }
 
-    fn unregister(&self, id: u64) {
+    pub(super) fn unregister(&self, id: u64) {
         let removed = {
             let mut items = self.items.borrow_mut();
             let before = items.len();
@@ -753,7 +548,7 @@ impl ToggleGroupCore {
         }
     }
 
-    fn tab_stop_tracked(&self) -> Option<String> {
+    pub(super) fn tab_stop_tracked(&self) -> Option<String> {
         self.root.track_subtree_structure();
         let _ = self.stop_version.try_get();
         let group_disabled = self.disabled.current_or(true);
@@ -783,7 +578,7 @@ impl ToggleGroupCore {
         self.model.borrow().tab_stop().map(str::to_owned)
     }
 
-    fn press_item(
+    pub(super) fn press_item(
         &self,
         value: &str,
         requested_pressed: Option<bool>,
@@ -814,7 +609,7 @@ impl ToggleGroupCore {
         }
 
         let resolved_source = resolve_source(reason, source, None);
-        // 1. 成员自己的 on_pressed_change 先运行，取消则中止整个组变更。
+        // 1. 成员自己的 on_pressed_change 先运行，取消或重入失败则中止整个组变更。
         if let Some(handler) = item_handler {
             let item_reason = if reason == ChangeReason::ItemPress {
                 ChangeReason::Press
@@ -822,8 +617,7 @@ impl ToggleGroupCore {
                 reason
             };
             let item_details = ChangeDetails::new(item_reason, resolved_source);
-            handler.emit(desired_pressed, item_details.clone());
-            if item_details.is_canceled() {
+            if !handler.emit(desired_pressed, item_details.clone()) || item_details.is_canceled() {
                 return false;
             }
             self.sync_model();
@@ -856,10 +650,10 @@ impl ToggleGroupCore {
             return false;
         };
         let group_details = ChangeDetails::new(reason, resolved_source);
-        if let Some(handler) = &self.on_value_change {
-            handler.emit(change.values.clone(), group_details.clone());
-        }
-        if group_details.is_canceled() {
+        if let Some(handler) = &self.on_value_change
+            && (!handler.emit(change.values.clone(), group_details.clone())
+                || group_details.is_canceled())
+        {
             return false;
         }
         {
@@ -890,24 +684,65 @@ impl ToggleGroupCore {
             let mut probe = self.model.borrow().clone();
             probe.set_value(values, reason, resolved_source)
         };
-        let Some(change) = candidate else {
+        let Some(mut change) = candidate else {
             return false;
         };
         // 拒绝借命令式写入口修改禁用成员的按下态；先释放 items 借用再求值读源。
-        let item_props = self.active_item_props();
-        let touches_disabled = item_props.into_iter().any(|(value, disabled)| {
+        let item_snapshots = self.active_item_callbacks();
+        let mut changed_keys: Vec<(String, bool)> = Vec::new();
+        let mut changed_callbacks: Vec<(bool, BoolChange)> = Vec::new();
+        for (value, disabled, handler) in item_snapshots {
             let was = before.iter().any(|v| v == &value);
             let will = change.values.iter().any(|v| v == &value);
-            was != will && disabled.read_once_or(true)
-        });
-        if touches_disabled {
-            return false;
+            if was != will {
+                if disabled.read_once_or(true) {
+                    return false;
+                }
+                changed_keys.push((value, will));
+                if let Some(cb) = handler {
+                    changed_callbacks.push((will, cb));
+                }
+            }
+        }
+        // 成员 on_pressed_change 按文档序先于组 on_value_change 运行；取消、重入或新禁用均中止。
+        if !changed_callbacks.is_empty() {
+            for (will, handler) in changed_callbacks {
+                let item_details = ChangeDetails::new(reason, resolved_source);
+                if !handler.emit(will, item_details.clone()) || item_details.is_canceled() {
+                    return false;
+                }
+                if self.disabled.read_once_or(true) {
+                    return false;
+                }
+            }
+            self.sync_model();
+            let post_props = self.active_item_props();
+            let newly_blocked = changed_keys.iter().any(|(key, _)| {
+                post_props
+                    .iter()
+                    .find(|(v, _)| v == key)
+                    .is_none_or(|(_, dis)| dis.read_once_or(true))
+            });
+            if newly_blocked {
+                return false;
+            }
+            if self.current_values() == change.values {
+                self.has_explicit_stop.set(true);
+                self.bump_stop();
+                return true;
+            }
+            let Some(next_change) = ({
+                let mut probe = self.model.borrow().clone();
+                probe.set_value(values, reason, resolved_source)
+            }) else {
+                return false;
+            };
+            change = next_change;
         }
         let details = ChangeDetails::new(reason, resolved_source);
-        if let Some(handler) = &self.on_value_change {
-            handler.emit(change.values.clone(), details.clone());
-        }
-        if details.is_canceled() {
+        if let Some(handler) = &self.on_value_change
+            && (!handler.emit(change.values.clone(), details.clone()) || details.is_canceled())
+        {
             return false;
         }
         {
@@ -922,7 +757,7 @@ impl ToggleGroupCore {
         true
     }
 
-    fn note_focus(&self, value: &str) {
+    pub(super) fn note_focus(&self, value: &str) {
         self.sync_model();
         let changed = {
             let mut model = self.model.borrow_mut();
@@ -937,7 +772,7 @@ impl ToggleGroupCore {
         }
     }
 
-    fn handle_key(&self, current_value: &str, key: Key) -> bool {
+    pub(super) fn handle_key(&self, current_value: &str, key: Key) -> bool {
         self.sync_model();
         let is_rtl = self.direction.is_rtl_once();
         let target_val = self
@@ -970,7 +805,7 @@ impl ToggleGroupCore {
     }
 }
 
-/// 显式类型化切换按钮组上下文（ADR-0066）：在 [`ToggleGroup`] 与组内 [`Toggle`] 之间
+/// 显式类型化切换按钮组上下文（ADR-0066）：在 [`ToggleGroup`] 与组内 [`super::Toggle`] 之间
 /// 共享按下集合、单选/多选策略与 roving tab stop；`Copy` 句柄随 owner 自动释放。
 #[derive(Clone, Copy)]
 pub struct ToggleGroupContext {
@@ -1008,12 +843,16 @@ impl ToggleGroupContext {
         }
     }
 
+    pub(super) fn core(self) -> Option<Rc<ToggleGroupCore>> {
+        self.slot.get()
+    }
+
     /// 响应式读取当前按下的值列表。
     pub fn values(&self) -> Read<Vec<String>> {
-        let Some(core) = self.slot.get() else {
-            return Read::Static(Vec::new());
-        };
-        Read::from(memo(move || core.values_tracked()))
+        self.slot
+            .get()
+            .and_then(|c| c.values_read.get().cloned())
+            .unwrap_or_else(|| Read::Static(Vec::new()))
     }
 
     /// 判断指定键当前是否被按下（响应式）。
@@ -1112,22 +951,30 @@ impl ToggleGroupContextBuilder {
 
     /// 完成构建并绑定到当前组件 owner。
     pub fn build(self) -> ToggleGroupContext {
+        let core = Rc::new(ToggleGroupCore::new(
+            self.value,
+            self.multiple,
+            self.deselectable,
+            self.disabled,
+            self.orientation,
+            self.direction,
+            self.loop_focus,
+            self.on_value_change,
+        ));
+        let weak = Rc::downgrade(&core);
+        let cached_values = Read::from(memo(move || {
+            weak.upgrade().map_or_else(Vec::new, |c| c.values_tracked())
+        }));
+        let _ = core.values_read.set(cached_values);
         ToggleGroupContext {
-            slot: ContextSlot::new(ToggleGroupCore::new(
-                self.value,
-                self.multiple,
-                self.deselectable,
-                self.disabled,
-                self.orientation,
-                self.direction,
-                self.loop_focus,
-                self.on_value_change,
-            )),
+            slot: ContextSlot::from_rc(core),
         }
     }
 }
 
-fn orientation_attrs(orientation: ToggleGroupOrientation) -> (&'static str, &'static str) {
+pub(super) fn orientation_attrs(
+    orientation: ToggleGroupOrientation,
+) -> (&'static str, &'static str) {
     match orientation {
         ToggleGroupOrientation::Horizontal => ("horizontal", "data-horizontal"),
         ToggleGroupOrientation::Vertical => ("vertical", "data-vertical"),
@@ -1151,29 +998,25 @@ pub fn ToggleGroup(
         core: Rc::downgrade(&core),
         due: false,
     })?;
-    *core.deadline_reg.borrow_mut() = Some(reg);
     let obs_core = Rc::downgrade(&core);
     let obs = cx.observe_open(Read::Static(false), move |_| {
         if let Some(core) = obs_core.upgrade() {
             core.flush_roster_sync();
         }
     })?;
-    *core.roster_obs.borrow_mut() = Some(obs);
+    let host_token = core.roster_sync.register(reg, obs);
     if core.needs_roster_sync() {
         core.notify_roster_changed();
     }
     let cleanup_core = Rc::downgrade(&core);
     cx.on_cleanup(move || {
         if let Some(core) = cleanup_core.upgrade() {
-            if let Some(reg) = core.deadline_reg.borrow_mut().take() {
-                reg.unregister();
-            }
-            core.roster_obs.borrow_mut().take();
+            core.roster_sync.unregister(host_token);
         }
     })?;
     if let Some(ctrl) = controller {
-        ctrl.attach(&core);
-        cx.on_cleanup(move || ctrl.detach())?;
+        let token = ctrl.attach(&core);
+        cx.on_cleanup(move || ctrl.detach(token))?;
     }
     let (orient_str, orient_flag) = orientation_attrs(core.orientation);
     // 注：不发射 `aria-orientation`（ARIA 规范不允许在 role="group" 上声明 aria-orientation），
@@ -1200,296 +1043,4 @@ pub fn ToggleGroup(
         return render.render(part);
     }
     view! { root = ::zenui_runtime; <view part={part} /> }
-}
-
-/// 纯无样式切换按钮原语（独立使用或经 `group` 加入 [`ToggleGroup`]）。
-///
-/// 使用原生 `<button type="button">` 承载 `pressed` 语义（自动投影 `aria-pressed`、
-/// `data-pressed`、`data-state="on"|"off"` 与 Windows UIA `TogglePattern`），直接复用
-/// `zenui-runtime` 的 `Enter` / `Space` keyup 激活与 `aria-disabled` 阻断，零双桥接。
-#[allow(
-    clippy::too_many_arguments,
-    reason = "component props are passed as named builder fields via view!"
-)]
-#[component(root = ::zenui_runtime)]
-pub fn Toggle(
-    #[optional] group: Option<ToggleGroupContext>,
-    #[optional] value: Option<String>,
-    #[optional] pressed: Option<ToggleValue>,
-    #[optional] disabled: BoolProp,
-    #[optional] focusable_when_disabled: BoolProp,
-    #[optional] on_pressed_change: Option<BoolChange>,
-    #[optional] controller: Option<ToggleController>,
-    #[optional] render: Option<PartRenderer>,
-    #[optional] children: Option<Children>,
-) -> MountResult<MountPlan> {
-    if let Some(group_ctx) = group {
-        let group_core = group_ctx
-            .slot
-            .get()
-            .ok_or(MountError::Component("Toggle"))?;
-        let Some(item_value) = value.filter(|v| !v.is_empty()) else {
-            return Err(MountError::Component("Toggle"));
-        };
-        let el_ref = element_ref();
-        let mut cx = mount_cx()?;
-        let reg_id = group_core.register(
-            item_value.clone(),
-            el_ref,
-            disabled.clone(),
-            on_pressed_change,
-            cx.owner(),
-        )?;
-        let cleanup_core = Rc::downgrade(&group_core);
-        cx.on_cleanup(move || {
-            if let Some(core) = cleanup_core.upgrade() {
-                core.unregister(reg_id);
-            }
-        })?;
-
-        let pressed_read = group_ctx.is_pressed(item_value.clone());
-        let effective_disabled = {
-            let group_dis = group_core.disabled.clone();
-            let item_dis = disabled;
-            Read::from(memo(move || {
-                group_dis.current_or(true) || item_dis.current_or(true)
-            }))
-        };
-        let tab_stop = {
-            let core = Rc::clone(&group_core);
-            let val = item_value.clone();
-            Read::from(memo(move || {
-                core.tab_stop_tracked().as_deref() == Some(val.as_str())
-            }))
-        };
-        let (orient_str, orient_flag) = orientation_attrs(group_core.orientation);
-
-        let click_core = Rc::clone(&group_core);
-        let click_val = item_value.clone();
-        let key_core = Rc::clone(&group_core);
-        let key_val = item_value.clone();
-        let change_core = Rc::clone(&group_core);
-        let change_val = item_value.clone();
-        let focus_core = Rc::clone(&group_core);
-        let focus_val = item_value;
-
-        let mut part = PartContext::new()
-            .bind(el_ref)
-            .attr(semantic_state(AttrKey::Pressed, pressed_read))
-            .attr(semantic_state(
-                AttrKey::AriaDisabled,
-                effective_disabled.clone(),
-            ))
-            .attr(attr("data-disabled", effective_disabled))
-            .attr(attr("data-orientation", orient_str))
-            .attr(attr(orient_flag, Read::Static(true)))
-            .attr(keyed_attr("tab-index", AttrKey::TabIndex, tab_stop))
-            .attr(on_click(move |event: &mut ClickEvent| {
-                event.consume();
-                let source = ChangeSource::of_input(event.source(), event.pointer_type());
-                let _ = el_ref.focus();
-                click_core.press_item(&click_val, None, ChangeReason::ItemPress, Some(source));
-            }))
-            .attr(on_keydown(move |event: &mut KeyEvent| {
-                let modifiers = event.modifiers();
-                if modifiers.shift() || modifiers.control() || modifiers.alt() || modifiers.meta() {
-                    return;
-                }
-                let key = event.key();
-                if matches!(
-                    key,
-                    Key::ArrowLeft
-                        | Key::ArrowRight
-                        | Key::ArrowUp
-                        | Key::ArrowDown
-                        | Key::Home
-                        | Key::End
-                ) && key_core.handle_key(&key_val, key)
-                {
-                    event.consume();
-                }
-            }))
-            .attr(on_change(move |event: &mut ChangeEvent| {
-                event.consume();
-                let source = ChangeSource::of_input(event.source(), None);
-                change_core.press_item(
-                    &change_val,
-                    Some(event.proposed()),
-                    ChangeReason::ItemPress,
-                    Some(source),
-                );
-            }))
-            .attr(on_focus(move |_: &mut FocusEvent| {
-                focus_core.note_focus(&focus_val);
-            }));
-
-        if let Some(children) = children {
-            part = part.children(children);
-        }
-        let plan = match render {
-            Some(render) => render.render(part)?,
-            None => MountPlan::new(vec![part.apply_to(element(
-                "button",
-                Vec::new(),
-                Vec::new(),
-            ))?]),
-        };
-        return decorate_toggle_root(plan, true);
-    }
-
-    // 独立 Toggle 模式
-    let source = pressed.unwrap_or_default();
-    let initial = source.read_once();
-    let core = Rc::new(StandaloneToggleCore {
-        source,
-        local: signal(initial),
-        disabled: disabled.clone(),
-        on_pressed_change,
-        root: element_ref(),
-    });
-    if let Some(ctrl) = controller {
-        ctrl.attach(&core);
-        let mut cx = mount_cx()?;
-        cx.on_cleanup(move || ctrl.detach())?;
-    }
-
-    let pressed_read = core.pressed_read();
-    let click_core = Rc::clone(&core);
-    let change_core = Rc::clone(&core);
-
-    let disabled_read = disabled.as_fail_closed_read();
-    let (hard_disabled, soft_aria_disabled) = if disabled.is_static_false() {
-        (Read::Static(false), Read::Static(false))
-    } else if focusable_when_disabled.is_static() {
-        if focusable_when_disabled.read_once_or(false) {
-            (Read::Static(false), disabled_read.clone())
-        } else {
-            (disabled_read.clone(), Read::Static(false))
-        }
-    } else {
-        let (d1, f1) = (disabled.clone(), focusable_when_disabled.clone());
-        let (d2, f2) = (disabled.clone(), focusable_when_disabled);
-        (
-            Read::from(memo(move || d1.current_or(true) && !f1.current_or(false))),
-            Read::from(memo(move || d2.current_or(true) && f2.current_or(false))),
-        )
-    };
-
-    let mut part = PartContext::new()
-        .bind(core.root)
-        .attr(semantic_state(AttrKey::Pressed, pressed_read))
-        .attr(on_click(move |event: &mut ClickEvent| {
-            event.consume();
-            let source = ChangeSource::of_input(event.source(), event.pointer_type());
-            let next = !click_core.current_pressed();
-            click_core.apply_pressed(next, ChangeReason::Press, Some(source));
-        }))
-        .attr(on_change(move |event: &mut ChangeEvent| {
-            event.consume();
-            let source = ChangeSource::of_input(event.source(), None);
-            change_core.apply_pressed(event.proposed(), ChangeReason::Press, Some(source));
-        }));
-
-    if !disabled.is_static_false() {
-        part = part
-            .attr(keyed_attr("disabled", AttrKey::Disabled, hard_disabled))
-            .attr(semantic_state(
-                AttrKey::AriaDisabled,
-                soft_aria_disabled.clone(),
-            ))
-            .attr(attr("data-disabled", disabled_read));
-    }
-    if let Some(children) = children {
-        part = part.children(children);
-    }
-    let plan = match render {
-        Some(render) => render.render(part)?,
-        None => MountPlan::new(vec![part.apply_to(element(
-            "button",
-            Vec::new(),
-            Vec::new(),
-        ))?]),
-    };
-    decorate_toggle_root(plan, false)
-}
-
-/// 按最终根元素标签补齐 `type="button"`（原生 `<button>`）或 `role="button"`（多态元素）。
-fn decorate_toggle_root(plan: MountPlan, in_group: bool) -> MountResult<MountPlan> {
-    plan.map_root_element(move |el| {
-        if el.tag == "button" {
-            if !el.has_attr("type") {
-                el.attrs.push(keyed_attr("type", AttrKey::Type, "button"));
-            }
-        } else {
-            if !el.has_attr("role") {
-                el.attrs.push(semantic_role(Role::Button));
-            }
-            if !in_group && !el.has_attr("tab-index") {
-                el.attrs.push(keyed_attr(
-                    "tab-index",
-                    AttrKey::TabIndex,
-                    Read::Static(true),
-                ));
-            }
-        }
-        Ok(())
-    })
-}
-
-/// 供未迁移的 `ToolbarToggleButton` 使用的极简无外部依赖构造辅助（不暴露任何旧版公开 API）。
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal bridge for unmigrated toolbar until toolbar migrates"
-)]
-pub(crate) fn toolbar_toggle_element(
-    target: ElementRef,
-    label: String,
-    pressed: ToggleValue,
-    on_change_cb: BoolChange,
-    disabled: bool,
-    extra_attrs: Vec<zenui_view::Attr>,
-    key_hook: Option<crate::action::ActionKeyHook>,
-    recipes: impl crate::IntoUiRecipes,
-    children: Vec<zenui_view::PlanNode>,
-) -> zenui_view::PlanNode {
-    let initial = pressed.read_once();
-    let core = Rc::new(StandaloneToggleCore {
-        source: pressed,
-        local: signal(initial),
-        disabled: BoolProp::from(disabled),
-        on_pressed_change: Some(on_change_cb),
-        root: target,
-    });
-    let pressed_read = core.pressed_read();
-    let click_core = Rc::clone(&core);
-    let change_core = Rc::clone(&core);
-
-    let mut attrs = vec![
-        keyed_attr("type", AttrKey::Type, "button"),
-        zenui_view::semantic_label(Read::Static(label)),
-        semantic_state(AttrKey::Pressed, pressed_read),
-        keyed_attr("disabled", AttrKey::Disabled, Read::Static(disabled)),
-        on_click(move |event: &mut ClickEvent| {
-            event.consume();
-            let source = ChangeSource::of_input(event.source(), event.pointer_type());
-            let next = !click_core.current_pressed();
-            click_core.apply_pressed(next, ChangeReason::Press, Some(source));
-        }),
-        on_change(move |event: &mut ChangeEvent| {
-            event.consume();
-            let source = ChangeSource::of_input(event.source(), None);
-            change_core.apply_pressed(event.proposed(), ChangeReason::Press, Some(source));
-        }),
-    ];
-    if let Some(hook) = key_hook {
-        attrs.push(on_keydown(move |event: &mut KeyEvent| {
-            if let Ok(mut f) = hook.try_borrow_mut()
-                && f(event)
-            {
-                event.consume();
-            }
-        }));
-    }
-    attrs.extend(extra_attrs);
-    recipes.apply_recipes(element_with_ref("button", target, attrs, children))
 }

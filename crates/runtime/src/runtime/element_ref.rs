@@ -9,6 +9,42 @@
 use super::*;
 use zenui_view::ElementRefId;
 
+/// 按 `ElementRef` 槽位索引的子树结构订阅状态与待派发队列。
+#[derive(Default)]
+pub(crate) struct SubtreeStructureState {
+    pub(crate) watchers: BTreeSet<u32>,
+    pub(crate) pending_nodes: Vec<NodeRef>,
+    pub(crate) pending_refs: Vec<u32>,
+    /// 响应式结构消费者失效代数：仅由 `invalidate_structure_node` 递增，
+    /// 用于在结构阶段判断是否因 `SubtreeStructure` 观察者结算而产生了新的结构脏节点。
+    pub(crate) structure_invalidation_epoch: u64,
+}
+
+/// 子树结构待派发队列的回滚标记，用于撤销失败的拟议结构挂载。
+#[derive(Clone, Copy)]
+pub(crate) struct SubtreeStructureMark {
+    nodes_len: usize,
+    refs_len: usize,
+}
+
+impl SubtreeStructureState {
+    pub(crate) fn mark(&self) -> SubtreeStructureMark {
+        SubtreeStructureMark {
+            nodes_len: self.pending_nodes.len(),
+            refs_len: self.pending_refs.len(),
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, mark: SubtreeStructureMark) {
+        self.pending_nodes.truncate(mark.nodes_len);
+        self.pending_refs.truncate(mark.refs_len);
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending_nodes.is_empty() || !self.pending_refs.is_empty()
+    }
+}
+
 /// 一个引用槽位。
 pub(crate) struct ElementRefCell {
     /// 创建句柄的 owner；owner 释放后槽位不可再解析。
@@ -18,7 +54,7 @@ pub(crate) struct ElementRefCell {
     /// 已随 owner 释放；读取返回 stale。
     pub(crate) disposed: bool,
     /// 绑定到这个引用的元素，按挂载顺序；最后一个是当前目标。
-    bindings: Vec<NodeRef>,
+    pub(crate) bindings: Vec<NodeRef>,
 }
 
 /// 一个引用槽位的解析失败。
@@ -103,26 +139,10 @@ impl State {
         }
     }
 
-    /// 随 owner 释放一个引用槽位；代际用尽的槽位退役，不复用。
-    pub(crate) fn release_element_ref(&mut self, slot: u32, generation: u32) {
-        let Some(cell) = self.element_refs.get_mut(slot as usize) else {
-            return;
-        };
-        if cell.generation != generation || cell.disposed {
-            return;
-        }
-        cell.disposed = true;
-        if !cell.bindings.is_empty() {
-            self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
-        }
-        cell.bindings.clear();
-        let retired = cell.generation == u32::MAX;
-        if !retired {
-            self.free_element_refs.push(slot);
-        }
-    }
-
-    fn element_ref_cell(&self, id: ElementRefId) -> Result<&ElementRefCell, ElementRefLookup> {
+    pub(crate) fn element_ref_cell(
+        &self,
+        id: ElementRefId,
+    ) -> Result<&ElementRefCell, ElementRefLookup> {
         if id.runtime != self.id {
             return Err(ElementRefLookup::Stale);
         }
@@ -310,22 +330,24 @@ impl State {
 
     /// 记录结构阶段发生已提交子树变更的节点；无子树观察者时 O(1) 跳过。
     pub(crate) fn note_subtree_structure_changed(&mut self, node: NodeRef) {
-        if !self.subtree_structure_watchers.is_empty() {
-            self.pending_subtree_structure_nodes.push(node);
+        if !self.subtree_structure.watchers.is_empty() {
+            self.subtree_structure.pending_nodes.push(node);
         }
     }
 
-    /// 结构刷新守卫全部归还后，向祖先链上的 `SubtreeStructure` 观察者派发失效；
-    /// 返回是否至少命中一个存活观察者。
+    /// 结构刷新守卫全部归还后，向祖先链上的 `SubtreeStructure` 观察者（以及刚发生
+    /// 绑定/解绑的受观察 `ElementRef` 槽位）派发失效；返回是否至少命中一个存活观察者。
     pub(crate) fn flush_subtree_structure_changes(&mut self) -> bool {
-        if self.pending_subtree_structure_nodes.is_empty() {
+        if !self.subtree_structure.has_pending() {
             return false;
         }
-        let nodes = std::mem::take(&mut self.pending_subtree_structure_nodes);
-        if self.subtree_structure_watchers.is_empty() {
+        let nodes = std::mem::take(&mut self.subtree_structure.pending_nodes);
+        let refs = std::mem::take(&mut self.subtree_structure.pending_refs);
+        if self.subtree_structure.watchers.is_empty() {
             return false;
         }
         let mut notified = BTreeSet::new();
+        let mut to_invalidate = Vec::new();
         for node in nodes {
             if self.nodes.get(node).is_err() {
                 continue;
@@ -335,12 +357,34 @@ impl State {
                 let Ok(slot) = self.nodes.get(ancestor) else {
                     break;
                 };
+                let kind = slot.kind;
+                let payload = slot.payload;
                 cursor = slot.parent;
-                if self.subtree_structure_watchers.contains(&ancestor) && notified.insert(ancestor)
+                if kind == Some(NodeKindTag::Element)
+                    && payload != NO_PAYLOAD
+                    && let Some(element) = self.elements.get(payload as usize)
                 {
-                    self.invalidate_dependents(DepKey::SubtreeStructure(ancestor));
+                    for &(ref_slot, ref_gen) in &element.element_refs {
+                        if self.subtree_structure.watchers.contains(&ref_slot)
+                            && self
+                                .element_refs
+                                .get(ref_slot as usize)
+                                .is_some_and(|cell| !cell.disposed && cell.generation == ref_gen)
+                            && notified.insert(ref_slot)
+                        {
+                            to_invalidate.push(ref_slot);
+                        }
+                    }
                 }
             }
+        }
+        for ref_slot in refs {
+            if self.subtree_structure.watchers.contains(&ref_slot) && notified.insert(ref_slot) {
+                to_invalidate.push(ref_slot);
+            }
+        }
+        for ref_slot in to_invalidate {
+            self.invalidate_dependents(DepKey::SubtreeStructure(ref_slot));
         }
         !notified.is_empty()
     }
@@ -419,6 +463,9 @@ impl State {
         if !cell.bindings.contains(&node) {
             cell.bindings.push(node);
             self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
+            if self.subtree_structure.watchers.contains(&id.slot) {
+                self.subtree_structure.pending_refs.push(id.slot);
+            }
         }
         Ok(())
     }
@@ -440,6 +487,9 @@ impl State {
         cell.bindings.retain(|binding| *binding != node);
         if cell.bindings.len() != before {
             self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
+            if self.subtree_structure.watchers.contains(&slot) {
+                self.subtree_structure.pending_refs.push(slot);
+            }
         }
     }
 

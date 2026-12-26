@@ -33,8 +33,9 @@ use zenui_view::{
     on_pointer_move, on_pointer_up, semantic_role, semantic_state, semantic_text, show,
 };
 
-use super::context::{SliderContext, SliderController, SliderCore, SliderThumbAlignment};
+use super::context::{SliderContext, SliderCore};
 use super::model::normalize_zero;
+use super::types::{SliderController, SliderThumbAlignment};
 
 fn apply_shared_data_attrs(core: &Rc<SliderCore>, mut part: PartContext) -> PartContext {
     let orient_str = core.orientation.as_str();
@@ -80,9 +81,9 @@ pub fn Slider(
         return Err(MountError::Component("Slider"));
     }
     if let Some(ctrl) = controller {
-        ctrl.attach(&core);
+        let token = ctrl.attach(&core);
         let mut cx = mount_cx()?;
-        cx.on_cleanup(move || ctrl.detach())?;
+        cx.on_cleanup(move || ctrl.detach(token))?;
     }
     let mut part =
         apply_shared_data_attrs(&core, PartContext::new().attr(semantic_role(Role::Group)));
@@ -203,7 +204,7 @@ pub fn SliderControl(
                 core_focus.on_control_focus_proxy(event);
             }))
             .attr(on_blur(move |event: &mut BlurEvent| {
-                core_blur.on_blur(event);
+                core_blur.on_blur(Some(control_id), event);
             })),
     );
     if let Some(children) = children {
@@ -424,7 +425,7 @@ pub fn SliderThumb(
             focus_core.on_thumb_focus(index, event);
         }))
         .attr(on_blur(move |event: &mut BlurEvent| {
-            blur_core.on_blur(event);
+            blur_core.on_blur(None, event);
         }));
 
     if !core.read_only.is_static_false() {

@@ -6,11 +6,12 @@ mod model;
 mod parts;
 #[cfg(test)]
 mod tests;
+mod types;
 
-pub use context::{
-    SliderChange, SliderChangeDetails, SliderCommit, SliderCommitDetails, SliderContext,
-    SliderContextBuilder, SliderController, SliderFormat, SliderOrientation, SliderThumbAlignment,
-    SliderValues,
-};
+pub use context::{SliderContext, SliderContextBuilder};
 pub use model::SliderRange;
 pub use parts::{Slider, SliderControl, SliderIndicator, SliderThumb, SliderTrack, SliderValue};
+pub use types::{
+    SliderChange, SliderChangeDetails, SliderCommit, SliderCommitDetails, SliderController,
+    SliderFormat, SliderOrientation, SliderThumbAlignment, SliderValues,
+};

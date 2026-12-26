@@ -436,8 +436,9 @@ impl ElementRef {
         Ok(borrowed.compare_nodes_document_order(node_a, node_b))
     }
 
-    /// 在 `Phase::Memo` 求值中订阅本元素子树内的结构变更（`<Show>` 切分支与 `<For>`
-    /// 增删/重排）；非 memo 阶段、跨 runtime、未绑定或重入借用时静默无操作。
+    /// 在 `Phase::Memo` 求值中订阅本元素引用所指向子树内的结构变更（`<Show>` 切分支、
+    /// `<For>` 增删/重排以及该引用的绑定/解绑）；只要引用仍存活（含挂载期尚未绑定的活引用）
+    /// 即可登记订阅，非 memo 阶段、跨 runtime、已释放或重入借用时静默无操作。
     pub fn track_subtree_structure(self) {
         let Some(state) = context::current_state() else {
             return;
@@ -448,11 +449,12 @@ impl ElementRef {
         if borrowed.id != self.runtime || borrowed.phase != crate::context::Phase::Memo {
             return;
         }
-        let Ok(node) = borrowed.element_ref_target(self.id()) else {
+        if borrowed.element_ref_cell(self.id()).is_err() {
             return;
-        };
-        borrowed.note_dep(crate::context::DepKey::SubtreeStructure(node));
-        borrowed.subtree_structure_watchers.insert(node);
+        }
+        // 只记录依赖边，由 `finish_memo`/`abort_memo` 统一维护 `subtree_structure.watchers`，
+        // 避免 compute panic 或中止时留下孤立观察者。
+        borrowed.note_dep(crate::context::DepKey::SubtreeStructure(self.slot));
     }
 
     /// 请求关闭引用元素所在的窗口；遵循窗口目录的关闭策略。

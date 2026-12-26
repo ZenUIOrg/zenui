@@ -14,7 +14,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use zenui_behavior::kernel::{
     Behavior, ChangeDetails, ChangeReason, ChangeSource, Command, resolve_source,
@@ -38,7 +38,7 @@ use zenui_view::{
     on_keydown, semantic_role, semantic_state,
 };
 
-use crate::control::{BoolChange, BoolProp, ContextSlot};
+use crate::control::{BoolChange, BoolProp, ContextSlot, ControllerSlot};
 
 /// 复选框的三态勾选值（镜像 `@ui-sdk/core/checkbox` 的 `CheckedState`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -276,7 +276,7 @@ impl From<Read<CheckedState>> for CheckboxValue {
 /// 不会延长组件生命周期。
 #[derive(Clone, Default)]
 pub struct CheckboxController {
-    inner: Rc<RefCell<Weak<CheckboxCore>>>,
+    inner: ControllerSlot<CheckboxCore>,
 }
 
 impl fmt::Debug for CheckboxController {
@@ -295,18 +295,18 @@ impl CheckboxController {
 
     /// 控制器是否绑定到存活的复选框实例。
     pub fn is_attached(&self) -> bool {
-        self.inner.borrow().upgrade().is_some()
+        self.inner.is_attached()
     }
 
     /// 读取当前三态勾选值；未绑定时返回 `None`。
     pub fn checked(&self) -> Option<CheckedState> {
-        let core = self.inner.borrow().upgrade()?;
+        let core = self.inner.get()?;
         Some(core.current_state())
     }
 
     /// 切换复选框状态（`Indeterminate` 变为 `Checked`）；被禁用、只读或取消时返回 `false`。
     pub fn toggle(&self) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return false;
         };
         core.activate(
@@ -318,7 +318,7 @@ impl CheckboxController {
 
     /// 命令式请求设置目标勾选态；被禁用、只读或取消时返回 `false`。
     pub fn set_checked(&self, target: CheckedState) -> bool {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return false;
         };
         core.activate(
@@ -330,18 +330,18 @@ impl CheckboxController {
 
     /// 将焦点移动到复选框根元素。
     pub fn focus(&self) -> Result<(), ElementRefError> {
-        let Some(core) = self.inner.borrow().upgrade() else {
+        let Some(core) = self.inner.get() else {
             return Err(ElementRefError::Unbound);
         };
         core.root.focus()
     }
 
-    fn attach(&self, core: &Rc<CheckboxCore>) {
-        *self.inner.borrow_mut() = Rc::downgrade(core);
+    fn attach(&self, core: &Rc<CheckboxCore>) -> u64 {
+        self.inner.attach(core)
     }
 
-    fn detach(&self) {
-        *self.inner.borrow_mut() = Weak::new();
+    fn detach(&self, token: u64) {
+        self.inner.detach(token);
     }
 }
 
@@ -367,6 +367,7 @@ struct CheckboxMutable {
 struct CheckboxCore {
     behavior: ToggleBehavior<()>,
     state: Signal<ToggleState<()>>,
+    state_read: Read<CheckedState>,
     source: CheckboxValue,
     disabled: BoolProp,
     disabled_read: Read<bool>,
@@ -401,11 +402,22 @@ impl CheckboxCore {
             initial_toggle,
         );
         let state = signal(behavior.initial());
+        let state_read = if controlled {
+            let source = checked.clone();
+            Read::from(memo(move || source.read_tracked()))
+        } else {
+            Read::from(memo(move || {
+                state.try_get().map_or(CheckedState::Unchecked, |s| {
+                    CheckedState::from_toggle_value(s.value())
+                })
+            }))
+        };
         let disabled_read = disabled.as_fail_closed_read();
         let read_only_read = read_only.as_fail_closed_read();
         Self {
             behavior,
             state,
+            state_read,
             source: checked,
             disabled,
             disabled_read,
@@ -433,17 +445,7 @@ impl CheckboxCore {
     }
 
     fn state_read(&self) -> Read<CheckedState> {
-        if self.source.is_controlled() {
-            let source = self.source.clone();
-            Read::from(memo(move || source.read_tracked()))
-        } else {
-            let state = self.state;
-            Read::from(memo(move || {
-                state.try_get().map_or(CheckedState::Unchecked, |s| {
-                    CheckedState::from_toggle_value(s.value())
-                })
-            }))
-        }
+        self.state_read.clone()
     }
 
     fn apply_step(&self, state: ToggleState<()>, event: ToggleEvent) -> Option<ToggleState<()>> {
@@ -518,9 +520,11 @@ impl CheckboxCore {
         };
         let reason = override_reason.unwrap_or(base_reason);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
-        // 先完成内部借用释放再调用外部回调，避免回调重入 panic。
-        if let Some(handler) = &self.on_checked_change {
-            handler.emit(target_value.is_on(), details.clone());
+        // 先完成内部借用释放再调用外部回调；重入借用冲突或显式取消均中止提交（fail-closed）。
+        if let Some(handler) = &self.on_checked_change
+            && !handler.emit(target_value.is_on(), details.clone())
+        {
+            return false;
         }
         if details.is_canceled() {
             return false;
@@ -545,7 +549,7 @@ impl CheckboxCore {
 }
 
 impl CheckboxContext {
-    /// 以勾选值与回调构造显式复选框上下文。
+    /// 以勾选值构造显式复选框上下文（需配置禁用、只读或回调时使用 [`Self::with_options`]）。
     ///
     /// 须在组件 setup 期调用（依赖 `signal` 绑定到当前 owner）。
     pub fn new(checked: impl Into<CheckboxValue>) -> Self {
@@ -678,9 +682,9 @@ pub fn Checkbox(
     };
     let core = ctx.slot.get().ok_or(MountError::Component("Checkbox"))?;
     if let Some(ctrl) = controller {
-        ctrl.attach(&core);
+        let token = ctrl.attach(&core);
         let mut cx = mount_cx()?;
-        cx.on_cleanup(move || ctrl.detach())?;
+        cx.on_cleanup(move || ctrl.detach(token))?;
     }
 
     let state_read = core.state_read();

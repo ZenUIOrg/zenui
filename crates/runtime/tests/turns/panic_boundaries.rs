@@ -878,3 +878,101 @@ fn strict_poison_memo_fails_closed_in_same_turn_and_heals_on_equal_recovery() {
         app.texts()
     );
 }
+
+#[test]
+fn virgin_panicking_memo_retains_partial_deps_and_first_cycle_read_reports_graph_cycle() {
+    let first_strict = Rc::new(RefCell::new(None));
+    let first_plain = Rc::new(RefCell::new(None));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let first_strict = Rc::clone(&first_strict);
+        let first_plain = Rc::clone(&first_plain);
+        move || {
+            let watched = element_ref();
+            let flag = signal(true);
+            // 首次求值即在读取 `flag` 与 `track_subtree_structure` 后 panic（无旧缓存值）。
+            let gate = memo(move || {
+                watched.track_subtree_structure();
+                if flag.get() {
+                    panic!("virgin poison boom");
+                }
+                false
+            });
+            let safe = memo(move || {
+                if gate.try_get_strict().unwrap_or(true) {
+                    String::from("gate=closed")
+                } else {
+                    String::from("gate=open")
+                }
+            });
+
+            // 环路 memo 首次求值（严格读与非严格读均须报告 GraphCycle 而非 ComputedPanicked）。
+            let s1: Rc<RefCell<Option<Memo<bool>>>> = Rc::new(RefCell::new(None));
+            let s2: Rc<RefCell<Option<Memo<bool>>>> = Rc::new(RefCell::new(None));
+            let cyc_strict = {
+                let s2 = Rc::clone(&s2);
+                memo(move || s2.borrow().expect("s2").get())
+            };
+            let cyc_b = {
+                let s1 = Rc::clone(&s1);
+                memo(move || s1.borrow().expect("s1").get())
+            };
+            *s1.borrow_mut() = Some(cyc_strict);
+            *s2.borrow_mut() = Some(cyc_b);
+
+            let p1: Rc<RefCell<Option<Memo<bool>>>> = Rc::new(RefCell::new(None));
+            let p2: Rc<RefCell<Option<Memo<bool>>>> = Rc::new(RefCell::new(None));
+            let cyc_plain = {
+                let p2 = Rc::clone(&p2);
+                memo(move || p2.borrow().expect("p2").get())
+            };
+            let cyc_pb = {
+                let p1 = Rc::clone(&p1);
+                memo(move || p1.borrow().expect("p1").get())
+            };
+            *p1.borrow_mut() = Some(cyc_plain);
+            *p2.borrow_mut() = Some(cyc_pb);
+
+            let fs = Rc::clone(&first_strict);
+            let fp = Rc::clone(&first_plain);
+            view! {
+                <view ref={watched}>
+                    <text>{safe}</text>
+                    <button aria:label="heal-virgin" on:click={move || flag.set(false)}>"Heal"</button>
+                    <button
+                        aria:label="probe-cycles"
+                        on:click={move || {
+                            *fs.borrow_mut() = Some(cyc_strict.try_get_once_strict());
+                            *fp.borrow_mut() = Some(cyc_plain.try_get_once());
+                        }}
+                    >"ProbeCycles"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    assert!(
+        app.texts().iter().any(|t| t == "gate=closed"),
+        "virgin panicking memo must start fail-closed: {:?}",
+        app.texts()
+    );
+    app.click_label("heal-virgin").expect("heal virgin memo");
+    assert!(
+        app.texts().iter().any(|t| t == "gate=open"),
+        "virgin panicking memo must retain partial deps and recover when flag flips: {:?}",
+        app.texts()
+    );
+
+    app.click_label("probe-cycles").expect("probe cycles");
+    assert_eq!(
+        *first_strict.borrow(),
+        Some(Err(ReadFault::GraphCycle)),
+        "first strict read of cyclic memo must classify as GraphCycle, not ComputedPanicked"
+    );
+    assert_eq!(
+        *first_plain.borrow(),
+        Some(Err(ReadFault::GraphCycle)),
+        "first non-strict read of cyclic memo must classify as GraphCycle, not ComputedPanicked"
+    );
+}

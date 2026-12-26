@@ -114,7 +114,11 @@ impl SliderRange {
         }
         let end = self.max_on_grid();
         if !raw.is_finite() {
-            return normalize_zero(self.min);
+            return normalize_zero(if raw.is_infinite() && raw.is_sign_positive() {
+                end
+            } else {
+                self.min
+            });
         }
         let clamped = raw.clamp(self.min, end);
         let max_k = self.max_grid_steps();

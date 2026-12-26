@@ -235,6 +235,10 @@ impl NodeArena {
         self.forces.get(payload)
     }
 
+    pub(super) fn for_node_mut_opt(&mut self, payload: u32) -> Option<&mut ForData> {
+        self.forces.get_mut(payload)
+    }
+
     pub(super) fn take_for(&mut self, payload: u32) -> ForData {
         self.forces
             .take(payload)
