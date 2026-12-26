@@ -1324,4 +1324,64 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
         decode_compiled_sheet(w_wide_sel.as_slice()).expect("wide mixed selector decodes cleanly");
     assert_eq!(decoded_wide.rule_count(), 1);
     assert!(decoded_wide.targets_descendants());
+
+    // 6. Universal `@property` (`syntax: "*"`) enforces single-source `<declaration-value>` validation
+    //    (rejects top-level `!` / `!important` and nesting > `MAX_VALUE_DEPTH = 64` in both CURRENT and FULL_CASCADE).
+    let deep_1000 = format!("{}{}", "(".repeat(1_000), ")".repeat(1_000));
+    let bad_universal_cases: [(&str, &str); 4] = [
+        ("--sec-univ-imp", "red !important"),
+        ("--sec-univ-wide-imp", "initial !important"),
+        ("--sec-univ-bang", "foo !"),
+        ("--sec-univ-deep", deep_1000.as_str()),
+    ];
+    for &(sentinel_name, bad_init) in &bad_universal_cases {
+        for checked_current in [true, false] {
+            let mut w = BlobWriter::new();
+            w.write_bytes(&MAGIC_SHEET);
+            w.write_u32(BLOB_ABI_HASH);
+            w.write_u8(u8::from(checked_current));
+            w.write_varint(2);
+            for s in [sentinel_name, bad_init] {
+                w.write_varint(s.len());
+                w.write_bytes(s.as_bytes());
+            }
+            w.write_varint(1);
+            w.write_varint(0);
+            w.write_varint(0);
+            w.write_varint(0);
+            w.write_varint(1); // 1 @property with Universal syntax
+            w.write_varint(0);
+            w.write_u8(0); // PropertySyntax::Universal
+            w.write_bool(false);
+            w.write_opt_varint(Some(1));
+            w.write_varint(0);
+            w.write_opt_varint(None);
+            for _ in 0..4 {
+                w.write_varint(0);
+            }
+            let err = decode_compiled_sheet(w.as_slice()).unwrap_err().to_string();
+            if checked_current {
+                assert!(
+                    err.contains("balanced declaration value"),
+                    "CURRENT universal `{bad_init}` must hit universal initial-value guard, got: {err}"
+                );
+            } else {
+                assert!(
+                    err.contains("FULL_CASCADE"),
+                    "FULL_CASCADE universal `{bad_init}` must hit FULL_CASCADE @property guard, got: {err}"
+                );
+            }
+            assert!(CustomPropId::lookup_existing(sentinel_name).is_none());
+        }
+    }
+    // Positive control: exact `MAX_VALUE_DEPTH = 64` balanced parens round-trips cleanly.
+    let ok_depth_64 = format!("{}{}", "(".repeat(64), ")".repeat(64));
+    let ok_univ_sheet = CompiledSheet::parse_css(
+        &format!(r#"@property --sec-univ-d64-ok {{ syntax: "*"; inherits: false; initial-value: {ok_depth_64}; }}"#),
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("depth-64 universal initial-value is valid");
+    let ok_univ_dec = decode_compiled_sheet(&encode_compiled_sheet(&ok_univ_sheet))
+        .expect("depth-64 universal initial-value round-trips cleanly");
+    assert_eq!(ok_univ_dec.property_count(), 1);
 }

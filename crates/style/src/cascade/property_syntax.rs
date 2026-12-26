@@ -414,50 +414,23 @@ fn value_contains_transform_kind(v: &CssValue, pred: fn(&CssValue) -> bool) -> b
     false
 }
 
-/// 校验通用语法 `syntax: "*"` 的 `initial-value` 词法合法性。
+/// 校验通用语法 `syntax: "*"` 的 `initial-value` 词法合法性（单源复用 `zenui-css` `<declaration-value>` 校验）。
 pub(crate) fn is_valid_universal_initial_value(raw_init: &str) -> bool {
     let Ok(toks) = tokenize(raw_init) else {
         return false;
     };
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Delim {
-        Paren,
-        Bracket,
-        Brace,
+    if zenui_css::value::validate_declaration_value_tokens(&toks, 0, false).is_err() {
+        return false;
     }
-    let mut stack = Vec::new();
     let mut non_ws_count = 0usize;
     let mut single_ident: Option<&str> = None;
     for tok in &toks {
         match &tok.token {
             CssToken::Whitespace => continue,
-            CssToken::Semicolon if stack.is_empty() => return false,
-            CssToken::Function(f) => {
-                if matches!(
-                    f.to_ascii_lowercase().as_str(),
-                    "var" | "env" | "attr" | "if"
-                ) {
-                    return false;
-                }
-                stack.push(Delim::Paren);
-            }
-            CssToken::LeftParen => stack.push(Delim::Paren),
-            CssToken::LeftBracket => stack.push(Delim::Bracket),
-            CssToken::LeftBrace => stack.push(Delim::Brace),
-            CssToken::RightParen => {
-                if stack.pop() != Some(Delim::Paren) {
-                    return false;
-                }
-            }
-            CssToken::RightBracket => {
-                if stack.pop() != Some(Delim::Bracket) {
-                    return false;
-                }
-            }
-            CssToken::RightBrace => {
-                if stack.pop() != Some(Delim::Brace) {
-                    return false;
-                }
+            CssToken::Function(f)
+                if f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("if") =>
+            {
+                return false;
             }
             CssToken::Ident(ident) if non_ws_count == 0 => {
                 single_ident = Some(ident.as_str());
@@ -466,15 +439,11 @@ pub(crate) fn is_valid_universal_initial_value(raw_init: &str) -> bool {
         }
         non_ws_count += 1;
     }
-    if !stack.is_empty() {
-        return false;
-    }
     if non_ws_count == 1
         && let Some(ident) = single_ident
-        && matches!(
-            ident.to_ascii_lowercase().as_str(),
-            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-        )
+        && ["initial", "inherit", "unset", "revert", "revert-layer"]
+            .iter()
+            .any(|kw| ident.eq_ignore_ascii_case(kw))
     {
         return false;
     }
