@@ -15,7 +15,7 @@ use super::super::blob_codec::{
     tag_to_fixed_unit, u8_to_calc_const, u8_to_color_space, u8_to_css_sys_color, u8_to_css_wide_kw,
     u8_to_hue_method, u8_to_list_sep,
 };
-use super::super::property::{MAX_INTERNED_NAME_BYTES, PropertyId};
+use super::super::property::PropertyId;
 use super::super::sheet::SheetParseError;
 use super::bad;
 
@@ -33,7 +33,7 @@ fn read_unit(r: &mut BlobReader<'_>, strings: &[&str]) -> Result<Unit, SheetPars
 }
 
 fn validate_var_name(name: &str) -> Result<(), SheetParseError> {
-    if !PropertyId::is_valid_custom_name(name) || name.len() > MAX_INTERNED_NAME_BYTES {
+    if !PropertyId::is_valid_custom_name(name) {
         return Err(bad(
             "invalid var() custom property name in compiled style blob",
         ));
@@ -253,7 +253,12 @@ pub(super) fn read_css_value(
                         validate_var_name(&name)?;
                         if r.read_bool()? {
                             enter_value_depth(&mut value_depth)?;
-                            push_value_frame(&mut frames, r, ValueFrame::CssVar { name }, 0)?;
+                            push_value_frame(
+                                &mut frames,
+                                r,
+                                ValueFrame::CssVar { name },
+                                std::mem::size_of::<CssValue>(),
+                            )?;
                             want = Want::Val;
                             continue;
                         }
@@ -287,7 +292,7 @@ pub(super) fn read_css_value(
                                 "empty CssValue::Function name in compiled style blob",
                             ));
                         }
-                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
+                        let n = r.read_count::<CssValue>(MAX_BLOB_COLLECTION_LEN)?;
                         if n == 0 {
                             DecodedNode::Val(CssValue::Function {
                                 name,
@@ -328,7 +333,7 @@ pub(super) fn read_css_value(
                                 "invalid nested CssValue::List shape in compiled style blob",
                             ));
                         }
-                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
+                        let n = r.read_count::<CssValue>(MAX_BLOB_COLLECTION_LEN)?;
                         if n == 0 {
                             DecodedNode::Val(CssValue::List {
                                 separator,
@@ -357,13 +362,23 @@ pub(super) fn read_css_value(
                     14 => DecodedNode::Val(CssValue::Hash(r.read_owned_str(strings)?)),
                     15 => {
                         enter_value_depth(&mut value_depth)?;
-                        push_value_frame(&mut frames, r, ValueFrame::ParenBlock, 0)?;
+                        push_value_frame(
+                            &mut frames,
+                            r,
+                            ValueFrame::ParenBlock,
+                            std::mem::size_of::<CssValue>(),
+                        )?;
                         want = Want::Val;
                         continue;
                     }
                     16 => {
                         enter_value_depth(&mut value_depth)?;
-                        push_value_frame(&mut frames, r, ValueFrame::BracketBlock, 0)?;
+                        push_value_frame(
+                            &mut frames,
+                            r,
+                            ValueFrame::BracketBlock,
+                            std::mem::size_of::<CssValue>(),
+                        )?;
                         want = Want::Val;
                         continue;
                     }
@@ -390,7 +405,12 @@ pub(super) fn read_css_value(
                         validate_var_name(&name)?;
                         if r.read_bool()? {
                             enter_value_depth(&mut value_depth)?;
-                            push_value_frame(&mut frames, r, ValueFrame::CalcVar { name }, 0)?;
+                            push_value_frame(
+                                &mut frames,
+                                r,
+                                ValueFrame::CalcVar { name },
+                                std::mem::size_of::<CssValue>(),
+                            )?;
                             want = Want::Val;
                             continue;
                         }
@@ -408,7 +428,12 @@ pub(super) fn read_css_value(
                     }
                     6 => {
                         enter_calc_op(&mut calc_seg_stack, false)?;
-                        push_value_frame(&mut frames, r, ValueFrame::CalcNeg, 0)?;
+                        push_value_frame(
+                            &mut frames,
+                            r,
+                            ValueFrame::CalcNeg,
+                            std::mem::size_of::<CalcExpr>(),
+                        )?;
                         want = Want::Calc;
                         continue;
                     }
@@ -421,7 +446,7 @@ pub(super) fn read_css_value(
                                 op: CalcBinOp::Add,
                                 lhs: None,
                             },
-                            0,
+                            std::mem::size_of::<CalcExpr>().saturating_mul(2),
                         )?;
                         want = Want::Calc;
                         continue;
@@ -435,7 +460,7 @@ pub(super) fn read_css_value(
                                 op: CalcBinOp::Sub,
                                 lhs: None,
                             },
-                            0,
+                            std::mem::size_of::<CalcExpr>().saturating_mul(2),
                         )?;
                         want = Want::Calc;
                         continue;
@@ -449,7 +474,7 @@ pub(super) fn read_css_value(
                                 op: CalcBinOp::Mul,
                                 lhs: None,
                             },
-                            0,
+                            std::mem::size_of::<CalcExpr>().saturating_mul(2),
                         )?;
                         want = Want::Calc;
                         continue;
@@ -463,13 +488,13 @@ pub(super) fn read_css_value(
                                 op: CalcBinOp::Div,
                                 lhs: None,
                             },
-                            0,
+                            std::mem::size_of::<CalcExpr>().saturating_mul(2),
                         )?;
                         want = Want::Calc;
                         continue;
                     }
                     11 => {
-                        let n = r.read_count(MAX_MATH_FN_ARGS, 16)?;
+                        let n = r.read_count::<CalcExpr>(MAX_MATH_FN_ARGS)?;
                         if n == 0 {
                             return Err(bad("empty CalcExpr::Min in compiled style blob"));
                         }
@@ -488,7 +513,7 @@ pub(super) fn read_css_value(
                         continue;
                     }
                     12 => {
-                        let n = r.read_count(MAX_MATH_FN_ARGS, 16)?;
+                        let n = r.read_count::<CalcExpr>(MAX_MATH_FN_ARGS)?;
                         if n == 0 {
                             return Err(bad("empty CalcExpr::Max in compiled style blob"));
                         }
@@ -512,7 +537,7 @@ pub(super) fn read_css_value(
                             &mut frames,
                             r,
                             ValueFrame::CalcClamp { a: None, b: None },
-                            0,
+                            std::mem::size_of::<CalcExpr>().saturating_mul(3),
                         )?;
                         want = Want::Calc;
                         continue;
@@ -524,7 +549,7 @@ pub(super) fn read_css_value(
                                 "invalid CalcExpr::MathFn name in compiled style blob",
                             ));
                         }
-                        let n = r.read_count(MAX_MATH_FN_ARGS, 16)?;
+                        let n = r.read_count::<CalcMathArg>(MAX_MATH_FN_ARGS)?;
                         if n == 0 {
                             return Err(bad("empty CalcExpr::MathFn args in compiled style blob"));
                         }
@@ -938,7 +963,7 @@ fn read_css_color_start(
                     kind: TriChannelKind::Rgb,
                     stage: TriChannelStage::First,
                 },
-                48,
+                std::mem::size_of::<CssValue>().saturating_mul(4),
             )?;
             Ok(None)
         }
@@ -952,7 +977,7 @@ fn read_css_color_start(
                     kind: TriChannelKind::Hsl { legacy_comma },
                     stage: TriChannelStage::First,
                 },
-                48,
+                std::mem::size_of::<CssValue>().saturating_mul(4),
             )?;
             Ok(None)
         }
@@ -965,7 +990,7 @@ fn read_css_color_start(
                     kind: TriChannelKind::Oklch,
                     stage: TriChannelStage::First,
                 },
-                48,
+                std::mem::size_of::<CssValue>().saturating_mul(4),
             )?;
             Ok(None)
         }
@@ -993,7 +1018,7 @@ fn read_css_color_start(
                     hue_method,
                     stage: ColorMixStage::LeftColor,
                 },
-                48,
+                std::mem::size_of::<ColorMixStop>().saturating_mul(2),
             )?;
             Ok(None)
         }

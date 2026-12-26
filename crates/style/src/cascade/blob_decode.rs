@@ -7,7 +7,7 @@
 //!   预检三池剩余容量并一次性提交，再调用 `finalize_compiled_rules` 与
 //!   `extract_sheet_viewport_media_deps` 单源重建全部派生摘要；任一错误均保证三池零污染。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use zenui_css::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
@@ -28,7 +28,7 @@ use super::capability_resolve::{
     check_custom_decl_raw_for_current, check_standard_decl_parts_for_current,
     check_supports_syntax_and_active,
 };
-use super::deps::StagedRelationCompounds;
+use super::deps::{PreparedRuleRelationPlan, StagedRelationCompounds};
 use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, MAX_INTERNED_PROPERTIES,
     PropertyId, StandardProperty,
@@ -40,10 +40,10 @@ use super::sheet::{
     CompiledPropertyRule, CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef,
     KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError, next_sheet_identity_id,
 };
-use super::sheet_descendant::finalize_compiled_rules;
+use super::sheet_descendant::{finalize_compiled_rules, selector_descendant_filter_charge_bytes};
 use super::value::{
     CompactColor, Decl, DeclInternError, F32Bits, MAX_INTERNED_VALUES, NamedColorId, PoolValueTag,
-    StagedBlobPoolEntry, Value, ValuePoolId,
+    StagedBlobPoolEntry, Value, ValuePoolId, parse_custom_css_wide_keyword,
 };
 use super::viewport_deps::extract_sheet_viewport_media_deps;
 
@@ -211,16 +211,22 @@ pub(crate) fn decode_compiled_sheet_with_mode(
                 SelectorCheckMode::Lowered => MAX_CURRENT_LOWERED_SELECTOR_DEPTH,
             },
             max_combinator_chain: zenui_css::selector::MAX_COMBINATOR_CHAIN,
+            enforce_no_nested_has: true,
         }
     } else {
         SelectorDecodePolicy {
             max_nesting_depth: MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH,
             max_combinator_chain: zenui_css::selector::MAX_COMBINATOR_CHAIN + 1,
+            enforce_no_nested_has: false,
         }
     };
 
     // Section 4: Rules
-    let rule_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 64)?;
+    let rule_count = r.read_count_with_extra::<StagedRule>(
+        MAX_PARSED_RULES_PER_SHEET,
+        std::mem::size_of::<CompiledRule>()
+            .saturating_add(std::mem::size_of::<PreparedRuleRelationPlan>()),
+    )?;
     let mut staged_rules = Vec::with_capacity(rule_count);
     for _ in 0..rule_count {
         staged_rules.push(read_staged_rule(
@@ -234,7 +240,10 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     }
 
     // Section 5: Properties, Keyframes, LayerOrder, Hooks, ThemeDefaults
-    let prop_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 48)?;
+    let prop_count = r.read_count_with_extra::<StagedPropertyRule>(
+        MAX_PARSED_RULES_PER_SHEET,
+        std::mem::size_of::<CompiledPropertyRule>(),
+    )?;
     let mut staged_props = Vec::with_capacity(prop_count);
     for _ in 0..prop_count {
         staged_props.push(read_staged_property_rule(
@@ -244,7 +253,12 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         )?);
     }
 
-    let kf_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 48)?;
+    let kf_count = r.read_count_with_extra::<StagedKeyframes>(
+        MAX_PARSED_RULES_PER_SHEET,
+        std::mem::size_of::<KeyframesDef>()
+            .saturating_add(std::mem::size_of::<Arc<[Arc<RuleCondition>]>>())
+            .saturating_add(std::mem::size_of::<Option<Arc<str>>>()),
+    )?;
     let mut staged_kfs = Vec::with_capacity(kf_count);
     for _ in 0..kf_count {
         staged_kfs.push(read_staged_keyframes(
@@ -256,7 +270,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         )?);
     }
 
-    let lo_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 40)?;
+    let lo_count = r.read_count::<LayerOrderDecl>(MAX_PARSED_RULES_PER_SHEET)?;
     let mut layer_order = Vec::with_capacity(lo_count);
     for _ in 0..lo_count {
         let name = r.read_owned_str(&strings)?;
@@ -265,7 +279,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         layer_order.push(LayerOrderDecl { name, conditions });
     }
 
-    let hook_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
+    let hook_count = r.read_count::<String>(MAX_BLOB_COLLECTION_LEN)?;
     let mut hooks = Vec::with_capacity(hook_count);
     for _ in 0..hook_count {
         let hook = r.read_owned_str(&strings)?;
@@ -275,7 +289,10 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         hooks.push(hook);
     }
 
-    let td_count = r.read_count(MAX_INTERNED_PROPERTIES, 32)?;
+    let td_count = r.read_count_with_extra::<(usize, Arc<str>)>(
+        MAX_INTERNED_PROPERTIES,
+        std::mem::size_of::<(CustomPropId, Arc<str>)>(),
+    )?;
     let mut seen_defaults = vec![false; custom_names.len()];
     let mut staged_defaults = Vec::with_capacity(td_count);
     for _ in 0..td_count {
@@ -480,7 +497,10 @@ pub(crate) fn decode_inline_decls_checked(
     let mut used_custom = vec![false; custom_names.len()];
     let mut used_pool = vec![false; pool_entries.len()];
 
-    let decl_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
+    let decl_count = r.read_count_with_extra::<(bool, StagedDecl)>(
+        MAX_BLOB_COLLECTION_LEN,
+        std::mem::size_of::<InlineDecl>(),
+    )?;
     let mut staged = Vec::with_capacity(decl_count);
     for _ in 0..decl_count {
         let checked_current = r.read_bool()?;
@@ -525,7 +545,7 @@ pub(crate) fn decode_inline_decls_checked(
 }
 
 fn read_string_table<'a>(r: &mut BlobReader<'a>) -> Result<Vec<&'a str>, SheetParseError> {
-    let count = r.read_count(MAX_BLOB_COLLECTION_LEN, 16)?;
+    let count = r.read_count::<&str>(MAX_BLOB_COLLECTION_LEN)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let len = r.read_varint()?;
@@ -541,8 +561,12 @@ fn read_custom_prop_table<'a>(
     r: &mut BlobReader<'a>,
     strings: &'a [&'a str],
 ) -> Result<Vec<&'a str>, SheetParseError> {
-    let count = r.read_count(MAX_INTERNED_PROPERTIES, 16)?;
+    let extra = 24usize
+        .saturating_add(std::mem::size_of::<bool>().saturating_mul(2))
+        .saturating_add(std::mem::size_of::<CustomPropId>());
+    let count = r.read_count_with_extra::<&str>(MAX_INTERNED_PROPERTIES, extra)?;
     let mut out = Vec::with_capacity(count);
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(count);
     for _ in 0..count {
         let name = str_at(strings, r.read_varint()?)?;
         if !PropertyId::is_valid_custom_name(name) {
@@ -555,6 +579,11 @@ fn read_custom_prop_table<'a>(
                 InternCapacityError,
             )));
         }
+        if !seen.insert(name) {
+            return Err(bad(
+                "duplicate custom property name in compiled style blob table",
+            ));
+        }
         out.push(name);
     }
     Ok(out)
@@ -564,7 +593,8 @@ fn read_pool_table(
     r: &mut BlobReader<'_>,
     strings: &[&str],
 ) -> Result<Vec<StagedBlobPoolEntry>, SheetParseError> {
-    let count = r.read_count(MAX_INTERNED_VALUES, 64)?;
+    let extra = std::mem::size_of::<bool>().saturating_add(std::mem::size_of::<ValuePoolId>());
+    let count = r.read_count_with_extra::<StagedBlobPoolEntry>(MAX_INTERNED_VALUES, extra)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let kind = r.read_u8()?;
@@ -584,6 +614,28 @@ fn read_pool_table(
                 let has_var_or_attr = r.read_bool()?;
                 let raw = str_at(strings, r.read_varint()?)?;
                 let author_raw = str_at(strings, r.read_varint()?)?;
+                // 规范编码中空值与 CSS 全局关键字均折叠为内联 `Value::Empty`/`Value::Wide`，
+                // 拒绝绕过折叠或夹带畸形词法/替换函数的伪造 `Custom` 池条目。
+                if raw.trim().is_empty()
+                    || author_raw.trim().is_empty()
+                    || parse_custom_css_wide_keyword(raw).is_some()
+                    || parse_custom_css_wide_keyword(author_raw).is_some()
+                {
+                    return Err(bad(
+                        "empty or CSS-wide custom property must use inline Value in compiled style blob",
+                    ));
+                }
+                zenui_css::value::validate_declaration_value_str(raw, false, true).map_err(
+                    |_| bad("invalid custom property raw value syntax in compiled style blob"),
+                )?;
+                if author_raw != raw {
+                    zenui_css::value::validate_declaration_value_str(author_raw, false, true)
+                        .map_err(|_| {
+                            bad(
+                                "invalid custom property author_raw value syntax in compiled style blob",
+                            )
+                        })?;
+                }
                 // `prepare_custom` 会将 `raw` 与 `author_raw` 分别复制进字段及复合去重键（2×）。
                 let est = raw
                     .len()
@@ -592,6 +644,11 @@ fn read_pool_table(
                     .saturating_add(64);
                 r.charge_bytes(est)?;
                 let value = read_css_value(r, strings)?;
+                if matches!(value, CssValue::Empty | CssValue::Wide(_)) {
+                    return Err(bad(
+                        "empty or CSS-wide custom property must use inline Value in compiled style blob",
+                    ));
+                }
                 let entry =
                     StagedBlobPoolEntry::prepare_custom(value, raw, author_raw, has_var_or_attr)?;
                 let extra_key = entry
@@ -680,7 +737,10 @@ fn read_staged_decl(
             used_pool[idx] = true;
             let ptag = match tag {
                 10 => {
-                    if entry.is_custom() || !matches!(entry.css_value(), CssValue::Ident(_)) {
+                    if entry.is_custom()
+                        || entry.raw_var_text().is_some()
+                        || !matches!(entry.css_value(), CssValue::Ident(_))
+                    {
                         return Err(bad("pool entry tag mismatch for Ident value"));
                     }
                     PoolValueTag::Ident
@@ -698,7 +758,16 @@ fn read_staged_decl(
                     PoolValueTag::Calc
                 }
                 13 => {
-                    if entry.is_custom() || matches!(entry.css_value(), CssValue::Empty) {
+                    if entry.is_custom()
+                        || matches!(
+                            entry.css_value(),
+                            CssValue::Empty
+                                | CssValue::Wide(_)
+                                | CssValue::Ident(_)
+                                | CssValue::Var { .. }
+                                | CssValue::Calc(_)
+                        )
+                    {
                         return Err(bad("pool entry tag mismatch for Complex value"));
                     }
                     PoolValueTag::Complex
@@ -770,9 +839,21 @@ fn read_staged_rule(
         validate_layer_name(l)?;
     }
     let label = r.read_opt_owned_str(strings)?;
+    let sel_before = r.decoded_bytes();
     let selector = read_selector_list(r, strings, selector_policy)?;
+    let sel_bytes = r.decoded_bytes().saturating_sub(sel_before);
+    if !match_subject_directly {
+        let filter_bytes =
+            selector_descendant_filter_charge_bytes(&selector, label.as_deref(), sel_bytes);
+        if filter_bytes > 0 {
+            r.charge_bytes(filter_bytes)?;
+        }
+    }
     let conditions = read_conditions(r, strings)?;
-    let decl_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 16)?;
+    let decl_count = r.read_count_with_extra::<StagedDecl>(
+        MAX_BLOB_COLLECTION_LEN,
+        std::mem::size_of::<Decl>(),
+    )?;
     let mut decls = Vec::with_capacity(decl_count);
     for _ in 0..decl_count {
         decls.push(read_staged_decl(r, pool_entries, used_custom, used_pool)?);
@@ -869,7 +950,7 @@ fn read_property_syntax_component(
     tag: u8,
 ) -> Result<PropertySyntax, SheetParseError> {
     if tag == 18 {
-        r.charge_bytes(32)?;
+        r.charge_bytes(std::mem::size_of::<PropertySyntax>())?;
         let mult = match r.read_u8()? {
             0 => '+',
             1 => '#',
@@ -890,7 +971,7 @@ fn read_property_syntax(
     match r.read_u8()? {
         0 => Ok(PropertySyntax::Universal),
         17 => {
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
+            let n = r.read_count::<PropertySyntax>(MAX_BLOB_COLLECTION_LEN)?;
             if n < 2 {
                 return Err(bad(
                     "`PropertySyntax::Union` requires at least two branches in compiled style blob",
@@ -920,11 +1001,14 @@ fn read_staged_keyframes(
             "`@keyframes` name must be non-empty in compiled style blob",
         ));
     }
-    let stop_count = r.read_count(zenui_css::at_rule::MAX_KEYFRAME_STOPS, 32)?;
+    let stop_count = r.read_count_with_extra::<StagedKeyframeStop>(
+        zenui_css::at_rule::MAX_KEYFRAME_STOPS,
+        std::mem::size_of::<KeyframeStopDef>(),
+    )?;
     let mut stops = Vec::with_capacity(stop_count);
     let mut total_decls = 0usize;
     for _ in 0..stop_count {
-        let off_count = r.read_count(zenui_css::at_rule::MAX_KEYFRAME_OFFSETS_PER_STOP, 8)?;
+        let off_count = r.read_count::<u32>(zenui_css::at_rule::MAX_KEYFRAME_OFFSETS_PER_STOP)?;
         if off_count == 0 {
             return Err(bad("keyframe stop must contain at least one offset"));
         }
@@ -937,7 +1021,10 @@ fn read_staged_keyframes(
             }
             offsets_bp.push(bp);
         }
-        let decl_count = r.read_count(MAX_KEYFRAME_DECLS_PER_RULE, 16)?;
+        let decl_count = r.read_count_with_extra::<StagedDecl>(
+            MAX_KEYFRAME_DECLS_PER_RULE,
+            std::mem::size_of::<Decl>(),
+        )?;
         total_decls = total_decls.saturating_add(decl_count);
         if total_decls > MAX_KEYFRAME_DECLS_PER_RULE {
             return Err(bad("`@keyframes` declaration count exceeds limit"));
@@ -1090,3 +1177,7 @@ mod tests;
 #[cfg(test)]
 #[path = "blob_security_tests.rs"]
 mod security_tests;
+
+#[cfg(test)]
+#[path = "blob_security_extra_tests.rs"]
+mod security_extra_tests;

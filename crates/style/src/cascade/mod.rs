@@ -67,6 +67,7 @@ mod matcher_attr;
 mod matcher_conditions;
 mod matcher_media_supports;
 mod matcher_style_query;
+mod matcher_tree;
 mod math_canonical;
 pub mod motion_ir;
 pub mod property;

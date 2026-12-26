@@ -753,6 +753,62 @@ fn selector_list_pseudo_mask(list: &SelectorList) -> super::types::PseudoElement
     mask
 }
 
+/// 预估规则在 Phase 2 `finalize_compiled_rules` 构建后代剪枝视图时需克隆的堆字节上界。
+///
+/// 常规全同规则不构建剪枝视图，返回 `0`；仅当规则同时混合后代分支与非后代分支时，按顶层克隆（1×）
+/// 及单分支多点混合扇出上界（最多 `1 + MAX_DESCENDANT_FILTER_EXTRA_BRANCHES`）向解码预算记账。
+pub(crate) fn selector_descendant_filter_charge_bytes(
+    selector: &SelectorList,
+    label: Option<&str>,
+    sel_bytes: usize,
+) -> usize {
+    let mut any_desc = false;
+    let mut all_pure_desc = !selector.selectors.is_empty();
+    let mut max_mixed_sites = 0usize;
+    for complex in &selector.selectors {
+        let may_desc = complex_targets_descendants(complex, label);
+        let always_desc = may_desc && complex_always_reach(complex, label).0;
+        any_desc |= may_desc;
+        all_pure_desc &= always_desc;
+        if may_desc && !always_desc {
+            let mut sites = 0usize;
+            for comp in std::iter::once(&complex.head).chain(complex.tail.iter().map(|(_, c)| c)) {
+                for s in &comp.simples {
+                    if let SimpleSelector::PseudoClass(
+                        PseudoClass::Is(inner)
+                        | PseudoClass::Where(inner)
+                        | PseudoClass::NthChildOf(_, inner)
+                        | PseudoClass::NthLastChildOf(_, inner),
+                    ) = s
+                    {
+                        let mut sub_any = false;
+                        let mut sub_all = !inner.is_empty();
+                        for b in inner {
+                            let m = complex_targets_descendants(b, label);
+                            let a = m && complex_always_reach(b, label).0;
+                            sub_any |= m;
+                            sub_all &= a;
+                        }
+                        if sub_any && !sub_all {
+                            sites = sites.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            max_mixed_sites = max_mixed_sites.max(sites);
+        }
+    }
+    if !(any_desc && !all_pure_desc) {
+        return 0;
+    }
+    let factor = if max_mixed_sites <= 1 {
+        1
+    } else {
+        (1usize << max_mixed_sites.min(7)).min(1 + MAX_DESCENDANT_FILTER_EXTRA_BRANCHES)
+    };
+    sel_bytes.saturating_mul(factor)
+}
+
 /// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、按分支剪枝视图、
 /// 后代 `@container` 合取标记与伪元素 4 位掩码。
 pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> FinalizedSheetMeta {

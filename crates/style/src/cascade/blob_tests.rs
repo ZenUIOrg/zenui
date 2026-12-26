@@ -869,7 +869,7 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
     bad_author.write_varint(0);
     assert!(matches!(
         decode_inline_decls(&bad_author.into_bytes()),
-        Err(super::super::sheet::SheetParseError::Capability(_))
+        Err(super::super::sheet::SheetParseError::Parse(_))
     ));
     assert!(CustomPropId::lookup_existing(author_prop).is_none());
 

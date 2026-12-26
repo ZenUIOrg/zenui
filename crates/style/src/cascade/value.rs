@@ -1235,6 +1235,7 @@ impl StagedBlobPoolEntry {
                 fallback: None,
                 fallback_raw: None,
             } if PropertyId::is_valid_custom_name(name)
+                && name.len() <= super::property::MAX_INTERNED_NAME_BYTES
                 && canon_raw.is_none_or(|r| !r.contains('\\')) =>
             {
                 Some((name.clone().into_boxed_str(), OnceLock::new()))
@@ -1361,6 +1362,7 @@ impl PreparedValue {
                 fallback: None,
                 fallback_raw: None,
             } if PropertyId::is_valid_custom_name(name)
+                && name.len() <= super::property::MAX_INTERNED_NAME_BYTES
                 && canon_raw.as_deref().is_none_or(|r| !r.contains('\\')) =>
             {
                 Some((name.clone().into_boxed_str(), OnceLock::new()))
@@ -1739,7 +1741,7 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
 }
 
 /// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。
-fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyword> {
+pub(super) fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyword> {
     use zenui_css::lexer::{CssToken, tokenize};
     let tokens = tokenize(raw).ok()?;
     let mut single: Option<&str> = None;

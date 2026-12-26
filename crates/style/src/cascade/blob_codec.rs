@@ -37,8 +37,8 @@ pub(crate) const MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH: usize = 1_024;
 /// 显式迭代选择器解码工作栈帧上限（零调用栈递归）。
 pub(crate) const MAX_SELECTOR_STACK_FRAMES: usize = 4_096;
 
-/// `PseudoElement::Chained` 链式伪元素最大串联深度（与 `zenui_css::selector::MAX_SELECTOR_DEPTH` 对齐）。
-pub(crate) const MAX_PSEUDO_ELEMENT_CHAIN: usize = zenui_css::selector::MAX_SELECTOR_DEPTH;
+/// `PseudoElement::Chained` 链式伪元素最大串联深度（与 `zenui-css` 解析器 `MAX_SELECTOR_DEPTH - 1` 严格一致）。
+pub(crate) const MAX_PSEUDO_ELEMENT_CHAIN: usize = zenui_css::selector::MAX_SELECTOR_DEPTH - 1;
 
 /// 条件查询逻辑嵌套上限（覆盖 `@container` 嵌套 `style()` 双重 `MAX_QUERY_DEPTH`）。
 pub(crate) const MAX_CONDITION_NESTING_DEPTH: usize = zenui_css::at_rule::MAX_QUERY_DEPTH * 2 + 8;
@@ -306,10 +306,16 @@ impl<'a> BlobReader<'a> {
         Ok(raw.checked_sub(1))
     }
 
-    pub(crate) fn read_count(
+    /// 读取集合长度并按目标元素类型 `T` 的精确内存占用（`size_of::<T>()`）向堆预算记账。
+    pub(crate) fn read_count<T>(&mut self, max: usize) -> Result<usize, SheetParseError> {
+        self.read_count_with_extra::<T>(max, 0)
+    }
+
+    /// 读取集合长度并按 `size_of::<T>() + extra_per_elem` 向堆预算记账（使用 `checked_mul` 防回绕）。
+    pub(crate) fn read_count_with_extra<T>(
         &mut self,
         max: usize,
-        elem_bytes: usize,
+        extra_per_elem: usize,
     ) -> Result<usize, SheetParseError> {
         let n = self.read_varint()?;
         if n > max || n > MAX_BLOB_COLLECTION_LEN || n > self.remaining() {
@@ -317,7 +323,13 @@ impl<'a> BlobReader<'a> {
                 "collection count exceeds compiled style blob bounds",
             ));
         }
-        self.charge_bytes(n.saturating_mul(elem_bytes))?;
+        let per_elem = std::mem::size_of::<T>()
+            .checked_add(extra_per_elem)
+            .ok_or_else(|| Self::err("decoded byte budget overflow in compiled style blob"))?;
+        let total = n
+            .checked_mul(per_elem)
+            .ok_or_else(|| Self::err("decoded byte budget overflow in compiled style blob"))?;
+        self.charge_bytes(total)?;
         Ok(n)
     }
 

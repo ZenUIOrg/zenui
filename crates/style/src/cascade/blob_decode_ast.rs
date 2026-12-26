@@ -22,7 +22,7 @@ use super::super::blob_codec::{
     MAX_SELECTOR_STACK_FRAMES, check_bounded_depth, u8_to_attr_case, u8_to_attr_ns,
     u8_to_combinator, u8_to_media_type, u8_to_range_op, u8_to_text_dir,
 };
-use super::super::property::{MAX_INTERNED_NAME_BYTES, PropertyId};
+use super::super::property::PropertyId;
 use super::super::sheet::SheetParseError;
 use super::bad;
 use super::val::read_css_value;
@@ -31,13 +31,17 @@ use super::val::read_css_value;
 pub(super) struct SelectorDecodePolicy {
     pub(super) max_nesting_depth: usize,
     pub(super) max_combinator_chain: usize,
+    pub(super) enforce_no_nested_has: bool,
 }
 
 pub(super) fn read_conditions(
     r: &mut BlobReader<'_>,
     strings: &[&str],
 ) -> Result<Arc<[Arc<RuleCondition>]>, SheetParseError> {
-    let count = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
+    let count = r.read_count_with_extra::<Arc<RuleCondition>>(
+        MAX_BLOB_COLLECTION_LEN,
+        std::mem::size_of::<RuleCondition>().saturating_add(16),
+    )?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let cond = match r.read_u8()? {
@@ -56,7 +60,7 @@ fn read_media_query_list(
     r: &mut BlobReader<'_>,
     strings: &[&str],
 ) -> Result<MediaQueryList, SheetParseError> {
-    let count = r.read_count(zenui_css::at_rule::MAX_MEDIA_QUERIES_PER_LIST, 48)?;
+    let count = r.read_count::<MediaQuery>(zenui_css::at_rule::MAX_MEDIA_QUERIES_PER_LIST)?;
     let mut queries = Vec::with_capacity(count);
     for _ in 0..count {
         let negated = r.read_bool()?;
@@ -99,10 +103,9 @@ fn read_media_condition(
         0 => {
             let before = r.decoded_bytes();
             let feat = read_media_feature(r, strings)?;
-            r.charge_bytes(48)?;
-            // `features` 在前序解码期间同步派生，按实际解码字节增量对克隆副本计费，阻断克隆放大。
-            let clone_cost = r.decoded_bytes().saturating_sub(before).max(48);
-            r.charge_bytes(clone_cost)?;
+            // `features` 在前序解码期间同步派生，按真实结构体尺寸与内部增量对克隆副本计费，阻断克隆放大。
+            let inner_delta = r.decoded_bytes().saturating_sub(before);
+            r.charge_bytes(std::mem::size_of::<MediaFeature>().saturating_add(inner_delta))?;
             features.push(feat.clone());
             Ok(MediaCondition::Feature(feat))
         }
@@ -119,7 +122,7 @@ fn read_media_condition(
         }
         3 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
+            let n = r.read_count::<MediaCondition>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return Err(bad("empty MediaCondition::And in compiled style blob"));
             }
@@ -131,7 +134,7 @@ fn read_media_condition(
         }
         4 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
+            let n = r.read_count::<MediaCondition>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return Err(bad("empty MediaCondition::Or in compiled style blob"));
             }
@@ -214,7 +217,8 @@ fn read_container_query_list(
     r: &mut BlobReader<'_>,
     strings: &[&str],
 ) -> Result<ContainerQueryList, SheetParseError> {
-    let count = r.read_count(zenui_css::at_rule::MAX_CONTAINER_QUERIES_PER_LIST, 48)?;
+    let count =
+        r.read_count::<ContainerQuery>(zenui_css::at_rule::MAX_CONTAINER_QUERIES_PER_LIST)?;
     if count == 0 {
         return Err(bad("empty ContainerQueryList in compiled style blob"));
     }
@@ -262,9 +266,8 @@ fn read_container_condition(
         0 => {
             let before = r.decoded_bytes();
             let feat = read_container_feature(r, strings, depth)?;
-            r.charge_bytes(48)?;
-            let clone_cost = r.decoded_bytes().saturating_sub(before).max(48);
-            r.charge_bytes(clone_cost)?;
+            let inner_delta = r.decoded_bytes().saturating_sub(before);
+            r.charge_bytes(std::mem::size_of::<ContainerFeature>().saturating_add(inner_delta))?;
             features.push(feat.clone());
             Ok(ContainerCondition::Feature(feat))
         }
@@ -277,7 +280,7 @@ fn read_container_condition(
         }
         2 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
+            let n = r.read_count::<ContainerCondition>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return Err(bad("empty ContainerCondition::And in compiled style blob"));
             }
@@ -289,7 +292,7 @@ fn read_container_condition(
         }
         3 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
+            let n = r.read_count::<ContainerCondition>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return Err(bad("empty ContainerCondition::Or in compiled style blob"));
             }
@@ -344,9 +347,9 @@ fn read_style_condition(
 ) -> Result<StyleCondition, SheetParseError> {
     match r.read_u8()? {
         0 => {
-            r.charge_bytes(32)?;
+            r.charge_bytes(std::mem::size_of::<StyleFeature>())?;
             let name = r.read_owned_str(strings)?;
-            if !PropertyId::is_valid_custom_name(&name) || name.len() > MAX_INTERNED_NAME_BYTES {
+            if !PropertyId::is_valid_custom_name(&name) {
                 return Err(bad(
                     "invalid custom property name in style() query in compiled style blob",
                 ));
@@ -358,7 +361,7 @@ fn read_style_condition(
             }))
         }
         1 => {
-            r.charge_bytes(16)?;
+            r.charge_bytes(std::mem::size_of::<StyleFeature>())?;
             Ok(StyleCondition::Feature(StyleFeature::Unsupported))
         }
         2 => {
@@ -370,7 +373,7 @@ fn read_style_condition(
         }
         3 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
+            let n = r.read_count::<StyleCondition>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return Err(bad("empty StyleCondition::And in compiled style blob"));
             }
@@ -382,7 +385,7 @@ fn read_style_condition(
         }
         4 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
+            let n = r.read_count::<StyleCondition>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return Err(bad("empty StyleCondition::Or in compiled style blob"));
             }
@@ -621,7 +624,7 @@ pub(super) fn read_selector_list(
     strings: &[&str],
     policy: SelectorDecodePolicy,
 ) -> Result<SelectorList, SheetParseError> {
-    let root_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 48)?;
+    let root_count = r.read_count::<ComplexSelector>(MAX_BLOB_COLLECTION_LEN)?;
     if root_count == 0 {
         return Err(bad("empty SelectorList in compiled style blob"));
     }
@@ -670,7 +673,7 @@ pub(super) fn read_selector_list(
                     )?)),
                     _ => return Err(bad("invalid ElementSelector tag in compiled style blob")),
                 };
-                let simple_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
+                let simple_count = r.read_count::<SimpleSelector>(MAX_BLOB_COLLECTION_LEN)?;
                 if simple_count > 0 {
                     push_sel_frame(
                         &mut frames,
@@ -833,7 +836,9 @@ pub(super) fn read_selector_list(
                     break;
                 }
                 (SelFrame::ComplexHead, SelVal::Compound(head)) => {
-                    let tail_len = r.read_count(policy.max_combinator_chain, 40)?;
+                    let tail_len = r.read_count::<(Combinator, CompoundSelector)>(
+                        policy.max_combinator_chain,
+                    )?;
                     if tail_len == 0 {
                         completed = SelVal::Complex(ComplexSelector {
                             head,
@@ -1138,7 +1143,7 @@ fn read_pseudo_class_step(
                 52 => ComplexListPseudoKind::Is,
                 _ => ComplexListPseudoKind::Where,
             };
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 48)?;
+            let n = r.read_count::<ComplexSelector>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return match kind {
                     ComplexListPseudoKind::Is => Ok(Ok(PseudoClass::Is(Vec::new()))),
@@ -1181,7 +1186,7 @@ fn read_pseudo_class_step(
             u8_to_text_dir(r.read_u8()?).ok_or_else(|| bad("invalid TextDirection tag"))?,
         ),
         50 => {
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
+            let n = r.read_count::<String>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return Err(bad("empty :lang() tag list in compiled style blob"));
             }
@@ -1196,11 +1201,13 @@ fn read_pseudo_class_step(
             PseudoClass::Lang(langs)
         }
         54 => {
-            if scope.disallow_has {
+            // `FULL_CASCADE` 去糖 CSS Nesting 允许在 `:has(&)`/`:host(&)`/`:host-context(&)`/`::slotted(&)`
+            // 中由父选择器替换带入含 `:has()` 的 `:is(...)`；仅在 `CURRENT` 严格策略下拒绝。
+            if policy.enforce_no_nested_has && scope.disallow_has {
                 return Err(bad("nested :has() is not allowed in compiled style blob"));
             }
             let next_depth = check_bounded_depth(scope.nesting_depth, policy.max_nesting_depth)?;
-            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 48)?;
+            let n = r.read_count::<RelativeSelector>(MAX_BLOB_COLLECTION_LEN)?;
             if n == 0 {
                 return Err(bad("empty :has() selector list in compiled style blob"));
             }
@@ -1224,7 +1231,7 @@ fn read_pseudo_class_step(
         }
         55 | 56 => {
             let next_depth = check_bounded_depth(scope.nesting_depth, policy.max_nesting_depth)?;
-            r.charge_bytes(48)?;
+            r.charge_bytes(std::mem::size_of::<CompoundSelector>())?;
             let prev_scope = *scope;
             *scope = SelScope {
                 nesting_depth: next_depth,

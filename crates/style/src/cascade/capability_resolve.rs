@@ -199,7 +199,14 @@ pub(super) fn check_compiled_decl_for_current(
 ) -> Result<(), CapabilityError> {
     match decl.property {
         PropertyId::Custom(id) => {
-            check_custom_decl_raw_for_current(id.as_str(), decl.value.raw_var_text_ref())
+            let raw = decl.value.raw_var_text_ref();
+            check_custom_decl_raw_for_current(id.as_str(), raw)?;
+            if let Some(author) = decl.value.author_custom_text_ref()
+                && raw != Some(author)
+            {
+                check_custom_decl_raw_for_current(id.as_str(), Some(author))?;
+            }
+            Ok(())
         }
         PropertyId::Standard(std_prop) => {
             let css_val = decl.value.to_css_value_cow();

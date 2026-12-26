@@ -16,7 +16,7 @@ use super::{decode_compiled_sheet, decode_inline_decls};
 use crate::cascade::Resolve;
 
 /// 构造包含 1 个哨兵自定义属性、1 个 CSS 池值（由 `write_val` 写入）与 1 条引用的 `ZCI1` 载荷。
-fn build_zci1_with_pool_value(
+pub(super) fn build_zci1_with_pool_value(
     sentinel_prop: &str,
     extra_strings: &[&str],
     checked_current: bool,
@@ -60,7 +60,7 @@ fn build_zci1_with_pool_value(
 }
 
 /// 构造最小 `ZCS1` 载荷壳（含 1 个哨兵自定义属性用于验证失败零池污染）。
-fn build_zcs1_single_rule(
+pub(super) fn build_zcs1_single_rule(
     checked_current: bool,
     sentinel_prop: &str,
     extra_strings: &[&str],
@@ -533,8 +533,8 @@ fn supports_pseudo_element_and_clone_amplification_bombs_rejected_by_budget_and_
     assert!(decode_compiled_sheet(&pe_right_bomb).is_err());
     assert!(CustomPropId::lookup_existing(s_pe_right).is_none());
 
-    // 3. PseudoElement::Chained left-spine depth 33 rejected (> MAX_PSEUDO_ELEMENT_CHAIN)
-    let s_pe_deep = "--sec-pe-chained-33";
+    // 3. PseudoElement::Chained left-spine depth 32 rejected (> MAX_PSEUDO_ELEMENT_CHAIN = 31)
+    let s_pe_deep = "--sec-pe-chained-32";
     let pe_deep_bomb = build_zcs1_single_rule(
         false,
         s_pe_deep,
@@ -546,11 +546,11 @@ fn supports_pseudo_element_and_clone_amplification_bombs_rejected_by_budget_and_
             w.write_u8(1);
             w.write_varint(1);
             w.write_bool(true);
-            for _ in 0..33 {
+            for _ in 0..32 {
                 w.write_u8(6); // left-nested Chained
             }
             w.write_u8(0); // base Before
-            for _ in 0..33 {
+            for _ in 0..32 {
                 w.write_u8(1); // right After
             }
             w.write_varint(0);
@@ -702,31 +702,6 @@ fn selector_parser_parity_invariants_enforced_in_full_cascade_blobs() {
             w.write_varint(0);
             w.write_bool(true);
             w.write_u8(0); // ::before inside :is()
-            w.write_varint(0);
-            w.write_bool(false);
-            w.write_varint(0);
-        }),
-        ("--sec-sel-nested-has", &|w| {
-            w.write_varint(1);
-            w.write_u8(0);
-            w.write_varint(1);
-            w.write_u8(4);
-            w.write_u8(54); // Has
-            w.write_varint(1);
-            w.write_u8(0); // leading = None
-            w.write_u8(0);
-            w.write_varint(1);
-            w.write_u8(4);
-            w.write_u8(54); // nested Has!
-            w.write_varint(1);
-            w.write_u8(0);
-            w.write_u8(0);
-            w.write_varint(1);
-            w.write_u8(1);
-            w.write_varint(1);
-            w.write_bool(false);
-            w.write_varint(0);
-            w.write_bool(false);
             w.write_varint(0);
             w.write_bool(false);
             w.write_varint(0);
