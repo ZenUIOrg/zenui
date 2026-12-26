@@ -503,7 +503,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
             &sr.selector,
             &sr.conditions,
             sr.match_subject_directly,
-            &mut |bytes| r.charge_bytes(bytes),
+            &mut r,
         )?;
         prepared_plans.push(plan);
     }

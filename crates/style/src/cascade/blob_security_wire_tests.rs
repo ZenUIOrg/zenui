@@ -1038,55 +1038,81 @@ fn bounded_validation_cache_style_query_transient_large_collections_and_singlefl
         );
     }
 
-    // 2. Bounded `serialize_css_value_raw` & `CurrentValidationCache`:
-    //    42 pool entries × 14,560 × 1e308 (~4.32 MiB serialized each) must NOT amplify past 64 MiB
-    //    (both ref_count = 1 and ref_count = 2 hit the budget guard cleanly with zero pool pollution).
-    for refs_per_entry in [1usize, 2] {
-        let sentinel = if refs_per_entry == 1 {
-            "--sec-cache-1e308-r1"
-        } else {
-            "--sec-cache-1e308-r2"
-        };
-        let mut w = BlobWriter::new();
-        w.write_bytes(&MAGIC_INLINE);
-        w.write_u32(BLOB_ABI_HASH);
-        w.write_varint(1);
-        w.write_varint(sentinel.len());
-        w.write_bytes(sentinel.as_bytes());
-        w.write_varint(1);
-        w.write_varint(0);
-        w.write_varint(42);
-        for i in 0..42u64 {
-            w.write_u8(0); // Css
-            w.write_opt_varint(None); // raw = None
-            w.write_u8(12); // List(Comma, 14_560)
-            w.write_u8(1);
-            w.write_varint(14_560);
-            let num = f64::from_bits(1e308_f64.to_bits() - i);
-            for _ in 0..14_560 {
-                w.write_u8(4); // Number
-                w.write_f64(num);
+    // 2. Bounded `serialize_css_value_raw` & `CurrentValidationCache::serialized_pool_raw` (unmasked dual check):
+    //    (2a) 18 entries (~25 MiB decoded, max_bytes ≈ 20 MiB >> 4.32 MiB):
+    //         - refs_per_entry = 1 drops each serialized string immediately -> passes all 18 entries and hits trailing unsupported decl;
+    //         - refs_per_entry = 2 retains & charges serialized strings cumulatively -> hits decoded budget midway with zero pool pollution.
+    //    (2b) 42 entries (~60 MiB decoded, max_bytes < 4.32 MiB): hits single-entry `try_serialize_css_value_raw_bounded` cap on entry 0.
+    let build_1e308_zci =
+        |sentinel: &str, entries: usize, refs_per_entry: usize, add_tail_err: bool| {
+            let mut w = BlobWriter::new();
+            w.write_bytes(&MAGIC_INLINE);
+            w.write_u32(BLOB_ABI_HASH);
+            w.write_varint(1);
+            w.write_varint(sentinel.len());
+            w.write_bytes(sentinel.as_bytes());
+            w.write_varint(1);
+            w.write_varint(0);
+            w.write_varint(entries);
+            for i in 0..entries as u64 {
+                w.write_u8(0); // Css
+                w.write_opt_varint(None);
+                w.write_u8(12); // List(Comma, 14_560)
+                w.write_u8(1);
+                w.write_varint(14_560);
+                let num = f64::from_bits(1e308_f64.to_bits() - i);
+                for _ in 0..14_560 {
+                    w.write_u8(4); // Number
+                    w.write_f64(num);
+                }
             }
-        }
-        w.write_varint(1 + 42 * refs_per_entry);
-        w.write_bool(true);
-        w.write_u8(1 << 6);
-        w.write_varint(0);
-        w.write_u8(0);
-        for i in 0..42usize {
-            for _ in 0..refs_per_entry {
+            w.write_varint(1 + entries * refs_per_entry + usize::from(add_tail_err));
+            w.write_bool(true);
+            w.write_u8(1 << 6);
+            w.write_varint(0);
+            w.write_u8(0);
+            for i in 0..entries {
+                for _ in 0..refs_per_entry {
+                    w.write_bool(true);
+                    w.write_u8(0);
+                    w.write_u16(StandardProperty::AnimationIterationCount as u16);
+                    w.write_u8(13); // Complex
+                    w.write_varint(i);
+                }
+            }
+            if add_tail_err {
+                // Trailing CURRENT-unsupported property so zero global pool entries are committed when all 18 pass!
                 w.write_bool(true);
                 w.write_u8(0);
-                w.write_u16(StandardProperty::AnimationIterationCount as u16);
-                w.write_u8(13); // Complex
-                w.write_varint(i);
+                w.write_u16(StandardProperty::MaskType as u16);
+                w.write_u8(1); // Wide(Initial)
+                w.write_u8(0);
             }
-        }
-        let err = decode_inline_decls(w.as_slice())
-            .expect_err("1e308 serialization amplification must hit decoded memory budget");
-        assert!(format!("{err:?}").contains("budget"), "got {err:?}");
-        assert!(CustomPropId::lookup_existing(sentinel).is_none());
-    }
+            w.into_bytes()
+        };
+    let s_18_r1 = "--sec-cache-1e308-18-r1";
+    let err_18_r1 = decode_inline_decls(&build_1e308_zci(s_18_r1, 18, 1, true)).unwrap_err();
+    assert!(
+        !format!("{err_18_r1:?}").contains("budget"),
+        "single-ref 18 entries must drop transient raw and reach trailing capability check, got {err_18_r1:?}"
+    );
+    assert!(CustomPropId::lookup_existing(s_18_r1).is_none());
+
+    let s_18_r2 = "--sec-cache-1e308-18-r2";
+    let err_18_r2 = decode_inline_decls(&build_1e308_zci(s_18_r2, 18, 2, true)).unwrap_err();
+    assert!(
+        format!("{err_18_r2:?}").contains("budget"),
+        "multi-ref 18 entries must hit cumulative serialized_pool_raw cache budget, got {err_18_r2:?}"
+    );
+    assert!(CustomPropId::lookup_existing(s_18_r2).is_none());
+
+    let s_42_r1 = "--sec-cache-1e308-42-r1";
+    let err_42_r1 = decode_inline_decls(&build_1e308_zci(s_42_r1, 42, 1, false)).unwrap_err();
+    assert!(
+        format!("{err_42_r1:?}").contains("budget"),
+        "near-ceiling 42 entries must hit single-entry bounded serializer cap, got {err_42_r1:?}"
+    );
+    assert!(CustomPropId::lookup_existing(s_42_r1).is_none());
 
     // 3. `@supports` whitespace-padded 35 MiB `format!` copy transient peak rejected in Phase 1
     let ws_35m = format!("a{}b", " ".repeat(35 << 20));

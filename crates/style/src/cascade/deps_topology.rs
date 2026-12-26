@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::super::facts::{Environment, NodeId, TreeNode};
+use super::super::facts::{Environment, NodeId, PseudoStateFlags, TreeNode};
 use super::super::facts_index::{TreeIndex, preorder_indices};
 use super::super::matcher::match_local_compound;
 use super::super::relation::{CompoundId, RelationBitset, snapshot_active_compounds};
@@ -716,6 +716,214 @@ pub(super) fn compound_static_may_match(
         }
     }
     last_result
+}
+
+impl TreeRelationFacts {
+    /// 节点事实更新后增量同步位集并将受影响的关系依赖节点写入 `dirty_out`。
+    ///
+    /// - `changed_states` 非空且 `full_facts_changed == false` 时，仅重评估 `state_deps` 与
+    ///   `changed_states` 有交集的激活复合选择器；
+    /// - 全部八条轴均按订阅掩码剪枝，不触发全树扫描。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_node(
+        &mut self,
+        node_id: NodeId,
+        changed_states: PseudoStateFlags,
+        full_facts_changed: bool,
+        nodes: &[TreeNode],
+        tree_index: &TreeIndex,
+        env: &Environment,
+        dirty_out: &mut BTreeSet<NodeId>,
+    ) {
+        let idx = node_id.index();
+        let Some(node) = nodes.get(idx) else {
+            return;
+        };
+        if node.synthetic_spacer && node.children.is_empty() {
+            return;
+        }
+        let class_idx = tree_index.class_index(node_id);
+        let old_own = self.own[idx].clone();
+        let mut new_own = old_own.clone();
+        for (cid, entry) in &self.active_entries {
+            if !full_facts_changed && (entry.state_deps.bits() & changed_states.bits()) == 0 {
+                continue;
+            }
+            if match_local_compound(&entry.selector, &node.facts, class_idx, env) {
+                new_own.insert(*cid);
+            } else {
+                new_own.remove(*cid);
+            }
+        }
+        let delta = old_own.xor(&new_own);
+        if delta.is_empty() {
+            return;
+        }
+        self.own[idx] = new_own;
+
+        // 1. 直接父节点订阅者（`A > B` / `*:`）。
+        for bit in delta.iter_ones() {
+            if let Some(subs) = self.parent_subscribers.get(&(node_id, bit)) {
+                for &child in subs {
+                    dirty_out.insert(child);
+                }
+            }
+        }
+
+        // 2. 后代祖先位传播（`A B` / `group-*` / `**:` / `in-*`），按 `subtree_ancestor_deps` O(1) 剪枝。
+        if !self.ancestors.is_empty() {
+            let mut prop_delta = RelationBitset::EMPTY;
+            for bit in delta.iter_ones() {
+                if !self.ancestors[idx].contains(bit) {
+                    prop_delta.insert(bit);
+                }
+            }
+            if !prop_delta.is_empty() {
+                let mut stack: Vec<(NodeId, RelationBitset)> = Vec::new();
+                for &child in &node.children {
+                    let child_d = prop_delta.bitand(&self.subtree_ancestor_deps[child.index()]);
+                    if !child_d.is_empty() {
+                        stack.push((child, child_d));
+                    }
+                }
+                while let Some((cur, d)) = stack.pop() {
+                    let ci = cur.index();
+                    for bit in d.iter_ones() {
+                        if self.ancestors[ci].contains(bit) {
+                            self.ancestors[ci].remove(bit);
+                        } else {
+                            self.ancestors[ci].insert(bit);
+                        }
+                    }
+                    if self.node_deps[ci].ancestor_bits().intersects(&d) {
+                        dirty_out.insert(cur);
+                    }
+                    let mut next_d = RelationBitset::EMPTY;
+                    for bit in d.iter_ones() {
+                        if !self.own[ci].contains(bit) {
+                            next_d.insert(bit);
+                        }
+                    }
+                    if !next_d.is_empty() {
+                        for &grandchild in &nodes[ci].children {
+                            let gc_d =
+                                next_d.bitand(&self.subtree_ancestor_deps[grandchild.index()]);
+                            if !gc_d.is_empty() {
+                                stack.push((grandchild, gc_d));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 直接子节点计数（`:has(> C)`，O(1)）。
+        if !self.tree_child_deps.is_empty()
+            && !node.synthetic_spacer
+            && let Some(parent) = node.parent
+        {
+            let pi = parent.index();
+            let relevant = delta.bitand(&self.tree_child_deps);
+            for bit in relevant.iter_ones() {
+                let added = self.own[idx].contains(bit);
+                let flipped = adjust_count(&mut self.child_counts[pi], bit, added);
+                if flipped && self.node_deps[pi].child_bits().contains(bit) {
+                    dirty_out.insert(parent);
+                }
+            }
+        }
+
+        // 4. 后代计数（`:has(C)`，沿父链 O(depth)；合成 spacer 阻断子树继续向上透传，与匹配器一致）。
+        if !self.tree_descendant_deps.is_empty() && !node.synthetic_spacer {
+            let relevant = delta.bitand(&self.tree_descendant_deps);
+            if !relevant.is_empty() {
+                let mut cursor = node.parent;
+                while let Some(ancestor) = cursor {
+                    let ai = ancestor.index();
+                    for bit in relevant.iter_ones() {
+                        let added = self.own[idx].contains(bit);
+                        let flipped = adjust_count(&mut self.descendant_counts[ai], bit, added);
+                        if flipped && self.node_deps[ai].descendant_bits().contains(bit) {
+                            dirty_out.insert(ancestor);
+                        }
+                    }
+                    if nodes[ai].synthetic_spacer {
+                        break;
+                    }
+                    cursor = nodes[ai].parent;
+                }
+            }
+        }
+
+        // 5. 相邻兄弟（`+` 与 `:has(+ C)`，O(1)）。
+        if let Some(next_sib) = node.next_sibling
+            && self.node_deps[next_sib.index()]
+                .prev_sibling_bits()
+                .intersects(&delta)
+        {
+            dirty_out.insert(next_sib);
+        }
+        if let Some(prev_sib) = node.prev_sibling
+            && self.node_deps[prev_sib.index()]
+                .next_sibling_bits()
+                .intersects(&delta)
+        {
+            dirty_out.insert(prev_sib);
+        }
+
+        // 6. 通用兄弟（`~`/`peer-*` 与 `:has(~ C)`，分段有序下标 O(log m)）。
+        if let Some(coord) = self.sibling_coords[idx]
+            && let Some(tracked) = self
+                .segment_tracked_bits
+                .get(&(coord.parent, coord.segment))
+        {
+            let relevant = delta.bitand(tracked);
+            for bit in relevant.iter_ones() {
+                let key = (coord.parent, coord.segment, bit);
+                let set = self.sibling_bit_indices.entry(key).or_default();
+                let old_min = set.first().copied();
+                let old_max = set.last().copied();
+                if self.own[idx].contains(bit) {
+                    set.insert(coord.ordinal);
+                } else {
+                    set.remove(&coord.ordinal);
+                }
+                let new_min = set.first().copied();
+                let new_max = set.last().copied();
+
+                if old_min != new_min
+                    && let Some(subs) = self.preceding_subscribers.get(&key)
+                {
+                    let a = old_min.unwrap_or(usize::MAX);
+                    let b = new_min.unwrap_or(usize::MAX);
+                    let lo = a.min(b);
+                    let hi = a.max(b);
+                    let start = subs.partition_point(|&(ord, _)| ord <= lo);
+                    for &(ord, sub_id) in &subs[start..] {
+                        if ord > hi {
+                            break;
+                        }
+                        dirty_out.insert(sub_id);
+                    }
+                }
+                if old_max != new_max
+                    && let Some(subs) = self.following_subscribers.get(&key)
+                {
+                    let a = old_max.unwrap_or(0);
+                    let b = new_max.unwrap_or(0);
+                    let lo = a.min(b);
+                    let hi = a.max(b);
+                    let start = subs.partition_point(|&(ord, _)| ord < lo);
+                    for &(ord, sub_id) in &subs[start..] {
+                        if ord >= hi {
+                            break;
+                        }
+                        dirty_out.insert(sub_id);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn adjust_count(

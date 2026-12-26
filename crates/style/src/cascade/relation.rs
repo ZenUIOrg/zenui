@@ -9,6 +9,7 @@
 //! - 与 `PROP_INTERNER`、`VALUE_POOL` 配合固定锁序（`PROP_INTERNER -> VALUE_POOL -> RELATION_POOL`）
 //!   执行两阶段原子提交，确保整表任一错误发生时三池均零写入。
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -28,6 +29,12 @@ pub const INLINE_RELATION_BITS: usize = 256;
 
 /// 全局关系复合选择器驻留池的硬上限；超出即返回解析期容量错误。
 pub const MAX_INTERNED_RELATION_COMPOUNDS: usize = 4_096;
+
+/// 单个可进入关系位集快路径驻留池的局部复合选择器字节上限（超出者回退结构路径，零克隆零池占用）。
+pub(crate) const MAX_INTERNED_RELATION_COMPOUND_BYTES: usize = 64 * 1024;
+
+/// 全局关系复合选择器驻留池累计堆字节上限（防止大选择器持续累积常驻内存）。
+const MAX_INTERNED_RELATION_POOL_BYTES: usize = 16 << 20;
 
 /// 内联字数（4 × 64 = 256 位）。
 const INLINE_WORDS: usize = INLINE_RELATION_BITS / 64;
@@ -469,8 +476,10 @@ pub(crate) fn is_purely_local_compound(root: &CompoundSelector) -> bool {
 /// 与 `:where(.group):hover` 驻留到同一个 [`CompoundId`]。
 ///
 /// 非纯局部复合选择器（含伪元素、`:is()`/`:where()`/`:not()` 内组合符链、树拓扑伪类或 `:has()`）
-/// 恒返回 `None`，从类型层面杜绝非局部选择器被静默降维后命中关系位集快路径。
+/// 或超过 [`MAX_INTERNED_RELATION_COMPOUND_BYTES`] 的超大复合选择器恒返回 `None`，
+/// 回退结构依赖路径，既杜绝非局部降维又防止巨型伪造复合选择器触发预规范化峰值或常驻池放大。
 pub(crate) fn try_canonicalize_local_compound(comp: &CompoundSelector) -> Option<CompoundSelector> {
+    super::sheet_descendant::compound_ast_bytes_within(comp, MAX_INTERNED_RELATION_COMPOUND_BYTES)?;
     if !is_purely_local_compound(comp) {
         return None;
     }
@@ -528,7 +537,6 @@ fn canonicalize_local_compound_unchecked(root: &CompoundSelector) -> CompoundSel
 
     let mut stack = vec![Step::Visit(root)];
     let mut results: Vec<CompoundSelector> = Vec::new();
-    let mut key_buf = Vec::new();
 
     while let Some(step) = stack.pop() {
         match step {
@@ -599,22 +607,19 @@ fn canonicalize_local_compound_unchecked(root: &CompoundSelector) -> CompoundSel
                                 let single = drained.next().expect("single child");
                                 merge_single_is_where(single, &mut element, &mut simples);
                             } else {
-                                let mut keyed: Vec<(Vec<u8>, CompoundSelector)> =
-                                    Vec::with_capacity(n);
-                                for head in drained.by_ref().take(n) {
-                                    key_buf.clear();
-                                    encode_compound_key(&head, &mut key_buf);
-                                    keyed.push((key_buf.clone(), head));
+                                let mut items: Vec<CompoundSelector> =
+                                    drained.by_ref().take(n).collect();
+                                if items.len() > 1 {
+                                    items.sort_by(cmp_compound);
+                                    items.dedup();
                                 }
-                                keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-                                keyed.dedup_by(|(_, a), (_, b)| a == b);
-                                if keyed.len() == 1 {
-                                    let single = keyed.pop().expect("single dedup branch").1;
+                                if items.len() == 1 {
+                                    let single = items.pop().expect("single dedup branch");
                                     merge_single_is_where(single, &mut element, &mut simples);
                                 } else {
-                                    let branches = keyed
+                                    let branches = items
                                         .into_iter()
-                                        .map(|(_, head)| ComplexSelector {
+                                        .map(|head| ComplexSelector {
                                             head,
                                             tail: Vec::new(),
                                         })
@@ -626,17 +631,15 @@ fn canonicalize_local_compound_unchecked(root: &CompoundSelector) -> CompoundSel
                             }
                         }
                         ChildKind::Not(n) => {
-                            let mut keyed: Vec<(Vec<u8>, CompoundSelector)> = Vec::with_capacity(n);
-                            for head in drained.by_ref().take(n) {
-                                key_buf.clear();
-                                encode_compound_key(&head, &mut key_buf);
-                                keyed.push((key_buf.clone(), head));
+                            let mut items: Vec<CompoundSelector> =
+                                drained.by_ref().take(n).collect();
+                            if items.len() > 1 {
+                                items.sort_by(cmp_compound);
+                                items.dedup();
                             }
-                            keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-                            keyed.dedup_by(|(_, a), (_, b)| a == b);
-                            let branches = keyed
+                            let branches = items
                                 .into_iter()
-                                .map(|(_, head)| ComplexSelector {
+                                .map(|head| ComplexSelector {
                                     head,
                                     tail: Vec::new(),
                                 })
@@ -653,20 +656,14 @@ fn canonicalize_local_compound_unchecked(root: &CompoundSelector) -> CompoundSel
                 }
                 drop(drained);
 
-                let mut keyed: Vec<(Vec<u8>, SimpleSelector)> = simples
-                    .into_iter()
-                    .map(|s| {
-                        key_buf.clear();
-                        encode_simple_key(&s, &mut key_buf);
-                        (key_buf.clone(), s)
-                    })
-                    .collect();
-                keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-                keyed.dedup_by(|(_, a), (_, b)| a == b);
+                if simples.len() > 1 {
+                    simples.sort_by(cmp_simple);
+                    simples.dedup();
+                }
 
                 results.push(CompoundSelector {
                     element,
-                    simples: keyed.into_iter().map(|(_, s)| s).collect(),
+                    simples,
                     pseudo_element: None,
                 });
             }
@@ -690,165 +687,181 @@ fn canonicalize_element(el: &ElementSelector) -> ElementSelector {
     }
 }
 
-fn push_len_prefixed_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u64).to_be_bytes());
-    out.extend_from_slice(s.as_bytes());
+enum CmpPair<'a> {
+    Comp(&'a CompoundSelector, &'a CompoundSelector),
+    Simple(&'a SimpleSelector, &'a SimpleSelector),
 }
 
-enum KeyWork<'a> {
-    Comp(&'a CompoundSelector),
-    Simple(&'a SimpleSelector),
-}
-
-fn run_key_work_stack(mut stack: Vec<KeyWork<'_>>, out: &mut Vec<u8>) {
-    while let Some(work) = stack.pop() {
-        match work {
-            KeyWork::Comp(comp) => {
-                match &comp.element {
-                    None
-                    | Some(ElementSelector::Universal | ElementSelector::AnyNamespaceUniversal) => {
-                        out.push(0);
-                    }
-                    Some(ElementSelector::Tag(t) | ElementSelector::AnyNamespaceTag(t)) => {
-                        out.push(1);
-                        push_len_prefixed_str(out, t);
-                    }
-                    Some(ElementSelector::NoNamespaceUniversal) => out.push(2),
-                    Some(ElementSelector::NoNamespaceTag(t)) => {
-                        out.push(3);
-                        push_len_prefixed_str(out, t);
-                    }
-                }
-                out.extend_from_slice(&(comp.simples.len() as u64).to_be_bytes());
-                for simple in comp.simples.iter().rev() {
-                    stack.push(KeyWork::Simple(simple));
-                }
-            }
-            KeyWork::Simple(simple) => match simple {
-                SimpleSelector::Nesting => out.push(0),
-                SimpleSelector::Class(c) => {
-                    out.push(1);
-                    push_len_prefixed_str(out, c);
-                }
-                SimpleSelector::Id(id) => {
-                    out.push(2);
-                    push_len_prefixed_str(out, id);
-                }
-                SimpleSelector::Attribute(attr) => {
-                    out.push(3);
-                    out.push(match attr.namespace {
-                        AttrNamespace::Default => 0,
-                        AttrNamespace::Any => 1,
-                        AttrNamespace::None => 2,
-                    });
-                    out.push(match attr.case_sensitivity {
-                        AttrCaseSensitivity::Default => 0,
-                        AttrCaseSensitivity::Insensitive => 1,
-                        AttrCaseSensitivity::Sensitive => 2,
-                    });
-                    push_len_prefixed_str(out, &attr.name);
-                    match &attr.matcher {
-                        None => out.push(0),
-                        Some(AttrMatcher::Exact(v)) => {
-                            out.push(1);
-                            push_len_prefixed_str(out, v);
-                        }
-                        Some(AttrMatcher::Includes(v)) => {
-                            out.push(2);
-                            push_len_prefixed_str(out, v);
-                        }
-                        Some(AttrMatcher::Prefix(v)) => {
-                            out.push(3);
-                            push_len_prefixed_str(out, v);
-                        }
-                        Some(AttrMatcher::Suffix(v)) => {
-                            out.push(4);
-                            push_len_prefixed_str(out, v);
-                        }
-                        Some(AttrMatcher::Substring(v)) => {
-                            out.push(5);
-                            push_len_prefixed_str(out, v);
-                        }
-                        Some(AttrMatcher::DashMatch(v)) => {
-                            out.push(6);
-                            push_len_prefixed_str(out, v);
-                        }
-                    }
-                }
-                SimpleSelector::PseudoClass(pc) => {
-                    out.push(4);
-                    match pc {
-                        PseudoClass::Hover => out.push(1),
-                        PseudoClass::Focus => out.push(2),
-                        PseudoClass::FocusVisible => out.push(3),
-                        PseudoClass::FocusWithin => out.push(4),
-                        PseudoClass::Active => out.push(5),
-                        PseudoClass::Disabled => out.push(6),
-                        PseudoClass::Enabled => out.push(7),
-                        PseudoClass::Checked => out.push(8),
-                        PseudoClass::Indeterminate => out.push(9),
-                        PseudoClass::PlaceholderShown => out.push(10),
-                        PseudoClass::Autofill => out.push(11),
-                        PseudoClass::Optional => out.push(12),
-                        PseudoClass::Required => out.push(13),
-                        PseudoClass::Valid => out.push(14),
-                        PseudoClass::Invalid => out.push(15),
-                        PseudoClass::UserValid => out.push(16),
-                        PseudoClass::UserInvalid => out.push(17),
-                        PseudoClass::InRange => out.push(18),
-                        PseudoClass::OutOfRange => out.push(19),
-                        PseudoClass::Target => out.push(20),
-                        PseudoClass::AnyLink => out.push(21),
-                        PseudoClass::Link => out.push(22),
-                        PseudoClass::Visited => out.push(23),
-                        PseudoClass::Inert => out.push(24),
-                        PseudoClass::Open => out.push(25),
-                        PseudoClass::PopoverOpen => out.push(26),
-                        PseudoClass::Defined => out.push(27),
-                        PseudoClass::Modal => out.push(28),
-                        PseudoClass::Fullscreen => out.push(29),
-                        PseudoClass::Default => out.push(30),
-                        PseudoClass::Host => out.push(31),
-                        PseudoClass::Vendor(v) => {
-                            out.push(32);
-                            push_len_prefixed_str(out, v);
-                        }
-                        PseudoClass::HostSelector(inner) => {
-                            out.push(33);
-                            stack.push(KeyWork::Comp(inner));
-                        }
-                        PseudoClass::Where(list) | PseudoClass::Is(list) => {
-                            out.push(34);
-                            out.extend_from_slice(&(list.len() as u64).to_be_bytes());
-                            for branch in list.iter().rev() {
-                                stack.push(KeyWork::Comp(&branch.head));
-                            }
-                        }
-                        PseudoClass::Not(list) => {
-                            out.push(35);
-                            out.extend_from_slice(&(list.len() as u64).to_be_bytes());
-                            for branch in list.iter().rev() {
-                                stack.push(KeyWork::Comp(&branch.head));
-                            }
-                        }
-                        other => {
-                            out.push(255);
-                            let dbg = format!("{other:?}");
-                            push_len_prefixed_str(out, &dbg);
-                        }
-                    }
-                }
-            },
-        }
+fn element_order_key(el: &Option<ElementSelector>) -> (u8, &str) {
+    match el {
+        None | Some(ElementSelector::Universal | ElementSelector::AnyNamespaceUniversal) => (0, ""),
+        Some(ElementSelector::Tag(t) | ElementSelector::AnyNamespaceTag(t)) => (1, t.as_str()),
+        Some(ElementSelector::NoNamespaceUniversal) => (2, ""),
+        Some(ElementSelector::NoNamespaceTag(t)) => (3, t.as_str()),
     }
 }
 
-fn encode_compound_key(comp: &CompoundSelector, out: &mut Vec<u8>) {
-    run_key_work_stack(vec![KeyWork::Comp(comp)], out);
+fn attr_matcher_order_key(m: &Option<AttrMatcher>) -> (u8, &str) {
+    match m {
+        None => (0, ""),
+        Some(AttrMatcher::Exact(v)) => (1, v.as_str()),
+        Some(AttrMatcher::Includes(v)) => (2, v.as_str()),
+        Some(AttrMatcher::Prefix(v)) => (3, v.as_str()),
+        Some(AttrMatcher::Suffix(v)) => (4, v.as_str()),
+        Some(AttrMatcher::Substring(v)) => (5, v.as_str()),
+        Some(AttrMatcher::DashMatch(v)) => (6, v.as_str()),
+    }
 }
 
-fn encode_simple_key(simple: &SimpleSelector, out: &mut Vec<u8>) {
-    run_key_work_stack(vec![KeyWork::Simple(simple)], out);
+fn local_pseudo_tag(pc: &PseudoClass) -> u8 {
+    match pc {
+        PseudoClass::Hover => 1,
+        PseudoClass::Focus => 2,
+        PseudoClass::FocusVisible => 3,
+        PseudoClass::FocusWithin => 4,
+        PseudoClass::Active => 5,
+        PseudoClass::Disabled => 6,
+        PseudoClass::Enabled => 7,
+        PseudoClass::Checked => 8,
+        PseudoClass::Indeterminate => 9,
+        PseudoClass::PlaceholderShown => 10,
+        PseudoClass::Autofill => 11,
+        PseudoClass::Optional => 12,
+        PseudoClass::Required => 13,
+        PseudoClass::Valid => 14,
+        PseudoClass::Invalid => 15,
+        PseudoClass::UserValid => 16,
+        PseudoClass::UserInvalid => 17,
+        PseudoClass::InRange => 18,
+        PseudoClass::OutOfRange => 19,
+        PseudoClass::Target => 20,
+        PseudoClass::AnyLink => 21,
+        PseudoClass::Link => 22,
+        PseudoClass::Visited => 23,
+        PseudoClass::Inert => 24,
+        PseudoClass::Open => 25,
+        PseudoClass::PopoverOpen => 26,
+        PseudoClass::Defined => 27,
+        PseudoClass::Modal => 28,
+        PseudoClass::Fullscreen => 29,
+        PseudoClass::Default => 30,
+        PseudoClass::Host => 31,
+        PseudoClass::Vendor(_) => 32,
+        PseudoClass::HostSelector(_) => 33,
+        PseudoClass::Where(_) | PseudoClass::Is(_) => 34,
+        PseudoClass::Not(_) => 35,
+        _ => 255,
+    }
+}
+
+fn simple_kind_tag(s: &SimpleSelector) -> u8 {
+    match s {
+        SimpleSelector::Nesting => 0,
+        SimpleSelector::Class(_) => 1,
+        SimpleSelector::Id(_) => 2,
+        SimpleSelector::Attribute(_) => 3,
+        SimpleSelector::PseudoClass(_) => 4,
+    }
+}
+
+/// 零堆键分配迭代结构序比较器：直接按 AST 字段字典序比较规范局部复合选择器，
+/// 彻底消除 `encode_*_key` 字节键拷贝与深层嵌套的 O(D × N) 子树重序列化。
+fn run_cmp_stack(mut stack: Vec<CmpPair<'_>>) -> Ordering {
+    while let Some(pair) = stack.pop() {
+        match pair {
+            CmpPair::Comp(a, b) => {
+                let ord = element_order_key(&a.element)
+                    .cmp(&element_order_key(&b.element))
+                    .then_with(|| a.simples.len().cmp(&b.simples.len()));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                for (sa, sb) in a.simples.iter().zip(b.simples.iter()).rev() {
+                    stack.push(CmpPair::Simple(sa, sb));
+                }
+            }
+            CmpPair::Simple(a, b) => {
+                let tag_ord = simple_kind_tag(a).cmp(&simple_kind_tag(b));
+                if tag_ord != Ordering::Equal {
+                    return tag_ord;
+                }
+                match (a, b) {
+                    (SimpleSelector::Nesting, SimpleSelector::Nesting) => {}
+                    (SimpleSelector::Class(ca), SimpleSelector::Class(cb))
+                    | (SimpleSelector::Id(ca), SimpleSelector::Id(cb)) => {
+                        let ord = ca.cmp(cb);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    (SimpleSelector::Attribute(aa), SimpleSelector::Attribute(ab)) => {
+                        let ns = |n| match n {
+                            AttrNamespace::Default => 0u8,
+                            AttrNamespace::Any => 1,
+                            AttrNamespace::None => 2,
+                        };
+                        let cs = |c| match c {
+                            AttrCaseSensitivity::Default => 0u8,
+                            AttrCaseSensitivity::Insensitive => 1,
+                            AttrCaseSensitivity::Sensitive => 2,
+                        };
+                        let ord = ns(aa.namespace)
+                            .cmp(&ns(ab.namespace))
+                            .then_with(|| cs(aa.case_sensitivity).cmp(&cs(ab.case_sensitivity)))
+                            .then_with(|| aa.name.cmp(&ab.name))
+                            .then_with(|| {
+                                attr_matcher_order_key(&aa.matcher)
+                                    .cmp(&attr_matcher_order_key(&ab.matcher))
+                            });
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    (SimpleSelector::PseudoClass(pa), SimpleSelector::PseudoClass(pb)) => {
+                        let ord = local_pseudo_tag(pa).cmp(&local_pseudo_tag(pb));
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                        match (pa, pb) {
+                            (PseudoClass::Vendor(va), PseudoClass::Vendor(vb)) => {
+                                let o = va.cmp(vb);
+                                if o != Ordering::Equal {
+                                    return o;
+                                }
+                            }
+                            (PseudoClass::HostSelector(ia), PseudoClass::HostSelector(ib)) => {
+                                stack.push(CmpPair::Comp(ia, ib));
+                            }
+                            (
+                                PseudoClass::Where(la) | PseudoClass::Is(la),
+                                PseudoClass::Where(lb) | PseudoClass::Is(lb),
+                            )
+                            | (PseudoClass::Not(la), PseudoClass::Not(lb)) => {
+                                let o = la.len().cmp(&lb.len());
+                                if o != Ordering::Equal {
+                                    return o;
+                                }
+                                for (lhs_b, rhs_b) in la.iter().zip(lb.iter()).rev() {
+                                    stack.push(CmpPair::Comp(&lhs_b.head, &rhs_b.head));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    Ordering::Equal
+}
+
+fn cmp_compound(a: &CompoundSelector, b: &CompoundSelector) -> Ordering {
+    run_cmp_stack(vec![CmpPair::Comp(a, b)])
+}
+
+fn cmp_simple(a: &SimpleSelector, b: &SimpleSelector) -> Ordering {
+    run_cmp_stack(vec![CmpPair::Simple(a, b)])
 }
 
 /// 收集纯局部复合选择器会读取的全部 [`PseudoStateFlags`]，用于交互状态翻转时按位过滤待重算位。
@@ -896,20 +909,28 @@ pub(crate) struct InternedCompoundEntry {
     pub(crate) state_deps: PseudoStateFlags,
 }
 
-/// 可独立实例化的有界复合选择器驻留池（支持并行单测在隔离池上验证溢出与原子性）。
+/// 可独立实例化的有界复合选择器驻留池（共享单一 `Arc<CompoundSelector>` 且受条目数与累计字节双重上限保护）。
 #[derive(Debug)]
 pub(crate) struct CompoundPool {
-    by_selector: HashMap<CompoundSelector, CompoundId>,
+    by_selector: HashMap<Arc<CompoundSelector>, CompoundId>,
     len: usize,
     limit: usize,
+    total_bytes: usize,
+    max_bytes: usize,
 }
 
 impl CompoundPool {
     pub(crate) fn new(limit: usize) -> Self {
+        Self::with_limits(limit, MAX_INTERNED_RELATION_POOL_BYTES)
+    }
+
+    pub(crate) fn with_limits(limit: usize, max_bytes: usize) -> Self {
         Self {
             by_selector: HashMap::new(),
             len: 0,
             limit: limit.min(MAX_INTERNED_RELATION_COMPOUNDS),
+            total_bytes: 0,
+            max_bytes,
         }
     }
 
@@ -918,15 +939,26 @@ impl CompoundPool {
         compounds: &[CompoundSelector],
     ) -> Result<(), RelationCapacityError> {
         let mut new_unique: HashSet<&CompoundSelector> = HashSet::new();
+        let mut added_bytes = 0usize;
         for comp in compounds {
-            if !self.by_selector.contains_key(comp) {
-                new_unique.insert(comp);
+            if !self.by_selector.contains_key(comp) && new_unique.insert(comp) {
+                let Some(comp_bytes) = super::sheet_descendant::compound_ast_bytes_within(
+                    comp,
+                    MAX_INTERNED_RELATION_COMPOUND_BYTES,
+                ) else {
+                    return Err(RelationCapacityError { limit: self.limit });
+                };
+                added_bytes = added_bytes.saturating_add(comp_bytes);
             }
         }
         if self
             .len
             .checked_add(new_unique.len())
             .is_none_or(|total| total > self.limit)
+            || self
+                .total_bytes
+                .checked_add(added_bytes)
+                .is_none_or(|total| total > self.max_bytes)
         {
             return Err(RelationCapacityError { limit: self.limit });
         }
@@ -944,12 +976,15 @@ impl CompoundPool {
         let id = CompoundId::from_index(idx)
             .expect("compound pool capacity was pre-checked before infallible intern");
         let state_deps = compound_local_state_deps(&comp);
+        let comp_bytes = super::sheet_descendant::compound_ast_bytes(&comp);
+        let shared = Arc::new(comp);
         let entry = InternedCompoundEntry {
-            selector: Arc::new(comp.clone()),
+            selector: Arc::clone(&shared),
             state_deps,
         };
         self.len += 1;
-        self.by_selector.insert(comp, id);
+        self.total_bytes = self.total_bytes.saturating_add(comp_bytes);
+        self.by_selector.insert(shared, id);
         (id, Some(entry))
     }
 

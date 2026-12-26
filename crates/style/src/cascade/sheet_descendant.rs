@@ -6,6 +6,7 @@
 //! `:is(...)`/`:where(...)`/`:nth-child(... of ...)`）时，才在编译期一次性构造有界剪枝视图，
 //! 并保留原始顶层分支的 W3C CSS Selectors 4 特异性。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use zenui_css::selector::{
@@ -111,14 +112,9 @@ fn compound_requires_class(root: &CompoundSelector, cls: &str) -> bool {
     vals.pop().unwrap_or(false)
 }
 
-enum ReachRoot<'a> {
-    Comp(&'a CompoundSelector),
-    Complex(&'a ComplexSelector),
-}
-
 /// 单源迭代计算存在性（`universal = false`）或全称（`universal = true`）的 `(desc, anchor)` 可达性，
 /// 杜绝深层 `FULL_CASCADE` 脱糖选择器在构表阶段触发调用栈溢出。
-fn eval_reach_pair(root: ReachRoot<'_>, label: Option<&str>, universal: bool) -> (bool, bool) {
+fn eval_reach_pair(root: &ComplexSelector, label: Option<&str>, universal: bool) -> (bool, bool) {
     enum Step<'a> {
         Comp(&'a CompoundSelector),
         Complex(&'a ComplexSelector),
@@ -126,10 +122,7 @@ fn eval_reach_pair(root: ReachRoot<'_>, label: Option<&str>, universal: bool) ->
         JoinBranches { count: usize },
         JoinComplex(&'a [(Combinator, CompoundSelector)]),
     }
-    let mut stack = vec![match root {
-        ReachRoot::Comp(c) => Step::Comp(c),
-        ReachRoot::Complex(cx) => Step::Complex(cx),
-    }];
+    let mut stack = vec![Step::Complex(root)];
     let mut vals: Vec<(bool, bool)> = Vec::new();
 
     while let Some(step) = stack.pop() {
@@ -257,25 +250,14 @@ fn eval_reach_pair(root: ReachRoot<'_>, label: Option<&str>, universal: bool) ->
     vals.pop().unwrap_or((false, false))
 }
 
-/// 计算复合选择器对目标锚点（`label = Some(cls)` 为携带 `.cls` 的元素，`None` 为任意祖先）的
-/// 存在性 `(may_desc, may_anchor)` 可达性。
-fn compound_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool, bool) {
-    eval_reach_pair(ReachRoot::Comp(comp), label, false)
-}
-
 /// 沿复杂选择器组合符链传播存在性 `(may_desc, may_anchor)`。
 fn complex_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool) {
-    eval_reach_pair(ReachRoot::Complex(complex), label, false)
-}
-
-/// 计算复合选择器的全称 `(must_desc, must_anchor)` 保证性。
-fn compound_always_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool, bool) {
-    eval_reach_pair(ReachRoot::Comp(comp), label, true)
+    eval_reach_pair(complex, label, false)
 }
 
 /// 沿复杂选择器组合符链传播全称 `(must_desc, must_anchor)` 保证性。
 fn complex_always_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool) {
-    eval_reach_pair(ReachRoot::Complex(complex), label, true)
+    eval_reach_pair(complex, label, true)
 }
 
 /// 单条复杂选择器是否作用于锚点的严格后代（而非仅作用于携带该类名的自身）。
@@ -311,36 +293,325 @@ fn reserve_fanout_slot<T>(out: &[T], extra_budget: &mut usize) -> Option<bool> {
     Some(true)
 }
 
+#[derive(Clone, Copy, Default)]
+struct ReachFlags {
+    may: (bool, bool),
+    always: (bool, bool),
+}
+
+/// 单个顶层复杂选择器的指针索引可达性表：单次 O(N) 后序遍历同时预计算全树每个
+/// `ComplexSelector` 与 `CompoundSelector` 的 `(may, always)` 可达性，
+/// 消除剪枝下潜期重复全子树遍历造成的 O(D × N) 退化；双表分离杜绝 `&complex.head` 与 `complex` 同址碰撞。
+struct ReachTable {
+    complex: HashMap<usize, ReachFlags>,
+    compound: HashMap<usize, ReachFlags>,
+}
+
+impl ReachTable {
+    fn build<E>(
+        root: &ComplexSelector,
+        label: Option<&str>,
+        charge: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        enum Step<'a> {
+            Comp(&'a CompoundSelector),
+            Complex(&'a ComplexSelector),
+            JoinComp {
+                ptr: usize,
+                count: usize,
+                init_anchor: bool,
+            },
+            JoinBranches {
+                count: usize,
+            },
+            JoinComplex {
+                ptr: usize,
+                tail: &'a [(Combinator, CompoundSelector)],
+            },
+        }
+        let mut table = Self {
+            complex: HashMap::new(),
+            compound: HashMap::new(),
+        };
+        let mut stack = vec![Step::Complex(root)];
+        let mut vals: Vec<ReachFlags> = Vec::new();
+        let entry_bytes = std::mem::size_of::<(usize, ReachFlags)>().saturating_add(2);
+
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Comp(comp) => {
+                    let ptr = (comp as *const CompoundSelector) as usize;
+                    let mut init_anchor = label.is_none();
+                    let mut sub_count = 0usize;
+                    for simple in &comp.simples {
+                        match simple {
+                            SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
+                                init_anchor = true;
+                            }
+                            SimpleSelector::PseudoClass(
+                                PseudoClass::Is(inner)
+                                | PseudoClass::Where(inner)
+                                | PseudoClass::NthChildOf(_, inner)
+                                | PseudoClass::NthLastChildOf(_, inner),
+                            ) if !inner.is_empty() => {
+                                sub_count += 1;
+                            }
+                            SimpleSelector::PseudoClass(PseudoClass::HostSelector(_)) => {
+                                sub_count += 1;
+                            }
+                            SimpleSelector::PseudoClass(PseudoClass::HostContext(_))
+                                if label.is_some() =>
+                            {
+                                sub_count += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if sub_count == 0 {
+                        let flags = ReachFlags {
+                            may: (false, init_anchor),
+                            always: (false, init_anchor),
+                        };
+                        if table.compound.len() >= table.compound.capacity() {
+                            let add = if table.compound.capacity() == 0 {
+                                8
+                            } else {
+                                table.compound.capacity().saturating_mul(2)
+                            };
+                            charge(add.saturating_mul(entry_bytes))?;
+                        }
+                        table.compound.insert(ptr, flags);
+                        vals.push(flags);
+                        continue;
+                    }
+                    stack.push(Step::JoinComp {
+                        ptr,
+                        count: sub_count,
+                        init_anchor,
+                    });
+                    for simple in comp.simples.iter().rev() {
+                        match simple {
+                            SimpleSelector::PseudoClass(
+                                PseudoClass::Is(inner)
+                                | PseudoClass::Where(inner)
+                                | PseudoClass::NthChildOf(_, inner)
+                                | PseudoClass::NthLastChildOf(_, inner),
+                            ) if !inner.is_empty() => {
+                                stack.push(Step::JoinBranches { count: inner.len() });
+                                for branch in inner.iter().rev() {
+                                    stack.push(Step::Complex(branch));
+                                }
+                            }
+                            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                                stack.push(Step::Comp(inner));
+                            }
+                            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
+                                if label.is_some() =>
+                            {
+                                stack.push(Step::Comp(inner));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Step::Complex(complex) => {
+                    let ptr = (complex as *const ComplexSelector) as usize;
+                    stack.push(Step::JoinComplex {
+                        ptr,
+                        tail: &complex.tail,
+                    });
+                    for (_, next) in complex.tail.iter().rev() {
+                        stack.push(Step::Comp(next));
+                    }
+                    stack.push(Step::Comp(&complex.head));
+                }
+                Step::JoinComp {
+                    ptr,
+                    count,
+                    init_anchor,
+                } => {
+                    let start = vals.len() - count;
+                    let mut may_d = false;
+                    let mut may_a = init_anchor;
+                    let mut alw_d = false;
+                    let mut alw_a = init_anchor;
+                    for &f in &vals[start..] {
+                        may_d |= f.may.0;
+                        may_a |= f.may.1;
+                        alw_d |= f.always.0;
+                        alw_a |= f.always.1;
+                    }
+                    vals.truncate(start);
+                    let flags = ReachFlags {
+                        may: (may_d, may_a || may_d),
+                        always: (alw_d, alw_a || alw_d),
+                    };
+                    if table.compound.len() >= table.compound.capacity() {
+                        let add = if table.compound.capacity() == 0 {
+                            8
+                        } else {
+                            table.compound.capacity().saturating_mul(2)
+                        };
+                        charge(add.saturating_mul(entry_bytes))?;
+                    }
+                    table.compound.insert(ptr, flags);
+                    vals.push(flags);
+                }
+                Step::JoinBranches { count } => {
+                    let start = vals.len() - count;
+                    let mut may_d = false;
+                    let mut may_a = false;
+                    let mut alw_d = true;
+                    let mut alw_a = true;
+                    for &f in &vals[start..] {
+                        may_d |= f.may.0;
+                        may_a |= f.may.1;
+                        alw_d &= f.always.0;
+                        alw_a &= f.always.1;
+                    }
+                    vals.truncate(start);
+                    vals.push(ReachFlags {
+                        may: (may_d, may_a),
+                        always: (alw_d, alw_a),
+                    });
+                }
+                Step::JoinComplex { ptr, tail } => {
+                    let start = vals.len() - (tail.len() + 1);
+                    let (mut may_d, mut may_a) = vals[start].may;
+                    let (mut alw_d, mut alw_a) = vals[start].always;
+                    for (i, (comb, _)) in tail.iter().enumerate() {
+                        let next = vals[start + 1 + i];
+                        let prop_may = match comb {
+                            Combinator::Child | Combinator::Descendant => may_a,
+                            Combinator::NextSibling | Combinator::SubsequentSibling => may_d,
+                        };
+                        may_d = prop_may || next.may.0;
+                        may_a = may_d || next.may.1;
+                        let prop_alw = match comb {
+                            Combinator::Child | Combinator::Descendant => alw_a,
+                            Combinator::NextSibling | Combinator::SubsequentSibling => alw_d,
+                        };
+                        alw_d = prop_alw || next.always.0;
+                        alw_a = alw_d || next.always.1;
+                    }
+                    vals.truncate(start);
+                    let flags = ReachFlags {
+                        may: (may_d, may_a),
+                        always: (alw_d, alw_a),
+                    };
+                    if table.complex.len() >= table.complex.capacity() {
+                        let add = if table.complex.capacity() == 0 {
+                            8
+                        } else {
+                            table.complex.capacity().saturating_mul(2)
+                        };
+                        charge(add.saturating_mul(entry_bytes))?;
+                    }
+                    table.complex.insert(ptr, flags);
+                    vals.push(flags);
+                }
+            }
+        }
+        Ok(table)
+    }
+
+    fn complex_flags(&self, complex: &ComplexSelector) -> ReachFlags {
+        self.complex
+            .get(&((complex as *const ComplexSelector) as usize))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn compound_flags(&self, comp: &CompoundSelector) -> ReachFlags {
+        self.compound
+            .get(&((comp as *const CompoundSelector) as usize))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+/// 仅克隆 `complex` 中除 `pos` 外的兄弟分量并装入 `replacement`，避免深层回溯期克隆再丢弃旧子树。
 fn replace_compound_at(
     complex: &ComplexSelector,
     pos: usize,
     replacement: CompoundSelector,
 ) -> ComplexSelector {
-    let mut cloned = complex.clone();
     if pos == 0 {
-        cloned.head = replacement;
+        ComplexSelector {
+            head: replacement,
+            tail: complex.tail.clone(),
+        }
     } else {
-        cloned.tail[pos - 1].1 = replacement;
+        let mut repl = Some(replacement);
+        let mut tail = Vec::with_capacity(complex.tail.len());
+        for (i, (comb, comp)) in complex.tail.iter().enumerate() {
+            if i + 1 == pos {
+                tail.push((*comb, repl.take().expect("replacement present")));
+            } else {
+                tail.push((*comb, comp.clone()));
+            }
+        }
+        ComplexSelector {
+            head: complex.head.clone(),
+            tail,
+        }
     }
-    cloned
+}
+
+/// 仅克隆 `comp` 中除 `replace_idx` 外的兄弟简单选择器并装入 `replacement`，消除回溯期 O(D × N) 克隆。
+fn clone_compound_replacing_simple(
+    comp: &CompoundSelector,
+    replace_idx: usize,
+    replacement: SimpleSelector,
+) -> CompoundSelector {
+    let mut repl = Some(replacement);
+    let mut simples = Vec::with_capacity(comp.simples.len());
+    for (i, s) in comp.simples.iter().enumerate() {
+        if i == replace_idx {
+            simples.push(repl.take().expect("replacement present"));
+        } else {
+            simples.push(s.clone());
+        }
+    }
+    CompoundSelector {
+        element: comp.element.clone(),
+        simples,
+        pseudo_element: comp.pseudo_element.clone(),
+    }
 }
 
 enum SelectorByteItem<'a> {
     Complex(&'a ComplexSelector),
     Compound(&'a CompoundSelector),
+    Simple(&'a SimpleSelector),
     PseudoElem(&'a PseudoElement),
 }
 
-fn selector_inner_heap_bytes(first: SelectorByteItem<'_>) -> usize {
-    let mut stack = vec![first];
-    let mut total = 0usize;
+fn selector_inner_heap_bytes_bounded(
+    initial: Vec<SelectorByteItem<'_>>,
+    init_total: usize,
+    max_bytes: usize,
+) -> Option<usize> {
+    if init_total > max_bytes {
+        return None;
+    }
+    let mut stack = initial;
+    let mut total = init_total;
+    macro_rules! add_bytes {
+        ($b:expr) => {{
+            total = total.saturating_add($b);
+            if total > max_bytes {
+                return None;
+            }
+        }};
+    }
     while let Some(item) = stack.pop() {
         match item {
             SelectorByteItem::Complex(c) => {
-                total = total.saturating_add(
+                add_bytes!(
                     c.tail
                         .len()
-                        .saturating_mul(std::mem::size_of::<(Combinator, CompoundSelector)>()),
+                        .saturating_mul(std::mem::size_of::<(Combinator, CompoundSelector)>())
                 );
                 stack.push(SelectorByteItem::Compound(&c.head));
                 for (_, comp) in &c.tail {
@@ -352,93 +623,86 @@ fn selector_inner_heap_bytes(first: SelectorByteItem<'_>) -> usize {
                     match el {
                         ElementSelector::Tag(s)
                         | ElementSelector::AnyNamespaceTag(s)
-                        | ElementSelector::NoNamespaceTag(s) => {
-                            total = total.saturating_add(s.len());
-                        }
+                        | ElementSelector::NoNamespaceTag(s) => add_bytes!(s.len()),
                         ElementSelector::Universal
                         | ElementSelector::AnyNamespaceUniversal
                         | ElementSelector::NoNamespaceUniversal => {}
                     }
                 }
-                total = total.saturating_add(
+                add_bytes!(
                     comp.simples
                         .len()
-                        .saturating_mul(std::mem::size_of::<SimpleSelector>()),
+                        .saturating_mul(std::mem::size_of::<SimpleSelector>())
                 );
                 for s in &comp.simples {
-                    match s {
-                        SimpleSelector::Class(name) | SimpleSelector::Id(name) => {
-                            total = total.saturating_add(name.len());
-                        }
-                        SimpleSelector::Attribute(attr) => {
-                            total = total.saturating_add(attr.name.len());
-                            if let Some(m) = &attr.matcher {
-                                let v = match m {
-                                    AttrMatcher::Exact(v)
-                                    | AttrMatcher::Includes(v)
-                                    | AttrMatcher::Prefix(v)
-                                    | AttrMatcher::Suffix(v)
-                                    | AttrMatcher::Substring(v)
-                                    | AttrMatcher::DashMatch(v) => v,
-                                };
-                                total = total.saturating_add(v.len());
-                            }
-                        }
-                        SimpleSelector::PseudoClass(pc) => match pc {
-                            PseudoClass::Vendor(v) => total = total.saturating_add(v.len()),
-                            PseudoClass::Lang(langs) => {
-                                total = total.saturating_add(
-                                    langs.len().saturating_mul(std::mem::size_of::<String>()),
-                                );
-                                for l in langs {
-                                    total = total.saturating_add(l.len());
-                                }
-                            }
-                            PseudoClass::Not(list)
-                            | PseudoClass::Is(list)
-                            | PseudoClass::Where(list)
-                            | PseudoClass::NthChildOf(_, list)
-                            | PseudoClass::NthLastChildOf(_, list) => {
-                                total = total.saturating_add(
-                                    list.len()
-                                        .saturating_mul(std::mem::size_of::<ComplexSelector>()),
-                                );
-                                for sub in list {
-                                    stack.push(SelectorByteItem::Complex(sub));
-                                }
-                            }
-                            PseudoClass::Has(rels) => {
-                                total = total.saturating_add(
-                                    rels.len()
-                                        .saturating_mul(std::mem::size_of::<RelativeSelector>()),
-                                );
-                                for r in rels {
-                                    stack.push(SelectorByteItem::Complex(&r.selector));
-                                }
-                            }
-                            PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
-                                total =
-                                    total.saturating_add(std::mem::size_of::<CompoundSelector>());
-                                stack.push(SelectorByteItem::Compound(inner));
-                            }
-                            _ => {}
-                        },
-                        SimpleSelector::Nesting => {}
-                    }
+                    stack.push(SelectorByteItem::Simple(s));
                 }
                 if let Some(pe) = &comp.pseudo_element {
                     stack.push(SelectorByteItem::PseudoElem(pe));
                 }
             }
+            SelectorByteItem::Simple(s) => match s {
+                SimpleSelector::Class(name) | SimpleSelector::Id(name) => add_bytes!(name.len()),
+                SimpleSelector::Attribute(attr) => {
+                    add_bytes!(attr.name.len());
+                    if let Some(m) = &attr.matcher {
+                        let v = match m {
+                            AttrMatcher::Exact(v)
+                            | AttrMatcher::Includes(v)
+                            | AttrMatcher::Prefix(v)
+                            | AttrMatcher::Suffix(v)
+                            | AttrMatcher::Substring(v)
+                            | AttrMatcher::DashMatch(v) => v,
+                        };
+                        add_bytes!(v.len());
+                    }
+                }
+                SimpleSelector::PseudoClass(pc) => match pc {
+                    PseudoClass::Vendor(v) => add_bytes!(v.len()),
+                    PseudoClass::Lang(langs) => {
+                        add_bytes!(langs.len().saturating_mul(std::mem::size_of::<String>()));
+                        for l in langs {
+                            add_bytes!(l.len());
+                        }
+                    }
+                    PseudoClass::Not(list)
+                    | PseudoClass::Is(list)
+                    | PseudoClass::Where(list)
+                    | PseudoClass::NthChildOf(_, list)
+                    | PseudoClass::NthLastChildOf(_, list) => {
+                        add_bytes!(
+                            list.len()
+                                .saturating_mul(std::mem::size_of::<ComplexSelector>())
+                        );
+                        for sub in list {
+                            stack.push(SelectorByteItem::Complex(sub));
+                        }
+                    }
+                    PseudoClass::Has(rels) => {
+                        add_bytes!(
+                            rels.len()
+                                .saturating_mul(std::mem::size_of::<RelativeSelector>())
+                        );
+                        for r in rels {
+                            stack.push(SelectorByteItem::Complex(&r.selector));
+                        }
+                    }
+                    PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+                        add_bytes!(std::mem::size_of::<CompoundSelector>());
+                        stack.push(SelectorByteItem::Compound(inner));
+                    }
+                    _ => {}
+                },
+                SimpleSelector::Nesting => {}
+            },
             SelectorByteItem::PseudoElem(pe) => match pe {
-                PseudoElement::Other(s) => total = total.saturating_add(s.len()),
+                PseudoElement::Other(s) => add_bytes!(s.len()),
                 PseudoElement::Slotted(inner) => {
-                    total = total.saturating_add(std::mem::size_of::<CompoundSelector>());
+                    add_bytes!(std::mem::size_of::<CompoundSelector>());
                     stack.push(SelectorByteItem::Compound(inner));
                 }
                 PseudoElement::Chained(a, b) => {
-                    total = total
-                        .saturating_add(std::mem::size_of::<PseudoElement>().saturating_mul(2));
+                    add_bytes!(std::mem::size_of::<PseudoElement>().saturating_mul(2));
                     stack.push(SelectorByteItem::PseudoElem(a));
                     stack.push(SelectorByteItem::PseudoElem(b));
                 }
@@ -449,20 +713,83 @@ fn selector_inner_heap_bytes(first: SelectorByteItem<'_>) -> usize {
             },
         }
     }
-    total
+    Some(total)
 }
 
 /// 迭代计算完整克隆一个 `ComplexSelector` 的精确堆字节占用（零调用栈递归）。
 pub(crate) fn complex_ast_bytes(complex: &ComplexSelector) -> usize {
-    std::mem::size_of::<ComplexSelector>().saturating_add(selector_inner_heap_bytes(
-        SelectorByteItem::Complex(complex),
-    ))
+    selector_inner_heap_bytes_bounded(
+        vec![SelectorByteItem::Complex(complex)],
+        std::mem::size_of::<ComplexSelector>(),
+        usize::MAX,
+    )
+    .unwrap_or(usize::MAX)
+}
+
+/// 仅计算 `complex` 除 `skip_pos` 外其余兄弟分量的克隆字节数（不遍历被替换子树，避免 O(D × N)）。
+fn complex_ast_bytes_except(complex: &ComplexSelector, skip_pos: usize) -> usize {
+    let mut stack = Vec::new();
+    if skip_pos != 0 {
+        stack.push(SelectorByteItem::Compound(&complex.head));
+    }
+    for (i, (_, comp)) in complex.tail.iter().enumerate() {
+        if i + 1 != skip_pos {
+            stack.push(SelectorByteItem::Compound(comp));
+        }
+    }
+    let init = std::mem::size_of::<ComplexSelector>().saturating_add(
+        complex
+            .tail
+            .len()
+            .saturating_mul(std::mem::size_of::<(Combinator, CompoundSelector)>()),
+    );
+    selector_inner_heap_bytes_bounded(stack, init, usize::MAX).unwrap_or(usize::MAX)
 }
 
 /// 迭代计算完整克隆一个 `CompoundSelector` 的精确堆字节占用（零调用栈递归）。
 pub(crate) fn compound_ast_bytes(comp: &CompoundSelector) -> usize {
-    std::mem::size_of::<CompoundSelector>()
-        .saturating_add(selector_inner_heap_bytes(SelectorByteItem::Compound(comp)))
+    compound_ast_bytes_within(comp, usize::MAX).unwrap_or(usize::MAX)
+}
+
+/// 在 `max_bytes` 上限内短路估算 `CompoundSelector` 字节占用；超限时立即返回 `None`。
+pub(crate) fn compound_ast_bytes_within(
+    comp: &CompoundSelector,
+    max_bytes: usize,
+) -> Option<usize> {
+    selector_inner_heap_bytes_bounded(
+        vec![SelectorByteItem::Compound(comp)],
+        std::mem::size_of::<CompoundSelector>(),
+        max_bytes,
+    )
+}
+
+/// 仅计算 `comp` 除 `skip_idx` 外其余兄弟简单选择器的克隆字节数（不遍历被替换子树，避免 O(D × N)）。
+fn compound_ast_bytes_except_simple(comp: &CompoundSelector, skip_idx: usize) -> usize {
+    let mut init = std::mem::size_of::<CompoundSelector>().saturating_add(
+        comp.simples
+            .len()
+            .saturating_mul(std::mem::size_of::<SimpleSelector>()),
+    );
+    if let Some(el) = &comp.element {
+        match el {
+            ElementSelector::Tag(s)
+            | ElementSelector::AnyNamespaceTag(s)
+            | ElementSelector::NoNamespaceTag(s) => init = init.saturating_add(s.len()),
+            ElementSelector::Universal
+            | ElementSelector::AnyNamespaceUniversal
+            | ElementSelector::NoNamespaceUniversal => {}
+        }
+    }
+    let mut stack = Vec::new();
+    for (i, s) in comp.simples.iter().enumerate() {
+        if i != skip_idx {
+            stack.push(SelectorByteItem::Simple(s));
+        }
+    }
+    if let Some(pe) = &comp.pseudo_element {
+        stack.push(SelectorByteItem::PseudoElem(pe));
+    }
+    selector_inner_heap_bytes_bounded(stack, init, usize::MAX).unwrap_or(usize::MAX)
 }
 
 /// 迭代将复杂选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的析取复杂选择器（零调用栈递归）。
@@ -507,6 +834,8 @@ fn prune_complex_for_need_budgeted<E>(
         Compound(Vec<CompoundSelector>),
     }
 
+    let reach_table = ReachTable::build(root, label, charge)?;
+
     let mut stack: Vec<PruneFrame<'_>> = vec![PruneFrame::Complex {
         complex: root,
         need_desc,
@@ -535,23 +864,21 @@ fn prune_complex_for_need_budgeted<E>(
                             *extra_budget += 1;
                         }
                     } else {
+                        let sibling_bytes = complex_ast_bytes_except(complex, cur_pos);
                         for replacement in sub {
-                            charge(complex_ast_bytes(complex))?;
+                            charge(sibling_bytes)?;
                             out.push(replace_compound_at(complex, cur_pos, replacement));
                         }
                     }
                 } else if *pos == 0 {
-                    if satisfies(
-                        complex_always_reach(complex, label),
-                        *need_desc,
-                        *need_anchor,
-                    ) {
+                    let flags = reach_table.complex_flags(complex);
+                    if satisfies(flags.always, *need_desc, *need_anchor) {
                         charge(complex_ast_bytes(complex))?;
                         returned = Some(PruneRes::Complex(vec![(*complex).clone()]));
                         stack.pop();
                         continue;
                     }
-                    if !satisfies(complex_reach(complex, label), *need_desc, *need_anchor) {
+                    if !satisfies(flags.may, *need_desc, *need_anchor) {
                         returned = Some(PruneRes::Complex(Vec::new()));
                         stack.pop();
                         continue;
@@ -642,14 +969,13 @@ fn prune_complex_for_need_budgeted<E>(
                                     *extra_budget += 1;
                                 }
                             } else {
-                                charge(compound_ast_bytes(comp))?;
-                                let mut cloned = (*comp).clone();
-                                cloned.simples[s_idx] = SimpleSelector::PseudoClass(if *is_where {
+                                charge(compound_ast_bytes_except_simple(comp, s_idx))?;
+                                let repl = SimpleSelector::PseudoClass(if *is_where {
                                     PseudoClass::Where(branches)
                                 } else {
                                     PseudoClass::Is(branches)
                                 });
-                                out.push(cloned);
+                                out.push(clone_compound_replacing_simple(comp, s_idx, repl));
                             }
                         }
                         (CompChildKind::NthOf { next_branch }, PruneRes::Complex(sub)) => {
@@ -696,13 +1022,16 @@ fn prune_complex_for_need_budgeted<E>(
                                     *extra_budget += 1;
                                 }
                             } else {
+                                let sibling_bytes = compound_ast_bytes_except_simple(comp, s_idx);
                                 for h in sub {
-                                    charge(compound_ast_bytes(comp))?;
-                                    let mut cloned = (*comp).clone();
-                                    cloned.simples[s_idx] = SimpleSelector::PseudoClass(
-                                        PseudoClass::HostSelector(Box::new(h)),
-                                    );
-                                    out.push(cloned);
+                                    charge(sibling_bytes)?;
+                                    out.push(clone_compound_replacing_simple(
+                                        comp,
+                                        s_idx,
+                                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(
+                                            Box::new(h),
+                                        )),
+                                    ));
                                 }
                             }
                         }
@@ -712,26 +1041,30 @@ fn prune_complex_for_need_budgeted<E>(
                                     *extra_budget += 1;
                                 }
                             } else {
+                                let sibling_bytes = compound_ast_bytes_except_simple(comp, s_idx);
                                 for h in sub {
-                                    charge(compound_ast_bytes(comp))?;
-                                    let mut cloned = (*comp).clone();
-                                    cloned.simples[s_idx] = SimpleSelector::PseudoClass(
-                                        PseudoClass::HostContext(Box::new(h)),
-                                    );
-                                    out.push(cloned);
+                                    charge(sibling_bytes)?;
+                                    out.push(clone_compound_replacing_simple(
+                                        comp,
+                                        s_idx,
+                                        SimpleSelector::PseudoClass(PseudoClass::HostContext(
+                                            Box::new(h),
+                                        )),
+                                    ));
                                 }
                             }
                         }
                         _ => unreachable!(),
                     }
                 } else if *idx == 0 {
-                    if satisfies(compound_always_reach(comp, label), *need_desc, *need_anchor) {
+                    let flags = reach_table.compound_flags(comp);
+                    if satisfies(flags.always, *need_desc, *need_anchor) {
                         charge(compound_ast_bytes(comp))?;
                         returned = Some(PruneRes::Compound(vec![(*comp).clone()]));
                         stack.pop();
                         continue;
                     }
-                    if !satisfies(compound_reach(comp, label), *need_desc, *need_anchor) {
+                    if !satisfies(flags.may, *need_desc, *need_anchor) {
                         returned = Some(PruneRes::Compound(Vec::new()));
                         stack.pop();
                         continue;

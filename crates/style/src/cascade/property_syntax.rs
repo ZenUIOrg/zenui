@@ -19,7 +19,7 @@ use super::capability_calc::{
     CalcExpected, as_ident_lower, calc_contains_percentage, check_calc_type, is_angle_unit,
     is_angle_value, is_color_value, is_finite_calc_expected, is_finite_number, is_frequency_unit,
     is_length_percentage, is_length_value, is_non_negative_length_value, is_number_or_percentage,
-    is_resolution_unit, is_time_unit, top_level_numbers_are_integers,
+    is_resolution_unit, is_time_unit,
 };
 use super::capability_images::{is_full_cascade_image_value, is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
@@ -35,7 +35,15 @@ use super::shorthand::serialize_css_value_raw;
 use super::value::{css_value_contains_attr, css_value_contains_var};
 
 pub(crate) use zenui_css::property_syntax::{
-    CssSyntaxDef as ParsedPropertySyntax, SyntaxComponent, SyntaxDataType, SyntaxMultiplier,
+    CssSyntaxDef as ParsedPropertySyntax, SyntaxDataType, SyntaxMultiplier,
+};
+
+#[path = "property_syntax_facts.rs"]
+mod facts;
+
+use facts::{
+    RawInitFacts, SyntaxComponentRef, SyntaxDataTypeRef, summarize_public_syntax_for_diag,
+    truncate_diag_text, visit_public_syntax_components,
 };
 
 /// 按 CSS Properties & Values API Level 1 解析 `@property` `syntax` 描述串。
@@ -337,14 +345,14 @@ pub(crate) fn is_any_transform_fn(v: &CssValue) -> bool {
     is_any_2d_transform_fn(v) || is_3d_transform_fn(v)
 }
 
-fn matches_transform_component_with(
-    comp: &SyntaxComponent,
+fn matches_transform_component_ref(
+    comp: SyntaxComponentRef<'_>,
     v: &CssValue,
     pred: fn(&CssValue) -> bool,
 ) -> bool {
     let check_single = |item: &CssValue| match comp.data_type {
-        SyntaxDataType::TransformFunction => pred(item),
-        SyntaxDataType::TransformList => match item {
+        SyntaxDataTypeRef::TransformFunction => pred(item),
+        SyntaxDataTypeRef::TransformList => match item {
             CssValue::List {
                 separator: ListSeparator::Space,
                 items,
@@ -391,50 +399,6 @@ fn value_contains_transform_kind(v: &CssValue, pred: fn(&CssValue) -> bool) -> b
         }
     }
     false
-}
-
-/// 按 CSS Properties & Values Level 1 对字面 `<custom-ident>` 执行码点级大小写敏感匹配。
-pub(crate) fn matches_literal_ident_component(
-    expected: &str,
-    multiplier: SyntaxMultiplier,
-    raw: &str,
-) -> bool {
-    let Ok(tokens) = tokenize(raw) else {
-        return false;
-    };
-    let non_ws: Vec<&CssToken> = tokens
-        .iter()
-        .map(|t| &t.token)
-        .filter(|t| !matches!(t, CssToken::Whitespace))
-        .collect();
-    match multiplier {
-        SyntaxMultiplier::Single => {
-            matches!(non_ws.as_slice(), [CssToken::Ident(actual)] if actual == expected)
-        }
-        SyntaxMultiplier::Plus => {
-            !non_ws.is_empty()
-                && non_ws
-                    .iter()
-                    .all(|tok| matches!(tok, CssToken::Ident(actual) if actual == expected))
-        }
-        SyntaxMultiplier::Hash => {
-            if non_ws.is_empty() {
-                return false;
-            }
-            let mut expect_ident = true;
-            for tok in &non_ws {
-                if expect_ident {
-                    if !matches!(tok, CssToken::Ident(actual) if actual == expected) {
-                        return false;
-                    }
-                } else if !matches!(tok, CssToken::Comma) {
-                    return false;
-                }
-                expect_ident = !expect_ident;
-            }
-            !expect_ident
-        }
-    }
 }
 
 /// 校验通用语法 `syntax: "*"` 的 `initial-value` 词法合法性。
@@ -697,23 +661,53 @@ fn matches_single_syntax_type(
     }
 }
 
-fn matches_syntax_component(
-    comp: &SyntaxComponent,
-    val: &CssValue,
-    raw: &str,
+fn matches_single_syntax_type_ref(
+    data_type: SyntaxDataTypeRef<'_>,
+    v: &CssValue,
     allow_relative_lengths: bool,
     full_cascade: bool,
 ) -> bool {
-    if let SyntaxDataType::LiteralIdent(expected) = &comp.data_type {
-        return matches_literal_ident_component(expected, comp.multiplier, raw);
+    let owned_match = match data_type {
+        SyntaxDataTypeRef::Length => &SyntaxDataType::Length,
+        SyntaxDataTypeRef::Percentage => &SyntaxDataType::Percentage,
+        SyntaxDataTypeRef::LengthPercentage => &SyntaxDataType::LengthPercentage,
+        SyntaxDataTypeRef::Color => &SyntaxDataType::Color,
+        SyntaxDataTypeRef::Number => &SyntaxDataType::Number,
+        SyntaxDataTypeRef::Integer => &SyntaxDataType::Integer,
+        SyntaxDataTypeRef::Angle => &SyntaxDataType::Angle,
+        SyntaxDataTypeRef::Time => &SyntaxDataType::Time,
+        SyntaxDataTypeRef::Resolution => &SyntaxDataType::Resolution,
+        SyntaxDataTypeRef::CustomIdent => &SyntaxDataType::CustomIdent,
+        SyntaxDataTypeRef::String => &SyntaxDataType::String,
+        SyntaxDataTypeRef::Url => &SyntaxDataType::Url,
+        SyntaxDataTypeRef::Image => &SyntaxDataType::Image,
+        SyntaxDataTypeRef::TransformFunction => &SyntaxDataType::TransformFunction,
+        SyntaxDataTypeRef::TransformList => &SyntaxDataType::TransformList,
+        SyntaxDataTypeRef::LiteralIdent(_) => return false,
+    };
+    matches_single_syntax_type(owned_match, v, allow_relative_lengths, full_cascade)
+}
+
+fn matches_syntax_component_ref(
+    comp: SyntaxComponentRef<'_>,
+    val: &CssValue,
+    facts: &RawInitFacts,
+    allow_relative_lengths: bool,
+    full_cascade: bool,
+) -> bool {
+    if let SyntaxDataTypeRef::LiteralIdent(expected) = comp.data_type {
+        return facts.matches_literal_ident(expected, comp.multiplier);
     }
-    if matches!(comp.data_type, SyntaxDataType::Integer) && !top_level_numbers_are_integers(raw) {
+    if matches!(comp.data_type, SyntaxDataTypeRef::Integer) && !facts.top_level_numbers_are_ints {
         return false;
     }
     match comp.multiplier {
-        SyntaxMultiplier::Single => {
-            matches_single_syntax_type(&comp.data_type, val, allow_relative_lengths, full_cascade)
-        }
+        SyntaxMultiplier::Single => matches_single_syntax_type_ref(
+            comp.data_type,
+            val,
+            allow_relative_lengths,
+            full_cascade,
+        ),
         SyntaxMultiplier::Plus => match val {
             CssValue::List {
                 separator: ListSeparator::Space,
@@ -721,8 +715,8 @@ fn matches_syntax_component(
             } => {
                 !items.is_empty()
                     && items.iter().all(|item| {
-                        matches_single_syntax_type(
-                            &comp.data_type,
+                        matches_single_syntax_type_ref(
+                            comp.data_type,
                             item,
                             allow_relative_lengths,
                             full_cascade,
@@ -734,8 +728,8 @@ fn matches_syntax_component(
                 ..
             }
             | CssValue::Empty => false,
-            other => matches_single_syntax_type(
-                &comp.data_type,
+            other => matches_single_syntax_type_ref(
+                comp.data_type,
                 other,
                 allow_relative_lengths,
                 full_cascade,
@@ -748,8 +742,8 @@ fn matches_syntax_component(
             } => {
                 !items.is_empty()
                     && items.iter().all(|item| {
-                        matches_single_syntax_type(
-                            &comp.data_type,
+                        matches_single_syntax_type_ref(
+                            comp.data_type,
                             item,
                             allow_relative_lengths,
                             full_cascade,
@@ -757,8 +751,8 @@ fn matches_syntax_component(
                     })
             }
             CssValue::Empty => false,
-            other => matches_single_syntax_type(
-                &comp.data_type,
+            other => matches_single_syntax_type_ref(
+                comp.data_type,
                 other,
                 allow_relative_lengths,
                 full_cascade,
@@ -767,7 +761,7 @@ fn matches_syntax_component(
     }
 }
 
-/// 校验运行期自定义属性值是否匹配 [`PropertySyntax`]（迭代遍历 `Union`，避免深度构造导致栈溢出）。
+/// 零克隆校验运行期自定义属性值是否匹配 [`PropertySyntax`]（迭代遍历 `Union` 并单次词法化 `raw`）。
 pub(crate) fn matches_public_syntax_runtime(
     syntax: &PropertySyntax,
     val: &CssValue,
@@ -780,6 +774,7 @@ pub(crate) fn matches_public_syntax_runtime(
     if css_value_contains_var(val) || css_value_contains_attr(val) {
         return false;
     }
+    let facts = RawInitFacts::from_raw(raw);
     let mut stack = vec![syntax];
     while let Some(node) = stack.pop() {
         match node {
@@ -795,23 +790,23 @@ pub(crate) fn matches_public_syntax_runtime(
                 } else {
                     SyntaxMultiplier::Hash
                 };
-                if let Some(dt) = public_atom_to_data_type(inner) {
-                    let comp = SyntaxComponent {
+                if let Some(dt) = SyntaxDataTypeRef::from_public_atom(inner) {
+                    let comp = SyntaxComponentRef {
                         data_type: dt,
                         multiplier: m,
                     };
-                    if matches_syntax_component(&comp, val, raw, true, full_cascade) {
+                    if matches_syntax_component_ref(comp, val, &facts, true, full_cascade) {
                         return true;
                     }
                 }
             }
             atom => {
-                if let Some(dt) = public_atom_to_data_type(atom) {
-                    let comp = SyntaxComponent {
+                if let Some(dt) = SyntaxDataTypeRef::from_public_atom(atom) {
+                    let comp = SyntaxComponentRef {
                         data_type: dt,
                         multiplier: SyntaxMultiplier::Single,
                     };
-                    if matches_syntax_component(&comp, val, raw, true, full_cascade) {
+                    if matches_syntax_component_ref(comp, val, &facts, true, full_cascade) {
                         return true;
                     }
                 }
@@ -819,40 +814,6 @@ pub(crate) fn matches_public_syntax_runtime(
         }
     }
     false
-}
-
-fn public_atom_to_data_type(atom: &PropertySyntax) -> Option<SyntaxDataType> {
-    Some(match atom {
-        PropertySyntax::Length => SyntaxDataType::Length,
-        PropertySyntax::Percentage => SyntaxDataType::Percentage,
-        PropertySyntax::LengthPercentage => SyntaxDataType::LengthPercentage,
-        PropertySyntax::Color => SyntaxDataType::Color,
-        PropertySyntax::Number => SyntaxDataType::Number,
-        PropertySyntax::Integer => SyntaxDataType::Integer,
-        PropertySyntax::Angle => SyntaxDataType::Angle,
-        PropertySyntax::Time => SyntaxDataType::Time,
-        PropertySyntax::Resolution => SyntaxDataType::Resolution,
-        PropertySyntax::CustomIdent => SyntaxDataType::CustomIdent,
-        PropertySyntax::StringVal => SyntaxDataType::String,
-        PropertySyntax::Url => SyntaxDataType::Url,
-        PropertySyntax::Image => SyntaxDataType::Image,
-        PropertySyntax::TransformFunction => SyntaxDataType::TransformFunction,
-        PropertySyntax::TransformList => SyntaxDataType::TransformList,
-        PropertySyntax::Ident(s) => {
-            if s.is_empty()
-                || matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-                )
-            {
-                return None;
-            }
-            SyntaxDataType::LiteralIdent(s.clone())
-        }
-        PropertySyntax::Universal | PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => {
-            return None;
-        }
-    })
 }
 
 fn is_valid_full_cascade_parsed_property(
@@ -873,23 +834,46 @@ fn is_valid_full_cascade_parsed_property(
             if !is_computationally_independent(&parsed_val) {
                 return false;
             }
-            components
-                .iter()
-                .any(|comp| matches_syntax_component(comp, &parsed_val, raw_init, false, true))
+            let facts = RawInitFacts::from_raw(raw_init);
+            components.iter().any(|comp| {
+                matches_syntax_component_ref(
+                    SyntaxComponentRef {
+                        data_type: SyntaxDataTypeRef::from_owned(&comp.data_type),
+                        multiplier: comp.multiplier,
+                    },
+                    &parsed_val,
+                    &facts,
+                    false,
+                    true,
+                )
+            })
         }
     }
 }
 
-/// 校验已解析的 `FULL_CASCADE` `@property` 语法树与初始值是否满足 CSS Properties & Values Level 1 规范
+/// 零克隆校验已解析的 `FULL_CASCADE` `@property` 语法树与初始值是否满足 CSS Properties & Values Level 1 规范
 /// （供二进制载荷 `FULL_CASCADE` 路径复用同一单源校验）。
 pub(super) fn is_valid_full_cascade_property_parts(
     syntax: &PropertySyntax,
     initial_value: Option<&str>,
 ) -> bool {
-    let Some(parsed_syntax) = public_syntax_to_parsed(syntax) else {
+    if *syntax == PropertySyntax::Universal {
+        return initial_value.is_none_or(is_valid_universal_initial_value);
+    }
+    let Some(raw_init) = initial_value else {
         return false;
     };
-    is_valid_full_cascade_parsed_property(&parsed_syntax, initial_value)
+    let Ok(parsed_val) = parse_value(raw_init) else {
+        return false;
+    };
+    if !is_computationally_independent(&parsed_val) {
+        return false;
+    }
+    let facts = RawInitFacts::from_raw(raw_init);
+    visit_public_syntax_components(syntax, |comp| {
+        matches_syntax_component_ref(comp, &parsed_val, &facts, false, true)
+    })
+    .unwrap_or(false)
 }
 
 /// 校验 `FULL_CASCADE` 下的 `@property` 注册是否合法（非法时由构表层按规范静默忽略）。
@@ -906,51 +890,6 @@ pub(crate) fn is_valid_full_cascade_property_rule(rule: &PropertyRule) -> bool {
     is_valid_full_cascade_parsed_property(&parsed_syntax, rule.initial_value.as_deref())
 }
 
-fn public_syntax_to_parsed(syntax: &PropertySyntax) -> Option<ParsedPropertySyntax> {
-    if *syntax == PropertySyntax::Universal {
-        return Some(ParsedPropertySyntax::Universal);
-    }
-    let mut components = Vec::new();
-    let mut stack = vec![syntax];
-    while let Some(node) = stack.pop() {
-        match node {
-            PropertySyntax::Union(branches) => {
-                for branch in branches.iter().rev() {
-                    stack.push(branch);
-                }
-            }
-            PropertySyntax::Multiplier(inner, sep) => {
-                let multiplier = match sep {
-                    '+' => SyntaxMultiplier::Plus,
-                    '#' => SyntaxMultiplier::Hash,
-                    _ => return None,
-                };
-                let data_type = public_atom_to_data_type(inner)?;
-                if matches!(data_type, SyntaxDataType::TransformList) {
-                    return None;
-                }
-                components.push(SyntaxComponent {
-                    data_type,
-                    multiplier,
-                });
-            }
-            PropertySyntax::Universal => return None,
-            atom => {
-                let data_type = public_atom_to_data_type(atom)?;
-                components.push(SyntaxComponent {
-                    data_type,
-                    multiplier: SyntaxMultiplier::Single,
-                });
-            }
-        }
-    }
-    if components.is_empty() {
-        None
-    } else {
-        Some(ParsedPropertySyntax::Components(components))
-    }
-}
-
 fn check_parsed_syntax_initial_value(
     target: &str,
     syntax_desc: &str,
@@ -962,8 +901,9 @@ fn check_parsed_syntax_initial_value(
             if let Some(raw_init) = initial_value
                 && !is_valid_universal_initial_value(raw_init)
             {
+                let init_diag = truncate_diag_text(raw_init, 128);
                 return Err(CapabilityError::new(
-                    format!("{target} (initial-value: {raw_init})"),
+                    format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
                         reason: "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords",
                         suggestion: "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`",
@@ -983,8 +923,9 @@ fn check_parsed_syntax_initial_value(
                 ));
             };
             let parsed_val = parse_value(raw_init).map_err(|_| {
+                let init_diag = truncate_diag_text(raw_init, 128);
                 CapabilityError::new(
-                    format!("{target} (initial-value: {raw_init})"),
+                    format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
                         reason: "malformed `@property initial-value`",
                         suggestion: "provide a valid CSS value matching the declared `syntax`",
@@ -992,26 +933,46 @@ fn check_parsed_syntax_initial_value(
                 )
             })?;
             if !is_computationally_independent(&parsed_val) {
+                let init_diag = truncate_diag_text(raw_init, 128);
                 return Err(CapabilityError::new(
-                    format!("{target} (initial-value: {raw_init})"),
+                    format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
                         reason: "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)",
                         suggestion: "use an absolute length (e.g. `0px`), color, percentage, number, or keyword",
                     },
                 ));
             }
-            if !components
-                .iter()
-                .any(|comp| matches_syntax_component(comp, &parsed_val, raw_init, false, false))
-            {
+            let facts = RawInitFacts::from_raw(raw_init);
+            let matched = components.iter().any(|comp| {
+                matches_syntax_component_ref(
+                    SyntaxComponentRef {
+                        data_type: SyntaxDataTypeRef::from_owned(&comp.data_type),
+                        multiplier: comp.multiplier,
+                    },
+                    &parsed_val,
+                    &facts,
+                    false,
+                    false,
+                )
+            });
+            if !matched {
                 let matches_any_transform = components.iter().any(|comp| {
-                    matches_transform_component_with(comp, &parsed_val, is_any_transform_fn)
+                    matches_transform_component_ref(
+                        SyntaxComponentRef {
+                            data_type: SyntaxDataTypeRef::from_owned(&comp.data_type),
+                            multiplier: comp.multiplier,
+                        },
+                        &parsed_val,
+                        is_any_transform_fn,
+                    )
                 });
+                let syn_diag = truncate_diag_text(syntax_desc, 128);
+                let init_diag = truncate_diag_text(raw_init, 128);
                 if matches_any_transform
                     && value_contains_transform_kind(&parsed_val, is_3d_transform_fn)
                 {
                     return Err(CapabilityError::new(
-                        format!("{target} (syntax: {syntax_desc}, initial-value: {raw_init})"),
+                        format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                         CapabilityStatus::Unsupported {
                             reason: "3D transforms are outside ZenUI's 2D paint transform model",
                             suggestion: "use 2D `translate`, `scale`, or `rotate`",
@@ -1019,7 +980,7 @@ fn check_parsed_syntax_initial_value(
                     ));
                 }
                 return Err(CapabilityError::new(
-                    format!("{target} (syntax: {syntax_desc}, initial-value: {raw_init})"),
+                    format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
                         reason: "`@property initial-value` does not match the declared `syntax`",
                         suggestion: "ensure `initial-value` conforms to one of the types listed in `syntax`",
@@ -1042,23 +1003,108 @@ pub(super) fn check_registered_property_for_current(
     )
 }
 
+/// 零克隆校验 `CURRENT` 下已解码的 `@property` 语法与初始值（不克隆 `PropertySyntax`，
+/// 仅在错误路径生成 ≤ 128 字节有界诊断摘要，并单次词法化 `initial-value` 避免 Union 退化）。
 pub(super) fn check_registered_property_parts_for_current(
     name: &str,
     syntax: &PropertySyntax,
     initial_value: Option<&str>,
 ) -> Result<(), CapabilityError> {
     let target = format!("@property {name}");
-    let Some(parsed_syntax) = public_syntax_to_parsed(syntax) else {
+    if *syntax == PropertySyntax::Universal {
+        if let Some(raw_init) = initial_value
+            && !is_valid_universal_initial_value(raw_init)
+        {
+            let init_diag = truncate_diag_text(raw_init, 128);
+            return Err(CapabilityError::new(
+                format!("{target} (initial-value: {init_diag})"),
+                CapabilityStatus::Unsupported {
+                    reason: "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords",
+                    suggestion: "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`",
+                },
+            ));
+        }
+        return Ok(());
+    }
+    let Some(raw_init) = initial_value else {
+        if visit_public_syntax_components(syntax, |_| false).is_none() {
+            let syn_diag = summarize_public_syntax_for_diag(syntax);
+            return Err(CapabilityError::new(
+                format!("{target} (syntax: {syn_diag})"),
+                CapabilityStatus::Unsupported {
+                    reason: "invalid CSS `@property` `syntax` definition",
+                    suggestion: "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components",
+                },
+            ));
+        }
         return Err(CapabilityError::new(
-            format!("{target} (syntax: {syntax:?})"),
+            target,
+            CapabilityStatus::Unsupported {
+                reason: "typed `@property` registrations (non-`*` syntax) require an `initial-value`",
+                suggestion: "add a computationally independent `initial-value` matching `syntax`",
+            },
+        ));
+    };
+    let parsed_val = parse_value(raw_init).map_err(|_| {
+        let init_diag = truncate_diag_text(raw_init, 128);
+        CapabilityError::new(
+            format!("{target} (initial-value: {init_diag})"),
+            CapabilityStatus::Unsupported {
+                reason: "malformed `@property initial-value`",
+                suggestion: "provide a valid CSS value matching the declared `syntax`",
+            },
+        )
+    })?;
+    if !is_computationally_independent(&parsed_val) {
+        let init_diag = truncate_diag_text(raw_init, 128);
+        return Err(CapabilityError::new(
+            format!("{target} (initial-value: {init_diag})"),
+            CapabilityStatus::Unsupported {
+                reason: "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)",
+                suggestion: "use an absolute length (e.g. `0px`), color, percentage, number, or keyword",
+            },
+        ));
+    }
+    let facts = RawInitFacts::from_raw(raw_init);
+    let mut matches_any_transform = false;
+    let Some(matched) = visit_public_syntax_components(syntax, |comp| {
+        if !matches_any_transform
+            && matches_transform_component_ref(comp, &parsed_val, is_any_transform_fn)
+        {
+            matches_any_transform = true;
+        }
+        matches_syntax_component_ref(comp, &parsed_val, &facts, false, false)
+    }) else {
+        let syn_diag = summarize_public_syntax_for_diag(syntax);
+        return Err(CapabilityError::new(
+            format!("{target} (syntax: {syn_diag})"),
             CapabilityStatus::Unsupported {
                 reason: "invalid CSS `@property` `syntax` definition",
                 suggestion: "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components",
             },
         ));
     };
-    let syntax_desc = format!("{syntax:?}");
-    check_parsed_syntax_initial_value(&target, &syntax_desc, &parsed_syntax, initial_value)
+    if !matched {
+        let syn_diag = summarize_public_syntax_for_diag(syntax);
+        let init_diag = truncate_diag_text(raw_init, 128);
+        if matches_any_transform && value_contains_transform_kind(&parsed_val, is_3d_transform_fn) {
+            return Err(CapabilityError::new(
+                format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
+                CapabilityStatus::Unsupported {
+                    reason: "3D transforms are outside ZenUI's 2D paint transform model",
+                    suggestion: "use 2D `translate`, `scale`, or `rotate`",
+                },
+            ));
+        }
+        return Err(CapabilityError::new(
+            format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
+            CapabilityStatus::Unsupported {
+                reason: "`@property initial-value` does not match the declared `syntax`",
+                suggestion: "ensure `initial-value` conforms to one of the types listed in `syntax`",
+            },
+        ));
+    }
+    Ok(())
 }
 
 /// 按 CSS Properties & Values API Level 1 与 S01 能力边界校验 `@property` 规则。

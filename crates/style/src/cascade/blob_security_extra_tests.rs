@@ -563,10 +563,12 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
     );
     assert!(CustomPropId::lookup_existing(s_t10_raw).is_none());
 
-    // 3. Custom pool entry (kind 1) with Wide/Empty/wide-keyword raw or malformed author_raw rejected
+    // 3. Custom pool entry (kind 1) with Wide/Empty/wide-keyword raw or malformed author_raw rejected,
+    //    each asserting its exact guard message so an earlier guard cannot mask it.
     let build_custom_pool_zci =
         |sentinel: &str,
          checked: bool,
+         has_var_or_attr: bool,
          raw: &str,
          author_raw: &str,
          write_val: &dyn Fn(&mut BlobWriter)| {
@@ -582,7 +584,7 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
             w.write_varint(0);
             w.write_varint(1);
             w.write_u8(1); // Custom
-            w.write_bool(false);
+            w.write_bool(has_var_or_attr);
             w.write_varint(1); // raw
             w.write_varint(2); // author_raw
             write_val(&mut w);
@@ -594,47 +596,67 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
             w.write_varint(0);
             w.into_bytes()
         };
-    let custom_bad_cases: Vec<(&str, Vec<u8>)> = vec![
+    let custom_bad_cases: Vec<(&str, &str, Vec<u8>)> = vec![
         (
             "--sec-cust-wide-val",
-            build_custom_pool_zci("--sec-cust-wide-val", false, "1px", "1px", &|w| {
+            "empty or CSS-wide custom property must use inline Value",
+            build_custom_pool_zci("--sec-cust-wide-val", false, false, "1px", "1px", &|w| {
                 w.write_u8(1); // CssValue::Wide
                 w.write_u8(4); // RevertLayer
             }),
         ),
         (
             "--sec-cust-empty-val",
-            build_custom_pool_zci("--sec-cust-empty-val", false, "1px", "1px", &|w| {
+            "empty or CSS-wide custom property must use inline Value",
+            build_custom_pool_zci("--sec-cust-empty-val", false, false, "1px", "1px", &|w| {
                 w.write_u8(0); // CssValue::Empty
             }),
         ),
         (
             "--sec-cust-wide-raw",
-            build_custom_pool_zci("--sec-cust-wide-raw", false, "revert-layer", "1px", &|w| {
-                w.write_u8(4);
-                w.write_f64(1.0);
-            }),
+            "CSS-wide keyword custom property must use inline Value",
+            build_custom_pool_zci(
+                "--sec-cust-wide-raw",
+                false,
+                false,
+                "revert-layer",
+                "revert-layer",
+                &|w| {
+                    w.write_u8(4); // Number(1.0) passes read_css_value -> author_raw == raw -> hits raw-side wide guard directly
+                    w.write_f64(1.0);
+                },
+            ),
         ),
         (
             "--sec-cust-wide-author",
-            build_custom_pool_zci("--sec-cust-wide-author", true, "1px", "initial", &|w| {
-                w.write_u8(6); // Dimension 1px matches raw = "1px"
-                w.write_f64(1.0);
-                w.write_u8(0);
-            }),
+            "CSS-wide keyword custom property must use inline Value",
+            build_custom_pool_zci(
+                "--sec-cust-wide-author",
+                true,
+                false,
+                "1px",
+                "initial",
+                &|w| {
+                    w.write_u8(6); // Dimension 1px matches raw = "1px"
+                    w.write_f64(1.0);
+                    w.write_u8(0);
+                },
+            ),
         ),
         (
             "--sec-cust-bad-raw",
-            build_custom_pool_zci("--sec-cust-bad-raw", false, "var()", "1px", &|w| {
-                w.write_u8(6);
-                w.write_f64(1.0);
-                w.write_u8(0);
+            "invalid custom property raw value syntax",
+            build_custom_pool_zci("--sec-cust-bad-raw", false, true, "var()", "var()", &|w| {
+                w.write_u8(17); // RawTokens("var()") — author_raw == raw so raw-side syntax guard fires directly
+                w.write_varint(1);
             }),
         ),
         (
             "--sec-cust-bad-author-fc",
+            "invalid custom property raw value syntax",
             build_custom_pool_zci(
                 "--sec-cust-bad-author-fc",
+                false,
                 false,
                 "1px",
                 "red; !important",
@@ -647,15 +669,27 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
         ),
         (
             "--sec-cust-bad-author-cur",
-            build_custom_pool_zci("--sec-cust-bad-author-cur", true, "1px", "var()", &|w| {
-                w.write_u8(6);
-                w.write_f64(1.0);
-                w.write_u8(0);
-            }),
+            "invalid custom property raw value syntax",
+            build_custom_pool_zci(
+                "--sec-cust-bad-author-cur",
+                true,
+                false,
+                "1px",
+                "var()",
+                &|w| {
+                    w.write_u8(6);
+                    w.write_f64(1.0);
+                    w.write_u8(0);
+                },
+            ),
         ),
     ];
-    for (sentinel, blob) in custom_bad_cases {
-        assert!(decode_inline_decls(&blob).is_err(), "{sentinel} must fail");
+    for (sentinel, expected_msg, blob) in custom_bad_cases {
+        let err = decode_inline_decls(&blob).expect_err(&format!("{sentinel} must fail"));
+        assert!(
+            err.to_string().contains(expected_msg),
+            "{sentinel}: expected {expected_msg:?}, got {err}"
+        );
         assert!(CustomPropId::lookup_existing(sentinel).is_none());
     }
 
@@ -1011,4 +1045,197 @@ fn raw_ast_consistency_color_raw_unused_strings_and_full_pool_tag_coverage() {
         });
     assert!(decode_inline_decls(&b_t10_num).is_err());
     assert!(CustomPropId::lookup_existing(s_t10_num).is_none());
+}
+
+#[test]
+fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_pruning() {
+    // 1. Multi-query `@media` with two individually 64-op queries round-trips cleanly
+    let q64 = (0..65)
+        .map(|_| "(min-width: 1px)")
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let mq_sheet = CompiledSheet::parse_css(
+        &format!("@media {q64}, {q64} {{ .x {{ color: red; }} }}"),
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("two 64-op media queries parse");
+    assert_eq!(
+        decode_compiled_sheet(&encode_compiled_sheet(&mq_sheet))
+            .expect("multi-query 64-op media rule must round-trip")
+            .rule_count(),
+        1
+    );
+
+    // 2. `@property` `Union` zero-clone validation, bounded error summary, & O(|Union| + |raw_init|) single-pass tokenization
+    let ctrl_64k = "\x01".repeat(65_536);
+    let s_prop_oom = "--sec-prop-union-ctrl";
+    let mut w_pu = BlobWriter::new();
+    w_pu.write_bytes(&MAGIC_SHEET);
+    w_pu.write_u32(BLOB_ABI_HASH);
+    w_pu.write_u8(1);
+    w_pu.write_varint(3);
+    for s in [s_prop_oom, ctrl_64k.as_str(), "1px"] {
+        w_pu.write_varint(s.len());
+        w_pu.write_bytes(s.as_bytes());
+    }
+    w_pu.write_varint(1);
+    w_pu.write_varint(0);
+    w_pu.write_varint(0);
+    w_pu.write_varint(0); // rules
+    w_pu.write_varint(1); // 1 @property with 200 Union(Ident(64 KiB ctrl)) branches
+    w_pu.write_varint(0);
+    w_pu.write_u8(17); // Union
+    w_pu.write_varint(200);
+    for _ in 0..200 {
+        w_pu.write_u8(16);
+        w_pu.write_varint(1);
+    }
+    w_pu.write_bool(false);
+    w_pu.write_opt_varint(Some(2));
+    w_pu.write_varint(0);
+    w_pu.write_opt_varint(None);
+    for _ in 0..4 {
+        w_pu.write_varint(0);
+    }
+    let err_pu = decode_compiled_sheet(w_pu.as_slice()).unwrap_err();
+    assert!(
+        err_pu.to_string().len() < 1_024,
+        "error diagnostic must be bounded, got len {}",
+        err_pu.to_string().len()
+    );
+    assert!(CustomPropId::lookup_existing(s_prop_oom).is_none());
+
+    let floats_64k = "1.5 ".repeat(16_384);
+    let s_prop_quad = "--sec-prop-union-quad";
+    let mut w_pq = BlobWriter::new();
+    w_pq.write_bytes(&MAGIC_SHEET);
+    w_pq.write_u32(BLOB_ABI_HASH);
+    w_pq.write_u8(1);
+    w_pq.write_varint(2);
+    for s in [s_prop_quad, floats_64k.as_str()] {
+        w_pq.write_varint(s.len());
+        w_pq.write_bytes(s.as_bytes());
+    }
+    w_pq.write_varint(1);
+    w_pq.write_varint(0);
+    w_pq.write_varint(0);
+    w_pq.write_varint(0);
+    w_pq.write_varint(1); // 1 @property with 100,000 Integer branches
+    w_pq.write_varint(0);
+    w_pq.write_u8(17);
+    w_pq.write_varint(100_000);
+    for _ in 0..100_000 {
+        w_pq.write_u8(6); // Integer
+    }
+    w_pq.write_bool(false);
+    w_pq.write_opt_varint(Some(1));
+    w_pq.write_varint(0);
+    w_pq.write_opt_varint(None);
+    for _ in 0..4 {
+        w_pq.write_varint(0);
+    }
+    let t_pq = std::time::Instant::now();
+    assert!(decode_compiled_sheet(w_pq.as_slice()).is_err());
+    assert!(
+        t_pq.elapsed() < std::time::Duration::from_secs(5),
+        "100k Union branches must tokenize initial-value once, took {:?}",
+        t_pq.elapsed()
+    );
+    assert!(CustomPropId::lookup_existing(s_prop_quad).is_none());
+
+    // 3. Oversized ancestor compounds (> 64 KiB) bypass CompoundPool via structural fallback with zero global pool growth,
+    //    and `CompoundPool::with_limits` enforces cumulative byte cap atomically.
+    let big_128k = "h".repeat(128 * 1024);
+    let big_rel_css = format!(".{big_128k} .leaf {{ padding-top: 7px; }}");
+    let big_rel_sheet =
+        CompiledSheet::parse_css(&big_rel_css, CapabilityMatrix::FULL_CASCADE).unwrap();
+    let decoded_rel = decode_compiled_sheet(&encode_compiled_sheet(&big_rel_sheet))
+        .expect("oversized ancestor compound must fall back structurally and round-trip");
+    assert_eq!(decoded_rel.rule_count(), 1);
+    assert!(decoded_rel.relation_deps().has_structural_selectors);
+
+    let mut small_pool = super::super::relation::CompoundPool::with_limits(64, 512);
+    let c1 = zenui_css::selector::CompoundSelector {
+        element: None,
+        simples: vec![zenui_css::selector::SimpleSelector::Class("a".repeat(300))],
+        pseudo_element: None,
+    };
+    let c2 = zenui_css::selector::CompoundSelector {
+        element: None,
+        simples: vec![zenui_css::selector::SimpleSelector::Class("b".repeat(300))],
+        pseudo_element: None,
+    };
+    assert!(small_pool.try_intern_batch(&[c1, c2]).is_err());
+    assert_eq!(small_pool.len(), 0);
+
+    // 4. `sheet_descendant` ReachTable + sibling-only ascent finishes 500-deep `:is(.x, :is(... .p .c:hover×2000))` in linear time
+    let t_desc = std::time::Instant::now();
+    let mut w_desc = BlobWriter::new();
+    w_desc.write_bytes(&MAGIC_SHEET);
+    w_desc.write_u32(BLOB_ABI_HASH);
+    w_desc.write_u8(0);
+    w_desc.write_varint(4);
+    for s in ["--sec-desc-linear", "x", "p", "c"] {
+        w_desc.write_varint(s.len());
+        w_desc.write_bytes(s.as_bytes());
+    }
+    w_desc.write_varint(1);
+    w_desc.write_varint(0);
+    w_desc.write_varint(0);
+    w_desc.write_varint(1); // 1 rule
+    w_desc.write_u8(0);
+    w_desc.write_opt_varint(None);
+    w_desc.write_opt_varint(None);
+    w_desc.write_varint(1); // 1 complex selector
+    for _ in 0..500 {
+        w_desc.write_u8(0); // no element
+        w_desc.write_varint(1); // 1 simple: :is(.x, <next>)
+        w_desc.write_u8(4); // PseudoClass
+        w_desc.write_u8(52); // Is
+        w_desc.write_varint(2); // 2 branches
+        // Branch 0: .x
+        w_desc.write_u8(0);
+        w_desc.write_varint(1);
+        w_desc.write_u8(1);
+        w_desc.write_varint(1);
+        w_desc.write_bool(false);
+        w_desc.write_varint(0);
+    }
+    // Innermost branch: .p .c:hover×2000
+    w_desc.write_u8(0);
+    w_desc.write_varint(1);
+    w_desc.write_u8(1);
+    w_desc.write_varint(2); // .p
+    w_desc.write_bool(false);
+    w_desc.write_varint(1); // tail = [(Descendant, .c:hover×2000)]
+    w_desc.write_u8(0); // Descendant
+    w_desc.write_u8(0);
+    w_desc.write_varint(2_001);
+    w_desc.write_u8(1);
+    w_desc.write_varint(3); // .c
+    for _ in 0..2_000 {
+        w_desc.write_u8(4); // PseudoClass
+        w_desc.write_u8(0); // Hover
+    }
+    w_desc.write_bool(false);
+    for _ in 0..500 {
+        w_desc.write_bool(false);
+        w_desc.write_varint(0);
+    }
+    w_desc.write_varint(0);
+    w_desc.write_varint(1);
+    w_desc.write_u8(1 << 6);
+    w_desc.write_varint(0);
+    w_desc.write_u8(0);
+    for _ in 0..5 {
+        w_desc.write_varint(0);
+    }
+    let decoded_desc = decode_compiled_sheet(w_desc.as_slice())
+        .expect("500-deep mixed :is() must prune cleanly in linear time");
+    assert_eq!(decoded_desc.rule_count(), 1);
+    assert!(
+        t_desc.elapsed() < std::time::Duration::from_secs(5),
+        "500-deep descendant pruning must be linear, took {:?}",
+        t_desc.elapsed()
+    );
 }

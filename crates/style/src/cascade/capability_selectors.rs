@@ -137,7 +137,13 @@ fn check_compound_selector<'a>(
             PseudoElement::After => "::after".to_owned(),
             PseudoElement::Placeholder => "::placeholder".to_owned(),
             PseudoElement::Selection => "::selection".to_owned(),
-            PseudoElement::Other(other) => format!("::{other}"),
+            PseudoElement::Other(other) => {
+                if other.len() <= 128 {
+                    format!("::{other}")
+                } else {
+                    "::(oversized pseudo-element)".to_owned()
+                }
+            }
             PseudoElement::Slotted(_) => "::slotted(...)".to_owned(),
             PseudoElement::Chained(_, _) => "::chained-pseudo-element".to_owned(),
         };
@@ -167,9 +173,14 @@ fn check_compound_selector<'a>(
             ));
         }
         if let SimpleSelector::Attribute(attr) = simple {
+            let attr_name = if attr.name.len() <= 128 {
+                attr.name.as_str()
+            } else {
+                "(oversized attribute)"
+            };
             if attr.namespace != AttrNamespace::Default {
                 return Err(CapabilityError::new(
-                    format!("[{}]", attr.name),
+                    format!("[{attr_name}]"),
                     CapabilityStatus::Unsupported {
                         reason: "XML namespace attribute selectors are outside ZenUI's selector model",
                         suggestion: "use plain attribute selectors such as `[data-state=open]`",
@@ -178,7 +189,7 @@ fn check_compound_selector<'a>(
             }
             if matches!(attr.matcher, Some(AttrMatcher::DashMatch(_))) {
                 return Err(CapabilityError::new(
-                    format!("[{}|=...]", attr.name),
+                    format!("[{attr_name}|=...]"),
                     CapabilityStatus::Unsupported {
                         reason: "attribute dash-match `|=` is outside ZenUI's restricted selector profile",
                         suggestion: "use `=`, `^=`, `~=`, `$=`, or `*=` attribute matchers",
@@ -361,8 +372,13 @@ fn check_compound_selector<'a>(
                     } else {
                         "HTML media/cue/window runtime pseudo-classes do not apply to native desktop widgets"
                     };
+                    let diag_name = if name.len() <= 128 {
+                        format!(":{name}")
+                    } else {
+                        ":(oversized pseudo-class)".to_owned()
+                    };
                     return Err(CapabilityError::new(
-                        format!(":{name}"),
+                        diag_name,
                         CapabilityStatus::Unsupported {
                             reason,
                             suggestion: "use standard supported pseudo-classes or `data-*` attributes",
