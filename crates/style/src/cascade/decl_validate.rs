@@ -71,21 +71,7 @@ pub(crate) fn value_has_substitution(value: &CssValue) -> bool {
     super::value::css_value_contains_var(value) || super::value::css_value_contains_attr(value)
 }
 
-fn contains_malformed_var_fn(value: &CssValue) -> bool {
-    match value {
-        CssValue::Function { name, args } => {
-            name.eq_ignore_ascii_case("var") || args.iter().any(contains_malformed_var_fn)
-        }
-        CssValue::List { items, .. } => items.iter().any(contains_malformed_var_fn),
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            contains_malformed_var_fn(inner)
-        }
-        CssValue::Var { fallback, .. } => {
-            fallback.as_deref().is_some_and(contains_malformed_var_fn)
-        }
-        _ => false,
-    }
-}
+use super::value_helpers::contains_malformed_var_fn;
 
 /// 校验 `FULL_CASCADE` 下的顶层标准属性声明是否满足 CSS 语法（用于预级联过滤与 `@supports`）。
 pub(crate) fn is_valid_full_cascade_decl(

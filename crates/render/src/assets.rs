@@ -99,6 +99,10 @@ impl TextAssets {
     }
 
     /// 是否允许回退到系统字体；默认关闭。
+    ///
+    /// 在关闭 `zenui-render/system-fonts` 特性（例如 `zenui-windows` 默认配置）的构建中，
+    /// 启用系统字体回退需配合宿主动态提供器（经 `SceneCache::with_text_assets_and_provider`
+    /// 或 `HostConfig::with_text_assets` 自动注入）；未开启该特性且未注入提供器时集合无系统字体源。
     #[must_use]
     pub fn with_system_fallback(mut self, enabled: bool) -> Self {
         self.system_fallback = enabled;
@@ -194,18 +198,25 @@ pub(crate) struct TextFonts {
     pub(crate) registered_families: Arc<[String]>,
     pub(crate) dictionary: Option<Arc<dyn DictionaryProvider>>,
     pub(crate) hyphenator: Option<Arc<dyn HyphenationProvider>>,
+    pub(crate) system_fallback: bool,
 }
 
 impl TextAssets {
-    /// 注册字体、校验家族并构造字体上下文。
-    pub(crate) fn into_fonts(self) -> Result<TextFonts, TextAssetError> {
+    /// 注册字体、校验家族并构造字体上下文；在启用 `system_fallback` 且宿主提供动态字体解析器时，
+    /// 允许按需解析应用主/回退族中引用的系统字体。
+    pub(crate) fn into_fonts_with_provider(
+        self,
+        dynamic_fonts: Option<&mut crate::text::DynamicSystemFontState>,
+    ) -> Result<TextFonts, TextAssetError> {
         if self.fonts.is_empty() {
             return Err(TextAssetError::NoFonts);
         }
         let mut collection = Collection::new(CollectionOptions {
             // 集合只在创建缓存的线程上使用；共享层没有收益。
+            // 注入动态 `SystemFontProvider` 时关闭 `parley/system` 全量扫描，避免 workspace
+            // feature 统一打开 `zenui-render/system-fonts` 时绕过提供器或触发全量 DirectWrite 枚举。
             shared: false,
-            system_fonts: self.system_fallback,
+            system_fonts: self.system_fallback && dynamic_fonts.is_none(),
         });
         for (index, font) in self.fonts.iter().enumerate() {
             let bytes = font.data.as_ref();
@@ -223,37 +234,104 @@ impl TextAssets {
             }
         }
 
-        let available: Vec<String> = collection.family_names().map(str::to_owned).collect();
-        if !available.iter().any(|name| name == &self.primary) {
+        let mut context = FontContext {
+            collection,
+            source_cache: Default::default(),
+        };
+        let mut dyn_state_opt = if self.system_fallback {
+            dynamic_fonts
+        } else {
+            None
+        };
+        let mut system_family_names: Vec<String> = Vec::new();
+        if let Some(dyn_state) = dyn_state_opt.as_deref_mut() {
+            let bundled_names: Vec<String> = context
+                .collection
+                .family_names()
+                .map(str::to_owned)
+                .collect();
+            dyn_state.mark_bundled_families(bundled_names.iter().map(String::as_str));
+            dyn_state.set_asset_ascii_fallback(true);
+            dyn_state.prime_default_families(&mut context);
+            for name in std::iter::once(self.primary.as_str())
+                .chain(self.fallbacks.iter().map(String::as_str))
+            {
+                let _ = dyn_state.resolve_and_register_named(&mut context, name);
+            }
+            system_family_names = dyn_state.provider().enumerate_system_families();
+        }
+
+        let collection_names: Vec<String> = context
+            .collection
+            .family_names()
+            .map(str::to_owned)
+            .collect();
+
+        let mut resolve_registered = |requested: &str| -> Option<String> {
+            if collection_names.iter().any(|name| name == requested) {
+                return Some(requested.to_owned());
+            }
+            if let Some(fid) = context.collection.family_id(requested)
+                && let Some(family) = context.collection.family(fid)
+            {
+                let canonical = family.name();
+                if collection_names.iter().any(|name| name == canonical) {
+                    return Some(canonical.to_owned());
+                }
+            }
+            let canonical = dyn_state_opt
+                .as_deref()
+                .and_then(|d| d.canonical_alias(requested))?;
+            collection_names
+                .iter()
+                .any(|name| name == canonical)
+                .then(|| canonical.to_owned())
+        };
+
+        let Some(primary_parley) = resolve_registered(&self.primary) else {
             return Err(TextAssetError::UnknownPrimaryFamily {
                 family: self.primary,
             });
-        }
+        };
+        let mut fallback_parley = Vec::with_capacity(self.fallbacks.len());
         for family in &self.fallbacks {
-            if !available.iter().any(|name| name == family) {
+            let Some(resolved_name) = resolve_registered(family) else {
                 return Err(TextAssetError::UnknownFallbackFamily {
                     family: family.clone(),
                 });
+            };
+            fallback_parley.push(resolved_name);
+        }
+
+        let mut available = collection_names;
+        if self.system_fallback {
+            let mut seen: std::collections::HashSet<String> = available.iter().cloned().collect();
+            for name in system_family_names
+                .into_iter()
+                .chain(std::iter::once(self.primary))
+                .chain(self.fallbacks)
+            {
+                if seen.insert(name.clone()) {
+                    available.push(name);
+                }
             }
         }
 
-        let mut families = Vec::with_capacity(1 + self.fallbacks.len());
-        families.push(FontFamilyName::Named(Cow::Owned(self.primary)));
+        let mut families = Vec::with_capacity(1 + fallback_parley.len());
+        families.push(FontFamilyName::Named(Cow::Owned(primary_parley)));
         families.extend(
-            self.fallbacks
+            fallback_parley
                 .into_iter()
                 .map(|name| FontFamilyName::Named(Cow::Owned(name))),
         );
 
         Ok(TextFonts {
-            context: FontContext {
-                collection,
-                source_cache: Default::default(),
-            },
+            context,
             families,
             registered_families: Arc::from(available),
             dictionary: self.dictionary,
             hyphenator: self.hyphenator,
+            system_fallback: self.system_fallback,
         })
     }
 }

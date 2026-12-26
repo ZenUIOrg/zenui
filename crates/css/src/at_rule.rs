@@ -15,10 +15,10 @@ use crate::parser_decls::is_hard_budget_error;
 use crate::selector::SelectorProfile;
 use crate::value::{CssValue, ListSeparator, Unit, parse_value_tokens};
 
-pub use crate::at_rule_tokens::escape_css_ident;
+pub use crate::at_rule_tokens::{escape_css_ident, render_tokens_raw};
 pub(crate) use crate::at_rule_tokens::{
-    find_top_level_colon, has_top_level_range_op, parse_range_feature, render_tokens_raw, skip_ws,
-    split_commas, take_paren, trim_ws, validate_general_enclosed_tokens,
+    find_top_level_colon, has_top_level_range_op, parse_range_feature, skip_ws, split_commas,
+    take_paren, trim_ws, validate_general_enclosed_tokens,
 };
 
 /// 范围比较运算符（供 `@media` / `@container` 范围查询）。
@@ -795,7 +795,8 @@ pub fn parse_supports_condition(
 /// 条件查询（`@media`/`@container`/`@supports`）允许的最大递归嵌套深度。
 pub const MAX_QUERY_DEPTH: usize = 32;
 
-pub(crate) const MAX_CONDITION_OPS: usize = 64;
+/// 条件查询（`@media`/`@container`/`@supports`）允许的最大布尔运算符计数。
+pub const MAX_CONDITION_OPS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoolCombinator {

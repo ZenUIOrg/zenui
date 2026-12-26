@@ -39,10 +39,18 @@ const MAX_RUNTIME_CLASS_CACHE_ENTRIES: usize = 4_096;
 const MAX_DYNAMIC_CLASS_BYTES: usize = 65_536;
 const MAX_DYNAMIC_CLASS_TOKENS: usize = 4_096;
 
+/// 动态 `class={expr}` 绑定的底层槽位类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DynamicClassKind {
+    Text,
+    Sheet,
+}
+
 /// 单条动态 `class={expr}` 绑定的运行时状态。
 #[derive(Clone, Debug)]
 pub(crate) struct DynamicClassEntry {
     pub(crate) binding: BindingRef,
+    pub(crate) kind: DynamicClassKind,
     pub(crate) caller_insert_idx: usize,
     pub(crate) sheet: Option<SheetRef>,
 }
@@ -450,6 +458,9 @@ pub(crate) fn intern_error_to_style_error(err: StyleSetInternError) -> StyleMoun
         StyleSetInternError::ClassSheetCapacity { .. } => {
             StyleMountError::Capacity("class token sheet interner reached its capacity limit")
         }
+        StyleSetInternError::InvalidCompiledBlob => StyleMountError::Parse(
+            "compiled style blob failed decode or capability verification".to_owned(),
+        ),
         _ => StyleMountError::Capacity("style set registry reached its capacity limit"),
     }
 }
@@ -901,6 +912,25 @@ pub(crate) fn refresh_element_dynamic_class(
     node: NodeRef,
     id: usize,
 ) -> (bool, bool) {
+    enum CommittedClass {
+        Text(Option<String>),
+        Sheet(Option<SheetRef>),
+    }
+    enum EvalClass {
+        Text(ReadValue<String>),
+        Sheet(ReadValue<SheetRef>),
+    }
+    enum NextClassVal {
+        Text {
+            committed: Option<String>,
+            next_text: String,
+        },
+        Sheet {
+            committed: Option<SheetRef>,
+            next_sheet_ref: SheetRef,
+        },
+    }
+
     let plan = with_state(|state| {
         let dyn_class = state.element_dynamic_class(id)?;
         let table = state.nodes.binding_table(tree)?;
@@ -919,8 +949,15 @@ pub(crate) fn refresh_element_dynamic_class(
             if !should_eval {
                 continue;
             }
-            let committed = table.text_current(entry.binding).map(str::to_owned);
-            dirty.push((idx, entry.binding, source, committed));
+            let committed = match entry.kind {
+                DynamicClassKind::Text => {
+                    CommittedClass::Text(table.text_current(entry.binding).map(str::to_owned))
+                }
+                DynamicClassKind::Sheet => {
+                    CommittedClass::Sheet(table.sheet_current(entry.binding))
+                }
+            };
+            dirty.push((idx, entry.binding, entry.kind, source, committed));
         }
         if dirty.is_empty() {
             return None;
@@ -942,26 +979,28 @@ pub(crate) fn refresh_element_dynamic_class(
     };
 
     let mut evaluated = Vec::with_capacity(dirty.len());
-    for (idx, binding, source, committed) in dirty {
-        let next = source.evaluate::<String>();
-        evaluated.push((idx, binding, source, committed, next));
+    for (idx, binding, kind, source, committed) in dirty {
+        let next = match kind {
+            DynamicClassKind::Text => EvalClass::Text(source.evaluate::<String>()),
+            DynamicClassKind::Sheet => EvalClass::Sheet(source.evaluate::<SheetRef>()),
+        };
+        evaluated.push((idx, binding, kind, source, committed, next));
     }
 
     struct PendingClassUpdate {
         idx: usize,
         binding: BindingRef,
-        committed: Option<String>,
-        next_text: String,
+        val: NextClassVal,
         next_sheet: Option<SheetRef>,
     }
 
     with_state(|state| {
         let mut any_fault = false;
         let mut pending_updates: Vec<PendingClassUpdate> = Vec::new();
-        for (idx, binding, source, committed, next) in evaluated {
+        for (idx, binding, kind, source, committed, next) in evaluated {
             state.binding_evaluations = state.binding_evaluations.saturating_add(1);
-            match next {
-                ReadValue::Value(next_text) => {
+            match (committed, next) {
+                (CommittedClass::Text(committed), EvalClass::Text(ReadValue::Value(next_text))) => {
                     if let Some(epoch) = source.change_epoch(state) {
                         state
                             .nodes
@@ -986,8 +1025,10 @@ pub(crate) fn refresh_element_dynamic_class(
                             pending_updates.push(PendingClassUpdate {
                                 idx,
                                 binding,
-                                committed,
-                                next_text,
+                                val: NextClassVal::Text {
+                                    committed,
+                                    next_text,
+                                },
                                 next_sheet,
                             });
                         }
@@ -1006,17 +1047,68 @@ pub(crate) fn refresh_element_dynamic_class(
                         }
                     }
                 }
-                ReadValue::Fault(fault) => {
-                    if let Some(slot) = state
-                        .nodes
-                        .binding_table_mut(tree)
-                        .slot_mut::<String>(binding)
-                    {
-                        slot.fault = Some(fault.clone());
+                (
+                    CommittedClass::Sheet(committed),
+                    EvalClass::Sheet(ReadValue::Value(next_sheet_ref)),
+                ) => {
+                    if let Some(epoch) = source.change_epoch(state) {
+                        state
+                            .nodes
+                            .binding_table_mut(tree)
+                            .record_epoch(binding, epoch);
+                    }
+                    let next_sheet = (!next_sheet_ref.is_empty()).then_some(next_sheet_ref);
+                    let committed_sheet = committed.filter(|s| !s.is_empty());
+                    if committed_sheet == next_sheet {
+                        if let Some(slot) = state
+                            .nodes
+                            .binding_table_mut(tree)
+                            .slot_mut::<SheetRef>(binding)
+                        {
+                            slot.current = Some(next_sheet_ref);
+                            slot.fault = None;
+                        }
+                        continue;
+                    }
+                    if let Some(slot_pair) = next_slots.get_mut(idx) {
+                        slot_pair.1 = next_sheet;
+                    }
+                    pending_updates.push(PendingClassUpdate {
+                        idx,
+                        binding,
+                        val: NextClassVal::Sheet {
+                            committed,
+                            next_sheet_ref,
+                        },
+                        next_sheet,
+                    });
+                }
+                (_, EvalClass::Text(ReadValue::Fault(fault)))
+                | (_, EvalClass::Sheet(ReadValue::Fault(fault))) => {
+                    match kind {
+                        DynamicClassKind::Text => {
+                            if let Some(slot) = state
+                                .nodes
+                                .binding_table_mut(tree)
+                                .slot_mut::<String>(binding)
+                            {
+                                slot.fault = Some(fault.clone());
+                            }
+                        }
+                        DynamicClassKind::Sheet => {
+                            if let Some(slot) = state
+                                .nodes
+                                .binding_table_mut(tree)
+                                .slot_mut::<SheetRef>(binding)
+                            {
+                                slot.fault = Some(fault.clone());
+                            }
+                        }
                     }
                     state.record_read_fault(fault);
                     any_fault = true;
                 }
+                _ => unreachable!("dynamic class kind matches committed/eval variant"),
             }
         }
         if pending_updates.is_empty() {
@@ -1026,39 +1118,80 @@ pub(crate) fn refresh_element_dynamic_class(
             Ok(new_style_set) => {
                 let old_style_set = state.element_style_set(id);
                 for update in pending_updates {
-                    if let Some(slot) = state
-                        .nodes
-                        .binding_table_mut(tree)
-                        .slot_mut::<String>(update.binding)
-                    {
-                        slot.fault = None;
-                        slot.current = Some(update.next_text.clone());
+                    match update.val {
+                        NextClassVal::Text {
+                            committed,
+                            next_text,
+                        } => {
+                            if let Some(slot) = state
+                                .nodes
+                                .binding_table_mut(tree)
+                                .slot_mut::<String>(update.binding)
+                            {
+                                slot.fault = None;
+                                slot.current = Some(next_text.clone());
+                            }
+                            state.record_binding_patch(
+                                tree,
+                                node,
+                                BindingPart::Class(update.idx as u16),
+                                committed,
+                                Some(next_text),
+                                None,
+                            );
+                        }
+                        NextClassVal::Sheet {
+                            committed,
+                            next_sheet_ref,
+                        } => {
+                            if let Some(slot) = state
+                                .nodes
+                                .binding_table_mut(tree)
+                                .slot_mut::<SheetRef>(update.binding)
+                            {
+                                slot.fault = None;
+                                slot.current = Some(next_sheet_ref);
+                            }
+                            state.record_binding_patch(
+                                tree,
+                                node,
+                                BindingPart::Class(update.idx as u16),
+                                committed,
+                                Some(next_sheet_ref),
+                                None,
+                            );
+                        }
                     }
                     if let Some(dyn_state) = state.dynamic_classes.get_mut(&id)
                         && let Some(entry) = dyn_state.entries.get_mut(update.idx)
                     {
                         entry.sheet = update.next_sheet;
                     }
-                    state.record_binding_patch(
-                        tree,
-                        node,
-                        BindingPart::Class(update.idx as u16),
-                        update.committed,
-                        Some(update.next_text),
-                        None,
-                    );
                 }
                 state.set_element_style_set(id, new_style_set);
                 (old_style_set != new_style_set, any_fault)
             }
             Err(error) => {
                 for update in pending_updates {
-                    if let Some(slot) = state
-                        .nodes
-                        .binding_table_mut(tree)
-                        .slot_mut::<String>(update.binding)
-                    {
-                        slot.fault = None;
+                    match update.val {
+                        NextClassVal::Text { .. } => {
+                            if let Some(slot) = state
+                                .nodes
+                                .binding_table_mut(tree)
+                                .slot_mut::<String>(update.binding)
+                            {
+                                slot.fault = None;
+                            }
+                        }
+                        NextClassVal::Sheet { .. } => {
+                            if let Some(slot) = state
+                                .nodes
+                                .binding_table_mut(tree)
+                                .slot_mut::<SheetRef>(update.binding)
+                            {
+                                slot.fault = None;
+                            }
+                        }
                     }
                 }
                 state.push_diagnostic(RuntimeDiagnostic::StyleUpdateFailed {

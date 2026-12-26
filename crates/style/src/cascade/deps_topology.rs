@@ -608,3 +608,112 @@ impl TreeRelationFacts {
         }
     }
 }
+
+/// 迭代保守判定复合选择器静态事实是否可能命中节点（零调用栈递归，覆盖深层 `FULL_CASCADE` 脱糖 `:is`/`:where`）。
+pub(super) fn compound_static_may_match(
+    root: &zenui_css::selector::CompoundSelector,
+    node: &super::super::facts::NodeFacts,
+    class_index: Option<&super::super::facts_index::ClassIndex>,
+) -> bool {
+    use zenui_css::selector::{CompoundSelector, PseudoClass, SimpleSelector};
+    enum Frame<'a> {
+        And(&'a CompoundSelector, usize),
+        Or(&'a [zenui_css::selector::ComplexSelector], usize),
+    }
+
+    let check_non_recursive = |comp: &CompoundSelector| -> Option<usize> {
+        if !super::super::matcher_attr::element_matches_tag(comp.element.as_ref(), &node.tag) {
+            return None;
+        }
+        Some(0)
+    };
+    let Some(_) = check_non_recursive(root) else {
+        return false;
+    };
+    let mut stack: Vec<Frame<'_>> = vec![Frame::And(root, 0)];
+    let mut last_result = true;
+
+    while let Some(top) = stack.last_mut() {
+        match top {
+            Frame::And(comp, idx) => {
+                if !last_result {
+                    stack.pop();
+                    continue;
+                }
+                let mut pushed_or = false;
+                let mut failed = false;
+                while *idx < comp.simples.len() {
+                    let simple = &comp.simples[*idx];
+                    *idx += 1;
+                    match simple {
+                        SimpleSelector::Nesting => {
+                            failed = true;
+                            break;
+                        }
+                        SimpleSelector::Class(c) => {
+                            if !super::super::facts_index::has_class_for_node(node, class_index, c)
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        SimpleSelector::Id(id) => {
+                            if node.effective_id() != Some(id.as_str()) {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        SimpleSelector::Attribute(attr) => {
+                            if super::is_runtime_injected_attr(&attr.name) {
+                                continue;
+                            }
+                            if !super::super::matcher_attr::attr_matches_node(attr, node) {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(list) | PseudoClass::Where(list),
+                        ) => {
+                            if list.is_empty() {
+                                failed = true;
+                                break;
+                            }
+                            stack.push(Frame::Or(list.as_slice(), 0));
+                            last_result = false;
+                            pushed_or = true;
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(_) => {}
+                    }
+                }
+                if !pushed_or {
+                    last_result = !failed;
+                    stack.pop();
+                }
+            }
+            Frame::Or(list, idx) => {
+                if last_result {
+                    stack.pop();
+                    continue;
+                }
+                let mut pushed_and = false;
+                while *idx < list.len() {
+                    let subj = list[*idx].subject();
+                    *idx += 1;
+                    if check_non_recursive(subj).is_some() {
+                        stack.push(Frame::And(subj, 0));
+                        last_result = true;
+                        pushed_and = true;
+                        break;
+                    }
+                }
+                if !pushed_and {
+                    last_result = false;
+                    stack.pop();
+                }
+            }
+        }
+    }
+    last_result
+}

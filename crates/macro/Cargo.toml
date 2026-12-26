@@ -18,7 +18,7 @@ quote.workspace = true
 rstml.workspace = true
 syn.workspace = true
 zenui-css.workspace = true
-zenui-style.workspace = true
+zenui-style = { workspace = true, features = ["blob-encode"] }
 zenui-tailwind.workspace = true
 
 [lints]

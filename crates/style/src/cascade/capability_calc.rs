@@ -192,7 +192,10 @@ impl ConstCalcVal<'_> {
     }
 }
 
-fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
+fn combine_const_calc<'a>(
+    expr: &'a CalcExpr,
+    children: &[Option<ConstCalcVal<'a>>],
+) -> Option<ConstCalcVal<'a>> {
     use ConstCalcVal as V;
     match expr {
         CalcExpr::Number(n) => Some(V::Scalar(*n)),
@@ -202,50 +205,52 @@ fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
             let (canon, cu) = canonical_dim(*value, unit);
             Some(V::Dim(canon, cu))
         }
-        CalcExpr::Neg(a) => Some(match eval_const_calc_val(a)? {
-            V::Scalar(v) => V::Scalar(-v),
-            V::Dim(v, u) => V::Dim(-v, u),
-        }),
-        CalcExpr::Add(a, b) => match (eval_const_calc_val(a)?, eval_const_calc_val(b)?) {
+        CalcExpr::Neg(_) => match children.first()?.as_ref()? {
+            V::Scalar(v) => Some(V::Scalar(-v)),
+            V::Dim(v, u) => Some(V::Dim(-v, *u)),
+        },
+        CalcExpr::Add(_, _) => match (children.first()?.as_ref()?, children.get(1)?.as_ref()?) {
             (V::Scalar(x), V::Scalar(y)) => Some(V::Scalar(x + y)),
-            (V::Dim(x, u1), V::Dim(y, u2)) if u1 == u2 => Some(V::Dim(x + y, u1)),
+            (V::Dim(x, u1), V::Dim(y, u2)) if u1 == u2 => Some(V::Dim(x + y, *u1)),
             _ => None,
         },
-        CalcExpr::Sub(a, b) => match (eval_const_calc_val(a)?, eval_const_calc_val(b)?) {
+        CalcExpr::Sub(_, _) => match (children.first()?.as_ref()?, children.get(1)?.as_ref()?) {
             (V::Scalar(x), V::Scalar(y)) => Some(V::Scalar(x - y)),
-            (V::Dim(x, u1), V::Dim(y, u2)) if u1 == u2 => Some(V::Dim(x - y, u1)),
+            (V::Dim(x, u1), V::Dim(y, u2)) if u1 == u2 => Some(V::Dim(x - y, *u1)),
             _ => None,
         },
-        CalcExpr::Mul(a, b) => match (eval_const_calc_val(a)?, eval_const_calc_val(b)?) {
+        CalcExpr::Mul(_, _) => match (children.first()?.as_ref()?, children.get(1)?.as_ref()?) {
             (V::Scalar(x), V::Scalar(y)) => Some(V::Scalar(x * y)),
-            (V::Scalar(s), V::Dim(d, u)) | (V::Dim(d, u), V::Scalar(s)) => Some(V::Dim(s * d, u)),
+            (V::Scalar(s), V::Dim(d, u)) | (V::Dim(d, u), V::Scalar(s)) => Some(V::Dim(s * d, *u)),
             _ => None,
         },
-        CalcExpr::Div(a, b) => match (eval_const_calc_val(a)?, eval_const_calc_val(b)?) {
-            (V::Scalar(x), V::Scalar(y)) if y != 0.0 => Some(V::Scalar(x / y)),
-            (V::Dim(d, u), V::Scalar(y)) if y != 0.0 => Some(V::Dim(d / y, u)),
+        CalcExpr::Div(_, _) => match (children.first()?.as_ref()?, children.get(1)?.as_ref()?) {
+            (V::Scalar(x), V::Scalar(y)) if *y != 0.0 => Some(V::Scalar(x / y)),
+            (V::Dim(d, u), V::Scalar(y)) if *y != 0.0 => Some(V::Dim(d / y, *u)),
             _ => None,
         },
-        CalcExpr::Min(xs) => {
-            let mut iter = xs.iter();
-            let first = eval_const_calc_val(iter.next()?)?;
-            match first {
+        CalcExpr::Min(_) | CalcExpr::Max(_) => {
+            let is_min = matches!(expr, CalcExpr::Min(_));
+            let first = children.first()?.as_ref()?;
+            match *first {
                 V::Scalar(mut acc) => {
-                    for x in iter {
-                        let V::Scalar(v) = eval_const_calc_val(x)? else {
+                    for ch in &children[1..] {
+                        let V::Scalar(v) = ch.as_ref()? else {
                             return None;
                         };
                         acc = if acc.is_nan() || v.is_nan() {
                             f64::NAN
+                        } else if is_min {
+                            acc.min(*v)
                         } else {
-                            acc.min(v)
+                            acc.max(*v)
                         };
                     }
                     Some(V::Scalar(acc))
                 }
-                V::Dim(mut acc, u) => {
-                    for x in iter {
-                        let V::Dim(v, u2) = eval_const_calc_val(x)? else {
+                V::Dim(mut acc, ref u) => {
+                    for ch in &children[1..] {
+                        let V::Dim(v, u2) = ch.as_ref()? else {
                             return None;
                         };
                         if u2 != u {
@@ -253,72 +258,86 @@ fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
                         }
                         acc = if acc.is_nan() || v.is_nan() {
                             f64::NAN
+                        } else if is_min {
+                            acc.min(*v)
                         } else {
-                            acc.min(v)
+                            acc.max(*v)
                         };
                     }
-                    Some(V::Dim(acc, u))
+                    Some(V::Dim(acc, *u))
                 }
             }
         }
-        CalcExpr::Max(xs) => {
-            let mut iter = xs.iter();
-            let first = eval_const_calc_val(iter.next()?)?;
-            match first {
-                V::Scalar(mut acc) => {
-                    for x in iter {
-                        let V::Scalar(v) = eval_const_calc_val(x)? else {
-                            return None;
-                        };
-                        acc = if acc.is_nan() || v.is_nan() {
-                            f64::NAN
-                        } else {
-                            acc.max(v)
-                        };
-                    }
-                    Some(V::Scalar(acc))
-                }
-                V::Dim(mut acc, u) => {
-                    for x in iter {
-                        let V::Dim(v, u2) = eval_const_calc_val(x)? else {
-                            return None;
-                        };
-                        if u2 != u {
-                            return None;
-                        }
-                        acc = if acc.is_nan() || v.is_nan() {
-                            f64::NAN
-                        } else {
-                            acc.max(v)
-                        };
-                    }
-                    Some(V::Dim(acc, u))
-                }
-            }
-        }
-        CalcExpr::Clamp(a, b, c) => match (
-            eval_const_calc_val(a)?,
-            eval_const_calc_val(b)?,
-            eval_const_calc_val(c)?,
+        CalcExpr::Clamp(_, _, _) => match (
+            children.first()?.as_ref()?,
+            children.get(1)?.as_ref()?,
+            children.get(2)?.as_ref()?,
         ) {
             (V::Scalar(lo), V::Scalar(val), V::Scalar(hi)) => {
                 if lo.is_nan() || val.is_nan() || hi.is_nan() {
                     Some(V::Scalar(f64::NAN))
                 } else {
-                    Some(V::Scalar(lo.max(val.min(hi))))
+                    Some(V::Scalar(lo.max(val.min(*hi))))
                 }
             }
             (V::Dim(lo, u1), V::Dim(val, u2), V::Dim(hi, u3)) if u1 == u2 && u2 == u3 => {
                 if lo.is_nan() || val.is_nan() || hi.is_nan() {
-                    Some(V::Dim(f64::NAN, u1))
+                    Some(V::Dim(f64::NAN, *u1))
                 } else {
-                    Some(V::Dim(lo.max(val.min(hi)), u1))
+                    Some(V::Dim(lo.max(val.min(*hi)), *u1))
                 }
             }
             _ => None,
         },
         CalcExpr::Var { .. } | CalcExpr::MathFn { .. } | CalcExpr::SizeKeyword => None,
     }
+}
+
+fn eval_const_calc_val(expr: &CalcExpr) -> Option<ConstCalcVal<'_>> {
+    enum Step<'a> {
+        Visit(&'a CalcExpr),
+        Apply(&'a CalcExpr, usize),
+    }
+    let mut stack = vec![Step::Visit(expr)];
+    let mut vals: Vec<Option<ConstCalcVal<'_>>> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Visit(node) => match node {
+                CalcExpr::Neg(a) => {
+                    stack.push(Step::Apply(node, 1));
+                    stack.push(Step::Visit(a));
+                }
+                CalcExpr::Add(a, b)
+                | CalcExpr::Sub(a, b)
+                | CalcExpr::Mul(a, b)
+                | CalcExpr::Div(a, b) => {
+                    stack.push(Step::Apply(node, 2));
+                    stack.push(Step::Visit(b));
+                    stack.push(Step::Visit(a));
+                }
+                CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
+                    stack.push(Step::Apply(node, xs.len()));
+                    for x in xs.iter().rev() {
+                        stack.push(Step::Visit(x));
+                    }
+                }
+                CalcExpr::Clamp(a, b, c) => {
+                    stack.push(Step::Apply(node, 3));
+                    stack.push(Step::Visit(c));
+                    stack.push(Step::Visit(b));
+                    stack.push(Step::Visit(a));
+                }
+                leaf => vals.push(combine_const_calc(leaf, &[])),
+            },
+            Step::Apply(node, arity) => {
+                let start = vals.len() - arity;
+                let res = combine_const_calc(node, &vals[start..]);
+                vals.truncate(start);
+                vals.push(res);
+            }
+        }
+    }
+    vals.pop().flatten()
 }
 
 pub(super) fn eval_const_number(expr: &CalcExpr) -> Option<f64> {
@@ -365,78 +384,143 @@ pub(super) fn is_valid_calc_integer(expr: &CalcExpr, predicate: impl Fn(f64) -> 
 
 fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
     use CalcType as T;
-    let ty = match expr {
-        // 合成的非有限 AST 数值节点直接拒绝；CSS 数学常量允许 `infinity`/`-infinity`/`pi`/`e`，仅拒绝 `NaN`。
-        CalcExpr::Number(n) => n.is_finite().then_some(T::Number),
-        CalcExpr::Const(c) => (!matches!(c, zenui_css::value::CalcConst::NaN)).then_some(T::Number),
-        CalcExpr::Percentage(p) => p.is_finite().then_some(T::Percentage),
-        CalcExpr::Dimension { value, unit } => {
-            if !value.is_finite() {
-                return None;
-            }
-            if is_length_unit(unit) {
-                Some(T::Length)
-            } else if is_angle_unit(unit) {
-                Some(T::Angle)
-            } else if is_time_unit(unit) {
-                Some(T::Time)
-            } else if is_resolution_unit(unit) {
-                Some(T::Resolution)
-            } else {
-                None
-            }
-        }
-        CalcExpr::Var { .. } => allow_var.then_some(T::Dynamic),
-        CalcExpr::Neg(inner) => infer_calc_type(inner, allow_var),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) => {
-            let ta = infer_calc_type(a, allow_var)?;
-            let tb = infer_calc_type(b, allow_var)?;
-            combine_additive(ta, tb)
-        }
-        CalcExpr::Mul(a, b) => {
-            let ta = infer_calc_type(a, allow_var)?;
-            let tb = infer_calc_type(b, allow_var)?;
-            match (ta, tb) {
-                (T::Number, x) | (x, T::Number) => Some(x),
-                (T::Dynamic, x) | (x, T::Dynamic) => Some(x),
-                _ => None,
-            }
-        }
-        CalcExpr::Div(a, b) => {
-            let ta = infer_calc_type(a, allow_var)?;
-            let tb = infer_calc_type(b, allow_var)?;
-            if matches!(eval_const_number(b), Some(v) if v == 0.0) {
-                return None;
-            }
-            // S01 CURRENT 仅支持除以无量纲 `<number>`（CSS Values 4 同维度相除如 `10px / 2px` 在 CURRENT 保持闭默认拒绝）。
-            match tb {
-                T::Number | T::Dynamic => Some(ta),
-                _ => None,
-            }
-        }
-        CalcExpr::Min(items) | CalcExpr::Max(items) => {
-            let mut iter = items.iter();
-            let mut acc = infer_calc_type(iter.next()?, allow_var)?;
-            for item in iter {
-                let next = infer_calc_type(item, allow_var)?;
-                acc = combine_additive(acc, next)?;
-            }
-            Some(acc)
-        }
-        CalcExpr::Clamp(a, b, c) => {
-            let ta = infer_calc_type(a, allow_var)?;
-            let tb = infer_calc_type(b, allow_var)?;
-            let tc = infer_calc_type(c, allow_var)?;
-            combine_additive(combine_additive(ta, tb)?, tc)
-        }
-        // S01 仅支持 `calc`/`min`/`max`/`clamp` 四类数学函数，CSS Values 4 阶梯/三角/指数函数闭默认拒绝。
-        CalcExpr::MathFn { .. } | CalcExpr::SizeKeyword => None,
-    }?;
-    // 拒绝常量算术产生的 `NaN`（如 `(infinity - infinity) * 1px` 或 `0 * infinity * 1px`），同时放行 `calc(infinity * 1px)`。
-    if eval_const_calc_val(expr).is_some_and(|v| v.raw_value().is_nan()) {
-        return None;
+    enum Step<'a> {
+        Visit(&'a CalcExpr),
+        Apply(&'a CalcExpr, usize),
     }
-    Some(ty)
+    let mut stack = vec![Step::Visit(expr)];
+    let mut types: Vec<CalcType> = Vec::new();
+    let mut consts: Vec<Option<ConstCalcVal<'_>>> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Visit(node) => match node {
+                CalcExpr::Neg(inner) => {
+                    stack.push(Step::Apply(node, 1));
+                    stack.push(Step::Visit(inner));
+                }
+                CalcExpr::Add(a, b)
+                | CalcExpr::Sub(a, b)
+                | CalcExpr::Mul(a, b)
+                | CalcExpr::Div(a, b) => {
+                    stack.push(Step::Apply(node, 2));
+                    stack.push(Step::Visit(b));
+                    stack.push(Step::Visit(a));
+                }
+                CalcExpr::Min(items) | CalcExpr::Max(items) => {
+                    if items.is_empty() {
+                        return None;
+                    }
+                    stack.push(Step::Apply(node, items.len()));
+                    for item in items.iter().rev() {
+                        stack.push(Step::Visit(item));
+                    }
+                }
+                CalcExpr::Clamp(a, b, c) => {
+                    stack.push(Step::Apply(node, 3));
+                    stack.push(Step::Visit(c));
+                    stack.push(Step::Visit(b));
+                    stack.push(Step::Visit(a));
+                }
+                CalcExpr::Number(n) => {
+                    if !n.is_finite() {
+                        return None;
+                    }
+                    types.push(T::Number);
+                    consts.push(Some(ConstCalcVal::Scalar(*n)));
+                }
+                CalcExpr::Const(c) => {
+                    if matches!(c, zenui_css::value::CalcConst::NaN) {
+                        return None;
+                    }
+                    types.push(T::Number);
+                    consts.push(Some(ConstCalcVal::Scalar(c.value())));
+                }
+                CalcExpr::Percentage(p) => {
+                    if !p.is_finite() {
+                        return None;
+                    }
+                    types.push(T::Percentage);
+                    consts.push(Some(ConstCalcVal::Dim(*p, ConstUnit::Percent)));
+                }
+                CalcExpr::Dimension { value, unit } => {
+                    if !value.is_finite() {
+                        return None;
+                    }
+                    let ty = if is_length_unit(unit) {
+                        T::Length
+                    } else if is_angle_unit(unit) {
+                        T::Angle
+                    } else if is_time_unit(unit) {
+                        T::Time
+                    } else if is_resolution_unit(unit) {
+                        T::Resolution
+                    } else {
+                        return None;
+                    };
+                    let (canon, cu) = canonical_dim(*value, unit);
+                    types.push(ty);
+                    consts.push(Some(ConstCalcVal::Dim(canon, cu)));
+                }
+                CalcExpr::Var { .. } => {
+                    if !allow_var {
+                        return None;
+                    }
+                    types.push(T::Dynamic);
+                    consts.push(None);
+                }
+                // S01 仅支持 `calc`/`min`/`max`/`clamp` 四类数学函数，CSS Values 4 阶梯/三角/指数函数闭默认拒绝。
+                CalcExpr::MathFn { .. } | CalcExpr::SizeKeyword => return None,
+            },
+            Step::Apply(node, arity) => {
+                let t_start = types.len() - arity;
+                let c_start = consts.len() - arity;
+                let ty = match node {
+                    CalcExpr::Neg(_) => types[t_start],
+                    CalcExpr::Add(_, _) | CalcExpr::Sub(_, _) => {
+                        combine_additive(types[t_start], types[t_start + 1])?
+                    }
+                    CalcExpr::Mul(_, _) => match (types[t_start], types[t_start + 1]) {
+                        (T::Number, x) | (x, T::Number) => x,
+                        (T::Dynamic, x) | (x, T::Dynamic) => x,
+                        _ => return None,
+                    },
+                    CalcExpr::Div(_, _) => {
+                        if matches!(
+                            consts[c_start + 1],
+                            Some(ConstCalcVal::Scalar(v)) if v == 0.0
+                        ) {
+                            return None;
+                        }
+                        match types[t_start + 1] {
+                            T::Number | T::Dynamic => types[t_start],
+                            _ => return None,
+                        }
+                    }
+                    CalcExpr::Min(_) | CalcExpr::Max(_) => {
+                        let mut acc = types[t_start];
+                        for &next in &types[t_start + 1..] {
+                            acc = combine_additive(acc, next)?;
+                        }
+                        acc
+                    }
+                    CalcExpr::Clamp(_, _, _) => combine_additive(
+                        combine_additive(types[t_start], types[t_start + 1])?,
+                        types[t_start + 2],
+                    )?,
+                    _ => unreachable!(),
+                };
+                let cval = combine_const_calc(node, &consts[c_start..]);
+                if cval.as_ref().is_some_and(|v| v.raw_value().is_nan()) {
+                    return None;
+                }
+                types.truncate(t_start);
+                consts.truncate(c_start);
+                types.push(ty);
+                consts.push(cval);
+            }
+        }
+    }
+    types.pop()
 }
 
 /// `CURRENT` 放行绝对长度、根/元素字号与行高/字符度量（`rem`/`em`/`ch`/`lh`/`rlh`）以及视口长度；
@@ -608,30 +692,41 @@ pub(super) fn space_items(v: &CssValue) -> Option<&[CssValue]> {
     }
 }
 
-/// 判断 `calc()` 表达式树中是否包含任意 `<percentage>` 节点（用于禁止非百分比属性/语法在 `calc()` 中出现 `% / %` 等百分比词法）。
+/// 迭代判断 `calc()` 表达式树中是否包含任意 `<percentage>` 节点（用于禁止非百分比属性/语法在 `calc()` 中出现 `% / %` 等百分比词法）。
 pub(crate) fn calc_contains_percentage(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Percentage(_) => true,
-        CalcExpr::Number(_)
-        | CalcExpr::Const(_)
-        | CalcExpr::Dimension { .. }
-        | CalcExpr::SizeKeyword
-        | CalcExpr::Var { .. } => false,
-        CalcExpr::Neg(inner) => calc_contains_percentage(inner),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_contains_percentage(a) || calc_contains_percentage(b)
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            CalcExpr::Percentage(_) => return true,
+            CalcExpr::Number(_)
+            | CalcExpr::Const(_)
+            | CalcExpr::Dimension { .. }
+            | CalcExpr::SizeKeyword
+            | CalcExpr::Var { .. } => {}
+            CalcExpr::Neg(inner) => stack.push(inner),
+            CalcExpr::Add(a, b)
+            | CalcExpr::Sub(a, b)
+            | CalcExpr::Mul(a, b)
+            | CalcExpr::Div(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            CalcExpr::Min(xs) | CalcExpr::Max(xs) => stack.extend(xs.iter()),
+            CalcExpr::Clamp(a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            CalcExpr::MathFn { args, .. } => {
+                for arg in args {
+                    if let zenui_css::value::CalcMathArg::Expr(e) = arg {
+                        stack.push(e);
+                    }
+                }
+            }
         }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_contains_percentage),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_contains_percentage(a)
-                || calc_contains_percentage(b)
-                || calc_contains_percentage(c)
-        }
-        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
-            zenui_css::value::CalcMathArg::Expr(e) => calc_contains_percentage(e),
-            zenui_css::value::CalcMathArg::Keyword(_) => false,
-        }),
     }
+    false
 }
 
 pub(super) fn is_border_width_token(v: &CssValue) -> bool {

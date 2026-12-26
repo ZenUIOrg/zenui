@@ -121,43 +121,56 @@ pub(super) fn is_valid_filter_list(v: &CssValue) -> bool {
 }
 
 /// 判断 `calc()` 表达式是否包含依赖元素/视口/容器的上下文相关单位（纯百分比与绝对单位/角度/时间/分辨率/频率均可在静态上下文独立折叠）。
-fn calc_has_context_dependent_unit(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Dimension { unit, .. } => {
-            let is_abs_len = matches!(unit, Unit::Px | Unit::Pt)
-                || matches!(
-                    unit,
-                    Unit::Other(u) if matches!(
-                        u.to_ascii_lowercase().as_str(),
-                        "cm" | "mm" | "q" | "in" | "pc"
-                    )
-                );
-            let is_abs_other = is_angle_unit(unit)
-                || is_time_unit(unit)
-                || is_resolution_unit(unit)
-                || is_frequency_unit(unit);
-            !is_abs_len && !is_abs_other
+fn calc_has_context_dependent_unit(root: &CalcExpr) -> bool {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            CalcExpr::Dimension { unit, .. } => {
+                let is_abs_len = matches!(unit, Unit::Px | Unit::Pt)
+                    || matches!(
+                        unit,
+                        Unit::Other(u) if matches!(
+                            u.to_ascii_lowercase().as_str(),
+                            "cm" | "mm" | "q" | "in" | "pc"
+                        )
+                    );
+                let is_abs_other = is_angle_unit(unit)
+                    || is_time_unit(unit)
+                    || is_resolution_unit(unit)
+                    || is_frequency_unit(unit);
+                if !is_abs_len && !is_abs_other {
+                    return true;
+                }
+            }
+            CalcExpr::Number(_)
+            | CalcExpr::Const(_)
+            | CalcExpr::Percentage(_)
+            | CalcExpr::SizeKeyword
+            | CalcExpr::Var { .. } => {}
+            CalcExpr::Neg(inner) => stack.push(inner),
+            CalcExpr::Add(a, b)
+            | CalcExpr::Sub(a, b)
+            | CalcExpr::Mul(a, b)
+            | CalcExpr::Div(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            CalcExpr::Min(xs) | CalcExpr::Max(xs) => stack.extend(xs.iter()),
+            CalcExpr::Clamp(a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            CalcExpr::MathFn { args, .. } => {
+                for arg in args {
+                    if let CalcMathArg::Expr(e) = arg {
+                        stack.push(e);
+                    }
+                }
+            }
         }
-        CalcExpr::Number(_)
-        | CalcExpr::Const(_)
-        | CalcExpr::Percentage(_)
-        | CalcExpr::SizeKeyword
-        | CalcExpr::Var { .. } => false,
-        CalcExpr::Neg(inner) => calc_has_context_dependent_unit(inner),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_has_context_dependent_unit(a) || calc_has_context_dependent_unit(b)
-        }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_has_context_dependent_unit),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_has_context_dependent_unit(a)
-                || calc_has_context_dependent_unit(b)
-                || calc_has_context_dependent_unit(c)
-        }
-        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
-            CalcMathArg::Expr(e) => calc_has_context_dependent_unit(e),
-            CalcMathArg::Keyword(_) => false,
-        }),
     }
+    false
 }
 
 fn eval_timing_number_arg(v: &CssValue) -> Option<f64> {

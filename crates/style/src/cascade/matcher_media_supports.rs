@@ -53,22 +53,23 @@ pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: Capabili
 /// 未实现属性（如 `view-transition-name`）与预级联丢弃行为严格一致地返回 `false`。
 fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
     // `property` 已由 `at_rule_supports` 解码为标识符文本（如 `--\ ` → `"-- "`），绝不可再做 `.trim_ascii()`。
-    if property.is_empty() {
+    if property.is_empty() || property.len() > MAX_INTERNED_NAME_BYTES {
         return false;
     }
+    let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(value);
     // CSS Custom Properties 1: 自定义属性允许空值（如 `@supports (--x: )` / `@supports (--x:)`），
     // 统一通过 `validate_declaration_value_str` 校验分隔符平衡、尾部 `!important` 与 `var()`/`attr()` 语法，
     // 并同步执行与 `parse_css` 一致的确定性字节与编码键预算检查。
     if PropertyId::is_valid_custom_name(property) {
-        if property.len() > MAX_INTERNED_NAME_BYTES
-            || validate_declaration_value_str(value, true, true).is_err()
+        if val_trimmed.len() > super::value::MAX_INTERNED_VALUE_BYTES.saturating_add(64)
+            || validate_declaration_value_str(val_trimmed, true, true).is_err()
         {
             return false;
         }
-        if value.len() <= 512 {
+        if val_trimmed.len() <= 512 {
             return true;
         }
-        let decl_text = format!("{}:{value}", escape_css_ident(property));
+        let decl_text = format!("{}:{val_trimmed}", escape_css_ident(property));
         let Ok(parsed) = parse_inline_style_full_cascade_strict(&decl_text) else {
             return false;
         };
@@ -83,7 +84,6 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
         )
         .is_ok();
     }
-    let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(value);
     if val_trimmed.is_empty() || zenui_css::lexer::has_top_level_semicolon(val_trimmed) {
         return false;
     }

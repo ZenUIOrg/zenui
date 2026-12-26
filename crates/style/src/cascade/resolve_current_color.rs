@@ -61,6 +61,13 @@ pub(crate) enum RelCalcExpr {
 
 impl RelCalcExpr {
     fn from_calc_expr(expr: &CalcExpr) -> Option<Self> {
+        Self::from_calc_expr_depth(expr, 0)
+    }
+
+    fn from_calc_expr_depth(expr: &CalcExpr, depth: usize) -> Option<Self> {
+        if depth > 128 {
+            return None;
+        }
         Some(match expr {
             CalcExpr::Number(n) => Self::Number(MathF64::from_f64(*n)),
             CalcExpr::Const(c) => Self::Number(MathF64::from_f64(c.value())),
@@ -69,47 +76,49 @@ impl RelCalcExpr {
                 value: MathF64::from_f64(*value),
                 unit: unit.clone(),
             },
-            CalcExpr::Neg(a) => Self::Neg(Box::new(Self::from_calc_expr(a)?)),
+            CalcExpr::Neg(a) => Self::Neg(Box::new(Self::from_calc_expr_depth(a, depth + 1)?)),
             CalcExpr::Add(a, b) => Self::Add(
-                Box::new(Self::from_calc_expr(a)?),
-                Box::new(Self::from_calc_expr(b)?),
+                Box::new(Self::from_calc_expr_depth(a, depth + 1)?),
+                Box::new(Self::from_calc_expr_depth(b, depth + 1)?),
             ),
             CalcExpr::Sub(a, b) => Self::Sub(
-                Box::new(Self::from_calc_expr(a)?),
-                Box::new(Self::from_calc_expr(b)?),
+                Box::new(Self::from_calc_expr_depth(a, depth + 1)?),
+                Box::new(Self::from_calc_expr_depth(b, depth + 1)?),
             ),
             CalcExpr::Mul(a, b) => Self::Mul(
-                Box::new(Self::from_calc_expr(a)?),
-                Box::new(Self::from_calc_expr(b)?),
+                Box::new(Self::from_calc_expr_depth(a, depth + 1)?),
+                Box::new(Self::from_calc_expr_depth(b, depth + 1)?),
             ),
             CalcExpr::Div(a, b) => Self::Div(
-                Box::new(Self::from_calc_expr(a)?),
-                Box::new(Self::from_calc_expr(b)?),
+                Box::new(Self::from_calc_expr_depth(a, depth + 1)?),
+                Box::new(Self::from_calc_expr_depth(b, depth + 1)?),
             ),
             CalcExpr::Min(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(Self::from_calc_expr(item)?);
+                    out.push(Self::from_calc_expr_depth(item, depth + 1)?);
                 }
                 Self::Min(out)
             }
             CalcExpr::Max(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(Self::from_calc_expr(item)?);
+                    out.push(Self::from_calc_expr_depth(item, depth + 1)?);
                 }
                 Self::Max(out)
             }
             CalcExpr::Clamp(a, b, c) => Self::Clamp(
-                Box::new(Self::from_calc_expr(a)?),
-                Box::new(Self::from_calc_expr(b)?),
-                Box::new(Self::from_calc_expr(c)?),
+                Box::new(Self::from_calc_expr_depth(a, depth + 1)?),
+                Box::new(Self::from_calc_expr_depth(b, depth + 1)?),
+                Box::new(Self::from_calc_expr_depth(c, depth + 1)?),
             ),
             CalcExpr::MathFn { name, args } => {
                 let mut out = Vec::with_capacity(args.len());
                 for arg in args {
                     out.push(match arg {
-                        CalcMathArg::Expr(e) => RelCalcArg::Expr(Self::from_calc_expr(e)?),
+                        CalcMathArg::Expr(e) => {
+                            RelCalcArg::Expr(Self::from_calc_expr_depth(e, depth + 1)?)
+                        }
                         CalcMathArg::Keyword(k) => {
                             RelCalcArg::Keyword(k.to_ascii_lowercase().into_boxed_str())
                         }
@@ -536,6 +545,17 @@ enum CompiledColorNode {
 
 impl CompiledColorNode {
     fn eval_exact(&self, current_color: EvaluatedColor) -> Option<EvaluatedColor> {
+        self.eval_exact_depth(current_color, 0)
+    }
+
+    fn eval_exact_depth(
+        &self,
+        current_color: EvaluatedColor,
+        depth: usize,
+    ) -> Option<EvaluatedColor> {
+        if depth > 128 {
+            return None;
+        }
         match self {
             Self::CurrentColor => Some(current_color),
             Self::Literal(exact) => Some(exact.to_evaluated()),
@@ -547,8 +567,8 @@ impl CompiledColorNode {
                 right,
                 right_pct,
             } => {
-                let c1 = left.eval_exact(current_color)?;
-                let c2 = right.eval_exact(current_color)?;
+                let c1 = left.eval_exact_depth(current_color, depth + 1)?;
+                let c2 = right.eval_exact_depth(current_color, depth + 1)?;
                 mix_evaluated_colors(
                     *space,
                     *hue_method,
@@ -564,7 +584,7 @@ impl CompiledColorNode {
                 channels,
                 alpha,
             } => {
-                let origin_eval = origin.eval_exact(current_color)?;
+                let origin_eval = origin.eval_exact_depth(current_color, depth + 1)?;
                 let (vals, oalpha) = extract_rel_origin_bindings(*kind, origin_eval);
                 let dummy_calc = super::decl_validate::dummy_calc_ctx();
                 let eval_ch = |ch: &CompiledRelChannel| -> Option<Option<f64>> {
@@ -686,56 +706,75 @@ impl CurrentColorTemplate {
     }
 }
 
-/// 检查 CSS 值 AST 中是否引用了 `currentColor`。
-pub(crate) fn css_value_contains_current_color(val: &CssValue) -> bool {
-    match val {
-        CssValue::Color(CssColor::CurrentColor(_)) => true,
-        CssValue::Ident(s) => s.eq_ignore_ascii_case("currentcolor"),
-        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
-            css_value_contains_current_color(r)
-                || css_value_contains_current_color(g)
-                || css_value_contains_current_color(b)
-                || alpha
-                    .as_deref()
-                    .is_some_and(css_value_contains_current_color)
+/// 检查 CSS 值 AST 中是否引用了 `currentColor`（显式迭代栈，零调用栈递归）。
+pub(crate) fn css_value_contains_current_color(root: &CssValue) -> bool {
+    let mut stack = vec![root];
+    while let Some(val) = stack.pop() {
+        match val {
+            CssValue::Color(CssColor::CurrentColor(_)) => return true,
+            CssValue::Ident(s) => {
+                if s.eq_ignore_ascii_case("currentcolor") {
+                    return true;
+                }
+            }
+            CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
+                stack.push(r);
+                stack.push(g);
+                stack.push(b);
+                if let Some(a) = alpha.as_deref() {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
+                stack.push(h);
+                stack.push(s);
+                stack.push(l);
+                if let Some(a) = alpha.as_deref() {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
+                stack.push(l);
+                stack.push(c);
+                stack.push(h);
+                if let Some(a) = alpha.as_deref() {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
+                stack.push(&left.color);
+                stack.push(&right.color);
+            }
+            CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
+                stack.extend(args.iter());
+            }
+            CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+                stack.push(inner);
+            }
+            _ => {}
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
-            css_value_contains_current_color(h)
-                || css_value_contains_current_color(s)
-                || css_value_contains_current_color(l)
-                || alpha
-                    .as_deref()
-                    .is_some_and(css_value_contains_current_color)
-        }
-        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
-            css_value_contains_current_color(l)
-                || css_value_contains_current_color(c)
-                || css_value_contains_current_color(h)
-                || alpha
-                    .as_deref()
-                    .is_some_and(css_value_contains_current_color)
-        }
-        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            css_value_contains_current_color(&left.color)
-                || css_value_contains_current_color(&right.color)
-        }
-        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
-            args.iter().any(css_value_contains_current_color)
-        }
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            css_value_contains_current_color(inner)
-        }
-        _ => false,
     }
+    false
 }
 
-/// 递归折叠颜色 AST 中的全部 `light-dark(a, b)` 为生效配色方案分支（同时校验双分支合法），
+/// 折叠颜色 AST 中的全部 `light-dark(a, b)` 为生效配色方案分支（同时校验双分支合法），
 /// 使 `color-mix(in srgb, light-dark(white, black) 50%, currentColor)` 在保留 `currentcolor`
 /// 的同时于声明元素处锁定 `light-dark()` 结果。
 pub(crate) fn collapse_light_dark_ast(
     val: &CssValue,
     color_ctx: &ColorEvalCtx,
 ) -> Option<CssValue> {
+    collapse_light_dark_ast_depth(val, color_ctx, 0)
+}
+
+fn collapse_light_dark_ast_depth(
+    val: &CssValue,
+    color_ctx: &ColorEvalCtx,
+    depth: usize,
+) -> Option<CssValue> {
+    if depth > 128 {
+        return None;
+    }
     match val {
         CssValue::Function { name, args } if name.eq_ignore_ascii_case("light-dark") => {
             let pair: Vec<&CssValue> = match args.as_slice() {
@@ -756,7 +795,7 @@ pub(crate) fn collapse_light_dark_ast(
                 ColorSchemePref::Light => pair[0],
                 ColorSchemePref::Dark => pair[1],
             };
-            collapse_light_dark_ast(chosen, color_ctx)
+            collapse_light_dark_ast_depth(chosen, color_ctx, depth + 1)
         }
         CssValue::Color(CssColor::ColorMix {
             space,
@@ -767,18 +806,18 @@ pub(crate) fn collapse_light_dark_ast(
             space: *space,
             hue_method: *hue_method,
             left: Box::new(ColorMixStop {
-                color: collapse_light_dark_ast(&left.color, color_ctx)?,
+                color: collapse_light_dark_ast_depth(&left.color, color_ctx, depth + 1)?,
                 percentage: left.percentage.clone(),
             }),
             right: Box::new(ColorMixStop {
-                color: collapse_light_dark_ast(&right.color, color_ctx)?,
+                color: collapse_light_dark_ast_depth(&right.color, color_ctx, depth + 1)?,
                 percentage: right.percentage.clone(),
             }),
         })),
         CssValue::Function { name, args } => {
             let mut next = Vec::with_capacity(args.len());
             for a in args {
-                next.push(collapse_light_dark_ast(a, color_ctx)?);
+                next.push(collapse_light_dark_ast_depth(a, color_ctx, depth + 1)?);
             }
             Some(CssValue::Function {
                 name: name.clone(),
@@ -788,7 +827,7 @@ pub(crate) fn collapse_light_dark_ast(
         CssValue::List { separator, items } => {
             let mut next = Vec::with_capacity(items.len());
             for item in items {
-                next.push(collapse_light_dark_ast(item, color_ctx)?);
+                next.push(collapse_light_dark_ast_depth(item, color_ctx, depth + 1)?);
             }
             Some(CssValue::List {
                 separator: *separator,
@@ -796,10 +835,10 @@ pub(crate) fn collapse_light_dark_ast(
             })
         }
         CssValue::ParenBlock(inner) => Some(CssValue::ParenBlock(Box::new(
-            collapse_light_dark_ast(inner, color_ctx)?,
+            collapse_light_dark_ast_depth(inner, color_ctx, depth + 1)?,
         ))),
         CssValue::BracketBlock(inner) => Some(CssValue::BracketBlock(Box::new(
-            collapse_light_dark_ast(inner, color_ctx)?,
+            collapse_light_dark_ast_depth(inner, color_ctx, depth + 1)?,
         ))),
         other => Some(other.clone()),
     }
@@ -810,6 +849,17 @@ pub(crate) fn format_color_preserving_current_color(
     val: &CssValue,
     color_ctx: &ColorEvalCtx,
 ) -> Option<String> {
+    format_color_preserving_current_color_depth(val, color_ctx, 0)
+}
+
+fn format_color_preserving_current_color_depth(
+    val: &CssValue,
+    color_ctx: &ColorEvalCtx,
+    depth: usize,
+) -> Option<String> {
+    if depth > 128 {
+        return None;
+    }
     if !css_value_contains_current_color(val) {
         return Some(eval_css_color(val, color_ctx)?.to_css_string());
     }
@@ -844,8 +894,10 @@ pub(crate) fn format_color_preserving_current_color(
                     Some(p)
                 }
             };
-            let l_color = format_color_preserving_current_color(&left.color, color_ctx)?;
-            let r_color = format_color_preserving_current_color(&right.color, color_ctx)?;
+            let l_color =
+                format_color_preserving_current_color_depth(&left.color, color_ctx, depth + 1)?;
+            let r_color =
+                format_color_preserving_current_color_depth(&right.color, color_ctx, depth + 1)?;
             let p1 = match left.percentage.as_ref() {
                 Some(pct) => Some(eval_clamped_pct(pct)?),
                 None => None,
@@ -906,7 +958,8 @@ pub(crate) fn format_color_preserving_current_color(
                     "hsla" => "hsl",
                     other => other,
                 };
-                let origin = format_color_preserving_current_color(flat[1], color_ctx)?;
+                let origin =
+                    format_color_preserving_current_color_depth(flat[1], color_ctx, depth + 1)?;
                 let mut rest = Vec::with_capacity(flat.len().saturating_sub(2));
                 for (idx, item) in flat[2..].iter().enumerate() {
                     if idx == 0
@@ -1024,120 +1077,151 @@ fn format_dim_locking_lengths(
     }
 }
 
-fn format_calc_locking_lengths(expr: &CalcExpr, calc: &CalcContext) -> String {
-    match expr {
-        CalcExpr::Number(n) => format_exact_f64_for_calc(*n),
-        CalcExpr::Const(c) => format_exact_f64_for_calc(c.value()),
-        CalcExpr::Percentage(p) => {
-            if p.is_finite() {
-                format!("{}%", format_exact_f64_for_calc(*p))
-            } else {
-                format!("({} * 1%)", format_calc_number(*p))
-            }
-        }
-        CalcExpr::Dimension { value, unit } => format_dim_locking_lengths(*value, unit, calc, true),
-        CalcExpr::Neg(inner) => format!("(-1 * ({}))", format_calc_locking_lengths(inner, calc)),
-        CalcExpr::Add(a, b) => format!(
-            "({} + {})",
-            format_calc_locking_lengths(a, calc),
-            format_calc_locking_lengths(b, calc)
-        ),
-        CalcExpr::Sub(a, b) => format!(
-            "({} - {})",
-            format_calc_locking_lengths(a, calc),
-            format_calc_locking_lengths(b, calc)
-        ),
-        CalcExpr::Mul(a, b) => format!(
-            "({} * {})",
-            format_calc_locking_lengths(a, calc),
-            format_calc_locking_lengths(b, calc)
-        ),
-        CalcExpr::Div(a, b) => format!(
-            "({} / {})",
-            format_calc_locking_lengths(a, calc),
-            format_calc_locking_lengths(b, calc)
-        ),
-        CalcExpr::Min(items) => format!(
-            "min({})",
-            items
-                .iter()
-                .map(|i| format_calc_locking_lengths(i, calc))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        CalcExpr::Max(items) => format!(
-            "max({})",
-            items
-                .iter()
-                .map(|i| format_calc_locking_lengths(i, calc))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        CalcExpr::Clamp(a, b, c) => format!(
-            "clamp({}, {}, {})",
-            format_calc_locking_lengths(a, calc),
-            format_calc_locking_lengths(b, calc),
-            format_calc_locking_lengths(c, calc)
-        ),
-        CalcExpr::MathFn { name, args } => {
-            let parts: Vec<String> = args
-                .iter()
-                .map(|arg| match arg {
-                    CalcMathArg::Expr(e) => format_calc_locking_lengths(e, calc),
-                    CalcMathArg::Keyword(k) => k.to_ascii_lowercase(),
-                })
-                .collect();
-            format!("{}({})", name.to_ascii_lowercase(), parts.join(", "))
-        }
-        CalcExpr::SizeKeyword => "size".to_owned(),
-        CalcExpr::Var { .. } => String::new(),
+fn format_rel_channel_locking_lengths(root: &CssValue, calc: &CalcContext) -> String {
+    enum Item<'a> {
+        Val(&'a CssValue),
+        Calc(&'a CalcExpr),
+        Lit(&'static str),
+        Lower(&'a str),
     }
-}
-
-fn format_rel_channel_locking_lengths(v: &CssValue, calc: &CalcContext) -> String {
-    match v {
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } => items
-            .iter()
-            .map(|i| format_rel_channel_locking_lengths(i, calc))
-            .collect::<Vec<_>>()
-            .join(" "),
-        CssValue::List {
-            separator: ListSeparator::Comma,
-            items,
-        } => items
-            .iter()
-            .map(|i| format_rel_channel_locking_lengths(i, calc))
-            .collect::<Vec<_>>()
-            .join(", "),
-        CssValue::Dimension { value, unit } => {
-            format_dim_locking_lengths(*value, unit, calc, false)
+    let mut out = String::new();
+    let mut stack = vec![Item::Val(root)];
+    while let Some(item) = stack.pop() {
+        match item {
+            Item::Lit(s) => out.push_str(s),
+            Item::Lower(s) => out.push_str(&s.to_ascii_lowercase()),
+            Item::Val(v) => match v {
+                CssValue::List { separator, items } => {
+                    let sep = match separator {
+                        ListSeparator::Space => " ",
+                        ListSeparator::Comma => ", ",
+                    };
+                    for (idx, child) in items.iter().enumerate().rev() {
+                        stack.push(Item::Val(child));
+                        if idx > 0 {
+                            stack.push(Item::Lit(sep));
+                        }
+                    }
+                }
+                CssValue::Dimension { value, unit } => {
+                    out.push_str(&format_dim_locking_lengths(*value, unit, calc, false));
+                }
+                CssValue::Calc(expr) => {
+                    out.push_str("calc(");
+                    stack.push(Item::Lit(")"));
+                    stack.push(Item::Calc(expr));
+                }
+                CssValue::ParenBlock(inner) => {
+                    out.push('(');
+                    stack.push(Item::Lit(")"));
+                    stack.push(Item::Val(inner));
+                }
+                CssValue::Function { name, args } => {
+                    out.push_str(&name.to_ascii_lowercase());
+                    out.push('(');
+                    stack.push(Item::Lit(")"));
+                    for (idx, a) in args.iter().enumerate().rev() {
+                        stack.push(Item::Val(a));
+                        if idx > 0 {
+                            stack.push(Item::Lit(", "));
+                        }
+                    }
+                }
+                CssValue::Delim(ch) => out.push(*ch),
+                CssValue::Ident(s) => out.push_str(&s.to_ascii_lowercase()),
+                CssValue::Number(n) => out.push_str(&format_exact_f64_for_calc(*n)),
+                CssValue::Percentage(p) => {
+                    if p.is_finite() {
+                        out.push_str(&format_exact_f64_for_calc(*p));
+                        out.push('%');
+                    } else {
+                        out.push_str("calc(");
+                        out.push_str(&format_calc_number(*p));
+                        out.push_str(" * 1%)");
+                    }
+                }
+                other => out.push_str(&serialize_css_value_raw(other)),
+            },
+            Item::Calc(expr) => match expr {
+                CalcExpr::Number(n) => out.push_str(&format_exact_f64_for_calc(*n)),
+                CalcExpr::Const(c) => out.push_str(&format_exact_f64_for_calc(c.value())),
+                CalcExpr::Percentage(p) => {
+                    if p.is_finite() {
+                        out.push_str(&format_exact_f64_for_calc(*p));
+                        out.push('%');
+                    } else {
+                        out.push('(');
+                        out.push_str(&format_calc_number(*p));
+                        out.push_str(" * 1%)");
+                    }
+                }
+                CalcExpr::Dimension { value, unit } => {
+                    out.push_str(&format_dim_locking_lengths(*value, unit, calc, true));
+                }
+                CalcExpr::Neg(inner) => {
+                    out.push_str("(-1 * (");
+                    stack.push(Item::Lit("))"));
+                    stack.push(Item::Calc(inner));
+                }
+                CalcExpr::Add(a, b)
+                | CalcExpr::Sub(a, b)
+                | CalcExpr::Mul(a, b)
+                | CalcExpr::Div(a, b) => {
+                    let op = match expr {
+                        CalcExpr::Add(_, _) => " + ",
+                        CalcExpr::Sub(_, _) => " - ",
+                        CalcExpr::Mul(_, _) => " * ",
+                        _ => " / ",
+                    };
+                    out.push('(');
+                    stack.push(Item::Lit(")"));
+                    stack.push(Item::Calc(b));
+                    stack.push(Item::Lit(op));
+                    stack.push(Item::Calc(a));
+                }
+                CalcExpr::Min(items) | CalcExpr::Max(items) => {
+                    out.push_str(if matches!(expr, CalcExpr::Min(_)) {
+                        "min("
+                    } else {
+                        "max("
+                    });
+                    stack.push(Item::Lit(")"));
+                    for (idx, child) in items.iter().enumerate().rev() {
+                        stack.push(Item::Calc(child));
+                        if idx > 0 {
+                            stack.push(Item::Lit(", "));
+                        }
+                    }
+                }
+                CalcExpr::Clamp(a, b, c) => {
+                    out.push_str("clamp(");
+                    stack.push(Item::Lit(")"));
+                    stack.push(Item::Calc(c));
+                    stack.push(Item::Lit(", "));
+                    stack.push(Item::Calc(b));
+                    stack.push(Item::Lit(", "));
+                    stack.push(Item::Calc(a));
+                }
+                CalcExpr::MathFn { name, args } => {
+                    out.push_str(&name.to_ascii_lowercase());
+                    out.push('(');
+                    stack.push(Item::Lit(")"));
+                    for (idx, arg) in args.iter().enumerate().rev() {
+                        match arg {
+                            CalcMathArg::Expr(e) => stack.push(Item::Calc(e)),
+                            CalcMathArg::Keyword(k) => stack.push(Item::Lower(k)),
+                        }
+                        if idx > 0 {
+                            stack.push(Item::Lit(", "));
+                        }
+                    }
+                }
+                CalcExpr::SizeKeyword => out.push_str("size"),
+                CalcExpr::Var { .. } => {}
+            },
         }
-        CssValue::Calc(expr) => format!("calc({})", format_calc_locking_lengths(expr, calc)),
-        CssValue::ParenBlock(inner) => {
-            format!("({})", format_rel_channel_locking_lengths(inner, calc))
-        }
-        CssValue::Function { name, args } => {
-            let parts: Vec<String> = args
-                .iter()
-                .map(|a| format_rel_channel_locking_lengths(a, calc))
-                .collect();
-            format!("{}({})", name.to_ascii_lowercase(), parts.join(", "))
-        }
-        CssValue::Delim(ch) => ch.to_string(),
-        CssValue::Ident(s) => s.to_ascii_lowercase(),
-        CssValue::Number(n) => format_exact_f64_for_calc(*n),
-        CssValue::Percentage(p) => {
-            if p.is_finite() {
-                format!("{}%", format_exact_f64_for_calc(*p))
-            } else {
-                format!("calc({} * 1%)", format_calc_number(*p))
-            }
-        }
-        other => serialize_css_value_raw(other),
     }
+    out
 }
 
 fn compile_rel_channel(
@@ -1172,6 +1256,17 @@ fn compile_rel_channel(
 }
 
 fn compile_color_node(val: &CssValue, color_ctx: &ColorEvalCtx) -> Option<CompiledColorNode> {
+    compile_color_node_depth(val, color_ctx, 0)
+}
+
+fn compile_color_node_depth(
+    val: &CssValue,
+    color_ctx: &ColorEvalCtx,
+    depth: usize,
+) -> Option<CompiledColorNode> {
+    if depth > 128 {
+        return None;
+    }
     if !css_value_contains_current_color(val) {
         return Some(CompiledColorNode::Literal(
             eval_css_color(val, color_ctx)?.to_exact(),
@@ -1199,9 +1294,13 @@ fn compile_color_node(val: &CssValue, color_ctx: &ColorEvalCtx) -> Option<Compil
             Some(CompiledColorNode::ColorMix {
                 space: *space,
                 hue_method: *hue_method,
-                left: Box::new(compile_color_node(&left.color, color_ctx)?),
+                left: Box::new(compile_color_node_depth(&left.color, color_ctx, depth + 1)?),
                 left_pct,
-                right: Box::new(compile_color_node(&right.color, color_ctx)?),
+                right: Box::new(compile_color_node_depth(
+                    &right.color,
+                    color_ctx,
+                    depth + 1,
+                )?),
                 right_pct,
             })
         }
@@ -1217,7 +1316,7 @@ fn compile_color_node(val: &CssValue, color_ctx: &ColorEvalCtx) -> Option<Compil
             if ch.len() != 3 {
                 return None;
             }
-            let origin = compile_color_node(flat[1], color_ctx)?;
+            let origin = compile_color_node_depth(flat[1], color_ctx, depth + 1)?;
             let channels = [
                 compile_rel_channel(
                     ch[0],

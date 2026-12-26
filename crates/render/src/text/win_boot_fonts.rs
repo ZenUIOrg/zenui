@@ -5,8 +5,9 @@
 //! 字形面按需惰性读盘并注册进局部 `Collection`，跨窗口经进程级 `OnceLock` 共享。
 //! 通用族映射严格对齐 `fontique` 的 Windows DirectWrite 默认表（仅绑定 `SystemUi -> Segoe UI`
 //! 与 `Monospace -> Consolas`，不覆写 `SansSerif`/`Ui*`）。遇到未覆盖字形（如 CJK、Emoji）、
-//! 非常规字重/斜体/拉伸、非内置家族或可能已安装的前缀族名时，由上层一次性切换至完整系统
-//! `FontContext::new()`，确保启动快路径与全量系统集合 100% 整形等价。
+//! 非常规字重/斜体/拉伸、非内置家族或可能已安装的前缀族名时，由上层一次性切换至宿主注入的
+//! `SystemFontProvider` 动态集合（或启用 `system-fonts` 时的完整 `FontContext::new()`），
+//! 确保启动快路径与全量系统集合 100% 整形等价。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,9 @@ use std::sync::{Arc, OnceLock};
 use parley::fontique::{Blob, Collection, CollectionOptions, GenericFamily};
 use parley::{FontContext, FontFamilyName};
 use skrifa::{FontRef, MetadataProvider};
-use zenui_style::cascade::FontStyleVal;
+use zenui_style::cascade::{
+    FixedPercent, FontFamilyId, FontFamilyItem, FontStyleVal, GenericFontFamily,
+};
 
 pub(super) const SANS_400_N: usize = 0;
 pub(super) const SANS_600_N: usize = 1;
@@ -195,6 +198,83 @@ impl WindowsBootFonts {
     /// 校验系统是否可加载至少一个 `Consolas` 常规字形面（供 `boot_has_mono` 惰性探测）。
     pub(super) fn has_mono_regular(&self) -> bool {
         self.face_blob(MONO_400_N).is_some()
+    }
+
+    /// 校验当前请求能否由 Windows 启动子集零 DirectWrite 扫描精确满足；
+    /// 若可满足则按需惰性注册对应字形面并返回 `true`，否则返回 `false` 交由上层升级到完整系统字体。
+    pub(super) fn try_satisfy_run(
+        &self,
+        fonts: &mut FontContext,
+        registered_mask: &mut u16,
+        verified_absent_families: &[String],
+        style: super::TextStyle,
+        display: &str,
+        inline_boxes: &[parley::InlineBox],
+    ) -> bool {
+        if style.font_stretch != FixedPercent::HUNDRED {
+            return false;
+        }
+        let mut use_mono = false;
+        if style.font_family != FontFamilyId::DEFAULT_SANS {
+            let mut matched_boot = false;
+            for item in style.font_family.families() {
+                match *item {
+                    FontFamilyItem::Named(name) => {
+                        if name.eq_ignore_ascii_case("Segoe UI") {
+                            matched_boot = true;
+                            use_mono = false;
+                            break;
+                        }
+                        if name.eq_ignore_ascii_case("Consolas") && self.has_mono_regular() {
+                            matched_boot = true;
+                            use_mono = true;
+                            break;
+                        }
+                        let verified_absent = verified_absent_families
+                            .iter()
+                            .any(|absent| absent.eq_ignore_ascii_case(name));
+                        if !verified_absent && !is_synthetic_non_windows_alias(name) {
+                            break;
+                        }
+                    }
+                    // `fontique` Windows DirectWrite 默认未映射 `ui-sans-serif`/`ui-monospace`，
+                    // 完整集合会自动跳过它们继续匹配后续栈项，这里保持完全一致的透传语义。
+                    FontFamilyItem::Generic(
+                        GenericFontFamily::UiSansSerif | GenericFontFamily::UiMonospace,
+                    ) => continue,
+                    FontFamilyItem::Generic(GenericFontFamily::SystemUi) => {
+                        matched_boot = true;
+                        use_mono = false;
+                        break;
+                    }
+                    FontFamilyItem::Generic(GenericFontFamily::Monospace)
+                        if self.has_mono_regular() =>
+                    {
+                        matched_boot = true;
+                        use_mono = true;
+                        break;
+                    }
+                    // `sans-serif` 在 DirectWrite 默认映射到 Arial，其余通用族同理均回退完整系统集合。
+                    FontFamilyItem::Generic(_) => break,
+                }
+            }
+            if !matched_boot {
+                return false;
+            }
+        }
+
+        let Some((target_idx, req_indices, req_len)) =
+            self.resolve_face_indices(use_mono, style.weight, style.font_style)
+        else {
+            return false;
+        };
+        let Some(face) = self.face_blob(target_idx) else {
+            return false;
+        };
+        if !display.is_ascii() && !Self::covers_str(face, display, inline_boxes) {
+            return false;
+        }
+        self.ensure_registered(fonts, registered_mask, &req_indices[..req_len], use_mono)
     }
 
     /// 单次解析目标字形 `cmap`，校验 `display` 中的全部非 ASCII 字符均由该静态字形以非 `.notdef`

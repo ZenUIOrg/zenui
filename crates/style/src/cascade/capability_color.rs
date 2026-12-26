@@ -58,51 +58,65 @@ fn check_three_channel_fn(
 
 /// 检测颜色函数直接参数中是否出现常量非有限 `calc()`（`±infinity` / `NaN`）；
 /// 不深入 `var(..., fallback)` 内部，保留 `var()` fallback 作为任意合法 `<declaration-value>`。
-fn value_has_non_finite_calc(v: &CssValue) -> bool {
-    match v {
-        CssValue::Var { .. } => false,
-        CssValue::Calc(expr) => calc_is_const_non_finite(expr),
-        CssValue::Ident(id) => matches!(
-            id.to_ascii_lowercase().as_str(),
-            "nan" | "infinity" | "-infinity"
-        ),
-        CssValue::List { items, .. } => items.iter().any(value_has_non_finite_calc),
-        CssValue::Function { args, .. } => args.iter().any(value_has_non_finite_calc),
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            value_has_non_finite_calc(inner)
+fn value_has_non_finite_calc(root: &CssValue) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            CssValue::Var { .. } => {}
+            CssValue::Calc(expr) => {
+                if calc_is_const_non_finite(expr) {
+                    return true;
+                }
+            }
+            CssValue::Ident(id) => {
+                if matches!(
+                    id.to_ascii_lowercase().as_str(),
+                    "nan" | "infinity" | "-infinity"
+                ) {
+                    return true;
+                }
+            }
+            CssValue::List { items, .. } => stack.extend(items.iter()),
+            CssValue::Function { args, .. } => stack.extend(args.iter()),
+            CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => stack.push(inner),
+            CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
+                stack.push(r);
+                stack.push(g);
+                stack.push(b);
+                if let Some(a) = alpha.as_deref() {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
+                stack.push(h);
+                stack.push(s);
+                stack.push(l);
+                if let Some(a) = alpha.as_deref() {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
+                stack.push(l);
+                stack.push(c);
+                stack.push(h);
+                if let Some(a) = alpha.as_deref() {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
+                stack.push(&left.color);
+                stack.push(&right.color);
+                if let Some(p) = left.percentage.as_ref() {
+                    stack.push(p);
+                }
+                if let Some(p) = right.percentage.as_ref() {
+                    stack.push(p);
+                }
+            }
+            _ => {}
         }
-        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
-            value_has_non_finite_calc(r)
-                || value_has_non_finite_calc(g)
-                || value_has_non_finite_calc(b)
-                || alpha.as_deref().is_some_and(value_has_non_finite_calc)
-        }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
-            value_has_non_finite_calc(h)
-                || value_has_non_finite_calc(s)
-                || value_has_non_finite_calc(l)
-                || alpha.as_deref().is_some_and(value_has_non_finite_calc)
-        }
-        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
-            value_has_non_finite_calc(l)
-                || value_has_non_finite_calc(c)
-                || value_has_non_finite_calc(h)
-                || alpha.as_deref().is_some_and(value_has_non_finite_calc)
-        }
-        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            value_has_non_finite_calc(&left.color)
-                || value_has_non_finite_calc(&right.color)
-                || left
-                    .percentage
-                    .as_ref()
-                    .is_some_and(value_has_non_finite_calc)
-                || right
-                    .percentage
-                    .as_ref()
-                    .is_some_and(value_has_non_finite_calc)
-        }
-        _ => false,
     }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -230,22 +244,23 @@ fn check_non_var_bounds(items: &[CssValue], max_total: usize, max_contiguous: us
     true
 }
 
-fn collect_color_axis_idents(v: &CssValue, saw_rgb: &mut bool, saw_xyz: &mut bool) {
-    match v {
-        CssValue::Ident(id) => match id.to_ascii_lowercase().as_str() {
-            "r" | "g" | "b" => *saw_rgb = true,
-            "x" | "y" | "z" => *saw_xyz = true,
-            _ => {}
-        },
-        CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
-            for arg in args {
-                collect_color_axis_idents(arg, saw_rgb, saw_xyz);
+fn collect_color_axis_idents(root: &CssValue, saw_rgb: &mut bool, saw_xyz: &mut bool) {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            CssValue::Ident(id) => match id.to_ascii_lowercase().as_str() {
+                "r" | "g" | "b" => *saw_rgb = true,
+                "x" | "y" | "z" => *saw_xyz = true,
+                _ => {}
+            },
+            CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
+                stack.extend(args.iter());
             }
+            CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+                stack.push(inner);
+            }
+            _ => {}
         }
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            collect_color_axis_idents(inner, saw_rgb, saw_xyz);
-        }
-        _ => {}
     }
 }
 
@@ -299,7 +314,7 @@ fn has_multiple_slashes(args: &[CssValue]) -> bool {
     })
 }
 
-fn check_dynamic_space_channels(args: &[CssValue], spec: ColorFnSpec) -> bool {
+fn check_dynamic_space_channels(args: &[CssValue], spec: ColorFnSpec, depth: usize) -> bool {
     let [single] = args else {
         return false;
     };
@@ -321,7 +336,7 @@ fn check_dynamic_space_channels(args: &[CssValue], spec: ColorFnSpec) -> bool {
         let Some(origin) = items.get(1) else {
             return false;
         };
-        if !(matches!(origin, CssValue::Var { .. }) || is_color_value(origin)) {
+        if !(matches!(origin, CssValue::Var { .. }) || is_color_value_depth(origin, depth + 1)) {
             return false;
         }
         let origin_is_var = matches!(origin, CssValue::Var { .. });
@@ -353,7 +368,12 @@ fn check_dynamic_space_channels(args: &[CssValue], spec: ColorFnSpec) -> bool {
     })
 }
 
-fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) -> bool {
+fn check_color_fn(
+    args: &[CssValue],
+    has_var: bool,
+    no_non_finite_calc: bool,
+    depth: usize,
+) -> bool {
     let [single] = args else {
         return false;
     };
@@ -370,7 +390,7 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
         let Some(origin) = items.get(1) else {
             return false;
         };
-        if !(matches!(origin, CssValue::Var { .. }) || is_color_value(origin)) {
+        if !(matches!(origin, CssValue::Var { .. }) || is_color_value_depth(origin, depth + 1)) {
             return false;
         }
         let origin_is_var = matches!(origin, CssValue::Var { .. });
@@ -478,11 +498,18 @@ fn check_color_fn(args: &[CssValue], has_var: bool, no_non_finite_calc: bool) ->
 }
 
 pub(super) fn is_color_value(v: &CssValue) -> bool {
+    is_color_value_depth(v, 0)
+}
+
+fn is_color_value_depth(v: &CssValue, depth: usize) -> bool {
+    if depth > zenui_css::value::MAX_VALUE_DEPTH {
+        return false;
+    }
     let check_opt_alpha = |a: Option<&CssValue>| a.is_none_or(is_color_num_pct_channel);
     match v {
         CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            is_color_value(&left.color)
-                && is_color_value(&right.color)
+            is_color_value_depth(&left.color, depth + 1)
+                && is_color_value_depth(&right.color, depth + 1)
                 && check_opt_mix_pct(left.percentage.as_ref())
                 && check_opt_mix_pct(right.percentage.as_ref())
         }
@@ -522,11 +549,11 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     if !no_non_finite_calc || has_multiple_slashes(args) {
                         false
                     } else if is_relative_color_args(args) {
-                        check_dynamic_space_channels(args, spec)
+                        check_dynamic_space_channels(args, spec, depth)
                     } else if !has_var {
                         false
                     } else if args.len() == 1 {
-                        check_dynamic_space_channels(args, spec)
+                        check_dynamic_space_channels(args, spec, depth)
                     } else {
                         check_color_legacy_comma_nfa(args, is_hsl, |tok, slot| {
                             is_valid_color_slot_token(tok, slot, true, None)
@@ -536,15 +563,19 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                 "oklch" => {
                     (is_relative_color_args(args) || has_var)
                         && no_non_finite_calc
-                        && check_dynamic_space_channels(args, LCH_SPEC)
+                        && check_dynamic_space_channels(args, LCH_SPEC, depth)
                 }
                 "color-mix" => {
                     no_non_finite_calc
-                        && check_color_mix_nfa(args, is_color_value, is_mix_pct_token)
+                        && check_color_mix_nfa(
+                            args,
+                            |c| is_color_value_depth(c, depth + 1),
+                            is_mix_pct_token,
+                        )
                 }
                 "oklab" | "lab" => {
                     if is_relative_color_args(args) {
-                        no_non_finite_calc && check_dynamic_space_channels(args, LAB_SPEC)
+                        no_non_finite_calc && check_dynamic_space_channels(args, LAB_SPEC, depth)
                     } else if check_three_channel_fn(
                         args,
                         is_color_num_pct_channel,
@@ -555,12 +586,12 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     } else {
                         has_var
                             && no_non_finite_calc
-                            && check_dynamic_space_channels(args, LAB_SPEC)
+                            && check_dynamic_space_channels(args, LAB_SPEC, depth)
                     }
                 }
                 "lch" => {
                     if is_relative_color_args(args) {
-                        no_non_finite_calc && check_dynamic_space_channels(args, LCH_SPEC)
+                        no_non_finite_calc && check_dynamic_space_channels(args, LCH_SPEC, depth)
                     } else if check_three_channel_fn(
                         args,
                         is_color_num_pct_channel,
@@ -571,12 +602,12 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     } else {
                         has_var
                             && no_non_finite_calc
-                            && check_dynamic_space_channels(args, LCH_SPEC)
+                            && check_dynamic_space_channels(args, LCH_SPEC, depth)
                     }
                 }
                 "hwb" => {
                     if is_relative_color_args(args) {
-                        no_non_finite_calc && check_dynamic_space_channels(args, HWB_SPEC)
+                        no_non_finite_calc && check_dynamic_space_channels(args, HWB_SPEC, depth)
                     } else if check_three_channel_fn(
                         args,
                         is_color_angle_num_channel,
@@ -587,18 +618,20 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
                     } else {
                         has_var
                             && no_non_finite_calc
-                            && check_dynamic_space_channels(args, HWB_SPEC)
+                            && check_dynamic_space_channels(args, HWB_SPEC, depth)
                     }
                 }
-                "color" => check_color_fn(args, has_var, no_non_finite_calc),
+                "color" => check_color_fn(args, has_var, no_non_finite_calc, depth),
                 "light-dark" => {
-                    (args.len() == 2 && is_color_value(&args[0]) && is_color_value(&args[1]))
+                    (args.len() == 2
+                        && is_color_value_depth(&args[0], depth + 1)
+                        && is_color_value_depth(&args[1], depth + 1))
                         || (args.len() == 1
                             && no_non_finite_calc
                             && space_items(&args[0]).is_some_and(|its| {
                                 its.iter().any(|it| matches!(it, CssValue::Var { .. }))
                                     && check_non_var_bounds(its, 2, 1)
-                                    && its.iter().all(is_color_value)
+                                    && its.iter().all(|c| is_color_value_depth(c, depth + 1))
                             }))
                 }
                 _ => false,

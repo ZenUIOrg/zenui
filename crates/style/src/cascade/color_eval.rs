@@ -29,8 +29,19 @@ pub(crate) struct ColorEvalCtx {
 
 /// 将任意 CSS Color 4/5 [`CssValue`] 求值为全精度 [`EvaluatedColor`]。
 pub(crate) fn eval_css_color(value: &CssValue, ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
+    eval_css_color_depth(value, ctx, 0)
+}
+
+fn eval_css_color_depth(
+    value: &CssValue,
+    ctx: &ColorEvalCtx,
+    depth: usize,
+) -> Option<EvaluatedColor> {
+    if depth > zenui_css::value::MAX_VALUE_DEPTH {
+        return None;
+    }
     match value {
-        CssValue::Color(c) => eval_color_ast(c, ctx),
+        CssValue::Color(c) => eval_color_ast_depth(c, ctx, depth),
         CssValue::Ident(name) => {
             if name.eq_ignore_ascii_case("currentcolor") {
                 return Some(ctx.current_color);
@@ -43,12 +54,16 @@ pub(crate) fn eval_css_color(value: &CssValue, ctx: &ColorEvalCtx) -> Option<Eva
             let (_, rgba) = zenui_css::value::named_color_by_index(idx)?;
             Some(EvaluatedColor::from_rgba8(ColorRgba(rgba)))
         }
-        CssValue::Function { name, args } => eval_color_function(name, args, ctx),
+        CssValue::Function { name, args } => eval_color_function_depth(name, args, ctx, depth),
         _ => None,
     }
 }
 
-fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
+fn eval_color_ast_depth(
+    color: &CssColor,
+    ctx: &ColorEvalCtx,
+    depth: usize,
+) -> Option<EvaluatedColor> {
     match color {
         CssColor::Hex(rgba) => Some(EvaluatedColor::from_rgba8(ColorRgba(*rgba))),
         CssColor::Named { rgba, .. } => Some(EvaluatedColor::from_rgba8(ColorRgba(*rgba))),
@@ -127,17 +142,18 @@ fn eval_color_ast(color: &CssColor, ctx: &ColorEvalCtx) -> Option<EvaluatedColor
             hue_method,
             left,
             right,
-        } => eval_color_mix(*space, *hue_method, left, right, ctx),
+        } => eval_color_mix_depth(*space, *hue_method, left, right, ctx, depth + 1),
     }
 }
 
-fn eval_color_function(
+fn eval_color_function_depth(
     name: &str,
     args: &[CssValue],
     ctx: &ColorEvalCtx,
+    depth: usize,
 ) -> Option<EvaluatedColor> {
     if name.eq_ignore_ascii_case("light-dark") {
-        return eval_light_dark(args, ctx);
+        return eval_light_dark_depth(args, ctx, depth + 1);
     }
     // CSS Color 4/5 颜色函数（`oklab`/`oklch`/`lab`/`lch`/`hwb`/`color` 及全部相对 `from ...` 语法）
     // 仅允许空格分隔参数，严格拒绝顶层逗号分隔参数。
@@ -151,7 +167,7 @@ fn eval_color_function(
     let fn_lower = name.to_ascii_lowercase();
     if is_relative && let Some((kind, ch_start)) = parse_relative_color_kind(&fn_lower, &flat[1..])
     {
-        return eval_relative_color(kind, &flat[1..], ch_start, ctx);
+        return eval_relative_color_depth(kind, &flat[1..], ch_start, ctx, depth + 1);
     }
 
     match fn_lower.as_str() {
@@ -274,7 +290,11 @@ fn parse_color_fn_space(name: &str) -> Option<ColorSpace> {
 }
 
 /// CSS Color 5 `light-dark(<color>, <color>)`：双分支都必须合法，按生效 `color-scheme` 取值。
-fn eval_light_dark(args: &[CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedColor> {
+fn eval_light_dark_depth(
+    args: &[CssValue],
+    ctx: &ColorEvalCtx,
+    depth: usize,
+) -> Option<EvaluatedColor> {
     let pair: Vec<&CssValue> = match args {
         [
             CssValue::List {
@@ -287,8 +307,8 @@ fn eval_light_dark(args: &[CssValue], ctx: &ColorEvalCtx) -> Option<EvaluatedCol
     if pair.len() != 2 {
         return None;
     }
-    let light = eval_css_color(pair[0], ctx)?;
-    let dark = eval_css_color(pair[1], ctx)?;
+    let light = eval_css_color_depth(pair[0], ctx, depth)?;
+    let dark = eval_css_color_depth(pair[1], ctx, depth)?;
     Some(match ctx.used_color_scheme {
         ColorSchemePref::Light => light,
         ColorSchemePref::Dark => dark,
@@ -675,13 +695,14 @@ pub(crate) fn finish_relative_color(
     }
 }
 
-fn eval_relative_color(
+fn eval_relative_color_depth(
     kind: RelativeColorKind,
     rest: &[&CssValue],
     ch_start: usize,
     ctx: &ColorEvalCtx,
+    depth: usize,
 ) -> Option<EvaluatedColor> {
-    let origin = eval_css_color(rest[0], ctx)?;
+    let origin = eval_css_color_depth(rest[0], ctx, depth)?;
     let spec = rel_space_spec(kind);
     let (vals, oalpha) = extract_rel_origin_bindings(kind, origin);
     let bindings = RelBindings {
@@ -703,15 +724,16 @@ fn eval_relative_color(
 }
 
 /// CSS Color 5 `color-mix()` 求值（预乘 alpha、alpha 倍率、全分量及 alpha 缺失继承与极坐标色相插值）。
-fn eval_color_mix(
+fn eval_color_mix_depth(
     space: ColorSpace,
     hue_method: Option<HueInterpolationMethod>,
     left: &ColorMixStop,
     right: &ColorMixStop,
     ctx: &ColorEvalCtx,
+    depth: usize,
 ) -> Option<EvaluatedColor> {
-    let c1 = eval_css_color(&left.color, ctx)?;
-    let c2 = eval_css_color(&right.color, ctx)?;
+    let c1 = eval_css_color_depth(&left.color, ctx, depth)?;
+    let c2 = eval_css_color_depth(&right.color, ctx, depth)?;
     let p1_raw = match &left.percentage {
         Some(v) => Some(eval_mix_percentage(v, ctx)?),
         None => None,

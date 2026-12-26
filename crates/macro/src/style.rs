@@ -10,7 +10,7 @@ use super::{data_position, expression, literal_string};
 pub(crate) struct ClassLowering {
     /// 动态 `class={expr}` 表达式（供 intrinsic 经 `with_class_input` 与组件经 `.class(...)` 使用）。
     pub(crate) dynamic_expr: Option<TokenStream>,
-    /// Tailwind 4.3.5 编译下沉后的 `&'static Sheet` 表达式（`Sheet::interned_lowered_class(...)`）。
+    /// Tailwind 4.3.5 编译下沉后的 `&'static Sheet` 表达式（`Sheet::interned_compiled_blob(...)`）。
     pub(crate) compiled_sheet: Option<TokenStream>,
     /// 字面量里的全部 token，按书写顺序。
     pub(crate) tokens: Vec<String>,
@@ -35,9 +35,9 @@ impl Default for ClassLowering {
 /// 把 `class` 属性统一降级为编译期 `&'static Sheet` 或动态 `IntoClass` 表达式。
 ///
 /// - 静态字符串字面量 `class="..."`：全部经 [`DesignSystem::zenui`] + [`CapabilityMatrix::CURRENT`]
-///   编译下沉为 `Sheet::interned_lowered_class(...)`，不再回落到任何旧封闭词表。
-/// - 动态表达式 `class={expr}`：接受 `&'static Sheet`、`ClassInput`、`Signal<String>`、
-///   `Memo<String>`、`Read<String>`、`once(...)` 或无参闭包（降为 `memo(...)`）。
+///   编译下沉为 `Sheet::interned_compiled_blob(...)`，不再回落到任何旧封闭词表。
+/// - 动态表达式 `class={expr}`：接受 `&'static Sheet`、`SheetRef`、`ClassInput`、
+///   `Signal`/`Memo`/`Read` of `SheetRef`/`String`、`once(...)` 或无参闭包（降为 `memo(...)`）。
 pub(crate) fn lower_class(
     attribute: &rstml::node::KeyedAttribute,
     root: &syn::Path,

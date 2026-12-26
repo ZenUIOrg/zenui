@@ -22,12 +22,13 @@ fn css_blocks_are_hoisted_into_a_scope_sheet_and_injected_into_every_view() {
     let tokens = expanded.to_string();
     assert!(
         tokens.contains(
-            "Sheet :: scope_css (& [\"card\" , \"footer\"] , \".card {--sheen: oklch(1 0 0 / 0.35);} \
-             [data-slot=\\\"row\\\"]:has(:checked) [data-slot=\\\"label\\\"] {color: var(--color-brand);}\\n\
-             .card:hover {color: red;} .footer {color: blue;}\" , & __ZENUI_SCOPE_CACHE)"
+            "Sheet :: scope_compiled_blob (& [\"card\" , \"footer\"] , __ZENUI_SCOPE_BLOB , & __ZENUI_SCOPE_CACHE"
         ),
-        "两个块合成一张表，hook 按首次出现去重且保留 CSS 原文：{tokens}"
+        "两个块合成一张表，hook 按首次出现去重且发射 ZCS1 编译载荷：{tokens}"
     );
+    let scope_sheet = decode_first_sheet_blob(&expanded);
+    assert_eq!(scope_sheet.hooks(), &["card", "footer"]);
+    assert_eq!(scope_sheet.rule_count(), 4);
     assert!(
         tokens.contains("static __ZENUI_SCOPE_CACHE : :: std :: sync :: OnceLock"),
         "{tokens}"
@@ -244,7 +245,7 @@ fn hooks_get_const_assertions_and_markers_stay_out_of_them() {
     );
     assert!(
         tokens.contains(
-            "Sheet :: interned_lowered_class (& [\"card\" , \"group\" , \"peer/sidebar\" , \"flex\"]"
+            "Sheet :: interned_compiled_blob (& [\"card\" , \"group\" , \"peer/sidebar\" , \"flex\"]"
         ),
         "{tokens}"
     );
@@ -270,7 +271,7 @@ fn an_unscoped_view_keeps_the_vocabulary_diagnostic_and_accepts_markers() {
     let tokens = expanded.to_string();
     assert!(
         tokens
-            .contains("Sheet :: interned_lowered_class (& [\"group\" , \"peer/named\" , \"flex\"]"),
+            .contains("Sheet :: interned_compiled_blob (& [\"group\" , \"peer/named\" , \"flex\"]"),
         "{tokens}"
     );
     assert!(
@@ -296,7 +297,7 @@ fn roots_of_one_template_reference_the_same_scope_and_interned_token_sheets() {
     assert_eq!(tokens.matches("& SHEET").count(), 2, "{tokens}");
     assert_eq!(
         tokens
-            .matches("Sheet :: interned_lowered_class (& [\"card\"]")
+            .matches("Sheet :: interned_compiled_blob (& [\"card\"]")
             .count(),
         2,
         "{tokens}"
@@ -1061,9 +1062,12 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
     let tokens = expanded.to_string();
     assert!(tokens.contains("with_inline_decls_result"), "{tokens}");
     assert!(
-        tokens.contains("InlineDecl :: parse_css_cached"),
+        tokens.contains("InlineDecl :: from_compiled_blob_cached"),
         "{tokens}"
     );
+    let inline_decls = decode_first_inline_blob(&expanded);
+    assert_eq!(inline_decls.len(), 2);
+    assert!(inline_decls[1].important());
     assert!(tokens.contains("OnceLock"), "{tokens}");
     assert!(
         !tokens.contains(". expect ("),
@@ -1091,17 +1095,13 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
 
     let s09_ok = expand(quote! { <view style="backdrop-filter: blur(4px)" /> })
         .expect("S09 backdrop-filter inline style must lower");
-    assert!(s09_ok.to_string().contains("backdrop-filter"), "{s09_ok}");
+    assert_eq!(decode_first_inline_blob(&s09_ok).len(), 1);
 
     let contain_ok = expand(
         quote! { <view style="will-change: transform; contain: layout paint; all: unset; display: block; cursor: default" /> },
     )
     .expect("will-change, contain, and all inline style must lower");
-    assert!(
-        contain_ok.to_string().contains("will-change")
-            && contain_ok.to_string().contains("contain"),
-        "{contain_ok}"
-    );
+    assert_eq!(decode_first_inline_blob(&contain_ok).len(), 5);
 
     let unsupported = expand(quote! { <view style="perspective: 400px" /> }).unwrap_err();
     assert!(
@@ -1159,18 +1159,18 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
         .expect("Tailwind 4.3.5 arbitrary values lower");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_lowered_class"),
+        tokens.contains("Sheet :: interned_compiled_blob"),
         "{tokens}"
     );
-    assert!(tokens.contains("#ff0000"), "{tokens}");
-    assert!(tokens.contains("7px"), "{tokens}");
+    let arb_sheet = decode_first_sheet_blob(&expanded);
+    assert_eq!(arb_sheet.rule_count(), 2);
 
     let s09_class = expand(quote! { <view class="backdrop-blur-md mask-t-from-50%" /> })
         .expect("S09 backdrop/mask Tailwind classes must lower");
     assert!(
         s09_class
             .to_string()
-            .contains("Sheet :: interned_lowered_class"),
+            .contains("Sheet :: interned_compiled_blob"),
         "{s09_class}"
     );
 
@@ -1180,7 +1180,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     assert!(
         contain_class
             .to_string()
-            .contains("Sheet :: interned_lowered_class"),
+            .contains("Sheet :: interned_compiled_blob"),
         "{contain_class}"
     );
 
@@ -1201,7 +1201,13 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
         },
     )
     .expect("::after should pass css! in S03");
-    assert!(pseudo_ok.to_string().contains("::after"), "{pseudo_ok}");
+    let pseudo_sheet = decode_first_sheet_blob(&pseudo_ok);
+    assert!(
+        pseudo_sheet
+            .pseudo_element_mask()
+            .contains(zenui_style::cascade::PseudoElementMask::AFTER),
+        "{pseudo_ok}"
+    );
 
     // S05/S09 起 `filter`、`mix-blend-mode`、`backdrop-filter` 与 `mask-image` 在 `css!` 中合法通过，不支持的 `perspective` 仍诚实拒绝。
     let s05_ok = expand_component(
@@ -1305,7 +1311,7 @@ fn new_foundation_macro_features_lower_cleanly() {
     let r = expand_recipe(quote! { "flex w-fit items-center animate-in fade-in-0" })
         .expect("recipe! lowers");
     assert!(
-        r.to_string().contains("Sheet :: interned_lowered_class"),
+        r.to_string().contains("Sheet :: interned_compiled_blob"),
         "{r}"
     );
     let r_empty = expand_recipe(quote! { "" }).expect("empty recipe! lowers");

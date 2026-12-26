@@ -15,6 +15,15 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
     match cond {
         RuleCondition::StartingStyle => Ok(()),
         RuleCondition::Media(list) => {
+            if list.queries.is_empty() {
+                return Err(CapabilityError::new(
+                    "@media",
+                    CapabilityStatus::Unsupported {
+                        reason: "empty `@media` query lists are outside ZenUI's S01 CURRENT profile",
+                        suggestion: "provide at least one supported media type or viewport/preference condition",
+                    },
+                ));
+            }
             for query in &list.queries {
                 if matches!(query.media_type, Some(MediaType::Print | MediaType::Other)) {
                     return Err(CapabilityError::new(
