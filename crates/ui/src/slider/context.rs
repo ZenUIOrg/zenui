@@ -1,0 +1,1275 @@
+//! 滑块显式类型化上下文、值来源、回调与交互控制器（统一支持单值、范围与任意多 thumb）。
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::{Rc, Weak};
+
+use zenui_behavior::kernel::{
+    ChangeDetails, ChangeReason, ChangeSource, CommitDetails, resolve_source,
+};
+use zenui_runtime::{
+    BlurEvent, ElementRef, ElementRefError, EventSource, FocusEvent, Key, Memo, MouseButton,
+    NodeId, Once, PointerEvent, PointerEventKind, PointerType, Read, Signal, element_ref, memo,
+    signal,
+};
+use zenui_style::Direction;
+use zenui_view::{HitLevel, Point};
+
+use crate::control::{BoolProp, ContextSlot};
+
+use super::model::{
+    SliderRange, bounds_between, format_default_value, fraction_along, key_target, move_thumb,
+    normalize_values, percent_of, thumb_for_direction, thumb_for_press, value_at,
+};
+
+/// 滑块方向。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SliderOrientation {
+    /// 水平轨道（LTR 左到右，RTL 右到左）。
+    #[default]
+    Horizontal,
+    /// 垂直轨道（自底向上递增）。
+    Vertical,
+}
+
+impl SliderOrientation {
+    /// 规范方向文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+
+    /// 是否垂直。
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Vertical)
+    }
+}
+
+/// thumb 在轨道两端的对齐方式（对齐 `@ui-sdk/core/slider`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SliderThumbAlignment {
+    /// 居中对齐在值百分比处（默认，端点处半个 thumb 探出轨道）。
+    #[default]
+    Center,
+    /// 边缘对齐（`min` 时起始边齐平轨道起点，`max` 时末边齐平轨道终点，全程留在轨道内）。
+    Edge,
+}
+
+/// 统一滑块值来源：单值、双端范围或任意多 thumb，均支持非受控初值与受控 `Signal`/`Memo`/`Read`。
+#[derive(Clone, Debug)]
+pub struct SliderValues(SliderValueSource);
+
+#[derive(Clone, Debug)]
+enum SliderValueSource {
+    Uncontrolled(Vec<f64>),
+    ControlledVec(Read<Vec<f64>>),
+    ControlledSingle(Read<f64>),
+    ControlledRange(Read<(f64, f64)>),
+}
+
+impl Default for SliderValues {
+    fn default() -> Self {
+        Self(SliderValueSource::Uncontrolled(vec![0.0]))
+    }
+}
+
+impl SliderValues {
+    /// 受控单值读源。
+    pub fn controlled_single(value: impl Into<Read<f64>>) -> Self {
+        Self(SliderValueSource::ControlledSingle(value.into()))
+    }
+
+    /// 受控双端范围读源。
+    pub fn controlled_range(value: impl Into<Read<(f64, f64)>>) -> Self {
+        Self(SliderValueSource::ControlledRange(value.into()))
+    }
+
+    /// 受控多 thumb 列表读源。
+    pub fn controlled(values: impl Into<Read<Vec<f64>>>) -> Self {
+        Self(SliderValueSource::ControlledVec(values.into()))
+    }
+
+    /// 初始 thumb 数量（至少 1）。
+    pub fn thumb_count(&self) -> usize {
+        self.read_once().len().max(1)
+    }
+
+    fn is_controlled(&self) -> bool {
+        !matches!(self.0, SliderValueSource::Uncontrolled(_))
+    }
+
+    fn read_once(&self) -> Vec<f64> {
+        match &self.0 {
+            SliderValueSource::Uncontrolled(v) => v.clone(),
+            SliderValueSource::ControlledVec(r) => r.clone().read_once().unwrap_or_default(),
+            SliderValueSource::ControlledSingle(r) => vec![r.clone().read_once().unwrap_or(0.0)],
+            SliderValueSource::ControlledRange(r) => {
+                let (lo, hi) = r.clone().read_once().unwrap_or((0.0, 0.0));
+                vec![lo, hi]
+            }
+        }
+    }
+
+    fn read_tracked(&self) -> Vec<f64> {
+        match &self.0 {
+            SliderValueSource::Uncontrolled(v) => v.clone(),
+            SliderValueSource::ControlledVec(r) => r.clone().read_tracked().unwrap_or_default(),
+            SliderValueSource::ControlledSingle(r) => vec![r.clone().read_tracked().unwrap_or(0.0)],
+            SliderValueSource::ControlledRange(r) => {
+                let (lo, hi) = r.clone().read_tracked().unwrap_or((0.0, 0.0));
+                vec![lo, hi]
+            }
+        }
+    }
+}
+
+impl From<f64> for SliderValues {
+    fn from(v: f64) -> Self {
+        Self(SliderValueSource::Uncontrolled(vec![v]))
+    }
+}
+
+impl From<Once<f64>> for SliderValues {
+    fn from(v: Once<f64>) -> Self {
+        Self::from(v.into_inner())
+    }
+}
+
+impl From<(f64, f64)> for SliderValues {
+    fn from((lo, hi): (f64, f64)) -> Self {
+        Self(SliderValueSource::Uncontrolled(vec![lo, hi]))
+    }
+}
+
+impl From<[f64; 2]> for SliderValues {
+    fn from([lo, hi]: [f64; 2]) -> Self {
+        Self(SliderValueSource::Uncontrolled(vec![lo, hi]))
+    }
+}
+
+impl From<Once<(f64, f64)>> for SliderValues {
+    fn from(v: Once<(f64, f64)>) -> Self {
+        Self::from(v.into_inner())
+    }
+}
+
+impl From<Vec<f64>> for SliderValues {
+    fn from(v: Vec<f64>) -> Self {
+        Self(SliderValueSource::Uncontrolled(v))
+    }
+}
+
+impl From<Once<Vec<f64>>> for SliderValues {
+    fn from(v: Once<Vec<f64>>) -> Self {
+        Self::from(v.into_inner())
+    }
+}
+
+impl From<Signal<f64>> for SliderValues {
+    fn from(sig: Signal<f64>) -> Self {
+        Self::controlled_single(Read::from(sig))
+    }
+}
+
+impl From<Memo<f64>> for SliderValues {
+    fn from(memo: Memo<f64>) -> Self {
+        Self::controlled_single(Read::from(memo))
+    }
+}
+
+impl From<Read<f64>> for SliderValues {
+    fn from(read: Read<f64>) -> Self {
+        match read {
+            Read::Static(v) => Self::from(v),
+            Read::Once(v) => Self::from(v.into_inner()),
+            other @ Read::Dynamic(_) => Self::controlled_single(other),
+        }
+    }
+}
+
+impl From<Signal<(f64, f64)>> for SliderValues {
+    fn from(sig: Signal<(f64, f64)>) -> Self {
+        Self::controlled_range(Read::from(sig))
+    }
+}
+
+impl From<Memo<(f64, f64)>> for SliderValues {
+    fn from(memo: Memo<(f64, f64)>) -> Self {
+        Self::controlled_range(Read::from(memo))
+    }
+}
+
+impl From<Read<(f64, f64)>> for SliderValues {
+    fn from(read: Read<(f64, f64)>) -> Self {
+        match read {
+            Read::Static(v) => Self::from(v),
+            Read::Once(v) => Self::from(v.into_inner()),
+            other @ Read::Dynamic(_) => Self::controlled_range(other),
+        }
+    }
+}
+
+impl From<Signal<Vec<f64>>> for SliderValues {
+    fn from(sig: Signal<Vec<f64>>) -> Self {
+        Self::controlled(Read::from(sig))
+    }
+}
+
+impl From<Memo<Vec<f64>>> for SliderValues {
+    fn from(memo: Memo<Vec<f64>>) -> Self {
+        Self::controlled(Read::from(memo))
+    }
+}
+
+impl From<Read<Vec<f64>>> for SliderValues {
+    fn from(read: Read<Vec<f64>>) -> Self {
+        match read {
+            Read::Static(v) => Self::from(v),
+            Read::Once(v) => Self::from(v.into_inner()),
+            other @ Read::Dynamic(_) => Self::controlled(other),
+        }
+    }
+}
+
+/// 滑块值变更详情（携带移动的 `thumb` 索引与可取消 [`ChangeDetails`]）。
+#[derive(Clone, Debug)]
+pub struct SliderChangeDetails {
+    details: ChangeDetails,
+    thumb: Option<usize>,
+}
+
+impl SliderChangeDetails {
+    /// 构造详情。
+    pub fn new(details: ChangeDetails, thumb: Option<usize>) -> Self {
+        Self { details, thumb }
+    }
+
+    /// 移动的 thumb 索引；整组重置/程序化整表写入时为 `None`。
+    pub const fn thumb(&self) -> Option<usize> {
+        self.thumb
+    }
+
+    /// 底层变更详情。
+    pub const fn details(&self) -> &ChangeDetails {
+        &self.details
+    }
+
+    /// 变更原因。
+    pub fn reason(&self) -> ChangeReason {
+        self.details.reason()
+    }
+
+    /// 输入来源。
+    pub fn source(&self) -> ChangeSource {
+        self.details.source()
+    }
+
+    /// 取消本次变化。
+    pub fn cancel(&self) {
+        self.details.cancel();
+    }
+
+    /// 是否已被取消。
+    pub fn is_canceled(&self) -> bool {
+        self.details.is_canceled()
+    }
+}
+
+/// 滑块手势结束提交详情（不可取消，携带移动的 `thumb` 索引）。
+#[derive(Clone, Debug)]
+pub struct SliderCommitDetails {
+    details: CommitDetails,
+    thumb: Option<usize>,
+}
+
+impl SliderCommitDetails {
+    /// 构造提交详情。
+    pub const fn new(details: CommitDetails, thumb: Option<usize>) -> Self {
+        Self { details, thumb }
+    }
+
+    /// 本次手势移动的 thumb 索引。
+    pub const fn thumb(&self) -> Option<usize> {
+        self.thumb
+    }
+
+    /// 底层提交详情。
+    pub const fn details(&self) -> &CommitDetails {
+        &self.details
+    }
+
+    /// 提交原因。
+    pub const fn reason(&self) -> ChangeReason {
+        self.details.reason()
+    }
+
+    /// 提交来源。
+    pub const fn source(&self) -> ChangeSource {
+        self.details.source()
+    }
+}
+
+type SliderChangeFn = dyn FnMut(&[f64], SliderChangeDetails);
+
+/// 滑块值变更回调。
+#[derive(Clone)]
+pub struct SliderChange(Rc<RefCell<SliderChangeFn>>);
+
+impl SliderChange {
+    /// 接收完整值切片与详情。
+    pub fn new(handler: impl FnMut(&[f64], SliderChangeDetails) + 'static) -> Self {
+        Self(Rc::new(RefCell::new(handler)))
+    }
+
+    /// 单值滑块便捷回调。
+    pub fn single(mut handler: impl FnMut(f64, SliderChangeDetails) + 'static) -> Self {
+        Self::new(move |values, details| {
+            if let Some(&v) = values.first() {
+                handler(v, details);
+            }
+        })
+    }
+
+    /// 双端范围滑块便捷回调。
+    pub fn range(mut handler: impl FnMut(f64, f64, SliderChangeDetails) + 'static) -> Self {
+        Self::new(move |values, details| {
+            if let (Some(&lo), Some(&hi)) = (values.first(), values.get(1)) {
+                handler(lo, hi, details);
+            }
+        })
+    }
+
+    pub(crate) fn emit(&self, values: &[f64], details: SliderChangeDetails) {
+        if let Ok(mut f) = self.0.try_borrow_mut() {
+            f(values, details);
+        }
+    }
+}
+
+impl<F: FnMut(&[f64], SliderChangeDetails) + 'static> From<F> for SliderChange {
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
+impl fmt::Debug for SliderChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SliderChange")
+    }
+}
+
+type SliderCommitFn = dyn FnMut(&[f64], SliderCommitDetails);
+
+/// 滑块手势提交回调（指针抬起、键盘松开/失焦或 UIA 调整结束时最多触发一次）。
+#[derive(Clone)]
+pub struct SliderCommit(Rc<RefCell<SliderCommitFn>>);
+
+impl SliderCommit {
+    /// 接收完整值切片与提交详情。
+    pub fn new(handler: impl FnMut(&[f64], SliderCommitDetails) + 'static) -> Self {
+        Self(Rc::new(RefCell::new(handler)))
+    }
+
+    /// 单值滑块便捷提交回调。
+    pub fn single(mut handler: impl FnMut(f64, SliderCommitDetails) + 'static) -> Self {
+        Self::new(move |values, details| {
+            if let Some(&v) = values.first() {
+                handler(v, details);
+            }
+        })
+    }
+
+    /// 双端范围滑块便捷提交回调。
+    pub fn range(mut handler: impl FnMut(f64, f64, SliderCommitDetails) + 'static) -> Self {
+        Self::new(move |values, details| {
+            if let (Some(&lo), Some(&hi)) = (values.first(), values.get(1)) {
+                handler(lo, hi, details);
+            }
+        })
+    }
+
+    pub(crate) fn emit(&self, values: &[f64], details: SliderCommitDetails) {
+        if let Ok(mut f) = self.0.try_borrow_mut() {
+            f(values, details);
+        }
+    }
+}
+
+impl<F: FnMut(&[f64], SliderCommitDetails) + 'static> From<F> for SliderCommit {
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
+impl fmt::Debug for SliderCommit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SliderCommit")
+    }
+}
+
+/// 数值格式化器（用于 `aria-valuetext` 与 [`super::SliderValue`] 展示）。
+#[derive(Clone)]
+pub struct SliderFormat(Rc<dyn Fn(f64) -> String>);
+
+impl SliderFormat {
+    /// 自定义格式化函数。
+    pub fn new(formatter: impl Fn(f64) -> String + 'static) -> Self {
+        Self(Rc::new(formatter))
+    }
+
+    pub(crate) fn format(&self, value: f64) -> String {
+        (self.0)(value)
+    }
+}
+
+impl<F: Fn(f64) -> String + 'static> From<F> for SliderFormat {
+    fn from(f: F) -> Self {
+        Self::new(f)
+    }
+}
+
+impl fmt::Debug for SliderFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SliderFormat")
+    }
+}
+
+/// 滑块命令式控制器（镜像 `@ui-sdk` `createSliderController()`）。
+#[derive(Clone, Default)]
+pub struct SliderController {
+    inner: Rc<RefCell<Weak<SliderCore>>>,
+}
+
+impl fmt::Debug for SliderController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SliderController")
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
+impl SliderController {
+    /// 创建尚未绑定的滑块控制器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 控制器是否绑定到存活的滑块。
+    pub fn is_attached(&self) -> bool {
+        self.inner.borrow().upgrade().is_some()
+    }
+
+    /// 读取当前已规范化的滑块值列表。
+    pub fn values(&self) -> Option<Vec<f64>> {
+        Some(self.inner.borrow().upgrade()?.current_values())
+    }
+
+    /// 命令式设置滑块值列表（量化、夹取并排序）。
+    pub fn set_values(&self, values: &[f64]) -> bool {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return false;
+        };
+        core.set_all_values(
+            values,
+            ChangeReason::Imperative,
+            Some(ChangeSource::Programmatic),
+        )
+    }
+
+    /// 将焦点移动到指定索引的 thumb（默认 `0`）。
+    pub fn focus(&self, thumb: usize) -> Result<(), ElementRefError> {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return Err(ElementRefError::Unbound);
+        };
+        core.focus_thumb(thumb)
+    }
+
+    pub(crate) fn attach(&self, core: &Rc<SliderCore>) {
+        *self.inner.borrow_mut() = Rc::downgrade(core);
+    }
+
+    pub(crate) fn detach(&self) {
+        *self.inner.borrow_mut() = Weak::new();
+    }
+}
+
+struct DragSession {
+    pointer_id: u32,
+    active_thumb: Option<usize>,
+    /// 重叠 thumb 堆叠（按下在重合点时等首次移动方向仲裁）。
+    pending_stack: Vec<usize>,
+    press_value: f64,
+    changed: bool,
+    commit_reason: ChangeReason,
+    commit_source: ChangeSource,
+    track_level: Option<HitLevel>,
+}
+
+pub(crate) struct SliderCore {
+    pub(crate) range: SliderRange,
+    pub(crate) orientation: SliderOrientation,
+    pub(crate) direction: Direction,
+    pub(crate) thumb_alignment: SliderThumbAlignment,
+    pub(crate) disabled: BoolProp,
+    pub(crate) read_only: BoolProp,
+    pub(crate) required: BoolProp,
+    pub(crate) format: Option<SliderFormat>,
+    source: SliderValues,
+    local_values: Signal<Vec<f64>>,
+    /// 当前正在拖拽的 thumb 索引（驱动 `data-dragging` 与 `z-20`）。
+    pub(crate) dragging_thumb: Signal<Option<usize>>,
+    /// 最近活动/聚焦的 thumb 索引（驱动 `data-last-active` 与 `z-10`）。
+    pub(crate) last_active_thumb: Signal<Option<usize>>,
+    pub(crate) control_ref: ElementRef,
+    pub(crate) track_ref: ElementRef,
+    on_value_change: Option<SliderChange>,
+    on_value_commit: Option<SliderCommit>,
+    thumbs: RefCell<Vec<(usize, ElementRef)>>,
+    control_node: RefCell<Option<NodeId>>,
+    thumb_nodes: RefCell<Vec<(usize, NodeId)>>,
+    drag: RefCell<Option<DragSession>>,
+    pending_internal_focus: RefCell<bool>,
+}
+
+impl SliderCore {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "builder consolidates all slider configuration cleanly"
+    )]
+    fn new(
+        source: SliderValues,
+        range: SliderRange,
+        orientation: SliderOrientation,
+        direction: Direction,
+        thumb_alignment: SliderThumbAlignment,
+        disabled: BoolProp,
+        read_only: BoolProp,
+        required: BoolProp,
+        format: Option<SliderFormat>,
+        on_value_change: Option<SliderChange>,
+        on_value_commit: Option<SliderCommit>,
+    ) -> Self {
+        let initial = normalize_values(&source.read_once(), range);
+        Self {
+            range,
+            orientation,
+            direction,
+            thumb_alignment,
+            disabled,
+            read_only,
+            required,
+            format,
+            source,
+            local_values: signal(initial),
+            dragging_thumb: signal(None),
+            last_active_thumb: signal(None),
+            control_ref: element_ref(),
+            track_ref: element_ref(),
+            on_value_change,
+            on_value_commit,
+            thumbs: RefCell::new(Vec::new()),
+            control_node: RefCell::new(None),
+            thumb_nodes: RefCell::new(Vec::new()),
+            drag: RefCell::new(None),
+            pending_internal_focus: RefCell::new(false),
+        }
+    }
+
+    pub(crate) fn current_values(&self) -> Vec<f64> {
+        let raw = if self.source.is_controlled() {
+            self.source.read_once()
+        } else {
+            self.local_values.try_get_once().unwrap_or_default()
+        };
+        normalize_values(&raw, self.range)
+    }
+
+    pub(crate) fn values_tracked(&self) -> Vec<f64> {
+        let raw = if self.source.is_controlled() {
+            self.source.read_tracked()
+        } else {
+            self.local_values.try_get().unwrap_or_default()
+        };
+        normalize_values(&raw, self.range)
+    }
+
+    pub(crate) fn format_one(&self, value: f64) -> String {
+        match &self.format {
+            Some(f) => f.format(value),
+            None => format_default_value(value, self.range.step),
+        }
+    }
+
+    pub(crate) fn format_all(&self, values: &[f64]) -> String {
+        values
+            .iter()
+            .map(|&v| self.format_one(v))
+            .collect::<Vec<_>>()
+            .join(" – ")
+    }
+
+    pub(crate) fn register_thumb(&self, index: usize, el: ElementRef) {
+        let mut thumbs = self.thumbs.borrow_mut();
+        thumbs.retain(|(i, _)| *i != index);
+        thumbs.push((index, el));
+    }
+
+    pub(crate) fn unregister_thumb(&self, index: usize, el: ElementRef) {
+        self.thumbs
+            .borrow_mut()
+            .retain(|(i, existing)| !(*i == index && *existing == el));
+        self.thumb_nodes.borrow_mut().retain(|(i, _)| *i != index);
+    }
+
+    fn is_internal_node(&self, node: NodeId) -> bool {
+        if *self.control_node.borrow() == Some(node) {
+            return true;
+        }
+        self.thumb_nodes.borrow().iter().any(|(_, id)| *id == node)
+    }
+
+    pub(crate) fn focus_thumb(&self, index: usize) -> Result<(), ElementRefError> {
+        let el = self
+            .thumbs
+            .borrow()
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, el)| *el);
+        match el {
+            Some(el) => el.focus(),
+            None => Err(ElementRefError::Unbound),
+        }
+    }
+
+    pub(crate) fn thumb_bounds_tracked(&self, index: usize) -> (f64, f64) {
+        let vals = self.values_tracked();
+        let before = index.checked_sub(1).and_then(|i| vals.get(i).copied());
+        let after = vals.get(index + 1).copied();
+        bounds_between(before, after, self.range)
+    }
+
+    pub(crate) fn thumb_percent_tracked(&self, index: usize) -> f32 {
+        let vals = self.values_tracked();
+        let v = vals.get(index).copied().unwrap_or(self.range.min);
+        percent_of(v, self.range)
+    }
+
+    pub(crate) fn indicator_percents_tracked(&self) -> (f32, f32) {
+        let vals = self.values_tracked();
+        let start = if vals.len() > 1 {
+            percent_of(vals[0], self.range)
+        } else {
+            0.0
+        };
+        let end = percent_of(*vals.last().unwrap_or(&self.range.min), self.range);
+        let size = (end - start).max(0.0);
+        (start, size)
+    }
+
+    fn commit_values(
+        &self,
+        next: Vec<f64>,
+        thumb: Option<usize>,
+        reason: ChangeReason,
+        source: ChangeSource,
+    ) -> bool {
+        let details = SliderChangeDetails::new(ChangeDetails::new(reason, source), thumb);
+        if let Some(handler) = &self.on_value_change {
+            handler.emit(&next, details.clone());
+        }
+        if details.is_canceled() {
+            return false;
+        }
+        if !self.source.is_controlled() {
+            self.local_values.set(next);
+        }
+        true
+    }
+
+    fn set_all_values(
+        &self,
+        values: &[f64],
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        if self.disabled.read_once_or(true) || self.read_only.read_once_or(true) {
+            return false;
+        }
+        let next = normalize_values(values, self.range);
+        if next == self.current_values() {
+            return false;
+        }
+        let resolved = resolve_source(reason, source, None);
+        if !self.commit_values(next.clone(), None, reason, resolved) {
+            return false;
+        }
+        if let Some(commit) = &self.on_value_commit {
+            let final_vals = self.current_values();
+            commit.emit(
+                &final_vals,
+                SliderCommitDetails::new(CommitDetails::new(reason, resolved), None),
+            );
+        }
+        true
+    }
+
+    fn pointer_to_value(&self, event: &PointerEvent, cached_level: Option<HitLevel>) -> f64 {
+        let level = event
+            .hit_path()
+            .level(event.current_target())
+            .copied()
+            .filter(|l| l.inv_world_transform().is_some())
+            .or(cached_level);
+        let vertical = self.orientation.is_vertical();
+        let rtl = self.direction.is_rtl();
+        let frac = if let Some(level) = level
+            && let Some(local) = level.scene_to_local(event.position())
+        {
+            let size = level.local_size();
+            fraction_along(local, Point::new(0.0, 0.0), size, vertical, rtl)
+        } else if let Ok(Some(rect)) = self.track_ref.rect() {
+            fraction_along(
+                event.position(),
+                Point::new(rect.x(), rect.y()),
+                (rect.width(), rect.height()),
+                vertical,
+                rtl,
+            )
+        } else {
+            let rect = event
+                .hit_path()
+                .level(event.current_target())
+                .map(|l| l.rect())
+                .unwrap_or_else(|| event.target_rect());
+            fraction_along(
+                event.position(),
+                Point::new(rect.x(), rect.y()),
+                (rect.width(), rect.height()),
+                vertical,
+                rtl,
+            )
+        };
+        value_at(frac, self.range)
+    }
+
+    pub(crate) fn on_pointer(&self, event: &PointerEvent) {
+        let kind = event.kind();
+        let pointer_id = event.pointer_id();
+        let source = ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+        match kind {
+            PointerEventKind::Down => {
+                *self.control_node.borrow_mut() = Some(event.current_target());
+                if !primary_pointer(event)
+                    || self.drag.borrow().is_some()
+                    || self.disabled.read_once_or(true)
+                {
+                    return;
+                }
+                let level = event
+                    .hit_path()
+                    .level(event.current_target())
+                    .copied()
+                    .filter(|l| l.inv_world_transform().is_some());
+                let pressed_val = self.pointer_to_value(event, level);
+                let values = self.current_values();
+                let (picked, stack) = thumb_for_press(&values, pressed_val);
+                let focus_idx = picked.or_else(|| stack.first().copied()).unwrap_or(0);
+
+                if self.read_only.read_once_or(true) {
+                    let _ = self.focus_thumb(focus_idx);
+                    self.last_active_thumb.set(Some(focus_idx));
+                    return;
+                }
+
+                if self.focus_thumb(focus_idx).is_ok() {
+                    *self.pending_internal_focus.borrow_mut() = true;
+                }
+                let _ = self.control_ref.capture_pointer();
+                self.last_active_thumb.set(Some(focus_idx));
+                self.dragging_thumb.set(Some(focus_idx));
+
+                let mut changed = false;
+                if let Some(thumb) = picked
+                    && let Some(next) = move_thumb(&values, thumb, pressed_val, self.range)
+                {
+                    changed =
+                        self.commit_values(next, Some(thumb), ChangeReason::TrackPress, source);
+                }
+
+                *self.drag.borrow_mut() = Some(DragSession {
+                    pointer_id,
+                    active_thumb: picked,
+                    pending_stack: stack,
+                    press_value: pressed_val,
+                    changed,
+                    commit_reason: ChangeReason::TrackPress,
+                    commit_source: source,
+                    track_level: level,
+                });
+            }
+            PointerEventKind::Move => {
+                let (cached_level, active_thumb, pending_stack, press_value) = {
+                    let guard = self.drag.borrow();
+                    let Some(session) = guard.as_ref() else {
+                        return;
+                    };
+                    if session.pointer_id != pointer_id {
+                        return;
+                    }
+                    (
+                        session.track_level,
+                        session.active_thumb,
+                        session.pending_stack.clone(),
+                        session.press_value,
+                    )
+                };
+                if self.disabled.read_once_or(true) || self.read_only.read_once_or(true) {
+                    self.cancel_drag(pointer_id);
+                    return;
+                }
+                let raw_val = self.pointer_to_value(event, cached_level);
+                let thumb = match active_thumb {
+                    Some(t) => Some(t),
+                    None => {
+                        let dir = raw_val - press_value;
+                        if dir.abs() > f64::EPSILON {
+                            let resolved = thumb_for_direction(&pending_stack, dir);
+                            if let Some(idx) = resolved {
+                                if let Some(s) = self.drag.borrow_mut().as_mut() {
+                                    s.active_thumb = Some(idx);
+                                }
+                                self.last_active_thumb.set(Some(idx));
+                                self.dragging_thumb.set(Some(idx));
+                                if self.focus_thumb(idx).is_ok() {
+                                    *self.pending_internal_focus.borrow_mut() = true;
+                                }
+                            }
+                            resolved
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let Some(thumb) = thumb else {
+                    return;
+                };
+                let values = self.current_values();
+                if let Some(next) = move_thumb(&values, thumb, raw_val, self.range)
+                    && self.commit_values(next, Some(thumb), ChangeReason::Drag, source)
+                    && let Some(s) = self.drag.borrow_mut().as_mut()
+                {
+                    s.changed = true;
+                    s.commit_reason = ChangeReason::Drag;
+                    s.commit_source = source;
+                }
+            }
+            PointerEventKind::Up => {
+                let finished = {
+                    let mut guard = self.drag.borrow_mut();
+                    if guard.as_ref().is_some_and(|s| s.pointer_id == pointer_id) {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(session) = finished {
+                    let _ = self.control_ref.release_pointer();
+                    self.dragging_thumb.set(None);
+                    if session.changed
+                        && !self.disabled.read_once_or(true)
+                        && !self.read_only.read_once_or(true)
+                        && let Some(commit) = &self.on_value_commit
+                    {
+                        let final_vals = self.current_values();
+                        commit.emit(
+                            &final_vals,
+                            SliderCommitDetails::new(
+                                CommitDetails::new(session.commit_reason, session.commit_source),
+                                session.active_thumb,
+                            ),
+                        );
+                    }
+                }
+            }
+            PointerEventKind::Cancel | PointerEventKind::LostCapture => {
+                self.cancel_drag(pointer_id);
+            }
+            PointerEventKind::Enter | PointerEventKind::Leave => {}
+        }
+    }
+
+    fn cancel_drag(&self, pointer_id: u32) {
+        let should_release = {
+            let mut guard = self.drag.borrow_mut();
+            if guard.as_ref().is_some_and(|s| s.pointer_id == pointer_id) {
+                guard.take();
+                true
+            } else {
+                false
+            }
+        };
+        if should_release {
+            let _ = self.control_ref.release_pointer();
+            self.dragging_thumb.set(None);
+        }
+    }
+
+    pub(crate) fn on_blur(&self, event: &BlurEvent) {
+        if let Some(related) = event.related_target()
+            && self.is_internal_node(related)
+        {
+            return;
+        }
+        if *self.pending_internal_focus.borrow() {
+            *self.pending_internal_focus.borrow_mut() = false;
+            return;
+        }
+        if self.drag.borrow_mut().take().is_some() {
+            let _ = self.control_ref.release_pointer();
+            self.dragging_thumb.set(None);
+        }
+    }
+
+    pub(crate) fn on_thumb_focus(&self, index: usize, event: &FocusEvent) {
+        *self.pending_internal_focus.borrow_mut() = false;
+        let mut nodes = self.thumb_nodes.borrow_mut();
+        nodes.retain(|(i, _)| *i != index);
+        nodes.push((index, event.target()));
+        drop(nodes);
+        self.last_active_thumb.set(Some(index));
+    }
+
+    pub(crate) fn on_control_focus_proxy(&self, event: &FocusEvent) {
+        *self.control_node.borrow_mut() = Some(event.target());
+        let idx = self
+            .last_active_thumb
+            .try_get_once()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        if self.focus_thumb(idx).is_ok() {
+            *self.pending_internal_focus.borrow_mut() = true;
+        }
+    }
+
+    pub(crate) fn on_key(&self, index: usize, key: Key, shift: bool) -> bool {
+        if self.drag.borrow().is_some()
+            || self.disabled.read_once_or(true)
+            || self.read_only.read_once_or(true)
+        {
+            return false;
+        }
+        let values = self.current_values();
+        let Some(target) = key_target(
+            key,
+            shift,
+            self.orientation.is_vertical(),
+            self.direction.is_rtl(),
+            &values,
+            index,
+            self.range,
+        ) else {
+            return false;
+        };
+        self.last_active_thumb.set(Some(index));
+        if let Some(next) = move_thumb(&values, index, target, self.range)
+            && self.commit_values(
+                next,
+                Some(index),
+                ChangeReason::StepKey,
+                ChangeSource::Keyboard,
+            )
+            && let Some(commit) = &self.on_value_commit
+        {
+            let final_vals = self.current_values();
+            commit.emit(
+                &final_vals,
+                SliderCommitDetails::new(
+                    CommitDetails::new(ChangeReason::StepKey, ChangeSource::Keyboard),
+                    Some(index),
+                ),
+            );
+        }
+        true
+    }
+
+    pub(crate) fn on_a11y_input(
+        &self,
+        index: usize,
+        raw: f64,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        if self.disabled.read_once_or(true) || self.read_only.read_once_or(true) || !raw.is_finite()
+        {
+            return false;
+        }
+        let values = self.current_values();
+        let resolved = resolve_source(ChangeReason::AccessibilityAdjust, source, None);
+        if let Some(next) = move_thumb(&values, index, raw, self.range)
+            && self.commit_values(
+                next,
+                Some(index),
+                ChangeReason::AccessibilityAdjust,
+                resolved,
+            )
+            && let Some(commit) = &self.on_value_commit
+        {
+            let final_vals = self.current_values();
+            commit.emit(
+                &final_vals,
+                SliderCommitDetails::new(
+                    CommitDetails::new(ChangeReason::AccessibilityAdjust, resolved),
+                    Some(index),
+                ),
+            );
+        }
+        true
+    }
+}
+
+fn primary_pointer(event: &PointerEvent) -> bool {
+    event.is_primary()
+        && match event.button() {
+            Some(MouseButton::Primary) => true,
+            None => matches!(event.pointer_type(), PointerType::Touch | PointerType::Pen),
+            Some(_) => false,
+        }
+}
+
+/// 显式类型化滑块上下文（ADR-0066）：在 [`super::Slider`]、[`super::SliderControl`]、
+/// [`super::SliderTrack`]、[`super::SliderIndicator`]、[`super::SliderThumb`] 与
+/// [`super::SliderValue`] 之间共享统一状态与交互控制；`Copy` 句柄随 owner 自动释放。
+#[derive(Clone, Copy)]
+pub struct SliderContext {
+    slot: ContextSlot<SliderCore>,
+}
+
+impl fmt::Debug for SliderContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let core = self.slot.get();
+        f.debug_struct("SliderContext")
+            .field("values", &core.as_ref().map(|c| c.current_values()))
+            .field("range", &core.as_ref().map(|c| c.range))
+            .field("orientation", &core.as_ref().map(|c| c.orientation))
+            .finish()
+    }
+}
+
+impl SliderContext {
+    /// 以默认 `[0, 100]` 范围、步长 `1` 构造滑块上下文。
+    pub fn new(value: impl Into<SliderValues>) -> Self {
+        Self::builder(value).build()
+    }
+
+    /// 构造器入口，按需配置范围、步长、最小 thumb 间距、方向、RTL、禁用/只读与回调。
+    pub fn builder(value: impl Into<SliderValues>) -> SliderContextBuilder {
+        SliderContextBuilder {
+            value: value.into(),
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            large_step: None,
+            min_steps_between_thumbs: 0,
+            orientation: SliderOrientation::Horizontal,
+            direction: Direction::Ltr,
+            thumb_alignment: SliderThumbAlignment::Center,
+            disabled: BoolProp::default(),
+            read_only: BoolProp::default(),
+            required: BoolProp::default(),
+            format: None,
+            on_value_change: None,
+            on_value_commit: None,
+        }
+    }
+
+    pub(crate) fn core(self) -> Option<Rc<SliderCore>> {
+        self.slot.get()
+    }
+
+    /// 响应式读取规范化后的滑块值列表。
+    pub fn values(&self) -> Read<Vec<f64>> {
+        let Some(core) = self.slot.get() else {
+            return Read::Static(Vec::new());
+        };
+        Read::from(memo(move || core.values_tracked()))
+    }
+
+    /// 当前 thumb 数量（至少 1）。
+    pub fn thumb_count(&self) -> usize {
+        self.slot
+            .get()
+            .map_or(1, |c| c.current_values().len().max(1))
+    }
+
+    /// 范围与步进配置。
+    pub fn range(&self) -> SliderRange {
+        self.slot
+            .get()
+            .map_or_else(SliderRange::default, |c| c.range)
+    }
+
+    /// 轨道方向。
+    pub fn orientation(&self) -> SliderOrientation {
+        self.slot
+            .get()
+            .map_or(SliderOrientation::Horizontal, |c| c.orientation)
+    }
+
+    /// 文本方向。
+    pub fn direction(&self) -> Direction {
+        self.slot.get().map_or(Direction::Ltr, |c| c.direction)
+    }
+
+    /// 校验范围参数是否合法（在根部件挂载期自动校验）。
+    pub fn is_valid(&self) -> bool {
+        self.slot.get().is_some_and(|c| c.range.is_valid())
+    }
+}
+
+/// [`SliderContext`] 的流式构造器。
+#[derive(Clone, Debug)]
+pub struct SliderContextBuilder {
+    value: SliderValues,
+    min: f64,
+    max: f64,
+    step: f64,
+    large_step: Option<f64>,
+    min_steps_between_thumbs: u32,
+    orientation: SliderOrientation,
+    direction: Direction,
+    thumb_alignment: SliderThumbAlignment,
+    disabled: BoolProp,
+    read_only: BoolProp,
+    required: BoolProp,
+    format: Option<SliderFormat>,
+    on_value_change: Option<SliderChange>,
+    on_value_commit: Option<SliderCommit>,
+}
+
+impl SliderContextBuilder {
+    /// 设置下限（默认 `0.0`）。
+    #[must_use]
+    pub const fn min(mut self, min: f64) -> Self {
+        self.min = min;
+        self
+    }
+
+    /// 设置上限（默认 `100.0`）。
+    #[must_use]
+    pub const fn max(mut self, max: f64) -> Self {
+        self.max = max;
+        self
+    }
+
+    /// 设置单步步长（默认 `1.0`）。
+    #[must_use]
+    pub const fn step(mut self, step: f64) -> Self {
+        self.step = step;
+        self
+    }
+
+    /// 设置 PageUp/PageDown 与 Shift+方向键的大步增量（默认 `step * 10`）。
+    #[must_use]
+    pub const fn large_step(mut self, large_step: f64) -> Self {
+        self.large_step = Some(large_step);
+        self
+    }
+
+    /// 设置相邻 thumb 之间的最小步数间距（默认 `0`）。
+    #[must_use]
+    pub const fn min_steps_between_thumbs(mut self, steps: u32) -> Self {
+        self.min_steps_between_thumbs = steps;
+        self
+    }
+
+    /// 设置水平或垂直方向。
+    #[must_use]
+    pub const fn orientation(mut self, orientation: SliderOrientation) -> Self {
+        self.orientation = orientation;
+        self
+    }
+
+    /// 设置文本方向（水平 RTL 交换左右方向键与指针起点）。
+    #[must_use]
+    pub const fn direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// 设置 thumb 端点对齐模式（默认 [`SliderThumbAlignment::Center`]）。
+    #[must_use]
+    pub const fn thumb_alignment(mut self, alignment: SliderThumbAlignment) -> Self {
+        self.thumb_alignment = alignment;
+        self
+    }
+
+    /// 设置禁用状态。
+    #[must_use]
+    pub fn disabled(mut self, disabled: impl Into<BoolProp>) -> Self {
+        self.disabled = disabled.into();
+        self
+    }
+
+    /// 设置只读状态。
+    #[must_use]
+    pub fn read_only(mut self, read_only: impl Into<BoolProp>) -> Self {
+        self.read_only = read_only.into();
+        self
+    }
+
+    /// 设置必填标记（发布 `data-required`）。
+    #[must_use]
+    pub fn required(mut self, required: impl Into<BoolProp>) -> Self {
+        self.required = required.into();
+        self
+    }
+
+    /// 设置自定义值格式化器。
+    #[must_use]
+    pub fn format(mut self, format: impl Into<SliderFormat>) -> Self {
+        self.format = Some(format.into());
+        self
+    }
+
+    /// 设置每次值变更前的可取消回调。
+    #[must_use]
+    pub fn on_value_change(mut self, handler: impl Into<SliderChange>) -> Self {
+        self.on_value_change = Some(handler.into());
+        self
+    }
+
+    /// 设置手势结束提交回调。
+    #[must_use]
+    pub fn on_value_commit(mut self, handler: impl Into<SliderCommit>) -> Self {
+        self.on_value_commit = Some(handler.into());
+        self
+    }
+
+    /// 完成构建并绑定到当前组件 owner。
+    pub fn build(self) -> SliderContext {
+        let range = SliderRange {
+            min: self.min,
+            max: self.max,
+            step: self.step,
+            large_step: self.large_step.unwrap_or(self.step * 10.0),
+            min_steps_between_thumbs: self.min_steps_between_thumbs,
+        };
+        SliderContext {
+            slot: ContextSlot::new(SliderCore::new(
+                self.value,
+                range,
+                self.orientation,
+                self.direction,
+                self.thumb_alignment,
+                self.disabled,
+                self.read_only,
+                self.required,
+                self.format,
+                self.on_value_change,
+                self.on_value_commit,
+            )),
+        }
+    }
+}

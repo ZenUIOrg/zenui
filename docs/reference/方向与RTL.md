@@ -85,9 +85,9 @@ assert_eq!(
 
 | 组件 | 方向来源 | RTL 下的行为 |
 | --- | --- | --- |
-| `Slider`/`RangeSlider` | `SliderOptions::direction` | 左右键增减与指针位置到值的映射交换；可见行顺序由布局镜像 |
+| `Slider` | `SliderContextBuilder::direction` / `shadcn::Slider::direction` | 左右键增减、指针位置到值的映射与百分比 `inset-inline-start` 镜像；`Direction::Rtl` 时根容器同步发布 `dir="rtl"` |
 | `ResizableSplit` | `SplitOptions::direction` | 水平分栏的键盘步进方向交换；指针比例由已提交矩形计算 |
-| `RadioGroup` | `RadioGroupConfig::direction` | 左右方向键交换；Home/End 与上下键保持逻辑顺序 |
+| `RadioGroup` / `ToggleGroup` | `RadioGroupContextBuilder::direction` / `ToggleGroupContextBuilder::direction` | 左右方向键交换；Home/End 与上下键保持逻辑顺序 |
 | `Tabs`/`SegmentedControl`/`Toolbar` | `TabsOptions`/`SegmentedOptions`/`ToolbarOptions` 的方向 | 左右方向键交换，成员声明顺序不变 |
 | `Menu`/`DropdownMenu` | `MenuOptions`/`DropdownMenuOptions::direction` | 左右键打开/关闭子菜单的方向交换；子菜单贴物理行尾，方向性箭头镜像 |
 | `Tree` | `TreeOptions::direction` | `ArrowRight` 与 `ArrowLeft` 的展开/收起语义交换；行缩进是逻辑首子元素，方向性箭头镜像 |

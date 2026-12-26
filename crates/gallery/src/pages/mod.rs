@@ -9,6 +9,7 @@ mod badge;
 mod button;
 mod button_group;
 mod card;
+mod checkbox;
 mod empty;
 mod icons;
 mod item;
@@ -16,9 +17,14 @@ mod kbd;
 mod label;
 mod marker;
 mod progress;
+mod radio_group;
 mod separator;
 mod skeleton;
+mod slider;
 mod spinner;
+mod switch;
+mod toggle;
+mod toggle_group;
 
 pub(crate) use alert::AlertPage;
 pub(crate) use aspect_ratio::AspectRatioPage;
@@ -27,6 +33,7 @@ pub(crate) use badge::BadgePage;
 pub(crate) use button::ButtonPage;
 pub(crate) use button_group::ButtonGroupPage;
 pub(crate) use card::CardPage;
+pub(crate) use checkbox::CheckboxPage;
 pub(crate) use empty::EmptyPage;
 pub(crate) use icons::IconsPage;
 pub(crate) use item::ItemPage;
@@ -34,9 +41,14 @@ pub(crate) use kbd::KbdPage;
 pub(crate) use label::LabelPage;
 pub(crate) use marker::MarkerPage;
 pub(crate) use progress::ProgressPage;
+pub(crate) use radio_group::RadioGroupPage;
 pub(crate) use separator::SeparatorPage;
 pub(crate) use skeleton::SkeletonPage;
+pub(crate) use slider::SliderPage;
 pub(crate) use spinner::SpinnerPage;
+pub(crate) use switch::SwitchPage;
+pub(crate) use toggle::TogglePage;
+pub(crate) use toggle_group::ToggleGroupPage;
 
 /// 侧栏导航分组。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +89,8 @@ pub enum Page {
     ButtonGroup,
     /// `zenui::shadcn::Card`（Default/Sm 间距变量、7 部件组合与页眉动作网格）。
     Card,
+    /// `zenui::shadcn::Checkbox`（三态勾选、全选父子联动与 peer-disabled 标签）。
+    Checkbox,
     /// `zenui::shadcn::Empty`（6 部件空状态容器、Icon/Default 媒体槽与操作区）。
     Empty,
     /// `zenui::shadcn::Item`（10 部件列表项、3 变体 × 3 尺寸、3 媒体槽与多态链接）。
@@ -89,17 +103,27 @@ pub enum Page {
     Marker,
     /// `zenui::shadcn::Progress`（确定值/不确定态、ProgressLabel/Value 与自定义轨道）。
     Progress,
+    /// `zenui::shadcn::RadioGroup`（字符串键单选、方向键自动选择与禁用跳过）。
+    RadioGroup,
     /// `zenui::shadcn::Separator`（水平/垂直 1px 分隔线、装饰模式与工具类覆写）。
     Separator,
     /// `zenui::shadcn::Skeleton`（脉冲占位、圆角/尺寸覆写与无障碍跳过）。
     Skeleton,
+    /// `zenui::shadcn::Slider`（单值、多 thumb 范围最小间距、垂直轨道与百分比布局）。
+    Slider,
     /// `zenui::shadcn::Spinner`（`loader-2` 旋转指示器、尺寸/色彩覆写与自定义 `render`）。
     Spinner,
+    /// `zenui::shadcn::Switch`（Default/Sm 尺寸、LTR/RTL GPU 滑块平移动效与错误/禁用态）。
+    Switch,
+    /// `zenui::shadcn::Toggle`（Default/Outline 变体 × Sm/Default/Lg 尺寸与软禁用）。
+    Toggle,
+    /// `zenui::shadcn::ToggleGroup`（单选拼接/多选文档序归整、垂直与 roving 焦点）。
+    ToggleGroup,
 }
 
 impl Page {
     /// 当前全部页面。
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 23] = [
         Self::Icons,
         Self::Alert,
         Self::AspectRatio,
@@ -108,15 +132,21 @@ impl Page {
         Self::Button,
         Self::ButtonGroup,
         Self::Card,
+        Self::Checkbox,
         Self::Empty,
         Self::Item,
         Self::Kbd,
         Self::Label,
         Self::Marker,
         Self::Progress,
+        Self::RadioGroup,
         Self::Separator,
         Self::Skeleton,
+        Self::Slider,
         Self::Spinner,
+        Self::Switch,
+        Self::Toggle,
+        Self::ToggleGroup,
     ];
 
     /// 按 CLI / 稳定键解析页面；忽略大小写。
@@ -131,15 +161,21 @@ impl Page {
             "button" => Some(Self::Button),
             "button-group" | "button_group" => Some(Self::ButtonGroup),
             "card" => Some(Self::Card),
+            "checkbox" => Some(Self::Checkbox),
             "empty" => Some(Self::Empty),
             "item" => Some(Self::Item),
             "kbd" => Some(Self::Kbd),
             "label" => Some(Self::Label),
             "marker" => Some(Self::Marker),
             "progress" => Some(Self::Progress),
+            "radio-group" | "radio_group" | "radio" => Some(Self::RadioGroup),
             "separator" => Some(Self::Separator),
             "skeleton" => Some(Self::Skeleton),
+            "slider" => Some(Self::Slider),
             "spinner" => Some(Self::Spinner),
+            "switch" => Some(Self::Switch),
+            "toggle" => Some(Self::Toggle),
+            "toggle-group" | "toggle_group" => Some(Self::ToggleGroup),
             _ => None,
         }
     }
@@ -155,15 +191,21 @@ impl Page {
             | Self::Button
             | Self::ButtonGroup
             | Self::Card
+            | Self::Checkbox
             | Self::Empty
             | Self::Item
             | Self::Kbd
             | Self::Label
             | Self::Marker
             | Self::Progress
+            | Self::RadioGroup
             | Self::Separator
             | Self::Skeleton
-            | Self::Spinner => PageSection::Components,
+            | Self::Slider
+            | Self::Spinner
+            | Self::Switch
+            | Self::Toggle
+            | Self::ToggleGroup => PageSection::Components,
         }
     }
 
@@ -178,15 +220,21 @@ impl Page {
             Self::Button => "button",
             Self::ButtonGroup => "button-group",
             Self::Card => "card",
+            Self::Checkbox => "checkbox",
             Self::Empty => "empty",
             Self::Item => "item",
             Self::Kbd => "kbd",
             Self::Label => "label",
             Self::Marker => "marker",
             Self::Progress => "progress",
+            Self::RadioGroup => "radio-group",
             Self::Separator => "separator",
             Self::Skeleton => "skeleton",
+            Self::Slider => "slider",
             Self::Spinner => "spinner",
+            Self::Switch => "switch",
+            Self::Toggle => "toggle",
+            Self::ToggleGroup => "toggle-group",
         }
     }
 
@@ -201,15 +249,21 @@ impl Page {
             Self::Button => "Button",
             Self::ButtonGroup => "Button Group",
             Self::Card => "Card",
+            Self::Checkbox => "Checkbox",
             Self::Empty => "Empty",
             Self::Item => "Item",
             Self::Kbd => "Kbd",
             Self::Label => "Label",
             Self::Marker => "Marker",
             Self::Progress => "Progress",
+            Self::RadioGroup => "Radio Group",
             Self::Separator => "Separator",
             Self::Skeleton => "Skeleton",
+            Self::Slider => "Slider",
             Self::Spinner => "Spinner",
+            Self::Switch => "Switch",
+            Self::Toggle => "Toggle",
+            Self::ToggleGroup => "Toggle Group",
         }
     }
 
@@ -224,15 +278,21 @@ impl Page {
             Self::Button => "sliders-horizontal",
             Self::ButtonGroup => "container",
             Self::Card => "credit-card",
+            Self::Checkbox => "check",
             Self::Empty => "folder",
             Self::Item => "menu",
             Self::Kbd => "terminal",
             Self::Label => "file-text",
             Self::Marker => "target",
             Self::Progress => "gauge",
+            Self::RadioGroup => "circle-check",
             Self::Separator => "minus",
             Self::Skeleton => "panels-top-left",
+            Self::Slider => "sliders-horizontal",
             Self::Spinner => "loader-2",
+            Self::Switch => "settings",
+            Self::Toggle => "bold",
+            Self::ToggleGroup => "layout-dashboard",
         }
     }
 
@@ -261,6 +321,9 @@ impl Page {
             Self::Card => {
                 "7-part Card layout with --card-spacing (default/sm), @container header & footer"
             }
+            Self::Checkbox => {
+                "Tri-state Checkbox (unchecked / checked / indeterminate), parent sync & peer-disabled labels"
+            }
             Self::Empty => {
                 "6-part empty state container with Icon/Default media slots, borders & action layout"
             }
@@ -279,14 +342,29 @@ impl Page {
             Self::Progress => {
                 "Determinate & indeterminate Progress with ProgressLabel, ProgressValue, Track & Indicator"
             }
+            Self::RadioGroup => {
+                "String-keyed RadioGroup with roving focus, arrow auto-select, disabled skipping & read-only mode"
+            }
             Self::Separator => {
                 "Horizontal & vertical 1px separators with semantic role=\"separator\" and decorative spacer mode"
             }
             Self::Skeleton => {
                 "Pulse loading placeholders skipped by assistive tech with utility overrides"
             }
+            Self::Slider => {
+                "Responsive single/range/multi-thumb Sliders with min thumb gap, vertical rail & UIA RangeValue"
+            }
             Self::Spinner => {
                 "Lucide loader-2 spinner with role=\"status\", size/color utilities & custom render"
+            }
+            Self::Switch => {
+                "Default & Sm Switches with mirrored LTR/RTL GPU thumb translation & forced-colors support"
+            }
+            Self::Toggle => {
+                "Native <button> Toggles across Default/Outline × Sm/Default/Lg with aria-pressed & soft disable"
+            }
+            Self::ToggleGroup => {
+                "Single/multiple ToggleGroups with roving focus, spacing=0 logical seam flattening & vertical mode"
             }
         }
     }

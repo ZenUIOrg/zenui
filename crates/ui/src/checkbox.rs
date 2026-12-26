@@ -1,392 +1,808 @@
-//! 复选框组件：三态勾选、标签、禁用/只读与辅助技术切换。
+//! 无样式部件化 `Checkbox` 原语（对齐 `@ui-sdk/core/checkbox`）：提供 [`Checkbox`]、
+//! [`CheckboxIndicator`]、显式 [`CheckboxContext`] 与 [`CheckboxController`]，零内建视觉样式。
+//!
+//! 职责边界：
+//! - **零视觉样式**：不携带任何尺寸、颜色、圆角或焦点环配方；皮肤由调用方或
+//!   `zenui::shadcn::Checkbox` 经 `render` / `PartContext` / `class` 组合叠加；
+//! - **三态语义与 UIA 契约**：根元素发布 `role="checkbox"`、`checked`、`indeterminate`、
+//!   `disabled`、`read-only`、`required`；由快照投影层自动导出 `aria-checked="true"|"false"|"mixed"`、
+//!   `data-checked` / `data-unchecked` / `data-indeterminate` / `data-disabled` / `data-readonly` /
+//!   `data-required` 与 Windows UIA 三态 `TogglePattern`；
+//! - **WAI-ARIA APG 键盘行为**：`Space`（非 repeat、无 Ctrl/Alt/Meta）切换勾选态，`Enter`
+//!   不切换复选框；`Indeterminate` 被激活后变为 `Checked`；指针点击与 UIA `Toggle` 共用同一状态机，
+//!   并在调用用户回调前释放内部借用。
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{Behavior, ChangeDetails, ChangeSource, resolve_source};
+use zenui_behavior::kernel::{
+    Behavior, ChangeDetails, ChangeReason, ChangeSource, Command, resolve_source,
+};
 use zenui_behavior::toggle::{
-    ToggleBehavior, ToggleConfig as BehaviorToggleConfig, ToggleEvent, ToggleOwnership,
-    ToggleState, ToggleValue,
+    ToggleBehavior, ToggleConfig, ToggleEvent, ToggleOwnership, ToggleState, ToggleValue,
 };
 use zenui_macro::{component, view};
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, Read, Signal, element_ref,
-    memo, signal,
+    ChangeEvent, ClickEvent, ElementRef, ElementRefError, Key, KeyEvent, Memo, MountError, Once,
+    Read, Signal, element_ref, memo, mount_cx, signal,
 };
-// 组件签名在展开期被宏改写成配置根下的同名类型；这里的导入只服务源码
-// 签名的可读性，实际解析由宏生成的路径完成。
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{MountPlan, MountResult};
+use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_view::{
+    Children, PartContext, PartRenderer, attr, element, keyed_attr, on_change, on_click,
+    on_keydown, semantic_role, semantic_state,
+};
 
-use crate::control::{BoolChange, ToggleControlConfig, access_key_text};
+use crate::control::{BoolChange, BoolProp, ContextSlot};
 
-/// 复选框的值来源。
-///
-/// [`From<bool>`](Self) 与 [`From<Signal<bool>>`](Self) 分别构造非受控初值
-/// 与受控值；部分选中用 [`mixed`](Self::mixed) 或
-/// [`controlled_mixed`](Self::controlled_mixed) 表达。三态中的 `Mixed` 只
-/// 作为程序化值出现：用户激活总是把它变成开启。
-#[derive(Clone)]
-pub struct CheckboxValue {
-    source: CheckboxSource,
+/// 复选框的三态勾选值（镜像 `@ui-sdk/core/checkbox` 的 `CheckedState`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CheckedState {
+    /// 未勾选（`false`）。
+    #[default]
+    Unchecked,
+    /// 已勾选（`true`）。
+    Checked,
+    /// 部分选中（`"indeterminate"` / `aria-checked="mixed"`）；用户激活后变为 [`Self::Checked`]。
+    Indeterminate,
 }
 
-#[derive(Clone)]
+impl CheckedState {
+    /// 是否处于已勾选状态（`Indeterminate` 返回 `false`）。
+    pub const fn is_checked(self) -> bool {
+        matches!(self, Self::Checked)
+    }
+
+    /// 是否处于未勾选状态。
+    pub const fn is_unchecked(self) -> bool {
+        matches!(self, Self::Unchecked)
+    }
+
+    /// 是否处于部分选中状态。
+    pub const fn is_indeterminate(self) -> bool {
+        matches!(self, Self::Indeterminate)
+    }
+
+    /// 指示器是否应呈现（已勾选或部分选中时为 `true`）。
+    pub const fn shows_indicator(self) -> bool {
+        !matches!(self, Self::Unchecked)
+    }
+
+    pub(crate) const fn to_toggle_value(self) -> ToggleValue {
+        match self {
+            Self::Unchecked => ToggleValue::Off,
+            Self::Checked => ToggleValue::On,
+            Self::Indeterminate => ToggleValue::Mixed,
+        }
+    }
+
+    pub(crate) const fn from_toggle_value(value: ToggleValue) -> Self {
+        match value {
+            ToggleValue::Off => Self::Unchecked,
+            ToggleValue::On => Self::Checked,
+            ToggleValue::Mixed => Self::Indeterminate,
+        }
+    }
+}
+
+impl From<bool> for CheckedState {
+    fn from(checked: bool) -> Self {
+        if checked {
+            Self::Checked
+        } else {
+            Self::Unchecked
+        }
+    }
+}
+
+/// 复选框的值来源：非受控初值、受控布尔读源或受控三态读源。
+#[derive(Clone, Debug)]
+pub struct CheckboxValue(CheckboxSource);
+
+#[derive(Clone, Debug)]
 enum CheckboxSource {
-    Uncontrolled {
-        checked: bool,
-        indeterminate: bool,
+    Uncontrolled(CheckedState),
+    ControlledBool {
+        checked: Read<bool>,
+        indeterminate: Option<Read<bool>>,
     },
-    Controlled {
-        checked: Signal<bool>,
-        indeterminate: Option<Signal<bool>>,
-    },
+    ControlledState(Read<CheckedState>),
+}
+
+impl Default for CheckboxValue {
+    fn default() -> Self {
+        Self(CheckboxSource::Uncontrolled(CheckedState::Unchecked))
+    }
 }
 
 impl CheckboxValue {
     /// 非受控的部分选中初值。
-    pub fn mixed() -> Self {
-        Self {
-            source: CheckboxSource::Uncontrolled {
-                checked: false,
-                indeterminate: true,
-            },
-        }
+    pub const fn indeterminate() -> Self {
+        Self(CheckboxSource::Uncontrolled(CheckedState::Indeterminate))
     }
 
-    /// 受控的布尔值；没有部分选中。
-    pub fn controlled(checked: Signal<bool>) -> Self {
-        Self {
-            source: CheckboxSource::Controlled {
-                checked,
-                indeterminate: None,
-            },
-        }
+    /// 受控布尔读源（不含部分选中）。
+    pub fn controlled(checked: impl Into<Read<bool>>) -> Self {
+        Self(CheckboxSource::ControlledBool {
+            checked: checked.into(),
+            indeterminate: None,
+        })
     }
 
-    /// 受控的布尔值与部分选中状态。
-    pub fn controlled_mixed(checked: Signal<bool>, indeterminate: Signal<bool>) -> Self {
-        Self {
-            source: CheckboxSource::Controlled {
-                checked,
-                indeterminate: Some(indeterminate),
-            },
-        }
+    /// 受控布尔读源与独立部分选中读源。
+    pub fn controlled_indeterminate(
+        checked: impl Into<Read<bool>>,
+        indeterminate: impl Into<Read<bool>>,
+    ) -> Self {
+        Self(CheckboxSource::ControlledBool {
+            checked: checked.into(),
+            indeterminate: Some(indeterminate.into()),
+        })
+    }
+
+    /// 受控三态读源。
+    pub fn controlled_state(state: impl Into<Read<CheckedState>>) -> Self {
+        Self(CheckboxSource::ControlledState(state.into()))
     }
 
     fn is_controlled(&self) -> bool {
-        matches!(self.source, CheckboxSource::Controlled { .. })
+        !matches!(self.0, CheckboxSource::Uncontrolled(_))
     }
 
-    fn initial_value(&self) -> ToggleValue {
-        match &self.source {
-            CheckboxSource::Uncontrolled {
+    fn read_once(&self) -> CheckedState {
+        match &self.0 {
+            CheckboxSource::Uncontrolled(state) => *state,
+            CheckboxSource::ControlledBool {
                 checked,
                 indeterminate,
             } => {
-                if *indeterminate {
-                    ToggleValue::Mixed
+                if indeterminate
+                    .as_ref()
+                    .and_then(|r| r.clone().read_once().ok())
+                    .unwrap_or(false)
+                {
+                    CheckedState::Indeterminate
                 } else {
-                    ToggleValue::from_checked(*checked)
+                    CheckedState::from(checked.clone().read_once().unwrap_or(false))
                 }
             }
-            CheckboxSource::Controlled {
+            CheckboxSource::ControlledState(state) => {
+                state.clone().read_once().unwrap_or(CheckedState::Unchecked)
+            }
+        }
+    }
+
+    fn read_tracked(&self) -> CheckedState {
+        match &self.0 {
+            CheckboxSource::Uncontrolled(state) => *state,
+            CheckboxSource::ControlledBool {
                 checked,
                 indeterminate,
             } => {
-                if indeterminate.is_some_and(|signal| signal.get()) {
-                    ToggleValue::Mixed
+                if indeterminate
+                    .as_ref()
+                    .and_then(|r| r.clone().read_tracked().ok())
+                    .unwrap_or(false)
+                {
+                    CheckedState::Indeterminate
                 } else {
-                    ToggleValue::from_checked(checked.get())
+                    CheckedState::from(checked.clone().read_tracked().unwrap_or(false))
                 }
             }
+            CheckboxSource::ControlledState(state) => state
+                .clone()
+                .read_tracked()
+                .unwrap_or(CheckedState::Unchecked),
         }
     }
 }
 
 impl From<bool> for CheckboxValue {
     fn from(checked: bool) -> Self {
-        Self {
-            source: CheckboxSource::Uncontrolled {
-                checked,
-                indeterminate: false,
-            },
-        }
+        Self(CheckboxSource::Uncontrolled(CheckedState::from(checked)))
+    }
+}
+
+impl From<Once<bool>> for CheckboxValue {
+    fn from(checked: Once<bool>) -> Self {
+        Self::from(checked.into_inner())
+    }
+}
+
+impl From<CheckedState> for CheckboxValue {
+    fn from(state: CheckedState) -> Self {
+        Self(CheckboxSource::Uncontrolled(state))
+    }
+}
+
+impl From<Once<CheckedState>> for CheckboxValue {
+    fn from(state: Once<CheckedState>) -> Self {
+        Self::from(state.into_inner())
     }
 }
 
 impl From<Signal<bool>> for CheckboxValue {
-    fn from(checked: Signal<bool>) -> Self {
-        Self::controlled(checked)
+    fn from(signal: Signal<bool>) -> Self {
+        Self::controlled(Read::from(signal))
     }
 }
 
-/// 三态复选框。
-///
-/// 根元素是 `role="checkbox"` 的 `view`：指针点击、Space、access key 与
-/// 辅助技术切换都走同一套激活语义。根元素声明 `checked`、`indeterminate`、
-/// `disabled` 与 `read-only`，因此视觉状态、UIA ToggleState 与行为状态来自
-/// 同一份已提交值；图标与标签只是同一状态的投影。
-///
-/// 受控值只在用户激活时通过 `on_change` 通知一次，组件不写父级 signal；
-/// 非受控值由组件本地提交并通知。禁用与只读拒绝用户激活，`on_change`
-/// 不会触发。
-///
-/// ```rust,ignore
-/// let remember = signal(true);
-/// view! {
-///     <Checkbox
-///         checked={remember}
-///         label="Remember me"
-///         config={ToggleControlConfig::default().access_key('r')}
-///         on_change={move |value: bool, _details: ChangeDetails| remember.set(value)}
-///     />
-/// }
-/// ```
-#[component(root = ::zenui_runtime)]
-pub fn Checkbox(
-    checked: impl Into<CheckboxValue>,
-    label: impl Into<Read<String>>,
-    config: impl Into<ToggleControlConfig>,
-    on_change: impl Into<BoolChange>,
-) -> MountResult<MountPlan> {
-    let checked = checked.into();
-    let label = label.into();
-    let config = config.into();
-    let on_change = on_change.into();
-    let controlled = checked.is_controlled();
-    let initial_value = checked.initial_value();
-    let controlled_value = match &checked.source {
-        CheckboxSource::Controlled {
-            checked,
-            indeterminate,
-        } => Some(ControlledValue {
-            checked: *checked,
-            indeterminate: *indeterminate,
-            observed: Cell::new(initial_value),
-        }),
-        CheckboxSource::Uncontrolled { .. } => None,
-    };
-    let behavior = Rc::new(ToggleBehavior::with_value(
-        BehaviorToggleConfig::checkbox().ownership(if controlled {
-            ToggleOwnership::Controlled
-        } else {
-            ToggleOwnership::Uncontrolled
-        }),
-        (),
-        initial_value,
-    ));
-    let state = signal(behavior.initial());
-    let root = element_ref();
-    let control = Rc::new(ToggleControl {
-        behavior,
-        state,
-        controlled_value,
-        config: config.clone(),
-        on_change,
-        root,
-    });
-
-    let (checked_read, indeterminate_read, show_check) = match &checked.source {
-        CheckboxSource::Uncontrolled { .. } => {
-            let checked = memo(move || state.get().value().is_on());
-            let indeterminate = memo(move || state.get().value().is_mixed());
-            (
-                Read::from(checked),
-                Read::from(indeterminate),
-                Read::from(checked),
-            )
-        }
-        CheckboxSource::Controlled {
-            checked,
-            indeterminate,
-        } => {
-            let checked_signal = *checked;
-            let indeterminate_signal = *indeterminate;
-            let show = memo(move || {
-                checked_signal.get() && !indeterminate_signal.is_some_and(|signal| signal.get())
-            });
-            (
-                Read::from(checked_signal),
-                indeterminate_signal.map_or(Read::Static(false), Read::from),
-                Read::from(show),
-            )
-        }
-    };
-
-    let access_key = access_key_text(config.access_key);
-    let disabled = config.disabled.as_read();
-    let indicator_disabled = disabled.clone();
-    let text_disabled = disabled.clone();
-    let read_only = config.read_only.as_read();
-    let label_text = label.clone();
-
-    let click_control = Rc::clone(&control);
-    let key_control = Rc::clone(&control);
-    let change_control = Rc::clone(&control);
-
-    view! {
-        root = ::zenui_runtime;
-        <view
-            ref={root}
-            role="checkbox"
-            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
-            aria:label={label}
-            checked={checked_read.clone()}
-            indeterminate={indeterminate_read.clone()}
-            disabled={disabled}
-            read-only={read_only}
-            access-key={access_key}
-            on:click={move |event: &mut ClickEvent| {
-                event.consume();
-                let source = ChangeSource::of_input(event.source(), event.pointer_type());
-                click_control.activate(None, Some(source));
-                let _ = click_control.root.focus();
-            }}
-            on:keydown={move |event: &mut KeyEvent| {
-                if event.key() == Key::Space {
-                    event.consume();
-                    if !event.repeat() {
-                        key_control.activate(None, Some(ChangeSource::Keyboard));
-                    }
-                }
-            }}
-            on:change={move |event: &mut ChangeEvent| {
-                event.consume();
-                let source = ChangeSource::of_input(event.source(), None);
-                change_control.activate(Some(event.proposed()), Some(source));
-            }}
-            on:focus={move |_: &mut FocusEvent| {}}
-        >
-            <view
-                role="presentation"
-                class="w-4 h-4 flex items-center justify-center border border-border rounded-sm checked:bg-primary checked:border-primary indeterminate:bg-primary indeterminate:border-primary disabled:opacity-50"
-                checked={checked_read}
-                indeterminate={indeterminate_read.clone()}
-                disabled={indicator_disabled}
-            >
-                <Show when={show_check}>
-                    <icon name="check" class="w-4 h-4 text-primary-foreground" />
-                </Show>
-                <Show when={indeterminate_read}>
-                    <icon name="minus" class="w-4 h-4 text-primary-foreground" />
-                </Show>
-            </view>
-            <text class="disabled:text-disabled-foreground" disabled={text_disabled}>{label_text}</text>
-        </view>
+impl From<Memo<bool>> for CheckboxValue {
+    fn from(memo: Memo<bool>) -> Self {
+        Self::controlled(Read::from(memo))
     }
 }
 
-/// 一个复选框实例的适配器状态。
+impl From<Read<bool>> for CheckboxValue {
+    fn from(read: Read<bool>) -> Self {
+        match read {
+            Read::Static(v) => Self::from(v),
+            Read::Once(v) => Self::from(v.into_inner()),
+            other @ Read::Dynamic(_) => Self::controlled(other),
+        }
+    }
+}
+
+impl From<Signal<CheckedState>> for CheckboxValue {
+    fn from(signal: Signal<CheckedState>) -> Self {
+        Self::controlled_state(Read::from(signal))
+    }
+}
+
+impl From<Memo<CheckedState>> for CheckboxValue {
+    fn from(memo: Memo<CheckedState>) -> Self {
+        Self::controlled_state(Read::from(memo))
+    }
+}
+
+impl From<Read<CheckedState>> for CheckboxValue {
+    fn from(read: Read<CheckedState>) -> Self {
+        match read {
+            Read::Static(v) => Self::from(v),
+            Read::Once(v) => Self::from(v.into_inner()),
+            other @ Read::Dynamic(_) => Self::controlled_state(other),
+        }
+    }
+}
+
+/// 复选框命令式控制器（镜像 `@ui-sdk` `createCheckboxController()`）。
 ///
-/// 行为定义与实例状态都在这里：事件处理器读取当前状态、派发门事件与
-/// 激活事件，再把结果写回 signal 供视图绑定。每次接受激活最多写一次状态
-/// 并通知一次 `on_change`。
-struct ToggleControl {
-    behavior: Rc<ToggleBehavior<()>>,
+/// 内部仅持有弱引用；复选框卸载后各方法安全返回 `false` / `None` / `Err(Unbound)`，
+/// 不会延长组件生命周期。
+#[derive(Clone, Default)]
+pub struct CheckboxController {
+    inner: Rc<RefCell<Weak<CheckboxCore>>>,
+}
+
+impl fmt::Debug for CheckboxController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckboxController")
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
+impl CheckboxController {
+    /// 创建尚未绑定的控制器；传给 [`CheckboxContext::controller`] 或 [`Checkbox`] 完成挂载。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 控制器是否绑定到存活的复选框实例。
+    pub fn is_attached(&self) -> bool {
+        self.inner.borrow().upgrade().is_some()
+    }
+
+    /// 读取当前三态勾选值；未绑定时返回 `None`。
+    pub fn checked(&self) -> Option<CheckedState> {
+        let core = self.inner.borrow().upgrade()?;
+        Some(core.current_state())
+    }
+
+    /// 切换复选框状态（`Indeterminate` 变为 `Checked`）；被禁用、只读或取消时返回 `false`。
+    pub fn toggle(&self) -> bool {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return false;
+        };
+        core.activate(
+            None,
+            Some(ChangeReason::Imperative),
+            Some(ChangeSource::Programmatic),
+        )
+    }
+
+    /// 命令式请求设置目标勾选态；被禁用、只读或取消时返回 `false`。
+    pub fn set_checked(&self, target: CheckedState) -> bool {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return false;
+        };
+        core.activate(
+            Some(target.to_toggle_value()),
+            Some(ChangeReason::Imperative),
+            Some(ChangeSource::Programmatic),
+        )
+    }
+
+    /// 将焦点移动到复选框根元素。
+    pub fn focus(&self) -> Result<(), ElementRefError> {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return Err(ElementRefError::Unbound);
+        };
+        core.root.focus()
+    }
+
+    fn attach(&self, core: &Rc<CheckboxCore>) {
+        *self.inner.borrow_mut() = Rc::downgrade(core);
+    }
+
+    fn detach(&self) {
+        *self.inner.borrow_mut() = Weak::new();
+    }
+}
+
+/// 显式类型化复选框上下文（ADR-0066）：在 [`Checkbox`] 与 [`CheckboxIndicator`] 之间
+/// 共享同一份响应式状态机与三态语义，无任何隐式线程上下文；`Copy` 句柄随 owner 自动释放。
+#[derive(Clone, Copy)]
+pub struct CheckboxContext {
+    slot: ContextSlot<CheckboxCore>,
+}
+
+impl fmt::Debug for CheckboxContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckboxContext")
+            .field("checked", &self.slot.get().map(|c| c.current_state()))
+            .finish()
+    }
+}
+
+struct CheckboxMutable {
+    observed_controlled: ToggleValue,
+}
+
+struct CheckboxCore {
+    behavior: ToggleBehavior<()>,
     state: Signal<ToggleState<()>>,
-    controlled_value: Option<ControlledValue>,
-    config: ToggleControlConfig,
-    on_change: BoolChange,
+    source: CheckboxValue,
+    disabled: BoolProp,
+    read_only: BoolProp,
+    required: BoolProp,
+    on_checked_change: Option<BoolChange>,
     root: ElementRef,
+    mutable: RefCell<CheckboxMutable>,
 }
 
-/// 受控复选框的当前值与最近一次观察到的值。
-///
-/// 观测值只在改变时同步：父级尚未响应的提案保持挂起，重复激活不会重复
-/// 通知；父级回写后下一次激活先收敛到新值再翻转。
-struct ControlledValue {
-    checked: Signal<bool>,
-    indeterminate: Option<Signal<bool>>,
-    observed: Cell<ToggleValue>,
-}
-
-impl ControlledValue {
-    fn current(&self) -> ToggleValue {
-        if self.indeterminate.is_some_and(|signal| signal.get()) {
-            ToggleValue::Mixed
-        } else {
-            ToggleValue::from_checked(self.checked.get())
+impl CheckboxCore {
+    fn new(
+        checked: CheckboxValue,
+        disabled: BoolProp,
+        read_only: BoolProp,
+        required: BoolProp,
+        on_checked_change: Option<BoolChange>,
+    ) -> Self {
+        let controlled = checked.is_controlled();
+        let initial_toggle = checked.read_once().to_toggle_value();
+        let behavior = ToggleBehavior::with_value(
+            ToggleConfig::checkbox()
+                .ownership(if controlled {
+                    ToggleOwnership::Controlled
+                } else {
+                    ToggleOwnership::Uncontrolled
+                })
+                .enabled(!disabled.read_once_or(true))
+                .read_only(read_only.read_once_or(true)),
+            (),
+            initial_toggle,
+        );
+        let state = signal(behavior.initial());
+        Self {
+            behavior,
+            state,
+            source: checked,
+            disabled,
+            read_only,
+            required,
+            on_checked_change,
+            root: element_ref(),
+            mutable: RefCell::new(CheckboxMutable {
+                observed_controlled: initial_toggle,
+            }),
         }
     }
-}
 
-impl ToggleControl {
-    fn apply(&self, state: ToggleState<()>, event: ToggleEvent) -> Option<ToggleState<()>> {
+    fn current_state(&self) -> CheckedState {
+        if self.source.is_controlled() {
+            self.source.read_once()
+        } else {
+            self.state
+                .try_get_once()
+                .map_or(CheckedState::Unchecked, |s| {
+                    CheckedState::from_toggle_value(s.value())
+                })
+        }
+    }
+
+    fn state_read(&self) -> Read<CheckedState> {
+        if self.source.is_controlled() {
+            let source = self.source.clone();
+            Read::from(memo(move || source.read_tracked()))
+        } else {
+            let state = self.state;
+            Read::from(memo(move || {
+                state.try_get().map_or(CheckedState::Unchecked, |s| {
+                    CheckedState::from_toggle_value(s.value())
+                })
+            }))
+        }
+    }
+
+    fn apply_step(&self, state: ToggleState<()>, event: ToggleEvent) -> Option<ToggleState<()>> {
         let (next, _, _) = self.behavior.transition(&state, event).into_parts();
         next
     }
 
-    /// 把动态禁用与只读 props 同步进行为状态。
-    fn sync(&self, state: ToggleState<()>) -> ToggleState<()> {
-        let enabled = !self.config.disabled.current_or(true);
-        let read_only = self.config.read_only.current_or(true);
-        let mut next = state;
+    fn sync_state(&self, current: ToggleState<()>) -> ToggleState<()> {
+        let enabled = !self.disabled.read_once_or(true);
+        let read_only = self.read_only.read_once_or(true);
+        let mut next = current;
         if next.is_enabled() != enabled {
             next = self
-                .apply(next.clone(), ToggleEvent::SetEnabled(enabled))
+                .apply_step(next.clone(), ToggleEvent::SetEnabled(enabled))
                 .unwrap_or(next);
         }
         if next.is_read_only() != read_only {
             next = self
-                .apply(next.clone(), ToggleEvent::SetReadOnly(read_only))
+                .apply_step(next.clone(), ToggleEvent::SetReadOnly(read_only))
                 .unwrap_or(next);
         }
-        if let Some(controlled) = &self.controlled_value {
-            let current = controlled.current();
-            if current != controlled.observed.get() {
-                controlled.observed.set(current);
+        if self.source.is_controlled() {
+            let external = self.source.read_once().to_toggle_value();
+            let changed = {
+                let mut m = self.mutable.borrow_mut();
+                if external != m.observed_controlled {
+                    m.observed_controlled = external;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
                 next = self
-                    .apply(next.clone(), ToggleEvent::SetValue(current))
+                    .apply_step(next.clone(), ToggleEvent::SetValue(external))
                     .unwrap_or(next);
             }
         }
-        if next != self.state.get() {
+        if self.state.try_get_once().ok().as_ref() != Some(&next) {
             self.state.set(next.clone());
         }
         next
     }
 
-    /// 一次激活；`requested` 是辅助技术提出的目标布尔值，`source` 是解释
-    /// 这次激活的输入来源。
-    ///
-    /// 回调先于状态提交运行：`details.cancel()` 让这次变化不生效，非受控
-    /// 不提交新值，受控不登记提案，因此下一次相同请求可以再次提出。
-    fn activate(&self, requested: Option<bool>, source: Option<ChangeSource>) {
-        let current = self.sync(self.state.get());
-        let event = requested.map_or(ToggleEvent::Activate, |value| {
-            ToggleEvent::Request(ToggleValue::from_checked(value))
-        });
+    fn activate(
+        &self,
+        requested: Option<ToggleValue>,
+        override_reason: Option<ChangeReason>,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        let Ok(raw_state) = self.state.try_get_once() else {
+            return false;
+        };
+        let current = self.sync_state(raw_state);
+        let event = requested.map_or(ToggleEvent::Activate, ToggleEvent::Request);
         let (next, commands, _) = self.behavior.transition(&current, event).into_parts();
         let Some(next) = next else {
-            return;
+            return false;
         };
-        let value = if self.controlled_value.is_some() {
-            next.pending().map(ToggleValue::is_on)
+        let target_value = if self.source.is_controlled() {
+            next.pending()
         } else {
-            Some(next.value().is_on())
+            Some(next.value())
         };
-        let Some(value) = value else {
+        let Some(target_value) = target_value else {
             self.state.set(next);
-            return;
+            return false;
         };
-        // 没有变化命令就没有可报告的变化：状态照常提交，但不合成一条
-        // 原因不明的回调。
-        let Some(reason) = commands
-            .iter()
-            .find_map(zenui_behavior::kernel::Command::reason)
-        else {
+        let Some(base_reason) = commands.iter().find_map(Command::reason) else {
             self.state.set(next);
-            return;
+            return false;
         };
+        let reason = override_reason.unwrap_or(base_reason);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
-        self.on_change.emit(value, details.clone());
+        // 先完成内部借用释放再调用外部回调，避免回调重入 panic。
+        if let Some(handler) = &self.on_checked_change {
+            handler.emit(target_value.is_on(), details.clone());
+        }
         if details.is_canceled() {
-            return;
+            return false;
         }
         self.state.set(next);
+        if self.source.is_controlled() {
+            // 若父级已在回调中同步回写外部值，立即对齐观察缓存。
+            let external = self.source.read_once().to_toggle_value();
+            let mut m = self.mutable.borrow_mut();
+            if external != m.observed_controlled {
+                m.observed_controlled = external;
+                drop(m);
+                if let Ok(cur) = self.state.try_get_once()
+                    && let Some(synced) = self.apply_step(cur, ToggleEvent::SetValue(external))
+                {
+                    self.state.set(synced);
+                }
+            }
+        }
+        true
     }
+}
+
+impl CheckboxContext {
+    /// 以勾选值与回调构造显式复选框上下文。
+    ///
+    /// 须在组件 setup 期调用（依赖 `signal` 绑定到当前 owner）。
+    pub fn new(checked: impl Into<CheckboxValue>) -> Self {
+        Self {
+            slot: ContextSlot::new(CheckboxCore::new(
+                checked.into(),
+                BoolProp::default(),
+                BoolProp::default(),
+                BoolProp::default(),
+                None,
+            )),
+        }
+    }
+
+    /// 以完整参数构造显式复选框上下文。
+    pub fn with_options(
+        checked: impl Into<CheckboxValue>,
+        disabled: impl Into<BoolProp>,
+        read_only: impl Into<BoolProp>,
+        required: impl Into<BoolProp>,
+        on_checked_change: Option<BoolChange>,
+    ) -> Self {
+        Self {
+            slot: ContextSlot::new(CheckboxCore::new(
+                checked.into(),
+                disabled.into(),
+                read_only.into(),
+                required.into(),
+                on_checked_change,
+            )),
+        }
+    }
+
+    /// 响应式读取当前三态勾选值。
+    pub fn state(&self) -> Read<CheckedState> {
+        self.slot
+            .get()
+            .map_or(Read::Static(CheckedState::Unchecked), |c| c.state_read())
+    }
+
+    /// 响应式读取禁用状态。
+    pub fn disabled(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(true), |c| c.disabled.as_read())
+    }
+
+    /// 响应式读取只读状态。
+    pub fn read_only(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(true), |c| c.read_only.as_read())
+    }
+
+    /// 响应式读取必填状态。
+    pub fn required(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(false), |c| c.required.as_read())
+    }
+
+    fn apply_indicator_attrs(&self, core: &CheckboxCore, part: PartContext) -> PartContext {
+        let state_r = core.state_read();
+        let checked_r = {
+            let s = state_r.clone();
+            Read::from(memo(move || {
+                s.clone().read_tracked().is_ok_and(CheckedState::is_checked)
+            }))
+        };
+        let unchecked_r = {
+            let s = state_r.clone();
+            Read::from(memo(move || {
+                s.clone()
+                    .read_tracked()
+                    .is_ok_and(CheckedState::is_unchecked)
+            }))
+        };
+        let indet_r = Read::from(memo(move || {
+            state_r
+                .clone()
+                .read_tracked()
+                .is_ok_and(CheckedState::is_indeterminate)
+        }));
+        let mut p = part
+            .attr(attr("data-checked", checked_r))
+            .attr(attr("data-unchecked", unchecked_r))
+            .attr(attr("data-indeterminate", indet_r));
+        if !core.disabled.is_static_false() {
+            p = p.attr(attr("data-disabled", core.disabled.as_read()));
+        }
+        if !core.read_only.is_static_false() {
+            p = p.attr(attr("data-readonly", core.read_only.as_read()));
+        }
+        if !core.required.is_static_false() {
+            p = p.attr(attr("data-required", core.required.as_read()));
+        }
+        p
+    }
+}
+
+/// 纯无样式复选框根原语（`role="checkbox"`、三态语义、Space 切换与 UIA `TogglePattern`）。
+///
+/// 既可直接传入 `checked`/`disabled`/`read_only`/`required`/`on_checked_change` 独立使用，
+/// 也可传入提前创建的显式 `context` 以与子级 [`CheckboxIndicator`] 共享同一份状态机。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "component props are passed as named builder fields via view!"
+)]
+#[component(root = ::zenui_runtime)]
+pub fn Checkbox(
+    #[optional] context: Option<CheckboxContext>,
+    #[optional] checked: Option<CheckboxValue>,
+    #[optional] disabled: BoolProp,
+    #[optional] read_only: BoolProp,
+    #[optional] required: BoolProp,
+    #[optional] on_checked_change: Option<BoolChange>,
+    #[optional] controller: Option<CheckboxController>,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
+) -> MountResult<MountPlan> {
+    let ctx = match context {
+        Some(ctx) => ctx,
+        None => CheckboxContext::with_options(
+            checked.unwrap_or_default(),
+            disabled,
+            read_only,
+            required,
+            on_checked_change,
+        ),
+    };
+    let core = ctx.slot.get().ok_or(MountError::Component("Checkbox"))?;
+    if let Some(ctrl) = controller {
+        ctrl.attach(&core);
+        let mut cx = mount_cx()?;
+        cx.on_cleanup(move || ctrl.detach())?;
+    }
+
+    let state_read = core.state_read();
+    let checked_read = {
+        let s = state_read.clone();
+        Read::from(memo(move || {
+            s.clone().read_tracked().is_ok_and(CheckedState::is_checked)
+        }))
+    };
+    let indet_read = {
+        let s = state_read;
+        Read::from(memo(move || {
+            s.clone()
+                .read_tracked()
+                .is_ok_and(CheckedState::is_indeterminate)
+        }))
+    };
+
+    let click_core = Rc::clone(&core);
+    let key_core = Rc::clone(&core);
+    let change_core = Rc::clone(&core);
+
+    let mut part = PartContext::new()
+        .bind(core.root)
+        .attr(semantic_role(Role::Checkbox))
+        .attr(keyed_attr("checked", AttrKey::Checked, checked_read))
+        .attr(semantic_state(AttrKey::Indeterminate, indet_read))
+        .attr(keyed_attr(
+            "disabled",
+            AttrKey::Disabled,
+            core.disabled.as_read(),
+        ))
+        .attr(on_click(move |event: &mut ClickEvent| {
+            event.consume();
+            let source = ChangeSource::of_input(event.source(), event.pointer_type());
+            let _ = click_core.root.focus();
+            click_core.activate(None, None, Some(source));
+        }))
+        .attr(on_keydown(move |event: &mut KeyEvent| {
+            let modifiers = event.modifiers();
+            if modifiers.control() || modifiers.alt() || modifiers.meta() {
+                return;
+            }
+            if event.key() == Key::Space {
+                event.consume();
+                if !event.repeat() {
+                    key_core.activate(None, None, Some(ChangeSource::Keyboard));
+                }
+            }
+        }))
+        .attr(on_change(move |event: &mut ChangeEvent| {
+            event.consume();
+            let source = ChangeSource::of_input(event.source(), None);
+            change_core.activate(
+                Some(ToggleValue::from_checked(event.proposed())),
+                None,
+                Some(source),
+            );
+        }));
+
+    if !core.read_only.is_static_false() {
+        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
+    }
+    if !core.required.is_static_false() {
+        part = part.attr(semantic_state(AttrKey::Required, core.required.as_read()));
+    }
+    if let Some(children) = children {
+        part = part.children(children);
+    }
+    let plan = match render {
+        Some(render) => render.render(part)?,
+        None => MountPlan::new(vec![part.apply_to(element(
+            "view",
+            Vec::new(),
+            Vec::new(),
+        ))?]),
+    };
+    plan.map_root_element(|el| {
+        if !el.has_attr("tab-index") {
+            el.attrs.push(keyed_attr(
+                "tab-index",
+                AttrKey::TabIndex,
+                Read::Static(true),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// 纯无样式复选框指示器部件（对齐 `@ui-sdk/core/checkbox` 的 `indicator` slot）。
+///
+/// 默认（`keep_mounted = false`）仅在 `Checked` 或 `Indeterminate` 态挂载内容；
+/// 设 `keep_mounted = true` 时始终保持挂载并同步 `data-checked` / `data-unchecked` /
+/// `data-indeterminate` 供动效过渡。
+#[component(root = ::zenui_runtime)]
+pub fn CheckboxIndicator(
+    context: CheckboxContext,
+    #[optional] keep_mounted: bool,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
+) -> MountResult<MountPlan> {
+    let core = context
+        .slot
+        .get()
+        .ok_or(MountError::Component("CheckboxIndicator"))?;
+    let state_read = core.state_read();
+    let visible = memo(move || {
+        state_read
+            .clone()
+            .read_tracked()
+            .is_ok_and(CheckedState::shows_indicator)
+    });
+    let mut part = context.apply_indicator_attrs(
+        &core,
+        PartContext::new().attr(semantic_role(Role::Presentation)),
+    );
+    if !keep_mounted {
+        let hidden_read = Read::from(memo(move || !visible.get()));
+        part = part
+            .attr(semantic_state(AttrKey::AriaHidden, hidden_read.clone()))
+            .attr(attr("data-hidden", hidden_read))
+            .sheet(crate::ui_recipe!("data-hidden:hidden"));
+    }
+    if let Some(children) = children {
+        part = part.children(children);
+    }
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <view part={part} /> }
 }

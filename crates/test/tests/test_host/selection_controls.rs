@@ -5,10 +5,9 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui::shadcn::{Checkbox, RadioGroup, RadioGroupItem, Switch};
 use zenui::ui::behavior::kernel::ChangeDetails;
-use zenui::ui::{
-    Checkbox, CheckboxValue, RadioGroup, RadioGroupConfig, RadioItem, Switch, ToggleControlConfig,
-};
+use zenui::ui::{CheckboxValue, RadioGroupContext, RadioOrientation};
 use zenui_test::{ControlType, TestApp};
 
 #[component]
@@ -16,35 +15,43 @@ fn SelectionControlsProbe() -> MountResult<MountPlan> {
     let checked = signal(false);
     let indeterminate = signal(true);
     let on = signal(false);
-    let size = signal(Some(0));
+    let size = signal(Some(String::from("small")));
+    let radio_ctx = RadioGroupContext::builder(size)
+        .orientation(RadioOrientation::Horizontal)
+        .on_value_change(move |value: String, _: ChangeDetails| size.set(Some(value)))
+        .build();
+    let desc_ref = element_ref();
     view! {
-        <view>
+        <view class="flex flex-col gap-3 p-4">
+            <text ref={desc_ref}>"Pick one"</text>
             <Checkbox
-                checked={CheckboxValue::controlled_mixed(checked, indeterminate)}
-                label="Select all"
-                config={ToggleControlConfig::default().access_key('a')}
-                on_change={move |value: bool, _: ChangeDetails| {
+                checked={CheckboxValue::controlled_indeterminate(checked, indeterminate)}
+                aria:label="Select all"
+                access-key="a"
+                on_checked_change={move |value: bool, _: ChangeDetails| {
                     checked.set(value);
                     indeterminate.set(false);
                 }}
             />
             <Switch
                 checked={on}
-                label="Wi-Fi"
-                config={ToggleControlConfig::default()}
-                on_change={move |value: bool, _: ChangeDetails| on.set(value)}
+                aria:label="Wi-Fi"
+                on_checked_change={move |value: bool, _: ChangeDetails| on.set(value)}
             />
             <RadioGroup
-                items={vec![
-                    RadioItem::new("Small"),
-                    RadioItem::new("Medium").disabled(true),
-                    RadioItem::new("Large"),
-                ]}
-                selected={size}
-                label="Size"
-                config={RadioGroupConfig::horizontal().description("Pick one")}
-                on_change={move |index: usize| size.set(Some(index))}
-            />
+                context={radio_ctx}
+                aria:label="Size"
+                described-by={desc_ref}
+            >
+                <RadioGroupItem context={radio_ctx} value="small" aria:label="Small" />
+                <RadioGroupItem
+                    context={radio_ctx}
+                    value="medium"
+                    disabled={true}
+                    aria:label="Medium"
+                />
+                <RadioGroupItem context={radio_ctx} value="large" aria:label="Large" />
+            </RadioGroup>
         </view>
     }
 }
@@ -109,6 +116,11 @@ fn selection_controls_publish_toggle_selection_and_group_semantics() {
     assert_eq!(small.control_type(), ControlType::RadioButton);
     assert_eq!(small.selected(), Some(true));
     assert!(small.is_selection_item());
+    assert_eq!(
+        small.toggle_state(),
+        None,
+        "radio items must not falsely expose TogglePattern"
+    );
 
     let medium = tree
         .iter()

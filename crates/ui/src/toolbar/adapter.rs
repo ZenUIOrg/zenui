@@ -30,9 +30,10 @@ use super::{PreparedItem, PreparedKind, ToolbarFocus, ToolbarGroup, ToolbarOptio
 /// 已挂载的适配槽与每个成员的 tab stop 镜像。
 type MountedAdapter = (Rc<RefCell<ToolbarAdapter>>, Vec<Signal<bool>>);
 use crate::action::{
-    ActionKeyHook, action_button_node, action_icon_button_node, require_access_key, require_icon,
-    require_label, toggle_button_node,
+    ActionKeyHook, action_button_node, action_button_styles, action_children,
+    action_icon_button_node, require_access_key, require_icon, require_label,
 };
+use crate::toggle::toolbar_toggle_element;
 
 /// 工具栏 roving 组的共享适配槽。
 pub(crate) struct ToolbarAdapter {
@@ -392,8 +393,28 @@ fn member_node(
             pressed,
             on_change,
             options,
-        } => toggle_button_node(
-            target, item.label, pressed, on_change, options, attrs, key_hook,
-        ),
+        } => {
+            require_label(&item.label, "ToolbarToggleButton")?;
+            if let Some(icon) = options.icon {
+                require_icon(icon, "ToolbarToggleButton")?;
+            }
+            require_access_key(options.access_key, "ToolbarToggleButton")?;
+            let mut extra = attrs;
+            if let Some(ch) = options.access_key_value() {
+                extra.push(zenui_view::attr("access-key", Read::Static(ch.to_string())));
+            }
+            let children = action_children(item.label.clone(), options.icon, options.icon_position);
+            Ok(toolbar_toggle_element(
+                target,
+                item.label,
+                pressed,
+                on_change,
+                item.disabled,
+                extra,
+                key_hook,
+                action_button_styles(options.variant, options.size),
+                children,
+            ))
+        }
     }
 }

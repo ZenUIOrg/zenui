@@ -1,601 +1,941 @@
-//! 单选组组件：roving 焦点、单选、禁用项与辅助功能选择语义。
+//! 无样式部件化 `RadioGroup` 原语（对齐 `@ui-sdk/core/radio`）：提供 [`RadioGroup`]、
+//! [`Radio`]、[`RadioIndicator`]、显式 [`RadioGroupContext`] 与 [`RadioGroupController`]，
+//! 零内建视觉样式。
+//!
+//! 职责边界：
+//! - **字符串键与任意子结构**：成员按稳定字符串 `value` 标识并经显式 [`RadioGroupContext`]
+//!   在挂载期动态登记、卸载期自动清理；支持卡片、网格、行标签等任意组合布局，无旧版下标数组耦合；
+//! - **唯一 Tab Stop 与自动激活**：复用 `zenui_behavior::roving::collection` 的 `roving_stop` /
+//!   `step_for` / `move_index`；选中且启用的成员优先持有 `tab-index="0"`，否则首个启用成员持有；
+//!   方向键移动焦点并立即选中（`ChangeReason::ListNavigation`），只读模式仅移动焦点不改选择；
+//!   `Space`/`Enter`、指针点击与 UIA `SelectionItem.Select` 选中目标成员（`ChangeReason::ItemPress`），
+//!   交互从不把单选组清空为 `None`；
+//! - **UIA 与 CSS 双重精准投影**：每个 [`Radio`] 发布 `role="radio"` 与 `selected` 语义状态
+//!   （驱动 Windows UIA `Selection` / `SelectionItem` pattern 与 APG 校验，不误挂 `TogglePattern`），
+//!   同时发布 `data-checked` / `data-unchecked` 开放数据属性供 `shadcn` nova 配方直接命中。
 
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::fmt;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
-use zenui_behavior::kernel::{Behavior, Command};
-use zenui_behavior::radio::{
-    RadioBehavior, RadioConfig, RadioEvent, RadioItem as BehaviorRadioItem, RadioState,
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
+use zenui_behavior::roving::RovingAxis;
+use zenui_behavior::roving::collection::{
+    CollectionStep, RovingCandidate, move_index, roving_stop, step_for,
 };
-use zenui_behavior::roving::{RovingAxis, RovingDirection};
-use zenui_behavior::selection::SelectionOwnership;
 use zenui_macro::{component, view};
 use zenui_runtime::{
-    ChangeEvent, Children, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, MountPlan,
-    MountResult, Read, Signal, element_ref, memo, once, signal, view as plan,
+    ChangeEvent, ClickEvent, DeadlineSource, DeadlineSourceError, ElementRef, ElementRefError,
+    FocusEvent, Key, KeyEvent, Memo, MountError, Once, PreparedDeadlines, Read, Signal,
+    element_ref, memo, mount_cx, signal,
+};
+#[allow(
+    unused_imports,
+    reason = "the component macro rewrites the signature to the configured macro root"
+)]
+use zenui_runtime::{MountPlan, MountResult};
+use zenui_style::Direction;
+use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_view::{
+    Children, PartContext, PartRenderer, attr, keyed_attr, on_change, on_click, on_focus,
+    on_keydown, semantic_role, semantic_state, semantic_text,
 };
 
-use crate::control::{BoolProp, IndexChange, access_key_text};
+use crate::control::{BoolProp, ContextSlot, StringChange};
 
-/// 单选组中的一个成员。
-///
-/// 成员顺序就是逻辑顺序；下标是选择值与 `on_change` 使用的稳定身份。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RadioItem {
-    label: String,
-    disabled: bool,
-    access_key: Option<char>,
+/// 单选组方向与键盘导航轴。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RadioOrientation {
+    /// 水平排列（左右方向键导航，RTL 互换）。
+    Horizontal,
+    /// 垂直排列（上下方向键导航）。
+    Vertical,
+    /// 双轴导航（默认，上下左右四键均沿逻辑顺序移动，对齐 WAI-ARIA APG RadioGroup）。
+    #[default]
+    Both,
 }
 
-impl RadioItem {
-    /// 创建一个启用成员。
-    pub fn new(label: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            disabled: false,
-            access_key: None,
+impl RadioOrientation {
+    /// 写入 `aria-orientation` / `data-orientation` 的规范文本；`Both` 不固定单轴属性。
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Horizontal => Some("horizontal"),
+            Self::Vertical => Some("vertical"),
+            Self::Both => None,
         }
     }
 
-    /// 设置禁用状态；禁用成员被方向移动、Tab 与选择跳过。
-    #[must_use]
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// 声明成员的 Alt 助记符。
-    #[must_use]
-    pub fn access_key(mut self, key: char) -> Self {
-        self.access_key = Some(key);
-        self
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub(crate) fn is_disabled(&self) -> bool {
-        self.disabled
-    }
-
-    pub(crate) fn access_key_char(&self) -> Option<char> {
-        self.access_key
-    }
-}
-
-/// 单选组的值来源。
-///
-/// [`From<usize>`](Self) 与 [`From<Option<usize>>`](Self) 构造非受控初值；
-/// [`From<Signal<Option<usize>>>`](Self) 构造受控值。`None` 表示没有选中项。
-#[derive(Clone)]
-pub struct RadioSelection {
-    source: RadioSelectionSource,
-}
-
-#[derive(Clone)]
-enum RadioSelectionSource {
-    Uncontrolled(Option<usize>),
-    Controlled(Signal<Option<usize>>),
-}
-
-impl RadioSelection {
-    fn controlled(&self) -> Option<Signal<Option<usize>>> {
-        match self.source {
-            RadioSelectionSource::Controlled(signal) => Some(signal),
-            RadioSelectionSource::Uncontrolled(_) => None,
-        }
-    }
-
-    fn initial(&self) -> Option<usize> {
-        match &self.source {
-            RadioSelectionSource::Uncontrolled(index) => *index,
-            RadioSelectionSource::Controlled(signal) => signal.get(),
+    pub(crate) const fn roving_axis(self) -> RovingAxis {
+        match self {
+            Self::Horizontal => RovingAxis::Horizontal,
+            Self::Vertical => RovingAxis::Vertical,
+            Self::Both => RovingAxis::Both,
         }
     }
 }
 
-impl From<usize> for RadioSelection {
-    fn from(index: usize) -> Self {
-        Self {
-            source: RadioSelectionSource::Uncontrolled(Some(index)),
-        }
-    }
-}
-
-impl From<Option<usize>> for RadioSelection {
-    fn from(index: Option<usize>) -> Self {
-        Self {
-            source: RadioSelectionSource::Uncontrolled(index),
-        }
-    }
-}
-
-impl From<Signal<Option<usize>>> for RadioSelection {
-    fn from(signal: Signal<Option<usize>>) -> Self {
-        Self {
-            source: RadioSelectionSource::Controlled(signal),
-        }
-    }
-}
-
-/// 单选组的配置。
-///
-/// 默认水平、LTR、首尾循环、启用且可写。`description` 渲染为组下方的说明
-/// 文本，并通过 `described-by` 关系成为 UIA HelpText。
+/// 单选组的值来源：非受控初值或受控字符串读源（`None` 表示尚未选择任何成员）。
 #[derive(Clone, Debug)]
-pub struct RadioGroupConfig {
-    axis: RovingAxis,
-    direction: RovingDirection,
-    wrap: bool,
-    disabled: BoolProp,
-    read_only: BoolProp,
-    description: Read<String>,
+pub struct RadioValue(RadioValueSource);
+
+#[derive(Clone, Debug)]
+enum RadioValueSource {
+    Uncontrolled(Option<String>),
+    Controlled(Read<Option<String>>),
+    ControlledRequired(Read<String>),
 }
 
-impl RadioGroupConfig {
-    /// 水平、LTR、循环、启用且可写的配置。
-    pub fn horizontal() -> Self {
+impl Default for RadioValue {
+    fn default() -> Self {
+        Self(RadioValueSource::Uncontrolled(None))
+    }
+}
+
+impl RadioValue {
+    /// 受控可选值读源（`None` 表示未选中）。
+    pub fn controlled(value: impl Into<Read<Option<String>>>) -> Self {
+        Self(RadioValueSource::Controlled(value.into()))
+    }
+
+    /// 受控必选值读源（始终有选中字符串键）。
+    pub fn controlled_string(value: impl Into<Read<String>>) -> Self {
+        Self(RadioValueSource::ControlledRequired(value.into()))
+    }
+
+    fn is_controlled(&self) -> bool {
+        !matches!(self.0, RadioValueSource::Uncontrolled(_))
+    }
+
+    fn read_once(&self) -> Option<String> {
+        match &self.0 {
+            RadioValueSource::Uncontrolled(v) => v.clone(),
+            RadioValueSource::Controlled(r) => r.clone().read_once().ok().flatten(),
+            RadioValueSource::ControlledRequired(r) => r.clone().read_once().ok(),
+        }
+    }
+
+    fn read_tracked(&self) -> Option<String> {
+        match &self.0 {
+            RadioValueSource::Uncontrolled(v) => v.clone(),
+            RadioValueSource::Controlled(r) => r.clone().read_tracked().ok().flatten(),
+            RadioValueSource::ControlledRequired(r) => r.clone().read_tracked().ok(),
+        }
+    }
+}
+
+impl From<&str> for RadioValue {
+    fn from(value: &str) -> Self {
+        Self(RadioValueSource::Uncontrolled(Some(value.to_owned())))
+    }
+}
+
+impl From<String> for RadioValue {
+    fn from(value: String) -> Self {
+        Self(RadioValueSource::Uncontrolled(Some(value)))
+    }
+}
+
+impl From<Option<String>> for RadioValue {
+    fn from(value: Option<String>) -> Self {
+        Self(RadioValueSource::Uncontrolled(value))
+    }
+}
+
+impl From<Once<Option<String>>> for RadioValue {
+    fn from(value: Once<Option<String>>) -> Self {
+        Self::from(value.into_inner())
+    }
+}
+
+impl From<Once<String>> for RadioValue {
+    fn from(value: Once<String>) -> Self {
+        Self::from(value.into_inner())
+    }
+}
+
+impl From<Signal<Option<String>>> for RadioValue {
+    fn from(signal: Signal<Option<String>>) -> Self {
+        Self::controlled(Read::from(signal))
+    }
+}
+
+impl From<Memo<Option<String>>> for RadioValue {
+    fn from(memo: Memo<Option<String>>) -> Self {
+        Self::controlled(Read::from(memo))
+    }
+}
+
+impl From<Read<Option<String>>> for RadioValue {
+    fn from(read: Read<Option<String>>) -> Self {
+        match read {
+            Read::Static(v) => Self::from(v),
+            Read::Once(v) => Self::from(v.into_inner()),
+            other @ Read::Dynamic(_) => Self::controlled(other),
+        }
+    }
+}
+
+impl From<Signal<String>> for RadioValue {
+    fn from(signal: Signal<String>) -> Self {
+        Self::controlled_string(Read::from(signal))
+    }
+}
+
+impl From<Memo<String>> for RadioValue {
+    fn from(memo: Memo<String>) -> Self {
+        Self::controlled_string(Read::from(memo))
+    }
+}
+
+impl From<Read<String>> for RadioValue {
+    fn from(read: Read<String>) -> Self {
+        match read {
+            Read::Static(v) => Self::from(v),
+            Read::Once(v) => Self::from(v.into_inner()),
+            other @ Read::Dynamic(_) => Self::controlled_string(other),
+        }
+    }
+}
+
+/// 单选组命令式控制器（镜像 `@ui-sdk` `createRadioGroupController()`）。
+#[derive(Clone, Default)]
+pub struct RadioGroupController {
+    inner: Rc<RefCell<Weak<RadioGroupCore>>>,
+}
+
+impl fmt::Debug for RadioGroupController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RadioGroupController")
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
+impl RadioGroupController {
+    /// 创建尚未绑定的单选组控制器。
+    pub fn new() -> Self {
         Self::default()
     }
 
-    /// 垂直组：只接受上下方向键。
-    pub fn vertical() -> Self {
-        Self {
-            axis: RovingAxis::Vertical,
-            ..Self::default()
+    /// 控制器是否绑定到存活的单选组实例。
+    pub fn is_attached(&self) -> bool {
+        self.inner.borrow().upgrade().is_some()
+    }
+
+    /// 读取当前选中值；未绑定或未选中时返回 `None`。
+    pub fn value(&self) -> Option<String> {
+        let core = self.inner.borrow().upgrade()?;
+        core.current_value()
+    }
+
+    /// 命令式选中指定值；被禁用、只读、项不存在或被回调取消时返回 `false`。
+    pub fn set_value(&self, value: impl Into<String>) -> bool {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return false;
+        };
+        core.select(
+            &value.into(),
+            ChangeReason::Imperative,
+            Some(ChangeSource::Programmatic),
+        )
+    }
+
+    /// 将焦点移动到指定成员，或当前持有 tab stop 的成员。
+    pub fn focus(&self, value: Option<&str>) -> Result<(), ElementRefError> {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return Err(ElementRefError::Unbound);
+        };
+        core.focus_member(value)
+    }
+
+    fn attach(&self, core: &Rc<RadioGroupCore>) {
+        *self.inner.borrow_mut() = Rc::downgrade(core);
+    }
+
+    fn detach(&self) {
+        *self.inner.borrow_mut() = Weak::new();
+    }
+}
+
+struct RegisteredRadio {
+    id: u64,
+    value: String,
+    element: ElementRef,
+    disabled: BoolProp,
+}
+
+struct RadioGroupCore {
+    source: RadioValue,
+    local_value: Signal<Option<String>>,
+    /// 记住的焦点落点（随交互与注册变化更新）。
+    remembered_stop: Signal<Option<String>>,
+    /// 成员列表变更修订号，驱动各成员 `tab-index` 派生自动刷新。
+    roster_version: Signal<u64>,
+    /// 挂载/卸载期纯本地递增的成员列表代际（不触碰 Signal::set，避免挂载/cleanup 期违例）。
+    roster_epoch: Cell<u64>,
+    /// 最近一次已同步到视图派生的成员列表代际。
+    synced_epoch: Cell<u64>,
+    orientation: RadioOrientation,
+    direction: Direction,
+    wrap: bool,
+    disabled: BoolProp,
+    read_only: BoolProp,
+    required: BoolProp,
+    on_value_change: Option<StringChange>,
+    next_id: RefCell<u64>,
+    items: RefCell<Vec<RegisteredRadio>>,
+}
+
+struct RadioRosterSyncSource {
+    core: Weak<RadioGroupCore>,
+    due: bool,
+}
+
+impl DeadlineSource for RadioRosterSyncSource {
+    fn next_timeout(&mut self) -> Result<Option<Duration>, DeadlineSourceError> {
+        let Some(core) = self.core.upgrade() else {
+            return Ok(None);
+        };
+        if core.needs_roster_sync() {
+            Ok(Some(Duration::ZERO))
+        } else {
+            Ok(None)
         }
     }
 
-    /// 双轴组：四个方向键沿同一逻辑顺序移动。
-    pub fn both() -> Self {
-        Self {
-            axis: RovingAxis::Both,
-            ..Self::default()
+    fn prepare(&mut self) -> Result<Option<PreparedDeadlines>, DeadlineSourceError> {
+        let Some(core) = self.core.upgrade() else {
+            self.due = false;
+            return Ok(None);
+        };
+        if core.needs_roster_sync() {
+            self.due = true;
+            Ok(Some(PreparedDeadlines::new(1)))
+        } else {
+            self.due = false;
+            Ok(None)
         }
     }
 
-    /// 替换导航方向；RTL 交换左右方向键。
+    fn execute_next(&mut self) -> Result<bool, DeadlineSourceError> {
+        if self.due {
+            self.due = false;
+            if let Some(core) = self.core.upgrade() {
+                core.flush_roster_sync();
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl RadioGroupCore {
+    fn from_builder(builder: RadioGroupContextBuilder) -> Self {
+        let initial = builder.value.read_once();
+        Self {
+            source: builder.value,
+            local_value: signal(initial.clone()),
+            remembered_stop: signal(initial),
+            roster_version: signal(0),
+            roster_epoch: Cell::new(0),
+            synced_epoch: Cell::new(0),
+            orientation: builder.orientation,
+            direction: builder.direction,
+            wrap: builder.wrap,
+            disabled: builder.disabled,
+            read_only: builder.read_only,
+            required: builder.required,
+            on_value_change: builder.on_value_change,
+            next_id: RefCell::new(1),
+            items: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn current_value(&self) -> Option<String> {
+        if self.source.is_controlled() {
+            self.source.read_once()
+        } else {
+            self.local_value.try_get_once().ok().flatten()
+        }
+    }
+
+    fn value_tracked(&self) -> Option<String> {
+        if self.source.is_controlled() {
+            self.source.read_tracked()
+        } else {
+            self.local_value.try_get().ok().flatten()
+        }
+    }
+
+    fn register(&self, value: String, element: ElementRef, disabled: BoolProp) -> u64 {
+        let id = {
+            let mut next = self.next_id.borrow_mut();
+            let id = *next;
+            *next = id.wrapping_add(1);
+            id
+        };
+        self.items.borrow_mut().push(RegisteredRadio {
+            id,
+            value,
+            element,
+            disabled,
+        });
+        self.roster_epoch
+            .set(self.roster_epoch.get().wrapping_add(1));
+        id
+    }
+
+    fn unregister(&self, id: u64) {
+        let removed = {
+            let mut items = self.items.borrow_mut();
+            let before = items.len();
+            items.retain(|item| item.id != id);
+            items.len() != before
+        };
+        if removed {
+            self.roster_epoch
+                .set(self.roster_epoch.get().wrapping_add(1));
+        }
+    }
+
+    fn needs_roster_sync(&self) -> bool {
+        self.roster_epoch.get() != self.synced_epoch.get()
+    }
+
+    fn flush_roster_sync(&self) {
+        let epoch = self.roster_epoch.get();
+        if epoch != self.synced_epoch.get() {
+            self.synced_epoch.set(epoch);
+            self.roster_version.set(epoch);
+        }
+    }
+
+    fn item_disabled_once(&self, value: &str) -> bool {
+        if self.disabled.read_once_or(true) {
+            return true;
+        }
+        let items = self.items.borrow();
+        items
+            .iter()
+            .find(|item| item.value == value)
+            .is_none_or(|item| item.disabled.read_once_or(true))
+    }
+
+    fn compute_tab_stop_tracked(&self) -> Option<String> {
+        let _ = self.roster_version.try_get();
+        self.synced_epoch.set(self.roster_epoch.get());
+        if self.disabled.current_or(true) {
+            return None;
+        }
+        let selected = self.value_tracked();
+        let remembered = self.remembered_stop.try_get().ok().flatten();
+        let items = self.items.borrow();
+        let states: Vec<(String, bool, bool)> = items
+            .iter()
+            .map(|item| {
+                let dis = item.disabled.current_or(true);
+                let pref = selected.as_deref() == Some(item.value.as_str());
+                (item.value.clone(), dis, pref)
+            })
+            .collect();
+        drop(items);
+        // APG RadioGroup 规则：已选中的启用成员优先持有 tab stop；否则回落到记忆焦点或首个启用项。
+        if let Some((val, _, _)) = states.iter().find(|(_, dis, pref)| !*dis && *pref) {
+            return Some(val.clone());
+        }
+        let candidates: Vec<RovingCandidate> = states
+            .iter()
+            .map(|(val, dis, pref)| {
+                RovingCandidate::new(val.as_str())
+                    .disabled(*dis)
+                    .focusable(!*dis)
+                    .preferred(*pref)
+            })
+            .collect();
+        roving_stop(&candidates, remembered.as_deref()).map(str::to_owned)
+    }
+
+    fn select(&self, value: &str, reason: ChangeReason, source: Option<ChangeSource>) -> bool {
+        if self.item_disabled_once(value) {
+            return false;
+        }
+        self.remembered_stop.set(Some(value.to_owned()));
+        if self.read_only.read_once_or(true) {
+            return false;
+        }
+        if self.current_value().as_deref() == Some(value) {
+            return false;
+        }
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = &self.on_value_change {
+            handler.emit(value.to_owned(), details.clone());
+        }
+        if details.is_canceled() {
+            return false;
+        }
+        if !self.source.is_controlled() {
+            self.local_value.set(Some(value.to_owned()));
+        }
+        true
+    }
+
+    fn note_focus(&self, value: &str) {
+        if !self.item_disabled_once(value) {
+            self.remembered_stop.set(Some(value.to_owned()));
+        }
+    }
+
+    fn navigate(&self, current_value: &str, key: Key) -> bool {
+        if self.disabled.read_once_or(true) {
+            return false;
+        }
+        let Some(step) = step_for(key, self.orientation.roving_axis(), self.direction.is_rtl())
+        else {
+            return false;
+        };
+        let target: Option<(String, ElementRef)> = {
+            let items = self.items.borrow();
+            let count = items.len();
+            if count == 0 {
+                None
+            } else {
+                let enabled_flags: Vec<bool> = items
+                    .iter()
+                    .map(|item| !item.disabled.read_once_or(true))
+                    .collect();
+                let from = items
+                    .iter()
+                    .position(|item| item.value == current_value)
+                    .unwrap_or(0);
+                let next_idx = match step {
+                    CollectionStep::First => enabled_flags.iter().position(|&en| en),
+                    CollectionStep::Last => enabled_flags.iter().rposition(|&en| en),
+                    CollectionStep::Delta(delta) => {
+                        let dir = if delta >= 0 { 1 } else { -1 };
+                        let mut cursor = from;
+                        let mut found = None;
+                        for _ in 0..count {
+                            let Some(next) =
+                                move_index(cursor, CollectionStep::Delta(dir), count, self.wrap)
+                            else {
+                                break;
+                            };
+                            if next == cursor {
+                                break;
+                            }
+                            if enabled_flags[next] {
+                                found = Some(next);
+                                break;
+                            }
+                            cursor = next;
+                        }
+                        found
+                    }
+                };
+                next_idx.map(|i| (items[i].value.clone(), items[i].element))
+            }
+        };
+        let Some((next_value, next_el)) = target else {
+            return true;
+        };
+        self.remembered_stop.set(Some(next_value.clone()));
+        let _ = next_el.focus();
+        // 只读模式下方向键只移动焦点，不修改选中项（APG aria-readonly 契约）。
+        if !self.read_only.read_once_or(true) {
+            self.select(
+                &next_value,
+                ChangeReason::ListNavigation,
+                Some(ChangeSource::Keyboard),
+            );
+        }
+        true
+    }
+
+    fn focus_member(&self, value: Option<&str>) -> Result<(), ElementRefError> {
+        let target_val = match value {
+            Some(v) => Some(v.to_owned()),
+            None => self.compute_tab_stop_tracked(),
+        };
+        let Some(target_val) = target_val else {
+            return Err(ElementRefError::Unbound);
+        };
+        let element = {
+            let items = self.items.borrow();
+            items
+                .iter()
+                .find(|item| item.value == target_val)
+                .map(|item| item.element)
+        };
+        match element {
+            Some(el) => el.focus(),
+            None => Err(ElementRefError::Unbound),
+        }
+    }
+}
+
+/// 显式类型化单选组上下文（ADR-0066）：在 [`RadioGroup`]、[`Radio`] 与 [`RadioIndicator`]
+/// 之间共享同一份选择状态、roving tab stop 与方向配置，无隐式上下文；`Copy` 句柄随 owner 自动释放。
+#[derive(Clone, Copy)]
+pub struct RadioGroupContext {
+    slot: ContextSlot<RadioGroupCore>,
+}
+
+impl fmt::Debug for RadioGroupContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let core = self.slot.get();
+        f.debug_struct("RadioGroupContext")
+            .field("value", &core.as_ref().and_then(|c| c.current_value()))
+            .field("orientation", &core.as_ref().map(|c| c.orientation))
+            .finish()
+    }
+}
+
+impl RadioGroupContext {
+    /// 以选中值来源新建默认单选组上下文（双轴、LTR、循环、启用可写）。
+    pub fn new(value: impl Into<RadioValue>) -> Self {
+        Self::builder(value).build()
+    }
+
+    /// 构造器入口，按需配置方向、RTL、循环、禁用/只读/必填与变更回调。
+    pub fn builder(value: impl Into<RadioValue>) -> RadioGroupContextBuilder {
+        RadioGroupContextBuilder {
+            value: value.into(),
+            orientation: RadioOrientation::Both,
+            direction: Direction::Ltr,
+            wrap: true,
+            disabled: BoolProp::default(),
+            read_only: BoolProp::default(),
+            required: BoolProp::default(),
+            on_value_change: None,
+        }
+    }
+
+    /// 响应式读取当前选中值。
+    pub fn value(&self) -> Read<Option<String>> {
+        let Some(core) = self.slot.get() else {
+            return Read::Static(None);
+        };
+        Read::from(memo(move || core.value_tracked()))
+    }
+
+    /// 判断给定成员值当前是否被选中（响应式）。
+    pub fn is_checked(&self, value: impl Into<String>) -> Read<bool> {
+        let Some(core) = self.slot.get() else {
+            return Read::Static(false);
+        };
+        let target = value.into();
+        Read::from(memo(move || {
+            core.value_tracked().as_deref() == Some(&target)
+        }))
+    }
+
+    /// 组级禁用读源。
+    pub fn disabled(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(true), |c| c.disabled.as_read())
+    }
+
+    /// 组级只读读源。
+    pub fn read_only(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(true), |c| c.read_only.as_read())
+    }
+
+    /// 组级必填读源。
+    pub fn required(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(false), |c| c.required.as_read())
+    }
+
+    /// 组级方向。
+    pub fn orientation(&self) -> RadioOrientation {
+        self.slot
+            .get()
+            .map_or(RadioOrientation::Both, |c| c.orientation)
+    }
+}
+
+/// [`RadioGroupContext`] 的流式构造器。
+#[derive(Clone, Debug)]
+pub struct RadioGroupContextBuilder {
+    value: RadioValue,
+    orientation: RadioOrientation,
+    direction: Direction,
+    wrap: bool,
+    disabled: BoolProp,
+    read_only: BoolProp,
+    required: BoolProp,
+    on_value_change: Option<StringChange>,
+}
+
+impl RadioGroupContextBuilder {
+    /// 设置排列方向与方向键轴（默认 [`RadioOrientation::Both`]）。
     #[must_use]
-    pub fn direction(mut self, direction: RovingDirection) -> Self {
+    pub const fn orientation(mut self, orientation: RadioOrientation) -> Self {
+        self.orientation = orientation;
+        self
+    }
+
+    /// 设置文本方向（RTL 交换左右方向键）。
+    #[must_use]
+    pub const fn direction(mut self, direction: Direction) -> Self {
         self.direction = direction;
         self
     }
 
-    /// 替换首尾循环策略。
+    /// 设置方向键首尾是否循环（默认 `true`）。
     #[must_use]
-    pub fn wrap(mut self, wrap: bool) -> Self {
+    pub const fn wrap(mut self, wrap: bool) -> Self {
         self.wrap = wrap;
         self
     }
 
-    /// 替换组禁用状态；动态值必须是 signal。
+    /// 设置整组禁用状态。
     #[must_use]
     pub fn disabled(mut self, disabled: impl Into<BoolProp>) -> Self {
         self.disabled = disabled.into();
         self
     }
 
-    /// 替换组只读状态；只读移动焦点但不改变选择。
+    /// 设置整组只读状态（允许移动焦点，阻止修改选择）。
     #[must_use]
     pub fn read_only(mut self, read_only: impl Into<BoolProp>) -> Self {
         self.read_only = read_only.into();
         self
     }
 
-    /// 替换说明文本。
+    /// 设置必填语义。
     #[must_use]
-    pub fn description(mut self, description: impl Into<Read<String>>) -> Self {
-        self.description = description.into();
+    pub fn required(mut self, required: impl Into<BoolProp>) -> Self {
+        self.required = required.into();
         self
     }
-}
 
-impl Default for RadioGroupConfig {
-    fn default() -> Self {
-        Self {
-            axis: RovingAxis::Horizontal,
-            direction: RovingDirection::Ltr,
-            wrap: true,
-            disabled: BoolProp::from(false),
-            read_only: BoolProp::from(false),
-            description: Read::Static(String::new()),
+    /// 设置选中值变更回调（可调用 `details.cancel()` 中止）。
+    #[must_use]
+    pub fn on_value_change(mut self, handler: impl Into<StringChange>) -> Self {
+        self.on_value_change = Some(handler.into());
+        self
+    }
+
+    /// 完成构建并绑定到当前组件 owner。
+    pub fn build(self) -> RadioGroupContext {
+        RadioGroupContext {
+            slot: ContextSlot::new(RadioGroupCore::from_builder(self)),
         }
     }
 }
 
-/// 单选组。
-///
-/// 组件的成员容器是 `role="radiogroup"` 的 `view`，成员是它的直接子级
-/// `role="radio"` 元素；可见标签与说明文本在成员容器之外，经 `labelled-by`
-/// 与 `described-by` 关系成为组名称与 HelpText。组内唯一的 tab stop、
-/// 方向/Home/End 导航、RTL 交换与禁用跳过都由行为层决定；成员声明
-/// `selected`、`disabled`、`read-only` 与 `tab-index`，因此
-/// Selection/SelectionItem、键盘与视觉来自同一份已提交状态。
-///
-/// 方向键移动焦点并立即选择（自动激活）；Space/Enter、指针、access key 与
-/// 辅助技术 `Select` 都选择目标成员。单选组不会因为重复激活、禁用成员或
-/// 只读交互而变成空选择。
-///
-/// ```rust,ignore
-/// let choice = signal(Some(1));
-/// view! {
-///     <RadioGroup
-///         items={vec![RadioItem::new("Small"), RadioItem::new("Large").disabled(true)]}
-///         selected={choice}
-///         label="Size"
-///         config={RadioGroupConfig::vertical()}
-///         on_change={move |index: usize| choice.set(Some(index))}
-///     />
-/// }
-/// ```
+/// 纯无样式单选组容器（`role="radiogroup"`）。
 #[component(root = ::zenui_runtime)]
 pub fn RadioGroup(
-    items: impl Into<Vec<RadioItem>>,
-    selected: impl Into<RadioSelection>,
-    label: impl Into<Read<String>>,
-    config: impl Into<RadioGroupConfig>,
-    on_change: impl Into<IndexChange>,
+    context: RadioGroupContext,
+    #[optional] controller: Option<RadioGroupController>,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
 ) -> MountResult<MountPlan> {
-    let items: Vec<RadioItem> = items.into();
-    let selected = selected.into();
-    let label = label.into();
-    let config = config.into();
-    let on_change = on_change.into();
-    let controller_selected = selected.controlled();
-    let initial_selected = selected.initial();
-    let refs: Vec<ElementRef> = items.iter().map(|_| element_ref()).collect();
-    let behavior = Rc::new(RadioBehavior::new(
-        RadioConfig {
-            selection: if controller_selected.is_some() {
-                SelectionOwnership::Controlled
-            } else {
-                SelectionOwnership::Uncontrolled
-            },
-            axis: config.axis,
-            direction: config.direction,
-            wrap: config.wrap,
-            enabled: !config.disabled.read_once_or(true),
-            read_only: config.read_only.read_once_or(true),
-        },
-        items
-            .iter()
-            .map(|item| BehaviorRadioItem::with_disabled((), item.label.clone(), item.disabled)),
-    ));
-    let mut initial = behavior.initial();
-    if let Some(index) = initial_selected
-        && let Some(next) = transition(&behavior, &initial, RadioEvent::SetSelected(Some(index)))
-    {
-        initial = next;
+    let core = context
+        .slot
+        .get()
+        .ok_or(MountError::Component("RadioGroup"))?;
+    let mut cx = mount_cx()?;
+    let _ = cx.register_deadline_source(RadioRosterSyncSource {
+        core: Rc::downgrade(&core),
+        due: false,
+    })?;
+    if let Some(ctrl) = controller {
+        ctrl.attach(&core);
+        cx.on_cleanup(move || ctrl.detach())?;
     }
-    let state = signal(initial);
-    let group = Rc::new(RadioGroupInner {
-        behavior,
-        state,
-        refs,
-        controlled: controller_selected,
-        items,
-        disabled: config.disabled.clone(),
-        read_only: config.read_only.clone(),
-        on_change,
-    });
-    let orientation: Read<String> = Read::Static(
-        match config.axis {
-            RovingAxis::Vertical => "vertical",
-            _ => "horizontal",
-        }
-        .to_owned(),
-    );
-    let label_ref = element_ref();
-    let description_ref = element_ref();
-    let description = config.description.clone();
-    let label_text = label.clone();
-    let read_only = config.read_only.as_read();
-    let row_read_only = read_only.clone();
-    let group_children = build_members(Rc::clone(&group));
-    let children = Children::from(group_children);
-    let orientation_row = orientation.clone();
-    let label_row = label_text.clone();
-
-    // 成员必须是 radiogroup 的直接子级，选择容器才把它们的 `selected` 识别为
-    // 容器成员；可见标签与说明留在外层，避免把布局文字混进成员集合。
-    if config.axis == RovingAxis::Vertical {
-        view! {
-            root = ::zenui_runtime;
-            <view class="flex flex-col gap-1 rounded-sm px-1 py-1">
-                <text ref={label_ref} class="font-medium">{label_text}</text>
-                <text ref={description_ref} class="text-sm text-muted">{description}</text>
-                <view
-                    role="radiogroup"
-                    class="flex flex-col gap-1"
-                    labelled-by={label_ref}
-                    orientation={orientation}
-                    described-by={description_ref}
-                    read-only={read_only}
-                >
-                    {children}
-                </view>
-            </view>
-        }
-    } else {
-        view! {
-            root = ::zenui_runtime;
-            <view class="flex flex-col gap-1 rounded-sm px-1 py-1">
-                <text ref={label_ref} class="font-medium">{label_row}</text>
-                <text ref={description_ref} class="text-sm text-muted">{description}</text>
-                <view
-                    role="radiogroup"
-                    class="flex flex-row flex-wrap gap-2"
-                    labelled-by={label_ref}
-                    orientation={orientation_row}
-                    described-by={description_ref}
-                    read-only={row_read_only}
-                >
-                    {children}
-                </view>
-            </view>
-        }
+    let mut part = PartContext::new()
+        .attr(semantic_role(Role::RadioGroup))
+        .attr(keyed_attr(
+            "disabled",
+            AttrKey::Disabled,
+            core.disabled.as_read(),
+        ));
+    if let Some(orient) = core.orientation.as_str() {
+        part = part.attr(semantic_text(AttrKey::Orientation, orient));
     }
+    if !core.read_only.is_static_false() {
+        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
+    }
+    if !core.required.is_static_false() {
+        part = part.attr(semantic_state(AttrKey::Required, core.required.as_read()));
+    }
+    if let Some(children) = children {
+        part = part.children(children);
+    }
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <view part={part} /> }
 }
 
-/// 构造成员挂载计划；成员在组元素下直接展开，因此 UIA 选择容器把它们的
-/// `selected` 状态识别为直接子级。
-fn build_members(group: Rc<RadioGroupInner>) -> impl FnOnce() -> MountResult<MountPlan> + 'static {
-    move || {
-        let mut nodes = Vec::with_capacity(group.items.len());
-        for index in 0..group.items.len() {
-            let item = &group.items[index];
-            let member = Rc::clone(&group);
-            let label = item.label().to_owned();
-            let access_key = item.access_key_char();
-            let node_ref = group.refs[index];
-            nodes.push(plan::component("RadioOption", move || {
-                RadioOption::builder()
-                    .group(member)
-                    .index(index)
-                    .label(label)
-                    .access_key(access_key)
-                    .node_ref(node_ref)
-                    .mount()
-            }));
-        }
-        Ok(MountPlan::new(nodes))
-    }
-}
-
-fn transition(
-    behavior: &RadioBehavior<()>,
-    state: &RadioState<()>,
-    event: RadioEvent<()>,
-) -> Option<RadioState<()>> {
-    let (next, _, _) = behavior.transition(state, event).into_parts();
-    next
-}
-
-/// 一个单选组成员的状态与交互。
-///
-/// 选中、禁用、tab stop 与只读都是组状态的投影；成员本身不保存第二份
-/// 选择值。事件处理器先同步组动态门与受控选择，再派发一次行为事件，并在
-/// 选择命令产生时通知一次父级。
-struct RadioGroupInner {
-    behavior: Rc<RadioBehavior<()>>,
-    state: Signal<RadioState<()>>,
-    refs: Vec<ElementRef>,
-    controlled: Option<Signal<Option<usize>>>,
-    items: Vec<RadioItem>,
-    disabled: BoolProp,
-    read_only: BoolProp,
-    on_change: IndexChange,
-}
-
-impl RadioGroupInner {
-    fn selected_index(&self) -> Option<usize> {
-        match self.controlled {
-            Some(signal) => signal.get(),
-            None => self.state.get().selected(),
-        }
-    }
-
-    fn is_selected(&self, index: usize) -> bool {
-        self.selected_index() == Some(index)
-    }
-
-    fn item_enabled(&self, index: usize) -> bool {
-        !self.disabled.current_or(true)
-            && self
-                .items
-                .get(index)
-                .is_some_and(|item| !item.is_disabled())
-    }
-
-    /// 组内唯一 tab stop：已选成员、活动成员、第一个启用成员依次回退。
-    fn tab_stop(&self) -> Option<usize> {
-        self.selected_index()
-            .filter(|index| self.item_enabled(*index))
-            .or_else(|| {
-                self.state
-                    .get()
-                    .active()
-                    .filter(|index| self.item_enabled(*index))
-            })
-            .or_else(|| (0..self.items.len()).find(|index| self.item_enabled(*index)))
-    }
-
-    fn is_tab_stop(&self, index: usize) -> bool {
-        self.tab_stop() == Some(index)
-    }
-
-    fn sync(&self) -> RadioState<()> {
-        let enabled = !self.disabled.current_or(true);
-        let read_only = self.read_only.current_or(true);
-        let current = self.state.get();
-        let mut state = current.clone();
-        if state.is_enabled() != enabled
-            && let Some(next) = transition(&self.behavior, &state, RadioEvent::SetEnabled(enabled))
-        {
-            state = next;
-        }
-        if state.is_read_only() != read_only
-            && let Some(next) =
-                transition(&self.behavior, &state, RadioEvent::SetReadOnly(read_only))
-        {
-            state = next;
-        }
-        if let Some(signal) = self.controlled {
-            let desired = signal.get();
-            if desired != state.selected()
-                && let Some(next) =
-                    transition(&self.behavior, &state, RadioEvent::SetSelected(desired))
-            {
-                state = next;
-            }
-        }
-        if state != current {
-            self.state.set(state.clone());
-        }
-        state
-    }
-
-    fn dispatch(&self, event: RadioEvent<()>, move_focus: bool) {
-        let before = self.sync();
-        let before_active = before.active();
-        let (next, commands, _) = self.behavior.transition(&before, event).into_parts();
-        let after = next.clone().unwrap_or_else(|| before.clone());
-        if let Some(next) = next {
-            self.state.set(next);
-        }
-        // 行为每次事件至多产生一条 Select；它同时是受控提案与非受控提交。
-        // 回调只在这里发出，门拒绝的路径没有命令，因此不会通知。
-        for command in &commands {
-            if let Command::Select { index, .. } = command {
-                self.on_change.emit(*index);
-            }
-        }
-        if move_focus
-            && after.active() != before_active
-            && let Some(index) = after.active()
-            && let Some(reference) = self.refs.get(index)
-        {
-            let _ = reference.focus();
-        }
-    }
-
-    fn select(&self, index: usize) {
-        self.dispatch(RadioEvent::Select(index), false);
-    }
-
-    fn focus_member(&self, index: usize) {
-        if let Some(reference) = self.refs.get(index) {
-            let _ = reference.focus();
-        }
-    }
-
-    fn navigate(&self, key: Key) {
-        self.dispatch(RadioEvent::Key(key), true);
-    }
-
-    fn focused(&self, index: usize) {
-        self.dispatch(RadioEvent::Focus(index), false);
-    }
-}
-
-/// 一个单独的单选成员。
-///
-/// 成员根是可选中的直接子级；标签、圆点指示与选中状态都来自组投影。
+/// 纯无样式单选成员原语（`role="radio"`、`selected` UIA `SelectionItem` 与 `data-checked`/`data-unchecked`）。
 #[component(root = ::zenui_runtime)]
-fn RadioOption(
-    group: Rc<RadioGroupInner>,
-    index: usize,
-    label: String,
-    access_key: Option<char>,
-    node_ref: ElementRef,
+pub fn Radio(
+    context: RadioGroupContext,
+    value: impl Into<String>,
+    #[optional] disabled: BoolProp,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
 ) -> MountResult<MountPlan> {
-    let selected: Read<bool> = Read::from(memo({
-        let group = Rc::clone(&group);
-        move || group.is_selected(index)
-    }));
-    let disabled: Read<bool> = Read::from(memo({
-        let group = Rc::clone(&group);
-        move || !group.item_enabled(index)
-    }));
-    let tab_stop: Read<bool> = Read::from(memo({
-        let group = Rc::clone(&group);
-        move || group.is_tab_stop(index)
-    }));
-    let read_only = group.read_only.as_read();
-    let access_key = access_key_text(access_key);
-    let label_attr: Read<String> = Read::Static(label.clone());
-    let label_text = label;
-    let indicator_disabled = disabled.clone();
-    let text_disabled = disabled.clone();
+    let core = context.slot.get().ok_or(MountError::Component("Radio"))?;
+    let value: String = value.into();
+    let el_ref = element_ref();
+    let reg_id = core.register(value.clone(), el_ref, disabled.clone());
+    let cleanup_core = Rc::downgrade(&core);
+    let mut cx = mount_cx()?;
+    cx.on_cleanup(move || {
+        if let Some(core) = cleanup_core.upgrade() {
+            core.unregister(reg_id);
+        }
+    })?;
 
-    let click_group = Rc::clone(&group);
-    let key_group = Rc::clone(&group);
-    let change_group = Rc::clone(&group);
-    let focus_group = Rc::clone(&group);
+    let checked_read = context.is_checked(value.clone());
+    let unchecked_read = {
+        let c = checked_read.clone();
+        Read::from(memo(move || !c.clone().read_tracked().unwrap_or(false)))
+    };
+    let effective_disabled = {
+        let group_dis = core.disabled.clone();
+        let item_dis = disabled;
+        Read::from(memo(move || {
+            group_dis.current_or(true) || item_dis.current_or(true)
+        }))
+    };
+    let tab_stop = {
+        let core = Rc::clone(&core);
+        let val = value.clone();
+        Read::from(memo(move || {
+            core.compute_tab_stop_tracked().as_deref() == Some(val.as_str())
+        }))
+    };
 
-    view! {
-        root = ::zenui_runtime;
-        <view
-            ref={node_ref}
-            role="radio"
-            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
-            aria:label={label_attr}
-            selected={selected.clone()}
-            disabled={disabled.clone()}
-            read-only={read_only}
-            tab-index={tab_stop}
-            access-key={access_key}
-            on:click={move |event: &mut ClickEvent| {
-                event.consume();
-                click_group.select(index);
-                click_group.focus_member(index);
-            }}
-            on:keydown={move |event: &mut KeyEvent| {
-                let modifiers = event.modifiers();
-                if modifiers.control() || modifiers.alt() || modifiers.meta() {
-                    return;
-                }
-                let key = event.key();
-                match key {
-                    Key::Space | Key::Enter => {
-                        event.consume();
-                        if !event.repeat() {
-                            key_group.select(index);
-                        }
+    let click_core = Rc::clone(&core);
+    let click_val = value.clone();
+    let key_core = Rc::clone(&core);
+    let key_val = value.clone();
+    let change_core = Rc::clone(&core);
+    let change_val = value.clone();
+    let focus_core = Rc::clone(&core);
+    let focus_val = value;
+
+    let mut part = PartContext::new()
+        .bind(el_ref)
+        .attr(semantic_role(Role::Radio))
+        .attr(semantic_state(AttrKey::Selected, checked_read.clone()))
+        .attr(attr("data-checked", checked_read))
+        .attr(attr("data-unchecked", unchecked_read))
+        .attr(keyed_attr(
+            "disabled",
+            AttrKey::Disabled,
+            effective_disabled,
+        ))
+        .attr(keyed_attr("tab-index", AttrKey::TabIndex, tab_stop))
+        .attr(on_click(move |event: &mut ClickEvent| {
+            event.consume();
+            let source = ChangeSource::of_input(event.source(), event.pointer_type());
+            let _ = el_ref.focus();
+            click_core.select(&click_val, ChangeReason::ItemPress, Some(source));
+        }))
+        .attr(on_keydown(move |event: &mut KeyEvent| {
+            let modifiers = event.modifiers();
+            if modifiers.control() || modifiers.alt() || modifiers.meta() {
+                return;
+            }
+            let key = event.key();
+            match key {
+                Key::Space | Key::Enter => {
+                    event.consume();
+                    if !event.repeat() {
+                        key_core.select(
+                            &key_val,
+                            ChangeReason::ItemPress,
+                            Some(ChangeSource::Keyboard),
+                        );
                     }
-                    Key::ArrowLeft
-                    | Key::ArrowRight
-                    | Key::ArrowUp
-                    | Key::ArrowDown
-                    | Key::Home
-                    | Key::End => {
-                        event.consume();
-                        key_group.navigate(key);
-                    }
-                    _ => {}
                 }
-            }}
-            on:change={move |event: &mut ChangeEvent| {
-                event.consume();
-                // 单选组从不为空：辅助技术要求取消选择时保持当前值。
-                if event.proposed() {
-                    change_group.select(index);
+                Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::Home
+                | Key::End
+                    if key_core.navigate(&key_val, key) =>
+                {
+                    event.consume();
                 }
-            }}
-            on:focus={move |_: &mut FocusEvent| {
-                focus_group.focused(index);
-            }}
-        >
-            <view
-                role="presentation"
-                class="w-4 h-4 rounded-full border border-border p-1 disabled:opacity-50"
-                disabled={indicator_disabled}
-            >
-                <Show when={selected}>
-                    <view role="presentation" class="w-2 h-2 rounded-full bg-primary" />
-                </Show>
-            </view>
-            <text class="disabled:text-disabled-foreground" disabled={text_disabled}>{once(label_text)}</text>
-        </view>
+                _ => {}
+            }
+        }))
+        .attr(on_change(move |event: &mut ChangeEvent| {
+            event.consume();
+            // 单选组从不为空：辅助技术请求取消选中时保持原值。
+            if event.proposed() {
+                let source = ChangeSource::of_input(event.source(), None);
+                change_core.select(&change_val, ChangeReason::ItemPress, Some(source));
+            }
+        }))
+        .attr(on_focus(move |_: &mut FocusEvent| {
+            focus_core.note_focus(&focus_val);
+        }));
+
+    if !core.read_only.is_static_false() {
+        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
     }
+    if let Some(children) = children {
+        part = part.children(children);
+    }
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <view part={part} /> }
+}
+
+/// 纯无样式单选指示器部件（对齐 `@ui-sdk/core/radio` 的 `indicator` slot）。
+///
+/// 保持挂载并经结构隐藏在未选中态脱离布局与辅助功能树（`keep_mounted = true` 时不隐藏），
+/// 保证自定义 `FnOnce` `PartRenderer` 在任意次切换间零重消费。
+#[component(root = ::zenui_runtime)]
+pub fn RadioIndicator(
+    context: RadioGroupContext,
+    value: impl Into<String>,
+    #[optional] keep_mounted: bool,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
+) -> MountResult<MountPlan> {
+    let core = context
+        .slot
+        .get()
+        .ok_or(MountError::Component("RadioIndicator"))?;
+    let checked_read = context.is_checked(value);
+    let unchecked_read = {
+        let c = checked_read.clone();
+        Read::from(memo(move || !c.clone().read_tracked().unwrap_or(false)))
+    };
+    let mut part = PartContext::new()
+        .attr(semantic_role(Role::Presentation))
+        .attr(attr("data-checked", checked_read))
+        .attr(attr("data-unchecked", unchecked_read.clone()));
+    if !core.disabled.is_static_false() {
+        part = part.attr(attr("data-disabled", core.disabled.as_read()));
+    }
+    if !keep_mounted {
+        part = part
+            .attr(semantic_state(AttrKey::AriaHidden, unchecked_read.clone()))
+            .attr(attr("data-hidden", unchecked_read))
+            .sheet(crate::ui_recipe!("data-hidden:hidden"));
+    }
+    if let Some(children) = children {
+        part = part.children(children);
+    }
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <view part={part} /> }
 }

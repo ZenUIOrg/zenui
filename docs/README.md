@@ -48,7 +48,7 @@
 ## 参考
 
 - [视图语法参考](reference/视图语法参考.md)：`view!` 的标签、属性、事件、数据位与条件语法。
-- [动作组件](reference/动作组件.md)：无样式 `zenui::ui::Button`、`zenui::shadcn::Button`（6 变体 × 8 尺寸含图标按钮）、`ToggleButton` 与 `Link` 的 props、禁用/加载、多态 `render`、键盘与 UIA。
+- [动作组件](reference/动作组件.md)：无样式 `zenui::ui::{Button, Toggle, ToggleGroup}`、`zenui::shadcn::{Button, Toggle, ToggleGroup, ToggleGroupItem}` 与 `Link` 的 props、禁用/加载、多态 `render`、键盘与 UIA。
 - [反馈与展示组件](reference/反馈与展示组件.md)：无样式 `zenui::ui` 部件原语（`Separator`、`Avatar`、`Progress`）与 `Meter`/`Image`/`VisuallyHidden`，以及 `zenui::shadcn` 的 `Card`、`Badge`、`Alert`、`Kbd`/`KbdGroup`、`Label`、`Skeleton`、`Spinner`、`Separator`、`Avatar`、`Progress`、`Empty`、`Item`、`Marker`、`AspectRatio`、`ButtonGroup` 部件与 nova 配方。
 - [布局参考](reference/布局参考.md)：flex、二维网格、尺寸与约束、绝对定位、包含块与 aspect-ratio 的当前行为。
 - [文本排版参考](reference/文本排版参考.md)：truncate、line-clamp、装饰线、字距与断行规则，以及 caret/selection/UIA 的显示映射。
@@ -66,7 +66,7 @@
 - [分栏与拖拽重排](reference/分栏与拖拽重排.md)：`ResizableSplit` 与 `DragReorder` 的比例/顺序模型、指针与键盘、取消与受控收敛、auto-scroll、拖拽预览边界与 UIA 映射。
 - [光标](reference/光标.md)：`cursor-*` 词表、角色/固有默认、禁用与抓取瞬态、命中/捕获生命周期与 Windows 宿主映射。
 - [手势](reference/手势.md)：tap、long-press、pan 与 pinch/rotate 的识别矩阵、阈值、事件载荷、取消、long-press 菜单与 runtime 截止接线。
-- [滑块组件](reference/滑块组件.md)：`Slider` 与 `RangeSlider` 的 props、值模型、指针/键盘矩阵、方向与 RTL、刻度、禁用/只读与 UIA RangeValue。
+- [滑块组件](reference/滑块组件.md)：统一多 thumb `Slider` 家族（无样式 6 部件 + `zenui::shadcn::Slider`）的值模型、最小间距、零分配百分比布局、指针/键盘矩阵、方向与 RTL、禁用/只读与 UIA RangeValue。
 - [菜单与下拉菜单](reference/菜单与下拉菜单.md)：`Menu`/`DropdownMenu` 组件、项与选项、键盘/指针/typeahead、勾选值、dismiss 所有权、UIA 与 RTL。
 - [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`SearchInput`、`Textarea`、`NumberInput` 与 `Field` 的值模型、字段组合、密码/搜索/数字/多行策略、助记符与 UIA 映射。
 - [文件选择、拖放与表单组件](reference/文件选择拖放与表单.md)：`FilePicker`、`DropZone` 与 `Form` 的对话框家族、任务归属、OLE 拖放接受策略、字段登记、提交/取消/重置、错误摘要与 UIA 映射。

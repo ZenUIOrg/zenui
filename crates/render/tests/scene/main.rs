@@ -37,6 +37,7 @@ mod s09_mask_and_backdrop_filter;
 mod scene;
 mod scroll_extensions;
 mod segmentation;
+mod shadcn_batch3a;
 mod size_conditions;
 mod stacking;
 mod text_assets;

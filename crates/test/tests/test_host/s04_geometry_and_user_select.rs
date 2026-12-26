@@ -7,10 +7,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use zenui::prelude::*;
+use zenui::shadcn::Slider;
 use zenui::style::px;
 use zenui::ui::{
-    DragReorder, DragReorderOptions, ReorderItem, ResizableSplit, Slider, SliderOptions,
-    SplitOptions,
+    DragReorder, DragReorderOptions, ReorderItem, ResizableSplit, SliderChange, SplitOptions,
 };
 use zenui_test::TestApp;
 
@@ -37,14 +37,12 @@ fn s04_rotated_slider_drag_maps_local_track_coordinates() {
             <view style="position: relative; width: 400px; height: 400px">
                 <view style="position: absolute; left: 100px; top: 180px; width: 200px; height: 40px; transform: rotate(90deg)">
                     <Slider
-                        label="RotatedVolume"
                         value={0.0}
                         min={0.0}
                         max={100.0}
                         step={1.0}
-                        on_change={move |value: f64, _| sink.borrow_mut().push(value)}
-                        on_change_end={|_value: f64, _| {}}
-                        options={SliderOptions::default()}
+                        thumb_labels={vec![String::from("RotatedVolume")]}
+                        on_value_change={SliderChange::single(move |value: f64, _| sink.borrow_mut().push(value))}
                     />
                 </view>
             </view>

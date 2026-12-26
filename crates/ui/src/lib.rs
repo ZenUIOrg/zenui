@@ -58,6 +58,7 @@ mod tabs;
 mod text_field;
 mod textarea;
 mod time_picker;
+mod toggle;
 mod toolbar;
 mod tree;
 mod visually_hidden;
@@ -81,7 +82,7 @@ use zenui_view::{MountPlan, MountResult};
 pub use action::{
     ActionIconPosition, ActionOptions, ActionSize, ActionVariant, ActivateHandler, Button,
     ButtonType, DEFAULT_PENDING_ANNOUNCEMENT, IconActionOptions, Link, LinkOptions,
-    PENDING_ANNOUNCEMENT_DELAY, ToggleButton, ToggleHandler, TogglePressed,
+    PENDING_ANNOUNCEMENT_DELAY,
 };
 pub use announcer::AnnouncerHost;
 pub use autocomplete::{
@@ -92,7 +93,9 @@ pub use calendar::{
     Calendar, CalendarHandler, CalendarMonth, CalendarMonthHandler, CalendarOptions, CalendarValue,
     DateRangeHandler, DateRangeValue, RangeCalendar, RangeCalendarOptions,
 };
-pub use checkbox::{Checkbox, CheckboxValue};
+pub use checkbox::{
+    Checkbox, CheckboxContext, CheckboxController, CheckboxIndicator, CheckboxValue, CheckedState,
+};
 pub use combobox::{
     Combobox, ComboboxExternal, ComboboxFilter, ComboboxHandle, ComboboxInputHandler,
     ComboboxMatches, ComboboxMatchesSource, ComboboxOpen, ComboboxOpenChange, ComboboxOptions,
@@ -104,7 +107,7 @@ pub use command_palette::{
     CommandPaletteOptions, CommandPaletteQuery, CommandPaletteQueryChange,
     CommandPaletteSelectHandler, CommandRecents,
 };
-pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
+pub use control::{BoolChange, BoolProp, StringChange, StringsChange};
 pub use data_grid::{
     DataGrid, DataGridCellEdit, DataGridColumnOrder, DataGridColumnWidths, DataGridCompare,
     DataGridEditHandler, DataGridEditMode, DataGridOptions, DataGridOrderChange, DataGridRowKey,
@@ -161,7 +164,10 @@ pub use overlay_host::{
     OverlaySubscription,
 };
 pub use pagination::{Pagination, PaginationCurrent, PaginationHandler, PaginationOptions};
-pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
+pub use radio::{
+    Radio, RadioGroup, RadioGroupContext, RadioGroupContextBuilder, RadioGroupController,
+    RadioIndicator, RadioOrientation, RadioValue,
+};
 pub use resizable_split::{
     ResizableSplit, SplitHandler, SplitOptions, SplitOrientation, SplitRatio,
 };
@@ -176,10 +182,12 @@ pub use sheet::{
     SheetOpen, SheetOptions, SheetSide,
 };
 pub use slider::{
-    RangeSlider, RangeSliderCommitHandler, RangeSliderHandler, RangeSliderValue, Slider,
-    SliderCommitHandler, SliderFlag, SliderHandler, SliderOptions, SliderOrientation, SliderValue,
+    Slider, SliderChange, SliderChangeDetails, SliderCommit, SliderCommitDetails, SliderContext,
+    SliderContextBuilder, SliderControl, SliderController, SliderFormat, SliderIndicator,
+    SliderOrientation, SliderRange, SliderThumb, SliderThumbAlignment, SliderTrack, SliderValue,
+    SliderValues,
 };
-pub use switch::{Switch, SwitchValue};
+pub use switch::{Switch, SwitchContext, SwitchController, SwitchThumb, SwitchValue};
 pub use table::{
     Table, TableActivate, TableColumn, TableColumnWidth, TableOptions, TableRow, TableRowKey,
     TableSelection, TableSelectionChange, TableStore,
@@ -190,6 +198,10 @@ pub use text_field::{
 };
 pub use textarea::{Textarea, TextareaHandler, TextareaOptions, TextareaValue};
 pub use time_picker::{TimePicker, TimePickerHandler, TimePickerOptions, TimePickerValue};
+pub use toggle::{
+    Toggle, ToggleController, ToggleGroup, ToggleGroupContext, ToggleGroupContextBuilder,
+    ToggleGroupController, ToggleGroupOrientation, ToggleGroupValue, ToggleValue,
+};
 pub use toolbar::{
     Toolbar, ToolbarButton, ToolbarFocus, ToolbarGroup, ToolbarIconButton, ToolbarItem,
     ToolbarOptions, ToolbarToggleButton,

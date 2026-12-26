@@ -1,281 +1,580 @@
-//! 开关组件：即时生效的二元切换，视觉与语义上区别于复选框。
+//! 无样式部件化 `Switch` 原语（对齐 `@ui-sdk/core/switch`）：提供 [`Switch`]、
+//! [`SwitchThumb`]、显式 [`SwitchContext`] 与 [`SwitchController`]，零内建视觉样式。
+//!
+//! 职责边界：
+//! - **零视觉样式**：不携带轨道、滑块或颜色配方；皮肤由调用方或 `zenui::shadcn::Switch`
+//!   经 `render` / `PartContext` / `class` 组合叠加；
+//! - **二态语义与 UIA 契约**：根元素发布 `role="switch"`、`checked`（无混合态）、`disabled`、
+//!   `read-only`、`required`；快照投影层自动导出 `aria-checked="true"|"false"`、`data-checked` /
+//!   `data-unchecked` / `data-disabled` / `data-readonly` / `data-required` 与 Windows UIA
+//!   Button + `TogglePattern`；
+//! - **WAI-ARIA APG 键盘行为**：`Space`（非 repeat、无 Ctrl/Alt/Meta）切换开关，`Enter`
+//!   不切换开关；指针点击与 UIA `Toggle` 共用同一状态机，并在调用外部回调前释放内部借用。
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{Behavior, ChangeDetails, ChangeSource, resolve_source};
+use zenui_behavior::kernel::{
+    Behavior, ChangeDetails, ChangeReason, ChangeSource, Command, resolve_source,
+};
 use zenui_behavior::toggle::{
-    ToggleBehavior, ToggleConfig as BehaviorToggleConfig, ToggleEvent, ToggleOwnership,
-    ToggleState, ToggleValue,
+    ToggleBehavior, ToggleConfig, ToggleEvent, ToggleOwnership, ToggleState, ToggleValue,
 };
 use zenui_macro::{component, view};
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, Read, Signal, element_ref,
-    memo, signal,
+    ChangeEvent, ClickEvent, ElementRef, ElementRefError, Key, KeyEvent, Memo, MountError, Once,
+    Read, Signal, element_ref, memo, mount_cx, signal,
 };
-// 组件签名在展开期被宏改写成配置根下的同名类型；这里的导入只服务源码
-// 签名的可读性，实际解析由宏生成的路径完成。
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{MountPlan, MountResult};
+use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_view::{
+    Children, PartContext, PartRenderer, attr, element, keyed_attr, on_change, on_click,
+    on_keydown, semantic_role, semantic_state,
+};
 
-use crate::control::{BoolChange, ToggleControlConfig, access_key_text};
+use crate::control::{BoolChange, BoolProp, ContextSlot};
 
-/// 开关的值来源：非受控初值或受控 signal。
-#[derive(Clone)]
-pub struct SwitchValue {
-    source: SwitchSource,
-}
+/// 开关的值来源：非受控初值或受控布尔读源。
+#[derive(Clone, Debug)]
+pub struct SwitchValue(SwitchSource);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum SwitchSource {
     Uncontrolled(bool),
-    Controlled(Signal<bool>),
+    Controlled(Read<bool>),
+}
+
+impl Default for SwitchValue {
+    fn default() -> Self {
+        Self(SwitchSource::Uncontrolled(false))
+    }
 }
 
 impl SwitchValue {
-    fn is_controlled(&self) -> bool {
-        matches!(self.source, SwitchSource::Controlled(_))
+    /// 构造受控布尔值来源。
+    pub fn controlled(checked: impl Into<Read<bool>>) -> Self {
+        Self(SwitchSource::Controlled(checked.into()))
     }
 
-    fn initial_value(&self) -> bool {
-        match &self.source {
-            SwitchSource::Uncontrolled(value) => *value,
-            SwitchSource::Controlled(signal) => signal.get(),
+    fn is_controlled(&self) -> bool {
+        matches!(self.0, SwitchSource::Controlled(_))
+    }
+
+    fn read_once(&self) -> bool {
+        match &self.0 {
+            SwitchSource::Uncontrolled(v) => *v,
+            SwitchSource::Controlled(read) => read.clone().read_once().unwrap_or(false),
+        }
+    }
+
+    fn read_tracked(&self) -> bool {
+        match &self.0 {
+            SwitchSource::Uncontrolled(v) => *v,
+            SwitchSource::Controlled(read) => read.clone().read_tracked().unwrap_or(false),
         }
     }
 }
 
 impl From<bool> for SwitchValue {
     fn from(value: bool) -> Self {
-        Self {
-            source: SwitchSource::Uncontrolled(value),
-        }
+        Self(SwitchSource::Uncontrolled(value))
+    }
+}
+
+impl From<Once<bool>> for SwitchValue {
+    fn from(value: Once<bool>) -> Self {
+        Self::from(value.into_inner())
     }
 }
 
 impl From<Signal<bool>> for SwitchValue {
     fn from(signal: Signal<bool>) -> Self {
-        Self {
-            source: SwitchSource::Controlled(signal),
+        Self::controlled(Read::from(signal))
+    }
+}
+
+impl From<Memo<bool>> for SwitchValue {
+    fn from(memo: Memo<bool>) -> Self {
+        Self::controlled(Read::from(memo))
+    }
+}
+
+impl From<Read<bool>> for SwitchValue {
+    fn from(read: Read<bool>) -> Self {
+        match read {
+            Read::Static(v) => Self::from(v),
+            Read::Once(v) => Self::from(v.into_inner()),
+            other @ Read::Dynamic(_) => Self::controlled(other),
         }
     }
 }
 
-/// 即时生效的开关。
+/// 开关命令式控制器（镜像 `@ui-sdk` `createSwitchController()`）。
 ///
-/// 根元素是 `role="switch"` 的 `view`，语义上映射为 UIA Button 控制类型
-/// 加 Toggle pattern；它没有混合态。键盘和指针激活、受控收敛与禁用/只读
-/// 门与复选框共享同一个行为状态机，视觉上用轨道而不是勾选记号表达开与关。
-///
-/// ```rust,ignore
-/// let wifi = signal(false);
-/// view! {
-///     <Switch
-///         checked={wifi}
-///         label="Wi-Fi"
-///         config={ToggleControlConfig::default()}
-///         on_change={move |value: bool, _details: ChangeDetails| wifi.set(value)}
-///     />
-/// }
-/// ```
-#[component(root = ::zenui_runtime)]
-pub fn Switch(
-    checked: impl Into<SwitchValue>,
-    label: impl Into<Read<String>>,
-    config: impl Into<ToggleControlConfig>,
-    on_change: impl Into<BoolChange>,
-) -> MountResult<MountPlan> {
-    let checked = checked.into();
-    let label = label.into();
-    let config = config.into();
-    let on_change = on_change.into();
-    let controlled = checked.is_controlled();
-    let initial_value = ToggleValue::from_checked(checked.initial_value());
-    let controlled_value = match &checked.source {
-        SwitchSource::Controlled(signal) => Some(ControlledValue {
-            checked: *signal,
-            observed: Cell::new(initial_value),
-        }),
-        SwitchSource::Uncontrolled(_) => None,
-    };
-    let behavior = Rc::new(ToggleBehavior::with_value(
-        BehaviorToggleConfig::switch().ownership(if controlled {
-            ToggleOwnership::Controlled
-        } else {
-            ToggleOwnership::Uncontrolled
-        }),
-        (),
-        initial_value,
-    ));
-    let state = signal(behavior.initial());
-    let root = element_ref();
-    let control = Rc::new(ToggleControl {
-        behavior,
-        state,
-        controlled_value,
-        config: config.clone(),
-        on_change,
-        root,
-    });
+/// 仅持有弱引用；卸载后调用安全返回 `false` / `None` / `Err(Unbound)`。
+#[derive(Clone, Default)]
+pub struct SwitchController {
+    inner: Rc<RefCell<Weak<SwitchCore>>>,
+}
 
-    let checked_read: Read<bool> = match &checked.source {
-        SwitchSource::Uncontrolled(_) => Read::from(memo(move || state.get().value().is_on())),
-        SwitchSource::Controlled(signal) => Read::from(*signal),
-    };
-
-    let access_key = access_key_text(config.access_key);
-    let disabled = config.disabled.as_read();
-    let track_disabled = disabled.clone();
-    let text_disabled = disabled.clone();
-    let read_only = config.read_only.as_read();
-    let label_text = label.clone();
-
-    let click_control = Rc::clone(&control);
-    let key_control = Rc::clone(&control);
-    let change_control = Rc::clone(&control);
-
-    view! {
-        root = ::zenui_runtime;
-        <view
-            ref={root}
-            role="switch"
-            class="flex flex-row items-center gap-2 rounded-sm px-1 py-1 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
-            aria:label={label}
-            checked={checked_read.clone()}
-            disabled={disabled}
-            read-only={read_only}
-            access-key={access_key}
-            on:click={move |event: &mut ClickEvent| {
-                event.consume();
-                let source = ChangeSource::of_input(event.source(), event.pointer_type());
-                click_control.activate(None, Some(source));
-                let _ = click_control.root.focus();
-            }}
-            on:keydown={move |event: &mut KeyEvent| {
-                if event.key() == Key::Space {
-                    event.consume();
-                    if !event.repeat() {
-                        key_control.activate(None, Some(ChangeSource::Keyboard));
-                    }
-                }
-            }}
-            on:change={move |event: &mut ChangeEvent| {
-                event.consume();
-                let source = ChangeSource::of_input(event.source(), None);
-                change_control.activate(Some(event.proposed()), Some(source));
-            }}
-            on:focus={move |_: &mut FocusEvent| {}}
-        >
-            <view
-                role="presentation"
-                class="w-8 h-4 rounded-full bg-muted checked:bg-primary disabled:opacity-50"
-                checked={checked_read}
-                disabled={track_disabled}
-            >
-                <view role="presentation" class="w-4 h-4 rounded-full bg-surface" />
-            </view>
-            <text class="disabled:text-disabled-foreground" disabled={text_disabled}>{label_text}</text>
-        </view>
+impl fmt::Debug for SwitchController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwitchController")
+            .field("attached", &self.is_attached())
+            .finish()
     }
 }
 
-/// 开关实例的适配器状态；与复选框共享同一套门同步与通知规则。
-struct ToggleControl {
-    behavior: Rc<ToggleBehavior<()>>,
+impl SwitchController {
+    /// 创建尚未绑定的开关控制器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 控制器是否绑定到存活的开关实例。
+    pub fn is_attached(&self) -> bool {
+        self.inner.borrow().upgrade().is_some()
+    }
+
+    /// 读取当前开关状态；未绑定时返回 `None`。
+    pub fn checked(&self) -> Option<bool> {
+        let core = self.inner.borrow().upgrade()?;
+        Some(core.current_checked())
+    }
+
+    /// 切换开关；被禁用、只读或取消时返回 `false`。
+    pub fn toggle(&self) -> bool {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return false;
+        };
+        core.activate(
+            None,
+            Some(ChangeReason::Imperative),
+            Some(ChangeSource::Programmatic),
+        )
+    }
+
+    /// 命令式设置目标开关状态；被禁用、只读或取消时返回 `false`。
+    pub fn set_checked(&self, checked: bool) -> bool {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return false;
+        };
+        core.activate(
+            Some(checked),
+            Some(ChangeReason::Imperative),
+            Some(ChangeSource::Programmatic),
+        )
+    }
+
+    /// 将焦点移动到开关根元素。
+    pub fn focus(&self) -> Result<(), ElementRefError> {
+        let Some(core) = self.inner.borrow().upgrade() else {
+            return Err(ElementRefError::Unbound);
+        };
+        core.root.focus()
+    }
+
+    fn attach(&self, core: &Rc<SwitchCore>) {
+        *self.inner.borrow_mut() = Rc::downgrade(core);
+    }
+
+    fn detach(&self) {
+        *self.inner.borrow_mut() = Weak::new();
+    }
+}
+
+/// 显式类型化开关上下文（ADR-0066）：在 [`Switch`] 与 [`SwitchThumb`] 之间共享
+/// 同一份响应式开关状态机，无隐式上下文；`Copy` 句柄随 owner 自动释放。
+#[derive(Clone, Copy)]
+pub struct SwitchContext {
+    slot: ContextSlot<SwitchCore>,
+}
+
+impl fmt::Debug for SwitchContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SwitchContext")
+            .field("checked", &self.slot.get().map(|c| c.current_checked()))
+            .finish()
+    }
+}
+
+struct SwitchMutable {
+    observed_controlled: ToggleValue,
+}
+
+struct SwitchCore {
+    behavior: ToggleBehavior<()>,
     state: Signal<ToggleState<()>>,
-    controlled_value: Option<ControlledValue>,
-    config: ToggleControlConfig,
-    on_change: BoolChange,
+    source: SwitchValue,
+    disabled: BoolProp,
+    read_only: BoolProp,
+    required: BoolProp,
+    on_checked_change: Option<BoolChange>,
     root: ElementRef,
+    mutable: RefCell<SwitchMutable>,
 }
 
-/// 受控开关的当前值与最近一次观察到的值。
-struct ControlledValue {
-    checked: Signal<bool>,
-    observed: Cell<ToggleValue>,
-}
-
-impl ControlledValue {
-    fn current(&self) -> ToggleValue {
-        ToggleValue::from_checked(self.checked.get())
+impl SwitchCore {
+    fn new(
+        checked: SwitchValue,
+        disabled: BoolProp,
+        read_only: BoolProp,
+        required: BoolProp,
+        on_checked_change: Option<BoolChange>,
+    ) -> Self {
+        let controlled = checked.is_controlled();
+        let initial_toggle = ToggleValue::from_checked(checked.read_once());
+        let behavior = ToggleBehavior::with_value(
+            ToggleConfig::switch()
+                .ownership(if controlled {
+                    ToggleOwnership::Controlled
+                } else {
+                    ToggleOwnership::Uncontrolled
+                })
+                .enabled(!disabled.read_once_or(true))
+                .read_only(read_only.read_once_or(true)),
+            (),
+            initial_toggle,
+        );
+        let state = signal(behavior.initial());
+        Self {
+            behavior,
+            state,
+            source: checked,
+            disabled,
+            read_only,
+            required,
+            on_checked_change,
+            root: element_ref(),
+            mutable: RefCell::new(SwitchMutable {
+                observed_controlled: initial_toggle,
+            }),
+        }
     }
-}
 
-impl ToggleControl {
-    fn apply(&self, state: ToggleState<()>, event: ToggleEvent) -> Option<ToggleState<()>> {
+    fn current_checked(&self) -> bool {
+        if self.source.is_controlled() {
+            self.source.read_once()
+        } else {
+            self.state.try_get_once().is_ok_and(|s| s.value().is_on())
+        }
+    }
+
+    fn checked_read(&self) -> Read<bool> {
+        if self.source.is_controlled() {
+            let source = self.source.clone();
+            Read::from(memo(move || source.read_tracked()))
+        } else {
+            let state = self.state;
+            Read::from(memo(move || {
+                state.try_get().is_ok_and(|s| s.value().is_on())
+            }))
+        }
+    }
+
+    fn apply_step(&self, state: ToggleState<()>, event: ToggleEvent) -> Option<ToggleState<()>> {
         let (next, _, _) = self.behavior.transition(&state, event).into_parts();
         next
     }
 
-    fn sync(&self, state: ToggleState<()>) -> ToggleState<()> {
-        let enabled = !self.config.disabled.current_or(true);
-        let read_only = self.config.read_only.current_or(true);
-        let mut next = state;
+    fn sync_state(&self, current: ToggleState<()>) -> ToggleState<()> {
+        let enabled = !self.disabled.read_once_or(true);
+        let read_only = self.read_only.read_once_or(true);
+        let mut next = current;
         if next.is_enabled() != enabled {
             next = self
-                .apply(next.clone(), ToggleEvent::SetEnabled(enabled))
+                .apply_step(next.clone(), ToggleEvent::SetEnabled(enabled))
                 .unwrap_or(next);
         }
         if next.is_read_only() != read_only {
             next = self
-                .apply(next.clone(), ToggleEvent::SetReadOnly(read_only))
+                .apply_step(next.clone(), ToggleEvent::SetReadOnly(read_only))
                 .unwrap_or(next);
         }
-        if let Some(controlled) = &self.controlled_value {
-            let current = controlled.current();
-            if current != controlled.observed.get() {
-                controlled.observed.set(current);
+        if self.source.is_controlled() {
+            let external = ToggleValue::from_checked(self.source.read_once());
+            let changed = {
+                let mut m = self.mutable.borrow_mut();
+                if external != m.observed_controlled {
+                    m.observed_controlled = external;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
                 next = self
-                    .apply(next.clone(), ToggleEvent::SetValue(current))
+                    .apply_step(next.clone(), ToggleEvent::SetValue(external))
                     .unwrap_or(next);
             }
         }
-        if next != self.state.get() {
+        if self.state.try_get_once().ok().as_ref() != Some(&next) {
             self.state.set(next.clone());
         }
         next
     }
 
-    /// 一次激活；`requested` 是辅助技术提出的目标布尔值，`source` 是解释
-    /// 这次激活的输入来源。
-    ///
-    /// 回调先于状态提交运行：`details.cancel()` 让这次变化不生效，非受控
-    /// 不提交新值，受控不登记提案，因此下一次相同请求可以再次提出。
-    fn activate(&self, requested: Option<bool>, source: Option<ChangeSource>) {
-        let current = self.sync(self.state.get());
-        let event = requested.map_or(ToggleEvent::Activate, |value| {
-            ToggleEvent::Request(ToggleValue::from_checked(value))
+    fn activate(
+        &self,
+        requested: Option<bool>,
+        override_reason: Option<ChangeReason>,
+        source: Option<ChangeSource>,
+    ) -> bool {
+        let Ok(raw_state) = self.state.try_get_once() else {
+            return false;
+        };
+        let current = self.sync_state(raw_state);
+        let event = requested.map_or(ToggleEvent::Activate, |v| {
+            ToggleEvent::Request(ToggleValue::from_checked(v))
         });
         let (next, commands, _) = self.behavior.transition(&current, event).into_parts();
         let Some(next) = next else {
-            return;
+            return false;
         };
-        let value = if self.controlled_value.is_some() {
+        let target_value = if self.source.is_controlled() {
             next.pending().map(ToggleValue::is_on)
         } else {
             Some(next.value().is_on())
         };
-        let Some(value) = value else {
+        let Some(target_value) = target_value else {
             self.state.set(next);
-            return;
+            return false;
         };
-        // 没有变化命令就没有可报告的变化：状态照常提交，但不合成一条
-        // 原因不明的回调。
-        let Some(reason) = commands
-            .iter()
-            .find_map(zenui_behavior::kernel::Command::reason)
-        else {
+        let Some(base_reason) = commands.iter().find_map(Command::reason) else {
             self.state.set(next);
-            return;
+            return false;
         };
+        let reason = override_reason.unwrap_or(base_reason);
         let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
-        self.on_change.emit(value, details.clone());
+        if let Some(handler) = &self.on_checked_change {
+            handler.emit(target_value, details.clone());
+        }
         if details.is_canceled() {
-            return;
+            return false;
         }
         self.state.set(next);
+        if self.source.is_controlled() {
+            let external = ToggleValue::from_checked(self.source.read_once());
+            let mut m = self.mutable.borrow_mut();
+            if external != m.observed_controlled {
+                m.observed_controlled = external;
+                drop(m);
+                if let Ok(cur) = self.state.try_get_once()
+                    && let Some(synced) = self.apply_step(cur, ToggleEvent::SetValue(external))
+                {
+                    self.state.set(synced);
+                }
+            }
+        }
+        true
     }
+}
+
+impl SwitchContext {
+    /// 以开关值构造显式开关上下文。
+    pub fn new(checked: impl Into<SwitchValue>) -> Self {
+        Self {
+            slot: ContextSlot::new(SwitchCore::new(
+                checked.into(),
+                BoolProp::default(),
+                BoolProp::default(),
+                BoolProp::default(),
+                None,
+            )),
+        }
+    }
+
+    /// 以完整选项构造显式开关上下文。
+    pub fn with_options(
+        checked: impl Into<SwitchValue>,
+        disabled: impl Into<BoolProp>,
+        read_only: impl Into<BoolProp>,
+        required: impl Into<BoolProp>,
+        on_checked_change: Option<BoolChange>,
+    ) -> Self {
+        Self {
+            slot: ContextSlot::new(SwitchCore::new(
+                checked.into(),
+                disabled.into(),
+                read_only.into(),
+                required.into(),
+                on_checked_change,
+            )),
+        }
+    }
+
+    /// 响应式读取当前开关状态。
+    pub fn checked(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(false), |c| c.checked_read())
+    }
+
+    /// 响应式读取禁用状态。
+    pub fn disabled(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(true), |c| c.disabled.as_read())
+    }
+
+    /// 响应式读取只读状态。
+    pub fn read_only(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(true), |c| c.read_only.as_read())
+    }
+
+    /// 响应式读取必填状态。
+    pub fn required(&self) -> Read<bool> {
+        self.slot
+            .get()
+            .map_or(Read::Static(false), |c| c.required.as_read())
+    }
+}
+
+/// 纯无样式开关根原语（`role="switch"`、二态切换、Space 激活与 UIA `TogglePattern`）。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "component props are passed as named builder fields via view!"
+)]
+#[component(root = ::zenui_runtime)]
+pub fn Switch(
+    #[optional] context: Option<SwitchContext>,
+    #[optional] checked: Option<SwitchValue>,
+    #[optional] disabled: BoolProp,
+    #[optional] read_only: BoolProp,
+    #[optional] required: BoolProp,
+    #[optional] on_checked_change: Option<BoolChange>,
+    #[optional] controller: Option<SwitchController>,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
+) -> MountResult<MountPlan> {
+    let ctx = match context {
+        Some(ctx) => ctx,
+        None => SwitchContext::with_options(
+            checked.unwrap_or_default(),
+            disabled,
+            read_only,
+            required,
+            on_checked_change,
+        ),
+    };
+    let core = ctx.slot.get().ok_or(MountError::Component("Switch"))?;
+    if let Some(ctrl) = controller {
+        ctrl.attach(&core);
+        let mut cx = mount_cx()?;
+        cx.on_cleanup(move || ctrl.detach())?;
+    }
+
+    let checked_read = core.checked_read();
+    let click_core = Rc::clone(&core);
+    let key_core = Rc::clone(&core);
+    let change_core = Rc::clone(&core);
+
+    let mut part = PartContext::new()
+        .bind(core.root)
+        .attr(semantic_role(Role::Switch))
+        .attr(keyed_attr("checked", AttrKey::Checked, checked_read))
+        .attr(keyed_attr(
+            "disabled",
+            AttrKey::Disabled,
+            core.disabled.as_read(),
+        ))
+        .attr(on_click(move |event: &mut ClickEvent| {
+            event.consume();
+            let source = ChangeSource::of_input(event.source(), event.pointer_type());
+            let _ = click_core.root.focus();
+            click_core.activate(None, None, Some(source));
+        }))
+        .attr(on_keydown(move |event: &mut KeyEvent| {
+            let modifiers = event.modifiers();
+            if modifiers.control() || modifiers.alt() || modifiers.meta() {
+                return;
+            }
+            if event.key() == Key::Space {
+                event.consume();
+                if !event.repeat() {
+                    key_core.activate(None, None, Some(ChangeSource::Keyboard));
+                }
+            }
+        }))
+        .attr(on_change(move |event: &mut ChangeEvent| {
+            event.consume();
+            let source = ChangeSource::of_input(event.source(), None);
+            change_core.activate(Some(event.proposed()), None, Some(source));
+        }));
+
+    if !core.read_only.is_static_false() {
+        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
+    }
+    if !core.required.is_static_false() {
+        part = part.attr(semantic_state(AttrKey::Required, core.required.as_read()));
+    }
+    if let Some(children) = children {
+        part = part.children(children);
+    }
+    let plan = match render {
+        Some(render) => render.render(part)?,
+        None => MountPlan::new(vec![part.apply_to(element(
+            "view",
+            Vec::new(),
+            Vec::new(),
+        ))?]),
+    };
+    plan.map_root_element(|el| {
+        if !el.has_attr("tab-index") {
+            el.attrs.push(keyed_attr(
+                "tab-index",
+                AttrKey::TabIndex,
+                Read::Static(true),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// 纯无样式开关滑块部件（对齐 `@ui-sdk/core/switch` 的 `thumb` slot）。
+///
+/// 同步 `data-checked` / `data-unchecked` / `data-disabled` / `data-readonly` / `data-required`，
+/// 标记 `role="presentation"` 不污染辅助功能树。
+#[component(root = ::zenui_runtime)]
+pub fn SwitchThumb(
+    context: SwitchContext,
+    #[optional] render: Option<PartRenderer>,
+    #[optional] children: Option<Children>,
+) -> MountResult<MountPlan> {
+    let core = context
+        .slot
+        .get()
+        .ok_or(MountError::Component("SwitchThumb"))?;
+    let checked_r = core.checked_read();
+    let unchecked_r = {
+        let c = checked_r.clone();
+        Read::from(memo(move || !c.clone().read_tracked().unwrap_or(false)))
+    };
+    let mut part = PartContext::new()
+        .attr(semantic_role(Role::Presentation))
+        .attr(attr("data-checked", checked_r))
+        .attr(attr("data-unchecked", unchecked_r));
+    if !core.disabled.is_static_false() {
+        part = part.attr(attr("data-disabled", core.disabled.as_read()));
+    }
+    if !core.read_only.is_static_false() {
+        part = part.attr(attr("data-readonly", core.read_only.as_read()));
+    }
+    if !core.required.is_static_false() {
+        part = part.attr(attr("data-required", core.required.as_read()));
+    }
+    if let Some(children) = children {
+        part = part.children(children);
+    }
+    if let Some(render) = render {
+        return render.render(part);
+    }
+    view! { root = ::zenui_runtime; <view part={part} /> }
 }

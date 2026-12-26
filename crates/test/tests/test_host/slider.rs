@@ -1,25 +1,22 @@
-//! 公共测试宿主上的滑块场景：真实布局、指针点击与 UIA 范围投影。
+//! 公共测试宿主上的滑块场景：真实百分比布局、指针点击与 UIA 范围投影。
 
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
 use zenui::presentation::{NodeId, SnapshotNode, SnapshotOrientation};
+use zenui::shadcn::Slider;
 use zenui::style::Direction;
-use zenui::ui::{RangeSlider, Slider, SliderOptions};
 use zenui_test::{ControlType, TestApp};
 
 fn slider_window(_: WindowCtx) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-2">
+        <view class="flex flex-col gap-2 w-64 p-4">
             <Slider
-                label="Volume"
                 value={30.0}
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_value: f64, _| {}}
-                on_change_end={|_value: f64, _| {}}
-                options={SliderOptions::default()}
+                thumb_labels={vec![String::from("Volume")]}
             />
         </view>
     }
@@ -27,36 +24,33 @@ fn slider_window(_: WindowCtx) -> MountResult<MountPlan> {
 
 fn labeled_window(_: WindowCtx) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-2">
-            <RangeSlider
-                label="Price"
+        <view class="flex flex-col gap-2 w-64 p-4">
+            <Slider
                 value={(20.0, 80.0)}
                 min={0.0}
                 max={100.0}
                 step={5.0}
-                on_change={|_lower: f64, _upper: f64, _| {}}
-                on_change_end={|_lower: f64, _upper: f64, _| {}}
-                options={SliderOptions::default()}
+                aria:label="Price"
+                thumb_labels={vec![
+                    String::from("Price minimum"),
+                    String::from("Price maximum"),
+                ]}
             />
             <Slider
-                label="Readonly"
                 value={30.0}
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_value: f64, _| {}}
-                on_change_end={|_value: f64, _| {}}
-                options={SliderOptions::default().read_only(true)}
+                read_only={true}
+                thumb_labels={vec![String::from("Readonly")]}
             />
             <Slider
-                label="Locked"
                 value={40.0}
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_value: f64, _| {}}
-                on_change_end={|_value: f64, _| {}}
-                options={SliderOptions::default().disabled(true)}
+                disabled={true}
+                thumb_labels={vec![String::from("Locked")]}
             />
         </view>
     }
@@ -64,16 +58,14 @@ fn labeled_window(_: WindowCtx) -> MountResult<MountPlan> {
 
 fn rtl_window(_: WindowCtx) -> MountResult<MountPlan> {
     view! {
-        <view class="flex-col gap-2">
+        <view class="flex flex-col gap-2 w-64 p-4">
             <Slider
-                label="Volume"
                 value={0.0}
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_value: f64, _| {}}
-                on_change_end={|_value: f64, _| {}}
-                options={SliderOptions::default().direction(Direction::Rtl)}
+                direction={Direction::Rtl}
+                thumb_labels={vec![String::from("Volume")]}
             />
         </view>
     }
@@ -98,7 +90,7 @@ fn track_for(win: &mut zenui_test::TestWindow<'_>, label: &str) -> NodeId {
         .roots()
         .iter()
         .find_map(|root| find_parent(root, thumb, None))
-        .expect("slider track")
+        .expect("slider control")
 }
 
 #[test]
@@ -131,7 +123,7 @@ fn the_public_slider_clicks_keys_and_publishes_uia_range_values() {
         assert!(slider.focusable());
         assert!(slider.focused());
         assert_eq!(slider.orientation(), Some(SnapshotOrientation::Horizontal));
-        assert_eq!(slider.help_text(), Some("25"));
+        assert_eq!(slider.value_text(), Some("25"));
         let range = slider.range_value().expect("range value");
         assert_eq!(
             (range.value(), range.min(), range.max()),
@@ -168,9 +160,19 @@ fn the_public_range_slider_names_both_thumbs_and_separates_read_only_from_disabl
     let upper = tree.find_name("Price maximum").expect("upper");
     assert_eq!(lower.control_type(), ControlType::Slider);
     assert_eq!(upper.control_type(), ControlType::Slider);
-    assert_eq!(lower.range_value().expect("lower range").value(), 20.0);
-    assert_eq!(upper.range_value().expect("upper range").value(), 80.0);
-    assert_eq!(upper.range_value().expect("upper range").step(), Some(5.0));
+    let lower_range = lower.range_value().expect("lower range");
+    let upper_range = upper.range_value().expect("upper range");
+    assert_eq!(
+        (lower_range.value(), lower_range.min(), lower_range.max()),
+        (20.0, 0.0, 80.0),
+        "lower thumb UIA max is neighbor-bounded to upper value"
+    );
+    assert_eq!(
+        (upper_range.value(), upper_range.min(), upper_range.max()),
+        (80.0, 20.0, 100.0),
+        "upper thumb UIA min is neighbor-bounded to lower value"
+    );
+    assert_eq!(upper_range.step(), Some(5.0));
 
     let read_only = tree.find_name("Readonly").expect("read-only slider");
     assert!(read_only.enabled());
@@ -208,7 +210,7 @@ fn the_public_slider_follows_the_rtl_environment_for_layout_and_values() {
         "the right side is the minimum in RTL"
     );
 
-    // 可见 thumb 的位置也由布局镜像：值 25 落在轨道右半侧。
+    // 可见 thumb 的位置也由百分比逻辑属性镜像：值 25 落在轨道右半侧。
     let thumb = win
         .snapshot()
         .expect("snapshot")

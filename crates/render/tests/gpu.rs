@@ -10012,3 +10012,5 @@ mod s08_text_engine;
 mod s09_mask_and_backdrop_filter;
 #[path = "gpu_suites/scroll_extensions.rs"]
 mod scroll_extensions;
+#[path = "gpu_suites/shadcn_batch3a.rs"]
+mod shadcn_batch3a;

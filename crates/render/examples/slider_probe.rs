@@ -1,63 +1,56 @@
-//! 滑块组件的 headless 可见性探针：轨道、填充、thumb 与 UIA 范围值。
+//! 滑块组件的 headless 可见性探针：响应式百分比轨道、填充、thumb 与 UIA 范围值。
 //!
 //! 运行：`cargo run -p zenui-render --example slider_probe --locked`。
 //! 它只读取已提交快照与场景，不创建窗口或 GPU 资源；用于人工核对组件
-//! 在 LTR/RTL 布局下的几何、值文本与辅助功能投影。gallery crate 交付后由
-//! gallery 行取代。
+//! 在 LTR/RTL 与垂直布局下的几何、值文本与辅助功能投影。
 
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
 use zenui::presentation::{NodeId, SnapshotNode};
+use zenui::shadcn::Slider;
 use zenui::style::Direction;
-use zenui::ui::{RangeSlider, Slider, SliderOptions, SliderOrientation};
+use zenui::ui::{SliderFormat, SliderOrientation};
 use zenui_render::{InteractionPaths, Scene, SceneEnv, Viewport, accessibility};
 
 fn probe(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
-        <view class="flex flex-col gap-4">
+        <view class="flex flex-col gap-4 w-64 p-4">
             <Slider
-                label="Volume"
                 value={30.0}
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_value: f64, _| {}}
-                on_change_end={|_value: f64, _| {}}
-                options={SliderOptions::default().ticks(5)}
+                thumb_labels={vec![String::from("Volume")]}
             />
+            <view class="h-32">
+                <Slider
+                    value={40.0}
+                    min={0.0}
+                    max={100.0}
+                    step={10.0}
+                    orientation={SliderOrientation::Vertical}
+                    thumb_labels={vec![String::from("Gain")]}
+                />
+            </view>
             <Slider
-                label="Gain"
-                value={40.0}
-                min={0.0}
-                max={100.0}
-                step={10.0}
-                on_change={|_value: f64, _| {}}
-                on_change_end={|_value: f64, _| {}}
-                options={SliderOptions::default()
-                    .orientation(SliderOrientation::Vertical)
-                    .track_length(120.0)
-                    .ticks(3)}
-            />
-            <RangeSlider
-                label="Price"
                 value={(20.0, 80.0)}
                 min={0.0}
                 max={100.0}
                 step={5.0}
-                on_change={|_lower: f64, _upper: f64, _| {}}
-                on_change_end={|_lower: f64, _upper: f64, _| {}}
-                options={SliderOptions::default().format(|value| format!("{value}%"))}
+                format={SliderFormat::new(|value| format!("{value}%"))}
+                thumb_labels={vec![
+                    String::from("Price minimum"),
+                    String::from("Price maximum"),
+                ]}
             />
             <Slider
-                label="RTL volume"
                 value={70.0}
                 min={0.0}
                 max={100.0}
                 step={1.0}
-                on_change={|_value: f64, _| {}}
-                on_change_end={|_value: f64, _| {}}
-                options={SliderOptions::default().direction(Direction::Rtl)}
+                direction={Direction::Rtl}
+                thumb_labels={vec![String::from("RTL volume")]}
             />
         </view>
     }

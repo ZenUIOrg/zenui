@@ -520,9 +520,9 @@ fn polymorphic_render_adds_button_role_for_view_and_preserves_link_role_without_
 }
 
 #[test]
-fn consumed_escape_still_cancels_space_press_on_native_button_and_toggle_button() {
+fn consumed_escape_still_cancels_space_press_on_native_button_and_toggle() {
+    use zenui::ui::Toggle;
     use zenui::ui::behavior::kernel::ChangeDetails;
-    use zenui::ui::{ActionOptions, ToggleButton};
 
     let btn_clicks = Rc::new(Cell::new(0u32));
     let toggle_changes = Rc::new(Cell::new(0u32));
@@ -548,13 +548,12 @@ fn consumed_escape_still_cancels_space_press_on_native_button_and_toggle_button(
                         >
                             "Native"
                         </Button>
-                        <ToggleButton
-                            label="EscapeToggle"
+                        <Toggle
+                            aria:label="EscapeToggle"
                             pressed={false}
-                            on_change={move |_: bool, _: ChangeDetails| {
+                            on_pressed_change={move |_: bool, _: ChangeDetails| {
                                 toggle_changes.set(toggle_changes.get() + 1);
                             }}
-                            options={ActionOptions::default()}
                         />
                     </view>
                 }
@@ -578,7 +577,7 @@ fn consumed_escape_still_cancels_space_press_on_native_button_and_toggle_button(
         .expect("space up after consumed escape");
     assert_eq!(btn_clicks.get(), 0);
 
-    // 2. Pressable 驱动的 ToggleButton：Space keydown -> Escape -> Space keyup 不切换。
+    // 2. 原生 `<button>` 驱动的 Toggle：Space keydown -> Escape -> Space keyup 不切换。
     let toggle = label_id(&runtime, "EscapeToggle");
     runtime.focus_node(toggle).expect("focus toggle");
     keydown(&mut runtime, toggle, Key::Space);
@@ -589,14 +588,14 @@ fn consumed_escape_still_cancels_space_press_on_native_button_and_toggle_button(
     assert_eq!(
         toggle_changes.get(),
         0,
-        "Escape must cancel Pressable Space press on ToggleButton"
+        "Escape must cancel Space press on Toggle"
     );
 }
 
 #[test]
 fn read_bool_prop_tracks_reactively_in_button_and_fails_closed_on_disposed_source() {
+    use zenui::ui::Checkbox;
     use zenui::ui::behavior::kernel::ChangeDetails;
-    use zenui::ui::{Checkbox, ToggleControlConfig};
     use zenui::view::Read;
 
     let native_clicks = Rc::new(Cell::new(0u32));
@@ -652,10 +651,10 @@ fn read_bool_prop_tracks_reactively_in_button_and_fails_closed_on_disposed_sourc
                                         "SafePoly"
                                     </Button>
                                     <Checkbox
-                                        label="StaleDisabledCheck"
+                                        aria:label="StaleDisabledCheck"
                                         checked={false}
-                                        config={ToggleControlConfig::default().disabled(Read::from(stale))}
-                                        on_change={move |_: bool, _: ChangeDetails| cb.set(cb.get() + 1)}
+                                        disabled={Read::from(stale)}
+                                        on_checked_change={move |_: bool, _: ChangeDetails| cb.set(cb.get() + 1)}
                                     />
                                 </view>
                             }
