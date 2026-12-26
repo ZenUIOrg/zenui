@@ -30,7 +30,7 @@ pub(super) fn read_conditions(
     r: &mut BlobReader<'_>,
     strings: &[&str],
 ) -> Result<Arc<[Arc<RuleCondition>]>, SheetParseError> {
-    let count = r.read_count(128, 32)?;
+    let count = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let cond = match r.read_u8()? {
@@ -120,7 +120,7 @@ fn read_media_condition(
         }
         3 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(1024, 32)?;
+            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
             if n == 0 {
                 return Err(bad("empty MediaCondition::And in compiled style blob"));
             }
@@ -132,7 +132,7 @@ fn read_media_condition(
         }
         4 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(1024, 32)?;
+            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
             if n == 0 {
                 return Err(bad("empty MediaCondition::Or in compiled style blob"));
             }
@@ -284,7 +284,7 @@ fn read_container_condition(
         }
         2 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(1024, 32)?;
+            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
             if n == 0 {
                 return Err(bad("empty ContainerCondition::And in compiled style blob"));
             }
@@ -296,7 +296,7 @@ fn read_container_condition(
         }
         3 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(1024, 32)?;
+            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
             if n == 0 {
                 return Err(bad("empty ContainerCondition::Or in compiled style blob"));
             }
@@ -367,7 +367,7 @@ fn read_style_condition(
         }
         3 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(1024, 32)?;
+            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
             if n == 0 {
                 return Err(bad("empty StyleCondition::And in compiled style blob"));
             }
@@ -379,7 +379,7 @@ fn read_style_condition(
         }
         4 => {
             let next = check_bounded_depth(depth, MAX_CONDITION_NESTING_DEPTH)?;
-            let n = r.read_count(1024, 32)?;
+            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
             if n == 0 {
                 return Err(bad("empty StyleCondition::Or in compiled style blob"));
             }
@@ -477,7 +477,7 @@ fn read_compound_selector(
         6 => Some(ElementSelector::NoNamespaceTag(r.read_owned_str(strings)?)),
         _ => return Err(bad("invalid ElementSelector tag in compiled style blob")),
     };
-    let simple_count = r.read_count(1024, 32)?;
+    let simple_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 32)?;
     let mut simples = Vec::with_capacity(simple_count);
     for _ in 0..simple_count {
         simples.push(read_simple_selector(r, strings, depth)?);
@@ -635,7 +635,7 @@ fn read_pseudo_class(
             u8_to_text_dir(r.read_u8()?).ok_or_else(|| bad("invalid TextDirection tag"))?,
         )),
         50 => {
-            let n = r.read_count(256, 24)?;
+            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
             let mut langs = Vec::with_capacity(n);
             for _ in 0..n {
                 langs.push(r.read_owned_str(strings)?);

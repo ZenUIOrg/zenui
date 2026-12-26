@@ -208,17 +208,17 @@ impl DynamicSystemFontState {
 
         self.seen_concrete_scripts.insert(*b"Latn");
         if let Some(fid) = ui_fid {
-            self.bind_script_fallback(fonts, *b"Latn", fid);
+            self.bind_script_fallback(fonts, *b"Latn", fid, true);
         }
         if let Some(fid) = sans_fid {
-            self.bind_script_fallback(fonts, *b"Latn", fid);
+            self.bind_script_fallback(fonts, *b"Latn", fid, true);
         }
         if ui_fid.is_none()
             && sans_fid.is_none()
             && let Some(resolved) = self.provider.resolve_fallback_for_text("A", None)
             && let Some(fid) = self.register_family_files(fonts, &resolved)
         {
-            self.bind_script_fallback(fonts, *b"Latn", fid);
+            self.bind_script_fallback(fonts, *b"Latn", fid, true);
         }
     }
 
@@ -340,13 +340,19 @@ impl DynamicSystemFontState {
         fonts: &mut FontContext,
         tag: [u8; 4],
         fid: parley::fontique::FamilyId,
+        record_concrete_coverage: bool,
     ) {
         if self.registered_script_fids.insert((tag, fid)) {
             fonts.collection.append_fallbacks(
                 FallbackKey::new(Script::from_bytes(tag), None),
                 std::iter::once(fid),
             );
-            self.script_fallback_fids.entry(tag).or_default().push(fid);
+        }
+        if record_concrete_coverage {
+            let entry = self.script_fallback_fids.entry(tag).or_default();
+            if !entry.contains(&fid) {
+                entry.push(fid);
+            }
         }
     }
 
@@ -495,17 +501,9 @@ impl DynamicSystemFontState {
             }
         }
 
-        // 新出现的具体脚本立即追挂此前已发现的全部 Common/Inherited 回退家族，
-        // 避免如先整形 `"Next ⟶"` 再整形 `"Привет ⟶"` 时 `Cyrl` 丢失符号回退。
-        if !newly_seen_scripts.is_empty() && !self.common_fallback_fids.is_empty() {
-            let common_fids = self.common_fallback_fids.clone();
-            for tag in newly_seen_scripts {
-                for &fid in &common_fids {
-                    self.bind_script_fallback(fonts, tag, fid);
-                }
-            }
-        }
-
+        // 先为本段具体脚本解析并绑定各自的主系统回退（排在索引 0 且记入 `script_fallback_fids`），
+        // 再在尾端追挂既有与新发现的 `Common`/`Inherited` 符号/Emoji/数学回退，绝不让符号字体
+        // 抢占新脚本首位或短路 `any_script_fallback_covers`。
         let mut buf = [0_u8; 4];
         for (ch, tag) in pending_concrete {
             if self.checked_concrete_chars.len() >= MAX_CHECKED_FALLBACK_CHARS {
@@ -513,7 +511,7 @@ impl DynamicSystemFontState {
             }
             self.checked_concrete_chars.insert(ch);
 
-            // 先检查本脚本已注册回退家族的 `cmap` 是否覆盖 `ch`：
+            // 先检查本脚本已注册的具体脚本回退家族 `cmap` 是否覆盖 `ch`：
             // 覆盖则零 COM 跳过，未覆盖则精确查询宿主回退（避免 256-码位页合并误跳过同页另一字体）。
             if any_script_fallback_covers(fonts, &self.script_fallback_fids, tag, ch) {
                 continue;
@@ -525,7 +523,16 @@ impl DynamicSystemFontState {
             let Some(fid) = self.register_family_files(fonts, &resolved) else {
                 continue;
             };
-            self.bind_script_fallback(fonts, tag, fid);
+            self.bind_script_fallback(fonts, tag, fid, true);
+        }
+
+        if !newly_seen_scripts.is_empty() && !self.common_fallback_fids.is_empty() {
+            let common_fids = self.common_fallback_fids.clone();
+            for tag in newly_seen_scripts {
+                for &fid in &common_fids {
+                    self.bind_script_fallback(fonts, tag, fid, false);
+                }
+            }
         }
 
         for ch in pending_common {
@@ -552,13 +559,13 @@ impl DynamicSystemFontState {
             let Some(fid) = fid_opt else {
                 continue;
             };
-            self.bind_script_fallback(fonts, *b"Zyyy", fid);
+            self.bind_script_fallback(fonts, *b"Zyyy", fid, false);
             let all_seen: Vec<[u8; 4]> = self.seen_concrete_scripts.iter().copied().collect();
             for tag in all_seen {
-                self.bind_script_fallback(fonts, tag, fid);
+                self.bind_script_fallback(fonts, tag, fid, false);
             }
             for &rs in &run_scripts {
-                self.bind_script_fallback(fonts, rs, fid);
+                self.bind_script_fallback(fonts, rs, fid, false);
             }
         }
     }
@@ -746,45 +753,95 @@ mod tests {
         assert!(reg.iter().any(|n| n == "微软雅黑"));
         assert!(reg.iter().any(|n| n == "Tuffy"));
 
-        let shaped_alias = alias_shaper.shape("A", 120.0, TextStyle::DEFAULT);
-        let alias_gids: Vec<u32> = shaped_alias
-            .layout()
-            .lines()
-            .flat_map(|l| l.items())
-            .filter_map(|it| match it {
-                PositionedLayoutItem::GlyphRun(gr) => Some(gr),
-                _ => None,
-            })
-            .flat_map(|gr| gr.positioned_glyphs().map(|g| g.id))
-            .collect();
+        let shaped_alias = alias_shaper.shape("B", 120.0, TextStyle::DEFAULT);
+        let mut alias_gids = Vec::new();
+        let mut alias_uses_tuffy = true;
+        for line in shaped_alias.layout().lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(gr) = item {
+                    if gr.run().font().data.as_ref() != zenui_test_support::TUFFY {
+                        alias_uses_tuffy = false;
+                    }
+                    alias_gids.extend(gr.positioned_glyphs().map(|g| g.id));
+                }
+            }
+        }
         assert!(!alias_gids.is_empty());
         assert!(
-            alias_gids.iter().all(|&gid| gid != 0),
-            "localized alias must shape real non-.notdef glyphs, got {alias_gids:?}"
+            alias_gids.iter().all(|&gid| gid != 0) && alias_uses_tuffy,
+            "localized alias must shape 'B' via resolved Tuffy face, got {alias_gids:?}"
         );
 
-        // 2. 应用主字体不含 ASCII 'A'（ZenUI Color Mono）时启用 system_fallback 必须经动态提供器回退到 Tuffy。
+        // 2. 应用主字体不含 ASCII 'B'（ZenUI Color Mono 仅覆盖 U+0020/U+0041/emoji）时，
+        //    启用 system_fallback 必须经动态提供器回退到 Tuffy。
         let no_ascii_assets = TextAssets::new("ZenUI Color Mono")
             .with_font(FontAsset::new(zenui_test_support::COLOR_EMOJI_MONO))
             .with_system_fallback(true);
         let mut ascii_shaper =
             TextShaper::with_assets_and_provider(no_ascii_assets, Some(provider.clone()))
-                .expect("asset without ASCII glyphs constructs");
-        let shaped_a = ascii_shaper.shape("A", 120.0, TextStyle::DEFAULT);
-        let a_gids: Vec<u32> = shaped_a
-            .layout()
-            .lines()
-            .flat_map(|l| l.items())
-            .filter_map(|it| match it {
-                PositionedLayoutItem::GlyphRun(gr) => Some(gr),
-                _ => None,
-            })
-            .flat_map(|gr| gr.positioned_glyphs().map(|g| g.id))
-            .collect();
-        assert!(!a_gids.is_empty());
+                .expect("asset without ASCII 'B' constructs");
+        let shaped_b = ascii_shaper.shape("B", 120.0, TextStyle::DEFAULT);
+        let mut b_gids = Vec::new();
+        let mut b_faces_match_tuffy = true;
+        for line in shaped_b.layout().lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(gr) = item {
+                    if gr.run().font().data.as_ref() != zenui_test_support::TUFFY {
+                        b_faces_match_tuffy = false;
+                    }
+                    b_gids.extend(gr.positioned_glyphs().map(|g| g.id));
+                }
+            }
+        }
+        assert!(!b_gids.is_empty());
         assert!(
-            a_gids.iter().all(|&gid| gid != 0),
-            "ASCII 'A' must fall back to system font instead of .notdef, got {a_gids:?}"
+            b_gids.iter().all(|&gid| gid != 0),
+            "ASCII 'B' must fall back to system font instead of .notdef, got {b_gids:?}"
+        );
+        assert!(
+            b_faces_match_tuffy,
+            "ASCII 'B' fallback must use MockProvider's TUFFY bytes rather than parley/system OS fonts"
+        );
+
+        // 2b. 负例对照：空提供器在启用 `with_system_fallback(true)` 时不得绕过提供器借 `parley/system` 偷取 OS 字体。
+        struct EmptyProvider;
+        impl SystemFontProvider for EmptyProvider {
+            fn resolve_family(&self, _: &str) -> Option<SystemFontFamilyFiles> {
+                None
+            }
+            fn resolve_generic(&self, _: SystemGenericFamily) -> Option<SystemFontFamilyFiles> {
+                None
+            }
+            fn resolve_fallback_for_text(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Option<SystemFontFamilyFiles> {
+                None
+            }
+        }
+        let empty_assets = TextAssets::new("ZenUI Color Mono")
+            .with_font(FontAsset::new(zenui_test_support::COLOR_EMOJI_MONO))
+            .with_system_fallback(true);
+        let mut empty_shaper =
+            TextShaper::with_assets_and_provider(empty_assets, Some(Arc::new(EmptyProvider)))
+                .expect("empty provider constructs");
+        let empty_shaped = empty_shaper.shape("B", 120.0, TextStyle::DEFAULT);
+        let mut empty_gids = Vec::new();
+        let mut empty_used_only_bundled = true;
+        for line in empty_shaped.layout().lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(gr) = item {
+                    if gr.run().font().data.as_ref() != zenui_test_support::COLOR_EMOJI_MONO {
+                        empty_used_only_bundled = false;
+                    }
+                    empty_gids.extend(gr.positioned_glyphs().map(|g| g.id));
+                }
+            }
+        }
+        assert!(
+            empty_used_only_bundled && !empty_gids.is_empty() && empty_gids.iter().all(|&g| g == 0),
+            "EmptyProvider must keep 'B' on bundled .notdef without leaking parley/system OS fonts, got {empty_gids:?}"
         );
 
         // 3. 同一 256-码位页（Cyrillic 0x0400 与 0x04FF）首字体未覆盖第二字符时，必须继续查询宿主。
@@ -794,6 +851,17 @@ mod tests {
         assert!(
             queried.iter().any(|q| q == "\u{0400}") && queried.iter().any(|q| q == "\u{04FF}"),
             "same 256-codepoint page must still query provider for uncovered codepoint, got {queried:?}"
+        );
+
+        // 4. 先解析 Common 字符（如 `⟶`）绑定到 `common_fallback_fids`，再遇新具体脚本（如 `α`），
+        //    不得抢占新脚本首位或短路具体脚本主回退查询。
+        provider.fallback_queries.lock().expect("lock").clear();
+        let _ = ascii_shaper.shape("\u{27F6}", 120.0, TextStyle::DEFAULT);
+        let _ = ascii_shaper.shape("α", 120.0, TextStyle::DEFAULT);
+        let q_after_common = provider.fallback_queries.lock().expect("lock").clone();
+        assert!(
+            q_after_common.iter().any(|q| q == "α"),
+            "Common fallback must not hijack or short-circuit newly seen concrete script query: {q_after_common:?}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

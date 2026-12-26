@@ -31,7 +31,11 @@ pub enum ClassInput {
 
 impl From<&'static Sheet> for ClassInput {
     fn from(sheet: &'static Sheet) -> Self {
-        Self::Sheet(sheet)
+        if sheet.is_empty() {
+            Self::Empty
+        } else {
+            Self::Sheet(sheet)
+        }
     }
 }
 
@@ -76,7 +80,7 @@ impl IntoClass for ClassInput {
 
 impl IntoClass for &'static Sheet {
     fn into_class(self) -> ClassInput {
-        ClassInput::Sheet(self)
+        ClassInput::from(self)
     }
 }
 

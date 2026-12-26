@@ -209,8 +209,10 @@ impl TextAssets {
         }
         let mut collection = Collection::new(CollectionOptions {
             // 集合只在创建缓存的线程上使用；共享层没有收益。
+            // 注入动态 `SystemFontProvider` 时关闭 `parley/system` 全量扫描，避免 workspace
+            // feature 统一打开 `zenui-render/system-fonts` 时绕过提供器或触发全量 DirectWrite 枚举。
             shared: false,
-            system_fonts: self.system_fallback,
+            system_fonts: self.system_fallback && dynamic_fonts.is_none(),
         });
         for (index, font) in self.fonts.iter().enumerate() {
             let bytes = font.data.as_ref();
@@ -250,9 +252,7 @@ impl TextAssets {
             for name in std::iter::once(self.primary.as_str())
                 .chain(self.fallbacks.iter().map(String::as_str))
             {
-                if context.collection.family_id(name).is_none() {
-                    let _ = dyn_state.resolve_and_register_named(&mut context, name);
-                }
+                let _ = dyn_state.resolve_and_register_named(&mut context, name);
             }
             system_family_names = dyn_state.provider().enumerate_system_families();
         }

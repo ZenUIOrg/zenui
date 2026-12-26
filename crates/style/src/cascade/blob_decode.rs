@@ -150,17 +150,22 @@ fn is_canonical_scope_selector(list: &SelectorList) -> bool {
 }
 
 /// 从 `ZCS1` 编译期二进制载荷零解析水合 [`CompiledSheet`]（两阶段事务提交，失败零池污染）。
+///
+/// 通用往返入口允许解码 `FULL_CASCADE` 载荷（`checked_current = false`）与 Tailwind 下沉载荷；
+/// 宏展开的 `CURRENT` 专用入口（[`super::Sheet::scope_compiled_blob`]、
+/// [`super::Sheet::interned_compiled_blob`]）会强制要求 `checked_current == true`。
 pub fn decode_compiled_sheet(bytes: &[u8]) -> Result<CompiledSheet, SheetParseError> {
-    decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered)
+    decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered, false)
 }
 
-/// 按指定 [`SelectorCheckMode`] 从 `ZCS1` 载荷水合 [`CompiledSheet`]。
+/// 按指定 [`SelectorCheckMode`] 与 `require_current` 策略从 `ZCS1` 载荷水合 [`CompiledSheet`]。
 ///
-/// `Sheet::scope_compiled_blob`（作者 `css!`）使用 [`SelectorCheckMode::Strict`]，
-/// `Sheet::interned_compiled_blob`（Tailwind 下沉）使用 [`SelectorCheckMode::Lowered`]。
+/// - `Sheet::scope_compiled_blob`（作者 `css!`）使用 `(SelectorCheckMode::Strict, true)`；
+/// - `Sheet::interned_compiled_blob`（Tailwind 下沉）使用 `(SelectorCheckMode::Lowered, true)`。
 pub(crate) fn decode_compiled_sheet_with_mode(
     bytes: &[u8],
     selector_mode: SelectorCheckMode,
+    require_current: bool,
 ) -> Result<CompiledSheet, SheetParseError> {
     let mut r = BlobReader::new(bytes);
     if r.read_bytes(4)? != MAGIC_SHEET {
@@ -174,6 +179,11 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         return Err(bad("unknown sheet flag bits in compiled style blob"));
     }
     let checked_current = (sheet_flags & 1) != 0;
+    if require_current && !checked_current {
+        return Err(bad(
+            "compiled style sheet blob for CURRENT entry point is missing checked_current flag",
+        ));
+    }
 
     let strings = read_string_table(&mut r)?;
     let custom_names = read_custom_prop_table(&mut r, &strings)?;
@@ -396,6 +406,17 @@ pub(crate) fn decode_compiled_sheet_with_mode(
 
 /// 从 `ZCI1` 编译期二进制载荷水合 [`InlineDecl`] 切片（两阶段事务提交，失败零池污染）。
 pub fn decode_inline_decls(bytes: &[u8]) -> Result<Vec<InlineDecl>, SheetParseError> {
+    decode_inline_decls_checked(bytes, false)
+}
+
+/// 按 `require_current` 策略从 `ZCI1` 载荷水合 [`InlineDecl`] 切片。
+///
+/// `InlineDecl::from_compiled_blob_cached`（静态 `style="..."` 宏入口）强制 `require_current = true`，
+/// 任何声明缺失 `checked_current` 标志位时在 Phase 1 触碰全局池之前立即拒绝。
+pub(crate) fn decode_inline_decls_checked(
+    bytes: &[u8],
+    require_current: bool,
+) -> Result<Vec<InlineDecl>, SheetParseError> {
     let mut r = BlobReader::new(bytes);
     if r.read_bytes(4)? != MAGIC_INLINE {
         return Err(bad("invalid ZCI1 magic in compiled inline style blob"));
@@ -413,6 +434,11 @@ pub fn decode_inline_decls(bytes: &[u8]) -> Result<Vec<InlineDecl>, SheetParseEr
     let mut staged = Vec::with_capacity(decl_count);
     for _ in 0..decl_count {
         let checked_current = r.read_bool()?;
+        if require_current && !checked_current {
+            return Err(bad(
+                "compiled inline style blob for CURRENT entry point is missing checked_current flag",
+            ));
+        }
         let decl = read_staged_decl(&mut r, &pool_entries, &mut used_custom, &mut used_pool)?;
         staged.push((checked_current, decl));
     }
@@ -750,7 +776,7 @@ fn read_property_syntax(
         16 => Ok(PropertySyntax::Ident(r.read_owned_str(strings)?)),
         17 => {
             let next = check_bounded_depth(depth, MAX_PROPERTY_SYNTAX_DEPTH)?;
-            let n = r.read_count(256, 24)?;
+            let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
             let mut items = Vec::with_capacity(n);
             for _ in 0..n {
                 items.push(read_property_syntax(r, strings, next)?);

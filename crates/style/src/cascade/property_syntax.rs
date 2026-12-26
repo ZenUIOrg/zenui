@@ -797,7 +797,17 @@ fn public_atom_to_data_type(atom: &PropertySyntax) -> Option<SyntaxDataType> {
         PropertySyntax::Image => SyntaxDataType::Image,
         PropertySyntax::TransformFunction => SyntaxDataType::TransformFunction,
         PropertySyntax::TransformList => SyntaxDataType::TransformList,
-        PropertySyntax::Ident(s) => SyntaxDataType::LiteralIdent(s.clone()),
+        PropertySyntax::Ident(s) => {
+            if s.is_empty()
+                || matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                )
+            {
+                return None;
+            }
+            SyntaxDataType::LiteralIdent(s.clone())
+        }
         PropertySyntax::Universal | PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => {
             return None;
         }
@@ -857,6 +867,9 @@ fn public_syntax_to_parsed(syntax: &PropertySyntax) -> Option<ParsedPropertySynt
                     _ => return None,
                 };
                 let data_type = public_atom_to_data_type(inner)?;
+                if matches!(data_type, SyntaxDataType::TransformList) {
+                    return None;
+                }
                 components.push(SyntaxComponent {
                     data_type,
                     multiplier,

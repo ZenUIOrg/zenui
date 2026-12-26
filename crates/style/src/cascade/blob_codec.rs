@@ -33,23 +33,23 @@ pub(crate) const MAX_CONDITION_NESTING_DEPTH: usize = zenui_css::at_rule::MAX_QU
 /// `@property` 语法树逻辑嵌套上限。
 pub(crate) const MAX_PROPERTY_SYNTAX_DEPTH: usize = 64;
 
-/// 显式迭代值/计算式解码栈帧上限（零调用栈递归，覆盖 `MAX_VALUE_DEPTH` + `MAX_CALC_OPS`）。
-pub(crate) const MAX_VALUE_STACK_FRAMES: usize = 512;
+/// 显式迭代值/计算式解码栈帧上限（零调用栈递归，覆盖最坏嵌套 `var()` + `calc()` 深度）。
+pub(crate) const MAX_VALUE_STACK_FRAMES: usize = 4_096;
 
 /// 单段集合元素数量硬上限（覆盖 `MAX_INTERNED_VALUES = 131_072` 及合法多字符串表，同时受字节预算约束）。
 pub(crate) const MAX_BLOB_COLLECTION_LEN: usize = 262_144;
 
-/// 单次解码允许物化的最低堆字节预算（供极小合法载荷使用）。
-const MIN_DECODED_BYTES_BUDGET: usize = 1 << 20;
+/// 单次解码允许物化的最低堆字节预算（供合法短串复用与中等载荷使用）。
+const MIN_DECODED_BYTES_BUDGET: usize = 4 << 20;
 
 /// 单次解码允许物化的绝对堆字节上限（防止大载荷触发 OOM）。
 const MAX_DECODED_BYTES_BUDGET: usize = 64 << 20;
 
-/// 相对输入字节长度的最大解码放大倍数（阻止小输入借字符串表复用触发二次方 OOM）。
-const MAX_DECODED_AMPLIFICATION: usize = 16;
+/// 相对输入字节长度的最大解码放大倍数（允许正常字符串表去重复用，同时阻断二次方 OOM 炸弹）。
+const MAX_DECODED_AMPLIFICATION: usize = 96;
 
-/// 编译期 FNV-1a 32 位 ABI 指纹：纳入格式版本、标准属性枚举全量名称与顺序，
-/// 任意枚举顺序或格式变更均会在解码期立即失败而非静默错位。
+/// 编译期 FNV-1a 32 位 ABI 指纹：纳入格式版本（[`BLOB_FORMAT_VERSION`]）与
+/// `StandardProperty::ALL` 全量名称与顺序；调整二进制标签布局时必须同步递增格式版本。
 pub(crate) const BLOB_ABI_HASH: u32 = compute_blob_abi_hash();
 
 const fn fnv1a_update(mut hash: u32, bytes: &[u8]) -> u32 {
@@ -300,7 +300,7 @@ impl<'a> BlobReader<'a> {
             .get(idx)
             .copied()
             .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
-        self.charge_bytes(s.len().saturating_add(24))?;
+        self.charge_bytes(s.len())?;
         Ok(s.to_owned())
     }
 
@@ -315,7 +315,7 @@ impl<'a> BlobReader<'a> {
                     .get(idx)
                     .copied()
                     .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
-                self.charge_bytes(s.len().saturating_add(24))?;
+                self.charge_bytes(s.len())?;
                 Ok(Some(s.to_owned()))
             }
         }
@@ -332,7 +332,7 @@ impl<'a> BlobReader<'a> {
                     .get(idx)
                     .copied()
                     .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
-                self.charge_bytes(s.len().saturating_add(24))?;
+                self.charge_bytes(s.len().saturating_add(16))?;
                 Ok(Some(Arc::<str>::from(s)))
             }
         }
@@ -349,7 +349,7 @@ impl<'a> BlobReader<'a> {
                     .get(idx)
                     .copied()
                     .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
-                self.charge_bytes(s.len().saturating_add(16))?;
+                self.charge_bytes(s.len())?;
                 Ok(Some(Box::<str>::from(s)))
             }
         }

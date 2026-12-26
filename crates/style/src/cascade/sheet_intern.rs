@@ -71,6 +71,8 @@ pub struct Sheet {
 
 #[derive(Clone, Copy)]
 enum SheetSource {
+    /// 全局规范空样式表哨兵（[`Sheet::EMPTY`] 专用，跨 crate 按规范身份等价）。
+    Empty,
     /// `css!` 作用域表：保留编译期 `const` hooks，可选携带已校验 CSS 原文或编译期二进制载荷与懒水合槽。
     Scope {
         css: Option<&'static str>,
@@ -99,6 +101,7 @@ enum SheetSource {
 impl fmt::Debug for SheetSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Empty => f.write_str("Empty"),
             Self::Scope { css, blob, .. } => f
                 .debug_struct("Scope")
                 .field("has_css", &css.is_some())
@@ -120,8 +123,12 @@ impl fmt::Debug for SheetSource {
 }
 
 impl Sheet {
-    /// 不声明任何 hook 的作用域表。
-    pub const EMPTY: Self = Self::scope(&[]);
+    /// 不声明任何 hook 的规范空作用域表（跨 crate 通过 [`SheetRef::EMPTY`] 与
+    /// [`Sheet::is_empty`] 共享统一规范身份；显式创建的 `Sheet::scope(&[])` 保留各自静态指针身份）。
+    pub const EMPTY: Self = Self {
+        source: SheetSource::Empty,
+        hooks: &[],
+    };
 
     /// class token 驻留池达到 [`MAX_INTERNED_CLASS_SHEETS`] 上限时的静态错误哨兵。
     const CLASS_POOL_OVERFLOW: Self = Self {
@@ -135,16 +142,9 @@ impl Sheet {
         hooks: &[],
     };
 
-    /// 是否为空样式表（无规则、无编译载荷、无 class token、无 hook 且非错误哨兵）。
+    /// 是否为 [`Sheet::EMPTY`] 规范空样式表（不包含显式 `Sheet::scope(&[])` 具名作用域表）。
     pub const fn is_empty(&self) -> bool {
-        matches!(
-            self.source,
-            SheetSource::Scope {
-                css: None,
-                blob: None,
-                compiled: None
-            }
-        ) && self.hooks.is_empty()
+        matches!(self.source, SheetSource::Empty)
     }
 
     /// `css!` 作用域表；`hooks` 是它的选择器声明的 class hook。
@@ -181,8 +181,9 @@ impl Sheet {
 
     /// 携带编译期 `ZCS1` 二进制载荷与懒水合槽的 `css!` 作用域表（`const fn`，支持展开期 `declares_hook` 断言）。
     ///
-    /// 宏展开期已由 [`CompiledSheet::parse_css`]（[`CapabilityMatrix::CURRENT`]）完成语法、能力与关系计划构建；
-    /// 运行期首次访问时经 [`super::decode_compiled_sheet`] 零解析水合并缓存于 `compiled` 槽中。
+    /// 宏展开期已由 [`CompiledSheet::parse_css`]（[`CapabilityMatrix::CURRENT`]）完成校验与编码；
+    /// 运行期首次访问时强制要求 `checked_current == true` 并按 `SelectorCheckMode::Strict` 经
+    /// Phase 1 单源门禁核验后原子水合并缓存于 `compiled` 槽中。
     pub const fn scope_compiled_blob(
         hooks: &'static [&'static str],
         blob: &'static [u8],
@@ -507,7 +508,11 @@ impl Sheet {
         blob: &'static [u8],
     ) -> &'static Sheet {
         let res = Self::try_intern_lowered_class_with(tokens, || {
-            super::blob_decode::decode_compiled_sheet(blob)
+            super::blob_decode::decode_compiled_sheet_with_mode(
+                blob,
+                super::capability::SelectorCheckMode::Lowered,
+                true,
+            )
         });
         match res {
             Ok(Ok(sheet)) => sheet,
@@ -570,6 +575,7 @@ impl Sheet {
                 let decoded = super::blob_decode::decode_compiled_sheet_with_mode(
                     blob,
                     super::capability::SelectorCheckMode::Strict,
+                    true,
                 )?;
                 Ok(Some(slot.get_or_init(|| decoded)))
             }
@@ -587,7 +593,8 @@ impl Sheet {
             SheetSource::InvalidCompiledBlob => Err(SheetParseError::Parse(
                 "compiled style blob failed decode or capability verification".to_owned(),
             )),
-            SheetSource::Scope { .. }
+            SheetSource::Empty
+            | SheetSource::Scope { .. }
             | SheetSource::ClassTokens(_)
             | SheetSource::ClassPoolOverflow => Ok(None),
         }
@@ -615,8 +622,8 @@ impl Sheet {
         if self.declares_hook(name) {
             return true;
         }
-        // `scope` / `scope_css` 已在编译期提取完备 `hooks` 切片，未命中时不触发懒编译。
-        if matches!(self.source, SheetSource::Scope { .. }) {
+        // `EMPTY` / `scope` / `scope_css` 已在编译期提取完备 `hooks` 切片，未命中时不触发懒编译。
+        if matches!(self.source, SheetSource::Empty | SheetSource::Scope { .. }) {
             return false;
         }
         self.compiled_ref()
@@ -628,9 +635,9 @@ impl Sheet {
         self.hooks
     }
 
-    /// 是否是 `css!` 作用域表。
+    /// 是否是 `css!` 作用域表（含 [`Sheet::EMPTY`]）。
     pub const fn is_scope(&self) -> bool {
-        matches!(self.source, SheetSource::Scope { .. })
+        matches!(self.source, SheetSource::Empty | SheetSource::Scope { .. })
     }
 
     /// 是否承载已编译 CSS 规则（含 `Compiled`、`CompiledClass` 与带 CSS/载荷体的 `scope_*`）。
@@ -671,7 +678,8 @@ impl Sheet {
             SheetSource::ClassTokens(tokens) | SheetSource::CompiledClass { tokens, .. } => {
                 Some(tokens)
             }
-            SheetSource::Scope { .. }
+            SheetSource::Empty
+            | SheetSource::Scope { .. }
             | SheetSource::Compiled(_)
             | SheetSource::ClassPoolOverflow
             | SheetSource::InvalidCompiledBlob => None,
@@ -851,7 +859,7 @@ impl SheetRef {
     }
 
     #[inline]
-    const fn canonical_ptr(self) -> *const Sheet {
+    pub(super) const fn canonical_ptr(self) -> *const Sheet {
         if self.0.is_empty() {
             std::ptr::from_ref(&EMPTY_SHEET)
         } else {

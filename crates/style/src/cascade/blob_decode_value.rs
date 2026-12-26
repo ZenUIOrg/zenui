@@ -147,7 +147,7 @@ pub(super) fn read_css_value(
     loop {
         let mut completed: DecodedNode = match want {
             Want::Val => {
-                r.charge_bytes(32)?;
+                r.charge_bytes(16)?;
                 match r.read_u8()? {
                     0 => DecodedNode::Val(CssValue::Empty),
                     1 => DecodedNode::Val(CssValue::Wide(
@@ -194,7 +194,7 @@ pub(super) fn read_css_value(
                     }),
                     11 => {
                         let name = r.read_owned_str(strings)?;
-                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 40)?;
+                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
                         if n == 0 {
                             DecodedNode::Val(CssValue::Function {
                                 name,
@@ -217,7 +217,7 @@ pub(super) fn read_css_value(
                     12 => {
                         let separator = u8_to_list_sep(r.read_u8()?)
                             .ok_or_else(|| bad("invalid ListSeparator tag"))?;
-                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 40)?;
+                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
                         if n == 0 {
                             DecodedNode::Val(CssValue::List {
                                 separator,
@@ -258,7 +258,7 @@ pub(super) fn read_css_value(
                 }
             }
             Want::Calc => {
-                r.charge_bytes(32)?;
+                r.charge_bytes(16)?;
                 match r.read_u8()? {
                     0 => DecodedNode::Calc(CalcExpr::Number(r.read_f64()?)),
                     1 => DecodedNode::Calc(CalcExpr::Const(
@@ -339,7 +339,7 @@ pub(super) fn read_css_value(
                         continue;
                     }
                     11 => {
-                        let n = r.read_count(1024, 32)?;
+                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 16)?;
                         if n == 0 {
                             DecodedNode::Calc(CalcExpr::Min(Vec::new()))
                         } else {
@@ -357,7 +357,7 @@ pub(super) fn read_css_value(
                         }
                     }
                     12 => {
-                        let n = r.read_count(1024, 32)?;
+                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 16)?;
                         if n == 0 {
                             DecodedNode::Calc(CalcExpr::Max(Vec::new()))
                         } else {
@@ -385,7 +385,7 @@ pub(super) fn read_css_value(
                     }
                     14 => {
                         let name = r.read_owned_str(strings)?;
-                        let n = r.read_count(256, 32)?;
+                        let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 16)?;
                         if n == 0 {
                             DecodedNode::Calc(CalcExpr::MathFn {
                                 name,

@@ -13,7 +13,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Foundation::FreeLibrary;
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_READING_DIRECTION,
@@ -62,15 +62,37 @@ pub(in crate::host) fn windows_system_font_provider() -> Arc<dyn SystemFontProvi
 
 struct WindowsDynamicFontProvider;
 
+struct HModuleGuard(Option<HMODULE>);
+
+impl HModuleGuard {
+    fn into_raw(mut self) -> HMODULE {
+        self.0.take().expect("HModuleGuard consumed once")
+    }
+}
+
+impl Drop for HModuleGuard {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // 安全：仅在初始化中途失败、且所有依赖 `dwrite.dll` 的 COM 接口已按逆序析构后，
+            // 才释放由 `LoadLibraryExW` 获得的模块句柄，避免泄露加载计数。
+            unsafe {
+                let _ = FreeLibrary(module);
+            }
+        }
+    }
+}
+
 struct DWriteDynamicState {
     collection: IDWriteFontCollection,
     fallback: Option<IDWriteFontFallback>,
     map_buf: Vec<u16>,
+    _module: HMODULE,
 }
 
 // 安全：DirectWrite 共享工厂（`DWRITE_FACTORY_TYPE_SHARED`）及其产出的只读系统集合
 // `IDWriteFontCollection` 与 `IDWriteFontFallback` 按 Microsoft DirectWrite 文档为自由线程
-// COM 对象，并由外层 `Mutex` 串行保护对 `map_buf` 与查询方法的访问。
+// COM 对象，模块句柄 `_module` 为不透明进程级句柄；整体保存在 `OnceLock<Option<Mutex<...>>>`
+// 中永不卸载，并由外层 `Mutex` 串行保护对 `map_buf` 与查询方法的访问。
 unsafe impl Send for DWriteDynamicState {}
 
 static DWRITE_STATE: OnceLock<Option<Mutex<DWriteDynamicState>>> = OnceLock::new();
@@ -82,15 +104,19 @@ fn dwrite_state() -> Option<&'static Mutex<DWriteDynamicState>> {
 }
 
 fn init_dwrite_dynamic() -> Option<DWriteDynamicState> {
+    // 先创建 `module_guard`，利用局部变量逆序析构保证任何后续失败路径都在 `factory`/
+    // `collection`/`fallback` 释放后再调用 `FreeLibrary`，消除悬垂 COM 虚表与句柄泄露。
     // 安全：限定 `LOAD_LIBRARY_SEARCH_SYSTEM32` 仅从 `%SystemRoot%\System32` 动态加载
-    // `dwrite.dll`（防范当前目录 DLL 劫持）并解析 `DWriteCreateFactory` 导出符号；
-    // 返回的模块句柄与 COM 接口保存在进程级 `OnceLock` 中永不卸载，无悬垂代码页风险。
+    // `dwrite.dll`，防范当前目录 DLL 劫持。
+    let module_guard = HModuleGuard(Some(unsafe {
+        LoadLibraryExW(w!("dwrite.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?
+    }));
+    let module = module_guard.0?;
+
+    // 安全：`module` 刚由 `LoadLibraryExW` 加载成功且受 `module_guard` 存活保护；
+    // `DWriteCreateFactoryFn` 签名与 Microsoft `dwrite.h` 一致。
     let factory: IDWriteFactory = unsafe {
-        let module = LoadLibraryExW(w!("dwrite.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-        let Some(proc) = GetProcAddress(module, s!("DWriteCreateFactory")) else {
-            let _ = FreeLibrary(module);
-            return None;
-        };
+        let proc = GetProcAddress(module, s!("DWriteCreateFactory"))?;
         let create_factory: DWriteCreateFactoryFn = std::mem::transmute(proc);
         let mut raw_factory: *mut c_void = std::ptr::null_mut();
         let hr = create_factory(
@@ -99,7 +125,6 @@ fn init_dwrite_dynamic() -> Option<DWriteDynamicState> {
             &mut raw_factory,
         );
         if hr.is_err() || raw_factory.is_null() {
-            let _ = FreeLibrary(module);
             return None;
         }
         IDWriteFactory::from_raw(raw_factory)
@@ -116,10 +141,12 @@ fn init_dwrite_dynamic() -> Option<DWriteDynamicState> {
         unsafe { f2.GetSystemFontFallback().ok() }
     });
 
+    // 所有 COM 对象初始化成功后，移交 `HMODULE` 到 `DWriteDynamicState` 并驻留 `OnceLock`。
     Some(DWriteDynamicState {
         collection,
         fallback,
         map_buf: Vec::new(),
+        _module: module_guard.into_raw(),
     })
 }
 
@@ -608,6 +635,8 @@ mod tests {
                     <text aria:label="star">"Star ⭐"</text>
                     <text aria:label="missing_fam" style="font-family: 'NonExistentFont913'">"Hello World"</text>
                     <text aria:label="next_arrow" class="font-serif">"Next ⟶"</text>
+                    <text aria:label="greek_after_math" style="font-family: 'NonExistentFont913'">"αβγ"</text>
+                    <text aria:label="cyrl_digits" style="font-family: 'NonExistentFont913'">"Привет 123"</text>
                     <text aria:label="cyrl_arrow" class="font-serif">"Привет ⟶"</text>
                     <text aria:label="mixed_emoji" class="font-serif">"Hello 🚀 你好"</text>
                     <text aria:label="math_ttc" style="font-family: math">"x"</text>
@@ -649,6 +678,20 @@ mod tests {
             "missing font-family must fall back to Segoe UI rather than Segoe UI Emoji"
         );
         let _ = assert_no_tofu("next_arrow");
+        let greek_after_math = assert_no_tofu("greek_after_math");
+        assert_eq!(
+            greek_after_math.text()[0].font().data.as_ref().len(),
+            ref_latin.text()[0].font().data.as_ref().len(),
+            "Greek after `Next ⟶` must resolve Segoe UI rather than being hijacked by Cambria Math"
+        );
+        let cyrl_digits = assert_no_tofu("cyrl_digits");
+        for run in cyrl_digits.text() {
+            assert_eq!(
+                run.font().data.as_ref().len(),
+                ref_latin.text()[0].font().data.as_ref().len(),
+                "Cyrillic + digits after `Star ⭐` must stay on Segoe UI rather than Segoe UI Emoji"
+            );
+        }
         let _ = assert_no_tofu("cyrl_arrow");
         let _ = assert_no_tofu("mixed_emoji");
         let _ = assert_no_tofu("math_ttc");
@@ -674,7 +717,7 @@ mod tests {
             .expect("Windows has Consolas");
         let consolas_bytes = std::fs::read(&consolas.files[0].path).expect("read consola.ttf");
         let assets = TextAssets::new("Consolas")
-            .with_font(FontAsset::new(consolas_bytes))
+            .with_font(FontAsset::new(consolas_bytes.clone()))
             .with_system_fallback(true);
         let mut asset_cache =
             SceneCache::with_text_assets_and_provider(assets, provider).expect("asset cache");
@@ -720,6 +763,52 @@ mod tests {
         assert!(
             matches!(err, SceneError::UnknownFontFamily { .. }),
             "expected UnknownFontFamily, got {err:?}"
+        );
+
+        // 3. TextAssets 将 `.ttc` 同胞族 `Cambria Math` 设为主族、`Cambria` 设为回退族时，
+        //    必须完整解析 `Cambria` 的独立粗斜体文件（cambriaz.ttf），而非被 `cambria.ttc` 已有族名短路。
+        let ttc_assets = TextAssets::new("Cambria Math")
+            .with_fallback_family("Cambria")
+            .with_font(FontAsset::new(consolas_bytes))
+            .with_system_fallback(true);
+        let mut ttc_cache =
+            SceneCache::with_text_assets_and_provider(ttc_assets, windows_system_font_provider())
+                .expect("ttc asset cache");
+        let mut rt_ttc = Runtime::new();
+        rt_ttc
+            .mount(|| {
+                view! {
+                    root = ::zenui_runtime;
+                    <view class="flex flex-col gap-1">
+                        <text aria:label="ttc_reg" style="font-family: 'Cambria'; font-weight: 400">"Normal"</text>
+                        <text aria:label="ttc_bi" style="font-family: 'Cambria'; font-weight: 700; font-style: italic">"Bold Italic"</text>
+                    </view>
+                }
+            })
+            .expect("mount ttc");
+        let snap_ttc = rt_ttc.presentation().expect("snap ttc");
+        let scene_ttc =
+            Scene::build_cached(&snap_ttc, vp, &env, &paths, &mut ttc_cache).expect("scene ttc");
+        let ttc_face = |label: &str| {
+            let id = snap_ttc.find_label(label).expect(label).id();
+            let el = scene_ttc
+                .elements()
+                .iter()
+                .find(|e| e.id() == id)
+                .expect("element");
+            assert!(!el.text().is_empty());
+            for run in el.text() {
+                for g in run.glyphs() {
+                    assert_ne!(g.id, 0, "`{label}` must not emit .notdef");
+                }
+            }
+            let f = el.text()[0].font();
+            (f.data.as_ref().len(), f.index)
+        };
+        assert_ne!(
+            ttc_face("ttc_reg"),
+            ttc_face("ttc_bi"),
+            "TextAssets Cambria fallback after Cambria Math must load cambriaz.ttf for Bold Italic"
         );
     }
 }

@@ -5,8 +5,9 @@
 //! 字形面按需惰性读盘并注册进局部 `Collection`，跨窗口经进程级 `OnceLock` 共享。
 //! 通用族映射严格对齐 `fontique` 的 Windows DirectWrite 默认表（仅绑定 `SystemUi -> Segoe UI`
 //! 与 `Monospace -> Consolas`，不覆写 `SansSerif`/`Ui*`）。遇到未覆盖字形（如 CJK、Emoji）、
-//! 非常规字重/斜体/拉伸、非内置家族或可能已安装的前缀族名时，由上层一次性切换至完整系统
-//! `FontContext::new()`，确保启动快路径与全量系统集合 100% 整形等价。
+//! 非常规字重/斜体/拉伸、非内置家族或可能已安装的前缀族名时，由上层一次性切换至宿主注入的
+//! `SystemFontProvider` 动态集合（或启用 `system-fonts` 时的完整 `FontContext::new()`），
+//! 确保启动快路径与全量系统集合 100% 整形等价。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

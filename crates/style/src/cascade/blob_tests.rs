@@ -183,12 +183,17 @@ fn inline_decl_blob_roundtrip_and_cached_hydration() {
     let blob = encode_inline_decls(&parsed);
     let decoded = decode_inline_decls(&blob).expect("decode ZCI1");
     assert_eq!(decoded, parsed);
+    assert!(
+        decoded.iter().all(|d| d.is_checked_current()),
+        "decoded ZCI1 declarations must preserve checked_current flag"
+    );
 
     let leaked: &'static [u8] = Box::leak(blob.into_boxed_slice());
     static CACHE: OnceLock<Box<[InlineDecl]>> = OnceLock::new();
     let cached1 = InlineDecl::from_compiled_blob_cached(&CACHE, leaked).expect("hydrate");
     let cached2 = InlineDecl::from_compiled_blob_cached(&CACHE, leaked).expect("hit");
     assert_eq!(cached1, parsed.as_slice());
+    assert!(cached1.iter().all(|d| d.is_checked_current()));
     assert!(std::ptr::eq(cached1.as_ptr(), cached2.as_ptr()));
 }
 
@@ -490,14 +495,66 @@ fn forged_checked_current_and_structural_corruption_fail_in_phase1_without_pool_
 }
 
 #[test]
-fn cross_process_determinism_and_mixed_descendant_filter_roundtrip() {
-    // 故意先以相反顺序向全局 RELATION_POOL 驻留 `.det-b:hover`，再编译 `.det-a:hover .x, .det-b:hover .x`，
-    // 确认 v2 载荷完全不依赖进程全局 CompoundId 分配序，并正确重建 descendant_filter 与关系计划。
-    let _pre = CompiledSheet::parse_css(
-        ".det-b:hover .det-y { color: blue; }",
+#[ignore = "subprocess helper invoked by cross_process_determinism_and_mixed_descendant_filter_roundtrip"]
+fn subprocess_emit_deterministic_blob_helper() {
+    let seed = std::env::var("ZENUI_BLOB_DET_SEED").unwrap_or_else(|_| "forward".to_owned());
+    let pre_css = if seed == "reverse" {
+        ".det-b:hover .det-y { color: blue; --det-seed-2: 2px; --det-seed-1: 1px; }"
+    } else {
+        ".det-a:hover .det-y { color: blue; --det-seed-1: 1px; --det-seed-2: 2px; }"
+    };
+    let _pre = CompiledSheet::parse_css(pre_css, CapabilityMatrix::CURRENT).expect("seed");
+    let sheet = CompiledSheet::parse_css(
+        ".det-a:hover .det-x, .det-b:hover .det-x, .det-local { color: red; --det-seed-1: 1px; --det-seed-2: 2px; }",
         CapabilityMatrix::CURRENT,
     )
-    .expect("seed .det-b first");
+    .expect("parse target sheet");
+    let blob = encode_compiled_sheet(&sheet);
+    let mut hex = String::with_capacity(blob.len() * 2);
+    for b in blob {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    println!("ZENUI_BLOB_HEX={hex}");
+}
+
+#[test]
+fn cross_process_determinism_and_mixed_descendant_filter_roundtrip() {
+    // 1. 真正派生两个独立子进程，以相反的全局 RELATION_POOL / PROP_INTERNER 预热顺序编译同一 CSS，
+    //    验证两进程产出的 v2 ZCS1 字节流严格逐字节相等，杜绝进程全局 ID 泄露。
+    let exe = std::env::current_exe().expect("current test binary");
+    let run_seed = |seed: &str| -> String {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "cascade::blob_decode::tests::subprocess_emit_deterministic_blob_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("ZENUI_BLOB_DET_SEED", seed)
+            .output()
+            .expect("spawn subprocess determinism helper");
+        assert!(
+            out.status.success(),
+            "subprocess helper failed ({seed}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("ZENUI_BLOB_HEX="))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("missing ZENUI_BLOB_HEX marker in stdout: {stdout}"))
+    };
+    let hex_forward = run_seed("forward");
+    let hex_reverse = run_seed("reverse");
+    assert!(!hex_forward.is_empty());
+    assert_eq!(
+        hex_forward, hex_reverse,
+        "independent processes with opposite global interning history must emit identical ZCS1 bytes"
+    );
+
+    // 2. 同进程内验证混合后代过滤器、关系依赖与伪元素掩码在往返后精确还原。
     let sheet_a = CompiledSheet::parse_css(
         ".det-a:hover .det-x, .det-b:hover .det-x, .det-local { color: red; }",
         CapabilityMatrix::CURRENT,
@@ -583,6 +640,71 @@ fn boundary_deep_nesting_and_large_collections_roundtrip() {
     let big_decls_decoded =
         decode_inline_decls(&encode_inline_decls(&big_decls)).expect("decode 65537 inline decls");
     assert_eq!(big_decls_decoded.len(), 65_537);
+
+    // 5. 10 层 `calc(var(--v, ...) + 1px × 58)`（约 600 迭代帧）必须往返成功。
+    let mut nested_calc_var = "1px".to_owned();
+    for _ in 0..10 {
+        nested_calc_var = format!("calc(var(--cv, {nested_calc_var}){})", " + 1px".repeat(58));
+    }
+    let ncv_css = format!("width: {nested_calc_var}");
+    let ncv_parsed = InlineDecl::parse_css(&ncv_css, CapabilityMatrix::CURRENT)
+        .expect("parse 10-deep calc(var + 58 ops)");
+    let ncv_decoded = decode_inline_decls(&encode_inline_decls(&ncv_parsed))
+        .expect("decode 10-deep calc(var + 58 ops)");
+    assert_eq!(ncv_decoded, ncv_parsed);
+
+    // 6. 与 zenui-css 解析域对齐：1025 个单复合简单选择器、257 分支 `@property` union、257 标签 `:lang(...)`。
+    let long_compound_css = format!("{} {{ padding-top: 4px; }}", ".a".repeat(1_025));
+    let long_compound = CompiledSheet::parse_css(&long_compound_css, CapabilityMatrix::CURRENT)
+        .expect("parse 1025 simples in one compound");
+    let long_compound_dec =
+        decode_compiled_sheet(&encode_compiled_sheet(&long_compound)).expect("decode 1025 simples");
+    assert_eq!(long_compound_dec.rule_count(), 1);
+
+    let union_branches = (0..257)
+        .map(|i| format!("a{i}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let union_css = format!(
+        "@property --blob-union-257 {{ syntax: \"{union_branches}\"; inherits: false; initial-value: a0; }}"
+    );
+    let union_sheet = CompiledSheet::parse_css(&union_css, CapabilityMatrix::CURRENT)
+        .expect("parse 257-branch @property union");
+    let union_blob = encode_compiled_sheet(&union_sheet);
+    let union_dec = decode_compiled_sheet(&union_blob).expect("decode 257-branch @property union");
+    assert_eq!(union_dec.property_count(), 1);
+    assert_eq!(encode_compiled_sheet(&union_dec), union_blob);
+
+    let lang_tags = vec!["en"; 257].join(",");
+    let lang_css = format!(":lang({lang_tags}) {{ color: red; }}");
+    let lang_sheet = CompiledSheet::parse_css(&lang_css, CapabilityMatrix::FULL_CASCADE)
+        .expect("parse 257-tag :lang");
+    let lang_dec =
+        decode_compiled_sheet(&encode_compiled_sheet(&lang_sheet)).expect("decode 257-tag :lang");
+    assert_eq!(lang_dec.rule_count(), 1);
+
+    // 7. 合法高频复用短/长字符串：12,000 项 `font-family`、20,000 重复 `.a` 选择器、4,000 条共享 200B 类名规则。
+    let ff_css = format!("font-family: {}", vec!["a"; 12_000].join(","));
+    let ff_parsed =
+        InlineDecl::parse_css(&ff_css, CapabilityMatrix::CURRENT).expect("parse 12k font-family");
+    let ff_decoded =
+        decode_inline_decls(&encode_inline_decls(&ff_parsed)).expect("decode 12k font-family");
+    assert_eq!(ff_decoded, ff_parsed);
+
+    let rep_sel_css = format!("{} {{ padding-top: 4px; }}", vec![".a"; 20_000].join(","));
+    let rep_sel_sheet = CompiledSheet::parse_css(&rep_sel_css, CapabilityMatrix::CURRENT)
+        .expect("parse 20k repeated .a");
+    let rep_sel_dec = decode_compiled_sheet(&encode_compiled_sheet(&rep_sel_sheet))
+        .expect("decode 20k repeated .a");
+    assert_eq!(rep_sel_dec.rule_count(), 1);
+
+    let cls200 = "c".repeat(200);
+    let rep_rules_css = format!(".{cls200} {{ padding-top: 4px; }}").repeat(4_000);
+    let rep_rules_sheet = CompiledSheet::parse_css(&rep_rules_css, CapabilityMatrix::CURRENT)
+        .expect("parse 4k rules sharing 200B class");
+    let rep_rules_dec = decode_compiled_sheet(&encode_compiled_sheet(&rep_rules_sheet))
+        .expect("decode 4k rules sharing 200B class");
+    assert_eq!(rep_rules_dec.rule_count(), 4_000);
 }
 
 #[test]
@@ -667,15 +789,6 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
     assert!(!value_pool_contains_custom_raw(unused_val));
 
     // 4. 伪造 `match_subject_directly = true` 到非 `:scope` 规则必须拒绝。
-    let dyn_ct = CompiledSheet::parse_css(
-        ".a:hover { container-type: inline-size; }",
-        CapabilityMatrix::FULL_CASCADE,
-    )
-    .expect("FULL_CASCADE parses conditional container-type");
-    let mut forged_msd = encode_compiled_sheet(&dyn_ct);
-    forged_msd[8] |= 1; // checked_current = true
-    // Locate rule section byte: in this minimal sheet, rule flags is right after rule_count=1.
-    // Re-verify by decoding a clean copy? Better: build exact manual forged rule with match_subject_directly=1 on `.a`.
     let mut msd_blob = BlobWriter::new();
     msd_blob.write_bytes(&MAGIC_SHEET);
     msd_blob.write_u32(BLOB_ABI_HASH);
@@ -768,6 +881,29 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
         ),
         Err(super::super::sheet::SheetParseError::Capability(_))
     ));
+    let mut lowered_kf = super::super::LoweredSheetBuilder::new(CapabilityMatrix::CURRENT);
+    let kf_decls = [("content".to_owned(), "\"x\"".to_owned())];
+    assert!(matches!(
+        lowered_kf.push_lowered_keyframes(
+            "k",
+            &[super::super::LoweredKeyframeStop {
+                offsets_bp: &[0],
+                decls: &kf_decls,
+            }],
+        ),
+        Err(super::super::sheet::SheetParseError::Capability(_))
+    ));
+    let kf_full = CompiledSheet::parse_css(
+        "@keyframes k { from { content: \"x\"; } to { opacity: 1; } }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("FULL_CASCADE parses keyframes content");
+    let mut forged_kf = encode_compiled_sheet(&kf_full);
+    forged_kf[8] |= 1; // checked_current = true
+    assert!(matches!(
+        decode_compiled_sheet(&forged_kf),
+        Err(super::super::sheet::SheetParseError::Capability(_))
+    ));
 
     // 8. `Sheet::interned_compiled_blob` 遇到坏载荷返回专用 `InvalidCompiledBlob` 哨兵而非池满载。
     let bad_sheet = Sheet::interned_compiled_blob(&["bad-blob-tok-sentinel-913"], b"BAD!");
@@ -785,10 +921,16 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
         Err(StyleSetInternError::InvalidCompiledBlob)
     );
 
-    // 9. `SheetRef::EMPTY` 规范空表身份等价性（与 `SheetRef::new(&Sheet::EMPTY)` 同相等同哈希）。
-    let promoted_empty = SheetRef::new(&Sheet::EMPTY);
+    // 9. `SheetRef::EMPTY` 规范空表身份等价性与 `StyleSet` 规范去重。
+    static OTHER_EMPTY_A: Sheet = Sheet::EMPTY;
+    static OTHER_EMPTY_B: Sheet = Sheet::EMPTY;
+    let promoted_empty = SheetRef::new(&OTHER_EMPTY_A);
     assert!(SheetRef::EMPTY.is_empty());
     assert!(promoted_empty.is_empty());
+    assert!(!std::ptr::eq(
+        SheetRef::EMPTY.sheet(),
+        promoted_empty.sheet()
+    ));
     assert_eq!(SheetRef::EMPTY, promoted_empty);
     let mut h1 = std::collections::hash_map::DefaultHasher::new();
     let mut h2 = std::collections::hash_map::DefaultHasher::new();
@@ -798,6 +940,118 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
         std::hash::Hasher::finish(&h1),
         std::hash::Hasher::finish(&h2)
     );
+    let mut comp_x = ComposeInput::new();
+    comp_x.push_caller(SheetRef::new(&OTHER_EMPTY_A));
+    comp_x.push_caller(SheetRef::new(&OTHER_EMPTY_B));
+    let mut comp_y = ComposeInput::new();
+    comp_y.push_caller(SheetRef::EMPTY);
+    comp_y.push_caller(SheetRef::EMPTY);
+    assert_eq!(comp_x, comp_y);
+    assert_eq!(
+        Compose::run(comp_x).expect("compose empty a+b"),
+        Compose::run(comp_y).expect("compose empty canonical")
+    );
+
+    // 10. 静态 CURRENT 入口（`interned_compiled_blob` / `scope_compiled_blob` / `from_compiled_blob_cached`）
+    //     必须拒绝 `checked_current = false` 的 FULL_CASCADE 载荷，且在 Phase 1 拦截、零污染全局池。
+    let full_prop_src = "--blob-full-cascade-source-prop";
+    let full_prop_sentinel = "--blob-full-cascade-reject-prop";
+    let full_inline_src = "--blob-full-cascade-inline-src1";
+    let full_inline_sentinel = "--blob-full-cascade-inline-prop";
+    assert_eq!(full_prop_src.len(), full_prop_sentinel.len());
+    assert_eq!(full_inline_src.len(), full_inline_sentinel.len());
+    assert!(CustomPropId::lookup_existing(full_prop_sentinel).is_none());
+    assert!(CustomPropId::lookup_existing(full_inline_sentinel).is_none());
+    let full_only_sheet = CompiledSheet::parse_css(
+        ".x { mask-type: luminance; --blob-full-cascade-source-prop: 1px; }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("FULL_CASCADE parses mask-type");
+    let mut full_sheet_bytes = encode_compiled_sheet(&full_only_sheet);
+    let pos = full_sheet_bytes
+        .windows(full_prop_src.len())
+        .position(|w| w == full_prop_src.as_bytes())
+        .expect("locate source prop in encoded ZCS1");
+    full_sheet_bytes[pos..pos + full_prop_sentinel.len()]
+        .copy_from_slice(full_prop_sentinel.as_bytes());
+    let full_sheet_blob: &'static [u8] = Box::leak(full_sheet_bytes.into_boxed_slice());
+    let rejected_intern =
+        Sheet::interned_compiled_blob(&["full-cascade-reject-tok"], full_sheet_blob);
+    assert!(rejected_intern.is_invalid_compiled_blob());
+    assert_eq!(
+        Compose::run(ComposeInput::new().with_caller(rejected_intern)),
+        Err(StyleSetInternError::InvalidCompiledBlob)
+    );
+    static REJECTED_SCOPE_SLOT: OnceLock<CompiledSheet> = OnceLock::new();
+    let rejected_scope = Sheet::scope_compiled_blob(&["x"], full_sheet_blob, &REJECTED_SCOPE_SLOT);
+    assert!(rejected_scope.try_compiled_ref().is_err());
+    assert!(CustomPropId::lookup_existing(full_prop_sentinel).is_none());
+
+    let full_inline = InlineDecl::parse_css(
+        "mask-type: luminance; --blob-full-cascade-inline-src1: 1px;",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("FULL_CASCADE parses inline mask-type");
+    let mut full_inline_bytes = encode_inline_decls(&full_inline);
+    let ipos = full_inline_bytes
+        .windows(full_inline_src.len())
+        .position(|w| w == full_inline_src.as_bytes())
+        .expect("locate source prop in encoded ZCI1");
+    full_inline_bytes[ipos..ipos + full_inline_sentinel.len()]
+        .copy_from_slice(full_inline_sentinel.as_bytes());
+    let full_inline_blob: &'static [u8] = Box::leak(full_inline_bytes.into_boxed_slice());
+    static REJECTED_INLINE_CACHE: OnceLock<Box<[InlineDecl]>> = OnceLock::new();
+    assert!(
+        InlineDecl::from_compiled_blob_cached(&REJECTED_INLINE_CACHE, full_inline_blob).is_err()
+    );
+    assert!(CustomPropId::lookup_existing(full_inline_sentinel).is_none());
+
+    // 11. 伪造 `@property` 的非法语法节点（`Multiplier(TransformList)` 与 CSS-wide 关键字 `Ident("initial")`）
+    //     必须在 Phase 1 拒绝，零写入自定义属性池。
+    for (prop_name, write_syntax) in [
+        (
+            "--blob-forged-mult-tlist",
+            Box::new(|w: &mut BlobWriter| {
+                w.write_u8(18); // Multiplier
+                w.write_u8(0); // '+'
+                w.write_u8(15); // TransformList (forbidden inside Multiplier)
+            }) as Box<dyn Fn(&mut BlobWriter)>,
+        ),
+        (
+            "--blob-forged-csswide-ident",
+            Box::new(|w: &mut BlobWriter| {
+                w.write_u8(16); // Ident
+                w.write_varint(1); // "initial"
+            }) as Box<dyn Fn(&mut BlobWriter)>,
+        ),
+    ] {
+        assert!(CustomPropId::lookup_existing(prop_name).is_none());
+        let mut forged_prop = BlobWriter::new();
+        forged_prop.write_bytes(&MAGIC_SHEET);
+        forged_prop.write_u32(BLOB_ABI_HASH);
+        forged_prop.write_u8(1); // checked_current = true
+        for_strings(&mut forged_prop, &[prop_name, "initial"]);
+        forged_prop.write_varint(1); // custom_props
+        forged_prop.write_varint(0);
+        forged_prop.write_varint(0); // pool
+        forged_prop.write_varint(0); // rules
+        forged_prop.write_varint(1); // properties
+        forged_prop.write_varint(0); // prop_idx
+        write_syntax(&mut forged_prop);
+        forged_prop.write_bool(false); // inherits
+        forged_prop.write_opt_varint(None); // initial_value
+        forged_prop.write_varint(0); // conditions
+        forged_prop.write_opt_varint(None); // layer
+        forged_prop.write_varint(0); // keyframes
+        forged_prop.write_varint(0); // layer_order
+        forged_prop.write_varint(0); // hooks
+        forged_prop.write_varint(0); // theme_defaults
+        assert!(
+            decode_compiled_sheet(&forged_prop.into_bytes()).is_err(),
+            "forged @property syntax for `{prop_name}` must be rejected"
+        );
+        assert!(CustomPropId::lookup_existing(prop_name).is_none());
+    }
 }
 
 fn for_strings(w: &mut super::super::blob_codec::BlobWriter, items: &[&str]) {
