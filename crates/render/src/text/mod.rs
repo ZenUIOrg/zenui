@@ -846,12 +846,12 @@ impl TextShaper {
                 // 保留并补齐全部静态启动字面，再把提供器可用的部分族增量注册到当前集合，
                 // 既维持拉丁/等宽回退不断裂，又保证 `dyn_state` 内部缓存与 `self.fonts` 严格一致。
                 if let Some(boot) = win_boot_fonts::get() {
-                    for idx in 0..10 {
+                    for idx in 0..win_boot_fonts::FACE_COUNT {
                         let _ = boot.ensure_registered(
                             &mut self.fonts,
                             &mut self.boot_registered_mask,
                             &[idx],
-                            idx >= 6,
+                            idx >= win_boot_fonts::MONO_400_N,
                         );
                     }
                 }
@@ -861,13 +861,12 @@ impl TextShaper {
             self.fonts = FontContext::new();
         } else if let Some(boot) = win_boot_fonts::get() {
             // 无宿主动态提供器且编译期关闭 `system-fonts` 时保留全部可用静态启动面，避免清空回退成无字体集合。
-            let all = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-            for idx in all {
+            for idx in 0..win_boot_fonts::FACE_COUNT {
                 let _ = boot.ensure_registered(
                     &mut self.fonts,
                     &mut self.boot_registered_mask,
                     &[idx],
-                    idx >= 6,
+                    idx >= win_boot_fonts::MONO_400_N,
                 );
             }
         }

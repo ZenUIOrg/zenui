@@ -10,9 +10,8 @@ use zenui_css::selector::{
 };
 
 use super::super::blob_codec::{
-    BlobReader, MAX_BLOB_COLLECTION_LEN, MAX_PSEUDO_ELEMENT_CHAIN, MAX_SELECTOR_STACK_FRAMES,
-    StringTable, check_bounded_depth, u8_to_attr_case, u8_to_attr_ns, u8_to_combinator,
-    u8_to_text_dir,
+    BlobReader, MAX_PSEUDO_ELEMENT_CHAIN, MAX_SELECTOR_STACK_FRAMES, StringTable,
+    check_bounded_depth, u8_to_attr_case, u8_to_attr_ns, u8_to_combinator, u8_to_text_dir,
 };
 use super::super::sheet::SheetParseError;
 use super::bad;
@@ -169,7 +168,7 @@ pub(super) fn read_selector_list(
     strings: &mut StringTable<'_>,
     policy: SelectorDecodePolicy,
 ) -> Result<SelectorList, SheetParseError> {
-    let root_count = r.read_count::<ComplexSelector>(MAX_BLOB_COLLECTION_LEN)?;
+    let root_count = r.read_count::<ComplexSelector>(usize::MAX)?;
     if root_count == 0 {
         return Err(bad("empty SelectorList in compiled style blob"));
     }
@@ -218,7 +217,7 @@ pub(super) fn read_selector_list(
                     )?)),
                     _ => return Err(bad("invalid ElementSelector tag in compiled style blob")),
                 };
-                let simple_count = r.read_count::<SimpleSelector>(MAX_BLOB_COLLECTION_LEN)?;
+                let simple_count = r.read_count::<SimpleSelector>(usize::MAX)?;
                 if simple_count > 0 {
                     push_sel_frame(
                         &mut frames,
@@ -688,7 +687,7 @@ fn read_pseudo_class_step(
                 52 => ComplexListPseudoKind::Is,
                 _ => ComplexListPseudoKind::Where,
             };
-            let n = r.read_count::<ComplexSelector>(MAX_BLOB_COLLECTION_LEN)?;
+            let n = r.read_count::<ComplexSelector>(usize::MAX)?;
             if n == 0 {
                 return match kind {
                     ComplexListPseudoKind::Is => Ok(Ok(PseudoClass::Is(Vec::new()))),
@@ -731,7 +730,7 @@ fn read_pseudo_class_step(
             u8_to_text_dir(r.read_u8()?).ok_or_else(|| bad("invalid TextDirection tag"))?,
         ),
         50 => {
-            let n = r.read_count::<String>(MAX_BLOB_COLLECTION_LEN)?;
+            let n = r.read_count::<String>(usize::MAX)?;
             if n == 0 {
                 return Err(bad("empty :lang() tag list in compiled style blob"));
             }
@@ -752,7 +751,7 @@ fn read_pseudo_class_step(
                 return Err(bad("nested :has() is not allowed in compiled style blob"));
             }
             let next_depth = check_bounded_depth(scope.nesting_depth, policy.max_nesting_depth)?;
-            let n = r.read_count::<RelativeSelector>(MAX_BLOB_COLLECTION_LEN)?;
+            let n = r.read_count::<RelativeSelector>(usize::MAX)?;
             if n == 0 {
                 return Err(bad("empty :has() selector list in compiled style blob"));
             }

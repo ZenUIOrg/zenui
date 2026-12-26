@@ -859,8 +859,9 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
     bad_author.write_bool(false);
     bad_author.write_varint(1); // canonical_raw = "1px"
     bad_author.write_varint(2); // author_raw = "var(--broken"
-    bad_author.write_u8(2); // Ident("1px")
-    bad_author.write_varint(1);
+    bad_author.write_u8(6); // Dimension(1.0, Unit::Px) matches canonical_raw "1px"
+    bad_author.write_f64(1.0);
+    bad_author.write_u8(0);
     bad_author.write_varint(1); // decls
     bad_author.write_bool(true); // checked_current
     bad_author.write_u8(1 << 6); // Custom

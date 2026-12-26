@@ -627,13 +627,15 @@ impl CapabilityMatrix {
         )
     }
 
-    /// 带叶子结果缓存的显式迭代 `CURRENT` `@supports` 静态求值，避免共享块多规则重复词法化。
+    /// 带叶子结果缓存与预算感知的显式迭代 `CURRENT` `@supports` 静态求值，
+    /// 在每个未缓存叶子词法化与写缓存前向 `BlobReader` 核验瞬时峰值与哈希表扩容预算。
     pub(super) fn evaluate_supports_current_cached<'a>(
         self,
+        r: &mut super::blob_codec::BlobReader<'_>,
         cond: &'a SupportsCondition,
         decl_cache: &mut std::collections::HashMap<(&'a str, &'a str), bool>,
         sel_cache: &mut std::collections::HashMap<&'a str, bool>,
-    ) -> bool {
+    ) -> Result<bool, super::sheet::SheetParseError> {
         enum EvalFrame<'a> {
             Not,
             AndRhs(&'a SupportsCondition),
@@ -648,6 +650,11 @@ impl CapabilityMatrix {
                     if let Some(&cached) = decl_cache.get(&key) {
                         cached
                     } else {
+                        r.check_css_tokenize_transient(key.1, true, 3)?;
+                        r.charge_hash_growth::<((&str, &str), bool)>(
+                            decl_cache.len(),
+                            decl_cache.capacity(),
+                        )?;
                         let res = self.evaluate_supports_current_decl(key.0, key.1);
                         decl_cache.insert(key, res);
                         res
@@ -658,6 +665,11 @@ impl CapabilityMatrix {
                     if let Some(&cached) = sel_cache.get(key) {
                         cached
                     } else {
+                        r.check_css_tokenize_transient(key, true, 3)?;
+                        r.charge_hash_growth::<(&str, bool)>(
+                            sel_cache.len(),
+                            sel_cache.capacity(),
+                        )?;
                         let res = self.evaluate_supports_current_selector(key);
                         sel_cache.insert(key, res);
                         res
@@ -684,7 +696,7 @@ impl CapabilityMatrix {
             };
             loop {
                 match frames.pop() {
-                    None => return val,
+                    None => return Ok(val),
                     Some(EvalFrame::Not) => val = !val,
                     Some(EvalFrame::AndRhs(rhs)) => {
                         if val {

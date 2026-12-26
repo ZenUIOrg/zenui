@@ -442,6 +442,39 @@ fn stacking_and_outline_classes_lower_through_tailwind_4() {
             .self_states
             .contains(zenui_style::cascade::PseudoStateFlags::FOCUS_VISIBLE)
     );
+    let env = zenui_style::cascade::Environment::new();
+    let resolved = zenui_style::cascade::Resolve::resolve_layers(
+        &zenui_style::cascade::StyleLayers {
+            utilities: &[&sheet],
+            ..zenui_style::cascade::StyleLayers::EMPTY
+        },
+        &zenui_style::cascade::Facts::standalone(
+            zenui_style::cascade::NodeFacts::new("view").with_classes([
+                "absolute",
+                "z-50",
+                "focus-visible:outline-2",
+                "focus-visible:outline-ring",
+                "outline-offset-2",
+                "rounded-lg",
+            ]),
+        ),
+        &zenui_style::cascade::Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve stacking and outline sheet");
+    assert_eq!(
+        resolved.layout.position,
+        zenui_style::cascade::PositionVal::Absolute
+    );
+    assert_eq!(
+        resolved.layout.z_index,
+        zenui_style::cascade::ZIndexVal::Integer(50)
+    );
+    assert_eq!(
+        resolved.paint.outline_offset,
+        zenui_style::cascade::FixedPx::from_px_i32(2)
+    );
 }
 
 #[test]
@@ -463,6 +496,37 @@ fn stacked_and_data_variant_classes_lower_through_tailwind_4() {
             .self_states
             .contains(zenui_style::cascade::PseudoStateFlags::HOVER)
     );
+    let env = zenui_style::cascade::Environment::new();
+    let resolved = zenui_style::cascade::Resolve::resolve_layers(
+        &zenui_style::cascade::StyleLayers {
+            utilities: &[&sheet],
+            ..zenui_style::cascade::StyleLayers::EMPTY
+        },
+        &zenui_style::cascade::Facts::standalone(
+            zenui_style::cascade::NodeFacts::new("view")
+                .with_classes([
+                    "dark:hover:bg-accent",
+                    "data-[size=lg]:w-4",
+                    "data-open:opacity-100",
+                ])
+                .with_attr("data-size", "lg")
+                .with_attr("data-open", ""),
+        ),
+        &zenui_style::cascade::Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve data-* sheet");
+    assert_eq!(
+        resolved.layout.width,
+        zenui_style::cascade::SizeValue::Length(zenui_style::cascade::LengthPercentage::Px(
+            zenui_style::cascade::FixedPx::from_px_i32(16),
+        ))
+    );
+    assert_eq!(
+        resolved.paint.opacity,
+        zenui_style::cascade::FixedFactor::ONE
+    );
 }
 
 #[test]
@@ -477,6 +541,31 @@ fn colons_inside_brackets_do_not_stack() {
     );
     let sheet = decode_first_sheet_blob(&expanded);
     assert!(sheet.rule_count() >= 1);
+    let env = zenui_style::cascade::Environment::new();
+    let resolved = zenui_style::cascade::Resolve::resolve_layers(
+        &zenui_style::cascade::StyleLayers {
+            utilities: &[&sheet],
+            ..zenui_style::cascade::StyleLayers::EMPTY
+        },
+        &zenui_style::cascade::Facts::standalone(
+            zenui_style::cascade::NodeFacts::new("view")
+                .with_classes(["data-[size=sm]:[--card-spacing:--spacing(3)]"])
+                .with_attr("data-size", "sm"),
+        ),
+        &zenui_style::cascade::Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve arbitrary property sheet");
+    let card_spacing = zenui_style::cascade::CustomPropId::lookup_existing("--card-spacing")
+        .expect("--card-spacing custom property must be interned");
+    assert!(
+        resolved
+            .custom
+            .as_ref()
+            .is_some_and(|c| c.values.contains_key(&card_spacing)),
+        "lowered sheet must define --card-spacing under data-size=sm"
+    );
 }
 
 #[test]
@@ -492,6 +581,37 @@ fn text_layout_classes_lower_through_tailwind_4() {
     );
     let sheet = decode_first_sheet_blob(&expanded);
     assert!(sheet.rule_count() >= 6);
+    let env = zenui_style::cascade::Environment::new();
+    let resolved = zenui_style::cascade::Resolve::resolve_layers(
+        &zenui_style::cascade::StyleLayers {
+            utilities: &[&sheet],
+            ..zenui_style::cascade::StyleLayers::EMPTY
+        },
+        &zenui_style::cascade::Facts::standalone(
+            zenui_style::cascade::NodeFacts::new("text").with_classes([
+                "truncate",
+                "line-clamp-2",
+                "underline",
+                "tracking-wide",
+                "break-words",
+                "break-all",
+                "whitespace-nowrap",
+            ]),
+        ),
+        &zenui_style::cascade::Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve text layout sheet");
+    assert_eq!(resolved.text.line_clamp, 2);
+    assert_eq!(
+        resolved.text.text_overflow,
+        zenui_style::cascade::TextOverflowVal::Ellipsis
+    );
+    assert_eq!(
+        resolved.text.text_wrap_mode,
+        zenui_style::cascade::TextWrapModeVal::Nowrap
+    );
 }
 
 #[test]

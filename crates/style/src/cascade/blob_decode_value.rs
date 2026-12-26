@@ -13,10 +13,10 @@ use zenui_css::value::{
 };
 
 use super::super::blob_codec::{
-    BlobReader, MAX_BLOB_COLLECTION_LEN, MAX_MATH_FN_ARGS, MAX_SINGLE_CALC_DEPTH,
-    MAX_SINGLE_CALC_OPS, MAX_VALUE_NESTING_DEPTH, MAX_VALUE_STACK_FRAMES, StringTable,
-    UNIT_OTHER_TAG, tag_to_fixed_unit, u8_to_calc_const, u8_to_color_space, u8_to_css_sys_color,
-    u8_to_css_wide_kw, u8_to_hue_method, u8_to_list_sep,
+    BlobReader, MAX_MATH_FN_ARGS, MAX_SINGLE_CALC_DEPTH, MAX_SINGLE_CALC_OPS,
+    MAX_VALUE_NESTING_DEPTH, MAX_VALUE_STACK_FRAMES, StringTable, UNIT_OTHER_TAG,
+    tag_to_fixed_unit, u8_to_calc_const, u8_to_color_space, u8_to_css_sys_color, u8_to_css_wide_kw,
+    u8_to_hue_method, u8_to_list_sep,
 };
 use super::super::property::PropertyId;
 use super::super::sheet::SheetParseError;
@@ -44,10 +44,15 @@ fn read_unit(
     }
 }
 
-fn validate_var_fallback_raw(fb_raw: &str, fb: &CssValue) -> Result<(), SheetParseError> {
+fn validate_var_fallback_raw(
+    r: &BlobReader<'_>,
+    fb_raw: &str,
+    fb: &CssValue,
+) -> Result<(), SheetParseError> {
     if fb_raw.len() > MAX_INTERNED_VALUE_BYTES {
         return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
     }
+    r.check_css_tokenize_transient(fb_raw, true, 3)?;
     let tokens = tokenize(fb_raw)
         .map_err(|_| bad("invalid var() fallback_raw syntax in compiled style blob"))?;
     validate_declaration_value_tokens(&tokens, 0, true)
@@ -360,7 +365,7 @@ pub(super) fn read_css_value(
                                 "invalid CssValue::Function name in compiled style blob",
                             ));
                         }
-                        let n = r.read_count::<CssValue>(MAX_BLOB_COLLECTION_LEN)?;
+                        let n = r.read_count::<CssValue>(usize::MAX)?;
                         if n == 0 {
                             DecodedNode::Val(CssValue::Function {
                                 name,
@@ -401,7 +406,7 @@ pub(super) fn read_css_value(
                                 "invalid nested CssValue::List shape in compiled style blob",
                             ));
                         }
-                        let n = r.read_count::<CssValue>(MAX_BLOB_COLLECTION_LEN)?;
+                        let n = r.read_count::<CssValue>(usize::MAX)?;
                         if n < 2 {
                             return Err(bad(
                                 "CssValue::List requires at least two items in compiled style blob",
@@ -466,6 +471,7 @@ pub(super) fn read_css_value(
                                     // 回退原文将在弹出对应 Var 帧时由 `validate_var_fallback_raw` 统一核验。
                                 }
                                 Some(ValueFrame::Function { name, .. }) if name == "attr" => {
+                                    r.check_css_tokenize_transient(raw_s, false, 2)?;
                                     let tokens = tokenize(raw_s).map_err(|_| {
                                         bad("invalid attr() RawTokens syntax in compiled style blob")
                                     })?;
@@ -753,7 +759,7 @@ pub(super) fn read_css_value(
                     }
                     r.charge_bytes(fb_raw.len())?;
                     if validate_fallback_raw {
-                        validate_var_fallback_raw(fb_raw, &fb)?;
+                        validate_var_fallback_raw(r, fb_raw, &fb)?;
                     }
                     completed = DecodedNode::Val(CssValue::Var {
                         name,
@@ -948,7 +954,7 @@ pub(super) fn read_css_value(
                     }
                     r.charge_bytes(fb_raw.len())?;
                     if validate_fallback_raw {
-                        validate_var_fallback_raw(fb_raw, &fb)?;
+                        validate_var_fallback_raw(r, fb_raw, &fb)?;
                     }
                     completed = DecodedNode::Calc(CalcExpr::Var {
                         name,

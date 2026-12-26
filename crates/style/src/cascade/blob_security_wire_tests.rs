@@ -1011,3 +1011,305 @@ fn supports_empty_selector_transient_budget_compact_reuse_and_validation_memoiza
     assert!(format!("{err_rs:?}").contains("budget"), "got {err_rs:?}");
     assert!(CustomPropId::lookup_existing(s_rel_stage).is_none());
 }
+
+#[test]
+fn bounded_validation_cache_style_query_transient_large_collections_and_singleflight() {
+    let write_cls = |w: &mut BlobWriter, s_idx: usize| {
+        w.write_varint(1);
+        w.write_u8(0);
+        w.write_varint(1);
+        w.write_u8(1);
+        w.write_varint(s_idx);
+        w.write_bool(false);
+        w.write_varint(0);
+    };
+
+    // 1. `max_possible_css_tokens` strictly upper-bounds `tokenize(s).len()` across tricky inputs
+    for sample in [
+        "1e2px 1e+2 -12.34em #ff00aa url(abc) \"a b\" /*123*/ \\61 bc 1000000000000",
+        "1px, 2px, 3px, a_b_c",
+        "   \t\n\r   a   b   ",
+    ] {
+        let actual = zenui_css::lexer::tokenize(sample).unwrap().len();
+        let bound = super::super::blob_codec::max_possible_css_tokens(sample);
+        assert!(
+            actual <= bound,
+            "actual {actual} > bound {bound} for {sample:?}"
+        );
+    }
+
+    // 2. Bounded `serialize_css_value_raw` & `CurrentValidationCache`:
+    //    42 pool entries × 14,560 × 1e308 (~4.32 MiB serialized each) must NOT amplify past 64 MiB
+    //    (both ref_count = 1 and ref_count = 2 hit the budget guard cleanly with zero pool pollution).
+    for refs_per_entry in [1usize, 2] {
+        let sentinel = if refs_per_entry == 1 {
+            "--sec-cache-1e308-r1"
+        } else {
+            "--sec-cache-1e308-r2"
+        };
+        let mut w = BlobWriter::new();
+        w.write_bytes(&MAGIC_INLINE);
+        w.write_u32(BLOB_ABI_HASH);
+        w.write_varint(1);
+        w.write_varint(sentinel.len());
+        w.write_bytes(sentinel.as_bytes());
+        w.write_varint(1);
+        w.write_varint(0);
+        w.write_varint(42);
+        for i in 0..42u64 {
+            w.write_u8(0); // Css
+            w.write_opt_varint(None); // raw = None
+            w.write_u8(12); // List(Comma, 14_560)
+            w.write_u8(1);
+            w.write_varint(14_560);
+            let num = f64::from_bits(1e308_f64.to_bits() - i);
+            for _ in 0..14_560 {
+                w.write_u8(4); // Number
+                w.write_f64(num);
+            }
+        }
+        w.write_varint(1 + 42 * refs_per_entry);
+        w.write_bool(true);
+        w.write_u8(1 << 6);
+        w.write_varint(0);
+        w.write_u8(0);
+        for i in 0..42usize {
+            for _ in 0..refs_per_entry {
+                w.write_bool(true);
+                w.write_u8(0);
+                w.write_u16(StandardProperty::AnimationIterationCount as u16);
+                w.write_u8(13); // Complex
+                w.write_varint(i);
+            }
+        }
+        let err = decode_inline_decls(w.as_slice())
+            .expect_err("1e308 serialization amplification must hit decoded memory budget");
+        assert!(format!("{err:?}").contains("budget"), "got {err:?}");
+        assert!(CustomPropId::lookup_existing(sentinel).is_none());
+    }
+
+    // 3. `@supports` whitespace-padded 35 MiB `format!` copy transient peak rejected in Phase 1
+    let ws_35m = format!("a{}b", " ".repeat(35 << 20));
+    let s_sup_ws = "--sec-supports-ws-35m";
+    let b_sup_ws = build_zcs1_single_rule(
+        true,
+        s_sup_ws,
+        &["a", "color", ws_35m.as_str()],
+        |w| write_cls(w, 1),
+        |w| {
+            w.write_varint(1);
+            w.write_u8(2); // Supports
+            w.write_u8(5); // Not
+            w.write_u8(0); // Declaration
+            w.write_varint(2); // "color"
+            w.write_varint(3); // 35 MiB whitespace-padded value
+        },
+    );
+    let err_ws = decode_compiled_sheet(&b_sup_ws)
+        .expect_err("35 MiB whitespace-padded @supports value must exceed transient budget");
+    assert!(format!("{err_ws:?}").contains("budget"), "got {err_ws:?}");
+    assert!(CustomPropId::lookup_existing(s_sup_ws).is_none());
+
+    // 4. Forged `@container style(--x: <2 MiB commas>)` rejected by transient tokenization budget;
+    //    untrimmed / invalid syntax `style()` values rejected; valid `style()` round-trips cleanly.
+    let commas_2m = ",".repeat(2_000_000);
+    let s_style_oom = "--sec-style-query-2m-commas";
+    let b_style_oom = build_zcs1_single_rule(
+        false,
+        s_style_oom,
+        &["a", "--x", commas_2m.as_str()],
+        |w| write_cls(w, 1),
+        |w| {
+            w.write_varint(1);
+            w.write_u8(1); // Container
+            w.write_varint(1);
+            w.write_opt_varint(None);
+            w.write_bool(false);
+            w.write_bool(true);
+            w.write_u8(0); // ContainerCondition::Feature
+            w.write_u8(5); // ContainerFeature::Style
+            w.write_u8(0); // StyleFeature::CustomProp
+            w.write_varint(2); // "--x"
+            w.write_opt_varint(Some(3)); // 2 MiB commas
+        },
+    );
+    let err_sq = decode_compiled_sheet(&b_style_oom)
+        .expect_err("2 MiB token-dense style() query value must hit transient budget");
+    assert!(format!("{err_sq:?}").contains("budget"), "got {err_sq:?}");
+    assert!(CustomPropId::lookup_existing(s_style_oom).is_none());
+
+    let s_style_bad = "--sec-style-query-bad-syntax";
+    let b_style_bad = build_zcs1_single_rule(
+        false,
+        s_style_bad,
+        &["a", "--x", "1px; !important"],
+        |w| write_cls(w, 1),
+        |w| {
+            w.write_varint(1);
+            w.write_u8(1);
+            w.write_varint(1);
+            w.write_opt_varint(None);
+            w.write_bool(false);
+            w.write_bool(true);
+            w.write_u8(0);
+            w.write_u8(5);
+            w.write_u8(0);
+            w.write_varint(2);
+            w.write_opt_varint(Some(3));
+        },
+    );
+    assert!(decode_compiled_sheet(&b_style_bad).is_err());
+    assert!(CustomPropId::lookup_existing(s_style_bad).is_none());
+
+    let valid_sq = CompiledSheet::parse_css(
+        "@container style(--x: 1px) and style(--y: ) { .a { color: red; } }",
+        CapabilityMatrix::FULL_CASCADE,
+    )
+    .expect("valid style() query");
+    assert_eq!(
+        decode_compiled_sheet(&encode_compiled_sheet(&valid_sq))
+            .expect("valid style() query must round-trip")
+            .rule_count(),
+        1
+    );
+
+    // 5. Valid CSS collections above previous 262,144 artificial cap round-trip cleanly within 64 MiB
+    let big_inline_css = "padding-top:1px;".repeat(262_145);
+    let big_inline = InlineDecl::parse_css(&big_inline_css, CapabilityMatrix::CURRENT).unwrap();
+    assert_eq!(
+        decode_inline_decls(&encode_inline_decls(&big_inline))
+            .unwrap()
+            .len(),
+        262_145
+    );
+
+    let big_rule_css = format!(".a{{{big_inline_css}}}");
+    let big_rule_sheet =
+        CompiledSheet::parse_css(&big_rule_css, CapabilityMatrix::CURRENT).unwrap();
+    assert_eq!(
+        decode_compiled_sheet(&encode_compiled_sheet(&big_rule_sheet))
+            .unwrap()
+            .rule_count(),
+        1
+    );
+
+    let big_compound_css = format!("{} {{ padding-top: 1px; }}", ".a".repeat(262_145));
+    let big_compound =
+        CompiledSheet::parse_css(&big_compound_css, CapabilityMatrix::CURRENT).unwrap();
+    assert_eq!(
+        decode_compiled_sheet(&encode_compiled_sheet(&big_compound))
+            .unwrap()
+            .rule_count(),
+        1
+    );
+
+    // 6. Custom pool raw tokenization right below 64 MiB decoded ceiling rejected by transient check
+    let s_near_cap = "--sec-custom-raw-near-cap";
+    let pad_60k = "a".repeat(60_000);
+    let tok_64k = "a ".repeat(32_768);
+    let mut w_nc = BlobWriter::new();
+    w_nc.write_bytes(&MAGIC_INLINE);
+    w_nc.write_u32(BLOB_ABI_HASH);
+    w_nc.write_varint(3);
+    for s in [s_near_cap, pad_60k.as_str(), tok_64k.as_str()] {
+        w_nc.write_varint(s.len());
+        w_nc.write_bytes(s.as_bytes());
+    }
+    w_nc.write_varint(1);
+    w_nc.write_varint(0);
+    // 500 Css String(60 KiB) entries charge ~60 MiB; final 64 KiB token-dense Custom entry needs ~20 MiB transient
+    w_nc.write_varint(501);
+    for _ in 0..500 {
+        w_nc.write_u8(0); // Css
+        w_nc.write_opt_varint(None);
+        w_nc.write_u8(3); // String
+        w_nc.write_varint(1);
+    }
+    w_nc.write_u8(1); // Custom
+    w_nc.write_bool(false);
+    w_nc.write_varint(2); // raw = 64 KiB "a " × 32,768
+    w_nc.write_varint(2);
+    w_nc.write_u8(4); // placeholder value (rejected before or right after reading value)
+    w_nc.write_f64(1.0);
+    w_nc.write_varint(0);
+    let err_nc = decode_inline_decls(w_nc.as_slice())
+        .expect_err("64 KiB token-dense custom raw near 64 MiB ceiling must fail transient budget");
+    assert!(format!("{err_nc:?}").contains("budget"), "got {err_nc:?}");
+    assert!(CustomPropId::lookup_existing(s_near_cap).is_none());
+
+    // 7. Concurrent duplicate-key ClassSheetPool singleflight: only ONE thread compiles and interns;
+    //    the losing waiter reuses the winning sheet without executing its closure or polluting pools.
+    let sf_pool = Arc::new(RwLock::new(ClassSheetPool::default()));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let ran_b = Arc::new(AtomicBool::new(false));
+    let s_race_a = "--sec-sf-race-winner";
+    let s_race_b = "--sec-sf-race-loser";
+
+    let p1 = Arc::clone(&sf_pool);
+    let e1 = Arc::clone(&entered);
+    let r1 = Arc::clone(&release);
+    let t1 = std::thread::spawn(move || {
+        Sheet::try_intern_class_in_pool_with_limit(&p1, 1, &["sf-key"], || {
+            e1.wait();
+            r1.wait();
+            CompiledSheet::parse_css(
+                &format!(".sf {{ {s_race_a}: 1px; }}"),
+                CapabilityMatrix::CURRENT,
+            )
+        })
+        .unwrap()
+        .unwrap()
+    });
+    entered.wait();
+    let p2 = Arc::clone(&sf_pool);
+    let ran_b2 = Arc::clone(&ran_b);
+    let t2 = std::thread::spawn(move || {
+        Sheet::try_intern_class_in_pool_with_limit(&p2, 1, &["sf-key"], || {
+            ran_b2.store(true, Ordering::SeqCst);
+            CompiledSheet::parse_css(
+                &format!(".sf {{ {s_race_b}: 1px; }}"),
+                CapabilityMatrix::CURRENT,
+            )
+        })
+        .unwrap()
+        .unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    release.wait();
+    let sheet1 = t1.join().unwrap();
+    let sheet2 = t2.join().unwrap();
+    assert!(std::ptr::eq(sheet1, sheet2));
+    assert!(!ran_b.load(Ordering::SeqCst));
+    assert!(CustomPropId::lookup_existing(s_race_a).is_some());
+    assert!(CustomPropId::lookup_existing(s_race_b).is_none());
+    assert_eq!(sf_pool.read().unwrap().reserved(), 0);
+
+    // 7b. If the first in-flight compile fails with Err, waiting thread wakes up and compiles cleanly
+    let err_sf_pool = Arc::new(RwLock::new(ClassSheetPool::default()));
+    let e_fail = Arc::new(Barrier::new(2));
+    let r_fail = Arc::new(Barrier::new(2));
+    let ep1 = Arc::clone(&err_sf_pool);
+    let ef1 = Arc::clone(&e_fail);
+    let rf1 = Arc::clone(&r_fail);
+    let tf1 = std::thread::spawn(move || {
+        Sheet::try_intern_class_in_pool_with_limit(&ep1, 1, &["sf-retry"], || {
+            ef1.wait();
+            rf1.wait();
+            Err::<CompiledSheet, _>("transient fail")
+        })
+    });
+    e_fail.wait();
+    let ep2 = Arc::clone(&err_sf_pool);
+    let tf2 = std::thread::spawn(move || {
+        Sheet::try_intern_class_in_pool_with_limit(&ep2, 1, &["sf-retry"], || {
+            CompiledSheet::parse_css(".sf { color: red; }", CapabilityMatrix::CURRENT)
+        })
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    r_fail.wait();
+    assert!(tf1.join().unwrap().is_err());
+    assert!(tf2.join().unwrap().unwrap().is_ok());
+    assert_eq!(err_sf_pool.read().unwrap().len(), 1);
+    assert_eq!(err_sf_pool.read().unwrap().reserved(), 0);
+}

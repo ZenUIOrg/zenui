@@ -32,7 +32,7 @@ pub(super) const MONO_700_N: usize = 7;
 pub(super) const MONO_400_I: usize = 8;
 pub(super) const MONO_700_I: usize = 9;
 
-const FACE_COUNT: usize = 10;
+pub(super) const FACE_COUNT: usize = 10;
 
 const FACE_FILES: [&str; FACE_COUNT] = [
     "segoeui.ttf",

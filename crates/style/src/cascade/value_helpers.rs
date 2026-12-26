@@ -10,7 +10,6 @@ use zenui_css::value::{
 
 use super::color_spaces::color_space_css_name;
 use super::property::StandardProperty;
-use super::resolve_var::escape_css_string_literal;
 
 enum ValOrCalc<'a> {
     Val(&'a CssValue),
@@ -234,11 +233,132 @@ fn push_color_mix_stop<'a>(stack: &mut Vec<FmtItem<'a>>, stop: &'a zenui_css::va
     stack.push(FmtItem::Val(&stop.color));
 }
 
-fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut String) {
+/// 严格受字节容量上限约束的字符串写入器：扩容绝不越过 `limit`，超限时置位并立即终止写入。
+struct BoundedFmtBuf {
+    buf: String,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl BoundedFmtBuf {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: String::new(),
+            limit,
+            overflowed: false,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        let Some(new_len) = self.buf.len().checked_add(s.len()) else {
+            self.overflowed = true;
+            return false;
+        };
+        if new_len > self.limit {
+            self.overflowed = true;
+            return false;
+        }
+        if new_len > self.buf.capacity() {
+            let target_cap = self
+                .buf
+                .capacity()
+                .saturating_mul(2)
+                .max(new_len)
+                .min(self.limit);
+            if self
+                .buf
+                .try_reserve_exact(target_cap.saturating_sub(self.buf.len()))
+                .is_err()
+            {
+                self.overflowed = true;
+                return false;
+            }
+        }
+        self.buf.push_str(s);
+        true
+    }
+
+    fn push(&mut self, ch: char) -> bool {
+        let mut tmp = [0_u8; 4];
+        self.push_str(ch.encode_utf8(&mut tmp))
+    }
+
+    fn push_escaped_ident(&mut self, ident: &str) -> bool {
+        let first_is_dash = ident.starts_with('-');
+        if ident == "-" {
+            return self.push_str("\\-");
+        }
+        for (idx, ch) in ident.chars().enumerate() {
+            if ch == '\0' {
+                if !self.push('\u{FFFD}') {
+                    return false;
+                }
+                continue;
+            }
+            if matches!(ch, '\x01'..='\x1F' | '\x7F')
+                || (ch.is_ascii_digit() && (idx == 0 || (idx == 1 && first_is_dash)))
+            {
+                if write!(self, "\\{:x} ", ch as u32).is_err() {
+                    return false;
+                }
+                continue;
+            }
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
+                if !self.push(ch) {
+                    return false;
+                }
+            } else if !self.push('\\') || !self.push(ch) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn push_escaped_string(&mut self, s: &str) -> bool {
+        if !self.push('"') {
+            return false;
+        }
+        for ch in s.chars() {
+            let ok = match ch {
+                '\\' => self.push_str("\\\\"),
+                '"' => self.push_str("\\\""),
+                '\0' => self.push_str("\\fffd "),
+                '\x01'..='\x1F' | '\x7F' => write!(self, "\\{:x} ", ch as u32).is_ok(),
+                other => self.push(other),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        self.push('"')
+    }
+}
+
+impl std::fmt::Write for BoundedFmtBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.push_str(s) {
+            Ok(())
+        } else {
+            Err(std::fmt::Error)
+        }
+    }
+}
+
+fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut BoundedFmtBuf) -> bool {
     while let Some(item) = stack.pop() {
+        if out.overflowed {
+            return false;
+        }
         match item {
-            FmtItem::Lit(s) => out.push_str(s),
-            FmtItem::Str(s) => out.push_str(s),
+            FmtItem::Lit(s) => {
+                out.push_str(s);
+            }
+            FmtItem::Str(s) => {
+                out.push_str(s);
+            }
             FmtItem::CalcOuter(expr) => match expr {
                 CalcExpr::Min(args) => {
                     out.push_str("min(");
@@ -275,20 +395,24 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut String) {
                 CalcExpr::Number(n) => {
                     let _ = write!(out, "{n}");
                 }
-                CalcExpr::Const(c) => out.push_str(match c {
-                    CalcConst::Infinity => "infinity",
-                    CalcConst::NegInfinity => "-infinity",
-                    CalcConst::NaN => "NaN",
-                    CalcConst::Pi => "pi",
-                    CalcConst::E => "e",
-                }),
+                CalcExpr::Const(c) => {
+                    out.push_str(match c {
+                        CalcConst::Infinity => "infinity",
+                        CalcConst::NegInfinity => "-infinity",
+                        CalcConst::NaN => "NaN",
+                        CalcConst::Pi => "pi",
+                        CalcConst::E => "e",
+                    });
+                }
                 CalcExpr::Percentage(p) => {
                     let _ = write!(out, "{p}%");
                 }
                 CalcExpr::Dimension { value, unit } => {
                     let _ = write!(out, "{value}{}", unit.as_str());
                 }
-                CalcExpr::SizeKeyword => out.push_str("size"),
+                CalcExpr::SizeKeyword => {
+                    out.push_str("size");
+                }
                 CalcExpr::Var {
                     name,
                     fallback,
@@ -307,7 +431,9 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut String) {
                             stack.push(FmtItem::Lit(")"));
                             stack.push(FmtItem::Val(fb));
                         }
-                        (None, None) => out.push(')'),
+                        (None, None) => {
+                            out.push(')');
+                        }
                     }
                 }
                 CalcExpr::Neg(inner) => {
@@ -350,15 +476,21 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut String) {
             },
             FmtItem::Val(val) => match val {
                 CssValue::Empty => {}
-                CssValue::Wide(kw) => out.push_str(match kw {
-                    CssWideKeyword::Initial => "initial",
-                    CssWideKeyword::Inherit => "inherit",
-                    CssWideKeyword::Unset => "unset",
-                    CssWideKeyword::Revert => "revert",
-                    CssWideKeyword::RevertLayer => "revert-layer",
-                }),
-                CssValue::Ident(s) => out.push_str(&zenui_css::at_rule::escape_css_ident(s)),
-                CssValue::String(s) => out.push_str(&escape_css_string_literal(s)),
+                CssValue::Wide(kw) => {
+                    out.push_str(match kw {
+                        CssWideKeyword::Initial => "initial",
+                        CssWideKeyword::Inherit => "inherit",
+                        CssWideKeyword::Unset => "unset",
+                        CssWideKeyword::Revert => "revert",
+                        CssWideKeyword::RevertLayer => "revert-layer",
+                    });
+                }
+                CssValue::Ident(s) => {
+                    out.push_escaped_ident(s);
+                }
+                CssValue::String(s) => {
+                    out.push_escaped_string(s);
+                }
                 CssValue::Number(n) => {
                     let _ = write!(out, "{n}");
                 }
@@ -452,7 +584,16 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut String) {
                         out.push_str("color-mix(in ");
                         out.push_str(color_space_css_name(*space));
                         if let Some(m) = hue_method {
-                            let _ = write!(out, " {} hue", format!("{m:?}").to_ascii_lowercase());
+                            out.push_str(match m {
+                                zenui_css::value::HueInterpolationMethod::Shorter => " shorter hue",
+                                zenui_css::value::HueInterpolationMethod::Longer => " longer hue",
+                                zenui_css::value::HueInterpolationMethod::Increasing => {
+                                    " increasing hue"
+                                }
+                                zenui_css::value::HueInterpolationMethod::Decreasing => {
+                                    " decreasing hue"
+                                }
+                            });
                         }
                         out.push_str(", ");
                         stack.push(FmtItem::Lit(")"));
@@ -479,7 +620,9 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut String) {
                             stack.push(FmtItem::Lit(")"));
                             stack.push(FmtItem::Val(fb));
                         }
-                        (None, None) => out.push(')'),
+                        (None, None) => {
+                            out.push(')');
+                        }
                     }
                 }
                 CssValue::Calc(expr) => stack.push(FmtItem::CalcOuter(expr)),
@@ -510,7 +653,9 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut String) {
                     stack.push(FmtItem::Lit("]"));
                     stack.push(FmtItem::Val(inner));
                 }
-                CssValue::RawTokens(raw) => out.push_str(raw),
+                CssValue::RawTokens(raw) => {
+                    out.push_str(raw);
+                }
                 CssValue::List { separator, items } => {
                     let sep = match separator {
                         ListSeparator::Space => " ",
@@ -523,21 +668,38 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut String) {
                         }
                     }
                 }
-                CssValue::Delim(ch) => out.push(*ch),
+                CssValue::Delim(ch) => {
+                    out.push(*ch);
+                }
                 CssValue::Hash(h) => {
                     out.push('#');
                     out.push_str(h);
                 }
             },
         }
+        if out.overflowed {
+            return false;
+        }
+    }
+    !out.overflowed
+}
+
+/// 在严格字节容量预算内将 `CssValue` 迭代还原为合法 CSS 源码串（零调用栈递归、绝不超额扩容）。
+pub(crate) fn try_serialize_css_value_raw_bounded(
+    val: &CssValue,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut out = BoundedFmtBuf::new(max_bytes);
+    if run_fmt_stack(vec![FmtItem::Val(val)], &mut out) {
+        Some(out.buf)
+    } else {
+        None
     }
 }
 
 /// 将 `CssValue` 迭代单缓冲还原为合法 CSS 源码串（零调用栈递归、O(N) 线性分配）。
 pub(crate) fn serialize_css_value_raw(val: &CssValue) -> String {
-    let mut out = String::new();
-    run_fmt_stack(vec![FmtItem::Val(val)], &mut out);
-    out
+    try_serialize_css_value_raw_bounded(val, usize::MAX).unwrap_or_default()
 }
 
 /// 从属性无关值解析器产出的 [`CssValue`] 提取保留原始 ASCII 大小写的标识符文本（还原被提前归类为命名色、
@@ -567,13 +729,10 @@ pub(crate) fn extract_custom_ident_excluding<'a>(
     Some(text)
 }
 
-/// 判断标准属性是否对原始 `<integer>` 词法敏感且当前原文包含非整数数字记号（如 `2.0`、`1e2`）。
-///
-/// 正常整数与普通属性命中字节快路径零分词开销；仅当上述 21 个严格整数敏感属性出现非整数数字词素时
-/// 跳过紧凑 `Value` 压缩并保留原始文本，防止回序列化把 `2.0` 抹平为 `2` 绕过整数校验。
-pub(crate) fn needs_raw_lexeme_preservation(prop: StandardProperty, raw: &str) -> bool {
+/// 判断标准属性是否在 `CURRENT` 能力校验中对原始 `<integer>` 词法进行复分词校验。
+pub(crate) const fn is_integer_sensitive_property(prop: StandardProperty) -> bool {
     use StandardProperty as P;
-    let integer_sensitive = matches!(
+    matches!(
         prop,
         P::ZIndex
             | P::Order
@@ -596,8 +755,16 @@ pub(crate) fn needs_raw_lexeme_preservation(prop: StandardProperty, raw: &str) -
             | P::AnimationTimingFunction
             | P::Animation
             | P::FontFeatureSettings
-    );
-    if !integer_sensitive || !raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+    )
+}
+
+/// 判断标准属性是否对原始 `<integer>` 词法敏感且当前原文包含非整数数字记号（如 `2.0`、`1e2`）。
+///
+/// 正常整数与普通属性命中字节快路径零分词开销；仅当上述 21 个严格整数敏感属性出现非整数数字词素时
+/// 跳过紧凑 `Value` 压缩并保留原始文本，防止回序列化把 `2.0` 抹平为 `2` 绕过整数校验。
+pub(crate) fn needs_raw_lexeme_preservation(prop: StandardProperty, raw: &str) -> bool {
+    if !is_integer_sensitive_property(prop) || !raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
+    {
         return false;
     }
     tokenize(raw).is_ok_and(|tokens| {

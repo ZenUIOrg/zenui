@@ -9,7 +9,9 @@ use super::super::facts::{ElementTree, Environment, Facts, NodeFacts, PseudoStat
 use super::super::property::{CustomPropId, StandardProperty};
 use super::super::sheet::{CompiledSheet, StyleLayers};
 use super::super::{InlineDecl, encode_compiled_sheet, encode_inline_decls};
-use super::security_tests::{build_zci1_with_pool_value, build_zcs1_single_rule};
+use super::security_tests::{
+    build_zci1_with_pool_value, build_zcs1_single_rule, build_zcs1_with_media_other_value,
+};
 use super::{decode_compiled_sheet, decode_compiled_sheet_with_mode, decode_inline_decls};
 use crate::cascade::Resolve;
 
@@ -507,25 +509,31 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
     let s_t13_id = "--sec-tag13-ident";
     let b_t13_id = build_zci1_with_pool_value(
         s_t13_id,
-        &["red"],
+        &["flex"],
         false,
-        StandardProperty::Color,
+        StandardProperty::Display,
         13,
         |w| {
-            w.write_u8(2); // Ident
+            w.write_u8(2); // canonical Ident("flex") -> passes read_pool_table, must fail tag 13
             w.write_varint(1);
         },
     );
-    assert!(decode_inline_decls(&b_t13_id).is_err());
+    let err_t13_id = decode_inline_decls(&b_t13_id).unwrap_err();
+    assert!(
+        err_t13_id
+            .to_string()
+            .contains("pool entry tag mismatch for Complex value"),
+        "expected tag 13 mismatch, got {err_t13_id}"
+    );
     assert!(CustomPropId::lookup_existing(s_t13_id).is_none());
 
-    // 2. Tag 10 (Ident) carrying raw = Some(...) must be rejected
+    // 2. Tag 10 (Ident) carrying raw = Some("flex") must pass read_pool_table and fail tag 10 guard
     let s_t10_raw = "--sec-tag10-with-raw";
     let mut w_t10 = BlobWriter::new();
     w_t10.write_bytes(&MAGIC_INLINE);
     w_t10.write_u32(BLOB_ABI_HASH);
     w_t10.write_varint(2);
-    for s in [s_t10_raw, "red"] {
+    for s in [s_t10_raw, "flex"] {
         w_t10.write_varint(s.len());
         w_t10.write_bytes(s.as_bytes());
     }
@@ -533,8 +541,8 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
     w_t10.write_varint(0);
     w_t10.write_varint(1);
     w_t10.write_u8(0); // Css
-    w_t10.write_opt_varint(Some(1)); // raw = Some("red") forbidden on Tag 10 Ident!
-    w_t10.write_u8(2); // Ident("red")
+    w_t10.write_opt_varint(Some(1)); // raw = Some("flex") matches AST, forbidden on Tag 10 Ident!
+    w_t10.write_u8(2); // Ident("flex")
     w_t10.write_varint(1);
     w_t10.write_varint(2);
     w_t10.write_bool(false);
@@ -543,10 +551,16 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
     w_t10.write_u8(0);
     w_t10.write_bool(false);
     w_t10.write_u8(0);
-    w_t10.write_u16(StandardProperty::Color as u16);
+    w_t10.write_u16(StandardProperty::Display as u16);
     w_t10.write_u8(10); // Ident
     w_t10.write_varint(0);
-    assert!(decode_inline_decls(w_t10.as_slice()).is_err());
+    let err_t10 = decode_inline_decls(w_t10.as_slice()).unwrap_err();
+    assert!(
+        err_t10
+            .to_string()
+            .contains("pool entry tag mismatch for Ident value"),
+        "expected tag 10 mismatch, got {err_t10}"
+    );
     assert!(CustomPropId::lookup_existing(s_t10_raw).is_none());
 
     // 3. Custom pool entry (kind 1) with Wide/Empty/wide-keyword raw or malformed author_raw rejected
@@ -604,15 +618,17 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
         (
             "--sec-cust-wide-author",
             build_custom_pool_zci("--sec-cust-wide-author", true, "1px", "initial", &|w| {
-                w.write_u8(4);
+                w.write_u8(6); // Dimension 1px matches raw = "1px"
                 w.write_f64(1.0);
+                w.write_u8(0);
             }),
         ),
         (
             "--sec-cust-bad-raw",
             build_custom_pool_zci("--sec-cust-bad-raw", false, "var()", "1px", &|w| {
-                w.write_u8(4);
+                w.write_u8(6);
                 w.write_f64(1.0);
+                w.write_u8(0);
             }),
         ),
         (
@@ -623,16 +639,18 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
                 "1px",
                 "red; !important",
                 &|w| {
-                    w.write_u8(4);
+                    w.write_u8(6);
                     w.write_f64(1.0);
+                    w.write_u8(0);
                 },
             ),
         ),
         (
             "--sec-cust-bad-author-cur",
             build_custom_pool_zci("--sec-cust-bad-author-cur", true, "1px", "var()", &|w| {
-                w.write_u8(4);
+                w.write_u8(6);
                 w.write_f64(1.0);
+                w.write_u8(0);
             }),
         ),
     ];
@@ -850,25 +868,22 @@ fn raw_ast_consistency_color_raw_unused_strings_and_full_pool_tag_coverage() {
         "forged raw disagreeing with wire CssValue::Var must be rejected"
     );
 
-    // 2. Forged `fallback_raw` disagreeing with decoded `fallback` AST (when pool `raw = None`)
+    // 2. Forged `fallback_raw` disagreeing with decoded `fallback` AST (via MediaFeature::Other so pool raw does not mask it)
     let s_fb = "--sec-forged-fb-raw";
-    let b_fb = build_zci1_with_pool_value(
-        s_fb,
-        &["--a", "2px"],
-        false,
-        StandardProperty::Width,
-        11,
-        |w| {
-            w.write_u8(8); // CssValue::Var
-            w.write_varint(1); // "--a"
-            w.write_bool(true); // has fallback
-            w.write_u8(6); // Dimension 1px (disagrees with fallback_raw "2px"!)
-            w.write_f64(1.0);
-            w.write_u8(0); // Unit::Px
-            w.write_opt_varint(Some(2)); // "2px"
-        },
+    let b_fb = build_zcs1_with_media_other_value(s_fb, &["--a", "2px"], |w| {
+        w.write_u8(8); // CssValue::Var
+        w.write_varint(3); // "--a"
+        w.write_bool(true); // has fallback
+        w.write_u8(6); // Dimension 1px (disagrees with fallback_raw "2px"!)
+        w.write_f64(1.0);
+        w.write_u8(0); // Unit::Px
+        w.write_opt_varint(Some(4)); // "2px"
+    });
+    let err_fb = decode_compiled_sheet(&b_fb).unwrap_err();
+    assert!(
+        err_fb.to_string().contains("fallback_raw disagrees"),
+        "expected fallback_raw disagrees error, got {err_fb}"
     );
-    assert!(decode_inline_decls(&b_fb).is_err());
     assert!(CustomPropId::lookup_existing(s_fb).is_none());
 
     // 3. Forged `PoolEntry::Custom` where `author_raw` disagrees with `raw`
@@ -939,22 +954,43 @@ fn raw_ast_consistency_color_raw_unused_strings_and_full_pool_tag_coverage() {
     assert!(decode_inline_decls(w_pad.as_slice()).is_err());
     assert!(CustomPropId::lookup_existing(s_pad_zci).is_none());
 
-    // 6. Full tag-13 (Complex) rejection coverage for Var and Calc + tag-10 non-Ident rejection
+    // 6. Full tag-13 (Complex) rejection coverage for Var (with valid matching pool raw so read_pool_table succeeds)
+    //    and Calc + tag-10 non-Ident rejection
     let s_t13_var = "--sec-tag13-var";
-    let b_t13_var = build_zci1_with_pool_value(
-        s_t13_var,
-        &["--x"],
-        false,
-        StandardProperty::Color,
-        13,
-        |w| {
-            w.write_u8(8); // Var
-            w.write_varint(1);
-            w.write_bool(false);
-            w.write_opt_varint(None);
-        },
+    let mut w_t13_var = BlobWriter::new();
+    w_t13_var.write_bytes(&MAGIC_INLINE);
+    w_t13_var.write_u32(BLOB_ABI_HASH);
+    w_t13_var.write_varint(3);
+    for s in [s_t13_var, "--x", "var(--x)"] {
+        w_t13_var.write_varint(s.len());
+        w_t13_var.write_bytes(s.as_bytes());
+    }
+    w_t13_var.write_varint(1);
+    w_t13_var.write_varint(0);
+    w_t13_var.write_varint(1);
+    w_t13_var.write_u8(0); // Css
+    w_t13_var.write_opt_varint(Some(2)); // raw = Some("var(--x)") -> passes read_pool_table!
+    w_t13_var.write_u8(8); // Var("--x")
+    w_t13_var.write_varint(1);
+    w_t13_var.write_bool(false);
+    w_t13_var.write_opt_varint(None);
+    w_t13_var.write_varint(2);
+    w_t13_var.write_bool(false);
+    w_t13_var.write_u8(1 << 6);
+    w_t13_var.write_varint(0);
+    w_t13_var.write_u8(0);
+    w_t13_var.write_bool(false);
+    w_t13_var.write_u8(0);
+    w_t13_var.write_u16(StandardProperty::Color as u16);
+    w_t13_var.write_u8(13); // Complex tag on Var entry -> must hit tag 13 mismatch!
+    w_t13_var.write_varint(0);
+    let err_t13_var = decode_inline_decls(w_t13_var.as_slice()).unwrap_err();
+    assert!(
+        err_t13_var
+            .to_string()
+            .contains("pool entry tag mismatch for Complex value"),
+        "expected tag 13 mismatch for Var, got {err_t13_var}"
     );
-    assert!(decode_inline_decls(&b_t13_var).is_err());
     assert!(CustomPropId::lookup_existing(s_t13_var).is_none());
 
     let s_t13_calc = "--sec-tag13-calc";

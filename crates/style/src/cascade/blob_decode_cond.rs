@@ -12,7 +12,9 @@ use zenui_css::at_rule::{
     MediaCondition, MediaFeature, MediaQuery, MediaQueryList, RangeOp, StyleCondition,
     StyleFeature, SupportsCondition,
 };
+use zenui_css::lexer::{tokenize, trim_css_ascii_ws};
 use zenui_css::parser::{MAX_BLOCK_DEPTH, RuleCondition};
+use zenui_css::value::validate_declaration_value_tokens;
 
 use super::super::blob_codec::{
     BlobReader, MAX_CONDITION_NESTING_DEPTH, StringTable, check_bounded_depth, u8_to_media_type,
@@ -586,6 +588,20 @@ fn read_style_condition(
                 ));
             }
             let value = r.read_opt_owned_str(strings)?;
+            if let Some(ref v) = value {
+                r.check_css_tokenize_transient(v, false, 2)?;
+                if trim_css_ascii_ws(v) != v.as_str() {
+                    return Err(bad(
+                        "non-trimmed style() custom property value in compiled style blob",
+                    ));
+                }
+                let tokens = tokenize(v).map_err(|_| {
+                    bad("invalid style() query value syntax in compiled style blob")
+                })?;
+                validate_declaration_value_tokens(&tokens, 0, true).map_err(|_| {
+                    bad("invalid style() query value syntax in compiled style blob")
+                })?;
+            }
             Ok(StyleCondition::Feature(StyleFeature::CustomProp {
                 name,
                 value,
@@ -651,25 +667,6 @@ fn read_style_condition(
     }
 }
 
-/// 估算 CSS 文本词法化最多产出的记号数量：连续 ASCII 空白合并为单个记号（允许长空白填充值），
-/// 其余字节按最坏 1 字节 1 记号计费以精确约束瞬时 `Vec<SpannedToken>` 内存峰值。
-fn max_possible_css_tokens(s: &str) -> usize {
-    let mut count = 0usize;
-    let mut in_ws = false;
-    for &b in s.as_bytes() {
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
-            if !in_ws {
-                count += 1;
-                in_ws = true;
-            }
-        } else {
-            count += 1;
-            in_ws = false;
-        }
-    }
-    count
-}
-
 fn read_supports_condition(
     r: &mut BlobReader<'_>,
     strings: &mut StringTable<'_>,
@@ -682,7 +679,6 @@ fn read_supports_condition(
         },
     }
     const NODE_BYTES: usize = std::mem::size_of::<SupportsCondition>();
-    const TOKEN_BYTES: usize = std::mem::size_of::<zenui_css::lexer::SpannedToken>();
     r.charge_bytes(NODE_BYTES)?;
     let mut frames: Vec<SupportsFrame> = Vec::new();
     let mut ops = 0usize;
@@ -695,18 +691,16 @@ fn read_supports_condition(
                     "empty SupportsCondition::Declaration property in compiled style blob",
                 )?;
                 let value = r.read_owned_str(strings)?;
-                // `@supports (prop: val)` 逐叶词法化并在求值后立即释放 `Vec<SpannedToken>`，
-                // 按瞬时峰值检查预算：既允许共享块多规则与 `(padding: 1px <70k spaces> 2px)` / `not (color: <70 KiB>)`，
-                // 又阻断 2 MiB+ 伪造声明触发数百 MiB 瞬时词法分配。
-                r.check_transient_bytes(
-                    max_possible_css_tokens(&value).saturating_mul(TOKEN_BYTES),
-                )?;
+                // `@supports (prop: val)` 逐叶格式化拷贝并词法化解析（释放后回收）：
+                // 按瞬时峰值核验预算（含 `format!` 拷贝、`raw_value` 及 `Vec<SpannedToken>` 扩容），
+                // 既允许共享块多规则与 70 KiB 合法空白填充值，又阻断伪造超长值或高密度记号 OOM。
+                r.check_css_tokenize_transient(&value, true, 3)?;
                 SupportsCondition::Declaration { property, value }
             }
             1 => {
                 // CSS Conditional Rules 4 允许空 `selector()`（求值为 `false`，`not selector()` 为有效规则）。
                 let sel = r.read_owned_str(strings)?;
-                r.check_transient_bytes(max_possible_css_tokens(&sel).saturating_mul(TOKEN_BYTES))?;
+                r.check_css_tokenize_transient(&sel, true, 3)?;
                 SupportsCondition::Selector(sel)
             }
             2 => SupportsCondition::FontTech(read_non_empty_str(

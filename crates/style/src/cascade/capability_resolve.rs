@@ -171,17 +171,24 @@ pub(super) fn check_custom_decl_raw_for_current(
     Ok(())
 }
 
-pub(super) fn check_standard_decl_parts_for_current(
+pub(super) fn check_standard_decl_header_for_current(
     std_prop: StandardProperty,
-    css_val: &zenui_css::value::CssValue,
-    raw_opt: Option<&str>,
     target_ctx: RuleTargetContext,
 ) -> Result<(), CapabilityError> {
     let status = standard_property_status(std_prop);
     if !status.is_supported() {
         return Err(CapabilityError::new(std_prop.css_name(), status));
     }
-    check_target_property_constraints(std_prop, target_ctx)?;
+    check_target_property_constraints(std_prop, target_ctx)
+}
+
+pub(super) fn check_standard_decl_parts_for_current(
+    std_prop: StandardProperty,
+    css_val: &zenui_css::value::CssValue,
+    raw_opt: Option<&str>,
+    target_ctx: RuleTargetContext,
+) -> Result<(), CapabilityError> {
+    check_standard_decl_header_for_current(std_prop, target_ctx)?;
     let raw_owned;
     let raw = match raw_opt {
         Some(r) => r,

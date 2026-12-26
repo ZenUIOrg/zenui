@@ -59,11 +59,37 @@ pub(crate) const MAX_MATH_FN_ARGS: usize = 64;
 /// 显式迭代值/计算式解码栈帧上限（零调用栈递归，覆盖最坏交错嵌套 `var()` + `calc()`）。
 pub(crate) const MAX_VALUE_STACK_FRAMES: usize = 4_096;
 
-/// 单段集合元素数量硬上限（覆盖 `MAX_INTERNED_VALUES = 131_072` 及合法多字符串表，同时受字节预算约束）。
-pub(crate) const MAX_BLOB_COLLECTION_LEN: usize = 262_144;
-
 /// 单次解码允许物化的绝对堆字节上限（覆盖合法字符串表去重紧凑载荷，同时阻断 OOM 炸弹）。
 const MAX_DECODED_BYTES_BUDGET: usize = 64 << 20;
+
+/// 估算 CSS 源码串词法化最多产出的记号数量：
+/// - 连续 ASCII 空白折叠为 1 个记号；
+/// - 连续 ASCII 字母/数字/下划线（`[A-Za-z0-9_]`）在 CSS Syntax Level 3 中绝不拆分为多个记号，折叠为 1 个记号；
+/// - 其余字节按最坏 1 字节 1 记号计费，严格满足 `tokenize(s).len() <= max_possible_css_tokens(s)`。
+pub(crate) fn max_possible_css_tokens(s: &str) -> usize {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Run {
+        Other,
+        Ws,
+        Word,
+    }
+    let mut count = 0usize;
+    let mut run = Run::Other;
+    for &b in s.as_bytes() {
+        let next = if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+            Run::Ws
+        } else if b.is_ascii_alphanumeric() || b == b'_' {
+            Run::Word
+        } else {
+            Run::Other
+        };
+        if next == Run::Other || next != run {
+            count += 1;
+            run = next;
+        }
+    }
+    count
+}
 
 /// 编译期 FNV-1a 32 位 ABI 指纹：纳入格式版本（[`BLOB_FORMAT_VERSION`]）与
 /// `StandardProperty::ALL` 全量名称与顺序；调整二进制标签布局时必须同步递增格式版本。
@@ -226,6 +252,10 @@ impl<'a> BlobReader<'a> {
         self.decoded_bytes
     }
 
+    pub(crate) const fn remaining_budget_bytes(&self) -> usize {
+        self.max_decoded_bytes.saturating_sub(self.decoded_bytes)
+    }
+
     /// 在真正向堆上物化字符串、节点或集合之前记账并检查累计解码字节预算。
     pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), SheetParseError> {
         let next = self
@@ -238,6 +268,20 @@ impl<'a> BlobReader<'a> {
             ));
         }
         self.decoded_bytes = next;
+        Ok(())
+    }
+
+    /// 在向 Phase 1 哈希表/哈希集插入新键前按 `hashbrown` 翻倍扩容策略保守预扣桶内存。
+    pub(crate) fn charge_hash_growth<T>(
+        &mut self,
+        len: usize,
+        cap: usize,
+    ) -> Result<(), SheetParseError> {
+        if len >= cap {
+            let add_buckets = if cap == 0 { 8 } else { cap.saturating_mul(2) };
+            let bytes = add_buckets.saturating_mul(std::mem::size_of::<T>().saturating_add(2));
+            self.charge_bytes(bytes)?;
+        }
         Ok(())
     }
 
@@ -254,6 +298,41 @@ impl<'a> BlobReader<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// 校验对 CSS 源码串执行词法化/规范重排/语法解析时的瞬时堆峰值不越过 64 MiB 绝对预算。
+    pub(crate) fn check_css_tokenize_transient(
+        &self,
+        s: &str,
+        parse_ast: bool,
+        src_copies: usize,
+    ) -> Result<(), SheetParseError> {
+        self.check_css_tokenize_transient_with_extra(s, parse_ast, src_copies, 0)
+    }
+
+    /// 校验 CSS 词法化/解析瞬时峰值（额外叠加调用方同时存活的临时缓冲字节数）。
+    pub(crate) fn check_css_tokenize_transient_with_extra(
+        &self,
+        s: &str,
+        parse_ast: bool,
+        src_copies: usize,
+        extra_live_bytes: usize,
+    ) -> Result<(), SheetParseError> {
+        const TOKEN_BYTES: usize = std::mem::size_of::<zenui_css::lexer::SpannedToken>();
+        const AST_BYTES: usize = std::mem::size_of::<zenui_css::value::CssValue>();
+        let tokens = max_possible_css_tokens(s);
+        let per_tok = if parse_ast {
+            TOKEN_BYTES
+                .saturating_mul(2)
+                .saturating_add(AST_BYTES.saturating_mul(2))
+        } else {
+            TOKEN_BYTES.saturating_mul(2)
+        };
+        let peak = tokens
+            .saturating_mul(per_tok)
+            .saturating_add(s.len().saturating_mul(src_copies))
+            .saturating_add(extra_live_bytes);
+        self.check_transient_bytes(peak)
     }
 
     pub(crate) fn expect_eof(&self) -> Result<(), SheetParseError> {
@@ -354,14 +433,15 @@ impl<'a> BlobReader<'a> {
         extra_per_elem: usize,
     ) -> Result<usize, SheetParseError> {
         let n = self.read_varint()?;
-        if n > max || n > MAX_BLOB_COLLECTION_LEN || n > self.remaining() {
+        if n > max || n > self.remaining() {
             return Err(Self::err(
                 "collection count exceeds compiled style blob bounds",
             ));
         }
         let per_elem = std::mem::size_of::<T>()
             .checked_add(extra_per_elem)
-            .ok_or_else(|| Self::err("decoded byte budget overflow in compiled style blob"))?;
+            .ok_or_else(|| Self::err("decoded byte budget overflow in compiled style blob"))?
+            .max(1);
         let total = n
             .checked_mul(per_elem)
             .ok_or_else(|| Self::err("decoded byte budget overflow in compiled style blob"))?;

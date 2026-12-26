@@ -59,6 +59,47 @@ pub(super) fn build_zci1_with_pool_value(
     w.into_bytes()
 }
 
+/// 构造携带 `MediaFeature::Other { name: "x", value: Some(<write_val>) }` 的 `ZCS1` 载荷，
+/// 使 `read_css_value(..., validate_fallback_raw = true)` 直接校验内部 `var()` 规则而不受外层池 `raw` 遮蔽。
+pub(super) fn build_zcs1_with_media_other_value(
+    sentinel_prop: &str,
+    extra_strings: &[&str],
+    write_val: impl FnOnce(&mut BlobWriter),
+) -> Vec<u8> {
+    let mut strings = Vec::with_capacity(2 + extra_strings.len());
+    strings.push("a");
+    strings.push("x");
+    strings.extend_from_slice(extra_strings);
+    // String indices: 0 = sentinel_prop, 1 = "a", 2 = "x", 3.. = extra_strings
+    build_zcs1_single_rule(
+        false,
+        sentinel_prop,
+        &strings,
+        |w| {
+            w.write_varint(1);
+            w.write_u8(0);
+            w.write_varint(1);
+            w.write_u8(1);
+            w.write_varint(1); // .a
+            w.write_bool(false);
+            w.write_varint(0);
+        },
+        |w| {
+            w.write_varint(1); // 1 condition
+            w.write_u8(0); // Media
+            w.write_varint(1); // 1 MediaQuery
+            w.write_bool(false); // not negated
+            w.write_u8(0); // MediaType::All
+            w.write_bool(true); // has condition
+            w.write_u8(0); // MediaCondition::Feature
+            w.write_u8(17); // MediaFeature::Other
+            w.write_varint(2); // name = "x"
+            w.write_bool(true); // has value
+            write_val(w);
+        },
+    )
+}
+
 /// 构造最小 `ZCS1` 载荷壳（含 1 个哨兵自定义属性用于验证失败零池污染）。
 pub(super) fn build_zcs1_single_rule(
     checked_current: bool,
@@ -221,19 +262,69 @@ fn forged_deep_css_value_and_calc_dos_rejected_with_zero_pool_pollution() {
     assert!(decode_inline_decls(&blob6).is_err());
     assert!(CustomPropId::lookup_existing(s6).is_none());
 
-    // 7. Nested List(Comma) inside List(Comma) chain (forged 4,095-deep List DoS)
-    let s7 = "--sec-list-chain";
-    let blob7 = build_zci1_with_pool_value(s7, &[], false, StandardProperty::Width, 13, |w| {
-        for _ in 0..10 {
-            w.write_u8(12); // List
+    // 7. Nested List(Comma) inside List(Comma) & List(Space) inside List(Space) with n = 2 (isolates nested-list guard)
+    let s7_comma = "--sec-list-chain-comma";
+    let blob7_comma =
+        build_zci1_with_pool_value(s7_comma, &[], false, StandardProperty::Width, 13, |w| {
+            w.write_u8(12); // outer List(Comma, 2)
             w.write_u8(1); // Comma
+            w.write_varint(2);
+            w.write_u8(12); // nested List(Comma, 2) -> forbidden!
+            w.write_u8(1); // Comma
+            w.write_varint(2);
+            w.write_u8(4);
+            w.write_f64(1.0);
+            w.write_u8(4);
+            w.write_f64(2.0);
+            w.write_u8(4);
+            w.write_f64(3.0);
+        });
+    let err7_comma = decode_inline_decls(&blob7_comma).unwrap_err();
+    assert!(
+        err7_comma.to_string().contains("nested CssValue::List"),
+        "expected nested CssValue::List error, got {err7_comma}"
+    );
+    assert!(CustomPropId::lookup_existing(s7_comma).is_none());
+
+    let s7_space = "--sec-list-chain-space";
+    let blob7_space =
+        build_zci1_with_pool_value(s7_space, &[], false, StandardProperty::Width, 13, |w| {
+            w.write_u8(12); // outer List(Space, 2)
+            w.write_u8(0); // Space
+            w.write_varint(2);
+            w.write_u8(12); // nested List(Space, 2) -> forbidden!
+            w.write_u8(0); // Space
+            w.write_varint(2);
+            w.write_u8(4);
+            w.write_f64(1.0);
+            w.write_u8(4);
+            w.write_f64(2.0);
+            w.write_u8(4);
+            w.write_f64(3.0);
+        });
+    let err7_space = decode_inline_decls(&blob7_space).unwrap_err();
+    assert!(
+        err7_space.to_string().contains("nested CssValue::List"),
+        "expected nested CssValue::List error, got {err7_space}"
+    );
+    assert!(CustomPropId::lookup_existing(s7_space).is_none());
+
+    // 7b. Single-item CssValue::List (n = 1) hits arity guard directly
+    let s7_one = "--sec-list-arity-one";
+    let blob7_one =
+        build_zci1_with_pool_value(s7_one, &[], false, StandardProperty::Width, 13, |w| {
+            w.write_u8(12); // List(Comma, 1)
+            w.write_u8(1);
             w.write_varint(1);
-        }
-        w.write_u8(4);
-        w.write_f64(1.0);
-    });
-    assert!(decode_inline_decls(&blob7).is_err());
-    assert!(CustomPropId::lookup_existing(s7).is_none());
+            w.write_u8(4);
+            w.write_f64(1.0);
+        });
+    let err7_one = decode_inline_decls(&blob7_one).unwrap_err();
+    assert!(
+        err7_one.to_string().contains("at least two items"),
+        "expected list arity error, got {err7_one}"
+    );
+    assert!(CustomPropId::lookup_existing(s7_one).is_none());
 }
 
 #[test]
@@ -953,22 +1044,22 @@ fn condition_and_property_and_value_parser_parity_invariants_enforced() {
     assert!(decode_inline_decls(&w.into_bytes()).is_err());
     assert!(CustomPropId::lookup_existing(s_std_empty).is_none());
 
-    // 8. Negative: invalid Var name, non-polar ColorMix hue_method, empty CalcExpr::Min, unknown MathFn
+    // 8. Negative: invalid Var name (via MediaFeature::Other so pool `raw = None` does not mask it),
+    //    non-polar ColorMix hue_method, empty CalcExpr::Min, unknown MathFn
     let s_bad_var = "--sec-bad-var-name";
-    let b_bad_var = build_zci1_with_pool_value(
-        s_bad_var,
-        &["foo"],
-        false,
-        StandardProperty::Width,
-        11,
-        |w| {
-            w.write_u8(8);
-            w.write_varint(1); // "foo" (not --*)
-            w.write_bool(false);
-            w.write_opt_varint(None);
-        },
+    let b_bad_var = build_zcs1_with_media_other_value(s_bad_var, &["foo"], |w| {
+        w.write_u8(8); // CssValue::Var
+        w.write_varint(3); // "foo" (not --*)
+        w.write_bool(false);
+        w.write_opt_varint(None);
+    });
+    let err_bad_var = decode_compiled_sheet(&b_bad_var).unwrap_err();
+    assert!(
+        err_bad_var
+            .to_string()
+            .contains("invalid var() custom property name"),
+        "expected var name error, got {err_bad_var}"
     );
-    assert!(decode_inline_decls(&b_bad_var).is_err());
     assert!(CustomPropId::lookup_existing(s_bad_var).is_none());
 
     let s_bad_hue = "--sec-bad-colormix-hue";
@@ -1073,19 +1164,18 @@ fn condition_and_property_and_value_parser_parity_invariants_enforced() {
     assert!(CustomPropId::lookup_existing(s_bad_layer).is_none());
 
     let s_bad_var_raw = "--sec-var-raw-mismatch";
-    let b_var_raw = build_zci1_with_pool_value(
-        s_bad_var_raw,
-        &["--ok", "1px"],
-        false,
-        StandardProperty::Width,
-        11,
-        |w| {
-            w.write_u8(8); // Var
-            w.write_varint(1); // "--ok"
-            w.write_bool(false); // no fallback
-            w.write_opt_varint(Some(2)); // mismatched fallback_raw!
-        },
+    let b_var_raw = build_zcs1_with_media_other_value(s_bad_var_raw, &["--ok", "1px"], |w| {
+        w.write_u8(8); // Var
+        w.write_varint(3); // "--ok"
+        w.write_bool(false); // no fallback
+        w.write_opt_varint(Some(4)); // mismatched fallback_raw!
+    });
+    let err_var_raw = decode_compiled_sheet(&b_var_raw).unwrap_err();
+    assert!(
+        err_var_raw
+            .to_string()
+            .contains("var() without fallback must not carry fallback_raw"),
+        "expected var() without fallback_raw error, got {err_var_raw}"
     );
-    assert!(decode_inline_decls(&b_var_raw).is_err());
     assert!(CustomPropId::lookup_existing(s_bad_var_raw).is_none());
 }

@@ -153,6 +153,7 @@ pub(crate) struct DynamicSystemFontState {
     /// 已尝试解析但缺失的家族名（Unicode 小写），避免每帧重复查询宿主 COM。
     missing_families: HashSet<String>,
     defaults_primed: bool,
+    defaults_primed_latin: bool,
     /// `TextAssets::with_system_fallback(true)` 模式启用 ASCII 覆盖回退检查，
     /// 兜底应用内嵌字体缺失部分 ASCII 字形（同时不影响无资产启动快路径）。
     asset_ascii_fallback: bool,
@@ -176,6 +177,7 @@ impl DynamicSystemFontState {
             family_aliases: HashMap::new(),
             missing_families: HashSet::new(),
             defaults_primed: false,
+            defaults_primed_latin: false,
             asset_ascii_fallback: false,
         }
     }
@@ -184,6 +186,7 @@ impl DynamicSystemFontState {
         self.provider.as_ref()
     }
 
+    #[cfg(windows)]
     pub(crate) fn provider_arc(&self) -> Arc<dyn SystemFontProvider> {
         Arc::clone(&self.provider)
     }
@@ -209,7 +212,7 @@ impl DynamicSystemFontState {
     /// 供 Windows 启动快路径升级决定是整体切换到新集合还是保留并增量扩展既有启动字面。
     pub(crate) fn prime_default_families(&mut self, fonts: &mut FontContext) -> bool {
         if self.defaults_primed {
-            return self.seen_concrete_scripts.contains(b"Latn");
+            return self.defaults_primed_latin;
         }
         self.defaults_primed = true;
         let ui_fid = self.resolve_and_bind_generic(fonts, SystemGenericFamily::SystemUi);
@@ -224,14 +227,17 @@ impl DynamicSystemFontState {
             self.bind_script_fallback(fonts, *b"Latn", fid, true);
         }
         if ui_fid.is_some() || sans_fid.is_some() {
+            self.defaults_primed_latin = true;
             return true;
         }
         if let Some(resolved) = self.provider.resolve_fallback_for_text("A", None)
             && let Some(fid) = self.register_family_files(fonts, &resolved)
         {
             self.bind_script_fallback(fonts, *b"Latn", fid, true);
+            self.defaults_primed_latin = true;
             return true;
         }
+        self.defaults_primed_latin = false;
         false
     }
 
@@ -486,7 +492,9 @@ impl DynamicSystemFontState {
         let mut run_scripts: Vec<[u8; 4]> = Vec::new();
         let mut newly_seen_scripts: Vec<[u8; 4]> = Vec::new();
         let mut pending_concrete: Vec<(char, [u8; 4])> = Vec::new();
+        let mut pending_concrete_seen: HashSet<char> = HashSet::new();
         let mut pending_common: Vec<char> = Vec::new();
+        let mut pending_common_seen: HashSet<char> = HashSet::new();
 
         for (byte_idx, ch) in display.char_indices() {
             if ch.is_control() || ch == '\u{00AD}' {
@@ -506,7 +514,7 @@ impl DynamicSystemFontState {
                 }
                 if self.asset_ascii_fallback
                     && !self.checked_concrete_chars.contains(&ch)
-                    && !pending_concrete.iter().any(|&(c, _)| c == ch)
+                    && pending_concrete_seen.insert(ch)
                 {
                     pending_concrete.push((ch, *b"Latn"));
                 }
@@ -522,12 +530,10 @@ impl DynamicSystemFontState {
                 if self.seen_concrete_scripts.insert(tag) {
                     newly_seen_scripts.push(tag);
                 }
-                if !self.checked_concrete_chars.contains(&ch)
-                    && !pending_concrete.iter().any(|&(c, _)| c == ch)
-                {
+                if !self.checked_concrete_chars.contains(&ch) && pending_concrete_seen.insert(ch) {
                     pending_concrete.push((ch, tag));
                 }
-            } else if !pending_common.contains(&ch) {
+            } else if pending_common_seen.insert(ch) {
                 pending_common.push(ch);
             }
         }
@@ -1144,6 +1150,60 @@ mod tests {
                     "default Latin text must still shape after partial provider upgrade"
                 );
             }
+        }
+
+        // 10. 空提供器连续调用 `prime_default_families` 始终返回 `false`，
+        //     且 12,000 个独立 CJK Extension B 字符收集去重为 O(N) 线性时间（不退化为 O(N^2)）。
+        {
+            struct EmptyProvider;
+            impl SystemFontProvider for EmptyProvider {
+                fn resolve_family(&self, _name: &str) -> Option<SystemFontFamilyFiles> {
+                    None
+                }
+                fn resolve_generic(
+                    &self,
+                    _generic: SystemGenericFamily,
+                ) -> Option<SystemFontFamilyFiles> {
+                    None
+                }
+                fn resolve_fallback_for_text(
+                    &self,
+                    _text: &str,
+                    _locale: Option<&str>,
+                ) -> Option<SystemFontFamilyFiles> {
+                    None
+                }
+            }
+            let mut empty_fonts = FontContext {
+                collection: parley::fontique::Collection::new(
+                    parley::fontique::CollectionOptions {
+                        shared: false,
+                        system_fonts: false,
+                    },
+                ),
+                source_cache: Default::default(),
+            };
+            let mut empty_state = DynamicSystemFontState::new(Arc::new(EmptyProvider));
+            assert!(!empty_state.prime_default_families(&mut empty_fonts));
+            assert!(
+                !empty_state.prime_default_families(&mut empty_fonts),
+                "second call on empty provider must still report false"
+            );
+            let distinct_cjk: String = (0x20000_u32..0x20000_u32 + 12_000)
+                .filter_map(char::from_u32)
+                .collect();
+            let start = std::time::Instant::now();
+            empty_state.ensure_for_run(
+                &mut empty_fonts,
+                FontFamilyId::DEFAULT_SANS,
+                &distinct_cjk,
+                &[],
+            );
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "12,000 distinct CJK Extension B chars must finish in linear time, took {:?}",
+                start.elapsed()
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

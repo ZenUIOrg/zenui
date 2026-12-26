@@ -170,8 +170,7 @@ impl SystemFontProvider for WindowsDynamicFontProvider {
         locale: Option<&str>,
     ) -> Option<SystemFontFamilyFiles> {
         let mut guard = dwrite_state()?.lock().ok()?;
-        let family_name = guard.fallback_family_name_for_text(text, locale)?;
-        guard.resolve_family_by_name(&family_name)
+        guard.resolve_fallback_for_text(text, locale)
     }
 
     fn enumerate_system_families(&self) -> Vec<String> {
@@ -256,11 +255,11 @@ impl DWriteDynamicState {
         })
     }
 
-    fn fallback_family_name_for_text(
+    fn resolve_fallback_for_text(
         &mut self,
         text: &str,
         locale: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<SystemFontFamilyFiles> {
         let fallback = self.fallback.as_ref()?;
         self.map_buf.clear();
         self.map_buf.extend(text.encode_utf16());
@@ -308,7 +307,15 @@ impl DWriteDynamicState {
             if ok && let Some(font) = mapped_font {
                 // 安全：`font` 为有效 `IDWriteFont` COM 对象。
                 let family = unsafe { font.GetFontFamily().ok()? };
-                return first_english_or_primary_family_name(&family);
+                let canonical_name = first_english_or_primary_family_name(&family)?;
+                let files = collect_family_files(&family);
+                if files.is_empty() {
+                    return None;
+                }
+                return Some(SystemFontFamilyFiles {
+                    canonical_name,
+                    files,
+                });
             }
             cur_offset += (mapped_len as usize).max(1);
         }

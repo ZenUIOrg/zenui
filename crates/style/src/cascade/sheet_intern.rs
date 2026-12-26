@@ -11,7 +11,7 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 
 use super::InlineDecl;
 use super::capability::CapabilityMatrix;
@@ -343,46 +343,75 @@ impl Sheet {
             }
         }
 
-        // 未命中时先在写锁内按 `entries.len() + reserved` 预占槽位，再释放锁执行 `compile()`：
-        // 既避免跨 `compile()` 持锁引发锁序倒挂，也确保并发满池竞态绝不在失败前污染底层三张全局池；
-        // RAII 守卫保证 `compile()` 返回 `Err` 或 panic 时必定归还预留槽位。
-        let mut reservation = {
-            let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
-            if let Some(&sheet) = state.entries.get(lookup_key) {
-                return Ok(Ok(sheet));
+        // 未命中时对同一规范化 token key 做单飞（singleflight）串行化并按 `entries.len() + reserved`
+        // 预占槽位，再释放表池锁执行 `compile()`：
+        // - 避免跨 `compile()` 持锁引发锁序倒挂；
+        // - 并发满池竞态绝不在失败前污染底层三张全局池；
+        // - 同 key 并发竞争只允许首个线程执行 `compile()`，其余线程等待结果复用，杜绝失败分支泄漏三池条目；
+        // - RAII 守卫保证 `compile()` 返回 `Err` 或 panic 时必定归还预留槽位并唤醒等待线程。
+        let key_owned: Vec<String> = canonical.iter().map(|s| (*s).to_owned()).collect();
+        let mut reservation = loop {
+            let wait_flight = {
+                let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
+                if let Some(&sheet) = state.entries.get(lookup_key) {
+                    return Ok(Ok(sheet));
+                }
+                if let Some(flight) = state.in_flight.get(&key_owned) {
+                    Some(Arc::clone(flight))
+                } else {
+                    if state.entries.len().saturating_add(state.reserved) >= limit {
+                        return Ok(Err(SheetInternError::Capacity { limit }));
+                    }
+                    state.reserved += 1;
+                    let flight = Arc::new(InFlightCompile::new());
+                    state
+                        .in_flight
+                        .insert(key_owned.clone(), Arc::clone(&flight));
+                    break PoolReservationGuard {
+                        pool,
+                        key: key_owned,
+                        flight,
+                        active: true,
+                    };
+                }
+            };
+            if let Some(flight) = wait_flight {
+                flight.wait();
             }
-            if state.entries.len().saturating_add(state.reserved) >= limit {
-                return Ok(Err(SheetInternError::Capacity { limit }));
-            }
-            state.reserved += 1;
-            PoolReservationGuard { pool, active: true }
         };
 
         let compiled = compile()?;
 
-        let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
-        reservation.active = false;
-        state.reserved = state.reserved.saturating_sub(1);
-        if let Some(&existing) = state.entries.get(lookup_key) {
-            return Ok(Ok(existing));
-        }
-        let leaked_strs: Vec<&'static str> = canonical
-            .iter()
-            .map(|s| Box::leak((*s).to_owned().into_boxed_str()) as &'static str)
-            .collect();
-        let leaked_tokens: &'static [&'static str] = Box::leak(leaked_strs.into_boxed_slice());
-        let leaked_compiled: &'static CompiledSheet = Box::leak(Box::new(compiled));
-        let static_sheet: &'static Sheet = Box::leak(Box::new(Self {
-            source: SheetSource::CompiledClass {
-                tokens: leaked_tokens,
-                sheet: leaked_compiled,
-            },
-            hooks: &[],
-        }));
-        state
-            .entries
-            .insert(InternedTokens(leaked_tokens), static_sheet);
-        Ok(Ok(static_sheet))
+        let sheet = {
+            let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
+            reservation.active = false;
+            state.reserved = state.reserved.saturating_sub(1);
+            state.in_flight.remove(&reservation.key);
+            if let Some(&existing) = state.entries.get(lookup_key) {
+                existing
+            } else {
+                let leaked_strs: Vec<&'static str> = canonical
+                    .iter()
+                    .map(|s| Box::leak((*s).to_owned().into_boxed_str()) as &'static str)
+                    .collect();
+                let leaked_tokens: &'static [&'static str] =
+                    Box::leak(leaked_strs.into_boxed_slice());
+                let leaked_compiled: &'static CompiledSheet = Box::leak(Box::new(compiled));
+                let static_sheet: &'static Sheet = Box::leak(Box::new(Self {
+                    source: SheetSource::CompiledClass {
+                        tokens: leaked_tokens,
+                        sheet: leaked_compiled,
+                    },
+                    hooks: &[],
+                }));
+                state
+                    .entries
+                    .insert(InternedTokens(leaked_tokens), static_sheet);
+                static_sheet
+            }
+        };
+        reservation.flight.finish();
+        Ok(Ok(sheet))
     }
 
     /// 驻留一张携带规范化 token 列表的调用方自定义已编译 class 样式表。
@@ -807,9 +836,37 @@ fn dedup_sorted_str_slice(slice: &mut [&str]) -> usize {
     write
 }
 
+struct InFlightCompile {
+    done: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl InFlightCompile {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = self.cvar.wait(done).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn finish(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        self.cvar.notify_all();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ClassSheetPool {
     entries: HashMap<InternedTokens, &'static Sheet>,
+    in_flight: HashMap<Vec<String>, Arc<InFlightCompile>>,
     reserved: usize,
 }
 
@@ -826,14 +883,20 @@ impl ClassSheetPool {
 
 struct PoolReservationGuard<'a> {
     pool: &'a RwLock<ClassSheetPool>,
+    key: Vec<String>,
+    flight: Arc<InFlightCompile>,
     active: bool,
 }
 
 impl Drop for PoolReservationGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            let mut state = self.pool.write().unwrap_or_else(PoisonError::into_inner);
-            state.reserved = state.reserved.saturating_sub(1);
+            {
+                let mut state = self.pool.write().unwrap_or_else(PoisonError::into_inner);
+                state.reserved = state.reserved.saturating_sub(1);
+                state.in_flight.remove(&self.key);
+            }
+            self.flight.finish();
         }
     }
 }

@@ -58,7 +58,7 @@ impl PartContext {
         self
     }
 
-    /// 追加统一 [`ClassInput`]（支持 `&'static Sheet`、动态 `Read<String>`、`Signal<String>` 等）；
+    /// 追加统一 [`ClassInput`]（支持 `&'static Sheet`、`SheetRef`、动态 `Read<SheetRef>`、`Read<String>`、`Signal<String>` 等）；
     /// 合并后位于目标元素调用方 class 之前。
     #[must_use]
     pub fn class_input(mut self, class: impl IntoClass) -> Self {
