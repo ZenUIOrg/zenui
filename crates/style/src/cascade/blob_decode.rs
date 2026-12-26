@@ -10,12 +10,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use zenui_css::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
-use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css::at_rule::{
+    MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET, render_tokens_raw,
+};
+use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css::parser::{LayerOrderDecl, RuleCondition};
 use zenui_css::selector::{PseudoClass, SelectorList, SimpleSelector};
 use zenui_css::value::{
-    CssValue, ListSeparator, canonicalize_raw_tokens, parse_value, validate_declaration_value_str,
+    CssValue, ListSeparator, parse_value_tokens, validate_declaration_value_tokens,
 };
 
 use super::InlineDecl;
@@ -49,16 +51,20 @@ use super::sheet_descendant::{
     finalize_compiled_rules_with_precomputed_filters,
 };
 use super::value::{
-    CompactColor, Decl, DeclInternError, F32Bits, MAX_INTERNED_VALUES, NamedColorId, PoolValueTag,
-    StagedBlobPoolEntry, Value, ValuePoolId, parse_custom_css_wide_keyword,
+    CompactColor, Decl, DeclInternError, F32Bits, MAX_INTERNED_VALUE_BYTES, MAX_INTERNED_VALUES,
+    NamedColorId, PoolValueTag, StagedBlobPoolEntry, Value, ValuePoolId,
+    parse_custom_css_wide_keyword_tokens,
 };
 use super::viewport_deps::extract_sheet_viewport_media_deps;
 
 #[path = "blob_decode_ast.rs"]
 mod ast;
+#[path = "blob_decode_cond.rs"]
+mod cond;
 #[path = "blob_decode_value.rs"]
 mod val;
-use ast::{SelectorDecodePolicy, read_conditions, read_selector_list};
+use ast::{SelectorDecodePolicy, read_selector_list};
+use cond::read_conditions;
 use val::read_css_value;
 
 #[derive(Clone, Copy)]
@@ -130,7 +136,7 @@ pub(super) fn bad(msg: &'static str) -> SheetParseError {
     SheetParseError::Parse(msg.to_owned())
 }
 
-fn opt_str_at<'a>(
+pub(super) fn opt_str_at<'a>(
     strings: &mut StringTable<'a>,
     idx: Option<usize>,
 ) -> Result<Option<&'a str>, SheetParseError> {
@@ -140,10 +146,10 @@ fn opt_str_at<'a>(
     }
 }
 
-/// 按 CSS Syntax Level 3 词法规则校验自定义属性原文：
+/// 单次词法化并校验自定义属性原文：
 /// 必须至少包含一个非空白记号（允许 `U+00A0` 等非 ASCII 标识符、拒绝 `""`/`"   "`/`"/*c*/"`），
-/// 且不能为已折叠为内联 `Value::Wide` 的 CSS 全局关键字，并满足 `<declaration-value>` 语法。
-fn validate_non_empty_custom_raw(raw: &str) -> Result<(), SheetParseError> {
+/// 不能为已折叠为内联 `Value::Wide` 的 CSS 全局关键字，且满足 `<declaration-value>` 语法。
+fn tokenize_and_validate_custom_raw(raw: &str) -> Result<Vec<SpannedToken>, SheetParseError> {
     let tokens = tokenize(raw)
         .map_err(|_| bad("invalid custom property raw value syntax in compiled style blob"))?;
     if !tokens
@@ -154,25 +160,25 @@ fn validate_non_empty_custom_raw(raw: &str) -> Result<(), SheetParseError> {
             "empty custom property must use inline Value::Empty in compiled style blob",
         ));
     }
-    if parse_custom_css_wide_keyword(raw).is_some() {
+    if parse_custom_css_wide_keyword_tokens(&tokens).is_some() {
         return Err(bad(
             "CSS-wide keyword custom property must use inline Value::Wide in compiled style blob",
         ));
     }
-    validate_declaration_value_str(raw, false, true)
-        .map_err(|_| bad("invalid custom property raw value syntax in compiled style blob"))
+    validate_declaration_value_tokens(&tokens, 0, true)
+        .map_err(|_| bad("invalid custom property raw value syntax in compiled style blob"))?;
+    Ok(tokens)
 }
 
-/// 校验池项携带的原文 `raw` 与线载 `CssValue` AST 语义严格一致，防止伪造载荷令
+/// 校验已词法化的规范池原文与线载 `CssValue` AST 语义严格一致，防止伪造载荷令
 /// `direct_var`/AST 快路径与原文替换路径出现分叉。
-fn validate_raw_matches_css_value(
+fn check_tokens_match_css_value(
     raw: &str,
+    tokens: &[SpannedToken],
     value: &CssValue,
     allow_empty_comma_raw_tokens: bool,
 ) -> Result<(), SheetParseError> {
-    validate_declaration_value_str(raw, false, true)
-        .map_err(|_| bad("invalid pooled declaration raw text syntax in compiled style blob"))?;
-    let matches = match parse_value(raw) {
+    let matches = match parse_value_tokens(tokens) {
         Ok(parsed) => {
             parsed == *value
                 || (allow_empty_comma_raw_tokens
@@ -197,14 +203,76 @@ fn validate_raw_matches_css_value(
     Ok(())
 }
 
+/// 单次词法化并校验标准属性池项携带的规范原文 `raw` 与线载 `CssValue` AST 完全一致。
+fn validate_canonical_css_raw_matches_value(
+    raw: &str,
+    value: &CssValue,
+) -> Result<(), SheetParseError> {
+    let tokens = tokenize(raw)
+        .map_err(|_| bad("invalid pooled declaration raw text syntax in compiled style blob"))?;
+    validate_declaration_value_tokens(&tokens, 0, true)
+        .map_err(|_| bad("invalid pooled declaration raw text syntax in compiled style blob"))?;
+    if render_tokens_raw(&tokens) != raw {
+        return Err(bad(
+            "non-canonical pooled declaration raw text in compiled style blob",
+        ));
+    }
+    check_tokens_match_css_value(raw, &tokens, value, true)
+}
+
 fn validate_layer_name(name: &str) -> Result<(), SheetParseError> {
     if name.is_empty()
+        || name.len() > zenui_css::at_rule::MAX_LAYER_NAME_BYTES.saturating_mul(4)
         || zenui_css::at_rule::layer_name_budget_bytes(name)
             > zenui_css::at_rule::MAX_LAYER_NAME_BYTES
     {
         return Err(bad("invalid `@layer` name in compiled style blob"));
     }
-    Ok(())
+    // 校验所有未转义 `.` 分隔段非空，且 `(anonymous#...)` 内部消歧段符合受控紧凑格式，
+    // 防止伪造 `(anonymous#<4 MiB>)` 借 11 字节匿名段预算绕过层名上限。
+    let bytes = name.as_bytes();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let check_seg = |seg: &str| -> Result<(), SheetParseError> {
+        if seg.is_empty() {
+            return Err(bad("empty `@layer` segment in compiled style blob"));
+        }
+        if let Some(rest) = seg.strip_prefix("(anonymous#") {
+            let Some(body) = rest.strip_suffix(')') else {
+                return Err(bad(
+                    "invalid anonymous `@layer` segment in compiled style blob",
+                ));
+            };
+            if body.is_empty()
+                || body.len() > 64
+                || !body
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'b' | b'_' | b'#'))
+            {
+                return Err(bad(
+                    "invalid anonymous `@layer` segment in compiled style blob",
+                ));
+            }
+        }
+        Ok(())
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += name[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if bytes[i] == b'.' {
+            check_seg(&name[seg_start..i])?;
+            i += 1;
+            seg_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    check_seg(&name[seg_start..])
 }
 
 fn is_canonical_scope_selector(list: &SelectorList) -> bool {
@@ -427,14 +495,13 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     let mut prepared_plans = Vec::with_capacity(staged_rules.len());
     for sr in &staged_rules {
         let prev_compounds = staged_relations.as_slice().len();
-        prepared_plans.push(staged_relations.stage_rule(
-            &sr.selector,
-            &sr.conditions,
-            sr.match_subject_directly,
-        )?);
+        let plan =
+            staged_relations.stage_rule(&sr.selector, &sr.conditions, sr.match_subject_directly)?;
         for comp in &staged_relations.as_slice()[prev_compounds..] {
             r.charge_bytes(compound_ast_bytes(comp).saturating_mul(2))?;
         }
+        r.charge_bytes(plan.estimated_commit_bytes(staged_relations.as_slice()))?;
+        prepared_plans.push(plan);
     }
 
     // Phase 2: 单次三池原子提交（固定锁序 PROP_INTERNER -> VALUE_POOL -> RELATION_POOL）
@@ -668,17 +735,27 @@ fn read_pool_table(
             0 => {
                 let raw = opt_str_at(strings, r.read_opt_varint()?)?;
                 if let Some(raw_str) = raw {
+                    if raw_str.len() > MAX_INTERNED_VALUE_BYTES {
+                        return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+                    }
                     // `prepare_css` 保留 `raw` 副本并编码进 `key`，预先按 2× 计费防 OOM。
                     r.charge_bytes(raw_str.len().saturating_mul(2).saturating_add(32))?;
                 }
                 let value = read_css_value(r, strings, raw.is_none())?;
                 if let Some(raw_str) = raw {
-                    validate_raw_matches_css_value(raw_str, &value, true)?;
+                    validate_canonical_css_raw_matches_value(raw_str, &value)?;
                 }
                 let entry = StagedBlobPoolEntry::prepare_css(value, raw)?;
+                if raw.is_none() && entry.has_var_or_attr() {
+                    return Err(bad(
+                        "pooled var()/attr() value requires canonical raw text in compiled style blob",
+                    ));
+                }
+                let raw_len = raw.map_or(0, str::len);
                 r.charge_bytes(
                     entry
                         .encoded_key_len()
+                        .saturating_sub(raw_len)
                         .saturating_add(entry.direct_var_bytes()),
                 )?;
                 entry
@@ -687,29 +764,40 @@ fn read_pool_table(
                 let blob_has_var_or_attr = r.read_bool()?;
                 let raw = strings.get(r.read_varint()?)?;
                 let author_raw = strings.get(r.read_varint()?)?;
-                validate_non_empty_custom_raw(raw)?;
-                if author_raw != raw {
-                    validate_non_empty_custom_raw(author_raw)?;
-                    if canonicalize_raw_tokens(author_raw).ok().as_deref() != Some(raw) {
-                        return Err(bad(
-                            "custom property author_raw disagrees with canonical raw in compiled style blob",
-                        ));
-                    }
+                if raw.len() > MAX_INTERNED_VALUE_BYTES
+                    || author_raw.len() > MAX_INTERNED_VALUE_BYTES
+                {
+                    return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
                 }
-                // `prepare_custom` 会将 `raw` 与 `author_raw` 分别复制进字段及复合去重键（2×）。
+                // `prepare_custom` 会将 `raw` 与 `author_raw` 分别复制进字段及复合去重键（2×），
+                // 先于任何词法化记账阻断预词法 OOM 放大。
                 let est = raw
                     .len()
                     .saturating_add(author_raw.len())
                     .saturating_mul(2)
                     .saturating_add(64);
                 r.charge_bytes(est)?;
+                let raw_tokens = tokenize_and_validate_custom_raw(raw)?;
+                if render_tokens_raw(&raw_tokens) != raw {
+                    return Err(bad(
+                        "non-canonical custom property raw text in compiled style blob",
+                    ));
+                }
+                if author_raw != raw {
+                    let author_tokens = tokenize_and_validate_custom_raw(author_raw)?;
+                    if render_tokens_raw(&author_tokens) != raw {
+                        return Err(bad(
+                            "custom property author_raw disagrees with canonical raw in compiled style blob",
+                        ));
+                    }
+                }
                 let value = read_css_value(r, strings, false)?;
                 if matches!(value, CssValue::Empty | CssValue::Wide(_)) {
                     return Err(bad(
                         "empty or CSS-wide custom property must use inline Value in compiled style blob",
                     ));
                 }
-                validate_raw_matches_css_value(raw, &value, false)?;
+                check_tokens_match_css_value(raw, &raw_tokens, &value, false)?;
                 let entry = StagedBlobPoolEntry::prepare_custom(value, raw, author_raw)?;
                 if entry.has_var_or_attr() != blob_has_var_or_attr {
                     return Err(bad(
@@ -992,10 +1080,11 @@ fn read_property_syntax_atom(
         16 => {
             let s = r.read_owned_str(strings)?;
             if s.is_empty()
-                || matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-                )
+                || (s.len() <= 16
+                    && matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                    ))
             {
                 return Err(bad(
                     "invalid literal ident in `@property` syntax in compiled style blob",
@@ -1246,3 +1335,7 @@ mod security_tests;
 #[cfg(test)]
 #[path = "blob_security_extra_tests.rs"]
 mod security_extra_tests;
+
+#[cfg(test)]
+#[path = "blob_security_wire_tests.rs"]
+mod security_wire_tests;

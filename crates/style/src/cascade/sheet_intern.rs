@@ -304,7 +304,16 @@ impl Sheet {
     }
 
     fn try_intern_class_in_pool<E>(
-        pool: &'static RwLock<HashMap<InternedTokens, &'static Sheet>>,
+        pool: &'static RwLock<ClassSheetPool>,
+        tokens: &[&str],
+        compile: impl FnOnce() -> Result<CompiledSheet, E>,
+    ) -> Result<Result<&'static Sheet, SheetInternError>, E> {
+        Self::try_intern_class_in_pool_with_limit(pool, MAX_INTERNED_CLASS_SHEETS, tokens, compile)
+    }
+
+    pub(crate) fn try_intern_class_in_pool_with_limit<E>(
+        pool: &RwLock<ClassSheetPool>,
+        limit: usize,
         tokens: &[&str],
         compile: impl FnOnce() -> Result<CompiledSheet, E>,
     ) -> Result<Result<&'static Sheet, SheetInternError>, E> {
@@ -326,28 +335,36 @@ impl Sheet {
         let lookup_wrapped = BorrowedTokens(canonical);
         let lookup_key: &dyn TokenSliceKey = &lookup_wrapped;
 
+        // 热路径只读快查，命中时零写锁竞争。
         {
-            let sheets = pool.read().unwrap_or_else(PoisonError::into_inner);
-            if let Some(&sheet) = sheets.get(lookup_key) {
+            let state = pool.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&sheet) = state.entries.get(lookup_key) {
                 return Ok(Ok(sheet));
             }
-            if sheets.len() >= MAX_INTERNED_CLASS_SHEETS {
-                return Ok(Err(SheetInternError::Capacity {
-                    limit: MAX_INTERNED_CLASS_SHEETS,
-                }));
-            }
         }
+
+        // 未命中时先在写锁内按 `entries.len() + reserved` 预占槽位，再释放锁执行 `compile()`：
+        // 既避免跨 `compile()` 持锁引发锁序倒挂，也确保并发满池竞态绝不在失败前污染底层三张全局池；
+        // RAII 守卫保证 `compile()` 返回 `Err` 或 panic 时必定归还预留槽位。
+        let mut reservation = {
+            let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&sheet) = state.entries.get(lookup_key) {
+                return Ok(Ok(sheet));
+            }
+            if state.entries.len().saturating_add(state.reserved) >= limit {
+                return Ok(Err(SheetInternError::Capacity { limit }));
+            }
+            state.reserved += 1;
+            PoolReservationGuard { pool, active: true }
+        };
 
         let compiled = compile()?;
 
-        let mut sheets = pool.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(&existing) = sheets.get(lookup_key) {
+        let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
+        reservation.active = false;
+        state.reserved = state.reserved.saturating_sub(1);
+        if let Some(&existing) = state.entries.get(lookup_key) {
             return Ok(Ok(existing));
-        }
-        if sheets.len() >= MAX_INTERNED_CLASS_SHEETS {
-            return Ok(Err(SheetInternError::Capacity {
-                limit: MAX_INTERNED_CLASS_SHEETS,
-            }));
         }
         let leaked_strs: Vec<&'static str> = canonical
             .iter()
@@ -362,7 +379,9 @@ impl Sheet {
             },
             hooks: &[],
         }));
-        sheets.insert(InternedTokens(leaked_tokens), static_sheet);
+        state
+            .entries
+            .insert(InternedTokens(leaked_tokens), static_sheet);
         Ok(Ok(static_sheet))
     }
 
@@ -788,18 +807,47 @@ fn dedup_sorted_str_slice(slice: &mut [&str]) -> usize {
     write
 }
 
-static LOWERED_CLASS_SHEETS: OnceLock<RwLock<HashMap<InternedTokens, &'static Sheet>>> =
-    OnceLock::new();
-
-fn lowered_class_sheet_pool() -> &'static RwLock<HashMap<InternedTokens, &'static Sheet>> {
-    LOWERED_CLASS_SHEETS.get_or_init(|| RwLock::new(HashMap::new()))
+#[derive(Default)]
+pub(crate) struct ClassSheetPool {
+    entries: HashMap<InternedTokens, &'static Sheet>,
+    reserved: usize,
 }
 
-static COMPILED_CLASS_SHEETS: OnceLock<RwLock<HashMap<InternedTokens, &'static Sheet>>> =
-    OnceLock::new();
+#[cfg(test)]
+impl ClassSheetPool {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
 
-fn compiled_class_sheet_pool() -> &'static RwLock<HashMap<InternedTokens, &'static Sheet>> {
-    COMPILED_CLASS_SHEETS.get_or_init(|| RwLock::new(HashMap::new()))
+    pub(crate) fn reserved(&self) -> usize {
+        self.reserved
+    }
+}
+
+struct PoolReservationGuard<'a> {
+    pool: &'a RwLock<ClassSheetPool>,
+    active: bool,
+}
+
+impl Drop for PoolReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.pool.write().unwrap_or_else(PoisonError::into_inner);
+            state.reserved = state.reserved.saturating_sub(1);
+        }
+    }
+}
+
+static LOWERED_CLASS_SHEETS: OnceLock<RwLock<ClassSheetPool>> = OnceLock::new();
+
+fn lowered_class_sheet_pool() -> &'static RwLock<ClassSheetPool> {
+    LOWERED_CLASS_SHEETS.get_or_init(|| RwLock::new(ClassSheetPool::default()))
+}
+
+static COMPILED_CLASS_SHEETS: OnceLock<RwLock<ClassSheetPool>> = OnceLock::new();
+
+fn compiled_class_sheet_pool() -> &'static RwLock<ClassSheetPool> {
+    COMPILED_CLASS_SHEETS.get_or_init(|| RwLock::new(ClassSheetPool::default()))
 }
 
 struct DirectCompiledClassPool {

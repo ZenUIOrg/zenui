@@ -11,11 +11,10 @@ pub use crate::value_color::{
     ColorChannelSlot, check_color_legacy_comma_nfa, check_color_mix_nfa, check_color_space_nfa,
     check_relative_color_math_fn,
 };
-pub use crate::value_subst::validate_declaration_value_str;
 pub(crate) use crate::value_subst::{
     parse_attr_depth, parse_var_depth, tokens_contain_var_or_attr,
-    validate_declaration_value_tokens,
 };
+pub use crate::value_subst::{validate_declaration_value_str, validate_declaration_value_tokens};
 
 /// CSS-wide 关键字。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -848,6 +847,12 @@ pub(crate) fn parse_component_depth(
             Ok(CssValue::String(s.clone()))
         }
         CssToken::Url(s) => {
+            if depth + 1 > MAX_VALUE_DEPTH {
+                return Err(ParseError::new(
+                    "CSS value nesting exceeds maximum depth",
+                    tok.span.offset,
+                ));
+            }
             *pos += 1;
             Ok(CssValue::Function {
                 name: "url".to_owned(),

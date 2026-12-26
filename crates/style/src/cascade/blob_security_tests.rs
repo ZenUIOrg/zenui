@@ -501,10 +501,11 @@ fn supports_pseudo_element_and_clone_amplification_bombs_rejected_by_budget_and_
             emit_tree(w, 20);
         },
     );
-    let err = decode_compiled_sheet(&supports_bomb).expect_err("supports bomb must fail budget");
+    let err = decode_compiled_sheet(&supports_bomb)
+        .expect_err("supports bomb must fail operator-count / budget guard");
     assert!(
-        format!("{err:?}").contains("budget"),
-        "expected budget error, got {err:?}"
+        format!("{err:?}").contains("operator count"),
+        "expected operator count error, got {err:?}"
     );
     assert!(CustomPropId::lookup_existing(s_sup).is_none());
 

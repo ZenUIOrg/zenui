@@ -207,7 +207,10 @@ impl DWriteDynamicState {
                 let Ok(len) = (unsafe { names.GetStringLength(j) }) else {
                     continue;
                 };
-                let mut buf = vec![0_u16; len as usize + 1];
+                let Some(cap) = (len as usize).checked_add(1) else {
+                    continue;
+                };
+                let mut buf = vec![0_u16; cap];
                 // 安全：`buf` 长度严格等于 `len + 1`。
                 if unsafe { names.GetString(j, &mut buf) }.is_ok() {
                     if buf.last() == Some(&0) {
@@ -336,7 +339,7 @@ fn first_english_or_primary_family_name(family: &IDWriteFontFamily) -> Option<St
     };
     // 安全：`idx < count` 已保证。
     let len = unsafe { names.GetStringLength(idx).ok()? } as usize;
-    let mut buf = vec![0_u16; len + 1];
+    let mut buf = vec![0_u16; len.checked_add(1)?];
     // 安全：`buf` 长度严格等于 `len + 1`。
     unsafe {
         names.GetString(idx, &mut buf).ok()?;
@@ -387,7 +390,7 @@ fn face_local_file_ref(face: &IDWriteFontFace) -> Option<SystemFontFileRef> {
         let path_len = local_loader
             .GetFilePathLengthFromKey(ref_key, ref_key_size)
             .ok()? as usize;
-        let mut buf = vec![0_u16; path_len + 1];
+        let mut buf = vec![0_u16; path_len.checked_add(1)?];
         local_loader
             .GetFilePathFromKey(ref_key, ref_key_size, &mut buf)
             .ok()?;

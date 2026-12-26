@@ -4,10 +4,12 @@
 //! 连续 `List` 嵌套形态与单个 `calc()` 段的深度/运算符预算（`MAX_SINGLE_CALC_DEPTH` / `MAX_SINGLE_CALC_OPS`），
 //! 并在每次帧压栈与字符串/集合分配前向 [`BlobReader::charge_bytes`] 记账。
 
+use zenui_css::at_rule::render_tokens_raw;
+use zenui_css::lexer::tokenize;
 use zenui_css::value::{
     CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
-    ListSeparator, SystemColor, Unit, lookup_named_color, named_color_by_index, parse_value,
-    validate_declaration_value_str,
+    ListSeparator, SystemColor, Unit, lookup_named_color, named_color_by_index, parse_hex_color,
+    parse_value_tokens, validate_declaration_value_tokens,
 };
 
 use super::super::blob_codec::{
@@ -18,7 +20,8 @@ use super::super::blob_codec::{
 };
 use super::super::property::PropertyId;
 use super::super::sheet::SheetParseError;
-use super::bad;
+use super::super::value::{DeclInternError, MAX_INTERNED_VALUE_BYTES};
+use super::{bad, opt_str_at};
 
 fn read_unit(
     r: &mut BlobReader<'_>,
@@ -27,8 +30,13 @@ fn read_unit(
     let tag = r.read_u8()?;
     if tag == UNIT_OTHER_TAG {
         let s = r.read_owned_str(strings)?;
-        if s.is_empty() {
-            return Err(bad("empty custom Unit name in compiled style blob"));
+        // `Unit::from_css` 仅将小写且不在固定单位表内的名称落入 `Unit::Other`；
+        // 禁止将 `px`/`PX` 等标准单位伪装为 `Unit::Other` 以免在全局 `VALUE_POOL` 键空间碰撞投毒。
+        if s.is_empty()
+            || s.bytes().any(|b| b.is_ascii_uppercase())
+            || (s.len() <= 16 && !matches!(Unit::from_css(&s), Unit::Other(_)))
+        {
+            return Err(bad("invalid custom Unit name in compiled style blob"));
         }
         Ok(Unit::Other(s))
     } else {
@@ -37,9 +45,19 @@ fn read_unit(
 }
 
 fn validate_var_fallback_raw(fb_raw: &str, fb: &CssValue) -> Result<(), SheetParseError> {
-    validate_declaration_value_str(fb_raw, false, true)
+    if fb_raw.len() > MAX_INTERNED_VALUE_BYTES {
+        return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+    }
+    let tokens = tokenize(fb_raw)
         .map_err(|_| bad("invalid var() fallback_raw syntax in compiled style blob"))?;
-    let matches = match parse_value(fb_raw) {
+    validate_declaration_value_tokens(&tokens, 0, true)
+        .map_err(|_| bad("invalid var() fallback_raw syntax in compiled style blob"))?;
+    if render_tokens_raw(&tokens) != fb_raw {
+        return Err(bad(
+            "non-canonical var() fallback_raw text in compiled style blob",
+        ));
+    }
+    let matches = match parse_value_tokens(&tokens) {
         Ok(parsed) => parsed == *fb,
         Err(_) => matches!(fb, CssValue::RawTokens(raw_s) if raw_s == fb_raw),
     };
@@ -210,18 +228,19 @@ fn enter_value_depth(value_depth: &mut usize) -> Result<(), SheetParseError> {
     Ok(())
 }
 
-fn enter_calc_op(calc_seg_stack: &mut [CalcSeg], count_op: bool) -> Result<(), SheetParseError> {
+fn enter_calc_ops(calc_seg_stack: &mut [CalcSeg], op_count: usize) -> Result<(), SheetParseError> {
     let seg = calc_seg_stack
         .last_mut()
         .ok_or_else(|| bad("internal calc segment stack underflow"))?;
     if seg.depth >= MAX_SINGLE_CALC_DEPTH {
         return Err(bad("compiled style blob calc nesting depth exceeds limit"));
     }
-    if count_op {
-        if seg.ops >= MAX_SINGLE_CALC_OPS {
+    if op_count > 0 {
+        let next_ops = seg.ops.saturating_add(op_count);
+        if next_ops > MAX_SINGLE_CALC_OPS {
             return Err(bad("compiled style blob calc operator count exceeds limit"));
         }
-        seg.ops += 1;
+        seg.ops = next_ops;
     }
     seg.depth += 1;
     Ok(())
@@ -253,7 +272,33 @@ pub(super) fn read_css_value(
                         u8_to_css_wide_kw(r.read_u8()?)
                             .ok_or_else(|| bad("invalid CssWideKeyword tag"))?,
                     )),
-                    2 => DecodedNode::Val(CssValue::Ident(r.read_owned_str(strings)?)),
+                    2 => {
+                        let s = r.read_owned_str(strings)?;
+                        if s.is_empty() {
+                            return Err(bad("empty CssValue::Ident in compiled style blob"));
+                        }
+                        if s.len() <= 32 {
+                            let lower = s.to_ascii_lowercase();
+                            if matches!(
+                                lower.as_str(),
+                                "initial"
+                                    | "inherit"
+                                    | "unset"
+                                    | "revert"
+                                    | "revert-layer"
+                                    | "currentcolor"
+                                    | "-webkit-link"
+                                    | "-webkit-activelink"
+                            ) || SystemColor::from_css(&lower).is_some()
+                                || lookup_named_color(&lower).is_some()
+                            {
+                                return Err(bad(
+                                    "non-canonical keyword or color encoded as CssValue::Ident in compiled style blob",
+                                ));
+                            }
+                        }
+                        DecodedNode::Val(CssValue::Ident(s))
+                    }
                     3 => DecodedNode::Val(CssValue::String(r.read_owned_str(strings)?)),
                     4 => DecodedNode::Val(CssValue::Number(r.read_f64()?)),
                     5 => DecodedNode::Val(CssValue::Percentage(r.read_f64()?)),
@@ -307,9 +352,12 @@ pub(super) fn read_css_value(
                     }),
                     11 => {
                         let name = r.read_owned_str(strings)?;
-                        if name.is_empty() {
+                        if name.is_empty()
+                            || name.bytes().any(|b| b.is_ascii_uppercase())
+                            || name == "var"
+                        {
                             return Err(bad(
-                                "empty CssValue::Function name in compiled style blob",
+                                "invalid CssValue::Function name in compiled style blob",
                             ));
                         }
                         let n = r.read_count::<CssValue>(MAX_BLOB_COLLECTION_LEN)?;
@@ -354,32 +402,36 @@ pub(super) fn read_css_value(
                             ));
                         }
                         let n = r.read_count::<CssValue>(MAX_BLOB_COLLECTION_LEN)?;
-                        if n == 0 {
-                            DecodedNode::Val(CssValue::List {
-                                separator,
-                                items: Vec::new(),
-                            })
-                        } else {
-                            push_value_frame(
-                                &mut frames,
-                                r,
-                                ValueFrame::List {
-                                    separator,
-                                    items: Vec::with_capacity(n),
-                                    remaining: n,
-                                },
-                                0,
-                            )?;
-                            want = Want::Val;
-                            continue;
+                        if n < 2 {
+                            return Err(bad(
+                                "CssValue::List requires at least two items in compiled style blob",
+                            ));
                         }
+                        push_value_frame(
+                            &mut frames,
+                            r,
+                            ValueFrame::List {
+                                separator,
+                                items: Vec::with_capacity(n),
+                                remaining: n,
+                            },
+                            0,
+                        )?;
+                        want = Want::Val;
+                        continue;
                     }
                     13 => {
                         let code = r.read_u32()?;
                         let ch = char::from_u32(code).ok_or_else(|| bad("invalid Delim char"))?;
                         DecodedNode::Val(CssValue::Delim(ch))
                     }
-                    14 => DecodedNode::Val(CssValue::Hash(r.read_owned_str(strings)?)),
+                    14 => {
+                        let h = r.read_owned_str(strings)?;
+                        if h.is_empty() || parse_hex_color(&h).is_some() {
+                            return Err(bad("invalid CssValue::Hash in compiled style blob"));
+                        }
+                        DecodedNode::Val(CssValue::Hash(h))
+                    }
                     15 => {
                         enter_value_depth(&mut value_depth)?;
                         push_value_frame(
@@ -402,7 +454,43 @@ pub(super) fn read_css_value(
                         want = Want::Val;
                         continue;
                     }
-                    17 => DecodedNode::Val(CssValue::RawTokens(r.read_owned_str(strings)?)),
+                    17 => {
+                        let raw_s = strings.get(r.read_varint()?)?;
+                        if raw_s.len() > MAX_INTERNED_VALUE_BYTES {
+                            return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+                        }
+                        r.charge_bytes(raw_s.len())?;
+                        if validate_fallback_raw {
+                            match frames.last() {
+                                Some(ValueFrame::CssVar { .. } | ValueFrame::CalcVar { .. }) => {
+                                    // 回退原文将在弹出对应 Var 帧时由 `validate_var_fallback_raw` 统一核验。
+                                }
+                                Some(ValueFrame::Function { name, .. }) if name == "attr" => {
+                                    let tokens = tokenize(raw_s).map_err(|_| {
+                                        bad("invalid attr() RawTokens syntax in compiled style blob")
+                                    })?;
+                                    validate_declaration_value_tokens(&tokens, 0, true).map_err(
+                                        |_| {
+                                            bad(
+                                                "invalid attr() RawTokens syntax in compiled style blob",
+                                            )
+                                        },
+                                    )?;
+                                    if render_tokens_raw(&tokens) != raw_s {
+                                        return Err(bad(
+                                            "non-canonical attr() RawTokens text in compiled style blob",
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    return Err(bad(
+                                        "unexpected CssValue::RawTokens outside var()/attr() or raw-backed pool entry in compiled style blob",
+                                    ));
+                                }
+                            }
+                        }
+                        DecodedNode::Val(CssValue::RawTokens(raw_s.to_owned()))
+                    }
                     _ => return Err(bad("invalid CssValue tag in compiled style blob")),
                 }
             }
@@ -447,7 +535,7 @@ pub(super) fn read_css_value(
                         })
                     }
                     6 => {
-                        enter_calc_op(&mut calc_seg_stack, false)?;
+                        enter_calc_ops(&mut calc_seg_stack, 0)?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -458,7 +546,7 @@ pub(super) fn read_css_value(
                         continue;
                     }
                     7 => {
-                        enter_calc_op(&mut calc_seg_stack, true)?;
+                        enter_calc_ops(&mut calc_seg_stack, 1)?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -472,7 +560,7 @@ pub(super) fn read_css_value(
                         continue;
                     }
                     8 => {
-                        enter_calc_op(&mut calc_seg_stack, true)?;
+                        enter_calc_ops(&mut calc_seg_stack, 1)?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -486,7 +574,7 @@ pub(super) fn read_css_value(
                         continue;
                     }
                     9 => {
-                        enter_calc_op(&mut calc_seg_stack, true)?;
+                        enter_calc_ops(&mut calc_seg_stack, 1)?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -500,7 +588,7 @@ pub(super) fn read_css_value(
                         continue;
                     }
                     10 => {
-                        enter_calc_op(&mut calc_seg_stack, true)?;
+                        enter_calc_ops(&mut calc_seg_stack, 1)?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -518,7 +606,8 @@ pub(super) fn read_css_value(
                         if n == 0 {
                             return Err(bad("empty CalcExpr::Min in compiled style blob"));
                         }
-                        enter_calc_op(&mut calc_seg_stack, true)?;
+                        // `clamp(none, a, b)` 在解析期只消耗 1 次 op 并去糖为 2 元 `Min`，3 元及以上必按参数数计费。
+                        enter_calc_ops(&mut calc_seg_stack, if n <= 2 { 1 } else { n })?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -537,7 +626,7 @@ pub(super) fn read_css_value(
                         if n == 0 {
                             return Err(bad("empty CalcExpr::Max in compiled style blob"));
                         }
-                        enter_calc_op(&mut calc_seg_stack, true)?;
+                        enter_calc_ops(&mut calc_seg_stack, if n <= 2 { 1 } else { n })?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -552,7 +641,7 @@ pub(super) fn read_css_value(
                         continue;
                     }
                     13 => {
-                        enter_calc_op(&mut calc_seg_stack, true)?;
+                        enter_calc_ops(&mut calc_seg_stack, 1)?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -570,10 +659,19 @@ pub(super) fn read_css_value(
                             ));
                         }
                         let n = r.read_count::<CalcMathArg>(MAX_MATH_FN_ARGS)?;
-                        if n == 0 {
-                            return Err(bad("empty CalcExpr::MathFn args in compiled style blob"));
+                        let (min_arity, max_arity, op_cost) = match name.as_str() {
+                            "clamp" => (1, 2, 1),
+                            "round" => (1, 3, 1),
+                            "mod" | "rem" | "atan2" | "pow" | "log" => (1, 2, n),
+                            "hypot" => (1, MAX_MATH_FN_ARGS, n),
+                            _ => (1, 1, n),
+                        };
+                        if n < min_arity || n > max_arity {
+                            return Err(bad(
+                                "CalcExpr::MathFn argument count out of range in compiled style blob",
+                            ));
                         }
-                        enter_calc_op(&mut calc_seg_stack, true)?;
+                        enter_calc_ops(&mut calc_seg_stack, op_cost)?;
                         push_value_frame(
                             &mut frames,
                             r,
@@ -593,15 +691,27 @@ pub(super) fn read_css_value(
             Want::MathArg => match r.read_u8()? {
                 0 => {
                     let kw = r.read_owned_str(strings)?;
-                    if kw.is_empty() {
-                        return Err(bad("empty CalcMathArg::Keyword in compiled style blob"));
-                    }
                     let Some(ValueFrame::CalcMathFn {
-                        args, remaining, ..
+                        name,
+                        args,
+                        remaining,
                     }) = frames.last_mut()
                     else {
                         return Err(bad("internal math arg frame mismatch"));
                     };
+                    let total_args = args.len() + *remaining;
+                    let valid_kw = match name.as_str() {
+                        "clamp" => total_args == 2 && kw == "none",
+                        "round" => {
+                            args.is_empty()
+                                && (2..=3).contains(&total_args)
+                                && matches!(kw.as_str(), "nearest" | "up" | "down" | "to-zero")
+                        }
+                        _ => false,
+                    };
+                    if !valid_kw {
+                        return Err(bad("invalid CalcMathArg::Keyword in compiled style blob"));
+                    }
                     args.push(CalcMathArg::Keyword(kw));
                     *remaining -= 1;
                     if *remaining > 0 {
@@ -633,19 +743,22 @@ pub(super) fn read_css_value(
             match (frame, completed) {
                 (ValueFrame::CssVar { name }, DecodedNode::Val(fb)) => {
                     value_depth -= 1;
-                    let fallback_raw = r.read_opt_owned_str(strings)?;
-                    let Some(ref fb_raw) = fallback_raw else {
+                    let Some(fb_raw) = opt_str_at(strings, r.read_opt_varint()?)? else {
                         return Err(bad(
                             "var() with fallback requires fallback_raw in compiled style blob",
                         ));
                     };
+                    if fb_raw.len() > MAX_INTERNED_VALUE_BYTES {
+                        return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+                    }
+                    r.charge_bytes(fb_raw.len())?;
                     if validate_fallback_raw {
                         validate_var_fallback_raw(fb_raw, &fb)?;
                     }
                     completed = DecodedNode::Val(CssValue::Var {
                         name,
                         fallback: Some(Box::new(fb)),
-                        fallback_raw,
+                        fallback_raw: Some(fb_raw.to_owned()),
                     });
                 }
                 (ValueFrame::WrapCalc, DecodedNode::Calc(expr)) => {
@@ -825,19 +938,22 @@ pub(super) fn read_css_value(
                 },
                 (ValueFrame::CalcVar { name }, DecodedNode::Val(fb)) => {
                     value_depth -= 1;
-                    let fallback_raw = r.read_opt_owned_str(strings)?;
-                    let Some(ref fb_raw) = fallback_raw else {
+                    let Some(fb_raw) = opt_str_at(strings, r.read_opt_varint()?)? else {
                         return Err(bad(
                             "calc var() with fallback requires fallback_raw in compiled style blob",
                         ));
                     };
+                    if fb_raw.len() > MAX_INTERNED_VALUE_BYTES {
+                        return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+                    }
+                    r.charge_bytes(fb_raw.len())?;
                     if validate_fallback_raw {
                         validate_var_fallback_raw(fb_raw, &fb)?;
                     }
                     completed = DecodedNode::Calc(CalcExpr::Var {
                         name,
                         fallback: Some(Box::new(fb)),
-                        fallback_raw,
+                        fallback_raw: Some(fb_raw.to_owned()),
                     });
                 }
                 (ValueFrame::CalcNeg, DecodedNode::Calc(inner)) => {
@@ -964,8 +1080,7 @@ fn read_css_color_start(
                 .ok_or_else(|| bad("invalid CssColor::Named index in compiled style blob"))?;
             let raw = r.read_opt_box_str(strings)?;
             if let Some(ref raw_s) = raw
-                && (raw_s.as_ref() == name
-                    || lookup_named_color(&raw_s.to_ascii_lowercase()) != Some((name, rgba)))
+                && (raw_s.as_ref() == name || !raw_s.eq_ignore_ascii_case(name))
             {
                 return Err(bad(
                     "invalid CssColor::Named raw text in compiled style blob",
@@ -989,7 +1104,8 @@ fn read_css_color_start(
                 .ok_or_else(|| bad("invalid CssColor::System tag"))?;
             let raw = r.read_opt_box_str(strings)?;
             if let Some(ref raw_s) = raw
-                && (raw_s.as_ref() == color.canonical_lower()
+                && (raw_s.len() > 32
+                    || raw_s.as_ref() == color.canonical_lower()
                     || SystemColor::from_css(&raw_s.to_ascii_lowercase()) != Some(color))
             {
                 return Err(bad(

@@ -828,16 +828,30 @@ impl TextShaper {
         }
         self.system_fonts_deferred = false;
         if let Some(dyn_state) = self.dynamic_system_fonts.as_mut() {
-            let collection =
-                parley::fontique::Collection::new(parley::fontique::CollectionOptions {
-                    shared: false,
-                    system_fonts: false,
-                });
-            self.fonts = FontContext {
-                collection,
+            let mut candidate_fonts = FontContext {
+                collection: parley::fontique::Collection::new(
+                    parley::fontique::CollectionOptions {
+                        shared: false,
+                        system_fonts: false,
+                    },
+                ),
                 source_cache: Default::default(),
             };
-            dyn_state.prime_default_families(&mut self.fonts);
+            dyn_state.prime_default_families(&mut candidate_fonts);
+            if candidate_fonts.collection.family_names().next().is_some() {
+                self.fonts = candidate_fonts;
+            } else if let Some(boot) = win_boot_fonts::get() {
+                // 宿主动态提供器初始化失败时保留已就绪的启动字面集合并补齐其余可用静态启动面，
+                // 避免把正在工作的拉丁/等宽回退清空成空字体集合。
+                for idx in 0..10 {
+                    let _ = boot.ensure_registered(
+                        &mut self.fonts,
+                        &mut self.boot_registered_mask,
+                        &[idx],
+                        idx >= 6,
+                    );
+                }
+            }
         } else if cfg!(feature = "system-fonts") {
             self.fonts = FontContext::new();
         } else if let Some(boot) = win_boot_fonts::get() {

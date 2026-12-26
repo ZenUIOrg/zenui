@@ -1034,6 +1034,39 @@ mod tests {
             );
         }
 
+        // 8. 启动快路径遇未覆盖字重触发 `load_system_fonts_now` 且动态提供器全部返回 None 时，
+        //    必须保留原有启动字体集合并继续正常整形拉丁文本，绝不清空成无字体集合。
+        #[cfg(windows)]
+        {
+            let mut boot_shaper = TextShaper::new_windows(
+                Arc::from([] as [String; 0]),
+                Some(Arc::new(EmptyProvider)),
+            );
+            if boot_shaper.system_fonts_deferred {
+                let mut light_style = crate::text::TextStyle::DEFAULT;
+                light_style.weight = 300;
+                let shaped_light = boot_shaper.shape("Hello", 400.0, light_style);
+                assert!(
+                    !boot_shaper.system_fonts_deferred,
+                    "weight 300 must trigger load_system_fonts_now upgrade"
+                );
+                assert!(
+                    boot_shaper.fonts.collection.family_names().next().is_some(),
+                    "failed dynamic provider must preserve working boot fonts"
+                );
+                assert!(
+                    shaped_light.layout().width() > 0.0,
+                    "Latin text must still shape with nonzero width after empty provider upgrade"
+                );
+                let shaped_default =
+                    boot_shaper.shape("Hello", 400.0, crate::text::TextStyle::DEFAULT);
+                assert!(
+                    shaped_default.layout().width() > 0.0,
+                    "subsequent default-weight text must keep shaping cleanly"
+                );
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

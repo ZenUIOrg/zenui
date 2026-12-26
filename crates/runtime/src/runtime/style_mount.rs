@@ -1057,17 +1057,19 @@ pub(crate) fn refresh_element_dynamic_class(
                             .binding_table_mut(tree)
                             .record_epoch(binding, epoch);
                     }
-                    if committed == Some(next_sheet_ref) {
+                    let next_sheet = (!next_sheet_ref.is_empty()).then_some(next_sheet_ref);
+                    let committed_sheet = committed.filter(|s| !s.is_empty());
+                    if committed_sheet == next_sheet {
                         if let Some(slot) = state
                             .nodes
                             .binding_table_mut(tree)
                             .slot_mut::<SheetRef>(binding)
                         {
+                            slot.current = Some(next_sheet_ref);
                             slot.fault = None;
                         }
                         continue;
                     }
-                    let next_sheet = (!next_sheet_ref.is_empty()).then_some(next_sheet_ref);
                     if let Some(slot_pair) = next_slots.get_mut(idx) {
                         slot_pair.1 = next_sheet;
                     }

@@ -332,6 +332,31 @@ pub(crate) struct PreparedRuleRelationPlan {
 }
 
 impl PreparedRuleRelationPlan {
+    /// 估算 Phase 2 [`Self::commit`] 将为本条规则新物化的关系位集与 `compound_lookup` 堆字节数，
+    /// 供 `blob_decode` 在 Phase 1 零锁阶段计入解码内存预算。
+    pub(crate) fn estimated_commit_bytes(&self, staged_compounds: &[CompoundSelector]) -> usize {
+        if self.staged_axes.is_empty() {
+            return 0;
+        }
+        let mut seen_axes = 0_u8;
+        let mut seen_indices = BTreeSet::new();
+        let mut bytes = std::mem::size_of::<HashMap<CompoundSelector, CompoundId>>();
+        for &(axis, staged_idx) in &self.staged_axes {
+            seen_axes |= RelationDeps::axis_bit(axis);
+            if seen_indices.insert(staged_idx) {
+                bytes = bytes
+                    .saturating_add(super::sheet_descendant::compound_ast_bytes(
+                        &staged_compounds[staged_idx],
+                    ))
+                    .saturating_add(std::mem::size_of::<(CompoundSelector, CompoundId)>())
+                    .saturating_add(16);
+            }
+        }
+        bytes.saturating_add(
+            (seen_axes.count_ones() as usize).saturating_mul(std::mem::size_of::<RelationBitset>()),
+        )
+    }
+
     /// 结合批提交产出的 [`CompoundId`] 切片生成最终不可变 [`RuleRelationPlan`]。
     pub(crate) fn commit(
         self,
@@ -351,10 +376,11 @@ impl PreparedRuleRelationPlan {
         for (axis, staged_idx) in self.staged_axes {
             let cid = committed_ids[staged_idx];
             deps.insert_axis(axis, cid);
-            compound_lookup
-                .get_or_insert_with(|| Box::new(HashMap::new()))
-                .entry(staged_compounds[staged_idx].clone())
-                .or_insert(cid);
+            let map = compound_lookup.get_or_insert_with(|| Box::new(HashMap::new()));
+            let comp = &staged_compounds[staged_idx];
+            if !map.contains_key(comp) {
+                map.insert(comp.clone(), cid);
+            }
         }
         RuleRelationPlan {
             deps,

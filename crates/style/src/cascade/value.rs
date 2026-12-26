@@ -1760,12 +1760,13 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
     zenui_css::lexer::normalize_token_slice(raw, trimmed)
 }
 
-/// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。
-pub(super) fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyword> {
-    use zenui_css::lexer::{CssToken, tokenize};
-    let tokens = tokenize(raw).ok()?;
+/// 从已词法化的记号流判断自定义属性原文是否仅为单个 CSS 全局关键字记号（忽略首尾空白）。
+pub(super) fn parse_custom_css_wide_keyword_tokens(
+    tokens: &[zenui_css::lexer::SpannedToken],
+) -> Option<CascadeWideKeyword> {
+    use zenui_css::lexer::CssToken;
     let mut single: Option<&str> = None;
-    for tok in &tokens {
+    for tok in tokens {
         match &tok.token {
             CssToken::Whitespace => continue,
             CssToken::Ident(ident) if single.is_none() => single = Some(ident.as_str()),
@@ -1786,4 +1787,10 @@ pub(super) fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyw
     } else {
         None
     }
+}
+
+/// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。
+pub(super) fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyword> {
+    let tokens = zenui_css::lexer::tokenize(raw).ok()?;
+    parse_custom_css_wide_keyword_tokens(&tokens)
 }

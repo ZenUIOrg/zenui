@@ -587,14 +587,25 @@ impl CapabilityMatrix {
         let sel_profile = SelectorProfile::Restricted;
         cond.evaluate(
             &|prop, val| {
+                // 超出名称上限的属性名（以及超出值上限的自定义属性）在 `check_decl_deterministic_intern_limits`
+                // 中必然失败，在转义拼接与词法分析前短路以防伪造载荷放大；标准属性仍保留空白折叠后的长列表解析。
+                if prop.len() > super::property::MAX_INTERNED_NAME_BYTES {
+                    return false;
+                }
+                let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(val);
+                if prop.starts_with("--")
+                    && val_trimmed.len() > super::value::MAX_INTERNED_VALUE_BYTES.saturating_add(64)
+                {
+                    return false;
+                }
                 // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
                 // 任何非尾部 `!important` 的顶层 `!`（如 `! bogus`、`!important bogus`）都会在 `parse_inline_style` 阶段失败。
                 let escaped_prop = zenui_css::at_rule::escape_css_ident(prop);
-                // 自定义属性保留 `val` 自身首尾空白，避免人为插入空格把 `(--x:)` 变成 `(--x: )`。
+                // 自定义属性保留 `val_trimmed` 紧邻冒号形态，避免人为插入空格改变空值边界。
                 let text = if prop.starts_with("--") {
-                    format!("{escaped_prop}:{val}")
+                    format!("{escaped_prop}:{val_trimmed}")
                 } else {
-                    format!("{escaped_prop}: {val}")
+                    format!("{escaped_prop}: {val_trimmed}")
                 };
                 let Ok(decls) = parse_inline_style(&text) else {
                     return false;
