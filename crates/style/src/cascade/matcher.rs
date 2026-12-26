@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use zenui_css::selector::{
-    Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass, PseudoElement,
-    RelativeSelector, SelectorList, SimpleSelector, TextDirection,
+    Combinator, ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, RelativeSelector,
+    SelectorList, SimpleSelector, TextDirection,
 };
 
 use super::capability::CapabilityMatrix;
@@ -17,38 +17,16 @@ use super::facts::{
     ElementTree, Environment, Facts, FactsInner, NodeFacts, NodeId, PseudoStateFlags,
     standalone_has_class,
 };
-use super::facts_index::{ClassIndex, has_class_for_node, single_node_contenteditable};
-pub(crate) use super::matcher_attr::attr_matches_node;
-use super::matcher_attr::lang_matches_rfc4647;
+use super::facts_index::{ClassIndex, single_node_contenteditable};
+use super::matcher_attr::{
+    MatchBudget, lang_matches_rfc4647, node_is_defined, node_is_hyperlink, node_is_read_write,
+};
+pub(crate) use super::matcher_attr::{
+    attr_matches_node, element_matches_tag, match_local_compound, pseudo_state_flag,
+};
 pub(crate) use super::matcher_conditions::conditions_active_with_deps;
 use super::sheet::CascadeSpecificity;
 use super::types::{CascadeDirection, CascadePseudoElement};
-
-/// 单次选择器匹配允许的最大节点访问/回溯步数，防止极端深树或病态组合符链引发 DoS。
-const MAX_MATCH_STEPS: usize = 65_536;
-
-struct MatchBudget {
-    remaining: usize,
-    exhausted: bool,
-}
-
-impl MatchBudget {
-    const fn new() -> Self {
-        Self {
-            remaining: MAX_MATCH_STEPS,
-            exhausted: false,
-        }
-    }
-
-    fn take_step(&mut self) -> bool {
-        if self.remaining == 0 {
-            self.exhausted = true;
-            return false;
-        }
-        self.remaining -= 1;
-        true
-    }
-}
 
 struct MatchCtx<'a> {
     budget: MatchBudget,
@@ -166,64 +144,6 @@ fn match_selector_list_inner(
         }
     }
     best
-}
-
-/// 纯局部复合选择器单一求值入口（供 [`TreeRelationFacts`](super::deps::TreeRelationFacts)
-/// 与选择器引擎共享，杜绝双份实现分叉）。
-pub(crate) fn match_local_compound(
-    compound: &CompoundSelector,
-    node: &NodeFacts,
-    class_index: Option<&ClassIndex>,
-    _env: &Environment,
-) -> bool {
-    let mut budget = MatchBudget::new();
-    match_local_compound_budget(compound, node, class_index, &mut budget) && !budget.exhausted
-}
-
-fn match_local_compound_budget(
-    compound: &CompoundSelector,
-    node: &NodeFacts,
-    class_index: Option<&ClassIndex>,
-    budget: &mut MatchBudget,
-) -> bool {
-    if !budget.take_step() || !element_matches_tag(compound.element.as_ref(), &node.tag) {
-        return false;
-    }
-    compound.simples.iter().all(|simple| {
-        if !budget.take_step() {
-            return false;
-        }
-        match simple {
-            SimpleSelector::Nesting => false,
-            SimpleSelector::Class(c) => has_class_for_node(node, class_index, c),
-            SimpleSelector::Id(id) => node.effective_id() == Some(id.as_str()),
-            SimpleSelector::Attribute(attr) => attr_matches_node(attr, node),
-            SimpleSelector::PseudoClass(pc) => match pc {
-                PseudoClass::Not(list) => {
-                    let any = list.iter().any(|c| {
-                        c.tail.is_empty()
-                            && match_local_compound_budget(&c.head, node, class_index, budget)
-                    });
-                    !budget.exhausted && !any
-                }
-                PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|c| {
-                    c.tail.is_empty()
-                        && match_local_compound_budget(&c.head, node, class_index, budget)
-                }),
-                PseudoClass::HostSelector(inner) => {
-                    node.states.contains(PseudoStateFlags::HOST)
-                        && match_local_compound_budget(inner, node, class_index, budget)
-                }
-                PseudoClass::AnyLink => node_is_hyperlink(node),
-                PseudoClass::Link => {
-                    node_is_hyperlink(node) && !node.states.contains(PseudoStateFlags::VISITED)
-                }
-                PseudoClass::Defined => node_is_defined(node),
-                PseudoClass::Vendor(_) => false,
-                other => pseudo_state_flag(other).is_some_and(|flag| node.states.contains(flag)),
-            },
-        }
-    })
 }
 
 fn match_complex_for_subject(
@@ -396,34 +316,153 @@ fn match_combinator_chain(
 }
 
 fn match_compound_standalone(
-    compound: &CompoundSelector,
+    root: &CompoundSelector,
     node: &NodeFacts,
     class_index: &OnceLock<Option<ClassIndex>>,
     env: &Environment,
     budget: &mut MatchBudget,
 ) -> bool {
-    if !budget.take_step() {
+    enum Frame<'a> {
+        And(&'a CompoundSelector, usize),
+        Or {
+            list: &'a [ComplexSelector],
+            idx: usize,
+            negate: bool,
+        },
+    }
+    if !budget.take_step() || !element_matches_tag(root.element.as_ref(), &node.tag) {
         return false;
     }
-    if !element_matches_tag(compound.element.as_ref(), &node.tag) {
-        return false;
+    let mut stack = vec![Frame::And(root, 0)];
+    let mut last = true;
+    while let Some(top) = stack.last_mut() {
+        match top {
+            Frame::And(comp, idx) => {
+                if !last || budget.exhausted {
+                    last = false;
+                    stack.pop();
+                    continue;
+                }
+                let mut pushed = false;
+                let mut failed = false;
+                while *idx < comp.simples.len() {
+                    if !budget.take_step() {
+                        failed = true;
+                        break;
+                    }
+                    let simple = &comp.simples[*idx];
+                    *idx += 1;
+                    match simple {
+                        SimpleSelector::PseudoClass(PseudoClass::Not(list)) => {
+                            stack.push(Frame::Or {
+                                list,
+                                idx: 0,
+                                negate: true,
+                            });
+                            last = false;
+                            pushed = true;
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(list) | PseudoClass::Where(list),
+                        ) => {
+                            stack.push(Frame::Or {
+                                list,
+                                idx: 0,
+                                negate: false,
+                            });
+                            last = false;
+                            pushed = true;
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::NthChildOf(ab, filter)
+                            | PseudoClass::NthLastChildOf(ab, filter),
+                        ) => {
+                            if !ab.matches(1) {
+                                failed = true;
+                                break;
+                            }
+                            stack.push(Frame::Or {
+                                list: filter,
+                                idx: 0,
+                                negate: false,
+                            });
+                            last = false;
+                            pushed = true;
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner),
+                        ) => {
+                            if !node.states.contains(PseudoStateFlags::HOST)
+                                || !budget.take_step()
+                                || !element_matches_tag(inner.element.as_ref(), &node.tag)
+                            {
+                                failed = true;
+                                break;
+                            }
+                            stack.push(Frame::And(inner, 0));
+                            last = true;
+                            pushed = true;
+                            break;
+                        }
+                        leaf => {
+                            if !match_simple_standalone_leaf(leaf, node, class_index, env) {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !pushed {
+                    last = !failed && !budget.exhausted;
+                    stack.pop();
+                }
+            }
+            Frame::Or { list, idx, negate } => {
+                let negate = *negate;
+                if budget.exhausted {
+                    last = false;
+                    stack.pop();
+                    continue;
+                }
+                if last {
+                    last = !negate;
+                    stack.pop();
+                    continue;
+                }
+                let mut next_head = None;
+                while *idx < list.len() {
+                    let branch = &list[*idx];
+                    *idx += 1;
+                    if branch.tail.is_empty()
+                        && budget.take_step()
+                        && element_matches_tag(branch.head.element.as_ref(), &node.tag)
+                    {
+                        next_head = Some(&branch.head);
+                        break;
+                    }
+                }
+                if let Some(head) = next_head {
+                    stack.push(Frame::And(head, 0));
+                    last = true;
+                } else {
+                    last = !budget.exhausted && negate;
+                    stack.pop();
+                }
+            }
+        }
     }
-    compound
-        .simples
-        .iter()
-        .all(|s| match_simple_standalone(s, node, class_index, env, budget))
+    last && !budget.exhausted
 }
 
-fn match_simple_standalone(
+fn match_simple_standalone_leaf(
     simple: &SimpleSelector,
     node: &NodeFacts,
     class_index: &OnceLock<Option<ClassIndex>>,
     env: &Environment,
-    budget: &mut MatchBudget,
 ) -> bool {
-    if !budget.take_step() {
-        return false;
-    }
     match simple {
         SimpleSelector::Nesting => false,
         SimpleSelector::Class(c) => standalone_has_class(node, class_index, c),
@@ -434,20 +473,6 @@ fn match_simple_standalone(
                 let resolved = resolve_single_node_direction(node).unwrap_or(env.direction);
                 dir_matches(*dir, resolved)
             }
-            PseudoClass::Not(list) => {
-                let any_matched = list.iter().any(|c| {
-                    c.tail.is_empty()
-                        && match_compound_standalone(&c.head, node, class_index, env, budget)
-                });
-                if budget.exhausted {
-                    return false;
-                }
-                !any_matched
-            }
-            PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|c| {
-                c.tail.is_empty()
-                    && match_compound_standalone(&c.head, node, class_index, env, budget)
-            }),
             PseudoClass::Has(_) => false,
             PseudoClass::Empty => !node.has_text_content,
             PseudoClass::FirstChild
@@ -460,20 +485,9 @@ fn match_simple_standalone(
             | PseudoClass::NthLastChild(ab)
             | PseudoClass::NthOfType(ab)
             | PseudoClass::NthLastOfType(ab) => ab.matches(1),
-            PseudoClass::NthChildOf(ab, filter) | PseudoClass::NthLastChildOf(ab, filter) => {
-                ab.matches(1)
-                    && filter.iter().any(|c| {
-                        c.tail.is_empty()
-                            && match_compound_standalone(&c.head, node, class_index, env, budget)
-                    })
-            }
             PseudoClass::Scope => true,
             PseudoClass::Lang(ranges) => resolve_single_node_lang(node)
                 .is_some_and(|lang| ranges.iter().any(|r| lang_matches_rfc4647(lang, r))),
-            PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
-                node.states.contains(PseudoStateFlags::HOST)
-                    && match_compound_standalone(inner, node, class_index, env, budget)
-            }
             PseudoClass::AnyLink => node_is_hyperlink(node),
             PseudoClass::Link => {
                 node_is_hyperlink(node) && !node.states.contains(PseudoStateFlags::VISITED)
@@ -519,26 +533,139 @@ fn record_ancestors(tree: &ElementTree, node_id: NodeId, ctx: &mut MatchCtx<'_>)
 }
 
 fn match_compound_in_tree(
-    compound: &CompoundSelector,
+    root: &CompoundSelector,
     tree: &ElementTree,
     node_id: NodeId,
     env: &Environment,
     ctx: &mut MatchCtx<'_>,
 ) -> bool {
+    enum Frame<'a> {
+        And(&'a CompoundSelector, usize),
+        Or {
+            list: &'a [ComplexSelector],
+            idx: usize,
+            negate: bool,
+        },
+    }
+    let Some(t_node) = tree.tree_node(node_id) else {
+        return false;
+    };
     if !ctx.take_step() {
         return false;
     }
     ctx.record(node_id);
-    let Some(t_node) = tree.tree_node(node_id) else {
-        return false;
-    };
-    if !element_matches_tag(compound.element.as_ref(), &t_node.facts.tag) {
+    if !element_matches_tag(root.element.as_ref(), &t_node.facts.tag) {
         return false;
     }
-    compound
-        .simples
-        .iter()
-        .all(|s| match_simple_in_tree(s, tree, node_id, env, ctx))
+    let mut stack = vec![Frame::And(root, 0)];
+    let mut last = true;
+    while let Some(top) = stack.last_mut() {
+        match top {
+            Frame::And(comp, idx) => {
+                if !last || ctx.exhausted() {
+                    last = false;
+                    stack.pop();
+                    continue;
+                }
+                let mut pushed = false;
+                let mut failed = false;
+                while *idx < comp.simples.len() {
+                    let simple = &comp.simples[*idx];
+                    *idx += 1;
+                    match simple {
+                        SimpleSelector::PseudoClass(PseudoClass::Not(list)) => {
+                            if !ctx.take_step() {
+                                failed = true;
+                                break;
+                            }
+                            stack.push(Frame::Or {
+                                list,
+                                idx: 0,
+                                negate: true,
+                            });
+                            last = false;
+                            pushed = true;
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(list) | PseudoClass::Where(list),
+                        ) => {
+                            if !ctx.take_step() {
+                                failed = true;
+                                break;
+                            }
+                            stack.push(Frame::Or {
+                                list,
+                                idx: 0,
+                                negate: false,
+                            });
+                            last = false;
+                            pushed = true;
+                            break;
+                        }
+                        other => {
+                            if !match_simple_in_tree(other, tree, node_id, env, ctx) {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !pushed {
+                    last = !failed && !ctx.exhausted();
+                    stack.pop();
+                }
+            }
+            Frame::Or { list, idx, negate } => {
+                let negate = *negate;
+                if ctx.exhausted() {
+                    last = false;
+                    stack.pop();
+                    continue;
+                }
+                if last {
+                    last = !negate;
+                    stack.pop();
+                    continue;
+                }
+                let mut next_head = None;
+                while *idx < list.len() {
+                    let branch = &list[*idx];
+                    *idx += 1;
+                    if branch.tail.is_empty() {
+                        if !ctx.take_step() {
+                            break;
+                        }
+                        if branch.head.pseudo_element.is_some() {
+                            continue;
+                        }
+                        if !ctx.take_step() {
+                            break;
+                        }
+                        ctx.record(node_id);
+                        if element_matches_tag(branch.head.element.as_ref(), &t_node.facts.tag) {
+                            next_head = Some(&branch.head);
+                            break;
+                        }
+                    } else if match_complex_in_tree(branch, tree, node_id, env, false, ctx) {
+                        last = true;
+                        break;
+                    }
+                }
+                if let Some(head) = next_head {
+                    stack.push(Frame::And(head, 0));
+                    last = true;
+                } else if !last {
+                    last = !ctx.exhausted() && negate;
+                    stack.pop();
+                } else {
+                    last = !ctx.exhausted() && !negate;
+                    stack.pop();
+                }
+            }
+        }
+    }
+    last && !ctx.exhausted()
 }
 
 fn match_simple_in_tree(
@@ -1091,16 +1218,6 @@ pub(crate) fn resolve_facts_direction_hint(
     }
 }
 
-pub(crate) fn element_matches_tag(sel: Option<&ElementSelector>, tag: &str) -> bool {
-    match sel {
-        None | Some(ElementSelector::Universal | ElementSelector::AnyNamespaceUniversal) => true,
-        Some(ElementSelector::Tag(t) | ElementSelector::AnyNamespaceTag(t)) => {
-            t.eq_ignore_ascii_case(tag)
-        }
-        Some(ElementSelector::NoNamespaceUniversal | ElementSelector::NoNamespaceTag(_)) => false,
-    }
-}
-
 fn dir_matches(expected: TextDirection, actual: CascadeDirection) -> bool {
     matches!(
         (expected, actual),
@@ -1219,116 +1336,4 @@ fn type_index_from_end(tree: &ElementTree, node_id: NodeId) -> Option<usize> {
     tree.tree_index()
         .type_position(node_id)
         .map(|(idx, total)| total - idx + 1)
-}
-
-pub(crate) fn pseudo_state_flag(pc: &PseudoClass) -> Option<PseudoStateFlags> {
-    match pc {
-        PseudoClass::Hover => Some(PseudoStateFlags::HOVER),
-        PseudoClass::Focus => Some(PseudoStateFlags::FOCUS),
-        PseudoClass::FocusVisible => Some(PseudoStateFlags::FOCUS_VISIBLE),
-        PseudoClass::FocusWithin => Some(PseudoStateFlags::FOCUS_WITHIN),
-        PseudoClass::Active => Some(PseudoStateFlags::ACTIVE),
-        PseudoClass::Disabled => Some(PseudoStateFlags::DISABLED),
-        PseudoClass::Enabled => Some(PseudoStateFlags::ENABLED),
-        PseudoClass::Checked => Some(PseudoStateFlags::CHECKED),
-        PseudoClass::Indeterminate => Some(PseudoStateFlags::INDETERMINATE),
-        PseudoClass::PlaceholderShown => Some(PseudoStateFlags::PLACEHOLDER_SHOWN),
-        PseudoClass::Autofill => Some(PseudoStateFlags::AUTOFILL),
-        PseudoClass::Optional => Some(PseudoStateFlags::OPTIONAL),
-        PseudoClass::Required => Some(PseudoStateFlags::REQUIRED),
-        PseudoClass::Valid => Some(PseudoStateFlags::VALID),
-        PseudoClass::Invalid => Some(PseudoStateFlags::INVALID),
-        PseudoClass::UserValid => Some(PseudoStateFlags::USER_VALID),
-        PseudoClass::UserInvalid => Some(PseudoStateFlags::USER_INVALID),
-        PseudoClass::InRange => Some(PseudoStateFlags::IN_RANGE),
-        PseudoClass::OutOfRange => Some(PseudoStateFlags::OUT_OF_RANGE),
-        PseudoClass::ReadOnly => Some(PseudoStateFlags::READ_ONLY),
-        PseudoClass::ReadWrite => Some(PseudoStateFlags::READ_WRITE),
-        PseudoClass::Target => Some(PseudoStateFlags::TARGET),
-        PseudoClass::Link => Some(PseudoStateFlags::LINK),
-        PseudoClass::Visited => Some(PseudoStateFlags::VISITED),
-        PseudoClass::Inert => Some(PseudoStateFlags::INERT),
-        PseudoClass::Open => Some(PseudoStateFlags::OPEN),
-        PseudoClass::PopoverOpen => Some(PseudoStateFlags::POPOVER_OPEN),
-        PseudoClass::Defined => Some(PseudoStateFlags::DEFINED),
-        PseudoClass::Modal => Some(PseudoStateFlags::MODAL),
-        PseudoClass::Fullscreen => Some(PseudoStateFlags::FULLSCREEN),
-        PseudoClass::Default => Some(PseudoStateFlags::DEFAULT_STATE),
-        PseudoClass::Host => Some(PseudoStateFlags::HOST),
-        PseudoClass::Scope => Some(PseudoStateFlags::SCOPE),
-        PseudoClass::Root => Some(PseudoStateFlags::ROOT),
-        _ => None,
-    }
-}
-
-/// HTML 超链接判定：`<a href>`、`<area href>` 或显式 `LINK`/`VISITED` 状态位（`<link href>` 不属于超链接）。
-fn node_is_hyperlink(node: &NodeFacts) -> bool {
-    if node.states.contains(PseudoStateFlags::LINK)
-        || node.states.contains(PseudoStateFlags::VISITED)
-    {
-        return true;
-    }
-    (node.tag.eq_ignore_ascii_case("a") || node.tag.eq_ignore_ascii_case("area"))
-        && node.raw_attr("href").is_some()
-}
-
-/// HTML `:read-write` 判定（`:read-only` 在 `FULL_CASCADE` 下严格为其逻辑补集）。
-///
-/// `<input>` 与 `<textarea>` 的可编辑性仅由自身类型、`readonly` 与禁用状态决定，不回落到 `contenteditable`。
-fn node_is_read_write(
-    node: &NodeFacts,
-    resolved_contenteditable: bool,
-    disabled_by_fieldset: bool,
-) -> bool {
-    if node.states.contains(PseudoStateFlags::READ_WRITE) {
-        return true;
-    }
-    if node.states.contains(PseudoStateFlags::READ_ONLY) {
-        return false;
-    }
-    let is_disabled = disabled_by_fieldset
-        || node.raw_attr("disabled").is_some()
-        || node.states.contains(PseudoStateFlags::DISABLED);
-    if node.tag.eq_ignore_ascii_case("input") {
-        let non_editable_type = node.raw_attr("type").is_some_and(|ty| {
-            ty.eq_ignore_ascii_case("checkbox")
-                || ty.eq_ignore_ascii_case("radio")
-                || ty.eq_ignore_ascii_case("button")
-                || ty.eq_ignore_ascii_case("submit")
-                || ty.eq_ignore_ascii_case("reset")
-                || ty.eq_ignore_ascii_case("image")
-                || ty.eq_ignore_ascii_case("hidden")
-                || ty.eq_ignore_ascii_case("file")
-                || ty.eq_ignore_ascii_case("range")
-                || ty.eq_ignore_ascii_case("color")
-        });
-        return !non_editable_type && !is_disabled && node.raw_attr("readonly").is_none();
-    }
-    if node.tag.eq_ignore_ascii_case("textarea") {
-        return !is_disabled && node.raw_attr("readonly").is_none();
-    }
-    resolved_contenteditable
-}
-
-/// HTML `:defined` 判定：非自定义元素标签（含 8 个保留带连字符 MathML/SVG 标签）默认已定义，
-/// 潜在自定义元素名仅在显式置位 `PseudoStateFlags::DEFINED` 时匹配。
-fn node_is_defined(node: &NodeFacts) -> bool {
-    if node.states.contains(PseudoStateFlags::DEFINED) {
-        return true;
-    }
-    let lower = node.tag.to_ascii_lowercase();
-    let is_potential_custom = lower.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && lower.contains('-')
-        && !matches!(
-            lower.as_str(),
-            "annotation-xml"
-                | "color-profile"
-                | "font-face"
-                | "font-face-src"
-                | "font-face-uri"
-                | "font-face-format"
-                | "font-face-name"
-                | "missing-glyph"
-        );
-    !is_potential_custom
 }

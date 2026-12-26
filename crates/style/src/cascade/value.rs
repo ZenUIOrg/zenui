@@ -1301,6 +1301,10 @@ impl StagedBlobPoolEntry {
         matches!(self.entry, PoolEntry::Custom { .. })
     }
 
+    pub(crate) fn encoded_key_len(&self) -> usize {
+        self.key.len()
+    }
+
     pub(crate) fn css_value(&self) -> &CssValue {
         self.entry.css_value()
     }

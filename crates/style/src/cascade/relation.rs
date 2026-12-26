@@ -477,41 +477,202 @@ pub(crate) fn try_canonicalize_local_compound(comp: &CompoundSelector) -> Option
     Some(canonicalize_local_compound_unchecked(comp))
 }
 
-/// 递归规范化已通过 [`is_purely_local_compound`] 校验的局部复合选择器。
-///
-/// 递归深度严格受上游 CSS 解析器的选择器嵌套上限约束，不会在任意合法输入上栈溢出。
-fn canonicalize_local_compound_unchecked(comp: &CompoundSelector) -> CompoundSelector {
-    let mut element = comp.element.as_ref().map(canonicalize_element);
-    if matches!(
-        element,
-        Some(ElementSelector::Universal | ElementSelector::AnyNamespaceUniversal)
+/// 迭代规范化已通过 [`is_purely_local_compound`] 校验的局部复合选择器（零调用栈递归）。
+fn canonicalize_local_compound_unchecked(root: &CompoundSelector) -> CompoundSelector {
+    enum ChildKind {
+        IsOrWhere(usize),
+        Not(usize),
+        HostSelector,
+    }
+    enum Step<'a> {
+        Visit(&'a CompoundSelector),
+        Finish {
+            element: Option<ElementSelector>,
+            plain: Vec<SimpleSelector>,
+            children: Vec<ChildKind>,
+        },
+    }
+
+    fn merge_single_is_where(
+        mut inner: CompoundSelector,
+        outer_element: &mut Option<ElementSelector>,
+        out: &mut Vec<SimpleSelector>,
     ) {
-        element = None;
+        let inner_element = std::mem::take(&mut inner.element);
+        let inner_simples = std::mem::take(&mut inner.simples);
+        match (&outer_element, inner_element) {
+            (None, inner_el) => {
+                *outer_element = inner_el;
+                out.extend(inner_simples);
+            }
+            (Some(_), None) => {
+                out.extend(inner_simples);
+            }
+            (Some(outer_el), Some(inner_el)) if outer_el == &inner_el => {
+                out.extend(inner_simples);
+            }
+            (Some(_), Some(inner_el)) => {
+                out.push(SimpleSelector::PseudoClass(PseudoClass::Where(vec![
+                    ComplexSelector {
+                        head: CompoundSelector {
+                            element: Some(inner_el),
+                            simples: inner_simples,
+                            pseudo_element: None,
+                        },
+                        tail: Vec::new(),
+                    },
+                ])));
+            }
+        }
     }
 
-    let mut simples: Vec<SimpleSelector> = Vec::with_capacity(comp.simples.len());
-    for simple in &comp.simples {
-        flatten_local_simple(simple, &mut element, &mut simples);
-    }
+    let mut stack = vec![Step::Visit(root)];
+    let mut results: Vec<CompoundSelector> = Vec::new();
+    let mut key_buf = Vec::new();
 
-    // 显式单射字节键全序排序 + 结构相等去重，确保规范形态既不依赖源文本顺序/哈希种子，
-    // 也绝不因键碰撞静默丢弃语义不同的选择器。
-    let mut keyed: Vec<(Vec<u8>, SimpleSelector)> = simples
-        .into_iter()
-        .map(|s| {
-            let mut key = Vec::new();
-            encode_simple_key(&s, &mut key);
-            (key, s)
-        })
-        .collect();
-    keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-    keyed.dedup_by(|(_, a), (_, b)| a == b);
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Visit(comp) => {
+                let mut element = comp.element.as_ref().map(canonicalize_element);
+                if matches!(
+                    element,
+                    Some(ElementSelector::Universal | ElementSelector::AnyNamespaceUniversal)
+                ) {
+                    element = None;
+                }
+                let mut plain = Vec::with_capacity(comp.simples.len());
+                let mut children = Vec::new();
+                let mut to_visit: Vec<&CompoundSelector> = Vec::new();
+                for simple in &comp.simples {
+                    match simple {
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(list) | PseudoClass::Where(list),
+                        ) => {
+                            children.push(ChildKind::IsOrWhere(list.len()));
+                            for branch in list {
+                                debug_assert!(branch.tail.is_empty());
+                                to_visit.push(&branch.head);
+                            }
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::Not(list)) => {
+                            children.push(ChildKind::Not(list.len()));
+                            for branch in list {
+                                debug_assert!(branch.tail.is_empty());
+                                to_visit.push(&branch.head);
+                            }
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                            children.push(ChildKind::HostSelector);
+                            to_visit.push(inner);
+                        }
+                        other => plain.push(other.clone()),
+                    }
+                }
+                stack.push(Step::Finish {
+                    element,
+                    plain,
+                    children,
+                });
+                for child in to_visit.into_iter().rev() {
+                    stack.push(Step::Visit(child));
+                }
+            }
+            Step::Finish {
+                mut element,
+                plain,
+                children,
+            } => {
+                let total_children: usize = children
+                    .iter()
+                    .map(|k| match *k {
+                        ChildKind::IsOrWhere(n) | ChildKind::Not(n) => n,
+                        ChildKind::HostSelector => 1,
+                    })
+                    .sum();
+                let start = results.len() - total_children;
+                let mut drained = results.drain(start..);
+                let mut simples = plain;
+                for kind in children {
+                    match kind {
+                        ChildKind::IsOrWhere(n) => {
+                            if n == 1 {
+                                let single = drained.next().expect("single child");
+                                merge_single_is_where(single, &mut element, &mut simples);
+                            } else {
+                                let mut keyed: Vec<(Vec<u8>, CompoundSelector)> =
+                                    Vec::with_capacity(n);
+                                for head in drained.by_ref().take(n) {
+                                    key_buf.clear();
+                                    encode_compound_key(&head, &mut key_buf);
+                                    keyed.push((key_buf.clone(), head));
+                                }
+                                keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+                                keyed.dedup_by(|(_, a), (_, b)| a == b);
+                                if keyed.len() == 1 {
+                                    let single = keyed.pop().expect("single dedup branch").1;
+                                    merge_single_is_where(single, &mut element, &mut simples);
+                                } else {
+                                    let branches = keyed
+                                        .into_iter()
+                                        .map(|(_, head)| ComplexSelector {
+                                            head,
+                                            tail: Vec::new(),
+                                        })
+                                        .collect();
+                                    simples.push(SimpleSelector::PseudoClass(PseudoClass::Where(
+                                        branches,
+                                    )));
+                                }
+                            }
+                        }
+                        ChildKind::Not(n) => {
+                            let mut keyed: Vec<(Vec<u8>, CompoundSelector)> = Vec::with_capacity(n);
+                            for head in drained.by_ref().take(n) {
+                                key_buf.clear();
+                                encode_compound_key(&head, &mut key_buf);
+                                keyed.push((key_buf.clone(), head));
+                            }
+                            keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+                            keyed.dedup_by(|(_, a), (_, b)| a == b);
+                            let branches = keyed
+                                .into_iter()
+                                .map(|(_, head)| ComplexSelector {
+                                    head,
+                                    tail: Vec::new(),
+                                })
+                                .collect();
+                            simples.push(SimpleSelector::PseudoClass(PseudoClass::Not(branches)));
+                        }
+                        ChildKind::HostSelector => {
+                            let inner = drained.next().expect("host child");
+                            simples.push(SimpleSelector::PseudoClass(PseudoClass::HostSelector(
+                                Box::new(inner),
+                            )));
+                        }
+                    }
+                }
+                drop(drained);
 
-    CompoundSelector {
-        element,
-        simples: keyed.into_iter().map(|(_, s)| s).collect(),
-        pseudo_element: None,
+                let mut keyed: Vec<(Vec<u8>, SimpleSelector)> = simples
+                    .into_iter()
+                    .map(|s| {
+                        key_buf.clear();
+                        encode_simple_key(&s, &mut key_buf);
+                        (key_buf.clone(), s)
+                    })
+                    .collect();
+                keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+                keyed.dedup_by(|(_, a), (_, b)| a == b);
+
+                results.push(CompoundSelector {
+                    element,
+                    simples: keyed.into_iter().map(|(_, s)| s).collect(),
+                    pseudo_element: None,
+                });
+            }
+        }
     }
+    results.pop().expect("root canonical compound")
 }
 
 fn canonicalize_element(el: &ElementSelector) -> ElementSelector {
@@ -529,239 +690,165 @@ fn canonicalize_element(el: &ElementSelector) -> ElementSelector {
     }
 }
 
-fn flatten_local_simple(
-    simple: &SimpleSelector,
-    outer_element: &mut Option<ElementSelector>,
-    out: &mut Vec<SimpleSelector>,
-) {
-    match simple {
-        SimpleSelector::Attribute(attr) => {
-            out.push(SimpleSelector::Attribute(attr.clone()));
-        }
-        SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list))
-            if list.len() == 1 && list[0].tail.is_empty() =>
-        {
-            let mut inner = canonicalize_local_compound_unchecked(&list[0].head);
-            let inner_element = std::mem::take(&mut inner.element);
-            let inner_simples = std::mem::take(&mut inner.simples);
-            match (&outer_element, inner_element) {
-                (None, inner_el) => {
-                    *outer_element = inner_el;
-                    out.extend(inner_simples);
-                }
-                (Some(_), None) => {
-                    out.extend(inner_simples);
-                }
-                (Some(outer_el), Some(inner_el)) if outer_el == &inner_el => {
-                    out.extend(inner_simples);
-                }
-                (Some(_), Some(inner_el)) => {
-                    out.push(SimpleSelector::PseudoClass(PseudoClass::Where(vec![
-                        ComplexSelector {
-                            head: CompoundSelector {
-                                element: Some(inner_el),
-                                simples: inner_simples,
-                                pseudo_element: None,
-                            },
-                            tail: Vec::new(),
-                        },
-                    ])));
-                }
-            }
-        }
-        SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list)) => {
-            let mut branches = canonicalize_local_complex_list(list);
-            if branches.len() == 1 && branches[0].tail.is_empty() {
-                let single = branches.pop().expect("single branch");
-                flatten_local_simple(
-                    &SimpleSelector::PseudoClass(PseudoClass::Where(vec![single])),
-                    outer_element,
-                    out,
-                );
-            } else {
-                out.push(SimpleSelector::PseudoClass(PseudoClass::Where(branches)));
-            }
-        }
-        SimpleSelector::PseudoClass(PseudoClass::Not(list)) => {
-            let branches = canonicalize_local_complex_list(list);
-            out.push(SimpleSelector::PseudoClass(PseudoClass::Not(branches)));
-        }
-        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-            out.push(SimpleSelector::PseudoClass(PseudoClass::HostSelector(
-                Box::new(canonicalize_local_compound_unchecked(inner)),
-            )));
-        }
-        other => out.push(other.clone()),
-    }
-}
-
-fn canonicalize_local_complex_list(list: &[ComplexSelector]) -> Vec<ComplexSelector> {
-    let mut keyed: Vec<(Vec<u8>, ComplexSelector)> = list
-        .iter()
-        .map(|c| {
-            debug_assert!(
-                c.tail.is_empty(),
-                "canonicalize_local_complex_list requires purely local branches"
-            );
-            let head = canonicalize_local_compound_unchecked(&c.head);
-            let mut key = Vec::new();
-            encode_compound_key(&head, &mut key);
-            (
-                key,
-                ComplexSelector {
-                    head,
-                    tail: Vec::new(),
-                },
-            )
-        })
-        .collect();
-    keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-    keyed.dedup_by(|(_, a), (_, b)| a == b);
-    keyed.into_iter().map(|(_, c)| c).collect()
-}
-
 fn push_len_prefixed_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u64).to_be_bytes());
     out.extend_from_slice(s.as_bytes());
 }
 
-fn encode_compound_key(comp: &CompoundSelector, out: &mut Vec<u8>) {
-    match &comp.element {
-        None | Some(ElementSelector::Universal | ElementSelector::AnyNamespaceUniversal) => {
-            out.push(0);
+enum KeyWork<'a> {
+    Comp(&'a CompoundSelector),
+    Simple(&'a SimpleSelector),
+}
+
+fn run_key_work_stack(mut stack: Vec<KeyWork<'_>>, out: &mut Vec<u8>) {
+    while let Some(work) = stack.pop() {
+        match work {
+            KeyWork::Comp(comp) => {
+                match &comp.element {
+                    None
+                    | Some(ElementSelector::Universal | ElementSelector::AnyNamespaceUniversal) => {
+                        out.push(0);
+                    }
+                    Some(ElementSelector::Tag(t) | ElementSelector::AnyNamespaceTag(t)) => {
+                        out.push(1);
+                        push_len_prefixed_str(out, t);
+                    }
+                    Some(ElementSelector::NoNamespaceUniversal) => out.push(2),
+                    Some(ElementSelector::NoNamespaceTag(t)) => {
+                        out.push(3);
+                        push_len_prefixed_str(out, t);
+                    }
+                }
+                out.extend_from_slice(&(comp.simples.len() as u64).to_be_bytes());
+                for simple in comp.simples.iter().rev() {
+                    stack.push(KeyWork::Simple(simple));
+                }
+            }
+            KeyWork::Simple(simple) => match simple {
+                SimpleSelector::Nesting => out.push(0),
+                SimpleSelector::Class(c) => {
+                    out.push(1);
+                    push_len_prefixed_str(out, c);
+                }
+                SimpleSelector::Id(id) => {
+                    out.push(2);
+                    push_len_prefixed_str(out, id);
+                }
+                SimpleSelector::Attribute(attr) => {
+                    out.push(3);
+                    out.push(match attr.namespace {
+                        AttrNamespace::Default => 0,
+                        AttrNamespace::Any => 1,
+                        AttrNamespace::None => 2,
+                    });
+                    out.push(match attr.case_sensitivity {
+                        AttrCaseSensitivity::Default => 0,
+                        AttrCaseSensitivity::Insensitive => 1,
+                        AttrCaseSensitivity::Sensitive => 2,
+                    });
+                    push_len_prefixed_str(out, &attr.name);
+                    match &attr.matcher {
+                        None => out.push(0),
+                        Some(AttrMatcher::Exact(v)) => {
+                            out.push(1);
+                            push_len_prefixed_str(out, v);
+                        }
+                        Some(AttrMatcher::Includes(v)) => {
+                            out.push(2);
+                            push_len_prefixed_str(out, v);
+                        }
+                        Some(AttrMatcher::Prefix(v)) => {
+                            out.push(3);
+                            push_len_prefixed_str(out, v);
+                        }
+                        Some(AttrMatcher::Suffix(v)) => {
+                            out.push(4);
+                            push_len_prefixed_str(out, v);
+                        }
+                        Some(AttrMatcher::Substring(v)) => {
+                            out.push(5);
+                            push_len_prefixed_str(out, v);
+                        }
+                        Some(AttrMatcher::DashMatch(v)) => {
+                            out.push(6);
+                            push_len_prefixed_str(out, v);
+                        }
+                    }
+                }
+                SimpleSelector::PseudoClass(pc) => {
+                    out.push(4);
+                    match pc {
+                        PseudoClass::Hover => out.push(1),
+                        PseudoClass::Focus => out.push(2),
+                        PseudoClass::FocusVisible => out.push(3),
+                        PseudoClass::FocusWithin => out.push(4),
+                        PseudoClass::Active => out.push(5),
+                        PseudoClass::Disabled => out.push(6),
+                        PseudoClass::Enabled => out.push(7),
+                        PseudoClass::Checked => out.push(8),
+                        PseudoClass::Indeterminate => out.push(9),
+                        PseudoClass::PlaceholderShown => out.push(10),
+                        PseudoClass::Autofill => out.push(11),
+                        PseudoClass::Optional => out.push(12),
+                        PseudoClass::Required => out.push(13),
+                        PseudoClass::Valid => out.push(14),
+                        PseudoClass::Invalid => out.push(15),
+                        PseudoClass::UserValid => out.push(16),
+                        PseudoClass::UserInvalid => out.push(17),
+                        PseudoClass::InRange => out.push(18),
+                        PseudoClass::OutOfRange => out.push(19),
+                        PseudoClass::Target => out.push(20),
+                        PseudoClass::AnyLink => out.push(21),
+                        PseudoClass::Link => out.push(22),
+                        PseudoClass::Visited => out.push(23),
+                        PseudoClass::Inert => out.push(24),
+                        PseudoClass::Open => out.push(25),
+                        PseudoClass::PopoverOpen => out.push(26),
+                        PseudoClass::Defined => out.push(27),
+                        PseudoClass::Modal => out.push(28),
+                        PseudoClass::Fullscreen => out.push(29),
+                        PseudoClass::Default => out.push(30),
+                        PseudoClass::Host => out.push(31),
+                        PseudoClass::Vendor(v) => {
+                            out.push(32);
+                            push_len_prefixed_str(out, v);
+                        }
+                        PseudoClass::HostSelector(inner) => {
+                            out.push(33);
+                            stack.push(KeyWork::Comp(inner));
+                        }
+                        PseudoClass::Where(list) | PseudoClass::Is(list) => {
+                            out.push(34);
+                            out.extend_from_slice(&(list.len() as u64).to_be_bytes());
+                            for branch in list.iter().rev() {
+                                stack.push(KeyWork::Comp(&branch.head));
+                            }
+                        }
+                        PseudoClass::Not(list) => {
+                            out.push(35);
+                            out.extend_from_slice(&(list.len() as u64).to_be_bytes());
+                            for branch in list.iter().rev() {
+                                stack.push(KeyWork::Comp(&branch.head));
+                            }
+                        }
+                        other => {
+                            out.push(255);
+                            let dbg = format!("{other:?}");
+                            push_len_prefixed_str(out, &dbg);
+                        }
+                    }
+                }
+            },
         }
-        Some(ElementSelector::Tag(t) | ElementSelector::AnyNamespaceTag(t)) => {
-            out.push(1);
-            push_len_prefixed_str(out, t);
-        }
-        Some(ElementSelector::NoNamespaceUniversal) => out.push(2),
-        Some(ElementSelector::NoNamespaceTag(t)) => {
-            out.push(3);
-            push_len_prefixed_str(out, t);
-        }
-    }
-    out.extend_from_slice(&(comp.simples.len() as u64).to_be_bytes());
-    for simple in &comp.simples {
-        encode_simple_key(simple, out);
     }
 }
 
+fn encode_compound_key(comp: &CompoundSelector, out: &mut Vec<u8>) {
+    run_key_work_stack(vec![KeyWork::Comp(comp)], out);
+}
+
 fn encode_simple_key(simple: &SimpleSelector, out: &mut Vec<u8>) {
-    match simple {
-        SimpleSelector::Nesting => out.push(0),
-        SimpleSelector::Class(c) => {
-            out.push(1);
-            push_len_prefixed_str(out, c);
-        }
-        SimpleSelector::Id(id) => {
-            out.push(2);
-            push_len_prefixed_str(out, id);
-        }
-        SimpleSelector::Attribute(attr) => {
-            out.push(3);
-            out.push(match attr.namespace {
-                AttrNamespace::Default => 0,
-                AttrNamespace::Any => 1,
-                AttrNamespace::None => 2,
-            });
-            out.push(match attr.case_sensitivity {
-                AttrCaseSensitivity::Default => 0,
-                AttrCaseSensitivity::Insensitive => 1,
-                AttrCaseSensitivity::Sensitive => 2,
-            });
-            push_len_prefixed_str(out, &attr.name);
-            match &attr.matcher {
-                None => out.push(0),
-                Some(AttrMatcher::Exact(v)) => {
-                    out.push(1);
-                    push_len_prefixed_str(out, v);
-                }
-                Some(AttrMatcher::Includes(v)) => {
-                    out.push(2);
-                    push_len_prefixed_str(out, v);
-                }
-                Some(AttrMatcher::Prefix(v)) => {
-                    out.push(3);
-                    push_len_prefixed_str(out, v);
-                }
-                Some(AttrMatcher::Suffix(v)) => {
-                    out.push(4);
-                    push_len_prefixed_str(out, v);
-                }
-                Some(AttrMatcher::Substring(v)) => {
-                    out.push(5);
-                    push_len_prefixed_str(out, v);
-                }
-                Some(AttrMatcher::DashMatch(v)) => {
-                    out.push(6);
-                    push_len_prefixed_str(out, v);
-                }
-            }
-        }
-        SimpleSelector::PseudoClass(pc) => {
-            out.push(4);
-            match pc {
-                PseudoClass::Hover => out.push(1),
-                PseudoClass::Focus => out.push(2),
-                PseudoClass::FocusVisible => out.push(3),
-                PseudoClass::FocusWithin => out.push(4),
-                PseudoClass::Active => out.push(5),
-                PseudoClass::Disabled => out.push(6),
-                PseudoClass::Enabled => out.push(7),
-                PseudoClass::Checked => out.push(8),
-                PseudoClass::Indeterminate => out.push(9),
-                PseudoClass::PlaceholderShown => out.push(10),
-                PseudoClass::Autofill => out.push(11),
-                PseudoClass::Optional => out.push(12),
-                PseudoClass::Required => out.push(13),
-                PseudoClass::Valid => out.push(14),
-                PseudoClass::Invalid => out.push(15),
-                PseudoClass::UserValid => out.push(16),
-                PseudoClass::UserInvalid => out.push(17),
-                PseudoClass::InRange => out.push(18),
-                PseudoClass::OutOfRange => out.push(19),
-                PseudoClass::Target => out.push(20),
-                PseudoClass::AnyLink => out.push(21),
-                PseudoClass::Link => out.push(22),
-                PseudoClass::Visited => out.push(23),
-                PseudoClass::Inert => out.push(24),
-                PseudoClass::Open => out.push(25),
-                PseudoClass::PopoverOpen => out.push(26),
-                PseudoClass::Defined => out.push(27),
-                PseudoClass::Modal => out.push(28),
-                PseudoClass::Fullscreen => out.push(29),
-                PseudoClass::Default => out.push(30),
-                PseudoClass::Host => out.push(31),
-                PseudoClass::Vendor(v) => {
-                    out.push(32);
-                    push_len_prefixed_str(out, v);
-                }
-                PseudoClass::HostSelector(inner) => {
-                    out.push(33);
-                    encode_compound_key(inner, out);
-                }
-                PseudoClass::Where(list) | PseudoClass::Is(list) => {
-                    out.push(34);
-                    out.extend_from_slice(&(list.len() as u64).to_be_bytes());
-                    for branch in list {
-                        encode_compound_key(&branch.head, out);
-                    }
-                }
-                PseudoClass::Not(list) => {
-                    out.push(35);
-                    out.extend_from_slice(&(list.len() as u64).to_be_bytes());
-                    for branch in list {
-                        encode_compound_key(&branch.head, out);
-                    }
-                }
-                other => {
-                    out.push(255);
-                    let dbg = format!("{other:?}");
-                    push_len_prefixed_str(out, &dbg);
-                }
-            }
-        }
-    }
+    run_key_work_stack(vec![KeyWork::Simple(simple)], out);
 }
 
 /// 收集纯局部复合选择器会读取的全部 [`PseudoStateFlags`]，用于交互状态翻转时按位过滤待重算位。

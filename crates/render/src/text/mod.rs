@@ -762,8 +762,30 @@ impl TextShaper {
             shaper.dynamic_system_fonts = system_font_provider.map(DynamicSystemFontState::new);
             return shaper;
         }
+        Self::new_windows_without_boot(system_font_provider)
+    }
+
+    /// 启动子集字体不可用时的 Windows 整形器回退构造：注入动态提供器时禁用 `parley/system`
+    /// 默认扫描，保持提供器隔离不变量。
+    #[cfg(windows)]
+    pub(crate) fn new_windows_without_boot(
+        system_font_provider: Option<Arc<dyn SystemFontProvider>>,
+    ) -> Self {
         let default_family = Some(win_boot_fonts::full_default_family());
-        let mut shaper = Self::from_fonts(FontContext::new(), default_family, None, None, None);
+        let fonts = if system_font_provider.is_some() {
+            FontContext {
+                collection: parley::fontique::Collection::new(
+                    parley::fontique::CollectionOptions {
+                        shared: false,
+                        system_fonts: false,
+                    },
+                ),
+                source_cache: Default::default(),
+            }
+        } else {
+            FontContext::new()
+        };
+        let mut shaper = Self::from_fonts(fonts, default_family, None, None, None);
         if let Some(provider) = system_font_provider {
             let mut dyn_state = DynamicSystemFontState::new(provider);
             dyn_state.prime_default_families(&mut shaper.fonts);

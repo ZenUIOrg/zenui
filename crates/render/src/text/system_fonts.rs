@@ -63,7 +63,7 @@ impl SystemGenericFamily {
 
     pub(crate) const fn from_css(generic: GenericFontFamily) -> Option<Self> {
         match generic {
-            GenericFontFamily::Serif | GenericFontFamily::UiSerif => Some(Self::Serif),
+            GenericFontFamily::Serif => Some(Self::Serif),
             GenericFontFamily::SansSerif => Some(Self::SansSerif),
             GenericFontFamily::Monospace => Some(Self::Monospace),
             GenericFontFamily::Cursive => Some(Self::Cursive),
@@ -72,9 +72,10 @@ impl SystemGenericFamily {
             GenericFontFamily::Emoji => Some(Self::Emoji),
             GenericFontFamily::Math => Some(Self::Math),
             GenericFontFamily::FangSong => Some(Self::FangSong),
-            // 与 `fontique` Windows DirectWrite 默认表对齐：`ui-sans-serif`/`ui-monospace`
-            // 未单独映射，保持透传继续匹配后续字体栈项。
-            GenericFontFamily::UiSansSerif
+            // 与 `fontique` Windows DirectWrite 默认表对齐：`ui-serif`/`ui-sans-serif`/
+            // `ui-monospace`/`ui-rounded` 未单独映射，保持透传继续匹配后续字体栈项。
+            GenericFontFamily::UiSerif
+            | GenericFontFamily::UiSansSerif
             | GenericFontFamily::UiMonospace
             | GenericFontFamily::UiRounded => None,
         }
@@ -185,7 +186,9 @@ impl DynamicSystemFontState {
 
     pub(crate) fn mark_bundled_families<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
         for name in names {
-            self.resolved_families.insert(name.to_lowercase());
+            let lower = name.to_lowercase();
+            self.resolved_families.insert(lower.clone());
+            self.family_aliases.insert(lower, name.to_owned());
         }
     }
 
@@ -262,7 +265,7 @@ impl DynamicSystemFontState {
         self.family_aliases.get(&lower).map(String::as_str)
     }
 
-    /// 按需解析单个具名系统字体家族并记录请求名到规范名的别名映射。
+    /// 按需解析单个具名系统字体家族并记录请求名到规范名的别名映射（含大小写归一化与本地化别名）。
     pub(crate) fn resolve_and_register_named(
         &mut self,
         fonts: &mut FontContext,
@@ -273,10 +276,15 @@ impl DynamicSystemFontState {
             return Some(canonical.clone());
         }
         if self.resolved_families.contains(&lower) {
-            return fonts
-                .collection
-                .family_id(requested)
-                .map(|_| requested.to_owned());
+            return fonts.collection.family_id(requested).map(|fid| {
+                let registered = fonts
+                    .collection
+                    .family(fid)
+                    .map(|f| f.name().to_owned())
+                    .unwrap_or_else(|| requested.to_owned());
+                self.family_aliases.insert(lower, registered.clone());
+                registered
+            });
         }
         if self.missing_families.contains(&lower) {
             return None;
@@ -286,15 +294,23 @@ impl DynamicSystemFontState {
             return None;
         };
         let canonical = resolved.canonical_name.clone();
-        if self.register_family_files(fonts, &resolved).is_some() {
+        if let Some(fid) = self.register_family_files(fonts, &resolved) {
+            let registered = fonts
+                .collection
+                .family(fid)
+                .map(|f| f.name().to_owned())
+                .unwrap_or_else(|| canonical.clone());
+            let registered_lower = registered.to_lowercase();
+            let canonical_lower = canonical.to_lowercase();
             self.resolved_families.insert(lower.clone());
-            self.resolved_families.insert(canonical.to_lowercase());
-            if fonts.collection.family_id(requested).is_none()
-                && fonts.collection.family_id(&canonical).is_some()
-            {
-                self.family_aliases.insert(lower, canonical.clone());
-            }
-            return Some(canonical);
+            self.resolved_families.insert(canonical_lower.clone());
+            self.resolved_families.insert(registered_lower.clone());
+            self.family_aliases.insert(lower, registered.clone());
+            self.family_aliases
+                .insert(canonical_lower, registered.clone());
+            self.family_aliases
+                .insert(registered_lower, registered.clone());
+            return Some(registered);
         }
         self.missing_families.insert(lower);
         None
@@ -309,7 +325,9 @@ pub(crate) fn parley_font_families(
         .iter()
         .map(|item| match *item {
             FontFamilyItem::Named(name) => {
-                if let Some(canonical) = dynamic_fonts.and_then(|d| d.canonical_alias(name)) {
+                if let Some(canonical) = dynamic_fonts.and_then(|d| d.canonical_alias(name))
+                    && canonical != name
+                {
                     FontFamilyName::Named(Cow::Owned(canonical.to_owned()))
                 } else {
                     FontFamilyName::Named(Cow::Borrowed(name))
@@ -367,9 +385,19 @@ impl DynamicSystemFontState {
         }
         self.resolved_generics_mask |= bit;
         let resolved = self.provider.resolve_generic(generic)?;
-        let canonical_lower = resolved.canonical_name.to_lowercase();
         let fid = self.register_family_files(fonts, &resolved)?;
-        self.resolved_families.insert(canonical_lower);
+        let registered = fonts
+            .collection
+            .family(fid)
+            .map(|f| f.name().to_owned())
+            .unwrap_or_else(|| resolved.canonical_name.clone());
+        let canonical_lower = resolved.canonical_name.to_lowercase();
+        let registered_lower = registered.to_lowercase();
+        self.resolved_families.insert(canonical_lower.clone());
+        self.resolved_families.insert(registered_lower.clone());
+        self.family_aliases
+            .insert(canonical_lower, registered.clone());
+        self.family_aliases.insert(registered_lower, registered);
         fonts
             .collection
             .set_generic_families(generic.to_fontique(), std::iter::once(fid));
@@ -863,6 +891,148 @@ mod tests {
             q_after_common.iter().any(|q| q == "α"),
             "Common fallback must not hijack or short-circuit newly seen concrete script query: {q_after_common:?}"
         );
+
+        // 5. 仅大小写差异的家族名（"tuffy" -> "Tuffy"）在捆绑字体、未预热系统族与已预热通用族下均须归一化通过。
+        let lower_bundled = TextAssets::new("tuffy")
+            .with_font(FontAsset::new(zenui_test_support::TUFFY))
+            .with_system_fallback(false);
+        let mut lower_bundled_shaper = TextShaper::with_assets_and_provider(lower_bundled, None)
+            .expect("case-only bundled primary must succeed");
+        let lb_shaped = lower_bundled_shaper.shape("B", 120.0, TextStyle::DEFAULT);
+        assert!(
+            lb_shaped
+                .layout()
+                .lines()
+                .flat_map(|l| l.items())
+                .filter_map(|it| match it {
+                    PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+                    _ => None,
+                })
+                .all(|gr| gr.run().font().data.as_ref() == zenui_test_support::TUFFY)
+        );
+
+        let lower_sys = TextAssets::new("tuffy")
+            .with_font(FontAsset::new(zenui_test_support::COLOR_EMOJI_MONO))
+            .with_system_fallback(true);
+        let mut lower_sys_shaper =
+            TextShaper::with_assets_and_provider(lower_sys, Some(provider.clone()))
+                .expect("case-only system primary must succeed with dynamic provider");
+        let ls_shaped = lower_sys_shaper.shape("B", 120.0, TextStyle::DEFAULT);
+        assert!(
+            ls_shaped
+                .layout()
+                .lines()
+                .flat_map(|l| l.items())
+                .filter_map(|it| match it {
+                    PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+                    _ => None,
+                })
+                .all(|gr| gr.run().font().data.as_ref() == zenui_test_support::TUFFY)
+        );
+
+        struct PrimedCaseProvider {
+            tuffy: PathBuf,
+            generic_queries: Mutex<Vec<SystemGenericFamily>>,
+        }
+        impl SystemFontProvider for PrimedCaseProvider {
+            fn resolve_family(&self, family_name: &str) -> Option<SystemFontFamilyFiles> {
+                if family_name.eq_ignore_ascii_case("Tuffy") {
+                    Some(SystemFontFamilyFiles {
+                        canonical_name: "Tuffy".to_owned(),
+                        files: vec![SystemFontFileRef {
+                            path: self.tuffy.clone(),
+                            index: 0,
+                        }],
+                    })
+                } else {
+                    None
+                }
+            }
+            fn resolve_generic(
+                &self,
+                generic: SystemGenericFamily,
+            ) -> Option<SystemFontFamilyFiles> {
+                self.generic_queries.lock().expect("lock").push(generic);
+                if generic == SystemGenericFamily::SansSerif {
+                    self.resolve_family("Tuffy")
+                } else {
+                    None
+                }
+            }
+            fn resolve_fallback_for_text(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Option<SystemFontFamilyFiles> {
+                None
+            }
+        }
+        let primed_provider = Arc::new(PrimedCaseProvider {
+            tuffy: tuffy_path.clone(),
+            generic_queries: Mutex::new(Vec::new()),
+        });
+        let primed_lower = TextAssets::new("tuffy")
+            .with_font(FontAsset::new(zenui_test_support::COLOR_EMOJI_MONO))
+            .with_system_fallback(true);
+        let _primed_shaper =
+            TextShaper::with_assets_and_provider(primed_lower, Some(primed_provider.clone()))
+                .expect("primed generic family queried with lowercase alias must succeed");
+        let missing_assets = TextAssets::new("missing-font-case-test")
+            .with_font(FontAsset::new(zenui_test_support::COLOR_EMOJI_MONO))
+            .with_system_fallback(true);
+        assert!(
+            TextShaper::with_assets_and_provider(missing_assets, Some(primed_provider.clone()))
+                .is_err(),
+            "unknown primary must still return UnknownPrimaryFamily"
+        );
+
+        // 6. `ui-serif` 保持与 Windows DirectWrite 默认表一致透传，不触发多余 `Serif` 通用族查询。
+        assert!(SystemGenericFamily::from_css(GenericFontFamily::UiSerif).is_none());
+        primed_provider
+            .generic_queries
+            .lock()
+            .expect("lock")
+            .clear();
+        let mut ui_serif_state = DynamicSystemFontState::new(primed_provider.clone());
+        let mut ui_serif_fonts = FontContext {
+            collection: parley::fontique::Collection::new(parley::fontique::CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+            source_cache: Default::default(),
+        };
+        ui_serif_state.prime_default_families(&mut ui_serif_fonts);
+        primed_provider
+            .generic_queries
+            .lock()
+            .expect("lock")
+            .clear();
+        let ui_serif_fid = FontFamilyId::try_intern("ui-serif").expect("intern ui-serif");
+        ui_serif_state.ensure_for_run(&mut ui_serif_fonts, ui_serif_fid, "A", &[]);
+        assert!(
+            primed_provider
+                .generic_queries
+                .lock()
+                .expect("lock")
+                .is_empty(),
+            "ui-serif must not trigger wasted resolve_generic(Serif) calls"
+        );
+
+        // 7. 启动字体不可用回退路径注入动态提供器时，即使 feature 统一打开 `system-fonts` 也不泄露 OS 字体。
+        #[cfg(windows)]
+        {
+            let mut fallback_shaper =
+                TextShaper::new_windows_without_boot(Some(Arc::new(EmptyProvider)));
+            assert!(
+                fallback_shaper
+                    .fonts
+                    .collection
+                    .family_names()
+                    .next()
+                    .is_none(),
+                "new_windows_without_boot with EmptyProvider must not scan OS fonts via parley/system"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

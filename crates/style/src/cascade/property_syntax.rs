@@ -146,101 +146,136 @@ fn is_context_free_non_length_unit(unit: &Unit) -> bool {
 }
 
 fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
-    match expr {
-        CalcExpr::Dimension { unit, .. } => {
-            !is_computationally_independent_length_unit(unit)
-                && !is_context_free_non_length_unit(unit)
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            CalcExpr::Dimension { unit, .. } => {
+                if !is_computationally_independent_length_unit(unit)
+                    && !is_context_free_non_length_unit(unit)
+                {
+                    return true;
+                }
+            }
+            CalcExpr::Number(_)
+            | CalcExpr::Const(_)
+            | CalcExpr::Percentage(_)
+            | CalcExpr::SizeKeyword
+            | CalcExpr::Var { .. } => {}
+            CalcExpr::Neg(inner) => stack.push(inner),
+            CalcExpr::Add(a, b)
+            | CalcExpr::Sub(a, b)
+            | CalcExpr::Mul(a, b)
+            | CalcExpr::Div(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            CalcExpr::Min(xs) | CalcExpr::Max(xs) => stack.extend(xs.iter()),
+            CalcExpr::Clamp(a, b, c) => {
+                stack.push(a);
+                stack.push(b);
+                stack.push(c);
+            }
+            CalcExpr::MathFn { args, .. } => {
+                for arg in args {
+                    if let zenui_css::value::CalcMathArg::Expr(e) = arg {
+                        stack.push(e);
+                    }
+                }
+            }
         }
-        CalcExpr::Number(_)
-        | CalcExpr::Const(_)
-        | CalcExpr::Percentage(_)
-        | CalcExpr::SizeKeyword
-        | CalcExpr::Var { .. } => false,
-        CalcExpr::Neg(inner) => calc_has_relative_length_unit(inner),
-        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) | CalcExpr::Mul(a, b) | CalcExpr::Div(a, b) => {
-            calc_has_relative_length_unit(a) || calc_has_relative_length_unit(b)
-        }
-        CalcExpr::Min(xs) | CalcExpr::Max(xs) => xs.iter().any(calc_has_relative_length_unit),
-        CalcExpr::Clamp(a, b, c) => {
-            calc_has_relative_length_unit(a)
-                || calc_has_relative_length_unit(b)
-                || calc_has_relative_length_unit(c)
-        }
-        CalcExpr::MathFn { args, .. } => args.iter().any(|arg| match arg {
-            zenui_css::value::CalcMathArg::Expr(e) => calc_has_relative_length_unit(e),
-            zenui_css::value::CalcMathArg::Keyword(_) => false,
-        }),
     }
+    false
 }
 
-/// 检查 `@property initial-value` 是否计算独立（允许绝对长度与视口相对长度，禁止 `var()`、`attr()`、CSS 全局关键字及字号/行高/容器相对单位）。
+/// 迭代检查 `@property initial-value` 是否计算独立（允许绝对长度与视口相对长度，禁止 `var()`、`attr()`、CSS 全局关键字及字号/行高/容器相对单位）。
 pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
     if css_value_contains_var(val) || css_value_contains_attr(val) {
         return false;
     }
-    match val {
-        CssValue::Wide(_) => false,
-        CssValue::RawTokens(raw) => tokenize(raw).is_ok_and(|tokens| {
-            tokens.iter().all(|t| match &t.token {
-                CssToken::Function(name) => !matches!(
+    let mut stack = vec![val];
+    while let Some(node) = stack.pop() {
+        match node {
+            CssValue::Wide(_) => return false,
+            CssValue::RawTokens(raw) => {
+                let ok = tokenize(raw).is_ok_and(|tokens| {
+                    tokens.iter().all(|t| match &t.token {
+                        CssToken::Function(name) => !matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "var" | "env" | "attr" | "if"
+                        ),
+                        CssToken::Dimension { unit, .. } => {
+                            let u = Unit::from_css(unit);
+                            is_computationally_independent_length_unit(&u)
+                                || is_context_free_non_length_unit(&u)
+                        }
+                        _ => true,
+                    })
+                });
+                if !ok {
+                    return false;
+                }
+            }
+            CssValue::Dimension { unit, .. } => {
+                if !is_computationally_independent_length_unit(unit)
+                    && !is_context_free_non_length_unit(unit)
+                {
+                    return false;
+                }
+            }
+            CssValue::Calc(expr) => {
+                if calc_has_relative_length_unit(expr) {
+                    return false;
+                }
+            }
+            CssValue::List { items, .. } => stack.extend(items.iter()),
+            CssValue::Function { name, args } => {
+                if matches!(
                     name.to_ascii_lowercase().as_str(),
                     "var" | "env" | "attr" | "if"
-                ),
-                CssToken::Dimension { unit, .. } => {
-                    let u = Unit::from_css(unit);
-                    is_computationally_independent_length_unit(&u)
-                        || is_context_free_non_length_unit(&u)
+                ) {
+                    return false;
                 }
-                _ => true,
-            })
-        }),
-        CssValue::Dimension { unit, .. } => {
-            is_computationally_independent_length_unit(unit)
-                || is_context_free_non_length_unit(unit)
+                stack.extend(args.iter());
+            }
+            CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => stack.push(inner),
+            CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
+                stack.push(r);
+                stack.push(g);
+                stack.push(b);
+                if let Some(a) = alpha {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
+                stack.push(h);
+                stack.push(s);
+                stack.push(l);
+                if let Some(a) = alpha {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
+                stack.push(l);
+                stack.push(c);
+                stack.push(h);
+                if let Some(a) = alpha {
+                    stack.push(a);
+                }
+            }
+            CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
+                stack.push(&left.color);
+                stack.push(&right.color);
+                if let Some(p) = &left.percentage {
+                    stack.push(p);
+                }
+                if let Some(p) = &right.percentage {
+                    stack.push(p);
+                }
+            }
+            _ => {}
         }
-        CssValue::Calc(expr) => !calc_has_relative_length_unit(expr),
-        CssValue::List { items, .. } => items.iter().all(is_computationally_independent),
-        CssValue::Function { name, args } => {
-            !matches!(
-                name.to_ascii_lowercase().as_str(),
-                "var" | "env" | "attr" | "if"
-            ) && args.iter().all(is_computationally_independent)
-        }
-        CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
-            is_computationally_independent(inner)
-        }
-        CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
-            is_computationally_independent(r)
-                && is_computationally_independent(g)
-                && is_computationally_independent(b)
-                && alpha.as_deref().is_none_or(is_computationally_independent)
-        }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
-            is_computationally_independent(h)
-                && is_computationally_independent(s)
-                && is_computationally_independent(l)
-                && alpha.as_deref().is_none_or(is_computationally_independent)
-        }
-        CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
-            is_computationally_independent(l)
-                && is_computationally_independent(c)
-                && is_computationally_independent(h)
-                && alpha.as_deref().is_none_or(is_computationally_independent)
-        }
-        CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-            is_computationally_independent(&left.color)
-                && is_computationally_independent(&right.color)
-                && left
-                    .percentage
-                    .as_ref()
-                    .is_none_or(is_computationally_independent)
-                && right
-                    .percentage
-                    .as_ref()
-                    .is_none_or(is_computationally_independent)
-        }
-        _ => true,
     }
+    true
 }
 
 fn is_transform_angle_arg(v: &CssValue) -> bool {
@@ -344,12 +379,18 @@ fn matches_transform_component_with(
 }
 
 fn value_contains_transform_kind(v: &CssValue, pred: fn(&CssValue) -> bool) -> bool {
-    match v {
-        CssValue::List { items, .. } => items
-            .iter()
-            .any(|item| value_contains_transform_kind(item, pred)),
-        other => pred(other),
+    let mut stack = vec![v];
+    while let Some(node) = stack.pop() {
+        match node {
+            CssValue::List { items, .. } => stack.extend(items.iter()),
+            other => {
+                if pred(other) {
+                    return true;
+                }
+            }
+        }
     }
+    false
 }
 
 /// 按 CSS Properties & Values Level 1 对字面 `<custom-ident>` 执行码点级大小写敏感匹配。
@@ -814,24 +855,16 @@ fn public_atom_to_data_type(atom: &PropertySyntax) -> Option<SyntaxDataType> {
     })
 }
 
-/// 校验 `FULL_CASCADE` 下的 `@property` 注册是否合法（非法时由构表层按规范静默忽略）。
-pub(crate) fn is_valid_full_cascade_property_rule(rule: &PropertyRule) -> bool {
-    if !PropertyId::is_valid_custom_name(&rule.name) || rule.inherits.is_none() {
-        return false;
-    }
-    let Some(syntax_str) = rule.syntax.as_deref() else {
-        return false;
-    };
-    let Some(parsed_syntax) = parse_property_syntax(syntax_str) else {
-        return false;
-    };
+fn is_valid_full_cascade_parsed_property(
+    parsed_syntax: &ParsedPropertySyntax,
+    initial_value: Option<&str>,
+) -> bool {
     match parsed_syntax {
-        ParsedPropertySyntax::Universal => rule
-            .initial_value
-            .as_deref()
-            .is_none_or(is_valid_universal_initial_value),
+        ParsedPropertySyntax::Universal => {
+            initial_value.is_none_or(is_valid_universal_initial_value)
+        }
         ParsedPropertySyntax::Components(components) => {
-            let Some(raw_init) = rule.initial_value.as_deref() else {
+            let Some(raw_init) = initial_value else {
                 return false;
             };
             let Ok(parsed_val) = parse_value(raw_init) else {
@@ -845,6 +878,32 @@ pub(crate) fn is_valid_full_cascade_property_rule(rule: &PropertyRule) -> bool {
                 .any(|comp| matches_syntax_component(comp, &parsed_val, raw_init, false, true))
         }
     }
+}
+
+/// 校验已解析的 `FULL_CASCADE` `@property` 语法树与初始值是否满足 CSS Properties & Values Level 1 规范
+/// （供二进制载荷 `FULL_CASCADE` 路径复用同一单源校验）。
+pub(super) fn is_valid_full_cascade_property_parts(
+    syntax: &PropertySyntax,
+    initial_value: Option<&str>,
+) -> bool {
+    let Some(parsed_syntax) = public_syntax_to_parsed(syntax) else {
+        return false;
+    };
+    is_valid_full_cascade_parsed_property(&parsed_syntax, initial_value)
+}
+
+/// 校验 `FULL_CASCADE` 下的 `@property` 注册是否合法（非法时由构表层按规范静默忽略）。
+pub(crate) fn is_valid_full_cascade_property_rule(rule: &PropertyRule) -> bool {
+    if !PropertyId::is_valid_custom_name(&rule.name) || rule.inherits.is_none() {
+        return false;
+    }
+    let Some(syntax_str) = rule.syntax.as_deref() else {
+        return false;
+    };
+    let Some(parsed_syntax) = parse_property_syntax(syntax_str) else {
+        return false;
+    };
+    is_valid_full_cascade_parsed_property(&parsed_syntax, rule.initial_value.as_deref())
 }
 
 fn public_syntax_to_parsed(syntax: &PropertySyntax) -> Option<ParsedPropertySyntax> {

@@ -23,9 +23,7 @@ mod deps_topology;
 
 use super::facts::{Environment, NodeFacts, NodeId, PseudoStateFlags, TreeNode};
 use super::facts_index::{ClassIndex, TreeIndex};
-use super::matcher::{
-    attr_matches_node, element_matches_tag, match_local_compound, pseudo_state_flag,
-};
+use super::matcher::{match_local_compound, pseudo_state_flag};
 use super::relation::{
     CompoundId, InternedCompoundEntry, MAX_INTERNED_RELATION_COMPOUNDS, RelationBitset,
     try_canonicalize_local_compound,
@@ -1033,50 +1031,7 @@ pub(crate) fn selector_list_static_subject_may_match(
         .any(|complex| compound_static_may_match(complex.subject(), node, class_index))
 }
 
-fn compound_static_may_match(
-    comp: &CompoundSelector,
-    node: &NodeFacts,
-    class_index: Option<&ClassIndex>,
-) -> bool {
-    if !element_matches_tag(comp.element.as_ref(), &node.tag) {
-        return false;
-    }
-    for simple in &comp.simples {
-        match simple {
-            SimpleSelector::Nesting => return false,
-            SimpleSelector::Class(c) => {
-                if !super::facts_index::has_class_for_node(node, class_index, c) {
-                    return false;
-                }
-            }
-            SimpleSelector::Id(id) => {
-                if node.effective_id() != Some(id.as_str()) {
-                    return false;
-                }
-            }
-            SimpleSelector::Attribute(attr) => {
-                if is_runtime_injected_attr(&attr.name) {
-                    continue;
-                }
-                if !attr_matches_node(attr, node) {
-                    return false;
-                }
-            }
-            SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list)) => {
-                if list.is_empty()
-                    || !list
-                        .iter()
-                        .any(|c| compound_static_may_match(c.subject(), node, class_index))
-                {
-                    return false;
-                }
-            }
-            // `:not(...)`、`:has(...)` 与全部伪类保持保守通过，绝不假阴性跳过。
-            SimpleSelector::PseudoClass(_) => {}
-        }
-    }
-    true
-}
+use self::deps_topology::compound_static_may_match;
 
 /// 结构匹配器咨询节点记录器：记录本次求值实际读取过事实的非主体节点，形成精确反向依赖边。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

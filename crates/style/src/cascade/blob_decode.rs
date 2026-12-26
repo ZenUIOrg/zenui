@@ -18,8 +18,8 @@ use zenui_css::value::CssValue;
 use super::InlineDecl;
 use super::blob_codec::{
     BLOB_ABI_HASH, BlobReader, MAGIC_INLINE, MAGIC_SHEET, MAX_BLOB_COLLECTION_LEN,
-    MAX_PROPERTY_SYNTAX_DEPTH, check_bounded_depth, u8_to_compact_unit, u8_to_sys_color,
-    u8_to_wide_kw,
+    MAX_CURRENT_LOWERED_SELECTOR_DEPTH, MAX_CURRENT_STRICT_SELECTOR_DEPTH,
+    MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH, u8_to_compact_unit, u8_to_sys_color, u8_to_wide_kw,
 };
 use super::capability::{
     CapabilityMatrix, RuleTargetContext, SelectorCheckMode, layer_unsupported_error,
@@ -33,7 +33,9 @@ use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, MAX_INTERNED_PROPERTIES,
     PropertyId, StandardProperty,
 };
-use super::property_syntax::check_registered_property_parts_for_current;
+use super::property_syntax::{
+    check_registered_property_parts_for_current, is_valid_full_cascade_property_parts,
+};
 use super::sheet::{
     CompiledPropertyRule, CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef,
     KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError, next_sheet_identity_id,
@@ -49,7 +51,7 @@ use super::viewport_deps::extract_sheet_viewport_media_deps;
 mod ast;
 #[path = "blob_decode_value.rs"]
 mod val;
-use ast::{read_conditions, read_selector_list};
+use ast::{SelectorDecodePolicy, read_conditions, read_selector_list};
 use val::read_css_value;
 
 #[derive(Clone, Copy)]
@@ -136,6 +138,16 @@ fn opt_str_at<'a>(
     }
 }
 
+fn validate_layer_name(name: &str) -> Result<(), SheetParseError> {
+    if name.is_empty()
+        || zenui_css::at_rule::layer_name_budget_bytes(name)
+            > zenui_css::at_rule::MAX_LAYER_NAME_BYTES
+    {
+        return Err(bad("invalid `@layer` name in compiled style blob"));
+    }
+    Ok(())
+}
+
 fn is_canonical_scope_selector(list: &SelectorList) -> bool {
     let [complex] = list.selectors.as_slice() else {
         return false;
@@ -190,6 +202,22 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     let pool_entries = read_pool_table(&mut r, &strings)?;
     let mut used_custom = vec![false; custom_names.len()];
     let mut used_pool = vec![false; pool_entries.len()];
+    let selector_policy = if checked_current {
+        SelectorDecodePolicy {
+            max_nesting_depth: match selector_mode {
+                SelectorCheckMode::Strict | SelectorCheckMode::StrictWithNesting => {
+                    MAX_CURRENT_STRICT_SELECTOR_DEPTH
+                }
+                SelectorCheckMode::Lowered => MAX_CURRENT_LOWERED_SELECTOR_DEPTH,
+            },
+            max_combinator_chain: zenui_css::selector::MAX_COMBINATOR_CHAIN,
+        }
+    } else {
+        SelectorDecodePolicy {
+            max_nesting_depth: MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH,
+            max_combinator_chain: zenui_css::selector::MAX_COMBINATOR_CHAIN + 1,
+        }
+    };
 
     // Section 4: Rules
     let rule_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 64)?;
@@ -198,6 +226,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         staged_rules.push(read_staged_rule(
             &mut r,
             &strings,
+            selector_policy,
             &pool_entries,
             &mut used_custom,
             &mut used_pool,
@@ -231,6 +260,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     let mut layer_order = Vec::with_capacity(lo_count);
     for _ in 0..lo_count {
         let name = r.read_owned_str(&strings)?;
+        validate_layer_name(&name)?;
         let conditions = read_conditions(&mut r, &strings)?;
         layer_order.push(LayerOrderDecl { name, conditions });
     }
@@ -238,16 +268,27 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     let hook_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
     let mut hooks = Vec::with_capacity(hook_count);
     for _ in 0..hook_count {
-        hooks.push(r.read_owned_str(&strings)?);
+        let hook = r.read_owned_str(&strings)?;
+        if hook.is_empty() {
+            return Err(bad("empty class hook in compiled style blob"));
+        }
+        hooks.push(hook);
     }
 
     let td_count = r.read_count(MAX_INTERNED_PROPERTIES, 32)?;
+    let mut seen_defaults = vec![false; custom_names.len()];
     let mut staged_defaults = Vec::with_capacity(td_count);
     for _ in 0..td_count {
         let p_idx = r.read_varint()?;
         let slot = used_custom
             .get_mut(p_idx)
             .ok_or_else(|| bad("theme default custom prop index out of range"))?;
+        if seen_defaults[p_idx] {
+            return Err(bad(
+                "duplicate custom property in theme_defaults in compiled style blob",
+            ));
+        }
+        seen_defaults[p_idx] = true;
         *slot = true;
         let val = str_at(&strings, r.read_varint()?)?;
         if val.len() > super::value::MAX_INTERNED_VALUE_BYTES {
@@ -282,7 +323,8 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     }
 
     // Phase 1 ADR-0086 Tier-A 准入复核（零全局锁）：凡声称 `checked_current = true` 的载荷
-    // 必须在触碰三张全局池之前通过 `CapabilityMatrix::CURRENT` 单源核验，防止伪造标志位绕过门禁。
+    // 必须在触碰三张全局池之前通过 `CapabilityMatrix::CURRENT` 单源核验；`FULL_CASCADE` 载荷
+    // 同样校验 `@property` 语法与初始值合法性，防止伪造载荷绕过构表过滤。
     if checked_current {
         validate_staged_sheet_for_current(
             &layer_order,
@@ -293,6 +335,14 @@ pub(crate) fn decode_compiled_sheet_with_mode(
             &pool_entries,
             selector_mode,
         )?;
+    } else {
+        for sp in &staged_props {
+            if !is_valid_full_cascade_property_parts(&sp.syntax, sp.initial_value.as_deref()) {
+                return Err(bad(
+                    "invalid FULL_CASCADE `@property` rule in compiled style blob",
+                ));
+            }
+        }
     }
 
     // Phase 1 单源重建关系复合表与预备计划（仍在零全局锁阶段，超限即零污染返回）。
@@ -526,7 +576,9 @@ fn read_pool_table(
                     r.charge_bytes(raw_str.len().saturating_mul(2).saturating_add(32))?;
                 }
                 let value = read_css_value(r, strings)?;
-                StagedBlobPoolEntry::prepare_css(value, raw)?
+                let entry = StagedBlobPoolEntry::prepare_css(value, raw)?;
+                r.charge_bytes(entry.encoded_key_len())?;
+                entry
             }
             1 => {
                 let has_var_or_attr = r.read_bool()?;
@@ -540,7 +592,13 @@ fn read_pool_table(
                     .saturating_add(64);
                 r.charge_bytes(est)?;
                 let value = read_css_value(r, strings)?;
-                StagedBlobPoolEntry::prepare_custom(value, raw, author_raw, has_var_or_attr)?
+                let entry =
+                    StagedBlobPoolEntry::prepare_custom(value, raw, author_raw, has_var_or_attr)?;
+                let extra_key = entry
+                    .encoded_key_len()
+                    .saturating_sub(raw.len().saturating_add(author_raw.len()));
+                r.charge_bytes(extra_key)?;
+                entry
             }
             _ => return Err(bad("invalid pool entry tag in compiled style blob")),
         };
@@ -640,7 +698,7 @@ fn read_staged_decl(
                     PoolValueTag::Calc
                 }
                 13 => {
-                    if entry.is_custom() {
+                    if entry.is_custom() || matches!(entry.css_value(), CssValue::Empty) {
                         return Err(bad("pool entry tag mismatch for Complex value"));
                     }
                     PoolValueTag::Complex
@@ -668,6 +726,11 @@ fn read_staged_decl(
                 "custom property declaration carries non-custom value tag in compiled style blob",
             ));
         }
+        (StagedProp::Standard(_), StagedVal::Inline(Value::Empty)) => {
+            return Err(bad(
+                "standard property declaration cannot carry Value::Empty in compiled style blob",
+            ));
+        }
         (StagedProp::Standard(_), StagedVal::Pool(PoolValueTag::CustomRaw, _)) => {
             return Err(bad(
                 "standard property declaration carries CustomRaw value tag in compiled style blob",
@@ -692,6 +755,7 @@ fn read_f32_bits(r: &mut BlobReader<'_>) -> Result<F32Bits, SheetParseError> {
 fn read_staged_rule(
     r: &mut BlobReader<'_>,
     strings: &[&str],
+    selector_policy: SelectorDecodePolicy,
     pool_entries: &[StagedBlobPoolEntry],
     used_custom: &mut [bool],
     used_pool: &mut [bool],
@@ -702,8 +766,11 @@ fn read_staged_rule(
     }
     let match_subject_directly = (flags & 1) != 0;
     let layer = r.read_opt_arc_str(strings)?;
+    if let Some(ref l) = layer {
+        validate_layer_name(l)?;
+    }
     let label = r.read_opt_owned_str(strings)?;
-    let selector = read_selector_list(r, strings, 0)?;
+    let selector = read_selector_list(r, strings, selector_policy)?;
     let conditions = read_conditions(r, strings)?;
     let decl_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 16)?;
     let mut decls = Vec::with_capacity(decl_count);
@@ -730,7 +797,7 @@ fn read_staged_property_rule(
         .get_mut(prop_idx)
         .ok_or_else(|| bad("@property custom prop index out of range in compiled style blob"))?;
     *slot = true;
-    let syntax = read_property_syntax(r, strings, 0)?;
+    let syntax = read_property_syntax(r, strings)?;
     let inherits = r.read_bool()?;
     let initial_value = r.read_opt_owned_str(strings)?;
     if initial_value
@@ -741,6 +808,9 @@ fn read_staged_property_rule(
     }
     let conditions = read_conditions(r, strings)?;
     let layer = r.read_opt_arc_str(strings)?;
+    if let Some(ref l) = layer {
+        validate_layer_name(l)?;
+    }
     Ok(StagedPropertyRule {
         prop_idx,
         syntax,
@@ -751,13 +821,13 @@ fn read_staged_property_rule(
     })
 }
 
-fn read_property_syntax(
+fn read_property_syntax_atom(
     r: &mut BlobReader<'_>,
     strings: &[&str],
-    depth: usize,
+    tag: u8,
+    allow_transform_list: bool,
 ) -> Result<PropertySyntax, SheetParseError> {
-    match r.read_u8()? {
-        0 => Ok(PropertySyntax::Universal),
+    match tag {
         1 => Ok(PropertySyntax::Length),
         2 => Ok(PropertySyntax::Percentage),
         3 => Ok(PropertySyntax::LengthPercentage),
@@ -772,28 +842,68 @@ fn read_property_syntax(
         12 => Ok(PropertySyntax::Url),
         13 => Ok(PropertySyntax::Image),
         14 => Ok(PropertySyntax::TransformFunction),
-        15 => Ok(PropertySyntax::TransformList),
-        16 => Ok(PropertySyntax::Ident(r.read_owned_str(strings)?)),
+        15 if allow_transform_list => Ok(PropertySyntax::TransformList),
+        16 => {
+            let s = r.read_owned_str(strings)?;
+            if s.is_empty()
+                || matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                )
+            {
+                return Err(bad(
+                    "invalid literal ident in `@property` syntax in compiled style blob",
+                ));
+            }
+            Ok(PropertySyntax::Ident(s))
+        }
+        _ => Err(bad(
+            "invalid property syntax atom tag in compiled style blob",
+        )),
+    }
+}
+
+fn read_property_syntax_component(
+    r: &mut BlobReader<'_>,
+    strings: &[&str],
+    tag: u8,
+) -> Result<PropertySyntax, SheetParseError> {
+    if tag == 18 {
+        r.charge_bytes(32)?;
+        let mult = match r.read_u8()? {
+            0 => '+',
+            1 => '#',
+            _ => return Err(bad("invalid property syntax multiplier tag")),
+        };
+        let inner_tag = r.read_u8()?;
+        let inner = read_property_syntax_atom(r, strings, inner_tag, false)?;
+        Ok(PropertySyntax::Multiplier(Box::new(inner), mult))
+    } else {
+        read_property_syntax_atom(r, strings, tag, true)
+    }
+}
+
+fn read_property_syntax(
+    r: &mut BlobReader<'_>,
+    strings: &[&str],
+) -> Result<PropertySyntax, SheetParseError> {
+    match r.read_u8()? {
+        0 => Ok(PropertySyntax::Universal),
         17 => {
-            let next = check_bounded_depth(depth, MAX_PROPERTY_SYNTAX_DEPTH)?;
             let n = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
+            if n < 2 {
+                return Err(bad(
+                    "`PropertySyntax::Union` requires at least two branches in compiled style blob",
+                ));
+            }
             let mut items = Vec::with_capacity(n);
             for _ in 0..n {
-                items.push(read_property_syntax(r, strings, next)?);
+                let branch_tag = r.read_u8()?;
+                items.push(read_property_syntax_component(r, strings, branch_tag)?);
             }
             Ok(PropertySyntax::Union(items))
         }
-        18 => {
-            let next = check_bounded_depth(depth, MAX_PROPERTY_SYNTAX_DEPTH)?;
-            let mult = match r.read_u8()? {
-                0 => '+',
-                1 => '#',
-                _ => return Err(bad("invalid property syntax multiplier tag")),
-            };
-            let inner = read_property_syntax(r, strings, next)?;
-            Ok(PropertySyntax::Multiplier(Box::new(inner), mult))
-        }
-        _ => Err(bad("invalid property syntax tag in compiled style blob")),
+        tag => read_property_syntax_component(r, strings, tag),
     }
 }
 
@@ -805,7 +915,7 @@ fn read_staged_keyframes(
     used_pool: &mut [bool],
 ) -> Result<StagedKeyframes, SheetParseError> {
     let name = r.read_owned_str(strings)?;
-    if name.trim().is_empty() {
+    if name.is_empty() {
         return Err(bad(
             "`@keyframes` name must be non-empty in compiled style blob",
         ));
@@ -834,12 +944,19 @@ fn read_staged_keyframes(
         }
         let mut decls = Vec::with_capacity(decl_count);
         for _ in 0..decl_count {
-            decls.push(read_staged_decl(r, pool_entries, used_custom, used_pool)?);
+            let decl = read_staged_decl(r, pool_entries, used_custom, used_pool)?;
+            if decl.important {
+                return Err(bad("`!important` is not allowed in `@keyframes`"));
+            }
+            decls.push(decl);
         }
         stops.push(StagedKeyframeStop { offsets_bp, decls });
     }
     let conditions = read_conditions(r, strings)?;
     let layer = r.read_opt_arc_str(strings)?;
+    if let Some(ref l) = layer {
+        validate_layer_name(l)?;
+    }
     Ok(StagedKeyframes {
         name,
         stops,
@@ -969,3 +1086,7 @@ fn validate_staged_sheet_for_current(
 #[cfg(test)]
 #[path = "blob_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "blob_security_tests.rs"]
+mod security_tests;

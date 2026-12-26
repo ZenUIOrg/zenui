@@ -99,6 +99,10 @@ impl TextAssets {
     }
 
     /// 是否允许回退到系统字体；默认关闭。
+    ///
+    /// 在关闭 `zenui-render/system-fonts` 特性（例如 `zenui-windows` 默认配置）的构建中，
+    /// 启用系统字体回退需配合宿主动态提供器（经 `SceneCache::with_text_assets_and_provider`
+    /// 或 `HostConfig::with_text_assets` 自动注入）；未开启该特性且未注入提供器时集合无系统字体源。
     #[must_use]
     pub fn with_system_fallback(mut self, enabled: bool) -> Self {
         self.system_fallback = enabled;
@@ -263,9 +267,17 @@ impl TextAssets {
             .map(str::to_owned)
             .collect();
 
-        let resolve_registered = |requested: &str| -> Option<String> {
+        let mut resolve_registered = |requested: &str| -> Option<String> {
             if collection_names.iter().any(|name| name == requested) {
                 return Some(requested.to_owned());
+            }
+            if let Some(fid) = context.collection.family_id(requested)
+                && let Some(family) = context.collection.family(fid)
+            {
+                let canonical = family.name();
+                if collection_names.iter().any(|name| name == canonical) {
+                    return Some(canonical.to_owned());
+                }
             }
             let canonical = dyn_state_opt
                 .as_deref()

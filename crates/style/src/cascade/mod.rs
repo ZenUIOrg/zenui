@@ -41,6 +41,7 @@ mod capability_s04;
 mod capability_s05;
 mod capability_s08;
 mod capability_s09;
+mod capability_selectors;
 mod capability_values;
 mod capability_values_sizing;
 mod clip_path_ir;

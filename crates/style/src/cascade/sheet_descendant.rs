@@ -30,141 +30,251 @@ pub(crate) struct DescendantSelectorFilter {
     pub(crate) original_specificities: Arc<[CascadeSpecificity]>,
 }
 
-/// 复合选择器是否必然要求主体元素携带类名 `cls`（合取简单选择器，析取 `:is`/`:where` 内部分支）。
-fn compound_requires_class(comp: &CompoundSelector, cls: &str) -> bool {
-    comp.simples.iter().any(|s| match s {
-        SimpleSelector::Class(c) => c == cls,
-        SimpleSelector::PseudoClass(
-            PseudoClass::Is(inner)
-            | PseudoClass::Where(inner)
-            | PseudoClass::NthChildOf(_, inner)
-            | PseudoClass::NthLastChildOf(_, inner),
-        ) => {
-            !inner.is_empty()
-                && inner
-                    .iter()
-                    .all(|b| compound_requires_class(b.subject(), cls))
+/// 迭代判断复合选择器是否必然要求主体元素携带类名 `cls`（合取简单选择器，析取 `:is`/`:where` 内部分支）。
+fn compound_requires_class(root: &CompoundSelector, cls: &str) -> bool {
+    enum Step<'a> {
+        Comp(&'a CompoundSelector),
+        JoinOr(usize),
+        JoinAnd(usize),
+    }
+    let mut stack = vec![Step::Comp(root)];
+    let mut vals: Vec<bool> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Comp(comp) => {
+                let mut hit = false;
+                let mut sub_count = 0usize;
+                for s in &comp.simples {
+                    match s {
+                        SimpleSelector::Class(c) if c == cls => {
+                            hit = true;
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(inner)
+                            | PseudoClass::Where(inner)
+                            | PseudoClass::NthChildOf(_, inner)
+                            | PseudoClass::NthLastChildOf(_, inner),
+                        ) if !inner.is_empty() => {
+                            sub_count += 1;
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(_)) => {
+                            sub_count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if hit {
+                    vals.push(true);
+                    continue;
+                }
+                if sub_count == 0 {
+                    vals.push(false);
+                    continue;
+                }
+                stack.push(Step::JoinOr(sub_count));
+                for s in comp.simples.iter().rev() {
+                    match s {
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(inner)
+                            | PseudoClass::Where(inner)
+                            | PseudoClass::NthChildOf(_, inner)
+                            | PseudoClass::NthLastChildOf(_, inner),
+                        ) if !inner.is_empty() => {
+                            stack.push(Step::JoinAnd(inner.len()));
+                            for b in inner.iter().rev() {
+                                stack.push(Step::Comp(b.subject()));
+                            }
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                            stack.push(Step::Comp(inner));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Step::JoinOr(n) => {
+                let start = vals.len() - n;
+                let res = vals[start..].iter().any(|&v| v);
+                vals.truncate(start);
+                vals.push(res);
+            }
+            Step::JoinAnd(n) => {
+                let start = vals.len() - n;
+                let res = vals[start..].iter().all(|&v| v);
+                vals.truncate(start);
+                vals.push(res);
+            }
         }
-        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-            compound_requires_class(inner, cls)
+    }
+    vals.pop().unwrap_or(false)
+}
+
+enum ReachRoot<'a> {
+    Comp(&'a CompoundSelector),
+    Complex(&'a ComplexSelector),
+}
+
+/// 单源迭代计算存在性（`universal = false`）或全称（`universal = true`）的 `(desc, anchor)` 可达性，
+/// 杜绝深层 `FULL_CASCADE` 脱糖选择器在构表阶段触发调用栈溢出。
+fn eval_reach_pair(root: ReachRoot<'_>, label: Option<&str>, universal: bool) -> (bool, bool) {
+    enum Step<'a> {
+        Comp(&'a CompoundSelector),
+        Complex(&'a ComplexSelector),
+        JoinComp { count: usize, init_anchor: bool },
+        JoinBranches { count: usize },
+        JoinComplex(&'a [(Combinator, CompoundSelector)]),
+    }
+    let mut stack = vec![match root {
+        ReachRoot::Comp(c) => Step::Comp(c),
+        ReachRoot::Complex(cx) => Step::Complex(cx),
+    }];
+    let mut vals: Vec<(bool, bool)> = Vec::new();
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Comp(comp) => {
+                let mut init_anchor = label.is_none();
+                let mut sub_count = 0usize;
+                for simple in &comp.simples {
+                    match simple {
+                        SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
+                            init_anchor = true;
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(inner)
+                            | PseudoClass::Where(inner)
+                            | PseudoClass::NthChildOf(_, inner)
+                            | PseudoClass::NthLastChildOf(_, inner),
+                        ) => {
+                            if !inner.is_empty() {
+                                sub_count += 1;
+                            }
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(_)) => {
+                            sub_count += 1;
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostContext(_))
+                            if label.is_some() =>
+                        {
+                            sub_count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if sub_count == 0 {
+                    vals.push((false, init_anchor));
+                    continue;
+                }
+                stack.push(Step::JoinComp {
+                    count: sub_count,
+                    init_anchor,
+                });
+                for simple in comp.simples.iter().rev() {
+                    match simple {
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(inner)
+                            | PseudoClass::Where(inner)
+                            | PseudoClass::NthChildOf(_, inner)
+                            | PseudoClass::NthLastChildOf(_, inner),
+                        ) if !inner.is_empty() => {
+                            stack.push(Step::JoinBranches { count: inner.len() });
+                            for branch in inner.iter().rev() {
+                                stack.push(Step::Complex(branch));
+                            }
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                            stack.push(Step::Comp(inner));
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
+                            if label.is_some() =>
+                        {
+                            stack.push(Step::Comp(inner));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Step::Complex(complex) => {
+                if complex.tail.is_empty() {
+                    stack.push(Step::Comp(&complex.head));
+                } else {
+                    stack.push(Step::JoinComplex(&complex.tail));
+                    for (_, next) in complex.tail.iter().rev() {
+                        stack.push(Step::Comp(next));
+                    }
+                    stack.push(Step::Comp(&complex.head));
+                }
+            }
+            Step::JoinComp { count, init_anchor } => {
+                let start = vals.len() - count;
+                let mut desc = false;
+                let mut anchor = init_anchor;
+                for &(d, a) in &vals[start..] {
+                    desc |= d;
+                    anchor |= a;
+                }
+                vals.truncate(start);
+                vals.push((desc, anchor || desc));
+            }
+            Step::JoinBranches { count } => {
+                let start = vals.len() - count;
+                let (mut desc, mut anchor) = if universal {
+                    (true, true)
+                } else {
+                    (false, false)
+                };
+                for &(d, a) in &vals[start..] {
+                    if universal {
+                        desc &= d;
+                        anchor &= a;
+                    } else {
+                        desc |= d;
+                        anchor |= a;
+                    }
+                }
+                vals.truncate(start);
+                vals.push((desc, anchor));
+            }
+            Step::JoinComplex(tail) => {
+                let start = vals.len() - (tail.len() + 1);
+                let (mut is_desc, mut is_anchor) = vals[start];
+                for (i, (comb, _)) in tail.iter().enumerate() {
+                    let (next_desc, next_anchor) = vals[start + 1 + i];
+                    let propagated = match comb {
+                        Combinator::Child | Combinator::Descendant => is_anchor,
+                        Combinator::NextSibling | Combinator::SubsequentSibling => is_desc,
+                    };
+                    is_desc = propagated || next_desc;
+                    is_anchor = is_desc || next_anchor;
+                }
+                vals.truncate(start);
+                vals.push((is_desc, is_anchor));
+            }
         }
-        _ => false,
-    })
+    }
+    vals.pop().unwrap_or((false, false))
 }
 
 /// 计算复合选择器对目标锚点（`label = Some(cls)` 为携带 `.cls` 的元素，`None` 为任意祖先）的
 /// 存在性 `(may_desc, may_anchor)` 可达性。
 fn compound_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool, bool) {
-    let mut is_desc = false;
-    let mut is_anchor = label.is_none();
-    for simple in &comp.simples {
-        match simple {
-            SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
-                is_anchor = true;
-            }
-            SimpleSelector::PseudoClass(
-                PseudoClass::Is(inner)
-                | PseudoClass::Where(inner)
-                | PseudoClass::NthChildOf(_, inner)
-                | PseudoClass::NthLastChildOf(_, inner),
-            ) => {
-                for branch in inner {
-                    let (b_desc, b_anchor) = complex_reach(branch, label);
-                    is_desc |= b_desc;
-                    is_anchor |= b_anchor;
-                }
-            }
-            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-                let (h_desc, h_anchor) = compound_reach(inner, label);
-                is_desc |= h_desc;
-                is_anchor |= h_anchor;
-            }
-            // `:host-context(inner)` 先在宿主自身（`cur = node_id`）再沿祖先链匹配 `inner`：
-            // 仅当 `inner` 自身已约束为严格后代（如 `:is(.cls > .x)`）时才构成严格后代，否则仅能保证锚点可达
-            // （从而 `:host-context(.cls) > view` 为严格后代，而 `:host-context(.cls)` / `:host-context(.cls) + view` 不是）。
-            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) if label.is_some() => {
-                let (i_desc, i_anchor) = compound_reach(inner, label);
-                is_desc |= i_desc;
-                is_anchor |= i_anchor;
-            }
-            _ => {}
-        }
-    }
-    (is_desc, is_anchor || is_desc)
+    eval_reach_pair(ReachRoot::Comp(comp), label, false)
 }
 
-/// 沿复杂选择器组合符链传播存在性 `(may_desc, may_anchor)`：
-/// 锚点（或其后代）的 `>` / ` ` 到达严格后代；严格后代的 `+` / `~` 共享同一父节点故仍为严格后代，
-/// 而锚点自身的 `+` / `~` 仅为同级兄弟而非后代。
+/// 沿复杂选择器组合符链传播存在性 `(may_desc, may_anchor)`。
 fn complex_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool) {
-    let (mut is_desc, mut is_anchor) = compound_reach(&complex.head, label);
-    for (comb, next) in &complex.tail {
-        let (next_desc, next_anchor) = compound_reach(next, label);
-        let propagated = match comb {
-            Combinator::Child | Combinator::Descendant => is_anchor,
-            Combinator::NextSibling | Combinator::SubsequentSibling => is_desc,
-        };
-        is_desc = propagated || next_desc;
-        is_anchor = is_desc || next_anchor;
-    }
-    (is_desc, is_anchor)
+    eval_reach_pair(ReachRoot::Complex(complex), label, false)
 }
 
-/// 计算复合选择器的全称 `(must_desc, must_anchor)` 保证性：
-/// 凡匹配该复合选择器的元素是否都必然为锚点的严格后代 / 锚点（含后代）。
+/// 计算复合选择器的全称 `(must_desc, must_anchor)` 保证性。
 fn compound_always_reach(comp: &CompoundSelector, label: Option<&str>) -> (bool, bool) {
-    let mut must_desc = false;
-    let mut must_anchor = label.is_none();
-    for simple in &comp.simples {
-        match simple {
-            SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
-                must_anchor = true;
-            }
-            SimpleSelector::PseudoClass(
-                PseudoClass::Is(inner)
-                | PseudoClass::Where(inner)
-                | PseudoClass::NthChildOf(_, inner)
-                | PseudoClass::NthLastChildOf(_, inner),
-            ) if !inner.is_empty() => {
-                let mut all_desc = true;
-                let mut all_anchor = true;
-                for branch in inner {
-                    let (b_desc, b_anchor) = complex_always_reach(branch, label);
-                    all_desc &= b_desc;
-                    all_anchor &= b_anchor;
-                }
-                must_desc |= all_desc;
-                must_anchor |= all_anchor;
-            }
-            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-                let (h_desc, h_anchor) = compound_always_reach(inner, label);
-                must_desc |= h_desc;
-                must_anchor |= h_anchor;
-            }
-            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) if label.is_some() => {
-                let (i_desc, i_anchor) = compound_always_reach(inner, label);
-                must_desc |= i_desc;
-                must_anchor |= i_anchor;
-            }
-            _ => {}
-        }
-    }
-    (must_desc, must_anchor || must_desc)
+    eval_reach_pair(ReachRoot::Comp(comp), label, true)
 }
 
 /// 沿复杂选择器组合符链传播全称 `(must_desc, must_anchor)` 保证性。
 fn complex_always_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool) {
-    let (mut must_desc, mut must_anchor) = compound_always_reach(&complex.head, label);
-    for (comb, next) in &complex.tail {
-        let (next_desc, next_anchor) = compound_always_reach(next, label);
-        let propagated = match comb {
-            Combinator::Child | Combinator::Descendant => must_anchor,
-            Combinator::NextSibling | Combinator::SubsequentSibling => must_desc,
-        };
-        must_desc = propagated || next_desc;
-        must_anchor = must_desc || next_anchor;
-    }
-    (must_desc, must_anchor)
+    eval_reach_pair(ReachRoot::Complex(complex), label, true)
 }
 
 /// 单条复杂选择器是否作用于锚点的严格后代（而非仅作用于携带该类名的自身）。
@@ -187,8 +297,8 @@ fn satisfies(pair: (bool, bool), need_desc: bool, need_anchor: bool) -> bool {
 
 /// 若 `out` 已有输出项，预留 1 份额外扇出配额；预算耗尽返回 `None`。
 ///
-/// 先预留再递归可避免父子两层对同一扇出分支重复扣费，也避免 `extra_budget == 1` 时子层构造后被父层丢弃。
-/// 若递归未产出任何分支，调用方负责归还预留的 1 份配额。
+/// 先预留再展开可避免父子两层对同一扇出分支重复扣费，也避免 `extra_budget == 1` 时子层构造后被父层丢弃。
+/// 若展开未产出任何分支，调用方负责归还预留的 1 份配额。
 fn reserve_fanout_slot<T>(out: &[T], extra_budget: &mut usize) -> Option<bool> {
     if out.is_empty() {
         return Some(false);
@@ -198,123 +308,6 @@ fn reserve_fanout_slot<T>(out: &[T], extra_budget: &mut usize) -> Option<bool> {
     }
     *extra_budget -= 1;
     Some(true)
-}
-
-/// 将复合选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的析取复合选择器。
-///
-/// 每个输出项均严格保证 `satisfies(compound_always_reach(c, label), need_desc, need_anchor)`；
-/// 额外扇出预算耗尽时提前停止继续扇出，绝不回退到未剪枝混合选择器。
-fn prune_compound_for_need(
-    comp: &CompoundSelector,
-    label: Option<&str>,
-    need_desc: bool,
-    need_anchor: bool,
-    extra_budget: &mut usize,
-) -> Vec<CompoundSelector> {
-    if satisfies(compound_always_reach(comp, label), need_desc, need_anchor) {
-        return vec![comp.clone()];
-    }
-    if !satisfies(compound_reach(comp, label), need_desc, need_anchor) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (idx, simple) in comp.simples.iter().enumerate() {
-        match simple {
-            SimpleSelector::PseudoClass(PseudoClass::Is(inner) | PseudoClass::Where(inner)) => {
-                let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
-                    break;
-                };
-                let is_where = matches!(simple, SimpleSelector::PseudoClass(PseudoClass::Where(_)));
-                let mut pruned_branches = Vec::new();
-                for branch in inner {
-                    let sub =
-                        prune_complex_for_need(branch, label, need_desc, need_anchor, extra_budget);
-                    pruned_branches.extend(sub);
-                }
-                if pruned_branches.is_empty() {
-                    if reserved {
-                        *extra_budget += 1;
-                    }
-                } else {
-                    let mut cloned = comp.clone();
-                    cloned.simples[idx] = SimpleSelector::PseudoClass(if is_where {
-                        PseudoClass::Where(pruned_branches)
-                    } else {
-                        PseudoClass::Is(pruned_branches)
-                    });
-                    out.push(cloned);
-                }
-            }
-            SimpleSelector::PseudoClass(
-                PseudoClass::NthChildOf(_, inner) | PseudoClass::NthLastChildOf(_, inner),
-            ) => {
-                let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
-                    break;
-                };
-                // 不改写 `of S` 原参数（否则会改变 `An+B` 兄弟计数下标），改为在同复合选择器追加
-                // 零特异性 `:where(pruned_S)` 约束主体只命中后代分支。
-                let mut pruned_branches = Vec::new();
-                for branch in inner {
-                    let sub =
-                        prune_complex_for_need(branch, label, need_desc, need_anchor, extra_budget);
-                    pruned_branches.extend(sub);
-                }
-                if pruned_branches.is_empty() {
-                    if reserved {
-                        *extra_budget += 1;
-                    }
-                } else {
-                    let mut cloned = comp.clone();
-                    cloned
-                        .simples
-                        .push(SimpleSelector::PseudoClass(PseudoClass::Where(
-                            pruned_branches,
-                        )));
-                    out.push(cloned);
-                }
-            }
-            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-                let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
-                    break;
-                };
-                let sub =
-                    prune_compound_for_need(inner, label, need_desc, need_anchor, extra_budget);
-                if sub.is_empty() {
-                    if reserved {
-                        *extra_budget += 1;
-                    }
-                } else {
-                    for h in sub {
-                        let mut cloned = comp.clone();
-                        cloned.simples[idx] =
-                            SimpleSelector::PseudoClass(PseudoClass::HostSelector(Box::new(h)));
-                        out.push(cloned);
-                    }
-                }
-            }
-            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner)) if label.is_some() => {
-                let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
-                    break;
-                };
-                let sub =
-                    prune_compound_for_need(inner, label, need_desc, need_anchor, extra_budget);
-                if sub.is_empty() {
-                    if reserved {
-                        *extra_budget += 1;
-                    }
-                } else {
-                    for h in sub {
-                        let mut cloned = comp.clone();
-                        cloned.simples[idx] =
-                            SimpleSelector::PseudoClass(PseudoClass::HostContext(Box::new(h)));
-                        out.push(cloned);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 fn replace_compound_at(
@@ -331,61 +324,403 @@ fn replace_compound_at(
     cloned
 }
 
-/// 将复杂选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的析取复杂选择器。
+/// 迭代将复杂选择器剪枝为一组必然满足 `(need_desc, need_anchor)` 的析取复杂选择器（零调用栈递归）。
 ///
-/// 每个输出项均严格保证 `satisfies(complex_always_reach(c, label), need_desc, need_anchor)`。
+/// 每个输出项均严格保证 `satisfies(complex_always_reach(c, label), need_desc, need_anchor)`；
+/// 额外扇出预算耗尽时提前停止继续扇出，绝不回退到未剪枝混合选择器。
 fn prune_complex_for_need(
-    complex: &ComplexSelector,
+    root: &ComplexSelector,
     label: Option<&str>,
     need_desc: bool,
     need_anchor: bool,
     extra_budget: &mut usize,
 ) -> Vec<ComplexSelector> {
-    if satisfies(complex_always_reach(complex, label), need_desc, need_anchor) {
-        return vec![complex.clone()];
+    enum CompChildKind {
+        IsOrWhere { is_where: bool, next_branch: usize },
+        NthOf { next_branch: usize },
+        HostSelector,
+        HostContext,
     }
-    if !satisfies(complex_reach(complex, label), need_desc, need_anchor) {
-        return Vec::new();
+    enum PruneFrame<'a> {
+        Complex {
+            complex: &'a ComplexSelector,
+            need_desc: bool,
+            need_anchor: bool,
+            pos: usize,
+            in_flight_reserved: Option<bool>,
+            out: Vec<ComplexSelector>,
+        },
+        Compound {
+            comp: &'a CompoundSelector,
+            need_desc: bool,
+            need_anchor: bool,
+            idx: usize,
+            active: Option<(usize, bool, CompChildKind, Vec<ComplexSelector>)>,
+            out: Vec<CompoundSelector>,
+        },
     }
-    let mut out = Vec::new();
-    let len = complex.tail.len() + 1;
-    let compound_at = |pos: usize| -> &CompoundSelector {
-        if pos == 0 {
-            &complex.head
-        } else {
-            &complex.tail[pos - 1].1
+    enum PruneRes {
+        Complex(Vec<ComplexSelector>),
+        Compound(Vec<CompoundSelector>),
+    }
+
+    let mut stack: Vec<PruneFrame<'_>> = vec![PruneFrame::Complex {
+        complex: root,
+        need_desc,
+        need_anchor,
+        pos: 0,
+        in_flight_reserved: None,
+        out: Vec::new(),
+    }];
+    let mut returned: Option<PruneRes> = None;
+
+    while let Some(frame) = stack.last_mut() {
+        match frame {
+            PruneFrame::Complex {
+                complex,
+                need_desc,
+                need_anchor,
+                pos,
+                in_flight_reserved,
+                out,
+            } => {
+                if let Some(PruneRes::Compound(sub)) = returned.take() {
+                    let cur_pos = *pos - 1;
+                    let reserved = in_flight_reserved.take().unwrap_or(false);
+                    if sub.is_empty() {
+                        if reserved {
+                            *extra_budget += 1;
+                        }
+                    } else {
+                        for replacement in sub {
+                            out.push(replace_compound_at(complex, cur_pos, replacement));
+                        }
+                    }
+                } else if *pos == 0 {
+                    if satisfies(
+                        complex_always_reach(complex, label),
+                        *need_desc,
+                        *need_anchor,
+                    ) {
+                        returned = Some(PruneRes::Complex(vec![(*complex).clone()]));
+                        stack.pop();
+                        continue;
+                    }
+                    if !satisfies(complex_reach(complex, label), *need_desc, *need_anchor) {
+                        returned = Some(PruneRes::Complex(Vec::new()));
+                        stack.pop();
+                        continue;
+                    }
+                }
+                let len = complex.tail.len() + 1;
+                if *pos >= len {
+                    let done = std::mem::take(out);
+                    returned = Some(PruneRes::Complex(done));
+                    stack.pop();
+                    continue;
+                }
+                let Some(reserved) = reserve_fanout_slot(out, extra_budget) else {
+                    let done = std::mem::take(out);
+                    returned = Some(PruneRes::Complex(done));
+                    stack.pop();
+                    continue;
+                };
+                let cur_pos = *pos;
+                *pos += 1;
+                *in_flight_reserved = Some(reserved);
+                let (pos_need_desc, pos_need_anchor) = if cur_pos + 1 < len {
+                    match complex.tail[cur_pos].0 {
+                        Combinator::Child | Combinator::Descendant => (false, true),
+                        Combinator::NextSibling | Combinator::SubsequentSibling => (true, false),
+                    }
+                } else {
+                    (*need_desc, *need_anchor)
+                };
+                let comp = if cur_pos == 0 {
+                    &complex.head
+                } else {
+                    &complex.tail[cur_pos - 1].1
+                };
+                stack.push(PruneFrame::Compound {
+                    comp,
+                    need_desc: pos_need_desc,
+                    need_anchor: pos_need_anchor,
+                    idx: 0,
+                    active: None,
+                    out: Vec::new(),
+                });
+            }
+            PruneFrame::Compound {
+                comp,
+                need_desc,
+                need_anchor,
+                idx,
+                active,
+                out,
+            } => {
+                if let Some(res) = returned.take() {
+                    let (s_idx, reserved, mut kind, mut branches) =
+                        active.take().expect("active compound child");
+                    match (&mut kind, res) {
+                        (
+                            CompChildKind::IsOrWhere {
+                                is_where,
+                                next_branch,
+                            },
+                            PruneRes::Complex(sub),
+                        ) => {
+                            branches.extend(sub);
+                            let SimpleSelector::PseudoClass(
+                                PseudoClass::Is(inner) | PseudoClass::Where(inner),
+                            ) = &comp.simples[s_idx]
+                            else {
+                                unreachable!();
+                            };
+                            if *next_branch < inner.len() {
+                                let b = &inner[*next_branch];
+                                *next_branch += 1;
+                                let req_desc = *need_desc;
+                                let na = *need_anchor;
+                                *active = Some((s_idx, reserved, kind, branches));
+                                stack.push(PruneFrame::Complex {
+                                    complex: b,
+                                    need_desc: req_desc,
+                                    need_anchor: na,
+                                    pos: 0,
+                                    in_flight_reserved: None,
+                                    out: Vec::new(),
+                                });
+                                continue;
+                            }
+                            if branches.is_empty() {
+                                if reserved {
+                                    *extra_budget += 1;
+                                }
+                            } else {
+                                let mut cloned = (*comp).clone();
+                                cloned.simples[s_idx] = SimpleSelector::PseudoClass(if *is_where {
+                                    PseudoClass::Where(branches)
+                                } else {
+                                    PseudoClass::Is(branches)
+                                });
+                                out.push(cloned);
+                            }
+                        }
+                        (CompChildKind::NthOf { next_branch }, PruneRes::Complex(sub)) => {
+                            branches.extend(sub);
+                            let SimpleSelector::PseudoClass(
+                                PseudoClass::NthChildOf(_, inner)
+                                | PseudoClass::NthLastChildOf(_, inner),
+                            ) = &comp.simples[s_idx]
+                            else {
+                                unreachable!();
+                            };
+                            if *next_branch < inner.len() {
+                                let b = &inner[*next_branch];
+                                *next_branch += 1;
+                                let req_desc = *need_desc;
+                                let na = *need_anchor;
+                                *active = Some((s_idx, reserved, kind, branches));
+                                stack.push(PruneFrame::Complex {
+                                    complex: b,
+                                    need_desc: req_desc,
+                                    need_anchor: na,
+                                    pos: 0,
+                                    in_flight_reserved: None,
+                                    out: Vec::new(),
+                                });
+                                continue;
+                            }
+                            if branches.is_empty() {
+                                if reserved {
+                                    *extra_budget += 1;
+                                }
+                            } else {
+                                let mut cloned = (*comp).clone();
+                                cloned.simples.push(SimpleSelector::PseudoClass(
+                                    PseudoClass::Where(branches),
+                                ));
+                                out.push(cloned);
+                            }
+                        }
+                        (CompChildKind::HostSelector, PruneRes::Compound(sub)) => {
+                            if sub.is_empty() {
+                                if reserved {
+                                    *extra_budget += 1;
+                                }
+                            } else {
+                                for h in sub {
+                                    let mut cloned = (*comp).clone();
+                                    cloned.simples[s_idx] = SimpleSelector::PseudoClass(
+                                        PseudoClass::HostSelector(Box::new(h)),
+                                    );
+                                    out.push(cloned);
+                                }
+                            }
+                        }
+                        (CompChildKind::HostContext, PruneRes::Compound(sub)) => {
+                            if sub.is_empty() {
+                                if reserved {
+                                    *extra_budget += 1;
+                                }
+                            } else {
+                                for h in sub {
+                                    let mut cloned = (*comp).clone();
+                                    cloned.simples[s_idx] = SimpleSelector::PseudoClass(
+                                        PseudoClass::HostContext(Box::new(h)),
+                                    );
+                                    out.push(cloned);
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                } else if *idx == 0 {
+                    if satisfies(compound_always_reach(comp, label), *need_desc, *need_anchor) {
+                        returned = Some(PruneRes::Compound(vec![(*comp).clone()]));
+                        stack.pop();
+                        continue;
+                    }
+                    if !satisfies(compound_reach(comp, label), *need_desc, *need_anchor) {
+                        returned = Some(PruneRes::Compound(Vec::new()));
+                        stack.pop();
+                        continue;
+                    }
+                }
+
+                let mut next_push: Option<PruneFrame<'_>> = None;
+                while *idx < comp.simples.len() {
+                    let s_idx = *idx;
+                    *idx += 1;
+                    match &comp.simples[s_idx] {
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(inner) | PseudoClass::Where(inner),
+                        ) => {
+                            let Some(reserved) = reserve_fanout_slot(out, extra_budget) else {
+                                *idx = comp.simples.len();
+                                break;
+                            };
+                            if inner.is_empty() {
+                                if reserved {
+                                    *extra_budget += 1;
+                                }
+                                continue;
+                            }
+                            let is_where = matches!(
+                                &comp.simples[s_idx],
+                                SimpleSelector::PseudoClass(PseudoClass::Where(_))
+                            );
+                            let req_desc = *need_desc;
+                            let na = *need_anchor;
+                            *active = Some((
+                                s_idx,
+                                reserved,
+                                CompChildKind::IsOrWhere {
+                                    is_where,
+                                    next_branch: 1,
+                                },
+                                Vec::new(),
+                            ));
+                            next_push = Some(PruneFrame::Complex {
+                                complex: &inner[0],
+                                need_desc: req_desc,
+                                need_anchor: na,
+                                pos: 0,
+                                in_flight_reserved: None,
+                                out: Vec::new(),
+                            });
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::NthChildOf(_, inner)
+                            | PseudoClass::NthLastChildOf(_, inner),
+                        ) => {
+                            let Some(reserved) = reserve_fanout_slot(out, extra_budget) else {
+                                *idx = comp.simples.len();
+                                break;
+                            };
+                            if inner.is_empty() {
+                                if reserved {
+                                    *extra_budget += 1;
+                                }
+                                continue;
+                            }
+                            let req_desc = *need_desc;
+                            let na = *need_anchor;
+                            *active = Some((
+                                s_idx,
+                                reserved,
+                                CompChildKind::NthOf { next_branch: 1 },
+                                Vec::new(),
+                            ));
+                            next_push = Some(PruneFrame::Complex {
+                                complex: &inner[0],
+                                need_desc: req_desc,
+                                need_anchor: na,
+                                pos: 0,
+                                in_flight_reserved: None,
+                                out: Vec::new(),
+                            });
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                            let Some(reserved) = reserve_fanout_slot(out, extra_budget) else {
+                                *idx = comp.simples.len();
+                                break;
+                            };
+                            let req_desc = *need_desc;
+                            let na = *need_anchor;
+                            *active =
+                                Some((s_idx, reserved, CompChildKind::HostSelector, Vec::new()));
+                            next_push = Some(PruneFrame::Compound {
+                                comp: inner,
+                                need_desc: req_desc,
+                                need_anchor: na,
+                                idx: 0,
+                                active: None,
+                                out: Vec::new(),
+                            });
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
+                            if label.is_some() =>
+                        {
+                            let Some(reserved) = reserve_fanout_slot(out, extra_budget) else {
+                                *idx = comp.simples.len();
+                                break;
+                            };
+                            let req_desc = *need_desc;
+                            let na = *need_anchor;
+                            *active =
+                                Some((s_idx, reserved, CompChildKind::HostContext, Vec::new()));
+                            next_push = Some(PruneFrame::Compound {
+                                comp: inner,
+                                need_desc: req_desc,
+                                need_anchor: na,
+                                idx: 0,
+                                active: None,
+                                out: Vec::new(),
+                            });
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(frame_to_push) = next_push {
+                    stack.push(frame_to_push);
+                } else {
+                    let done = std::mem::take(out);
+                    returned = Some(PruneRes::Compound(done));
+                    stack.pop();
+                }
+            }
         }
-    };
-    for pos in 0..len {
-        let Some(reserved) = reserve_fanout_slot(&out, extra_budget) else {
-            break;
-        };
-        let (pos_need_desc, pos_need_anchor) = if pos + 1 < len {
-            match complex.tail[pos].0 {
-                Combinator::Child | Combinator::Descendant => (false, true),
-                Combinator::NextSibling | Combinator::SubsequentSibling => (true, false),
-            }
-        } else {
-            (need_desc, need_anchor)
-        };
-        let sub = prune_compound_for_need(
-            compound_at(pos),
-            label,
-            pos_need_desc,
-            pos_need_anchor,
-            extra_budget,
-        );
-        if sub.is_empty() {
-            if reserved {
-                *extra_budget += 1;
-            }
-        } else {
-            for replacement in sub {
-                out.push(replace_compound_at(complex, pos, replacement));
-            }
-        }
     }
-    out
+
+    match returned {
+        Some(PruneRes::Complex(v)) => v,
+        _ => Vec::new(),
+    }
 }
 
 /// 样式表构建完成后的汇总元信息（单源产出，供 `SheetBuilder` 与 `LoweredStaged` 共用）。

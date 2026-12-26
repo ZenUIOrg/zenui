@@ -24,16 +24,39 @@ pub(crate) const MAGIC_INLINE: [u8; 4] = *b"ZCI1";
 /// 载荷格式版本号（与 [`BLOB_ABI_HASH`] 绑定；结构布局变更时递增）。
 const BLOB_FORMAT_VERSION: u32 = 2;
 
-/// 选择器逻辑嵌套上限（覆盖 `zenui_css::selector::MAX_SELECTOR_DEPTH`）。
-pub(crate) const MAX_SELECTOR_NESTING_DEPTH: usize = zenui_css::selector::MAX_SELECTOR_DEPTH + 4;
+/// `CURRENT` 严格作者路径选择器逻辑嵌套上限（与 `zenui_css::selector::MAX_SELECTOR_DEPTH` 对齐）。
+pub(crate) const MAX_CURRENT_STRICT_SELECTOR_DEPTH: usize = zenui_css::selector::MAX_SELECTOR_DEPTH;
+
+/// `CURRENT` Tailwind 下沉路径选择器逻辑嵌套上限（为内部 `:is(...)` 包装预留 4 层余量）。
+pub(crate) const MAX_CURRENT_LOWERED_SELECTOR_DEPTH: usize =
+    zenui_css::selector::MAX_SELECTOR_DEPTH + 4;
+
+/// `FULL_CASCADE` 去糖 CSS Nesting 选择器逻辑嵌套上限（覆盖 `MAX_DESUGARED_SELECTOR_NODES = 2048` 理论最深 682 层）。
+pub(crate) const MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH: usize = 1_024;
+
+/// 显式迭代选择器解码工作栈帧上限（零调用栈递归）。
+pub(crate) const MAX_SELECTOR_STACK_FRAMES: usize = 4_096;
+
+/// `PseudoElement::Chained` 链式伪元素最大串联深度（与 `zenui_css::selector::MAX_SELECTOR_DEPTH` 对齐）。
+pub(crate) const MAX_PSEUDO_ELEMENT_CHAIN: usize = zenui_css::selector::MAX_SELECTOR_DEPTH;
 
 /// 条件查询逻辑嵌套上限（覆盖 `@container` 嵌套 `style()` 双重 `MAX_QUERY_DEPTH`）。
 pub(crate) const MAX_CONDITION_NESTING_DEPTH: usize = zenui_css::at_rule::MAX_QUERY_DEPTH * 2 + 8;
 
-/// `@property` 语法树逻辑嵌套上限。
-pub(crate) const MAX_PROPERTY_SYNTAX_DEPTH: usize = 64;
+/// 单个 `CssValue` 语义容器嵌套上限（覆盖 `zenui_css::value::MAX_VALUE_DEPTH` 及合成包装帧余量）。
+pub(crate) const MAX_VALUE_NESTING_DEPTH: usize = zenui_css::value::MAX_VALUE_DEPTH + 4;
 
-/// 显式迭代值/计算式解码栈帧上限（零调用栈递归，覆盖最坏嵌套 `var()` + `calc()` 深度）。
+/// 单个连续 `calc()` 表达式允许的最大运算符总数（与 `zenui_css::value::MAX_CALC_OPS` 对齐）。
+pub(crate) const MAX_SINGLE_CALC_OPS: usize = zenui_css::value::MAX_CALC_OPS;
+
+/// 单个连续 `calc()` 表达式允许的最大 AST 高度（覆盖最深括号 + 满预算链式算子）。
+pub(crate) const MAX_SINGLE_CALC_DEPTH: usize =
+    zenui_css::value::MAX_VALUE_DEPTH + zenui_css::value::MAX_CALC_OPS;
+
+/// `min()` / `max()` / `MathFn` 参数个数上限（与 `zenui-css` 解析器保持一致）。
+pub(crate) const MAX_MATH_FN_ARGS: usize = 64;
+
+/// 显式迭代值/计算式解码栈帧上限（零调用栈递归，覆盖最坏交错嵌套 `var()` + `calc()`）。
 pub(crate) const MAX_VALUE_STACK_FRAMES: usize = 4_096;
 
 /// 单段集合元素数量硬上限（覆盖 `MAX_INTERNED_VALUES = 131_072` 及合法多字符串表，同时受字节预算约束）。
@@ -176,6 +199,10 @@ impl<'a> BlobReader<'a> {
 
     pub(crate) fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
+    }
+
+    pub(crate) const fn decoded_bytes(&self) -> usize {
+        self.decoded_bytes
     }
 
     /// 在真正向堆上物化字符串、节点或集合之前记账并检查累计解码字节预算。

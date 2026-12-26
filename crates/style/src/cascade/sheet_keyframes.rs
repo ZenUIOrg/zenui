@@ -28,7 +28,7 @@ pub(super) fn validate_and_stage_lowered_keyframes(
     stops: &[LoweredKeyframeStop<'_>],
     mut decl_sink: Option<&mut Vec<PreparedDecl>>,
 ) -> Result<Option<StagedKeyframesRule>, SheetParseError> {
-    if name.trim().is_empty() {
+    if name.is_empty() {
         return Err(SheetParseError::Parse(
             "`@keyframes` name must be non-empty".to_owned(),
         ));
