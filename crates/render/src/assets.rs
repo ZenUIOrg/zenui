@@ -194,11 +194,16 @@ pub(crate) struct TextFonts {
     pub(crate) registered_families: Arc<[String]>,
     pub(crate) dictionary: Option<Arc<dyn DictionaryProvider>>,
     pub(crate) hyphenator: Option<Arc<dyn HyphenationProvider>>,
+    pub(crate) system_fallback: bool,
 }
 
 impl TextAssets {
-    /// 注册字体、校验家族并构造字体上下文。
-    pub(crate) fn into_fonts(self) -> Result<TextFonts, TextAssetError> {
+    /// 注册字体、校验家族并构造字体上下文；在启用 `system_fallback` 且宿主提供动态字体解析器时，
+    /// 允许按需解析应用主/回退族中引用的系统字体。
+    pub(crate) fn into_fonts_with_provider(
+        self,
+        dynamic_fonts: Option<&mut crate::text::DynamicSystemFontState>,
+    ) -> Result<TextFonts, TextAssetError> {
         if self.fonts.is_empty() {
             return Err(TextAssetError::NoFonts);
         }
@@ -223,7 +228,29 @@ impl TextAssets {
             }
         }
 
-        let available: Vec<String> = collection.family_names().map(str::to_owned).collect();
+        let mut context = FontContext {
+            collection,
+            source_cache: Default::default(),
+        };
+        if self.system_fallback
+            && let Some(dyn_state) = dynamic_fonts
+        {
+            for name in std::iter::once(self.primary.as_str())
+                .chain(self.fallbacks.iter().map(String::as_str))
+            {
+                if context.collection.family_id(name).is_none()
+                    && let Some(resolved) = dyn_state.provider().resolve_family(name)
+                {
+                    let _ = dyn_state.register_family_files(&mut context, &resolved);
+                }
+            }
+        }
+
+        let available: Vec<String> = context
+            .collection
+            .family_names()
+            .map(str::to_owned)
+            .collect();
         if !available.iter().any(|name| name == &self.primary) {
             return Err(TextAssetError::UnknownPrimaryFamily {
                 family: self.primary,
@@ -246,14 +273,12 @@ impl TextAssets {
         );
 
         Ok(TextFonts {
-            context: FontContext {
-                collection,
-                source_cache: Default::default(),
-            },
+            context,
             families,
             registered_families: Arc::from(available),
             dictionary: self.dictionary,
             hyphenator: self.hyphenator,
+            system_fallback: self.system_fallback,
         })
     }
 }

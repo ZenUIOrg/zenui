@@ -529,26 +529,60 @@ impl Runtime {
                 } else {
                     let mut static_inserted = 0usize;
                     let mut dynamic_entries = Vec::new();
-                    for (read, insert_idx) in raw_dynamic_classes {
+                    for (source, insert_idx) in raw_dynamic_classes {
                         let adjusted_idx = insert_idx + static_inserted;
-                        if matches!(read, Read::Dynamic(_)) {
-                            let initial_sheet = match read.clone().read_once() {
-                                Ok(initial_text) => style_mount::compile_dynamic_class_sheet(
-                                    &initial_text,
-                                    &compose,
-                                )
-                                .map_err(MountError::Style)?,
-                                Err(_) => None,
-                            };
-                            dynamic_entries.push((read, adjusted_idx, initial_sheet));
-                        } else {
-                            let static_text = read.read_once().unwrap_or_default();
-                            if let Some(sheet) =
-                                style_mount::compile_dynamic_class_sheet(&static_text, &compose)
+                        match source {
+                            zenui_view::DynamicClassSource::Text(read) => {
+                                if matches!(read, Read::Dynamic(_)) {
+                                    let initial_sheet = match read.clone().read_once() {
+                                        Ok(initial_text) => {
+                                            style_mount::compile_dynamic_class_sheet(
+                                                &initial_text,
+                                                &compose,
+                                            )
+                                            .map_err(MountError::Style)?
+                                        }
+                                        Err(_) => None,
+                                    };
+                                    dynamic_entries.push((
+                                        zenui_view::DynamicClassSource::Text(read),
+                                        adjusted_idx,
+                                        initial_sheet,
+                                    ));
+                                } else {
+                                    let static_text = read.read_once().unwrap_or_default();
+                                    if let Some(sheet) = style_mount::compile_dynamic_class_sheet(
+                                        &static_text,
+                                        &compose,
+                                    )
                                     .map_err(MountError::Style)?
-                            {
-                                compose.insert_caller(adjusted_idx, sheet);
-                                static_inserted += 1;
+                                    {
+                                        compose.insert_caller(adjusted_idx, sheet);
+                                        static_inserted += 1;
+                                    }
+                                }
+                            }
+                            zenui_view::DynamicClassSource::Sheet(read) => {
+                                if matches!(read, Read::Dynamic(_)) {
+                                    let initial_sheet = match read.clone().read_once() {
+                                        Ok(sheet)
+                                            if sheet != zenui_style::cascade::SheetRef::EMPTY =>
+                                        {
+                                            Some(sheet)
+                                        }
+                                        _ => None,
+                                    };
+                                    dynamic_entries.push((
+                                        zenui_view::DynamicClassSource::Sheet(read),
+                                        adjusted_idx,
+                                        initial_sheet,
+                                    ));
+                                } else if let Ok(sheet) = read.read_once()
+                                    && sheet != zenui_style::cascade::SheetRef::EMPTY
+                                {
+                                    compose.insert_caller(adjusted_idx, sheet);
+                                    static_inserted += 1;
+                                }
                             }
                         }
                     }
@@ -828,18 +862,28 @@ impl Runtime {
                     let dynamic_class_state =
                         dynamic_class_mount.map(|(base_compose, dynamic_entries)| {
                             let mut entries = Vec::with_capacity(dynamic_entries.len());
-                            for (idx, (read, caller_insert_idx, sheet)) in
+                            for (idx, (source, caller_insert_idx, sheet)) in
                                 dynamic_entries.into_iter().enumerate()
                             {
-                                let (part, binding) = {
+                                let (part, binding, kind) = {
                                     let table = state.nodes.binding_table_mut(tree);
                                     let part = table.part_id(BindingPart::Class(idx as u16));
-                                    let binding = crate::node::read_into_binding(read, table);
-                                    (part, binding)
+                                    let (binding, kind) = match source {
+                                        zenui_view::DynamicClassSource::Text(read) => (
+                                            crate::node::read_into_binding(read, table),
+                                            style_mount::DynamicClassKind::Text,
+                                        ),
+                                        zenui_view::DynamicClassSource::Sheet(read) => (
+                                            crate::node::read_into_binding(read, table),
+                                            style_mount::DynamicClassKind::Sheet,
+                                        ),
+                                    };
+                                    (part, binding, kind)
                                 };
                                 bindings.push((part, binding));
                                 entries.push(style_mount::DynamicClassEntry {
                                     binding,
+                                    kind,
                                     caller_insert_idx,
                                     sheet,
                                 });

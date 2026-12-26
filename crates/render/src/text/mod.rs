@@ -12,6 +12,7 @@ mod hyphen;
 mod line_break;
 mod opentype;
 mod shaped;
+mod system_fonts;
 mod transform;
 
 #[cfg(test)]
@@ -23,6 +24,10 @@ pub use color::ColorGlyphFormat;
 pub(crate) use color::{ColorGlyphCapabilities, classify as classify_color_glyphs};
 pub use hyphen::HyphenationProvider;
 pub(crate) use shaped::{ShapedText, line_geometry, runs, runs_arc};
+pub(crate) use system_fonts::{DynamicSystemFontState, parley_font_families};
+pub use system_fonts::{
+    SystemFontFamilyFiles, SystemFontFileRef, SystemFontProvider, SystemGenericFamily,
+};
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -33,18 +38,17 @@ use std::sync::Arc;
 use parley::layout::{BreakReason, ContentWidths, PositionedLayoutItem};
 use parley::{
     Alignment, BaseDirection, DictionaryProvider, FontContext, FontData, FontFamily,
-    FontFamilyName, FontFeatures, FontVariations, GenericFamily, InlineBox, InlineBoxKind, Layout,
-    LayoutContext, OverflowWrap as ParleyOverflowWrap, StyleProperty,
-    TextWrapMode as ParleyWrapMode, VerticalAlign, WhiteSpaceCollapse as ParleyWhiteSpaceCollapse,
-    WordBreak as ParleyWordBreak,
+    FontFamilyName, FontFeatures, FontVariations, InlineBox, InlineBoxKind, Layout, LayoutContext,
+    OverflowWrap as ParleyOverflowWrap, StyleProperty, TextWrapMode as ParleyWrapMode,
+    VerticalAlign, WhiteSpaceCollapse as ParleyWhiteSpaceCollapse, WordBreak as ParleyWordBreak,
 };
 use taffy::prelude::{AvailableSpace, Size as TaffySize};
 
 use zenui_style::cascade::{
-    FixedPercent, FixedPx, FontFamilyId, FontFamilyItem, FontFeatureSettingsId, FontSmoothingVal,
-    FontStyleVal, FontVariantCapsVal, FontVariantNumericFlags, FontVariationSettingsId,
-    GenericFontFamily, HyphensVal, LengthPercentage, SpacingVal, TabSizeVal, TextAlignVal,
-    TextIndentFlags, TextOverflowVal, TextTransformVal, TextWrapStyleVal, WhiteSpaceCollapseVal,
+    FixedPercent, FixedPx, FontFamilyId, FontFeatureSettingsId, FontSmoothingVal, FontStyleVal,
+    FontVariantCapsVal, FontVariantNumericFlags, FontVariationSettingsId, HyphensVal,
+    LengthPercentage, SpacingVal, TabSizeVal, TextAlignVal, TextIndentFlags, TextOverflowVal,
+    TextTransformVal, TextWrapStyleVal, WhiteSpaceCollapseVal,
 };
 use zenui_style::{
     Direction, LetterSpacing as StyleLetterSpacing, OverflowWrap, TextDecoration, TextWrapMode,
@@ -255,30 +259,6 @@ fn parley_base_direction(direction: Direction) -> BaseDirection {
     }
 }
 
-fn parley_font_families(id: FontFamilyId) -> Vec<FontFamilyName<'static>> {
-    id.families()
-        .iter()
-        .map(|item| match *item {
-            FontFamilyItem::Named(name) => FontFamilyName::Named(Cow::Borrowed(name)),
-            FontFamilyItem::Generic(generic) => FontFamilyName::Generic(match generic {
-                GenericFontFamily::Serif => GenericFamily::Serif,
-                GenericFontFamily::SansSerif => GenericFamily::SansSerif,
-                GenericFontFamily::Monospace => GenericFamily::Monospace,
-                GenericFontFamily::Cursive => GenericFamily::Cursive,
-                GenericFontFamily::Fantasy => GenericFamily::Fantasy,
-                GenericFontFamily::SystemUi => GenericFamily::SystemUi,
-                GenericFontFamily::UiSerif => GenericFamily::UiSerif,
-                GenericFontFamily::UiSansSerif => GenericFamily::UiSansSerif,
-                GenericFontFamily::UiMonospace => GenericFamily::UiMonospace,
-                GenericFontFamily::UiRounded => GenericFamily::UiRounded,
-                GenericFontFamily::Emoji => GenericFamily::Emoji,
-                GenericFontFamily::Math => GenericFamily::Math,
-                GenericFontFamily::FangSong => GenericFamily::FangSong,
-            }),
-        })
-        .collect()
-}
-
 /// Taffy 文本 leaf 的测量上下文：文本内容与整形样式。
 #[derive(Clone, PartialEq)]
 pub(crate) struct TextContext {
@@ -459,6 +439,8 @@ pub(crate) struct TextShaper {
     /// 允许 Tailwind `font-mono` 在未安装这些字体时安全命中 `Consolas` 而零 DirectWrite 扫描。
     #[cfg(windows)]
     verified_absent_families: Arc<[String]>,
+    /// 可选宿主注入的动态按需系统字体解析状态（关闭 `system-fonts` 时取代静态 `dwrite.dll` 导入）。
+    dynamic_system_fonts: Option<DynamicSystemFontState>,
     /// 逐 `FontFamilyId` 缓存的 Parley 家族列表。
     family_lists: HashMap<FontFamilyId, Vec<FontFamilyName<'static>>>,
     /// 应用提供的分词语料；`None` 表示使用编译进二进制的词典。
@@ -753,7 +735,7 @@ impl TextShaper {
     pub(crate) fn new() -> Self {
         #[cfg(windows)]
         {
-            Self::new_windows(Arc::from([] as [String; 0]))
+            Self::new_windows(Arc::from([] as [String; 0]), None)
         }
         #[cfg(not(windows))]
         {
@@ -761,9 +743,12 @@ impl TextShaper {
         }
     }
 
-    /// 使用宿主经 Windows 注册表核实未安装的字体家族白名单构建启动快路径整形器。
+    /// 使用宿主经 Windows 注册表核实未安装的字体家族白名单与可选动态系统字体提供器构建启动快路径整形器。
     #[cfg(windows)]
-    pub(crate) fn new_windows(verified_absent_families: Arc<[String]>) -> Self {
+    pub(crate) fn new_windows(
+        verified_absent_families: Arc<[String]>,
+        system_font_provider: Option<Arc<dyn SystemFontProvider>>,
+    ) -> Self {
         if let Some(boot) = win_boot_fonts::get()
             && let Some((fonts, registered_mask)) = boot.build_context()
         {
@@ -774,14 +759,21 @@ impl TextShaper {
             shaper.system_fonts_deferred = true;
             shaper.boot_registered_mask = registered_mask;
             shaper.verified_absent_families = verified_absent_families;
+            shaper.dynamic_system_fonts = system_font_provider.map(DynamicSystemFontState::new);
             return shaper;
         }
         let default_family = Some(win_boot_fonts::full_default_family());
-        Self::from_fonts(FontContext::new(), default_family, None, None, None)
+        let mut shaper = Self::from_fonts(FontContext::new(), default_family, None, None, None);
+        if let Some(provider) = system_font_provider {
+            let mut dyn_state = DynamicSystemFontState::new(provider);
+            dyn_state.prime_default_families(&mut shaper.fonts);
+            shaper.dynamic_system_fonts = Some(dyn_state);
+        }
+        shaper
     }
 
     /// Windows 启动快路径惰性升级：在首次遇到未覆盖字形、Emoji、非常规字重或非内置字体族时，
-    /// 一次性切换到完整系统 `FontContext::new()` 并清空依赖启动子集的缓存，确保 100% 整形等价。
+    /// 一次性切换到完整系统字体集合并清空依赖启动子集的缓存，确保 100% 整形等价。
     #[cfg(windows)]
     fn maybe_load_system_fonts(
         &mut self,
@@ -792,82 +784,17 @@ impl TextShaper {
         if !self.system_fonts_deferred {
             return;
         }
-        if style.font_stretch != FixedPercent::HUNDRED {
-            return self.load_system_fonts_now();
-        }
-        let Some(boot) = win_boot_fonts::get() else {
-            return self.load_system_fonts_now();
-        };
-        let mut use_mono = false;
-        if style.font_family != FontFamilyId::DEFAULT_SANS {
-            let mut matched_boot = false;
-            for item in style.font_family.families() {
-                match *item {
-                    FontFamilyItem::Named(name) => {
-                        if name.eq_ignore_ascii_case("Segoe UI") {
-                            matched_boot = true;
-                            use_mono = false;
-                            break;
-                        }
-                        if name.eq_ignore_ascii_case("Consolas") && boot.has_mono_regular() {
-                            matched_boot = true;
-                            use_mono = true;
-                            break;
-                        }
-                        let verified_absent = self
-                            .verified_absent_families
-                            .iter()
-                            .any(|absent| absent.eq_ignore_ascii_case(name));
-                        if !verified_absent && !win_boot_fonts::is_synthetic_non_windows_alias(name)
-                        {
-                            break;
-                        }
-                    }
-                    // `fontique` Windows DirectWrite 默认未映射 `ui-sans-serif`/`ui-monospace`，
-                    // 完整集合会自动跳过它们继续匹配后续栈项，这里保持完全一致的透传语义。
-                    FontFamilyItem::Generic(
-                        GenericFontFamily::UiSansSerif | GenericFontFamily::UiMonospace,
-                    ) => continue,
-                    FontFamilyItem::Generic(GenericFontFamily::SystemUi) => {
-                        matched_boot = true;
-                        use_mono = false;
-                        break;
-                    }
-                    FontFamilyItem::Generic(GenericFontFamily::Monospace)
-                        if boot.has_mono_regular() =>
-                    {
-                        matched_boot = true;
-                        use_mono = true;
-                        break;
-                    }
-                    // `sans-serif` 在 DirectWrite 默认映射到 Arial，其余通用族同理均回退完整系统集合。
-                    FontFamilyItem::Generic(_) => break,
-                }
-            }
-            if !matched_boot {
-                return self.load_system_fonts_now();
-            }
-        }
-
-        let Some((target_idx, req_indices, req_len)) =
-            boot.resolve_face_indices(use_mono, style.weight, style.font_style)
-        else {
-            return self.load_system_fonts_now();
-        };
-        let Some(face) = boot.face_blob(target_idx) else {
-            return self.load_system_fonts_now();
-        };
-        if !display.is_ascii()
-            && !win_boot_fonts::WindowsBootFonts::covers_str(face, display, inline_boxes)
-        {
-            return self.load_system_fonts_now();
-        }
-        if !boot.ensure_registered(
-            &mut self.fonts,
-            &mut self.boot_registered_mask,
-            &req_indices[..req_len],
-            use_mono,
-        ) {
+        let ok = win_boot_fonts::get().is_some_and(|boot| {
+            boot.try_satisfy_run(
+                &mut self.fonts,
+                &mut self.boot_registered_mask,
+                &self.verified_absent_families,
+                style,
+                display,
+                inline_boxes,
+            )
+        });
+        if !ok {
             self.load_system_fonts_now();
         }
     }
@@ -878,8 +805,33 @@ impl TextShaper {
             return;
         }
         self.system_fonts_deferred = false;
-        self.fonts = FontContext::new();
+        if let Some(dyn_state) = self.dynamic_system_fonts.as_mut() {
+            let collection =
+                parley::fontique::Collection::new(parley::fontique::CollectionOptions {
+                    shared: false,
+                    system_fonts: false,
+                });
+            self.fonts = FontContext {
+                collection,
+                source_cache: Default::default(),
+            };
+            dyn_state.prime_default_families(&mut self.fonts);
+        } else if cfg!(feature = "system-fonts") {
+            self.fonts = FontContext::new();
+        } else if let Some(boot) = win_boot_fonts::get() {
+            // 无宿主动态提供器且编译期关闭 `system-fonts` 时保留全部可用静态启动面，避免清空回退成无字体集合。
+            let all = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            for idx in all {
+                let _ = boot.ensure_registered(
+                    &mut self.fonts,
+                    &mut self.boot_registered_mask,
+                    &[idx],
+                    idx >= 6,
+                );
+            }
+        }
         self.family = Some(win_boot_fonts::full_default_family());
+        self.family_lists.clear();
         self.probes.clear();
         self.metrics.clear();
         self.prebreak.clear();
@@ -891,14 +843,27 @@ impl TextShaper {
 
     /// 注册并校验应用资产；失败发生在构造期，不会推迟到绘制。
     pub(crate) fn with_assets(assets: TextAssets) -> Result<Self, TextAssetError> {
-        let fonts = assets.into_fonts()?;
-        Ok(Self::from_fonts(
+        Self::with_assets_and_provider(assets, None)
+    }
+
+    /// 注册并校验应用资产，并在启用 `system_fallback` 时接入宿主按需系统字体提供器。
+    pub(crate) fn with_assets_and_provider(
+        assets: TextAssets,
+        provider: Option<Arc<dyn SystemFontProvider>>,
+    ) -> Result<Self, TextAssetError> {
+        let mut dyn_state = provider.map(DynamicSystemFontState::new);
+        let fonts = assets.into_fonts_with_provider(dyn_state.as_mut())?;
+        let mut shaper = Self::from_fonts(
             fonts.context,
             Some(fonts.families),
             Some(fonts.registered_families),
             fonts.dictionary,
             fonts.hyphenator,
-        ))
+        );
+        if fonts.system_fallback {
+            shaper.dynamic_system_fonts = dyn_state;
+        }
+        Ok(shaper)
     }
 
     /// 返回通过 `TextAssets` 注册的字体族白名单（未配置资产时为 `None`）。
@@ -952,6 +917,7 @@ impl TextShaper {
             boot_registered_mask: 0,
             #[cfg(windows)]
             verified_absent_families: Arc::from([] as [String; 0]),
+            dynamic_system_fonts: None,
             family_lists: HashMap::new(),
             dictionary,
             hyphenator,
@@ -1151,18 +1117,34 @@ impl TextShaper {
         if self.system_fonts_deferred {
             self.maybe_load_system_fonts(display, style, inline_boxes);
         }
+        let deferred = {
+            #[cfg(windows)]
+            {
+                self.system_fonts_deferred
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        if !deferred && let Some(dyn_state) = self.dynamic_system_fonts.as_mut() {
+            dyn_state.ensure_for_run(&mut self.fonts, style.font_family, display, inline_boxes);
+        }
         let Self {
             fonts,
             layouts,
             family,
             family_lists,
             dictionary,
+            dynamic_system_fonts,
             ..
         } = self;
         let explicit_family = (style.font_family != FontFamilyId::DEFAULT_SANS).then(|| {
             family_lists
                 .entry(style.font_family)
-                .or_insert_with(|| parley_font_families(style.font_family))
+                .or_insert_with(|| {
+                    parley_font_families(style.font_family, dynamic_system_fonts.as_ref())
+                })
                 .as_slice()
         });
         let mut builder = layouts.ranged_builder(fonts, display, 1.0, true);

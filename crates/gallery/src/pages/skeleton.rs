@@ -10,11 +10,25 @@ use zenui::shadcn::{
 #[component]
 pub fn SkeletonPage() -> MountResult<MountPlan> {
     let animated = signal(true);
-    let anim_class = memo(move || {
+    let circle_class = memo(move || {
         if animated.get() {
-            String::new()
+            SheetRef::new(recipe!("size-12 rounded-full"))
         } else {
-            String::from("animate-none")
+            SheetRef::new(recipe!("size-12 rounded-full animate-none"))
+        }
+    });
+    let line_long_class = memo(move || {
+        if animated.get() {
+            SheetRef::new(recipe!("h-4 w-64"))
+        } else {
+            SheetRef::new(recipe!("h-4 w-64 animate-none"))
+        }
+    });
+    let line_short_class = memo(move || {
+        if animated.get() {
+            SheetRef::new(recipe!("h-4 w-48"))
+        } else {
+            SheetRef::new(recipe!("h-4 w-48 animate-none"))
         }
     });
 
@@ -42,10 +56,10 @@ pub fn SkeletonPage() -> MountResult<MountPlan> {
                     </view>
 
                     <view class="flex flex-row items-center gap-4 p-4 rounded-lg border border-border bg-card">
-                        <Skeleton class={memo(move || format!("size-12 rounded-full {}", anim_class.get()))} />
+                        <Skeleton class={circle_class} />
                         <view class="flex flex-col gap-2 bg-transparent">
-                            <Skeleton class={memo(move || format!("h-4 w-64 {}", anim_class.get()))} />
-                            <Skeleton class={memo(move || format!("h-4 w-48 {}", anim_class.get()))} />
+                            <Skeleton class={line_long_class} />
+                            <Skeleton class={line_short_class} />
                         </view>
                     </view>
 

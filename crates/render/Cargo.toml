@@ -10,9 +10,13 @@ rust-version.workspace = true
 description = "Platform-neutral Taffy/Parley scene construction for ZenUI presentation snapshots"
 
 [features]
-default = ["complex-scripts"]
+default = ["complex-scripts", "system-fonts"]
 # 启用阿拉伯/印度/东南亚等复杂文字整形与 ICU 正规化表（约 3.65 MB）；默认开启以保证全语种完整度。
 complex-scripts = ["parley/complex-scripts"]
+# 启用 parley/fontique 默认系统字体后端（Windows 下会静态链接 `dwrite.dll`）；
+# Windows 宿主 `zenui-windows` 可关闭本 feature 并注入动态按需 `LoadLibraryExW("dwrite.dll")` 提供器，
+# 让拉丁启动页零 `dwrite.dll` 导入，同时保留非拉丁/特殊字体族的完整系统回退能力。
+system-fonts = ["parley/system"]
 
 [dependencies]
 # CBDT/CBLC 位图字形以 PNG 存储；glifo 只有启用 `png` 才能解码，
@@ -33,6 +37,9 @@ zenui-style.workspace = true
 [target.'cfg(windows)'.dependencies]
 wgpu = { workspace = true, features = ["dx12"] }
 
+[target.'cfg(not(windows))'.dependencies]
+parley = { workspace = true, features = ["system"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }
 
@@ -44,7 +51,7 @@ icu_provider.workspace = true
 icu_segmenter.workspace = true
 parley_engine.workspace = true
 vello_cpu.workspace = true
-zenui.workspace = true
+zenui = { workspace = true, features = ["dynamic-class"] }
 zenui-demo.workspace = true
 zenui-tailwind.workspace = true
 zenui-test-support.workspace = true

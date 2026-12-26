@@ -74,6 +74,42 @@ impl From<Memo<String>> for zenui_view::ClassInput {
     }
 }
 
+impl zenui_view::IntoClass for Once<zenui_style::cascade::SheetRef> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::DynamicSheet(zenui_view::Read::from(self))
+    }
+}
+
+impl From<Once<zenui_style::cascade::SheetRef>> for zenui_view::ClassInput {
+    fn from(value: Once<zenui_style::cascade::SheetRef>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
+impl zenui_view::IntoClass for Signal<zenui_style::cascade::SheetRef> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::DynamicSheet(zenui_view::Read::from(self))
+    }
+}
+
+impl From<Signal<zenui_style::cascade::SheetRef>> for zenui_view::ClassInput {
+    fn from(value: Signal<zenui_style::cascade::SheetRef>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
+impl zenui_view::IntoClass for Memo<zenui_style::cascade::SheetRef> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::DynamicSheet(zenui_view::Read::from(self))
+    }
+}
+
+impl From<Memo<zenui_style::cascade::SheetRef>> for zenui_view::ClassInput {
+    fn from(value: Memo<zenui_style::cascade::SheetRef>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
 impl zenui_view::IntoAttr for Once<String> {
     fn into_attr(self) -> zenui_view::AttrValue {
         zenui_view::AttrValue::Text(zenui_view::IntoText::into_text(self))

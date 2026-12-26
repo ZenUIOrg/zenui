@@ -443,6 +443,15 @@ impl NamedColorId {
             .map(|(_, rgba)| rgba)
             .unwrap_or([0, 0, 0, 0])
     }
+
+    #[cfg(any(feature = "blob-encode", test))]
+    pub(crate) const fn raw_index(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn from_raw_index(idx: u8) -> Option<Self> {
+        named_color_by_index(idx).map(|_| Self(idx))
+    }
 }
 
 impl fmt::Debug for NamedColorId {
@@ -557,6 +566,43 @@ impl ValuePoolId {
         }
         Some((name.as_ref(), None))
     }
+
+    /// 只读快照本槽位内容，供 `ZCS1`/`ZCI1` 编译期二进制编码器读取。
+    #[cfg(any(feature = "blob-encode", test))]
+    pub(crate) fn snapshot_entry(self) -> PoolEntrySnapshot<'static> {
+        match self.entry() {
+            PoolEntry::Css { value, raw, .. } => PoolEntrySnapshot::Css {
+                value,
+                raw: raw.as_deref(),
+            },
+            PoolEntry::Custom {
+                value,
+                raw,
+                author_raw,
+                has_var_or_attr,
+            } => PoolEntrySnapshot::Custom {
+                value,
+                raw: raw.as_str(),
+                author_raw: author_raw.as_str(),
+                has_var_or_attr: *has_var_or_attr,
+            },
+        }
+    }
+}
+
+/// 驻留值池条目的只读快照视图（供编译期二进制编码器使用）。
+#[cfg(any(feature = "blob-encode", test))]
+pub(crate) enum PoolEntrySnapshot<'a> {
+    Css {
+        value: &'a CssValue,
+        raw: Option<&'a str>,
+    },
+    Custom {
+        value: &'a CssValue,
+        raw: &'a str,
+        author_raw: &'a str,
+        has_var_or_attr: bool,
+    },
 }
 
 impl fmt::Debug for ValuePoolId {
@@ -763,6 +809,13 @@ pub(crate) type CommittedSheetBatch = (
     Vec<super::relation::CompoundId>,
 );
 
+/// 原子提交二进制载荷三张本地表后的三元组句柄表。
+pub(crate) type CommittedBlobTables = (
+    Vec<CustomPropId>,
+    Vec<ValuePoolId>,
+    Vec<super::relation::CompoundId>,
+);
+
 impl Decl {
     /// 直接构造一条级联声明。
     pub const fn new(property: PropertyId, value: Value, important: bool) -> Self {
@@ -962,6 +1015,66 @@ impl Decl {
         Ok((out, extra_ids, compound_ids))
     }
 
+    /// 按固定锁序（`PROP_INTERNER -> VALUE_POOL -> RELATION_POOL`）一次性原子提交
+    /// 编译期二进制载荷（`ZCS1`/`ZCI1`）解码出的本地表，任一池容量不足时三池均零写入。
+    pub(crate) fn commit_decoded_blob_tables(
+        custom_names: &[&str],
+        pool_entries: Vec<StagedBlobPoolEntry>,
+        compounds: &[zenui_css::selector::CompoundSelector],
+    ) -> Result<CommittedBlobTables, super::sheet::SheetParseError> {
+        let mut prop_guard = (!custom_names.is_empty()).then(PropInternerBatchGuard::lock);
+        if let Some(ref guard) = prop_guard {
+            guard
+                .check_batch(custom_names.iter().copied())
+                .map_err(|e| super::sheet::SheetParseError::Intern(e.into()))?;
+        }
+
+        let mut pool_guard = (!pool_entries.is_empty()).then(value_pool_write);
+        if let Some(ref pool) = pool_guard {
+            let mut new_keys = HashSet::new();
+            for item in &pool_entries {
+                if !pool.by_key.contains_key(&item.key) {
+                    new_keys.insert(item.key.as_str());
+                }
+            }
+            if pool
+                .len
+                .checked_add(new_keys.len())
+                .is_none_or(|total| total > MAX_INTERNED_VALUES)
+            {
+                return Err(super::sheet::SheetParseError::Intern(
+                    DeclInternError::ValueCapacity,
+                ));
+            }
+        }
+
+        let mut rel_guard =
+            (!compounds.is_empty()).then(super::relation::RelationPoolBatchGuard::lock);
+        if let Some(ref guard) = rel_guard {
+            guard.check_batch(compounds)?;
+        }
+
+        let mut custom_ids = Vec::with_capacity(custom_names.len());
+        if let Some(ref mut guard) = prop_guard {
+            for &name in custom_names {
+                custom_ids.push(guard.intern_infallible(name));
+            }
+        }
+        let mut pool_ids = Vec::with_capacity(pool_entries.len());
+        if let Some(ref mut pool) = pool_guard {
+            for item in pool_entries {
+                pool_ids.push(intern_pool_entry_infallible(pool, item.key, item.entry));
+            }
+        }
+        let mut compound_ids = Vec::with_capacity(compounds.len());
+        if let Some(ref mut guard) = rel_guard {
+            for comp in compounds {
+                compound_ids.push(guard.intern_infallible(comp.clone()));
+            }
+        }
+        Ok((custom_ids, pool_ids, compound_ids))
+    }
+
     /// 把 `zenui-css` 解析出的 [`ParsedDeclaration`] 转为紧凑 [`Decl`]。
     ///
     /// # Errors
@@ -1064,7 +1177,7 @@ fn value_pool_write() -> RwLockWriteGuard<'static, ValuePool> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum PoolValueTag {
+pub(crate) enum PoolValueTag {
     Ident,
     Var,
     Calc,
@@ -1073,13 +1186,129 @@ enum PoolValueTag {
 }
 
 impl PoolValueTag {
-    const fn wrap(self, id: ValuePoolId) -> Value {
+    pub(crate) const fn wrap(self, id: ValuePoolId) -> Value {
         match self {
             Self::Ident => Value::Ident(id),
             Self::Var => Value::Var(id),
             Self::Calc => Value::Calc(id),
             Self::Complex => Value::Complex(id),
             Self::CustomRaw => Value::CustomRaw(id),
+        }
+    }
+}
+
+/// 经 `blob_decode` Phase 1 预备完成的单个值池条目（尚未触碰全局锁）。
+pub(crate) struct StagedBlobPoolEntry {
+    key: String,
+    entry: PoolEntry,
+}
+
+impl StagedBlobPoolEntry {
+    pub(crate) fn prepare_css(
+        value: CssValue,
+        canon_raw: Option<&str>,
+    ) -> Result<Self, DeclInternError> {
+        if canon_raw.is_some_and(|r| r.len() > MAX_INTERNED_VALUE_BYTES) {
+            return Err(DeclInternError::ValueCapacity);
+        }
+        let mut key = String::new();
+        encode_css_value(&value, &mut key)?;
+        if let Some(raw) = canon_raw {
+            use std::fmt::Write;
+            let projected_len = key
+                .len()
+                .saturating_add(7)
+                .saturating_add(decimal_digits(raw.len()))
+                .saturating_add(raw.len());
+            if projected_len > MAX_ENCODED_KEY_BYTES {
+                return Err(DeclInternError::ValueCapacity);
+            }
+            let _ = write!(key, "|VRAW:{}:{raw}", raw.len());
+        }
+        if key.len() > MAX_ENCODED_KEY_BYTES {
+            return Err(DeclInternError::ValueCapacity);
+        }
+        let has_var_or_attr = css_value_contains_var(&value) || css_value_contains_attr(&value);
+        let direct_var = match &value {
+            CssValue::Var {
+                name,
+                fallback: None,
+                fallback_raw: None,
+            } if PropertyId::is_valid_custom_name(name)
+                && canon_raw.is_none_or(|r| !r.contains('\\')) =>
+            {
+                Some((name.clone().into_boxed_str(), OnceLock::new()))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            key,
+            entry: PoolEntry::Css {
+                value,
+                raw: canon_raw.map(str::to_owned),
+                has_var_or_attr,
+                direct_var,
+            },
+        })
+    }
+
+    pub(crate) fn prepare_custom(
+        value: CssValue,
+        canonical_raw: &str,
+        author_raw: &str,
+        blob_has_var_or_attr: bool,
+    ) -> Result<Self, DeclInternError> {
+        use std::fmt::Write;
+        if canonical_raw.len() > MAX_INTERNED_VALUE_BYTES
+            || author_raw.len() > MAX_INTERNED_VALUE_BYTES
+        {
+            return Err(DeclInternError::ValueCapacity);
+        }
+        let mut css_key = String::new();
+        encode_css_value(&value, &mut css_key)?;
+        let composite_len = 13usize
+            .saturating_add(decimal_digits(canonical_raw.len()))
+            .saturating_add(decimal_digits(author_raw.len()))
+            .saturating_add(canonical_raw.len())
+            .saturating_add(author_raw.len())
+            .saturating_add(css_key.len());
+        if composite_len > MAX_ENCODED_KEY_BYTES {
+            return Err(DeclInternError::ValueCapacity);
+        }
+        let mut key = String::with_capacity(composite_len);
+        let _ = write!(
+            key,
+            "RAW:{}:{canonical_raw}|AUTH:{}:{author_raw}|{css_key}",
+            canonical_raw.len(),
+            author_raw.len()
+        );
+        let has_var_or_attr = blob_has_var_or_attr
+            || css_value_contains_var(&value)
+            || css_value_contains_attr(&value)
+            || super::resolve_var::has_real_var_or_attr_token(author_raw);
+        Ok(Self {
+            key,
+            entry: PoolEntry::Custom {
+                value,
+                raw: canonical_raw.to_owned(),
+                author_raw: author_raw.to_owned(),
+                has_var_or_attr,
+            },
+        })
+    }
+
+    pub(crate) fn is_custom(&self) -> bool {
+        matches!(self.entry, PoolEntry::Custom { .. })
+    }
+
+    pub(crate) fn css_value(&self) -> &CssValue {
+        self.entry.css_value()
+    }
+
+    pub(crate) fn raw_var_text(&self) -> Option<&str> {
+        match &self.entry {
+            PoolEntry::Css { raw, .. } => raw.as_deref(),
+            PoolEntry::Custom { raw, .. } => Some(raw.as_str()),
         }
     }
 }

@@ -91,9 +91,13 @@ impl Host {
         // 校验后的首份缓存直接移交给主窗口，消除启动阶段二次解析与系统字体扫描。
         let text_assets = config.text_assets;
         let primary_scene_cache = match &text_assets {
-            Some(assets) => {
-                Some(SceneCache::with_text_assets(assets.clone()).map_err(HostError::TextAssets)?)
-            }
+            Some(assets) => Some(
+                SceneCache::with_text_assets_and_provider(
+                    assets.clone(),
+                    fonts::windows_system_font_provider(),
+                )
+                .map_err(HostError::TextAssets)?,
+            ),
             None => None,
         };
         // primary 由宿主实现首次打开；已打开时只聚焦。
@@ -1315,12 +1319,14 @@ impl Host {
 
     /// 为新的窗口树构造一份场景缓存；文本资产在 `open` 时已校验。
     fn new_scene_cache(&self) -> SceneCache {
+        let provider = fonts::windows_system_font_provider();
         match self.text_assets.clone() {
-            Some(assets) => SceneCache::with_text_assets(assets)
+            Some(assets) => SceneCache::with_text_assets_and_provider(assets, provider)
                 .expect("text assets were validated before the first window"),
-            None => {
-                SceneCache::with_verified_absent_fonts(visibility::verified_absent_mono_prefixes())
-            }
+            None => SceneCache::with_windows_font_support(
+                visibility::verified_absent_mono_prefixes(),
+                provider,
+            ),
         }
     }
 

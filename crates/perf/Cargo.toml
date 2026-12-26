@@ -13,7 +13,7 @@ description = "Fixed-workload performance gates for the ZenUI runtime and render
 serde.workspace = true
 serde_json.workspace = true
 zenui-macro.workspace = true
-zenui-render = { workspace = true, features = ["complex-scripts"] }
+zenui-render = { workspace = true, features = ["complex-scripts", "system-fonts"] }
 zenui-runtime.workspace = true
 zenui-ui.workspace = true
 

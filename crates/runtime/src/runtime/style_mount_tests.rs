@@ -1007,3 +1007,81 @@ fn without_dynamic_class_feature_markers_and_hooks_stay_isolated_from_lowered_po
         "expected dynamic-class Capability error, got {err:?}"
     );
 }
+
+#[test]
+fn dynamic_sheet_class_input_updates_reactively_without_runtime_tailwind() {
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Environment, Facts, Inherited, LengthPercentage,
+        NodeFacts, Resolve, ResolveInput, Sheet, SheetRef, ThemeGeneration,
+    };
+    use zenui_view::{MountPlan, element, on_click0, semantic_label};
+
+    let sheet_a =
+        CompiledSheet::parse_css(".p-a { padding-top: 12px; }", CapabilityMatrix::CURRENT)
+            .expect("sheet a");
+    let sheet_b =
+        CompiledSheet::parse_css(".p-b { padding-top: 28px; }", CapabilityMatrix::CURRENT)
+            .expect("sheet b");
+    let ref_a =
+        SheetRef::new(Sheet::try_intern_compiled_class(&["p-a"], sheet_a).expect("intern a"));
+    let ref_b =
+        SheetRef::new(Sheet::try_intern_compiled_class(&["p-b"], sheet_b).expect("intern b"));
+
+    let mut rt = Runtime::new();
+    rt.mount(move || {
+        let mode = crate::signal::signal(0_u8);
+        let sheet_memo = crate::signal::memo(move || match mode.get() {
+            0 => ref_a,
+            1 => ref_b,
+            _ => SheetRef::EMPTY,
+        });
+        let target = element("view", vec![semantic_label("dyn-sheet-target")], Vec::new())
+            .with_class_input(sheet_memo);
+        let btn = element(
+            "button",
+            vec![
+                semantic_label("next-sheet"),
+                on_click0(move || mode.set((mode.get() + 1) % 3)),
+            ],
+            Vec::new(),
+        );
+        Ok(MountPlan::new(vec![target, btn]))
+    })
+    .expect("mount");
+
+    let resolve_pad_top = |rt: &Runtime| {
+        let snap = rt.presentation().expect("snap");
+        let el = snap.find_label("dyn-sheet-target").expect("target");
+        let env = Environment::new();
+        let mut nf = NodeFacts::new("view");
+        el.style_set().with_parts(|parts| {
+            for s in parts.utilities() {
+                if let Some(toks) = s.sheet().tokens() {
+                    for &t in toks {
+                        nf.classes.push(t.to_owned());
+                    }
+                }
+            }
+        });
+        let st = Resolve::run(ResolveInput::new(
+            el.style_set(),
+            &Facts::standalone(nf),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("resolve");
+        match st.layout.padding.top {
+            LengthPercentage::Px(px) => px.to_f64_px(),
+            other => panic!("expected px, got {other:?}"),
+        }
+    };
+
+    assert!((resolve_pad_top(&rt) - 12.0).abs() < 0.1);
+    rt.click_label("next-sheet").expect("switch to b");
+    assert!((resolve_pad_top(&rt) - 28.0).abs() < 0.1);
+    rt.click_label("next-sheet").expect("switch to empty");
+    assert!((resolve_pad_top(&rt) - 0.0).abs() < 0.1);
+    rt.click_label("next-sheet").expect("switch back to a");
+    assert!((resolve_pad_top(&rt) - 12.0).abs() < 0.1);
+}

@@ -18,9 +18,9 @@ pub fn EmptyPage() -> MountResult<MountPlan> {
     let is_default = memo(move || media_variant.get() == EmptyMediaVariant::Default);
     let container_class = memo(move || {
         if bordered.get() {
-            String::from("border border-dashed")
+            SheetRef::new(recipe!("border border-dashed"))
         } else {
-            String::new()
+            SheetRef::EMPTY
         }
     });
     let telemetry = memo(move || {

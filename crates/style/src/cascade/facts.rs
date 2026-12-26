@@ -141,6 +141,9 @@ impl PseudoStateFlags {
         self.0
     }
 
+    /// 合法伪类状态位掩码（`0..=39` 位），用于解码编译期二进制载荷时拒绝未定义保留位。
+    pub(crate) const ALL_BITS_MASK: u64 = (1_u64 << 40) - 1;
+
     pub(crate) const fn from_bits_raw(bits: u64) -> Self {
         Self(bits)
     }

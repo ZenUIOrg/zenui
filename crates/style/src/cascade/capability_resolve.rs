@@ -27,7 +27,7 @@ use super::sheet::{CompiledSheet, StyleLayers};
 use super::shorthand::serialize_css_value_raw;
 use super::value::Decl;
 
-fn check_supports_syntax_and_active(
+pub(super) fn check_supports_syntax_and_active(
     conditions: &[Arc<RuleCondition>],
 ) -> Result<bool, CapabilityError> {
     let mut active = true;
@@ -153,43 +153,62 @@ pub(super) fn allows_inline_decl_in_full_cascade(decl: Decl) -> bool {
 ///
 /// 始终先判定标准属性是否在 S01 支持集合内，再委托 `check_property_value`；
 /// 绝不对含 `var()`/`attr()` 的未支持/延后属性提前放行。
+pub(super) fn check_custom_decl_raw_for_current(
+    prop_name: &str,
+    raw_opt: Option<&str>,
+) -> Result<(), CapabilityError> {
+    if let Some(raw) = raw_opt {
+        zenui_css::value::validate_declaration_value_str(raw, false, true).map_err(|_| {
+            CapabilityError::new(
+                prop_name,
+                CapabilityStatus::Unsupported {
+                    reason: "malformed `var()` or `attr()` inside custom property value",
+                    suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
+                },
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_standard_decl_parts_for_current(
+    std_prop: StandardProperty,
+    css_val: &zenui_css::value::CssValue,
+    raw_opt: Option<&str>,
+    target_ctx: RuleTargetContext,
+) -> Result<(), CapabilityError> {
+    let status = standard_property_status(std_prop);
+    if !status.is_supported() {
+        return Err(CapabilityError::new(std_prop.css_name(), status));
+    }
+    check_target_property_constraints(std_prop, target_ctx)?;
+    let raw_owned;
+    let raw = match raw_opt {
+        Some(r) => r,
+        None => {
+            raw_owned = serialize_css_value_raw(css_val);
+            raw_owned.as_str()
+        }
+    };
+    check_property_value(std_prop, css_val, raw)
+}
+
 pub(super) fn check_compiled_decl_for_current(
     decl: Decl,
     target_ctx: RuleTargetContext,
 ) -> Result<(), CapabilityError> {
     match decl.property {
         PropertyId::Custom(id) => {
-            if let Some(raw) = decl.value.raw_var_text_ref() {
-                zenui_css::value::validate_declaration_value_str(raw, false, true).map_err(
-                    |_| {
-                        CapabilityError::new(
-                            id.as_str(),
-                            CapabilityStatus::Unsupported {
-                                reason: "malformed `var()` or `attr()` inside custom property value",
-                                suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
-                            },
-                        )
-                    },
-                )?;
-            }
-            Ok(())
+            check_custom_decl_raw_for_current(id.as_str(), decl.value.raw_var_text_ref())
         }
         PropertyId::Standard(std_prop) => {
-            let status = standard_property_status(std_prop);
-            if !status.is_supported() {
-                return Err(CapabilityError::new(std_prop.css_name(), status));
-            }
-            check_target_property_constraints(std_prop, target_ctx)?;
             let css_val = decl.value.to_css_value_cow();
-            let raw_owned;
-            let raw = match decl.value.raw_var_text_ref() {
-                Some(r) => r,
-                None => {
-                    raw_owned = serialize_css_value_raw(&css_val);
-                    raw_owned.as_str()
-                }
-            };
-            check_property_value(std_prop, &css_val, raw)
+            check_standard_decl_parts_for_current(
+                std_prop,
+                &css_val,
+                decl.value.raw_var_text_ref(),
+                target_ctx,
+            )
         }
     }
 }

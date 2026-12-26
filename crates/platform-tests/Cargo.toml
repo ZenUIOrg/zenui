@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "Real Windows host E2E checks through the public ZenUI API"
 
 [target.'cfg(windows)'.dependencies]
-zenui.workspace = true
+zenui = { workspace = true, features = ["dynamic-class"] }
 zenui-demo.workspace = true
 zenui-windows.workspace = true
 

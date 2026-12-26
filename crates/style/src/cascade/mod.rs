@@ -20,6 +20,10 @@
 pub mod animate;
 mod animate_complex;
 mod animate_keyframes;
+mod blob_codec;
+mod blob_decode;
+#[cfg(any(feature = "blob-encode", test))]
+mod blob_encode;
 mod calc_eval;
 mod calc_eval_ops;
 mod calc_size;
@@ -106,6 +110,9 @@ mod viewport_deps;
 mod written;
 
 pub use animate::AnimateInput;
+pub use blob_decode::{decode_compiled_sheet, decode_inline_decls};
+#[cfg(any(feature = "blob-encode", test))]
+pub use blob_encode::{encode_compiled_sheet, encode_inline_decls};
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use clip_path_ir::parse_svg_path_data;
 pub use computed::{
@@ -418,6 +425,13 @@ impl InlineDecl {
         }
     }
 
+    pub(crate) const fn from_decoded_decl(decl: Decl, checked_current: bool) -> Self {
+        Self {
+            decl,
+            checked_current,
+        }
+    }
+
     #[inline]
     pub(crate) const fn is_checked_current(self) -> bool {
         self.checked_current
@@ -475,6 +489,23 @@ impl InlineDecl {
         }
         let parsed = Self::parse_css(input, matrix)?.into_boxed_slice();
         Ok(cache.get_or_init(|| parsed))
+    }
+
+    /// 供 `view!` 宏静态 `style="…"` 字面量使用的零解析二进制载荷懒水合入口：
+    /// 首次成功时水合 `ZCI1` 载荷并驻留于调用点静态 [`OnceLock`]，后续挂载零锁借用，错误不污染缓存。
+    ///
+    /// # Errors
+    ///
+    /// 载荷格式/ABI 校验失败或全局驻留池满时返回 [`SheetParseError`]。
+    pub fn from_compiled_blob_cached(
+        cache: &'static OnceLock<Box<[Self]>>,
+        blob: &'static [u8],
+    ) -> Result<&'static [Self], SheetParseError> {
+        if let Some(decls) = cache.get() {
+            return Ok(decls);
+        }
+        let decoded = blob_decode::decode_inline_decls(blob)?.into_boxed_slice();
+        Ok(cache.get_or_init(|| decoded))
     }
 
     /// 是否携带 `!important`。

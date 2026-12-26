@@ -10,7 +10,7 @@ rust-version.workspace = true
 description = "Public-SDK-only conformance scenarios for ZenUI"
 
 [dependencies]
-zenui.workspace = true
+zenui = { workspace = true, features = ["dynamic-class"] }
 
 [target.'cfg(windows)'.dependencies]
 zenui-windows.workspace = true

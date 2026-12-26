@@ -963,23 +963,30 @@ fn check_parsed_syntax_initial_value(
 pub(super) fn check_registered_property_for_current(
     prop: &RegisteredProperty,
 ) -> Result<(), CapabilityError> {
-    let target = format!("@property {}", prop.name.as_str());
-    let Some(parsed_syntax) = public_syntax_to_parsed(&prop.syntax) else {
+    check_registered_property_parts_for_current(
+        prop.name.as_str(),
+        &prop.syntax,
+        prop.initial_value.as_deref(),
+    )
+}
+
+pub(super) fn check_registered_property_parts_for_current(
+    name: &str,
+    syntax: &PropertySyntax,
+    initial_value: Option<&str>,
+) -> Result<(), CapabilityError> {
+    let target = format!("@property {name}");
+    let Some(parsed_syntax) = public_syntax_to_parsed(syntax) else {
         return Err(CapabilityError::new(
-            format!("{target} (syntax: {:?})", prop.syntax),
+            format!("{target} (syntax: {syntax:?})"),
             CapabilityStatus::Unsupported {
                 reason: "invalid CSS `@property` `syntax` definition",
                 suggestion: "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components",
             },
         ));
     };
-    let syntax_desc = format!("{:?}", prop.syntax);
-    check_parsed_syntax_initial_value(
-        &target,
-        &syntax_desc,
-        &parsed_syntax,
-        prop.initial_value.as_deref(),
-    )
+    let syntax_desc = format!("{syntax:?}");
+    check_parsed_syntax_initial_value(&target, &syntax_desc, &parsed_syntax, initial_value)
 }
 
 /// 按 CSS Properties & Values API Level 1 与 S01 能力边界校验 `@property` 规则。

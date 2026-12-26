@@ -805,6 +805,15 @@ impl PseudoElementMask {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    #[cfg(any(feature = "blob-encode", test))]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits & 0b1111)
+    }
 }
 
 /// 系统配色方案偏好（`prefers-color-scheme`）。

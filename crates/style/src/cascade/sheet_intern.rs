@@ -71,9 +71,10 @@ pub struct Sheet {
 
 #[derive(Clone, Copy)]
 enum SheetSource {
-    /// `css!` 作用域表：保留编译期 `const` hooks，可选携带已校验 CSS 原文与懒编译槽。
+    /// `css!` 作用域表：保留编译期 `const` hooks，可选携带已校验 CSS 原文或编译期二进制载荷与懒水合槽。
     Scope {
         css: Option<&'static str>,
+        blob: Option<&'static [u8]>,
         compiled: Option<&'static OnceLock<CompiledSheet>>,
     },
     /// 仅携带规范化 token 列表的 class 表（兼容旧 token-only 路径）。
@@ -94,9 +95,10 @@ enum SheetSource {
 impl fmt::Debug for SheetSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Scope { css, .. } => f
+            Self::Scope { css, blob, .. } => f
                 .debug_struct("Scope")
                 .field("has_css", &css.is_some())
+                .field("has_blob", &blob.is_some())
                 .finish(),
             Self::ClassTokens(tokens) => f.debug_tuple("ClassTokens").field(tokens).finish(),
             Self::CompiledClass { tokens, .. } => f
@@ -127,6 +129,7 @@ impl Sheet {
         Self {
             source: SheetSource::Scope {
                 css: None,
+                blob: None,
                 compiled: None,
             },
             hooks,
@@ -146,6 +149,26 @@ impl Sheet {
         Self {
             source: SheetSource::Scope {
                 css: Some(css),
+                blob: None,
+                compiled: Some(compiled),
+            },
+            hooks,
+        }
+    }
+
+    /// 携带编译期 `ZCS1` 二进制载荷与懒水合槽的 `css!` 作用域表（`const fn`，支持展开期 `declares_hook` 断言）。
+    ///
+    /// 宏展开期已由 [`CompiledSheet::parse_css`]（[`CapabilityMatrix::CURRENT`]）完成语法、能力与关系计划构建；
+    /// 运行期首次访问时经 [`super::decode_compiled_sheet`] 零解析水合并缓存于 `compiled` 槽中。
+    pub const fn scope_compiled_blob(
+        hooks: &'static [&'static str],
+        blob: &'static [u8],
+        compiled: &'static OnceLock<CompiledSheet>,
+    ) -> Self {
+        Self {
+            source: SheetSource::Scope {
+                css: None,
+                blob: Some(blob),
                 compiled: Some(compiled),
             },
             hooks,
@@ -450,6 +473,23 @@ impl Sheet {
         }
     }
 
+    /// 供 `view!` / `recipe!` 宏展开编译期 `ZCS1` 二进制载荷使用的按规范化 token 去重驻留入口。
+    ///
+    /// 与 [`Self::interned_lowered_class`] 共用同一个确定性 Tailwind 下沉池，运行期零 CSS 词法/语法
+    /// 解析、零能力矩阵复检，首次命中时原子水合 `ZCS1` 载荷，后续直接零锁复用 `&'static Sheet`。
+    pub fn interned_compiled_blob(
+        tokens: &'static [&'static str],
+        blob: &'static [u8],
+    ) -> &'static Sheet {
+        let res = Self::try_intern_lowered_class_with(tokens, || {
+            super::blob_decode::decode_compiled_sheet(blob)
+        });
+        match res {
+            Ok(Ok(sheet)) => sheet,
+            Ok(Err(_)) | Err(_) => &Self::CLASS_POOL_OVERFLOW,
+        }
+    }
+
     /// 将一张已编译样式表驻留到有界池中，供 [`super::ComposeInput`] 以 [`SheetRef`] 持有。
     ///
     /// 每次调用均在静态有界池中分配一个新槽位而不按内容去重；调用方应对同一份
@@ -494,8 +534,23 @@ impl Sheet {
                 Ok(Some(sheet))
             }
             SheetSource::Scope {
+                blob: Some(blob),
+                compiled: Some(slot),
+                ..
+            } => {
+                if let Some(sheet) = slot.get() {
+                    return Ok(Some(sheet));
+                }
+                let decoded = super::blob_decode::decode_compiled_sheet_with_mode(
+                    blob,
+                    super::capability::SelectorCheckMode::Strict,
+                )?;
+                Ok(Some(slot.get_or_init(|| decoded)))
+            }
+            SheetSource::Scope {
                 css: Some(css),
                 compiled: Some(slot),
+                ..
             } => {
                 if let Some(sheet) = slot.get() {
                     return Ok(Some(sheet));
@@ -549,7 +604,7 @@ impl Sheet {
         matches!(self.source, SheetSource::Scope { .. })
     }
 
-    /// 是否承载已编译 CSS 规则（含 `Compiled`、`CompiledClass` 与带 CSS 体的 `scope_css`）。
+    /// 是否承载已编译 CSS 规则（含 `Compiled`、`CompiledClass` 与带 CSS/载荷体的 `scope_*`）。
     pub const fn is_compiled(&self) -> bool {
         matches!(
             self.source,
@@ -558,6 +613,12 @@ impl Sheet {
                 | SheetSource::Scope {
                     css: Some(_),
                     compiled: Some(_),
+                    ..
+                }
+                | SheetSource::Scope {
+                    blob: Some(_),
+                    compiled: Some(_),
+                    ..
                 }
         )
     }
@@ -733,6 +794,9 @@ fn compiled_sheet_pool() -> std::sync::MutexGuard<'static, CompiledSheetPool> {
 pub struct SheetRef(&'static Sheet);
 
 impl SheetRef {
+    /// 空样式表静态句柄（等价于 `SheetRef::new(&Sheet::EMPTY)`）。
+    pub const EMPTY: Self = Self::new(&Sheet::EMPTY);
+
     /// 引用一张 `static` sheet。
     pub const fn new(sheet: &'static Sheet) -> Self {
         Self(sheet)

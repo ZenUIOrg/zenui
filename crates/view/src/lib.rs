@@ -22,7 +22,7 @@ mod plan;
 mod pointer;
 mod read;
 
-pub use class::{ClassInput, IntoClass};
+pub use class::{ClassInput, DynamicClassSource, IntoClass};
 pub use error::{
     CreationError, FieldError, MountError, MountResult, Phase, StyleMountError, WriteError,
 };
