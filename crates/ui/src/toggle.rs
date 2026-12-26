@@ -28,7 +28,7 @@ use zenui_behavior::toggle_group::{
 use zenui_macro::{component, view};
 use zenui_runtime::{
     ChangeEvent, ClickEvent, DeadlineRegistration, DeadlineSource, DeadlineSourceError, ElementRef,
-    ElementRefError, FocusEvent, Key, KeyEvent, Memo, MountError, Once, OpenObservation,
+    ElementRefError, FocusEvent, Key, KeyEvent, Memo, MountError, Once, OpenObservation, Owner,
     PreparedDeadlines, Read, Signal, element_ref, memo, mount_cx, signal,
 };
 #[allow(
@@ -417,9 +417,11 @@ struct RegisteredToggleItem {
     element: ElementRef,
     disabled: BoolProp,
     on_pressed_change: Option<BoolChange>,
+    owner: Owner,
 }
 
 struct ToggleGroupCore {
+    root: ElementRef,
     source: ToggleGroupValue,
     local_values: Signal<Vec<String>>,
     /// 成员与 tab stop 变更修订号，驱动各成员 `tab-index` 响应式更新。
@@ -513,6 +515,7 @@ impl ToggleGroupCore {
         let model = ToggleGroupModel::new(config, Vec::new(), initial.clone());
         let disabled_read = disabled.as_fail_closed_read();
         Self {
+            root: element_ref(),
             source: value,
             local_values: signal(initial),
             stop_version: signal(0),
@@ -545,7 +548,9 @@ impl ToggleGroupCore {
     }
 
     fn sync_document_order(&self) {
-        let mut items = self.items.borrow_mut();
+        let Ok(mut items) = self.items.try_borrow_mut() else {
+            return;
+        };
         if items.len() < 2 {
             return;
         }
@@ -569,6 +574,15 @@ impl ToggleGroupCore {
         });
     }
 
+    fn active_item_props(&self) -> Vec<(String, BoolProp)> {
+        self.items
+            .borrow()
+            .iter()
+            .filter(|item| !item.owner.is_being_replaced())
+            .map(|item| (item.value.clone(), item.disabled.clone()))
+            .collect()
+    }
+
     fn current_config(&self) -> ToggleGroupConfig {
         ToggleGroupConfig {
             multiple: self.multiple,
@@ -580,26 +594,30 @@ impl ToggleGroupCore {
     }
 
     fn behavior_items(&self) -> Vec<BehaviorToggleGroupItem> {
-        self.items
-            .borrow()
-            .iter()
-            .map(|item| {
-                BehaviorToggleGroupItem::new(item.value.clone())
-                    .disabled(item.disabled.read_once_or(true))
+        self.active_item_props()
+            .into_iter()
+            .map(|(value, disabled)| {
+                BehaviorToggleGroupItem::new(value).disabled(disabled.read_once_or(true))
             })
             .collect()
     }
 
     fn normalize_registered(&self, raw: Vec<String>) -> Vec<String> {
         self.sync_document_order();
-        let items = self.items.borrow();
-        if items.is_empty() {
+        let active_values: Vec<String> = self
+            .items
+            .borrow()
+            .iter()
+            .filter(|item| !item.owner.is_being_replaced())
+            .map(|item| item.value.clone())
+            .collect();
+        if active_values.is_empty() {
             return raw;
         }
         let mut out = Vec::with_capacity(raw.len());
-        for item in items.iter() {
-            if raw.iter().any(|v| v == &item.value) && !out.iter().any(|v| v == &item.value) {
-                out.push(item.value.clone());
+        for value in active_values {
+            if raw.iter().any(|v| v == &value) && !out.iter().any(|v| v == &value) {
+                out.push(value);
                 if !self.multiple {
                     break;
                 }
@@ -618,6 +636,7 @@ impl ToggleGroupCore {
     }
 
     fn values_tracked(&self) -> Vec<String> {
+        self.root.track_subtree_structure();
         let _ = self.stop_version.try_get();
         let raw = if self.source.is_controlled() {
             self.source.read_tracked()
@@ -627,11 +646,20 @@ impl ToggleGroupCore {
         self.normalize_registered(raw)
     }
 
-    fn sync_model(&self) {
-        self.sync_document_order();
-        let config = self.current_config();
-        let b_items = self.behavior_items();
-        let vals = self.current_values();
+    fn active_element(&self, value: &str) -> Option<ElementRef> {
+        self.items
+            .borrow()
+            .iter()
+            .find(|item| !item.owner.is_being_replaced() && item.value == value)
+            .map(|item| item.element)
+    }
+
+    fn update_model(
+        &self,
+        config: ToggleGroupConfig,
+        b_items: Vec<BehaviorToggleGroupItem>,
+        vals: Vec<String>,
+    ) {
         let mut model = self.model.borrow_mut();
         if !self.has_explicit_stop.get() {
             *model = ToggleGroupModel::new(config, b_items, vals);
@@ -640,6 +668,15 @@ impl ToggleGroupCore {
             model.set_items(b_items);
             model.sync_value(&vals);
         }
+    }
+
+    fn sync_model(&self) {
+        self.sync_document_order();
+        self.update_model(
+            self.current_config(),
+            self.behavior_items(),
+            self.current_values(),
+        );
     }
 
     fn bump_stop(&self) {
@@ -668,13 +705,17 @@ impl ToggleGroupCore {
         element: ElementRef,
         disabled: BoolProp,
         on_pressed_change: Option<BoolChange>,
+        owner: Owner,
     ) -> Result<u64, MountError> {
         if value.is_empty() {
             return Err(MountError::Component("Toggle"));
         }
         {
             let items = self.items.borrow();
-            if items.iter().any(|item| item.value == value) {
+            if items
+                .iter()
+                .any(|item| item.value == value && !item.owner.is_being_replaced())
+            {
                 return Err(MountError::Component("Toggle"));
             }
         }
@@ -690,6 +731,7 @@ impl ToggleGroupCore {
             element,
             disabled,
             on_pressed_change,
+            owner,
         });
         self.roster_epoch
             .set(self.roster_epoch.get().wrapping_add(1));
@@ -712,20 +754,19 @@ impl ToggleGroupCore {
     }
 
     fn tab_stop_tracked(&self) -> Option<String> {
+        self.root.track_subtree_structure();
         let _ = self.stop_version.try_get();
         let group_disabled = self.disabled.current_or(true);
         let vals = self.values_tracked();
-        // 同步注册禁用读源依赖，使单项禁用变更自动重算 tab stop。
-        let b_items: Vec<BehaviorToggleGroupItem> = {
-            let items = self.items.borrow();
-            items
-                .iter()
-                .map(|item| {
-                    BehaviorToggleGroupItem::new(item.value.clone())
-                        .disabled(item.disabled.current_or(true))
-                })
-                .collect()
-        };
+        // 先克隆并释放 `items` 借用，再求值各成员的 `disabled` 读源，避免依赖本组
+        // `is_pressed`/`values` 的用户 memo 回调重入 `sync_document_order()` 触发 `BorrowMutError`。
+        let item_props = self.active_item_props();
+        let b_items: Vec<BehaviorToggleGroupItem> = item_props
+            .into_iter()
+            .map(|(value, disabled)| {
+                BehaviorToggleGroupItem::new(value).disabled(disabled.current_or(true))
+            })
+            .collect();
         let config = ToggleGroupConfig {
             multiple: self.multiple,
             deselectable: self.deselectable,
@@ -733,15 +774,8 @@ impl ToggleGroupCore {
             orientation: self.orientation,
             loop_focus: self.loop_focus,
         };
-        let mut model = self.model.borrow_mut();
-        if !self.has_explicit_stop.get() {
-            *model = ToggleGroupModel::new(config, b_items, vals);
-        } else {
-            model.set_config(config);
-            model.set_items(b_items);
-            model.sync_value(&vals);
-        }
-        model.tab_stop().map(str::to_owned)
+        self.update_model(config, b_items, vals);
+        self.model.borrow().tab_stop().map(str::to_owned)
     }
 
     fn tab_stop_once(&self) -> Option<String> {
@@ -757,16 +791,18 @@ impl ToggleGroupCore {
         source: Option<ChangeSource>,
     ) -> bool {
         self.sync_model();
-        let item_handler = {
+        let Some((item_disabled, item_handler)) = ({
             let items = self.items.borrow();
-            let Some(item) = items.iter().find(|it| it.value == value) else {
-                return false;
-            };
-            if self.disabled.read_once_or(true) || item.disabled.read_once_or(true) {
-                return false;
-            }
-            item.on_pressed_change.clone()
+            items
+                .iter()
+                .find(|it| !it.owner.is_being_replaced() && it.value == value)
+                .map(|it| (it.disabled.clone(), it.on_pressed_change.clone()))
+        }) else {
+            return false;
         };
+        if self.disabled.read_once_or(true) || item_disabled.read_once_or(true) {
+            return false;
+        }
 
         let currently_pressed = self.model.borrow().is_pressed(value);
         let desired_pressed = requested_pressed.unwrap_or(!currently_pressed);
@@ -792,13 +828,15 @@ impl ToggleGroupCore {
             }
             self.sync_model();
             // 若成员回调已同步更新受控组值到目标态，不得再次调用 press() 反向翻转。
-            let still_enabled = !self.disabled.read_once_or(true)
-                && self
-                    .items
-                    .borrow()
+            let post_item_disabled = {
+                let items = self.items.borrow();
+                items
                     .iter()
-                    .find(|it| it.value == value)
-                    .is_some_and(|it| !it.disabled.read_once_or(true));
+                    .find(|it| !it.owner.is_being_replaced() && it.value == value)
+                    .map(|it| it.disabled.clone())
+            };
+            let still_enabled = !self.disabled.read_once_or(true)
+                && post_item_disabled.is_some_and(|prop| !prop.read_once_or(true));
             if !still_enabled {
                 return false;
             }
@@ -855,17 +893,15 @@ impl ToggleGroupCore {
         let Some(change) = candidate else {
             return false;
         };
-        // 拒绝借命令式写入口修改禁用成员的按下态。
-        {
-            let items = self.items.borrow();
-            let touches_disabled = items.iter().any(|item| {
-                let was = before.iter().any(|v| v == &item.value);
-                let will = change.values.iter().any(|v| v == &item.value);
-                was != will && item.disabled.read_once_or(true)
-            });
-            if touches_disabled {
-                return false;
-            }
+        // 拒绝借命令式写入口修改禁用成员的按下态；先释放 items 借用再求值读源。
+        let item_props = self.active_item_props();
+        let touches_disabled = item_props.into_iter().any(|(value, disabled)| {
+            let was = before.iter().any(|v| v == &value);
+            let will = change.values.iter().any(|v| v == &value);
+            was != will && disabled.read_once_or(true)
+        });
+        if touches_disabled {
+            return false;
         }
         let details = ChangeDetails::new(reason, resolved_source);
         if let Some(handler) = &self.on_value_change {
@@ -903,20 +939,15 @@ impl ToggleGroupCore {
 
     fn handle_key(&self, current_value: &str, key: Key) -> bool {
         self.sync_model();
-        let target_val =
-            self.model
-                .borrow_mut()
-                .handle_key(current_value, key, self.direction.is_rtl_once());
+        let is_rtl = self.direction.is_rtl_once();
+        let target_val = self
+            .model
+            .borrow_mut()
+            .handle_key(current_value, key, is_rtl);
         let Some(target_val) = target_val else {
             return false;
         };
-        let target_el = {
-            let items = self.items.borrow();
-            items
-                .iter()
-                .find(|item| item.value == target_val)
-                .map(|item| item.element)
-        };
+        let target_el = self.active_element(&target_val);
         self.has_explicit_stop.set(true);
         self.bump_stop();
         if let Some(el) = target_el {
@@ -933,17 +964,9 @@ impl ToggleGroupCore {
         let Some(target_val) = target_val else {
             return Err(ElementRefError::Unbound);
         };
-        let el = {
-            let items = self.items.borrow();
-            items
-                .iter()
-                .find(|item| item.value == target_val)
-                .map(|item| item.element)
-        };
-        match el {
-            Some(el) => el.focus(),
-            None => Err(ElementRefError::Unbound),
-        }
+        self.active_element(&target_val)
+            .ok_or(ElementRefError::Unbound)?
+            .focus()
     }
 }
 
@@ -1104,6 +1127,13 @@ impl ToggleGroupContextBuilder {
     }
 }
 
+fn orientation_attrs(orientation: ToggleGroupOrientation) -> (&'static str, &'static str) {
+    match orientation {
+        ToggleGroupOrientation::Horizontal => ("horizontal", "data-horizontal"),
+        ToggleGroupOrientation::Vertical => ("vertical", "data-vertical"),
+    }
+}
+
 /// 纯无样式切换按钮组容器（`role="group"`、`data-orientation`、`data-horizontal`/`data-vertical`、`data-disabled`）。
 #[component(root = ::zenui_runtime)]
 pub fn ToggleGroup(
@@ -1145,17 +1175,11 @@ pub fn ToggleGroup(
         ctrl.attach(&core);
         cx.on_cleanup(move || ctrl.detach())?;
     }
-    let orient_str = match core.orientation {
-        ToggleGroupOrientation::Horizontal => "horizontal",
-        ToggleGroupOrientation::Vertical => "vertical",
-    };
-    let orient_flag = match core.orientation {
-        ToggleGroupOrientation::Horizontal => "data-horizontal",
-        ToggleGroupOrientation::Vertical => "data-vertical",
-    };
+    let (orient_str, orient_flag) = orientation_attrs(core.orientation);
     // 注：不发射 `aria-orientation`（ARIA 规范不允许在 role="group" 上声明 aria-orientation），
     // 只写 data-orientation 与 data-horizontal/data-vertical 供样式配方命中。
     let mut part = PartContext::new()
+        .bind(core.root)
         .attr(semantic_role(Role::Group))
         .attr(attr("data-orientation", orient_str))
         .attr(attr(orient_flag, Read::Static(true)));
@@ -1208,14 +1232,15 @@ pub fn Toggle(
             return Err(MountError::Component("Toggle"));
         };
         let el_ref = element_ref();
+        let mut cx = mount_cx()?;
         let reg_id = group_core.register(
             item_value.clone(),
             el_ref,
             disabled.clone(),
             on_pressed_change,
+            cx.owner(),
         )?;
         let cleanup_core = Rc::downgrade(&group_core);
-        let mut cx = mount_cx()?;
         cx.on_cleanup(move || {
             if let Some(core) = cleanup_core.upgrade() {
                 core.unregister(reg_id);
@@ -1237,14 +1262,7 @@ pub fn Toggle(
                 core.tab_stop_tracked().as_deref() == Some(val.as_str())
             }))
         };
-        let orient_str = match group_core.orientation {
-            ToggleGroupOrientation::Horizontal => "horizontal",
-            ToggleGroupOrientation::Vertical => "vertical",
-        };
-        let orient_flag = match group_core.orientation {
-            ToggleGroupOrientation::Horizontal => "data-horizontal",
-            ToggleGroupOrientation::Vertical => "data-vertical",
-        };
+        let (orient_str, orient_flag) = orientation_attrs(group_core.orientation);
 
         let click_core = Rc::clone(&group_core);
         let click_val = item_value.clone();
@@ -1340,30 +1358,21 @@ pub fn Toggle(
     let change_core = Rc::clone(&core);
 
     let disabled_read = disabled.as_fail_closed_read();
-    let hard_disabled: Read<bool> =
-        if disabled.is_static_false() || focusable_when_disabled.is_static() {
-            if focusable_when_disabled.read_once_or(false) {
-                Read::Static(false)
-            } else {
-                disabled_read.clone()
-            }
-        } else {
-            let d = disabled.clone();
-            let fwd = focusable_when_disabled.clone();
-            Read::from(memo(move || d.current_or(true) && !fwd.current_or(false)))
-        };
-    let soft_aria_disabled: Read<bool> = if disabled.is_static_false() {
-        Read::Static(false)
+    let (hard_disabled, soft_aria_disabled) = if disabled.is_static_false() {
+        (Read::Static(false), Read::Static(false))
     } else if focusable_when_disabled.is_static() {
         if focusable_when_disabled.read_once_or(false) {
-            disabled_read.clone()
+            (Read::Static(false), disabled_read.clone())
         } else {
-            Read::Static(false)
+            (disabled_read.clone(), Read::Static(false))
         }
     } else {
-        let d = disabled.clone();
-        let fwd = focusable_when_disabled;
-        Read::from(memo(move || d.current_or(true) && fwd.current_or(false)))
+        let (d1, f1) = (disabled.clone(), focusable_when_disabled.clone());
+        let (d2, f2) = (disabled.clone(), focusable_when_disabled);
+        (
+            Read::from(memo(move || d1.current_or(true) && !f1.current_or(false))),
+            Read::from(memo(move || d2.current_or(true) && f2.current_or(false))),
+        )
     };
 
     let mut part = PartContext::new()

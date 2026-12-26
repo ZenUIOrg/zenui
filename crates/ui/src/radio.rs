@@ -28,7 +28,7 @@ use zenui_behavior::roving::collection::{
 use zenui_macro::{component, view};
 use zenui_runtime::{
     ChangeEvent, ClickEvent, DeadlineRegistration, DeadlineSource, DeadlineSourceError, ElementRef,
-    ElementRefError, FocusEvent, Key, KeyEvent, Memo, MountError, Once, OpenObservation,
+    ElementRefError, FocusEvent, Key, KeyEvent, Memo, MountError, Once, OpenObservation, Owner,
     PreparedDeadlines, Read, Signal, element_ref, memo, mount_cx, signal,
 };
 #[allow(
@@ -263,9 +263,11 @@ struct RegisteredRadio {
     value: String,
     element: ElementRef,
     disabled: BoolProp,
+    owner: Owner,
 }
 
 struct RadioGroupCore {
+    root: ElementRef,
     source: RadioValue,
     local_value: Signal<Option<String>>,
     /// 记住的焦点落点（随交互与聚焦变化更新）。
@@ -339,6 +341,7 @@ impl RadioGroupCore {
         let disabled_read = builder.disabled.as_fail_closed_read();
         let read_only_read = builder.read_only.as_fail_closed_read();
         Self {
+            root: element_ref(),
             source: builder.value,
             local_value: signal(initial.clone()),
             remembered_stop: signal(initial),
@@ -387,7 +390,9 @@ impl RadioGroupCore {
     }
 
     fn sync_document_order(&self) {
-        let mut items = self.items.borrow_mut();
+        let Ok(mut items) = self.items.try_borrow_mut() else {
+            return;
+        };
         if items.len() < 2 {
             return;
         }
@@ -416,13 +421,17 @@ impl RadioGroupCore {
         value: String,
         element: ElementRef,
         disabled: BoolProp,
+        owner: Owner,
     ) -> Result<u64, MountError> {
         if value.is_empty() {
             return Err(MountError::Component("Radio"));
         }
         {
             let items = self.items.borrow();
-            if items.iter().any(|item| item.value == value) {
+            if items
+                .iter()
+                .any(|item| item.value == value && !item.owner.is_being_replaced())
+            {
                 return Err(MountError::Component("Radio"));
             }
         }
@@ -437,6 +446,7 @@ impl RadioGroupCore {
             value,
             element,
             disabled,
+            owner,
         });
         self.roster_epoch
             .set(self.roster_epoch.get().wrapping_add(1));
@@ -471,30 +481,47 @@ impl RadioGroupCore {
         }
     }
 
+    fn active_item_snapshots(&self) -> Vec<(String, ElementRef, BoolProp)> {
+        self.items
+            .borrow()
+            .iter()
+            .filter(|item| !item.owner.is_being_replaced())
+            .map(|item| (item.value.clone(), item.element, item.disabled.clone()))
+            .collect()
+    }
+
     fn item_disabled_once(&self, value: &str) -> bool {
         if self.disabled.read_once_or(true) {
             return true;
         }
-        let items = self.items.borrow();
-        items
-            .iter()
-            .find(|item| item.value == value)
-            .is_none_or(|item| item.disabled.read_once_or(true))
+        let disabled = {
+            let items = self.items.borrow();
+            items
+                .iter()
+                .find(|item| !item.owner.is_being_replaced() && item.value == value)
+                .map(|item| item.disabled.clone())
+        };
+        disabled.is_none_or(|prop| prop.read_once_or(true))
     }
 
     fn item_disabled_tracked(&self, value: &str) -> bool {
+        self.root.track_subtree_structure();
         let _ = self.roster_version.try_get();
         if self.disabled.current_or(true) {
             return true;
         }
-        let items = self.items.borrow();
-        items
-            .iter()
-            .find(|item| item.value == value)
-            .is_some_and(|item| item.disabled.current_or(true))
+        let disabled = {
+            let items = self.items.borrow();
+            items
+                .iter()
+                .find(|item| !item.owner.is_being_replaced() && item.value == value)
+                .map(|item| item.disabled.clone())
+        };
+        disabled.is_some_and(|prop| prop.current_or(true))
     }
 
     fn compute_tab_stop_tracked(&self) -> Option<String> {
+        self.root.track_subtree_structure();
         let _ = self.roster_version.try_get();
         if self.disabled.current_or(true) {
             return None;
@@ -502,16 +529,15 @@ impl RadioGroupCore {
         self.sync_document_order();
         let selected = self.value_tracked();
         let remembered = self.remembered_stop.try_get().ok().flatten();
-        let items = self.items.borrow();
-        let states: Vec<(String, bool, bool)> = items
-            .iter()
-            .map(|item| {
-                let dis = item.disabled.current_or(true);
-                let pref = selected.as_deref() == Some(item.value.as_str());
-                (item.value.clone(), dis, pref)
+        let snapshot = self.active_item_snapshots();
+        let states: Vec<(String, bool, bool)> = snapshot
+            .into_iter()
+            .map(|(value, _, disabled)| {
+                let dis = disabled.current_or(true);
+                let pref = selected.as_deref() == Some(value.as_str());
+                (value, dis, pref)
             })
             .collect();
-        drop(items);
         resolve_radio_tab_stop(&states, remembered.as_deref())
     }
 
@@ -522,16 +548,15 @@ impl RadioGroupCore {
         self.sync_document_order();
         let selected = self.current_value();
         let remembered = self.remembered_stop.try_get_once().ok().flatten();
-        let items = self.items.borrow();
-        let states: Vec<(String, bool, bool)> = items
-            .iter()
-            .map(|item| {
-                let dis = item.disabled.read_once_or(true);
-                let pref = selected.as_deref() == Some(item.value.as_str());
-                (item.value.clone(), dis, pref)
+        let snapshot = self.active_item_snapshots();
+        let states: Vec<(String, bool, bool)> = snapshot
+            .into_iter()
+            .map(|(value, _, disabled)| {
+                let dis = disabled.read_once_or(true);
+                let pref = selected.as_deref() == Some(value.as_str());
+                (value, dis, pref)
             })
             .collect();
-        drop(items);
         resolve_radio_tab_stop(&states, remembered.as_deref())
     }
 
@@ -574,47 +599,45 @@ impl RadioGroupCore {
             return false;
         };
         self.sync_document_order();
-        let target: Option<(String, ElementRef)> = {
-            let items = self.items.borrow();
-            let count = items.len();
-            if count == 0 {
-                None
-            } else {
-                let enabled_flags: Vec<bool> = items
-                    .iter()
-                    .map(|item| !item.disabled.read_once_or(true))
-                    .collect();
-                let from = items
-                    .iter()
-                    .position(|item| item.value == current_value)
-                    .unwrap_or(0);
-                let next_idx = match step {
-                    CollectionStep::First => enabled_flags.iter().position(|&en| en),
-                    CollectionStep::Last => enabled_flags.iter().rposition(|&en| en),
-                    CollectionStep::Delta(delta) => {
-                        let dir = if delta >= 0 { 1 } else { -1 };
-                        let mut cursor = from;
-                        let mut found = None;
-                        for _ in 0..count {
-                            let Some(next) =
-                                move_index(cursor, CollectionStep::Delta(dir), count, self.wrap)
-                            else {
-                                break;
-                            };
-                            if next == cursor {
-                                break;
-                            }
-                            if enabled_flags[next] {
-                                found = Some(next);
-                                break;
-                            }
-                            cursor = next;
+        let snapshot = self.active_item_snapshots();
+        let count = snapshot.len();
+        let target: Option<(String, ElementRef)> = if count == 0 {
+            None
+        } else {
+            let enabled_flags: Vec<bool> = snapshot
+                .iter()
+                .map(|(_, _, disabled)| !disabled.read_once_or(true))
+                .collect();
+            let from = snapshot
+                .iter()
+                .position(|(value, _, _)| value == current_value)
+                .unwrap_or(0);
+            let next_idx = match step {
+                CollectionStep::First => enabled_flags.iter().position(|&en| en),
+                CollectionStep::Last => enabled_flags.iter().rposition(|&en| en),
+                CollectionStep::Delta(delta) => {
+                    let dir = if delta >= 0 { 1 } else { -1 };
+                    let mut cursor = from;
+                    let mut found = None;
+                    for _ in 0..count {
+                        let Some(next) =
+                            move_index(cursor, CollectionStep::Delta(dir), count, self.wrap)
+                        else {
+                            break;
+                        };
+                        if next == cursor {
+                            break;
                         }
-                        found
+                        if enabled_flags[next] {
+                            found = Some(next);
+                            break;
+                        }
+                        cursor = next;
                     }
-                };
-                next_idx.map(|i| (items[i].value.clone(), items[i].element))
-            }
+                    found
+                }
+            };
+            next_idx.map(|i| (snapshot[i].0.clone(), snapshot[i].1))
         };
         let Some((next_value, next_el)) = target else {
             return true;
@@ -644,7 +667,7 @@ impl RadioGroupCore {
             let items = self.items.borrow();
             items
                 .iter()
-                .find(|item| item.value == target_val)
+                .find(|item| !item.owner.is_being_replaced() && item.value == target_val)
                 .map(|item| item.element)
         };
         match element {
@@ -872,6 +895,7 @@ pub fn RadioGroup(
         cx.on_cleanup(move || ctrl.detach())?;
     }
     let mut part = PartContext::new()
+        .bind(core.root)
         .attr(semantic_role(Role::RadioGroup))
         .attr(keyed_attr(
             "disabled",
@@ -918,9 +942,9 @@ pub fn Radio(
     let core = context.slot.get().ok_or(MountError::Component("Radio"))?;
     let value: String = value.into();
     let el_ref = element_ref();
-    let reg_id = core.register(value.clone(), el_ref, disabled.clone())?;
-    let cleanup_core = Rc::downgrade(&core);
     let mut cx = mount_cx()?;
+    let reg_id = core.register(value.clone(), el_ref, disabled.clone(), cx.owner())?;
+    let cleanup_core = Rc::downgrade(&core);
     cx.on_cleanup(move || {
         if let Some(core) = cleanup_core.upgrade() {
             core.unregister(reg_id);
@@ -976,10 +1000,16 @@ pub fn Radio(
         }))
         .attr(on_keydown(move |event: &mut KeyEvent| {
             let modifiers = event.modifiers();
-            if modifiers.control() || modifiers.alt() || modifiers.meta() {
+            let has_modifier = modifiers.control() || modifiers.alt() || modifiers.meta();
+            let key = event.key();
+            if has_modifier {
+                if matches!(key, Key::Space | Key::Enter) {
+                    // 即使多态渲染为原生 `<button>`，带修饰键的 Space/Enter 也不触发默认激活，
+                    // 同时保留外层快捷键冒泡。
+                    event.prevent_default();
+                }
                 return;
             }
-            let key = event.key();
             match key {
                 Key::Space | Key::Enter => {
                     event.consume();

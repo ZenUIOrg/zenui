@@ -156,7 +156,11 @@ impl State {
     fn node_is_live_element(&self, node: NodeRef) -> bool {
         self.nodes.get(node).is_ok_and(|slot| {
             slot.kind == Some(NodeKindTag::Element)
-                && self.elements.get(slot.payload as usize).is_some()
+                && slot.payload != NO_PAYLOAD
+                && self
+                    .elements
+                    .get(slot.payload as usize)
+                    .is_some_and(|el| el.id.node() == node)
         })
     }
 
@@ -167,24 +171,111 @@ impl State {
         self.element_slot(id).map(|_| id)
     }
 
-    fn order_in_mounted_slice(
-        &self,
-        nodes: &[MountedNode],
-        a: NodeRef,
-        b: NodeRef,
-    ) -> Option<std::cmp::Ordering> {
-        for node in nodes {
-            let Some(nr) = self.mounted_node_ref(node) else {
-                continue;
-            };
-            if nr == a {
-                return Some(std::cmp::Ordering::Less);
-            }
-            if nr == b {
-                return Some(std::cmp::Ordering::Greater);
-            }
+    fn position_in_mounted_slice(&self, nodes: &[MountedNode], target: NodeRef) -> Option<usize> {
+        nodes
+            .iter()
+            .position(|node| self.mounted_node_ref_opt(node) == Some(target))
+    }
+
+    /// 解析已提交挂载树中从根到 `target` 的逐层前序序号路径。
+    ///
+    /// 任一祖先正在挂载（`NO_PAYLOAD`）、载荷被刷新守卫临时借出，或任一节点尚未
+    /// 提交进已挂载切片（如 `<Show>`/`<For>` 暂存分支）时返回 `None`，绝不越界
+    /// panic，也不为半提交子树编造顺序。
+    fn committed_path_ordinals(&self, target: NodeRef) -> Option<Vec<usize>> {
+        let tree_key = self.nodes.get(target).ok()?.tree;
+        let tree_slot = *self.arena_tree_slots.get(&tree_key)?;
+        let tree = self.tree(tree_slot)?;
+
+        let mut chain = Vec::new();
+        let mut cursor = Some(target);
+        while let Some(node) = cursor {
+            chain.push(node);
+            cursor = self.nodes.get(node).ok()?.parent;
         }
-        None
+        chain.reverse();
+
+        let first = *chain.first()?;
+        let mut ordinals = Vec::with_capacity(chain.len());
+        ordinals.push(self.position_in_mounted_slice(&tree.nodes, first)?);
+
+        for pair in chain.windows(2) {
+            let parent = pair[0];
+            let child = pair[1];
+            let slot = self.nodes.get(parent).ok()?;
+            if slot.payload == NO_PAYLOAD {
+                return None;
+            }
+            let pos = match slot.kind? {
+                NodeKindTag::Element => {
+                    let element = self.elements.get(slot.payload as usize)?;
+                    if element.id.node() != parent {
+                        return None;
+                    }
+                    self.position_in_mounted_slice(&element.children, child)?
+                }
+                NodeKindTag::Component => {
+                    let component = self.components.get(slot.payload as usize)?;
+                    if component.node != parent {
+                        return None;
+                    }
+                    self.position_in_mounted_slice(&component.children, child)?
+                }
+                NodeKindTag::Show => {
+                    let show = self.nodes.show_opt(slot.payload)?;
+                    if show.node != parent {
+                        return None;
+                    }
+                    let branch = show.active.as_ref()?;
+                    self.position_in_mounted_slice(&branch.children, child)?
+                }
+                NodeKindTag::For => {
+                    let for_node = self.nodes.for_node_opt(slot.payload)?;
+                    if for_node.node != parent {
+                        return None;
+                    }
+                    let mut ordinal = 0usize;
+                    let mut found = None;
+                    if let Some((top, _)) = for_node.spacers {
+                        if self
+                            .elements
+                            .get(top)
+                            .is_some_and(|el| el.id.node() == child)
+                        {
+                            found = Some(ordinal);
+                        }
+                        ordinal += 1;
+                    }
+                    if found.is_none() {
+                        for key in &for_node.order {
+                            let Some(item) = for_node.items.get(key) else {
+                                continue;
+                            };
+                            if let Some(offset) =
+                                self.position_in_mounted_slice(&item.children, child)
+                            {
+                                found = Some(ordinal + offset);
+                                break;
+                            }
+                            ordinal += item.children.len();
+                        }
+                    }
+                    if found.is_none()
+                        && let Some((_, bottom)) = for_node.spacers
+                        && self
+                            .elements
+                            .get(bottom)
+                            .is_some_and(|el| el.id.node() == child)
+                    {
+                        found = Some(ordinal);
+                    }
+                    found?
+                }
+                NodeKindTag::Text => return None,
+            };
+            ordinals.push(pos);
+        }
+        Some(ordinals)
     }
 
     /// 按已提交树的前序文档顺序比较两个同树存活节点（兼容 `<Show>` 与 `<For>` 重排）。
@@ -193,104 +284,82 @@ impl State {
         a: NodeRef,
         b: NodeRef,
     ) -> Option<std::cmp::Ordering> {
-        use std::cmp::Ordering;
-
-        if a == b {
-            return Some(Ordering::Equal);
-        }
         let tree_a = self.nodes.get(a).ok()?.tree;
         let tree_b = self.nodes.get(b).ok()?.tree;
         if tree_a != tree_b {
             return None;
         }
-
-        let mut chain_a = Vec::new();
-        let mut cursor = Some(a);
-        while let Some(node) = cursor {
-            chain_a.push(node);
-            cursor = self.nodes.get(node).ok()?.parent;
+        let path_a = self.committed_path_ordinals(a)?;
+        if a == b {
+            return Some(std::cmp::Ordering::Equal);
         }
-        chain_a.reverse();
+        let path_b = self.committed_path_ordinals(b)?;
+        Some(path_a.cmp(&path_b))
+    }
 
-        let mut chain_b = Vec::new();
-        let mut cursor = Some(b);
-        while let Some(node) = cursor {
-            chain_b.push(node);
-            cursor = self.nodes.get(node).ok()?.parent;
+    /// 非 panic 版本的挂载节点身份解析；载荷被刷新守卫临时借出时返回 `None`。
+    pub(crate) fn mounted_node_ref_opt(&self, node: &MountedNode) -> Option<NodeRef> {
+        match node {
+            MountedNode::Text(payload) => self.nodes.text_opt(*payload).map(|t| t.node),
+            MountedNode::Element(id) => self.elements.get(*id).map(|e| e.id.node()),
+            MountedNode::Component(id) => self.components.get(*id).map(|c| c.node),
+            MountedNode::Show(payload) => self.nodes.show_opt(*payload).map(|s| s.node),
+            MountedNode::For(payload) => self.nodes.for_node_opt(*payload).map(|f| f.node),
         }
-        chain_b.reverse();
+    }
 
-        let common = chain_a
-            .iter()
-            .zip(chain_b.iter())
-            .take_while(|(lhs, rhs)| lhs == rhs)
-            .count();
-        if common == chain_a.len() {
-            return Some(Ordering::Less);
+    /// 记录结构阶段发生已提交子树变更的节点；无子树观察者时 O(1) 跳过。
+    pub(crate) fn note_subtree_structure_changed(&mut self, node: NodeRef) {
+        if !self.subtree_structure_watchers.is_empty() {
+            self.pending_subtree_structure_nodes.push(node);
         }
-        if common == chain_b.len() {
-            return Some(Ordering::Greater);
-        }
+    }
 
-        let child_a = chain_a[common];
-        let child_b = chain_b[common];
-        if common == 0 {
-            let el_a = self.element_slot(NodeId::mint(self.id, a))?;
-            let tree_slot = self.tree_for_element(el_a)?;
-            let tree = self.tree(tree_slot)?;
-            return self.order_in_mounted_slice(&tree.nodes, child_a, child_b);
+    /// 结构刷新守卫全部归还后，向祖先链上的 `SubtreeStructure` 观察者派发失效；
+    /// 返回是否至少命中一个存活观察者。
+    pub(crate) fn flush_subtree_structure_changes(&mut self) -> bool {
+        if self.pending_subtree_structure_nodes.is_empty() {
+            return false;
         }
-
-        let lca = chain_a[common - 1];
-        let lca_slot = self.nodes.get(lca).ok()?;
-        match lca_slot.kind? {
-            NodeKindTag::Element => self.order_in_mounted_slice(
-                &self.elements[lca_slot.payload as usize].children,
-                child_a,
-                child_b,
-            ),
-            NodeKindTag::Component => self.order_in_mounted_slice(
-                &self.components[lca_slot.payload as usize].children,
-                child_a,
-                child_b,
-            ),
-            NodeKindTag::Show => self
-                .nodes
-                .show(lca_slot.payload)
-                .active
-                .as_ref()
-                .and_then(|branch| self.order_in_mounted_slice(&branch.children, child_a, child_b)),
-            NodeKindTag::For => {
-                let for_node = self.nodes.for_node(lca_slot.payload);
-                if let Some((top, _)) = for_node.spacers {
-                    let top_ref = self.elements[top].id.node();
-                    if top_ref == child_a {
-                        return Some(Ordering::Less);
-                    }
-                    if top_ref == child_b {
-                        return Some(Ordering::Greater);
-                    }
-                }
-                for key in &for_node.order {
-                    if let Some(item) = for_node.items.get(key)
-                        && let Some(ord) =
-                            self.order_in_mounted_slice(&item.children, child_a, child_b)
-                    {
-                        return Some(ord);
-                    }
-                }
-                if let Some((_, bottom)) = for_node.spacers {
-                    let bottom_ref = self.elements[bottom].id.node();
-                    if bottom_ref == child_a {
-                        return Some(Ordering::Less);
-                    }
-                    if bottom_ref == child_b {
-                        return Some(Ordering::Greater);
-                    }
-                }
-                None
+        let nodes = std::mem::take(&mut self.pending_subtree_structure_nodes);
+        if self.subtree_structure_watchers.is_empty() {
+            return false;
+        }
+        let mut notified = BTreeSet::new();
+        for node in nodes {
+            if self.nodes.get(node).is_err() {
+                continue;
             }
-            NodeKindTag::Text => None,
+            let mut cursor = Some(node);
+            while let Some(ancestor) = cursor {
+                let Ok(slot) = self.nodes.get(ancestor) else {
+                    break;
+                };
+                cursor = slot.parent;
+                if self.subtree_structure_watchers.contains(&ancestor) && notified.insert(ancestor)
+                {
+                    self.invalidate_dependents(DepKey::SubtreeStructure(ancestor));
+                }
+            }
+        }
+        !notified.is_empty()
+    }
+
+    pub(super) fn invalidate_ancestor_show_values_round(&mut self, node: NodeRef) {
+        let mut cursor = self.nodes.get(node).ok().and_then(|slot| slot.parent);
+        while let Some(ancestor) = cursor {
+            let Ok(slot) = self.nodes.get(ancestor) else {
+                break;
+            };
+            let kind = slot.kind;
+            let payload = slot.payload;
+            cursor = slot.parent;
+            if kind == Some(NodeKindTag::Show)
+                && payload != NO_PAYLOAD
+                && let Some(show) = self.nodes.show_mut_opt(payload)
+            {
+                show.values_round = u64::MAX;
+            }
         }
     }
 

@@ -75,6 +75,7 @@ pub(crate) use crate::clock::FakeClock;
 mod access_key;
 mod context_menu;
 mod diagnostics;
+mod disposal;
 mod element_query;
 mod element_ref;
 pub(crate) mod facts;
@@ -118,7 +119,8 @@ mod tray;
 mod turn;
 mod window;
 
-pub(crate) use state::{drain_disposals, observe_store_commits};
+pub(crate) use disposal::drain_disposals;
+pub(crate) use state::observe_store_commits;
 
 pub use context_menu::{ContextMenuError, ContextMenuReport, NodeContextMenuRequest};
 pub use text_pointer::{TextKeyHint, TextPressHint};
@@ -889,6 +891,13 @@ pub(crate) struct State {
     /// 这些用户代码都不在 `Phase::Binding` 的检查点之后；用作用域而不是
     /// 单个 phase 标记，写入拒绝才能覆盖整个拟议结构并在发布前检查。
     pub(crate) structure_staging: u32,
+    /// 当前 `<Show>` 分支切换或 `<For>` 行替换窗口中即将被原子替换释放的旧 owner 根。
+    pub(crate) outgoing_staging_owners: Vec<u32>,
+    /// 正在订阅子树结构变更（`<Show>` 切分支、`<For>` 增删或重排）的元素节点集合；
+    /// 为空时结构刷新走 O(1) 快路径。
+    pub(crate) subtree_structure_watchers: BTreeSet<NodeRef>,
+    /// 本轮结构阶段已提交、等待所有刷新守卫归还后统一派发子树结构失效的节点列表。
+    pub(crate) pending_subtree_structure_nodes: Vec<NodeRef>,
     /// 非 turn 的公开刷新收集的额外失败树；由 `RefreshReport::errors` 交付。
     ///
     /// turn 内的多树失败进入该 turn 的报告（`TurnReport::errors`），不走
@@ -1832,30 +1841,6 @@ struct ElementScratchGuard {
     id: usize,
     aux: AuxHandles,
     attrs: Option<Vec<MountedAttr>>,
-}
-
-/// 刷新期间临时借出 Show payload；返回或 unwind 时放回同一个槽位。
-struct ShowPayloadGuard {
-    payload: u32,
-    data: Option<ShowData>,
-}
-
-/// 刷新期间临时借出 For payload；返回或 unwind 时放回同一个槽位。
-struct ForPayloadGuard {
-    payload: u32,
-    data: Option<ForData>,
-}
-
-#[derive(Clone, Copy)]
-enum ChildrenOwner {
-    Element(usize),
-    Component(usize),
-}
-
-/// 刷新子节点期间临时借出 children；unwind 时放回，旧结构不会丢。
-struct ChildrenGuard {
-    owner: ChildrenOwner,
-    children: Option<Vec<MountedNode>>,
 }
 
 /// 运行时内存报告（诊断）。

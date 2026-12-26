@@ -288,7 +288,7 @@ impl fmt::Debug for CheckboxController {
 }
 
 impl CheckboxController {
-    /// 创建尚未绑定的控制器；传给 [`CheckboxContext::controller`] 或 [`Checkbox`] 完成挂载。
+    /// 创建尚未绑定的控制器；传给 [`Checkbox`] 的 `controller` 属性完成挂载。
     pub fn new() -> Self {
         Self::default()
     }
@@ -721,19 +721,23 @@ pub fn Checkbox(
         }))
         .attr(on_keydown(move |event: &mut KeyEvent| {
             let modifiers = event.modifiers();
-            if modifiers.control() || modifiers.alt() || modifiers.meta() {
-                return;
-            }
+            let has_modifier = modifiers.control() || modifiers.alt() || modifiers.meta();
             match event.key() {
                 Key::Space => {
+                    if has_modifier {
+                        // 即使多态渲染为原生 `<button>`，带修饰键的 Space 也不应触发默认点击激活，
+                        // 同时保留外层快捷键冒泡。
+                        event.prevent_default();
+                        return;
+                    }
                     event.consume();
                     if !event.repeat() {
                         key_core.activate(None, None, Some(ChangeSource::Keyboard));
                     }
                 }
                 Key::Enter => {
-                    // 遵循 APG：即使多态渲染为原生 `<button>`，Enter 也不触发复选框切换，
-                    // 仅阻止默认点击激活，保留外层表单或对话框对 Enter 的冒泡处理。
+                    // 遵循 APG：即使多态渲染为原生 `<button>`（含带修饰键组合），Enter 也不触发
+                    // 复选框切换，仅阻止默认点击激活，保留外层表单或对话框对 Enter 的冒泡处理。
                     event.prevent_default();
                 }
                 _ => {}

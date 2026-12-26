@@ -278,6 +278,16 @@ impl<T: ReactiveValue> Memo<T> {
         self.read_result(false, false)
     }
 
+    /// 严格追踪读取：在 `memo` 计算中注册依赖，毒化 memo 即使保留最后值也返回 typed fault。
+    pub fn try_get_strict(self) -> Result<T, zenui_view::ReadFault> {
+        self.read_result(true, true)
+    }
+
+    /// 严格一次性读取：不注册依赖，毒化 memo 即使保留最后值也返回 typed fault。
+    pub fn try_get_once_strict(self) -> Result<T, zenui_view::ReadFault> {
+        self.read_result(false, true)
+    }
+
     /// 绑定求值读取：毒化 memo 即使保留最后值也返回 typed fault。
     pub(crate) fn try_read_binding(self) -> Result<T, zenui_view::ReadFault> {
         self.read_result(false, true)
@@ -295,11 +305,8 @@ impl<T: ReactiveValue> Memo<T> {
             return result;
         }
         let ready = with_state_of(self.runtime, |state| {
-            let result = if fault_on_poison {
-                state.memo_try_ready_binding::<T>(self.id, self.generation)
-            } else {
-                state.memo_try_ready::<T>(self.id, self.generation)
-            }?;
+            let result =
+                state.memo_try_ready_mode::<T>(self.id, self.generation, track, fault_on_poison)?;
             if result.is_some() && track && state.phase == Phase::Memo {
                 state.note_dep(DepKey::Memo(self.id));
             }
@@ -320,12 +327,16 @@ impl<T: ReactiveValue> Memo<T> {
             Err(panic) => {
                 with_state_of(self.runtime, |state| {
                     state.abort_memo(self.id, panic, previous);
+                    let index = state.memo_index(self.id);
+                    if track && state.phase == Phase::Memo && !state.memos[index].word.cycle() {
+                        state.note_dep(DepKey::Memo(self.id));
+                    }
                 });
                 if fault_on_poison {
                     return Err(zenui_view::ReadFault::ComputedPanicked);
                 }
                 match with_state_of(self.runtime, |state| {
-                    state.memo_try_ready::<T>(self.id, self.generation)
+                    state.memo_try_ready_mode::<T>(self.id, self.generation, track, false)
                 })? {
                     Some(value) => Ok(value),
                     None => Err(zenui_view::ReadFault::ComputedPanicked),
@@ -923,29 +934,11 @@ impl crate::runtime::State {
         (id, generation)
     }
 
-    /// `memo_ready` 的可失败版本；setup 读取与绑定求值用它拿到 typed fault。
-    pub(crate) fn memo_try_ready<T: ReactiveValue>(
-        &mut self,
-        id: u32,
-        generation: u32,
-    ) -> Result<Option<T>, zenui_view::ReadFault> {
-        self.memo_try_ready_mode::<T>(id, generation, false)
-    }
-
-    /// 值绑定读取：毒化即使还有最后值也返回 typed fault，由绑定槽保留旧值
-    /// 并记录 `ComputedPanicked`，而不是把旧值当作成功的本次求值。
-    pub(crate) fn memo_try_ready_binding<T: ReactiveValue>(
-        &mut self,
-        id: u32,
-        generation: u32,
-    ) -> Result<Option<T>, zenui_view::ReadFault> {
-        self.memo_try_ready_mode::<T>(id, generation, true)
-    }
-
     fn memo_try_ready_mode<T: ReactiveValue>(
         &mut self,
         id: u32,
         generation: u32,
+        track: bool,
         fault_on_poison: bool,
     ) -> Result<Option<T>, zenui_view::ReadFault> {
         let index = self.memo_index(id);
@@ -971,25 +964,27 @@ impl crate::runtime::State {
             }
             return Err(zenui_view::ReadFault::GraphCycle);
         }
-        let cell = &self.memos[index];
-        if cell.word.poisoned() {
-            // 毒化后不重试 compute：只有依赖变化能清除 poison。普通读取在
-            // 仍有最后值时返回它；绑定读取必须上报 fault，不能把旧值当作
-            // 本次求值成功。
+        if self.memos[index].word.poisoned() {
+            let is_cycle = self.memos[index].word.cycle();
+            // 非环路毒化仍须向当前父 memo 保留依赖边，否则严格读下游在上游恢复后不会重算。
+            if track && self.phase == Phase::Memo && !is_cycle {
+                self.note_dep(DepKey::Memo(id));
+            }
             if fault_on_poison {
-                return Err(if cell.word.cycle() {
+                return Err(if is_cycle {
                     zenui_view::ReadFault::GraphCycle
                 } else {
                     zenui_view::ReadFault::ComputedPanicked
                 });
             }
-            if let Some(value) = &cell.value {
+            if let Some(value) = &self.memos[index].value {
                 return Ok(Some(
                     value.downcast_ref::<T>().expect("memo value type").clone(),
                 ));
             }
             return Err(zenui_view::ReadFault::ComputedPanicked);
         }
+        let cell = &self.memos[index];
         if cell.word.dirty() {
             return Ok(None);
         }
@@ -1212,10 +1207,11 @@ impl crate::runtime::State {
             Some(current) => !compute.eq(&**current, &*value),
             None => true,
         };
-        let was_poisoned = cell.word.poisoned();
+        let was_poisoned = cell.word.poisoned() || cell.word.recovering_poison();
         cell.compute = Some(compute);
         if was_poisoned {
             cell.word.set_poisoned(false);
+            cell.word.set_recovering_poison(false);
             self.memo_panics.remove(&id);
         }
         cell.word.set_cycle(false);
@@ -1230,15 +1226,24 @@ impl crate::runtime::State {
         let old_len = self.memo_deps.len(list);
         for offset in 0..old_len {
             let key = self.memo_deps.entry(list, offset);
-            if let Some(dependents) = self.reverse.get_mut(&key) {
+            let empty = self.reverse.get_mut(&key).is_some_and(|dependents| {
                 dependents.remove(&id);
+                dependents.is_empty()
+            });
+            if empty && let DepKey::SubtreeStructure(watched) = key {
+                self.reverse.remove(&key);
+                self.subtree_structure_watchers.remove(&watched);
             }
         }
         for key in &deps {
             self.reverse.entry(*key).or_default().insert(id);
+            if let DepKey::SubtreeStructure(watched) = *key {
+                self.subtree_structure_watchers.insert(watched);
+            }
         }
         self.memo_deps.replace(list, &deps);
-        if changed {
+        // 毒化恢复（即使恢复后与旧缓存值相等）也须唤醒严格读下游 memo，使其从安全态恢复。
+        if changed || was_poisoned {
             self.invalidate_dependents(DepKey::Memo(id));
         }
         // 值变化让绑定重新求值；毒化清除时，之前带 fault 的绑定也要重试。
@@ -1270,9 +1275,12 @@ impl crate::runtime::State {
         cell.word.set_computing(false);
         cell.word.set_dirty(true);
         cell.word.set_poisoned(true);
+        cell.word.set_recovering_poison(false);
         self.memo_panics.insert(id, panic);
-        // 依赖它的绑定在下一帧读到 typed fault，而不是停在旧值。
+        // 依赖它的绑定在下一帧读到 typed fault，同时唤醒非环路下游 memo（如 fail-closed
+        // 严格读包装 memo）在同一轮重算并进入安全态。
         self.mark_consumers_dirty(DepKey::Memo(id));
+        self.invalidate_dependents_mode(DepKey::Memo(id), true);
     }
 
     /// 记录一次源读取；依赖集合去重，重复读取同一来源不占额外条目。
@@ -1463,7 +1471,11 @@ impl crate::runtime::State {
     }
 
     /// 标脏直接依赖的 memo 与它们的已挂载消费者。
-    fn invalidate_dependents(&mut self, key: DepKey) {
+    pub(crate) fn invalidate_dependents(&mut self, key: DepKey) {
+        self.invalidate_dependents_mode(key, false);
+    }
+
+    fn invalidate_dependents_mode(&mut self, key: DepKey, skip_cycle_peers: bool) {
         // 移出反向边再放回：集合本身不需要在每次源写入时克隆。
         let Some(dependents) = self.reverse.remove(&key) else {
             return;
@@ -1480,13 +1492,20 @@ impl crate::runtime::State {
         self.inv_walk_stack.clear();
         for memo in &dependents {
             let index = self.memo_index(*memo);
-            if self.memos[index].word.disposed() || self.memos[index].word.computing() {
+            if self.memos[index].word.disposed()
+                || self.memos[index].word.computing()
+                || (skip_cycle_peers && self.memos[index].word.cycle())
+            {
                 continue;
             }
             // 只标直接消费者。它们重算后若值变化，再自行传播；相等重算因此
             // 不会把下游 memo/binding 拉进 worklist。
             //
-            // 依赖变化也是毒化的唯一解药：清除 poison 并允许下一次结算重算。
+            // 依赖变化也是毒化的唯一解药：清除 poison 并记录待恢复标志，以便成功重算
+            // （即使恢复后值与旧缓存相等）时唤醒严格读下游 memo。
+            if self.memos[index].word.poisoned() {
+                self.memos[index].word.set_recovering_poison(true);
+            }
             self.memos[index].word.set_poisoned(false);
             self.memos[index].word.set_dirty(true);
             self.enqueue_dirty_memo(index, *memo);
@@ -1566,6 +1585,14 @@ impl<T: ReactiveValue> zenui_view::ReadSource<T> for Memo<T> {
 
     fn read_tracked(&self) -> Result<T, zenui_view::ReadFault> {
         (*self).try_get()
+    }
+
+    fn read_once_strict(&self) -> Result<T, zenui_view::ReadFault> {
+        (*self).try_get_once_strict()
+    }
+
+    fn read_tracked_strict(&self) -> Result<T, zenui_view::ReadFault> {
+        (*self).try_get_strict()
     }
 
     fn identity(&self) -> zenui_view::ReadIdentity {

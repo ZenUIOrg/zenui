@@ -189,6 +189,10 @@ impl NodeArena {
             .expect("a live text node has a text payload")
     }
 
+    pub(super) fn text_opt(&self, payload: u32) -> Option<&TextData> {
+        self.texts.get(payload)
+    }
+
     pub(super) fn reserve_show(&mut self, data: ShowData) -> u32 {
         self.shows.reserve(data)
     }
@@ -197,6 +201,14 @@ impl NodeArena {
         self.shows
             .get(payload)
             .expect("a live Show node has a Show payload")
+    }
+
+    pub(super) fn show_opt(&self, payload: u32) -> Option<&ShowData> {
+        self.shows.get(payload)
+    }
+
+    pub(super) fn show_mut_opt(&mut self, payload: u32) -> Option<&mut ShowData> {
+        self.shows.get_mut(payload)
     }
 
     pub(super) fn take_show(&mut self, payload: u32) -> ShowData {
@@ -217,6 +229,10 @@ impl NodeArena {
         self.forces
             .get(payload)
             .expect("a live For node has a For payload")
+    }
+
+    pub(super) fn for_node_opt(&self, payload: u32) -> Option<&ForData> {
+        self.forces.get(payload)
     }
 
     pub(super) fn take_for(&mut self, payload: u32) -> ForData {

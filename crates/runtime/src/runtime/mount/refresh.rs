@@ -3,6 +3,9 @@
 use super::super::state::*;
 use super::super::turn::*;
 use super::super::*;
+use super::bindings::{
+    ChildrenGuard, ChildrenOwner, ForPayloadGuard, OutgoingOwnersGuard, ShowPayloadGuard,
+};
 use super::clear_history_in_nodes;
 
 impl Runtime {
@@ -28,7 +31,10 @@ impl Runtime {
 
     /// 求值一个节点列表的结构触发。一个失败的分支/行只影响它自己：
     /// 后续兄弟仍在本轮求值，错误在遍历结束后统一报告。
-    fn refresh_structure_nodes(&mut self, nodes: &mut [MountedNode]) -> Result<(), MountError> {
+    pub(in crate::runtime) fn refresh_structure_nodes(
+        &mut self,
+        nodes: &mut [MountedNode],
+    ) -> Result<(), MountError> {
         let dirty_indices: Vec<usize> = with_state(|state| {
             if state.dirty_structure_nodes.is_empty() {
                 return Vec::new();
@@ -674,6 +680,8 @@ impl Runtime {
         // 组件 setup 与预刷新也会执行用户代码；整个拟议结构都处于显式
         // staging 作用域，发布前统一检查写入拒绝。
         let _staging = StructureStagingGuard::enter();
+        let outgoing_owner = show.active.as_ref().map(|branch| branch.owner);
+        let outgoing_guard = OutgoingOwnersGuard::enter(outgoing_owner.as_slice());
         let replacement = match wanted {
             Some(which) => {
                 let owner = with_state(|state| state.create_owner(Some(show.owner)));
@@ -780,6 +788,7 @@ impl Runtime {
             return self.reject_show_branch(show, error);
         }
 
+        drop(outgoing_guard);
         if let Some(branch) = &show.active {
             with_state(|state| clear_history_in_nodes(state, &branch.children));
         }
@@ -799,6 +808,7 @@ impl Runtime {
             with_state(|state| {
                 state.mark_building_tree_changed();
                 state.mark_snapshot_structure(node);
+                state.note_subtree_structure_changed(node);
             });
         }
         Ok(())
@@ -1090,6 +1100,26 @@ impl Runtime {
         // 整批拟议行（行 factory、每个返回计划的 mount_plan 展开）都属于
         // 结构 staging；写入拒绝在发布前统一检查。
         let _staging = StructureStagingGuard::enter();
+        let outgoing_owners: Vec<u32> = if for_node.items.is_empty() {
+            Vec::new()
+        } else if let Some(rows) = &rows {
+            let mut next_live_ids = BTreeSet::new();
+            for index in first..first + count {
+                let id = rows.ids()[index];
+                if driver.row_live(id) {
+                    next_live_ids.insert(id);
+                }
+            }
+            for_node
+                .items
+                .iter()
+                .filter(|(id, _)| !next_live_ids.contains(id))
+                .map(|(_, item)| item.owner)
+                .collect()
+        } else {
+            for_node.items.values().map(|item| item.owner).collect()
+        };
+        let outgoing_guard = OutgoingOwnersGuard::enter(&outgoing_owners);
         let mut mount_failure = None;
         if let Some(rows) = &rows {
             for index in first..first + count {
@@ -1209,6 +1239,7 @@ impl Runtime {
             return Err(error);
         }
 
+        drop(outgoing_guard);
         let keep: BTreeSet<RowId> = order.iter().copied().collect();
         let removed: Vec<RowId> = for_node
             .items
@@ -1237,6 +1268,7 @@ impl Runtime {
                 row_indices_changed = true;
             }
         }
+        let order_changed = previous_order != order;
         for_node.order = order;
         // 投影只在窗口挂载成功后提交：失败帧不会留下新顺序与旧行下标的分叉。
         for_node.committed_rows = rows;
@@ -1244,7 +1276,7 @@ impl Runtime {
         // `first_row`/`total_rows` 不在快照里（见 `collect_row_bands`），
         // 静态行集里从未挂载的已删除行消失不能提交新 revision。
         let row_band = for_node.host_row_band().is_some();
-        let structural_changed = previous_order != for_node.order
+        let structural_changed = order_changed
             || (row_band
                 && (previous_first != first || previous_total != total || row_indices_changed))
             || (!had_spacers && for_node.spacers.is_some());
@@ -1253,6 +1285,9 @@ impl Runtime {
             with_state(|state| {
                 state.mark_building_tree_changed();
                 state.mark_snapshot_structure(node);
+                if order_changed {
+                    state.note_subtree_structure_changed(node);
+                }
             });
         }
         // 行内嵌套的 Show/For 触发仍属于结构阶段；值绑定由值阶段求值，

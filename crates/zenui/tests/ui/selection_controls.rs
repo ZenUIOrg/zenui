@@ -1151,3 +1151,533 @@ fn radio_group_dynamic_roster_preserves_single_tab_stop_document_order_and_rejec
         .expect_err("empty radio key must be rejected");
     assert!(matches!(empty_err, MountError::Component("Radio")));
 }
+
+#[test]
+fn live_disposal_and_poisoned_memo_gates_fail_closed_and_heal_on_selection_controls() {
+    // 1. 存活期销毁动态 disabled/read_only 信号：已挂载控件在同一 turn 立即从可交互切为 fail-closed。
+    let cb_hits = Rc::new(Cell::new(0_u32));
+    let sw_hits = Rc::new(Cell::new(0_u32));
+    let mut live_rt = Runtime::with_clock(FakeClock::new());
+    live_rt
+        .mount({
+            let cb_hits = Rc::clone(&cb_hits);
+            let sw_hits = Rc::clone(&sw_hits);
+            move || {
+                let alive = signal(true);
+                let mount_controls = signal(false);
+                let dis_slot: Signal<Option<BoolSigSlot>> = signal(None);
+                let ro_slot: Signal<Option<BoolSigSlot>> = signal(None);
+                #[component]
+                fn LiveControls(
+                    dis_slot: Signal<Option<BoolSigSlot>>,
+                    ro_slot: Signal<Option<BoolSigSlot>>,
+                    cb_hits: Rc<Cell<u32>>,
+                    sw_hits: Rc<Cell<u32>>,
+                ) -> MountResult<MountPlan> {
+                    let s_dis = dis_slot.try_get_once().ok().flatten().expect("dis").0;
+                    let s_ro = ro_slot.try_get_once().ok().flatten().expect("ro").0;
+                    let radio_ctx = RadioGroupContext::builder("a")
+                        .disabled(Read::from(s_dis))
+                        .read_only(Read::from(s_ro))
+                        .build();
+                    view! {
+                        <view>
+                            <Checkbox
+                                checked={false}
+                                disabled={Read::from(s_dis)}
+                                read_only={Read::from(s_ro)}
+                                on_checked_change={move |_, _| cb_hits.set(cb_hits.get() + 1)}
+                                aria:label="LiveCb"
+                            />
+                            <Switch
+                                checked={false}
+                                disabled={Read::from(s_dis)}
+                                read_only={Read::from(s_ro)}
+                                on_checked_change={move |_, _| sw_hits.set(sw_hits.get() + 1)}
+                                aria:label="LiveSw"
+                            />
+                            <RadioGroup context={radio_ctx} aria:label="LiveGroup">
+                                <Radio context={radio_ctx} value="a" aria:label="LiveRadio" />
+                            </RadioGroup>
+                        </view>
+                    }
+                }
+                let live_show = zenui::view::Children::from(move || {
+                    let cb = Rc::clone(&cb_hits);
+                    let sw = Rc::clone(&sw_hits);
+                    Ok(MountPlan::new(vec![zenui::view::show(
+                        mount_controls,
+                        move || {
+                            let cb = Rc::clone(&cb);
+                            let sw = Rc::clone(&sw);
+                            view! {
+                                <LiveControls
+                                    dis_slot={dis_slot}
+                                    ro_slot={ro_slot}
+                                    cb_hits={cb}
+                                    sw_hits={sw}
+                                />
+                            }
+                        },
+                        None,
+                    )]))
+                });
+                view! {
+                    <view>
+                        <Show when={move || alive.get()}>
+                            <ShortLivedBoolSignals dis_slot={dis_slot} ro_slot={ro_slot} />
+                        </Show>
+                        <button aria:label="MountWhileAlive" on:click={move |_| mount_controls.set(true)}>"Mount"</button>
+                        <button aria:label="KillSource" on:click={move |_| alive.set(false)}>"Kill"</button>
+                        {live_show}
+                    </view>
+                }
+            }
+        })
+        .expect("mount live disposal");
+
+    live_rt.click_label("CaptureShortLived").expect("capture");
+    live_rt
+        .click_label("MountWhileAlive")
+        .expect("mount controls while source alive");
+    let before = live_rt.presentation().expect("before kill");
+    for name in ["LiveCb", "LiveSw", "LiveRadio"] {
+        assert!(!labeled(&before, name).disabled(), "{name} starts enabled");
+        assert_ne!(
+            labeled(&before, name)
+                .semantics()
+                .state(SnapshotState::ReadOnly),
+            Some(true),
+            "{name} starts editable"
+        );
+    }
+
+    let kill_report = live_rt.click_label("KillSource").expect("kill source");
+    assert!(
+        kill_report.errors().is_empty(),
+        "live disposal errors: {:?}",
+        kill_report.errors()
+    );
+    let after = live_rt.presentation().expect("after kill");
+    for name in ["LiveCb", "LiveSw", "LiveRadio"] {
+        assert!(
+            labeled(&after, name).disabled(),
+            "{name} must flip disabled=true in same turn on live source disposal"
+        );
+        assert_eq!(
+            labeled(&after, name)
+                .semantics()
+                .state(SnapshotState::ReadOnly),
+            Some(true),
+            "{name} must flip ReadOnly=true in same turn on live source disposal"
+        );
+    }
+    let _ = live_rt.click_label("LiveCb");
+    let _ = live_rt.click_label("LiveSw");
+    assert_eq!(cb_hits.get(), 0);
+    assert_eq!(sw_hits.get(), 0);
+
+    // 2. 毒化 Memo<bool>（直接 Memo 与 Read::from(memo) 两条路径）须失败关闭并在恢复后自动解锁。
+    let mut poison_rt = Runtime::with_clock(FakeClock::new());
+    poison_rt
+        .mount(|| {
+            let boom = signal(false);
+            let bad_dis = memo(move || {
+                if boom.get() {
+                    panic!("disabled memo boom");
+                }
+                false
+            });
+            let bad_ro = memo(move || {
+                if boom.get() {
+                    panic!("readonly memo boom");
+                }
+                false
+            });
+            let radio_ctx = RadioGroupContext::builder("a")
+                .disabled(bad_dis)
+                .read_only(Read::from(bad_ro))
+                .build();
+            view! {
+                <view>
+                    <button aria:label="BreakMemo" on:click={move |_| boom.set(true)}>"Break"</button>
+                    <button aria:label="HealMemo" on:click={move |_| boom.set(false)}>"Heal"</button>
+                    <Checkbox checked={false} disabled={bad_dis} read_only={Read::from(bad_ro)} aria:label="PoisonCb" />
+                    <Switch checked={false} disabled={Read::from(bad_dis)} read_only={bad_ro} aria:label="PoisonSw" />
+                    <RadioGroup context={radio_ctx} aria:label="PoisonGroup">
+                        <Radio context={radio_ctx} value="a" aria:label="PoisonRadioA" />
+                        <Radio context={radio_ctx} value="b" aria:label="PoisonRadioB" />
+                    </RadioGroup>
+                </view>
+            }
+        })
+        .expect("mount poisoned memo controls");
+
+    let s0 = poison_rt.presentation().expect("s0");
+    assert!(!labeled(&s0, "PoisonCb").disabled());
+    assert!(!labeled(&s0, "PoisonSw").disabled());
+    assert!(!labeled(&s0, "PoisonRadioA").disabled());
+
+    poison_rt.click_label("BreakMemo").expect("poison memos");
+    let s1 = poison_rt.presentation().expect("s1");
+    for name in ["PoisonCb", "PoisonSw", "PoisonRadioA"] {
+        assert!(
+            labeled(&s1, name).disabled(),
+            "{name} must fail closed on poisoned Memo"
+        );
+        assert_eq!(
+            labeled(&s1, name)
+                .semantics()
+                .state(SnapshotState::ReadOnly),
+            Some(true),
+            "{name} must publish ReadOnly=true on poisoned Memo"
+        );
+    }
+    let _ = poison_rt.click_label("PoisonCb");
+    let _ = poison_rt.click_label("PoisonSw");
+    assert_eq!(checked(&poison_rt, "PoisonCb"), Some(false));
+    assert_eq!(checked(&poison_rt, "PoisonSw"), Some(false));
+
+    // 毒化恢复回相同值 `false`：重新开放交互。
+    poison_rt.click_label("HealMemo").expect("heal memos");
+    let s2 = poison_rt.presentation().expect("s2");
+    for name in ["PoisonCb", "PoisonSw", "PoisonRadioA"] {
+        assert!(
+            !labeled(&s2, name).disabled(),
+            "{name} must recover when memo heals"
+        );
+    }
+    poison_rt
+        .click_label("PoisonCb")
+        .expect("click recovered cb");
+    poison_rt
+        .click_label("PoisonSw")
+        .expect("click recovered sw");
+    assert_eq!(checked(&poison_rt, "PoisonCb"), Some(true));
+    assert_eq!(checked(&poison_rt, "PoisonSw"), Some(true));
+}
+
+#[test]
+fn radio_group_replacement_swaps_for_reorder_reentrant_disabled_and_indicator_disabled() {
+    use zenui::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RadioRow {
+        key: &'static str,
+        label: &'static str,
+    }
+    impl Row for RadioRow {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<RadioRow> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &RadioRow) -> bool {
+            true
+        }
+    }
+
+    // 1. `<Show>` 同键切换（then/fallback 共用 value="a"）合法成功，
+    //    替换分支内部真重复键回滚并保留旧分支，与存活兄弟冲突的动态重复被拒绝。
+    let mut swap_rt = Runtime::with_clock(FakeClock::new());
+    swap_rt
+        .mount(|| {
+            let adv = signal(false);
+            let bad_swap = signal(false);
+            let extra_dup = signal(false);
+            let item_dis = signal(false);
+            let ctx = RadioGroupContext::new("a");
+            let b_disabled = ctx.is_checked("a");
+            view! {
+                <view>
+                    <button aria:label="SwapA" on:click={move |_| adv.set(!adv.get())}>"Swap"</button>
+                    <button aria:label="BadSwap" on:click={move |_| bad_swap.set(true)}>"BadSwap"</button>
+                    <button aria:label="ExtraDup" on:click={move |_| extra_dup.set(true)}>"ExtraDup"</button>
+                    <button aria:label="ToggleItemDis" on:click={move |_| item_dis.set(!item_dis.get())}>"Dis"</button>
+                    <RadioGroup context={ctx} aria:label="SwapGroup">
+                        <Show
+                            when={move || adv.get()}
+                            fallback={move || view! { <Radio context={ctx} value="a" aria:label="BasicA" /> }}
+                        >
+                            <Radio context={ctx} value="a" aria:label="AdvancedA" />
+                        </Show>
+                        <Show
+                            when={move || bad_swap.get()}
+                            fallback={move || view! {
+                                <Radio context={ctx} value="m" disabled={item_dis} aria:label="MidM">
+                                    <RadioIndicator context={ctx} value="m" keep_mounted={true} />
+                                </Radio>
+                            }}
+                        >
+                            <view>
+                                <Radio context={ctx} value="m" aria:label="DupM1" />
+                                <Radio context={ctx} value="m" aria:label="DupM2" />
+                            </view>
+                        </Show>
+                        <Radio context={ctx} value="b" disabled={b_disabled} aria:label="DependentB" />
+                        <Show when={move || extra_dup.get()}>
+                            <Radio context={ctx} value="a" aria:label="ConflictA" />
+                        </Show>
+                    </RadioGroup>
+                </view>
+            }
+        })
+        .expect("mount radio swap");
+
+    // 验证单项 RadioIndicator data-disabled 跟随 item_dis 变化（false -> true -> false）。
+    let ind_disabled = |rt: &Runtime| -> Option<bool> {
+        let snap = rt.presentation().expect("snap");
+        first_child(labeled(&snap, "MidM"))
+            .attr("data-disabled")
+            .and_then(SnapshotAttr::as_bool)
+    };
+    assert_eq!(ind_disabled(&swap_rt), Some(false));
+    swap_rt.click_label("ToggleItemDis").expect("disable m");
+    assert_eq!(ind_disabled(&swap_rt), Some(true));
+    swap_rt.click_label("ToggleItemDis").expect("re-enable m");
+    assert_eq!(ind_disabled(&swap_rt), Some(false));
+
+    // `<Show>` then/fallback 同键切换成功（且未因依赖 ctx.is_checked("a") 的 DependentB 触发 BorrowMutError）。
+    let swap_report = swap_rt.click_label("SwapA").expect("swap a branch");
+    assert!(
+        swap_report.errors().is_empty(),
+        "valid Show branch swap reusing key must succeed cleanly: {:?}",
+        swap_report.errors()
+    );
+    let snap = swap_rt.presentation().expect("after swap");
+    assert!(snap.find_label("AdvancedA").is_some());
+    assert!(snap.find_label("BasicA").is_none());
+    assert!(
+        labeled(&snap, "DependentB").disabled(),
+        "DependentB disabled={{ctx.is_checked(\"a\")}} must stay reactive without BorrowMutError"
+    );
+
+    // 替换分支内部含两个重复 "m"：拒绝提交并回滚保留旧分支 MidM。
+    let bad_report = swap_rt.click_label("BadSwap").expect("bad swap");
+    assert!(
+        !bad_report.errors().is_empty(),
+        "duplicate inside replacement must fail"
+    );
+    let snap = swap_rt.presentation().expect("after bad swap");
+    assert!(
+        snap.find_label("MidM").is_some(),
+        "old branch MidM must survive rollback"
+    );
+    assert!(snap.find_label("DupM1").is_none());
+
+    // 与存活兄弟 "a" 冲突的动态重复挂载被拒绝。
+    let dup_report = swap_rt.click_label("ExtraDup").expect("extra dup");
+    assert!(
+        !dup_report.errors().is_empty(),
+        "dynamic duplicate sibling must be rejected"
+    );
+    assert!(
+        swap_rt
+            .presentation()
+            .expect("snap")
+            .find_label("ConflictA")
+            .is_none()
+    );
+
+    // 2. Keyed `<For>` 原子行替换 + 纯重排同一 turn 自动重算唯一 tab stop 与方向键文档序。
+    let schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (id_a, _) = store
+        .insert(RadioRow {
+            key: "a",
+            label: "RowA",
+        })
+        .expect("a");
+    let (id_b, _) = store
+        .insert(RadioRow {
+            key: "b",
+            label: "RowB",
+        })
+        .expect("b");
+    let (id_c, _) = store
+        .insert(RadioRow {
+            key: "c",
+            label: "RowC",
+        })
+        .expect("c");
+
+    let mut for_rt = Runtime::with_clock(FakeClock::new());
+    for_rt
+        .mount({
+            let store = store.clone();
+            move || {
+                let ctx = RadioGroupContext::builder(None::<String>)
+                    .orientation(RadioOrientation::Horizontal)
+                    .build();
+                let rows = store.rows(AllFilter).expect("rows");
+                let store_reorder = store.clone();
+                let store_replace = store.clone();
+                view! {
+                    <view>
+                        <button aria:label="ReorderCBA" on:click={move |_| {
+                            let _ = store_reorder.reorder(&[id_c, id_b, id_a]);
+                        }}>"Reorder"</button>
+                        <button aria:label="ReplaceB" on:click={move |_| {
+                            let _ = store_replace.transaction(|txn| {
+                                txn.remove(id_b)?;
+                                txn.insert(RadioRow { key: "b", label: "RowBNew" })?;
+                                Ok::<(), zenui::model::StoreError>(())
+                            });
+                        }}>"ReplaceB"</button>
+                        <RadioGroup context={ctx} aria:label="ForRadioGroup">
+                            <For each={rows} key={|r: &RadioRow| r.key}>
+                                {move |row: RowView<RadioRow>| {
+                                    let val = row.key();
+                                    let lbl = match val {
+                                        "a" => "RowA",
+                                        "c" => "RowC",
+                                        _ => if row.id() == id_b { "RowB" } else { "RowBNew" },
+                                    };
+                                    view! { <Radio context={ctx} value={val} aria:label={once(lbl.to_owned())} /> }
+                                }}
+                            </For>
+                        </RadioGroup>
+                    </view>
+                }
+            }
+        })
+        .expect("mount for radio group");
+
+    let _ = for_rt.settle_observations().expect("initial settle");
+    let s0 = for_rt.presentation().expect("s0");
+    assert_eq!(
+        labeled(&s0, "RowA")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+
+    // 纯重排 `[A, B, C] -> [C, B, A]`：同一 turn（不调用 settle_observations）tab stop 立即切到 RowC！
+    for_rt.click_label("ReorderCBA").expect("reorder to C B A");
+    let s1 = for_rt.presentation().expect("s1");
+    assert_eq!(
+        labeled(&s1, "RowC")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "pure keyed For reorder must move RadioGroup tab stop to new first member in same turn"
+    );
+    assert_eq!(
+        labeled(&s1, "RowA")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+    let c_id = labeled(&s1, "RowC").id();
+    for_rt.focus_node(c_id).expect("focus c");
+    for_rt
+        .keydown_node(c_id, Key::ArrowRight)
+        .expect("arrow right from c");
+    assert_eq!(
+        for_rt.focused().and_then(|f| f.label),
+        Some(String::from("RowB"))
+    );
+
+    // 原子 `<For>` 行替换（旧 RowId 删除 + 同 key `"b"` 新 RowId 插入）：无伪造重复键错误。
+    let replace_report = for_rt.click_label("ReplaceB").expect("replace b row");
+    assert!(
+        replace_report.errors().is_empty(),
+        "atomic For row replacement reusing radio key must succeed: {:?}",
+        replace_report.errors()
+    );
+    let s2 = for_rt.presentation().expect("s2");
+    assert!(s2.find_label("RowBNew").is_some());
+    assert!(s2.find_label("RowB").is_none());
+}
+
+#[test]
+fn polymorphic_button_selection_controls_ignore_modified_enter_and_space_and_preserve_bubble() {
+    let bubble_hits = Rc::new(Cell::new(0_u32));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let bubble_hits = Rc::clone(&bubble_hits);
+        move || {
+            let as_button = || {
+                PartRenderer::from(|part: PartContext| {
+                    let root = part.apply_to(zenui::view::element("button", Vec::new(), Vec::new()))?;
+                    Ok(MountPlan::new(vec![root]))
+                })
+            };
+            let radio_ctx = RadioGroupContext::new("a");
+            view! {
+                <view on:keydown_bubble={move |_: &mut KeyEvent| bubble_hits.set(bubble_hits.get() + 1)}>
+                    <Checkbox checked={false} render={as_button()} aria:label="PolyBtnCb" />
+                    <Switch checked={false} render={as_button()} aria:label="PolyBtnSw" />
+                    <RadioGroup context={radio_ctx} aria:label="PolyBtnGroup">
+                        <Radio context={radio_ctx} value="a" render={as_button()} aria:label="PolyBtnRadioA" />
+                        <Radio context={radio_ctx} value="b" render={as_button()} aria:label="PolyBtnRadioB" />
+                    </RadioGroup>
+                </view>
+            }
+        }
+    })
+    .expect("mount polymorphic button controls");
+
+    let snap = rt.presentation().expect("snap");
+    let cb_id = labeled(&snap, "PolyBtnCb").id();
+    let sw_id = labeled(&snap, "PolyBtnSw").id();
+    let rb_id = labeled(&snap, "PolyBtnRadioB").id();
+
+    let ctrl = Modifiers::new(false, true, false, false);
+    let alt = Modifiers::new(false, false, true, false);
+    let meta = Modifiers::new(false, false, false, true);
+
+    for (target, label) in [
+        (cb_id, "PolyBtnCb"),
+        (sw_id, "PolyBtnSw"),
+        (rb_id, "PolyBtnRadioB"),
+    ] {
+        rt.focus_node(target).expect("focus");
+        for mods in [ctrl, alt, meta] {
+            let before_bubbles = bubble_hits.get();
+            rt.dispatch_intent(Intent::keydown(target, Key::Enter, mods))
+                .expect("modified enter");
+            assert!(
+                bubble_hits.get() > before_bubbles,
+                "{label} must preserve shortcut bubbling on modified Enter"
+            );
+        }
+        let before_bubbles = bubble_hits.get();
+        rt.dispatch_intent(Intent::keydown(target, Key::Space, ctrl))
+            .expect("ctrl+space down");
+        rt.dispatch_intent(Intent::keyup(target, Key::Space, ctrl))
+            .expect("ctrl+space up");
+        assert!(
+            bubble_hits.get() > before_bubbles,
+            "{label} must preserve shortcut bubbling on Ctrl+Space"
+        );
+    }
+
+    assert_eq!(
+        checked(&rt, "PolyBtnCb"),
+        Some(false),
+        "Checkbox must not toggle on modified Enter/Space"
+    );
+    assert_eq!(
+        checked(&rt, "PolyBtnSw"),
+        Some(false),
+        "Switch must not toggle on modified Enter/Space"
+    );
+    assert_eq!(
+        selected(&rt, "PolyBtnRadioB"),
+        Some(false),
+        "Radio must not select on modified Enter/Space"
+    );
+}

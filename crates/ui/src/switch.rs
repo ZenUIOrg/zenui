@@ -499,19 +499,23 @@ pub fn Switch(
         }))
         .attr(on_keydown(move |event: &mut KeyEvent| {
             let modifiers = event.modifiers();
-            if modifiers.control() || modifiers.alt() || modifiers.meta() {
-                return;
-            }
+            let has_modifier = modifiers.control() || modifiers.alt() || modifiers.meta();
             match event.key() {
                 Key::Space => {
+                    if has_modifier {
+                        // 即使多态渲染为原生 `<button>`，带修饰键的 Space 也不应触发默认点击激活，
+                        // 同时保留外层快捷键冒泡。
+                        event.prevent_default();
+                        return;
+                    }
                     event.consume();
                     if !event.repeat() {
                         key_core.activate(None, None, Some(ChangeSource::Keyboard));
                     }
                 }
                 Key::Enter => {
-                    // 遵循 APG：即使多态渲染为原生 `<button>`，Enter 也不触发开关切换，
-                    // 仅阻止默认点击激活，保留外层表单或对话框对 Enter 的冒泡处理。
+                    // 遵循 APG：即使多态渲染为原生 `<button>`（含带修饰键组合），Enter 也不触发
+                    // 开关切换，仅阻止默认点击激活，保留外层表单或对话框对 Enter 的冒泡处理。
                     event.prevent_default();
                 }
                 _ => {}

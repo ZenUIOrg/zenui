@@ -17,8 +17,8 @@ use zenui_macro::{component, view};
 use zenui_runtime::model::{FilterId, FilterSpec, Row, RowId, SchemaBuilder, Store as RowStore};
 use zenui_runtime::{
     BlurEvent, DeadlineRegistration, DeadlineSource, DeadlineSourceError, FocusEvent, InputEvent,
-    KeyEvent, MountError, PointerEvent, PointerEventKind, PreparedDeadlines, Read, RowView,
-    element_ref, memo, mount_cx,
+    KeyEvent, MountError, PointerEvent, PointerEventKind, PreparedDeadlines, Read, RowView, Signal,
+    element_ref, memo, mount_cx, signal,
 };
 #[allow(
     unused_imports,
@@ -44,8 +44,8 @@ fn apply_shared_data_attrs(core: &Rc<SliderCore>, mut part: PartContext) -> Part
         "data-horizontal"
     };
     let dragging = {
-        let d = core.dragging_thumb;
-        Read::from(memo(move || d.try_get().ok().flatten().is_some()))
+        let core = Rc::clone(core);
+        Read::from(memo(move || core.dragging_thumb_tracked().is_some()))
     };
     part = part
         .attr(attr("data-orientation", orient_str))
@@ -116,10 +116,12 @@ pub fn SliderControl(
         return Err(MountError::Component("SliderControl"));
     }
     let mut cx = mount_cx()?;
+    let alive_sig = signal(true);
+    let control_id = core.register_control(alive_sig);
     let cleanup_core = Rc::downgrade(&core);
     cx.on_cleanup(move || {
         if let Some(core) = cleanup_core.upgrade() {
-            core.clear_drag_on_cleanup();
+            core.clear_drag_on_cleanup(control_id);
         }
     })?;
     if !core.disabled.is_static_false() || !core.read_only.is_static_false() {
@@ -146,7 +148,6 @@ pub fn SliderControl(
     let control_disabled = {
         let dis = core.disabled.clone();
         let ro = core.read_only.clone();
-        let drag = core.dragging_thumb;
         let gate_core = Rc::clone(&core);
         Read::from(memo(move || {
             let is_dis = dis.current_or(true);
@@ -154,7 +155,7 @@ pub fn SliderControl(
             if is_dis || is_ro {
                 gate_core.note_gate_blocked_in_memo();
             }
-            is_dis && drag.try_get().ok().flatten().is_none()
+            is_dis && gate_core.dragging_thumb_tracked().is_none()
         }))
     };
 
@@ -170,7 +171,7 @@ pub fn SliderControl(
             ))
             .css_style("position", "relative")
             .attr(on_pointer_down(move |event: &mut PointerEvent| {
-                if core_down.on_pointer(event) {
+                if core_down.on_pointer(control_id, event) {
                     event.consume();
                 }
             }))
@@ -178,23 +179,23 @@ pub fn SliderControl(
                 if !matches!(
                     event.kind(),
                     PointerEventKind::Enter | PointerEventKind::Leave
-                ) && core_move.on_pointer(event)
+                ) && core_move.on_pointer(control_id, event)
                 {
                     event.consume();
                 }
             }))
             .attr(on_pointer_up(move |event: &mut PointerEvent| {
-                if core_up.on_pointer(event) {
+                if core_up.on_pointer(control_id, event) {
                     event.consume();
                 }
             }))
             .attr(on_pointer_cancel(move |event: &mut PointerEvent| {
-                if core_cancel.on_pointer(event) {
+                if core_cancel.on_pointer(control_id, event) {
                     event.consume();
                 }
             }))
             .attr(on_lost_pointer_capture(move |event: &mut PointerEvent| {
-                if core_lost.on_pointer(event) {
+                if core_lost.on_pointer(control_id, event) {
                     event.consume();
                 }
             }))
@@ -311,12 +312,12 @@ pub fn SliderThumb(
         return Err(MountError::Component("SliderThumb"));
     }
     let el_ref = element_ref();
-    core.register_thumb(index, el_ref);
-    let cleanup_core = Rc::downgrade(&core);
     let mut cx = mount_cx()?;
+    let thumb_id = core.register_thumb(index, el_ref, cx.owner())?;
+    let cleanup_core = Rc::downgrade(&core);
     cx.on_cleanup(move || {
         if let Some(core) = cleanup_core.upgrade() {
-            core.unregister_thumb(index, el_ref);
+            core.unregister_thumb(thumb_id);
         }
     })?;
 
@@ -326,7 +327,7 @@ pub fn SliderThumb(
         let core = Rc::clone(&core);
         Read::from(memo(move || {
             let vals = core.values_tracked();
-            let v = vals.get(index).copied().unwrap_or(range.min);
+            let v = SliderCore::thumb_value_for(&vals, index, range.min);
             format_num(v)
         }))
     };
@@ -348,7 +349,7 @@ pub fn SliderThumb(
         let core = Rc::clone(&core);
         Read::from(memo(move || {
             let vals = core.values_tracked();
-            let v = vals.get(index).copied().unwrap_or(range.min);
+            let v = SliderCore::thumb_value_for(&vals, index, range.min);
             core.format_one(v)
         }))
     };
@@ -359,8 +360,8 @@ pub fn SliderThumb(
         }))
     };
     let thumb_dragging = {
-        let drag = core.dragging_thumb;
-        Read::from(memo(move || drag.try_get().ok().flatten() == Some(index)))
+        let core = Rc::clone(&core);
+        Read::from(memo(move || core.dragging_thumb_tracked() == Some(index)))
     };
     let thumb_last_active = {
         let last = core.last_active_thumb;
@@ -552,44 +553,48 @@ impl FilterSpec<ThumbRow> for AllThumbsFilter {
 fn sync_extra_thumb_rows(
     store: &RowStore<ThumbRow>,
     row_ids: &RefCell<Vec<RowId>>,
+    synced_extra: Signal<usize>,
     base_count: usize,
     total_target: usize,
 ) {
     let extra_target = total_target.max(1).saturating_sub(base_count);
-    let mut ids = row_ids.borrow_mut();
-    while ids.len() < extra_target {
-        let idx = base_count + ids.len();
-        if let Ok((id, _)) = store.insert(ThumbRow { index: idx }) {
-            ids.push(id);
-        } else {
-            break;
+    let new_len = {
+        let mut ids = row_ids.borrow_mut();
+        while ids.len() < extra_target {
+            let idx = base_count + ids.len();
+            if let Ok((id, _)) = store.insert(ThumbRow { index: idx }) {
+                ids.push(id);
+            } else {
+                break;
+            }
         }
-    }
-    while ids.len() > extra_target {
-        if let Some(id) = ids.pop() {
-            let _ = store.remove(id);
+        while ids.len() > extra_target {
+            if let Some(id) = ids.pop() {
+                let _ = store.remove(id);
+            }
         }
-    }
+        ids.len()
+    };
+    synced_extra.set(new_len);
 }
 
 struct ThumbCountSyncSource {
     core: Weak<SliderCore>,
     store: RowStore<ThumbRow>,
     row_ids: Rc<RefCell<Vec<RowId>>>,
+    latest_count: Rc<Cell<usize>>,
+    synced_extra: Signal<usize>,
     base_count: usize,
     due: bool,
 }
 
 impl DeadlineSource for ThumbCountSyncSource {
     fn next_timeout(&mut self) -> Result<Option<Duration>, DeadlineSourceError> {
-        let Some(core) = self.core.upgrade() else {
+        if self.core.upgrade().is_none() {
             return Ok(None);
-        };
-        let extra_target = core
-            .current_values()
-            .len()
-            .max(1)
-            .saturating_sub(self.base_count);
+        }
+        // Query/Prepare 阶段未安装 runtime 上下文，只能读取纯本地 `latest_count` Cell。
+        let extra_target = self.latest_count.get().saturating_sub(self.base_count);
         if self.row_ids.borrow().len() != extra_target {
             Ok(Some(Duration::ZERO))
         } else {
@@ -598,15 +603,11 @@ impl DeadlineSource for ThumbCountSyncSource {
     }
 
     fn prepare(&mut self) -> Result<Option<PreparedDeadlines>, DeadlineSourceError> {
-        let Some(core) = self.core.upgrade() else {
+        if self.core.upgrade().is_none() {
             self.due = false;
             return Ok(None);
-        };
-        let extra_target = core
-            .current_values()
-            .len()
-            .max(1)
-            .saturating_sub(self.base_count);
+        }
+        let extra_target = self.latest_count.get().saturating_sub(self.base_count);
         if self.row_ids.borrow().len() != extra_target {
             self.due = true;
             Ok(Some(PreparedDeadlines::new(1)))
@@ -620,11 +621,14 @@ impl DeadlineSource for ThumbCountSyncSource {
         if self.due {
             self.due = false;
             if let Some(core) = self.core.upgrade() {
+                let len = core.current_values().len().max(1);
+                self.latest_count.set(len);
                 sync_extra_thumb_rows(
                     &self.store,
                     &self.row_ids,
+                    self.synced_extra,
                     self.base_count,
-                    core.current_values().len(),
+                    len,
                 );
             }
         }
@@ -654,13 +658,7 @@ impl SliderContext {
         }
 
         let factory: Rc<dyn Fn(usize) -> MountResult<MountPlan>> = Rc::new(factory);
-        let mut nodes = Vec::with_capacity(initial_count + 1);
-        for index in 0..initial_count {
-            let vis_core = Rc::clone(&core);
-            let visible = Read::from(memo(move || vis_core.values_tracked().len().max(1) > index));
-            let f = Rc::clone(&factory);
-            nodes.push(show(visible, move || f(index), None));
-        }
+        let latest_count = Rc::new(Cell::new(initial_count));
 
         // 附加行存储初始为空，避免在 `<Show>` 结构 staging 期间写入存储触发 StructureWriteRejected。
         let schema = SchemaBuilder::new()
@@ -669,6 +667,9 @@ impl SliderContext {
             .map_err(|_| MountError::Component("Slider"))?;
         let store = RowStore::new(schema);
         let row_ids: Rc<RefCell<Vec<RowId>>> = Rc::new(RefCell::new(Vec::new()));
+        // 唯一真实来源：记录已同步到 `RowStore` 的附加行数，由 `observe_open` 与 `ThumbCountSyncSource`
+        // 共同更新，彻底消除双轨影子状态与 `dispatch_tick`/`settle_observations` 交错漂移。
+        let synced_extra = signal(0usize);
 
         let mut cx = mount_cx()?;
         let deadline_reg: Rc<RefCell<Option<DeadlineRegistration>>> = Rc::new(RefCell::new(None));
@@ -676,6 +677,8 @@ impl SliderContext {
             core: Rc::downgrade(&core),
             store: store.clone(),
             row_ids: Rc::clone(&row_ids),
+            latest_count: Rc::clone(&latest_count),
+            synced_extra,
             base_count: initial_count,
             due: false,
         })?;
@@ -687,32 +690,43 @@ impl SliderContext {
             }
         })?;
 
-        let last_count = Cell::new(initial_count);
-        let parity = Cell::new(false);
-        let count_core = Rc::clone(&core);
-        let reg_for_memo = Rc::clone(&deadline_reg);
-        let count_parity = Read::from(memo(move || {
-            let n = count_core.values_tracked().len().max(1);
-            if n != last_count.get() {
-                last_count.set(n);
-                parity.set(!parity.get());
-                if let Some(reg) = reg_for_memo.borrow().as_ref() {
+        let mut nodes = Vec::with_capacity(initial_count + 1);
+        for index in 0..initial_count {
+            let vis_core = Rc::clone(&core);
+            let count_hook =
+                (index == 0).then(|| (Rc::clone(&latest_count), Rc::clone(&deadline_reg)));
+            let visible = Read::from(memo(move || {
+                let len = vis_core.values_tracked().len().max(1);
+                if let Some((cell, reg_slot)) = &count_hook
+                    && cell.replace(len) != len
+                    && let Some(reg) = reg_slot.borrow().as_ref()
+                {
                     let _ = reg.note_schedule_changed();
                 }
-            }
-            parity.get()
+                len > index
+            }));
+            let f = Rc::clone(&factory);
+            nodes.push(show(visible, move || f(index), None));
+        }
+
+        let count_core = Rc::clone(&core);
+        let needs_sync = Read::from(memo(move || {
+            let extra_target = count_core
+                .values_tracked()
+                .len()
+                .max(1)
+                .saturating_sub(initial_count);
+            extra_target != synced_extra.try_get().unwrap_or(0)
         }));
         let obs_core = Rc::downgrade(&core);
         let obs_store = store.clone();
         let obs_ids = Rc::clone(&row_ids);
-        let _ = cx.observe_open(count_parity, move |_| {
-            if let Some(core) = obs_core.upgrade() {
-                sync_extra_thumb_rows(
-                    &obs_store,
-                    &obs_ids,
-                    initial_count,
-                    core.current_values().len(),
-                );
+        let obs_latest = Rc::clone(&latest_count);
+        let _ = cx.observe_open(needs_sync, move |pending| {
+            if pending && let Some(core) = obs_core.upgrade() {
+                let len = core.current_values().len().max(1);
+                obs_latest.set(len);
+                sync_extra_thumb_rows(&obs_store, &obs_ids, synced_extra, initial_count, len);
             }
         })?;
 

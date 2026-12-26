@@ -237,3 +237,106 @@ fn keyboard_and_geometry_respect_rtl_and_vertical_axes() {
     );
     assert_eq!(value_at(0.5, range), 50.0);
 }
+
+#[test]
+fn high_precision_huge_span_and_irrational_step_grid_invariants() {
+    // 1. 超过 10 位小数的步长与下限不得被截断到 0 或产出 value < min。
+    let tiny = SliderRange {
+        min: 1e-12,
+        max: 1e-11,
+        step: 1e-12,
+        large_step: 5e-12,
+        min_steps_between_thumbs: 0,
+    };
+    assert!(tiny.is_valid());
+    assert_eq!(tiny.snap(tiny.min), 1e-12);
+    assert_eq!(tiny.snap(5e-12), 5e-12);
+    assert_eq!(tiny.max_on_grid(), 1e-11);
+    assert_eq!(format_default_value(1e-12, tiny), "0.000000000001");
+
+    let tiny_min = SliderRange {
+        min: 1e-12,
+        max: 1.0,
+        step: 1.0,
+        large_step: 1.0,
+        min_steps_between_thumbs: 0,
+    };
+    assert_eq!(tiny_min.snap(tiny_min.min), 1e-12);
+    assert!(tiny_min.snap(tiny_min.min) >= tiny_min.min);
+    assert_eq!(tiny_min.max_on_grid(), 1e-12);
+
+    let tiny_step = SliderRange {
+        min: 0.0,
+        max: 1.0,
+        step: 1e-12,
+        large_step: 1e-11,
+        min_steps_between_thumbs: 0,
+    };
+    assert_eq!(tiny_step.snap(1e-12), 1e-12);
+    assert_eq!(tiny_step.max_on_grid(), 1.0);
+
+    // 2. 超大步数区间（1e9 / 0.1 == 1e10）不受绝对 +1e-9 ULP 下溢影响。
+    let huge = SliderRange {
+        min: 0.0,
+        max: 1e9,
+        step: 0.1,
+        large_step: 10.0,
+        min_steps_between_thumbs: 1,
+    };
+    assert_eq!(huge.max_on_grid(), 1e9);
+    assert_eq!(huge.snap(1e9), 1e9);
+    assert!(huge.can_fit_thumbs(2));
+
+    // 3. 非整除边界（0.2999999999 step 0.1）绝不越过 max。
+    let below_three = SliderRange {
+        min: 0.0,
+        max: 0.299_999_999_9,
+        step: 0.1,
+        large_step: 0.2,
+        min_steps_between_thumbs: 0,
+    };
+    assert_eq!(below_three.max_on_grid(), 0.2);
+    assert!(below_three.max_on_grid() <= below_three.max);
+
+    // 4. 非有限十进制分数（1/3）不被错误截断且始终满足 min <= snap(raw) <= max_on_grid <= max。
+    let third_min = SliderRange {
+        min: 1.0 / 3.0,
+        max: 2.0,
+        step: 1.0,
+        large_step: 1.0,
+        min_steps_between_thumbs: 0,
+    };
+    assert_eq!(third_min.snap(third_min.min), third_min.min);
+    assert!(third_min.max_on_grid() <= third_min.max);
+
+    let third_step = SliderRange {
+        min: 0.0,
+        max: 1.0,
+        step: 1.0 / 3.0,
+        large_step: 1.0 / 3.0,
+        min_steps_between_thumbs: 0,
+    };
+    for raw in [-1.0, 0.0, 0.2, 0.5, 0.8, 1.0, 2.0] {
+        let s = third_step.snap(raw);
+        assert!(s >= third_step.min && s <= third_step.max_on_grid());
+        assert!(third_step.max_on_grid() <= third_step.max);
+    }
+
+    // 5. 不可行动态多值（超出 can_fit_thumbs）时每个 thumb 仍严格满足 lower <= value <= upper。
+    let crowded = SliderRange {
+        min: 0.0,
+        max: 100.0,
+        step: 10.0,
+        large_step: 20.0,
+        min_steps_between_thumbs: 3,
+    };
+    assert!(!crowded.can_fit_thumbs(5));
+    let vals = normalize_values(&[60.0, 70.0, 80.0, 90.0, 100.0], crowded);
+    for (idx, &v) in vals.iter().enumerate() {
+        let (lo, hi) = thumb_bounds(&vals, idx, crowded);
+        assert!(
+            lo <= v && v <= hi && lo >= crowded.min && hi <= crowded.max_on_grid(),
+            "thumb {idx} violates bounds: value={v}, bounds=({lo}, {hi})"
+        );
+    }
+}

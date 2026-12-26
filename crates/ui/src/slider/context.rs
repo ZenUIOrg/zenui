@@ -8,9 +8,9 @@ use zenui_behavior::kernel::{
     ChangeDetails, ChangeReason, ChangeSource, CommitDetails, resolve_source,
 };
 use zenui_runtime::{
-    BlurEvent, ElementRef, ElementRefError, EventSource, FocusEvent, Key, Memo, MouseButton,
-    NodeId, Once, PointerEvent, PointerEventKind, PointerType, Read, Signal, element_ref, memo,
-    signal,
+    BlurEvent, ElementRef, ElementRefError, EventSource, FocusEvent, Key, Memo, MountError,
+    MouseButton, NodeId, Once, Owner, PointerEvent, PointerEventKind, PointerType, Read, Signal,
+    element_ref, memo, signal,
 };
 use zenui_style::Direction;
 use zenui_view::{HitLevel, Point};
@@ -501,18 +501,30 @@ impl SliderController {
 
 struct DragSession {
     pointer_id: u32,
+    control_id: u64,
     active_thumb: Option<usize>,
     /// 重叠 thumb 堆叠（按下在重合点时等首次移动方向仲裁）。
     pending_stack: Vec<usize>,
     press_value: f64,
+    start_values: Vec<f64>,
+    last_committed: Option<Vec<f64>>,
     changed: bool,
     commit_reason: ChangeReason,
     commit_source: ChangeSource,
     track_level: Option<HitLevel>,
 }
 
+struct RegisteredThumb {
+    id: u64,
+    index: usize,
+    element: ElementRef,
+    owner: Owner,
+}
+
 pub(crate) struct SliderCore {
     pub(crate) range: SliderRange,
+    mount_valid: bool,
+    fixed_thumb_count: usize,
     pub(crate) orientation: SliderOrientation,
     pub(crate) direction: DirectionProp,
     pub(crate) thumb_alignment: SliderThumbAlignment,
@@ -532,7 +544,13 @@ pub(crate) struct SliderCore {
     pub(crate) track_ref: ElementRef,
     on_value_change: Option<SliderChange>,
     on_value_commit: Option<SliderCommit>,
-    thumbs: RefCell<Vec<(usize, ElementRef)>>,
+    next_thumb_id: Cell<u64>,
+    thumbs: RefCell<Vec<RegisteredThumb>>,
+    next_control_id: Cell<u64>,
+    /// 当前已挂载 `SliderControl` 的存活哨兵信号（挂在 `SliderControl` 自身 owner 上）；
+    /// 拖拽中卸载 `SliderControl` 时随 owner 自动释放并触发存活 `data-dragging` 派生同一 turn 清零，
+    /// 无需在 cleanup 中调用 `Signal::set`。
+    control_alive: RefCell<Option<(u64, Signal<bool>)>>,
     drag: RefCell<Option<DragSession>>,
     /// 拖拽期间一旦 `disabled` 或 `read_only` 变真即置位，即使之后在无指针事件期间切回 `false`
     /// 也保证原拖拽会话作废、不再继续移动或提交。
@@ -557,11 +575,16 @@ impl SliderCore {
         on_value_change: Option<SliderChange>,
         on_value_commit: Option<SliderCommit>,
     ) -> Self {
-        let initial = normalize_values(&source.read_once(), range);
+        let initial_raw = source.read_once();
+        let initial = normalize_values(&initial_raw, range);
+        let mount_valid = range.can_fit_thumbs(initial_raw.len().max(1));
+        let fixed_thumb_count = initial.len().max(1);
         let disabled_read = disabled.as_fail_closed_read();
         let read_only_read = read_only.as_fail_closed_read();
         Self {
             range,
+            mount_valid,
+            fixed_thumb_count,
             orientation,
             direction,
             thumb_alignment,
@@ -579,18 +602,39 @@ impl SliderCore {
             track_ref: element_ref(),
             on_value_change,
             on_value_commit,
+            next_thumb_id: Cell::new(1),
             thumbs: RefCell::new(Vec::new()),
+            next_control_id: Cell::new(1),
+            control_alive: RefCell::new(None),
             drag: RefCell::new(None),
             drag_invalidated_by_gate: Cell::new(false),
         }
     }
 
     pub(crate) fn is_mount_valid(&self) -> bool {
-        self.range.can_fit_thumbs(self.current_values().len())
+        self.mount_valid
     }
 
     pub(crate) fn is_dynamic_thumb_count(&self) -> bool {
         self.source.is_dynamic_vec()
+    }
+
+    pub(crate) fn register_control(&self, alive_sig: Signal<bool>) -> u64 {
+        let id = self.next_control_id.get();
+        self.next_control_id.set(id.wrapping_add(1));
+        *self.control_alive.borrow_mut() = Some((id, alive_sig));
+        id
+    }
+
+    /// 响应式读取当前仍在拖拽的 thumb；若 `SliderControl` 在拖拽途中卸载，`control_alive`
+    /// 随其 owner 释放并在同一 turn 失效下游，确保幸存部件立刻清零 `data-dragging`。
+    pub(crate) fn dragging_thumb_tracked(&self) -> Option<usize> {
+        let thumb = self.dragging_thumb.try_get().ok().flatten()?;
+        let alive_sig = self.control_alive.borrow().map(|(_, s)| s);
+        if alive_sig.is_none_or(|s| s.try_get() != Ok(true)) {
+            return None;
+        }
+        self.drag.borrow().is_some().then_some(thumb)
     }
 
     pub(crate) fn current_values(&self) -> Vec<f64> {
@@ -626,16 +670,34 @@ impl SliderCore {
             .join(" – ")
     }
 
-    pub(crate) fn register_thumb(&self, index: usize, el: ElementRef) {
-        let mut thumbs = self.thumbs.borrow_mut();
-        thumbs.retain(|(i, _)| *i != index);
-        thumbs.push((index, el));
+    pub(crate) fn register_thumb(
+        &self,
+        index: usize,
+        element: ElementRef,
+        owner: Owner,
+    ) -> Result<u64, MountError> {
+        {
+            let thumbs = self.thumbs.borrow();
+            if thumbs
+                .iter()
+                .any(|t| t.index == index && !t.owner.is_being_replaced())
+            {
+                return Err(MountError::Component("SliderThumb"));
+            }
+        }
+        let id = self.next_thumb_id.get();
+        self.next_thumb_id.set(id.wrapping_add(1));
+        self.thumbs.borrow_mut().push(RegisteredThumb {
+            id,
+            index,
+            element,
+            owner,
+        });
+        Ok(id)
     }
 
-    pub(crate) fn unregister_thumb(&self, index: usize, el: ElementRef) {
-        self.thumbs
-            .borrow_mut()
-            .retain(|(i, existing)| !(*i == index && *existing == el));
+    pub(crate) fn unregister_thumb(&self, id: u64) {
+        self.thumbs.borrow_mut().retain(|t| t.id != id);
     }
 
     fn is_internal_node(&self, node: NodeId) -> bool {
@@ -647,10 +709,12 @@ impl SliderCore {
         {
             return true;
         }
-        self.thumbs
-            .borrow()
-            .iter()
-            .any(|(_, el)| el.anchor().is_ok_and(|a| a.presentation_key() == key))
+        self.thumbs.borrow().iter().any(|t| {
+            !t.owner.is_being_replaced()
+                && t.element
+                    .anchor()
+                    .is_ok_and(|a| a.presentation_key() == key)
+        })
     }
 
     pub(crate) fn focus_thumb(&self, index: usize) -> Result<(), ElementRefError> {
@@ -658,8 +722,8 @@ impl SliderCore {
             .thumbs
             .borrow()
             .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, el)| *el);
+            .find(|t| t.index == index && !t.owner.is_being_replaced())
+            .map(|t| t.element);
         match el {
             Some(el) => el.focus(),
             None => Err(ElementRefError::Unbound),
@@ -671,9 +735,16 @@ impl SliderCore {
         thumb_bounds(&vals, index, self.range)
     }
 
+    pub(crate) fn thumb_value_for(vals: &[f64], index: usize, min: f64) -> f64 {
+        vals.get(index)
+            .or_else(|| vals.last())
+            .copied()
+            .unwrap_or(min)
+    }
+
     pub(crate) fn thumb_percent_tracked(&self, index: usize) -> f32 {
         let vals = self.values_tracked();
-        let v = vals.get(index).copied().unwrap_or(self.range.min);
+        let v = Self::thumb_value_for(&vals, index, self.range.min);
         percent_of(v, self.range)
     }
 
@@ -709,20 +780,36 @@ impl SliderCore {
         true
     }
 
+    /// 决定 `on_value_commit` 发布的最终值：非受控或受控源在 `on_value_change` 中已同步更新/夹取时
+    /// 发布最新权威值；受控源未同步收敛（如仅在 `on_value_commit` 写回或异步确认）时发布本次提案值。
+    fn resolve_committed_values(&self, before: &[f64], proposed: Vec<f64>) -> Vec<f64> {
+        let after = self.current_values();
+        if self.source.is_controlled() && after == before {
+            proposed
+        } else {
+            after
+        }
+    }
+
     fn set_all_values(
         &self,
         values: &[f64],
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) -> bool {
-        if self.disabled.read_once_or(true)
-            || self.read_only.read_once_or(true)
-            || !self.range.can_fit_thumbs(values.len().max(1))
-        {
+        if self.disabled.read_once_or(true) || self.read_only.read_once_or(true) {
             return false;
         }
+        if !self.is_dynamic_thumb_count() {
+            if values.len() != self.fixed_thumb_count {
+                return false;
+            }
+        } else if values.is_empty() || !self.range.can_fit_thumbs(values.len()) {
+            return false;
+        }
+        let before = self.current_values();
         let next = normalize_values(values, self.range);
-        if next == self.current_values() {
+        if next == before {
             return false;
         }
         let resolved = resolve_source(reason, source, None);
@@ -730,7 +817,7 @@ impl SliderCore {
             return false;
         }
         if let Some(commit) = &self.on_value_commit {
-            let final_vals = self.current_values();
+            let final_vals = self.resolve_committed_values(&before, next);
             commit.emit(
                 &final_vals,
                 SliderCommitDetails::new(CommitDetails::new(reason, resolved), None),
@@ -792,12 +879,23 @@ impl SliderCore {
         }
     }
 
-    pub(crate) fn clear_drag_on_cleanup(&self) {
-        self.drag_invalidated_by_gate.set(false);
-        self.drag.borrow_mut().take();
+    pub(crate) fn clear_drag_on_cleanup(&self, control_id: u64) {
+        if self
+            .drag
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.control_id == control_id)
+        {
+            self.drag_invalidated_by_gate.set(false);
+            self.drag.borrow_mut().take();
+        }
+        let mut alive = self.control_alive.borrow_mut();
+        if alive.is_some_and(|(id, _)| id == control_id) {
+            *alive = None;
+        }
     }
 
-    pub(crate) fn on_pointer(&self, event: &PointerEvent) -> bool {
+    pub(crate) fn on_pointer(&self, control_id: u64, event: &PointerEvent) -> bool {
         let kind = event.kind();
         let pointer_id = event.pointer_id();
         let source = ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
@@ -832,11 +930,18 @@ impl SliderCore {
                 self.dragging_thumb.set(Some(focus_idx));
 
                 let mut changed = false;
+                let mut last_committed = None;
                 if let Some(thumb) = picked
                     && let Some(next) = move_thumb(&values, thumb, pressed_val, self.range)
+                    && self.commit_values(
+                        next.clone(),
+                        Some(thumb),
+                        ChangeReason::TrackPress,
+                        source,
+                    )
                 {
-                    changed =
-                        self.commit_values(next, Some(thumb), ChangeReason::TrackPress, source);
+                    changed = true;
+                    last_committed = Some(self.resolve_committed_values(&values, next));
                 }
 
                 // 若按下回调把控件切为禁用或只读，立即释放捕获并中止建立拖拽会话。
@@ -848,9 +953,12 @@ impl SliderCore {
 
                 *self.drag.borrow_mut() = Some(DragSession {
                     pointer_id,
+                    control_id,
                     active_thumb: picked,
                     pending_stack: stack,
                     press_value: pressed_val,
+                    start_values: values,
+                    last_committed,
                     changed,
                     commit_reason: ChangeReason::TrackPress,
                     commit_source: source,
@@ -859,7 +967,14 @@ impl SliderCore {
                 true
             }
             PointerEventKind::Move => {
-                let (cached_level, active_thumb, pending_stack, press_value) = {
+                let (
+                    cached_level,
+                    active_thumb,
+                    pending_stack,
+                    press_value,
+                    start_values,
+                    last_committed,
+                ) = {
                     let guard = self.drag.borrow();
                     let Some(session) = guard.as_ref() else {
                         return false;
@@ -872,6 +987,8 @@ impl SliderCore {
                         session.active_thumb,
                         session.pending_stack.clone(),
                         session.press_value,
+                        session.start_values.clone(),
+                        session.last_committed.clone(),
                     )
                 };
                 if self.drag_invalidated_by_gate.get()
@@ -906,18 +1023,33 @@ impl SliderCore {
                     return true;
                 };
                 let values = self.current_values();
-                if let Some(next) = move_thumb(&values, thumb, raw_val, self.range)
-                    && self.commit_values(next, Some(thumb), ChangeReason::Drag, source)
-                    && let Some(s) = self.drag.borrow_mut().as_mut()
-                {
-                    s.changed = true;
-                    s.commit_reason = ChangeReason::Drag;
-                    s.commit_source = source;
+                let base_values = if self.source.is_controlled() && values == start_values {
+                    last_committed.as_deref().unwrap_or(values.as_slice())
+                } else {
+                    values.as_slice()
+                };
+                if let Some(next) = move_thumb(base_values, thumb, raw_val, self.range) {
+                    if self.commit_values(next.clone(), Some(thumb), ChangeReason::Drag, source) {
+                        let resolved_vals = self.resolve_committed_values(&values, next);
+                        if let Some(s) = self.drag.borrow_mut().as_mut() {
+                            s.changed = true;
+                            s.commit_reason = ChangeReason::Drag;
+                            s.commit_source = source;
+                            s.last_committed = Some(resolved_vals);
+                        }
+                    }
+                    // 对称于 Down：若 Move 期间的回调切换了禁用或只读，立即取消并释放捕获。
+                    if self.drag_invalidated_by_gate.get()
+                        || self.disabled.read_once_or(true)
+                        || self.read_only.read_once_or(true)
+                    {
+                        self.cancel_drag(pointer_id);
+                        return true;
+                    }
                 }
                 true
             }
             PointerEventKind::Up => {
-                let invalidated = self.drag_invalidated_by_gate.replace(false);
                 let finished = {
                     let mut guard = self.drag.borrow_mut();
                     if guard.as_ref().is_some_and(|s| s.pointer_id == pointer_id) {
@@ -929,6 +1061,8 @@ impl SliderCore {
                 let Some(session) = finished else {
                     return false;
                 };
+                // 仅在确认抬起属于当前活动拖拽会话后才消费作废标记，避免无关指针抬起清除门控作废态。
+                let invalidated = self.drag_invalidated_by_gate.replace(false);
                 let _ = self.control_ref.release_pointer();
                 self.dragging_thumb.set(None);
                 if !invalidated
@@ -937,7 +1071,13 @@ impl SliderCore {
                     && !self.read_only.read_once_or(true)
                     && let Some(commit) = &self.on_value_commit
                 {
-                    let final_vals = self.current_values();
+                    let after = self.current_values();
+                    let final_vals = if self.source.is_controlled() && after == session.start_values
+                    {
+                        session.last_committed.unwrap_or(after)
+                    } else {
+                        after
+                    };
                     commit.emit(
                         &final_vals,
                         SliderCommitDetails::new(
@@ -989,13 +1129,31 @@ impl SliderCore {
     }
 
     pub(crate) fn on_control_focus_proxy(&self, _event: &FocusEvent) {
-        let idx = self
+        let preferred = self
             .last_active_thumb
             .try_get_once()
             .ok()
             .flatten()
             .unwrap_or(0);
-        let _ = self.focus_thumb(idx);
+        if self.focus_thumb(preferred).is_ok() {
+            return;
+        }
+        if preferred != 0 && self.focus_thumb(0).is_ok() {
+            self.last_active_thumb.set(Some(0));
+            return;
+        }
+        let fallback = self
+            .thumbs
+            .borrow()
+            .iter()
+            .filter(|t| !t.owner.is_being_replaced())
+            .min_by_key(|t| t.index)
+            .map(|t| (t.index, t.element));
+        if let Some((idx, el)) = fallback
+            && el.focus().is_ok()
+        {
+            self.last_active_thumb.set(Some(idx));
+        }
     }
 
     pub(crate) fn on_key(&self, index: usize, key: Key, shift: bool) -> bool {
@@ -1020,14 +1178,14 @@ impl SliderCore {
         self.last_active_thumb.set(Some(index));
         if let Some(next) = move_thumb(&values, index, target, self.range)
             && self.commit_values(
-                next,
+                next.clone(),
                 Some(index),
                 ChangeReason::StepKey,
                 ChangeSource::Keyboard,
             )
             && let Some(commit) = &self.on_value_commit
         {
-            let final_vals = self.current_values();
+            let final_vals = self.resolve_committed_values(&values, next);
             commit.emit(
                 &final_vals,
                 SliderCommitDetails::new(
@@ -1053,14 +1211,14 @@ impl SliderCore {
         let resolved = resolve_source(ChangeReason::AccessibilityAdjust, source, None);
         if let Some(next) = move_thumb(&values, index, raw, self.range)
             && self.commit_values(
-                next,
+                next.clone(),
                 Some(index),
                 ChangeReason::AccessibilityAdjust,
                 resolved,
             )
             && let Some(commit) = &self.on_value_commit
         {
-            let final_vals = self.current_values();
+            let final_vals = self.resolve_committed_values(&values, next);
             commit.emit(
                 &final_vals,
                 SliderCommitDetails::new(

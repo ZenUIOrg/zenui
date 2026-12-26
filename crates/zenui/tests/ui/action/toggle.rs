@@ -674,3 +674,299 @@ fn toggle_group_initial_pressed_tab_stop_dynamic_document_order_no_inversion_and
         .expect_err("omitted value on grouped Toggle must fail");
     assert!(matches!(omitted_err, MountError::Component("Toggle")));
 }
+
+#[test]
+fn toggle_group_replacement_for_reorder_reentrant_disabled_and_live_poison_gates() {
+    use zenui::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ToggleRow {
+        key: &'static str,
+    }
+    impl Row for ToggleRow {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<ToggleRow> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &ToggleRow) -> bool {
+            true
+        }
+    }
+
+    // 1. 重入 disabled={ctx.is_pressed("a")} + `<Show>` 同键切换 + 动态重复拒绝。
+    let ctrl = ToggleGroupController::new();
+    let mut reent_rt = Runtime::with_clock(FakeClock::new());
+    reent_rt
+        .mount({
+            let ctrl = ctrl.clone();
+            move || {
+                let vals = signal(Vec::<String>::new());
+                let swap = signal(false);
+                let extra_dup = signal(false);
+                let ctx = ToggleGroupContext::builder(vals)
+                    .multiple(true)
+                    .on_value_change(move |v: Vec<String>, _| vals.set(v))
+                    .build();
+                let a_pressed = ctx.is_pressed("a");
+                let c_set = ctrl.clone();
+                view! {
+                    <view>
+                        <button aria:label="SwapToggle" on:click={move |_| swap.set(true)}>"Swap"</button>
+                        <button aria:label="DupToggleBtn" on:click={move |_| extra_dup.set(true)}>"Dup"</button>
+                        <button aria:label="SetValsBtn" on:click={move |_| {
+                            let _ = c_set.set_values(&[String::from("a")]);
+                        }}>"Set"</button>
+                        <ToggleGroup context={ctx} controller={ctrl} aria:label="ReentGroup">
+                            <Show
+                                when={move || swap.get()}
+                                fallback={move || view! { <Toggle group={ctx} value={String::from("a")} aria:label="OldA">"A"</Toggle> }}
+                            >
+                                <Toggle group={ctx} value={String::from("a")} aria:label="NewA">"A+"</Toggle>
+                            </Show>
+                            <Toggle group={ctx} value={String::from("b")} aria:label="ItemB">"B"</Toggle>
+                            <Toggle group={ctx} value={String::from("c")} disabled={a_pressed} aria:label="ItemC">"C"</Toggle>
+                            <Show when={move || extra_dup.get()}>
+                                <Toggle group={ctx} value={String::from("b")} aria:label="DupB">"DupB"</Toggle>
+                            </Show>
+                        </ToggleGroup>
+                    </view>
+                }
+            }
+        })
+        .expect("mount reentrant toggle group");
+
+    let a_id = label_id(&reent_rt, "OldA");
+    click_pointer(&mut reent_rt, a_id, 0);
+    let snap = snapshot(&reent_rt);
+    assert!(snap.find_label("OldA").expect("a").pressed());
+    assert_eq!(
+        snap.find_label("ItemC")
+            .expect("c")
+            .semantics()
+            .state(SnapshotState::AriaDisabled),
+        Some(true),
+        "ItemC disabled={{ctx.is_pressed(\"a\")}} must update aria-disabled without BorrowMutError"
+    );
+
+    let swap_report = reent_rt.click_label("SwapToggle").expect("swap toggle");
+    assert!(
+        swap_report.errors().is_empty(),
+        "valid Show branch swap reusing Toggle key must succeed: {:?}",
+        swap_report.errors()
+    );
+    let snap = snapshot(&reent_rt);
+    assert!(snap.find_label("NewA").is_some());
+    assert!(snap.find_label("OldA").is_none());
+
+    // 方向键导航与 controller.set_values 均无 BorrowMutError。
+    let new_a = label_id(&reent_rt, "NewA");
+    reent_rt.focus_node(new_a).expect("focus NewA");
+    keydown(&mut reent_rt, new_a, Key::ArrowRight);
+    assert_eq!(
+        reent_rt.focused().and_then(|f| f.label),
+        Some(String::from("ItemB"))
+    );
+    let set_report = reent_rt.click_label("SetValsBtn").expect("set_values");
+    assert!(set_report.errors().is_empty());
+
+    let dup_report = reent_rt.click_label("DupToggleBtn").expect("dup toggle");
+    assert!(
+        !dup_report.errors().is_empty(),
+        "dynamic duplicate Toggle key must be rejected"
+    );
+
+    // 2. Keyed `<For>` 纯重排与原子行替换：同一 turn 自动重算 values() 文档序与唯一 tab stop。
+    let schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (id_a, _) = store.insert(ToggleRow { key: "a" }).expect("a");
+    let (id_b, _) = store.insert(ToggleRow { key: "b" }).expect("b");
+    let (id_c, _) = store.insert(ToggleRow { key: "c" }).expect("c");
+
+    let mut for_rt = Runtime::with_clock(FakeClock::new());
+    for_rt
+        .mount({
+            let store = store.clone();
+            move || {
+                let ctx = ToggleGroupContext::builder(vec![String::from("a"), String::from("c")])
+                    .multiple(true)
+                    .build();
+                let vals_read = ctx.values();
+                let summary = memo(move || vals_read.clone().read_tracked().unwrap_or_default().join(","));
+                let rows = store.rows(AllFilter).expect("rows");
+                let store_reorder = store.clone();
+                let store_replace = store.clone();
+                view! {
+                    <view>
+                        <text aria:label="OrderSummary">{summary}</text>
+                        <button aria:label="ReorderTG" on:click={move |_| {
+                            let _ = store_reorder.reorder(&[id_c, id_b, id_a]);
+                        }}>"Reorder"</button>
+                        <button aria:label="ReplaceTGB" on:click={move |_| {
+                            let _ = store_replace.transaction(|txn| {
+                                txn.remove(id_b)?;
+                                txn.insert(ToggleRow { key: "b" })?;
+                                Ok::<(), zenui::model::StoreError>(())
+                            });
+                        }}>"ReplaceB"</button>
+                        <ToggleGroup context={ctx} aria:label="ForToggleGroup">
+                            <For each={rows} key={|r: &ToggleRow| r.key}>
+                                {move |row: RowView<ToggleRow>| {
+                                    let val = row.key();
+                                    let lbl = match val {
+                                        "a" => "TGA",
+                                        "c" => "TGC",
+                                        _ => if row.id() == id_b { "TGB" } else { "TGBNew" },
+                                    };
+                                    view! {
+                                        <Toggle group={ctx} value={val.to_owned()} aria:label={once(lbl.to_owned())}>
+                                            {once(lbl.to_owned())}
+                                        </Toggle>
+                                    }
+                                }}
+                            </For>
+                        </ToggleGroup>
+                    </view>
+                }
+            }
+        })
+        .expect("mount for toggle group");
+
+    let _ = for_rt.settle_observations().expect("initial settle");
+    assert!(for_rt.texts().iter().any(|t| t == "a,c"));
+    assert_eq!(
+        snapshot(&for_rt)
+            .find_label("TGA")
+            .expect("TGA")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+
+    // 纯重排 `[a, b, c] -> [c, b, a]`：同一 turn 更新 `values()` 为 `c,a` 且 tab stop 移至 `TGC`！
+    for_rt
+        .click_label("ReorderTG")
+        .expect("reorder toggle group");
+    assert!(
+        for_rt.texts().iter().any(|t| t == "c,a"),
+        "ToggleGroupContext::values() must reorder to document order in same turn: {:?}",
+        for_rt.texts()
+    );
+    let snap = snapshot(&for_rt);
+    assert_eq!(
+        snap.find_label("TGC")
+            .expect("TGC")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "ToggleGroup tab stop must follow reordered document-first pressed item"
+    );
+    assert_eq!(
+        snap.find_label("TGA")
+            .expect("TGA")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+    let c_id = snap.find_label("TGC").expect("TGC").id();
+    for_rt.focus_node(c_id).expect("focus TGC");
+    keydown(&mut for_rt, c_id, Key::ArrowRight);
+    assert_eq!(
+        for_rt.focused().and_then(|f| f.label),
+        Some(String::from("TGB"))
+    );
+
+    let replace_report = for_rt.click_label("ReplaceTGB").expect("replace b");
+    assert!(
+        replace_report.errors().is_empty(),
+        "atomic For row replacement reusing Toggle key must succeed: {:?}",
+        replace_report.errors()
+    );
+    assert!(snapshot(&for_rt).find_label("TGBNew").is_some());
+
+    // 3. 毒化 Memo<bool> 在独立与分组 Toggle 上均 fail-closed 且可恢复。
+    let mut poison_rt = Runtime::with_clock(FakeClock::new());
+    poison_rt
+        .mount(|| {
+            let boom = signal(false);
+            let bad_dis = memo(move || {
+                if boom.get() {
+                    panic!("toggle disabled boom");
+                }
+                false
+            });
+            let ctx = ToggleGroupContext::builder(ToggleGroupValue::single("x"))
+                .disabled(Read::from(bad_dis))
+                .build();
+            view! {
+                <view>
+                    <button aria:label="PoisonToggle" on:click={move |_| boom.set(true)}>"Boom"</button>
+                    <button aria:label="HealToggle" on:click={move |_| boom.set(false)}>"Heal"</button>
+                    <Toggle pressed={false} disabled={bad_dis} aria:label="SoloPoison">"Solo"</Toggle>
+                    <ToggleGroup context={ctx} aria:label="GroupPoison">
+                        <Toggle group={ctx} value={String::from("x")} aria:label="ItemPoison">"X"</Toggle>
+                    </ToggleGroup>
+                </view>
+            }
+        })
+        .expect("mount poison toggle");
+
+    assert!(
+        !snapshot(&poison_rt)
+            .find_label("SoloPoison")
+            .expect("solo")
+            .disabled()
+    );
+    assert_eq!(
+        snapshot(&poison_rt)
+            .find_label("ItemPoison")
+            .expect("item")
+            .semantics()
+            .state(SnapshotState::AriaDisabled),
+        Some(false)
+    );
+
+    poison_rt.click_label("PoisonToggle").expect("poison");
+    assert!(
+        snapshot(&poison_rt)
+            .find_label("SoloPoison")
+            .expect("solo")
+            .disabled()
+    );
+    assert_eq!(
+        snapshot(&poison_rt)
+            .find_label("ItemPoison")
+            .expect("item")
+            .semantics()
+            .state(SnapshotState::AriaDisabled),
+        Some(true)
+    );
+
+    poison_rt.click_label("HealToggle").expect("heal");
+    assert!(
+        !snapshot(&poison_rt)
+            .find_label("SoloPoison")
+            .expect("solo")
+            .disabled()
+    );
+    assert_eq!(
+        snapshot(&poison_rt)
+            .find_label("ItemPoison")
+            .expect("item")
+            .semantics()
+            .state(SnapshotState::AriaDisabled),
+        Some(false)
+    );
+}

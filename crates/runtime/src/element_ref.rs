@@ -410,12 +410,12 @@ impl ElementRef {
         let Some(state) = context::current_state() else {
             return Err(ElementRefError::NoRuntime);
         };
-        if context::installed_runtime() != Some(self.runtime) {
-            return Err(ElementRefError::WrongRuntime);
-        }
         let Ok(borrowed) = state.try_borrow() else {
             return Err(ElementRefError::Reentrant);
         };
+        if borrowed.id != self.runtime {
+            return Err(ElementRefError::WrongRuntime);
+        }
         let node_a = borrowed
             .element_ref_target(self.id())
             .map_err(|lookup| match lookup {
@@ -434,6 +434,25 @@ impl ElementRef {
             return Err(ElementRefError::Stale);
         }
         Ok(borrowed.compare_nodes_document_order(node_a, node_b))
+    }
+
+    /// 在 `Phase::Memo` 求值中订阅本元素子树内的结构变更（`<Show>` 切分支与 `<For>`
+    /// 增删/重排）；非 memo 阶段、跨 runtime、未绑定或重入借用时静默无操作。
+    pub fn track_subtree_structure(self) {
+        let Some(state) = context::current_state() else {
+            return;
+        };
+        let Ok(mut borrowed) = state.try_borrow_mut() else {
+            return;
+        };
+        if borrowed.id != self.runtime || borrowed.phase != crate::context::Phase::Memo {
+            return;
+        }
+        let Ok(node) = borrowed.element_ref_target(self.id()) else {
+            return;
+        };
+        borrowed.note_dep(crate::context::DepKey::SubtreeStructure(node));
+        borrowed.subtree_structure_watchers.insert(node);
     }
 
     /// 请求关闭引用元素所在的窗口；遵循窗口目录的关闭策略。

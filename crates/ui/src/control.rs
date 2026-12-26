@@ -33,24 +33,25 @@ impl BoolProp {
     }
 
     /// 响应式追踪读取当前布尔值；在 `memo` 中向 `Signal`/`Memo`/`Read` 注册依赖，
-    /// 读取故障（如 owner 已释放或行缺失）时回退到 `fallback` 而不 panic
+    /// 读取故障（包括 owner 已释放、行缺失或上游 `Memo` 毒化）时回退到 `fallback` 而不 panic
     /// （`disabled`/`read_only` 门控传 `true` 以 fail-closed，`pending` 传 `false`）。
     pub(crate) fn current_or(&self, fallback: bool) -> bool {
         match &self.0 {
             BoolPropInner::Static(value) => *value,
             BoolPropInner::Signal(signal) => signal.try_get().unwrap_or(fallback),
-            BoolPropInner::Memo(memo) => memo.try_get().unwrap_or(fallback),
-            BoolPropInner::Read(read) => read.clone().read_tracked().unwrap_or(fallback),
+            BoolPropInner::Memo(memo) => memo.try_get_strict().unwrap_or(fallback),
+            BoolPropInner::Read(read) => read.clone().read_tracked_strict().unwrap_or(fallback),
         }
     }
 
-    /// 非追踪一次性读取（用于组件 setup 与事件门控）；读取故障时安全回退到 `fallback` 而不 panic。
+    /// 非追踪一次性读取（用于组件 setup 与事件门控）；读取故障（含上游 `Memo` 毒化）时
+    /// 安全回退到 `fallback` 而不 panic。
     pub(crate) fn read_once_or(&self, fallback: bool) -> bool {
         match &self.0 {
             BoolPropInner::Static(value) => *value,
             BoolPropInner::Signal(signal) => signal.try_get_once().unwrap_or(fallback),
-            BoolPropInner::Memo(memo) => memo.try_get_once().unwrap_or(fallback),
-            BoolPropInner::Read(read) => read.clone().read_once().unwrap_or(fallback),
+            BoolPropInner::Memo(memo) => memo.try_get_once_strict().unwrap_or(fallback),
+            BoolPropInner::Read(read) => read.clone().read_once_strict().unwrap_or(fallback),
         }
     }
 

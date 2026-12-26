@@ -809,3 +809,72 @@ fn a_panicking_close_payload_drop_is_contained_and_the_window_stays_open() {
         "the retried close handler closes the window"
     );
 }
+
+#[test]
+fn strict_poison_memo_fails_closed_in_same_turn_and_heals_on_equal_recovery() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let should_panic = signal(false);
+        let upstream = memo(move || {
+            if should_panic.get() {
+                panic!("strict poison boom");
+            }
+            false
+        });
+        // 同时覆盖直接 Memo::try_get_strict 与类型擦除 Read::read_tracked_strict。
+        let direct_guard = memo(move || {
+            if upstream.try_get_strict().unwrap_or(true) {
+                String::from("direct=closed")
+            } else {
+                String::from("direct=open")
+            }
+        });
+        let read_source = Read::from(upstream);
+        let erased_guard = memo(move || {
+            if read_source.clone().read_tracked_strict().unwrap_or(true) {
+                String::from("erased=closed")
+            } else {
+                String::from("erased=open")
+            }
+        });
+        view! {
+            <view>
+                <text>{direct_guard}</text>
+                <text>{erased_guard}</text>
+                <button aria:label="poison" on:click={move || should_panic.set(true)}>"Poison"</button>
+                <button aria:label="heal" on:click={move || should_panic.set(false)}>"Heal"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    assert!(app.texts().iter().any(|t| t == "direct=open"));
+    assert!(app.texts().iter().any(|t| t == "erased=open"));
+
+    // 上游毒化后，严格读包装 memo 在同一 turn 立即进入失败关闭态（不返回旧缓存 false）。
+    app.click_label("poison").expect("poison upstream memo");
+    assert!(
+        app.texts().iter().any(|t| t == "direct=closed"),
+        "direct strict memo must fail closed on poison: {:?}",
+        app.texts()
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "erased=closed"),
+        "erased Read strict memo must fail closed on poison: {:?}",
+        app.texts()
+    );
+
+    // 上游恢复到与毒化前相同的值 `false`（changed == false, was_poisoned == true）：
+    // 严格读下游仍须保留依赖边并在同一 turn 自动恢复为 open。
+    app.click_label("heal").expect("heal upstream memo");
+    assert!(
+        app.texts().iter().any(|t| t == "direct=open"),
+        "direct strict memo must heal back to open when poison clears: {:?}",
+        app.texts()
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "erased=open"),
+        "erased Read strict memo must heal back to open when poison clears: {:?}",
+        app.texts()
+    );
+}

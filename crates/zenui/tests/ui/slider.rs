@@ -1168,3 +1168,650 @@ fn slider_r1_regressions_capture_loss_blur_mid_drag_gate_invalid_range_and_dynam
     );
     assert!(s3.find_label("Maximum").is_none());
 }
+
+#[test]
+fn slider_controlled_commit_live_disposal_poison_and_drag_lifecycle_regressions() {
+    // 1. 受控非收敛滑块：on_value_commit 发射提案最终值而非变更前旧值；取消抑制提交；同步夹取发射夹取后值。
+    let commits: Rc<RefCell<Vec<Vec<f64>>>> = Rc::new(RefCell::new(Vec::new()));
+    let clamp_commits: Rc<RefCell<Vec<Vec<f64>>>> = Rc::new(RefCell::new(Vec::new()));
+    let ctrl = SliderController::new();
+    let mut ctrl_rt = Runtime::with_clock(FakeClock::new());
+    ctrl_rt
+        .mount({
+            let commits = Rc::clone(&commits);
+            let clamp_commits = Rc::clone(&clamp_commits);
+            let ctrl = ctrl.clone();
+            move || {
+                let raw = signal(20.0);
+                let cancel_next = signal(false);
+                let ctx = SliderContext::builder(raw)
+                    .min(0.0)
+                    .max(100.0)
+                    .step(5.0)
+                    .on_value_change(move |_: &[f64], d: SliderChangeDetails| {
+                        if cancel_next.try_get_once().unwrap_or(false) {
+                            d.cancel();
+                        }
+                    })
+                    .on_value_commit(move |vals: &[f64], _| {
+                        commits.borrow_mut().push(vals.to_vec());
+                    })
+                    .build();
+
+                let clamped = signal(20.0);
+                let clamp_ctx = SliderContext::builder(clamped)
+                    .min(0.0)
+                    .max(100.0)
+                    .step(5.0)
+                    .on_value_change(move |vals: &[f64], _| {
+                        clamped.set(vals[0].min(30.0));
+                    })
+                    .on_value_commit(move |vals: &[f64], _| {
+                        clamp_commits.borrow_mut().push(vals.to_vec());
+                    })
+                    .build();
+
+                let c_run = ctrl.clone();
+                view! {
+                    <view>
+                        <button aria:label="ToggleCancel" on:click={move |_| cancel_next.set(!cancel_next.get())}>"Cancel"</button>
+                        <button aria:label="CtrlSet75" on:click={move |_| {
+                            let _ = c_run.set_values(&[75.0]);
+                        }}>"Set75"</button>
+                        <Slider context={ctx} controller={ctrl}>
+                            <SliderControl context={ctx} aria:label="NCControl">
+                                <SliderTrack context={ctx}>
+                                    <SliderIndicator context={ctx} />
+                                    <SliderThumb context={ctx} index={0usize} aria:label="NCThumb" />
+                                </SliderTrack>
+                            </SliderControl>
+                        </Slider>
+                        <Slider context={clamp_ctx}>
+                            <SliderControl context={clamp_ctx} aria:label="ClampControl">
+                                <SliderTrack context={clamp_ctx}>
+                                    <SliderIndicator context={clamp_ctx} />
+                                    <SliderThumb context={clamp_ctx} index={0usize} aria:label="ClampThumb" />
+                                </SliderTrack>
+                            </SliderControl>
+                        </Slider>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled commit slider");
+
+    let snap = snapshot(&ctrl_rt);
+    let nc_control = element(&snap, "NCControl").id();
+    let nc_thumb = element(&snap, "NCThumb").id();
+    let clamp_thumb = element(&snap, "ClampThumb").id();
+
+    // 键盘 ArrowRight：raw 保持 20，但 on_value_commit 收到提案值 [25.0]。
+    ctrl_rt.focus_node(nc_thumb).expect("focus");
+    ctrl_rt
+        .keydown_node(nc_thumb, Key::ArrowRight)
+        .expect("arrow right");
+    assert_eq!(*commits.borrow(), vec![vec![25.0]]);
+
+    // 指针拖拽（按下 50% -> 拖到 80% -> 抬起）：on_value_commit 收到提案最终值 [80.0]。
+    let _ = ctrl_rt.dispatch_pointer(pointer_input(
+        &ctrl_rt,
+        PointerEventKind::Down,
+        100.0,
+        12.0,
+        Some(hit(nc_control, TRACK)),
+        10,
+    ));
+    let _ = ctrl_rt.dispatch_pointer(pointer_input(
+        &ctrl_rt,
+        PointerEventKind::Move,
+        160.0,
+        12.0,
+        Some(hit(nc_control, TRACK)),
+        20,
+    ));
+    let _ = ctrl_rt.dispatch_pointer(pointer_input(
+        &ctrl_rt,
+        PointerEventKind::Up,
+        160.0,
+        12.0,
+        Some(hit(nc_control, TRACK)),
+        30,
+    ));
+    assert_eq!(*commits.borrow(), vec![vec![25.0], vec![80.0]]);
+
+    // UIA / input 写入：收到提案值 [60.0]。
+    ctrl_rt.input("NCThumb", "60").expect("uia input");
+    assert_eq!(*commits.borrow(), vec![vec![25.0], vec![80.0], vec![60.0]]);
+
+    // 控制器 set_values：收到提案值 [75.0]。
+    ctrl_rt.click_label("CtrlSet75").expect("set 75");
+    assert_eq!(
+        *commits.borrow(),
+        vec![vec![25.0], vec![80.0], vec![60.0], vec![75.0]]
+    );
+
+    // 取消 on_value_change 时抑制 on_value_commit。
+    ctrl_rt.click_label("ToggleCancel").expect("enable cancel");
+    ctrl_rt
+        .keydown_node(nc_thumb, Key::End)
+        .expect("canceled end");
+    assert_eq!(commits.borrow().len(), 4);
+
+    // 同步夹取型受控滑块：End 提案 100，父级同步夹到 30，commit 收到夹取后的 [30.0]。
+    ctrl_rt.focus_node(clamp_thumb).expect("focus clamp");
+    ctrl_rt
+        .keydown_node(clamp_thumb, Key::End)
+        .expect("end clamp");
+    assert_eq!(*clamp_commits.borrow(), vec![vec![30.0]]);
+
+    // 2. 存活期动态门控信号销毁（含拖拽中自动取消）+ 毒化 Memo<bool> 失败关闭与恢复。
+    #[derive(Clone, Copy)]
+    struct LiveGateSig(Signal<bool>);
+    impl PartialEq for LiveGateSig {
+        fn eq(&self, _: &Self) -> bool {
+            false
+        }
+    }
+    #[component]
+    fn LiveGateOwner(slot: Signal<Option<LiveGateSig>>) -> MountResult<MountPlan> {
+        let local_dis = signal(false);
+        view! {
+            <button aria:label="CapGate" on:click={move |_| slot.set(Some(LiveGateSig(local_dis)))}>"Cap"</button>
+        }
+    }
+    #[component]
+    fn LiveGateSlider(slot: Signal<Option<LiveGateSig>>) -> MountResult<MountPlan> {
+        let dis = slot.try_get_once().ok().flatten().expect("dis").0;
+        let ctx = SliderContext::builder(40.0)
+            .disabled(Read::from(dis))
+            .build();
+        view! {
+            <Slider context={ctx} aria:label="LiveGateRoot">
+                <SliderControl context={ctx} aria:label="LiveGateControl">
+                    <SliderTrack context={ctx}>
+                        <SliderIndicator context={ctx} />
+                        <SliderThumb context={ctx} index={0usize} aria:label="LiveGateThumb" />
+                    </SliderTrack>
+                </SliderControl>
+            </Slider>
+        }
+    }
+
+    let mut live_rt = Runtime::with_clock(FakeClock::new());
+    live_rt
+        .mount(|| {
+            let alive = signal(true);
+            let show_slider = signal(false);
+            let slot: Signal<Option<LiveGateSig>> = signal(None);
+            view! {
+                <view>
+                    <Show when={move || alive.get()}>
+                        <LiveGateOwner slot={slot} />
+                    </Show>
+                    <button aria:label="ShowLiveSlider" on:click={move |_| show_slider.set(true)}>"Show"</button>
+                    <button aria:label="KillLiveGate" on:click={move |_| alive.set(false)}>"Kill"</button>
+                    <Show when={move || show_slider.get()}>
+                        <LiveGateSlider slot={slot} />
+                    </Show>
+                </view>
+            }
+        })
+        .expect("mount live gate slider");
+
+    live_rt.click_label("CapGate").expect("cap");
+    live_rt
+        .click_label("ShowLiveSlider")
+        .expect("show live slider");
+    let s0 = snapshot(&live_rt);
+    assert!(!element(&s0, "LiveGateThumb").disabled());
+    let ctrl_id = element(&s0, "LiveGateControl").id();
+    let _ = live_rt.dispatch_pointer(pointer_input(
+        &live_rt,
+        PointerEventKind::Down,
+        100.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        10,
+    ));
+    assert_eq!(
+        element(&snapshot(&live_rt), "LiveGateRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+    // 拖拽途中销毁 disabled 信号：同 turn 发布 disabled=true，观察结算立即取消活动拖拽。
+    live_rt.click_label("KillLiveGate").expect("kill live gate");
+    assert!(element(&snapshot(&live_rt), "LiveGateThumb").disabled());
+    let _ = live_rt.settle_observations().expect("settle cancel drag");
+    assert_eq!(
+        element(&snapshot(&live_rt), "LiveGateRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+
+    // 2b. 毒化 Memo<bool> 在 Slider 上失败关闭且恢复后重新解锁。
+    let mut poison_rt = Runtime::with_clock(FakeClock::new());
+    poison_rt
+        .mount(|| {
+            let boom = signal(false);
+            let bad_dis = memo(move || {
+                if boom.get() {
+                    panic!("slider disabled boom");
+                }
+                false
+            });
+            let bad_ro = memo(move || {
+                if boom.get() {
+                    panic!("slider readonly boom");
+                }
+                false
+            });
+            let ctx = SliderContext::builder(50.0)
+                .disabled(bad_dis)
+                .read_only(Read::from(bad_ro))
+                .build();
+            view! {
+                <view>
+                    <button aria:label="BreakSlider" on:click={move |_| boom.set(true)}>"Break"</button>
+                    <button aria:label="HealSlider" on:click={move |_| boom.set(false)}>"Heal"</button>
+                    <Slider context={ctx}>
+                        <SliderControl context={ctx}>
+                            <SliderTrack context={ctx}>
+                                <SliderIndicator context={ctx} />
+                                <SliderThumb context={ctx} index={0usize} aria:label="PoisonSliderThumb" />
+                            </SliderTrack>
+                        </SliderControl>
+                    </Slider>
+                </view>
+            }
+        })
+        .expect("mount poisoned slider");
+    assert!(!element(&snapshot(&poison_rt), "PoisonSliderThumb").disabled());
+    poison_rt.click_label("BreakSlider").expect("poison slider");
+    let ps1 = snapshot(&poison_rt);
+    assert!(element(&ps1, "PoisonSliderThumb").disabled());
+    assert_eq!(
+        element(&ps1, "PoisonSliderThumb")
+            .semantics()
+            .state(SnapshotState::ReadOnly),
+        Some(true)
+    );
+    let thumb_id = element(&ps1, "PoisonSliderThumb").id();
+    let _ = poison_rt.keydown_node(thumb_id, Key::ArrowRight);
+    assert_eq!(
+        element(&snapshot(&poison_rt), "PoisonSliderThumb").text_value(),
+        Some("50")
+    );
+    poison_rt.click_label("HealSlider").expect("heal slider");
+    let ps2 = snapshot(&poison_rt);
+    assert!(!element(&ps2, "PoisonSliderThumb").disabled());
+    poison_rt.focus_node(thumb_id).expect("focus healed slider");
+    poison_rt
+        .keydown_node(thumb_id, Key::ArrowRight)
+        .expect("step healed slider");
+    assert_eq!(
+        element(&snapshot(&poison_rt), "PoisonSliderThumb").text_value(),
+        Some("51")
+    );
+
+    // 3. 拖拽生命周期边界：无关指针 2 Up 不得清除门控作废标记；Move 回调禁用立刻释放捕获；
+    //    拖拽中卸载 SliderControl 不报错且幸存 Slider 立即清除 data-dragging。
+    let edge_commits = Rc::new(Cell::new(0_u32));
+    let mut edge_rt = Runtime::with_clock(FakeClock::new());
+    edge_rt
+        .mount({
+            let edge_commits = Rc::clone(&edge_commits);
+            move || {
+                let dis = signal(false);
+                let disable_on_move = signal(false);
+                let show_control = signal(true);
+                let ctx = SliderContext::builder(20.0)
+                    .disabled(dis)
+                    .on_value_change(move |_: &[f64], d: SliderChangeDetails| {
+                        if d.reason() == ChangeReason::Drag
+                            && disable_on_move.try_get_once().unwrap_or(false)
+                        {
+                            dis.set(true);
+                        }
+                    })
+                    .on_value_commit(move |_: &[f64], _| {
+                        edge_commits.set(edge_commits.get() + 1);
+                    })
+                    .build();
+                view! {
+                    <view>
+                        <button aria:label="SetDisTrue" on:click={move |_| dis.set(true)}>"DisTrue"</button>
+                        <button aria:label="SetDisFalse" on:click={move |_| dis.set(false)}>"DisFalse"</button>
+                        <button aria:label="EnableDisOnMove" on:click={move |_| disable_on_move.set(true)}>"DisOnMove"</button>
+                        <button aria:label="ResetDis" on:click={move |_| {
+                            disable_on_move.set(false);
+                            dis.set(false);
+                        }}>"Reset"</button>
+                        <button aria:label="HideControl" on:click={move |_| show_control.set(false)}>"HideCtrl"</button>
+                        <Slider context={ctx} aria:label="EdgeRoot">
+                            <Show when={move || show_control.get()}>
+                                <SliderControl context={ctx} aria:label="EdgeControl">
+                                    <SliderTrack context={ctx}>
+                                        <SliderIndicator context={ctx} />
+                                        <SliderThumb context={ctx} index={0usize} aria:label="EdgeThumb" />
+                                    </SliderTrack>
+                                </SliderControl>
+                            </Show>
+                            <SliderValue context={ctx} aria:label="EdgeValue" />
+                        </Slider>
+                    </view>
+                }
+            }
+        })
+        .expect("mount edge lifecycle slider");
+
+    let edge_ctrl = element(&snapshot(&edge_rt), "EdgeControl").id();
+    // 3a. Pointer 1 按下 -> Turn 1 dis=true（不跑 settle_observations，仅 memo 标作废）->
+    //     Turn 2 dis=false -> 无关 pointer 2 Up（不得清除作废标志）-> Pointer 1 Up：必须零提交！
+    let _ = edge_rt.dispatch_pointer(pointer_input(
+        &edge_rt,
+        PointerEventKind::Down,
+        80.0,
+        12.0,
+        Some(hit(edge_ctrl, TRACK)),
+        10,
+    ));
+    edge_rt.click_label("SetDisTrue").expect("dis true");
+    edge_rt.click_label("SetDisFalse").expect("dis false");
+    let mut stray_up = PointerInput::new(
+        PointerEventKind::Up,
+        2,
+        PointerType::Touch,
+        Point::new(80.0, 12.0),
+    )
+    .with_hit_path(Some(hit(edge_ctrl, TRACK)));
+    stray_up = stray_up.with_button(Some(MouseButton::Primary));
+    let _ = edge_rt.dispatch_pointer(stray_up);
+    let _ = edge_rt.dispatch_pointer(pointer_input(
+        &edge_rt,
+        PointerEventKind::Up,
+        120.0,
+        12.0,
+        Some(hit(edge_ctrl, TRACK)),
+        30,
+    ));
+    assert_eq!(
+        edge_commits.get(),
+        0,
+        "stray pointer-2 Up must not clear drag_invalidated_by_gate before pointer-1 Up"
+    );
+    // 3b. Move 回调内禁用立即取消并释放捕获，后续 Up 不提交。
+    edge_rt
+        .click_label("EnableDisOnMove")
+        .expect("arm dis on move");
+    let _ = edge_rt.dispatch_pointer(pointer_input(
+        &edge_rt,
+        PointerEventKind::Down,
+        80.0,
+        12.0,
+        Some(hit(edge_ctrl, TRACK)),
+        40,
+    ));
+    let _ = edge_rt.dispatch_pointer(pointer_input(
+        &edge_rt,
+        PointerEventKind::Move,
+        140.0,
+        12.0,
+        Some(hit(edge_ctrl, TRACK)),
+        50,
+    ));
+    assert_eq!(
+        element(&snapshot(&edge_rt), "EdgeRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false),
+        "disabling slider inside Move callback must cancel drag immediately"
+    );
+    let _ = edge_rt.dispatch_pointer(pointer_input(
+        &edge_rt,
+        PointerEventKind::Up,
+        140.0,
+        12.0,
+        Some(hit(edge_ctrl, TRACK)),
+        60,
+    ));
+    assert_eq!(
+        edge_commits.get(),
+        0,
+        "canceled Move drag must not commit on Up"
+    );
+
+    // 3b. 拖拽中卸载 SliderControl：零 cleanup Signal::set 错误且幸存 Slider 立刻发布 data-dragging=false。
+    edge_rt.click_label("ResetDis").expect("reset dis");
+    let _ = edge_rt.dispatch_pointer(pointer_input(
+        &edge_rt,
+        PointerEventKind::Down,
+        100.0,
+        12.0,
+        Some(hit(edge_ctrl, TRACK)),
+        70,
+    ));
+    assert_eq!(
+        element(&snapshot(&edge_rt), "EdgeRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+    let hide_report = edge_rt
+        .click_label("HideControl")
+        .expect("hide control mid-drag");
+    assert!(
+        hide_report.errors().is_empty(),
+        "unmounting SliderControl mid-drag must not produce cleanup errors: {:?}",
+        hide_report.errors()
+    );
+    assert_eq!(
+        element(&snapshot(&edge_rt), "EdgeRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false),
+        "surviving Slider root must clear data-dragging in same turn when SliderControl unmounts"
+    );
+}
+
+#[test]
+fn slider_thumb_count_invariants_for_each_thumb_interleaving_and_duplicate_thumbs() {
+    // 1. 定长双 thumb 滑块拒绝长度不匹配的 set_values（不留下发布 value < value-min 的幽灵 thumb）。
+    let ctrl = SliderController::new();
+    let results: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut fixed_rt = Runtime::with_clock(FakeClock::new());
+    fixed_rt
+        .mount({
+            let ctrl = ctrl.clone();
+            let results = Rc::clone(&results);
+            move || {
+                let c = ctrl.clone();
+                view! {
+                    <view>
+                        <button aria:label="TryMismatch" on:click={move |_| {
+                            let mut log = results.borrow_mut();
+                            log.push(c.set_values(&[50.0]));
+                            log.push(c.set_values(&[10.0, 50.0, 90.0]));
+                            log.push(c.set_values(&[30.0, 70.0]));
+                        }}>"Mismatch"</button>
+                        <ShadcnSlider
+                            value={(20.0, 80.0)}
+                            min={0.0}
+                            max={100.0}
+                            step={5.0}
+                            min_steps_between_thumbs={2u32}
+                            controller={ctrl}
+                        />
+                    </view>
+                }
+            }
+        })
+        .expect("mount fixed 2-thumb slider");
+    fixed_rt.click_label("TryMismatch").expect("try mismatch");
+    assert_eq!(*results.borrow(), vec![false, false, true]);
+    let fixed_snap = snapshot(&fixed_rt);
+    assert_eq!(element(&fixed_snap, "Minimum").text_value(), Some("30"));
+    assert_eq!(element(&fixed_snap, "Maximum").text_value(), Some("70"));
+
+    // 2. `<Show>` 内挂载动态 Vec 滑块（零 StructureWriteRejected）、交错 dispatch_tick / settle_observations、
+    //    超额增长超过 can_fit_thumbs 仍保证 value-min <= value <= value-max，且缩容后焦点代理回落到 thumb 0。
+    let mut dyn_rt = Runtime::with_clock(FakeClock::new());
+    dyn_rt
+        .mount(|| {
+            let show_slider = signal(false);
+            let vals = signal(vec![0.0, 60.0]);
+            let ctx = SliderContext::builder(vals)
+                .min(0.0)
+                .max(100.0)
+                .step(10.0)
+                .min_steps_between_thumbs(4)
+                .build();
+            view! {
+                <view>
+                    <button aria:label="MountDyn" on:click={move |_| show_slider.set(true)}>"Mount"</button>
+                    <button aria:label="GrowTo4" on:click={move |_| vals.set(vec![0.0, 60.0, 80.0, 100.0])}>"Grow4"</button>
+                    <button aria:label="DragSameLen" on:click={move |_| vals.set(vec![10.0, 60.0, 80.0, 100.0])}>"Drag4"</button>
+                    <button aria:label="ShrinkTo1" on:click={move |_| vals.set(vec![40.0])}>"Shrink1"</button>
+                    <Show when={move || show_slider.get()}>
+                        <Slider context={ctx}>
+                            <SliderControl context={ctx} aria:label="DynCtrl">
+                                <SliderTrack context={ctx}>
+                                    <SliderIndicator context={ctx} />
+                                    {zenui::view::Children::from(move || {
+                                        ctx.for_each_thumb(move |index| {
+                                            let lbl = format!("DynThumb{index}");
+                                            view! { <SliderThumb context={ctx} index={index} aria:label={once(lbl)} /> }
+                                        })
+                                    })}
+                                </SliderTrack>
+                            </SliderControl>
+                        </Slider>
+                    </Show>
+                </view>
+            }
+        })
+        .expect("mount show wrapper");
+
+    let mount_report = dyn_rt
+        .click_label("MountDyn")
+        .expect("mount dyn under show");
+    assert!(
+        mount_report.errors().is_empty(),
+        "for_each_thumb under Show must not trigger StructureWriteRejected: {:?}",
+        mount_report.errors()
+    );
+    let _ = dyn_rt.settle_observations().expect("settle initial");
+
+    // 聚焦 thumb 1 以便稍后验证缩容到 1 个 thumb 时的焦点代理回落。
+    let thumb1_id = element(&snapshot(&dyn_rt), "DynThumb1").id();
+    dyn_rt.focus_node(thumb1_id).expect("focus thumb 1");
+
+    // 增长到 4 个 thumb（超出 can_fit_thumbs(4)）：live memo 推进 schedule_revision，
+    // 随后用 dispatch_tick() 驱动同步（交错测试！）。
+    let rev_before = dyn_rt.schedule_revision();
+    dyn_rt.click_label("GrowTo4").expect("grow to 4");
+    assert!(
+        dyn_rt.schedule_revision() > rev_before,
+        "growing dynamic thumb count must advance schedule_revision via live memo"
+    );
+    let tick_report = dyn_rt.dispatch_tick().expect("tick mount extra thumbs");
+    assert!(
+        tick_report.errors().is_empty(),
+        "infeasible dynamic Vec growth must mount cleanly without MountError: {:?}",
+        tick_report.errors()
+    );
+    let s_four = snapshot(&dyn_rt);
+    for idx in 0..4 {
+        let el = element(&s_four, &format!("DynThumb{idx}"));
+        let v: f64 = el.text_value().expect("value").parse().expect("f64");
+        let vr = el.semantics().value_range().expect("value_range");
+        let lo = vr.min().expect("min");
+        let hi = vr.max().expect("max");
+        assert!(
+            lo <= v && v <= hi,
+            "DynThumb{idx} violated UIA RangeValue invariant: min={lo}, value={v}, max={hi}"
+        );
+    }
+
+    // 同长度改值后 settle_observations 零交付、零变更。
+    dyn_rt.click_label("DragSameLen").expect("drag same len");
+    let idle_settle = dyn_rt.settle_observations().expect("idle settle");
+    assert!(idle_settle.errors().is_empty());
+    assert!(
+        !idle_settle.changed(),
+        "same-length value update must not trigger extra thumb reconciliation"
+    );
+
+    // 紧接着经 settle_observations() 缩回 1 个 thumb（先前由 dispatch_tick 增长）：不得遗留幽灵 thumb！
+    dyn_rt.click_label("ShrinkTo1").expect("shrink to 1");
+    let shrink_settle = dyn_rt.settle_observations().expect("settle shrink");
+    assert!(shrink_settle.errors().is_empty());
+    let s_one = snapshot(&dyn_rt);
+    assert!(s_one.find_label("DynThumb0").is_some());
+    assert!(
+        s_one.find_label("DynThumb2").is_none() && s_one.find_label("DynThumb3").is_none(),
+        "interleaved dispatch_tick grow + settle_observations shrink must unmount extra thumbs"
+    );
+
+    // 聚焦控制区：last_active_thumb 曾为 1（现已卸载），应回落聚焦到 DynThumb0。
+    let ctrl_id = element(&s_one, "DynCtrl").id();
+    dyn_rt.focus_node(ctrl_id).expect("focus control proxy");
+    assert_eq!(
+        dyn_rt.focused().and_then(|f| f.label),
+        Some(String::from("DynThumb0")),
+        "control focus proxy must fall back to thumb 0 after dynamic shrink"
+    );
+
+    // 3. 重复 SliderThumb 索引被拒绝，而合法 `<Show>` 分支替换同索引 thumb 顺利通过。
+    let mut dup_thumb_rt = Runtime::with_clock(FakeClock::new());
+    let dup_err = dup_thumb_rt
+        .mount(|| {
+            let ctx = SliderContext::new(50.0);
+            view! {
+                <Slider context={ctx}>
+                    <SliderControl context={ctx}>
+                        <SliderTrack context={ctx}>
+                            <SliderThumb context={ctx} index={0usize} aria:label="T0A" />
+                            <SliderThumb context={ctx} index={0usize} aria:label="T0B" />
+                        </SliderTrack>
+                    </SliderControl>
+                </Slider>
+            }
+        })
+        .expect_err("duplicate SliderThumb index must be rejected");
+    assert!(matches!(dup_err, MountError::Component("SliderThumb")));
+
+    let mut swap_thumb_rt = Runtime::with_clock(FakeClock::new());
+    swap_thumb_rt
+        .mount(|| {
+            let alt = signal(false);
+            let ctx = SliderContext::new(50.0);
+            view! {
+                <view>
+                    <button aria:label="SwapThumb0" on:click={move |_| alt.set(true)}>"Swap"</button>
+                    <Slider context={ctx}>
+                        <SliderControl context={ctx}>
+                            <SliderTrack context={ctx}>
+                                <Show
+                                    when={move || alt.get()}
+                                    fallback={move || view! { <SliderThumb context={ctx} index={0usize} aria:label="ThumbOld" /> }}
+                                >
+                                    <SliderThumb context={ctx} index={0usize} aria:label="ThumbNew" />
+                                </Show>
+                            </SliderTrack>
+                        </SliderControl>
+                    </Slider>
+                </view>
+            }
+        })
+        .expect("mount swap thumb");
+    let swap_res = swap_thumb_rt.click_label("SwapThumb0").expect("swap thumb");
+    assert!(
+        swap_res.errors().is_empty(),
+        "valid Show swap reusing SliderThumb index 0 must succeed: {:?}",
+        swap_res.errors()
+    );
+    assert!(snapshot(&swap_thumb_rt).find_label("ThumbNew").is_some());
+    assert!(snapshot(&swap_thumb_rt).find_label("ThumbOld").is_none());
+}
