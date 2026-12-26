@@ -856,3 +856,298 @@ fn a_cancelled_change_is_withdrawn_so_the_same_request_is_asked_again() {
         }
     }
 }
+
+#[test]
+fn polymorphic_button_checkbox_and_switch_do_not_toggle_on_enter() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let cb_render = PartRenderer::from(|part: PartContext| {
+                let root = part.apply_to(zenui::view::element("button", Vec::new(), Vec::new()))?;
+                Ok(MountPlan::new(vec![root]))
+            });
+            let sw_render = PartRenderer::from(|part: PartContext| {
+                let root = part.apply_to(zenui::view::element("button", Vec::new(), Vec::new()))?;
+                Ok(MountPlan::new(vec![root]))
+            });
+            view! {
+                <view>
+                    <Checkbox checked={false} aria:label="PolyCheck" render={cb_render} />
+                    <Switch checked={false} aria:label="PolySwitch" render={sw_render} />
+                </view>
+            }
+        })
+        .expect("mount");
+
+    let snap = runtime.presentation().expect("snap");
+    let cb_id = labeled(&snap, "PolyCheck").id();
+    let sw_id = labeled(&snap, "PolySwitch").id();
+
+    runtime.focus_node(cb_id).expect("focus cb");
+    runtime.keydown_node(cb_id, Key::Enter).expect("enter cb");
+    assert_eq!(
+        checked(&runtime, "PolyCheck"),
+        Some(false),
+        "polymorphic <button> Checkbox must not toggle on Enter"
+    );
+    runtime.keydown_node(cb_id, Key::Space).expect("space cb");
+    assert_eq!(checked(&runtime, "PolyCheck"), Some(true));
+
+    runtime.focus_node(sw_id).expect("focus sw");
+    runtime.keydown_node(sw_id, Key::Enter).expect("enter sw");
+    assert_eq!(
+        checked(&runtime, "PolySwitch"),
+        Some(false),
+        "polymorphic <button> Switch must not toggle on Enter"
+    );
+    runtime.keydown_node(sw_id, Key::Space).expect("space sw");
+    assert_eq!(checked(&runtime, "PolySwitch"), Some(true));
+}
+
+#[derive(Clone, Copy)]
+struct BoolSigSlot(Signal<bool>);
+
+impl PartialEq for BoolSigSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+#[component]
+fn ShortLivedBoolSignals(
+    dis_slot: Signal<Option<BoolSigSlot>>,
+    ro_slot: Signal<Option<BoolSigSlot>>,
+) -> MountResult<MountPlan> {
+    let local_dis = signal(false);
+    let local_ro = signal(false);
+    view! {
+        <button
+            aria:label="CaptureShortLived"
+            on:click={move |_| {
+                dis_slot.set(Some(BoolSigSlot(local_dis)));
+                ro_slot.set(Some(BoolSigSlot(local_ro)));
+            }}
+        >"Capture"</button>
+    }
+}
+
+#[component]
+fn StaleSelectionControls(
+    dis_slot: Signal<Option<BoolSigSlot>>,
+    ro_slot: Signal<Option<BoolSigSlot>>,
+) -> MountResult<MountPlan> {
+    let stale_dis = dis_slot
+        .try_get_once()
+        .ok()
+        .flatten()
+        .expect("dis signal")
+        .0;
+    let stale_ro = ro_slot.try_get_once().ok().flatten().expect("ro signal").0;
+    let radio_ctx = RadioGroupContext::builder("a")
+        .disabled(Read::from(stale_dis))
+        .read_only(Read::from(stale_ro))
+        .build();
+    view! {
+        <view>
+            <Checkbox
+                checked={false}
+                disabled={Read::from(stale_dis)}
+                read_only={Read::from(stale_ro)}
+                aria:label="StaleCb"
+            />
+            <Switch
+                checked={false}
+                disabled={Read::from(stale_dis)}
+                read_only={Read::from(stale_ro)}
+                aria:label="StaleSw"
+            />
+            <RadioGroup context={radio_ctx} aria:label="StaleGroup">
+                <Radio context={radio_ctx} value="a" aria:label="StaleRadio" />
+            </RadioGroup>
+        </view>
+    }
+}
+
+#[test]
+fn disposed_disabled_and_readonly_signals_fail_closed_in_published_semantics() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let alive = signal(true);
+            let dis_slot: Signal<Option<BoolSigSlot>> = signal(None);
+            let ro_slot: Signal<Option<BoolSigSlot>> = signal(None);
+            let mount_controls = signal(false);
+            view! {
+                <view>
+                    <Show when={move || alive.get()}>
+                        <ShortLivedBoolSignals dis_slot={dis_slot} ro_slot={ro_slot} />
+                    </Show>
+                    <button
+                        aria:label="DisposeAndMount"
+                        on:click={move |_| {
+                            alive.set(false);
+                            mount_controls.set(true);
+                        }}
+                    >"Go"</button>
+                    <Show when={move || mount_controls.get()}>
+                        <StaleSelectionControls dis_slot={dis_slot} ro_slot={ro_slot} />
+                    </Show>
+                </view>
+            }
+        })
+        .expect("mount");
+
+    runtime
+        .click_label("CaptureShortLived")
+        .expect("capture short-lived signals");
+    runtime
+        .click_label("DisposeAndMount")
+        .expect("dispose source and mount controls");
+    let snap = runtime.presentation().expect("snap");
+    for name in ["StaleCb", "StaleSw", "StaleRadio"] {
+        let el = labeled(&snap, name);
+        assert!(
+            el.disabled(),
+            "{name} must publish disabled=true when its dynamic disabled source is disposed"
+        );
+        assert_eq!(
+            el.semantics().state(SnapshotState::ReadOnly),
+            Some(true),
+            "{name} must publish ReadOnly=true when its dynamic read_only source is disposed"
+        );
+    }
+    let group_el = labeled(&snap, "StaleGroup");
+    assert!(group_el.disabled());
+    assert_eq!(
+        group_el.semantics().state(SnapshotState::ReadOnly),
+        Some(true)
+    );
+}
+
+#[test]
+fn radio_group_dynamic_roster_preserves_single_tab_stop_document_order_and_rejects_duplicates() {
+    // 1. 动态挂载选中项与置换成员时，观察结算与 deadline tick 均保持唯一 tab stop 且文档序导航正确。
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            let show_first = signal(false);
+            let show_b = signal(false);
+            let sel = signal(Some(String::from("b")));
+            let ctx = RadioGroupContext::builder(sel)
+                .orientation(RadioOrientation::Horizontal)
+                .on_value_change(move |v: String, _| sel.set(Some(v)))
+                .build();
+            view! {
+                <view>
+                    <button aria:label="MountB" on:click={move |_| show_b.set(true)}>"MountB"</button>
+                    <button aria:label="MountFirst" on:click={move |_| show_first.set(true)}>"MountFirst"</button>
+                    <button aria:label="UnmountB" on:click={move |_| show_b.set(false)}>"UnmountB"</button>
+                    <RadioGroup context={ctx} aria:label="DynRadio">
+                        <Show when={move || show_first.get()}>
+                            <Radio context={ctx} value="first" aria:label="FirstRadio" />
+                        </Show>
+                        <Radio context={ctx} value="mid" aria:label="MidRadio" />
+                        <Show when={move || show_b.get()}>
+                            <Radio context={ctx} value="b" aria:label="SelectedB">
+                                <RadioIndicator context={ctx} value="b" />
+                            </Radio>
+                        </Show>
+                    </RadioGroup>
+                </view>
+            }
+        })
+        .expect("mount");
+    let _ = runtime.settle_observations().expect("settle initial");
+    let snap = runtime.presentation().expect("snap0");
+    assert_eq!(
+        labeled(&snap, "MidRadio")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+
+    // 动态挂载已选中成员 "b"：不得留下 MidRadio 与 SelectedB 两个并存 tab stop。
+    runtime.click_label("MountB").expect("mount b");
+    let _ = runtime.settle_observations().expect("settle mount b");
+    let snap = runtime.presentation().expect("snap after mount b");
+    assert_eq!(
+        labeled(&snap, "MidRadio")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false),
+        "MidRadio must yield tab stop when selected SelectedB dynamically mounts"
+    );
+    assert_eq!(
+        labeled(&snap, "SelectedB")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+
+    // 在 MidRadio 之前动态插入 FirstRadio：文档序应为 [FirstRadio, MidRadio, SelectedB]。
+    runtime.click_label("MountFirst").expect("mount first");
+    let _ = runtime.settle_observations().expect("settle mount first");
+    let snap = runtime.presentation().expect("snap after mount first");
+    let first_id = labeled(&snap, "FirstRadio").id();
+    runtime.focus_node(first_id).expect("focus first");
+    runtime
+        .keydown_node(first_id, Key::ArrowRight)
+        .expect("arrow right from first");
+    assert_eq!(
+        runtime.focused().and_then(|f| f.label),
+        Some(String::from("MidRadio")),
+        "ArrowRight from dynamically prepended FirstRadio must move in document order to MidRadio"
+    );
+
+    // 动态卸载 SelectedB 时调度修订号应推进，tick 后保留唯一 tab stop。
+    let rev_before = runtime.schedule_revision();
+    runtime.click_label("UnmountB").expect("unmount b");
+    assert!(
+        runtime.schedule_revision() > rev_before,
+        "unmounting a Radio member must advance schedule_revision via DeadlineRegistration"
+    );
+    let _ = runtime.dispatch_tick().expect("tick after unmount");
+    let snap = runtime.presentation().expect("snap after unmount b");
+    let stops: Vec<&str> = ["FirstRadio", "MidRadio"]
+        .into_iter()
+        .filter(|name| {
+            labeled(&snap, name)
+                .attr("tab-index")
+                .and_then(SnapshotAttr::as_bool)
+                == Some(true)
+        })
+        .collect();
+    assert_eq!(
+        stops.len(),
+        1,
+        "exactly one tab stop must remain: {stops:?}"
+    );
+
+    // 2. 重复键与空键在挂载期返回 MountError::Component。
+    let mut dup_rt = Runtime::with_clock(FakeClock::new());
+    let dup_err = dup_rt
+        .mount(|| {
+            let ctx = RadioGroupContext::new("a");
+            view! {
+                <RadioGroup context={ctx} aria:label="DupGroup">
+                    <Radio context={ctx} value="a" aria:label="A1" />
+                    <Radio context={ctx} value="a" aria:label="A2" />
+                </RadioGroup>
+            }
+        })
+        .expect_err("duplicate radio keys must be rejected");
+    assert!(matches!(dup_err, MountError::Component("Radio")));
+
+    let mut empty_rt = Runtime::with_clock(FakeClock::new());
+    let empty_err = empty_rt
+        .mount(|| {
+            let ctx = RadioGroupContext::new("a");
+            view! {
+                <RadioGroup context={ctx} aria:label="EmptyGroup">
+                    <Radio context={ctx} value="" aria:label="Empty" />
+                </RadioGroup>
+            }
+        })
+        .expect_err("empty radio key must be rejected");
+    assert!(matches!(empty_err, MountError::Component("Radio")));
+}

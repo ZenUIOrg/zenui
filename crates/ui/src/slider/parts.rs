@@ -1,17 +1,23 @@
 //! 纯无样式 `@ui-sdk` 滑块 6 部件原语：[`Slider`]、[`SliderControl`]、[`SliderTrack`]、
 //! [`SliderIndicator`]、[`SliderThumb`] 与 [`SliderValue`]。
 //!
-//! 几何定位完全由类型化 CSS 百分比内联属性（`CssStyleValue::Length(Read<Length>)`）驱动：
+//! 几何定位由类型化 CSS 百分比内联属性（`CssStyleValue::Length(Read<Length>)`）驱动：
 //! - 零硬编码 `track_length` 像素假设，自动响应任意容器宽度、窗口缩放、DPI、RTL 与垂直模式；
-//! - 240Hz 拖拽帧更新零堆字符串分配与零 CSS 解析；
+//! - `SliderIndicator` 与默认 `SliderThumbAlignment::Center` 的位置更新只走类型化 `Length::percent`，
+//!   几何路径零 CSS 字符串分配与解析（`SliderThumbAlignment::Edge` 另行发射响应式 `translate`
+//!   声明，ARIA 数值属性按规范发射数字字符串）；
 //! - 指针坐标优先通过 `HitLevel::scene_to_local` 逆变换投影到轨道本地尺寸，2D 旋转/缩放完全不变。
 
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use zenui_behavior::kernel::ChangeSource;
 use zenui_macro::{component, view};
+use zenui_runtime::model::{FilterId, FilterSpec, Row, RowId, SchemaBuilder, Store as RowStore};
 use zenui_runtime::{
-    BlurEvent, FocusEvent, InputEvent, KeyEvent, MountError, PointerEvent, PointerEventKind, Read,
+    BlurEvent, DeadlineRegistration, DeadlineSource, DeadlineSourceError, FocusEvent, InputEvent,
+    KeyEvent, MountError, PointerEvent, PointerEventKind, PreparedDeadlines, Read, RowView,
     element_ref, memo, mount_cx,
 };
 #[allow(
@@ -22,9 +28,9 @@ use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::Length;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
-    Children, PartContext, PartRenderer, PlanNode, attr, keyed_attr, on_blur, on_focus, on_input,
-    on_keydown, on_pointer_cancel, on_pointer_down, on_pointer_move, on_pointer_up, semantic_role,
-    semantic_state, semantic_text,
+    Children, PartContext, PartRenderer, PlanNode, attr, for_each, keyed_attr, on_blur, on_focus,
+    on_input, on_keydown, on_lost_pointer_capture, on_pointer_cancel, on_pointer_down,
+    on_pointer_move, on_pointer_up, semantic_role, semantic_state, semantic_text, show,
 };
 
 use super::context::{SliderContext, SliderController, SliderCore, SliderThumbAlignment};
@@ -46,10 +52,10 @@ fn apply_shared_data_attrs(core: &Rc<SliderCore>, mut part: PartContext) -> Part
         .attr(attr(orient_flag, Read::Static(true)))
         .attr(attr("data-dragging", dragging));
     if !core.disabled.is_static_false() {
-        part = part.attr(attr("data-disabled", core.disabled.as_read()));
+        part = part.attr(attr("data-disabled", core.disabled_read.clone()));
     }
     if !core.read_only.is_static_false() {
-        part = part.attr(attr("data-readonly", core.read_only.as_read()));
+        part = part.attr(attr("data-readonly", core.read_only_read.clone()));
     }
     if !core.required.is_static_false() {
         part = part.attr(attr("data-required", core.required.as_read()));
@@ -70,7 +76,7 @@ pub fn Slider(
     #[optional] children: Option<Children>,
 ) -> MountResult<MountPlan> {
     let core = context.core().ok_or(MountError::Component("Slider"))?;
-    if !core.range.is_valid() {
+    if !core.is_mount_valid() {
         return Err(MountError::Component("Slider"));
     }
     if let Some(ctrl) = controller {
@@ -80,8 +86,12 @@ pub fn Slider(
     }
     let mut part =
         apply_shared_data_attrs(&core, PartContext::new().attr(semantic_role(Role::Group)));
-    if core.direction.is_rtl() {
-        part = part.attr(keyed_attr("dir", AttrKey::Dir, "rtl"));
+    if !core.direction.is_static_ltr() {
+        part = part.attr(keyed_attr(
+            "dir",
+            AttrKey::Dir,
+            core.direction.as_dir_attr_read(),
+        ));
     }
     if let Some(children) = children {
         part = part.children(children);
@@ -102,22 +112,49 @@ pub fn SliderControl(
     let core = context
         .core()
         .ok_or(MountError::Component("SliderControl"))?;
-    if !core.range.is_valid() {
+    if !core.is_mount_valid() {
         return Err(MountError::Component("SliderControl"));
+    }
+    let mut cx = mount_cx()?;
+    let cleanup_core = Rc::downgrade(&core);
+    cx.on_cleanup(move || {
+        if let Some(core) = cleanup_core.upgrade() {
+            core.clear_drag_on_cleanup();
+        }
+    })?;
+    if !core.disabled.is_static_false() || !core.read_only.is_static_false() {
+        let dis = core.disabled.clone();
+        let ro = core.read_only.clone();
+        let blocked = Read::from(memo(move || dis.current_or(true) || ro.current_or(true)));
+        let obs_core = Rc::downgrade(&core);
+        let _ = cx.observe_open(blocked, move |is_blocked| {
+            if is_blocked && let Some(core) = obs_core.upgrade() {
+                core.cancel_active_drag();
+            }
+        })?;
     }
     let core_down = Rc::clone(&core);
     let core_move = Rc::clone(&core);
     let core_up = Rc::clone(&core);
     let core_cancel = Rc::clone(&core);
+    let core_lost = Rc::clone(&core);
     let core_focus = Rc::clone(&core);
     let core_blur = Rc::clone(&core);
 
-    // 拖拽期间保持轨道可接收指针取消事件，空闲时禁用才落到控制区。
+    // 拖拽期间若禁用或只读变真，立即标记活动会话作废（兼容未触发 observe_open 的同步刷新路径）；
+    // 空闲时禁用才落到控制区，拖拽中保持可承接取消/失捕事件。
     let control_disabled = {
         let dis = core.disabled.clone();
+        let ro = core.read_only.clone();
         let drag = core.dragging_thumb;
+        let gate_core = Rc::clone(&core);
         Read::from(memo(move || {
-            dis.current_or(true) && drag.try_get().ok().flatten().is_none()
+            let is_dis = dis.current_or(true);
+            let is_ro = ro.current_or(true);
+            if is_dis || is_ro {
+                gate_core.note_gate_blocked_in_memo();
+            }
+            is_dis && drag.try_get().ok().flatten().is_none()
         }))
     };
 
@@ -133,25 +170,33 @@ pub fn SliderControl(
             ))
             .css_style("position", "relative")
             .attr(on_pointer_down(move |event: &mut PointerEvent| {
-                core_down.on_pointer(event);
-                event.consume();
+                if core_down.on_pointer(event) {
+                    event.consume();
+                }
             }))
             .attr(on_pointer_move(move |event: &mut PointerEvent| {
                 if !matches!(
                     event.kind(),
                     PointerEventKind::Enter | PointerEventKind::Leave
-                ) {
-                    core_move.on_pointer(event);
+                ) && core_move.on_pointer(event)
+                {
                     event.consume();
                 }
             }))
             .attr(on_pointer_up(move |event: &mut PointerEvent| {
-                core_up.on_pointer(event);
-                event.consume();
+                if core_up.on_pointer(event) {
+                    event.consume();
+                }
             }))
             .attr(on_pointer_cancel(move |event: &mut PointerEvent| {
-                core_cancel.on_pointer(event);
-                event.consume();
+                if core_cancel.on_pointer(event) {
+                    event.consume();
+                }
+            }))
+            .attr(on_lost_pointer_capture(move |event: &mut PointerEvent| {
+                if core_lost.on_pointer(event) {
+                    event.consume();
+                }
             }))
             .attr(on_focus(move |event: &mut FocusEvent| {
                 core_focus.on_control_focus_proxy(event);
@@ -177,7 +222,7 @@ pub fn SliderTrack(
     #[optional] children: Option<Children>,
 ) -> MountResult<MountPlan> {
     let core = context.core().ok_or(MountError::Component("SliderTrack"))?;
-    if !core.range.is_valid() {
+    if !core.is_mount_valid() {
         return Err(MountError::Component("SliderTrack"));
     }
     let mut part = apply_shared_data_attrs(
@@ -206,7 +251,7 @@ pub fn SliderIndicator(
     let core = context
         .core()
         .ok_or(MountError::Component("SliderIndicator"))?;
-    if !core.range.is_valid() {
+    if !core.is_mount_valid() {
         return Err(MountError::Component("SliderIndicator"));
     }
     let vertical = core.orientation.is_vertical();
@@ -262,7 +307,7 @@ pub fn SliderThumb(
     #[optional] children: Option<Children>,
 ) -> MountResult<MountPlan> {
     let core = context.core().ok_or(MountError::Component("SliderThumb"))?;
-    if !core.range.is_valid() {
+    if !core.is_mount_valid() {
         return Err(MountError::Component("SliderThumb"));
     }
     let el_ref = element_ref();
@@ -349,7 +394,7 @@ pub fn SliderThumb(
         .attr(keyed_attr(
             "disabled",
             AttrKey::Disabled,
-            core.disabled.as_read(),
+            core.disabled_read.clone(),
         ))
         .attr(keyed_attr("tab-index", AttrKey::TabIndex, tab_index))
         .attr(attr("data-index", index))
@@ -382,7 +427,10 @@ pub fn SliderThumb(
         }));
 
     if !core.read_only.is_static_false() {
-        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
+        part = part.attr(semantic_state(
+            AttrKey::ReadOnly,
+            core.read_only_read.clone(),
+        ));
     }
 
     // 结构定位几何：纯定位与堆叠层级，不含任何视觉样式（对齐 @ui-sdk thumbStyle）。
@@ -418,11 +466,10 @@ pub fn SliderThumb(
                 ));
             }
             SliderThumbAlignment::Edge => {
-                let rtl = core.direction.is_rtl();
                 let core = Rc::clone(&core);
                 let tr = Read::from(memo(move || {
                     let pct = core.thumb_percent_tracked(index);
-                    if rtl {
+                    if core.direction.is_rtl_tracked() {
                         format!("{pct}% -50%")
                     } else {
                         format!("-{pct}% -50%")
@@ -452,7 +499,7 @@ pub fn SliderValue(
     #[optional] children: Option<Children>,
 ) -> MountResult<MountPlan> {
     let core = context.core().ok_or(MountError::Component("SliderValue"))?;
-    if !core.range.is_valid() {
+    if !core.is_mount_valid() {
         return Err(MountError::Component("SliderValue"));
     }
     let mut part = apply_shared_data_attrs(
@@ -469,4 +516,213 @@ pub fn SliderValue(
         return render.render(part);
     }
     view! { root = ::zenui_runtime; <text part={part} /> }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThumbRow {
+    index: usize,
+}
+
+impl Row for ThumbRow {
+    type Key = usize;
+
+    fn key(&self) -> usize {
+        self.index
+    }
+}
+
+const ALL_THUMBS_FILTER: FilterId = FilterId::new(0);
+
+struct AllThumbsFilter;
+
+impl FilterSpec<ThumbRow> for AllThumbsFilter {
+    fn id(&self) -> FilterId {
+        ALL_THUMBS_FILTER
+    }
+
+    fn watched_fields(&self) -> &'static [zenui_runtime::model::FieldId] {
+        &[]
+    }
+
+    fn matches(&self, _row: &ThumbRow) -> bool {
+        true
+    }
+}
+
+fn sync_extra_thumb_rows(
+    store: &RowStore<ThumbRow>,
+    row_ids: &RefCell<Vec<RowId>>,
+    base_count: usize,
+    total_target: usize,
+) {
+    let extra_target = total_target.max(1).saturating_sub(base_count);
+    let mut ids = row_ids.borrow_mut();
+    while ids.len() < extra_target {
+        let idx = base_count + ids.len();
+        if let Ok((id, _)) = store.insert(ThumbRow { index: idx }) {
+            ids.push(id);
+        } else {
+            break;
+        }
+    }
+    while ids.len() > extra_target {
+        if let Some(id) = ids.pop() {
+            let _ = store.remove(id);
+        }
+    }
+}
+
+struct ThumbCountSyncSource {
+    core: Weak<SliderCore>,
+    store: RowStore<ThumbRow>,
+    row_ids: Rc<RefCell<Vec<RowId>>>,
+    base_count: usize,
+    due: bool,
+}
+
+impl DeadlineSource for ThumbCountSyncSource {
+    fn next_timeout(&mut self) -> Result<Option<Duration>, DeadlineSourceError> {
+        let Some(core) = self.core.upgrade() else {
+            return Ok(None);
+        };
+        let extra_target = core
+            .current_values()
+            .len()
+            .max(1)
+            .saturating_sub(self.base_count);
+        if self.row_ids.borrow().len() != extra_target {
+            Ok(Some(Duration::ZERO))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn prepare(&mut self) -> Result<Option<PreparedDeadlines>, DeadlineSourceError> {
+        let Some(core) = self.core.upgrade() else {
+            self.due = false;
+            return Ok(None);
+        };
+        let extra_target = core
+            .current_values()
+            .len()
+            .max(1)
+            .saturating_sub(self.base_count);
+        if self.row_ids.borrow().len() != extra_target {
+            self.due = true;
+            Ok(Some(PreparedDeadlines::new(1)))
+        } else {
+            self.due = false;
+            Ok(None)
+        }
+    }
+
+    fn execute_next(&mut self) -> Result<bool, DeadlineSourceError> {
+        if self.due {
+            self.due = false;
+            if let Some(core) = self.core.upgrade() {
+                sync_extra_thumb_rows(
+                    &self.store,
+                    &self.row_ids,
+                    self.base_count,
+                    core.current_values().len(),
+                );
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl SliderContext {
+    /// 按当前滑块值的长度响应地渲染并按键协调全部 thumb（供 `zenui::shadcn::Slider` 及自定义多 thumb 组合使用）。
+    ///
+    /// - 静态/定长单值与范围来源零 `RowStore` 开销直接展开；
+    /// - 受控 `Vec<f64>` 来源挂载期零存储写入（兼容 `<Show>` 动态分支），初段 `0..initial` 由
+    ///   `<Show>` 即时收缩，超额增长项经按键 `<For>` 在合法事件 turn 内增量协调，既有 thumb
+    ///   身份与焦点保持稳定；拖动数值但数量不变时零观察交付、零行表写入。
+    pub fn for_each_thumb(
+        self,
+        factory: impl Fn(usize) -> MountResult<MountPlan> + 'static,
+    ) -> MountResult<MountPlan> {
+        let core = self.core().ok_or(MountError::Component("Slider"))?;
+        let initial_count = core.current_values().len().max(1);
+        if !core.is_dynamic_thumb_count() {
+            let mut nodes = Vec::with_capacity(initial_count);
+            for index in 0..initial_count {
+                nodes.extend(factory(index)?.into_nodes());
+            }
+            return Ok(MountPlan::new(nodes));
+        }
+
+        let factory: Rc<dyn Fn(usize) -> MountResult<MountPlan>> = Rc::new(factory);
+        let mut nodes = Vec::with_capacity(initial_count + 1);
+        for index in 0..initial_count {
+            let vis_core = Rc::clone(&core);
+            let visible = Read::from(memo(move || vis_core.values_tracked().len().max(1) > index));
+            let f = Rc::clone(&factory);
+            nodes.push(show(visible, move || f(index), None));
+        }
+
+        // 附加行存储初始为空，避免在 `<Show>` 结构 staging 期间写入存储触发 StructureWriteRejected。
+        let schema = SchemaBuilder::new()
+            .filter(AllThumbsFilter)
+            .build()
+            .map_err(|_| MountError::Component("Slider"))?;
+        let store = RowStore::new(schema);
+        let row_ids: Rc<RefCell<Vec<RowId>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let mut cx = mount_cx()?;
+        let deadline_reg: Rc<RefCell<Option<DeadlineRegistration>>> = Rc::new(RefCell::new(None));
+        let reg = cx.register_deadline_source(ThumbCountSyncSource {
+            core: Rc::downgrade(&core),
+            store: store.clone(),
+            row_ids: Rc::clone(&row_ids),
+            base_count: initial_count,
+            due: false,
+        })?;
+        *deadline_reg.borrow_mut() = Some(reg);
+        let cleanup_reg = Rc::clone(&deadline_reg);
+        cx.on_cleanup(move || {
+            if let Some(reg) = cleanup_reg.borrow_mut().take() {
+                reg.unregister();
+            }
+        })?;
+
+        let last_count = Cell::new(initial_count);
+        let parity = Cell::new(false);
+        let count_core = Rc::clone(&core);
+        let reg_for_memo = Rc::clone(&deadline_reg);
+        let count_parity = Read::from(memo(move || {
+            let n = count_core.values_tracked().len().max(1);
+            if n != last_count.get() {
+                last_count.set(n);
+                parity.set(!parity.get());
+                if let Some(reg) = reg_for_memo.borrow().as_ref() {
+                    let _ = reg.note_schedule_changed();
+                }
+            }
+            parity.get()
+        }));
+        let obs_core = Rc::downgrade(&core);
+        let obs_store = store.clone();
+        let obs_ids = Rc::clone(&row_ids);
+        let _ = cx.observe_open(count_parity, move |_| {
+            if let Some(core) = obs_core.upgrade() {
+                sync_extra_thumb_rows(
+                    &obs_store,
+                    &obs_ids,
+                    initial_count,
+                    core.current_values().len(),
+                );
+            }
+        })?;
+
+        let rows = store.rows(AllThumbsFilter).map_err(MountError::Store)?;
+        let f_extra = Rc::clone(&factory);
+        nodes.push(for_each(
+            rows,
+            |row: &ThumbRow| row.index,
+            move |row_view: RowView<ThumbRow>| f_extra(row_view.key()),
+        ));
+        Ok(MountPlan::new(nodes))
+    }
 }

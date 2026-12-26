@@ -8,7 +8,8 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::kernel::ChangeDetails;
-use zenui_runtime::{Memo, Once, Read, Signal, signal};
+use zenui_runtime::{Memo, Once, Read, Signal, memo, signal};
+use zenui_style::Direction;
 
 /// 布尔 prop 读源：统一承载静态字面量、`Once<bool>`、`Signal<bool>`、`Memo<bool>` 与 `Read<bool>`。
 ///
@@ -63,13 +64,138 @@ impl BoolProp {
         matches!(self.0, BoolPropInner::Static(false))
     }
 
-    /// 视图绑定与提交观察使用的读源。
+    /// 视图绑定与提交观察使用的原始读源（用于非安全门控如 `required`、`pending`）。
     pub(crate) fn as_read(&self) -> Read<bool> {
         match &self.0 {
             BoolPropInner::Static(value) => Read::Static(*value),
             BoolPropInner::Signal(signal) => Read::from(*signal),
             BoolPropInner::Memo(memo) => Read::from(*memo),
             BoolPropInner::Read(read) => read.clone(),
+        }
+    }
+
+    /// 安全门控（`disabled`/`read_only`）属性与语义绑定使用的 fail-closed 读源。
+    ///
+    /// 静态常量零开销透传；动态读源经 `memo` 包装，源 owner 释放或读取故障时
+    /// 稳定投影为 `true`，确保已发布语义/UIA 与事件门控一致保持 fail-closed。
+    pub(crate) fn as_fail_closed_read(&self) -> Read<bool> {
+        match &self.0 {
+            BoolPropInner::Static(value) => Read::Static(*value),
+            _ => {
+                let prop = self.clone();
+                Read::from(memo(move || prop.current_or(true)))
+            }
+        }
+    }
+}
+
+/// 文本方向读源：统一承载静态 [`Direction`]、`Once<Direction>`、`Signal<Direction>`、
+/// `Memo<Direction>` 与 `Read<Direction>`。
+///
+/// 供单选组、切换组与滑块共享，支持运行期热切换 LTR/RTL 并同步更新方向键映射、
+/// 指针轨道方向与 `dir` 属性。
+#[derive(Clone, Debug)]
+pub struct DirectionProp(DirectionPropInner);
+
+#[derive(Clone, Debug)]
+enum DirectionPropInner {
+    Static(Direction),
+    Signal(Signal<Direction>),
+    Memo(Memo<Direction>),
+    Read(Read<Direction>),
+}
+
+impl DirectionProp {
+    /// 响应式追踪读取当前方向；读取故障时回退到 [`Direction::Ltr`]。
+    pub(crate) fn current(&self) -> Direction {
+        match &self.0 {
+            DirectionPropInner::Static(value) => *value,
+            DirectionPropInner::Signal(signal) => signal.try_get().unwrap_or(Direction::Ltr),
+            DirectionPropInner::Memo(memo) => memo.try_get().unwrap_or(Direction::Ltr),
+            DirectionPropInner::Read(read) => read.clone().read_tracked().unwrap_or(Direction::Ltr),
+        }
+    }
+
+    /// 非追踪一次性读取当前方向（用于键盘与指针事件处理）。
+    pub(crate) fn read_once(&self) -> Direction {
+        match &self.0 {
+            DirectionPropInner::Static(value) => *value,
+            DirectionPropInner::Signal(signal) => signal.try_get_once().unwrap_or(Direction::Ltr),
+            DirectionPropInner::Memo(memo) => memo.try_get_once().unwrap_or(Direction::Ltr),
+            DirectionPropInner::Read(read) => read.clone().read_once().unwrap_or(Direction::Ltr),
+        }
+    }
+
+    /// 响应式判断当前是否为 RTL。
+    pub(crate) fn is_rtl_tracked(&self) -> bool {
+        self.current().is_rtl()
+    }
+
+    /// 非追踪判断当前是否为 RTL。
+    pub(crate) fn is_rtl_once(&self) -> bool {
+        self.read_once().is_rtl()
+    }
+
+    /// 当前是否为默认静态 LTR（无需额外发射 `dir` 属性覆盖祖先方向）。
+    pub(crate) const fn is_static_ltr(&self) -> bool {
+        matches!(self.0, DirectionPropInner::Static(Direction::Ltr))
+    }
+
+    /// 绑定到元素 `dir` 属性的读源（`"ltr"` / `"rtl"`）。
+    pub(crate) fn as_dir_attr_read(&self) -> Read<String> {
+        match &self.0 {
+            DirectionPropInner::Static(Direction::Rtl) => Read::Static(String::from("rtl")),
+            DirectionPropInner::Static(Direction::Ltr) => Read::Static(String::from("ltr")),
+            _ => {
+                let prop = self.clone();
+                Read::from(memo(move || {
+                    if prop.is_rtl_tracked() {
+                        String::from("rtl")
+                    } else {
+                        String::from("ltr")
+                    }
+                }))
+            }
+        }
+    }
+}
+
+impl Default for DirectionProp {
+    fn default() -> Self {
+        Self(DirectionPropInner::Static(Direction::Ltr))
+    }
+}
+
+impl From<Direction> for DirectionProp {
+    fn from(value: Direction) -> Self {
+        Self(DirectionPropInner::Static(value))
+    }
+}
+
+impl From<Once<Direction>> for DirectionProp {
+    fn from(value: Once<Direction>) -> Self {
+        Self(DirectionPropInner::Static(value.into_inner()))
+    }
+}
+
+impl From<Signal<Direction>> for DirectionProp {
+    fn from(signal: Signal<Direction>) -> Self {
+        Self(DirectionPropInner::Signal(signal))
+    }
+}
+
+impl From<Memo<Direction>> for DirectionProp {
+    fn from(memo: Memo<Direction>) -> Self {
+        Self(DirectionPropInner::Memo(memo))
+    }
+}
+
+impl From<Read<Direction>> for DirectionProp {
+    fn from(read: Read<Direction>) -> Self {
+        match read {
+            Read::Static(value) => Self(DirectionPropInner::Static(value)),
+            Read::Once(once) => Self(DirectionPropInner::Static(once.into_inner())),
+            other @ Read::Dynamic(_) => Self(DirectionPropInner::Read(other)),
         }
     }
 }

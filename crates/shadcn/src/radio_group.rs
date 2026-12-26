@@ -5,7 +5,7 @@
 //!   契约委托给无样式 [`zenui_ui::RadioGroup`]、[`zenui_ui::Radio`] 与 [`zenui_ui::RadioIndicator`]；
 //! - 本模块仅提供 `data-slot="radio-group"` / `data-slot="radio-group-item"` /
 //!   `data-slot="radio-group-indicator"` 与编译期 nova 配方表（`Origin::Components`）；
-//! - 规范行为类型（`RadioGroupContext`、`RadioGroupBuilder`、`RadioGroupController`、
+//! - 规范行为类型（`RadioGroupContext`、`RadioGroupContextBuilder`、`RadioGroupController`、
 //!   `RadioOrientation`、`RadioValue`）仅由 `zenui::ui` 导出（ADR-0068）。
 
 use zenui_macro::{component, recipe, view};

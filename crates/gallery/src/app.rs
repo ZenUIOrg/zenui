@@ -140,6 +140,13 @@ pub fn GalleryApp(
             String::from("ltr")
         }
     });
+    let direction = memo(move || {
+        if rtl.get() {
+            Direction::Rtl
+        } else {
+            Direction::Ltr
+        }
+    });
     let root_font_size = memo(move || text_scale.get().root_font_size().to_owned());
     let is_icons = memo(move || page.get() == Page::Icons);
     let is_alert = memo(move || page.get() == Page::Alert);
@@ -330,7 +337,7 @@ pub fn GalleryApp(
                         <ProgressPage />
                     </Show>
                     <Show when={is_radio_group}>
-                        <RadioGroupPage />
+                        <RadioGroupPage direction={direction} />
                     </Show>
                     <Show when={is_separator}>
                         <SeparatorPage />
@@ -339,7 +346,7 @@ pub fn GalleryApp(
                         <SkeletonPage />
                     </Show>
                     <Show when={is_slider}>
-                        <SliderPage />
+                        <SliderPage direction={direction} />
                     </Show>
                     <Show when={is_spinner}>
                         <SpinnerPage />
@@ -351,7 +358,7 @@ pub fn GalleryApp(
                         <TogglePage />
                     </Show>
                     <Show when={is_toggle_group}>
-                        <ToggleGroupPage />
+                        <ToggleGroupPage direction={direction} />
                     </Show>
                 </view>
             </view>
@@ -1193,11 +1200,57 @@ mod tests {
                 .len()
                 > 15
         );
+
+        // 7. 真 RTL + Dark 切换：点击顶栏 Toggle direction 与 Toggle theme，验证根节点 dir="rtl"
+        //    与滑块水平方向键 RTL 镜像（ArrowRight 在 RTL 下递减 61 -> 60）。
+        runtime
+            .click_label("Toggle direction")
+            .expect("toggle direction to rtl");
+        runtime
+            .click_label("Toggle theme")
+            .expect("toggle theme to dark");
+        let rtl_snap = runtime
+            .presentation_of(window)
+            .expect("slider dark rtl snap");
+        let root_dir = rtl_snap
+            .roots()
+            .first()
+            .and_then(|n| n.as_element())
+            .and_then(|el| el.attr("dir"))
+            .and_then(SnapshotAttr::as_text);
+        assert_eq!(
+            root_dir,
+            Some("rtl"),
+            "toggling direction in GalleryApp must publish dir=rtl on root"
+        );
+        let vol_rtl_id = rtl_snap
+            .find_label("Master Volume")
+            .expect("master volume thumb rtl")
+            .id();
+        runtime
+            .keydown_node(vol_rtl_id, Key::ArrowRight)
+            .expect("step volume down in rtl");
+        let rtl_after = runtime
+            .presentation_of(window)
+            .expect("slider rtl snap after");
+        assert_eq!(
+            rtl_after
+                .find_label("Master Volume")
+                .expect("master volume thumb rtl after")
+                .text_value(),
+            Some("60"),
+            "ArrowRight in RTL gallery Slider must decrement Master Volume"
+        );
         assert!(
-            Scene::build_with(&snap, viewport, &dark_rtl_env, &InteractionPaths::default())
-                .expect("slider dark rtl scene")
-                .elements()
-                .len()
+            Scene::build_with(
+                &rtl_after,
+                viewport,
+                &dark_rtl_env,
+                &InteractionPaths::default()
+            )
+            .expect("slider real dark rtl scene")
+            .elements()
+            .len()
                 > 15
         );
     }

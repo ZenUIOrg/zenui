@@ -212,7 +212,9 @@ struct SwitchCore {
     state: Signal<ToggleState<()>>,
     source: SwitchValue,
     disabled: BoolProp,
+    disabled_read: Read<bool>,
     read_only: BoolProp,
+    read_only_read: Read<bool>,
     required: BoolProp,
     on_checked_change: Option<BoolChange>,
     root: ElementRef,
@@ -242,12 +244,16 @@ impl SwitchCore {
             initial_toggle,
         );
         let state = signal(behavior.initial());
+        let disabled_read = disabled.as_fail_closed_read();
+        let read_only_read = read_only.as_fail_closed_read();
         Self {
             behavior,
             state,
             source: checked,
             disabled,
+            disabled_read,
             read_only,
+            read_only_read,
             required,
             on_checked_change,
             root: element_ref(),
@@ -415,18 +421,18 @@ impl SwitchContext {
             .map_or(Read::Static(false), |c| c.checked_read())
     }
 
-    /// 响应式读取禁用状态。
+    /// 响应式读取禁用状态（源故障时 fail-closed 投影为 `true`）。
     pub fn disabled(&self) -> Read<bool> {
         self.slot
             .get()
-            .map_or(Read::Static(true), |c| c.disabled.as_read())
+            .map_or(Read::Static(true), |c| c.disabled_read.clone())
     }
 
-    /// 响应式读取只读状态。
+    /// 响应式读取只读状态（源故障时 fail-closed 投影为 `true`）。
     pub fn read_only(&self) -> Read<bool> {
         self.slot
             .get()
-            .map_or(Read::Static(true), |c| c.read_only.as_read())
+            .map_or(Read::Static(true), |c| c.read_only_read.clone())
     }
 
     /// 响应式读取必填状态。
@@ -483,7 +489,7 @@ pub fn Switch(
         .attr(keyed_attr(
             "disabled",
             AttrKey::Disabled,
-            core.disabled.as_read(),
+            core.disabled_read.clone(),
         ))
         .attr(on_click(move |event: &mut ClickEvent| {
             event.consume();
@@ -496,11 +502,19 @@ pub fn Switch(
             if modifiers.control() || modifiers.alt() || modifiers.meta() {
                 return;
             }
-            if event.key() == Key::Space {
-                event.consume();
-                if !event.repeat() {
-                    key_core.activate(None, None, Some(ChangeSource::Keyboard));
+            match event.key() {
+                Key::Space => {
+                    event.consume();
+                    if !event.repeat() {
+                        key_core.activate(None, None, Some(ChangeSource::Keyboard));
+                    }
                 }
+                Key::Enter => {
+                    // 遵循 APG：即使多态渲染为原生 `<button>`，Enter 也不触发开关切换，
+                    // 仅阻止默认点击激活，保留外层表单或对话框对 Enter 的冒泡处理。
+                    event.prevent_default();
+                }
+                _ => {}
             }
         }))
         .attr(on_change(move |event: &mut ChangeEvent| {
@@ -510,7 +524,10 @@ pub fn Switch(
         }));
 
     if !core.read_only.is_static_false() {
-        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
+        part = part.attr(semantic_state(
+            AttrKey::ReadOnly,
+            core.read_only_read.clone(),
+        ));
     }
     if !core.required.is_static_false() {
         part = part.attr(semantic_state(AttrKey::Required, core.required.as_read()));
@@ -562,10 +579,10 @@ pub fn SwitchThumb(
         .attr(attr("data-checked", checked_r))
         .attr(attr("data-unchecked", unchecked_r));
     if !core.disabled.is_static_false() {
-        part = part.attr(attr("data-disabled", core.disabled.as_read()));
+        part = part.attr(attr("data-disabled", core.disabled_read.clone()));
     }
     if !core.read_only.is_static_false() {
-        part = part.attr(attr("data-readonly", core.read_only.as_read()));
+        part = part.attr(attr("data-readonly", core.read_only_read.clone()));
     }
     if !core.required.is_static_false() {
         part = part.attr(attr("data-required", core.required.as_read()));

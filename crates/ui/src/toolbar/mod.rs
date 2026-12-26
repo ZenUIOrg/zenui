@@ -1,9 +1,9 @@
 //! `Toolbar`：动作分组、roving 焦点与辅助功能工具栏语义。
 //!
-//! 工具栏是动作组件的组合容器，不复制按下语义：每个成员（`ToolbarButton`、
-//! `ToolbarIconButton` 或 `ToolbarToggleButton`）仍由同一份
-//! [`Pressable`](zenui_behavior::pressable::Pressable) 适配挂载，指针、
-//! Enter/Space、助记符与辅助技术激活只走一条路径。容器只补两件事：
+//! 工具栏是动作组件的组合容器，不复制按下语义：`ToolbarButton` 与
+//! `ToolbarIconButton` 经 [`Pressable`](zenui_behavior::pressable::Pressable)
+//! 适配挂载，`ToolbarToggleButton` 经原生 `<button>` 与独立 `Toggle` 状态机挂载，
+//! 指针、Enter/Space、助记符与辅助技术激活各走唯一路径。容器只补两件事：
 //!
 //! - 分组：相邻分组之间渲染 `role=separator` 的竖直分隔线；动作成员是
 //!   分组元素的直接子级。

@@ -15,6 +15,7 @@
 //!   同时发布 `data-checked` / `data-unchecked` 开放数据属性供 `shadcn` nova 配方直接命中。
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -26,23 +27,22 @@ use zenui_behavior::roving::collection::{
 };
 use zenui_macro::{component, view};
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, DeadlineSource, DeadlineSourceError, ElementRef, ElementRefError,
-    FocusEvent, Key, KeyEvent, Memo, MountError, Once, PreparedDeadlines, Read, Signal,
-    element_ref, memo, mount_cx, signal,
+    ChangeEvent, ClickEvent, DeadlineRegistration, DeadlineSource, DeadlineSourceError, ElementRef,
+    ElementRefError, FocusEvent, Key, KeyEvent, Memo, MountError, Once, OpenObservation,
+    PreparedDeadlines, Read, Signal, element_ref, memo, mount_cx, signal,
 };
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{MountPlan, MountResult};
-use zenui_style::Direction;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     Children, PartContext, PartRenderer, attr, keyed_attr, on_change, on_click, on_focus,
     on_keydown, semantic_role, semantic_state, semantic_text,
 };
 
-use crate::control::{BoolProp, ContextSlot, StringChange};
+use crate::control::{BoolProp, ContextSlot, DirectionProp, StringChange};
 
 /// 单选组方向与键盘导航轴。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -268,23 +268,27 @@ struct RegisteredRadio {
 struct RadioGroupCore {
     source: RadioValue,
     local_value: Signal<Option<String>>,
-    /// 记住的焦点落点（随交互与注册变化更新）。
+    /// 记住的焦点落点（随交互与聚焦变化更新）。
     remembered_stop: Signal<Option<String>>,
     /// 成员列表变更修订号，驱动各成员 `tab-index` 派生自动刷新。
     roster_version: Signal<u64>,
     /// 挂载/卸载期纯本地递增的成员列表代际（不触碰 Signal::set，避免挂载/cleanup 期违例）。
     roster_epoch: Cell<u64>,
-    /// 最近一次已同步到视图派生的成员列表代际。
+    /// 最近一次已同步到视图派生的成员列表代际（仅由 `flush_roster_sync` 推进）。
     synced_epoch: Cell<u64>,
     orientation: RadioOrientation,
-    direction: Direction,
+    direction: DirectionProp,
     wrap: bool,
     disabled: BoolProp,
+    disabled_read: Read<bool>,
     read_only: BoolProp,
+    read_only_read: Read<bool>,
     required: BoolProp,
     on_value_change: Option<StringChange>,
     next_id: RefCell<u64>,
     items: RefCell<Vec<RegisteredRadio>>,
+    deadline_reg: RefCell<Option<DeadlineRegistration>>,
+    roster_obs: RefCell<Option<OpenObservation>>,
 }
 
 struct RadioRosterSyncSource {
@@ -332,6 +336,8 @@ impl DeadlineSource for RadioRosterSyncSource {
 impl RadioGroupCore {
     fn from_builder(builder: RadioGroupContextBuilder) -> Self {
         let initial = builder.value.read_once();
+        let disabled_read = builder.disabled.as_fail_closed_read();
+        let read_only_read = builder.read_only.as_fail_closed_read();
         Self {
             source: builder.value,
             local_value: signal(initial.clone()),
@@ -343,11 +349,15 @@ impl RadioGroupCore {
             direction: builder.direction,
             wrap: builder.wrap,
             disabled: builder.disabled,
+            disabled_read,
             read_only: builder.read_only,
+            read_only_read,
             required: builder.required,
             on_value_change: builder.on_value_change,
             next_id: RefCell::new(1),
             items: RefCell::new(Vec::new()),
+            deadline_reg: RefCell::new(None),
+            roster_obs: RefCell::new(None),
         }
     }
 
@@ -367,7 +377,55 @@ impl RadioGroupCore {
         }
     }
 
-    fn register(&self, value: String, element: ElementRef, disabled: BoolProp) -> u64 {
+    fn notify_roster_changed(&self) {
+        if let Some(obs) = self.roster_obs.borrow().as_ref() {
+            let _ = obs.request();
+        }
+        if let Some(reg) = self.deadline_reg.borrow().as_ref() {
+            let _ = reg.note_schedule_changed();
+        }
+    }
+
+    fn sync_document_order(&self) {
+        let mut items = self.items.borrow_mut();
+        if items.len() < 2 {
+            return;
+        }
+        let first = items[0].element;
+        let comparable = items
+            .iter()
+            .skip(1)
+            .all(|it| matches!(first.compare_document_order(it.element), Ok(Some(_))));
+        if !comparable {
+            return;
+        }
+        items.sort_by(|a, b| {
+            if a.id == b.id {
+                return Ordering::Equal;
+            }
+            a.element
+                .compare_document_order(b.element)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| a.id.cmp(&b.id))
+        });
+    }
+
+    fn register(
+        &self,
+        value: String,
+        element: ElementRef,
+        disabled: BoolProp,
+    ) -> Result<u64, MountError> {
+        if value.is_empty() {
+            return Err(MountError::Component("Radio"));
+        }
+        {
+            let items = self.items.borrow();
+            if items.iter().any(|item| item.value == value) {
+                return Err(MountError::Component("Radio"));
+            }
+        }
         let id = {
             let mut next = self.next_id.borrow_mut();
             let id = *next;
@@ -382,7 +440,8 @@ impl RadioGroupCore {
         });
         self.roster_epoch
             .set(self.roster_epoch.get().wrapping_add(1));
-        id
+        self.notify_roster_changed();
+        Ok(id)
     }
 
     fn unregister(&self, id: u64) {
@@ -395,6 +454,7 @@ impl RadioGroupCore {
         if removed {
             self.roster_epoch
                 .set(self.roster_epoch.get().wrapping_add(1));
+            self.notify_roster_changed();
         }
     }
 
@@ -403,6 +463,7 @@ impl RadioGroupCore {
     }
 
     fn flush_roster_sync(&self) {
+        self.sync_document_order();
         let epoch = self.roster_epoch.get();
         if epoch != self.synced_epoch.get() {
             self.synced_epoch.set(epoch);
@@ -421,12 +482,24 @@ impl RadioGroupCore {
             .is_none_or(|item| item.disabled.read_once_or(true))
     }
 
+    fn item_disabled_tracked(&self, value: &str) -> bool {
+        let _ = self.roster_version.try_get();
+        if self.disabled.current_or(true) {
+            return true;
+        }
+        let items = self.items.borrow();
+        items
+            .iter()
+            .find(|item| item.value == value)
+            .is_some_and(|item| item.disabled.current_or(true))
+    }
+
     fn compute_tab_stop_tracked(&self) -> Option<String> {
         let _ = self.roster_version.try_get();
-        self.synced_epoch.set(self.roster_epoch.get());
         if self.disabled.current_or(true) {
             return None;
         }
+        self.sync_document_order();
         let selected = self.value_tracked();
         let remembered = self.remembered_stop.try_get().ok().flatten();
         let items = self.items.borrow();
@@ -439,28 +512,31 @@ impl RadioGroupCore {
             })
             .collect();
         drop(items);
-        // APG RadioGroup 规则：已选中的启用成员优先持有 tab stop；否则回落到记忆焦点或首个启用项。
-        if let Some((val, _, _)) = states.iter().find(|(_, dis, pref)| !*dis && *pref) {
-            return Some(val.clone());
+        resolve_radio_tab_stop(&states, remembered.as_deref())
+    }
+
+    fn compute_tab_stop_once(&self) -> Option<String> {
+        if self.disabled.read_once_or(true) {
+            return None;
         }
-        let candidates: Vec<RovingCandidate> = states
+        self.sync_document_order();
+        let selected = self.current_value();
+        let remembered = self.remembered_stop.try_get_once().ok().flatten();
+        let items = self.items.borrow();
+        let states: Vec<(String, bool, bool)> = items
             .iter()
-            .map(|(val, dis, pref)| {
-                RovingCandidate::new(val.as_str())
-                    .disabled(*dis)
-                    .focusable(!*dis)
-                    .preferred(*pref)
+            .map(|item| {
+                let dis = item.disabled.read_once_or(true);
+                let pref = selected.as_deref() == Some(item.value.as_str());
+                (item.value.clone(), dis, pref)
             })
             .collect();
-        roving_stop(&candidates, remembered.as_deref()).map(str::to_owned)
+        drop(items);
+        resolve_radio_tab_stop(&states, remembered.as_deref())
     }
 
     fn select(&self, value: &str, reason: ChangeReason, source: Option<ChangeSource>) -> bool {
-        if self.item_disabled_once(value) {
-            return false;
-        }
-        self.remembered_stop.set(Some(value.to_owned()));
-        if self.read_only.read_once_or(true) {
+        if self.item_disabled_once(value) || self.read_only.read_once_or(true) {
             return false;
         }
         if self.current_value().as_deref() == Some(value) {
@@ -473,6 +549,7 @@ impl RadioGroupCore {
         if details.is_canceled() {
             return false;
         }
+        self.remembered_stop.set(Some(value.to_owned()));
         if !self.source.is_controlled() {
             self.local_value.set(Some(value.to_owned()));
         }
@@ -489,10 +566,14 @@ impl RadioGroupCore {
         if self.disabled.read_once_or(true) {
             return false;
         }
-        let Some(step) = step_for(key, self.orientation.roving_axis(), self.direction.is_rtl())
-        else {
+        let Some(step) = step_for(
+            key,
+            self.orientation.roving_axis(),
+            self.direction.is_rtl_once(),
+        ) else {
             return false;
         };
+        self.sync_document_order();
         let target: Option<(String, ElementRef)> = {
             let items = self.items.borrow();
             let count = items.len();
@@ -554,7 +635,7 @@ impl RadioGroupCore {
     fn focus_member(&self, value: Option<&str>) -> Result<(), ElementRefError> {
         let target_val = match value {
             Some(v) => Some(v.to_owned()),
-            None => self.compute_tab_stop_tracked(),
+            None => self.compute_tab_stop_once(),
         };
         let Some(target_val) = target_val else {
             return Err(ElementRefError::Unbound);
@@ -571,6 +652,26 @@ impl RadioGroupCore {
             None => Err(ElementRefError::Unbound),
         }
     }
+}
+
+fn resolve_radio_tab_stop(
+    states: &[(String, bool, bool)],
+    remembered: Option<&str>,
+) -> Option<String> {
+    // APG RadioGroup 规则：已选中的启用成员优先持有 tab stop；否则回落到记忆焦点或首个启用项。
+    if let Some((val, _, _)) = states.iter().find(|(_, dis, pref)| !*dis && *pref) {
+        return Some(val.clone());
+    }
+    let candidates: Vec<RovingCandidate> = states
+        .iter()
+        .map(|(val, dis, pref)| {
+            RovingCandidate::new(val.as_str())
+                .disabled(*dis)
+                .focusable(!*dis)
+                .preferred(*pref)
+        })
+        .collect();
+    roving_stop(&candidates, remembered).map(str::to_owned)
 }
 
 /// 显式类型化单选组上下文（ADR-0066）：在 [`RadioGroup`]、[`Radio`] 与 [`RadioIndicator`]
@@ -601,7 +702,7 @@ impl RadioGroupContext {
         RadioGroupContextBuilder {
             value: value.into(),
             orientation: RadioOrientation::Both,
-            direction: Direction::Ltr,
+            direction: DirectionProp::default(),
             wrap: true,
             disabled: BoolProp::default(),
             read_only: BoolProp::default(),
@@ -629,18 +730,18 @@ impl RadioGroupContext {
         }))
     }
 
-    /// 组级禁用读源。
+    /// 组级禁用读源（源故障时 fail-closed 投影为 `true`）。
     pub fn disabled(&self) -> Read<bool> {
         self.slot
             .get()
-            .map_or(Read::Static(true), |c| c.disabled.as_read())
+            .map_or(Read::Static(true), |c| c.disabled_read.clone())
     }
 
-    /// 组级只读读源。
+    /// 组级只读读源（源故障时 fail-closed 投影为 `true`）。
     pub fn read_only(&self) -> Read<bool> {
         self.slot
             .get()
-            .map_or(Read::Static(true), |c| c.read_only.as_read())
+            .map_or(Read::Static(true), |c| c.read_only_read.clone())
     }
 
     /// 组级必填读源。
@@ -663,7 +764,7 @@ impl RadioGroupContext {
 pub struct RadioGroupContextBuilder {
     value: RadioValue,
     orientation: RadioOrientation,
-    direction: Direction,
+    direction: DirectionProp,
     wrap: bool,
     disabled: BoolProp,
     read_only: BoolProp,
@@ -679,10 +780,10 @@ impl RadioGroupContextBuilder {
         self
     }
 
-    /// 设置文本方向（RTL 交换左右方向键）。
+    /// 设置文本方向（支持静态 [`zenui_style::Direction`] 或响应式读源；RTL 交换左右方向键）。
     #[must_use]
-    pub const fn direction(mut self, direction: Direction) -> Self {
-        self.direction = direction;
+    pub fn direction(mut self, direction: impl Into<DirectionProp>) -> Self {
+        self.direction = direction.into();
         self
     }
 
@@ -742,9 +843,29 @@ pub fn RadioGroup(
         .get()
         .ok_or(MountError::Component("RadioGroup"))?;
     let mut cx = mount_cx()?;
-    let _ = cx.register_deadline_source(RadioRosterSyncSource {
+    let reg = cx.register_deadline_source(RadioRosterSyncSource {
         core: Rc::downgrade(&core),
         due: false,
+    })?;
+    *core.deadline_reg.borrow_mut() = Some(reg);
+    let obs_core = Rc::downgrade(&core);
+    let obs = cx.observe_open(Read::Static(false), move |_| {
+        if let Some(core) = obs_core.upgrade() {
+            core.flush_roster_sync();
+        }
+    })?;
+    *core.roster_obs.borrow_mut() = Some(obs);
+    if core.needs_roster_sync() {
+        core.notify_roster_changed();
+    }
+    let cleanup_core = Rc::downgrade(&core);
+    cx.on_cleanup(move || {
+        if let Some(core) = cleanup_core.upgrade() {
+            if let Some(reg) = core.deadline_reg.borrow_mut().take() {
+                reg.unregister();
+            }
+            core.roster_obs.borrow_mut().take();
+        }
     })?;
     if let Some(ctrl) = controller {
         ctrl.attach(&core);
@@ -755,13 +876,23 @@ pub fn RadioGroup(
         .attr(keyed_attr(
             "disabled",
             AttrKey::Disabled,
-            core.disabled.as_read(),
+            core.disabled_read.clone(),
         ));
+    if !core.direction.is_static_ltr() {
+        part = part.attr(keyed_attr(
+            "dir",
+            AttrKey::Dir,
+            core.direction.as_dir_attr_read(),
+        ));
+    }
     if let Some(orient) = core.orientation.as_str() {
         part = part.attr(semantic_text(AttrKey::Orientation, orient));
     }
     if !core.read_only.is_static_false() {
-        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
+        part = part.attr(semantic_state(
+            AttrKey::ReadOnly,
+            core.read_only_read.clone(),
+        ));
     }
     if !core.required.is_static_false() {
         part = part.attr(semantic_state(AttrKey::Required, core.required.as_read()));
@@ -787,7 +918,7 @@ pub fn Radio(
     let core = context.slot.get().ok_or(MountError::Component("Radio"))?;
     let value: String = value.into();
     let el_ref = element_ref();
-    let reg_id = core.register(value.clone(), el_ref, disabled.clone());
+    let reg_id = core.register(value.clone(), el_ref, disabled.clone())?;
     let cleanup_core = Rc::downgrade(&core);
     let mut cx = mount_cx()?;
     cx.on_cleanup(move || {
@@ -886,7 +1017,10 @@ pub fn Radio(
         }));
 
     if !core.read_only.is_static_false() {
-        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
+        part = part.attr(semantic_state(
+            AttrKey::ReadOnly,
+            core.read_only_read.clone(),
+        ));
     }
     if let Some(children) = children {
         part = part.children(children);
@@ -913,18 +1047,21 @@ pub fn RadioIndicator(
         .slot
         .get()
         .ok_or(MountError::Component("RadioIndicator"))?;
-    let checked_read = context.is_checked(value);
+    let value: String = value.into();
+    let checked_read = context.is_checked(value.clone());
     let unchecked_read = {
         let c = checked_read.clone();
         Read::from(memo(move || !c.clone().read_tracked().unwrap_or(false)))
     };
+    let effective_disabled = {
+        let core = Rc::clone(&core);
+        Read::from(memo(move || core.item_disabled_tracked(&value)))
+    };
     let mut part = PartContext::new()
         .attr(semantic_role(Role::Presentation))
         .attr(attr("data-checked", checked_read))
-        .attr(attr("data-unchecked", unchecked_read.clone()));
-    if !core.disabled.is_static_false() {
-        part = part.attr(attr("data-disabled", core.disabled.as_read()));
-    }
+        .attr(attr("data-unchecked", unchecked_read.clone()))
+        .attr(attr("data-disabled", effective_disabled));
     if !keep_mounted {
         part = part
             .attr(semantic_state(AttrKey::AriaHidden, unchecked_read.clone()))

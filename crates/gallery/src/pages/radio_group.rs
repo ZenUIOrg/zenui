@@ -5,21 +5,23 @@ use zenui::shadcn::{
     Badge, BadgeVariant, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle,
     Label, RadioGroup, RadioGroupItem,
 };
-use zenui::ui::{RadioGroupContext, RadioOrientation};
+use zenui::ui::{DirectionProp, RadioGroupContext, RadioOrientation};
 
 /// `zenui::shadcn::RadioGroup` 交互工作台页面。
 #[component]
-pub fn RadioGroupPage() -> MountResult<MountPlan> {
+pub fn RadioGroupPage(#[optional] direction: DirectionProp) -> MountResult<MountPlan> {
     let plan = signal(Some(String::from("comfortable")));
     let plan_badge = memo(move || plan.get().unwrap_or_else(|| String::from("none")));
 
     let group_ctx = RadioGroupContext::builder(plan)
         .orientation(RadioOrientation::Vertical)
+        .direction(direction.clone())
         .on_value_change(move |next: String, _| plan.set(Some(next)))
         .build();
 
     let readonly_ctx = RadioGroupContext::builder("pro")
         .orientation(RadioOrientation::Horizontal)
+        .direction(direction)
         .read_only(true)
         .build();
 

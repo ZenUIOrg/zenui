@@ -107,7 +107,7 @@ pub use command_palette::{
     CommandPaletteOptions, CommandPaletteQuery, CommandPaletteQueryChange,
     CommandPaletteSelectHandler, CommandRecents,
 };
-pub use control::{BoolChange, BoolProp, StringChange, StringsChange};
+pub use control::{BoolChange, BoolProp, DirectionProp, StringChange, StringsChange};
 pub use data_grid::{
     DataGrid, DataGridCellEdit, DataGridColumnOrder, DataGridColumnWidths, DataGridCompare,
     DataGridEditHandler, DataGridEditMode, DataGridOptions, DataGridOrderChange, DataGridRowKey,

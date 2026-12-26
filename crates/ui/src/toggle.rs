@@ -15,6 +15,7 @@
 //!   对齐 `@ui-sdk/core/toggle/toggle-group.ts` 与 APG 工具栏约定。
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -26,23 +27,22 @@ use zenui_behavior::toggle_group::{
 };
 use zenui_macro::{component, view};
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, DeadlineSource, DeadlineSourceError, ElementRef, ElementRefError,
-    FocusEvent, Key, KeyEvent, Memo, MountError, Once, PreparedDeadlines, Read, Signal,
-    element_ref, memo, mount_cx, signal,
+    ChangeEvent, ClickEvent, DeadlineRegistration, DeadlineSource, DeadlineSourceError, ElementRef,
+    ElementRefError, FocusEvent, Key, KeyEvent, Memo, MountError, Once, OpenObservation,
+    PreparedDeadlines, Read, Signal, element_ref, memo, mount_cx, signal,
 };
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{MountPlan, MountResult};
-use zenui_style::Direction;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     Children, PartContext, PartRenderer, attr, element, element_with_ref, keyed_attr, on_change,
     on_click, on_focus, on_keydown, semantic_role, semantic_state,
 };
 
-use crate::control::{BoolChange, BoolProp, ContextSlot, StringsChange};
+use crate::control::{BoolChange, BoolProp, ContextSlot, DirectionProp, StringsChange};
 
 /// 独立 [`Toggle`] 的按下值来源：非受控初值或受控布尔读源。
 #[derive(Clone, Debug)]
@@ -426,18 +426,23 @@ struct ToggleGroupCore {
     stop_version: Signal<u64>,
     /// 挂载/卸载期纯本地递增的成员列表代际（不触碰 Signal::set，避免挂载/cleanup 期违例）。
     roster_epoch: Cell<u64>,
-    /// 最近一次已同步到视图派生的成员列表代际。
+    /// 最近一次已同步到视图派生的成员列表代际（仅由 `flush_roster_sync` 推进）。
     synced_epoch: Cell<u64>,
+    /// 用户是否已显式聚焦或交互过；为 `false` 时初始 tab stop 优先落到首个已按下的启用项。
+    has_explicit_stop: Cell<bool>,
     multiple: bool,
     deselectable: bool,
     disabled: BoolProp,
+    disabled_read: Read<bool>,
     orientation: ToggleGroupOrientation,
-    direction: Direction,
+    direction: DirectionProp,
     loop_focus: bool,
     on_value_change: Option<StringsChange>,
     next_id: RefCell<u64>,
     items: RefCell<Vec<RegisteredToggleItem>>,
     model: RefCell<ToggleGroupModel>,
+    deadline_reg: RefCell<Option<DeadlineRegistration>>,
+    roster_obs: RefCell<Option<OpenObservation>>,
 }
 
 struct ToggleRosterSyncSource {
@@ -493,7 +498,7 @@ impl ToggleGroupCore {
         deselectable: bool,
         disabled: BoolProp,
         orientation: ToggleGroupOrientation,
-        direction: Direction,
+        direction: DirectionProp,
         loop_focus: bool,
         on_value_change: Option<StringsChange>,
     ) -> Self {
@@ -506,15 +511,18 @@ impl ToggleGroupCore {
             loop_focus,
         };
         let model = ToggleGroupModel::new(config, Vec::new(), initial.clone());
+        let disabled_read = disabled.as_fail_closed_read();
         Self {
             source: value,
             local_values: signal(initial),
             stop_version: signal(0),
             roster_epoch: Cell::new(0),
             synced_epoch: Cell::new(0),
+            has_explicit_stop: Cell::new(false),
             multiple,
             deselectable,
             disabled,
+            disabled_read,
             orientation,
             direction,
             loop_focus,
@@ -522,7 +530,43 @@ impl ToggleGroupCore {
             next_id: RefCell::new(1),
             items: RefCell::new(Vec::new()),
             model: RefCell::new(model),
+            deadline_reg: RefCell::new(None),
+            roster_obs: RefCell::new(None),
         }
+    }
+
+    fn notify_roster_changed(&self) {
+        if let Some(obs) = self.roster_obs.borrow().as_ref() {
+            let _ = obs.request();
+        }
+        if let Some(reg) = self.deadline_reg.borrow().as_ref() {
+            let _ = reg.note_schedule_changed();
+        }
+    }
+
+    fn sync_document_order(&self) {
+        let mut items = self.items.borrow_mut();
+        if items.len() < 2 {
+            return;
+        }
+        let first = items[0].element;
+        let comparable = items
+            .iter()
+            .skip(1)
+            .all(|it| matches!(first.compare_document_order(it.element), Ok(Some(_))));
+        if !comparable {
+            return;
+        }
+        items.sort_by(|a, b| {
+            if a.id == b.id {
+                return Ordering::Equal;
+            }
+            a.element
+                .compare_document_order(b.element)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| a.id.cmp(&b.id))
+        });
     }
 
     fn current_config(&self) -> ToggleGroupConfig {
@@ -547,6 +591,7 @@ impl ToggleGroupCore {
     }
 
     fn normalize_registered(&self, raw: Vec<String>) -> Vec<String> {
+        self.sync_document_order();
         let items = self.items.borrow();
         if items.is_empty() {
             return raw;
@@ -574,7 +619,6 @@ impl ToggleGroupCore {
 
     fn values_tracked(&self) -> Vec<String> {
         let _ = self.stop_version.try_get();
-        self.synced_epoch.set(self.roster_epoch.get());
         let raw = if self.source.is_controlled() {
             self.source.read_tracked()
         } else {
@@ -584,13 +628,18 @@ impl ToggleGroupCore {
     }
 
     fn sync_model(&self) {
+        self.sync_document_order();
         let config = self.current_config();
         let b_items = self.behavior_items();
         let vals = self.current_values();
         let mut model = self.model.borrow_mut();
-        model.set_config(config);
-        model.set_items(b_items);
-        model.sync_value(&vals);
+        if !self.has_explicit_stop.get() {
+            *model = ToggleGroupModel::new(config, b_items, vals);
+        } else {
+            model.set_config(config);
+            model.set_items(b_items);
+            model.sync_value(&vals);
+        }
     }
 
     fn bump_stop(&self) {
@@ -604,9 +653,11 @@ impl ToggleGroupCore {
     }
 
     fn flush_roster_sync(&self) {
+        self.sync_document_order();
         let epoch = self.roster_epoch.get();
         if epoch != self.synced_epoch.get() {
             self.synced_epoch.set(epoch);
+            self.sync_model();
             self.bump_stop();
         }
     }
@@ -617,7 +668,16 @@ impl ToggleGroupCore {
         element: ElementRef,
         disabled: BoolProp,
         on_pressed_change: Option<BoolChange>,
-    ) -> u64 {
+    ) -> Result<u64, MountError> {
+        if value.is_empty() {
+            return Err(MountError::Component("Toggle"));
+        }
+        {
+            let items = self.items.borrow();
+            if items.iter().any(|item| item.value == value) {
+                return Err(MountError::Component("Toggle"));
+            }
+        }
         let id = {
             let mut next = self.next_id.borrow_mut();
             let id = *next;
@@ -631,10 +691,10 @@ impl ToggleGroupCore {
             disabled,
             on_pressed_change,
         });
-        self.sync_model();
         self.roster_epoch
             .set(self.roster_epoch.get().wrapping_add(1));
-        id
+        self.notify_roster_changed();
+        Ok(id)
     }
 
     fn unregister(&self, id: u64) {
@@ -645,15 +705,14 @@ impl ToggleGroupCore {
             items.len() != before
         };
         if removed {
-            self.sync_model();
             self.roster_epoch
                 .set(self.roster_epoch.get().wrapping_add(1));
+            self.notify_roster_changed();
         }
     }
 
     fn tab_stop_tracked(&self) -> Option<String> {
         let _ = self.stop_version.try_get();
-        self.synced_epoch.set(self.roster_epoch.get());
         let group_disabled = self.disabled.current_or(true);
         let vals = self.values_tracked();
         // 同步注册禁用读源依赖，使单项禁用变更自动重算 tab stop。
@@ -667,17 +726,27 @@ impl ToggleGroupCore {
                 })
                 .collect()
         };
-        let mut model = self.model.borrow_mut();
-        model.set_config(ToggleGroupConfig {
+        let config = ToggleGroupConfig {
             multiple: self.multiple,
             deselectable: self.deselectable,
             disabled: group_disabled,
             orientation: self.orientation,
             loop_focus: self.loop_focus,
-        });
-        model.set_items(b_items);
-        model.sync_value(&vals);
+        };
+        let mut model = self.model.borrow_mut();
+        if !self.has_explicit_stop.get() {
+            *model = ToggleGroupModel::new(config, b_items, vals);
+        } else {
+            model.set_config(config);
+            model.set_items(b_items);
+            model.sync_value(&vals);
+        }
         model.tab_stop().map(str::to_owned)
+    }
+
+    fn tab_stop_once(&self) -> Option<String> {
+        self.sync_model();
+        self.model.borrow().tab_stop().map(str::to_owned)
     }
 
     fn press_item(
@@ -722,6 +791,22 @@ impl ToggleGroupCore {
                 return false;
             }
             self.sync_model();
+            // 若成员回调已同步更新受控组值到目标态，不得再次调用 press() 反向翻转。
+            let still_enabled = !self.disabled.read_once_or(true)
+                && self
+                    .items
+                    .borrow()
+                    .iter()
+                    .find(|it| it.value == value)
+                    .is_some_and(|it| !it.disabled.read_once_or(true));
+            if !still_enabled {
+                return false;
+            }
+            if self.model.borrow().is_pressed(value) == desired_pressed {
+                self.has_explicit_stop.set(true);
+                self.bump_stop();
+                return true;
+            }
         }
 
         // 2. 用克隆模型计算下一组值，先在锁外执行组回调再提交。
@@ -743,6 +828,7 @@ impl ToggleGroupCore {
             let mut model = self.model.borrow_mut();
             let _ = model.press(value, resolved_source);
         }
+        self.has_explicit_stop.set(true);
         if !self.source.is_controlled() {
             self.local_values.set(change.values);
         }
@@ -756,7 +842,11 @@ impl ToggleGroupCore {
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) -> bool {
+        if self.disabled.read_once_or(true) {
+            return false;
+        }
         self.sync_model();
+        let before = self.current_values();
         let resolved_source = resolve_source(reason, source, None);
         let candidate = {
             let mut probe = self.model.borrow().clone();
@@ -765,6 +855,18 @@ impl ToggleGroupCore {
         let Some(change) = candidate else {
             return false;
         };
+        // 拒绝借命令式写入口修改禁用成员的按下态。
+        {
+            let items = self.items.borrow();
+            let touches_disabled = items.iter().any(|item| {
+                let was = before.iter().any(|v| v == &item.value);
+                let will = change.values.iter().any(|v| v == &item.value);
+                was != will && item.disabled.read_once_or(true)
+            });
+            if touches_disabled {
+                return false;
+            }
+        }
         let details = ChangeDetails::new(reason, resolved_source);
         if let Some(handler) = &self.on_value_change {
             handler.emit(change.values.clone(), details.clone());
@@ -776,6 +878,7 @@ impl ToggleGroupCore {
             let mut model = self.model.borrow_mut();
             let _ = model.set_value(values, reason, resolved_source);
         }
+        self.has_explicit_stop.set(true);
         if !self.source.is_controlled() {
             self.local_values.set(change.values);
         }
@@ -784,8 +887,18 @@ impl ToggleGroupCore {
     }
 
     fn note_focus(&self, value: &str) {
-        self.model.borrow_mut().note_focus(value);
-        self.bump_stop();
+        self.sync_model();
+        let changed = {
+            let mut model = self.model.borrow_mut();
+            let before = model.tab_stop().map(str::to_owned);
+            model.note_focus(value);
+            self.has_explicit_stop.set(true);
+            let after = model.tab_stop().map(str::to_owned);
+            before != after
+        };
+        if changed {
+            self.bump_stop();
+        }
     }
 
     fn handle_key(&self, current_value: &str, key: Key) -> bool {
@@ -793,7 +906,7 @@ impl ToggleGroupCore {
         let target_val =
             self.model
                 .borrow_mut()
-                .handle_key(current_value, key, self.direction.is_rtl());
+                .handle_key(current_value, key, self.direction.is_rtl_once());
         let Some(target_val) = target_val else {
             return false;
         };
@@ -804,6 +917,7 @@ impl ToggleGroupCore {
                 .find(|item| item.value == target_val)
                 .map(|item| item.element)
         };
+        self.has_explicit_stop.set(true);
         self.bump_stop();
         if let Some(el) = target_el {
             let _ = el.focus();
@@ -814,7 +928,7 @@ impl ToggleGroupCore {
     fn focus_item(&self, value: Option<&str>) -> Result<(), ElementRefError> {
         let target_val = match value {
             Some(v) => Some(v.to_owned()),
-            None => self.tab_stop_tracked(),
+            None => self.tab_stop_once(),
         };
         let Some(target_val) = target_val else {
             return Err(ElementRefError::Unbound);
@@ -865,7 +979,7 @@ impl ToggleGroupContext {
             deselectable: true,
             disabled: BoolProp::default(),
             orientation: ToggleGroupOrientation::Horizontal,
-            direction: Direction::Ltr,
+            direction: DirectionProp::default(),
             loop_focus: true,
             on_value_change: None,
         }
@@ -902,11 +1016,11 @@ impl ToggleGroupContext {
             .map_or(ToggleGroupOrientation::Horizontal, |c| c.orientation)
     }
 
-    /// 组级禁用读源。
+    /// 组级禁用读源（源故障时 fail-closed 投影为 `true`）。
     pub fn disabled(&self) -> Read<bool> {
         self.slot
             .get()
-            .map_or(Read::Static(true), |c| c.disabled.as_read())
+            .map_or(Read::Static(true), |c| c.disabled_read.clone())
     }
 }
 
@@ -918,7 +1032,7 @@ pub struct ToggleGroupContextBuilder {
     deselectable: bool,
     disabled: BoolProp,
     orientation: ToggleGroupOrientation,
-    direction: Direction,
+    direction: DirectionProp,
     loop_focus: bool,
     on_value_change: Option<StringsChange>,
 }
@@ -952,10 +1066,10 @@ impl ToggleGroupContextBuilder {
         self
     }
 
-    /// 文本方向（RTL 交换左右方向键）。
+    /// 文本方向（支持静态 [`zenui_style::Direction`] 或响应式读源；RTL 交换左右方向键）。
     #[must_use]
-    pub const fn direction(mut self, direction: Direction) -> Self {
-        self.direction = direction;
+    pub fn direction(mut self, direction: impl Into<DirectionProp>) -> Self {
+        self.direction = direction.into();
         self
     }
 
@@ -1003,9 +1117,29 @@ pub fn ToggleGroup(
         .get()
         .ok_or(MountError::Component("ToggleGroup"))?;
     let mut cx = mount_cx()?;
-    let _ = cx.register_deadline_source(ToggleRosterSyncSource {
+    let reg = cx.register_deadline_source(ToggleRosterSyncSource {
         core: Rc::downgrade(&core),
         due: false,
+    })?;
+    *core.deadline_reg.borrow_mut() = Some(reg);
+    let obs_core = Rc::downgrade(&core);
+    let obs = cx.observe_open(Read::Static(false), move |_| {
+        if let Some(core) = obs_core.upgrade() {
+            core.flush_roster_sync();
+        }
+    })?;
+    *core.roster_obs.borrow_mut() = Some(obs);
+    if core.needs_roster_sync() {
+        core.notify_roster_changed();
+    }
+    let cleanup_core = Rc::downgrade(&core);
+    cx.on_cleanup(move || {
+        if let Some(core) = cleanup_core.upgrade() {
+            if let Some(reg) = core.deadline_reg.borrow_mut().take() {
+                reg.unregister();
+            }
+            core.roster_obs.borrow_mut().take();
+        }
     })?;
     if let Some(ctrl) = controller {
         ctrl.attach(&core);
@@ -1025,8 +1159,15 @@ pub fn ToggleGroup(
         .attr(semantic_role(Role::Group))
         .attr(attr("data-orientation", orient_str))
         .attr(attr(orient_flag, Read::Static(true)));
+    if !core.direction.is_static_ltr() {
+        part = part.attr(keyed_attr(
+            "dir",
+            AttrKey::Dir,
+            core.direction.as_dir_attr_read(),
+        ));
+    }
     if !core.disabled.is_static_false() {
-        part = part.attr(attr("data-disabled", core.disabled.as_read()));
+        part = part.attr(attr("data-disabled", core.disabled_read.clone()));
     }
     if let Some(children) = children {
         part = part.children(children);
@@ -1063,14 +1204,16 @@ pub fn Toggle(
             .slot
             .get()
             .ok_or(MountError::Component("Toggle"))?;
-        let item_value = value.unwrap_or_default();
+        let Some(item_value) = value.filter(|v| !v.is_empty()) else {
+            return Err(MountError::Component("Toggle"));
+        };
         let el_ref = element_ref();
         let reg_id = group_core.register(
             item_value.clone(),
             el_ref,
             disabled.clone(),
             on_pressed_change,
-        );
+        )?;
         let cleanup_core = Rc::downgrade(&group_core);
         let mut cx = mount_cx()?;
         cx.on_cleanup(move || {
@@ -1196,12 +1339,13 @@ pub fn Toggle(
     let click_core = Rc::clone(&core);
     let change_core = Rc::clone(&core);
 
+    let disabled_read = disabled.as_fail_closed_read();
     let hard_disabled: Read<bool> =
         if disabled.is_static_false() || focusable_when_disabled.is_static() {
             if focusable_when_disabled.read_once_or(false) {
                 Read::Static(false)
             } else {
-                disabled.as_read()
+                disabled_read.clone()
             }
         } else {
             let d = disabled.clone();
@@ -1212,7 +1356,7 @@ pub fn Toggle(
         Read::Static(false)
     } else if focusable_when_disabled.is_static() {
         if focusable_when_disabled.read_once_or(false) {
-            disabled.as_read()
+            disabled_read.clone()
         } else {
             Read::Static(false)
         }
@@ -1244,7 +1388,7 @@ pub fn Toggle(
                 AttrKey::AriaDisabled,
                 soft_aria_disabled.clone(),
             ))
-            .attr(attr("data-disabled", disabled.as_read()));
+            .attr(attr("data-disabled", disabled_read));
     }
     if let Some(children) = children {
         part = part.children(children);

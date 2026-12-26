@@ -2,10 +2,10 @@
 //!
 //! 对齐 shadcn `bases/ui-sdk/ui/slider.tsx` 与 `style-nova.css`：
 //! - 统一支持单值、双端范围与任意 N-thumb；全部拖拽几何、最小 thumb 间距、键盘步进、
-//!   邻居有界 UIA `RangeValue` 与 240Hz 零分配百分比定位委托给无样式 [`zenui_ui::Slider`] 家族；
+//!   邻居有界 UIA `RangeValue` 与类型化百分比定位委托给无样式 [`zenui_ui::Slider`] 家族；
 //! - 本模块提供 `Slider` 组件及 5 份编译期 nova 配方表（`slider_recipe`、`slider_control_recipe`、
 //!   `slider_track_recipe`、`slider_indicator_recipe`、`slider_thumb_recipe`）；
-//! - 规范行为类型（`SliderContext`、`SliderBuilder`、`SliderController`、`SliderValues`、
+//! - 规范行为类型（`SliderContext`、`SliderContextBuilder`、`SliderController`、`SliderValues`、
 //!   `SliderOrientation`、`SliderThumbAlignment`、`SliderChange`、`SliderCommit`、`SliderRange` 等）
 //!   仅由 `zenui::ui` 导出（ADR-0068）。
 
@@ -14,11 +14,10 @@ use zenui_macro::{component, recipe, view};
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
-use zenui_runtime::{MountPlan, MountResult, Read};
-use zenui_style::Direction;
+use zenui_runtime::{MountPlan, MountResult, Read, memo};
 use zenui_style::cascade::Sheet;
 use zenui_ui::{
-    BoolProp, Slider as UiSlider, SliderChange, SliderCommit, SliderContext,
+    BoolProp, DirectionProp, Slider as UiSlider, SliderChange, SliderCommit, SliderContext,
     SliderControl as UiSliderControl, SliderController, SliderFormat,
     SliderIndicator as UiSliderIndicator, SliderOrientation, SliderThumb as UiSliderThumb,
     SliderThumbAlignment, SliderTrack as UiSliderTrack, SliderValues,
@@ -85,7 +84,7 @@ pub fn Slider(
     #[optional] large_step: Option<f64>,
     #[optional] min_steps_between_thumbs: Option<u32>,
     #[optional] orientation: Option<SliderOrientation>,
-    #[optional] direction: Option<Direction>,
+    #[optional] direction: DirectionProp,
     #[optional] thumb_alignment: Option<SliderThumbAlignment>,
     #[optional] disabled: BoolProp,
     #[optional] read_only: BoolProp,
@@ -120,9 +119,7 @@ pub fn Slider(
             if let Some(orient) = orientation {
                 b = b.orientation(orient);
             }
-            if let Some(dir) = direction {
-                b = b.direction(dir);
-            }
+            b = b.direction(direction);
             if let Some(align) = thumb_alignment {
                 b = b.thumb_alignment(align);
             }
@@ -140,7 +137,6 @@ pub fn Slider(
         }
     };
 
-    let thumb_count = ctx.thumb_count();
     let skin = PartContext::new()
         .attr(attr("data-slot", "slider"))
         .sheet(slider_recipe())
@@ -165,7 +161,7 @@ pub fn Slider(
         });
         let labels = thumb_labels.clone();
         let control_children = Children::from(move || -> MountResult<MountPlan> {
-            let mut nodes = Vec::with_capacity(1 + thumb_count);
+            let mut nodes = Vec::with_capacity(2);
             let track_skin = PartContext::new()
                 .attr(attr("data-slot", "slider-track"))
                 .sheet(slider_track_recipe());
@@ -188,18 +184,24 @@ pub fn Slider(
             };
             nodes.extend(track_plan?.into_nodes());
 
-            for index in 0..thumb_count {
-                let mut thumb_skin = PartContext::new()
-                    .attr(attr("data-slot", "slider-thumb"))
-                    .sheet(slider_thumb_recipe());
-                let label_text = labels
+            let labels_for_thumbs = labels.clone();
+            let thumbs_plan = ctx.for_each_thumb(move |index| {
+                let label_read: Read<String> = if let Some(explicit) = labels_for_thumbs
                     .as_ref()
                     .and_then(|list| list.get(index))
                     .cloned()
-                    .unwrap_or_else(|| {
-                        if thumb_count == 1 {
+                {
+                    Read::Static(explicit)
+                } else {
+                    let values_read = ctx.values();
+                    Read::from(memo(move || {
+                        let count = values_read
+                            .clone()
+                            .read_tracked()
+                            .map_or(1, |v| v.len().max(1));
+                        if count == 1 {
                             String::from("Slider")
-                        } else if thumb_count == 2 {
+                        } else if count == 2 {
                             if index == 0 {
                                 String::from("Minimum")
                             } else {
@@ -208,22 +210,26 @@ pub fn Slider(
                         } else {
                             format!("Thumb {}", index + 1)
                         }
-                    });
-                thumb_skin = thumb_skin.attr(semantic_label(Read::Static(label_text)));
+                    }))
+                };
+                let thumb_skin = PartContext::new()
+                    .attr(attr("data-slot", "slider-thumb"))
+                    .sheet(slider_thumb_recipe())
+                    .attr(semantic_label(label_read));
                 let thumb_render = PartRenderer::from(move |base_part: PartContext| {
                     let merged = thumb_skin.merge(base_part);
                     view! { root = ::zenui_runtime; <view part={merged} /> }
                 });
-                let thumb_plan: MountResult<MountPlan> = view! {
+                view! {
                     root = ::zenui_runtime;
                     <UiSliderThumb
                         context={ctx}
                         index={index}
                         render={thumb_render}
                     />
-                };
-                nodes.extend(thumb_plan?.into_nodes());
-            }
+                }
+            })?;
+            nodes.extend(thumbs_plan.into_nodes());
             Ok(MountPlan::new(nodes))
         });
 

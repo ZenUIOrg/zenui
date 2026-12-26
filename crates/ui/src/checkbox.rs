@@ -369,7 +369,9 @@ struct CheckboxCore {
     state: Signal<ToggleState<()>>,
     source: CheckboxValue,
     disabled: BoolProp,
+    disabled_read: Read<bool>,
     read_only: BoolProp,
+    read_only_read: Read<bool>,
     required: BoolProp,
     on_checked_change: Option<BoolChange>,
     root: ElementRef,
@@ -399,12 +401,16 @@ impl CheckboxCore {
             initial_toggle,
         );
         let state = signal(behavior.initial());
+        let disabled_read = disabled.as_fail_closed_read();
+        let read_only_read = read_only.as_fail_closed_read();
         Self {
             behavior,
             state,
             source: checked,
             disabled,
+            disabled_read,
             read_only,
+            read_only_read,
             required,
             on_checked_change,
             root: element_ref(),
@@ -580,18 +586,18 @@ impl CheckboxContext {
             .map_or(Read::Static(CheckedState::Unchecked), |c| c.state_read())
     }
 
-    /// 响应式读取禁用状态。
+    /// 响应式读取禁用状态（源故障时 fail-closed 投影为 `true`）。
     pub fn disabled(&self) -> Read<bool> {
         self.slot
             .get()
-            .map_or(Read::Static(true), |c| c.disabled.as_read())
+            .map_or(Read::Static(true), |c| c.disabled_read.clone())
     }
 
-    /// 响应式读取只读状态。
+    /// 响应式读取只读状态（源故障时 fail-closed 投影为 `true`）。
     pub fn read_only(&self) -> Read<bool> {
         self.slot
             .get()
-            .map_or(Read::Static(true), |c| c.read_only.as_read())
+            .map_or(Read::Static(true), |c| c.read_only_read.clone())
     }
 
     /// 响应式读取必填状态。
@@ -628,10 +634,10 @@ impl CheckboxContext {
             .attr(attr("data-unchecked", unchecked_r))
             .attr(attr("data-indeterminate", indet_r));
         if !core.disabled.is_static_false() {
-            p = p.attr(attr("data-disabled", core.disabled.as_read()));
+            p = p.attr(attr("data-disabled", core.disabled_read.clone()));
         }
         if !core.read_only.is_static_false() {
-            p = p.attr(attr("data-readonly", core.read_only.as_read()));
+            p = p.attr(attr("data-readonly", core.read_only_read.clone()));
         }
         if !core.required.is_static_false() {
             p = p.attr(attr("data-required", core.required.as_read()));
@@ -705,7 +711,7 @@ pub fn Checkbox(
         .attr(keyed_attr(
             "disabled",
             AttrKey::Disabled,
-            core.disabled.as_read(),
+            core.disabled_read.clone(),
         ))
         .attr(on_click(move |event: &mut ClickEvent| {
             event.consume();
@@ -718,11 +724,19 @@ pub fn Checkbox(
             if modifiers.control() || modifiers.alt() || modifiers.meta() {
                 return;
             }
-            if event.key() == Key::Space {
-                event.consume();
-                if !event.repeat() {
-                    key_core.activate(None, None, Some(ChangeSource::Keyboard));
+            match event.key() {
+                Key::Space => {
+                    event.consume();
+                    if !event.repeat() {
+                        key_core.activate(None, None, Some(ChangeSource::Keyboard));
+                    }
                 }
+                Key::Enter => {
+                    // 遵循 APG：即使多态渲染为原生 `<button>`，Enter 也不触发复选框切换，
+                    // 仅阻止默认点击激活，保留外层表单或对话框对 Enter 的冒泡处理。
+                    event.prevent_default();
+                }
+                _ => {}
             }
         }))
         .attr(on_change(move |event: &mut ChangeEvent| {
@@ -736,7 +750,10 @@ pub fn Checkbox(
         }));
 
     if !core.read_only.is_static_false() {
-        part = part.attr(semantic_state(AttrKey::ReadOnly, core.read_only.as_read()));
+        part = part.attr(semantic_state(
+            AttrKey::ReadOnly,
+            core.read_only_read.clone(),
+        ));
     }
     if !core.required.is_static_false() {
         part = part.attr(semantic_state(AttrKey::Required, core.required.as_read()));
@@ -766,8 +783,9 @@ pub fn Checkbox(
 
 /// 纯无样式复选框指示器部件（对齐 `@ui-sdk/core/checkbox` 的 `indicator` slot）。
 ///
-/// 默认（`keep_mounted = false`）仅在 `Checked` 或 `Indeterminate` 态挂载内容；
-/// 设 `keep_mounted = true` 时始终保持挂载并同步 `data-checked` / `data-unchecked` /
+/// 始终保持挂载以保证自定义 `FnOnce` `PartRenderer` 在任意次切换间零重消费：
+/// 默认（`keep_mounted = false`）在未选中态通过 `aria-hidden` 与结构隐藏脱离布局与辅助功能树；
+/// 设 `keep_mounted = true` 时不施加隐藏，保留节点并同步 `data-checked` / `data-unchecked` /
 /// `data-indeterminate` 供动效过渡。
 #[component(root = ::zenui_runtime)]
 pub fn CheckboxIndicator(
@@ -781,18 +799,17 @@ pub fn CheckboxIndicator(
         .get()
         .ok_or(MountError::Component("CheckboxIndicator"))?;
     let state_read = core.state_read();
-    let visible = memo(move || {
-        state_read
-            .clone()
-            .read_tracked()
-            .is_ok_and(CheckedState::shows_indicator)
-    });
     let mut part = context.apply_indicator_attrs(
         &core,
         PartContext::new().attr(semantic_role(Role::Presentation)),
     );
     if !keep_mounted {
-        let hidden_read = Read::from(memo(move || !visible.get()));
+        let hidden_read = Read::from(memo(move || {
+            !state_read
+                .clone()
+                .read_tracked()
+                .is_ok_and(CheckedState::shows_indicator)
+        }));
         part = part
             .attr(semantic_state(AttrKey::AriaHidden, hidden_read.clone()))
             .attr(attr("data-hidden", hidden_read))

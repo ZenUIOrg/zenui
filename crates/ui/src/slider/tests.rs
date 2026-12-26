@@ -4,7 +4,7 @@ use zenui_view::{Key, Point};
 
 use super::model::{
     SliderRange, bounds_between, format_default_value, fraction_along, key_target, move_thumb,
-    normalize_values, percent_of, thumb_for_direction, thumb_for_press, value_at,
+    normalize_values, percent_of, thumb_bounds, thumb_for_direction, thumb_for_press, value_at,
 };
 
 #[test]
@@ -20,8 +20,67 @@ fn range_snapping_and_normalization_eliminate_float_drift_and_neg_zero() {
     let snapped = range.snap(-0.0);
     assert!(snapped == 0.0 && snapped.is_sign_positive());
     assert_eq!(range.snap(0.30000000000000004), 0.3);
-    assert_eq!(format_default_value(0.3, 0.1), "0.3");
-    assert_eq!(format_default_value(40.0, 1.0), "40");
+    assert_eq!(format_default_value(0.3, range), "0.3");
+    assert_eq!(format_default_value(40.0, SliderRange::default()), "40");
+
+    // 十进制网格端点不被 IEEE-754 除法下溢吞掉（0.3 / 0.1 == 2.9999999999999996）。
+    let dec = SliderRange {
+        min: 0.0,
+        max: 0.3,
+        step: 0.1,
+        large_step: 0.2,
+        min_steps_between_thumbs: 0,
+    };
+    assert_eq!(dec.max_on_grid(), 0.3);
+    assert_eq!(dec.snap(0.3), 0.3);
+
+    let dec7 = SliderRange {
+        min: 0.0,
+        max: 0.7,
+        step: 0.1,
+        large_step: 0.2,
+        min_steps_between_thumbs: 0,
+    };
+    assert_eq!(dec7.max_on_grid(), 0.7);
+    assert_eq!(dec7.snap(0.7), 0.7);
+
+    // min 拥有比 step 更多小数位时不把 min 错舍入（min=0.25, step=0.5）。
+    let offset = SliderRange {
+        min: 0.25,
+        max: 2.0,
+        step: 0.5,
+        large_step: 1.0,
+        min_steps_between_thumbs: 0,
+    };
+    assert_eq!(offset.snap(0.25), 0.25);
+    assert_eq!(offset.snap(0.75), 0.75);
+    assert_eq!(offset.max_on_grid(), 1.75);
+    assert_eq!(format_default_value(0.25, offset), "0.25");
+
+    // 小数 gap 的 bounds_between 不泄露 0.30000000000000004 尾差。
+    let dec_gap = SliderRange {
+        min: 0.0,
+        max: 1.0,
+        step: 0.1,
+        large_step: 0.5,
+        min_steps_between_thumbs: 2,
+    };
+    assert_eq!(bounds_between(Some(0.1), Some(0.9), dec_gap), (0.3, 0.7));
+
+    // 非法范围（min > max 或 NaN）永不 panic，供挂载期返回 MountError。
+    let invalid = SliderRange {
+        min: 10.0,
+        max: 0.0,
+        step: 1.0,
+        large_step: 10.0,
+        min_steps_between_thumbs: 0,
+    };
+    assert!(!invalid.is_valid());
+    assert!(!invalid.can_fit_thumbs(1));
+    assert_eq!(invalid.max_on_grid(), 10.0);
+    assert_eq!(invalid.snap(5.0), 10.0);
+    assert_eq!(normalize_values(&[5.0], invalid), vec![10.0]);
+    assert_eq!(bounds_between(None, None, invalid), (10.0, 10.0));
 
     let normalized = normalize_values(
         &[9.0, 2.0],
@@ -35,6 +94,46 @@ fn range_snapping_and_normalization_eliminate_float_drift_and_neg_zero() {
     );
     assert_eq!(normalized, vec![3.0, 9.0]);
     assert_eq!(normalize_values(&[], range), vec![-1.0]);
+}
+
+#[test]
+fn normalize_values_enforces_min_steps_between_thumbs_and_keeps_bounds_consistent() {
+    let range = SliderRange {
+        min: 0.0,
+        max: 100.0,
+        step: 10.0,
+        large_step: 20.0,
+        min_steps_between_thumbs: 2, // gap = 20
+    };
+    assert!(range.can_fit_thumbs(2));
+    assert!(range.can_fit_thumbs(6));
+    assert!(!range.can_fit_thumbs(7));
+
+    // 初始值间距不足时自动推开到满足 gap，确保每个 thumb 均满足 min <= value <= max。
+    let sep_low = normalize_values(&[0.0, 10.0], range);
+    assert_eq!(sep_low, vec![0.0, 20.0]);
+    let (lo0, hi0) = thumb_bounds(&sep_low, 0, range);
+    let (lo1, hi1) = thumb_bounds(&sep_low, 1, range);
+    assert!(lo0 <= sep_low[0] && sep_low[0] <= hi0);
+    assert!(lo1 <= sep_low[1] && sep_low[1] <= hi1);
+
+    let sep_high = normalize_values(&[90.0, 100.0], range);
+    assert_eq!(sep_high, vec![80.0, 100.0]);
+
+    let sep_mid = normalize_values(&[50.0, 50.0], range);
+    assert_eq!(sep_mid, vec![50.0, 70.0]);
+
+    // 不可行间距配置：bounds_between 与 thumb_bounds 绝不反转越过相邻 thumb。
+    let tight = SliderRange {
+        min: 0.0,
+        max: 10.0,
+        step: 10.0,
+        large_step: 10.0,
+        min_steps_between_thumbs: 2,
+    };
+    assert!(!tight.can_fit_thumbs(2));
+    assert_eq!(thumb_bounds(&[0.0, 10.0], 0, tight), (0.0, 0.0));
+    assert_eq!(thumb_bounds(&[0.0, 10.0], 1, tight), (10.0, 10.0));
 }
 
 #[test]

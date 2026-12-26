@@ -7,7 +7,7 @@
 //!   `first:border-s`（LTR 与 RTL 自动镜像），垂直使用 `rounded-t-lg`/`rounded-b-lg`/`border-t-0`/
 //!   `first:border-t`；`spacing > 0` 通过 `--gap` CSS 变量与 `gap-[calc(var(--spacing)*var(--gap))]`
 //!   随主题 `--spacing` 刻度缩放；
-//! - 规范行为类型（`ToggleGroupContext`、`ToggleGroupBuilder`、`ToggleGroupController`、
+//! - 规范行为类型（`ToggleGroupContext`、`ToggleGroupContextBuilder`、`ToggleGroupController`、
 //!   `ToggleGroupOrientation`、`ToggleGroupValue`）仅由 `zenui::ui` 导出（ADR-0068）。
 
 use zenui_macro::{component, recipe, view};
@@ -35,16 +35,22 @@ pub fn toggle_group_recipe() -> &'static Sheet {
 }
 
 /// `ToggleGroupItem` 的编译期 nova 附加配方表（叠加在 `toggle_variants` 之后；含 LTR/RTL 逻辑边去双边框）。
+///
+/// `spacing = 0` 拼接规则全部基于祖先 `group-data-[spacing=0]/toggle-group` 匹配，
+/// 在 [`ToggleGroup`] 上声明 `spacing={0}` 即可生效，无需在每个 [`ToggleGroupItem`] 重复书写。
 #[must_use]
 pub fn toggle_group_item_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "shrink-0 focus:z-10 focus-visible:z-10 group-data-[spacing=0]/toggle-group:rounded-none group-data-[spacing=0]/toggle-group:px-2 group-data-[spacing=0]/toggle-group:has-data-[icon=inline-end]:pe-1.5 group-data-[spacing=0]/toggle-group:has-data-[icon=inline-start]:ps-1.5 group-data-horizontal/toggle-group:data-[spacing=0]:first:rounded-s-lg group-data-horizontal/toggle-group:data-[spacing=0]:last:rounded-e-lg group-data-vertical/toggle-group:data-[spacing=0]:first:rounded-t-lg group-data-vertical/toggle-group:data-[spacing=0]:last:rounded-b-lg group-data-horizontal/toggle-group:data-[spacing=0]:data-[variant=outline]:border-s-0 group-data-horizontal/toggle-group:data-[spacing=0]:data-[variant=outline]:first:border-s group-data-vertical/toggle-group:data-[spacing=0]:data-[variant=outline]:border-t-0 group-data-vertical/toggle-group:data-[spacing=0]:data-[variant=outline]:first:border-t"
+        "shrink-0 focus:z-10 focus-visible:z-10 group-data-[spacing=0]/toggle-group:rounded-none group-data-[spacing=0]/toggle-group:px-2 group-data-[spacing=0]/toggle-group:has-data-[icon=inline-end]:pe-1.5 group-data-[spacing=0]/toggle-group:has-data-[icon=inline-start]:ps-1.5 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-s-lg group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-e-lg group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-t-lg group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-b-lg group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-s-0 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-s group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-t-0 group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-t"
     )
 }
 
-/// 组级皮肤参数载体：把 `ToggleGroup` 的 `variant`、`size`、`spacing` 显式透传给各 [`ToggleGroupItem`]，
-/// 避免在每个子项重复书写，同时不引入隐式线程上下文（ADR-0066）。
+/// 组级皮肤参数值对象：在调用点集中定义 `variant`、`size`、`spacing` 后显式传给 [`ToggleGroup`] 与各
+/// [`ToggleGroupItem`]（遵循 ADR-0066，不引入隐式线程上下文）。
+///
+/// 若仅在 [`ToggleGroup`] 上设置 `spacing={0}`，拼接圆角与去双边框仍经 CSS `group-data-[spacing=0]/toggle-group`
+/// 自动生效；`variant`/`size` 则由传入子项的 `style_config` 或同名 props 显式决定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ToggleGroupStyle {
     /// 组内成员默认视觉变体。
@@ -272,11 +278,12 @@ mod tests {
 
             let mut item_ids = Vec::new();
             for _ in 0..3 {
+                // 刻意不在子项上重复 data-spacing="0"，验证仅在父组声明 spacing=0 即自动拼接。
                 let mut f = NodeFacts::new("button")
                     .with_attr("data-slot", "toggle-group-item")
                     .with_attr("data-variant", "outline")
                     .with_attr("data-size", "default")
-                    .with_attr("data-spacing", "0");
+                    .with_attr("data-spacing", "2");
                 f = attach(
                     attach(attach(attach(f, b), v), s),
                     toggle_group_item_recipe(),

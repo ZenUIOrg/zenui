@@ -5,11 +5,11 @@ use zenui::shadcn::{
     Badge, BadgeVariant, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle,
     ToggleGroup, ToggleGroupItem, ToggleGroupStyle, ToggleSize, ToggleVariant,
 };
-use zenui::ui::{ToggleGroupContext, ToggleGroupOrientation};
+use zenui::ui::{DirectionProp, ToggleGroupContext, ToggleGroupOrientation};
 
 /// `zenui::shadcn::ToggleGroup` 交互工作台页面。
 #[component]
-pub fn ToggleGroupPage() -> MountResult<MountPlan> {
+pub fn ToggleGroupPage(#[optional] direction: DirectionProp) -> MountResult<MountPlan> {
     let formatting = signal(vec![String::from("bold")]);
     let alignment = signal(vec![String::from("left")]);
     let badge_text = memo(move || {
@@ -28,6 +28,7 @@ pub fn ToggleGroupPage() -> MountResult<MountPlan> {
 
     let multi_ctx = ToggleGroupContext::builder(formatting)
         .multiple(true)
+        .direction(direction.clone())
         .on_value_change(move |vals: Vec<String>, _| formatting.set(vals))
         .build();
     let multi_style = ToggleGroupStyle::new()
@@ -37,6 +38,7 @@ pub fn ToggleGroupPage() -> MountResult<MountPlan> {
     let single_ctx = ToggleGroupContext::builder(alignment)
         .multiple(false)
         .deselectable(false)
+        .direction(direction)
         .on_value_change(move |vals: Vec<String>, _| alignment.set(vals))
         .build();
     let attached_style = ToggleGroupStyle::new()

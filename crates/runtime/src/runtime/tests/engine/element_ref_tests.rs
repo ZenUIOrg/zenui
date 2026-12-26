@@ -1066,3 +1066,70 @@ fn unmounting_dynamic_active_descendant_target_without_element_ref_clears_relati
         "active_descendant must clear immediately when target unmounts"
     );
 }
+
+#[test]
+fn compare_document_order_tracks_show_insertion_and_nested_containers() {
+    use std::cmp::Ordering;
+
+    type OrderResult = Result<Option<Ordering>, ElementRefError>;
+    let order_log: Rc<RefCell<Vec<OrderResult>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let order_log = Rc::clone(&order_log);
+        move || {
+            let show_first = signal(false);
+            let parent_ref = element_ref();
+            let first_ref = element_ref();
+            let second_ref = element_ref();
+            let log_check = Rc::clone(&order_log);
+            view! {
+                <view ref={parent_ref}>
+                    <Show when={move || show_first.get()}>
+                        <view>
+                            <button ref={first_ref} aria:label="first">"First"</button>
+                        </view>
+                    </Show>
+                    <button ref={second_ref} aria:label="second">"Second"</button>
+                    <button aria:label="show" on:click={move || show_first.set(true)}>"Show"</button>
+                    <button
+                        aria:label="probe"
+                        on:click={move || {
+                            let mut out = log_check.borrow_mut();
+                            out.clear();
+                            out.push(first_ref.compare_document_order(second_ref));
+                            out.push(second_ref.compare_document_order(first_ref));
+                            out.push(parent_ref.compare_document_order(second_ref));
+                            out.push(second_ref.compare_document_order(second_ref));
+                        }}
+                    >"Probe"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    // 动态分支未挂载前 first_ref 未绑定，应返回 Err(Unbound)。
+    app.click_label("probe").expect("probe before show");
+    assert_eq!(
+        *order_log.borrow(),
+        vec![
+            Err(ElementRefError::Unbound),
+            Err(ElementRefError::Unbound),
+            Ok(Some(Ordering::Less)),
+            Ok(Some(Ordering::Equal)),
+        ]
+    );
+
+    // 动态挂载位于 second 之前的 first 后，文档序应为 first < second。
+    app.click_label("show").expect("show first");
+    app.click_label("probe").expect("probe after show");
+    assert_eq!(
+        *order_log.borrow(),
+        vec![
+            Ok(Some(Ordering::Less)),
+            Ok(Some(Ordering::Greater)),
+            Ok(Some(Ordering::Less)),
+            Ok(Some(Ordering::Equal)),
+        ]
+    );
+}

@@ -68,7 +68,7 @@ impl ToggleSize {
 fn toggle_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/toggle flex w-fit items-center justify-center gap-1 whitespace-nowrap rounded-lg text-sm font-medium outline-none transition-all hover:bg-muted hover:text-foreground aria-pressed:bg-muted data-[state=on]:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 [&_icon]:pointer-events-none [&_icon]:shrink-0 [&_icon:not([class*='size-'])]:size-4 forced-colors:data-pressed:bg-[Highlight] forced-colors:data-pressed:text-[HighlightText]"
+        "group/toggle flex w-fit items-center justify-center gap-1 whitespace-nowrap rounded-lg text-sm font-medium outline-none transition-all hover:bg-muted hover:text-foreground aria-pressed:bg-muted data-[state=on]:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 disabled:pointer-events-none disabled:opacity-50 aria-disabled:opacity-50 [&_icon]:pointer-events-none [&_icon]:shrink-0 [&_icon:not([class*='size-'])]:size-4 forced-colors:data-pressed:bg-[Highlight] forced-colors:data-pressed:text-[HighlightText]"
     )
 }
 
@@ -173,7 +173,8 @@ mod tests {
 
     use zenui_style::cascade::{
         Compose, ComposeInput, Environment, Facts, ForcedColorsPref, Inherited, LengthPercentage,
-        NodeFacts, Resolve, ResolveInput, Sheet, SizeValue, ThemeGeneration,
+        NodeFacts, PointerEventsVal, PseudoStateFlags, Resolve, ResolveInput, Sheet, SizeValue,
+        ThemeGeneration,
     };
     use zenui_style::theme::Theme;
     use zenui_style::token::ColorToken;
@@ -251,5 +252,58 @@ mod tests {
                 );
             }
         }
+
+        // 软禁用（aria-disabled）保留指针事件以便 tooltip/悬停可发现，仅硬禁用（disabled）阻断指针。
+        let [b, v, s] = toggle_variants(ToggleVariant::Default, ToggleSize::Default);
+        let set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(b)
+                .with_recipe(v)
+                .with_recipe(s),
+        )
+        .unwrap();
+        let soft_facts = attach(
+            attach(
+                attach(
+                    NodeFacts::new("button").with_attr("aria-disabled", "true"),
+                    b,
+                ),
+                v,
+            ),
+            s,
+        );
+        let soft = Resolve::run_with_written(ResolveInput::new(
+            set,
+            &Facts::standalone(soft_facts),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("soft disabled toggle")
+        .style;
+        assert_eq!(soft.props.pointer_events, PointerEventsVal::Auto);
+        assert!((soft.paint.opacity.to_f64() - 0.5).abs() < 0.01);
+
+        let hard_facts = attach(
+            attach(
+                attach(
+                    NodeFacts::new("button").with_states(PseudoStateFlags::DISABLED),
+                    b,
+                ),
+                v,
+            ),
+            s,
+        );
+        let hard = Resolve::run_with_written(ResolveInput::new(
+            set,
+            &Facts::standalone(hard_facts),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hard disabled toggle")
+        .style;
+        assert_eq!(hard.props.pointer_events, PointerEventsVal::None);
+        assert!((hard.paint.opacity.to_f64() - 0.5).abs() < 0.01);
     }
 }

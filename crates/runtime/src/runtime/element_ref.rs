@@ -167,6 +167,133 @@ impl State {
         self.element_slot(id).map(|_| id)
     }
 
+    fn order_in_mounted_slice(
+        &self,
+        nodes: &[MountedNode],
+        a: NodeRef,
+        b: NodeRef,
+    ) -> Option<std::cmp::Ordering> {
+        for node in nodes {
+            let Some(nr) = self.mounted_node_ref(node) else {
+                continue;
+            };
+            if nr == a {
+                return Some(std::cmp::Ordering::Less);
+            }
+            if nr == b {
+                return Some(std::cmp::Ordering::Greater);
+            }
+        }
+        None
+    }
+
+    /// 按已提交树的前序文档顺序比较两个同树存活节点（兼容 `<Show>` 与 `<For>` 重排）。
+    pub(crate) fn compare_nodes_document_order(
+        &self,
+        a: NodeRef,
+        b: NodeRef,
+    ) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+
+        if a == b {
+            return Some(Ordering::Equal);
+        }
+        let tree_a = self.nodes.get(a).ok()?.tree;
+        let tree_b = self.nodes.get(b).ok()?.tree;
+        if tree_a != tree_b {
+            return None;
+        }
+
+        let mut chain_a = Vec::new();
+        let mut cursor = Some(a);
+        while let Some(node) = cursor {
+            chain_a.push(node);
+            cursor = self.nodes.get(node).ok()?.parent;
+        }
+        chain_a.reverse();
+
+        let mut chain_b = Vec::new();
+        let mut cursor = Some(b);
+        while let Some(node) = cursor {
+            chain_b.push(node);
+            cursor = self.nodes.get(node).ok()?.parent;
+        }
+        chain_b.reverse();
+
+        let common = chain_a
+            .iter()
+            .zip(chain_b.iter())
+            .take_while(|(lhs, rhs)| lhs == rhs)
+            .count();
+        if common == chain_a.len() {
+            return Some(Ordering::Less);
+        }
+        if common == chain_b.len() {
+            return Some(Ordering::Greater);
+        }
+
+        let child_a = chain_a[common];
+        let child_b = chain_b[common];
+        if common == 0 {
+            let el_a = self.element_slot(NodeId::mint(self.id, a))?;
+            let tree_slot = self.tree_for_element(el_a)?;
+            let tree = self.tree(tree_slot)?;
+            return self.order_in_mounted_slice(&tree.nodes, child_a, child_b);
+        }
+
+        let lca = chain_a[common - 1];
+        let lca_slot = self.nodes.get(lca).ok()?;
+        match lca_slot.kind? {
+            NodeKindTag::Element => self.order_in_mounted_slice(
+                &self.elements[lca_slot.payload as usize].children,
+                child_a,
+                child_b,
+            ),
+            NodeKindTag::Component => self.order_in_mounted_slice(
+                &self.components[lca_slot.payload as usize].children,
+                child_a,
+                child_b,
+            ),
+            NodeKindTag::Show => self
+                .nodes
+                .show(lca_slot.payload)
+                .active
+                .as_ref()
+                .and_then(|branch| self.order_in_mounted_slice(&branch.children, child_a, child_b)),
+            NodeKindTag::For => {
+                let for_node = self.nodes.for_node(lca_slot.payload);
+                if let Some((top, _)) = for_node.spacers {
+                    let top_ref = self.elements[top].id.node();
+                    if top_ref == child_a {
+                        return Some(Ordering::Less);
+                    }
+                    if top_ref == child_b {
+                        return Some(Ordering::Greater);
+                    }
+                }
+                for key in &for_node.order {
+                    if let Some(item) = for_node.items.get(key)
+                        && let Some(ord) =
+                            self.order_in_mounted_slice(&item.children, child_a, child_b)
+                    {
+                        return Some(ord);
+                    }
+                }
+                if let Some((_, bottom)) = for_node.spacers {
+                    let bottom_ref = self.elements[bottom].id.node();
+                    if bottom_ref == child_a {
+                        return Some(Ordering::Less);
+                    }
+                    if bottom_ref == child_b {
+                        return Some(Ordering::Greater);
+                    }
+                }
+                None
+            }
+            NodeKindTag::Text => None,
+        }
+    }
+
     /// 挂载前校验：引用属于本 runtime、仍存活且绑定数未超限。
     pub(crate) fn element_ref_binding_check(&self, id: ElementRefId) -> Result<(), &'static str> {
         if id.runtime != self.id {

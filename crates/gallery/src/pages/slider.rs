@@ -5,11 +5,11 @@ use zenui::shadcn::{
     Badge, BadgeVariant, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle,
     Slider,
 };
-use zenui::ui::{SliderChange, SliderContext, SliderOrientation};
+use zenui::ui::{DirectionProp, SliderChange, SliderContext, SliderOrientation};
 
 /// `zenui::shadcn::Slider` 交互工作台页面。
 #[component]
-pub fn SliderPage() -> MountResult<MountPlan> {
+pub fn SliderPage(#[optional] direction: DirectionProp) -> MountResult<MountPlan> {
     let volume = signal(60.0_f64);
     let price_range = signal((25.0_f64, 75.0_f64));
     let gain = signal(40.0_f64);
@@ -29,6 +29,7 @@ pub fn SliderPage() -> MountResult<MountPlan> {
         .min(0.0)
         .max(100.0)
         .step(1.0)
+        .direction(direction.clone())
         .format(|v| format!("{v:.0}%"))
         .on_value_change(SliderChange::single(move |v, _| volume.set(v)))
         .build();
@@ -38,6 +39,7 @@ pub fn SliderPage() -> MountResult<MountPlan> {
         .max(100.0)
         .step(5.0)
         .min_steps_between_thumbs(2)
+        .direction(direction.clone())
         .format(|v| format!("${v:.0}"))
         .on_value_change(SliderChange::range(move |lo, hi, _| {
             price_range.set((lo, hi));
@@ -110,6 +112,7 @@ pub fn SliderPage() -> MountResult<MountPlan> {
                         <text class="text-xs font-medium text-muted-foreground">"Disabled (35%)"</text>
                         <Slider
                             value={35.0}
+                            direction={direction}
                             disabled={true}
                             thumb_labels={vec![String::from("Locked level")]}
                         />

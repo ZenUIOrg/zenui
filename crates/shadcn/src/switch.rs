@@ -247,6 +247,30 @@ mod tests {
         .style;
         assert_eq!(unchecked.paint.background_color.0, input_bg);
 
+        let mut ltr_facts = attach(
+            NodeFacts::new("view")
+                .with_attr("data-slot", "switch-thumb")
+                .with_attr("data-checked", ""),
+            switch_thumb_recipe(),
+        );
+        ltr_facts.direction = Some(CascadeDirection::Ltr);
+        let ltr_thumb = Resolve::run_with_written(ResolveInput::new(
+            thumb_set,
+            &Facts::standalone(ltr_facts),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("ltr thumb")
+        .style;
+        let ltr_tx = ltr_thumb
+            .effects
+            .as_deref()
+            .and_then(|e| e.translate)
+            .expect("LTR checked switch thumb must resolve translate")
+            .0
+            .resolve_px(16.0);
+
         let mut rtl_env = env.clone();
         rtl_env.direction = CascadeDirection::Rtl;
         let mut rtl_facts = attach(
@@ -265,12 +289,16 @@ mod tests {
         ))
         .expect("rtl thumb")
         .style;
+        let rtl_tx = rtl_thumb
+            .effects
+            .as_deref()
+            .and_then(|e| e.translate)
+            .expect("RTL checked switch thumb must resolve mirrored translate")
+            .0
+            .resolve_px(16.0);
         assert!(
-            rtl_thumb
-                .effects
-                .as_deref()
-                .is_some_and(|e| e.translate.is_some()),
-            "RTL checked switch thumb must resolve mirrored translate"
+            ltr_tx > 0.0 && rtl_tx < 0.0 && (ltr_tx + rtl_tx).abs() < 0.05,
+            "RTL switch thumb translate must mirror LTR sign (ltr={ltr_tx}, rtl={rtl_tx})"
         );
 
         let mut hc_env = env;

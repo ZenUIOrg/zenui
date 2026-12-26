@@ -474,3 +474,203 @@ fn shadcn_toggle_and_toggle_group_publish_slots_variants_and_spacing() {
             .pressed()
     );
 }
+
+#[test]
+fn toggle_group_initial_pressed_tab_stop_dynamic_document_order_no_inversion_and_gates() {
+    // 1. 非首项初始按下时，唯一初始 tab stop 落在已按下项而非首项。
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount(|| {
+        let ctx = ToggleGroupContext::new(ToggleGroupValue::single("b"));
+        view! {
+            <ToggleGroup context={ctx} aria:label="InitStop">
+                <Toggle group={ctx} value={String::from("a")} aria:label="ItemA">"A"</Toggle>
+                <Toggle group={ctx} value={String::from("b")} aria:label="ItemB">"B"</Toggle>
+            </ToggleGroup>
+        }
+    })
+    .expect("mount");
+    let _ = rt.settle_observations().expect("settle");
+    let snap = snapshot(&rt);
+    assert_eq!(
+        snap.find_label("ItemA")
+            .expect("a")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        snap.find_label("ItemB")
+            .expect("b")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+
+    // 2. 动态前置插入成员：保持唯一 tab stop、文档序归整 values 与文档序方向键导航。
+    let ctrl = ToggleGroupController::new();
+    let mut dyn_rt = Runtime::with_clock(FakeClock::new());
+    let observed_values: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    dyn_rt
+        .mount({
+            let ctrl = ctrl.clone();
+            let observed_values = Rc::clone(&observed_values);
+            move || {
+                let show_a = signal(false);
+                let vals = signal(vec![String::from("c")]);
+                let ctx = ToggleGroupContext::builder(vals)
+                    .multiple(true)
+                    .on_value_change(move |next: Vec<String>, _| vals.set(next))
+                    .build();
+                let ctrl_read = ctrl.clone();
+                view! {
+                    <view>
+                        <button aria:label="ShowA" on:click={move |_| show_a.set(true)}>"ShowA"</button>
+                        <button
+                            aria:label="ReadVals"
+                            on:click={move |_| {
+                                if let Some(v) = ctrl_read.values() {
+                                    observed_values.borrow_mut().push(v);
+                                }
+                            }}
+                        >"Read"</button>
+                        <ToggleGroup context={ctx} controller={ctrl} aria:label="DynToggleGroup">
+                            <Show when={move || show_a.get()}>
+                                <Toggle group={ctx} value={String::from("a")} aria:label="DynA">"A"</Toggle>
+                            </Show>
+                            <Toggle group={ctx} value={String::from("b")} aria:label="DynB">"B"</Toggle>
+                            <Toggle group={ctx} value={String::from("c")} aria:label="DynC">"C"</Toggle>
+                        </ToggleGroup>
+                    </view>
+                }
+            }
+        })
+        .expect("mount dyn");
+    let _ = dyn_rt.settle_observations().expect("settle dyn0");
+    dyn_rt.click_label("ShowA").expect("show a");
+    let _ = dyn_rt.settle_observations().expect("settle show a");
+    let a_id = label_id(&dyn_rt, "DynA");
+    click_pointer(&mut dyn_rt, a_id, 10);
+    dyn_rt.click_label("ReadVals").expect("read vals");
+    assert_eq!(
+        observed_values.borrow().last().cloned(),
+        Some(vec![String::from("a"), String::from("c")]),
+        "dynamically prepended Toggle must normalize ahead of later siblings in document order"
+    );
+    dyn_rt.focus_node(a_id).expect("focus dyn a");
+    dyn_rt
+        .keydown_node(a_id, Key::ArrowRight)
+        .expect("arrow right from dyn a");
+    assert_eq!(
+        dyn_rt.focused().and_then(|f| f.label),
+        Some(String::from("DynB"))
+    );
+
+    // 3. 成员 on_pressed_change 同步更新受控组值时不反向翻转。
+    let mut sync_rt = Runtime::with_clock(FakeClock::new());
+    sync_rt
+        .mount(|| {
+            let vals = signal(Vec::<String>::new());
+            let ctx = ToggleGroupContext::builder(vals)
+                .multiple(true)
+                .on_value_change(move |next: Vec<String>, _| vals.set(next))
+                .build();
+            view! {
+                <ToggleGroup context={ctx} aria:label="SyncGroup">
+                    <Toggle
+                        group={ctx}
+                        value={String::from("x")}
+                        aria:label="SyncX"
+                        on_pressed_change={move |next: bool, _| {
+                            if next {
+                                vals.set(vec![String::from("x")]);
+                            } else {
+                                vals.set(Vec::new());
+                            }
+                        }}
+                    >"X"</Toggle>
+                </ToggleGroup>
+            }
+        })
+        .expect("mount sync");
+    let x_id = label_id(&sync_rt, "SyncX");
+    click_pointer(&mut sync_rt, x_id, 0);
+    assert!(
+        snapshot(&sync_rt)
+            .find_label("SyncX")
+            .expect("sync x")
+            .pressed(),
+        "synchronous on_pressed_change updating group value must not invert toggle back off"
+    );
+
+    // 4. ToggleGroupController::set_values 尊重组禁用与单项禁用门控。
+    let gate_ctrl = ToggleGroupController::new();
+    let gate_results: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut gate_rt = Runtime::with_clock(FakeClock::new());
+    gate_rt
+        .mount({
+            let gate_ctrl = gate_ctrl.clone();
+            let gate_results = Rc::clone(&gate_results);
+            move || {
+                let group_dis = signal(false);
+                let ctx = ToggleGroupContext::builder(ToggleGroupValue::single("a"))
+                    .disabled(group_dis)
+                    .build();
+                let c_run = gate_ctrl.clone();
+                view! {
+                    <view>
+                        <ToggleGroup context={ctx} controller={gate_ctrl} aria:label="GateGroup">
+                            <Toggle group={ctx} value={String::from("a")} aria:label="GateA">"A"</Toggle>
+                            <Toggle group={ctx} value={String::from("b")} disabled={true} aria:label="GateB">"B"</Toggle>
+                        </ToggleGroup>
+                        <button
+                            aria:label="RunGateChecks"
+                            on:click={move |_| {
+                                gate_results.borrow_mut().push(c_run.set_values(&[String::from("b")]));
+                                group_dis.set(true);
+                                gate_results.borrow_mut().push(c_run.set_values(&[]));
+                                group_dis.set(false);
+                                gate_results.borrow_mut().push(c_run.set_values(&[]));
+                            }}
+                        >"Check"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount gate");
+    gate_rt
+        .click_label("RunGateChecks")
+        .expect("run gate checks");
+    assert_eq!(
+        *gate_results.borrow(),
+        vec![false, false, true],
+        "set_values must reject disabled item and disabled group while allowing clear when enabled"
+    );
+
+    // 5. 重复键与省略/空键在挂载期显式返回 MountError::Component("Toggle")。
+    let mut dup_rt = Runtime::with_clock(FakeClock::new());
+    let dup_err = dup_rt
+        .mount(|| {
+            let ctx = ToggleGroupContext::new(ToggleGroupValue::single("a"));
+            view! {
+                <ToggleGroup context={ctx} aria:label="DupToggle">
+                    <Toggle group={ctx} value={String::from("a")} aria:label="TA1">"1"</Toggle>
+                    <Toggle group={ctx} value={String::from("a")} aria:label="TA2">"2"</Toggle>
+                </ToggleGroup>
+            }
+        })
+        .expect_err("duplicate toggle key must fail");
+    assert!(matches!(dup_err, MountError::Component("Toggle")));
+
+    let mut omitted_rt = Runtime::with_clock(FakeClock::new());
+    let omitted_err = omitted_rt
+        .mount(|| {
+            let ctx = ToggleGroupContext::new(ToggleGroupValue::default());
+            view! {
+                <ToggleGroup context={ctx} aria:label="OmittedToggle">
+                    <Toggle group={ctx} aria:label="MissingVal">"M"</Toggle>
+                </ToggleGroup>
+            }
+        })
+        .expect_err("omitted value on grouped Toggle must fail");
+    assert!(matches!(omitted_err, MountError::Component("Toggle")));
+}

@@ -389,6 +389,53 @@ impl ElementRef {
         })
     }
 
+    /// 比较两个已绑定元素在当前已提交挂载树中的前序文档顺序。
+    ///
+    /// 返回 `Ok(Some(Ordering))` 表示两者位于同一棵树（含 `<Show>` 分支与 `<For>`
+    /// 重排后的真实提交序）；位于不同树或其中一棵树正在暂存刷新而暂不可比时返回
+    /// `Ok(None)`。只读查询，可在 setup/binding、事件处理器与截止回调中安全调用。
+    ///
+    /// # Errors
+    ///
+    /// 跨 runtime 返回 [`ElementRefError::WrongRuntime`]；任一引用未绑定或已释放
+    /// 返回 [`ElementRefError::Unbound`] / [`ElementRefError::Stale`]；没有安装
+    /// runtime 返回 [`ElementRefError::NoRuntime`]。
+    pub fn compare_document_order(
+        self,
+        other: ElementRef,
+    ) -> Result<Option<std::cmp::Ordering>, ElementRefError> {
+        if self.runtime != other.runtime {
+            return Err(ElementRefError::WrongRuntime);
+        }
+        let Some(state) = context::current_state() else {
+            return Err(ElementRefError::NoRuntime);
+        };
+        if context::installed_runtime() != Some(self.runtime) {
+            return Err(ElementRefError::WrongRuntime);
+        }
+        let Ok(borrowed) = state.try_borrow() else {
+            return Err(ElementRefError::Reentrant);
+        };
+        let node_a = borrowed
+            .element_ref_target(self.id())
+            .map_err(|lookup| match lookup {
+                ElementRefLookup::Stale => ElementRefError::Stale,
+                ElementRefLookup::Unbound => ElementRefError::Unbound,
+            })?;
+        let node_b = borrowed
+            .element_ref_target(other.id())
+            .map_err(|lookup| match lookup {
+                ElementRefLookup::Stale => ElementRefError::Stale,
+                ElementRefLookup::Unbound => ElementRefError::Unbound,
+            })?;
+        let id_a = NodeId::mint(self.runtime, node_a);
+        let id_b = NodeId::mint(self.runtime, node_b);
+        if borrowed.element_slot(id_a).is_none() || borrowed.element_slot(id_b).is_none() {
+            return Err(ElementRefError::Stale);
+        }
+        Ok(borrowed.compare_nodes_document_order(node_a, node_b))
+    }
+
     /// 请求关闭引用元素所在的窗口；遵循窗口目录的关闭策略。
     ///
     /// 这是窗口 `request_close` 的引用入口：与 [`crate::WindowCtx::request_close`]

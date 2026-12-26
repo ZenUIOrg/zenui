@@ -135,8 +135,8 @@ _Avoid_: pointer grab (when meaning the session), resize state
 `SliderBehavior` 把轨道几何与指针位置映射成单值或一对不可交叉的端点：按显式步长量化并夹到 `[min, max]`，按下时的范围 thumb 取最近者，键盘只调整活动 thumb。只读与禁用不建立新会话，进行中的拖拽被取消且不回滚值。受控同步与辅助技术写入经 `SetValues` 进入同一值状态（[拖拽与滑块模型](docs/internals/拖拽模型.md)）。
 
 **Slider component**:
-`zenui::ui::{Slider, RangeSlider}` 是 `SliderBehavior` 的组件适配层：接受 `f64`/`(f64, f64)` 的本地值或 `Signal`/`Memo` 外部权威值，发布 `role="slider"` 的 `value`/范围/方向/只读语义与 `input` 动作，并把捕获、键盘与辅助技术输入收束到同一条值提交路径。轨道容器是 `tab-index="-1"` 的焦点代理，辅助功能树只看到 thumb 与范围分组（[滑块组件](docs/reference/滑块组件.md)）。
-_Avoid_: range normalization, thumb index
+`zenui::ui::{Slider, SliderControl, SliderTrack, SliderIndicator, SliderThumb, SliderValue}` 与皮肤封装 `zenui::shadcn::Slider`：统一单值、双端范围与任意多 thumb 的滑块原语家族。通过显式 `SliderContext` 承载 `SliderValues`（静态或受控 `f64`/`(f64, f64)`/`Vec<f64>`）、最小 thumb 间距、`HitLevel::scene_to_local` 逆变换拖拽与邻居有界 `role="slider"` / UIA `RangeValue` 语义；轨道控制区是 `tab-index="-1"` 的焦点代理，辅助功能树只暴露分组与各 thumb（[滑块组件](docs/reference/滑块组件.md)）。
+_Avoid_: range normalization, thumb index, RangeSlider
 **Disclosure behavior**:
 `zenui::ui::behavior::disclosure` 的 headless 展开/折叠状态机：成员带目标与禁用标记，单开策略至多展开一项、多开各项独立；用户意图在禁用时被拒绝，受控模式的交互只记录待同步请求并产生 Open/Close 意图，父级经 `SetExpanded` 权威提交。单开的命令顺序是先关闭其他已展开项、再打开目标（[展开折叠行为](docs/internals/展开折叠行为.md)）。
 _Avoid_: accordion hook, collapse handler

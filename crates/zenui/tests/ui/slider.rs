@@ -850,3 +850,321 @@ fn blur_cancel_and_details_sources_work_end_to_end() {
         ]
     );
 }
+
+#[test]
+fn slider_r1_regressions_capture_loss_blur_mid_drag_gate_invalid_range_and_dynamic_thumbs() {
+    // 1. 非法范围与不可行 min_steps_between_thumbs 在 build() 不 panic，挂载期返回 MountError。
+    let mut bad_rt = Runtime::with_clock(FakeClock::new());
+    let bad_err = bad_rt
+        .mount(|| {
+            let ctx = SliderContext::builder(5.0).min(10.0).max(0.0).build();
+            view! { <Slider context={ctx} /> }
+        })
+        .expect_err("inverted range must return MountError instead of panicking");
+    assert!(matches!(bad_err, MountError::Component("Slider")));
+
+    let mut tight_rt = Runtime::with_clock(FakeClock::new());
+    let tight_err = tight_rt
+        .mount(|| {
+            let ctx = SliderContext::builder((0.0, 10.0))
+                .min(0.0)
+                .max(10.0)
+                .step(10.0)
+                .min_steps_between_thumbs(2)
+                .build();
+            view! { <Slider context={ctx} /> }
+        })
+        .expect_err("infeasible min_steps_between_thumbs must return MountError");
+    assert!(matches!(tight_err, MountError::Component("Slider")));
+
+    // 2. 十进制网格 0.0..=0.3 step 0.1 可经 End 到达 0.3 且 UIA value-max="0.3"。
+    let mut dec_rt = Runtime::with_clock(FakeClock::new());
+    dec_rt
+        .mount(|| {
+            view! {
+                <ShadcnSlider
+                    value={0.0}
+                    min={0.0}
+                    max={0.3}
+                    step={0.1}
+                    thumb_labels={vec![String::from("DecSlider")]}
+                />
+            }
+        })
+        .expect("mount decimal slider");
+    let dec_snap = snapshot(&dec_rt);
+    let dec_el = element(&dec_snap, "DecSlider");
+    assert_eq!(
+        dec_el.semantics().value_range().and_then(|r| r.max()),
+        Some(0.3)
+    );
+    let dec_id = dec_el.id();
+    dec_rt.keydown_node(dec_id, Key::End).expect("end key");
+    assert_eq!(value_of(&dec_rt, "DecSlider"), "0.3");
+
+    // 3. LostPointerCapture 取消拖拽，之后再次按下拖拽正常恢复。
+    let (mut cap_rt, cap_changes, cap_ends) = single(0.0, SingleCfg::default());
+    let cap_thumb = label_id(&cap_rt, LABEL);
+    let cap_track = parent_id(&cap_rt, cap_thumb);
+    press(&mut cap_rt, cap_track, 50.0, 10.0, 0);
+    assert_eq!(value_of(&cap_rt, LABEL), "25");
+    cap_rt
+        .dispatch_pointer(PointerInput::new(
+            PointerEventKind::LostCapture,
+            1,
+            PointerType::Mouse,
+            Point::new(50.0, 10.0),
+        ))
+        .expect("lost pointer capture");
+    assert!(cap_ends.borrow().is_empty(), "lost capture must not commit");
+    // 失捕后再次拖拽必须能启动新会话并正常提交。
+    press(&mut cap_rt, cap_track, 100.0, 10.0, 100);
+    move_to(&mut cap_rt, 160.0, 10.0, 150);
+    release(&mut cap_rt, 160.0, 10.0, 200);
+    assert_eq!(value_of(&cap_rt, LABEL), "80");
+    assert_eq!(*cap_ends.borrow(), vec![80.0]);
+    assert!(cap_changes.borrow().last() == Some(&80.0));
+
+    // 4. 已聚焦 thumb 再次按下后移焦到外部按钮必须取消拖拽；移焦到从未聚焦的兄弟 thumb 则保留拖拽。
+    let blur_ends: Rc<RefCell<Vec<Vec<f64>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut blur_rt = Runtime::with_clock(FakeClock::new());
+    blur_rt
+        .mount({
+            let blur_ends = Rc::clone(&blur_ends);
+            move || {
+                view! {
+                    <view>
+                        <button aria:label="OutsideBtn">"Outside"</button>
+                        <ShadcnSlider
+                            value={(20.0, 80.0)}
+                            min={0.0}
+                            max={100.0}
+                            step={1.0}
+                            thumb_labels={vec![String::from("LoThumb"), String::from("HiThumb")]}
+                            on_value_commit={move |vals: &[f64], _| {
+                                blur_ends.borrow_mut().push(vals.to_vec());
+                            }}
+                        />
+                    </view>
+                }
+            }
+        })
+        .expect("mount blur slider");
+    let lo_id = label_id(&blur_rt, "LoThumb");
+    let hi_id = label_id(&blur_rt, "HiThumb");
+    let out_id = label_id(&blur_rt, "OutsideBtn");
+    let track_id = parent_id(&blur_rt, lo_id);
+
+    // 4a. 拖拽 LoThumb 期间聚焦从未聚焦过的兄弟 HiThumb：应识别为内部节点，拖拽继续。
+    press(&mut blur_rt, track_id, 50.0, 10.0, 0);
+    assert_eq!(value_of(&blur_rt, "LoThumb"), "25");
+    blur_rt.focus_node(hi_id).expect("focus sibling thumb");
+    move_to(&mut blur_rt, 70.0, 10.0, 50);
+    release(&mut blur_rt, 70.0, 10.0, 100);
+    assert_eq!(value_of(&blur_rt, "LoThumb"), "35");
+    assert_eq!(blur_ends.borrow().len(), 1);
+
+    // 4b. 先聚焦 LoThumb（使其已聚焦），再按下拖拽并移焦到 OutsideBtn：必须立即取消拖拽、不提交。
+    blur_rt.focus_node(lo_id).expect("pre-focus lo");
+    press(&mut blur_rt, track_id, 60.0, 10.0, 200);
+    assert_eq!(value_of(&blur_rt, "LoThumb"), "30");
+    blur_rt.focus_node(out_id).expect("focus outside");
+    move_to(&mut blur_rt, 90.0, 10.0, 250);
+    release(&mut blur_rt, 90.0, 10.0, 300);
+    assert_eq!(
+        value_of(&blur_rt, "LoThumb"),
+        "30",
+        "external blur after dragging an already-focused thumb must freeze value"
+    );
+    assert_eq!(
+        blur_ends.borrow().len(),
+        1,
+        "external blur must not emit commit"
+    );
+
+    // 5. 拖拽期间 disabled true -> false（不移焦、无指针事件）必须作废原拖拽会话。
+    let gate_commits: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut gate_rt = Runtime::with_clock(FakeClock::new());
+    gate_rt
+        .mount({
+            let gate_commits = Rc::clone(&gate_commits);
+            move || {
+                let dis = signal(false);
+                view! {
+                    <view>
+                        // 非聚焦 <view> 触发点击：不抢走滑块焦点，验证纯门控变化本身即作废拖拽。
+                        <view aria:label="ToggleDisNoFocus" on:click={move |_| dis.set(!dis.get())} />
+                        <ShadcnSlider
+                            value={20.0}
+                            min={0.0}
+                            max={100.0}
+                            step={1.0}
+                            disabled={dis}
+                            thumb_labels={vec![String::from("GateSlider")]}
+                            on_value_commit={SliderCommit::single(move |v, _| gate_commits.borrow_mut().push(v))}
+                        />
+                    </view>
+                }
+            }
+        })
+        .expect("mount gate slider");
+    let g_thumb = label_id(&gate_rt, "GateSlider");
+    let g_track = parent_id(&gate_rt, g_thumb);
+    let toggle_dis = label_id(&gate_rt, "ToggleDisNoFocus");
+    press(&mut gate_rt, g_track, 60.0, 10.0, 0);
+    assert_eq!(value_of(&gate_rt, "GateSlider"), "30");
+    assert_eq!(
+        gate_rt.focused().and_then(|f| f.label),
+        Some(String::from("GateSlider"))
+    );
+    gate_rt.click_node(toggle_dis).expect("disable mid-drag");
+    gate_rt
+        .click_node(toggle_dis)
+        .expect("re-enable without pointer move");
+    move_to(&mut gate_rt, 160.0, 10.0, 100);
+    release(&mut gate_rt, 160.0, 10.0, 150);
+    assert_eq!(
+        value_of(&gate_rt, "GateSlider"),
+        "30",
+        "transient mid-drag disable without pointer move must cancel the active drag session"
+    );
+    assert!(gate_commits.borrow().is_empty());
+
+    // 5b. 释放后的 disabled/read_only 信号在 Slider 快照中同样 fail-closed 投影为 true。
+    #[derive(Clone, Copy)]
+    struct GateSigSlot(Signal<bool>);
+    impl PartialEq for GateSigSlot {
+        fn eq(&self, _other: &Self) -> bool {
+            false
+        }
+    }
+
+    #[component]
+    fn ShortLivedSliderGates(
+        dis_slot: Signal<Option<GateSigSlot>>,
+        ro_slot: Signal<Option<GateSigSlot>>,
+    ) -> MountResult<MountPlan> {
+        let local_dis = signal(false);
+        let local_ro = signal(false);
+        view! {
+            <button
+                aria:label="CaptureSliderGates"
+                on:click={move |_| {
+                    dis_slot.set(Some(GateSigSlot(local_dis)));
+                    ro_slot.set(Some(GateSigSlot(local_ro)));
+                }}
+            >"Capture"</button>
+        }
+    }
+
+    #[component]
+    fn StaleGateSlider(
+        dis_slot: Signal<Option<GateSigSlot>>,
+        ro_slot: Signal<Option<GateSigSlot>>,
+    ) -> MountResult<MountPlan> {
+        let s_dis = dis_slot.try_get_once().ok().flatten().expect("dis").0;
+        let s_ro = ro_slot.try_get_once().ok().flatten().expect("ro").0;
+        view! {
+            <ShadcnSlider
+                value={40.0}
+                disabled={Read::from(s_dis)}
+                read_only={Read::from(s_ro)}
+                thumb_labels={vec![String::from("StaleSlider")]}
+            />
+        }
+    }
+
+    let mut stale_rt = Runtime::with_clock(FakeClock::new());
+    stale_rt
+        .mount(|| {
+            let alive = signal(true);
+            let show_slider = signal(false);
+            let dis_slot: Signal<Option<GateSigSlot>> = signal(None);
+            let ro_slot: Signal<Option<GateSigSlot>> = signal(None);
+            view! {
+                <view>
+                    <Show when={move || alive.get()}>
+                        <ShortLivedSliderGates dis_slot={dis_slot} ro_slot={ro_slot} />
+                    </Show>
+                    <button
+                        aria:label="SwapStaleSlider"
+                        on:click={move |_| {
+                            alive.set(false);
+                            show_slider.set(true);
+                        }}
+                    >"Go"</button>
+                    <Show when={move || show_slider.get()}>
+                        <StaleGateSlider dis_slot={dis_slot} ro_slot={ro_slot} />
+                    </Show>
+                </view>
+            }
+        })
+        .expect("mount stale slider");
+    stale_rt
+        .click_label("CaptureSliderGates")
+        .expect("capture slider gates");
+    let swap_report = stale_rt
+        .click_label("SwapStaleSlider")
+        .expect("swap stale slider");
+    assert!(
+        swap_report.errors().is_empty(),
+        "swap stale slider errors: {:?}",
+        swap_report.errors()
+    );
+    let stale_snap = snapshot(&stale_rt);
+    let stale_el = element(&stale_snap, "StaleSlider");
+    assert!(
+        stale_el.disabled(),
+        "stale Slider disabled source must fail closed"
+    );
+    assert_eq!(
+        stale_el.semantics().state(SnapshotState::ReadOnly),
+        Some(true),
+        "stale Slider read_only source must fail closed"
+    );
+
+    // 6. 受控 Signal<Vec<f64>> 在 zenui::shadcn::Slider 上动态增减 thumb 数量。
+    let mut dyn_rt = Runtime::with_clock(FakeClock::new());
+    dyn_rt
+        .mount(|| {
+            let vals = signal(vec![20.0]);
+            view! {
+                <view>
+                    <button aria:label="ToTwo" on:click={move |_| vals.set(vec![20.0, 80.0])}>"2"</button>
+                    <button aria:label="ToOne" on:click={move |_| vals.set(vec![50.0])}>"1"</button>
+                    <ShadcnSlider
+                        value={vals}
+                        min={0.0}
+                        max={100.0}
+                        step={1.0}
+                    />
+                </view>
+            }
+        })
+        .expect("mount dynamic thumb slider");
+    let _ = dyn_rt.settle_observations().expect("settle 1 thumb");
+    let s1 = snapshot(&dyn_rt);
+    assert!(s1.find_label("Slider").is_some());
+    assert!(s1.find_label("Maximum").is_none());
+
+    dyn_rt.click_label("ToTwo").expect("grow to 2 thumbs");
+    let _ = dyn_rt.settle_observations().expect("settle 2 thumbs");
+    let s2 = snapshot(&dyn_rt);
+    assert_eq!(
+        s2.find_label("Minimum").expect("min thumb").text_value(),
+        Some("20")
+    );
+    assert_eq!(
+        s2.find_label("Maximum").expect("max thumb").text_value(),
+        Some("80")
+    );
+
+    dyn_rt.click_label("ToOne").expect("shrink to 1 thumb");
+    let _ = dyn_rt.settle_observations().expect("settle 1 thumb again");
+    let s3 = snapshot(&dyn_rt);
+    assert_eq!(
+        s3.find_label("Slider").expect("single thumb").text_value(),
+        Some("50")
+    );
+    assert!(s3.find_label("Maximum").is_none());
+}

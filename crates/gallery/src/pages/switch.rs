@@ -23,6 +23,7 @@ pub fn SwitchPage() -> MountResult<MountPlan> {
     let compact_label = element_ref();
     let invalid_label = element_ref();
     let disabled_label = element_ref();
+    let readonly_label = element_ref();
 
     view! {
         <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
@@ -89,6 +90,15 @@ pub fn SwitchPage() -> MountResult<MountPlan> {
                             disabled={true}
                         />
                         <Label ref={disabled_label}>"Disabled on switch"</Label>
+                    </view>
+                    <view class="flex flex-row items-center gap-3 bg-transparent">
+                        <Switch
+                            aria:label="Read-only switch"
+                            labelled-by={readonly_label}
+                            checked={true}
+                            read_only={true}
+                        />
+                        <Label ref={readonly_label}>"Read-only locked switch"</Label>
                     </view>
                 </CardContent>
             </Card>
