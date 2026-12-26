@@ -184,6 +184,10 @@ impl DynamicSystemFontState {
         self.provider.as_ref()
     }
 
+    pub(crate) fn provider_arc(&self) -> Arc<dyn SystemFontProvider> {
+        Arc::clone(&self.provider)
+    }
+
     pub(crate) fn mark_bundled_families<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
         for name in names {
             let lower = name.to_lowercase();
@@ -200,9 +204,12 @@ impl DynamicSystemFontState {
     /// `SystemUi`（`Segoe UI`）、`Emoji`（`Segoe UI Emoji`）、`SansSerif`（`Arial`），
     /// 并先于任何 Emoji/符号把 `SystemUi`/`SansSerif` 绑定到 `Script::LATIN` 回退链首部，
     /// 保证缺失拉丁字形的字体始终回退到正规拉丁字体且绝不被 Emoji 抢占 `Latn`。
-    pub(crate) fn prime_default_families(&mut self, fonts: &mut FontContext) {
+    ///
+    /// 返回值指示本次预热是否成功注册了可用的默认拉丁字体族（`SystemUi`/`SansSerif` 或 ASCII `"A"` 回退），
+    /// 供 Windows 启动快路径升级决定是整体切换到新集合还是保留并增量扩展既有启动字面。
+    pub(crate) fn prime_default_families(&mut self, fonts: &mut FontContext) -> bool {
         if self.defaults_primed {
-            return;
+            return self.seen_concrete_scripts.contains(b"Latn");
         }
         self.defaults_primed = true;
         let ui_fid = self.resolve_and_bind_generic(fonts, SystemGenericFamily::SystemUi);
@@ -216,13 +223,16 @@ impl DynamicSystemFontState {
         if let Some(fid) = sans_fid {
             self.bind_script_fallback(fonts, *b"Latn", fid, true);
         }
-        if ui_fid.is_none()
-            && sans_fid.is_none()
-            && let Some(resolved) = self.provider.resolve_fallback_for_text("A", None)
+        if ui_fid.is_some() || sans_fid.is_some() {
+            return true;
+        }
+        if let Some(resolved) = self.provider.resolve_fallback_for_text("A", None)
             && let Some(fid) = self.register_family_files(fonts, &resolved)
         {
             self.bind_script_fallback(fonts, *b"Latn", fid, true);
+            return true;
         }
+        false
     }
 
     /// 按需确保本次整形请求的 `FontFamilyId` 与文本所需系统回退字体均已注册进 `fonts`。
@@ -1063,6 +1073,75 @@ mod tests {
                 assert!(
                     shaped_default.layout().width() > 0.0,
                     "subsequent default-weight text must keep shaping cleanly"
+                );
+            }
+
+            // 9. 部分动态提供器仅返回 `Emoji` 而不返回 `SystemUi`/`SansSerif`/`"A"` 回退时，
+            //    升级必须保留既有启动拉丁字体并将 `Emoji` 增量合并进同一集合，绝不丢弃 Segoe UI。
+            struct EmojiOnlyProvider {
+                emoji_path: PathBuf,
+            }
+            impl SystemFontProvider for EmojiOnlyProvider {
+                fn resolve_family(&self, _name: &str) -> Option<SystemFontFamilyFiles> {
+                    None
+                }
+                fn resolve_generic(
+                    &self,
+                    generic: SystemGenericFamily,
+                ) -> Option<SystemFontFamilyFiles> {
+                    if generic == SystemGenericFamily::Emoji {
+                        Some(SystemFontFamilyFiles {
+                            canonical_name: "Tuffy".to_owned(),
+                            files: vec![SystemFontFileRef {
+                                path: self.emoji_path.clone(),
+                                index: 0,
+                            }],
+                        })
+                    } else {
+                        None
+                    }
+                }
+                fn resolve_fallback_for_text(
+                    &self,
+                    _text: &str,
+                    _locale: Option<&str>,
+                ) -> Option<SystemFontFamilyFiles> {
+                    None
+                }
+            }
+            let mut partial_shaper = TextShaper::new_windows(
+                Arc::from([] as [String; 0]),
+                Some(Arc::new(EmojiOnlyProvider {
+                    emoji_path: tuffy_path.clone(),
+                })),
+            );
+            if partial_shaper.system_fonts_deferred {
+                let mut light_style = crate::text::TextStyle::DEFAULT;
+                light_style.weight = 300;
+                let _ = partial_shaper.shape("你好", 400.0, light_style);
+                assert!(
+                    !partial_shaper.system_fonts_deferred,
+                    "CJK + weight 300 must trigger lazy upgrade"
+                );
+                let families: Vec<String> = partial_shaper
+                    .fonts
+                    .collection
+                    .family_names()
+                    .map(str::to_owned)
+                    .collect();
+                assert!(
+                    families.iter().any(|f| f.eq_ignore_ascii_case("Segoe UI")),
+                    "partial Emoji-only provider must preserve boot Segoe UI, got {families:?}"
+                );
+                assert!(
+                    families.iter().any(|f| f.eq_ignore_ascii_case("Tuffy")),
+                    "partial Emoji-only provider must also merge its Emoji family, got {families:?}"
+                );
+                let shaped_latin =
+                    partial_shaper.shape("Hello", 400.0, crate::text::TextStyle::DEFAULT);
+                assert!(
+                    shaped_latin.layout().width() > 0.0,
+                    "default Latin text must still shape after partial provider upgrade"
                 );
             }
         }

@@ -6,7 +6,7 @@ use super::super::facts::{Environment, NodeId, TreeNode};
 use super::super::facts_index::{TreeIndex, preorder_indices};
 use super::super::matcher::match_local_compound;
 use super::super::relation::{CompoundId, RelationBitset, snapshot_active_compounds};
-use super::{RelationDeps, SiblingCoord, SiblingSubscriberMap, TreeRelationFacts, adjust_count};
+use super::{RelationDeps, SiblingCoord, SiblingSubscriberMap, TreeRelationFacts};
 
 impl TreeRelationFacts {
     /// 为整棵冻结拓扑树构建一次 O(N) 关系位集索引；若树内无任何关系复合位则返回 `None`（零分配）。
@@ -716,4 +716,28 @@ pub(super) fn compound_static_may_match(
         }
     }
     last_result
+}
+
+pub(super) fn adjust_count(
+    map: &mut BTreeMap<CompoundId, u32>,
+    bit: CompoundId,
+    added: bool,
+) -> bool {
+    if added {
+        let entry = map.entry(bit).or_insert(0);
+        let was_zero = *entry == 0;
+        *entry = entry.saturating_add(1);
+        was_zero
+    } else {
+        let Some(entry) = map.get_mut(&bit) else {
+            return false;
+        };
+        *entry = entry.saturating_sub(1);
+        if *entry == 0 {
+            map.remove(&bit);
+            true
+        } else {
+            false
+        }
+    }
 }

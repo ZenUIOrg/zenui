@@ -62,14 +62,8 @@ pub(crate) const MAX_VALUE_STACK_FRAMES: usize = 4_096;
 /// 单段集合元素数量硬上限（覆盖 `MAX_INTERNED_VALUES = 131_072` 及合法多字符串表，同时受字节预算约束）。
 pub(crate) const MAX_BLOB_COLLECTION_LEN: usize = 262_144;
 
-/// 单次解码允许物化的最低堆字节预算（供合法短串复用与中等载荷使用）。
-const MIN_DECODED_BYTES_BUDGET: usize = 4 << 20;
-
-/// 单次解码允许物化的绝对堆字节上限（防止大载荷触发 OOM）。
+/// 单次解码允许物化的绝对堆字节上限（覆盖合法字符串表去重紧凑载荷，同时阻断 OOM 炸弹）。
 const MAX_DECODED_BYTES_BUDGET: usize = 64 << 20;
-
-/// 相对输入字节长度的最大解码放大倍数（允许正常字符串表去重复用，同时阻断二次方 OOM 炸弹）。
-const MAX_DECODED_AMPLIFICATION: usize = 96;
 
 /// 编译期 FNV-1a 32 位 ABI 指纹：纳入格式版本（[`BLOB_FORMAT_VERSION`]）与
 /// `StandardProperty::ALL` 全量名称与顺序；调整二进制标签布局时必须同步递增格式版本。
@@ -212,15 +206,11 @@ pub(crate) struct BlobReader<'a> {
 
 impl<'a> BlobReader<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        let max_decoded_bytes = data
-            .len()
-            .saturating_mul(MAX_DECODED_AMPLIFICATION)
-            .clamp(MIN_DECODED_BYTES_BUDGET, MAX_DECODED_BYTES_BUDGET);
         Self {
             data,
             pos: 0,
             decoded_bytes: 0,
-            max_decoded_bytes,
+            max_decoded_bytes: MAX_DECODED_BYTES_BUDGET,
         }
     }
 
@@ -248,6 +238,21 @@ impl<'a> BlobReader<'a> {
             ));
         }
         self.decoded_bytes = next;
+        Ok(())
+    }
+
+    /// 校验单次瞬时峰值分配（例如单个 `@supports` 叶子词法化后的临时记号向量）是否会越过预算，
+    /// 不把释放后即回收的瞬时峰值永久累加进 `decoded_bytes`。
+    pub(crate) fn check_transient_bytes(&self, bytes: usize) -> Result<(), SheetParseError> {
+        let peak = self
+            .decoded_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| Self::err("decoded byte budget overflow in compiled style blob"))?;
+        if peak > self.max_decoded_bytes {
+            return Err(Self::err(
+                "compiled style blob exceeds decoded memory budget",
+            ));
+        }
         Ok(())
     }
 

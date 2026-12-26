@@ -1059,7 +1059,8 @@ pub(crate) fn refresh_element_dynamic_class(
                     }
                     let next_sheet = (!next_sheet_ref.is_empty()).then_some(next_sheet_ref);
                     let committed_sheet = committed.filter(|s| !s.is_empty());
-                    if committed_sheet == next_sheet {
+                    let current_slot_sheet = next_slots.get(idx).and_then(|s| s.1);
+                    if committed_sheet == next_sheet && current_slot_sheet == next_sheet {
                         if let Some(slot) = state
                             .nodes
                             .binding_table_mut(tree)

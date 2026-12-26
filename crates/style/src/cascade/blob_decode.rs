@@ -7,7 +7,7 @@
 //!   预检三池剩余容量并一次性提交，再调用 `finalize_compiled_rules` 与
 //!   `extract_sheet_viewport_media_deps` 单源重建全部派生摘要；任一错误均保证三池零污染。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use zenui_css::at_rule::{
@@ -32,7 +32,6 @@ use super::capability::{
 };
 use super::capability_resolve::{
     check_custom_decl_raw_for_current, check_standard_decl_parts_for_current,
-    check_supports_syntax_and_active,
 };
 use super::deps::{PreparedRuleRelationPlan, StagedRelationCompounds};
 use super::property::{
@@ -47,9 +46,10 @@ use super::sheet::{
     KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError, next_sheet_identity_id,
 };
 use super::sheet_descendant::{
-    DescendantSelectorFilter, build_rule_descendant_filter_budgeted, compound_ast_bytes,
+    DescendantSelectorFilter, build_rule_descendant_filter_budgeted,
     finalize_compiled_rules_with_precomputed_filters,
 };
+use super::shorthand::serialize_css_value_raw;
 use super::value::{
     CompactColor, Decl, DeclInternError, F32Bits, MAX_INTERNED_VALUE_BYTES, MAX_INTERNED_VALUES,
     NamedColorId, PoolValueTag, StagedBlobPoolEntry, Value, ValuePoolId,
@@ -490,17 +490,16 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         }
     }
 
-    // Phase 1 单源重建关系复合表与预备计划（仍在零全局锁阶段，同步计费并在超限时零污染返回）。
+    // Phase 1 单源重建关系复合表与预备计划（仍在零全局锁阶段，在每次克隆前先记账，超限时立即中止零污染返回）。
     let mut staged_relations = StagedRelationCompounds::default();
     let mut prepared_plans = Vec::with_capacity(staged_rules.len());
     for sr in &staged_rules {
-        let prev_compounds = staged_relations.as_slice().len();
-        let plan =
-            staged_relations.stage_rule(&sr.selector, &sr.conditions, sr.match_subject_directly)?;
-        for comp in &staged_relations.as_slice()[prev_compounds..] {
-            r.charge_bytes(compound_ast_bytes(comp).saturating_mul(2))?;
-        }
-        r.charge_bytes(plan.estimated_commit_bytes(staged_relations.as_slice()))?;
+        let plan = staged_relations.stage_rule_budgeted(
+            &sr.selector,
+            &sr.conditions,
+            sr.match_subject_directly,
+            &mut |bytes| r.charge_bytes(bytes),
+        )?;
         prepared_plans.push(plan);
     }
 
@@ -655,6 +654,7 @@ pub(crate) fn decode_inline_decls_checked(
         return Err(bad("unreferenced value pool entry in compiled inline blob"));
     }
 
+    let mut cache = CurrentValidationCache::new(pool_entries.len());
     for &(checked_current, decl) in &staged {
         if checked_current {
             validate_staged_decl_for_current(
@@ -662,6 +662,7 @@ pub(crate) fn decode_inline_decls_checked(
                 &custom_names,
                 &pool_entries,
                 RuleTargetContext::INLINE,
+                &mut cache,
             )?;
         }
     }
@@ -702,14 +703,15 @@ fn read_custom_prop_table<'a>(
     let mut seen: HashSet<&'a str> = HashSet::with_capacity(count);
     for _ in 0..count {
         let name = strings.get(r.read_varint()?)?;
-        if !PropertyId::is_valid_custom_name(name) {
-            return Err(SheetParseError::Intern(DeclInternError::UnknownProperty(
-                name.to_owned(),
-            )));
-        }
+        // 必须先于 `UnknownProperty(name.to_owned())` 拦截超长名称，防止 70 MiB 伪造非法名触发无界错误串克隆。
         if name.len() > MAX_INTERNED_NAME_BYTES {
             return Err(SheetParseError::Intern(DeclInternError::PropertyCapacity(
                 InternCapacityError,
+            )));
+        }
+        if !PropertyId::is_valid_custom_name(name) {
+            return Err(SheetParseError::Intern(DeclInternError::UnknownProperty(
+                name.to_owned(),
             )));
         }
         if !seen.insert(name) {
@@ -1206,15 +1208,62 @@ fn read_staged_keyframes(
     })
 }
 
+/// Phase 1 `CURRENT` 准入复核去重缓存：
+/// - 每条驻留池项最多校验/序列化一次，阻断 262,144 条声明重复引用单条 58 KiB 池项触发的 O(N×M) CPU/分配放大；
+/// - 共享 `@supports` 块的相同叶子条件最多词法化求值一次。
+struct CurrentValidationCache<'a> {
+    custom_pool_checked: Vec<bool>,
+    serialized_pool_raw: Vec<Option<String>>,
+    std_pool_checked: HashSet<(usize, StandardProperty, RuleTargetContext)>,
+    supports_decl: HashMap<(&'a str, &'a str), bool>,
+    supports_sel: HashMap<&'a str, bool>,
+}
+
+impl<'a> CurrentValidationCache<'a> {
+    fn new(pool_len: usize) -> Self {
+        Self {
+            custom_pool_checked: vec![false; pool_len],
+            serialized_pool_raw: vec![None; pool_len],
+            std_pool_checked: HashSet::new(),
+            supports_decl: HashMap::new(),
+            supports_sel: HashMap::new(),
+        }
+    }
+
+    fn check_supports_syntax_and_active(
+        &mut self,
+        conditions: &'a [Arc<RuleCondition>],
+    ) -> Result<bool, SheetParseError> {
+        let mut active = true;
+        for cond in conditions {
+            if let RuleCondition::Supports(sup) = cond.as_ref() {
+                CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
+                if !CapabilityMatrix::CURRENT.evaluate_supports_current_cached(
+                    sup,
+                    &mut self.supports_decl,
+                    &mut self.supports_sel,
+                ) {
+                    active = false;
+                }
+            }
+        }
+        Ok(active)
+    }
+}
+
 fn validate_staged_decl_for_current(
     decl: StagedDecl,
     custom_names: &[&str],
     pool_entries: &[StagedBlobPoolEntry],
     target_ctx: RuleTargetContext,
+    cache: &mut CurrentValidationCache<'_>,
 ) -> Result<(), SheetParseError> {
     match decl.prop {
         StagedProp::Custom(idx) => {
             if let StagedVal::Pool(_, pidx) = decl.val {
+                if cache.custom_pool_checked[pidx] {
+                    return Ok(());
+                }
                 let entry = &pool_entries[pidx];
                 let raw = entry.raw_var_text();
                 check_custom_decl_raw_for_current(custom_names[idx], raw)?;
@@ -1223,6 +1272,7 @@ fn validate_staged_decl_for_current(
                 {
                     check_custom_decl_raw_for_current(custom_names[idx], Some(author))?;
                 }
+                cache.custom_pool_checked[pidx] = true;
             }
         }
         StagedProp::Standard(std_prop) => match decl.val {
@@ -1231,13 +1281,24 @@ fn validate_staged_decl_for_current(
                 check_standard_decl_parts_for_current(std_prop, &css_val, None, target_ctx)?;
             }
             StagedVal::Pool(_, pidx) => {
+                let key = (pidx, std_prop, target_ctx);
+                if cache.std_pool_checked.contains(&key) {
+                    return Ok(());
+                }
                 let entry = &pool_entries[pidx];
+                let raw = match entry.raw_var_text() {
+                    Some(r) => r,
+                    None => cache.serialized_pool_raw[pidx]
+                        .get_or_insert_with(|| serialize_css_value_raw(entry.css_value()))
+                        .as_str(),
+                };
                 check_standard_decl_parts_for_current(
                     std_prop,
                     entry.css_value(),
-                    entry.raw_var_text(),
+                    Some(raw),
                     target_ctx,
                 )?;
+                cache.std_pool_checked.insert(key);
             }
         },
     }
@@ -1256,8 +1317,9 @@ fn validate_staged_sheet_for_current(
     if !layer_order.is_empty() {
         return Err(layer_unsupported_error().into());
     }
+    let mut cache = CurrentValidationCache::new(pool_entries.len());
     for kf in staged_kfs {
-        if !check_supports_syntax_and_active(&kf.conditions)? {
+        if !cache.check_supports_syntax_and_active(&kf.conditions)? {
             return Err(bad(
                 "unpruned inactive `@supports` keyframes in checked_current compiled style blob",
             ));
@@ -1278,12 +1340,13 @@ fn validate_staged_sheet_for_current(
                     custom_names,
                     pool_entries,
                     RuleTargetContext::INLINE,
+                    &mut cache,
                 )?;
             }
         }
     }
     for sp in staged_props {
-        if !check_supports_syntax_and_active(&sp.conditions)? {
+        if !cache.check_supports_syntax_and_active(&sp.conditions)? {
             return Err(bad(
                 "unpruned inactive `@supports` property rule in checked_current compiled style blob",
             ));
@@ -1301,7 +1364,7 @@ fn validate_staged_sheet_for_current(
         )?;
     }
     for sr in staged_rules {
-        if !check_supports_syntax_and_active(&sr.conditions)? {
+        if !cache.check_supports_syntax_and_active(&sr.conditions)? {
             return Err(bad(
                 "unpruned inactive `@supports` style rule in checked_current compiled style blob",
             ));
@@ -1318,7 +1381,13 @@ fn validate_staged_sheet_for_current(
         let target_ctx =
             RuleTargetContext::from_rule(&sr.conditions, &sr.selector, sr.match_subject_directly);
         for &decl in &sr.decls {
-            validate_staged_decl_for_current(decl, custom_names, pool_entries, target_ctx)?;
+            validate_staged_decl_for_current(
+                decl,
+                custom_names,
+                pool_entries,
+                target_ctx,
+                &mut cache,
+            )?;
         }
     }
     Ok(())

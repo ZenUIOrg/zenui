@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use zenui_css::at_rule::{
     ContainerCondition, ContainerFeature, ContainerQuery, ContainerQueryList, MAX_CONDITION_OPS,
-    MediaCondition, MediaFeature, MediaQuery, MediaQueryList, StyleCondition, StyleFeature,
-    SupportsCondition,
+    MediaCondition, MediaFeature, MediaQuery, MediaQueryList, RangeOp, StyleCondition,
+    StyleFeature, SupportsCondition,
 };
 use zenui_css::parser::{MAX_BLOCK_DEPTH, RuleCondition};
 
@@ -74,29 +74,39 @@ fn is_reserved_container_name(name: &str) -> bool {
         )
 }
 
-fn media_range_axis(cond: &MediaCondition) -> Option<u8> {
+fn is_canonical_double_range_ops(op1: RangeOp, op2: RangeOp) -> bool {
+    // 双端范围查询 `a < x < b` / `a > x > b` 经 `parse_range_feature` 翻转左侧运算符后，
+    // 必然产出异向严格/非严格不等号对（`(Gt|Ge, Lt|Le)` 或 `(Lt|Le, Gt|Ge)`），绝不产出同向对或 `Eq`。
+    matches!(
+        (op1, op2),
+        (RangeOp::Gt | RangeOp::Ge, RangeOp::Lt | RangeOp::Le)
+            | (RangeOp::Lt | RangeOp::Le, RangeOp::Gt | RangeOp::Ge)
+    )
+}
+
+fn media_range_axis_op(cond: &MediaCondition) -> Option<(u8, RangeOp)> {
     match cond {
         MediaCondition::Feature(feat) => match feat {
-            MediaFeature::Width { .. } => Some(0),
-            MediaFeature::Height { .. } => Some(1),
-            MediaFeature::AspectRatio { .. } => Some(2),
-            MediaFeature::Resolution { .. } => Some(3),
-            MediaFeature::Color { .. } => Some(4),
-            MediaFeature::Monochrome { .. } => Some(5),
-            MediaFeature::ColorIndex { .. } => Some(6),
-            MediaFeature::DevicePixelRatio { .. } => Some(7),
+            MediaFeature::Width { op, .. } => Some((0, *op)),
+            MediaFeature::Height { op, .. } => Some((1, *op)),
+            MediaFeature::AspectRatio { op, .. } => Some((2, *op)),
+            MediaFeature::Resolution { op, .. } => Some((3, *op)),
+            MediaFeature::Color { op, .. } => Some((4, *op)),
+            MediaFeature::Monochrome { op, .. } => Some((5, *op)),
+            MediaFeature::ColorIndex { op, .. } => Some((6, *op)),
+            MediaFeature::DevicePixelRatio { op, .. } => Some((7, *op)),
             _ => None,
         },
         _ => None,
     }
 }
 
-fn container_range_axis(cond: &ContainerCondition) -> Option<u8> {
+fn container_range_axis_op(cond: &ContainerCondition) -> Option<(u8, RangeOp)> {
     match cond {
         ContainerCondition::Feature(feat) => match feat {
-            ContainerFeature::InlineSize { .. } => Some(0),
-            ContainerFeature::BlockSize { .. } => Some(1),
-            ContainerFeature::AspectRatio { .. } => Some(2),
+            ContainerFeature::InlineSize { op, .. } => Some((0, *op)),
+            ContainerFeature::BlockSize { op, .. } => Some((1, *op)),
+            ContainerFeature::AspectRatio { op, .. } => Some((2, *op)),
             _ => None,
         },
         _ => None,
@@ -222,9 +232,12 @@ fn read_media_condition(
                 items.push(read_media_condition(r, strings, next, ops, features)?);
             }
             if n == 2
-                && let (Some(a), Some(b)) =
-                    (media_range_axis(&items[0]), media_range_axis(&items[1]))
+                && let (Some((a, op1)), Some((b, op2))) = (
+                    media_range_axis_op(&items[0]),
+                    media_range_axis_op(&items[1]),
+                )
                 && a == b
+                && is_canonical_double_range_ops(op1, op2)
             {
                 *ops = ops.saturating_sub(1);
             }
@@ -465,11 +478,12 @@ fn read_container_condition(
                 items.push(read_container_condition(r, strings, next, ops, features)?);
             }
             if n == 2
-                && let (Some(a), Some(b)) = (
-                    container_range_axis(&items[0]),
-                    container_range_axis(&items[1]),
+                && let (Some((a, op1)), Some((b, op2))) = (
+                    container_range_axis_op(&items[0]),
+                    container_range_axis_op(&items[1]),
                 )
                 && a == b
+                && is_canonical_double_range_ops(op1, op2)
             {
                 *ops = ops.saturating_sub(1);
             }
@@ -681,21 +695,18 @@ fn read_supports_condition(
                     "empty SupportsCondition::Declaration property in compiled style blob",
                 )?;
                 let value = r.read_owned_str(strings)?;
-                // `@supports (prop: val)` 在 Phase 1 `CURRENT` 静态求值与运行期 `FULL_CASCADE` 求值时会触发词法化，
-                // 按连续空白折叠后的最坏记号数计费：既放行 `(padding: 1px <70k spaces> 2px)` 与 `not (color: <70 KiB>)`，
-                // 又阻断 2 MiB+ 伪造声明或字符串表复用触发数百 MiB 瞬时 `SpannedToken` 分配。
-                r.charge_bytes(max_possible_css_tokens(&value).saturating_mul(TOKEN_BYTES))?;
+                // `@supports (prop: val)` 逐叶词法化并在求值后立即释放 `Vec<SpannedToken>`，
+                // 按瞬时峰值检查预算：既允许共享块多规则与 `(padding: 1px <70k spaces> 2px)` / `not (color: <70 KiB>)`，
+                // 又阻断 2 MiB+ 伪造声明触发数百 MiB 瞬时词法分配。
+                r.check_transient_bytes(
+                    max_possible_css_tokens(&value).saturating_mul(TOKEN_BYTES),
+                )?;
                 SupportsCondition::Declaration { property, value }
             }
             1 => {
-                let sel = read_non_empty_str(
-                    r,
-                    strings,
-                    "empty SupportsCondition::Selector in compiled style blob",
-                )?;
-                // `selector(...)` 在 Phase 1 `CURRENT` 静态求值时会触发 `parse_selector_list` 词法化，
-                // 预先按最坏记号开销计费以阻断巨型选择器字符串触发数百 MiB 瞬时词法放大。
-                r.charge_bytes(max_possible_css_tokens(&sel).saturating_mul(TOKEN_BYTES))?;
+                // CSS Conditional Rules 4 允许空 `selector()`（求值为 `false`，`not selector()` 为有效规则）。
+                let sel = r.read_owned_str(strings)?;
+                r.check_transient_bytes(max_possible_css_tokens(&sel).saturating_mul(TOKEN_BYTES))?;
                 SupportsCondition::Selector(sel)
             }
             2 => SupportsCondition::FontTech(read_non_empty_str(

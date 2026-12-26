@@ -562,9 +562,9 @@ fn supports_pseudo_element_and_clone_amplification_bombs_rejected_by_budget_and_
     assert!(CustomPropId::lookup_existing(s_pe_deep).is_none());
 
     // 4. MediaFeature clone-amplification bomb: huge string reused in MediaCondition::And features
-    //    so cloning into MediaQuery::features pushes past decoded byte budget.
+    //    so cloning into MediaQuery::features pushes past the 64 MiB absolute decoded byte ceiling.
     let s_mc = "--sec-media-clone-bomb";
-    let big = "x".repeat(40_000);
+    let big = "x".repeat(600_000);
     let media_clone_bomb = build_zcs1_single_rule(
         false,
         s_mc,
@@ -578,7 +578,7 @@ fn supports_pseudo_element_and_clone_amplification_bombs_rejected_by_budget_and_
             w.write_u8(0); // media_type = None
             w.write_bool(true); // has condition
             w.write_u8(3); // And
-            let n = 60usize; // 60 × 40KB = 2.4MB parsed + 2.4MB cloned = 4.8MB > 4 MiB budget
+            let n = 60usize; // 60 × 600KB = 36MB parsed + 36MB cloned = 72MB > 64 MiB ceiling
             w.write_varint(n);
             for _ in 0..n {
                 w.write_u8(0); // Feature

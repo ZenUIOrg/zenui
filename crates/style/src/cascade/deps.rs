@@ -1,7 +1,7 @@
 //! 选择器依赖分析、结构匹配咨询记录与树级关系位集索引。
 //!
 //! 职责划分：
-//! - **Parse 阶段（两阶段，不读主题/环境）**：[`prepare_rule_relation_plan`] 从
+//! - **Parse 阶段（两阶段，不读主题/环境）**：[`StagedRelationCompounds::stage_rule`] 从
 //!   [`SelectorList`] 与 [`RuleCondition`] 提取纯局部关系复合选择器与每规则依赖摘要，
 //!   提交后产出 [`RuleRelationPlan`] 缓存在 [`CompiledRule`](super::sheet::CompiledRule) 上；
 //! - **Resolve 阶段**：[`MatchDepRecorder`] 记录结构匹配器咨询过的非主体节点形成反向依赖边；
@@ -20,6 +20,7 @@ use zenui_css::selector::{
 
 #[path = "deps_topology.rs"]
 mod deps_topology;
+use deps_topology::adjust_count;
 
 use super::facts::{Environment, NodeFacts, NodeId, PseudoStateFlags, TreeNode};
 use super::facts_index::{ClassIndex, TreeIndex};
@@ -276,6 +277,8 @@ pub(crate) struct StagedRelationCompounds {
     index: HashMap<CompoundSelector, usize>,
 }
 
+type BudgetCharge<'a> = dyn FnMut(usize) -> Result<(), super::sheet::SheetParseError> + 'a;
+
 impl StagedRelationCompounds {
     /// 记录当前暂存表长度，供跨多条规则的批提交失败时原子回滚。
     pub(crate) fn checkpoint(&self) -> usize {
@@ -296,14 +299,55 @@ impl StagedRelationCompounds {
         conditions: &[std::sync::Arc<RuleCondition>],
         match_subject_directly: bool,
     ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
+        self.stage_rule_inner(selector, conditions, match_subject_directly, None)
+    }
+
+    /// 带内存预算回调的规则关系暂存：新复合选择器克隆入表前先记账，超限时立即中止并回滚。
+    pub(crate) fn stage_rule_budgeted(
+        &mut self,
+        selector: &SelectorList,
+        conditions: &[std::sync::Arc<RuleCondition>],
+        match_subject_directly: bool,
+        charge: &mut BudgetCharge<'_>,
+    ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
+        self.stage_rule_inner(selector, conditions, match_subject_directly, Some(charge))
+    }
+
+    fn stage_rule_inner(
+        &mut self,
+        selector: &SelectorList,
+        conditions: &[std::sync::Arc<RuleCondition>],
+        match_subject_directly: bool,
+        mut charge: Option<&mut BudgetCharge<'_>>,
+    ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
         let saved_len = self.checkpoint();
-        let plan = prepare_rule_relation_plan(
-            selector,
-            conditions,
-            match_subject_directly,
-            &mut self.compounds,
-            &mut self.index,
-        );
+        let (plan, budget_err) = {
+            let mut sink = PrepareDepsSink {
+                plan: PreparedRuleRelationPlan::default(),
+                staged_compounds: &mut self.compounds,
+                staged_index: &mut self.index,
+                charge: charge.as_deref_mut(),
+                budget_err: None,
+            };
+            analyze_selector_list_core(
+                selector,
+                conditions,
+                match_subject_directly,
+                None,
+                &mut sink,
+            );
+            (sink.plan, sink.budget_err)
+        };
+        if let Some(err) = budget_err {
+            self.rollback(saved_len);
+            return Err(err);
+        }
+        if let Some(charge) = charge
+            && let Err(err) = charge(plan.estimated_commit_bytes(&self.compounds))
+        {
+            self.rollback(saved_len);
+            return Err(err);
+        }
         if self.compounds.len() > MAX_INTERNED_RELATION_COMPOUNDS {
             self.rollback(saved_len);
             return Err(super::sheet::SheetParseError::RelationCapacity {
@@ -439,6 +483,9 @@ impl RuleRelationPlan {
 }
 
 trait DepsSink {
+    fn aborted(&self) -> bool {
+        false
+    }
     fn add_self_states(&mut self, states: PseudoStateFlags);
     fn mark_structural(&mut self);
     fn mark_container_queries(&mut self);
@@ -449,13 +496,19 @@ trait DepsSink {
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector);
 }
 
-struct PrepareDepsSink<'a> {
+struct PrepareDepsSink<'a, 'b, 'c> {
     plan: PreparedRuleRelationPlan,
     staged_compounds: &'a mut Vec<CompoundSelector>,
     staged_index: &'a mut HashMap<CompoundSelector, usize>,
+    charge: Option<&'b mut BudgetCharge<'c>>,
+    budget_err: Option<super::sheet::SheetParseError>,
 }
 
-impl DepsSink for PrepareDepsSink<'_> {
+impl DepsSink for PrepareDepsSink<'_, '_, '_> {
+    fn aborted(&self) -> bool {
+        self.budget_err.is_some()
+    }
+
     fn add_self_states(&mut self, states: PseudoStateFlags) {
         self.plan.self_states = self.plan.self_states.union(states);
     }
@@ -485,7 +538,25 @@ impl DepsSink for PrepareDepsSink<'_> {
     }
 
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector) {
-        let idx = intern_canonical_compound(canonical, self.staged_compounds, self.staged_index);
+        if self.budget_err.is_some() {
+            return;
+        }
+        let idx = if let Some(&existing) = self.staged_index.get(&canonical) {
+            existing
+        } else {
+            if let Some(charge) = self.charge.as_mut() {
+                let bytes =
+                    super::sheet_descendant::compound_ast_bytes(&canonical).saturating_mul(2);
+                if let Err(err) = charge(bytes) {
+                    self.budget_err = Some(err);
+                    return;
+                }
+            }
+            let idx = self.staged_compounds.len();
+            self.staged_index.insert(canonical.clone(), idx);
+            self.staged_compounds.push(canonical);
+            idx
+        };
         self.plan.staged_axes.push((axis, idx));
     }
 }
@@ -533,43 +604,6 @@ impl DepsSink for QueryDepsSink<'_> {
             }
         }
     }
-}
-
-/// Phase 1 规则分析：提取全部纯局部关系复合选择器（追加并去重到 `staged_compounds`），不锁任何全局池。
-pub(crate) fn prepare_rule_relation_plan(
-    selector: &SelectorList,
-    conditions: &[std::sync::Arc<RuleCondition>],
-    match_subject_directly: bool,
-    staged_compounds: &mut Vec<CompoundSelector>,
-    staged_index: &mut HashMap<CompoundSelector, usize>,
-) -> PreparedRuleRelationPlan {
-    let mut sink = PrepareDepsSink {
-        plan: PreparedRuleRelationPlan::default(),
-        staged_compounds,
-        staged_index,
-    };
-    analyze_selector_list_core(
-        selector,
-        conditions,
-        match_subject_directly,
-        None,
-        &mut sink,
-    );
-    sink.plan
-}
-
-fn intern_canonical_compound(
-    canonical: CompoundSelector,
-    staged_compounds: &mut Vec<CompoundSelector>,
-    staged_index: &mut HashMap<CompoundSelector, usize>,
-) -> usize {
-    if let Some(&idx) = staged_index.get(&canonical) {
-        return idx;
-    }
-    let idx = staged_compounds.len();
-    staged_index.insert(canonical.clone(), idx);
-    staged_compounds.push(canonical);
-    idx
 }
 
 /// 与结构匹配器同源的单伪类直接状态依赖集合（供 `Subject` 与 `SelfReentry` 共享）。
@@ -681,6 +715,9 @@ fn analyze_selector_list_core(
     }
 
     while let Some(item) = stack.pop() {
+        if sink.aborted() {
+            return;
+        }
         match item {
             WorkItem::Complex(complex, AnalyzeMode::Subject) => {
                 if matches!(
@@ -1443,25 +1480,5 @@ impl TreeRelationFacts {
     #[inline]
     pub(crate) fn node_deps(&self, id: NodeId) -> Option<&RelationDeps> {
         self.node_deps.get(id.index())
-    }
-}
-
-fn adjust_count(map: &mut BTreeMap<CompoundId, u32>, bit: CompoundId, added: bool) -> bool {
-    if added {
-        let entry = map.entry(bit).or_insert(0);
-        let was_zero = *entry == 0;
-        *entry = entry.saturating_add(1);
-        was_zero
-    } else {
-        let Some(entry) = map.get_mut(&bit) else {
-            return false;
-        };
-        *entry = entry.saturating_sub(1);
-        if *entry == 0 {
-            map.remove(&bit);
-            true
-        } else {
-            false
-        }
     }
 }

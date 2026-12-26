@@ -579,47 +579,128 @@ impl CapabilityMatrix {
         self.check_sheet(&sheet)
     }
 
+    /// 按当前能力矩阵在展开期静态求值 `@supports` 单条声明叶子。
+    pub(super) fn evaluate_supports_current_decl(self, prop: &str, val: &str) -> bool {
+        // 超出名称上限的属性名（以及超出值上限的自定义属性）在 `check_decl_deterministic_intern_limits`
+        // 中必然失败，在转义拼接与词法分析前短路以防伪造载荷放大；标准属性仍保留空白折叠后的长列表解析。
+        if prop.len() > super::property::MAX_INTERNED_NAME_BYTES {
+            return false;
+        }
+        let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(val);
+        if prop.starts_with("--")
+            && val_trimmed.len() > super::value::MAX_INTERNED_VALUE_BYTES.saturating_add(64)
+        {
+            return false;
+        }
+        // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
+        // 任何非尾部 `!important` 的顶层 `!`（如 `! bogus`、`!important bogus`）都会在 `parse_inline_style` 阶段失败。
+        let escaped_prop = zenui_css::at_rule::escape_css_ident(prop);
+        // 自定义属性保留 `val_trimmed` 紧邻冒号形态，避免人为插入空格改变空值边界。
+        let text = if prop.starts_with("--") {
+            format!("{escaped_prop}:{val_trimmed}")
+        } else {
+            format!("{escaped_prop}: {val_trimmed}")
+        };
+        let Ok(decls) = parse_inline_style(&text) else {
+            return false;
+        };
+        decls.len() == 1 && self.check_declaration(&decls[0]).is_ok()
+    }
+
+    /// 按当前能力矩阵在展开期静态求值 `@supports selector(...)` 叶子。
+    pub(super) fn evaluate_supports_current_selector(self, sel: &str) -> bool {
+        let Ok(list) = parse_selector_list(sel, SelectorProfile::Restricted) else {
+            return false;
+        };
+        // CSS Conditional Rules Level 4：`selector(<complex-selector>)` 仅接受单个复杂选择器（与 Chrome 一致）。
+        list.selectors.len() == 1 && self.check_selector_list(&list).is_ok()
+    }
+
     /// 按当前能力矩阵在展开期静态求值 `@supports` 条件。
     pub(crate) fn evaluate_supports(self, cond: &SupportsCondition) -> bool {
         if self.profile == CapabilityProfile::FullCascade {
             return super::matcher_conditions::eval_supports_condition(cond, self);
         }
-        let sel_profile = SelectorProfile::Restricted;
         cond.evaluate(
-            &|prop, val| {
-                // 超出名称上限的属性名（以及超出值上限的自定义属性）在 `check_decl_deterministic_intern_limits`
-                // 中必然失败，在转义拼接与词法分析前短路以防伪造载荷放大；标准属性仍保留空白折叠后的长列表解析。
-                if prop.len() > super::property::MAX_INTERNED_NAME_BYTES {
-                    return false;
-                }
-                let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(val);
-                if prop.starts_with("--")
-                    && val_trimmed.len() > super::value::MAX_INTERNED_VALUE_BYTES.saturating_add(64)
-                {
-                    return false;
-                }
-                // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
-                // 任何非尾部 `!important` 的顶层 `!`（如 `! bogus`、`!important bogus`）都会在 `parse_inline_style` 阶段失败。
-                let escaped_prop = zenui_css::at_rule::escape_css_ident(prop);
-                // 自定义属性保留 `val_trimmed` 紧邻冒号形态，避免人为插入空格改变空值边界。
-                let text = if prop.starts_with("--") {
-                    format!("{escaped_prop}:{val_trimmed}")
-                } else {
-                    format!("{escaped_prop}: {val_trimmed}")
-                };
-                let Ok(decls) = parse_inline_style(&text) else {
-                    return false;
-                };
-                decls.len() == 1 && self.check_declaration(&decls[0]).is_ok()
-            },
-            &|sel| {
-                let Ok(list) = parse_selector_list(sel, sel_profile) else {
-                    return false;
-                };
-                // CSS Conditional Rules Level 4：`selector(<complex-selector>)` 仅接受单个复杂选择器（与 Chrome 一致）。
-                list.selectors.len() == 1 && self.check_selector_list(&list).is_ok()
-            },
+            &|prop, val| self.evaluate_supports_current_decl(prop, val),
+            &|sel| self.evaluate_supports_current_selector(sel),
         )
+    }
+
+    /// 带叶子结果缓存的显式迭代 `CURRENT` `@supports` 静态求值，避免共享块多规则重复词法化。
+    pub(super) fn evaluate_supports_current_cached<'a>(
+        self,
+        cond: &'a SupportsCondition,
+        decl_cache: &mut std::collections::HashMap<(&'a str, &'a str), bool>,
+        sel_cache: &mut std::collections::HashMap<&'a str, bool>,
+    ) -> bool {
+        enum EvalFrame<'a> {
+            Not,
+            AndRhs(&'a SupportsCondition),
+            OrRhs(&'a SupportsCondition),
+        }
+        let mut frames: Vec<EvalFrame<'a>> = Vec::new();
+        let mut cur = cond;
+        loop {
+            let mut val = match cur {
+                SupportsCondition::Declaration { property, value } => {
+                    let key = (property.as_str(), value.as_str());
+                    if let Some(&cached) = decl_cache.get(&key) {
+                        cached
+                    } else {
+                        let res = self.evaluate_supports_current_decl(key.0, key.1);
+                        decl_cache.insert(key, res);
+                        res
+                    }
+                }
+                SupportsCondition::Selector(sel) => {
+                    let key = sel.as_str();
+                    if let Some(&cached) = sel_cache.get(key) {
+                        cached
+                    } else {
+                        let res = self.evaluate_supports_current_selector(key);
+                        sel_cache.insert(key, res);
+                        res
+                    }
+                }
+                SupportsCondition::FontTech(_)
+                | SupportsCondition::FontFormat(_)
+                | SupportsCondition::GeneralEnclosed => false,
+                SupportsCondition::Not(inner) => {
+                    frames.push(EvalFrame::Not);
+                    cur = inner;
+                    continue;
+                }
+                SupportsCondition::And(lhs, rhs) => {
+                    frames.push(EvalFrame::AndRhs(rhs));
+                    cur = lhs;
+                    continue;
+                }
+                SupportsCondition::Or(lhs, rhs) => {
+                    frames.push(EvalFrame::OrRhs(rhs));
+                    cur = lhs;
+                    continue;
+                }
+            };
+            loop {
+                match frames.pop() {
+                    None => return val,
+                    Some(EvalFrame::Not) => val = !val,
+                    Some(EvalFrame::AndRhs(rhs)) => {
+                        if val {
+                            cur = rhs;
+                            break;
+                        }
+                    }
+                    Some(EvalFrame::OrRhs(rhs)) => {
+                        if !val {
+                            cur = rhs;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 校验单条声明（属性名 + 值级与简写分量约束）。
@@ -949,7 +1030,7 @@ impl CapabilityMatrix {
 }
 
 /// 规则或内联声明的目标上下文，供编译期与解析期 `CapabilityMatrix::CURRENT` 单源复用。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RuleTargetContext {
     pub(super) has_dynamic_condition: bool,
     pub(super) targets_generated_pseudo: bool,

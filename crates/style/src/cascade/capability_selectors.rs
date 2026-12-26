@@ -97,9 +97,19 @@ fn check_compound_selector<'a>(
         match el {
             ElementSelector::Universal => {}
             ElementSelector::Tag(tag) => {
-                if !ZENUI_ELEMENTS.contains(&tag.to_ascii_lowercase().as_str()) {
+                // 零分配按 ASCII 大小写无关比对受支持元件名，并在诊断截断超长标签，
+                // 避免伪造载荷借 40 MiB 标签名触发额外小写复制或错误串拷贝。
+                if !ZENUI_ELEMENTS
+                    .iter()
+                    .any(|known| tag.eq_ignore_ascii_case(known))
+                {
+                    let diag_tag = if tag.len() <= 128 {
+                        tag.as_str()
+                    } else {
+                        "(oversized element tag)"
+                    };
                     return Err(CapabilityError::new(
-                        tag.as_str(),
+                        diag_tag,
                         CapabilityStatus::Unsupported {
                             reason: "HTML or unknown element tags are outside ZenUI's widget vocabulary",
                             suggestion: "use a ZenUI widget element name (e.g. `view`, `text`, `button`) or a class selector",

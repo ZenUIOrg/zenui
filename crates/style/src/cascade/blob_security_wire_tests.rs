@@ -634,8 +634,8 @@ fn exhaustiveness_wire_invariants_b1_through_b7() {
         1
     );
 
-    // B7: Per-rule compound_lookup Phase-2 clone bytes are charged in Phase 1 before commit
-    let big_cls = "c".repeat(4_000);
+    // B7: Per-rule compound_lookup Phase-2 clone bytes are charged in Phase 1 before commit (> 64 MiB ceiling)
+    let big_cls = "c".repeat(20_000);
     let s_b7 = "--sec-b7-rel-lookup";
     let mut w_b7 = BlobWriter::new();
     w_b7.write_bytes(&MAGIC_SHEET);
@@ -649,14 +649,14 @@ fn exhaustiveness_wire_invariants_b1_through_b7() {
     w_b7.write_varint(1);
     w_b7.write_varint(0);
     w_b7.write_varint(0); // pool
-    // 1,200 rules sharing the SAME 4 KiB ancestor compound `.cccc... .leaf` -> ~4.8 MiB of per-rule HashMap clones > 4 MiB budget
-    w_b7.write_varint(1_200);
-    for _ in 0..1_200 {
+    // 2,000 rules sharing the SAME 20 KiB ancestor compound `.cccc... .leaf` -> ~40 MiB selectors + ~40 MiB per-rule HashMap clones > 64 MiB ceiling
+    w_b7.write_varint(2_000);
+    for _ in 0..2_000 {
         w_b7.write_u8(0);
         w_b7.write_opt_varint(None);
         w_b7.write_opt_varint(None);
         w_b7.write_varint(1); // 1 complex selector
-        // head = .<4000-byte class>
+        // head = .<20000-byte class>
         w_b7.write_u8(0);
         w_b7.write_varint(1);
         w_b7.write_u8(1);
@@ -685,4 +685,329 @@ fn exhaustiveness_wire_invariants_b1_through_b7() {
         .expect_err("B7 per-rule compound_lookup clones must hit budget");
     assert!(format!("{err:?}").contains("budget"), "got {err:?}");
     assert!(CustomPropId::lookup_existing(s_b7).is_none());
+}
+
+#[test]
+fn supports_empty_selector_transient_budget_compact_reuse_and_validation_memoization() {
+    let write_cls = |w: &mut BlobWriter, s_idx: usize| {
+        w.write_varint(1);
+        w.write_u8(0);
+        w.write_varint(1);
+        w.write_u8(1);
+        w.write_varint(s_idx);
+        w.write_bool(false);
+        w.write_varint(0);
+    };
+
+    // 1. Valid empty `selector()` in `@supports` round-trips cleanly in both CURRENT and FULL_CASCADE
+    for (css, matrix) in [
+        (
+            "@supports not selector() { .a { color: red; } }",
+            CapabilityMatrix::CURRENT,
+        ),
+        (
+            "@supports (display: block) or selector(/*c*/) { .a { color: red; } }",
+            CapabilityMatrix::CURRENT,
+        ),
+        (
+            "@supports selector() { .a { color: red; } }",
+            CapabilityMatrix::FULL_CASCADE,
+        ),
+    ] {
+        let sheet = CompiledSheet::parse_css(css, matrix).expect("valid empty selector()");
+        let decoded = decode_compiled_sheet(&encode_compiled_sheet(&sheet))
+            .expect("empty selector() must round-trip");
+        assert_eq!(decoded.rule_count(), 1);
+    }
+
+    // 2. Transient `@supports` peak check allows multi-rule shared blocks (30 KiB, 70 KiB, and 1,100 rules)
+    let val30k = "a".repeat(30_000);
+    let css30k =
+        format!("@supports (--x: {val30k}) {{ .a {{ color: red; }} .b {{ color: blue; }} }}");
+    let sheet30k = CompiledSheet::parse_css(&css30k, CapabilityMatrix::CURRENT).unwrap();
+    assert_eq!(
+        decode_compiled_sheet(&encode_compiled_sheet(&sheet30k))
+            .unwrap()
+            .rule_count(),
+        2
+    );
+
+    let val70k = "a".repeat(70_000);
+    let css70k =
+        format!("@supports not (color: {val70k}) {{ .a {{ color: red; }} .b {{ color: blue; }} }}");
+    let sheet70k = CompiledSheet::parse_css(&css70k, CapabilityMatrix::CURRENT).unwrap();
+    assert_eq!(
+        decode_compiled_sheet(&encode_compiled_sheet(&sheet70k))
+            .unwrap()
+            .rule_count(),
+        2
+    );
+
+    let mut css1100 =
+        String::from("@supports (color: color-mix(in oklch longer hue, red 20%, blue 80%)) {");
+    for i in 0..1_100 {
+        use std::fmt::Write as _;
+        let _ = write!(css1100, ".c{i} {{ color: red; }}");
+    }
+    css1100.push('}');
+    let sheet1100 = CompiledSheet::parse_css(&css1100, CapabilityMatrix::CURRENT).unwrap();
+    assert_eq!(
+        decode_compiled_sheet(&encode_compiled_sheet(&sheet1100))
+            .unwrap()
+            .rule_count(),
+        1_100
+    );
+
+    // 3. Compact valid ZCS1 blob (~20 KB wire, ~10 MB decoded via string reuse) round-trips cleanly under 64 MiB floor
+    let cls10k = "c".repeat(10_000);
+    let compact_css = format!(".{cls10k} {{ padding-top: 1px; }}").repeat(1_000);
+    let compact_sheet = CompiledSheet::parse_css(&compact_css, CapabilityMatrix::CURRENT).unwrap();
+    assert_eq!(
+        decode_compiled_sheet(&encode_compiled_sheet(&compact_sheet))
+            .unwrap()
+            .rule_count(),
+        1_000
+    );
+
+    // 4. Forged same-direction `And([Width(Lt, 1px), Width(Lt, 1px)])` x 33 (65 ops) rejected for both @media and @container
+    let s_med_samedir = "--sec-media-samedir-ops";
+    let b_med_samedir = build_zcs1_single_rule(
+        false,
+        s_med_samedir,
+        &["a"],
+        |w| write_cls(w, 1),
+        |w| {
+            w.write_varint(1);
+            w.write_u8(0); // Media
+            w.write_varint(1);
+            w.write_bool(false);
+            w.write_u8(0);
+            w.write_bool(true);
+            w.write_u8(3); // outer And(33) => 32 ops
+            w.write_varint(33);
+            for _ in 0..33 {
+                w.write_u8(3); // inner And(2) => +1 op each, NOT canonical double-ended range
+                w.write_varint(2);
+                for _ in 0..2 {
+                    w.write_u8(0); // Feature
+                    w.write_u8(0); // Width
+                    w.write_u8(0); // RangeOp::Lt (same direction!)
+                    w.write_u8(6); // Dimension
+                    w.write_f64(1.0);
+                    w.write_u8(0); // Px
+                }
+            }
+        },
+    );
+    assert!(decode_compiled_sheet(&b_med_samedir).is_err());
+    assert!(CustomPropId::lookup_existing(s_med_samedir).is_none());
+
+    let s_cont_samedir = "--sec-cont-samedir-ops";
+    let b_cont_samedir = build_zcs1_single_rule(
+        false,
+        s_cont_samedir,
+        &["a"],
+        |w| write_cls(w, 1),
+        |w| {
+            w.write_varint(1);
+            w.write_u8(1); // Container
+            w.write_varint(1);
+            w.write_opt_varint(None);
+            w.write_bool(false);
+            w.write_bool(true);
+            w.write_u8(2); // outer And(33) => 32 ops
+            w.write_varint(33);
+            for _ in 0..33 {
+                w.write_u8(2); // inner And(2)
+                w.write_varint(2);
+                for _ in 0..2 {
+                    w.write_u8(0); // Feature
+                    w.write_u8(0); // InlineSize
+                    w.write_u8(0); // RangeOp::Lt (same direction!)
+                    w.write_u8(6); // Dimension
+                    w.write_f64(1.0);
+                    w.write_u8(0); // Px
+                }
+            }
+        },
+    );
+    assert!(decode_compiled_sheet(&b_cont_samedir).is_err());
+    assert!(CustomPropId::lookup_existing(s_cont_samedir).is_none());
+
+    // 5. Oversized invalid custom property name fails PropertyCapacity before UnknownProperty(name.to_owned())
+    let bad_long_name = "x".repeat(2_000);
+    let mut w_bad_name = BlobWriter::new();
+    w_bad_name.write_bytes(&MAGIC_INLINE);
+    w_bad_name.write_u32(BLOB_ABI_HASH);
+    w_bad_name.write_varint(1);
+    w_bad_name.write_varint(bad_long_name.len());
+    w_bad_name.write_bytes(bad_long_name.as_bytes());
+    w_bad_name.write_varint(1);
+    w_bad_name.write_varint(0);
+    let err_name = decode_inline_decls(w_bad_name.as_slice()).expect_err("oversized invalid name");
+    assert!(matches!(
+        err_name,
+        SheetParseError::Intern(DeclInternError::PropertyCapacity(_))
+    ));
+
+    // 6. Oversized CssValue::Ident fails ValueCapacity via preflight in encode_css_value
+    let huge_ident = "q".repeat(300_000);
+    let s_huge_id = "--sec-huge-ident-preflight";
+    let b_huge_id = build_zci1_with_pool_value(
+        s_huge_id,
+        &[huge_ident.as_str()],
+        false,
+        StandardProperty::AnimationName,
+        10,
+        |w| {
+            w.write_u8(2); // Ident
+            w.write_varint(1);
+        },
+    );
+    let err_id = decode_inline_decls(&b_huge_id).expect_err("300 KiB ident must hit ValueCapacity");
+    assert!(matches!(
+        err_id,
+        SheetParseError::Intern(DeclInternError::ValueCapacity)
+    ));
+    assert!(CustomPropId::lookup_existing(s_huge_id).is_none());
+
+    // 7. Oversized unknown element tag in CURRENT does not allocate full lowercase copy or huge diagnostic
+    let huge_tag = "z".repeat(20_000);
+    let s_huge_tag = "--sec-huge-el-tag";
+    let b_huge_tag = build_zcs1_single_rule(
+        true,
+        s_huge_tag,
+        &[huge_tag.as_str()],
+        |w| {
+            w.write_varint(1);
+            w.write_u8(2); // ElementSelector::Tag
+            w.write_varint(1);
+            w.write_varint(0);
+            w.write_bool(false);
+            w.write_varint(0);
+        },
+        |w| w.write_varint(0),
+    );
+    let err_tag = decode_compiled_sheet(&b_huge_tag).expect_err("unknown oversized tag must fail");
+    assert!(!format!("{err_tag:?}").contains(&"z".repeat(200)));
+    assert!(CustomPropId::lookup_existing(s_huge_tag).is_none());
+
+    // 8. Memoized Phase-1 CURRENT validation handles 10,000 decls sharing 1 large custom/standard pool entry in milliseconds
+    let big_list_raw = format!("{}a", "a ".repeat(4_999));
+    let mut w_memo_custom = BlobWriter::new();
+    w_memo_custom.write_bytes(&MAGIC_INLINE);
+    w_memo_custom.write_u32(BLOB_ABI_HASH);
+    w_memo_custom.write_varint(3);
+    for s in ["--sec-memo-custom", "a", big_list_raw.as_str()] {
+        w_memo_custom.write_varint(s.len());
+        w_memo_custom.write_bytes(s.as_bytes());
+    }
+    w_memo_custom.write_varint(1);
+    w_memo_custom.write_varint(0);
+    w_memo_custom.write_varint(1);
+    w_memo_custom.write_u8(1); // Custom
+    w_memo_custom.write_bool(false);
+    w_memo_custom.write_varint(2);
+    w_memo_custom.write_varint(2);
+    w_memo_custom.write_u8(12); // List
+    w_memo_custom.write_u8(0); // Space
+    w_memo_custom.write_varint(5_000);
+    for _ in 0..5_000 {
+        w_memo_custom.write_u8(2); // Ident("a")
+        w_memo_custom.write_varint(1);
+    }
+    w_memo_custom.write_varint(10_000);
+    for _ in 0..10_000 {
+        w_memo_custom.write_bool(true); // checked_current = true
+        w_memo_custom.write_u8(1 << 6);
+        w_memo_custom.write_varint(0);
+        w_memo_custom.write_u8(14); // CustomRaw
+        w_memo_custom.write_varint(0);
+    }
+    let decoded_mc =
+        decode_inline_decls(w_memo_custom.as_slice()).expect("memoized custom pool decls decode");
+    assert_eq!(decoded_mc.len(), 10_000);
+
+    let mut w_memo_std = BlobWriter::new();
+    w_memo_std.write_bytes(&MAGIC_INLINE);
+    w_memo_std.write_u32(BLOB_ABI_HASH);
+    w_memo_std.write_varint(1);
+    w_memo_std.write_varint(1);
+    w_memo_std.write_bytes(b"a");
+    w_memo_std.write_varint(0);
+    w_memo_std.write_varint(1);
+    w_memo_std.write_u8(0); // Css
+    w_memo_std.write_opt_varint(None);
+    w_memo_std.write_u8(12); // List
+    w_memo_std.write_u8(1); // Comma
+    w_memo_std.write_varint(5_000);
+    for _ in 0..5_000 {
+        w_memo_std.write_u8(2); // Ident("a")
+        w_memo_std.write_varint(0);
+    }
+    w_memo_std.write_varint(10_000);
+    for _ in 0..10_000 {
+        w_memo_std.write_bool(true);
+        w_memo_std.write_u8(0);
+        w_memo_std.write_u16(StandardProperty::FontFamily as u16);
+        w_memo_std.write_u8(13); // Complex
+        w_memo_std.write_varint(0);
+    }
+    let decoded_ms =
+        decode_inline_decls(w_memo_std.as_slice()).expect("memoized standard pool decls decode");
+    assert_eq!(decoded_ms.len(), 10_000);
+
+    // 9. Pre-clone budgeted relation staging aborts on 1,000 × 50 KiB unique ancestor compounds
+    //    before completing full staging (~49 MiB parsed + >15 MiB staged > 64 MiB ceiling)
+    let s_rel_stage = "--sec-rel-stage-budget";
+    let mut w_rs = BlobWriter::new();
+    w_rs.write_bytes(&MAGIC_SHEET);
+    w_rs.write_u32(BLOB_ABI_HASH);
+    w_rs.write_u8(0);
+    // String table: [s_rel_stage, "leaf", 1000 unique 50 KiB class names]
+    w_rs.write_varint(1_002);
+    for s in [s_rel_stage, "leaf"] {
+        w_rs.write_varint(s.len());
+        w_rs.write_bytes(s.as_bytes());
+    }
+    let pad_50k = "k".repeat(49_990);
+    for i in 0..1_000usize {
+        let name = format!("u{i:04}{pad_50k}");
+        w_rs.write_varint(name.len());
+        w_rs.write_bytes(name.as_bytes());
+    }
+    w_rs.write_varint(1);
+    w_rs.write_varint(0);
+    w_rs.write_varint(0); // pool
+    w_rs.write_varint(1); // 1 rule with 1,000 complex selectors `.uXXXXkkkk... .leaf`
+    w_rs.write_u8(0);
+    w_rs.write_opt_varint(None);
+    w_rs.write_opt_varint(None);
+    w_rs.write_varint(1_000);
+    for i in 0..1_000usize {
+        w_rs.write_u8(0);
+        w_rs.write_varint(1);
+        w_rs.write_u8(1);
+        w_rs.write_varint(2 + i);
+        w_rs.write_bool(false);
+        w_rs.write_varint(1);
+        w_rs.write_u8(0); // Descendant
+        w_rs.write_u8(0);
+        w_rs.write_varint(1);
+        w_rs.write_u8(1);
+        w_rs.write_varint(1);
+        w_rs.write_bool(false);
+    }
+    w_rs.write_varint(0);
+    w_rs.write_varint(1);
+    w_rs.write_u8(1 << 6);
+    w_rs.write_varint(0);
+    w_rs.write_u8(0);
+    for _ in 0..5 {
+        w_rs.write_varint(0);
+    }
+    let err_rs = decode_compiled_sheet(w_rs.as_slice())
+        .expect_err("relation staging of 1,000 × 50 KiB unique compounds must abort on budget");
+    assert!(format!("{err_rs:?}").contains("budget"), "got {err_rs:?}");
+    assert!(CustomPropId::lookup_existing(s_rel_stage).is_none());
 }
