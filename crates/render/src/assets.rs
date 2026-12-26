@@ -232,42 +232,83 @@ impl TextAssets {
             collection,
             source_cache: Default::default(),
         };
-        if self.system_fallback
-            && let Some(dyn_state) = dynamic_fonts
-        {
+        let mut dyn_state_opt = if self.system_fallback {
+            dynamic_fonts
+        } else {
+            None
+        };
+        let mut system_family_names: Vec<String> = Vec::new();
+        if let Some(dyn_state) = dyn_state_opt.as_deref_mut() {
+            let bundled_names: Vec<String> = context
+                .collection
+                .family_names()
+                .map(str::to_owned)
+                .collect();
+            dyn_state.mark_bundled_families(bundled_names.iter().map(String::as_str));
+            dyn_state.set_asset_ascii_fallback(true);
+            dyn_state.prime_default_families(&mut context);
             for name in std::iter::once(self.primary.as_str())
                 .chain(self.fallbacks.iter().map(String::as_str))
             {
-                if context.collection.family_id(name).is_none()
-                    && let Some(resolved) = dyn_state.provider().resolve_family(name)
-                {
-                    let _ = dyn_state.register_family_files(&mut context, &resolved);
+                if context.collection.family_id(name).is_none() {
+                    let _ = dyn_state.resolve_and_register_named(&mut context, name);
                 }
             }
+            system_family_names = dyn_state.provider().enumerate_system_families();
         }
 
-        let available: Vec<String> = context
+        let collection_names: Vec<String> = context
             .collection
             .family_names()
             .map(str::to_owned)
             .collect();
-        if !available.iter().any(|name| name == &self.primary) {
+
+        let resolve_registered = |requested: &str| -> Option<String> {
+            if collection_names.iter().any(|name| name == requested) {
+                return Some(requested.to_owned());
+            }
+            let canonical = dyn_state_opt
+                .as_deref()
+                .and_then(|d| d.canonical_alias(requested))?;
+            collection_names
+                .iter()
+                .any(|name| name == canonical)
+                .then(|| canonical.to_owned())
+        };
+
+        let Some(primary_parley) = resolve_registered(&self.primary) else {
             return Err(TextAssetError::UnknownPrimaryFamily {
                 family: self.primary,
             });
-        }
+        };
+        let mut fallback_parley = Vec::with_capacity(self.fallbacks.len());
         for family in &self.fallbacks {
-            if !available.iter().any(|name| name == family) {
+            let Some(resolved_name) = resolve_registered(family) else {
                 return Err(TextAssetError::UnknownFallbackFamily {
                     family: family.clone(),
                 });
+            };
+            fallback_parley.push(resolved_name);
+        }
+
+        let mut available = collection_names;
+        if self.system_fallback {
+            let mut seen: std::collections::HashSet<String> = available.iter().cloned().collect();
+            for name in system_family_names
+                .into_iter()
+                .chain(std::iter::once(self.primary))
+                .chain(self.fallbacks)
+            {
+                if seen.insert(name.clone()) {
+                    available.push(name);
+                }
             }
         }
 
-        let mut families = Vec::with_capacity(1 + self.fallbacks.len());
-        families.push(FontFamilyName::Named(Cow::Owned(self.primary)));
+        let mut families = Vec::with_capacity(1 + fallback_parley.len());
+        families.push(FontFamilyName::Named(Cow::Owned(primary_parley)));
         families.extend(
-            self.fallbacks
+            fallback_parley
                 .into_iter()
                 .map(|name| FontFamilyName::Named(Cow::Owned(name))),
         );

@@ -18,18 +18,14 @@ use zenui_css::value::{CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, 
 
 use super::InlineDecl;
 use super::blob_codec::{
-    ALL_RELATION_AXES, BLOB_ABI_HASH, BlobWriter, MAGIC_INLINE, MAGIC_SHEET, UNIT_OTHER_TAG,
-    attr_case_to_u8, attr_ns_to_u8, calc_const_to_u8, color_space_to_u8, combinator_to_u8,
-    compact_unit_to_u8, css_sys_color_to_u8, css_wide_kw_to_u8, hue_method_to_u8, list_sep_to_u8,
-    media_type_to_u8, range_op_to_u8, relation_axis_to_u8, sys_color_to_u8, text_dir_to_u8,
-    unit_to_tag, wide_kw_to_u8,
+    BLOB_ABI_HASH, BlobWriter, MAGIC_INLINE, MAGIC_SHEET, UNIT_OTHER_TAG, attr_case_to_u8,
+    attr_ns_to_u8, calc_const_to_u8, color_space_to_u8, combinator_to_u8, compact_unit_to_u8,
+    css_sys_color_to_u8, css_wide_kw_to_u8, hue_method_to_u8, list_sep_to_u8, media_type_to_u8,
+    range_op_to_u8, sys_color_to_u8, text_dir_to_u8, unit_to_tag, wide_kw_to_u8,
 };
-use super::deps::RuleRelationPlan;
 use super::property::{CustomPropId, PropertyId};
-use super::relation::{CompoundId, snapshot_compound_by_id};
 use super::sheet::{CompiledPropertyRule, CompiledRule, CompiledSheet, PropertySyntax};
 use super::value::{CompactColor, Decl, PoolEntrySnapshot, Value, ValuePoolId};
-use super::viewport_deps::{MediaDprExpr, ViewportMediaDeps};
 
 struct EncodeTables {
     strings: Vec<String>,
@@ -38,8 +34,6 @@ struct EncodeTables {
     custom_prop_map: HashMap<CustomPropId, u32>,
     pool_values: Vec<ValuePoolId>,
     pool_value_map: HashMap<ValuePoolId, u32>,
-    compounds: Vec<CompoundId>,
-    compound_map: HashMap<CompoundId, u32>,
 }
 
 impl EncodeTables {
@@ -51,8 +45,6 @@ impl EncodeTables {
             custom_prop_map: HashMap::new(),
             pool_values: Vec::new(),
             pool_value_map: HashMap::new(),
-            compounds: Vec::new(),
-            compound_map: HashMap::new(),
         }
     }
 
@@ -85,31 +77,25 @@ impl EncodeTables {
         self.pool_value_map.insert(id, idx);
         idx
     }
-
-    fn intern_compound(&mut self, id: CompoundId) -> u32 {
-        if let Some(&idx) = self.compound_map.get(&id) {
-            return idx;
-        }
-        let idx = self.compounds.len() as u32;
-        self.compounds.push(id);
-        self.compound_map.insert(id, idx);
-        idx
-    }
 }
 
-/// 将已编译的 [`CompiledSheet`] 编码为确定性 `ZCS1` 二进制载荷。
+/// 将已编译的 [`CompiledSheet`] 编码为跨进程完全确定性的 `ZCS1` 二进制载荷。
+///
+/// 载荷仅写入源语义数据（规则选择器、条件 AST、声明、`@property`、`@keyframes`、`@layer`、
+/// `hooks` 与 `theme_defaults`）；全部派生摘要（关系计划、伪元素掩码、后代过滤视图与视口媒体依赖）
+/// 在解码期由单一真值源统一重建，消除进程全局池序号泄露与伪造派生元数据攻击面。
 pub fn encode_compiled_sheet(sheet: &CompiledSheet) -> Vec<u8> {
     let data = &sheet.data;
     let mut tables = EncodeTables::new();
     let mut body = BlobWriter::new();
 
-    // Section 5: Rules
+    // Section 4: Rules
     body.write_varint(data.rules.len());
     for rule in &data.rules {
         encode_compiled_rule(&mut body, &mut tables, rule);
     }
 
-    // Section 6: Properties, Keyframes, LayerOrder, Hooks, ThemeDefaults
+    // Section 5: Properties, Keyframes, LayerOrder, Hooks, ThemeDefaults
     body.write_varint(data.properties.len());
     for prop in &data.properties {
         encode_property_rule(&mut body, &mut tables, prop);
@@ -168,11 +154,7 @@ pub fn encode_compiled_sheet(sheet: &CompiledSheet) -> Vec<u8> {
         body.write_varint(s as usize);
     }
 
-    // Section 7: Precomputed ViewportMediaDeps
-    encode_viewport_media_deps(&mut body, &mut tables, &data.self_viewport_media);
-    encode_viewport_media_deps(&mut body, &mut tables, &data.descendant_viewport_media);
-
-    // Section 2..4 encode into buffers (may append to `tables.strings`)
+    // Section 2..3 encode into buffers (may append to `tables.strings`)
     let mut custom_sec = BlobWriter::new();
     custom_sec.write_varint(tables.custom_props.len());
     let custom_ids = tables.custom_props.clone();
@@ -188,37 +170,15 @@ pub fn encode_compiled_sheet(sheet: &CompiledSheet) -> Vec<u8> {
         encode_pool_entry(&mut pool_sec, &mut tables, vid);
     }
 
-    let mut comp_sec = BlobWriter::new();
-    comp_sec.write_varint(tables.compounds.len());
-    let comp_ids = tables.compounds.clone();
-    for cid in comp_ids {
-        let entry = snapshot_compound_by_id(cid)
-            .expect("CompoundId in CompiledSheet must exist in global relation slab");
-        encode_compound_selector(&mut comp_sec, &mut tables, &entry.selector);
-    }
-
-    // Final assembly: Header + StringTable + CustomProps + PoolValues + Compounds + Body
+    // Final assembly: Header + StringTable + CustomProps + PoolValues + Body
     let mut out = BlobWriter::new();
     out.write_bytes(&MAGIC_SHEET);
     out.write_u32(BLOB_ABI_HASH);
-    let mut flags = 0_u8;
-    if data.checked_current {
-        flags |= 1 << 0;
-    }
-    if data.targets_descendants {
-        flags |= 1 << 1;
-    }
-    if data.descendant_has_container_queries {
-        flags |= 1 << 2;
-    }
-    out.write_u8(flags);
-    out.write_u8(data.pseudo_element_mask.bits());
-    out.write_u8(data.descendant_pseudo_element_mask.bits());
+    out.write_u8(u8::from(data.checked_current));
 
     encode_string_table(&mut out, &tables.strings);
     out.write_bytes(custom_sec.as_slice());
     out.write_bytes(pool_sec.as_slice());
-    out.write_bytes(comp_sec.as_slice());
     out.write_bytes(body.as_slice());
     out.into_bytes()
 }
@@ -374,86 +334,16 @@ fn encode_decl(out: &mut BlobWriter, tables: &mut EncodeTables, decl: Decl) {
 }
 
 fn encode_compiled_rule(out: &mut BlobWriter, tables: &mut EncodeTables, rule: &CompiledRule) {
-    let mut flags = 0_u8;
-    if rule.match_subject_directly {
-        flags |= 1 << 0;
-    }
-    if rule.targets_descendants {
-        flags |= 1 << 1;
-    }
-    if rule.descendant_filter.is_some() {
-        flags |= 1 << 2;
-    }
-    out.write_u8(flags);
-    out.write_varint(rule.rule_order as usize);
+    out.write_u8(u8::from(rule.match_subject_directly));
     let layer_idx = rule.layer.as_deref().map(|s| tables.intern_str(s));
     let label_idx = rule.label.as_deref().map(|s| tables.intern_str(s));
     out.write_opt_varint(layer_idx);
     out.write_opt_varint(label_idx);
     encode_selector_list(out, tables, &rule.selector);
-    if let Some(filter) = rule.descendant_filter.as_deref() {
-        encode_selector_list(out, tables, &filter.selector);
-        out.write_varint(filter.original_specificities.len());
-        for spec in filter.original_specificities.iter() {
-            out.write_u16(spec.id);
-            out.write_u16(spec.class);
-            out.write_u16(spec.element);
-        }
-    }
     encode_conditions(out, tables, &rule.conditions);
     out.write_varint(rule.decls.len());
     for &decl in rule.decls.iter() {
         encode_decl(out, tables, decl);
-    }
-    encode_relation_plan(out, tables, &rule.plan);
-}
-
-fn encode_relation_plan(out: &mut BlobWriter, tables: &mut EncodeTables, plan: &RuleRelationPlan) {
-    out.write_u64(plan.deps.self_states.bits());
-    let mut flags = 0_u8;
-    if plan.deps.has_structural_selectors {
-        flags |= 1 << 0;
-    }
-    if plan.deps.has_container_queries {
-        flags |= 1 << 1;
-    }
-    if plan.deps.has_sibling_relation_selectors {
-        flags |= 1 << 2;
-    }
-    if plan.deps.has_sibling_position_selectors {
-        flags |= 1 << 3;
-    }
-    if plan.deps.has_complex_has_selectors {
-        flags |= 1 << 4;
-    }
-    if plan.has_filterable_subbranches {
-        flags |= 1 << 5;
-    }
-    out.write_u8(flags);
-
-    let mut pairs: Vec<(u8, u32)> = Vec::new();
-    for axis in ALL_RELATION_AXES {
-        let bits = plan.deps.axis_bits_pub(axis);
-        if !bits.is_empty() {
-            let axis_tag = relation_axis_to_u8(axis);
-            for cid in bits.iter_ones() {
-                let local = tables.intern_compound(cid);
-                pairs.push((axis_tag, local));
-            }
-        }
-    }
-    out.write_varint(pairs.len());
-    for (axis_tag, local) in pairs {
-        out.write_u8(axis_tag);
-        out.write_varint(local as usize);
-    }
-    let mut extra_ids: Vec<CompoundId> = plan.lookup_compound_ids();
-    extra_ids.sort_unstable();
-    extra_ids.dedup();
-    out.write_varint(extra_ids.len());
-    for cid in extra_ids {
-        let local = tables.intern_compound(cid);
-        out.write_varint(local as usize);
     }
 }
 
@@ -525,66 +415,6 @@ fn encode_layer_order_decl(out: &mut BlobWriter, tables: &mut EncodeTables, decl
     encode_conditions(out, tables, &decl.conditions);
 }
 
-fn encode_viewport_media_deps(
-    out: &mut BlobWriter,
-    tables: &mut EncodeTables,
-    deps: &ViewportMediaDeps,
-) {
-    let mut flags: u16 = 0;
-    if deps.has_zero_width_bool {
-        flags |= 1 << 0;
-    }
-    if deps.has_zero_height_bool {
-        flags |= 1 << 1;
-    }
-    if deps.has_zero_dpr_bool {
-        flags |= 1 << 2;
-    }
-    if deps.has_dynamic_width_media {
-        flags |= 1 << 3;
-    }
-    if deps.has_dynamic_height_media {
-        flags |= 1 << 4;
-    }
-    if deps.has_dynamic_dpr_media {
-        flags |= 1 << 5;
-    }
-    if deps.has_orientation_media {
-        flags |= 1 << 6;
-    }
-    if deps.has_aspect_ratio_media {
-        flags |= 1 << 7;
-    }
-    if deps.affects_doc_rules {
-        flags |= 1 << 8;
-    }
-    if deps.affects_keyframes {
-        flags |= 1 << 9;
-    }
-    out.write_u16(flags);
-    out.write_varint(deps.width_exprs.len());
-    for v in deps.width_exprs.iter() {
-        encode_css_value(out, tables, v);
-    }
-    out.write_varint(deps.height_exprs.len());
-    for v in deps.height_exprs.iter() {
-        encode_css_value(out, tables, v);
-    }
-    out.write_varint(deps.dpr_exprs.len());
-    for expr in deps.dpr_exprs.iter() {
-        match expr {
-            MediaDprExpr::Resolution(v) => {
-                out.write_u8(0);
-                encode_css_value(out, tables, v);
-            }
-            MediaDprExpr::DevicePixelRatio(v) => {
-                out.write_u8(1);
-                encode_css_value(out, tables, v);
-            }
-        }
-    }
-}
-
 fn encode_conditions(
     out: &mut BlobWriter,
     tables: &mut EncodeTables,
@@ -622,10 +452,6 @@ fn encode_media_query(out: &mut BlobWriter, tables: &mut EncodeTables, q: &Media
     match q.media_type {
         None => out.write_u8(0),
         Some(mt) => out.write_u8(media_type_to_u8(mt) + 1),
-    }
-    out.write_varint(q.features.len());
-    for feat in &q.features {
-        encode_media_feature(out, tables, feat);
     }
     match &q.condition {
         None => out.write_bool(false),
@@ -745,10 +571,6 @@ fn encode_container_query(out: &mut BlobWriter, tables: &mut EncodeTables, q: &C
     let name_idx = q.name.as_deref().map(|s| tables.intern_str(s));
     out.write_opt_varint(name_idx);
     out.write_bool(q.negated);
-    out.write_varint(q.features.len());
-    for feat in &q.features {
-        encode_container_feature(out, tables, feat);
-    }
     match &q.condition {
         None => out.write_bool(false),
         Some(cond) => {

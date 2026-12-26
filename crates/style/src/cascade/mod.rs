@@ -208,6 +208,8 @@ pub enum StyleSetInternError {
         /// 触发的容量上限。
         limit: usize,
     },
+    /// 编译期二进制载荷解码或 `CapabilityMatrix::CURRENT` 核验失败，拒绝静默丢弃节点 class。
+    InvalidCompiledBlob,
 }
 
 impl fmt::Display for StyleSetInternError {
@@ -221,6 +223,9 @@ impl fmt::Display for StyleSetInternError {
                     f,
                     "class token sheet interner reached its capacity limit ({limit})"
                 )
+            }
+            Self::InvalidCompiledBlob => {
+                f.write_str("compiled style blob failed decode or capability verification")
             }
         }
     }
@@ -795,16 +800,20 @@ impl StyleSet {
     /// 全局表达到 [`MAX_INTERNED_STYLE_SETS`] 上限时返回 [`StyleSetInternError::Capacity`]；
     /// 输入包含因 class token 池满载而标记的溢出哨兵表时返回 [`StyleSetInternError::ClassSheetCapacity`]。
     pub fn try_intern(parts: StyleSetParts) -> Result<Self, StyleSetInternError> {
-        if parts
+        for sheet in parts
             .base
             .iter()
             .chain(parts.components.iter())
             .chain(parts.utilities.iter())
-            .any(|sheet| sheet.sheet().is_capacity_exceeded())
         {
-            return Err(StyleSetInternError::ClassSheetCapacity {
-                limit: MAX_INTERNED_CLASS_SHEETS,
-            });
+            if sheet.sheet().is_invalid_compiled_blob() {
+                return Err(StyleSetInternError::InvalidCompiledBlob);
+            }
+            if sheet.sheet().is_capacity_exceeded() {
+                return Err(StyleSetInternError::ClassSheetCapacity {
+                    limit: MAX_INTERNED_CLASS_SHEETS,
+                });
+            }
         }
         let parts = parts.normalized();
         {

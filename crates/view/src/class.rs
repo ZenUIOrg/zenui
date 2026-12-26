@@ -37,7 +37,7 @@ impl From<&'static Sheet> for ClassInput {
 
 impl From<SheetRef> for ClassInput {
     fn from(sheet: SheetRef) -> Self {
-        if sheet == SheetRef::EMPTY {
+        if sheet.is_empty() {
             Self::Empty
         } else {
             Self::Sheet(sheet.sheet())

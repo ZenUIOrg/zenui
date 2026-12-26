@@ -6,6 +6,7 @@
 //! 显式系统字体家族时由宿主动态加载系统字体引擎并返回精确的字体文件路径与回退映射，由本模块
 //! 经 `fontique::Collection` 无 `unsafe` 注册与缓存。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,9 +15,8 @@ use icu_properties::props::Script as IcuScript;
 use icu_properties::{CodePointMapData, PropertyNamesShort};
 use parley::fontique::{Blob, FallbackKey, FontInfoOverride, GenericFamily, Script};
 use parley::{FontContext, FontFamilyName, InlineBox};
-use skrifa::FontRef;
 use skrifa::raw::TableProvider;
-use std::borrow::Cow;
+use skrifa::{FontRef, MetadataProvider};
 use zenui_style::cascade::{FontFamilyId, FontFamilyItem, GenericFontFamily};
 
 /// 跨平台 CSS 通用字体族标识（不向公开 API 暴露 `parley`/`fontique` 类型）。
@@ -113,10 +113,17 @@ pub trait SystemFontProvider: Send + Sync {
         text: &str,
         locale: Option<&str>,
     ) -> Option<SystemFontFamilyFiles>;
+
+    /// 枚举系统已安装的字体家族名（含英文规范名与本地化别名，仅读取元数据不打开字体文件）。
+    ///
+    /// 仅在应用显式配置 [`crate::TextAssets::with_system_fallback`] 为 `true` 时调用，
+    /// 用以补齐级联白名单与 `parley/system` 的语义等价；默认无 `TextAssets` 启动路径永不调用。
+    fn enumerate_system_families(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
-const MAX_CHECKED_FALLBACK_CHARS: usize = 4_096;
-const MAX_RESOLVED_SCRIPT_PAGES: usize = 2_048;
+const MAX_CHECKED_FALLBACK_CHARS: usize = 8_192;
 
 /// 单个 `TextShaper` 实例持有的动态系统字体注册与去重缓存。
 pub(crate) struct DynamicSystemFontState {
@@ -124,17 +131,30 @@ pub(crate) struct DynamicSystemFontState {
     loaded_paths: HashSet<PathBuf>,
     checked_override_faces: HashSet<(PathBuf, String)>,
     resolved_family_ids: HashSet<FontFamilyId>,
+    /// 已显式完整查询过的系统或应用内嵌家族名（Unicode 小写）。
+    /// 不以 `collection.family_id(requested).is_some()` 作为跳过判据，避免加载共享 `.ttc`
+    /// 容器（例如 `cambria.ttc` 附带注册 `Cambria` Regular）后误跳过其同家族独立字重 `.ttf`。
+    resolved_families: HashSet<String>,
     resolved_generics_mask: u16,
-    /// 按 `(script_tag, codepoint >> 8)` 256-码位页粒度去重具体脚本回退，兼顾
-    /// CJK 大文本 O(1) 去重与 CJK Ext-B / 罕见拉丁扩展等多字体回退完整性。
-    resolved_script_pages: HashSet<([u8; 4], u32)>,
     registered_script_fids: HashSet<([u8; 4], parley::fontique::FamilyId)>,
-    checked_fallback_chars: HashSet<char>,
-    /// 非英文别名或 DirectWrite 家族名到 `fontique` 已注册家族名的小写映射。
+    /// 各脚本已追加的有序回退家族 ID，供按字符 `cmap` 精确查覆盖避免 256-码位页误跳过。
+    script_fallback_fids: HashMap<[u8; 4], Vec<parley::fontique::FamilyId>>,
+    /// 已在本 shaper 文本中出现过的具体脚本集合（始终包含 `Latn`）。
+    seen_concrete_scripts: HashSet<[u8; 4]>,
+    /// 已验证覆盖或已查询过的具体脚本字符集合（有界去重）。
+    checked_concrete_chars: HashSet<char>,
+    /// 已解析过的 `Common`/`Inherited` 字符到回退家族 ID 的缓存，用于零 COM 跨脚本补挂。
+    common_char_fallbacks: HashMap<char, Option<parley::fontique::FamilyId>>,
+    /// 所有已发现的 `Common`/`Inherited` 回退家族列表，遇新具体脚本时自动追挂。
+    common_fallback_fids: Vec<parley::fontique::FamilyId>,
+    /// 非英文别名或 DirectWrite 家族名到 `fontique` 已注册规范家族名的 Unicode 小写映射。
     family_aliases: HashMap<String, String>,
-    /// 已尝试解析但缺失的家族名（小写），避免每帧重复查询宿主 COM。
+    /// 已尝试解析但缺失的家族名（Unicode 小写），避免每帧重复查询宿主 COM。
     missing_families: HashSet<String>,
     defaults_primed: bool,
+    /// `TextAssets::with_system_fallback(true)` 模式启用 ASCII 覆盖回退检查，
+    /// 兜底应用内嵌字体缺失部分 ASCII 字形（同时不影响无资产启动快路径）。
+    asset_ascii_fallback: bool,
 }
 
 impl DynamicSystemFontState {
@@ -144,13 +164,18 @@ impl DynamicSystemFontState {
             loaded_paths: HashSet::new(),
             checked_override_faces: HashSet::new(),
             resolved_family_ids: HashSet::new(),
+            resolved_families: HashSet::new(),
             resolved_generics_mask: 0,
-            resolved_script_pages: HashSet::new(),
             registered_script_fids: HashSet::new(),
-            checked_fallback_chars: HashSet::new(),
+            script_fallback_fids: HashMap::new(),
+            seen_concrete_scripts: HashSet::new(),
+            checked_concrete_chars: HashSet::new(),
+            common_char_fallbacks: HashMap::new(),
+            common_fallback_fids: Vec::new(),
             family_aliases: HashMap::new(),
             missing_families: HashSet::new(),
             defaults_primed: false,
+            asset_ascii_fallback: false,
         }
     }
 
@@ -158,19 +183,46 @@ impl DynamicSystemFontState {
         self.provider.as_ref()
     }
 
-    /// 首次从 Windows 启动子集升级到完整系统字体时预注册默认家族链：
-    /// `Segoe UI`（`SystemUi`）、`Segoe UI Emoji`（`Emoji`）与 `Arial`（`SansSerif`）。
+    pub(crate) fn mark_bundled_families<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        for name in names {
+            self.resolved_families.insert(name.to_lowercase());
+        }
+    }
+
+    pub(crate) fn set_asset_ascii_fallback(&mut self, enabled: bool) {
+        self.asset_ascii_fallback = enabled;
+    }
+
+    /// 首次升级到完整系统字体或启用 `TextAssets::with_system_fallback(true)` 时预注册默认家族链：
+    /// `SystemUi`（`Segoe UI`）、`Emoji`（`Segoe UI Emoji`）、`SansSerif`（`Arial`），
+    /// 并先于任何 Emoji/符号把 `SystemUi`/`SansSerif` 绑定到 `Script::LATIN` 回退链首部，
+    /// 保证缺失拉丁字形的字体始终回退到正规拉丁字体且绝不被 Emoji 抢占 `Latn`。
     pub(crate) fn prime_default_families(&mut self, fonts: &mut FontContext) {
         if self.defaults_primed {
             return;
         }
         self.defaults_primed = true;
-        self.resolve_and_bind_generic(fonts, SystemGenericFamily::SystemUi);
-        self.resolve_and_bind_generic(fonts, SystemGenericFamily::Emoji);
-        self.resolve_and_bind_generic(fonts, SystemGenericFamily::SansSerif);
+        let ui_fid = self.resolve_and_bind_generic(fonts, SystemGenericFamily::SystemUi);
+        let _emoji_fid = self.resolve_and_bind_generic(fonts, SystemGenericFamily::Emoji);
+        let sans_fid = self.resolve_and_bind_generic(fonts, SystemGenericFamily::SansSerif);
+
+        self.seen_concrete_scripts.insert(*b"Latn");
+        if let Some(fid) = ui_fid {
+            self.bind_script_fallback(fonts, *b"Latn", fid);
+        }
+        if let Some(fid) = sans_fid {
+            self.bind_script_fallback(fonts, *b"Latn", fid);
+        }
+        if ui_fid.is_none()
+            && sans_fid.is_none()
+            && let Some(resolved) = self.provider.resolve_fallback_for_text("A", None)
+            && let Some(fid) = self.register_family_files(fonts, &resolved)
+        {
+            self.bind_script_fallback(fonts, *b"Latn", fid);
+        }
     }
 
-    /// 按需确保本次整形请求的 `FontFamilyId` 与非 ASCII 文本所需系统字体均已注册进 `fonts`。
+    /// 按需确保本次整形请求的 `FontFamilyId` 与文本所需系统回退字体均已注册进 `fonts`。
     pub(crate) fn ensure_for_run(
         &mut self,
         fonts: &mut FontContext,
@@ -187,27 +239,65 @@ impl DynamicSystemFontState {
             for item in font_family.families() {
                 match *item {
                     FontFamilyItem::Named(name) => {
-                        self.resolve_and_register_named(fonts, name);
+                        let _ = self.resolve_and_register_named(fonts, name);
                     }
                     FontFamilyItem::Generic(generic) => {
                         if let Some(sys_generic) = SystemGenericFamily::from_css(generic) {
-                            self.resolve_and_bind_generic(fonts, sys_generic);
+                            let _ = self.resolve_and_bind_generic(fonts, sys_generic);
                         }
                     }
                 }
             }
         }
 
-        if !display.is_ascii() {
+        if !display.is_ascii() || self.asset_ascii_fallback {
             self.ensure_fallbacks_for_text(fonts, display, inline_boxes);
         }
     }
 
     /// 若某请求家族名（例如中文系统上的 `"微软雅黑"`）在 `fontique` 中注册为其英文规范名，
-    /// 返回映射后的已注册名称供 `parley_font_families` 使用。
+    /// 返回映射后的已注册名称供 `parley_font_families` 与 `TextAssets` 使用。
     pub(crate) fn canonical_alias(&self, requested: &str) -> Option<&str> {
-        let lower = requested.to_ascii_lowercase();
+        let lower = requested.to_lowercase();
         self.family_aliases.get(&lower).map(String::as_str)
+    }
+
+    /// 按需解析单个具名系统字体家族并记录请求名到规范名的别名映射。
+    pub(crate) fn resolve_and_register_named(
+        &mut self,
+        fonts: &mut FontContext,
+        requested: &str,
+    ) -> Option<String> {
+        let lower = requested.to_lowercase();
+        if let Some(canonical) = self.family_aliases.get(&lower) {
+            return Some(canonical.clone());
+        }
+        if self.resolved_families.contains(&lower) {
+            return fonts
+                .collection
+                .family_id(requested)
+                .map(|_| requested.to_owned());
+        }
+        if self.missing_families.contains(&lower) {
+            return None;
+        }
+        let Some(resolved) = self.provider.resolve_family(requested) else {
+            self.missing_families.insert(lower);
+            return None;
+        };
+        let canonical = resolved.canonical_name.clone();
+        if self.register_family_files(fonts, &resolved).is_some() {
+            self.resolved_families.insert(lower.clone());
+            self.resolved_families.insert(canonical.to_lowercase());
+            if fonts.collection.family_id(requested).is_none()
+                && fonts.collection.family_id(&canonical).is_some()
+            {
+                self.family_aliases.insert(lower, canonical.clone());
+            }
+            return Some(canonical);
+        }
+        self.missing_families.insert(lower);
+        None
     }
 }
 
@@ -245,52 +335,48 @@ pub(crate) fn parley_font_families(
 }
 
 impl DynamicSystemFontState {
-    fn resolve_and_bind_generic(&mut self, fonts: &mut FontContext, generic: SystemGenericFamily) {
-        let bit = generic.bit();
-        if (self.resolved_generics_mask & bit) != 0 {
-            return;
-        }
-        self.resolved_generics_mask |= bit;
-        let Some(resolved) = self.provider.resolve_generic(generic) else {
-            return;
-        };
-        if let Some(fid) = self.register_family_files(fonts, &resolved) {
-            fonts
-                .collection
-                .set_generic_families(generic.to_fontique(), std::iter::once(fid));
+    fn bind_script_fallback(
+        &mut self,
+        fonts: &mut FontContext,
+        tag: [u8; 4],
+        fid: parley::fontique::FamilyId,
+    ) {
+        if self.registered_script_fids.insert((tag, fid)) {
+            fonts.collection.append_fallbacks(
+                FallbackKey::new(Script::from_bytes(tag), None),
+                std::iter::once(fid),
+            );
+            self.script_fallback_fids.entry(tag).or_default().push(fid);
         }
     }
 
-    fn resolve_and_register_named(&mut self, fonts: &mut FontContext, requested: &str) {
-        if fonts.collection.family_id(requested).is_some() {
-            return;
+    fn resolve_and_bind_generic(
+        &mut self,
+        fonts: &mut FontContext,
+        generic: SystemGenericFamily,
+    ) -> Option<parley::fontique::FamilyId> {
+        let bit = generic.bit();
+        if (self.resolved_generics_mask & bit) != 0 {
+            return None;
         }
-        let lower = requested.to_ascii_lowercase();
-        if self.missing_families.contains(&lower) || self.family_aliases.contains_key(&lower) {
-            return;
-        }
-        let Some(resolved) = self.provider.resolve_family(requested) else {
-            self.missing_families.insert(lower);
-            return;
-        };
-        if self.register_family_files(fonts, &resolved).is_some()
-            && fonts.collection.family_id(requested).is_none()
-            && fonts
-                .collection
-                .family_id(&resolved.canonical_name)
-                .is_some()
-        {
-            self.family_aliases.insert(lower, resolved.canonical_name);
-        }
+        self.resolved_generics_mask |= bit;
+        let resolved = self.provider.resolve_generic(generic)?;
+        let canonical_lower = resolved.canonical_name.to_lowercase();
+        let fid = self.register_family_files(fonts, &resolved)?;
+        self.resolved_families.insert(canonical_lower);
+        fonts
+            .collection
+            .set_generic_families(generic.to_fontique(), std::iter::once(fid));
+        Some(fid)
     }
 
     /// 将宿主返回的字体文件按需注册进 `fonts.collection`，返回对应 `FamilyId`。
     ///
     /// - 常规 `.ttf`/`.otf`/`.ttc` 文件优先通过 `load_fonts_from_paths` 以延迟路径方式加载，
     ///   避免把 20 MiB 级 CJK `.ttc` 完整复制到堆上，并按路径去重；
-    /// - 对与 DirectWrite 家族名不同的单面子家族文件（例如 `seguibl.ttf` 内嵌名可能为
-    ///   `Segoe UI Black` 而在 DirectWrite 归属 `Segoe UI` 900 字重），补挂 `FontInfoOverride`
-    ///   确保各字重与 `fontique` DirectWrite 后端完全一致。
+    /// - 仅当规范家族下实际注册的面数量少于宿主返回的文件清单时，才检查单面字体文件是否存在
+    ///   内嵌子家族名差异（例如 `seguibl.ttf` 内嵌名可能为 `Segoe UI Black` 而在 DirectWrite
+    ///   归属 `Segoe UI` 900 字重）并补挂 `FontInfoOverride`，避免常规家族重复读盘。
     pub(crate) fn register_family_files(
         &mut self,
         fonts: &mut FontContext,
@@ -310,29 +396,32 @@ impl DynamicSystemFontState {
             fonts.collection.load_fonts_from_paths(&new_paths);
         }
 
-        // 检查单面字体文件中是否有内嵌家族名与 DirectWrite 归属家族名不同的字重面（如 Black/Light），
-        // 仅在确有差异时以 `FontInfoOverride` 补注进 `canonical_name`，确保 300/350/900 等字重完整匹配。
-        for path in maybe_override_files {
-            let ext_is_ttc = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
-            if ext_is_ttc {
-                continue;
-            }
-            let key = (path.clone(), resolved.canonical_name.clone());
-            if !self.checked_override_faces.insert(key) {
-                continue;
-            }
-            if let Ok(bytes) = std::fs::read(&path)
-                && single_face_needs_family_override(&bytes, &resolved.canonical_name)
-            {
-                let blob = Blob::new(Arc::new(bytes));
-                let ov = FontInfoOverride {
-                    family_name: Some(resolved.canonical_name.as_str()),
-                    ..Default::default()
-                };
-                fonts.collection.register_fonts(blob, Some(ov));
+        let already_covers_all = fonts
+            .collection
+            .family_by_name(&resolved.canonical_name)
+            .is_some_and(|fam| fam.fonts().len() >= resolved.files.len());
+        if !already_covers_all {
+            for path in maybe_override_files {
+                let ext_is_ttc = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc")
+                });
+                if ext_is_ttc {
+                    continue;
+                }
+                let key = (path.clone(), resolved.canonical_name.clone());
+                if !self.checked_override_faces.insert(key) {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path)
+                    && single_face_needs_family_override(&bytes, &resolved.canonical_name)
+                {
+                    let blob = Blob::new(Arc::new(bytes));
+                    let ov = FontInfoOverride {
+                        family_name: Some(resolved.canonical_name.as_str()),
+                        ..Default::default()
+                    };
+                    fonts.collection.register_fonts(blob, Some(ov));
+                }
             }
         }
 
@@ -348,42 +437,85 @@ impl DynamicSystemFontState {
         let script_map = CodePointMapData::<IcuScript>::new();
         let script_names = PropertyNamesShort::<IcuScript>::new();
 
-        // 收集本段文本中出现的全部非 Common/Inherited 实际脚本，供 `Zyyy`/`Zinh` 字符共享回退锚点。
+        // 收集本段文本中出现的全部具体脚本（含 ASCII 拉丁字母对应的 `Latn`），
+        // 供 `Zyyy`/`Zinh` 字符在跨脚本混排与后续跨段复用时获得完整回退锚点。
         let mut run_scripts: Vec<[u8; 4]> = Vec::new();
-        let mut new_chars: Vec<(char, [u8; 4])> = Vec::new();
+        let mut newly_seen_scripts: Vec<[u8; 4]> = Vec::new();
+        let mut pending_concrete: Vec<(char, [u8; 4])> = Vec::new();
+        let mut pending_common: Vec<char> = Vec::new();
+
         for (byte_idx, ch) in display.char_indices() {
-            if ch.is_ascii() || ch.is_control() || ch == '\u{00AD}' {
+            if ch.is_control() || ch == '\u{00AD}' {
                 continue;
             }
             if ch == '\u{FFFC}' && inline_boxes.iter().any(|b| b.index == byte_idx) {
                 continue;
             }
+            if ch.is_ascii() {
+                if ch.is_ascii_alphabetic() {
+                    if !run_scripts.contains(b"Latn") {
+                        run_scripts.push(*b"Latn");
+                    }
+                    if self.seen_concrete_scripts.insert(*b"Latn") {
+                        newly_seen_scripts.push(*b"Latn");
+                    }
+                }
+                if self.asset_ascii_fallback
+                    && !self.checked_concrete_chars.contains(&ch)
+                    && !pending_concrete.iter().any(|&(c, _)| c == ch)
+                {
+                    pending_concrete.push((ch, *b"Latn"));
+                }
+                continue;
+            }
             let icu_script = script_map.get(ch);
             let tag = icu_script_to_iso_tag(icu_script, script_names);
-            if tag != *b"Zyyy" && tag != *b"Zinh" && tag != *b"Zzzz" && !run_scripts.contains(&tag)
-            {
-                run_scripts.push(tag);
-            }
-            if !self.checked_fallback_chars.contains(&ch) {
-                if self.checked_fallback_chars.len() >= MAX_CHECKED_FALLBACK_CHARS {
-                    self.checked_fallback_chars.clear();
+            let is_concrete = tag != *b"Zyyy" && tag != *b"Zinh" && tag != *b"Zzzz";
+            if is_concrete {
+                if !run_scripts.contains(&tag) {
+                    run_scripts.push(tag);
                 }
-                self.checked_fallback_chars.insert(ch);
-                new_chars.push((ch, tag));
+                if self.seen_concrete_scripts.insert(tag) {
+                    newly_seen_scripts.push(tag);
+                }
+                if !self.checked_concrete_chars.contains(&ch)
+                    && !pending_concrete.iter().any(|&(c, _)| c == ch)
+                {
+                    pending_concrete.push((ch, tag));
+                }
+            } else if !pending_common.contains(&ch) {
+                pending_common.push(ch);
             }
         }
-        if new_chars.is_empty() {
-            return;
-        }
+
         if run_scripts.is_empty() {
             run_scripts.push(*b"Latn");
+            if self.seen_concrete_scripts.insert(*b"Latn") {
+                newly_seen_scripts.push(*b"Latn");
+            }
+        }
+
+        // 新出现的具体脚本立即追挂此前已发现的全部 Common/Inherited 回退家族，
+        // 避免如先整形 `"Next ⟶"` 再整形 `"Привет ⟶"` 时 `Cyrl` 丢失符号回退。
+        if !newly_seen_scripts.is_empty() && !self.common_fallback_fids.is_empty() {
+            let common_fids = self.common_fallback_fids.clone();
+            for tag in newly_seen_scripts {
+                for &fid in &common_fids {
+                    self.bind_script_fallback(fonts, tag, fid);
+                }
+            }
         }
 
         let mut buf = [0_u8; 4];
-        for (ch, tag) in new_chars {
-            let is_concrete_script = tag != *b"Zyyy" && tag != *b"Zinh" && tag != *b"Zzzz";
-            let page_key = (tag, (ch as u32) >> 8);
-            if is_concrete_script && self.resolved_script_pages.contains(&page_key) {
+        for (ch, tag) in pending_concrete {
+            if self.checked_concrete_chars.len() >= MAX_CHECKED_FALLBACK_CHARS {
+                self.checked_concrete_chars.clear();
+            }
+            self.checked_concrete_chars.insert(ch);
+
+            // 先检查本脚本已注册回退家族的 `cmap` 是否覆盖 `ch`：
+            // 覆盖则零 COM 跳过，未覆盖则精确查询宿主回退（避免 256-码位页合并误跳过同页另一字体）。
+            if any_script_fallback_covers(fonts, &self.script_fallback_fids, tag, ch) {
                 continue;
             }
             let sample = ch.encode_utf8(&mut buf);
@@ -393,38 +525,71 @@ impl DynamicSystemFontState {
             let Some(fid) = self.register_family_files(fonts, &resolved) else {
                 continue;
             };
-            if is_concrete_script {
-                if self.resolved_script_pages.len() >= MAX_RESOLVED_SCRIPT_PAGES {
-                    self.resolved_script_pages.clear();
-                }
-                self.resolved_script_pages.insert(page_key);
-                if self.registered_script_fids.insert((tag, fid)) {
-                    fonts.collection.append_fallbacks(
-                        FallbackKey::new(Script::from_bytes(tag), None),
-                        std::iter::once(fid),
-                    );
-                }
+            self.bind_script_fallback(fonts, tag, fid);
+        }
+
+        for ch in pending_common {
+            let fid_opt = if let Some(&cached) = self.common_char_fallbacks.get(&ch) {
+                cached
             } else {
-                // Common/Inherited 字符（如 Emoji `⭐`/`🚀`、数学符号、全角标点）在 Parley
-                // 分段时会被归并到邻近具体脚本（例如 `"Star ⭐"` 的 `Latn`）或保留为 `Zyyy`，
-                // 追加到 `Zyyy` 与当前段落实际脚本的回退尾端即可无缝兜底且绝不覆盖主家族。
-                if self.registered_script_fids.insert((*b"Zyyy", fid)) {
-                    fonts.collection.append_fallbacks(
-                        FallbackKey::new(Script::COMMON, None),
-                        std::iter::once(fid),
-                    );
+                let sample = ch.encode_utf8(&mut buf);
+                let resolved_fid = self
+                    .provider
+                    .resolve_fallback_for_text(sample, None)
+                    .and_then(|resolved| self.register_family_files(fonts, &resolved));
+                if self.common_char_fallbacks.len() >= MAX_CHECKED_FALLBACK_CHARS {
+                    self.common_char_fallbacks.clear();
                 }
-                for &rs in &run_scripts {
-                    if self.registered_script_fids.insert((rs, fid)) {
-                        fonts.collection.append_fallbacks(
-                            FallbackKey::new(Script::from_bytes(rs), None),
-                            std::iter::once(fid),
-                        );
-                    }
+                self.common_char_fallbacks.insert(ch, resolved_fid);
+                if let Some(fid) = resolved_fid
+                    && !self.common_fallback_fids.contains(&fid)
+                {
+                    self.common_fallback_fids.push(fid);
                 }
+                resolved_fid
+            };
+
+            let Some(fid) = fid_opt else {
+                continue;
+            };
+            self.bind_script_fallback(fonts, *b"Zyyy", fid);
+            let all_seen: Vec<[u8; 4]> = self.seen_concrete_scripts.iter().copied().collect();
+            for tag in all_seen {
+                self.bind_script_fallback(fonts, tag, fid);
+            }
+            for &rs in &run_scripts {
+                self.bind_script_fallback(fonts, rs, fid);
             }
         }
     }
+}
+
+fn any_script_fallback_covers(
+    fonts: &mut FontContext,
+    script_fallback_fids: &HashMap<[u8; 4], Vec<parley::fontique::FamilyId>>,
+    tag: [u8; 4],
+    ch: char,
+) -> bool {
+    let Some(fids) = script_fallback_fids.get(&tag) else {
+        return false;
+    };
+    fids.iter().any(|&fid| family_covers_char(fonts, fid, ch))
+}
+
+fn family_covers_char(fonts: &mut FontContext, fid: parley::fontique::FamilyId, ch: char) -> bool {
+    let Some(family) = fonts.collection.family(fid) else {
+        return false;
+    };
+    let Some(info) = family.default_font() else {
+        return false;
+    };
+    let Some(blob) = info.load(Some(&mut fonts.source_cache)) else {
+        return false;
+    };
+    let Ok(font) = FontRef::from_index(blob.data(), info.index()) else {
+        return false;
+    };
+    font.charmap().map(ch).is_some_and(|gid| gid.to_u32() != 0)
 }
 
 fn icu_script_to_iso_tag(
@@ -474,4 +639,163 @@ fn single_face_needs_family_override(bytes: &[u8], canonical_name: &str) -> bool
     }
     let embedded = typographic.or(legacy);
     embedded.is_some_and(|name| !name.eq_ignore_ascii_case(canonical_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use parley::PositionedLayoutItem;
+
+    use super::*;
+    use crate::assets::{FontAsset, TextAssets};
+    use crate::text::{TextShaper, TextStyle};
+
+    #[test]
+    fn dynamic_system_font_provider_handles_aliases_ascii_fallback_whitelist_and_same_page_scripts()
+    {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zenui-dyn-font-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let tuffy_path = tmp_dir.join("tuffy.ttf");
+        let mono_emoji_path = tmp_dir.join("emoji_mono.ttf");
+        std::fs::write(&tuffy_path, zenui_test_support::TUFFY).expect("write tuffy fixture");
+        std::fs::write(&mono_emoji_path, zenui_test_support::COLOR_EMOJI_MONO)
+            .expect("write mono emoji fixture");
+
+        struct MockProvider {
+            tuffy: PathBuf,
+            emoji_mono: PathBuf,
+            fallback_queries: Mutex<Vec<String>>,
+        }
+
+        impl SystemFontProvider for MockProvider {
+            fn resolve_family(&self, family_name: &str) -> Option<SystemFontFamilyFiles> {
+                if family_name == "微软雅黑" || family_name.eq_ignore_ascii_case("Tuffy") {
+                    Some(SystemFontFamilyFiles {
+                        canonical_name: "Tuffy".to_owned(),
+                        files: vec![SystemFontFileRef {
+                            path: self.tuffy.clone(),
+                            index: 0,
+                        }],
+                    })
+                } else {
+                    None
+                }
+            }
+
+            fn resolve_generic(
+                &self,
+                _generic: SystemGenericFamily,
+            ) -> Option<SystemFontFamilyFiles> {
+                None
+            }
+
+            fn resolve_fallback_for_text(
+                &self,
+                text: &str,
+                _locale: Option<&str>,
+            ) -> Option<SystemFontFamilyFiles> {
+                self.fallback_queries
+                    .lock()
+                    .expect("lock")
+                    .push(text.to_owned());
+                if text == "\u{0400}" {
+                    // 返回不含 U+04FF 的字体，确认同页 0x0400..0x04FF 不会误跳过 U+04FF 查询。
+                    Some(SystemFontFamilyFiles {
+                        canonical_name: "ZenUI Color Mono".to_owned(),
+                        files: vec![SystemFontFileRef {
+                            path: self.emoji_mono.clone(),
+                            index: 0,
+                        }],
+                    })
+                } else {
+                    Some(SystemFontFamilyFiles {
+                        canonical_name: "Tuffy".to_owned(),
+                        files: vec![SystemFontFileRef {
+                            path: self.tuffy.clone(),
+                            index: 0,
+                        }],
+                    })
+                }
+            }
+
+            fn enumerate_system_families(&self) -> Vec<String> {
+                vec!["MockSysConsolas".to_owned(), "微软雅黑".to_owned()]
+            }
+        }
+
+        let provider = Arc::new(MockProvider {
+            tuffy: tuffy_path.clone(),
+            emoji_mono: mono_emoji_path.clone(),
+            fallback_queries: Mutex::new(Vec::new()),
+        });
+
+        // 1. 本地化主家族别名（"微软雅黑" -> "Tuffy"）在 TextAssets::with_system_fallback(true)
+        //    下可成功构造、注入白名单并正确整形非零字形。
+        let alias_assets = TextAssets::new("微软雅黑")
+            .with_font(FontAsset::new(zenui_test_support::COLOR_EMOJI_MONO))
+            .with_system_fallback(true);
+        let mut alias_shaper =
+            TextShaper::with_assets_and_provider(alias_assets, Some(provider.clone()))
+                .expect("localized alias primary must succeed with dynamic provider");
+        let reg = alias_shaper
+            .registered_fonts()
+            .expect("TextAssets exposes registered_fonts");
+        assert!(reg.iter().any(|n| n == "MockSysConsolas"));
+        assert!(reg.iter().any(|n| n == "微软雅黑"));
+        assert!(reg.iter().any(|n| n == "Tuffy"));
+
+        let shaped_alias = alias_shaper.shape("A", 120.0, TextStyle::DEFAULT);
+        let alias_gids: Vec<u32> = shaped_alias
+            .layout()
+            .lines()
+            .flat_map(|l| l.items())
+            .filter_map(|it| match it {
+                PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+                _ => None,
+            })
+            .flat_map(|gr| gr.positioned_glyphs().map(|g| g.id))
+            .collect();
+        assert!(!alias_gids.is_empty());
+        assert!(
+            alias_gids.iter().all(|&gid| gid != 0),
+            "localized alias must shape real non-.notdef glyphs, got {alias_gids:?}"
+        );
+
+        // 2. 应用主字体不含 ASCII 'A'（ZenUI Color Mono）时启用 system_fallback 必须经动态提供器回退到 Tuffy。
+        let no_ascii_assets = TextAssets::new("ZenUI Color Mono")
+            .with_font(FontAsset::new(zenui_test_support::COLOR_EMOJI_MONO))
+            .with_system_fallback(true);
+        let mut ascii_shaper =
+            TextShaper::with_assets_and_provider(no_ascii_assets, Some(provider.clone()))
+                .expect("asset without ASCII glyphs constructs");
+        let shaped_a = ascii_shaper.shape("A", 120.0, TextStyle::DEFAULT);
+        let a_gids: Vec<u32> = shaped_a
+            .layout()
+            .lines()
+            .flat_map(|l| l.items())
+            .filter_map(|it| match it {
+                PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+                _ => None,
+            })
+            .flat_map(|gr| gr.positioned_glyphs().map(|g| g.id))
+            .collect();
+        assert!(!a_gids.is_empty());
+        assert!(
+            a_gids.iter().all(|&gid| gid != 0),
+            "ASCII 'A' must fall back to system font instead of .notdef, got {a_gids:?}"
+        );
+
+        // 3. 同一 256-码位页（Cyrillic 0x0400 与 0x04FF）首字体未覆盖第二字符时，必须继续查询宿主。
+        provider.fallback_queries.lock().expect("lock").clear();
+        let _ = ascii_shaper.shape("\u{0400}\u{04FF}", 120.0, TextStyle::DEFAULT);
+        let queried = provider.fallback_queries.lock().expect("lock").clone();
+        assert!(
+            queried.iter().any(|q| q == "\u{0400}") && queried.iter().any(|q| q == "\u{04FF}"),
+            "same 256-codepoint page must still query provider for uncovered codepoint, got {queried:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

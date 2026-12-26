@@ -1084,4 +1084,92 @@ fn dynamic_sheet_class_input_updates_reactively_without_runtime_tailwind() {
     assert!((resolve_pad_top(&rt) - 0.0).abs() < 0.1);
     rt.click_label("next-sheet").expect("switch back to a");
     assert!((resolve_pad_top(&rt) - 12.0).abs() < 0.1);
+
+    // 跨 crate `SheetRef::EMPTY` 等价性与 `ClassInput::from` 归一，以及 `Signal<SheetRef>` 卸载验证。
+    assert!(matches!(
+        zenui_view::ClassInput::from(SheetRef::EMPTY),
+        zenui_view::ClassInput::Empty
+    ));
+    assert!(matches!(
+        zenui_view::ClassInput::from(SheetRef::new(&Sheet::EMPTY)),
+        zenui_view::ClassInput::Empty
+    ));
+    assert_eq!(SheetRef::EMPTY, SheetRef::new(&Sheet::EMPTY));
+
+    let mut rt_sig = Runtime::new();
+    rt_sig
+        .mount(move || {
+            let show_sig = crate::signal::signal(true);
+            let sig_sheet = crate::signal::signal(ref_a);
+            let branch = zenui_view::show(
+                show_sig,
+                move || {
+                    let child =
+                        element("view", vec![semantic_label("sig-sheet-target")], Vec::new())
+                            .with_class_input(sig_sheet);
+                    Ok(MountPlan::new(vec![child]))
+                },
+                None,
+            );
+            let switch_btn = element(
+                "button",
+                vec![
+                    semantic_label("switch-sig"),
+                    on_click0(move || sig_sheet.set(ref_b)),
+                ],
+                Vec::new(),
+            );
+            let hide_btn = element(
+                "button",
+                vec![
+                    semantic_label("hide-sig"),
+                    on_click0(move || show_sig.set(false)),
+                ],
+                Vec::new(),
+            );
+            Ok(MountPlan::new(vec![branch, switch_btn, hide_btn]))
+        })
+        .expect("mount signal SheetRef");
+    let resolve_sig_pad = |rt: &Runtime| {
+        let snap = rt.presentation().expect("snap");
+        let el = snap.find_label("sig-sheet-target").expect("target");
+        let env = Environment::new();
+        let mut nf = NodeFacts::new("view");
+        el.style_set().with_parts(|parts| {
+            for s in parts.utilities() {
+                if let Some(toks) = s.sheet().tokens() {
+                    for &t in toks {
+                        nf.classes.push(t.to_owned());
+                    }
+                }
+            }
+        });
+        let st = Resolve::run(ResolveInput::new(
+            el.style_set(),
+            &Facts::standalone(nf),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("resolve");
+        match st.layout.padding.top {
+            LengthPercentage::Px(px) => px.to_f64_px(),
+            other => panic!("expected px, got {other:?}"),
+        }
+    };
+    assert!((resolve_sig_pad(&rt_sig) - 12.0).abs() < 0.1);
+    rt_sig
+        .click_label("switch-sig")
+        .expect("switch signal SheetRef");
+    assert!((resolve_sig_pad(&rt_sig) - 28.0).abs() < 0.1);
+    rt_sig
+        .click_label("hide-sig")
+        .expect("teardown signal SheetRef");
+    assert!(
+        rt_sig
+            .presentation()
+            .expect("snap after teardown")
+            .find_label("sig-sheet-target")
+            .is_none()
+    );
 }

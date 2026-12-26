@@ -1,22 +1,25 @@
 //! 编译期样式表（`ZCS1`）与内联声明（`ZCI1`）零解析二进制解码与两阶段原子水合器。
 //!
 //! - **Phase 1（零全局锁）**：严格校验魔数、ABI 指纹、UTF-8、数组索引、有限浮点数、嵌套深度、
-//!   字符串/键长上限及局部关系复合选择器规范化，全程零 CSS 词法/语法解析调用；
+//!   累计解码字节预算、表项全引用性、`:scope` 直接匹配不变量与 `CapabilityMatrix::CURRENT`
+//!   单源能力核验，同时通过 [`StagedRelationCompounds`] 单源重建关系复合表；
 //! - **Phase 2（单次三池原子提交）**：严格按固定锁序（`PROP_INTERNER -> VALUE_POOL -> RELATION_POOL`）
-//!   预检三池剩余容量并一次性提交，任一错误均保证三池零污染。
+//!   预检三池剩余容量并一次性提交，再调用 `finalize_compiled_rules` 与
+//!   `extract_sheet_viewport_media_deps` 单源重建全部派生摘要；任一错误均保证三池零污染。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use zenui_css::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
 use zenui_css::parser::{LayerOrderDecl, RuleCondition};
-use zenui_css::selector::{CompoundSelector, SelectorList};
+use zenui_css::selector::{PseudoClass, SelectorList, SimpleSelector};
 use zenui_css::value::CssValue;
 
 use super::InlineDecl;
 use super::blob_codec::{
-    BLOB_ABI_HASH, BlobReader, MAGIC_INLINE, MAGIC_SHEET, check_depth, u8_to_compact_unit,
-    u8_to_relation_axis, u8_to_sys_color, u8_to_wide_kw,
+    BLOB_ABI_HASH, BlobReader, MAGIC_INLINE, MAGIC_SHEET, MAX_BLOB_COLLECTION_LEN,
+    MAX_PROPERTY_SYNTAX_DEPTH, check_bounded_depth, u8_to_compact_unit, u8_to_sys_color,
+    u8_to_wide_kw,
 };
 use super::capability::{
     CapabilityMatrix, RuleTargetContext, SelectorCheckMode, layer_unsupported_error,
@@ -25,29 +28,29 @@ use super::capability_resolve::{
     check_custom_decl_raw_for_current, check_standard_decl_parts_for_current,
     check_supports_syntax_and_active,
 };
-use super::deps::{RelationAxis, RelationDeps, RuleRelationPlan};
-use super::facts::PseudoStateFlags;
+use super::deps::StagedRelationCompounds;
 use super::property::{
-    CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
+    CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, MAX_INTERNED_PROPERTIES,
+    PropertyId, StandardProperty,
 };
 use super::property_syntax::check_registered_property_parts_for_current;
-use super::relation::{MAX_INTERNED_RELATION_COMPOUNDS, try_canonicalize_local_compound};
 use super::sheet::{
-    CascadeSpecificity, CompiledPropertyRule, CompiledRule, CompiledSheet, CompiledSheetData,
-    KeyframeStopDef, KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError,
-    next_sheet_identity_id,
+    CompiledPropertyRule, CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef,
+    KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError, next_sheet_identity_id,
 };
-use super::sheet_descendant::DescendantSelectorFilter;
-use super::types::PseudoElementMask;
+use super::sheet_descendant::finalize_compiled_rules;
 use super::value::{
-    CompactColor, Decl, DeclInternError, F32Bits, NamedColorId, PoolValueTag, StagedBlobPoolEntry,
-    Value, ValuePoolId,
+    CompactColor, Decl, DeclInternError, F32Bits, MAX_INTERNED_VALUES, NamedColorId, PoolValueTag,
+    StagedBlobPoolEntry, Value, ValuePoolId,
 };
-use super::viewport_deps::{MediaDprExpr, ViewportMediaDeps};
+use super::viewport_deps::extract_sheet_viewport_media_deps;
 
 #[path = "blob_decode_ast.rs"]
 mod ast;
-use ast::{read_compound_selector, read_conditions, read_css_value, read_selector_list};
+#[path = "blob_decode_value.rs"]
+mod val;
+use ast::{read_conditions, read_selector_list};
+use val::read_css_value;
 
 #[derive(Clone, Copy)]
 enum StagedProp {
@@ -82,29 +85,13 @@ impl StagedDecl {
     }
 }
 
-struct StagedRelationPlan {
-    self_states: PseudoStateFlags,
-    has_structural_selectors: bool,
-    has_container_queries: bool,
-    has_sibling_relation_selectors: bool,
-    has_sibling_position_selectors: bool,
-    has_complex_has_selectors: bool,
-    has_filterable_subbranches: bool,
-    axes: Vec<(RelationAxis, usize)>,
-    extra_lookup: Vec<usize>,
-}
-
 struct StagedRule {
     match_subject_directly: bool,
-    targets_descendants: bool,
-    rule_order: u32,
     layer: Option<Arc<str>>,
     label: Option<String>,
     selector: SelectorList,
-    descendant_filter: Option<Arc<DescendantSelectorFilter>>,
     conditions: Arc<[Arc<RuleCondition>]>,
     decls: Vec<StagedDecl>,
-    plan: StagedRelationPlan,
 }
 
 struct StagedPropertyRule {
@@ -132,14 +119,14 @@ pub(super) fn bad(msg: &'static str) -> SheetParseError {
     SheetParseError::Parse(msg.to_owned())
 }
 
-pub(super) fn str_at<'a>(strings: &'a [&'a str], idx: usize) -> Result<&'a str, SheetParseError> {
+fn str_at<'a>(strings: &'a [&'a str], idx: usize) -> Result<&'a str, SheetParseError> {
     strings
         .get(idx)
         .copied()
         .ok_or_else(|| bad("string index out of range in compiled style blob"))
 }
 
-pub(super) fn opt_str_at<'a>(
+fn opt_str_at<'a>(
     strings: &'a [&'a str],
     idx: Option<usize>,
 ) -> Result<Option<&'a str>, SheetParseError> {
@@ -149,12 +136,25 @@ pub(super) fn opt_str_at<'a>(
     }
 }
 
+fn is_canonical_scope_selector(list: &SelectorList) -> bool {
+    let [complex] = list.selectors.as_slice() else {
+        return false;
+    };
+    complex.tail.is_empty()
+        && complex.head.element.is_none()
+        && complex.head.pseudo_element.is_none()
+        && matches!(
+            complex.head.simples.as_slice(),
+            [SimpleSelector::PseudoClass(PseudoClass::Scope)]
+        )
+}
+
 /// 从 `ZCS1` 编译期二进制载荷零解析水合 [`CompiledSheet`]（两阶段事务提交，失败零池污染）。
 pub fn decode_compiled_sheet(bytes: &[u8]) -> Result<CompiledSheet, SheetParseError> {
     decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered)
 }
 
-/// 按指定 [`SelectorCheckMode`] 从 `ZCS1` 载荷零解析水合 [`CompiledSheet`]。
+/// 按指定 [`SelectorCheckMode`] 从 `ZCS1` 载荷水合 [`CompiledSheet`]。
 ///
 /// `Sheet::scope_compiled_blob`（作者 `css!`）使用 [`SelectorCheckMode::Strict`]，
 /// `Sheet::interned_compiled_blob`（Tailwind 下沉）使用 [`SelectorCheckMode::Lowered`]。
@@ -170,99 +170,105 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         return Err(bad("ABI hash mismatch in compiled style sheet blob"));
     }
     let sheet_flags = r.read_u8()?;
-    if (sheet_flags & !0x07) != 0 {
+    if (sheet_flags & !0x01) != 0 {
         return Err(bad("unknown sheet flag bits in compiled style blob"));
     }
-    let checked_current = (sheet_flags & (1 << 0)) != 0;
-    let targets_descendants = (sheet_flags & (1 << 1)) != 0;
-    let descendant_has_container_queries = (sheet_flags & (1 << 2)) != 0;
-    let pseudo_mask_bits = r.read_u8()?;
-    let desc_pseudo_mask_bits = r.read_u8()?;
-    if (pseudo_mask_bits & !0x0f) != 0 || (desc_pseudo_mask_bits & !0x0f) != 0 {
-        return Err(bad(
-            "unknown pseudo-element mask bits in compiled style blob",
-        ));
-    }
-    let pseudo_element_mask = PseudoElementMask::from_bits(pseudo_mask_bits);
-    let descendant_pseudo_element_mask = PseudoElementMask::from_bits(desc_pseudo_mask_bits);
+    let checked_current = (sheet_flags & 1) != 0;
 
     let strings = read_string_table(&mut r)?;
     let custom_names = read_custom_prop_table(&mut r, &strings)?;
     let pool_entries = read_pool_table(&mut r, &strings)?;
-    let compounds = read_compound_table(&mut r, &strings)?;
+    let mut used_custom = vec![false; custom_names.len()];
+    let mut used_pool = vec![false; pool_entries.len()];
 
-    // Section 5: Rules
-    let rule_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    // Section 4: Rules
+    let rule_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 64)?;
     let mut staged_rules = Vec::with_capacity(rule_count);
     for _ in 0..rule_count {
         staged_rules.push(read_staged_rule(
             &mut r,
             &strings,
-            custom_names.len(),
             &pool_entries,
-            compounds.len(),
+            &mut used_custom,
+            &mut used_pool,
         )?);
     }
 
-    // Section 6: Properties, Keyframes, LayerOrder, Hooks, ThemeDefaults
-    let prop_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    // Section 5: Properties, Keyframes, LayerOrder, Hooks, ThemeDefaults
+    let prop_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 48)?;
     let mut staged_props = Vec::with_capacity(prop_count);
     for _ in 0..prop_count {
         staged_props.push(read_staged_property_rule(
             &mut r,
             &strings,
-            custom_names.len(),
+            &mut used_custom,
         )?);
     }
 
-    let kf_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let kf_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 48)?;
     let mut staged_kfs = Vec::with_capacity(kf_count);
     for _ in 0..kf_count {
         staged_kfs.push(read_staged_keyframes(
             &mut r,
             &strings,
-            custom_names.len(),
             &pool_entries,
+            &mut used_custom,
+            &mut used_pool,
         )?);
     }
 
-    let lo_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let lo_count = r.read_count(MAX_PARSED_RULES_PER_SHEET, 40)?;
     let mut layer_order = Vec::with_capacity(lo_count);
     for _ in 0..lo_count {
-        let name = str_at(&strings, r.read_varint()?)?.to_owned();
-        let conditions = read_conditions(&mut r, &strings, 0)?;
+        let name = r.read_owned_str(&strings)?;
+        let conditions = read_conditions(&mut r, &strings)?;
         layer_order.push(LayerOrderDecl { name, conditions });
     }
 
-    let hook_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let hook_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
     let mut hooks = Vec::with_capacity(hook_count);
     for _ in 0..hook_count {
-        hooks.push(str_at(&strings, r.read_varint()?)?.to_owned());
+        hooks.push(r.read_owned_str(&strings)?);
     }
 
-    let td_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let td_count = r.read_count(MAX_INTERNED_PROPERTIES, 32)?;
     let mut staged_defaults = Vec::with_capacity(td_count);
     for _ in 0..td_count {
         let p_idx = r.read_varint()?;
-        if p_idx >= custom_names.len() {
-            return Err(bad("theme default custom prop index out of range"));
-        }
+        let slot = used_custom
+            .get_mut(p_idx)
+            .ok_or_else(|| bad("theme default custom prop index out of range"))?;
+        *slot = true;
         let val = str_at(&strings, r.read_varint()?)?;
         if val.len() > super::value::MAX_INTERNED_VALUE_BYTES {
             return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
         }
+        r.charge_bytes(val.len().saturating_add(24))?;
         staged_defaults.push((p_idx, Arc::<str>::from(val)));
     }
-
-    // Section 7: ViewportMediaDeps
-    let self_viewport_media = read_viewport_media_deps(&mut r, &strings)?;
-    let descendant_viewport_media = read_viewport_media_deps(&mut r, &strings)?;
     r.expect_eof()?;
 
-    if targets_descendants != staged_rules.iter().any(|rule| rule.targets_descendants) {
+    if used_custom.iter().any(|&u| !u) {
         return Err(bad(
-            "targets_descendants flag mismatch in compiled style blob",
+            "unreferenced custom property entry in compiled style blob",
         ));
+    }
+    if used_pool.iter().any(|&u| !u) {
+        return Err(bad("unreferenced value pool entry in compiled style blob"));
+    }
+
+    // 无论 `checked_current` 真假，均严格执行 `match_subject_directly` 的无条件 `:scope` 结构不变量。
+    for sr in &staged_rules {
+        if sr.match_subject_directly
+            && (!sr.conditions.is_empty()
+                || sr.layer.is_some()
+                || sr.label.is_some()
+                || !is_canonical_scope_selector(&sr.selector))
+        {
+            return Err(bad(
+                "match_subject_directly requires unconditional `:scope` selector in compiled style blob",
+            ));
+        }
     }
 
     // Phase 1 ADR-0086 Tier-A 准入复核（零全局锁）：凡声称 `checked_current = true` 的载荷
@@ -279,33 +285,43 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         )?;
     }
 
+    // Phase 1 单源重建关系复合表与预备计划（仍在零全局锁阶段，超限即零污染返回）。
+    let mut staged_relations = StagedRelationCompounds::default();
+    let mut prepared_plans = Vec::with_capacity(staged_rules.len());
+    for sr in &staged_rules {
+        prepared_plans.push(staged_relations.stage_rule(
+            &sr.selector,
+            &sr.conditions,
+            sr.match_subject_directly,
+        )?);
+    }
+
     // Phase 2: 单次三池原子提交（固定锁序 PROP_INTERNER -> VALUE_POOL -> RELATION_POOL）
     let (custom_ids, pool_ids, compound_ids) =
-        Decl::commit_decoded_blob_tables(&custom_names, pool_entries, &compounds)?;
+        Decl::commit_decoded_blob_tables(&custom_names, pool_entries, staged_relations.as_slice())?;
 
-    let mut deps = RelationDeps::default();
     let mut rules = Vec::with_capacity(staged_rules.len());
-    for sr in staged_rules {
+    for (sr, prepared_plan) in staged_rules.into_iter().zip(prepared_plans) {
         let decls: Arc<[Decl]> = sr
             .decls
             .into_iter()
             .map(|d| d.resolve(&custom_ids, &pool_ids))
             .collect();
-        let plan = build_decoded_relation_plan(sr.plan, &compound_ids, &compounds);
-        deps.union_with(&plan.deps);
+        let plan = prepared_plan.commit(&compound_ids, staged_relations.as_slice());
         rules.push(CompiledRule {
             selector: sr.selector,
             conditions: sr.conditions,
             decls,
-            rule_order: sr.rule_order,
+            rule_order: 0,
             layer: sr.layer,
             label: sr.label,
             match_subject_directly: sr.match_subject_directly,
-            targets_descendants: sr.targets_descendants,
-            descendant_filter: sr.descendant_filter,
+            targets_descendants: false,
+            descendant_filter: None,
             plan,
         });
     }
+    let meta = finalize_compiled_rules(&mut rules);
 
     let properties: Vec<CompiledPropertyRule> = staged_props
         .into_iter()
@@ -352,6 +368,9 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     let theme_defaults: Arc<[(CustomPropId, Arc<str>)]> =
         Arc::from(sorted_defaults.into_iter().collect::<Vec<_>>());
 
+    let (self_viewport_media, descendant_viewport_media) =
+        extract_sheet_viewport_media_deps(&rules, &properties, &keyframe_conditions, &layer_order);
+
     Ok(CompiledSheet {
         data: Arc::new(CompiledSheetData {
             identity_id: next_sheet_identity_id(),
@@ -364,18 +383,18 @@ pub(crate) fn decode_compiled_sheet_with_mode(
             layer_order,
             checked_current,
             theme_defaults,
-            deps,
-            targets_descendants,
-            descendant_has_container_queries,
-            pseudo_element_mask,
-            descendant_pseudo_element_mask,
+            deps: meta.deps,
+            targets_descendants: meta.targets_descendants,
+            descendant_has_container_queries: meta.descendant_has_container_queries,
+            pseudo_element_mask: meta.pseudo_element_mask,
+            descendant_pseudo_element_mask: meta.descendant_pseudo_element_mask,
             self_viewport_media,
             descendant_viewport_media,
         }),
     })
 }
 
-/// 从 `ZCI1` 编译期二进制载荷零解析水合 [`InlineDecl`] 切片（两阶段事务提交，失败零池污染）。
+/// 从 `ZCI1` 编译期二进制载荷水合 [`InlineDecl`] 切片（两阶段事务提交，失败零池污染）。
 pub fn decode_inline_decls(bytes: &[u8]) -> Result<Vec<InlineDecl>, SheetParseError> {
     let mut r = BlobReader::new(bytes);
     if r.read_bytes(4)? != MAGIC_INLINE {
@@ -387,15 +406,26 @@ pub fn decode_inline_decls(bytes: &[u8]) -> Result<Vec<InlineDecl>, SheetParseEr
     let strings = read_string_table(&mut r)?;
     let custom_names = read_custom_prop_table(&mut r, &strings)?;
     let pool_entries = read_pool_table(&mut r, &strings)?;
+    let mut used_custom = vec![false; custom_names.len()];
+    let mut used_pool = vec![false; pool_entries.len()];
 
-    let decl_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let decl_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 24)?;
     let mut staged = Vec::with_capacity(decl_count);
     for _ in 0..decl_count {
         let checked_current = r.read_bool()?;
-        let decl = read_staged_decl(&mut r, custom_names.len(), &pool_entries)?;
+        let decl = read_staged_decl(&mut r, &pool_entries, &mut used_custom, &mut used_pool)?;
         staged.push((checked_current, decl));
     }
     r.expect_eof()?;
+
+    if used_custom.iter().any(|&u| !u) {
+        return Err(bad(
+            "unreferenced custom property entry in compiled inline blob",
+        ));
+    }
+    if used_pool.iter().any(|&u| !u) {
+        return Err(bad("unreferenced value pool entry in compiled inline blob"));
+    }
 
     for &(checked_current, decl) in &staged {
         if checked_current {
@@ -419,7 +449,7 @@ pub fn decode_inline_decls(bytes: &[u8]) -> Result<Vec<InlineDecl>, SheetParseEr
 }
 
 fn read_string_table<'a>(r: &mut BlobReader<'a>) -> Result<Vec<&'a str>, SheetParseError> {
-    let count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let count = r.read_count(MAX_BLOB_COLLECTION_LEN, 16)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let len = r.read_varint()?;
@@ -435,7 +465,7 @@ fn read_custom_prop_table<'a>(
     r: &mut BlobReader<'a>,
     strings: &'a [&'a str],
 ) -> Result<Vec<&'a str>, SheetParseError> {
-    let count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let count = r.read_count(MAX_INTERNED_PROPERTIES, 16)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let name = str_at(strings, r.read_varint()?)?;
@@ -458,21 +488,32 @@ fn read_pool_table(
     r: &mut BlobReader<'_>,
     strings: &[&str],
 ) -> Result<Vec<StagedBlobPoolEntry>, SheetParseError> {
-    let count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let count = r.read_count(MAX_INTERNED_VALUES, 64)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let kind = r.read_u8()?;
         let entry = match kind {
             0 => {
                 let raw = opt_str_at(strings, r.read_opt_varint()?)?;
-                let value = read_css_value(r, strings, 0)?;
+                if let Some(raw_str) = raw {
+                    // `prepare_css` 保留 `raw` 副本并编码进 `key`，预先按 2× 计费防 OOM。
+                    r.charge_bytes(raw_str.len().saturating_mul(2).saturating_add(32))?;
+                }
+                let value = read_css_value(r, strings)?;
                 StagedBlobPoolEntry::prepare_css(value, raw)?
             }
             1 => {
                 let has_var_or_attr = r.read_bool()?;
                 let raw = str_at(strings, r.read_varint()?)?;
                 let author_raw = str_at(strings, r.read_varint()?)?;
-                let value = read_css_value(r, strings, 0)?;
+                // `prepare_custom` 会将 `raw` 与 `author_raw` 分别复制进字段及复合去重键（2×）。
+                let est = raw
+                    .len()
+                    .saturating_add(author_raw.len())
+                    .saturating_mul(2)
+                    .saturating_add(64);
+                r.charge_bytes(est)?;
+                let value = read_css_value(r, strings)?;
                 StagedBlobPoolEntry::prepare_custom(value, raw, author_raw, has_var_or_attr)?
             }
             _ => return Err(bad("invalid pool entry tag in compiled style blob")),
@@ -482,25 +523,11 @@ fn read_pool_table(
     Ok(out)
 }
 
-fn read_compound_table(
-    r: &mut BlobReader<'_>,
-    strings: &[&str],
-) -> Result<Vec<CompoundSelector>, SheetParseError> {
-    let count = r.read_count(MAX_INTERNED_RELATION_COMPOUNDS)?;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let comp = read_compound_selector(r, strings, 0)?;
-        let canonical = try_canonicalize_local_compound(&comp)
-            .ok_or_else(|| bad("non-local compound in compiled style blob relation table"))?;
-        out.push(canonical);
-    }
-    Ok(out)
-}
-
 fn read_staged_decl(
     r: &mut BlobReader<'_>,
-    custom_len: usize,
     pool_entries: &[StagedBlobPoolEntry],
+    used_custom: &mut [bool],
+    used_pool: &mut [bool],
 ) -> Result<StagedDecl, SheetParseError> {
     let header = r.read_u8()?;
     let important = (header & (1 << 7)) != 0;
@@ -512,9 +539,10 @@ fn read_staged_decl(
     }
     let prop = if is_custom {
         let idx = r.read_varint()?;
-        if idx >= custom_len {
-            return Err(bad("custom prop index out of range in compiled style blob"));
-        }
+        let slot = used_custom
+            .get_mut(idx)
+            .ok_or_else(|| bad("custom prop index out of range in compiled style blob"))?;
+        *slot = true;
         StagedProp::Custom(idx)
     } else {
         let raw_std = r.read_u16()? as usize;
@@ -565,6 +593,7 @@ fn read_staged_decl(
             let entry = pool_entries
                 .get(idx)
                 .ok_or_else(|| bad("pool value index out of range in compiled style blob"))?;
+            used_pool[idx] = true;
             let ptag = match tag {
                 10 => {
                     if entry.is_custom() || !matches!(entry.css_value(), CssValue::Ident(_)) {
@@ -637,139 +666,55 @@ fn read_f32_bits(r: &mut BlobReader<'_>) -> Result<F32Bits, SheetParseError> {
 fn read_staged_rule(
     r: &mut BlobReader<'_>,
     strings: &[&str],
-    custom_len: usize,
     pool_entries: &[StagedBlobPoolEntry],
-    compound_len: usize,
+    used_custom: &mut [bool],
+    used_pool: &mut [bool],
 ) -> Result<StagedRule, SheetParseError> {
     let flags = r.read_u8()?;
-    if (flags & !0x07) != 0 {
+    if (flags & !0x01) != 0 {
         return Err(bad("unknown rule flag bits in compiled style blob"));
     }
-    let match_subject_directly = (flags & (1 << 0)) != 0;
-    let targets_descendants = (flags & (1 << 1)) != 0;
-    let has_desc_filter = (flags & (1 << 2)) != 0;
-    let rule_order = u32::try_from(r.read_varint()?)
-        .map_err(|_| bad("rule_order overflow in compiled style blob"))?;
-    let layer = opt_str_at(strings, r.read_opt_varint()?)?.map(Arc::<str>::from);
-    let label = opt_str_at(strings, r.read_opt_varint()?)?.map(str::to_owned);
+    let match_subject_directly = (flags & 1) != 0;
+    let layer = r.read_opt_arc_str(strings)?;
+    let label = r.read_opt_owned_str(strings)?;
     let selector = read_selector_list(r, strings, 0)?;
-    let descendant_filter = if has_desc_filter {
-        let fsel = read_selector_list(r, strings, 0)?;
-        let spec_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
-        if spec_count != fsel.selectors.len() {
-            return Err(bad(
-                "descendant_filter specificity length mismatch in compiled style blob",
-            ));
-        }
-        let mut specs = Vec::with_capacity(spec_count);
-        for _ in 0..spec_count {
-            let id = r.read_u16()?;
-            let class = r.read_u16()?;
-            let element = r.read_u16()?;
-            specs.push(CascadeSpecificity::new(id, class, element));
-        }
-        Some(Arc::new(DescendantSelectorFilter {
-            selector: fsel,
-            original_specificities: Arc::from(specs),
-        }))
-    } else {
-        None
-    };
-    let conditions = read_conditions(r, strings, 0)?;
-    let decl_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
+    let conditions = read_conditions(r, strings)?;
+    let decl_count = r.read_count(MAX_BLOB_COLLECTION_LEN, 16)?;
     let mut decls = Vec::with_capacity(decl_count);
     for _ in 0..decl_count {
-        decls.push(read_staged_decl(r, custom_len, pool_entries)?);
+        decls.push(read_staged_decl(r, pool_entries, used_custom, used_pool)?);
     }
-    let plan = read_staged_relation_plan(r, compound_len)?;
     Ok(StagedRule {
         match_subject_directly,
-        targets_descendants,
-        rule_order,
         layer,
         label,
         selector,
-        descendant_filter,
         conditions,
         decls,
-        plan,
-    })
-}
-
-fn read_staged_relation_plan(
-    r: &mut BlobReader<'_>,
-    compound_len: usize,
-) -> Result<StagedRelationPlan, SheetParseError> {
-    let raw_states = r.read_u64()?;
-    if (raw_states & !PseudoStateFlags::ALL_BITS_MASK) != 0 {
-        return Err(bad("unknown PseudoStateFlags bits in compiled style blob"));
-    }
-    let self_states = PseudoStateFlags::from_bits_raw(raw_states);
-    let flags = r.read_u8()?;
-    if (flags & !0x3f) != 0 {
-        return Err(bad(
-            "unknown relation plan flag bits in compiled style blob",
-        ));
-    }
-    let axis_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
-    let mut axes = Vec::with_capacity(axis_count);
-    for _ in 0..axis_count {
-        let axis = u8_to_relation_axis(r.read_u8()?)
-            .ok_or_else(|| bad("invalid relation axis tag in compiled style blob"))?;
-        let idx = r.read_varint()?;
-        if idx >= compound_len {
-            return Err(bad(
-                "relation compound index out of range in compiled style blob",
-            ));
-        }
-        axes.push((axis, idx));
-    }
-    let extra_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
-    let mut extra_lookup = Vec::with_capacity(extra_count);
-    for _ in 0..extra_count {
-        let idx = r.read_varint()?;
-        if idx >= compound_len {
-            return Err(bad(
-                "relation lookup index out of range in compiled style blob",
-            ));
-        }
-        extra_lookup.push(idx);
-    }
-    Ok(StagedRelationPlan {
-        self_states,
-        has_structural_selectors: (flags & (1 << 0)) != 0,
-        has_container_queries: (flags & (1 << 1)) != 0,
-        has_sibling_relation_selectors: (flags & (1 << 2)) != 0,
-        has_sibling_position_selectors: (flags & (1 << 3)) != 0,
-        has_complex_has_selectors: (flags & (1 << 4)) != 0,
-        has_filterable_subbranches: (flags & (1 << 5)) != 0,
-        axes,
-        extra_lookup,
     })
 }
 
 fn read_staged_property_rule(
     r: &mut BlobReader<'_>,
     strings: &[&str],
-    custom_len: usize,
+    used_custom: &mut [bool],
 ) -> Result<StagedPropertyRule, SheetParseError> {
     let prop_idx = r.read_varint()?;
-    if prop_idx >= custom_len {
-        return Err(bad(
-            "@property custom prop index out of range in compiled style blob",
-        ));
-    }
+    let slot = used_custom
+        .get_mut(prop_idx)
+        .ok_or_else(|| bad("@property custom prop index out of range in compiled style blob"))?;
+    *slot = true;
     let syntax = read_property_syntax(r, strings, 0)?;
     let inherits = r.read_bool()?;
-    let initial_value = opt_str_at(strings, r.read_opt_varint()?)?.map(str::to_owned);
+    let initial_value = r.read_opt_owned_str(strings)?;
     if initial_value
         .as_deref()
         .is_some_and(|v| v.len() > super::value::MAX_INTERNED_VALUE_BYTES)
     {
         return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
     }
-    let conditions = read_conditions(r, strings, 0)?;
-    let layer = opt_str_at(strings, r.read_opt_varint()?)?.map(Arc::<str>::from);
+    let conditions = read_conditions(r, strings)?;
+    let layer = r.read_opt_arc_str(strings)?;
     Ok(StagedPropertyRule {
         prop_idx,
         syntax,
@@ -785,7 +730,6 @@ fn read_property_syntax(
     strings: &[&str],
     depth: usize,
 ) -> Result<PropertySyntax, SheetParseError> {
-    let next = check_depth(depth)?;
     match r.read_u8()? {
         0 => Ok(PropertySyntax::Universal),
         1 => Ok(PropertySyntax::Length),
@@ -803,11 +747,10 @@ fn read_property_syntax(
         13 => Ok(PropertySyntax::Image),
         14 => Ok(PropertySyntax::TransformFunction),
         15 => Ok(PropertySyntax::TransformList),
-        16 => Ok(PropertySyntax::Ident(
-            str_at(strings, r.read_varint()?)?.to_owned(),
-        )),
+        16 => Ok(PropertySyntax::Ident(r.read_owned_str(strings)?)),
         17 => {
-            let n = r.read_count(256)?;
+            let next = check_bounded_depth(depth, MAX_PROPERTY_SYNTAX_DEPTH)?;
+            let n = r.read_count(256, 24)?;
             let mut items = Vec::with_capacity(n);
             for _ in 0..n {
                 items.push(read_property_syntax(r, strings, next)?);
@@ -815,6 +758,7 @@ fn read_property_syntax(
             Ok(PropertySyntax::Union(items))
         }
         18 => {
+            let next = check_bounded_depth(depth, MAX_PROPERTY_SYNTAX_DEPTH)?;
             let mult = match r.read_u8()? {
                 0 => '+',
                 1 => '#',
@@ -830,20 +774,21 @@ fn read_property_syntax(
 fn read_staged_keyframes(
     r: &mut BlobReader<'_>,
     strings: &[&str],
-    custom_len: usize,
     pool_entries: &[StagedBlobPoolEntry],
+    used_custom: &mut [bool],
+    used_pool: &mut [bool],
 ) -> Result<StagedKeyframes, SheetParseError> {
-    let name = str_at(strings, r.read_varint()?)?.to_owned();
+    let name = r.read_owned_str(strings)?;
     if name.trim().is_empty() {
         return Err(bad(
             "`@keyframes` name must be non-empty in compiled style blob",
         ));
     }
-    let stop_count = r.read_count(zenui_css::at_rule::MAX_KEYFRAME_STOPS)?;
+    let stop_count = r.read_count(zenui_css::at_rule::MAX_KEYFRAME_STOPS, 32)?;
     let mut stops = Vec::with_capacity(stop_count);
     let mut total_decls = 0usize;
     for _ in 0..stop_count {
-        let off_count = r.read_count(zenui_css::at_rule::MAX_KEYFRAME_OFFSETS_PER_STOP)?;
+        let off_count = r.read_count(zenui_css::at_rule::MAX_KEYFRAME_OFFSETS_PER_STOP, 8)?;
         if off_count == 0 {
             return Err(bad("keyframe stop must contain at least one offset"));
         }
@@ -856,72 +801,24 @@ fn read_staged_keyframes(
             }
             offsets_bp.push(bp);
         }
-        let decl_count = r.read_count(MAX_KEYFRAME_DECLS_PER_RULE)?;
+        let decl_count = r.read_count(MAX_KEYFRAME_DECLS_PER_RULE, 16)?;
         total_decls = total_decls.saturating_add(decl_count);
         if total_decls > MAX_KEYFRAME_DECLS_PER_RULE {
             return Err(bad("`@keyframes` declaration count exceeds limit"));
         }
         let mut decls = Vec::with_capacity(decl_count);
         for _ in 0..decl_count {
-            decls.push(read_staged_decl(r, custom_len, pool_entries)?);
+            decls.push(read_staged_decl(r, pool_entries, used_custom, used_pool)?);
         }
         stops.push(StagedKeyframeStop { offsets_bp, decls });
     }
-    let conditions = read_conditions(r, strings, 0)?;
-    let layer = opt_str_at(strings, r.read_opt_varint()?)?.map(Arc::<str>::from);
+    let conditions = read_conditions(r, strings)?;
+    let layer = r.read_opt_arc_str(strings)?;
     Ok(StagedKeyframes {
         name,
         stops,
         conditions,
         layer,
-    })
-}
-
-fn read_viewport_media_deps(
-    r: &mut BlobReader<'_>,
-    strings: &[&str],
-) -> Result<ViewportMediaDeps, SheetParseError> {
-    let flags = r.read_u16()?;
-    if (flags & !0x03ff) != 0 {
-        return Err(bad(
-            "unknown ViewportMediaDeps flag bits in compiled style blob",
-        ));
-    }
-    let w_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
-    let mut width_exprs = Vec::with_capacity(w_count);
-    for _ in 0..w_count {
-        width_exprs.push(read_css_value(r, strings, 0)?);
-    }
-    let h_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
-    let mut height_exprs = Vec::with_capacity(h_count);
-    for _ in 0..h_count {
-        height_exprs.push(read_css_value(r, strings, 0)?);
-    }
-    let d_count = r.read_count(MAX_PARSED_RULES_PER_SHEET)?;
-    let mut dpr_exprs = Vec::with_capacity(d_count);
-    for _ in 0..d_count {
-        let kind = r.read_u8()?;
-        let val = read_css_value(r, strings, 0)?;
-        match kind {
-            0 => dpr_exprs.push(MediaDprExpr::Resolution(val)),
-            1 => dpr_exprs.push(MediaDprExpr::DevicePixelRatio(val)),
-            _ => return Err(bad("invalid MediaDprExpr tag in compiled style blob")),
-        }
-    }
-    Ok(ViewportMediaDeps {
-        width_exprs: width_exprs.into_boxed_slice(),
-        height_exprs: height_exprs.into_boxed_slice(),
-        dpr_exprs: dpr_exprs.into_boxed_slice(),
-        has_zero_width_bool: (flags & (1 << 0)) != 0,
-        has_zero_height_bool: (flags & (1 << 1)) != 0,
-        has_zero_dpr_bool: (flags & (1 << 2)) != 0,
-        has_dynamic_width_media: (flags & (1 << 3)) != 0,
-        has_dynamic_height_media: (flags & (1 << 4)) != 0,
-        has_dynamic_dpr_media: (flags & (1 << 5)) != 0,
-        has_orientation_media: (flags & (1 << 6)) != 0,
-        has_aspect_ratio_media: (flags & (1 << 7)) != 0,
-        affects_doc_rules: (flags & (1 << 8)) != 0,
-        affects_keyframes: (flags & (1 << 9)) != 0,
     })
 }
 
@@ -933,11 +830,16 @@ fn validate_staged_decl_for_current(
 ) -> Result<(), SheetParseError> {
     match decl.prop {
         StagedProp::Custom(idx) => {
-            let raw_opt = match decl.val {
-                StagedVal::Inline(_) => None,
-                StagedVal::Pool(_, pidx) => pool_entries[pidx].raw_var_text(),
-            };
-            check_custom_decl_raw_for_current(custom_names[idx], raw_opt)?;
+            if let StagedVal::Pool(_, pidx) = decl.val {
+                let entry = &pool_entries[pidx];
+                let raw = entry.raw_var_text();
+                check_custom_decl_raw_for_current(custom_names[idx], raw)?;
+                if let Some(author) = entry.author_raw_text()
+                    && raw != Some(author)
+                {
+                    check_custom_decl_raw_for_current(custom_names[idx], Some(author))?;
+                }
+            }
         }
         StagedProp::Standard(std_prop) => match decl.val {
             StagedVal::Inline(v) => {
@@ -972,7 +874,9 @@ fn validate_staged_sheet_for_current(
     }
     for kf in staged_kfs {
         if !check_supports_syntax_and_active(&kf.conditions)? {
-            continue;
+            return Err(bad(
+                "unpruned inactive `@supports` keyframes in checked_current compiled style blob",
+            ));
         }
         if kf.layer.is_some() {
             return Err(layer_unsupported_error().into());
@@ -996,7 +900,9 @@ fn validate_staged_sheet_for_current(
     }
     for sp in staged_props {
         if !check_supports_syntax_and_active(&sp.conditions)? {
-            continue;
+            return Err(bad(
+                "unpruned inactive `@supports` property rule in checked_current compiled style blob",
+            ));
         }
         if sp.layer.is_some() {
             return Err(layer_unsupported_error().into());
@@ -1012,7 +918,9 @@ fn validate_staged_sheet_for_current(
     }
     for sr in staged_rules {
         if !check_supports_syntax_and_active(&sr.conditions)? {
-            continue;
+            return Err(bad(
+                "unpruned inactive `@supports` style rule in checked_current compiled style blob",
+            ));
         }
         if sr.layer.is_some() {
             return Err(layer_unsupported_error().into());
@@ -1030,38 +938,6 @@ fn validate_staged_sheet_for_current(
         }
     }
     Ok(())
-}
-
-fn build_decoded_relation_plan(
-    sr: StagedRelationPlan,
-    committed_ids: &[super::relation::CompoundId],
-    staged_compounds: &[CompoundSelector],
-) -> RuleRelationPlan {
-    let mut deps = RelationDeps::default();
-    deps.self_states = sr.self_states;
-    deps.has_structural_selectors = sr.has_structural_selectors;
-    deps.has_container_queries = sr.has_container_queries;
-    deps.has_sibling_relation_selectors = sr.has_sibling_relation_selectors;
-    deps.has_sibling_position_selectors = sr.has_sibling_position_selectors;
-    deps.has_complex_has_selectors = sr.has_complex_has_selectors;
-    let mut compound_lookup: Option<Box<HashMap<CompoundSelector, super::relation::CompoundId>>> =
-        None;
-    for &(axis, local_idx) in &sr.axes {
-        let cid = committed_ids[local_idx];
-        deps.insert_axis(axis, cid);
-        compound_lookup
-            .get_or_insert_with(|| Box::new(HashMap::new()))
-            .entry(staged_compounds[local_idx].clone())
-            .or_insert(cid);
-    }
-    for &local_idx in &sr.extra_lookup {
-        let cid = committed_ids[local_idx];
-        compound_lookup
-            .get_or_insert_with(|| Box::new(HashMap::new()))
-            .entry(staged_compounds[local_idx].clone())
-            .or_insert(cid);
-    }
-    RuleRelationPlan::from_parts(deps, sr.has_filterable_subbranches, compound_lookup)
 }
 
 #[cfg(test)]

@@ -397,6 +397,21 @@ impl CapabilityMatrix {
         self.check_declaration(decl)
     }
 
+    /// 单源校验 `@keyframes` 停点内的单条声明（统一解析、下沉、`Resolve` 与二进制水合门禁）。
+    pub(crate) fn check_keyframe_declaration(
+        self,
+        property: &str,
+        value: &CssValue,
+        raw_value: &str,
+    ) -> Result<(), CapabilityError> {
+        if matches!(self.profile, CapabilityProfile::Current)
+            && let Some(std_prop) = StandardProperty::from_css_name(&property.to_ascii_lowercase())
+        {
+            check_target_property_constraints(std_prop, RuleTargetContext::INLINE)?;
+        }
+        self.check_property_and_value(property, value, raw_value)
+    }
+
     /// 按当前能力矩阵解析并校验内联 CSS 声明串（支持多条声明与 `!important`）。
     ///
     /// # Errors
@@ -1161,7 +1176,7 @@ impl CapabilityMatrix {
                 }
                 for stop in &kf.stops {
                     for (prop, raw_val, val) in &stop.declarations {
-                        self.check_property_and_value(prop, val, raw_val)?;
+                        self.check_keyframe_declaration(prop, val, raw_val)?;
                     }
                 }
                 Ok(())

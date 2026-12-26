@@ -232,7 +232,7 @@ pub(crate) trait IntoUiRecipes {
 
 impl IntoUiRecipes for &'static zenui_style::cascade::Sheet {
     fn apply_recipes(self, node: zenui_view::PlanNode) -> zenui_view::PlanNode {
-        if std::ptr::eq(self, &zenui_style::cascade::Sheet::EMPTY) {
+        if self.is_empty() {
             node
         } else {
             node.with_recipe_sheet(self)

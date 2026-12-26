@@ -565,11 +565,7 @@ impl Runtime {
                             zenui_view::DynamicClassSource::Sheet(read) => {
                                 if matches!(read, Read::Dynamic(_)) {
                                     let initial_sheet = match read.clone().read_once() {
-                                        Ok(sheet)
-                                            if sheet != zenui_style::cascade::SheetRef::EMPTY =>
-                                        {
-                                            Some(sheet)
-                                        }
+                                        Ok(sheet) if !sheet.is_empty() => Some(sheet),
                                         _ => None,
                                     };
                                     dynamic_entries.push((
@@ -578,7 +574,7 @@ impl Runtime {
                                         initial_sheet,
                                     ));
                                 } else if let Ok(sheet) = read.read_once()
-                                    && sheet != zenui_style::cascade::SheetRef::EMPTY
+                                    && !sheet.is_empty()
                                 {
                                     compose.insert_caller(adjusted_idx, sheet);
                                     static_inserted += 1;

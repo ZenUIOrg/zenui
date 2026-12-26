@@ -458,6 +458,9 @@ pub(crate) fn intern_error_to_style_error(err: StyleSetInternError) -> StyleMoun
         StyleSetInternError::ClassSheetCapacity { .. } => {
             StyleMountError::Capacity("class token sheet interner reached its capacity limit")
         }
+        StyleSetInternError::InvalidCompiledBlob => StyleMountError::Parse(
+            "compiled style blob failed decode or capability verification".to_owned(),
+        ),
         _ => StyleMountError::Capacity("style set registry reached its capacity limit"),
     }
 }
@@ -1064,7 +1067,7 @@ pub(crate) fn refresh_element_dynamic_class(
                         }
                         continue;
                     }
-                    let next_sheet = (next_sheet_ref != SheetRef::EMPTY).then_some(next_sheet_ref);
+                    let next_sheet = (!next_sheet_ref.is_empty()).then_some(next_sheet_ref);
                     if let Some(slot_pair) = next_slots.get_mut(idx) {
                         slot_pair.1 = next_sheet;
                     }

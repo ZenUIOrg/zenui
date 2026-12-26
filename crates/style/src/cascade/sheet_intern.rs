@@ -90,6 +90,10 @@ enum SheetSource {
     /// [`super::StyleSet::try_intern`] 拒绝为 [`super::StyleSetInternError::ClassSheetCapacity`]，
     /// 避免静默丢弃或 panic。
     ClassPoolOverflow,
+    /// 编译期二进制载荷解码或 `CURRENT` 能力复核失败时的零分配错误哨兵：由
+    /// [`super::Compose::run`] 与 [`super::StyleSet::try_intern`] 拒绝为
+    /// [`super::StyleSetInternError::InvalidCompiledBlob`]，绝不伪装为池满载或静默丢弃。
+    InvalidCompiledBlob,
 }
 
 impl fmt::Debug for SheetSource {
@@ -110,6 +114,7 @@ impl fmt::Debug for SheetSource {
                 .field(&(*sheet as *const CompiledSheet))
                 .finish(),
             Self::ClassPoolOverflow => f.write_str("ClassPoolOverflow"),
+            Self::InvalidCompiledBlob => f.write_str("InvalidCompiledBlob"),
         }
     }
 }
@@ -123,6 +128,24 @@ impl Sheet {
         source: SheetSource::ClassPoolOverflow,
         hooks: &[],
     };
+
+    /// 编译期 `ZCS1` 载荷解码或能力核验失败时的静态错误哨兵。
+    const INVALID_COMPILED_BLOB: Self = Self {
+        source: SheetSource::InvalidCompiledBlob,
+        hooks: &[],
+    };
+
+    /// 是否为空样式表（无规则、无编译载荷、无 class token、无 hook 且非错误哨兵）。
+    pub const fn is_empty(&self) -> bool {
+        matches!(
+            self.source,
+            SheetSource::Scope {
+                css: None,
+                blob: None,
+                compiled: None
+            }
+        ) && self.hooks.is_empty()
+    }
 
     /// `css!` 作用域表；`hooks` 是它的选择器声明的 class hook。
     pub const fn scope(hooks: &'static [&'static str]) -> Self {
@@ -475,8 +498,10 @@ impl Sheet {
 
     /// 供 `view!` / `recipe!` 宏展开编译期 `ZCS1` 二进制载荷使用的按规范化 token 去重驻留入口。
     ///
-    /// 与 [`Self::interned_lowered_class`] 共用同一个确定性 Tailwind 下沉池，运行期零 CSS 词法/语法
-    /// 解析、零能力矩阵复检，首次命中时原子水合 `ZCS1` 载荷，后续直接零锁复用 `&'static Sheet`。
+    /// 与 [`Self::interned_lowered_class`] 共用同一个确定性 Tailwind 下沉池：首次命中时零 CSS
+    /// 样式表词法/语法解析并经 Phase 1 `CapabilityMatrix::CURRENT` 单源门禁核验后原子水合
+    /// `ZCS1` 载荷，后续命中直接零锁复用 `&'static Sheet`。若解码或能力校验失败返回专用的
+    /// 无效载荷哨兵（不会伪装成池容量满载）。
     pub fn interned_compiled_blob(
         tokens: &'static [&'static str],
         blob: &'static [u8],
@@ -486,7 +511,8 @@ impl Sheet {
         });
         match res {
             Ok(Ok(sheet)) => sheet,
-            Ok(Err(_)) | Err(_) => &Self::CLASS_POOL_OVERFLOW,
+            Ok(Err(_)) => &Self::CLASS_POOL_OVERFLOW,
+            Err(_) => &Self::INVALID_COMPILED_BLOB,
         }
     }
 
@@ -558,6 +584,9 @@ impl Sheet {
                 let parsed = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)?;
                 Ok(Some(slot.get_or_init(|| parsed)))
             }
+            SheetSource::InvalidCompiledBlob => Err(SheetParseError::Parse(
+                "compiled style blob failed decode or capability verification".to_owned(),
+            )),
             SheetSource::Scope { .. }
             | SheetSource::ClassTokens(_)
             | SheetSource::ClassPoolOverflow => Ok(None),
@@ -631,7 +660,12 @@ impl Sheet {
         matches!(self.source, SheetSource::ClassPoolOverflow)
     }
 
-    /// class 属性表的规范化 token 列表；作用域表、独立已编译规则表与溢出哨兵返回 `None`。
+    /// 是否因编译期 `ZCS1` 载荷解码或能力核验失败而处于错误哨兵状态。
+    pub const fn is_invalid_compiled_blob(&self) -> bool {
+        matches!(self.source, SheetSource::InvalidCompiledBlob)
+    }
+
+    /// class 属性表的规范化 token 列表；作用域表、独立已编译规则表与错误哨兵返回 `None`。
     pub const fn tokens(&self) -> Option<&'static [&'static str]> {
         match self.source {
             SheetSource::ClassTokens(tokens) | SheetSource::CompiledClass { tokens, .. } => {
@@ -639,7 +673,8 @@ impl Sheet {
             }
             SheetSource::Scope { .. }
             | SheetSource::Compiled(_)
-            | SheetSource::ClassPoolOverflow => None,
+            | SheetSource::ClassPoolOverflow
+            | SheetSource::InvalidCompiledBlob => None,
         }
     }
 }
@@ -789,13 +824,16 @@ fn compiled_sheet_pool() -> std::sync::MutexGuard<'static, CompiledSheetPool> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// 指向一个 `static` sheet 的句柄（`Copy + Eq + Hash`，按地址比较）。
+/// 全工作区唯一规范空样式表静态槽，杜绝跨 crate `const` 提升地址漂移。
+static EMPTY_SHEET: Sheet = Sheet::EMPTY;
+
+/// 指向一个 `static` sheet 的句柄（`Copy + Eq + Hash`，按规范地址比较；空表跨 crate 等价）。
 #[derive(Clone, Copy)]
 pub struct SheetRef(&'static Sheet);
 
 impl SheetRef {
-    /// 空样式表静态句柄（等价于 `SheetRef::new(&Sheet::EMPTY)`）。
-    pub const EMPTY: Self = Self::new(&Sheet::EMPTY);
+    /// 空样式表静态句柄（等价于 `SheetRef::new(&Sheet::EMPTY)`，跨 crate 比较恒相等）。
+    pub const EMPTY: Self = Self::new(&EMPTY_SHEET);
 
     /// 引用一张 `static` sheet。
     pub const fn new(sheet: &'static Sheet) -> Self {
@@ -806,11 +844,25 @@ impl SheetRef {
     pub const fn sheet(self) -> &'static Sheet {
         self.0
     }
+
+    /// 是否为空样式表句柄（不依赖跨 crate `const` 提升指针地址一致性）。
+    pub const fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    const fn canonical_ptr(self) -> *const Sheet {
+        if self.0.is_empty() {
+            std::ptr::from_ref(&EMPTY_SHEET)
+        } else {
+            std::ptr::from_ref(self.0)
+        }
+    }
 }
 
 impl PartialEq for SheetRef {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
+        std::ptr::eq(self.canonical_ptr(), other.canonical_ptr())
     }
 }
 
@@ -818,7 +870,7 @@ impl Eq for SheetRef {}
 
 impl Hash for SheetRef {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.0 as *const Sheet).hash(state);
+        self.canonical_ptr().hash(state);
     }
 }
 
@@ -826,7 +878,7 @@ impl fmt::Debug for SheetRef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("SheetRef")
-            .field(&(self.0 as *const Sheet))
+            .field(&self.canonical_ptr())
             .finish()
     }
 }

@@ -1311,6 +1311,13 @@ impl StagedBlobPoolEntry {
             PoolEntry::Custom { raw, .. } => Some(raw.as_str()),
         }
     }
+
+    pub(crate) fn author_raw_text(&self) -> Option<&str> {
+        match &self.entry {
+            PoolEntry::Css { .. } => None,
+            PoolEntry::Custom { author_raw, .. } => Some(author_raw.as_str()),
+        }
+    }
 }
 
 #[derive(Debug)]

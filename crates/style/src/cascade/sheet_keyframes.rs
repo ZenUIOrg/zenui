@@ -96,7 +96,11 @@ pub(super) fn validate_and_stage_lowered_keyframes(
                     ));
                 }
                 if !is_full {
-                    config.matrix.check_declaration(&parsed)?;
+                    config.matrix.check_keyframe_declaration(
+                        &parsed.property,
+                        &parsed.value,
+                        &parsed.raw_value,
+                    )?;
                 }
                 let out_vec: &mut Vec<PreparedDecl> = match decl_sink.as_deref_mut() {
                     Some(sink) => sink,

@@ -930,12 +930,6 @@ impl RelationPoolBatchGuard {
     }
 }
 
-/// 按 [`CompoundId`] 无锁快照单条规范复合选择器（供 `ZCS1` 编译期编码器使用）。
-#[cfg(any(feature = "blob-encode", test))]
-pub(crate) fn snapshot_compound_by_id(id: CompoundId) -> Option<InternedCompoundEntry> {
-    RELATION_SLAB.get(id.index()).cloned()
-}
-
 /// 一次性为树内激活的 [`CompoundId`] 集合快照只读选择器表，读路径完全无锁。
 pub(crate) fn snapshot_active_compounds(
     active: &RelationBitset,

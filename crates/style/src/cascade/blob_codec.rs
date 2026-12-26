@@ -3,31 +3,50 @@
 //! 编码端（`blob_encode`）与解码端（`blob_decode`）共用本模块的魔数、ABI 指纹与
 //! 枚举标签表，杜绝两端编号漂移；全部读写操作均无 `unsafe` 且执行严格边界与深度校验。
 
+use std::sync::Arc;
+
 use zenui_css::at_rule::{MediaType, RangeOp};
 use zenui_css::selector::{AttrCaseSensitivity, AttrNamespace, Combinator, TextDirection};
 use zenui_css::value::{
     CalcConst, ColorSpace, CssWideKeyword, HueInterpolationMethod, ListSeparator, SystemColor, Unit,
 };
 
-use super::deps::RelationAxis;
 use super::property::StandardProperty;
 use super::sheet::SheetParseError;
 use super::value::{CascadeSystemColor, CascadeWideKeyword, CompactUnit};
 
-/// 已编译样式表二进制载荷魔数（ZenUI Compiled Sheet v1）。
+/// 已编译样式表二进制载荷魔数（ZenUI Compiled Sheet）。
 pub(crate) const MAGIC_SHEET: [u8; 4] = *b"ZCS1";
 
-/// 内联声明切片二进制载荷魔数（ZenUI Compiled Inline v1）。
+/// 内联声明切片二进制载荷魔数（ZenUI Compiled Inline）。
 pub(crate) const MAGIC_INLINE: [u8; 4] = *b"ZCI1";
 
 /// 载荷格式版本号（与 [`BLOB_ABI_HASH`] 绑定；结构布局变更时递增）。
-const BLOB_FORMAT_VERSION: u32 = 1;
+const BLOB_FORMAT_VERSION: u32 = 2;
 
-/// 解码嵌套 AST（选择器 / 条件 / CSS 值 / `calc()` / `@property` 语法）的最大允许递归深度。
-pub(crate) const MAX_BLOB_DEPTH: usize = 96;
+/// 选择器逻辑嵌套上限（覆盖 `zenui_css::selector::MAX_SELECTOR_DEPTH`）。
+pub(crate) const MAX_SELECTOR_NESTING_DEPTH: usize = zenui_css::selector::MAX_SELECTOR_DEPTH + 4;
 
-/// 单段集合元素数量硬上限（防止恶意 varint 触发超大 `Vec::with_capacity` 分配）。
-pub(crate) const MAX_BLOB_COLLECTION_LEN: usize = 65_536;
+/// 条件查询逻辑嵌套上限（覆盖 `@container` 嵌套 `style()` 双重 `MAX_QUERY_DEPTH`）。
+pub(crate) const MAX_CONDITION_NESTING_DEPTH: usize = zenui_css::at_rule::MAX_QUERY_DEPTH * 2 + 8;
+
+/// `@property` 语法树逻辑嵌套上限。
+pub(crate) const MAX_PROPERTY_SYNTAX_DEPTH: usize = 64;
+
+/// 显式迭代值/计算式解码栈帧上限（零调用栈递归，覆盖 `MAX_VALUE_DEPTH` + `MAX_CALC_OPS`）。
+pub(crate) const MAX_VALUE_STACK_FRAMES: usize = 512;
+
+/// 单段集合元素数量硬上限（覆盖 `MAX_INTERNED_VALUES = 131_072` 及合法多字符串表，同时受字节预算约束）。
+pub(crate) const MAX_BLOB_COLLECTION_LEN: usize = 262_144;
+
+/// 单次解码允许物化的最低堆字节预算（供极小合法载荷使用）。
+const MIN_DECODED_BYTES_BUDGET: usize = 1 << 20;
+
+/// 单次解码允许物化的绝对堆字节上限（防止大载荷触发 OOM）。
+const MAX_DECODED_BYTES_BUDGET: usize = 64 << 20;
+
+/// 相对输入字节长度的最大解码放大倍数（阻止小输入借字符串表复用触发二次方 OOM）。
+const MAX_DECODED_AMPLIFICATION: usize = 16;
 
 /// 编译期 FNV-1a 32 位 ABI 指纹：纳入格式版本、标准属性枚举全量名称与顺序，
 /// 任意枚举顺序或格式变更均会在解码期立即失败而非静默错位。
@@ -99,10 +118,6 @@ impl BlobWriter {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    pub(crate) fn write_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
     pub(crate) fn write_i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -133,15 +148,26 @@ impl BlobWriter {
     }
 }
 
-/// 严格定界、零 `unsafe` 的二进制游标读取器。
+/// 严格定界、零 `unsafe` 且带累计堆分配字节预算的二进制游标读取器。
 pub(crate) struct BlobReader<'a> {
     data: &'a [u8],
     pos: usize,
+    decoded_bytes: usize,
+    max_decoded_bytes: usize,
 }
 
 impl<'a> BlobReader<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        let max_decoded_bytes = data
+            .len()
+            .saturating_mul(MAX_DECODED_AMPLIFICATION)
+            .clamp(MIN_DECODED_BYTES_BUDGET, MAX_DECODED_BYTES_BUDGET);
+        Self {
+            data,
+            pos: 0,
+            decoded_bytes: 0,
+            max_decoded_bytes,
+        }
     }
 
     fn err(msg: &'static str) -> SheetParseError {
@@ -150,6 +176,21 @@ impl<'a> BlobReader<'a> {
 
     pub(crate) fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
+    }
+
+    /// 在真正向堆上物化字符串、节点或集合之前记账并检查累计解码字节预算。
+    pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), SheetParseError> {
+        let next = self
+            .decoded_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| Self::err("decoded byte budget overflow in compiled style blob"))?;
+        if next > self.max_decoded_bytes {
+            return Err(Self::err(
+                "compiled style blob exceeds decoded memory budget",
+            ));
+        }
+        self.decoded_bytes = next;
+        Ok(())
     }
 
     pub(crate) fn expect_eof(&self) -> Result<(), SheetParseError> {
@@ -238,20 +279,86 @@ impl<'a> BlobReader<'a> {
         Ok(raw.checked_sub(1))
     }
 
-    pub(crate) fn read_count(&mut self, max: usize) -> Result<usize, SheetParseError> {
+    pub(crate) fn read_count(
+        &mut self,
+        max: usize,
+        elem_bytes: usize,
+    ) -> Result<usize, SheetParseError> {
         let n = self.read_varint()?;
         if n > max || n > MAX_BLOB_COLLECTION_LEN || n > self.remaining() {
             return Err(Self::err(
                 "collection count exceeds compiled style blob bounds",
             ));
         }
+        self.charge_bytes(n.saturating_mul(elem_bytes))?;
         Ok(n)
+    }
+
+    pub(crate) fn read_owned_str(&mut self, strings: &[&str]) -> Result<String, SheetParseError> {
+        let idx = self.read_varint()?;
+        let s = strings
+            .get(idx)
+            .copied()
+            .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
+        self.charge_bytes(s.len().saturating_add(24))?;
+        Ok(s.to_owned())
+    }
+
+    pub(crate) fn read_opt_owned_str(
+        &mut self,
+        strings: &[&str],
+    ) -> Result<Option<String>, SheetParseError> {
+        match self.read_opt_varint()? {
+            None => Ok(None),
+            Some(idx) => {
+                let s = strings
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
+                self.charge_bytes(s.len().saturating_add(24))?;
+                Ok(Some(s.to_owned()))
+            }
+        }
+    }
+
+    pub(crate) fn read_opt_arc_str(
+        &mut self,
+        strings: &[&str],
+    ) -> Result<Option<Arc<str>>, SheetParseError> {
+        match self.read_opt_varint()? {
+            None => Ok(None),
+            Some(idx) => {
+                let s = strings
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
+                self.charge_bytes(s.len().saturating_add(24))?;
+                Ok(Some(Arc::<str>::from(s)))
+            }
+        }
+    }
+
+    pub(crate) fn read_opt_box_str(
+        &mut self,
+        strings: &[&str],
+    ) -> Result<Option<Box<str>>, SheetParseError> {
+        match self.read_opt_varint()? {
+            None => Ok(None),
+            Some(idx) => {
+                let s = strings
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| Self::err("string index out of range in compiled style blob"))?;
+                self.charge_bytes(s.len().saturating_add(16))?;
+                Ok(Some(Box::<str>::from(s)))
+            }
+        }
     }
 }
 
-pub(crate) fn check_depth(depth: usize) -> Result<usize, SheetParseError> {
+pub(crate) fn check_bounded_depth(depth: usize, max: usize) -> Result<usize, SheetParseError> {
     let next = depth + 1;
-    if next > MAX_BLOB_DEPTH {
+    if next > max {
         return Err(SheetParseError::Parse(
             "compiled style blob nesting depth exceeds limit".to_owned(),
         ));
@@ -685,37 +792,6 @@ pub(crate) const fn u8_to_media_type(tag: u8) -> Option<MediaType> {
         1 => Some(MediaType::Screen),
         2 => Some(MediaType::Print),
         3 => Some(MediaType::Other),
-        _ => None,
-    }
-}
-
-#[cfg(any(feature = "blob-encode", test))]
-pub(crate) const ALL_RELATION_AXES: [RelationAxis; 8] = [
-    RelationAxis::Parent,
-    RelationAxis::Ancestor,
-    RelationAxis::PrevSibling,
-    RelationAxis::Preceding,
-    RelationAxis::Child,
-    RelationAxis::Descendant,
-    RelationAxis::NextSibling,
-    RelationAxis::Following,
-];
-
-#[cfg(any(feature = "blob-encode", test))]
-pub(crate) const fn relation_axis_to_u8(axis: RelationAxis) -> u8 {
-    axis as u8
-}
-
-pub(crate) const fn u8_to_relation_axis(tag: u8) -> Option<RelationAxis> {
-    match tag {
-        0 => Some(RelationAxis::Parent),
-        1 => Some(RelationAxis::Ancestor),
-        2 => Some(RelationAxis::PrevSibling),
-        3 => Some(RelationAxis::Preceding),
-        4 => Some(RelationAxis::Child),
-        5 => Some(RelationAxis::Descendant),
-        6 => Some(RelationAxis::NextSibling),
-        7 => Some(RelationAxis::Following),
         _ => None,
     }
 }

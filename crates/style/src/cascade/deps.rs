@@ -96,12 +96,6 @@ impl RelationDeps {
         Some((self.axis_mask & (bit - 1)).count_ones() as usize)
     }
 
-    #[cfg(any(feature = "blob-encode", test))]
-    #[inline]
-    pub(crate) fn axis_bits_pub(&self, axis: RelationAxis) -> &RelationBitset {
-        self.axis_bits(axis)
-    }
-
     #[inline]
     fn axis_bits(&self, axis: RelationAxis) -> &RelationBitset {
         match self.axis_slot(axis) {
@@ -387,26 +381,6 @@ pub(crate) struct RuleRelationPlan {
 const _: () = assert!(std::mem::size_of::<RuleRelationPlan>() <= 48);
 
 impl RuleRelationPlan {
-    #[cfg(any(feature = "blob-encode", test))]
-    pub(crate) fn lookup_compound_ids(&self) -> Vec<CompoundId> {
-        self.compound_lookup
-            .as_deref()
-            .map_or_else(Vec::new, |m| m.values().copied().collect())
-    }
-
-    #[allow(clippy::box_collection)]
-    pub(crate) fn from_parts(
-        deps: RelationDeps,
-        has_filterable_subbranches: bool,
-        compound_lookup: Option<Box<HashMap<CompoundSelector, CompoundId>>>,
-    ) -> Self {
-        Self {
-            deps,
-            has_filterable_subbranches,
-            compound_lookup,
-        }
-    }
-
     /// 零锁查询纯局部复合选择器对应的 [`CompoundId`]；非纯局部选择器恒返回 `None`。
     pub(crate) fn lookup_compound_id(&self, comp: &CompoundSelector) -> Option<CompoundId> {
         let lookup = self.compound_lookup.as_deref()?;
