@@ -789,13 +789,19 @@ pub(crate) fn matches_public_syntax_runtime(
     }
     let facts = RawInitFacts::from_raw(raw);
     let mut seen_typed: u64 = 0;
-    let mut stack = vec![syntax];
-    while let Some(node) = stack.pop() {
+    let mut stack = vec![std::slice::from_ref(syntax)];
+    while let Some(slice) = stack.pop() {
+        let Some((node, rest)) = slice.split_first() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            stack.push(rest);
+        }
         match node {
             PropertySyntax::Universal => return true,
             PropertySyntax::Union(branches) => {
-                for b in branches.iter().rev() {
-                    stack.push(b);
+                if !branches.is_empty() {
+                    stack.push(branches.as_slice());
                 }
             }
             PropertySyntax::Multiplier(inner, mult) => {
@@ -1236,13 +1242,19 @@ fn format_validated_syntax_value(
     full_cascade: bool,
 ) -> Option<String> {
     let mut seen_typed: u64 = 0;
-    let mut stack = vec![syntax];
-    while let Some(node) = stack.pop() {
+    let mut stack = vec![std::slice::from_ref(syntax)];
+    while let Some(slice) = stack.pop() {
+        let Some((node, rest)) = slice.split_first() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            stack.push(rest);
+        }
         match node {
             PropertySyntax::Universal => return Some(raw.to_owned()),
             PropertySyntax::Union(branches) => {
-                for b in branches.iter().rev() {
-                    stack.push(b);
+                if !branches.is_empty() {
+                    stack.push(branches.as_slice());
                 }
             }
             PropertySyntax::Multiplier(inner, sep) => {

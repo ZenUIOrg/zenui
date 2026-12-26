@@ -13,7 +13,10 @@ use super::property::StandardProperty;
 
 enum ValOrCalc<'a> {
     Val(&'a CssValue),
+    ValSlice(&'a [CssValue]),
     Calc(&'a CalcExpr),
+    CalcSlice(&'a [CalcExpr]),
+    MathArgSlice(&'a [CalcMathArg]),
 }
 
 fn push_color_children<'a>(stack: &mut Vec<ValOrCalc<'a>>, color: &'a CssColor) {
@@ -64,35 +67,61 @@ fn push_calc_children<'a>(stack: &mut Vec<ValOrCalc<'a>>, expr: &'a CalcExpr) {
             stack.push(ValOrCalc::Calc(b));
         }
         CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
-            stack.extend(xs.iter().map(ValOrCalc::Calc));
+            if !xs.is_empty() {
+                stack.push(ValOrCalc::CalcSlice(xs));
+            }
         }
         CalcExpr::Clamp(a, b, c) => {
             stack.push(ValOrCalc::Calc(a));
             stack.push(ValOrCalc::Calc(b));
             stack.push(ValOrCalc::Calc(c));
         }
-        CalcExpr::MathFn { args, .. } => {
-            for arg in args {
-                if let CalcMathArg::Expr(e) = arg {
-                    stack.push(ValOrCalc::Calc(e));
-                }
-            }
+        CalcExpr::MathFn { args, .. } if !args.is_empty() => {
+            stack.push(ValOrCalc::MathArgSlice(args));
         }
         _ => {}
     }
 }
 
-/// 迭代检测解析后的 [`CssValue`] 是否包含 `var(...)` 替换调用（零调用栈递归）。
+/// 迭代检测解析后的 [`CssValue`] 是否包含 `var(...)` 替换调用（`O(depth)` 切片游标栈，零调用栈递归）。
 pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
     let mut stack = vec![ValOrCalc::Val(val)];
     while let Some(item) = stack.pop() {
         match item {
+            ValOrCalc::ValSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(ValOrCalc::ValSlice(rest));
+                    }
+                    stack.push(ValOrCalc::Val(first));
+                }
+            }
+            ValOrCalc::CalcSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(ValOrCalc::CalcSlice(rest));
+                    }
+                    stack.push(ValOrCalc::Calc(first));
+                }
+            }
+            ValOrCalc::MathArgSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(ValOrCalc::MathArgSlice(rest));
+                    }
+                    if let CalcMathArg::Expr(e) = first {
+                        stack.push(ValOrCalc::Calc(e));
+                    }
+                }
+            }
             ValOrCalc::Val(v) => match v {
                 CssValue::Var { .. } => return true,
                 CssValue::Calc(expr) => stack.push(ValOrCalc::Calc(expr)),
                 CssValue::Color(c) => push_color_children(&mut stack, c),
                 CssValue::Function { args, .. } | CssValue::List { items: args, .. } => {
-                    stack.extend(args.iter().map(ValOrCalc::Val));
+                    if !args.is_empty() {
+                        stack.push(ValOrCalc::ValSlice(args));
+                    }
                 }
                 CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
                     stack.push(ValOrCalc::Val(inner));
@@ -111,17 +140,45 @@ pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
     false
 }
 
-/// 迭代检测解析后的 [`CssValue`] 是否包含 `attr(...)` 函数调用（零调用栈递归）。
+/// 迭代检测解析后的 [`CssValue`] 是否包含 `attr(...)` 函数调用（`O(depth)` 切片游标栈，零调用栈递归）。
 pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
     let mut stack = vec![ValOrCalc::Val(val)];
     while let Some(item) = stack.pop() {
         match item {
+            ValOrCalc::ValSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(ValOrCalc::ValSlice(rest));
+                    }
+                    stack.push(ValOrCalc::Val(first));
+                }
+            }
+            ValOrCalc::CalcSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(ValOrCalc::CalcSlice(rest));
+                    }
+                    stack.push(ValOrCalc::Calc(first));
+                }
+            }
+            ValOrCalc::MathArgSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(ValOrCalc::MathArgSlice(rest));
+                    }
+                    if let CalcMathArg::Expr(e) = first {
+                        stack.push(ValOrCalc::Calc(e));
+                    }
+                }
+            }
             ValOrCalc::Val(v) => match v {
                 CssValue::Function { name, args } => {
                     if name.eq_ignore_ascii_case("attr") {
                         return true;
                     }
-                    stack.extend(args.iter().map(ValOrCalc::Val));
+                    if !args.is_empty() {
+                        stack.push(ValOrCalc::ValSlice(args));
+                    }
                 }
                 CssValue::Var {
                     fallback,
@@ -141,7 +198,9 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
                 CssValue::Calc(expr) => stack.push(ValOrCalc::Calc(expr)),
                 CssValue::Color(c) => push_color_children(&mut stack, c),
                 CssValue::List { items, .. } => {
-                    stack.extend(items.iter().map(ValOrCalc::Val));
+                    if !items.is_empty() {
+                        stack.push(ValOrCalc::ValSlice(items));
+                    }
                 }
                 CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
                     stack.push(ValOrCalc::Val(inner));
@@ -174,22 +233,36 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
     false
 }
 
-/// 迭代检测值 AST 中是否包含未解析为 `CssValue::Var` 的畸形 `var(...)` 函数节点。
+/// 迭代检测值 AST 中是否包含未解析为 `CssValue::Var` 的畸形 `var(...)` 函数节点（`O(depth)` 切片游标栈）。
 pub(crate) fn contains_malformed_var_fn(value: &CssValue) -> bool {
-    let mut stack = vec![value];
-    while let Some(v) = stack.pop() {
+    let mut stack = vec![std::slice::from_ref(value)];
+    while let Some(slice) = stack.pop() {
+        let Some((v, rest)) = slice.split_first() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            stack.push(rest);
+        }
         match v {
             CssValue::Function { name, args } => {
                 if name.eq_ignore_ascii_case("var") {
                     return true;
                 }
-                stack.extend(args.iter());
+                if !args.is_empty() {
+                    stack.push(args);
+                }
             }
-            CssValue::List { items, .. } => stack.extend(items.iter()),
-            CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => stack.push(inner),
+            CssValue::List { items, .. } => {
+                if !items.is_empty() {
+                    stack.push(items);
+                }
+            }
+            CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+                stack.push(std::slice::from_ref(inner.as_ref()));
+            }
             CssValue::Var {
                 fallback: Some(fb), ..
-            } => stack.push(fb),
+            } => stack.push(std::slice::from_ref(fb.as_ref())),
             _ => {}
         }
     }
@@ -198,31 +271,22 @@ pub(crate) fn contains_malformed_var_fn(value: &CssValue) -> bool {
 
 enum FmtItem<'a> {
     Lit(&'static str),
-    Str(&'a str),
     Val(&'a CssValue),
+    ValSlice {
+        items: &'a [CssValue],
+        sep: &'static str,
+        need_sep: bool,
+    },
     CalcOuter(&'a CalcExpr),
     CalcInner(&'a CalcExpr),
-}
-
-fn push_calc_math_args<'a>(stack: &mut Vec<FmtItem<'a>>, args: &'a [CalcMathArg]) {
-    for (idx, arg) in args.iter().enumerate().rev() {
-        match arg {
-            CalcMathArg::Keyword(kw) => stack.push(FmtItem::Str(kw)),
-            CalcMathArg::Expr(e) => stack.push(FmtItem::CalcInner(e)),
-        }
-        if idx > 0 {
-            stack.push(FmtItem::Lit(", "));
-        }
-    }
-}
-
-fn push_calc_expr_list<'a>(stack: &mut Vec<FmtItem<'a>>, args: &'a [CalcExpr]) {
-    for (idx, arg) in args.iter().enumerate().rev() {
-        stack.push(FmtItem::CalcInner(arg));
-        if idx > 0 {
-            stack.push(FmtItem::Lit(", "));
-        }
-    }
+    CalcSlice {
+        items: &'a [CalcExpr],
+        need_sep: bool,
+    },
+    MathArgSlice {
+        items: &'a [CalcMathArg],
+        need_sep: bool,
+    },
 }
 
 fn push_color_mix_stop<'a>(stack: &mut Vec<FmtItem<'a>>, stop: &'a zenui_css::value::ColorMixStop) {
@@ -356,19 +420,78 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut BoundedFmtBuf) -> bool {
             FmtItem::Lit(s) => {
                 out.push_str(s);
             }
-            FmtItem::Str(s) => {
-                out.push_str(s);
+            FmtItem::ValSlice {
+                items,
+                sep,
+                need_sep,
+            } => {
+                if let Some((first, rest)) = items.split_first() {
+                    if need_sep {
+                        out.push_str(sep);
+                    }
+                    if !rest.is_empty() {
+                        stack.push(FmtItem::ValSlice {
+                            items: rest,
+                            sep,
+                            need_sep: true,
+                        });
+                    }
+                    stack.push(FmtItem::Val(first));
+                }
+            }
+            FmtItem::CalcSlice { items, need_sep } => {
+                if let Some((first, rest)) = items.split_first() {
+                    if need_sep {
+                        out.push_str(", ");
+                    }
+                    if !rest.is_empty() {
+                        stack.push(FmtItem::CalcSlice {
+                            items: rest,
+                            need_sep: true,
+                        });
+                    }
+                    stack.push(FmtItem::CalcInner(first));
+                }
+            }
+            FmtItem::MathArgSlice { items, need_sep } => {
+                if let Some((first, rest)) = items.split_first() {
+                    if need_sep {
+                        out.push_str(", ");
+                    }
+                    if !rest.is_empty() {
+                        stack.push(FmtItem::MathArgSlice {
+                            items: rest,
+                            need_sep: true,
+                        });
+                    }
+                    match first {
+                        CalcMathArg::Keyword(kw) => {
+                            out.push_str(kw);
+                        }
+                        CalcMathArg::Expr(e) => stack.push(FmtItem::CalcInner(e)),
+                    }
+                }
             }
             FmtItem::CalcOuter(expr) => match expr {
                 CalcExpr::Min(args) => {
                     out.push_str("min(");
                     stack.push(FmtItem::Lit(")"));
-                    push_calc_expr_list(&mut stack, args);
+                    if !args.is_empty() {
+                        stack.push(FmtItem::CalcSlice {
+                            items: args,
+                            need_sep: false,
+                        });
+                    }
                 }
                 CalcExpr::Max(args) => {
                     out.push_str("max(");
                     stack.push(FmtItem::Lit(")"));
-                    push_calc_expr_list(&mut stack, args);
+                    if !args.is_empty() {
+                        stack.push(FmtItem::CalcSlice {
+                            items: args,
+                            need_sep: false,
+                        });
+                    }
                 }
                 CalcExpr::Clamp(a, b, c) => {
                     out.push_str("clamp(");
@@ -383,7 +506,12 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut BoundedFmtBuf) -> bool {
                     out.push_str(name);
                     out.push('(');
                     stack.push(FmtItem::Lit(")"));
-                    push_calc_math_args(&mut stack, args);
+                    if !args.is_empty() {
+                        stack.push(FmtItem::MathArgSlice {
+                            items: args,
+                            need_sep: false,
+                        });
+                    }
                 }
                 other => {
                     out.push_str("calc(");
@@ -636,11 +764,12 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut BoundedFmtBuf) -> bool {
                     out.push_str(name);
                     out.push('(');
                     stack.push(FmtItem::Lit(")"));
-                    for (idx, arg) in args.iter().enumerate().rev() {
-                        stack.push(FmtItem::Val(arg));
-                        if idx > 0 {
-                            stack.push(FmtItem::Lit(", "));
-                        }
+                    if !args.is_empty() {
+                        stack.push(FmtItem::ValSlice {
+                            items: args,
+                            sep: ", ",
+                            need_sep: false,
+                        });
                     }
                 }
                 CssValue::ParenBlock(inner) => {
@@ -661,11 +790,12 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut BoundedFmtBuf) -> bool {
                         ListSeparator::Space => " ",
                         ListSeparator::Comma => ", ",
                     };
-                    for (idx, it) in items.iter().enumerate().rev() {
-                        stack.push(FmtItem::Val(it));
-                        if idx > 0 {
-                            stack.push(FmtItem::Lit(sep));
-                        }
+                    if !items.is_empty() {
+                        stack.push(FmtItem::ValSlice {
+                            items,
+                            sep,
+                            need_sep: false,
+                        });
                     }
                 }
                 CssValue::Delim(ch) => {

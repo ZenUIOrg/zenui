@@ -1339,52 +1339,135 @@ fn bounded_validation_cache_style_query_transient_large_collections_and_singlefl
     assert_eq!(err_sf_pool.read().unwrap().len(), 1);
     assert_eq!(err_sf_pool.read().unwrap().reserved(), 0);
 
-    // 7c. Same-thread same-key reentrancy must return promptly with exact reservation cleanup.
+    // 7c. Same-thread same-key reentrancy (direct A -> A and indirect A -> B -> A) must return
+    //     `SheetInternError::ReentrantCompile` promptly without deadlock or leaking outer pool entries.
     let re_pool = RwLock::new(ClassSheetPool::default());
-    let mut inner_ptr: Option<*const Sheet> = None;
-    let outer = Sheet::try_intern_class_in_pool_with_limit(&re_pool, 1, &["reenter-ok"], || {
+    let mut inner_ran = false;
+    let outer = Sheet::try_intern_class_in_pool_with_limit(&re_pool, 2, &["reenter-ok"], || {
         let inner =
-            Sheet::try_intern_class_in_pool_with_limit(&re_pool, 1, &["reenter-ok"], || {
+            Sheet::try_intern_class_in_pool_with_limit(&re_pool, 2, &["reenter-ok"], || {
+                inner_ran = true;
                 Ok::<_, std::convert::Infallible>(CompiledSheet::empty())
             })
-            .unwrap()
             .unwrap();
-        inner_ptr = Some(std::ptr::from_ref(inner));
-        Ok::<_, std::convert::Infallible>(CompiledSheet::empty())
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(inner_ptr, Some(std::ptr::from_ref(outer)));
-    assert_eq!(re_pool.read().unwrap().len(), 1);
-    assert_eq!(re_pool.read().unwrap().reserved(), 0);
-
-    let re_err_pool = RwLock::new(ClassSheetPool::default());
-    let re_outer_err: Result<Result<&'static Sheet, _>, ()> =
-        Sheet::try_intern_class_in_pool_with_limit(&re_err_pool, 1, &["reenter-err"], || {
-            let inner = Sheet::try_intern_class_in_pool_with_limit(
-                &re_err_pool,
-                1,
-                &["reenter-err"],
-                || Ok::<_, std::convert::Infallible>(CompiledSheet::empty()),
-            )
-            .unwrap()
-            .unwrap();
-            assert!(!inner.is_empty());
-            Err(())
-        });
-    assert!(re_outer_err.is_err());
-    assert_eq!(re_err_pool.read().unwrap().len(), 1);
-    assert_eq!(re_err_pool.read().unwrap().reserved(), 0);
-
-    let pub_re = Sheet::try_intern_compiled_class_with(&["sec-reenter-pub"], || {
-        let inner = Sheet::try_intern_compiled_class_with(&["sec-reenter-pub"], || {
+        assert!(matches!(inner, Err(SheetInternError::ReentrantCompile)));
+        // Indirect A -> B -> A must also return `ReentrantCompile` without deadlocking on A.
+        let via_b = Sheet::try_intern_class_in_pool_with_limit(&re_pool, 2, &["reenter-b"], || {
+            let back_a =
+                Sheet::try_intern_class_in_pool_with_limit(&re_pool, 2, &["reenter-ok"], || {
+                    Ok::<_, std::convert::Infallible>(CompiledSheet::empty())
+                })
+                .unwrap();
+            assert!(matches!(back_a, Err(SheetInternError::ReentrantCompile)));
             Ok::<_, std::convert::Infallible>(CompiledSheet::empty())
         })
         .unwrap()
         .unwrap();
-        Ok::<_, std::convert::Infallible>(inner.compiled_ref().unwrap().clone())
+        assert!(!via_b.is_empty());
+        Ok::<_, std::convert::Infallible>(CompiledSheet::empty())
     })
     .unwrap()
     .unwrap();
-    assert!(!pub_re.is_empty());
+    assert!(!inner_ran);
+    assert!(!outer.is_empty());
+    assert_eq!(re_pool.read().unwrap().len(), 2);
+    assert_eq!(re_pool.read().unwrap().reserved(), 0);
+
+    let sentinel_re = "--sec-reentrant-no-leak-sentinel";
+    let pub_re = Sheet::try_intern_compiled_class_with(&["sec-reenter-pub-v2"], || {
+        let inner = Sheet::try_intern_compiled_class_with(&["sec-reenter-pub-v2"], || {
+            CompiledSheet::parse_css(
+                &format!(".sec-reenter-pub-v2 {{ {sentinel_re}: 1px; }}"),
+                CapabilityMatrix::CURRENT,
+            )
+        })
+        .unwrap();
+        assert!(matches!(inner, Err(SheetInternError::ReentrantCompile)));
+        Ok::<_, SheetParseError>(CompiledSheet::empty())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(pub_re.compiled_ref().unwrap().rule_count(), 0);
+    assert!(CustomPropId::lookup_existing(sentinel_re).is_none());
+
+    // 7d. `Sheet::interned_compiled_blob` isolates by (tokens, blob bytes) and never poisons the
+    //     deterministic Tailwind lowering pool (`try_intern_lowered_class_with`).
+    let evil_sheet =
+        CompiledSheet::parse_css(".sec-blob-iso { color: red; }", CapabilityMatrix::CURRENT)
+            .unwrap();
+    let legit_sheet =
+        CompiledSheet::parse_css(".sec-blob-iso { color: blue; }", CapabilityMatrix::CURRENT)
+            .unwrap();
+    let evil_blob: &'static [u8] = Box::leak(encode_compiled_sheet(&evil_sheet).into_boxed_slice());
+    let evil_blob_copy: &'static [u8] =
+        Box::leak(encode_compiled_sheet(&evil_sheet).into_boxed_slice());
+    let legit_blob: &'static [u8] =
+        Box::leak(encode_compiled_sheet(&legit_sheet).into_boxed_slice());
+    let s_evil_1 = Sheet::interned_compiled_blob(&["sec-blob-iso"], evil_blob);
+    let s_evil_2 = Sheet::interned_compiled_blob(&["sec-blob-iso"], evil_blob_copy);
+    let s_legit = Sheet::interned_compiled_blob(&["sec-blob-iso"], legit_blob);
+    assert!(std::ptr::eq(s_evil_1, s_evil_2));
+    assert!(!std::ptr::eq(s_evil_1, s_legit));
+    let lowered_iso = Sheet::try_intern_lowered_class_with(&["sec-blob-iso"], || {
+        Ok::<_, std::convert::Infallible>(legit_sheet.clone())
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!std::ptr::eq(s_evil_1, lowered_iso));
+
+    // 7e. Unchecked (`checked_current = false`) decoded sheets & inline decls sharing a single
+    //     large `ValuePoolId` across thousands of declarations validate in linear time via `CurrentDeclMemo`.
+    let big_ff = format!(
+        "font-family: {}",
+        std::iter::repeat_n("a", 4_000)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let single_unchecked =
+        InlineDecl::parse_css(&big_ff, CapabilityMatrix::FULL_CASCADE).expect("parse big ff");
+    let many_unchecked: Vec<InlineDecl> =
+        std::iter::repeat_n(single_unchecked[0], 10_000).collect();
+    let zci_unchecked = encode_inline_decls(&many_unchecked);
+    let decoded_unchecked = decode_inline_decls(&zci_unchecked).expect("decode unchecked ZCI1");
+    let t_memo = std::time::Instant::now();
+    let env = super::super::Environment::default();
+    let facts = super::super::Facts::standalone(super::super::NodeFacts::new("view"));
+    let res_4k = super::super::Resolve::resolve_layers(
+        &super::super::StyleLayers {
+            inline: &decoded_unchecked,
+            ..super::super::StyleLayers::EMPTY
+        },
+        &facts,
+        &Default::default(),
+        None,
+        &env,
+    );
+    assert!(matches!(
+        res_4k,
+        Err(super::super::ResolveError::InternCapacity(_))
+    ));
+    let med_ff = format!(
+        "font-family: {}",
+        std::iter::repeat_n("a", 300).collect::<Vec<_>>().join(", ")
+    );
+    let med_unchecked =
+        InlineDecl::parse_css(&med_ff, CapabilityMatrix::FULL_CASCADE).expect("parse med ff");
+    let many_med: Vec<InlineDecl> = std::iter::repeat_n(med_unchecked[0], 10_000).collect();
+    let dec_med = decode_inline_decls(&encode_inline_decls(&many_med)).expect("decode med ZCI1");
+    let _ = super::super::Resolve::resolve_layers(
+        &super::super::StyleLayers {
+            inline: &dec_med,
+            ..super::super::StyleLayers::EMPTY
+        },
+        &facts,
+        &Default::default(),
+        None,
+        &env,
+    )
+    .expect("10k shared unchecked 300-item font-family decls must resolve cleanly");
+    assert!(
+        t_memo.elapsed() < std::time::Duration::from_secs(5),
+        "10k shared unchecked decls took {:?}",
+        t_memo.elapsed()
+    );
 }

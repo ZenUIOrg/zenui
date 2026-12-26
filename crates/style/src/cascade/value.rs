@@ -744,6 +744,19 @@ impl Value {
         }
     }
 
+    /// 若本值由全局值池承载，返回其稳定句柄编号，供运行期 `CURRENT` 复核按池条目去重。
+    #[inline]
+    pub(crate) fn pool_id_raw(self) -> Option<u32> {
+        match self {
+            Self::Ident(id)
+            | Self::Var(id)
+            | Self::Calc(id)
+            | Self::Complex(id)
+            | Self::CustomRaw(id) => Some(id.0),
+            _ => None,
+        }
+    }
+
     /// 借用或构造符号保留的 [`CssValue`]：所有驻留值直接返回 `Cow::Borrowed(&'static CssValue)`，零克隆零锁。
     #[inline]
     pub(crate) fn to_css_value_cow(self) -> Cow<'static, CssValue> {

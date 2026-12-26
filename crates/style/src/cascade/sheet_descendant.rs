@@ -32,24 +32,33 @@ pub(crate) struct DescendantSelectorFilter {
     pub(crate) original_specificities: Arc<[CascadeSpecificity]>,
 }
 
-/// 迭代判断复合选择器是否必然要求主体元素携带类名 `cls`（合取简单选择器，析取 `:is`/`:where` 内部分支）。
+/// 迭代判断复合选择器是否必然要求主体元素携带类名 `cls`（`O(depth)` 流式栈，零调用栈递归）。
 fn compound_requires_class(root: &CompoundSelector, cls: &str) -> bool {
-    enum Step<'a> {
-        Comp(&'a CompoundSelector),
-        JoinOr(usize),
-        JoinAnd(usize),
+    enum Frame<'a> {
+        Comp { simples: &'a [SimpleSelector] },
+        Branches { branches: &'a [ComplexSelector] },
     }
-    let mut stack = vec![Step::Comp(root)];
-    let mut vals: Vec<bool> = Vec::new();
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Comp(comp) => {
-                let mut hit = false;
-                let mut sub_count = 0usize;
-                for s in &comp.simples {
+    let mut stack = vec![Frame::Comp {
+        simples: &root.simples,
+    }];
+    let mut returned: Option<bool> = None;
+
+    while let Some(frame) = stack.last_mut() {
+        match frame {
+            Frame::Comp { simples } => {
+                if let Some(true) = returned.take() {
+                    returned = Some(true);
+                    stack.pop();
+                    continue;
+                }
+                let mut pushed = false;
+                while let Some((s, rest)) = simples.split_first() {
+                    *simples = rest;
                     match s {
                         SimpleSelector::Class(c) if c == cls => {
-                            hit = true;
+                            returned = Some(true);
+                            stack.pop();
+                            pushed = true;
                             break;
                         }
                         SimpleSelector::PseudoClass(
@@ -58,206 +67,62 @@ fn compound_requires_class(root: &CompoundSelector, cls: &str) -> bool {
                             | PseudoClass::NthChildOf(_, inner)
                             | PseudoClass::NthLastChildOf(_, inner),
                         ) if !inner.is_empty() => {
-                            sub_count += 1;
-                        }
-                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(_)) => {
-                            sub_count += 1;
-                        }
-                        _ => {}
-                    }
-                }
-                if hit {
-                    vals.push(true);
-                    continue;
-                }
-                if sub_count == 0 {
-                    vals.push(false);
-                    continue;
-                }
-                stack.push(Step::JoinOr(sub_count));
-                for s in comp.simples.iter().rev() {
-                    match s {
-                        SimpleSelector::PseudoClass(
-                            PseudoClass::Is(inner)
-                            | PseudoClass::Where(inner)
-                            | PseudoClass::NthChildOf(_, inner)
-                            | PseudoClass::NthLastChildOf(_, inner),
-                        ) if !inner.is_empty() => {
-                            stack.push(Step::JoinAnd(inner.len()));
-                            for b in inner.iter().rev() {
-                                stack.push(Step::Comp(b.subject()));
-                            }
+                            stack.push(Frame::Branches { branches: inner });
+                            pushed = true;
+                            break;
                         }
                         SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-                            stack.push(Step::Comp(inner));
+                            stack.push(Frame::Comp {
+                                simples: &inner.simples,
+                            });
+                            pushed = true;
+                            break;
                         }
                         _ => {}
                     }
                 }
+                if !pushed {
+                    returned = Some(false);
+                    stack.pop();
+                }
             }
-            Step::JoinOr(n) => {
-                let start = vals.len() - n;
-                let res = vals[start..].iter().any(|&v| v);
-                vals.truncate(start);
-                vals.push(res);
-            }
-            Step::JoinAnd(n) => {
-                let start = vals.len() - n;
-                let res = vals[start..].iter().all(|&v| v);
-                vals.truncate(start);
-                vals.push(res);
+            Frame::Branches { branches } => {
+                if let Some(false) = returned.take() {
+                    returned = Some(false);
+                    stack.pop();
+                    continue;
+                }
+                if let Some((b, rest)) = branches.split_first() {
+                    *branches = rest;
+                    stack.push(Frame::Comp {
+                        simples: &b.subject().simples,
+                    });
+                } else {
+                    returned = Some(true);
+                    stack.pop();
+                }
             }
         }
     }
-    vals.pop().unwrap_or(false)
-}
-
-/// 单源迭代计算存在性（`universal = false`）或全称（`universal = true`）的 `(desc, anchor)` 可达性，
-/// 杜绝深层 `FULL_CASCADE` 脱糖选择器在构表阶段触发调用栈溢出。
-fn eval_reach_pair(root: &ComplexSelector, label: Option<&str>, universal: bool) -> (bool, bool) {
-    enum Step<'a> {
-        Comp(&'a CompoundSelector),
-        Complex(&'a ComplexSelector),
-        JoinComp { count: usize, init_anchor: bool },
-        JoinBranches { count: usize },
-        JoinComplex(&'a [(Combinator, CompoundSelector)]),
-    }
-    let mut stack = vec![Step::Complex(root)];
-    let mut vals: Vec<(bool, bool)> = Vec::new();
-
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Comp(comp) => {
-                let mut init_anchor = label.is_none();
-                let mut sub_count = 0usize;
-                for simple in &comp.simples {
-                    match simple {
-                        SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
-                            init_anchor = true;
-                        }
-                        SimpleSelector::PseudoClass(
-                            PseudoClass::Is(inner)
-                            | PseudoClass::Where(inner)
-                            | PseudoClass::NthChildOf(_, inner)
-                            | PseudoClass::NthLastChildOf(_, inner),
-                        ) => {
-                            if !inner.is_empty() {
-                                sub_count += 1;
-                            }
-                        }
-                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(_)) => {
-                            sub_count += 1;
-                        }
-                        SimpleSelector::PseudoClass(PseudoClass::HostContext(_))
-                            if label.is_some() =>
-                        {
-                            sub_count += 1;
-                        }
-                        _ => {}
-                    }
-                }
-                if sub_count == 0 {
-                    vals.push((false, init_anchor));
-                    continue;
-                }
-                stack.push(Step::JoinComp {
-                    count: sub_count,
-                    init_anchor,
-                });
-                for simple in comp.simples.iter().rev() {
-                    match simple {
-                        SimpleSelector::PseudoClass(
-                            PseudoClass::Is(inner)
-                            | PseudoClass::Where(inner)
-                            | PseudoClass::NthChildOf(_, inner)
-                            | PseudoClass::NthLastChildOf(_, inner),
-                        ) if !inner.is_empty() => {
-                            stack.push(Step::JoinBranches { count: inner.len() });
-                            for branch in inner.iter().rev() {
-                                stack.push(Step::Complex(branch));
-                            }
-                        }
-                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-                            stack.push(Step::Comp(inner));
-                        }
-                        SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
-                            if label.is_some() =>
-                        {
-                            stack.push(Step::Comp(inner));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Step::Complex(complex) => {
-                if complex.tail.is_empty() {
-                    stack.push(Step::Comp(&complex.head));
-                } else {
-                    stack.push(Step::JoinComplex(&complex.tail));
-                    for (_, next) in complex.tail.iter().rev() {
-                        stack.push(Step::Comp(next));
-                    }
-                    stack.push(Step::Comp(&complex.head));
-                }
-            }
-            Step::JoinComp { count, init_anchor } => {
-                let start = vals.len() - count;
-                let mut desc = false;
-                let mut anchor = init_anchor;
-                for &(d, a) in &vals[start..] {
-                    desc |= d;
-                    anchor |= a;
-                }
-                vals.truncate(start);
-                vals.push((desc, anchor || desc));
-            }
-            Step::JoinBranches { count } => {
-                let start = vals.len() - count;
-                let (mut desc, mut anchor) = if universal {
-                    (true, true)
-                } else {
-                    (false, false)
-                };
-                for &(d, a) in &vals[start..] {
-                    if universal {
-                        desc &= d;
-                        anchor &= a;
-                    } else {
-                        desc |= d;
-                        anchor |= a;
-                    }
-                }
-                vals.truncate(start);
-                vals.push((desc, anchor));
-            }
-            Step::JoinComplex(tail) => {
-                let start = vals.len() - (tail.len() + 1);
-                let (mut is_desc, mut is_anchor) = vals[start];
-                for (i, (comb, _)) in tail.iter().enumerate() {
-                    let (next_desc, next_anchor) = vals[start + 1 + i];
-                    let propagated = match comb {
-                        Combinator::Child | Combinator::Descendant => is_anchor,
-                        Combinator::NextSibling | Combinator::SubsequentSibling => is_desc,
-                    };
-                    is_desc = propagated || next_desc;
-                    is_anchor = is_desc || next_anchor;
-                }
-                vals.truncate(start);
-                vals.push((is_desc, is_anchor));
-            }
-        }
-    }
-    vals.pop().unwrap_or((false, false))
+    returned.unwrap_or(false)
 }
 
 /// 沿复杂选择器组合符链传播存在性 `(may_desc, may_anchor)`。
 fn complex_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool) {
-    eval_reach_pair(complex, label, false)
+    walk_reach(complex, label, |_, _, _| {
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap_or_default()
+    .may
 }
 
 /// 沿复杂选择器组合符链传播全称 `(must_desc, must_anchor)` 保证性。
 fn complex_always_reach(complex: &ComplexSelector, label: Option<&str>) -> (bool, bool) {
-    eval_reach_pair(complex, label, true)
+    walk_reach(complex, label, |_, _, _| {
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap_or_default()
+    .always
 }
 
 /// 单条复杂选择器是否作用于锚点的严格后代（而非仅作用于携带该类名的自身）。
@@ -299,6 +164,215 @@ struct ReachFlags {
     always: (bool, bool),
 }
 
+enum ReachFrame<'a> {
+    Comp {
+        ptr: usize,
+        simples: &'a [SimpleSelector],
+        may_d: bool,
+        may_a: bool,
+        alw_d: bool,
+        alw_a: bool,
+    },
+    Branches {
+        branches: &'a [ComplexSelector],
+        may_d: bool,
+        may_a: bool,
+        alw_d: bool,
+        alw_a: bool,
+    },
+    Complex {
+        ptr: usize,
+        tail: &'a [(Combinator, CompoundSelector)],
+        pending_comb: Option<Combinator>,
+        initialized: bool,
+        may_d: bool,
+        may_a: bool,
+        alw_d: bool,
+        alw_a: bool,
+    },
+}
+
+fn reach_comp_frame<'a>(comp: &'a CompoundSelector, label: Option<&str>) -> ReachFrame<'a> {
+    ReachFrame::Comp {
+        ptr: (comp as *const CompoundSelector) as usize,
+        simples: &comp.simples,
+        may_d: false,
+        may_a: label.is_none(),
+        alw_d: false,
+        alw_a: label.is_none(),
+    }
+}
+
+fn reach_complex_frame<'a>(complex: &'a ComplexSelector) -> ReachFrame<'a> {
+    ReachFrame::Complex {
+        ptr: (complex as *const ComplexSelector) as usize,
+        tail: &complex.tail,
+        pending_comb: None,
+        initialized: false,
+        may_d: false,
+        may_a: false,
+        alw_d: false,
+        alw_a: false,
+    }
+}
+
+/// 单源 `O(depth)` 流式后序可达性遍历：同时计算 `(may, always)`，不预压宽列表子项也不保留独立值栈。
+/// `record(is_complex, ptr, flags)` 在节点后序完成时回调记录。
+fn walk_reach<E>(
+    root: &ComplexSelector,
+    label: Option<&str>,
+    mut record: impl FnMut(bool, usize, ReachFlags) -> Result<(), E>,
+) -> Result<ReachFlags, E> {
+    let mut stack = vec![
+        reach_complex_frame(root),
+        reach_comp_frame(&root.head, label),
+    ];
+    let mut returned: Option<ReachFlags> = None;
+
+    while let Some(frame) = stack.last_mut() {
+        match frame {
+            ReachFrame::Comp {
+                ptr,
+                simples,
+                may_d,
+                may_a,
+                alw_d,
+                alw_a,
+            } => {
+                if let Some(child) = returned.take() {
+                    *may_d |= child.may.0;
+                    *may_a |= child.may.1;
+                    *alw_d |= child.always.0;
+                    *alw_a |= child.always.1;
+                }
+                let mut next_frame = None;
+                while let Some((s, rest)) = simples.split_first() {
+                    *simples = rest;
+                    match s {
+                        SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
+                            *may_a = true;
+                            *alw_a = true;
+                        }
+                        SimpleSelector::PseudoClass(
+                            PseudoClass::Is(inner)
+                            | PseudoClass::Where(inner)
+                            | PseudoClass::NthChildOf(_, inner)
+                            | PseudoClass::NthLastChildOf(_, inner),
+                        ) if !inner.is_empty() => {
+                            next_frame = Some(ReachFrame::Branches {
+                                branches: inner,
+                                may_d: false,
+                                may_a: false,
+                                alw_d: true,
+                                alw_a: true,
+                            });
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
+                            next_frame = Some(reach_comp_frame(inner, label));
+                            break;
+                        }
+                        SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
+                            if label.is_some() =>
+                        {
+                            next_frame = Some(reach_comp_frame(inner, label));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(push) = next_frame {
+                    stack.push(push);
+                } else {
+                    let flags = ReachFlags {
+                        may: (*may_d, *may_a || *may_d),
+                        always: (*alw_d, *alw_a || *alw_d),
+                    };
+                    let comp_ptr = *ptr;
+                    stack.pop();
+                    record(false, comp_ptr, flags)?;
+                    returned = Some(flags);
+                }
+            }
+            ReachFrame::Branches {
+                branches,
+                may_d,
+                may_a,
+                alw_d,
+                alw_a,
+            } => {
+                if let Some(child) = returned.take() {
+                    *may_d |= child.may.0;
+                    *may_a |= child.may.1;
+                    *alw_d &= child.always.0;
+                    *alw_a &= child.always.1;
+                }
+                if let Some((branch, rest)) = branches.split_first() {
+                    *branches = rest;
+                    stack.push(reach_complex_frame(branch));
+                    stack.push(reach_comp_frame(&branch.head, label));
+                } else {
+                    let flags = ReachFlags {
+                        may: (*may_d, *may_a),
+                        always: (*alw_d, *alw_a),
+                    };
+                    stack.pop();
+                    returned = Some(flags);
+                }
+            }
+            ReachFrame::Complex {
+                ptr,
+                tail,
+                pending_comb,
+                initialized,
+                may_d,
+                may_a,
+                alw_d,
+                alw_a,
+            } => {
+                if let Some(child) = returned.take() {
+                    if !*initialized {
+                        *initialized = true;
+                        *may_d = child.may.0;
+                        *may_a = child.may.1;
+                        *alw_d = child.always.0;
+                        *alw_a = child.always.1;
+                    } else {
+                        let comb = pending_comb.take().expect("tail combinator");
+                        let prop_may = match comb {
+                            Combinator::Child | Combinator::Descendant => *may_a,
+                            Combinator::NextSibling | Combinator::SubsequentSibling => *may_d,
+                        };
+                        *may_d = prop_may || child.may.0;
+                        *may_a = *may_d || child.may.1;
+                        let prop_alw = match comb {
+                            Combinator::Child | Combinator::Descendant => *alw_a,
+                            Combinator::NextSibling | Combinator::SubsequentSibling => *alw_d,
+                        };
+                        *alw_d = prop_alw || child.always.0;
+                        *alw_a = *alw_d || child.always.1;
+                    }
+                }
+                if let Some(((comb, next_comp), rest)) = tail.split_first() {
+                    *tail = rest;
+                    *pending_comb = Some(*comb);
+                    stack.push(reach_comp_frame(next_comp, label));
+                } else {
+                    let flags = ReachFlags {
+                        may: (*may_d, *may_a),
+                        always: (*alw_d, *alw_a),
+                    };
+                    let complex_ptr = *ptr;
+                    stack.pop();
+                    record(true, complex_ptr, flags)?;
+                    returned = Some(flags);
+                }
+            }
+        }
+    }
+    Ok(returned.unwrap_or_default())
+}
+
 /// 单个顶层复杂选择器的指针索引可达性表：单次 O(N) 后序遍历同时预计算全树每个
 /// `ComplexSelector` 与 `CompoundSelector` 的 `(may, always)` 可达性，
 /// 消除剪枝下潜期重复全子树遍历造成的 O(D × N) 退化；双表分离杜绝 `&complex.head` 与 `complex` 同址碰撞。
@@ -313,205 +387,28 @@ impl ReachTable {
         label: Option<&str>,
         charge: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Self, E> {
-        enum Step<'a> {
-            Comp(&'a CompoundSelector),
-            Complex(&'a ComplexSelector),
-            JoinComp {
-                ptr: usize,
-                count: usize,
-                init_anchor: bool,
-            },
-            JoinBranches {
-                count: usize,
-            },
-            JoinComplex {
-                ptr: usize,
-                tail: &'a [(Combinator, CompoundSelector)],
-            },
-        }
         let mut table = Self {
             complex: HashMap::new(),
             compound: HashMap::new(),
         };
-        let mut stack = vec![Step::Complex(root)];
-        let mut vals: Vec<ReachFlags> = Vec::new();
         let entry_bytes = std::mem::size_of::<(usize, ReachFlags)>().saturating_add(2);
-
-        while let Some(step) = stack.pop() {
-            match step {
-                Step::Comp(comp) => {
-                    let ptr = (comp as *const CompoundSelector) as usize;
-                    let mut init_anchor = label.is_none();
-                    let mut sub_count = 0usize;
-                    for simple in &comp.simples {
-                        match simple {
-                            SimpleSelector::Class(c) if label.is_some_and(|lbl| c == lbl) => {
-                                init_anchor = true;
-                            }
-                            SimpleSelector::PseudoClass(
-                                PseudoClass::Is(inner)
-                                | PseudoClass::Where(inner)
-                                | PseudoClass::NthChildOf(_, inner)
-                                | PseudoClass::NthLastChildOf(_, inner),
-                            ) if !inner.is_empty() => {
-                                sub_count += 1;
-                            }
-                            SimpleSelector::PseudoClass(PseudoClass::HostSelector(_)) => {
-                                sub_count += 1;
-                            }
-                            SimpleSelector::PseudoClass(PseudoClass::HostContext(_))
-                                if label.is_some() =>
-                            {
-                                sub_count += 1;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if sub_count == 0 {
-                        let flags = ReachFlags {
-                            may: (false, init_anchor),
-                            always: (false, init_anchor),
-                        };
-                        if table.compound.len() >= table.compound.capacity() {
-                            let add = if table.compound.capacity() == 0 {
-                                8
-                            } else {
-                                table.compound.capacity().saturating_mul(2)
-                            };
-                            charge(add.saturating_mul(entry_bytes))?;
-                        }
-                        table.compound.insert(ptr, flags);
-                        vals.push(flags);
-                        continue;
-                    }
-                    stack.push(Step::JoinComp {
-                        ptr,
-                        count: sub_count,
-                        init_anchor,
-                    });
-                    for simple in comp.simples.iter().rev() {
-                        match simple {
-                            SimpleSelector::PseudoClass(
-                                PseudoClass::Is(inner)
-                                | PseudoClass::Where(inner)
-                                | PseudoClass::NthChildOf(_, inner)
-                                | PseudoClass::NthLastChildOf(_, inner),
-                            ) if !inner.is_empty() => {
-                                stack.push(Step::JoinBranches { count: inner.len() });
-                                for branch in inner.iter().rev() {
-                                    stack.push(Step::Complex(branch));
-                                }
-                            }
-                            SimpleSelector::PseudoClass(PseudoClass::HostSelector(inner)) => {
-                                stack.push(Step::Comp(inner));
-                            }
-                            SimpleSelector::PseudoClass(PseudoClass::HostContext(inner))
-                                if label.is_some() =>
-                            {
-                                stack.push(Step::Comp(inner));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Step::Complex(complex) => {
-                    let ptr = (complex as *const ComplexSelector) as usize;
-                    stack.push(Step::JoinComplex {
-                        ptr,
-                        tail: &complex.tail,
-                    });
-                    for (_, next) in complex.tail.iter().rev() {
-                        stack.push(Step::Comp(next));
-                    }
-                    stack.push(Step::Comp(&complex.head));
-                }
-                Step::JoinComp {
-                    ptr,
-                    count,
-                    init_anchor,
-                } => {
-                    let start = vals.len() - count;
-                    let mut may_d = false;
-                    let mut may_a = init_anchor;
-                    let mut alw_d = false;
-                    let mut alw_a = init_anchor;
-                    for &f in &vals[start..] {
-                        may_d |= f.may.0;
-                        may_a |= f.may.1;
-                        alw_d |= f.always.0;
-                        alw_a |= f.always.1;
-                    }
-                    vals.truncate(start);
-                    let flags = ReachFlags {
-                        may: (may_d, may_a || may_d),
-                        always: (alw_d, alw_a || alw_d),
-                    };
-                    if table.compound.len() >= table.compound.capacity() {
-                        let add = if table.compound.capacity() == 0 {
-                            8
-                        } else {
-                            table.compound.capacity().saturating_mul(2)
-                        };
-                        charge(add.saturating_mul(entry_bytes))?;
-                    }
-                    table.compound.insert(ptr, flags);
-                    vals.push(flags);
-                }
-                Step::JoinBranches { count } => {
-                    let start = vals.len() - count;
-                    let mut may_d = false;
-                    let mut may_a = false;
-                    let mut alw_d = true;
-                    let mut alw_a = true;
-                    for &f in &vals[start..] {
-                        may_d |= f.may.0;
-                        may_a |= f.may.1;
-                        alw_d &= f.always.0;
-                        alw_a &= f.always.1;
-                    }
-                    vals.truncate(start);
-                    vals.push(ReachFlags {
-                        may: (may_d, may_a),
-                        always: (alw_d, alw_a),
-                    });
-                }
-                Step::JoinComplex { ptr, tail } => {
-                    let start = vals.len() - (tail.len() + 1);
-                    let (mut may_d, mut may_a) = vals[start].may;
-                    let (mut alw_d, mut alw_a) = vals[start].always;
-                    for (i, (comb, _)) in tail.iter().enumerate() {
-                        let next = vals[start + 1 + i];
-                        let prop_may = match comb {
-                            Combinator::Child | Combinator::Descendant => may_a,
-                            Combinator::NextSibling | Combinator::SubsequentSibling => may_d,
-                        };
-                        may_d = prop_may || next.may.0;
-                        may_a = may_d || next.may.1;
-                        let prop_alw = match comb {
-                            Combinator::Child | Combinator::Descendant => alw_a,
-                            Combinator::NextSibling | Combinator::SubsequentSibling => alw_d,
-                        };
-                        alw_d = prop_alw || next.always.0;
-                        alw_a = alw_d || next.always.1;
-                    }
-                    vals.truncate(start);
-                    let flags = ReachFlags {
-                        may: (may_d, may_a),
-                        always: (alw_d, alw_a),
-                    };
-                    if table.complex.len() >= table.complex.capacity() {
-                        let add = if table.complex.capacity() == 0 {
-                            8
-                        } else {
-                            table.complex.capacity().saturating_mul(2)
-                        };
-                        charge(add.saturating_mul(entry_bytes))?;
-                    }
-                    table.complex.insert(ptr, flags);
-                    vals.push(flags);
-                }
+        walk_reach(root, label, |is_complex, ptr, flags| {
+            let map = if is_complex {
+                &mut table.complex
+            } else {
+                &mut table.compound
+            };
+            if map.len() >= map.capacity() {
+                let add = if map.capacity() == 0 {
+                    8
+                } else {
+                    map.capacity().saturating_mul(2)
+                };
+                charge(add.saturating_mul(entry_bytes))?;
             }
-        }
+            map.insert(ptr, flags);
+            Ok(())
+        })?;
         Ok(table)
     }
 
@@ -582,8 +479,11 @@ fn clone_compound_replacing_simple(
 
 enum SelectorByteItem<'a> {
     Complex(&'a ComplexSelector),
+    ComplexSlice(&'a [ComplexSelector]),
+    RelSlice(&'a [RelativeSelector]),
+    TailSlice(&'a [(Combinator, CompoundSelector)]),
     Compound(&'a CompoundSelector),
-    Simple(&'a SimpleSelector),
+    SimpleSlice(&'a [SimpleSelector]),
     PseudoElem(&'a PseudoElement),
 }
 
@@ -613,8 +513,32 @@ fn selector_inner_heap_bytes_bounded(
                         .len()
                         .saturating_mul(std::mem::size_of::<(Combinator, CompoundSelector)>())
                 );
+                if !c.tail.is_empty() {
+                    stack.push(SelectorByteItem::TailSlice(&c.tail));
+                }
                 stack.push(SelectorByteItem::Compound(&c.head));
-                for (_, comp) in &c.tail {
+            }
+            SelectorByteItem::ComplexSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(SelectorByteItem::ComplexSlice(rest));
+                    }
+                    stack.push(SelectorByteItem::Complex(first));
+                }
+            }
+            SelectorByteItem::RelSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(SelectorByteItem::RelSlice(rest));
+                    }
+                    stack.push(SelectorByteItem::Complex(&first.selector));
+                }
+            }
+            SelectorByteItem::TailSlice(slice) => {
+                if let Some(((_, comp), rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(SelectorByteItem::TailSlice(rest));
+                    }
                     stack.push(SelectorByteItem::Compound(comp));
                 }
             }
@@ -634,67 +558,88 @@ fn selector_inner_heap_bytes_bounded(
                         .len()
                         .saturating_mul(std::mem::size_of::<SimpleSelector>())
                 );
-                for s in &comp.simples {
-                    stack.push(SelectorByteItem::Simple(s));
-                }
                 if let Some(pe) = &comp.pseudo_element {
                     stack.push(SelectorByteItem::PseudoElem(pe));
                 }
+                if !comp.simples.is_empty() {
+                    stack.push(SelectorByteItem::SimpleSlice(&comp.simples));
+                }
             }
-            SelectorByteItem::Simple(s) => match s {
-                SimpleSelector::Class(name) | SimpleSelector::Id(name) => add_bytes!(name.len()),
-                SimpleSelector::Attribute(attr) => {
-                    add_bytes!(attr.name.len());
-                    if let Some(m) = &attr.matcher {
-                        let v = match m {
-                            AttrMatcher::Exact(v)
-                            | AttrMatcher::Includes(v)
-                            | AttrMatcher::Prefix(v)
-                            | AttrMatcher::Suffix(v)
-                            | AttrMatcher::Substring(v)
-                            | AttrMatcher::DashMatch(v) => v,
-                        };
-                        add_bytes!(v.len());
+            SelectorByteItem::SimpleSlice(mut slice) => {
+                while let Some((s, rest)) = slice.split_first() {
+                    slice = rest;
+                    match s {
+                        SimpleSelector::Class(name) | SimpleSelector::Id(name) => {
+                            add_bytes!(name.len());
+                        }
+                        SimpleSelector::Attribute(attr) => {
+                            add_bytes!(attr.name.len());
+                            if let Some(m) = &attr.matcher {
+                                let v = match m {
+                                    AttrMatcher::Exact(v)
+                                    | AttrMatcher::Includes(v)
+                                    | AttrMatcher::Prefix(v)
+                                    | AttrMatcher::Suffix(v)
+                                    | AttrMatcher::Substring(v)
+                                    | AttrMatcher::DashMatch(v) => v,
+                                };
+                                add_bytes!(v.len());
+                            }
+                        }
+                        SimpleSelector::PseudoClass(pc) => match pc {
+                            PseudoClass::Vendor(v) => add_bytes!(v.len()),
+                            PseudoClass::Lang(langs) => {
+                                add_bytes!(
+                                    langs.len().saturating_mul(std::mem::size_of::<String>())
+                                );
+                                for l in langs {
+                                    add_bytes!(l.len());
+                                }
+                            }
+                            PseudoClass::Not(list)
+                            | PseudoClass::Is(list)
+                            | PseudoClass::Where(list)
+                            | PseudoClass::NthChildOf(_, list)
+                            | PseudoClass::NthLastChildOf(_, list) => {
+                                add_bytes!(
+                                    list.len()
+                                        .saturating_mul(std::mem::size_of::<ComplexSelector>())
+                                );
+                                if !list.is_empty() {
+                                    if !slice.is_empty() {
+                                        stack.push(SelectorByteItem::SimpleSlice(slice));
+                                    }
+                                    stack.push(SelectorByteItem::ComplexSlice(list));
+                                    break;
+                                }
+                            }
+                            PseudoClass::Has(rels) => {
+                                add_bytes!(
+                                    rels.len()
+                                        .saturating_mul(std::mem::size_of::<RelativeSelector>())
+                                );
+                                if !rels.is_empty() {
+                                    if !slice.is_empty() {
+                                        stack.push(SelectorByteItem::SimpleSlice(slice));
+                                    }
+                                    stack.push(SelectorByteItem::RelSlice(rels));
+                                    break;
+                                }
+                            }
+                            PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+                                add_bytes!(std::mem::size_of::<CompoundSelector>());
+                                if !slice.is_empty() {
+                                    stack.push(SelectorByteItem::SimpleSlice(slice));
+                                }
+                                stack.push(SelectorByteItem::Compound(inner));
+                                break;
+                            }
+                            _ => {}
+                        },
+                        SimpleSelector::Nesting => {}
                     }
                 }
-                SimpleSelector::PseudoClass(pc) => match pc {
-                    PseudoClass::Vendor(v) => add_bytes!(v.len()),
-                    PseudoClass::Lang(langs) => {
-                        add_bytes!(langs.len().saturating_mul(std::mem::size_of::<String>()));
-                        for l in langs {
-                            add_bytes!(l.len());
-                        }
-                    }
-                    PseudoClass::Not(list)
-                    | PseudoClass::Is(list)
-                    | PseudoClass::Where(list)
-                    | PseudoClass::NthChildOf(_, list)
-                    | PseudoClass::NthLastChildOf(_, list) => {
-                        add_bytes!(
-                            list.len()
-                                .saturating_mul(std::mem::size_of::<ComplexSelector>())
-                        );
-                        for sub in list {
-                            stack.push(SelectorByteItem::Complex(sub));
-                        }
-                    }
-                    PseudoClass::Has(rels) => {
-                        add_bytes!(
-                            rels.len()
-                                .saturating_mul(std::mem::size_of::<RelativeSelector>())
-                        );
-                        for r in rels {
-                            stack.push(SelectorByteItem::Complex(&r.selector));
-                        }
-                    }
-                    PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
-                        add_bytes!(std::mem::size_of::<CompoundSelector>());
-                        stack.push(SelectorByteItem::Compound(inner));
-                    }
-                    _ => {}
-                },
-                SimpleSelector::Nesting => {}
-            },
+            }
             SelectorByteItem::PseudoElem(pe) => match pe {
                 PseudoElement::Other(s) => add_bytes!(s.len()),
                 PseudoElement::Slotted(inner) => {
@@ -716,7 +661,7 @@ fn selector_inner_heap_bytes_bounded(
     Some(total)
 }
 
-/// 迭代计算完整克隆一个 `ComplexSelector` 的精确堆字节占用（零调用栈递归）。
+/// 迭代计算完整克隆一个 `ComplexSelector` 的精确堆字节占用（`O(depth)` 切片游标栈，零调用栈递归）。
 pub(crate) fn complex_ast_bytes(complex: &ComplexSelector) -> usize {
     selector_inner_heap_bytes_bounded(
         vec![SelectorByteItem::Complex(complex)],
@@ -728,14 +673,18 @@ pub(crate) fn complex_ast_bytes(complex: &ComplexSelector) -> usize {
 
 /// 仅计算 `complex` 除 `skip_pos` 外其余兄弟分量的克隆字节数（不遍历被替换子树，避免 O(D × N)）。
 fn complex_ast_bytes_except(complex: &ComplexSelector, skip_pos: usize) -> usize {
-    let mut stack = Vec::new();
+    let mut stack = Vec::with_capacity(3);
     if skip_pos != 0 {
         stack.push(SelectorByteItem::Compound(&complex.head));
-    }
-    for (i, (_, comp)) in complex.tail.iter().enumerate() {
-        if i + 1 != skip_pos {
-            stack.push(SelectorByteItem::Compound(comp));
+        let tail_skip = skip_pos - 1;
+        if tail_skip > 0 {
+            stack.push(SelectorByteItem::TailSlice(&complex.tail[..tail_skip]));
         }
+        if tail_skip + 1 < complex.tail.len() {
+            stack.push(SelectorByteItem::TailSlice(&complex.tail[tail_skip + 1..]));
+        }
+    } else if !complex.tail.is_empty() {
+        stack.push(SelectorByteItem::TailSlice(&complex.tail));
     }
     let init = std::mem::size_of::<ComplexSelector>().saturating_add(
         complex
@@ -746,7 +695,7 @@ fn complex_ast_bytes_except(complex: &ComplexSelector, skip_pos: usize) -> usize
     selector_inner_heap_bytes_bounded(stack, init, usize::MAX).unwrap_or(usize::MAX)
 }
 
-/// 迭代计算完整克隆一个 `CompoundSelector` 的精确堆字节占用（零调用栈递归）。
+/// 迭代计算完整克隆一个 `CompoundSelector` 的精确堆字节占用（`O(depth)` 切片游标栈，零调用栈递归）。
 pub(crate) fn compound_ast_bytes(comp: &CompoundSelector) -> usize {
     compound_ast_bytes_within(comp, usize::MAX).unwrap_or(usize::MAX)
 }
@@ -780,11 +729,12 @@ fn compound_ast_bytes_except_simple(comp: &CompoundSelector, skip_idx: usize) ->
             | ElementSelector::NoNamespaceUniversal => {}
         }
     }
-    let mut stack = Vec::new();
-    for (i, s) in comp.simples.iter().enumerate() {
-        if i != skip_idx {
-            stack.push(SelectorByteItem::Simple(s));
-        }
+    let mut stack = Vec::with_capacity(3);
+    if skip_idx > 0 {
+        stack.push(SelectorByteItem::SimpleSlice(&comp.simples[..skip_idx]));
+    }
+    if skip_idx + 1 < comp.simples.len() {
+        stack.push(SelectorByteItem::SimpleSlice(&comp.simples[skip_idx + 1..]));
     }
     if let Some(pe) = &comp.pseudo_element {
         stack.push(SelectorByteItem::PseudoElem(pe));

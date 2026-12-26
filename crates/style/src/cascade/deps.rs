@@ -657,7 +657,18 @@ enum AnalyzeMode {
 
 enum WorkItem<'a> {
     Complex(&'a ComplexSelector, AnalyzeMode),
+    ComplexSlice(&'a [ComplexSelector], AnalyzeMode),
+    TailSlice(&'a [(Combinator, CompoundSelector)], AnalyzeMode),
     Compound(&'a CompoundSelector, AnalyzeMode),
+    SimpleSlice {
+        simples: &'a [SimpleSelector],
+        mode: AnalyzeMode,
+        local_may_hit_subject: bool,
+    },
+    HasRelSlice {
+        rels: &'a [zenui_css::selector::RelativeSelector],
+        mode: AnalyzeMode,
+    },
 }
 
 /// 统一显式栈选择器依赖分析器：同时驱动 Phase 1 计划构建（无剪枝）与逐节点精细过滤。
@@ -729,9 +740,12 @@ fn analyze_selector_list_core(
         sink.mark_filterable_subbranches();
     }
     let mut any_branch_matched = false;
-    let mut stack: Vec<WorkItem<'_>> = Vec::with_capacity(selector.selectors.len() * 2);
-    for complex in selector.selectors.iter().rev() {
-        stack.push(WorkItem::Complex(complex, AnalyzeMode::Subject));
+    let mut stack: Vec<WorkItem<'_>> = Vec::new();
+    if !selector.selectors.is_empty() {
+        stack.push(WorkItem::ComplexSlice(
+            &selector.selectors,
+            AnalyzeMode::Subject,
+        ));
     }
 
     while let Some(item) = stack.pop() {
@@ -739,6 +753,89 @@ fn analyze_selector_list_core(
             return;
         }
         match item {
+            WorkItem::ComplexSlice(slice, mode) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(WorkItem::ComplexSlice(rest, mode));
+                    }
+                    stack.push(WorkItem::Complex(first, mode));
+                }
+            }
+            WorkItem::TailSlice(slice, mode) => {
+                if let Some(((_, comp), rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(WorkItem::TailSlice(rest, mode));
+                    }
+                    stack.push(WorkItem::Compound(comp, mode));
+                }
+            }
+            WorkItem::HasRelSlice { rels, mode } => {
+                if let Some((rel, rest)) = rels.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(WorkItem::HasRelSlice { rels: rest, mode });
+                    }
+                    match mode {
+                        AnalyzeMode::Subject => {
+                            let leading = rel.leading.unwrap_or(Combinator::Descendant);
+                            if is_sibling_combinator(leading)
+                                || has_sibling_combinator(&rel.selector.tail)
+                            {
+                                sink.mark_sibling_relation();
+                            }
+                            if rel.selector.tail.is_empty()
+                                && sink.check_canonicalize_transient(&rel.selector.head)
+                                && let Some(canonical) =
+                                    try_canonicalize_local_compound(&rel.selector.head)
+                            {
+                                let axis = match leading {
+                                    Combinator::Child => RelationAxis::Child,
+                                    Combinator::Descendant => RelationAxis::Descendant,
+                                    Combinator::NextSibling => RelationAxis::NextSibling,
+                                    Combinator::SubsequentSibling => RelationAxis::Following,
+                                };
+                                sink.add_axis_compound(axis, canonical);
+                            } else if !sink.aborted() {
+                                sink.mark_structural();
+                                sink.mark_complex_has();
+                                if !rel.selector.tail.is_empty() {
+                                    stack.push(WorkItem::TailSlice(
+                                        &rel.selector.tail,
+                                        AnalyzeMode::NonSubjectForward,
+                                    ));
+                                }
+                                stack.push(WorkItem::Compound(
+                                    &rel.selector.head,
+                                    AnalyzeMode::NonSubjectForward,
+                                ));
+                            }
+                        }
+                        AnalyzeMode::NonSubjectBackward | AnalyzeMode::SelfReentry => {
+                            if is_sibling_combinator(rel.leading.unwrap_or(Combinator::Descendant))
+                            {
+                                sink.mark_sibling_relation();
+                            }
+                            stack.push(WorkItem::Complex(&rel.selector, AnalyzeMode::SelfReentry));
+                        }
+                        AnalyzeMode::NonSubjectForward => {
+                            if is_sibling_combinator(rel.leading.unwrap_or(Combinator::Descendant))
+                                || has_sibling_combinator(&rel.selector.tail)
+                            {
+                                sink.mark_sibling_relation();
+                            }
+                            if !rel.selector.tail.is_empty() {
+                                stack.push(WorkItem::TailSlice(
+                                    &rel.selector.tail,
+                                    AnalyzeMode::NonSubjectForward,
+                                ));
+                            }
+                            stack.push(WorkItem::Compound(
+                                &rel.selector.head,
+                                AnalyzeMode::NonSubjectForward,
+                            ));
+                        }
+                    }
+                }
+            }
             WorkItem::Complex(complex, AnalyzeMode::Subject) => {
                 if matches!(
                     complex.subject().pseudo_element.as_ref(),
@@ -776,15 +873,14 @@ fn analyze_selector_list_core(
                         sink.add_axis_compound(axis, canonical);
                     } else if !sink.aborted() {
                         sink.mark_structural();
+                        let mids = &complex.tail[..complex.tail.len() - 1];
+                        if !mids.is_empty() {
+                            stack.push(WorkItem::TailSlice(mids, AnalyzeMode::NonSubjectBackward));
+                        }
                         stack.push(WorkItem::Compound(
                             &complex.head,
                             AnalyzeMode::NonSubjectBackward,
                         ));
-                        stack.extend(
-                            complex.tail[..complex.tail.len() - 1].iter().map(|(_, m)| {
-                                WorkItem::Compound(m, AnalyzeMode::NonSubjectBackward)
-                            }),
-                        );
                     }
                 }
                 stack.push(WorkItem::Compound(complex.subject(), AnalyzeMode::Subject));
@@ -796,13 +892,10 @@ fn analyze_selector_list_core(
                 if has_sibling_combinator(&complex.tail) {
                     sink.mark_sibling_relation();
                 }
+                if !complex.tail.is_empty() {
+                    stack.push(WorkItem::TailSlice(&complex.tail, mode));
+                }
                 stack.push(WorkItem::Compound(&complex.head, mode));
-                stack.extend(
-                    complex
-                        .tail
-                        .iter()
-                        .map(|(_, c)| WorkItem::Compound(c, mode)),
-                );
             }
             WorkItem::Complex(complex, AnalyzeMode::NonSubjectForward) => {
                 if has_sibling_combinator(&complex.tail) {
@@ -814,16 +907,33 @@ fn analyze_selector_list_core(
                 ));
                 if !complex.tail.is_empty() {
                     sink.mark_filterable_subbranches();
+                    let mids = &complex.tail[..complex.tail.len() - 1];
+                    if !mids.is_empty() {
+                        stack.push(WorkItem::TailSlice(mids, AnalyzeMode::SelfReentry));
+                    }
                     stack.push(WorkItem::Compound(&complex.head, AnalyzeMode::SelfReentry));
-                    stack.extend(
-                        complex.tail[..complex.tail.len() - 1]
-                            .iter()
-                            .map(|(_, mid)| WorkItem::Compound(mid, AnalyzeMode::SelfReentry)),
-                    );
                 }
             }
-            WorkItem::Compound(comp, AnalyzeMode::Subject) => {
-                for simple in &comp.simples {
+            WorkItem::Compound(comp, mode) => {
+                if comp.simples.is_empty() {
+                    continue;
+                }
+                let local_may_hit_subject = matches!(mode, AnalyzeMode::SelfReentry)
+                    && filter_node
+                        .is_none_or(|(node, ci)| compound_static_may_match(comp, node, ci));
+                stack.push(WorkItem::SimpleSlice {
+                    simples: &comp.simples,
+                    mode,
+                    local_may_hit_subject,
+                });
+            }
+            WorkItem::SimpleSlice {
+                mut simples,
+                mode: AnalyzeMode::Subject,
+                ..
+            } => {
+                while let Some((simple, rest)) = simples.split_first() {
+                    simples = rest;
                     if let SimpleSelector::Attribute(attr) = simple {
                         let flag = presence_attr_state_flag(&attr.name);
                         if !flag.is_empty() {
@@ -839,60 +949,73 @@ fn analyze_selector_list_core(
                             if list.len() > 1 {
                                 sink.mark_filterable_subbranches();
                             }
-                            for branch in list {
-                                stack.push(WorkItem::Complex(branch, AnalyzeMode::Subject));
+                            if !list.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::Subject,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack.push(WorkItem::ComplexSlice(list, AnalyzeMode::Subject));
+                                break;
                             }
                         }
                         PseudoClass::Not(list) => {
                             if !list.is_empty() {
                                 sink.mark_filterable_subbranches();
-                            }
-                            for branch in list {
-                                stack.push(WorkItem::Complex(branch, AnalyzeMode::Subject));
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::Subject,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack.push(WorkItem::ComplexSlice(list, AnalyzeMode::Subject));
+                                break;
                             }
                         }
                         PseudoClass::Has(rels) => {
-                            for rel in rels {
-                                let leading = rel.leading.unwrap_or(Combinator::Descendant);
-                                if is_sibling_combinator(leading)
-                                    || has_sibling_combinator(&rel.selector.tail)
-                                {
-                                    sink.mark_sibling_relation();
+                            if !rels.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::Subject,
+                                        local_may_hit_subject: false,
+                                    });
                                 }
-                                if rel.selector.tail.is_empty()
-                                    && sink.check_canonicalize_transient(&rel.selector.head)
-                                    && let Some(canonical) =
-                                        try_canonicalize_local_compound(&rel.selector.head)
-                                {
-                                    let axis = match leading {
-                                        Combinator::Child => RelationAxis::Child,
-                                        Combinator::Descendant => RelationAxis::Descendant,
-                                        Combinator::NextSibling => RelationAxis::NextSibling,
-                                        Combinator::SubsequentSibling => RelationAxis::Following,
-                                    };
-                                    sink.add_axis_compound(axis, canonical);
-                                } else if !sink.aborted() {
-                                    sink.mark_structural();
-                                    sink.mark_complex_has();
-                                    stack.push(WorkItem::Compound(
-                                        &rel.selector.head,
-                                        AnalyzeMode::NonSubjectForward,
-                                    ));
-                                    stack.extend(rel.selector.tail.iter().map(|(_, c)| {
-                                        WorkItem::Compound(c, AnalyzeMode::NonSubjectForward)
-                                    }));
-                                }
+                                stack.push(WorkItem::HasRelSlice {
+                                    rels,
+                                    mode: AnalyzeMode::Subject,
+                                });
+                                break;
                             }
                         }
                         PseudoClass::HostSelector(inner) => {
                             sink.add_self_states(PseudoStateFlags::HOST);
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode: AnalyzeMode::Subject,
+                                    local_may_hit_subject: false,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, AnalyzeMode::Subject));
+                            break;
                         }
                         PseudoClass::HostContext(inner) => {
                             sink.mark_structural();
                             sink.mark_filterable_subbranches();
                             sink.add_self_states(PseudoStateFlags::HOST);
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode: AnalyzeMode::Subject,
+                                    local_may_hit_subject: false,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, AnalyzeMode::SelfReentry));
+                            break;
                         }
                         PseudoClass::NthChildOf(_, filter)
                         | PseudoClass::NthLastChildOf(_, filter) => {
@@ -900,11 +1023,18 @@ fn analyze_selector_list_core(
                             sink.mark_sibling_position();
                             sink.mark_sibling_relation();
                             sink.mark_filterable_subbranches();
-                            stack.extend(
-                                filter
-                                    .iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
-                            );
+                            if !filter.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::Subject,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack
+                                    .push(WorkItem::ComplexSlice(filter, AnalyzeMode::SelfReentry));
+                                break;
+                            }
                         }
                         PseudoClass::FirstChild
                         | PseudoClass::LastChild
@@ -936,15 +1066,14 @@ fn analyze_selector_list_core(
                     }
                 }
             }
-            WorkItem::Compound(
-                comp,
-                mode @ (AnalyzeMode::NonSubjectBackward | AnalyzeMode::SelfReentry),
-            ) => {
+            WorkItem::SimpleSlice {
+                mut simples,
+                mode: mode @ (AnalyzeMode::NonSubjectBackward | AnalyzeMode::SelfReentry),
+                local_may_hit_subject,
+            } => {
                 let is_reentry = matches!(mode, AnalyzeMode::SelfReentry);
-                let local_may_hit_subject = is_reentry
-                    && filter_node
-                        .is_none_or(|(node, ci)| compound_static_may_match(comp, node, ci));
-                for simple in &comp.simples {
+                while let Some((simple, rest)) = simples.split_first() {
+                    simples = rest;
                     if let SimpleSelector::Attribute(attr) = simple {
                         let flag = presence_attr_state_flag(&attr.name);
                         if !flag.is_empty() && (!is_reentry || local_may_hit_subject) {
@@ -970,16 +1099,16 @@ fn analyze_selector_list_core(
                                 sink.mark_filterable_subbranches();
                             }
                             sink.mark_complex_has();
-                            for rel in rels {
-                                if is_sibling_combinator(
-                                    rel.leading.unwrap_or(Combinator::Descendant),
-                                ) {
-                                    sink.mark_sibling_relation();
+                            if !rels.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode,
+                                        local_may_hit_subject,
+                                    });
                                 }
-                                stack.push(WorkItem::Complex(
-                                    &rel.selector,
-                                    AnalyzeMode::SelfReentry,
-                                ));
+                                stack.push(WorkItem::HasRelSlice { rels, mode });
+                                break;
                             }
                         }
                         PseudoClass::NthChildOf(_, filter)
@@ -989,11 +1118,18 @@ fn analyze_selector_list_core(
                             }
                             sink.mark_sibling_position();
                             sink.mark_sibling_relation();
-                            stack.extend(
-                                filter
-                                    .iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
-                            );
+                            if !filter.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode,
+                                        local_may_hit_subject,
+                                    });
+                                }
+                                stack
+                                    .push(WorkItem::ComplexSlice(filter, AnalyzeMode::SelfReentry));
+                                break;
+                            }
                         }
                         PseudoClass::FirstChild
                         | PseudoClass::LastChild
@@ -1010,17 +1146,40 @@ fn analyze_selector_list_core(
                         PseudoClass::Is(list)
                         | PseudoClass::Where(list)
                         | PseudoClass::Not(list) => {
-                            stack.extend(list.iter().map(|b| WorkItem::Complex(b, mode)));
+                            if !list.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode,
+                                        local_may_hit_subject,
+                                    });
+                                }
+                                stack.push(WorkItem::ComplexSlice(list, mode));
+                                break;
+                            }
                         }
                         PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode,
+                                    local_may_hit_subject,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, mode));
+                            break;
                         }
                         _ => {}
                     }
                 }
             }
-            WorkItem::Compound(comp, AnalyzeMode::NonSubjectForward) => {
-                for simple in &comp.simples {
+            WorkItem::SimpleSlice {
+                mut simples,
+                mode: AnalyzeMode::NonSubjectForward,
+                ..
+            } => {
+                while let Some((simple, rest)) = simples.split_first() {
+                    simples = rest;
                     let SimpleSelector::PseudoClass(pc) = simple else {
                         continue;
                     };
@@ -1028,27 +1187,36 @@ fn analyze_selector_list_core(
                         PseudoClass::Is(list)
                         | PseudoClass::Where(list)
                         | PseudoClass::Not(list) => {
-                            stack.extend(
-                                list.iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::NonSubjectForward)),
-                            );
+                            if !list.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::NonSubjectForward,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack.push(WorkItem::ComplexSlice(
+                                    list,
+                                    AnalyzeMode::NonSubjectForward,
+                                ));
+                                break;
+                            }
                         }
                         PseudoClass::Has(rels) => {
                             sink.mark_complex_has();
-                            for rel in rels {
-                                if is_sibling_combinator(
-                                    rel.leading.unwrap_or(Combinator::Descendant),
-                                ) || has_sibling_combinator(&rel.selector.tail)
-                                {
-                                    sink.mark_sibling_relation();
+                            if !rels.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::NonSubjectForward,
+                                        local_may_hit_subject: false,
+                                    });
                                 }
-                                stack.push(WorkItem::Compound(
-                                    &rel.selector.head,
-                                    AnalyzeMode::NonSubjectForward,
-                                ));
-                                stack.extend(rel.selector.tail.iter().map(|(_, c)| {
-                                    WorkItem::Compound(c, AnalyzeMode::NonSubjectForward)
-                                }));
+                                stack.push(WorkItem::HasRelSlice {
+                                    rels,
+                                    mode: AnalyzeMode::NonSubjectForward,
+                                });
+                                break;
                             }
                         }
                         PseudoClass::NthChildOf(_, filter)
@@ -1056,11 +1224,18 @@ fn analyze_selector_list_core(
                             sink.mark_sibling_position();
                             sink.mark_sibling_relation();
                             sink.mark_filterable_subbranches();
-                            stack.extend(
-                                filter
-                                    .iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
-                            );
+                            if !filter.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::NonSubjectForward,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack
+                                    .push(WorkItem::ComplexSlice(filter, AnalyzeMode::SelfReentry));
+                                break;
+                            }
                         }
                         PseudoClass::FirstChild
                         | PseudoClass::LastChild
@@ -1075,11 +1250,27 @@ fn analyze_selector_list_core(
                             sink.mark_sibling_position();
                         }
                         PseudoClass::HostSelector(inner) => {
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode: AnalyzeMode::NonSubjectForward,
+                                    local_may_hit_subject: false,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, AnalyzeMode::NonSubjectForward));
+                            break;
                         }
                         PseudoClass::HostContext(inner) => {
                             sink.mark_filterable_subbranches();
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode: AnalyzeMode::NonSubjectForward,
+                                    local_may_hit_subject: false,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, AnalyzeMode::SelfReentry));
+                            break;
                         }
                         PseudoClass::Scope => sink.add_self_states(PseudoStateFlags::SCOPE),
                         PseudoClass::ReadOnly | PseudoClass::ReadWrite => {

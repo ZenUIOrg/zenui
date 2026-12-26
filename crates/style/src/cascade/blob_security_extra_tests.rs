@@ -1244,4 +1244,84 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
         "500-deep descendant pruning must be linear, took {:?}",
         t_desc.elapsed()
     );
+
+    // 5. Wide `List` (200k items) hits `MAX_ENCODED_KEY_BYTES` in `O(depth)` encoder stack without OOM,
+    //    and wide mixed selector (`.a .c×40k, .p`) prunes cleanly in `O(depth)` cursor stack.
+    let mut w_wide_val = BlobWriter::new();
+    w_wide_val.write_bytes(&MAGIC_INLINE);
+    w_wide_val.write_u32(BLOB_ABI_HASH);
+    w_wide_val.write_varint(1);
+    w_wide_val.write_varint(1);
+    w_wide_val.write_bytes(b"a");
+    w_wide_val.write_varint(0);
+    w_wide_val.write_varint(1);
+    w_wide_val.write_u8(0);
+    w_wide_val.write_opt_varint(None);
+    w_wide_val.write_u8(12); // CssValue::List
+    w_wide_val.write_u8(0); // Space
+    w_wide_val.write_varint(200_000);
+    for _ in 0..200_000 {
+        w_wide_val.write_u8(2); // Ident("a")
+        w_wide_val.write_varint(0);
+    }
+    w_wide_val.write_varint(1);
+    w_wide_val.write_bool(false);
+    w_wide_val.write_u8(0);
+    w_wide_val.write_u16(StandardProperty::FontFamily as u16);
+    w_wide_val.write_u8(13);
+    w_wide_val.write_varint(0);
+    assert!(matches!(
+        decode_inline_decls(w_wide_val.as_slice()),
+        Err(super::super::sheet::SheetParseError::Intern(
+            super::super::value::DeclInternError::ValueCapacity
+        ))
+    ));
+
+    let mut w_wide_sel = BlobWriter::new();
+    w_wide_sel.write_bytes(&MAGIC_SHEET);
+    w_wide_sel.write_u32(BLOB_ABI_HASH);
+    w_wide_sel.write_u8(0);
+    w_wide_sel.write_varint(3);
+    for s in ["a", "c", "p"] {
+        w_wide_sel.write_varint(s.len());
+        w_wide_sel.write_bytes(s.as_bytes());
+    }
+    w_wide_sel.write_varint(0);
+    w_wide_sel.write_varint(0);
+    w_wide_sel.write_varint(1); // 1 rule with `.a .c×40000, .p`
+    w_wide_sel.write_u8(0);
+    w_wide_sel.write_opt_varint(None);
+    w_wide_sel.write_opt_varint(None);
+    w_wide_sel.write_varint(2);
+    // selector 0: `.a .c×40000`
+    w_wide_sel.write_u8(0);
+    w_wide_sel.write_varint(1);
+    w_wide_sel.write_u8(1);
+    w_wide_sel.write_varint(0);
+    w_wide_sel.write_bool(false);
+    w_wide_sel.write_varint(1);
+    w_wide_sel.write_u8(0); // Descendant
+    w_wide_sel.write_u8(0);
+    w_wide_sel.write_varint(40_000);
+    for _ in 0..40_000 {
+        w_wide_sel.write_u8(1);
+        w_wide_sel.write_varint(1);
+    }
+    w_wide_sel.write_bool(false);
+    // selector 1: `.p`
+    w_wide_sel.write_u8(0);
+    w_wide_sel.write_varint(1);
+    w_wide_sel.write_u8(1);
+    w_wide_sel.write_varint(2);
+    w_wide_sel.write_bool(false);
+    w_wide_sel.write_varint(0);
+    w_wide_sel.write_varint(0);
+    w_wide_sel.write_varint(0);
+    for _ in 0..5 {
+        w_wide_sel.write_varint(0);
+    }
+    let decoded_wide =
+        decode_compiled_sheet(w_wide_sel.as_slice()).expect("wide mixed selector decodes cleanly");
+    assert_eq!(decoded_wide.rule_count(), 1);
+    assert!(decoded_wide.targets_descendants());
 }

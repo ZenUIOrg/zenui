@@ -348,40 +348,37 @@ impl Sheet {
         // - 避免跨 `compile()` 持锁引发锁序倒挂；
         // - 并发满池竞态绝不在失败前污染底层三张全局池；
         // - 同 key 跨线程并发只允许首个线程执行 `compile()`，其余线程等待结果复用，杜绝失败分支泄漏三池条目；
-        // - 同线程同 key 重入时不自等条件变量，复用外层预占槽位直接编译并交接槽位计数，避免重入死锁与双重扣减；
-        // - RAII 守卫保证 `compile()` 返回 `Err` 或 panic 时必定归还尚未消费的预留槽位并唤醒等待线程。
+        // - 同线程同 key 重入（含 `A -> B -> A` 间接重入）直接返回 `SheetInternError::ReentrantCompile`，
+        //   既绝不自等条件变量死锁，也绝不二次执行 `compile()` 泄漏三池条目；
+        // - RAII 守卫保证 `compile()` 返回 `Err` 或 panic 时必定归还预留槽位并唤醒等待线程。
         let current_thread = std::thread::current().id();
         let key_owned: Vec<String> = canonical.iter().map(|s| (*s).to_owned()).collect();
-        let mut reservation: Option<PoolReservationGuard<'_>> = loop {
+        let mut reservation = loop {
             let wait_flight = {
                 let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
                 if let Some(&sheet) = state.entries.get(lookup_key) {
                     return Ok(Ok(sheet));
                 }
-                if let Some(entry) = state.in_flight.get(&key_owned) {
-                    if entry.flight.owner == current_thread {
-                        break None;
+                if let Some(flight) = state.in_flight.get(&key_owned) {
+                    if flight.owner == current_thread {
+                        return Ok(Err(SheetInternError::ReentrantCompile));
                     }
-                    Some(Arc::clone(&entry.flight))
+                    Some(Arc::clone(flight))
                 } else {
                     if state.entries.len().saturating_add(state.reserved) >= limit {
                         return Ok(Err(SheetInternError::Capacity { limit }));
                     }
                     state.reserved += 1;
                     let flight = Arc::new(InFlightCompile::new(current_thread));
-                    state.in_flight.insert(
-                        key_owned.clone(),
-                        InFlightEntry {
-                            flight: Arc::clone(&flight),
-                            slot_consumed: false,
-                        },
-                    );
-                    break Some(PoolReservationGuard {
+                    state
+                        .in_flight
+                        .insert(key_owned.clone(), Arc::clone(&flight));
+                    break PoolReservationGuard {
                         pool,
-                        key: key_owned.clone(),
+                        key: key_owned,
                         flight,
                         active: true,
-                    });
+                    };
                 }
             };
             if let Some(flight) = wait_flight {
@@ -391,20 +388,12 @@ impl Sheet {
 
         let compiled = compile()?;
 
-        let (sheet, finish_flight) = {
+        let sheet = {
             let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
-            let finish_flight = if let Some(guard) = reservation.as_mut() {
-                guard.active = false;
-                if let Some(removed) = state.in_flight.remove(&guard.key)
-                    && !removed.slot_consumed
-                {
-                    state.reserved = state.reserved.saturating_sub(1);
-                }
-                Some(Arc::clone(&guard.flight))
-            } else {
-                None
-            };
-            let sheet = if let Some(&existing) = state.entries.get(lookup_key) {
+            reservation.active = false;
+            state.reserved = state.reserved.saturating_sub(1);
+            state.in_flight.remove(&reservation.key);
+            if let Some(&existing) = state.entries.get(lookup_key) {
                 existing
             } else {
                 let leaked_strs: Vec<&'static str> = canonical
@@ -424,20 +413,10 @@ impl Sheet {
                 state
                     .entries
                     .insert(InternedTokens(leaked_tokens), static_sheet);
-                if reservation.is_none()
-                    && let Some(in_flight) = state.in_flight.get_mut(&key_owned)
-                    && !in_flight.slot_consumed
-                {
-                    in_flight.slot_consumed = true;
-                    state.reserved = state.reserved.saturating_sub(1);
-                }
                 static_sheet
-            };
-            (sheet, finish_flight)
+            }
         };
-        if let Some(flight) = finish_flight {
-            flight.finish();
-        }
+        reservation.flight.finish();
         Ok(Ok(sheet))
     }
 
@@ -572,28 +551,123 @@ impl Sheet {
         }
     }
 
-    /// 供 `view!` / `recipe!` 宏展开编译期 `ZCS1` 二进制载荷使用的按规范化 token 去重驻留入口。
+    /// 供 `view!` / `recipe!` 宏展开编译期 `ZCS1` 二进制载荷使用的按规范化 token 与载荷字节内容去重驻留入口。
     ///
-    /// 与 [`Self::interned_lowered_class`] 共用同一个确定性 Tailwind 下沉池：首次命中时零 CSS
-    /// 样式表词法/语法解析并经 Phase 1 `CapabilityMatrix::CURRENT` 单源门禁核验后原子水合
-    /// `ZCS1` 载荷，后续命中直接零锁复用 `&'static Sheet`。若解码或能力校验失败返回专用的
-    /// 无效载荷哨兵（不会伪装成池容量满载）。
+    /// 使用独立于确定性 Tailwind 下沉池（[`Self::interned_lowered_class`] /
+    /// [`Self::try_intern_lowered_class_with`]）的内容寻址驻留池：
+    /// - 跨 crate 相同规范化 token 集合与相同 `ZCS1` 字节内容复用同一 `&'static Sheet`；
+    /// - 不同载荷字节即使携带相同 token 集合也绝不互相覆盖，且绝不污染确定性 Tailwind 下沉池；
+    /// - 首次命中经 Phase 1 `CapabilityMatrix::CURRENT` 单源门禁核验后原子水合，失败返回专用的
+    ///   无效载荷哨兵（不会伪装成池容量满载）。
     pub fn interned_compiled_blob(
         tokens: &'static [&'static str],
         blob: &'static [u8],
     ) -> &'static Sheet {
-        let res = Self::try_intern_lowered_class_with(tokens, || {
-            super::blob_decode::decode_compiled_sheet_with_mode(
-                blob,
-                super::capability::SelectorCheckMode::Lowered,
-                true,
-            )
-        });
-        match res {
-            Ok(Ok(sheet)) => sheet,
-            Ok(Err(_)) => &Self::CLASS_POOL_OVERFLOW,
-            Err(_) => &Self::INVALID_COMPILED_BLOB,
+        let mut stack_buf = [""; 32];
+        let mut heap_buf: Vec<&str> = Vec::new();
+        let canonical: &[&str] = if tokens.len() <= stack_buf.len() {
+            let n = tokens.len();
+            stack_buf[..n].copy_from_slice(tokens);
+            let slice = &mut stack_buf[..n];
+            slice.sort_unstable();
+            let dedup_len = dedup_sorted_str_slice(slice);
+            &stack_buf[..dedup_len]
+        } else {
+            heap_buf.extend_from_slice(tokens);
+            heap_buf.sort_unstable();
+            heap_buf.dedup();
+            heap_buf.as_slice()
+        };
+        let lookup_wrapped = BorrowedBlobKey(canonical, blob);
+        let lookup_key: &dyn BlobKey = &lookup_wrapped;
+        let pool = compiled_blob_class_sheet_pool();
+        {
+            let state = pool.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&sheet) = state.entries.get(lookup_key) {
+                return sheet;
+            }
         }
+        let current_thread = std::thread::current().id();
+        let flight_key = (
+            canonical
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>(),
+            blob,
+        );
+        let mut reservation = loop {
+            let wait_flight = {
+                let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
+                if let Some(&sheet) = state.entries.get(lookup_key) {
+                    return sheet;
+                }
+                if let Some(flight) = state.in_flight.get(&flight_key) {
+                    if flight.owner == current_thread {
+                        return &Self::CLASS_POOL_OVERFLOW;
+                    }
+                    Some(Arc::clone(flight))
+                } else {
+                    if state.entries.len().saturating_add(state.reserved)
+                        >= MAX_INTERNED_CLASS_SHEETS
+                    {
+                        return &Self::CLASS_POOL_OVERFLOW;
+                    }
+                    state.reserved += 1;
+                    let flight = Arc::new(InFlightCompile::new(current_thread));
+                    state
+                        .in_flight
+                        .insert(flight_key.clone(), Arc::clone(&flight));
+                    break BlobReservationGuard {
+                        pool,
+                        key: flight_key,
+                        flight,
+                        active: true,
+                    };
+                }
+            };
+            if let Some(flight) = wait_flight {
+                flight.wait();
+            }
+        };
+
+        let Ok(compiled) = super::blob_decode::decode_compiled_sheet_with_mode(
+            blob,
+            super::capability::SelectorCheckMode::Lowered,
+            true,
+        ) else {
+            return &Self::INVALID_COMPILED_BLOB;
+        };
+
+        let sheet = {
+            let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
+            reservation.active = false;
+            state.reserved = state.reserved.saturating_sub(1);
+            state.in_flight.remove(&reservation.key);
+            if let Some(&existing) = state.entries.get(lookup_key) {
+                existing
+            } else {
+                let leaked_strs: Vec<&'static str> = canonical
+                    .iter()
+                    .map(|s| Box::leak((*s).to_owned().into_boxed_str()) as &'static str)
+                    .collect();
+                let leaked_tokens: &'static [&'static str] =
+                    Box::leak(leaked_strs.into_boxed_slice());
+                let leaked_compiled: &'static CompiledSheet = Box::leak(Box::new(compiled));
+                let static_sheet: &'static Sheet = Box::leak(Box::new(Self {
+                    source: SheetSource::CompiledClass {
+                        tokens: leaked_tokens,
+                        sheet: leaked_compiled,
+                    },
+                    hooks: &[],
+                }));
+                state
+                    .entries
+                    .insert(InternedBlobKey(leaked_tokens, blob), static_sheet);
+                static_sheet
+            }
+        };
+        reservation.flight.finish();
+        sheet
     }
 
     /// 将一张已编译样式表驻留到有界池中，供 [`super::ComposeInput`] 以 [`SheetRef`] 持有。
@@ -892,15 +966,10 @@ impl InFlightCompile {
     }
 }
 
-struct InFlightEntry {
-    flight: Arc<InFlightCompile>,
-    slot_consumed: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct ClassSheetPool {
     entries: HashMap<InternedTokens, &'static Sheet>,
-    in_flight: HashMap<Vec<String>, InFlightEntry>,
+    in_flight: HashMap<Vec<String>, Arc<InFlightCompile>>,
     reserved: usize,
 }
 
@@ -927,15 +996,119 @@ impl Drop for PoolReservationGuard<'_> {
         if self.active {
             {
                 let mut state = self.pool.write().unwrap_or_else(PoisonError::into_inner);
-                if let Some(removed) = state.in_flight.remove(&self.key)
-                    && !removed.slot_consumed
-                {
-                    state.reserved = state.reserved.saturating_sub(1);
-                }
+                state.reserved = state.reserved.saturating_sub(1);
+                state.in_flight.remove(&self.key);
             }
             self.flight.finish();
         }
     }
+}
+
+trait BlobKey {
+    fn tokens(&self) -> &[&str];
+    fn blob(&self) -> &[u8];
+}
+
+struct BorrowedBlobKey<'a>(&'a [&'a str], &'a [u8]);
+
+impl BlobKey for BorrowedBlobKey<'_> {
+    #[inline]
+    fn tokens(&self) -> &[&str] {
+        self.0
+    }
+    #[inline]
+    fn blob(&self) -> &[u8] {
+        self.1
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InternedBlobKey(&'static [&'static str], &'static [u8]);
+
+impl BlobKey for InternedBlobKey {
+    #[inline]
+    fn tokens(&self) -> &[&str] {
+        self.0
+    }
+    #[inline]
+    fn blob(&self) -> &[u8] {
+        self.1
+    }
+}
+
+impl<'a> Borrow<dyn BlobKey + 'a> for InternedBlobKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn BlobKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn BlobKey + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.tokens() == other.tokens()
+            && (std::ptr::eq(self.blob(), other.blob()) || self.blob() == other.blob())
+    }
+}
+
+impl Eq for dyn BlobKey + '_ {}
+
+impl Hash for dyn BlobKey + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tokens().hash(state);
+        self.blob().hash(state);
+    }
+}
+
+impl PartialEq for InternedBlobKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && (std::ptr::eq(self.1, other.1) || self.1 == other.1)
+    }
+}
+
+impl Eq for InternedBlobKey {}
+
+impl Hash for InternedBlobKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+#[derive(Default)]
+struct CompiledBlobClassPool {
+    entries: HashMap<InternedBlobKey, &'static Sheet>,
+    in_flight: HashMap<(Vec<String>, &'static [u8]), Arc<InFlightCompile>>,
+    reserved: usize,
+}
+
+struct BlobReservationGuard<'a> {
+    pool: &'a RwLock<CompiledBlobClassPool>,
+    key: (Vec<String>, &'static [u8]),
+    flight: Arc<InFlightCompile>,
+    active: bool,
+}
+
+impl Drop for BlobReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            {
+                let mut state = self.pool.write().unwrap_or_else(PoisonError::into_inner);
+                state.reserved = state.reserved.saturating_sub(1);
+                state.in_flight.remove(&self.key);
+            }
+            self.flight.finish();
+        }
+    }
+}
+
+static COMPILED_BLOB_CLASS_SHEETS: OnceLock<RwLock<CompiledBlobClassPool>> = OnceLock::new();
+
+fn compiled_blob_class_sheet_pool() -> &'static RwLock<CompiledBlobClassPool> {
+    COMPILED_BLOB_CLASS_SHEETS.get_or_init(|| RwLock::new(CompiledBlobClassPool::default()))
 }
 
 static LOWERED_CLASS_SHEETS: OnceLock<RwLock<ClassSheetPool>> = OnceLock::new();

@@ -1456,7 +1456,7 @@ fn property_union_dedup_custom_prop_budget_media_diag_and_clamp() {
     w_clamp.write_bool(false);
     w_clamp.write_u8(0);
     w_clamp.write_u16(StandardProperty::Width as u16);
-    w_clamp.write_u8(13);
+    w_clamp.write_u8(12);
     w_clamp.write_varint(0);
     let err_clamp = decode_inline_decls(w_clamp.as_slice())
         .unwrap_err()

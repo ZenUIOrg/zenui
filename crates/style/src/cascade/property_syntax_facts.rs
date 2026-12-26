@@ -256,19 +256,23 @@ pub(super) fn visit_public_syntax_components<'a>(
     syntax: &'a PropertySyntax,
     mut on_comp: impl FnMut(SyntaxComponentRef<'a>) -> bool,
 ) -> Option<bool> {
-    let mut stack = vec![syntax];
+    let mut stack = vec![std::slice::from_ref(syntax)];
     let mut count = 0usize;
     let mut matched = false;
     let mut seen_typed: u64 = 0;
-    while let Some(node) = stack.pop() {
+    while let Some(slice) = stack.pop() {
+        let Some((node, rest)) = slice.split_first() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            stack.push(rest);
+        }
         match node {
             PropertySyntax::Union(branches) => {
                 if branches.is_empty() {
                     return None;
                 }
-                for branch in branches.iter().rev() {
-                    stack.push(branch);
-                }
+                stack.push(branches.as_slice());
             }
             PropertySyntax::Multiplier(inner, sep) => {
                 let multiplier = match sep {
