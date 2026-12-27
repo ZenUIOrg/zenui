@@ -16,6 +16,18 @@ fn check_out_cap(out: &str) -> Result<(), DeclInternError> {
     Ok(())
 }
 
+/// 在写入任意可变长字符串前预检拼接后长度，杜绝巨型串在截断报错前先触发越界堆分配。
+fn preflight_cap(out: &str, add_bytes: usize) -> Result<(), DeclInternError> {
+    let projected = out
+        .len()
+        .checked_add(add_bytes)
+        .ok_or(DeclInternError::ValueCapacity)?;
+    if projected > MAX_ENCODED_KEY_BYTES {
+        return Err(DeclInternError::ValueCapacity);
+    }
+    Ok(())
+}
+
 fn write_finite_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
     if !v.is_finite() {
         return Err(DeclInternError::NonFiniteNumber);
@@ -36,10 +48,12 @@ fn write_calc_f64_key(v: f64, out: &mut String) -> Result<(), DeclInternError> {
 
 enum EncodeTask<'a> {
     Value(&'a CssValue),
+    ValueSlice(&'a [CssValue]),
     Calc(&'a CalcExpr),
+    CalcCommaSlice(&'a [CalcExpr]),
+    MathArgSlice(&'a [CalcMathArg]),
     OptValue(Option<&'a CssValue>),
     Char(char),
-    Keyword(&'a str),
     RawSuffix(Option<&'a str>),
 }
 
@@ -49,11 +63,9 @@ pub(crate) fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), D
         check_out_cap(out)?;
         match task {
             EncodeTask::Char(c) => out.push(c),
-            EncodeTask::Keyword(kw) => {
-                let _ = write!(out, "k{}:{kw}", kw.len());
-            }
             EncodeTask::RawSuffix(raw) => {
                 if let Some(r) = raw {
+                    preflight_cap(out, r.len().saturating_add(3))?;
                     let _ = write!(out, "|R{}:{r}", r.len());
                 } else {
                     out.push_str("|R0");
@@ -68,7 +80,42 @@ pub(crate) fn encode_css_value(val: &CssValue, out: &mut String) -> Result<(), D
                 }
             }
             EncodeTask::Value(v) => encode_value_step(v, out, &mut stack)?,
+            EncodeTask::ValueSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(EncodeTask::ValueSlice(rest));
+                    }
+                    encode_value_step(first, out, &mut stack)?;
+                }
+            }
             EncodeTask::Calc(e) => encode_calc_step(e, out, &mut stack)?,
+            EncodeTask::CalcCommaSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(EncodeTask::CalcCommaSlice(rest));
+                    }
+                    out.push(',');
+                    encode_calc_step(first, out, &mut stack)?;
+                }
+            }
+            EncodeTask::MathArgSlice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(EncodeTask::MathArgSlice(rest));
+                    }
+                    out.push(',');
+                    match first {
+                        CalcMathArg::Keyword(kw) => {
+                            preflight_cap(out, kw.len().saturating_add(2))?;
+                            let _ = write!(out, "k{}:{kw}", kw.len());
+                        }
+                        CalcMathArg::Expr(e) => {
+                            out.push('e');
+                            encode_calc_step(e, out, &mut stack)?;
+                        }
+                    }
+                }
+            }
         }
         check_out_cap(out)?;
     }
@@ -86,9 +133,11 @@ fn encode_value_step<'a>(
             let _ = write!(out, "W{w:?};");
         }
         CssValue::Ident(s) => {
+            preflight_cap(out, s.len().saturating_add(3))?;
             let _ = write!(out, "I{}:{s};", s.len());
         }
         CssValue::String(s) => {
+            preflight_cap(out, s.len().saturating_add(3))?;
             let _ = write!(out, "S{}:{s};", s.len());
         }
         CssValue::Number(v) => {
@@ -102,17 +151,19 @@ fn encode_value_step<'a>(
             out.push(';');
         }
         CssValue::Dimension { value, unit } => {
+            let u = unit.as_str();
+            preflight_cap(out, u.len().saturating_add(20))?;
             out.push('D');
             write_finite_f64_key(*value, out)?;
-            let u = unit.as_str();
             let _ = write!(out, ":{}:{u};", u.len());
         }
-        CssValue::Color(c) => encode_color_step(c, out, stack),
+        CssValue::Color(c) => encode_color_step(c, out, stack)?,
         CssValue::Var {
             name,
             fallback,
             fallback_raw,
         } => {
+            preflight_cap(out, name.len().saturating_add(3))?;
             let _ = write!(out, "V{}:{name}(", name.len());
             stack.push(EncodeTask::Char(')'));
             stack.push(EncodeTask::RawSuffix(fallback_raw.as_deref()));
@@ -134,10 +185,11 @@ fn encode_value_step<'a>(
             out.push(';');
         }
         CssValue::Function { name, args } => {
+            preflight_cap(out, name.len().saturating_add(4))?;
             let _ = write!(out, "F{}:{name}[{}:", name.len(), args.len());
             stack.push(EncodeTask::Char(']'));
-            for a in args.iter().rev() {
-                stack.push(EncodeTask::Value(a));
+            if !args.is_empty() {
+                stack.push(EncodeTask::ValueSlice(args));
             }
         }
         CssValue::ParenBlock(inner) => {
@@ -151,6 +203,7 @@ fn encode_value_step<'a>(
             stack.push(EncodeTask::Value(inner));
         }
         CssValue::RawTokens(raw) => {
+            preflight_cap(out, raw.len().saturating_add(3))?;
             let _ = write!(out, "T{}:{raw};", raw.len());
         }
         CssValue::List { separator, items } => {
@@ -160,21 +213,26 @@ fn encode_value_step<'a>(
             };
             let _ = write!(out, "L{sep}[{}:", items.len());
             stack.push(EncodeTask::Char(']'));
-            for item in items.iter().rev() {
-                stack.push(EncodeTask::Value(item));
+            if !items.is_empty() {
+                stack.push(EncodeTask::ValueSlice(items));
             }
         }
         CssValue::Delim(ch) => {
             let _ = write!(out, "X{ch};");
         }
         CssValue::Hash(h) => {
+            preflight_cap(out, h.len().saturating_add(3))?;
             let _ = write!(out, "H{}:{h};", h.len());
         }
     }
     Ok(())
 }
 
-fn encode_color_step<'a>(color: &'a CssColor, out: &mut String, stack: &mut Vec<EncodeTask<'a>>) {
+fn encode_color_step<'a>(
+    color: &'a CssColor,
+    out: &mut String,
+    stack: &mut Vec<EncodeTask<'a>>,
+) -> Result<(), DeclInternError> {
     match color {
         CssColor::Hex(rgba) => {
             let _ = write!(
@@ -184,6 +242,12 @@ fn encode_color_step<'a>(color: &'a CssColor, out: &mut String, stack: &mut Vec<
             );
         }
         CssColor::Named { name, raw, .. } => {
+            preflight_cap(
+                out,
+                name.len()
+                    .saturating_add(raw.as_deref().map_or(0, str::len))
+                    .saturating_add(6),
+            )?;
             let _ = write!(out, "KN{}:{name}", name.len());
             if let Some(r) = raw {
                 let _ = write!(out, "~{}:{r}", r.len());
@@ -191,6 +255,7 @@ fn encode_color_step<'a>(color: &'a CssColor, out: &mut String, stack: &mut Vec<
             out.push(';');
         }
         CssColor::CurrentColor(raw) => {
+            preflight_cap(out, raw.as_deref().map_or(0, str::len).saturating_add(5))?;
             out.push_str("KC");
             if let Some(r) = raw {
                 let _ = write!(out, "~{}:{r}", r.len());
@@ -198,6 +263,7 @@ fn encode_color_step<'a>(color: &'a CssColor, out: &mut String, stack: &mut Vec<
             out.push(';');
         }
         CssColor::System { color, raw } => {
+            preflight_cap(out, raw.as_deref().map_or(0, str::len).saturating_add(32))?;
             let _ = write!(out, "KS{color:?}");
             if let Some(r) = raw {
                 let _ = write!(out, "~{}:{r}", r.len());
@@ -205,6 +271,7 @@ fn encode_color_step<'a>(color: &'a CssColor, out: &mut String, stack: &mut Vec<
             out.push(';');
         }
         CssColor::WebkitLink { active, raw } => {
+            preflight_cap(out, raw.as_deref().map_or(0, str::len).saturating_add(7))?;
             out.push_str(if *active { "KWL1" } else { "KWL0" });
             if let Some(r) = raw {
                 let _ = write!(out, "~{}:{r}", r.len());
@@ -253,6 +320,7 @@ fn encode_color_step<'a>(color: &'a CssColor, out: &mut String, stack: &mut Vec<
             push_mix_stop(left, stack);
         }
     }
+    Ok(())
 }
 
 fn push_mix_stop<'a>(stop: &'a ColorMixStop, stack: &mut Vec<EncodeTask<'a>>) {
@@ -279,9 +347,10 @@ fn encode_calc_step<'a>(
             write_calc_f64_key(*v, out)?;
         }
         CalcExpr::Dimension { value, unit } => {
+            let u = unit.as_str();
+            preflight_cap(out, u.len().saturating_add(20))?;
             out.push('d');
             write_calc_f64_key(*value, out)?;
-            let u = unit.as_str();
             let _ = write!(out, ":{}:{u};", u.len());
         }
         CalcExpr::SizeKeyword => out.push_str("sz;"),
@@ -290,6 +359,7 @@ fn encode_calc_step<'a>(
             fallback,
             fallback_raw,
         } => {
+            preflight_cap(out, name.len().saturating_add(3))?;
             let _ = write!(out, "v{}:{name}(", name.len());
             stack.push(EncodeTask::Char(')'));
             stack.push(EncodeTask::RawSuffix(fallback_raw.as_deref()));
@@ -331,17 +401,15 @@ fn encode_calc_step<'a>(
         CalcExpr::Min(xs) => {
             let _ = write!(out, "min[{}", xs.len());
             stack.push(EncodeTask::Char(']'));
-            for x in xs.iter().rev() {
-                stack.push(EncodeTask::Calc(x));
-                stack.push(EncodeTask::Char(','));
+            if !xs.is_empty() {
+                stack.push(EncodeTask::CalcCommaSlice(xs));
             }
         }
         CalcExpr::Max(xs) => {
             let _ = write!(out, "max[{}", xs.len());
             stack.push(EncodeTask::Char(']'));
-            for x in xs.iter().rev() {
-                stack.push(EncodeTask::Calc(x));
-                stack.push(EncodeTask::Char(','));
+            if !xs.is_empty() {
+                stack.push(EncodeTask::CalcCommaSlice(xs));
             }
         }
         CalcExpr::Clamp(a, b, c) => {
@@ -354,19 +422,11 @@ fn encode_calc_step<'a>(
             stack.push(EncodeTask::Calc(a));
         }
         CalcExpr::MathFn { name, args } => {
+            preflight_cap(out, name.len().saturating_add(6))?;
             let _ = write!(out, "mfn{}:{name}[{}", name.len(), args.len());
             stack.push(EncodeTask::Char(']'));
-            for arg in args.iter().rev() {
-                match arg {
-                    CalcMathArg::Keyword(kw) => {
-                        stack.push(EncodeTask::Keyword(kw));
-                    }
-                    CalcMathArg::Expr(e) => {
-                        stack.push(EncodeTask::Calc(e));
-                        stack.push(EncodeTask::Char('e'));
-                    }
-                }
-                stack.push(EncodeTask::Char(','));
+            if !args.is_empty() {
+                stack.push(EncodeTask::MathArgSlice(args));
             }
         }
     }

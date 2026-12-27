@@ -240,6 +240,14 @@ pub(crate) fn parse_declaration_list(
             !is_end && stack.is_empty() && matches!(tokens[idx].token, CssToken::Semicolon);
         if !is_end && !is_semi {
             match tokens[idx].token {
+                CssToken::Url(_) => {
+                    if stack.len() >= MAX_VALUE_DEPTH {
+                        return Err(ParseError::new(
+                            "CSS declaration nesting exceeds maximum depth",
+                            tokens[idx].span.offset,
+                        ));
+                    }
+                }
                 CssToken::LeftParen | CssToken::Function(_) => {
                     if stack.len() >= MAX_VALUE_DEPTH {
                         return Err(ParseError::new(
@@ -618,6 +626,7 @@ pub(crate) fn recover_declaration_value_eof(raw: &str) -> String {
     for tok in &tokens {
         match tok.token {
             CssToken::BadString | CssToken::BadUrl => return src.to_owned(),
+            CssToken::Url(_) if stack.len() >= MAX_VALUE_DEPTH => return src.to_owned(),
             CssToken::Semicolon | CssToken::Delim('!') if stack.is_empty() => {
                 return src.to_owned();
             }
@@ -727,6 +736,14 @@ fn validate_isolated_value_tokens(
     let mut stack: Vec<DelimKind> = Vec::new();
     for tok in tokens {
         match tok.token {
+            CssToken::Url(_) => {
+                if stack.len() >= MAX_VALUE_DEPTH {
+                    return Err(ParseError::new(
+                        "CSS declaration nesting exceeds maximum depth",
+                        tok.span.offset,
+                    ));
+                }
+            }
             CssToken::LeftParen | CssToken::Function(_) => {
                 if stack.len() >= MAX_VALUE_DEPTH {
                     return Err(ParseError::new(

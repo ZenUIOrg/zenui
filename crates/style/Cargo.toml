@@ -9,6 +9,12 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Compile-time class vocabulary and typed style declarations for ZenUI"
 
+[features]
+default = []
+# 供 `zenui-macro` 编译期将已下沉/已编译样式表与内联声明编码为确定性 `ZCS1`/`ZCI1` 字节载荷；
+# 纯静态运行期应用不启用本 feature，避免在最终二进制中链接编码器符号。
+blob-encode = []
+
 [dependencies]
 zenui-css.workspace = true
 

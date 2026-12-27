@@ -1,7 +1,7 @@
 //! 选择器依赖分析、结构匹配咨询记录与树级关系位集索引。
 //!
 //! 职责划分：
-//! - **Parse 阶段（两阶段，不读主题/环境）**：[`prepare_rule_relation_plan`] 从
+//! - **Parse 阶段（两阶段，不读主题/环境）**：[`StagedRelationCompounds::stage_rule`] 从
 //!   [`SelectorList`] 与 [`RuleCondition`] 提取纯局部关系复合选择器与每规则依赖摘要，
 //!   提交后产出 [`RuleRelationPlan`] 缓存在 [`CompiledRule`](super::sheet::CompiledRule) 上；
 //! - **Resolve 阶段**：[`MatchDepRecorder`] 记录结构匹配器咨询过的非主体节点形成反向依赖边；
@@ -21,11 +21,9 @@ use zenui_css::selector::{
 #[path = "deps_topology.rs"]
 mod deps_topology;
 
-use super::facts::{Environment, NodeFacts, NodeId, PseudoStateFlags, TreeNode};
-use super::facts_index::{ClassIndex, TreeIndex};
-use super::matcher::{
-    attr_matches_node, element_matches_tag, match_local_compound, pseudo_state_flag,
-};
+use super::facts::{NodeFacts, NodeId, PseudoStateFlags, TreeNode};
+use super::facts_index::ClassIndex;
+use super::matcher::pseudo_state_flag;
 use super::relation::{
     CompoundId, InternedCompoundEntry, MAX_INTERNED_RELATION_COMPOUNDS, RelationBitset,
     try_canonicalize_local_compound,
@@ -298,14 +296,55 @@ impl StagedRelationCompounds {
         conditions: &[std::sync::Arc<RuleCondition>],
         match_subject_directly: bool,
     ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
+        self.stage_rule_inner(selector, conditions, match_subject_directly, None)
+    }
+
+    /// 带内存预算检查的规则关系暂存：规范化克隆与入表前先记账，超限时立即中止并回滚。
+    pub(crate) fn stage_rule_budgeted(
+        &mut self,
+        selector: &SelectorList,
+        conditions: &[std::sync::Arc<RuleCondition>],
+        match_subject_directly: bool,
+        reader: &mut super::blob_codec::BlobReader<'_>,
+    ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
+        self.stage_rule_inner(selector, conditions, match_subject_directly, Some(reader))
+    }
+
+    fn stage_rule_inner(
+        &mut self,
+        selector: &SelectorList,
+        conditions: &[std::sync::Arc<RuleCondition>],
+        match_subject_directly: bool,
+        mut reader: Option<&mut super::blob_codec::BlobReader<'_>>,
+    ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
         let saved_len = self.checkpoint();
-        let plan = prepare_rule_relation_plan(
-            selector,
-            conditions,
-            match_subject_directly,
-            &mut self.compounds,
-            &mut self.index,
-        );
+        let (plan, budget_err) = {
+            let mut sink = PrepareDepsSink {
+                plan: PreparedRuleRelationPlan::default(),
+                staged_compounds: &mut self.compounds,
+                staged_index: &mut self.index,
+                reader: reader.as_deref_mut(),
+                budget_err: None,
+            };
+            analyze_selector_list_core(
+                selector,
+                conditions,
+                match_subject_directly,
+                None,
+                &mut sink,
+            );
+            (sink.plan, sink.budget_err)
+        };
+        if let Some(err) = budget_err {
+            self.rollback(saved_len);
+            return Err(err);
+        }
+        if let Some(r) = reader
+            && let Err(err) = r.charge_bytes(plan.estimated_commit_bytes(&self.compounds))
+        {
+            self.rollback(saved_len);
+            return Err(err);
+        }
         if self.compounds.len() > MAX_INTERNED_RELATION_COMPOUNDS {
             self.rollback(saved_len);
             return Err(super::sheet::SheetParseError::RelationCapacity {
@@ -334,6 +373,31 @@ pub(crate) struct PreparedRuleRelationPlan {
 }
 
 impl PreparedRuleRelationPlan {
+    /// 估算 Phase 2 [`Self::commit`] 将为本条规则新物化的关系位集与 `compound_lookup` 堆字节数，
+    /// 供 `blob_decode` 在 Phase 1 零锁阶段计入解码内存预算。
+    pub(crate) fn estimated_commit_bytes(&self, staged_compounds: &[CompoundSelector]) -> usize {
+        if self.staged_axes.is_empty() {
+            return 0;
+        }
+        let mut seen_axes = 0_u8;
+        let mut seen_indices = BTreeSet::new();
+        let mut bytes = std::mem::size_of::<HashMap<CompoundSelector, CompoundId>>();
+        for &(axis, staged_idx) in &self.staged_axes {
+            seen_axes |= RelationDeps::axis_bit(axis);
+            if seen_indices.insert(staged_idx) {
+                bytes = bytes
+                    .saturating_add(super::sheet_descendant::compound_ast_bytes(
+                        &staged_compounds[staged_idx],
+                    ))
+                    .saturating_add(std::mem::size_of::<(CompoundSelector, CompoundId)>())
+                    .saturating_add(16);
+            }
+        }
+        bytes.saturating_add(
+            (seen_axes.count_ones() as usize).saturating_mul(std::mem::size_of::<RelationBitset>()),
+        )
+    }
+
     /// 结合批提交产出的 [`CompoundId`] 切片生成最终不可变 [`RuleRelationPlan`]。
     pub(crate) fn commit(
         self,
@@ -353,10 +417,11 @@ impl PreparedRuleRelationPlan {
         for (axis, staged_idx) in self.staged_axes {
             let cid = committed_ids[staged_idx];
             deps.insert_axis(axis, cid);
-            compound_lookup
-                .get_or_insert_with(|| Box::new(HashMap::new()))
-                .entry(staged_compounds[staged_idx].clone())
-                .or_insert(cid);
+            let map = compound_lookup.get_or_insert_with(|| Box::new(HashMap::new()));
+            let comp = &staged_compounds[staged_idx];
+            if !map.contains_key(comp) {
+                map.insert(comp.clone(), cid);
+            }
         }
         RuleRelationPlan {
             deps,
@@ -415,6 +480,12 @@ impl RuleRelationPlan {
 }
 
 trait DepsSink {
+    fn aborted(&self) -> bool {
+        false
+    }
+    fn check_canonicalize_transient(&mut self, _comp: &CompoundSelector) -> bool {
+        true
+    }
     fn add_self_states(&mut self, states: PseudoStateFlags);
     fn mark_structural(&mut self);
     fn mark_container_queries(&mut self);
@@ -425,13 +496,38 @@ trait DepsSink {
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector);
 }
 
-struct PrepareDepsSink<'a> {
+struct PrepareDepsSink<'a, 'b, 'c> {
     plan: PreparedRuleRelationPlan,
     staged_compounds: &'a mut Vec<CompoundSelector>,
     staged_index: &'a mut HashMap<CompoundSelector, usize>,
+    reader: Option<&'b mut super::blob_codec::BlobReader<'c>>,
+    budget_err: Option<super::sheet::SheetParseError>,
 }
 
-impl DepsSink for PrepareDepsSink<'_> {
+impl DepsSink for PrepareDepsSink<'_, '_, '_> {
+    fn aborted(&self) -> bool {
+        self.budget_err.is_some()
+    }
+
+    fn check_canonicalize_transient(&mut self, comp: &CompoundSelector) -> bool {
+        if self.budget_err.is_some() {
+            return false;
+        }
+        let Some(bytes) = super::sheet_descendant::compound_ast_bytes_within(
+            comp,
+            super::relation::MAX_INTERNED_RELATION_COMPOUND_BYTES,
+        ) else {
+            return false;
+        };
+        if let Some(r) = self.reader.as_deref()
+            && let Err(err) = r.check_transient_bytes(bytes)
+        {
+            self.budget_err = Some(err);
+            return false;
+        }
+        true
+    }
+
     fn add_self_states(&mut self, states: PseudoStateFlags) {
         self.plan.self_states = self.plan.self_states.union(states);
     }
@@ -461,7 +557,26 @@ impl DepsSink for PrepareDepsSink<'_> {
     }
 
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector) {
-        let idx = intern_canonical_compound(canonical, self.staged_compounds, self.staged_index);
+        if self.budget_err.is_some() {
+            return;
+        }
+        let idx = if let Some(&existing) = self.staged_index.get(&canonical) {
+            existing
+        } else {
+            if let Some(r) = self.reader.as_deref_mut() {
+                // 记账 3×：暂存 Vec 副本 + 暂存索引键副本 + Phase 2 全局关系池共享 `Arc<CompoundSelector>`。
+                let bytes =
+                    super::sheet_descendant::compound_ast_bytes(&canonical).saturating_mul(3);
+                if let Err(err) = r.charge_bytes(bytes) {
+                    self.budget_err = Some(err);
+                    return;
+                }
+            }
+            let idx = self.staged_compounds.len();
+            self.staged_index.insert(canonical.clone(), idx);
+            self.staged_compounds.push(canonical);
+            idx
+        };
         self.plan.staged_axes.push((axis, idx));
     }
 }
@@ -511,43 +626,6 @@ impl DepsSink for QueryDepsSink<'_> {
     }
 }
 
-/// Phase 1 规则分析：提取全部纯局部关系复合选择器（追加并去重到 `staged_compounds`），不锁任何全局池。
-pub(crate) fn prepare_rule_relation_plan(
-    selector: &SelectorList,
-    conditions: &[std::sync::Arc<RuleCondition>],
-    match_subject_directly: bool,
-    staged_compounds: &mut Vec<CompoundSelector>,
-    staged_index: &mut HashMap<CompoundSelector, usize>,
-) -> PreparedRuleRelationPlan {
-    let mut sink = PrepareDepsSink {
-        plan: PreparedRuleRelationPlan::default(),
-        staged_compounds,
-        staged_index,
-    };
-    analyze_selector_list_core(
-        selector,
-        conditions,
-        match_subject_directly,
-        None,
-        &mut sink,
-    );
-    sink.plan
-}
-
-fn intern_canonical_compound(
-    canonical: CompoundSelector,
-    staged_compounds: &mut Vec<CompoundSelector>,
-    staged_index: &mut HashMap<CompoundSelector, usize>,
-) -> usize {
-    if let Some(&idx) = staged_index.get(&canonical) {
-        return idx;
-    }
-    let idx = staged_compounds.len();
-    staged_index.insert(canonical.clone(), idx);
-    staged_compounds.push(canonical);
-    idx
-}
-
 /// 与结构匹配器同源的单伪类直接状态依赖集合（供 `Subject` 与 `SelfReentry` 共享）。
 fn direct_pseudo_state_deps(pc: &PseudoClass) -> PseudoStateFlags {
     match pc {
@@ -579,7 +657,18 @@ enum AnalyzeMode {
 
 enum WorkItem<'a> {
     Complex(&'a ComplexSelector, AnalyzeMode),
+    ComplexSlice(&'a [ComplexSelector], AnalyzeMode),
+    TailSlice(&'a [(Combinator, CompoundSelector)], AnalyzeMode),
     Compound(&'a CompoundSelector, AnalyzeMode),
+    SimpleSlice {
+        simples: &'a [SimpleSelector],
+        mode: AnalyzeMode,
+        local_may_hit_subject: bool,
+    },
+    HasRelSlice {
+        rels: &'a [zenui_css::selector::RelativeSelector],
+        mode: AnalyzeMode,
+    },
 }
 
 /// 统一显式栈选择器依赖分析器：同时驱动 Phase 1 计划构建（无剪枝）与逐节点精细过滤。
@@ -651,13 +740,102 @@ fn analyze_selector_list_core(
         sink.mark_filterable_subbranches();
     }
     let mut any_branch_matched = false;
-    let mut stack: Vec<WorkItem<'_>> = Vec::with_capacity(selector.selectors.len() * 2);
-    for complex in selector.selectors.iter().rev() {
-        stack.push(WorkItem::Complex(complex, AnalyzeMode::Subject));
+    let mut stack: Vec<WorkItem<'_>> = Vec::new();
+    if !selector.selectors.is_empty() {
+        stack.push(WorkItem::ComplexSlice(
+            &selector.selectors,
+            AnalyzeMode::Subject,
+        ));
     }
 
     while let Some(item) = stack.pop() {
+        if sink.aborted() {
+            return;
+        }
         match item {
+            WorkItem::ComplexSlice(slice, mode) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(WorkItem::ComplexSlice(rest, mode));
+                    }
+                    stack.push(WorkItem::Complex(first, mode));
+                }
+            }
+            WorkItem::TailSlice(slice, mode) => {
+                if let Some(((_, comp), rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(WorkItem::TailSlice(rest, mode));
+                    }
+                    stack.push(WorkItem::Compound(comp, mode));
+                }
+            }
+            WorkItem::HasRelSlice { rels, mode } => {
+                if let Some((rel, rest)) = rels.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(WorkItem::HasRelSlice { rels: rest, mode });
+                    }
+                    match mode {
+                        AnalyzeMode::Subject => {
+                            let leading = rel.leading.unwrap_or(Combinator::Descendant);
+                            if is_sibling_combinator(leading)
+                                || has_sibling_combinator(&rel.selector.tail)
+                            {
+                                sink.mark_sibling_relation();
+                            }
+                            if rel.selector.tail.is_empty()
+                                && sink.check_canonicalize_transient(&rel.selector.head)
+                                && let Some(canonical) =
+                                    try_canonicalize_local_compound(&rel.selector.head)
+                            {
+                                let axis = match leading {
+                                    Combinator::Child => RelationAxis::Child,
+                                    Combinator::Descendant => RelationAxis::Descendant,
+                                    Combinator::NextSibling => RelationAxis::NextSibling,
+                                    Combinator::SubsequentSibling => RelationAxis::Following,
+                                };
+                                sink.add_axis_compound(axis, canonical);
+                            } else if !sink.aborted() {
+                                sink.mark_structural();
+                                sink.mark_complex_has();
+                                if !rel.selector.tail.is_empty() {
+                                    stack.push(WorkItem::TailSlice(
+                                        &rel.selector.tail,
+                                        AnalyzeMode::NonSubjectForward,
+                                    ));
+                                }
+                                stack.push(WorkItem::Compound(
+                                    &rel.selector.head,
+                                    AnalyzeMode::NonSubjectForward,
+                                ));
+                            }
+                        }
+                        AnalyzeMode::NonSubjectBackward | AnalyzeMode::SelfReentry => {
+                            if is_sibling_combinator(rel.leading.unwrap_or(Combinator::Descendant))
+                            {
+                                sink.mark_sibling_relation();
+                            }
+                            stack.push(WorkItem::Complex(&rel.selector, AnalyzeMode::SelfReentry));
+                        }
+                        AnalyzeMode::NonSubjectForward => {
+                            if is_sibling_combinator(rel.leading.unwrap_or(Combinator::Descendant))
+                                || has_sibling_combinator(&rel.selector.tail)
+                            {
+                                sink.mark_sibling_relation();
+                            }
+                            if !rel.selector.tail.is_empty() {
+                                stack.push(WorkItem::TailSlice(
+                                    &rel.selector.tail,
+                                    AnalyzeMode::NonSubjectForward,
+                                ));
+                            }
+                            stack.push(WorkItem::Compound(
+                                &rel.selector.head,
+                                AnalyzeMode::NonSubjectForward,
+                            ));
+                        }
+                    }
+                }
+            }
             WorkItem::Complex(complex, AnalyzeMode::Subject) => {
                 if matches!(
                     complex.subject().pseudo_element.as_ref(),
@@ -683,6 +861,7 @@ fn analyze_selector_list_core(
                         sink.mark_sibling_relation();
                     }
                     if complex.tail.len() == 1
+                        && sink.check_canonicalize_transient(&complex.head)
                         && let Some(canonical) = try_canonicalize_local_compound(&complex.head)
                     {
                         let axis = match complex.tail[0].0 {
@@ -692,17 +871,16 @@ fn analyze_selector_list_core(
                             Combinator::SubsequentSibling => RelationAxis::Preceding,
                         };
                         sink.add_axis_compound(axis, canonical);
-                    } else {
+                    } else if !sink.aborted() {
                         sink.mark_structural();
+                        let mids = &complex.tail[..complex.tail.len() - 1];
+                        if !mids.is_empty() {
+                            stack.push(WorkItem::TailSlice(mids, AnalyzeMode::NonSubjectBackward));
+                        }
                         stack.push(WorkItem::Compound(
                             &complex.head,
                             AnalyzeMode::NonSubjectBackward,
                         ));
-                        stack.extend(
-                            complex.tail[..complex.tail.len() - 1].iter().map(|(_, m)| {
-                                WorkItem::Compound(m, AnalyzeMode::NonSubjectBackward)
-                            }),
-                        );
                     }
                 }
                 stack.push(WorkItem::Compound(complex.subject(), AnalyzeMode::Subject));
@@ -714,13 +892,10 @@ fn analyze_selector_list_core(
                 if has_sibling_combinator(&complex.tail) {
                     sink.mark_sibling_relation();
                 }
+                if !complex.tail.is_empty() {
+                    stack.push(WorkItem::TailSlice(&complex.tail, mode));
+                }
                 stack.push(WorkItem::Compound(&complex.head, mode));
-                stack.extend(
-                    complex
-                        .tail
-                        .iter()
-                        .map(|(_, c)| WorkItem::Compound(c, mode)),
-                );
             }
             WorkItem::Complex(complex, AnalyzeMode::NonSubjectForward) => {
                 if has_sibling_combinator(&complex.tail) {
@@ -732,16 +907,33 @@ fn analyze_selector_list_core(
                 ));
                 if !complex.tail.is_empty() {
                     sink.mark_filterable_subbranches();
+                    let mids = &complex.tail[..complex.tail.len() - 1];
+                    if !mids.is_empty() {
+                        stack.push(WorkItem::TailSlice(mids, AnalyzeMode::SelfReentry));
+                    }
                     stack.push(WorkItem::Compound(&complex.head, AnalyzeMode::SelfReentry));
-                    stack.extend(
-                        complex.tail[..complex.tail.len() - 1]
-                            .iter()
-                            .map(|(_, mid)| WorkItem::Compound(mid, AnalyzeMode::SelfReentry)),
-                    );
                 }
             }
-            WorkItem::Compound(comp, AnalyzeMode::Subject) => {
-                for simple in &comp.simples {
+            WorkItem::Compound(comp, mode) => {
+                if comp.simples.is_empty() {
+                    continue;
+                }
+                let local_may_hit_subject = matches!(mode, AnalyzeMode::SelfReentry)
+                    && filter_node
+                        .is_none_or(|(node, ci)| compound_static_may_match(comp, node, ci));
+                stack.push(WorkItem::SimpleSlice {
+                    simples: &comp.simples,
+                    mode,
+                    local_may_hit_subject,
+                });
+            }
+            WorkItem::SimpleSlice {
+                mut simples,
+                mode: AnalyzeMode::Subject,
+                ..
+            } => {
+                while let Some((simple, rest)) = simples.split_first() {
+                    simples = rest;
                     if let SimpleSelector::Attribute(attr) = simple {
                         let flag = presence_attr_state_flag(&attr.name);
                         if !flag.is_empty() {
@@ -757,59 +949,73 @@ fn analyze_selector_list_core(
                             if list.len() > 1 {
                                 sink.mark_filterable_subbranches();
                             }
-                            for branch in list {
-                                stack.push(WorkItem::Complex(branch, AnalyzeMode::Subject));
+                            if !list.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::Subject,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack.push(WorkItem::ComplexSlice(list, AnalyzeMode::Subject));
+                                break;
                             }
                         }
                         PseudoClass::Not(list) => {
                             if !list.is_empty() {
                                 sink.mark_filterable_subbranches();
-                            }
-                            for branch in list {
-                                stack.push(WorkItem::Complex(branch, AnalyzeMode::Subject));
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::Subject,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack.push(WorkItem::ComplexSlice(list, AnalyzeMode::Subject));
+                                break;
                             }
                         }
                         PseudoClass::Has(rels) => {
-                            for rel in rels {
-                                let leading = rel.leading.unwrap_or(Combinator::Descendant);
-                                if is_sibling_combinator(leading)
-                                    || has_sibling_combinator(&rel.selector.tail)
-                                {
-                                    sink.mark_sibling_relation();
+                            if !rels.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::Subject,
+                                        local_may_hit_subject: false,
+                                    });
                                 }
-                                if rel.selector.tail.is_empty()
-                                    && let Some(canonical) =
-                                        try_canonicalize_local_compound(&rel.selector.head)
-                                {
-                                    let axis = match leading {
-                                        Combinator::Child => RelationAxis::Child,
-                                        Combinator::Descendant => RelationAxis::Descendant,
-                                        Combinator::NextSibling => RelationAxis::NextSibling,
-                                        Combinator::SubsequentSibling => RelationAxis::Following,
-                                    };
-                                    sink.add_axis_compound(axis, canonical);
-                                } else {
-                                    sink.mark_structural();
-                                    sink.mark_complex_has();
-                                    stack.push(WorkItem::Compound(
-                                        &rel.selector.head,
-                                        AnalyzeMode::NonSubjectForward,
-                                    ));
-                                    stack.extend(rel.selector.tail.iter().map(|(_, c)| {
-                                        WorkItem::Compound(c, AnalyzeMode::NonSubjectForward)
-                                    }));
-                                }
+                                stack.push(WorkItem::HasRelSlice {
+                                    rels,
+                                    mode: AnalyzeMode::Subject,
+                                });
+                                break;
                             }
                         }
                         PseudoClass::HostSelector(inner) => {
                             sink.add_self_states(PseudoStateFlags::HOST);
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode: AnalyzeMode::Subject,
+                                    local_may_hit_subject: false,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, AnalyzeMode::Subject));
+                            break;
                         }
                         PseudoClass::HostContext(inner) => {
                             sink.mark_structural();
                             sink.mark_filterable_subbranches();
                             sink.add_self_states(PseudoStateFlags::HOST);
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode: AnalyzeMode::Subject,
+                                    local_may_hit_subject: false,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, AnalyzeMode::SelfReentry));
+                            break;
                         }
                         PseudoClass::NthChildOf(_, filter)
                         | PseudoClass::NthLastChildOf(_, filter) => {
@@ -817,11 +1023,18 @@ fn analyze_selector_list_core(
                             sink.mark_sibling_position();
                             sink.mark_sibling_relation();
                             sink.mark_filterable_subbranches();
-                            stack.extend(
-                                filter
-                                    .iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
-                            );
+                            if !filter.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::Subject,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack
+                                    .push(WorkItem::ComplexSlice(filter, AnalyzeMode::SelfReentry));
+                                break;
+                            }
                         }
                         PseudoClass::FirstChild
                         | PseudoClass::LastChild
@@ -853,15 +1066,14 @@ fn analyze_selector_list_core(
                     }
                 }
             }
-            WorkItem::Compound(
-                comp,
-                mode @ (AnalyzeMode::NonSubjectBackward | AnalyzeMode::SelfReentry),
-            ) => {
+            WorkItem::SimpleSlice {
+                mut simples,
+                mode: mode @ (AnalyzeMode::NonSubjectBackward | AnalyzeMode::SelfReentry),
+                local_may_hit_subject,
+            } => {
                 let is_reentry = matches!(mode, AnalyzeMode::SelfReentry);
-                let local_may_hit_subject = is_reentry
-                    && filter_node
-                        .is_none_or(|(node, ci)| compound_static_may_match(comp, node, ci));
-                for simple in &comp.simples {
+                while let Some((simple, rest)) = simples.split_first() {
+                    simples = rest;
                     if let SimpleSelector::Attribute(attr) = simple {
                         let flag = presence_attr_state_flag(&attr.name);
                         if !flag.is_empty() && (!is_reentry || local_may_hit_subject) {
@@ -887,16 +1099,16 @@ fn analyze_selector_list_core(
                                 sink.mark_filterable_subbranches();
                             }
                             sink.mark_complex_has();
-                            for rel in rels {
-                                if is_sibling_combinator(
-                                    rel.leading.unwrap_or(Combinator::Descendant),
-                                ) {
-                                    sink.mark_sibling_relation();
+                            if !rels.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode,
+                                        local_may_hit_subject,
+                                    });
                                 }
-                                stack.push(WorkItem::Complex(
-                                    &rel.selector,
-                                    AnalyzeMode::SelfReentry,
-                                ));
+                                stack.push(WorkItem::HasRelSlice { rels, mode });
+                                break;
                             }
                         }
                         PseudoClass::NthChildOf(_, filter)
@@ -906,11 +1118,18 @@ fn analyze_selector_list_core(
                             }
                             sink.mark_sibling_position();
                             sink.mark_sibling_relation();
-                            stack.extend(
-                                filter
-                                    .iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
-                            );
+                            if !filter.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode,
+                                        local_may_hit_subject,
+                                    });
+                                }
+                                stack
+                                    .push(WorkItem::ComplexSlice(filter, AnalyzeMode::SelfReentry));
+                                break;
+                            }
                         }
                         PseudoClass::FirstChild
                         | PseudoClass::LastChild
@@ -927,17 +1146,40 @@ fn analyze_selector_list_core(
                         PseudoClass::Is(list)
                         | PseudoClass::Where(list)
                         | PseudoClass::Not(list) => {
-                            stack.extend(list.iter().map(|b| WorkItem::Complex(b, mode)));
+                            if !list.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode,
+                                        local_may_hit_subject,
+                                    });
+                                }
+                                stack.push(WorkItem::ComplexSlice(list, mode));
+                                break;
+                            }
                         }
                         PseudoClass::HostSelector(inner) | PseudoClass::HostContext(inner) => {
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode,
+                                    local_may_hit_subject,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, mode));
+                            break;
                         }
                         _ => {}
                     }
                 }
             }
-            WorkItem::Compound(comp, AnalyzeMode::NonSubjectForward) => {
-                for simple in &comp.simples {
+            WorkItem::SimpleSlice {
+                mut simples,
+                mode: AnalyzeMode::NonSubjectForward,
+                ..
+            } => {
+                while let Some((simple, rest)) = simples.split_first() {
+                    simples = rest;
                     let SimpleSelector::PseudoClass(pc) = simple else {
                         continue;
                     };
@@ -945,27 +1187,36 @@ fn analyze_selector_list_core(
                         PseudoClass::Is(list)
                         | PseudoClass::Where(list)
                         | PseudoClass::Not(list) => {
-                            stack.extend(
-                                list.iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::NonSubjectForward)),
-                            );
+                            if !list.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::NonSubjectForward,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack.push(WorkItem::ComplexSlice(
+                                    list,
+                                    AnalyzeMode::NonSubjectForward,
+                                ));
+                                break;
+                            }
                         }
                         PseudoClass::Has(rels) => {
                             sink.mark_complex_has();
-                            for rel in rels {
-                                if is_sibling_combinator(
-                                    rel.leading.unwrap_or(Combinator::Descendant),
-                                ) || has_sibling_combinator(&rel.selector.tail)
-                                {
-                                    sink.mark_sibling_relation();
+                            if !rels.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::NonSubjectForward,
+                                        local_may_hit_subject: false,
+                                    });
                                 }
-                                stack.push(WorkItem::Compound(
-                                    &rel.selector.head,
-                                    AnalyzeMode::NonSubjectForward,
-                                ));
-                                stack.extend(rel.selector.tail.iter().map(|(_, c)| {
-                                    WorkItem::Compound(c, AnalyzeMode::NonSubjectForward)
-                                }));
+                                stack.push(WorkItem::HasRelSlice {
+                                    rels,
+                                    mode: AnalyzeMode::NonSubjectForward,
+                                });
+                                break;
                             }
                         }
                         PseudoClass::NthChildOf(_, filter)
@@ -973,11 +1224,18 @@ fn analyze_selector_list_core(
                             sink.mark_sibling_position();
                             sink.mark_sibling_relation();
                             sink.mark_filterable_subbranches();
-                            stack.extend(
-                                filter
-                                    .iter()
-                                    .map(|b| WorkItem::Complex(b, AnalyzeMode::SelfReentry)),
-                            );
+                            if !filter.is_empty() {
+                                if !simples.is_empty() {
+                                    stack.push(WorkItem::SimpleSlice {
+                                        simples,
+                                        mode: AnalyzeMode::NonSubjectForward,
+                                        local_may_hit_subject: false,
+                                    });
+                                }
+                                stack
+                                    .push(WorkItem::ComplexSlice(filter, AnalyzeMode::SelfReentry));
+                                break;
+                            }
                         }
                         PseudoClass::FirstChild
                         | PseudoClass::LastChild
@@ -992,11 +1250,27 @@ fn analyze_selector_list_core(
                             sink.mark_sibling_position();
                         }
                         PseudoClass::HostSelector(inner) => {
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode: AnalyzeMode::NonSubjectForward,
+                                    local_may_hit_subject: false,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, AnalyzeMode::NonSubjectForward));
+                            break;
                         }
                         PseudoClass::HostContext(inner) => {
                             sink.mark_filterable_subbranches();
+                            if !simples.is_empty() {
+                                stack.push(WorkItem::SimpleSlice {
+                                    simples,
+                                    mode: AnalyzeMode::NonSubjectForward,
+                                    local_may_hit_subject: false,
+                                });
+                            }
                             stack.push(WorkItem::Compound(inner, AnalyzeMode::SelfReentry));
+                            break;
                         }
                         PseudoClass::Scope => sink.add_self_states(PseudoStateFlags::SCOPE),
                         PseudoClass::ReadOnly | PseudoClass::ReadWrite => {
@@ -1033,50 +1307,7 @@ pub(crate) fn selector_list_static_subject_may_match(
         .any(|complex| compound_static_may_match(complex.subject(), node, class_index))
 }
 
-fn compound_static_may_match(
-    comp: &CompoundSelector,
-    node: &NodeFacts,
-    class_index: Option<&ClassIndex>,
-) -> bool {
-    if !element_matches_tag(comp.element.as_ref(), &node.tag) {
-        return false;
-    }
-    for simple in &comp.simples {
-        match simple {
-            SimpleSelector::Nesting => return false,
-            SimpleSelector::Class(c) => {
-                if !super::facts_index::has_class_for_node(node, class_index, c) {
-                    return false;
-                }
-            }
-            SimpleSelector::Id(id) => {
-                if node.effective_id() != Some(id.as_str()) {
-                    return false;
-                }
-            }
-            SimpleSelector::Attribute(attr) => {
-                if is_runtime_injected_attr(&attr.name) {
-                    continue;
-                }
-                if !attr_matches_node(attr, node) {
-                    return false;
-                }
-            }
-            SimpleSelector::PseudoClass(PseudoClass::Is(list) | PseudoClass::Where(list)) => {
-                if list.is_empty()
-                    || !list
-                        .iter()
-                        .any(|c| compound_static_may_match(c.subject(), node, class_index))
-                {
-                    return false;
-                }
-            }
-            // `:not(...)`、`:has(...)` 与全部伪类保持保守通过，绝不假阴性跳过。
-            SimpleSelector::PseudoClass(_) => {}
-        }
-    }
-    true
-}
+use self::deps_topology::compound_static_may_match;
 
 /// 结构匹配器咨询节点记录器：记录本次求值实际读取过事实的非主体节点，形成精确反向依赖边。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1246,241 +1477,9 @@ impl TreeRelationFacts {
         Some(matched)
     }
 
-    /// 节点事实更新后增量同步位集并将受影响的关系依赖节点写入 `dirty_out`。
-    ///
-    /// - `changed_states` 非空且 `full_facts_changed == false` 时，仅重评估 `state_deps` 与
-    ///   `changed_states` 有交集的激活复合选择器；
-    /// - 全部八条轴均按订阅掩码剪枝，不触发全树扫描。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn update_node(
-        &mut self,
-        node_id: NodeId,
-        changed_states: PseudoStateFlags,
-        full_facts_changed: bool,
-        nodes: &[TreeNode],
-        tree_index: &TreeIndex,
-        env: &Environment,
-        dirty_out: &mut BTreeSet<NodeId>,
-    ) {
-        let idx = node_id.index();
-        let Some(node) = nodes.get(idx) else {
-            return;
-        };
-        if node.synthetic_spacer && node.children.is_empty() {
-            return;
-        }
-        let class_idx = tree_index.class_index(node_id);
-        let old_own = self.own[idx].clone();
-        let mut new_own = old_own.clone();
-        for (cid, entry) in &self.active_entries {
-            if !full_facts_changed && (entry.state_deps.bits() & changed_states.bits()) == 0 {
-                continue;
-            }
-            if match_local_compound(&entry.selector, &node.facts, class_idx, env) {
-                new_own.insert(*cid);
-            } else {
-                new_own.remove(*cid);
-            }
-        }
-        let delta = old_own.xor(&new_own);
-        if delta.is_empty() {
-            return;
-        }
-        self.own[idx] = new_own;
-
-        // 1. 直接父节点订阅者（`A > B` / `*:`）。
-        for bit in delta.iter_ones() {
-            if let Some(subs) = self.parent_subscribers.get(&(node_id, bit)) {
-                for &child in subs {
-                    dirty_out.insert(child);
-                }
-            }
-        }
-
-        // 2. 后代祖先位传播（`A B` / `group-*` / `**:` / `in-*`），按 `subtree_ancestor_deps` O(1) 剪枝。
-        if !self.ancestors.is_empty() {
-            let mut prop_delta = RelationBitset::EMPTY;
-            for bit in delta.iter_ones() {
-                if !self.ancestors[idx].contains(bit) {
-                    prop_delta.insert(bit);
-                }
-            }
-            if !prop_delta.is_empty() {
-                let mut stack: Vec<(NodeId, RelationBitset)> = Vec::new();
-                for &child in &node.children {
-                    let child_d = prop_delta.bitand(&self.subtree_ancestor_deps[child.index()]);
-                    if !child_d.is_empty() {
-                        stack.push((child, child_d));
-                    }
-                }
-                while let Some((cur, d)) = stack.pop() {
-                    let ci = cur.index();
-                    // 更新 `ancestors[cur]` 中发生实际翻转的位。
-                    for bit in d.iter_ones() {
-                        if self.ancestors[ci].contains(bit) {
-                            self.ancestors[ci].remove(bit);
-                        } else {
-                            self.ancestors[ci].insert(bit);
-                        }
-                    }
-                    if self.node_deps[ci].ancestor_bits().intersects(&d) {
-                        dirty_out.insert(cur);
-                    }
-                    // 若 `cur` 自身已置位某位，其后代的 `ancestors` 仍可见该位，不再向下传播该位。
-                    let mut next_d = RelationBitset::EMPTY;
-                    for bit in d.iter_ones() {
-                        if !self.own[ci].contains(bit) {
-                            next_d.insert(bit);
-                        }
-                    }
-                    if !next_d.is_empty() {
-                        for &grandchild in &nodes[ci].children {
-                            let gc_d =
-                                next_d.bitand(&self.subtree_ancestor_deps[grandchild.index()]);
-                            if !gc_d.is_empty() {
-                                stack.push((grandchild, gc_d));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. 直接子节点计数（`:has(> C)`，O(1)）。
-        if !self.tree_child_deps.is_empty()
-            && !node.synthetic_spacer
-            && let Some(parent) = node.parent
-        {
-            let pi = parent.index();
-            let relevant = delta.bitand(&self.tree_child_deps);
-            for bit in relevant.iter_ones() {
-                let added = self.own[idx].contains(bit);
-                let flipped = adjust_count(&mut self.child_counts[pi], bit, added);
-                if flipped && self.node_deps[pi].child_bits().contains(bit) {
-                    dirty_out.insert(parent);
-                }
-            }
-        }
-
-        // 4. 后代计数（`:has(C)`，沿父链 O(depth)；合成 spacer 阻断子树继续向上透传，与匹配器一致）。
-        if !self.tree_descendant_deps.is_empty() && !node.synthetic_spacer {
-            let relevant = delta.bitand(&self.tree_descendant_deps);
-            if !relevant.is_empty() {
-                let mut cursor = node.parent;
-                while let Some(ancestor) = cursor {
-                    let ai = ancestor.index();
-                    for bit in relevant.iter_ones() {
-                        let added = self.own[idx].contains(bit);
-                        let flipped = adjust_count(&mut self.descendant_counts[ai], bit, added);
-                        if flipped && self.node_deps[ai].descendant_bits().contains(bit) {
-                            dirty_out.insert(ancestor);
-                        }
-                    }
-                    if nodes[ai].synthetic_spacer {
-                        break;
-                    }
-                    cursor = nodes[ai].parent;
-                }
-            }
-        }
-
-        // 5. 相邻兄弟（`+` 与 `:has(+ C)`，O(1)）。
-        if let Some(next_sib) = node.next_sibling
-            && self.node_deps[next_sib.index()]
-                .prev_sibling_bits()
-                .intersects(&delta)
-        {
-            dirty_out.insert(next_sib);
-        }
-        if let Some(prev_sib) = node.prev_sibling
-            && self.node_deps[prev_sib.index()]
-                .next_sibling_bits()
-                .intersects(&delta)
-        {
-            dirty_out.insert(prev_sib);
-        }
-
-        // 6. 通用兄弟（`~`/`peer-*` 与 `:has(~ C)`，分段有序下标 O(log m)）。
-        if let Some(coord) = self.sibling_coords[idx]
-            && let Some(tracked) = self
-                .segment_tracked_bits
-                .get(&(coord.parent, coord.segment))
-        {
-            let relevant = delta.bitand(tracked);
-            for bit in relevant.iter_ones() {
-                let key = (coord.parent, coord.segment, bit);
-                let set = self.sibling_bit_indices.entry(key).or_default();
-                let old_min = set.first().copied();
-                let old_max = set.last().copied();
-                if self.own[idx].contains(bit) {
-                    set.insert(coord.ordinal);
-                } else {
-                    set.remove(&coord.ordinal);
-                }
-                let new_min = set.first().copied();
-                let new_max = set.last().copied();
-
-                if old_min != new_min
-                    && let Some(subs) = self.preceding_subscribers.get(&key)
-                {
-                    // `Preceding` 命中条件为 `min_ord < ord`；`min` 在 `a` 与 `b` 间切换时，
-                    // 命中结果翻转的订阅者严格落在半开区间 `(lo, hi]`。
-                    let a = old_min.unwrap_or(usize::MAX);
-                    let b = new_min.unwrap_or(usize::MAX);
-                    let lo = a.min(b);
-                    let hi = a.max(b);
-                    let start = subs.partition_point(|&(ord, _)| ord <= lo);
-                    for &(ord, sub_id) in &subs[start..] {
-                        if ord > hi {
-                            break;
-                        }
-                        dirty_out.insert(sub_id);
-                    }
-                }
-                if old_max != new_max
-                    && let Some(subs) = self.following_subscribers.get(&key)
-                {
-                    // `Following` 命中条件为 `max_ord > ord`；`max` 在 `a` 与 `b` 间切换时，
-                    // 命中结果翻转的订阅者严格落在半开区间 `[lo, hi)`。
-                    let a = old_max.unwrap_or(0);
-                    let b = new_max.unwrap_or(0);
-                    let lo = a.min(b);
-                    let hi = a.max(b);
-                    let start = subs.partition_point(|&(ord, _)| ord < lo);
-                    for &(ord, sub_id) in &subs[start..] {
-                        if ord >= hi {
-                            break;
-                        }
-                        dirty_out.insert(sub_id);
-                    }
-                }
-            }
-        }
-    }
-
     /// 读取节点的有效关系依赖摘要。
     #[inline]
     pub(crate) fn node_deps(&self, id: NodeId) -> Option<&RelationDeps> {
         self.node_deps.get(id.index())
-    }
-}
-
-fn adjust_count(map: &mut BTreeMap<CompoundId, u32>, bit: CompoundId, added: bool) -> bool {
-    if added {
-        let entry = map.entry(bit).or_insert(0);
-        let was_zero = *entry == 0;
-        *entry = entry.saturating_add(1);
-        was_zero
-    } else {
-        let Some(entry) = map.get_mut(&bit) else {
-            return false;
-        };
-        *entry = entry.saturating_sub(1);
-        if *entry == 0 {
-            map.remove(&bit);
-            true
-        } else {
-            false
-        }
     }
 }

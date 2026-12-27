@@ -146,6 +146,87 @@ fn pressed_pill_sheet() -> &'static Sheet {
     )
 }
 
+fn symmetric_icon_sheet(size: IconSize, stroke: StrokePreset) -> SheetRef {
+    SheetRef::new(match (size, stroke) {
+        (IconSize::Px16, StrokePreset::Thin) => recipe!("size-4 stroke-[1.5]"),
+        (IconSize::Px16, StrokePreset::Regular) => recipe!("size-4 stroke-2"),
+        (IconSize::Px16, StrokePreset::Bold) => recipe!("size-4 stroke-[2.5]"),
+        (IconSize::Px20, StrokePreset::Thin) => recipe!("size-5 stroke-[1.5]"),
+        (IconSize::Px20, StrokePreset::Regular) => recipe!("size-5 stroke-2"),
+        (IconSize::Px20, StrokePreset::Bold) => recipe!("size-5 stroke-[2.5]"),
+        (IconSize::Px24, StrokePreset::Thin) => recipe!("size-6 stroke-[1.5]"),
+        (IconSize::Px24, StrokePreset::Regular) => recipe!("size-6 stroke-2"),
+        (IconSize::Px24, StrokePreset::Bold) => recipe!("size-6 stroke-[2.5]"),
+        (IconSize::Px32, StrokePreset::Thin) => recipe!("size-8 stroke-[1.5]"),
+        (IconSize::Px32, StrokePreset::Regular) => recipe!("size-8 stroke-2"),
+        (IconSize::Px32, StrokePreset::Bold) => recipe!("size-8 stroke-[2.5]"),
+    })
+}
+
+fn directional_icon_sheet(size: IconSize, stroke: StrokePreset, rtl_preview: bool) -> SheetRef {
+    SheetRef::new(match (size, stroke, rtl_preview) {
+        (IconSize::Px16, StrokePreset::Thin, true) => recipe!("size-4 stroke-[1.5] -scale-x-100"),
+        (IconSize::Px16, StrokePreset::Regular, true) => recipe!("size-4 stroke-2 -scale-x-100"),
+        (IconSize::Px16, StrokePreset::Bold, true) => recipe!("size-4 stroke-[2.5] -scale-x-100"),
+        (IconSize::Px20, StrokePreset::Thin, true) => recipe!("size-5 stroke-[1.5] -scale-x-100"),
+        (IconSize::Px20, StrokePreset::Regular, true) => recipe!("size-5 stroke-2 -scale-x-100"),
+        (IconSize::Px20, StrokePreset::Bold, true) => recipe!("size-5 stroke-[2.5] -scale-x-100"),
+        (IconSize::Px24, StrokePreset::Thin, true) => recipe!("size-6 stroke-[1.5] -scale-x-100"),
+        (IconSize::Px24, StrokePreset::Regular, true) => recipe!("size-6 stroke-2 -scale-x-100"),
+        (IconSize::Px24, StrokePreset::Bold, true) => recipe!("size-6 stroke-[2.5] -scale-x-100"),
+        (IconSize::Px32, StrokePreset::Thin, true) => recipe!("size-8 stroke-[1.5] -scale-x-100"),
+        (IconSize::Px32, StrokePreset::Regular, true) => recipe!("size-8 stroke-2 -scale-x-100"),
+        (IconSize::Px32, StrokePreset::Bold, true) => recipe!("size-8 stroke-[2.5] -scale-x-100"),
+        (IconSize::Px16, StrokePreset::Thin, false) => {
+            recipe!("size-4 stroke-[1.5] rtl:-scale-x-100")
+        }
+        (IconSize::Px16, StrokePreset::Regular, false) => {
+            recipe!("size-4 stroke-2 rtl:-scale-x-100")
+        }
+        (IconSize::Px16, StrokePreset::Bold, false) => {
+            recipe!("size-4 stroke-[2.5] rtl:-scale-x-100")
+        }
+        (IconSize::Px20, StrokePreset::Thin, false) => {
+            recipe!("size-5 stroke-[1.5] rtl:-scale-x-100")
+        }
+        (IconSize::Px20, StrokePreset::Regular, false) => {
+            recipe!("size-5 stroke-2 rtl:-scale-x-100")
+        }
+        (IconSize::Px20, StrokePreset::Bold, false) => {
+            recipe!("size-5 stroke-[2.5] rtl:-scale-x-100")
+        }
+        (IconSize::Px24, StrokePreset::Thin, false) => {
+            recipe!("size-6 stroke-[1.5] rtl:-scale-x-100")
+        }
+        (IconSize::Px24, StrokePreset::Regular, false) => {
+            recipe!("size-6 stroke-2 rtl:-scale-x-100")
+        }
+        (IconSize::Px24, StrokePreset::Bold, false) => {
+            recipe!("size-6 stroke-[2.5] rtl:-scale-x-100")
+        }
+        (IconSize::Px32, StrokePreset::Thin, false) => {
+            recipe!("size-8 stroke-[1.5] rtl:-scale-x-100")
+        }
+        (IconSize::Px32, StrokePreset::Regular, false) => {
+            recipe!("size-8 stroke-2 rtl:-scale-x-100")
+        }
+        (IconSize::Px32, StrokePreset::Bold, false) => {
+            recipe!("size-8 stroke-[2.5] rtl:-scale-x-100")
+        }
+    })
+}
+
+fn hero_icon_sheet(stroke: StrokePreset, directional: bool) -> SheetRef {
+    SheetRef::new(match (stroke, directional) {
+        (StrokePreset::Thin, false) => recipe!("size-12 stroke-[1.5]"),
+        (StrokePreset::Regular, false) => recipe!("size-12 stroke-2"),
+        (StrokePreset::Bold, false) => recipe!("size-12 stroke-[2.5]"),
+        (StrokePreset::Thin, true) => recipe!("size-12 stroke-[1.5] rtl:-scale-x-100"),
+        (StrokePreset::Regular, true) => recipe!("size-12 stroke-2 rtl:-scale-x-100"),
+        (StrokePreset::Bold, true) => recipe!("size-12 stroke-[2.5] rtl:-scale-x-100"),
+    })
+}
+
 /// 图标展示与实时交互检查页。
 #[component]
 pub fn IconsPage() -> MountResult<MountPlan> {
@@ -345,7 +426,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                                 >
                                     <icon
                                         name={CUSTOM_MARK_ICON}
-                                        class={memo(move || format!("{} {}", size.get().class(), stroke.get().class()))}
+                                        class={memo(move || symmetric_icon_sheet(size.get(), stroke.get()))}
                                     />
                                     <text class="text-xs font-mono text-muted-foreground">"app-mark (SVG)"</text>
                                 </button>
@@ -389,16 +470,9 @@ fn BuiltinIconGrid(
     selected: Signal<SelectedIcon>,
 ) -> MountResult<MountPlan> {
     let normalized_query = memo(move || query.get().trim().to_ascii_lowercase());
-    let symmetric_icon_class =
-        memo(move || format!("{} {}", size.get().class(), stroke.get().class()));
-    let directional_icon_class = memo(move || {
-        let suffix = if rtl_preview.get() {
-            "-scale-x-100"
-        } else {
-            "rtl:-scale-x-100"
-        };
-        format!("{} {} {suffix}", size.get().class(), stroke.get().class())
-    });
+    let symmetric_icon_class = memo(move || symmetric_icon_sheet(size.get(), stroke.get()));
+    let directional_icon_class =
+        memo(move || directional_icon_sheet(size.get(), stroke.get(), rtl_preview.get()));
     let selected_memo = memo(move || Some(selected.get()));
     let selected_selector = zenui::key_selector(selected_memo);
     let mut nodes = Vec::with_capacity(BuiltinIcon::ALL.len());
@@ -427,7 +501,7 @@ fn icon_card(
     icon: BuiltinIcon,
     normalized_query: Memo<String>,
     filter: Signal<IconFilter>,
-    icon_class: Memo<String>,
+    icon_class: Memo<SheetRef>,
     is_selected: Signal<bool>,
     selected: Signal<SelectedIcon>,
 ) -> MountResult<MountPlan> {
@@ -492,18 +566,12 @@ fn IconInspector(
             format!("<icon name=\"{}\" class=\"{sz} {sw}\" />", item.name())
         }
     });
-    let hero_class = memo(move || {
-        let mut cls = format!("size-12 {}", stroke.get().class());
-        if selected.get().is_directional() {
-            cls.push_str(" rtl:-scale-x-100");
-        }
-        cls
-    });
+    let hero_class = memo(move || hero_icon_sheet(stroke.get(), selected.get().is_directional()));
     let button_icon_class = memo(move || {
         if selected.get().is_directional() {
-            String::from("rtl:-scale-x-100")
+            SheetRef::new(recipe!("rtl:-scale-x-100"))
         } else {
-            String::new()
+            SheetRef::EMPTY
         }
     });
     let is_directional = memo(move || selected.get().is_directional());

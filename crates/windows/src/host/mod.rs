@@ -113,6 +113,7 @@ pub mod accessibility;
 pub mod clipboard;
 mod cursor;
 mod dialog;
+mod fonts;
 mod gpu;
 mod ime;
 mod input;

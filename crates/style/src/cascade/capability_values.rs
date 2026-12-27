@@ -64,8 +64,10 @@ pub(super) fn unsupported(
     reason: &'static str,
     suggestion: &'static str,
 ) -> CapabilityError {
+    let prop_diag = super::property_syntax::truncate_diag_text(prop_name, 128);
+    let val_diag = super::property_syntax::truncate_diag_text(raw_value, 128);
     CapabilityError::new(
-        format!("{prop_name}: {raw_value}"),
+        format!("{prop_diag}: {val_diag}"),
         CapabilityStatus::Unsupported { reason, suggestion },
     )
 }

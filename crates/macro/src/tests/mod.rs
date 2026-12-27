@@ -3,6 +3,42 @@ use quote::quote;
 
 mod scope_tests;
 
+pub(crate) fn extract_blob_bytes(stream: &TokenStream, magic: &[u8; 4]) -> Option<Vec<u8>> {
+    for tree in stream.clone() {
+        match tree {
+            proc_macro2::TokenTree::Literal(lit) => {
+                if let Ok(bs) = syn::parse2::<syn::LitByteStr>(quote! { #lit }) {
+                    let bytes = bs.value();
+                    if bytes.starts_with(magic) {
+                        return Some(bytes);
+                    }
+                }
+            }
+            proc_macro2::TokenTree::Group(g) => {
+                if let Some(found) = extract_blob_bytes(&g.stream(), magic) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn decode_first_sheet_blob(stream: &TokenStream) -> zenui_style::cascade::CompiledSheet {
+    let bytes = extract_blob_bytes(stream, b"ZCS1")
+        .unwrap_or_else(|| panic!("expected ZCS1 compiled sheet blob in tokens: {stream}"));
+    zenui_style::cascade::decode_compiled_sheet(&bytes).expect("decode emitted ZCS1 blob")
+}
+
+pub(crate) fn decode_first_inline_blob(
+    stream: &TokenStream,
+) -> Vec<zenui_style::cascade::InlineDecl> {
+    let bytes = extract_blob_bytes(stream, b"ZCI1")
+        .unwrap_or_else(|| panic!("expected ZCI1 compiled inline blob in tokens: {stream}"));
+    zenui_style::cascade::decode_inline_decls(&bytes).expect("decode emitted ZCI1 blob")
+}
+
 #[test]
 fn unsupported_events_are_rejected() {
     let error = expand(quote! { <button on:touchforcechange={move || {}} /> }).unwrap_err();
@@ -395,12 +431,50 @@ fn stacking_and_outline_classes_lower_through_tailwind_4() {
     .expect("Tailwind 4.3.5 stacking and outline classes lower");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_lowered_class"),
+        tokens.contains("Sheet :: interned_compiled_blob"),
         "{tokens}"
     );
-    assert!(tokens.contains("z-index"), "{tokens}");
-    assert!(tokens.contains("outline-offset"), "{tokens}");
-    assert!(tokens.contains(":focus-visible"), "{tokens}");
+    let sheet = decode_first_sheet_blob(&expanded);
+    assert!(sheet.rule_count() >= 5);
+    assert!(
+        sheet
+            .relation_deps()
+            .self_states
+            .contains(zenui_style::cascade::PseudoStateFlags::FOCUS_VISIBLE)
+    );
+    let env = zenui_style::cascade::Environment::new();
+    let resolved = zenui_style::cascade::Resolve::resolve_layers(
+        &zenui_style::cascade::StyleLayers {
+            utilities: &[&sheet],
+            ..zenui_style::cascade::StyleLayers::EMPTY
+        },
+        &zenui_style::cascade::Facts::standalone(
+            zenui_style::cascade::NodeFacts::new("view").with_classes([
+                "absolute",
+                "z-50",
+                "focus-visible:outline-2",
+                "focus-visible:outline-ring",
+                "outline-offset-2",
+                "rounded-lg",
+            ]),
+        ),
+        &zenui_style::cascade::Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve stacking and outline sheet");
+    assert_eq!(
+        resolved.layout.position,
+        zenui_style::cascade::PositionVal::Absolute
+    );
+    assert_eq!(
+        resolved.layout.z_index,
+        zenui_style::cascade::ZIndexVal::Integer(50)
+    );
+    assert_eq!(
+        resolved.paint.outline_offset,
+        zenui_style::cascade::FixedPx::from_px_i32(2)
+    );
 }
 
 #[test]
@@ -411,12 +485,48 @@ fn stacked_and_data_variant_classes_lower_through_tailwind_4() {
     .expect("stacked dark:hover and data-* conditions lower through Tailwind 4.3.5");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_lowered_class"),
+        tokens.contains("Sheet :: interned_compiled_blob"),
         "{tokens}"
     );
-    assert!(tokens.contains("prefers-color-scheme: dark"), "{tokens}");
-    assert!(tokens.contains("data-size"), "{tokens}");
-    assert!(tokens.contains("data-open"), "{tokens}");
+    let sheet = decode_first_sheet_blob(&expanded);
+    assert!(sheet.rule_count() >= 3);
+    assert!(
+        sheet
+            .relation_deps()
+            .self_states
+            .contains(zenui_style::cascade::PseudoStateFlags::HOVER)
+    );
+    let env = zenui_style::cascade::Environment::new();
+    let resolved = zenui_style::cascade::Resolve::resolve_layers(
+        &zenui_style::cascade::StyleLayers {
+            utilities: &[&sheet],
+            ..zenui_style::cascade::StyleLayers::EMPTY
+        },
+        &zenui_style::cascade::Facts::standalone(
+            zenui_style::cascade::NodeFacts::new("view")
+                .with_classes([
+                    "dark:hover:bg-accent",
+                    "data-[size=lg]:w-4",
+                    "data-open:opacity-100",
+                ])
+                .with_attr("data-size", "lg")
+                .with_attr("data-open", ""),
+        ),
+        &zenui_style::cascade::Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve data-* sheet");
+    assert_eq!(
+        resolved.layout.width,
+        zenui_style::cascade::SizeValue::Length(zenui_style::cascade::LengthPercentage::Px(
+            zenui_style::cascade::FixedPx::from_px_i32(16),
+        ))
+    );
+    assert_eq!(
+        resolved.paint.opacity,
+        zenui_style::cascade::FixedFactor::ONE
+    );
 }
 
 #[test]
@@ -426,10 +536,36 @@ fn colons_inside_brackets_do_not_stack() {
         .expect("Tailwind 4.3.5 arbitrary property with bracketed data variant lowers");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_lowered_class"),
+        tokens.contains("Sheet :: interned_compiled_blob"),
         "{tokens}"
     );
-    assert!(tokens.contains("--card-spacing"), "{tokens}");
+    let sheet = decode_first_sheet_blob(&expanded);
+    assert!(sheet.rule_count() >= 1);
+    let env = zenui_style::cascade::Environment::new();
+    let resolved = zenui_style::cascade::Resolve::resolve_layers(
+        &zenui_style::cascade::StyleLayers {
+            utilities: &[&sheet],
+            ..zenui_style::cascade::StyleLayers::EMPTY
+        },
+        &zenui_style::cascade::Facts::standalone(
+            zenui_style::cascade::NodeFacts::new("view")
+                .with_classes(["data-[size=sm]:[--card-spacing:--spacing(3)]"])
+                .with_attr("data-size", "sm"),
+        ),
+        &zenui_style::cascade::Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve arbitrary property sheet");
+    let card_spacing = zenui_style::cascade::CustomPropId::lookup_existing("--card-spacing")
+        .expect("--card-spacing custom property must be interned");
+    assert!(
+        resolved
+            .custom
+            .as_ref()
+            .is_some_and(|c| c.values.contains_key(&card_spacing)),
+        "lowered sheet must define --card-spacing under data-size=sm"
+    );
 }
 
 #[test]
@@ -439,18 +575,43 @@ fn text_layout_classes_lower_through_tailwind_4() {
     })
     .expect("text layout classes lower");
     let tokens = expanded.to_string();
-    for expected in [
-        "Sheet :: interned_lowered_class",
-        "text-overflow",
-        "-webkit-line-clamp",
-        "text-decoration-line",
-        "letter-spacing",
-        "overflow-wrap",
-        "word-break",
-        "white-space",
-    ] {
-        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
-    }
+    assert!(
+        tokens.contains("Sheet :: interned_compiled_blob"),
+        "{tokens}"
+    );
+    let sheet = decode_first_sheet_blob(&expanded);
+    assert!(sheet.rule_count() >= 6);
+    let env = zenui_style::cascade::Environment::new();
+    let resolved = zenui_style::cascade::Resolve::resolve_layers(
+        &zenui_style::cascade::StyleLayers {
+            utilities: &[&sheet],
+            ..zenui_style::cascade::StyleLayers::EMPTY
+        },
+        &zenui_style::cascade::Facts::standalone(
+            zenui_style::cascade::NodeFacts::new("text").with_classes([
+                "truncate",
+                "line-clamp-2",
+                "underline",
+                "tracking-wide",
+                "break-words",
+                "break-all",
+                "whitespace-nowrap",
+            ]),
+        ),
+        &zenui_style::cascade::Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve text layout sheet");
+    assert_eq!(resolved.text.line_clamp, 2);
+    assert_eq!(
+        resolved.text.text_overflow,
+        zenui_style::cascade::TextOverflowVal::Ellipsis
+    );
+    assert_eq!(
+        resolved.text.text_wrap_mode,
+        zenui_style::cascade::TextWrapModeVal::Nowrap
+    );
 }
 
 #[test]
@@ -480,7 +641,7 @@ fn bad_outline_steps_report_their_diagnostic() {
     assert!(
         expanded
             .to_string()
-            .contains("Sheet :: interned_lowered_class"),
+            .contains("Sheet :: interned_compiled_blob"),
         "{expanded}"
     );
     let error = expand(quote! { <view class="outline-radius-huge" /> }).unwrap_err();
@@ -520,7 +681,7 @@ fn an_explicit_view_root_rewrites_generated_paths() {
         "{tokens}"
     );
     assert!(
-        tokens.contains(":: zenui_runtime :: style :: cascade :: Sheet :: interned_lowered_class"),
+        tokens.contains(":: zenui_runtime :: style :: cascade :: Sheet :: interned_compiled_blob"),
         "{tokens}"
     );
     assert!(
@@ -665,7 +826,7 @@ fn a_component_class_lowers_to_a_static_sheet() {
         .expect("a component class literal expands");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_lowered_class"),
+        tokens.contains("Sheet :: interned_compiled_blob"),
         "{tokens}"
     );
     assert!(tokens.contains(". class ("), "{tokens}");
@@ -736,10 +897,11 @@ fn open_data_conditions_lower_through_tailwind_4() {
         .expect("Tailwind 4.3.5 accepts arbitrary data-[...] variants");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_lowered_class"),
+        tokens.contains("Sheet :: interned_compiled_blob"),
         "{tokens}"
     );
-    assert!(tokens.contains("[data-nope]"), "{tokens}");
+    let sheet = decode_first_sheet_blob(&expanded);
+    assert_eq!(sheet.rule_count(), 1);
 }
 
 #[test]

@@ -649,6 +649,9 @@ fn eval_style_feature(
         return TriBool::from_bool(cur.is_some());
     };
 
+    if rhs_raw.len() > MAX_VAR_EXPANDED_BYTES {
+        return TriBool::False;
+    }
     if let Some(kw) = parse_single_wide_keyword(rhs_raw) {
         let target: Option<Cow<'_, str>> = match kw {
             // `revert` / `revert-layer` 无法脱离原点/层上下文求值：按 CSS Conditional 5 与 Chrome 158，

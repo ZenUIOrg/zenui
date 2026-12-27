@@ -90,7 +90,7 @@ pub mod prelude {
         SnapshotMountedRow, SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotState,
         SnapshotText, SnapshotValue, TextEditState,
     };
-    pub use crate::style::cascade::{Sheet, StyleSet};
+    pub use crate::style::cascade::{Sheet, SheetRef, StyleSet};
     pub use crate::style::vocabulary::Role;
     pub use crate::style::{Color, Direction, Length, LengthUnit, Opacity, em, px};
     pub use crate::view::{

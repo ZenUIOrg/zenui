@@ -5,14 +5,16 @@
 //! - `data:*` 接受任意合法小写连字符/下划线后缀（如 `data:state="open"`、`data:row-id={sig}`），
 //!   展开为 `attr("data-<suffix>", ...)`；
 //! - 静态 `class="..."` 统一经 [`DesignSystem::zenui`] 校验并生成
-//!   [`Sheet::interned_lowered_class`] 调用，全部进入唯一 CSS 级联引擎。
+//!   [`Sheet::interned_compiled_blob`] 调用，全部进入唯一 CSS 级联引擎。
 
 use std::cell::RefCell;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::spanned::Spanned;
-use zenui_style::cascade::{CapabilityMatrix, InlineDecl};
+use zenui_style::cascade::{
+    CapabilityMatrix, InlineDecl, encode_compiled_sheet, encode_inline_decls,
+};
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
 use zenui_tailwind::utility::DesignSystem;
@@ -23,7 +25,7 @@ thread_local! {
     static MACRO_DESIGN_SYSTEM: RefCell<DesignSystem> = RefCell::new(DesignSystem::zenui());
 }
 
-/// 原始 `style="..."` 的展开结果（校验后的 `InlineDecl::parse_css` 构造表达式）。
+/// 原始 `style="..."` 的展开结果（校验后的 `ZCI1` 载荷零解析水合构造表达式）。
 pub(crate) fn lower_raw_style(
     attribute: &rstml::node::KeyedAttribute,
     root: &syn::Path,
@@ -36,17 +38,19 @@ pub(crate) fn lower_raw_style(
              for reactive inline styles use typed `style:*={signal}` attributes",
         ));
     };
-    InlineDecl::parse_css(&text, CapabilityMatrix::CURRENT)
+    let parsed = InlineDecl::parse_css(&text, CapabilityMatrix::CURRENT)
         .map_err(|err| syn::Error::new_spanned(expr, format!("invalid inline `style`: {err}")))?;
+    let blob = encode_inline_decls(&parsed);
+    let blob_lit = syn::LitByteStr::new(&blob, expr.span());
     Ok(quote_spanned! {expr.span()=>
         {
             static __ZENUI_INLINE_STYLE: ::std::sync::OnceLock<
                 ::std::boxed::Box<[#root::style::cascade::InlineDecl]>,
             > = ::std::sync::OnceLock::new();
-            #root::style::cascade::InlineDecl::parse_css_cached(
+            const __ZENUI_INLINE_BLOB: &[u8] = #blob_lit;
+            #root::style::cascade::InlineDecl::from_compiled_blob_cached(
                 &__ZENUI_INLINE_STYLE,
-                #text,
-                #root::style::cascade::CapabilityMatrix::CURRENT,
+                __ZENUI_INLINE_BLOB,
             )
         }
     })
@@ -94,7 +98,7 @@ fn is_valid_data_suffix(suffix: &str) -> bool {
 
 /// Tailwind 4.3.5 静态 `class="..."` 下沉结果。
 pub(crate) struct TailwindClassLowering {
-    /// 生成 `&'static Sheet` 的表达式（`Sheet::interned_lowered_class(...)`）。
+    /// 生成 `&'static Sheet` 的表达式（`Sheet::interned_compiled_blob(...)`）。
     pub(crate) sheet_expr: TokenStream,
     /// 需经组件 `css!` 作用域 `const` 断言核对的非工具类 hook。
     pub(crate) hooks: Vec<String>,
@@ -110,15 +114,15 @@ pub(crate) fn lower_tailwind_class_sheet(
     span: Span,
 ) -> syn::Result<TailwindClassLowering> {
     let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    let spec_res = MACRO_DESIGN_SYSTEM.with(|ds| {
-        ds.borrow_mut().lower_candidates_static_spec_validated(
+    let lowered_res = MACRO_DESIGN_SYSTEM.with(|ds| {
+        ds.borrow_mut().lower_candidates_with_defaults_validated(
             &refs,
             CapabilityMatrix::CURRENT,
             |tok| scoped || is_builtin_marker_class(tok),
         )
     });
-    let spec = match spec_res {
-        Ok(Ok(spec)) => spec,
+    let lowered = match lowered_res {
+        Ok(Ok(lowered)) => lowered,
         Ok(Err(disallowed)) => {
             return Err(unknown_class_errors(span, text, found, &disallowed));
         }
@@ -137,7 +141,7 @@ pub(crate) fn lower_tailwind_class_sheet(
     };
 
     let mut hooks = Vec::new();
-    for tok in &spec.unknown {
+    for tok in &lowered.unknown {
         if is_builtin_marker_class(tok) {
             continue;
         }
@@ -146,126 +150,20 @@ pub(crate) fn lower_tailwind_class_sheet(
         }
     }
 
-    let rule_tokens: Vec<TokenStream> = spec
-        .rules
-        .iter()
-        .map(|rule| {
-            let order = rule.rule_order;
-            let selector = &rule.selector;
-            let at_rules: Vec<TokenStream> = rule
-                .at_rules
-                .iter()
-                .map(|(n, p)| quote! { (#n, #p) })
-                .collect();
-            let decls: Vec<TokenStream> = rule
-                .decls
-                .iter()
-                .map(|(p, v, imp)| quote! { (#p, #v, #imp) })
-                .collect();
-            let label = match &rule.label {
-                Some(l) => quote! { ::core::option::Option::Some(#l) },
-                None => quote! { ::core::option::Option::None },
-            };
-            quote! {
-                #root::style::cascade::StaticLoweredRule {
-                    rule_order: #order,
-                    selector: #selector,
-                    at_rules: &[#(#at_rules),*],
-                    decls: &[#(#decls),*],
-                    label: #label,
-                }
-            }
-        })
-        .collect();
-
-    let prop_tokens: Vec<TokenStream> = spec
-        .properties
-        .iter()
-        .map(|prop| {
-            let name = &prop.name;
-            let descs: Vec<TokenStream> = prop
-                .descriptors
-                .iter()
-                .map(|(k, v)| quote! { (#k, #v) })
-                .collect();
-            quote! {
-                #root::style::cascade::StaticLoweredProperty {
-                    name: #name,
-                    descriptors: &[#(#descs),*],
-                }
-            }
-        })
-        .collect();
-
-    let default_tokens: Vec<TokenStream> = spec
-        .theme_defaults
-        .iter()
-        .map(|(k, v)| quote! { (#k, #v) })
-        .collect();
-
-    let sheet_expr = if spec.keyframes.is_empty() {
-        quote! {
-            {
-                static __ZENUI_CLASS_SHEET: ::std::sync::OnceLock<
-                    &'static #root::style::cascade::Sheet,
-                > = ::std::sync::OnceLock::new();
-                *__ZENUI_CLASS_SHEET.get_or_init(|| {
-                    #root::style::cascade::Sheet::interned_lowered_class(
-                        &[#(#tokens),*],
-                        &[#(#rule_tokens),*],
-                        &[#(#prop_tokens),*],
-                        &[#(#default_tokens),*],
-                    )
-                })
-            }
-        }
-    } else {
-        let keyframe_tokens: Vec<TokenStream> = spec
-            .keyframes
-            .iter()
-            .map(|kf| {
-                let name = &kf.name;
-                let stop_tokens: Vec<TokenStream> = kf
-                    .stops
-                    .iter()
-                    .map(|stop| {
-                        let offsets = &stop.offsets_bp;
-                        let decls: Vec<TokenStream> = stop
-                            .decls
-                            .iter()
-                            .map(|(p, v)| quote! { (#p, #v) })
-                            .collect();
-                        quote! {
-                            #root::style::cascade::StaticLoweredKeyframeStop {
-                                offsets_bp: &[#(#offsets),*],
-                                decls: &[#(#decls),*],
-                            }
-                        }
-                    })
-                    .collect();
-                quote! {
-                    #root::style::cascade::StaticLoweredKeyframes {
-                        name: #name,
-                        stops: &[#(#stop_tokens),*],
-                    }
-                }
+    let blob = encode_compiled_sheet(&lowered.sheet);
+    let blob_lit = syn::LitByteStr::new(&blob, span);
+    let sheet_expr = quote! {
+        {
+            static __ZENUI_CLASS_SHEET: ::std::sync::OnceLock<
+                &'static #root::style::cascade::Sheet,
+            > = ::std::sync::OnceLock::new();
+            const __ZENUI_SHEET_BLOB: &[u8] = #blob_lit;
+            *__ZENUI_CLASS_SHEET.get_or_init(|| {
+                #root::style::cascade::Sheet::interned_compiled_blob(
+                    &[#(#tokens),*],
+                    __ZENUI_SHEET_BLOB,
+                )
             })
-            .collect();
-        quote! {
-            {
-                static __ZENUI_CLASS_SHEET: ::std::sync::OnceLock<
-                    &'static #root::style::cascade::Sheet,
-                > = ::std::sync::OnceLock::new();
-                *__ZENUI_CLASS_SHEET.get_or_init(|| {
-                    #root::style::cascade::Sheet::interned_lowered_class_with_keyframes(
-                        &[#(#tokens),*],
-                        &[#(#rule_tokens),*],
-                        &[#(#prop_tokens),*],
-                        &[#(#keyframe_tokens),*],
-                        &[#(#default_tokens),*],
-                    )
-                })
-            }
         }
     };
     Ok(TailwindClassLowering { sheet_expr, hooks })

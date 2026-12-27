@@ -1694,7 +1694,7 @@ fn resize_sweep_interval_and_single_line_caches_match_fresh_shaper_bit_for_bit()
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "system-fonts"))]
 #[test]
 fn windows_boot_shaper_defers_system_scan_for_latin_and_upgrades_lazily_for_cjk_emoji_and_serif() {
     // 1. ASCII 与常用拉丁标点（Segoe UI 覆盖）保持延迟枚举，不触发全量 DirectWrite 扫描。
@@ -1753,7 +1753,7 @@ fn windows_boot_shaper_defers_system_scan_for_latin_and_upgrades_lazily_for_cjk_
     assert!(shaped_serif.layout().width() > 0.0);
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "system-fonts"))]
 #[test]
 fn windows_boot_shaper_matches_full_system_fonts_across_generics_weights_italics_and_stacks() {
     let mut full = TextShaper::from_fonts(

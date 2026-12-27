@@ -347,7 +347,7 @@ fn parse_calc_size_basis(
         let mut pos = 1usize;
         let inner = take_paren_slice(tokens, &mut pos, span.offset)?;
         if trim_ws(&tokens[pos..]).is_empty() {
-            let nested = parse_calc_size_with_ops(inner, span.offset, depth, ops)?;
+            let nested = parse_calc_size_with_ops(inner, span.offset, depth + 1, ops)?;
             return Ok((nested, false));
         }
         return Err(ParseError::new(
@@ -390,8 +390,8 @@ fn parse_calc_size_with_ops(
         return Err(ParseError::new("empty argument in `calc-size()`", offset));
     }
     bump_calc_op(ops, offset)?;
-    let (basis, is_any_basis) = parse_calc_size_basis(basis_tokens, offset, depth + 1, ops)?;
-    let expr = parse_calc_expr_with_ops(expr_tokens, offset, depth + 1, ops, !is_any_basis)?;
+    let (basis, is_any_basis) = parse_calc_size_basis(basis_tokens, offset, depth, ops)?;
+    let expr = parse_calc_expr_with_ops(expr_tokens, offset, depth, ops, !is_any_basis)?;
     if !is_length_percentage_calc_dim(&expr) {
         return Err(ParseError::new(
             "`calc-size()` calculation must resolve to a <length-percentage>",

@@ -238,7 +238,25 @@ impl SceneCache {
     #[must_use]
     pub fn with_verified_absent_fonts(verified_absent_families: Arc<[String]>) -> Self {
         Self {
-            shaper: TextShaper::new_windows(verified_absent_families),
+            shaper: TextShaper::new_windows(verified_absent_families, None),
+            layout: None,
+            motion: Motion::new(),
+            emit_baseline: None,
+            a11y_generation: 0,
+        }
+    }
+
+    /// 使用宿主核实缺席字体白名单与动态按需系统字体提供器创建 Windows 文本布局缓存，
+    /// 遇非拉丁/非常规字重/特殊族时按需升级；配合关闭 `zenui-render/system-fonts` feature
+    ///（如 `zenui-windows` 的配置）即可彻底消除 PE 导入表中的静态 `dwrite.dll` 依赖。
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_windows_font_support(
+        verified_absent_families: Arc<[String]>,
+        system_font_provider: Arc<dyn crate::text::SystemFontProvider>,
+    ) -> Self {
+        Self {
+            shaper: TextShaper::new_windows(verified_absent_families, Some(system_font_provider)),
             layout: None,
             motion: Motion::new(),
             emit_baseline: None,
@@ -258,6 +276,24 @@ impl SceneCache {
     pub fn with_text_assets(assets: TextAssets) -> Result<Self, TextAssetError> {
         Ok(Self {
             shaper: TextShaper::with_assets(assets)?,
+            layout: None,
+            motion: Motion::new(),
+            emit_baseline: None,
+            a11y_generation: 0,
+        })
+    }
+
+    /// 用应用字体资产与宿主动态系统字体提供器创建文本布局缓存。
+    ///
+    /// # Errors
+    ///
+    /// 资产不满足 [`TextAssets`] 的约定时返回 [`TextAssetError`]。
+    pub fn with_text_assets_and_provider(
+        assets: TextAssets,
+        system_font_provider: Arc<dyn crate::text::SystemFontProvider>,
+    ) -> Result<Self, TextAssetError> {
+        Ok(Self {
+            shaper: TextShaper::with_assets_and_provider(assets, Some(system_font_provider))?,
             layout: None,
             motion: Motion::new(),
             emit_baseline: None,

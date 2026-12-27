@@ -12,8 +12,9 @@ use zenui_style::vocabulary::AttrKey;
 
 use crate::event::chain_events;
 use crate::{
-    Attr, Children, ClassInput, ComponentPlan, CssInlineStyle, ElementRefId, IntoClass,
-    IntoCssValue, IntoElementRef, MountError, MountPlan, MountResult, PartInline, PlanNode,
+    Attr, Children, ClassInput, ComponentPlan, CssInlineStyle, DynamicClassSource, ElementRefId,
+    IntoClass, IntoCssValue, IntoElementRef, MountError, MountPlan, MountResult, PartInline,
+    PlanNode,
 };
 
 /// 一个部件交给调用方的渲染上下文。
@@ -57,7 +58,7 @@ impl PartContext {
         self
     }
 
-    /// 追加统一 [`ClassInput`]（支持 `&'static Sheet`、动态 `Read<String>`、`Signal<String>` 等）；
+    /// 追加统一 [`ClassInput`]（支持 `&'static Sheet`、`SheetRef`、动态 `Read<SheetRef>`、`Read<String>`、`Signal<String>` 等）；
     /// 合并后位于目标元素调用方 class 之前。
     #[must_use]
     pub fn class_input(mut self, class: impl IntoClass) -> Self {
@@ -231,8 +232,13 @@ impl PartContext {
                         match ci {
                             ClassInput::Empty => {}
                             ClassInput::Sheet(sheet) => pre_sheets.push(SheetRef::new(sheet)),
+                            ClassInput::DynamicSheet(read) => {
+                                pre_dynamics
+                                    .push((DynamicClassSource::Sheet(read), pre_sheets.len()));
+                            }
                             ClassInput::Dynamic(read) => {
-                                pre_dynamics.push((read, pre_sheets.len()));
+                                pre_dynamics
+                                    .push((DynamicClassSource::Text(read), pre_sheets.len()));
                             }
                         }
                     }
@@ -379,6 +385,16 @@ impl PartContext {
                             ClassInput::Empty => {}
                             ClassInput::Sheet(sheet) => {
                                 element.compose_mut().push_caller(SheetRef::new(sheet));
+                            }
+                            ClassInput::DynamicSheet(read) => {
+                                let insert_idx = element
+                                    .compose
+                                    .as_deref()
+                                    .map_or(0, |compose| compose.callers().len());
+                                element.push_dynamic_class_source(
+                                    DynamicClassSource::Sheet(read),
+                                    insert_idx,
+                                );
                             }
                             ClassInput::Dynamic(read) => {
                                 let insert_idx = element
