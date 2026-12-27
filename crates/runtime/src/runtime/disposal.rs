@@ -116,6 +116,23 @@ impl State {
         for &key in &disposed_sources {
             self.invalidate_dependents(key);
         }
+        if !self.memo_panics.is_empty() {
+            for &key in &disposed_sources {
+                if let DepKey::Memo(memo) = key {
+                    let list = self.memos[memo as usize].word.list();
+                    let dropped: Vec<u32> = self
+                        .memo_deps
+                        .slice(list)
+                        .iter()
+                        .filter_map(|dep| match *dep {
+                            DepKey::Memo(m) => Some(m),
+                            _ => None,
+                        })
+                        .collect();
+                    self.wake_broken_cycle_peers(memo, &dropped, true);
+                }
+            }
+        }
 
         for key in disposed_sources {
             match key {
