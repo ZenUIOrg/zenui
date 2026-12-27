@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-11-20
+superseded_by: [0095]
 ---
 
 # Windows host uses raw Win32 in a separate crate

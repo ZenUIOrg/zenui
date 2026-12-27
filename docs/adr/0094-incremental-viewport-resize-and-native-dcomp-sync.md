@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-25
 supersedes: [0042]
+superseded_by: [0098]
 ---
 
 # 视口增量级联布局与原生标题栏 DirectComposition 同步缩放

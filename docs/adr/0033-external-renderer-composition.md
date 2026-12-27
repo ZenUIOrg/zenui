@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
 supersedes: [0028]
+superseded_by: [0096]
 ---
 
 # 外部渲染器叠加合成与原型退役

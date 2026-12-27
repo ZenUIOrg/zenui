@@ -66,13 +66,19 @@ fn check_architecture() -> Result<(), String> {
 
     match unsafe_scan::check(&workspace) {
         Ok(report) => {
+            let audited = if report.audited_crates.is_empty() {
+                "无".to_owned()
+            } else {
+                report.audited_crates.join("、")
+            };
             println!(
-                "unsafe 边界：其他 crate 已声明 forbid；zenui-windows 共 {} 个 unsafe 块，生产文件 {} 个中 {} 个有说明；{} 个 unsafe item、{} 条安全注释",
-                report.windows_blocks,
-                report.windows_production_blocks,
-                report.windows_documented_blocks,
-                report.windows_items,
-                report.windows_comments
+                "unsafe 边界：其他 crate 已声明 forbid；平台 unsafe crate（{audited}；白名单：{}）共 {} 个 unsafe 块，生产文件 {} 个中 {} 个有说明；{} 个 unsafe item、{} 条安全注释",
+                unsafe_scan::PLATFORM_UNSAFE_CRATES.join("、"),
+                report.platform_blocks,
+                report.platform_production_blocks,
+                report.platform_documented_blocks,
+                report.platform_items,
+                report.platform_comments
             );
             for note in report.notes {
                 println!("  {note}");
