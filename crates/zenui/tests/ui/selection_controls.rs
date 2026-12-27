@@ -1919,3 +1919,161 @@ fn selection_controls_show_swap_rollback_initial_show_tab_stop_reentrant_cb_and_
     assert_eq!(checked(&reent_rt, "ReentSwB"), Some(false));
     assert_eq!(selected(&reent_rt, "ReentRgBY"), Some(false));
 }
+
+#[test]
+fn radio_group_for_prepend_same_turn_tab_stop_and_cyclic_disabled_gate_recovery() {
+    use zenui::Memo;
+    use zenui::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RadioRow {
+        key: &'static str,
+    }
+    impl Row for RadioRow {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<RadioRow> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &RadioRow) -> bool {
+            true
+        }
+    }
+
+    // 1. `<RadioGroup>` 内 `<For>` 在单次事务中前置插入新行 `[X, A, B]`：
+    //    同一 turn 内 `RowX` 立即获得唯一 `tab-index=true`，旧首项 `RowA` 立刻降为 `false`。
+    let schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (id_a, _) = store.insert(RadioRow { key: "a" }).expect("insert a");
+    let (id_b, _) = store.insert(RadioRow { key: "b" }).expect("insert b");
+
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let store = store.clone();
+        move || {
+            let ctx = RadioGroupContext::new(None::<String>);
+            let rows = store.rows(AllFilter).expect("rows");
+            let store_prepend = store.clone();
+            view! {
+                <view>
+                    <button
+                        aria:label="PrependX"
+                        on:click={move |_| {
+                            let _ = store_prepend.transaction(|txn| {
+                                let id_x = txn.insert(RadioRow { key: "x" })?;
+                                txn.reorder(&[id_x, id_a, id_b])?;
+                                Ok::<(), zenui::model::StoreError>(())
+                            });
+                        }}
+                    >"Prepend"</button>
+                    <RadioGroup context={ctx} aria:label="PrependRadioGroup">
+                        <For each={rows} key={|r: &RadioRow| r.key}>
+                            {move |row: RowView<RadioRow>| {
+                                let k = row.key();
+                                let label = format!("Row{}", k.to_ascii_uppercase());
+                                view! { <Radio context={ctx} value={k} aria:label={once(label)} /> }
+                            }}
+                        </For>
+                    </RadioGroup>
+                </view>
+            }
+        }
+    })
+    .expect("mount prepend radio group");
+
+    let s0 = rt.presentation().expect("s0");
+    assert_eq!(
+        labeled(&s0, "RowA")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        labeled(&s0, "RowB")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+
+    let rep = rt.click_label("PrependX").expect("prepend x");
+    assert!(rep.errors().is_empty(), "{:?}", rep.errors());
+    let s1 = rt.presentation().expect("s1");
+    assert_eq!(
+        labeled(&s1, "RowX")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "prepended For row must immediately own RadioGroup tab-index in the same turn"
+    );
+    assert_eq!(
+        labeled(&s1, "RowA")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false),
+        "previous first For row must release tab-index in the same turn"
+    );
+    assert_eq!(
+        labeled(&s1, "RowB")
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+
+    // 2. Checkbox 绑定会瞬态成环的 `disabled` memo：成环时 fail-closed 禁用，解除成环后自动恢复可交互。
+    let mut gate_rt = Runtime::with_clock(FakeClock::new());
+    gate_rt
+        .mount(|| {
+            let cyclic = signal(false);
+            let self_slot: Rc<RefCell<Option<Memo<bool>>>> = Rc::new(RefCell::new(None));
+            let dis = {
+                let self_slot = Rc::clone(&self_slot);
+                memo(move || {
+                    if cyclic.get() {
+                        self_slot.borrow().expect("self").get()
+                    } else {
+                        false
+                    }
+                })
+            };
+            *self_slot.borrow_mut() = Some(dis);
+            view! {
+                <view>
+                    <button aria:label="BreakGate" on:click={move |_| cyclic.set(true)}>"Break"</button>
+                    <button aria:label="HealGate" on:click={move |_| cyclic.set(false)}>"Heal"</button>
+                    <Checkbox checked={false} disabled={dis} aria:label="CyclicGateCb" />
+                </view>
+            }
+        })
+        .expect("mount cyclic disabled checkbox");
+
+    assert!(!labeled(&gate_rt.presentation().expect("g0"), "CyclicGateCb").disabled());
+    gate_rt.click_label("BreakGate").expect("break gate");
+    assert!(
+        labeled(&gate_rt.presentation().expect("g1"), "CyclicGateCb").disabled(),
+        "cyclic disabled memo must fail closed"
+    );
+    gate_rt.click_label("CyclicGateCb").expect("blocked click");
+    assert_eq!(checked(&gate_rt, "CyclicGateCb"), Some(false));
+
+    gate_rt.click_label("HealGate").expect("heal gate");
+    assert!(
+        !labeled(&gate_rt.presentation().expect("g2"), "CyclicGateCb").disabled(),
+        "Checkbox disabled gate must automatically recover after transient upstream cycle resolves"
+    );
+    gate_rt
+        .click_label("CyclicGateCb")
+        .expect("click after recovery");
+    assert_eq!(checked(&gate_rt, "CyclicGateCb"), Some(true));
+}

@@ -481,6 +481,128 @@ impl State {
         rows
     }
 
+    pub(super) fn has_pending_quarantine(&self) -> bool {
+        !self.pending_quarantine_stores.is_empty() || !self.pending_quarantine_rows.is_empty() || {
+            let pending = self.pending.borrow();
+            pending.removed().next().is_some() || pending.changed_stores().next().is_some()
+        }
+    }
+
+    pub(super) fn has_live_element_refs(&self) -> bool {
+        self.element_refs.iter().any(|cell| !cell.disposed)
+    }
+
+    /// 结构刷新后的剩余 quarantine 集合：已删除行始终隔离；成员变化 Store 的
+    /// 已挂载行只在所属树未包含在 `reconciled_trees`（例如未参与本次刷新或
+    /// 本轮 panic）、或所属 `<For>` 仍在 `dirty_structure_nodes` / 其行集源
+    /// 仍脏时继续隔离。已提交的幸存行与新行立刻释放，以便 `SubtreeStructure`
+    /// 观察者与行内 memo 在值阶段前基于已提交树完成结算。
+    pub(super) fn post_structure_quarantined_rows(
+        &self,
+        reconciled_trees: &[TreeSlot],
+    ) -> BTreeSet<RowId> {
+        let pending = self.pending.borrow();
+        let mut rows: BTreeSet<RowId> = pending.removed().collect();
+        let mut changed_stores: BTreeSet<StoreId> = pending.changed_stores().collect();
+        drop(pending);
+        rows.extend(self.pending_quarantine_rows.iter().copied());
+        changed_stores.extend(self.pending_quarantine_stores.iter().copied());
+        if changed_stores.is_empty() {
+            return rows;
+        }
+        for (&slot, tree) in &self.trees {
+            let tree_key = self.arena_trees.get(&slot).copied();
+            let tree_unreconciled = !reconciled_trees.contains(&slot);
+            self.walk_unreconciled_for_rows(
+                tree_key,
+                &tree.nodes,
+                &changed_stores,
+                tree_unreconciled,
+                false,
+                &mut rows,
+            );
+        }
+        rows
+    }
+
+    fn walk_unreconciled_for_rows(
+        &self,
+        tree_key: Option<TreeKey>,
+        nodes: &[MountedNode],
+        changed_stores: &BTreeSet<StoreId>,
+        tree_unreconciled: bool,
+        ancestor_unreconciled: bool,
+        rows: &mut BTreeSet<RowId>,
+    ) {
+        for node in nodes {
+            match node {
+                MountedNode::Text(_) => {}
+                MountedNode::Element(id) => {
+                    self.walk_unreconciled_for_rows(
+                        tree_key,
+                        &self.elements[*id].children,
+                        changed_stores,
+                        tree_unreconciled,
+                        ancestor_unreconciled,
+                        rows,
+                    );
+                }
+                MountedNode::Component(id) => {
+                    self.walk_unreconciled_for_rows(
+                        tree_key,
+                        &self.components[*id].children,
+                        changed_stores,
+                        tree_unreconciled,
+                        ancestor_unreconciled,
+                        rows,
+                    );
+                }
+                MountedNode::Show(payload) => {
+                    if let Some(branch) = &self.nodes.show(*payload).active {
+                        self.walk_unreconciled_for_rows(
+                            tree_key,
+                            &branch.children,
+                            changed_stores,
+                            tree_unreconciled,
+                            ancestor_unreconciled,
+                            rows,
+                        );
+                    }
+                }
+                MountedNode::For(payload) => {
+                    let data = self.nodes.for_node(*payload);
+                    let for_dirty = tree_key.is_none_or(|tk| {
+                        self.dirty_structure_nodes.contains(&(tk, data.node))
+                            || match data.rows {
+                                MountedForRows::Read(binding) => self
+                                    .nodes
+                                    .binding_table(tk)
+                                    .and_then(|table| table.slot::<RowSet>(binding))
+                                    .is_some_and(|slot| slot.source.is_dirty(self)),
+                                MountedForRows::Projection(_) => false,
+                            }
+                    });
+                    let unreconciled = ancestor_unreconciled
+                        || (changed_stores.contains(&data.store)
+                            && (tree_unreconciled || for_dirty));
+                    for (row, item) in &data.items {
+                        if unreconciled {
+                            rows.insert(*row);
+                        }
+                        self.walk_unreconciled_for_rows(
+                            tree_key,
+                            &item.children,
+                            changed_stores,
+                            tree_unreconciled,
+                            unreconciled,
+                            rows,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// 遍历所有已挂载的 For 行：`(行 Store, RowId)`；嵌套 For 一并遍历。
     pub(super) fn walk_for_rows(
         &self,

@@ -2204,3 +2204,148 @@ fn slider_unmounting_active_thumb_mid_drag_clears_dragging_and_blocks_commit() {
         "surviving thumb 0 keyboard navigation must not be blocked by cancelled drag"
     );
 }
+
+#[test]
+fn slider_overlapping_thumbs_picked_vs_pending_shrink_symmetry() {
+    use zenui::ui::SliderValues;
+
+    type CommitRecord = (Vec<f64>, Option<usize>);
+    let commits: Rc<RefCell<Vec<CommitRecord>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let commits = Rc::clone(&commits);
+        move || {
+            let vals = signal(vec![50.0, 50.0]);
+            let ctx = SliderContext::builder(SliderValues::controlled(vals))
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .on_value_change(SliderChange::new(move |next, _| {
+                    vals.set(next.to_vec());
+                }))
+                .on_value_commit(SliderCommit::new(move |final_vals, d| {
+                    commits
+                        .borrow_mut()
+                        .push((final_vals.to_vec(), d.thumb()));
+                }))
+                .build();
+            let thumbs = zenui::view::Children::from(move || {
+                ctx.for_each_thumb(move |index| {
+                    let label = once(format!("OverlapThumb{index}"));
+                    view! { <SliderThumb context={ctx} index={index} aria:label={label} /> }
+                })
+            });
+            view! {
+                <view>
+                    <Slider context={ctx} aria:label="OverlapRoot">
+                        <SliderControl context={ctx} aria:label="OverlapCtrl">
+                            <SliderTrack context={ctx}>
+                                <SliderIndicator context={ctx} />
+                                {thumbs}
+                            </SliderTrack>
+                        </SliderControl>
+                    </Slider>
+                    <button aria:label="ShrinkToOne" on:click={move |_| vals.set(vec![50.0])}>"Shrink"</button>
+                    <button aria:label="RestoreTwo" on:click={move |_| vals.set(vec![50.0, 50.0])}>"Restore"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount overlap slider");
+
+    let ctrl_id = element(&snapshot(&rt), "OverlapCtrl").id();
+
+    // Case A：按在重叠点 [50, 50] 左侧（x=80 -> 40），thumb_for_press 直接选中 picked=Some(0)。
+    // 此时缩容卸载非活动 thumb 1 不得打断 thumb 0 的合法拖拽，data-dragging 保持一致为 true。
+    let _ = rt.dispatch_pointer(pointer_input(
+        &rt,
+        PointerEventKind::Down,
+        80.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        10,
+    ));
+    assert_eq!(
+        element(&snapshot(&rt), "OverlapRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+    rt.click_label("ShrinkToOne")
+        .expect("shrink non-active thumb 1");
+    assert!(snapshot(&rt).find_label("OverlapThumb1").is_none());
+    assert_eq!(
+        element(&snapshot(&rt), "OverlapRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "unmounting non-active thumb 1 while thumb 0 is already picked must keep thumb 0 drag alive"
+    );
+    let _ = rt.dispatch_pointer(pointer_input(
+        &rt,
+        PointerEventKind::Move,
+        60.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        20,
+    ));
+    let _ = rt.dispatch_pointer(pointer_input(
+        &rt,
+        PointerEventKind::Up,
+        60.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        30,
+    ));
+    assert_eq!(
+        element(&snapshot(&rt), "OverlapRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        element(&snapshot(&rt), "OverlapThumb0").text_value(),
+        Some("30")
+    );
+    assert_eq!(commits.borrow().len(), 1);
+    commits.borrow_mut().clear();
+
+    // Case B：恢复 [50, 50] 并精准按在重叠点（x=100 -> 50，picked=None, pending=[0, 1]）。
+    // 缩容卸载待决成员 thumb 1 取消拖拽会话，且同一 turn 内 data-dragging 立即翻回 false。
+    rt.click_label("RestoreTwo").expect("restore two");
+    let _ = rt.dispatch_pointer(pointer_input(
+        &rt,
+        PointerEventKind::Down,
+        100.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        40,
+    ));
+    assert_eq!(
+        element(&snapshot(&rt), "OverlapRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+    rt.click_label("ShrinkToOne")
+        .expect("shrink pending thumb 1");
+    assert_eq!(
+        element(&snapshot(&rt), "OverlapRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false),
+        "unmounting a pending stacked thumb must cancel drag and clear data-dragging in the same turn"
+    );
+    let _ = rt.dispatch_pointer(pointer_input(
+        &rt,
+        PointerEventKind::Up,
+        100.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        50,
+    ));
+    assert!(
+        commits.borrow().is_empty(),
+        "cancelled pending-stack drag must emit zero commits"
+    );
+}

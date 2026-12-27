@@ -625,7 +625,11 @@ impl Runtime {
             match source.evaluate::<bool>() {
                 ReadValue::Value(value) => {
                     let changed = committed != Some(value);
+                    // 若条件源是延迟重算的 memo，其 `finish_memo` 可能顺带重新标脏本节点；
+                    // 本轮正在按该新值提交分支，恢复本轮戳记避免下一次无意义重入。
+                    show.structure_round = round;
                     with_state(|state| {
+                        state.take_structure_dirty(tree, node);
                         let epoch = source.change_epoch(state);
                         if let Some(slot) = state
                             .nodes
@@ -907,7 +911,11 @@ impl Runtime {
                     match source.evaluate::<RowSet>() {
                         ReadValue::Value(next) => {
                             let changed = committed.as_ref() != Some(&next);
+                            // 若行集源是延迟重算的 memo，其 `finish_memo` 可能顺带重新标脏本节点；
+                            // 本轮正在按该新行集提交投影，恢复本轮戳记避免无意义重入。
+                            for_node.structure_round = round;
                             with_state(|state| {
+                                state.take_structure_dirty(tree, node);
                                 let epoch = source.change_epoch(state);
                                 if let Some(slot) = state
                                     .nodes

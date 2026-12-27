@@ -1067,3 +1067,118 @@ fn cyclic_memo_clears_cycle_flag_on_retry_and_recovers_downstream() {
         app.texts()
     );
 }
+
+#[test]
+fn non_cycle_strict_downstream_recovers_after_transient_upstream_cycle() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let mode = signal(2_u8);
+        let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+        let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+        let m_a = {
+            let b_slot = Rc::clone(&b_slot);
+            memo(move || match mode.get() {
+                0 => b_slot.borrow().expect("b").get(),
+                1 => panic!("ordinary panic after cycle"),
+                _ => 42,
+            })
+        };
+        let m_b = {
+            let a_slot = Rc::clone(&a_slot);
+            memo(move || a_slot.borrow().expect("a").get())
+        };
+        *a_slot.borrow_mut() = Some(m_a);
+        *b_slot.borrow_mut() = Some(m_b);
+
+        // 从初始挂载就保持存活的环外严格读下游（模拟 fail-closed 安全门控包装 memo）。
+        let safe = memo(move || match m_a.try_get_strict() {
+            Ok(v) => format!("safe={v}"),
+            Err(ReadFault::GraphCycle) => String::from("safe=cycle"),
+            Err(ReadFault::ComputedPanicked) => String::from("safe=panic"),
+            Err(other) => format!("safe={other:?}"),
+        });
+
+        view! {
+            <view>
+                <text>{safe}</text>
+                <button aria:label="to-cycle" on:click={move || mode.set(0)}>"Cycle"</button>
+                <button aria:label="to-panic" on:click={move || mode.set(1)}>"Panic"</button>
+                <button aria:label="to-heal" on:click={move || mode.set(2)}>"Heal"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    assert!(app.texts().iter().any(|t| t == "safe=42"));
+
+    // 1. 正常 -> 上游瞬态成环 -> 直接恢复：环外 strict 下游不得被染成 cycle，也不得丢失依赖边。
+    app.click_label("to-cycle").expect("enter cycle");
+    assert!(
+        app.texts().iter().any(|t| t == "safe=cycle"),
+        "downstream strict memo must fail closed on upstream GraphCycle: {:?}",
+        app.texts()
+    );
+    app.click_label("to-heal").expect("heal from cycle");
+    assert!(
+        app.texts().iter().any(|t| t == "safe=42"),
+        "non-cycle downstream strict memo must automatically recover after transient upstream cycle: {:?}",
+        app.texts()
+    );
+
+    // 2. 再次成环 -> 切到普通 panic -> 恢复：全链路分类准确且自动恢复。
+    app.click_label("to-cycle").expect("re-enter cycle");
+    assert!(app.texts().iter().any(|t| t == "safe=cycle"));
+    app.click_label("to-panic").expect("switch to panic");
+    assert!(app.texts().iter().any(|t| t == "safe=panic"));
+    app.click_label("to-heal").expect("heal after panic");
+    assert!(app.texts().iter().any(|t| t == "safe=42"));
+
+    // 3. 三节点套索环 `safe -> m_a -> m_b -> m_c -> m_a` 多次成环/恢复均保持精确分类与自动恢复。
+    let mut lasso_app = Runtime::with_clock(FakeClock::new());
+    lasso_app
+        .mount(|| {
+            let mode = signal(2_u8);
+            let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let c_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let m_a = {
+                let b_slot = Rc::clone(&b_slot);
+                memo(move || match mode.get() {
+                    0 => b_slot.borrow().expect("b").get(),
+                    _ => 7,
+                })
+            };
+            let m_b = {
+                let c_slot = Rc::clone(&c_slot);
+                memo(move || c_slot.borrow().expect("c").get())
+            };
+            let m_c = {
+                let a_slot = Rc::clone(&a_slot);
+                memo(move || a_slot.borrow().expect("a").get())
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            *b_slot.borrow_mut() = Some(m_b);
+            *c_slot.borrow_mut() = Some(m_c);
+            let safe = memo(move || match m_a.try_get_strict() {
+                Ok(v) => format!("lasso={v}"),
+                Err(ReadFault::GraphCycle) => String::from("lasso=cycle"),
+                Err(other) => format!("lasso={other:?}"),
+            });
+            view! {
+                <view>
+                    <text>{safe}</text>
+                    <button aria:label="l-cycle" on:click={move || mode.set(0)}>"C"</button>
+                    <button aria:label="l-heal" on:click={move || mode.set(2)}>"H"</button>
+                </view>
+            }
+        })
+        .expect("mount lasso");
+
+    assert!(lasso_app.texts().iter().any(|t| t == "lasso=7"));
+    for _ in 0..2 {
+        lasso_app.click_label("l-cycle").expect("lasso cycle");
+        assert!(lasso_app.texts().iter().any(|t| t == "lasso=cycle"));
+        lasso_app.click_label("l-heal").expect("lasso heal");
+        assert!(lasso_app.texts().iter().any(|t| t == "lasso=7"));
+    }
+}

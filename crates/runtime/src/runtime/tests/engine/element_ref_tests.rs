@@ -2214,3 +2214,273 @@ fn fixpoint_retry_disposal_cross_window_staged_abort_and_outgoing_guard() {
         osc_rep.errors()
     );
 }
+
+#[test]
+fn post_structure_quarantine_releases_for_rows_and_non_turn_refresh_resets_focus_budget() {
+    use std::cmp::Ordering;
+    use zenui_core::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ItemRow {
+        key: &'static str,
+    }
+    impl Row for ItemRow {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<ItemRow> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui_core::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &ItemRow) -> bool {
+            true
+        }
+    }
+
+    // 1. `<For>` 行内 `SubtreeStructure` + `compare_document_order` 同时驱动 `<Show>` 与 `<text>`：
+    //    `store.insert` 后，新行与幸存行都必须在同一 turn 内解除 quarantine，不触发 BudgetExceeded、不退化为 none。
+    let schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let _ = store.insert(ItemRow { key: "a" }).expect("insert a");
+    let _ = store.insert(ItemRow { key: "b" }).expect("insert b");
+
+    let mut for_app = Runtime::with_clock(FakeClock::new());
+    for_app
+        .mount({
+            let store = store.clone();
+            move || {
+                let rows = store.rows(AllFilter).expect("rows");
+                let store_ins = store.clone();
+                view! {
+                    <view>
+                        <For each={rows} key={|r: &ItemRow| r.key}>
+                            {move |row: RowView<ItemRow>| {
+                                let k = row.key();
+                                let row_root = element_ref();
+                                let a = element_ref();
+                                let b = element_ref();
+                                let order_ok = memo(move || {
+                                    row_root.track_subtree_structure();
+                                    matches!(
+                                        a.compare_document_order(b),
+                                        Ok(Some(Ordering::Less))
+                                    )
+                                });
+                                let order_text = memo(move || {
+                                    row_root.track_subtree_structure();
+                                    if matches!(
+                                        a.compare_document_order(b),
+                                        Ok(Some(Ordering::Less))
+                                    ) {
+                                        format!("text-{k}=ordered")
+                                    } else {
+                                        format!("text-{k}=none")
+                                    }
+                                });
+                                view! {
+                                    <view ref={row_root}>
+                                        <button ref={a}>"A"</button>
+                                        <button ref={b}>"B"</button>
+                                        <text>{order_text}</text>
+                                        <Show when={order_ok}>
+                                            <text>{once(format!("show-{k}=ordered"))}</text>
+                                        </Show>
+                                    </view>
+                                }
+                            }}
+                        </For>
+                        <button
+                            aria:label="insert-c"
+                            on:click={move || {
+                                let _ = store_ins.insert(ItemRow { key: "c" });
+                            }}
+                        >"Insert"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount for_app");
+
+    let init_texts = for_app.texts();
+    for k in ["a", "b"] {
+        assert!(init_texts.iter().any(|t| t == &format!("text-{k}=ordered")));
+        assert!(init_texts.iter().any(|t| t == &format!("show-{k}=ordered")));
+    }
+
+    let ins_rep = for_app.click_label("insert-c").expect("insert c");
+    assert!(
+        ins_rep.errors().is_empty(),
+        "reconciled <For> row SubtreeStructure memos must not hit BudgetExceeded: {:?}",
+        ins_rep.errors()
+    );
+    let after_texts = for_app.texts();
+    for k in ["a", "b", "c"] {
+        assert!(
+            after_texts
+                .iter()
+                .any(|t| t == &format!("text-{k}=ordered")),
+            "row {k} text binding must stay ordered after store.insert: {after_texts:?}"
+        );
+        assert!(
+            after_texts
+                .iter()
+                .any(|t| t == &format!("show-{k}=ordered")),
+            "row {k} Show binding must converge to ordered after store.insert: {after_texts:?}"
+        );
+    }
+
+    // 1b. 纯 `<text>` 绑定（行内无 `<Show>`）的新增 `<For>` 行在首次插入同 turn 内即可看到已提交文档序。
+    let text_only_schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("text only schema");
+    let text_only_store = RowStore::new(text_only_schema);
+    let _ = text_only_store
+        .insert(ItemRow { key: "a" })
+        .expect("insert a");
+    let mut text_only_app = Runtime::with_clock(FakeClock::new());
+    text_only_app
+        .mount({
+            let store = text_only_store.clone();
+            move || {
+                let rows = store.rows(AllFilter).expect("rows");
+                let store_ins = store.clone();
+                view! {
+                    <view>
+                        <For each={rows} key={|r: &ItemRow| r.key}>
+                            {move |row: RowView<ItemRow>| {
+                                let k = row.key();
+                                let row_root = element_ref();
+                                let a = element_ref();
+                                let b = element_ref();
+                                let order_text = memo(move || {
+                                    row_root.track_subtree_structure();
+                                    if matches!(
+                                        a.compare_document_order(b),
+                                        Ok(Some(Ordering::Less))
+                                    ) {
+                                        format!("only-{k}=ordered")
+                                    } else {
+                                        format!("only-{k}=none")
+                                    }
+                                });
+                                view! {
+                                    <view ref={row_root}>
+                                        <button ref={a}>"A"</button>
+                                        <button ref={b}>"B"</button>
+                                        <text>{order_text}</text>
+                                    </view>
+                                }
+                            }}
+                        </For>
+                        <button
+                            aria:label="insert-b"
+                            on:click={move || {
+                                let _ = store_ins.insert(ItemRow { key: "b" });
+                            }}
+                        >"InsertB"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount text_only_app");
+    assert!(text_only_app.texts().iter().any(|t| t == "only-a=ordered"));
+    let ins_b = text_only_app.click_label("insert-b").expect("insert b");
+    assert!(ins_b.errors().is_empty(), "{:?}", ins_b.errors());
+    assert!(
+        text_only_app.texts().iter().any(|t| t == "only-a=ordered")
+            && text_only_app.texts().iter().any(|t| t == "only-b=ordered"),
+        "text-only <For> row must converge to ordered in same turn: {:?}",
+        text_only_app.texts()
+    );
+
+    // 2. 连续 9 次非 turn `store.remove(focused); app.refresh()`：
+    //    每次非 turn refresh 必须重置结构/焦点共享预算，第 9 次删除仍把焦点移到最后一行而非清空。
+    let keys = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
+    let focus_schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("focus schema");
+    let focus_store = RowStore::new(focus_schema);
+    let mut row_ids = Vec::new();
+    for k in keys {
+        let (id, _) = focus_store.insert(ItemRow { key: k }).expect("insert row");
+        row_ids.push(id);
+    }
+    let mut focus_app = Runtime::with_clock(FakeClock::new());
+    focus_app
+        .mount({
+            let store = focus_store.clone();
+            move || {
+                let rows = store.rows(AllFilter).expect("rows");
+                let osc_root = element_ref();
+                let osc_probe = element_ref();
+                let arm_osc = signal(false);
+                let show_osc = memo(move || {
+                    osc_root.track_subtree_structure();
+                    if !arm_osc.get() {
+                        return false;
+                    }
+                    osc_probe.anchor().is_err()
+                });
+                view! {
+                    <view>
+                        <view ref={osc_root}>
+                            <Show when={show_osc}>
+                                <button ref={osc_probe}>"Osc"</button>
+                            </Show>
+                            <button aria:label="arm-osc" on:click={move || arm_osc.set(true)}>"Arm"</button>
+                            <button aria:label="stop-osc" on:click={move || arm_osc.set(false)}>"Stop"</button>
+                        </view>
+                        <For each={rows} key={|r: &ItemRow| r.key}>
+                            {move |row: RowView<ItemRow>| {
+                                let label = row.key().to_owned();
+                                view! { <button aria:label={once(label.clone())}>{once(label)}</button> }
+                            }}
+                        </For>
+                    </view>
+                }
+            }
+        })
+        .expect("mount focus_app");
+
+    // 先触发一次耗尽 8 轮预算的 turn，再停止振荡，验证后续非 turn refresh 不会沿用旧预算。
+    let osc_rep = focus_app.click_label("arm-osc").expect("osc turn");
+    assert!(
+        osc_rep
+            .errors()
+            .iter()
+            .any(|e| matches!(e, TurnError::BudgetExceeded(_)))
+    );
+    focus_app.click_label("stop-osc").expect("stop osc");
+
+    let first_id = labelled(&focus_app.presentation().expect("snap"), "r0");
+    focus_app.focus_node(first_id).expect("focus r0");
+    for idx in 0..9 {
+        focus_store.remove(row_ids[idx]).expect("remove row");
+        let rep = focus_app.refresh().expect("non-turn refresh");
+        assert!(
+            rep.errors().is_empty(),
+            "non-turn refresh #{idx} must stay clean: {:?}",
+            rep.errors()
+        );
+        let snap = focus_app.presentation().expect("snap after remove");
+        let expected = labelled(&snap, keys[idx + 1]);
+        assert_eq!(
+            snap.focus(),
+            Some(expected),
+            "non-turn refresh #{idx} must settle focus onto {} instead of dropping it",
+            keys[idx + 1]
+        );
+    }
+}

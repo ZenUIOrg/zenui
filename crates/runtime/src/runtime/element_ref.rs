@@ -19,8 +19,12 @@ pub(crate) struct SubtreeStructureState {
     /// 响应式结构消费者失效代数：仅由 `invalidate_structure_node` 递增，
     /// 用于在结构阶段判断是否因 `SubtreeStructure` 或跨子树释放产生了新的结构脏节点。
     pub(crate) structure_invalidation_epoch: u64,
-    /// 存活 memo 标脏/新建代数：用于在结构阶段结束后判断是否须在全树已提交状态下结算 memo。
+    /// 既有存活 memo 被响应式失效的代数：结构阶段释放信号或子树变更命中现有 memo 时递增，
+    /// 即使本轮卸载了最后一个 `ElementRef` 也必须结算其下游（如 `KeySelector`）。
     pub(crate) dirty_memo_epoch: u64,
+    /// 新建 memo 代数：仅在存在存活 `ElementRef` 或 `KeySelector` 时于 Phase 1 提前结算，
+    /// 保留无引用树的新挂载 `<For>` 行普通值绑定在各自树 Phase 2 按树序求值。
+    pub(crate) created_memo_epoch: u64,
     /// 值阶段刷新守卫标志：防止 Phase 2 借出树期间的惰性 memo 评估向 `pending_refs` 误塞通知。
     pub(crate) in_value_refresh: bool,
 }

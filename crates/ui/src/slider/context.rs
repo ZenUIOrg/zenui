@@ -222,7 +222,8 @@ impl SliderCore {
             if thumb_alive.try_get() != Ok(true) {
                 return None;
             }
-        } else if !pending_thumb_ids.is_empty() {
+        }
+        if !pending_thumb_ids.is_empty() {
             let alives: Option<Vec<Signal<bool>>> = {
                 let thumbs = self.thumbs.borrow();
                 pending_thumb_ids
@@ -633,10 +634,14 @@ impl SliderCore {
                 let drag_id = self.next_drag_id.get();
                 self.next_drag_id.set(drag_id.wrapping_add(1).max(1));
                 let active_thumb_id = picked.and_then(|idx| self.live_thumb_id(idx));
-                let pending_thumb_ids: Vec<(usize, u64)> = stack
-                    .iter()
-                    .filter_map(|&idx| self.live_thumb_id(idx).map(|tid| (idx, tid)))
-                    .collect();
+                let pending_thumb_ids: Vec<(usize, u64)> = if picked.is_none() {
+                    stack
+                        .iter()
+                        .filter_map(|&idx| self.live_thumb_id(idx).map(|tid| (idx, tid)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let _ = self.focus_thumb(focus_idx);
                 let _ = self.control_ref.capture_pointer();
                 self.last_active_thumb.set(Some(focus_idx));
@@ -657,8 +662,11 @@ impl SliderCore {
                     last_committed = Some(self.resolve_committed_values(&values, next));
                 }
 
-                // 若按下回调把控件切为禁用/只读或卸载了目标 thumb，立即释放捕获并中止建立拖拽会话。
-                let active_missing = active_thumb_id.is_some_and(|tid| !self.thumb_id_live(tid));
+                // 若按下回调把控件切为禁用/只读或卸载了目标/待决 thumb，立即释放捕获并中止建立拖拽会话。
+                let active_missing = active_thumb_id.is_some_and(|tid| !self.thumb_id_live(tid))
+                    || pending_thumb_ids
+                        .iter()
+                        .any(|&(_, tid)| !self.thumb_id_live(tid));
                 if active_missing
                     || self.disabled.read_once_or(true)
                     || self.read_only.read_once_or(true)
@@ -834,7 +842,11 @@ impl SliderCore {
                 let invalidated = session.invalidated_by_gate.get();
                 let thumb_gone = session
                     .active_thumb_id
-                    .is_some_and(|tid| !self.thumb_id_live(tid));
+                    .is_some_and(|tid| !self.thumb_id_live(tid))
+                    || session
+                        .pending_thumb_ids
+                        .iter()
+                        .any(|&(_, tid)| !self.thumb_id_live(tid));
                 let _ = self.control_ref.release_pointer();
                 self.dragging_thumb.set(None);
                 if !invalidated

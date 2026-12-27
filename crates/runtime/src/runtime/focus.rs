@@ -120,7 +120,9 @@ impl Runtime {
             };
             if fallback {
                 with_state(|state| {
-                    state.turn.budget_exceeded = true;
+                    if state.turn.active {
+                        state.turn.budget_exceeded = true;
+                    }
                 });
                 let consumed = self.prepare_pending_commits();
                 self.flush_prepared_round(consumed, saved_creation)?;

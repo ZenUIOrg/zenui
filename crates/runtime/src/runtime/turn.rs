@@ -728,9 +728,11 @@ impl Runtime {
             let mut state = self.state.borrow_mut();
             state.read_faults.clear();
             if !state.turn.active {
-                // 非 turn 刷新每次重新收集；未被报告取走的旁路错误不能
-                // 留给下一次无关刷新。
+                // 非 turn 刷新每次重新收集；未被报告取走的旁路错误与上一轮
+                // 残留的结构/焦点共享预算不能留给下一次无关刷新。
                 state.refresh_errors.clear();
+                state.turn.structure_rounds = 0;
+                state.turn.budget_exceeded = false;
             }
             // 上一个 turn 的补丁已经交付；新 turn 从空日志开始。
             state.binding_patches.clear();
@@ -1221,22 +1223,31 @@ impl Runtime {
         }
         let state = self.state.clone();
         context::install(&state, || {
-            let (previous_phase, previous_tree, initial_structure_work) = with_state(|state| {
-                let any_dirty = !state.dirty_structure_nodes.is_empty()
-                    && keys.iter().any(|&key| {
-                        state.tree(key).is_some_and(|tree| {
-                            state.any_node_dirty(
-                                &tree.nodes,
-                                crate::node::DirtyFlags::SUBTREE_STRUCTURE,
-                            )
-                        })
-                    });
-                (
-                    state.phase,
-                    state.building_tree,
-                    any_dirty || state.subtree_structure.has_pending(),
-                )
-            });
+            let (previous_phase, previous_tree, had_quarantine, initial_structure_work) =
+                with_state(|state| {
+                    let any_dirty = !state.dirty_structure_nodes.is_empty()
+                        && keys.iter().any(|&key| {
+                            state.tree(key).is_some_and(|tree| {
+                                state.any_node_dirty(
+                                    &tree.nodes,
+                                    crate::node::DirtyFlags::SUBTREE_STRUCTURE,
+                                )
+                            })
+                        });
+                    let had_quarantine = state.has_pending_quarantine();
+                    (
+                        state.phase,
+                        state.building_tree,
+                        had_quarantine,
+                        any_dirty
+                            || state.subtree_structure.has_pending()
+                            || (had_quarantine
+                                && ((state.has_live_element_refs()
+                                    || state.live_selector_count() > 0)
+                                    && !state.dirty_memos.is_empty()
+                                    || state.has_pending_selectors())),
+                    )
+                });
 
             let mut slots: Vec<(TreeSlot, TreePass)> = keys
                 .iter()
@@ -1247,15 +1258,15 @@ impl Runtime {
 
             // Phase 1：全树有界结构收敛。
             if initial_structure_work {
-                let max_extra = TurnBudget::DEFAULT.structure_rounds.max(1) as usize;
-                let mut extra_passes = 0usize;
                 loop {
-                    let (before_struct_epoch, before_memo_epoch) = with_state(|state| {
-                        (
-                            state.subtree_structure.structure_invalidation_epoch,
-                            state.subtree_structure.dirty_memo_epoch,
-                        )
-                    });
+                    let (before_struct_epoch, before_memo_epoch, before_created_epoch) =
+                        with_state(|state| {
+                            (
+                                state.subtree_structure.structure_invalidation_epoch,
+                                state.subtree_structure.dirty_memo_epoch,
+                                state.subtree_structure.created_memo_epoch,
+                            )
+                        });
                     for (key, slot) in &mut slots {
                         if slot.panicked.is_some() {
                             continue;
@@ -1336,18 +1347,30 @@ impl Runtime {
                         }
                     }
 
-                    // 守卫全部归还后派发子树结构失效并在值阶段前结算新标脏 memo。
-                    let any_live = slots.iter().any(|(_, s)| s.panicked.is_none());
+                    // 守卫全部归还后派发子树结构失效并在值阶段前结算新标脏 memo；
+                    // 已完成结构刷新的 `<For>` 行立即解除 quarantine，使行内
+                    // `SubtreeStructure` 观察者与 memo 基于已提交树完成结算。
                     let woke = with_state(|state| state.flush_subtree_structure_changes());
-                    if !any_live {
+                    let reconciled: Vec<TreeSlot> = slots
+                        .iter()
+                        .filter_map(|(k, s)| s.panicked.is_none().then_some(*k))
+                        .collect();
+                    if reconciled.is_empty() {
                         break;
                     }
                     let memos_dirtied = with_state(|state| {
+                        let needs_new_or_quarantined =
+                            state.has_live_element_refs() || state.live_selector_count() > 0;
                         state.subtree_structure.dirty_memo_epoch != before_memo_epoch
                             || state.has_pending_selectors()
+                            || (needs_new_or_quarantined
+                                && (state.subtree_structure.created_memo_epoch
+                                    != before_created_epoch
+                                    || (had_quarantine && !state.dirty_memos.is_empty())))
                     });
                     if woke || memos_dirtied {
-                        let quarantined = with_state(|state| state.quarantined_rows());
+                        let quarantined =
+                            with_state(|state| state.post_structure_quarantined_rows(&reconciled));
                         self.settle_memos(&quarantined);
                         let (sw, f, w, c) = with_state(|state| {
                             (
@@ -1380,17 +1403,7 @@ impl Runtime {
                     if !triggered_more {
                         break;
                     }
-                    let allowed = with_state(|state| {
-                        if state.turn.active {
-                            state.charge_structure_round()
-                        } else if extra_passes < max_extra {
-                            extra_passes += 1;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if !allowed {
+                    if !with_state(State::charge_structure_round) {
                         convergence_errors.push(MountError::BudgetExceeded);
                         break;
                     }
