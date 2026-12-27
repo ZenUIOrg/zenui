@@ -274,37 +274,12 @@ pub fn check(workspace: &Workspace) -> Result<EdgeReport, Vec<String>> {
 /// 平台中立契约 crate 的源码面：即使没有声明 Win32 或具体 GPU 后端 crate 依赖，
 /// 手写的 `extern` FFI 声明或平台/后端 crate 路径也会破坏 `zenui-host` 与 `zenui-gpu` 的中立性。
 ///
-/// 路径前缀在去除注释与字符串字面量后按标识符边界扫描，避免注释与文档字符串误报；
-/// `extern` FFI 声明跳过注释与字符串字面量扫描，捕获 `extern "system"`/`extern "C"`/
-/// `extern fn`/`extern { ... }` 同时放行 `extern crate`。
+/// 全部扫描复用 `unsafe_scan::sanitize` 产出的无注释/无字面量源码：
+/// - 路径前缀通过回溯 `::` 前紧邻的 Rust 标识符并与 crate 族规则共享同一判定函数，
+///   同时覆盖 `wgpu :: Device` 等空白分隔形式且不误报注释、字符串或 `my_wgpu::`；
+/// - `extern` FFI 声明在 `sanitize` 抹去普通字符串与原始字符串 ABI（如 `extern "C"`、
+///   `extern r#"system"#`）后统一归约为 `extern` 后接 `fn` 或 `{`，同时放行 `extern crate`。
 fn check_platform_neutral_sources(workspace: &Workspace, violations: &mut Vec<String>) {
-    const WIN32_PATH_TOKENS: [&str; 5] = [
-        "windows::",
-        "windows_core::",
-        "windows_sys::",
-        "winapi::",
-        "winapi_util::",
-    ];
-    const GPU_BACKEND_PATH_TOKENS: [&str; 18] = [
-        "wgpu::",
-        "wgpu_core::",
-        "wgpu_hal::",
-        "wgpu_types::",
-        "wgpu_naga_bridge::",
-        "naga::",
-        "naga_types::",
-        "vello::",
-        "vello_gpu::",
-        "vello_gpu_shaders::",
-        "vello_cpu::",
-        "vello_common::",
-        "ash::",
-        "metal::",
-        "objc2_metal::",
-        "d3d12::",
-        "glow::",
-        "vulkano::",
-    ];
     for (crate_name, role, check_gpu_backends) in [
         ("zenui-host", "宿主契约", false),
         ("zenui-gpu", "GPU 后端契约", true),
@@ -328,256 +303,108 @@ fn check_platform_neutral_sources(workspace: &Workspace, violations: &mut Vec<St
                 }
             };
             let clean = unsafe_scan::sanitize(&text);
-            for (index, line) in clean.lines().enumerate() {
-                if has_ident_path_token(line, &WIN32_PATH_TOKENS) {
+            for (ident, line_number) in path_root_identifiers(&clean) {
+                if is_win32_crate(ident) {
                     violations.push(format!(
-                        "{role}：{}:{} 出现 Win32 调用面；{crate_name} 只放平台中立契约",
-                        workspace.display(&path),
-                        index + 1
+                        "{role}：{}:{line_number} 出现 Win32 调用面 `{ident}::`；{crate_name} 只放平台中立契约",
+                        workspace.display(&path)
                     ));
                 }
-                if check_gpu_backends && has_ident_path_token(line, &GPU_BACKEND_PATH_TOKENS) {
+                if check_gpu_backends && is_concrete_gpu_backend_crate(ident) {
                     violations.push(format!(
-                        "{role}：{}:{} 出现具体 GPU 后端路径；{crate_name} 必须保持后端中立",
-                        workspace.display(&path),
-                        index + 1
+                        "{role}：{}:{line_number} 出现具体 GPU 后端路径 `{ident}::`；{crate_name} 必须保持后端中立",
+                        workspace.display(&path)
                     ));
                 }
             }
-            for line_number in find_extern_ffi_lines(&text) {
+            for line_number in find_extern_ffi_lines(&clean) {
                 violations.push(format!(
-                    "{role}：{}:{} 出现外部 FFI 声明；{crate_name} 只放平台中立契约",
-                    workspace.display(&path),
-                    line_number
+                    "{role}：{}:{line_number} 出现外部 FFI 声明；{crate_name} 只放平台中立契约",
+                    workspace.display(&path)
                 ));
             }
         }
     }
 }
 
-fn has_ident_path_token(line: &str, tokens: &[&str]) -> bool {
-    let bytes = line.as_bytes();
-    tokens.iter().any(|token| {
-        let mut cursor = 0;
-        while let Some(offset) = line[cursor..].find(token) {
-            let start = cursor + offset;
-            if start == 0 || !is_ident_byte(bytes[start - 1]) {
-                return true;
+/// 在已去除注释与字面量的源码中提取所有 `ident ::`（允许中间存在任意空白/换行）的根标识符与 1 起行号。
+fn path_root_identifiers(clean: &str) -> Vec<(&str, usize)> {
+    let bytes = clean.as_bytes();
+    let mut results = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b':' && bytes[i + 1] == b':' {
+            let mut end = i;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
             }
-            cursor = start + token.len();
+            let mut start = end;
+            while start > 0 && unsafe_scan::is_ident_byte(bytes[start - 1]) {
+                start -= 1;
+            }
+            if start < end {
+                let line = clean[..start].bytes().filter(|byte| *byte == b'\n').count() + 1;
+                results.push((&clean[start..end], line));
+            }
+            i += 2;
+        } else {
+            i += 1;
         }
-        false
-    })
+    }
+    results
 }
 
-fn find_extern_ffi_lines(text: &str) -> Vec<usize> {
-    let bytes = text.as_bytes();
+/// 在已去除注释与全部字符串（含普通与原始 ABI 字符串）的源码中定位 FFI `extern` 声明行号。
+fn find_extern_ffi_lines(clean: &str) -> Vec<usize> {
+    let bytes = clean.as_bytes();
     let mut lines = Vec::new();
-    let mut i = 0;
-    let mut line = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => {
-                line += 1;
-                i += 1;
+    let mut cursor = 0usize;
+    while let Some(offset) = clean[cursor..].find("extern") {
+        let start = cursor + offset;
+        let end = start + "extern".len();
+        cursor = end;
+        if start > 0
+            && (unsafe_scan::is_ident_byte(bytes[start - 1])
+                || bytes[start - 1] == b'#'
+                || bytes[start - 1] == b'\'')
+        {
+            continue;
+        }
+        if bytes
+            .get(end)
+            .is_some_and(|next| unsafe_scan::is_ident_byte(*next))
+        {
+            continue;
+        }
+        let mut look = end;
+        while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+            look += 1;
+        }
+        let is_ffi = match bytes.get(look) {
+            Some(b'{') => true,
+            Some(b'f') => {
+                bytes[look..].starts_with(b"fn")
+                    && bytes
+                        .get(look + 2)
+                        .is_none_or(|next| !unsafe_scan::is_ident_byte(*next))
             }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                let mut depth = 1usize;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        if bytes[i] == b'\n' {
-                            line += 1;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            b'"' => {
-                let (next, added_lines) = skip_quoted_string(bytes, i);
-                i = next;
-                line += added_lines;
-            }
-            b'r' | b'b' | b'c' if raw_string_start(bytes, i).is_some() => {
-                let (next, added_lines) = skip_raw_string(bytes, i);
-                i = next;
-                line += added_lines;
-            }
-            b'\'' => {
-                if let Some(end) = char_literal_end(bytes, i) {
-                    i = end;
-                } else {
-                    i += 1;
-                }
-            }
-            _ if bytes[i..].starts_with(b"extern")
-                && (i == 0
-                    || (!is_ident_byte(bytes[i - 1])
-                        && bytes[i - 1] != b'#'
-                        && bytes[i - 1] != b'\''))
-                && bytes.get(i + 6).is_none_or(|next| !is_ident_byte(*next)) =>
-            {
-                let extern_line = line;
-                let look = skip_ws_and_comments(bytes, i + 6);
-                let is_ffi = match bytes.get(look) {
-                    Some(b'"' | b'{') => true,
-                    Some(b'f') => {
-                        bytes[look..].starts_with(b"fn")
-                            && bytes.get(look + 2).is_none_or(|next| !is_ident_byte(*next))
-                    }
-                    _ => false,
-                };
-                if is_ffi {
-                    lines.push(extern_line);
-                }
-                i += 6;
-            }
-            _ => i += 1,
+            _ => false,
+        };
+        if is_ffi {
+            let line = clean[..start].bytes().filter(|byte| *byte == b'\n').count() + 1;
+            lines.push(line);
         }
     }
     lines
 }
 
-fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-fn skip_quoted_string(bytes: &[u8], start: usize) -> (usize, usize) {
-    let mut i = start + 1;
-    let mut lines = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => {
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    lines += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            b'"' => return (i + 1, lines),
-            b'\n' => {
-                lines += 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    (bytes.len(), lines)
-}
-
-fn skip_raw_string(bytes: &[u8], start: usize) -> (usize, usize) {
-    let Some((hashes, quote)) = raw_string_start(bytes, start) else {
-        return (start + 1, 0);
-    };
-    let mut i = quote + 1;
-    let mut lines = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"'
-            && bytes
-                .get(i + 1..i + 1 + hashes)
-                .is_some_and(|slice| slice.iter().all(|byte| *byte == b'#'))
-        {
-            return (i + 1 + hashes, lines);
-        }
-        if bytes[i] == b'\n' {
-            lines += 1;
-        }
-        i += 1;
-    }
-    (bytes.len(), lines)
-}
-
-fn raw_string_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    if start > 0 && is_ident_byte(bytes[start - 1]) {
-        return None;
-    }
-    let mut i = start;
-    if matches!(bytes.get(i), Some(b'b' | b'c')) {
-        if bytes.get(i + 1) != Some(&b'r') {
-            return None;
-        }
-        i += 2;
-    } else if bytes.get(i) == Some(&b'r') {
-        i += 1;
-    } else {
-        return None;
-    }
-    let mut hashes = 0usize;
-    while bytes.get(i) == Some(&b'#') {
-        hashes += 1;
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'"') {
-        Some((hashes, i))
-    } else {
-        None
-    }
-}
-
-fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    if bytes.get(i) == Some(&b'\\') {
-        i += 2;
-        while i < bytes.len() && bytes[i] != b'\'' && i < start + 12 {
-            i += 1;
-        }
-    } else {
-        i += 1;
-        if i >= bytes.len() || bytes[i] != b'\'' {
-            return None;
-        }
-    }
-    if bytes.get(i) == Some(&b'\'') {
-        Some(i + 1)
-    } else {
-        None
-    }
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
 fn is_win32_crate(name: &str) -> bool {
     name == "windows"
         || name.starts_with("windows-")
+        || name.starts_with("windows_")
         || name == "winapi"
         || name.starts_with("winapi-")
+        || name.starts_with("winapi_")
 }
 
 fn is_concrete_gpu_backend_crate(name: &str) -> bool {
@@ -592,19 +419,31 @@ fn is_concrete_gpu_backend_crate(name: &str) -> bool {
         || name.starts_with("vello-")
         || name == "ash"
         || name.starts_with("ash-")
+        || name.starts_with("ash_")
         || name == "metal"
+        || name.starts_with("metal-")
+        || name.starts_with("metal_")
         || name == "objc2-metal"
+        || name.starts_with("objc2-metal-")
+        || name == "objc2_metal"
+        || name.starts_with("objc2_metal_")
         || name == "d3d12"
+        || name.starts_with("d3d12-")
+        || name.starts_with("d3d12_")
         || name == "glow"
+        || name.starts_with("glow-")
+        || name.starts_with("glow_")
         || name == "vulkano"
         || name.starts_with("vulkano-")
+        || name.starts_with("vulkano_")
 }
 
 /// 判定 Cargo 目标条件是否将依赖严格限定在 Windows 平台。
 ///
 /// 在保留字符串字面量内容与引号边界的前提下解析 `cfg(...)`：接受 `windows`、
-/// `target_os = "windows"` 及顶层包含前述项的 `all(...)`（支持嵌套 `all(...)`），
-/// 拒绝 `not(...)`、`any(...)`、畸形括号及字符串内伪造的逗号/括号。
+/// `target_os = "windows"`、`target_family = "windows"` 及顶层包含前述项的
+/// `all(...)`（支持嵌套 `all(...)`），拒绝 `not(...)`、`any(...)`、畸形括号及
+/// 字符串内伪造的逗号/括号。
 fn is_windows_target_cfg(target: Option<&str>) -> bool {
     let Some(target) = target else {
         return false;
@@ -637,7 +476,7 @@ fn cfg_expr_implies_windows(expr: &str) -> bool {
     if trimmed == "windows" {
         return true;
     }
-    if is_target_os_windows(trimmed) {
+    if is_windows_kv_predicate(trimmed) {
         return true;
     }
     if let Some(inner) = strip_cfg_call(trimmed, "all") {
@@ -647,11 +486,11 @@ fn cfg_expr_implies_windows(expr: &str) -> bool {
     false
 }
 
-fn is_target_os_windows(expr: &str) -> bool {
+fn is_windows_kv_predicate(expr: &str) -> bool {
     let Some((key, value)) = expr.split_once('=') else {
         return false;
     };
-    key.trim() == "target_os" && value.trim() == "\"windows\""
+    matches!(key.trim(), "target_os" | "target_family") && value.trim() == "\"windows\""
 }
 
 fn split_top_level_csv(input: &str) -> Option<Vec<&str>> {
@@ -685,8 +524,8 @@ fn split_top_level_csv(input: &str) -> Option<Vec<&str>> {
                     return None;
                 }
             }
-            b'r' | b'b' | b'c' if raw_string_start(bytes, i).is_some() => {
-                let (hashes, quote) = raw_string_start(bytes, i)?;
+            b'r' | b'b' | b'c' if unsafe_scan::raw_string_start(bytes, i).is_some() => {
+                let (hashes, quote) = unsafe_scan::raw_string_start(bytes, i)?;
                 i = quote + 1;
                 let mut closed = false;
                 while i < bytes.len() {
@@ -825,8 +664,11 @@ fn check_special_rules(
             if is_concrete_gpu_backend_crate(&dependency.name)
                 || dependency.name == "winapi"
                 || dependency.name.starts_with("winapi-")
+                || dependency.name.starts_with("winapi_")
                 || dependency.name == "windows-sys"
                 || dependency.name.starts_with("windows-sys-")
+                || dependency.name == "windows_sys"
+                || dependency.name.starts_with("windows_sys_")
             {
                 violations.push(format!(
                     "DX12 后端边界：zenui-dx12 不得依赖 `{}`（{}）",
@@ -834,9 +676,13 @@ fn check_special_rules(
                     dependency.kind.label()
                 ));
             }
-            if (dependency.name == "windows" || dependency.name.starts_with("windows-"))
+            if (dependency.name == "windows"
+                || dependency.name.starts_with("windows-")
+                || dependency.name.starts_with("windows_"))
                 && dependency.name != "windows-sys"
                 && !dependency.name.starts_with("windows-sys-")
+                && dependency.name != "windows_sys"
+                && !dependency.name.starts_with("windows_sys_")
                 && !is_windows_target_cfg(dependency.target.as_deref())
             {
                 violations.push(format!(
@@ -1014,6 +860,9 @@ mod tests {
         assert!(is_windows_target_cfg(Some("cfg(windows)")));
         assert!(is_windows_target_cfg(Some(
             "cfg( target_os = \"windows\" )"
+        )));
+        assert!(is_windows_target_cfg(Some(
+            "cfg(target_family = \"windows\")"
         )));
         assert!(is_windows_target_cfg(Some(
             "cfg(all(windows, target_arch = \"x86_64\"))"
@@ -1219,10 +1068,12 @@ mod tests {
                 vec![
                     ws_dep("zenui-style", DepKind::Dev, None),
                     ext_dep("windows", DepKind::Normal, Some("cfg(windows)"), &[]),
+                    ext_dep("windows_x86_64_msvc", DepKind::Normal, None, &[]),
                     ext_dep("winapi-util", DepKind::Normal, None, &[]),
                     ext_dep("wgpu-core", DepKind::Normal, None, &[]),
                     ext_dep("naga-types", DepKind::Normal, None, &[]),
                     ext_dep("objc2-metal", DepKind::Normal, None, &[]),
+                    ext_dep("objc2-metal-kit", DepKind::Normal, None, &[]),
                 ],
             ),
             pkg(
@@ -1255,10 +1106,12 @@ mod tests {
         );
         for forbidden in [
             "windows",
+            "windows_x86_64_msvc",
             "winapi-util",
             "wgpu-core",
             "naga-types",
             "objc2-metal",
+            "objc2-metal-kit",
         ] {
             assert!(
                 violations.iter().any(|message| message.contains(&format!(
@@ -1305,12 +1158,32 @@ mod tests {
         fs::create_dir_all(&src_dir).expect("create temp src");
         fs::write(
             src_dir.join("clean.rs"),
-            "#![forbid(unsafe_code)]\n// windows::Win32 wgpu_core::Device extern \"system\"\npub const DOC: &str = \"wgpu::Device extern \\\"C\\\"\";\n",
+            concat!(
+                "#![forbid(unsafe_code)]\n",
+                "extern crate alloc;\n",
+                "// windows::Win32 wgpu_core::Device extern \"system\"\n",
+                "pub const DOC: &str = \"wgpu::Device extern \\\"C\\\"\";\n",
+                "pub const MULTI_DOC: &str = \"note:\n",
+                "wgpu::Device is not used here\";\n",
+                "pub const RAW_C_DOC: &core::ffi::CStr = cr#\"a \" wgpu::Device \" b\"#;\n",
+                "pub fn ok() { let _ = my_wgpu::Device; }\n",
+            ),
         )
         .expect("write clean.rs");
         fs::write(
             src_dir.join("bad.rs"),
-            "pub fn a() { let _ = wgpu_core::id::DeviceId::from(0); }\nextern \"C\" fn bad_ffi() {}\n",
+            concat!(
+                "pub fn a() { let _ = wgpu_core :: id::DeviceId::from(0); }\n",
+                "extern \"C\" fn bad_ffi() {}\n",
+                "pub extern r#\"system\"# fn bad_raw_abi() {}\n",
+                "extern r\"C\" { fn create_win(); }\n",
+                "pub const MULTI: &str = \"line1\n",
+                "\"; pub fn leak_multi() { let _ = objc2_metal_kit::MTKView; }\n",
+                "pub const CONT: &str = \"a\\\n",
+                "b\";\n",
+                "pub fn after_cont() { let _ = windows :: Win32::Foundation::S_OK; }\n",
+                "pub const RAW_C: &core::ffi::CStr = cr#\"ok \"\"#; pub fn leak_raw_c() { let _ = naga_types::Span; }\n",
+            ),
         )
         .expect("write bad.rs");
 
@@ -1338,19 +1211,23 @@ mod tests {
             !violations
                 .iter()
                 .any(|message| message.contains("clean.rs")),
-            "comments/strings in clean.rs must not trigger violations: {violations:?}"
+            "comments/strings/extern crate in clean.rs must not trigger violations: {violations:?}"
         );
-        assert!(
-            violations.iter().any(
-                |message| message.contains("bad.rs:1") && message.contains("具体 GPU 后端路径")
-            ),
-            "{violations:?}"
-        );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("bad.rs:2") && message.contains("外部 FFI 声明")),
-            "{violations:?}"
-        );
+        for (expected_loc, expected_kind) in [
+            ("bad.rs:1", "具体 GPU 后端路径"),
+            ("bad.rs:2", "外部 FFI 声明"),
+            ("bad.rs:3", "外部 FFI 声明"),
+            ("bad.rs:4", "外部 FFI 声明"),
+            ("bad.rs:6", "具体 GPU 后端路径"),
+            ("bad.rs:9", "Win32 调用面"),
+            ("bad.rs:10", "具体 GPU 后端路径"),
+        ] {
+            assert!(
+                violations.iter().any(
+                    |message| message.contains(expected_loc) && message.contains(expected_kind)
+                ),
+                "missing violation ({expected_loc}, {expected_kind}): {violations:?}"
+            );
+        }
     }
 }

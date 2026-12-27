@@ -370,32 +370,39 @@ pub(crate) fn sanitize(text: &str) -> String {
                 while i < bytes.len() {
                     match bytes[i] {
                         b'\\' => {
-                            i += 2;
+                            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n')
+                            {
+                                out[i + 2] = b'\n';
+                                i += 3;
+                            } else if bytes.get(i + 1) == Some(&b'\n') {
+                                out[i + 1] = b'\n';
+                                i += 2;
+                            } else {
+                                i = (i + 2).min(bytes.len());
+                            }
                         }
                         b'"' => {
                             i += 1;
                             break;
                         }
-                        b'\n' => break,
-                        byte => {
-                            if byte == b'\n' {
-                                out[i] = b'\n';
-                            }
+                        b'\n' => {
+                            out[i] = b'\n';
                             i += 1;
                         }
+                        _ => i += 1,
                     }
                 }
             }
             b'\'' => {
                 // 只跳过字符字面量；`'a` 这类生命周期保持原样。
-                if let Some(end) = char_literal_end(bytes, i) {
+                if let Some(end) = char_literal_end(text, i) {
                     i = end;
                 } else {
                     out[i] = bytes[i];
                     i += 1;
                 }
             }
-            b'r' | b'b' if raw_string_start(bytes, i).is_some() => {
+            b'r' | b'b' | b'c' if raw_string_start(bytes, i).is_some() => {
                 let (hashes, quote) = raw_string_start(bytes, i).expect("checked");
                 i = quote + 1;
                 while i < bytes.len() {
@@ -418,12 +425,12 @@ pub(crate) fn sanitize(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| String::new())
 }
 
-fn raw_string_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+pub(crate) fn raw_string_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     if start > 0 && is_ident_byte(bytes[start - 1]) {
         return None;
     }
     let mut i = start;
-    if bytes.get(i) == Some(&b'b') {
+    if matches!(bytes.get(i), Some(b'b' | b'c')) {
         if bytes.get(i + 1) != Some(&b'r') {
             return None;
         }
@@ -451,24 +458,29 @@ fn closing_hashes(bytes: &[u8], start: usize, hashes: usize) -> bool {
         .is_some_and(|slice| slice.iter().all(|byte| *byte == b'#'))
 }
 
-fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    if bytes.get(i) == Some(&b'\\') {
-        i += 2;
-        while i < bytes.len() && bytes[i] != b'\'' && i < start + 12 {
+fn char_literal_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let rest = text.get(start + 1..)?;
+    if bytes.get(start + 1) == Some(&b'\\') {
+        let mut i = start + 2;
+        let ch = text.get(i..)?.chars().next()?;
+        i += ch.len_utf8();
+        while i < bytes.len()
+            && bytes[i] != b'\''
+            && bytes[i] != b'\n'
+            && bytes[i] != b'\r'
+            && i < start + 14
+        {
             i += 1;
         }
-    } else {
-        i += 1;
-        if i >= bytes.len() || bytes[i] != b'\'' {
-            return None;
-        }
+        return (bytes.get(i) == Some(&b'\'')).then_some(i + 1);
     }
-    if bytes.get(i) == Some(&b'\'') {
-        Some(i + 1)
-    } else {
-        None
+    let ch = rest.chars().next()?;
+    if matches!(ch, '\'' | '\n' | '\r') {
+        return None;
     }
+    let close = start + 1 + ch.len_utf8();
+    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
 }
 
 fn unsafe_sites(clean: &str) -> Vec<Site> {
@@ -517,7 +529,7 @@ fn unsafe_sites(clean: &str) -> Vec<Site> {
     sites
 }
 
-fn is_ident_byte(byte: u8) -> bool {
+pub(crate) fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
@@ -643,5 +655,24 @@ mod tests {
                     .contains("只有 zenui-windows / zenui-dx12 可以包含平台 unsafe")),
             "{violations:?}"
         );
+    }
+
+    #[test]
+    fn sanitize_handles_multiline_strings_continuations_raw_c_strings_and_utf8_chars() {
+        let source = concat!(
+            "#![forbid(unsafe_code)]\n",
+            "pub const MULTI: &str = \"line1\n",
+            "unsafe {}\"; pub fn leak_a() { unsafe {} }\n",
+            "pub const CONT: &str = \"a\\\n",
+            "b\";\n",
+            "pub fn leak_b() { unsafe {} }\n",
+            "pub const RAW_C: &core::ffi::CStr = cr#\"ok \"\"#; pub fn leak_c() { unsafe {} }\n",
+            "pub const RAW_C_DOC: &core::ffi::CStr = cr#\"a \" unsafe {} \" b\"#;\n",
+            "pub const PAIR: (char, char) = ('中','\"'); pub fn leak_d() { unsafe {} }\n",
+        );
+        let clean = sanitize(source);
+        let sites = unsafe_sites(&clean);
+        let lines: Vec<usize> = sites.iter().map(|site| site.line).collect();
+        assert_eq!(lines, vec![3, 6, 7, 9], "clean:\n{clean}");
     }
 }
