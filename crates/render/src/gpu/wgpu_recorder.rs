@@ -82,11 +82,13 @@ impl WgpuVelloBridge for WgpuBorrowedRecorder<'_> {
 impl Drop for WgpuBorrowedRecorder<'_> {
     fn drop(&mut self) {
         self.pass_buf.flush_if_open(self.encoder);
-        debug_assert!(
-            self.pass_buf.error.is_none(),
-            "borrowed GPU command recording encountered invalid handle: {:?}",
-            self.pass_buf.error
-        );
+        if !std::thread::panicking() {
+            debug_assert!(
+                self.pass_buf.error.is_none(),
+                "borrowed GPU command recording encountered invalid handle: {:?}",
+                self.pass_buf.error
+            );
+        }
     }
 }
 
@@ -467,7 +469,7 @@ fn validate_buffer_slice(buf: &wgpu::Buffer, offset: u64, size: Option<u64>) -> 
     Ok(())
 }
 
-fn validate_texture_copy_bounds(
+pub(super) fn validate_texture_copy_bounds(
     tex: &wgpu::Texture,
     mip_level: u32,
     origin: zenui_gpu::Origin3d,
@@ -486,6 +488,25 @@ fn validate_texture_copy_bounds(
     } else {
         tex.depth_or_array_layers()
     };
+    let (block_w, block_h) = tex.format().block_dimensions();
+    if !origin.x.is_multiple_of(block_w)
+        || !origin.y.is_multiple_of(block_h)
+        || !extent.width.is_multiple_of(block_w)
+        || !extent.height.is_multiple_of(block_h)
+    {
+        return Err(format!(
+            "texture copy origin ({}, {}) or extent ({}, {}) is not aligned to block ({block_w}, {block_h})",
+            origin.x, origin.y, extent.width, extent.height
+        ));
+    }
+    if (tex.format().is_depth_stencil_format() || tex.sample_count() > 1)
+        && (origin.x != 0 || extent.width != mip_w || origin.y != 0 || extent.height != mip_h)
+    {
+        return Err(format!(
+            "depth-stencil or multisampled texture copy requires full mip X/Y extent ({mip_w}x{mip_h}), got origin ({}, {}) extent ({}, {})",
+            origin.x, origin.y, extent.width, extent.height
+        ));
+    }
     let end_x = origin
         .x
         .checked_add(extent.width)
@@ -506,75 +527,126 @@ fn validate_texture_copy_bounds(
     Ok(())
 }
 
-fn validate_copy_texture_to_buffer_layout(
+/// 统一校验线性内存/缓冲与纹理间传输（`copy_texture_to_buffer`、`write_texture_region`、`readback_texture`）。
+///
+/// 按 `wgpu-core` 校验顺序在零尺寸早退之前完成格式、对齐、步幅与字节边界检查；
+/// 返回 `Ok(true)` 表示需要发射实际拷贝，`Ok(false)` 表示参数合法的零尺寸空操作。
+pub(super) fn validate_linear_texture_copy(
     tex: &wgpu::Texture,
-    dst: &wgpu::Buffer,
+    data_len: u64,
     layout: TextureDataLayout,
     extent: Extent3d,
-) -> Result<(), String> {
-    let copy_align = wgpu::COPY_BUFFER_ALIGNMENT;
-    if !layout.offset.is_multiple_of(copy_align) {
+    is_src_texture: bool,
+    require_buffer_alignment: bool,
+) -> Result<bool, String> {
+    if tex.sample_count() != 1 {
         return Err(format!(
-            "copy_texture_to_buffer layout offset {} is not a multiple of {copy_align}",
+            "linear texture transfer requires sample_count == 1, got {}",
+            tex.sample_count()
+        ));
+    }
+    let fmt = tex.format();
+    if is_src_texture {
+        if matches!(fmt, wgpu::TextureFormat::Depth24Plus) {
+            return Err(format!("copy from forbidden texture format {fmt:?}"));
+        }
+    } else if matches!(
+        fmt,
+        wgpu::TextureFormat::Depth24Plus | wgpu::TextureFormat::Depth32Float
+    ) {
+        return Err(format!("copy to forbidden texture format {fmt:?}"));
+    }
+    let block_size_bytes = fmt
+        .block_copy_size(Some(wgpu::TextureAspect::All))
+        .ok_or_else(|| format!("texture format {fmt:?} does not support linear texel copies"))?;
+    if require_buffer_alignment {
+        let offset_align = if fmt.is_depth_stencil_format() {
+            wgpu::COPY_BUFFER_ALIGNMENT
+        } else {
+            u64::from(block_size_bytes)
+        };
+        if !layout.offset.is_multiple_of(offset_align) {
+            return Err(format!(
+                "linear texture copy offset {} is not a multiple of {offset_align} for {fmt:?}",
+                layout.offset
+            ));
+        }
+        let row_align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        if !layout.bytes_per_row.is_multiple_of(row_align) {
+            return Err(format!(
+                "linear texture copy bytes_per_row {} must be a multiple of {row_align}",
+                layout.bytes_per_row
+            ));
+        }
+    }
+    let (block_w, block_h) = fmt.block_dimensions();
+    if !extent.width.is_multiple_of(block_w) || !extent.height.is_multiple_of(block_h) {
+        return Err(format!(
+            "linear texture copy extent ({}, {}) is not aligned to block ({block_w}, {block_h})",
+            extent.width, extent.height
+        ));
+    }
+    let width_blocks = u64::from(extent.width).div_ceil(u64::from(block_w));
+    let height_blocks = u64::from(extent.height).div_ceil(u64::from(block_h));
+    let row_bytes_dense = width_blocks
+        .checked_mul(u64::from(block_size_bytes))
+        .ok_or_else(|| String::from("linear texture copy row bytes overflow"))?;
+    let row_stride_bytes = u64::from(layout.bytes_per_row);
+    if row_stride_bytes < row_bytes_dense {
+        return Err(format!(
+            "linear texture copy bytes_per_row {row_stride_bytes} < row bytes {row_bytes_dense}"
+        ));
+    }
+    let image_stride_rows = match layout.rows_per_image {
+        Some(rows) if u64::from(rows) >= height_blocks => u64::from(rows),
+        Some(rows) => {
+            return Err(format!(
+                "linear texture copy rows_per_image {rows} < copy height blocks {height_blocks}"
+            ));
+        }
+        None => height_blocks,
+    };
+    if extent.depth_or_array_layers > 1 && layout.rows_per_image.is_none() {
+        return Err(String::from(
+            "linear texture copy with depth_or_array_layers > 1 requires rows_per_image",
+        ));
+    }
+    let image_bytes_dense = match height_blocks.checked_sub(1) {
+        Some(rows_minus_one) => rows_minus_one
+            .checked_mul(row_stride_bytes)
+            .and_then(|v| v.checked_add(row_bytes_dense))
+            .ok_or_else(|| String::from("linear texture copy image bytes overflow"))?,
+        None => 0,
+    };
+    let image_stride_bytes = row_stride_bytes
+        .checked_mul(image_stride_rows)
+        .ok_or_else(|| String::from("linear texture copy image stride overflow"))?;
+    let bytes_in_copy = if extent.depth_or_array_layers <= 1 {
+        u64::from(extent.depth_or_array_layers)
+            .checked_mul(image_bytes_dense)
+            .ok_or_else(|| String::from("linear texture copy total bytes overflow"))?
+    } else {
+        u64::from(extent.depth_or_array_layers - 1)
+            .checked_mul(image_stride_bytes)
+            .and_then(|v| v.checked_add(image_bytes_dense))
+            .ok_or_else(|| String::from("linear texture copy array span overflow"))?
+    };
+    if layout.offset > data_len {
+        return Err(format!(
+            "linear texture copy offset {} exceeds buffer length {data_len}",
+            layout.offset
+        ));
+    }
+    if bytes_in_copy > data_len - layout.offset {
+        return Err(format!(
+            "linear texture copy requires {bytes_in_copy} bytes at offset {} but buffer length is {data_len}",
             layout.offset
         ));
     }
     if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
-        return Ok(());
+        return Ok(false);
     }
-    let row_align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    if layout.bytes_per_row == 0 {
-        return Err(String::from(
-            "copy_texture_to_buffer bytes_per_row must be non-zero",
-        ));
-    }
-    if (extent.height > 1 || extent.depth_or_array_layers > 1)
-        && !layout.bytes_per_row.is_multiple_of(row_align)
-    {
-        return Err(format!(
-            "copy_texture_to_buffer bytes_per_row {} must be a multiple of {row_align}",
-            layout.bytes_per_row
-        ));
-    }
-    let bpp = tex.format().block_copy_size(None).unwrap_or(4);
-    let min_row_bytes = extent
-        .width
-        .checked_mul(bpp)
-        .ok_or_else(|| String::from("copy_texture_to_buffer row bytes overflow"))?;
-    if layout.bytes_per_row < min_row_bytes {
-        return Err(format!(
-            "copy_texture_to_buffer bytes_per_row {} < row bytes {min_row_bytes}",
-            layout.bytes_per_row
-        ));
-    }
-    let rows_per_image = layout.rows_per_image.unwrap_or(extent.height);
-    if extent.depth_or_array_layers > 1 && rows_per_image < extent.height {
-        return Err(format!(
-            "copy_texture_to_buffer rows_per_image {rows_per_image} < extent.height {}",
-            extent.height
-        ));
-    }
-    let image_stride = u64::from(layout.bytes_per_row)
-        .checked_mul(u64::from(rows_per_image))
-        .ok_or_else(|| String::from("copy_texture_to_buffer image stride overflow"))?;
-    let layers_before_last = u64::from(extent.depth_or_array_layers - 1)
-        .checked_mul(image_stride)
-        .ok_or_else(|| String::from("copy_texture_to_buffer layer span overflow"))?;
-    let rows_before_last = u64::from(extent.height - 1)
-        .checked_mul(u64::from(layout.bytes_per_row))
-        .ok_or_else(|| String::from("copy_texture_to_buffer row span overflow"))?;
-    let required = layers_before_last
-        .checked_add(rows_before_last)
-        .and_then(|v| v.checked_add(u64::from(min_row_bytes)))
-        .and_then(|v| layout.offset.checked_add(v))
-        .ok_or_else(|| String::from("copy_texture_to_buffer byte span overflow"))?;
-    if required > dst.size() {
-        return Err(format!(
-            "copy_texture_to_buffer requires {required} bytes but dst buffer has {}",
-            dst.size()
-        ));
-    }
-    Ok(())
+    Ok(true)
 }
 
 macro_rules! impl_wgpu_command_recorder {
@@ -716,6 +788,9 @@ macro_rules! impl_wgpu_command_recorder {
                     ));
                     return;
                 }
+                if data.is_empty() {
+                    return;
+                }
                 let start = self.pass_buf.root_constant_bytes.len();
                 self.pass_buf.root_constant_bytes.extend_from_slice(data);
                 let end = self.pass_buf.root_constant_bytes.len();
@@ -768,6 +843,13 @@ macro_rules! impl_wgpu_command_recorder {
                 size: u64,
             ) {
                 self.pass_buf.flush_if_open(&mut self.encoder);
+                if src == dst {
+                    self.pass_buf.latch_invalid(format!(
+                        "copy_buffer_to_buffer forbids copying buffer {} onto itself",
+                        src.raw()
+                    ));
+                    return;
+                }
                 let align = wgpu::COPY_BUFFER_ALIGNMENT;
                 if !src_offset.is_multiple_of(align)
                     || !dst_offset.is_multiple_of(align)
@@ -786,10 +868,27 @@ macro_rules! impl_wgpu_command_recorder {
                 });
                 match resolved {
                     (Some(s), Some(d)) => {
+                        if !s.usage().contains(wgpu::BufferUsages::COPY_SRC) {
+                            self.pass_buf.latch_invalid(format!(
+                                "copy_buffer_to_buffer src buffer {} lacks COPY_SRC usage",
+                                src.raw()
+                            ));
+                            return;
+                        }
+                        if !d.usage().contains(wgpu::BufferUsages::COPY_DST) {
+                            self.pass_buf.latch_invalid(format!(
+                                "copy_buffer_to_buffer dst buffer {} lacks COPY_DST usage",
+                                dst.raw()
+                            ));
+                            return;
+                        }
                         if let Err(msg) = validate_buffer_slice(&s, src_offset, Some(size))
                             .and_then(|()| validate_buffer_slice(&d, dst_offset, Some(size)))
                         {
                             self.pass_buf.latch_invalid(msg);
+                            return;
+                        }
+                        if size == 0 {
                             return;
                         }
                         self.encoder
@@ -818,6 +917,36 @@ macro_rules! impl_wgpu_command_recorder {
                 });
                 match resolved {
                     (Some(s), Some(d)) => {
+                        if !s.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+                            self.pass_buf.latch_invalid(format!(
+                                "copy_texture_region src texture {} lacks COPY_SRC usage",
+                                src.texture.raw()
+                            ));
+                            return;
+                        }
+                        if !d.usage().contains(wgpu::TextureUsages::COPY_DST) {
+                            self.pass_buf.latch_invalid(format!(
+                                "copy_texture_region dst texture {} lacks COPY_DST usage",
+                                dst.texture.raw()
+                            ));
+                            return;
+                        }
+                        if s.format().remove_srgb_suffix() != d.format().remove_srgb_suffix() {
+                            self.pass_buf.latch_invalid(format!(
+                                "copy_texture_region incompatible formats {:?} -> {:?}",
+                                s.format(),
+                                d.format()
+                            ));
+                            return;
+                        }
+                        if s.sample_count() != d.sample_count() {
+                            self.pass_buf.latch_invalid(format!(
+                                "copy_texture_region sample count mismatch {} != {}",
+                                s.sample_count(),
+                                d.sample_count()
+                            ));
+                            return;
+                        }
                         if let Err(msg) =
                             validate_texture_copy_bounds(&s, src.mip_level, src.origin, extent)
                                 .and_then(|()| {
@@ -830,6 +959,29 @@ macro_rules! impl_wgpu_command_recorder {
                                 })
                         {
                             self.pass_buf.latch_invalid(msg);
+                            return;
+                        }
+                        if src.texture == dst.texture && src.mip_level == dst.mip_level {
+                            let overlaps = if s.dimension() == wgpu::TextureDimension::D3 {
+                                true
+                            } else {
+                                let layers = extent.depth_or_array_layers;
+                                !(src.origin.z >= dst.origin.z.saturating_add(layers)
+                                    || dst.origin.z >= src.origin.z.saturating_add(layers))
+                            };
+                            if overlaps {
+                                self.pass_buf.latch_invalid(format!(
+                                    "copy_texture_region forbids overlapping copy within texture {} mip {}",
+                                    src.texture.raw(),
+                                    src.mip_level
+                                ));
+                                return;
+                            }
+                        }
+                        if extent.width == 0
+                            || extent.height == 0
+                            || extent.depth_or_array_layers == 0
+                        {
                             return;
                         }
                         self.encoder.copy_texture_to_texture(
@@ -876,13 +1028,36 @@ macro_rules! impl_wgpu_command_recorder {
                 });
                 match resolved {
                     (Some(s), Some(d)) => {
-                        if let Err(msg) =
-                            validate_texture_copy_bounds(&s, src.mip_level, src.origin, extent)
-                                .and_then(|()| {
-                                    validate_copy_texture_to_buffer_layout(&s, &d, layout, extent)
-                                })
-                        {
-                            self.pass_buf.latch_invalid(msg);
+                        if !s.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+                            self.pass_buf.latch_invalid(format!(
+                                "copy_texture_to_buffer src texture {} lacks COPY_SRC usage",
+                                src.texture.raw()
+                            ));
+                            return;
+                        }
+                        if !d.usage().contains(wgpu::BufferUsages::COPY_DST) {
+                            self.pass_buf.latch_invalid(format!(
+                                "copy_texture_to_buffer dst buffer {} lacks COPY_DST usage",
+                                dst.raw()
+                            ));
+                            return;
+                        }
+                        let should_emit = match validate_texture_copy_bounds(
+                            &s,
+                            src.mip_level,
+                            src.origin,
+                            extent,
+                        )
+                        .and_then(|()| {
+                            validate_linear_texture_copy(&s, d.size(), layout, extent, true, true)
+                        }) {
+                            Ok(emit) => emit,
+                            Err(msg) => {
+                                self.pass_buf.latch_invalid(msg);
+                                return;
+                            }
+                        };
+                        if !should_emit {
                             return;
                         }
                         self.encoder.copy_texture_to_buffer(

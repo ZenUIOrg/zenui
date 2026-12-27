@@ -14,9 +14,9 @@ use zenui_gpu::{
     BindSlotResource, BufferDescriptor, BufferId, BufferUsages, ColorSpace, ColorSpaceSupportFlags,
     ComputePipelineDescriptor, ComputePipelineId, DeviceEpoch, DeviceRequest, Extent3d,
     ExternalTextureDesc, ExternalTextureHandle, GpuAdapterInfo, GpuError, LiveResourceCounts,
-    PowerPreference, PresentParams, PrimitiveTopology, ReadbackPixels, RenderBackend, RenderDevice,
-    RenderPipelineDescriptor, RenderPipelineId, RenderSurface, SamplerDescriptor, SamplerId,
-    ShaderSourcePayload, StaticBindLayoutDescriptor, SurfaceAlphaMode, SurfaceConfig,
+    Origin3d, PowerPreference, PresentParams, PrimitiveTopology, ReadbackPixels, RenderBackend,
+    RenderDevice, RenderPipelineDescriptor, RenderPipelineId, RenderSurface, SamplerDescriptor,
+    SamplerId, ShaderSourcePayload, StaticBindLayoutDescriptor, SurfaceAlphaMode, SurfaceConfig,
     TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureFormat, TextureId,
     TextureViewDescriptor, TextureViewId, TransientPoolStats, TransientResourceRole,
     UploadRingSlice, VertexStepMode,
@@ -30,6 +30,7 @@ use super::wgpu_conv::{
 };
 use super::wgpu_recorder::{
     PassBuffer, WgpuBorrowedRecorder, WgpuCommandBuffer, WgpuCommandRecorder,
+    validate_linear_texture_copy, validate_texture_copy_bounds,
 };
 
 static NEXT_WGPU_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -294,6 +295,19 @@ impl WgpuDevice {
             TextureId::from_raw(tex_raw).expect("non-zero id"),
             TextureViewId::from_raw(view_raw).expect("non-zero id"),
         )
+    }
+
+    fn validate_root_constants_size(&self, bytes: u32) -> Result<(), GpuError> {
+        let align = wgpu::COPY_BUFFER_ALIGNMENT as u32;
+        let max_bytes = self.inner.capabilities.max_root_constants_bytes;
+        if !bytes.is_multiple_of(align) || bytes > max_bytes {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "pipeline root_constants_bytes={bytes} violates 4-byte alignment or max_root_constants_bytes={max_bytes}"
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -581,19 +595,27 @@ impl RenderDevice for WgpuDevice {
         layout: TextureDataLayout,
         extent: Extent3d,
     ) -> Result<(), GpuError> {
-        if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
-            return Ok(());
-        }
-        if layout.bytes_per_row == 0 {
-            return Err(GpuError::InvalidDescriptor {
-                message: String::from("texture upload bytes_per_row must be non-zero"),
-            });
-        }
         let tex = self
             .raw_texture(dst.texture)
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown texture id {}", dst.texture.raw()),
             })?;
+        if !tex.usage().contains(wgpu::TextureUsages::COPY_DST) {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_texture_region dst texture {} lacks COPY_DST usage",
+                    dst.texture.raw()
+                ),
+            });
+        }
+        validate_texture_copy_bounds(&tex, dst.mip_level, dst.origin, extent)
+            .map_err(|message| GpuError::InvalidDescriptor { message })?;
+        let should_emit =
+            validate_linear_texture_copy(&tex, data.len() as u64, layout, extent, false, false)
+                .map_err(|message| GpuError::InvalidDescriptor { message })?;
+        if !should_emit {
+            return Ok(());
+        }
         self.inner.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -809,6 +831,7 @@ impl RenderDevice for WgpuDevice {
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipelineId, GpuError> {
+        self.validate_root_constants_size(desc.root_constants_bytes)?;
         let ShaderSourcePayload::Wgsl(wgsl) = desc.shader.source else {
             return Err(GpuError::UnsupportedFeature {
                 feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
@@ -940,6 +963,7 @@ impl RenderDevice for WgpuDevice {
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
+        self.validate_root_constants_size(desc.root_constants_bytes)?;
         let ShaderSourcePayload::Wgsl(wgsl) = desc.shader.source else {
             return Err(GpuError::UnsupportedFeature {
                 feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
@@ -1128,6 +1152,25 @@ impl RenderDevice for WgpuDevice {
                 message: String::from("readback extent must be non-zero"),
             });
         }
+        let tex = self
+            .raw_texture(texture)
+            .ok_or_else(|| GpuError::ReadbackFailed {
+                message: format!("unknown texture id {}", texture.raw()),
+            })?;
+        let expected_fmt = to_wgpu_format(format);
+        if tex.format() != expected_fmt {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "readback format {expected_fmt:?} does not match texture format {:?}",
+                    tex.format()
+                ),
+            });
+        }
+        if !tex.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!("readback texture {} lacks COPY_SRC usage", texture.raw()),
+            });
+        }
         let bpp = format.bytes_per_pixel();
         let unpadded = extent
             .width
@@ -1147,6 +1190,17 @@ impl RenderDevice for WgpuDevice {
             .ok_or_else(|| GpuError::ReadbackFailed {
                 message: String::from("readback buffer size overflow"),
             })?;
+        let layout = TextureDataLayout {
+            offset: 0,
+            bytes_per_row,
+            rows_per_image: Some(extent.height),
+        };
+        validate_texture_copy_bounds(&tex, 0, Origin3d::ZERO, extent)
+            .and_then(|()| {
+                validate_linear_texture_copy(&tex, total_bytes, layout, extent, true, true)
+                    .map(|_| ())
+            })
+            .map_err(|message| GpuError::InvalidDescriptor { message })?;
 
         let staging = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("zenui gpu readback staging"),
@@ -1154,11 +1208,6 @@ impl RenderDevice for WgpuDevice {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let tex = self
-            .raw_texture(texture)
-            .ok_or_else(|| GpuError::ReadbackFailed {
-                message: format!("unknown texture id {}", texture.raw()),
-            })?;
         let mut encoder =
             self.inner
                 .device
@@ -1240,6 +1289,7 @@ impl RenderDevice for WgpuDevice {
     }
 
     fn live_resource_counts(&self) -> LiveResourceCounts {
+        // 内部持久上传环缓冲由设备统一管理并随 `reset_upload_ring` / `Drop` 回收，不计入调用方显式持有的缓冲计数。
         let ring_count = {
             let ring = self.inner.upload_ring.lock().expect("upload ring lock");
             usize::from(ring.buffer.is_some()) + ring.retired.len()

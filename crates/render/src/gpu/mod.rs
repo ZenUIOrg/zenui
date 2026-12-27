@@ -557,20 +557,21 @@ impl GpuRenderer {
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
         // 声明顺序确保 `recorder` 先于 `adopted` 析构并刷空通道缓冲，随后回收临时视图句柄。
+        // 无论内部是否返回 `Err`，都先调用 `finish_borrowed()` 消费锁存错误，避免调试期 `Drop` 误触发断言。
         let adopted = self.backend.adopt_external_view(target);
         let mut recorder = self.backend.borrow_recorder(encoder);
-        let stats = self.render_prepared_with_omissions_inner(
+        let res = self.render_prepared_with_omissions_inner(
             scene,
             paint,
             omitted_items,
             adopted.id(),
             &mut recorder,
-        )?;
-        recorder
-            .finish_borrowed()
-            .map_err(|error| RenderError::Render {
-                message: error.to_string(),
-            })?;
+        );
+        let finish = recorder.finish_borrowed();
+        let stats = res?;
+        finish.map_err(|error| RenderError::Render {
+            message: error.to_string(),
+        })?;
         Ok(stats)
     }
 
@@ -770,18 +771,18 @@ impl GpuRenderer {
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
         let mut recorder = self.backend.borrow_recorder(encoder);
-        let stats = self.render_prepared_persistent_with_omissions_inner(
+        let res = self.render_prepared_persistent_with_omissions_inner(
             scene,
             paint,
             omitted_items,
             persistent,
             &mut recorder,
-        )?;
-        recorder
-            .finish_borrowed()
-            .map_err(|error| RenderError::Render {
-                message: error.to_string(),
-            })?;
+        );
+        let finish = recorder.finish_borrowed();
+        let stats = res?;
+        finish.map_err(|error| RenderError::Render {
+            message: error.to_string(),
+        })?;
         Ok(stats)
     }
 

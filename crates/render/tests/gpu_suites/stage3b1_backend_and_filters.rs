@@ -518,11 +518,24 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
     ));
     dev.destroy_bind_slot_layout(bgl);
 
-    // 2b. `copy_buffer_to_buffer` 越界拷贝与 `set_root_constants` 非对齐写入均锁存 `InvalidDescriptor`，不触发 wgpu panic。
+    // 2b. 拷贝与根常量参数校验（同缓冲、越界、单行非 256 对齐、3D 缺 rows_per_image、2D 过小 rows_per_image、零尺寸非法偏移/步幅、格式偏移对齐、禁拷深度格式）均锁存 `InvalidDescriptor`，绝不触发 wgpu panic。
     let mut bad_copy = dev.create_command_recorder(Some("oob copy"));
     bad_copy.copy_buffer_to_buffer(buf, 0, buf, 0, 1024);
     assert!(matches!(
         dev.submit(dev.finish_recorder(bad_copy)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let buf_rw = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("stage3b1 copy rw buf"),
+            size: 2048,
+            usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        })
+        .expect("buf_rw");
+    let mut same_buf_copy = dev.create_command_recorder(Some("same buf copy"));
+    same_buf_copy.copy_buffer_to_buffer(buf_rw, 0, buf_rw, 16, 16);
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(same_buf_copy)),
         Err(GpuError::InvalidDescriptor { .. })
     ));
     let mut bad_rc = dev.create_command_recorder(Some("bad root const"));
@@ -531,6 +544,310 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         dev.submit(dev.finish_recorder(bad_rc)),
         Err(GpuError::InvalidDescriptor { .. })
     ));
+    let mut empty_rc = dev.create_command_recorder(Some("empty root const"));
+    empty_rc.set_root_constants(0, &[]);
+    dev.submit(dev.finish_recorder(empty_rc))
+        .expect("empty root constants should be no-op");
+
+    use zenui_render::zenui_gpu::{
+        Origin3d, TextureCopyOrigin, TextureDataLayout, TextureDimension,
+    };
+    let tex_rgba = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 copy rgba8"),
+            4,
+            4,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        ))
+        .expect("tex_rgba");
+    // 单行拷贝若 `bytes_per_row` 未按 256 对齐必须锁存 `InvalidDescriptor`。
+    let mut bad_row_align = dev.create_command_recorder(Some("single row unaligned bpr"));
+    bad_row_align.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_rgba,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 16,
+            rows_per_image: Some(1),
+        },
+        Extent3d::d2(4, 1),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_row_align)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    // 2D 拷贝显式提供小于高度的 `rows_per_image` 必须拒绝。
+    let mut bad_2d_rpi = dev.create_command_recorder(Some("2d small rows_per_image"));
+    bad_2d_rpi.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_rgba,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 256,
+            rows_per_image: Some(1),
+        },
+        Extent3d::d2(4, 4),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_2d_rpi)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    // 零尺寸拷贝仍须先校验偏移与步幅对齐，合法参数才走空操作。
+    let mut bad_zero_oob = dev.create_command_recorder(Some("zero extent oob offset"));
+    bad_zero_oob.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_rgba,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 4096,
+            bytes_per_row: 256,
+            rows_per_image: None,
+        },
+        Extent3d::d2(0, 4),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_zero_oob)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let mut bad_zero_bpr = dev.create_command_recorder(Some("zero extent bad bpr"));
+    bad_zero_bpr.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_rgba,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 16,
+            rows_per_image: None,
+        },
+        Extent3d::d2(0, 4),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_zero_bpr)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let mut ok_zero_copy = dev.create_command_recorder(Some("zero extent valid"));
+    ok_zero_copy.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_rgba,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 256,
+            rows_per_image: None,
+        },
+        Extent3d::d2(0, 4),
+    );
+    dev.submit(dev.finish_recorder(ok_zero_copy))
+        .expect("valid zero-extent copy should succeed as no-op");
+    // 同纹理同 mip 重叠拷贝拒绝。
+    let mut same_tex_copy = dev.create_command_recorder(Some("same tex overlap"));
+    same_tex_copy.copy_texture_region(
+        TextureCopyOrigin {
+            texture: tex_rgba,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        TextureCopyOrigin {
+            texture: tex_rgba,
+            mip_level: 0,
+            origin: Origin3d::d2(1, 0),
+        },
+        Extent3d::d2(2, 2),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(same_tex_copy)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    // 3D 纹理多层拷贝缺少 `rows_per_image` 必须拒绝。
+    let tex_3d = dev
+        .create_texture(&TextureDescriptor {
+            label: Some("stage3b1 copy 3d"),
+            size: Extent3d::d3(4, 4, 2),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D3,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        })
+        .expect("tex_3d");
+    let mut bad_3d_copy = dev.create_command_recorder(Some("3d missing rows_per_image"));
+    bad_3d_copy.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_3d,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 256,
+            rows_per_image: None,
+        },
+        Extent3d::d3(4, 4, 2),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_3d_copy)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    // `Rgba16Float`（8B 纹素）要求缓冲偏移按 8 对齐；`R8Unorm`（1B 纹素）允许奇数偏移。
+    let tex_fp16 = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 copy fp16"),
+            4,
+            1,
+            TextureFormat::Rgba16Float,
+            TextureUsages::COPY_SRC,
+        ))
+        .expect("tex_fp16");
+    let mut bad_fp16_off = dev.create_command_recorder(Some("fp16 offset 4"));
+    bad_fp16_off.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_fp16,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 4,
+            bytes_per_row: 256,
+            rows_per_image: Some(1),
+        },
+        Extent3d::d2(4, 1),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_fp16_off)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let tex_r8 = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 copy r8"),
+            4,
+            1,
+            TextureFormat::R8Unorm,
+            TextureUsages::COPY_SRC,
+        ))
+        .expect("tex_r8");
+    let mut ok_r8_off = dev.create_command_recorder(Some("r8 offset 1"));
+    ok_r8_off.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_r8,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 1,
+            bytes_per_row: 256,
+            rows_per_image: Some(1),
+        },
+        Extent3d::d2(4, 1),
+    );
+    dev.submit(dev.finish_recorder(ok_r8_off))
+        .expect("R8Unorm offset 1 should be accepted");
+    // `Depth24Plus` 禁止读回拷贝；`Depth32Float` 禁止局部子矩形拷贝。
+    let tex_d24 = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 copy d24"),
+            4,
+            4,
+            TextureFormat::Depth24Plus,
+            TextureUsages::COPY_SRC,
+        ))
+        .expect("tex_d24");
+    let mut bad_d24 = dev.create_command_recorder(Some("depth24plus copy"));
+    bad_d24.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_d24,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 256,
+            rows_per_image: Some(4),
+        },
+        Extent3d::d2(4, 4),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_d24)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let tex_d32 = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 copy d32"),
+            4,
+            4,
+            TextureFormat::Depth32Float,
+            TextureUsages::COPY_SRC,
+        ))
+        .expect("tex_d32");
+    let mut bad_d32_partial = dev.create_command_recorder(Some("depth32 partial copy"));
+    bad_d32_partial.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: tex_d32,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        buf_rw,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 256,
+            rows_per_image: Some(2),
+        },
+        Extent3d::d2(2, 2),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_d32_partial)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    // `write_texture_region` 与 `readback_texture` 共享同一边界校验，越界不 panic。
+    assert!(matches!(
+        dev.write_texture_region(
+            TextureCopyOrigin {
+                texture: tex_rgba,
+                mip_level: 0,
+                origin: Origin3d::d2(2, 0),
+            },
+            &[0u8; 64],
+            TextureDataLayout {
+                offset: 0,
+                bytes_per_row: 16,
+                rows_per_image: Some(4),
+            },
+            Extent3d::d2(4, 4),
+        ),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.readback_texture(tex_rgba, Extent3d::d2(8, 4), TextureFormat::Rgba8Unorm),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    dev.destroy_texture(tex_d32);
+    dev.destroy_texture(tex_d24);
+    dev.destroy_texture(tex_r8);
+    dev.destroy_texture(tex_fp16);
+    dev.destroy_texture(tex_3d);
+    dev.destroy_texture(tex_rgba);
+    dev.destroy_buffer(buf_rw);
     dev.destroy_buffer(buf);
 
     // 3. `stage_upload_slice`：支持非 4 字节数据长度与非 4 字节对齐要求、拒绝 0 对齐、帧内扩容延退旧缓冲并在 `reset_upload_ring` 回收。
