@@ -2,7 +2,7 @@
 //!
 //! 在 target 目录内生成一个独立 workspace，只声明 `zenui` path 依赖，编译
 //! canonical path 与 `view!` 的最小程序；随后读取它自己的依赖树，确认没有
-//! 直接内部 crate，也没有 render/host/windows 进入 headless 依赖图。
+//! 直接内部 crate，也没有 gpu/dx12/render/host/windows 进入 headless 依赖图。
 
 use std::fs;
 use std::path::Path;

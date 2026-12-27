@@ -26,7 +26,7 @@ supersedes: [0001, 0003]
 3. **10 项完整 `RenderBackend` 契约冻结面**：
    - `zenui-gpu` 的 `RenderDevice` / `RenderSurface` / `CommandRecorder` 覆盖以下 10 项原语作为过渡 `wgpu` 适配器与原生 `zenui-dx12` / `zenui-metal` / `zenui-vulkan` 后端的统一契约：
      1. 无头设备创建、一等 WARP 适配器、`GpuAdapterInfo`（含 `name`/`backend`/`device_type`/`driver`/`driver_info`/`fallback`）、硬件能力双重门禁（DX12 要求 `ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2` 与 `HighestShaderModel >= D3D_SHADER_MODEL_6_0`，否则跳过或回退 WARP）及 `copy_texture_to_buffer` 围栏同步读回；
-     2. [ADR-0017](0017-device-loss-recovery.md) `AcquireStatus::{Ok, Suboptimal, Timeout, Occluded, Outdated, DeviceLost, Validation}` 状态机、代际绑定设备丢失信号与全窗口原子重建销毁序；
+     2. 后端无关归一化的 `AcquireStatus::{Ok, Suboptimal, Timeout, Occluded, Outdated, DeviceLost, Validation}` 状态机（承接并映射 [ADR-0017](0017-device-loss-recovery.md) 的 `CurrentSurfaceTexture`，`Success -> Ok`、`Lost -> DeviceLost`）、代际绑定设备丢失信号与全窗口原子重建销毁序；
      3. 完整 `CommandRecorder` 命令集（`begin/end_render_pass` 含 `Load`/`Clear`/`DontCare`、`Store`/`Discard` 与 `TargetOpacityClass`、`begin/end_compute_pass`、`set_pipeline`/`set_bind_slots`/`set_vertex_buffer`/`set_index_buffer`/`set_root_constants`/`set_scissor_rect`/`set_viewport`/`draw`/`draw_indexed`/`draw_instanced`/`dispatch`、`write_buffer`/录制前定容持久映射上传环、`copy_buffer_to_buffer`/`write_texture_region`/`copy_texture_region`/`clear_resource`、显式 `resource_barrier`/`aliasing_barrier`、`PresentParams { dirty_rects, sync_interval }` 与 `signal_and_wait_fence(timeout_ms)`）；
      4. 静态槽位绑定 ABI、预填充 2048 槽非比较采样器堆表（`nagaSamplerHeap[2048]` + 结构化索引 SRV）与帧内零 `BindGroup` 分配；
      5. 完整纹理维度与格式集（`D2`/`D3`，`R8Unorm`/`Rgba8Unorm`/`Bgra8Unorm`/`Bgra8UnormSrgb`/`R16Float`/`Rgba16Float`/`Rgb10a2Unorm`/`Rg16Uint`/`R32Uint`/`Depth16Unorm`/`Depth24Plus`/`Depth32Float`）及能力查询（含 `R16Float` 线性滤波、`dual_source_blending` 与 `CheckColorSpaceSupport`）；
@@ -36,7 +36,7 @@ supersedes: [0001, 0003]
      9. 离线 AOT 着色器包完整性清单（SHA-256 + DXBC 完整结构与零售校验和验证，明令拒收 `BYPASS`/`PREVIEW_BYPASS` 哨兵 + CI 真实 D3D12 PSO 加载校验）与磁盘 PSO 缓存生命周期（按适配器 LUID/PCI ID/驱动版本/着色器清单 SHA-256/根签名哈希/PSO 描述哈希/schema 版本联合键控，失配自动清空重建，WARP 绕过）；
      10. 平台隔离的不透明代际安全外部表面契约 `ExternalTextureHandle` 与 `SurfaceLease`（含 alpha、色彩空间、源裁剪、朝向、跨队列同步与丢失失效语义）。
 4. **`pub use wgpu` 的渐进废弃路径**：
-   - `crates/render/src/lib.rs` 现行 `pub use wgpu` 随渲染层迁入 `zenui-gpu::RenderBackend` 逐步收敛，在 Windows 默认运行期依赖树移除 `wgpu` / `naga` 前完成调用方迁移与废弃，保留离线着色器工具链（`xtask`）对 `naga` 的编译期使用。
+   - `crates/render/src/lib.rs` 现行 `pub use wgpu` 随渲染层迁入 `zenui-gpu::RenderBackend` 逐步收敛，在 Windows 默认运行期依赖树移除 `wgpu` / `naga` 前完成调用方迁移与废弃，仅允许离线着色器工具链（`xtask`）在编译期使用 `naga`。
 5. **在 `xtask` 中前置强制规则**：
    - 同步在 `xtask/src/edges.rs`、`xtask/src/unsafe_scan.rs`、`xtask/src/consumer.rs` 与 `xtask/src/metadata.rs` 登记上述全部允许边、`cfg(windows)` 约束、`zenui-dx12` 最小 `windows` 特性白名单与 `unsafe` 审计规则，确保两 crate 落地时立即受 `check-architecture` 约束。
 

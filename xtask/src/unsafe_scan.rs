@@ -127,7 +127,7 @@ fn check_forbid_attribute(
     package: &crate::metadata::Package,
     violations: &mut Vec<String>,
 ) {
-    // 非 windows/perf 的成员必须在 crate 根声明 forbid；macro 与 xtask 也适用。
+    // 非白名单平台 crate 与 perf 的成员必须在 crate 根声明 forbid；macro 与 xtask 也适用。
     let candidates = [
         package.dir.join("src/lib.rs"),
         package.dir.join("src/main.rs"),
@@ -335,9 +335,8 @@ fn is_safety_comment(line: &str) -> bool {
 
 /// 移除注释与字符串字面量，保留换行与字节长度。
 ///
-/// 扫描只看 Rust 语法里的 unsafe 构造；xtask 自身的规则字符串、文档里的
-/// “unsafe” 引用不应触发边界失败。
-fn sanitize(text: &str) -> String {
+/// 扫描只看 Rust 语法里的代码构造；注释、文档与字符串字面量中的关键字不应触发边界失败。
+pub(crate) fn sanitize(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = vec![b' '; bytes.len()];
     let mut i = 0;
@@ -528,6 +527,7 @@ fn is_ident_char(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -560,6 +560,7 @@ mod tests {
                 name: name.to_owned(),
                 dir,
                 targets: Vec::new(),
+                features: BTreeMap::new(),
                 dependencies: Vec::new(),
             }
         }

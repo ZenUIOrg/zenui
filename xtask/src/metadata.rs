@@ -3,7 +3,7 @@
 //! 命令绑定到构建本 xtask 的 workspace（`CARGO_MANIFEST_DIR`），而不是调用者的
 //! 当前目录；从另一个 worktree 或主检出运行时，检查的仍是同一张依赖图。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +13,7 @@ pub struct Package {
     pub name: String,
     pub dir: PathBuf,
     pub targets: Vec<Target>,
+    pub features: BTreeMap<String, Vec<String>>,
     pub dependencies: Vec<Dependency>,
 }
 
@@ -44,6 +45,8 @@ impl DepKind {
 pub struct Dependency {
     /// 依赖项在清单里的包名（不是可能存在的重命名）。
     pub name: String,
+    /// 清单里通过 `package = "..."` 重命名后的依赖键；未重命名时为 `None`。
+    pub rename: Option<String>,
     pub kind: DepKind,
     /// `Some("cfg(windows)")` 等目标条件；无条件是 `None`。
     pub target: Option<String>,
@@ -173,10 +176,32 @@ pub fn load() -> Result<Workspace, String> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let features = package["features"]
+            .as_object()
+            .map(|table| {
+                table
+                    .iter()
+                    .map(|(feature_name, values)| {
+                        let activations = values
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (feature_name.clone(), activations)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         packages.push(Package {
             name,
             dir,
             targets,
+            features,
             dependencies: Vec::new(),
         });
     }
@@ -207,6 +232,7 @@ pub fn load() -> Result<Workspace, String> {
                 .as_str()
                 .ok_or("依赖缺少 name")?
                 .to_owned();
+            let rename = dependency["rename"].as_str().map(str::to_owned);
             let kind = match dependency["kind"].as_str() {
                 None => DepKind::Normal,
                 Some("dev") => DepKind::Dev,
@@ -231,6 +257,7 @@ pub fn load() -> Result<Workspace, String> {
                 .unwrap_or_default();
             dependencies.push(Dependency {
                 name,
+                rename,
                 kind,
                 target,
                 workspace,

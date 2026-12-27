@@ -5,6 +5,7 @@
 
 use crate::files;
 use crate::metadata::{DepKind, Package, Workspace};
+use crate::unsafe_scan;
 
 /// 每个成员允许的正常（含 build）workspace 依赖。
 ///
@@ -134,6 +135,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
 /// 禁止复用根 `[workspace.dependencies].windows` 中的 UI/UIA/IME/OLE/DirectWrite/Shell 特性，
 /// 确保图形后端与宿主窗口逻辑彻底解耦。
 const DX12_ALLOWED_WINDOWS_FEATURES: &[&str] = &[
+    "std",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -204,6 +206,7 @@ pub fn check(workspace: &Workspace) -> Result<EdgeReport, Vec<String>> {
             }
             check_special_rules(package, dependency, &mut violations);
         }
+        check_package_feature_rules(package, &mut violations);
     }
 
     // test-support 的生产 feature 由它自己启用；缺了它 oracle 读不到运行时钩子。
@@ -268,21 +271,48 @@ pub fn check(workspace: &Workspace) -> Result<EdgeReport, Vec<String>> {
     }
 }
 
-/// 平台中立契约 crate 的源码面：即使没有声明 Win32 crate 依赖，手写的
-/// `extern "system"` 或平台 crate 路径也会破坏 `zenui-host` 与 `zenui-gpu` 的平台中立性。
+/// 平台中立契约 crate 的源码面：即使没有声明 Win32 或具体 GPU 后端 crate 依赖，
+/// 手写的 `extern` FFI 声明或平台/后端 crate 路径也会破坏 `zenui-host` 与 `zenui-gpu` 的中立性。
+///
+/// 路径前缀在去除注释与字符串字面量后按标识符边界扫描，避免注释与文档字符串误报；
+/// `extern` FFI 声明跳过注释与字符串字面量扫描，捕获 `extern "system"`/`extern "C"`/
+/// `extern fn`/`extern { ... }` 同时放行 `extern crate`。
 fn check_platform_neutral_sources(workspace: &Workspace, violations: &mut Vec<String>) {
-    const WIN32_TOKENS: [&str; 5] = [
+    const WIN32_PATH_TOKENS: [&str; 5] = [
         "windows::",
         "windows_core::",
         "windows_sys::",
         "winapi::",
-        "extern \"system\"",
+        "winapi_util::",
     ];
-    for (crate_name, role) in [("zenui-host", "宿主契约"), ("zenui-gpu", "GPU 后端契约")] {
+    const GPU_BACKEND_PATH_TOKENS: [&str; 18] = [
+        "wgpu::",
+        "wgpu_core::",
+        "wgpu_hal::",
+        "wgpu_types::",
+        "wgpu_naga_bridge::",
+        "naga::",
+        "naga_types::",
+        "vello::",
+        "vello_gpu::",
+        "vello_gpu_shaders::",
+        "vello_cpu::",
+        "vello_common::",
+        "ash::",
+        "metal::",
+        "objc2_metal::",
+        "d3d12::",
+        "glow::",
+        "vulkano::",
+    ];
+    for (crate_name, role, check_gpu_backends) in [
+        ("zenui-host", "宿主契约", false),
+        ("zenui-gpu", "GPU 后端契约", true),
+    ] {
         let Some(package) = workspace.package(crate_name) else {
             continue;
         };
-        let paths = match files::rust_files(&package.dir.join("src")) {
+        let paths = match files::rust_files(&package.dir) {
             Ok(paths) => paths,
             Err(error) => {
                 violations.push(error);
@@ -297,75 +327,398 @@ fn check_platform_neutral_sources(workspace: &Workspace, violations: &mut Vec<St
                     continue;
                 }
             };
-            for (index, line) in text.lines().enumerate() {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with("//") || trimmed.starts_with('*') {
-                    continue;
-                }
-                if WIN32_TOKENS.iter().any(|token| line.contains(token)) {
+            let clean = unsafe_scan::sanitize(&text);
+            for (index, line) in clean.lines().enumerate() {
+                if has_ident_path_token(line, &WIN32_PATH_TOKENS) {
                     violations.push(format!(
                         "{role}：{}:{} 出现 Win32 调用面；{crate_name} 只放平台中立契约",
                         workspace.display(&path),
                         index + 1
                     ));
                 }
+                if check_gpu_backends && has_ident_path_token(line, &GPU_BACKEND_PATH_TOKENS) {
+                    violations.push(format!(
+                        "{role}：{}:{} 出现具体 GPU 后端路径；{crate_name} 必须保持后端中立",
+                        workspace.display(&path),
+                        index + 1
+                    ));
+                }
+            }
+            for line_number in find_extern_ffi_lines(&text) {
+                violations.push(format!(
+                    "{role}：{}:{} 出现外部 FFI 声明；{crate_name} 只放平台中立契约",
+                    workspace.display(&path),
+                    line_number
+                ));
             }
         }
     }
 }
 
+fn has_ident_path_token(line: &str, tokens: &[&str]) -> bool {
+    let bytes = line.as_bytes();
+    tokens.iter().any(|token| {
+        let mut cursor = 0;
+        while let Some(offset) = line[cursor..].find(token) {
+            let start = cursor + offset;
+            if start == 0 || !is_ident_byte(bytes[start - 1]) {
+                return true;
+            }
+            cursor = start + token.len();
+        }
+        false
+    })
+}
+
+fn find_extern_ffi_lines(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut i = 0;
+    let mut line = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                let (next, added_lines) = skip_quoted_string(bytes, i);
+                i = next;
+                line += added_lines;
+            }
+            b'r' | b'b' | b'c' if raw_string_start(bytes, i).is_some() => {
+                let (next, added_lines) = skip_raw_string(bytes, i);
+                i = next;
+                line += added_lines;
+            }
+            b'\'' => {
+                if let Some(end) = char_literal_end(bytes, i) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            _ if bytes[i..].starts_with(b"extern")
+                && (i == 0
+                    || (!is_ident_byte(bytes[i - 1])
+                        && bytes[i - 1] != b'#'
+                        && bytes[i - 1] != b'\''))
+                && bytes.get(i + 6).is_none_or(|next| !is_ident_byte(*next)) =>
+            {
+                let extern_line = line;
+                let look = skip_ws_and_comments(bytes, i + 6);
+                let is_ffi = match bytes.get(look) {
+                    Some(b'"' | b'{') => true,
+                    Some(b'f') => {
+                        bytes[look..].starts_with(b"fn")
+                            && bytes.get(look + 2).is_none_or(|next| !is_ident_byte(*next))
+                    }
+                    _ => false,
+                };
+                if is_ffi {
+                    lines.push(extern_line);
+                }
+                i += 6;
+            }
+            _ => i += 1,
+        }
+    }
+    lines
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_quoted_string(bytes: &[u8], start: usize) -> (usize, usize) {
+    let mut i = start + 1;
+    let mut lines = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    lines += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'"' => return (i + 1, lines),
+            b'\n' => {
+                lines += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (bytes.len(), lines)
+}
+
+fn skip_raw_string(bytes: &[u8], start: usize) -> (usize, usize) {
+    let Some((hashes, quote)) = raw_string_start(bytes, start) else {
+        return (start + 1, 0);
+    };
+    let mut i = quote + 1;
+    let mut lines = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"'
+            && bytes
+                .get(i + 1..i + 1 + hashes)
+                .is_some_and(|slice| slice.iter().all(|byte| *byte == b'#'))
+        {
+            return (i + 1 + hashes, lines);
+        }
+        if bytes[i] == b'\n' {
+            lines += 1;
+        }
+        i += 1;
+    }
+    (bytes.len(), lines)
+}
+
+fn raw_string_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    if start > 0 && is_ident_byte(bytes[start - 1]) {
+        return None;
+    }
+    let mut i = start;
+    if matches!(bytes.get(i), Some(b'b' | b'c')) {
+        if bytes.get(i + 1) != Some(&b'r') {
+            return None;
+        }
+        i += 2;
+    } else if bytes.get(i) == Some(&b'r') {
+        i += 1;
+    } else {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'"') {
+        Some((hashes, i))
+    } else {
+        None
+    }
+}
+
+fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'\\') {
+        i += 2;
+        while i < bytes.len() && bytes[i] != b'\'' && i < start + 12 {
+            i += 1;
+        }
+    } else {
+        i += 1;
+        if i >= bytes.len() || bytes[i] != b'\'' {
+            return None;
+        }
+    }
+    if bytes.get(i) == Some(&b'\'') {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 fn is_win32_crate(name: &str) -> bool {
-    name == "windows" || name.starts_with("windows-") || name == "winapi"
+    name == "windows"
+        || name.starts_with("windows-")
+        || name == "winapi"
+        || name.starts_with("winapi-")
 }
 
 fn is_concrete_gpu_backend_crate(name: &str) -> bool {
-    matches!(name, "wgpu" | "naga" | "vello_gpu" | "vello_gpu_shaders")
+    name == "wgpu"
+        || name.starts_with("wgpu-")
+        || name.starts_with("wgpu_")
+        || name == "naga"
+        || name.starts_with("naga-")
+        || name.starts_with("naga_")
+        || name == "vello"
+        || name.starts_with("vello_")
+        || name.starts_with("vello-")
+        || name == "ash"
+        || name.starts_with("ash-")
+        || name == "metal"
+        || name == "objc2-metal"
+        || name == "d3d12"
+        || name == "glow"
+        || name == "vulkano"
+        || name.starts_with("vulkano-")
 }
 
-/// 判定 Cargo 目标条件是否将依赖严格限定在 Windows 平台（接受 `cfg(windows)`、
-/// `cfg(target_os = "windows")` 及顶层含前述项的 `cfg(all(...))`，拒绝 `not(...)` 与 `any(...)`）。
+/// 判定 Cargo 目标条件是否将依赖严格限定在 Windows 平台。
+///
+/// 在保留字符串字面量内容与引号边界的前提下解析 `cfg(...)`：接受 `windows`、
+/// `target_os = "windows"` 及顶层包含前述项的 `all(...)`（支持嵌套 `all(...)`），
+/// 拒绝 `not(...)`、`any(...)`、畸形括号及字符串内伪造的逗号/括号。
 fn is_windows_target_cfg(target: Option<&str>) -> bool {
     let Some(target) = target else {
         return false;
     };
-    let compact: String = target
+    let Some(inner) = strip_cfg_call(target, "cfg") else {
+        return false;
+    };
+    cfg_expr_implies_windows(inner)
+}
+
+fn strip_cfg_call<'a>(input: &'a str, name: &str) -> Option<&'a str> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix(name)?;
+    if rest
         .chars()
-        .filter(|character| !character.is_ascii_whitespace())
-        .collect();
-    if matches!(
-        compact.as_str(),
-        "cfg(windows)" | "cfg(target_os=\"windows\")"
-    ) {
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    // 确认开括号只与最后一个字符处的闭括号配对，拒绝 `cfg(a) || cfg(b)` 这类拼接输入。
+    split_top_level_csv(inner)?;
+    Some(inner)
+}
+
+fn cfg_expr_implies_windows(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed == "windows" {
         return true;
     }
-    if let Some(inner) = compact
-        .strip_prefix("cfg(all(")
-        .and_then(|rest| rest.strip_suffix("))"))
-    {
-        return split_top_level_csv(inner).is_some_and(|parts| {
-            parts
-                .into_iter()
-                .any(|part| matches!(part, "windows" | "target_os=\"windows\""))
-        });
+    if is_target_os_windows(trimmed) {
+        return true;
+    }
+    if let Some(inner) = strip_cfg_call(trimmed, "all") {
+        return split_top_level_csv(inner)
+            .is_some_and(|parts| parts.into_iter().any(cfg_expr_implies_windows));
     }
     false
 }
 
+fn is_target_os_windows(expr: &str) -> bool {
+    let Some((key, value)) = expr.split_once('=') else {
+        return false;
+    };
+    key.trim() == "target_os" && value.trim() == "\"windows\""
+}
+
 fn split_top_level_csv(input: &str) -> Option<Vec<&str>> {
+    let bytes = input.as_bytes();
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
-    for (index, byte) in input.bytes().enumerate() {
-        match byte {
-            b'(' => depth += 1,
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            if i + 1 >= bytes.len() {
+                                return None;
+                            }
+                            i += 2;
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'r' | b'b' | b'c' if raw_string_start(bytes, i).is_some() => {
+                let (hashes, quote) = raw_string_start(bytes, i)?;
+                i = quote + 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'"'
+                        && bytes
+                            .get(i + 1..i + 1 + hashes)
+                            .is_some_and(|slice| slice.iter().all(|byte| *byte == b'#'))
+                    {
+                        i += 1 + hashes;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
             b')' => {
                 depth = depth.checked_sub(1)?;
+                i += 1;
             }
             b',' if depth == 0 => {
-                parts.push(&input[start..index]);
-                start = index + 1;
+                parts.push(&input[start..i]);
+                start = i + 1;
+                i += 1;
             }
-            _ => {}
+            _ => i += 1,
         }
     }
     if depth != 0 {
@@ -373,6 +726,37 @@ fn split_top_level_csv(input: &str) -> Option<Vec<&str>> {
     }
     parts.push(&input[start..]);
     Some(parts)
+}
+
+/// 校验 `[features]` 转发激活的依赖特性，防止绕过 `dependencies.*.features` 白名单。
+fn check_package_feature_rules(package: &Package, violations: &mut Vec<String>) {
+    if package.name != "zenui-dx12" {
+        return;
+    }
+    let mut windows_keys: Vec<&str> = package
+        .dependencies
+        .iter()
+        .filter(|dep| !dep.workspace && dep.name == "windows")
+        .map(|dep| dep.rename.as_deref().unwrap_or(dep.name.as_str()))
+        .collect();
+    if !windows_keys.contains(&"windows") {
+        windows_keys.push("windows");
+    }
+    for (feature_name, activations) in &package.features {
+        for activation in activations {
+            let Some((raw_target, dep_feature)) = activation.split_once('/') else {
+                continue;
+            };
+            let target_key = raw_target.strip_suffix('?').unwrap_or(raw_target);
+            if windows_keys.contains(&target_key)
+                && !DX12_ALLOWED_WINDOWS_FEATURES.contains(&dep_feature)
+            {
+                violations.push(format!(
+                    "DX12 后端边界：zenui-dx12 的 [features].{feature_name} 通过 `{activation}` 激活了白名单外的 windows feature `{dep_feature}`"
+                ));
+            }
+        }
+    }
 }
 
 fn check_special_rules(
@@ -439,7 +823,10 @@ fn check_special_rules(
         }
         if !dependency.workspace {
             if is_concrete_gpu_backend_crate(&dependency.name)
-                || matches!(dependency.name.as_str(), "winapi" | "windows-sys")
+                || dependency.name == "winapi"
+                || dependency.name.starts_with("winapi-")
+                || dependency.name == "windows-sys"
+                || dependency.name.starts_with("windows-sys-")
             {
                 violations.push(format!(
                     "DX12 后端边界：zenui-dx12 不得依赖 `{}`（{}）",
@@ -449,6 +836,7 @@ fn check_special_rules(
             }
             if (dependency.name == "windows" || dependency.name.starts_with("windows-"))
                 && dependency.name != "windows-sys"
+                && !dependency.name.starts_with("windows-sys-")
                 && !is_windows_target_cfg(dependency.target.as_deref())
             {
                 violations.push(format!(
@@ -494,7 +882,7 @@ fn check_special_rules(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -507,6 +895,29 @@ mod tests {
             name: name.to_owned(),
             dir: PathBuf::from(format!("nonexistent/{name}")),
             targets: Vec::new(),
+            features: BTreeMap::new(),
+            dependencies,
+        }
+    }
+
+    fn pkg_with_features(
+        name: &str,
+        dependencies: Vec<Dependency>,
+        features: &[(&str, &[&str])],
+    ) -> Package {
+        Package {
+            name: name.to_owned(),
+            dir: PathBuf::from(format!("nonexistent/{name}")),
+            targets: Vec::new(),
+            features: features
+                .iter()
+                .map(|(k, vals)| {
+                    (
+                        (*k).to_owned(),
+                        vals.iter().map(|val| (*val).to_owned()).collect(),
+                    )
+                })
+                .collect(),
             dependencies,
         }
     }
@@ -514,6 +925,7 @@ mod tests {
     fn ws_dep(name: &str, kind: DepKind, target: Option<&str>) -> Dependency {
         Dependency {
             name: name.to_owned(),
+            rename: None,
             kind,
             target: target.map(str::to_owned),
             workspace: true,
@@ -524,6 +936,27 @@ mod tests {
     fn ext_dep(name: &str, kind: DepKind, target: Option<&str>, features: &[&str]) -> Dependency {
         Dependency {
             name: name.to_owned(),
+            rename: None,
+            kind,
+            target: target.map(str::to_owned),
+            workspace: false,
+            features: features
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
+        }
+    }
+
+    fn renamed_ext_dep(
+        name: &str,
+        rename: &str,
+        kind: DepKind,
+        target: Option<&str>,
+        features: &[&str],
+    ) -> Dependency {
+        Dependency {
+            name: name.to_owned(),
+            rename: Some(rename.to_owned()),
             kind,
             target: target.map(str::to_owned),
             workspace: false,
@@ -588,6 +1021,9 @@ mod tests {
         assert!(is_windows_target_cfg(Some(
             "cfg(all(not(target_arch = \"wasm32\"), windows))"
         )));
+        assert!(is_windows_target_cfg(Some(
+            "cfg(all(all(windows, target_pointer_width = \"64\"), not(debug_assertions)))"
+        )));
         assert!(!is_windows_target_cfg(None));
         assert!(!is_windows_target_cfg(Some("cfg(not(windows))")));
         assert!(!is_windows_target_cfg(Some("cfg(any(windows, unix))")));
@@ -597,13 +1033,32 @@ mod tests {
         )));
         assert!(!is_windows_target_cfg(Some("cfg(all(foo), all(windows))")));
         assert!(!is_windows_target_cfg(Some("cfg(all(windows), unix))")));
+        // 字符串字面量内部的空格、括号与逗号不得干扰 cfg 解析。
+        assert!(!is_windows_target_cfg(Some(
+            "cfg(target_os = \" windows\")"
+        )));
+        assert!(!is_windows_target_cfg(Some(
+            "cfg(target_os = \"win \x64ows\")"
+        )));
+        assert!(!is_windows_target_cfg(Some(
+            r#"cfg(all(not(target_os = "a),windows,(")))"#
+        )));
+        assert!(!is_windows_target_cfg(Some(
+            r#"cfg(all(any(not(target_os = ")"), windows, target_os = "(")))"#
+        )));
+        assert!(!is_windows_target_cfg(Some(
+            r##"cfg(all(not(target_os = r#" " ),windows,( " "#)))"##
+        )));
+        assert!(!is_windows_target_cfg(Some(
+            r#"cfg(all(windows, target_os = "unterminated))"#
+        )));
     }
 
     #[test]
     fn symmetric_gpu_and_minimal_dx12_dag_passes() {
         let workspace = workspace_with(vec![
             pkg("zenui-gpu", vec![]),
-            pkg(
+            pkg_with_features(
                 "zenui-dx12",
                 vec![
                     ws_dep("zenui-gpu", DepKind::Normal, None),
@@ -613,6 +1068,7 @@ mod tests {
                         DepKind::Normal,
                         Some("cfg(windows)"),
                         &[
+                            "std",
                             "Win32_Foundation",
                             "Win32_Graphics_Direct3D12",
                             "Win32_Graphics_Dxgi",
@@ -620,6 +1076,7 @@ mod tests {
                         ],
                     ),
                 ],
+                &[("default", &["windows/Win32_Devices_Display"])],
             ),
             pkg(
                 "zenui-render",
@@ -658,6 +1115,10 @@ mod tests {
                     Some("cfg(not(windows))"),
                 )],
             ),
+            pkg(
+                "zenui-gallery",
+                vec![ws_dep("zenui-dx12", DepKind::Dev, None)],
+            ),
         ]);
         let violations = check(&workspace).err().expect("must fail");
         assert!(
@@ -672,18 +1133,28 @@ mod tests {
                 .any(|message| message.contains("zenui-windows → zenui-dx12")),
             "{violations:?}"
         );
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("zenui-gallery → zenui-dx12")),
+            "{violations:?}"
+        );
     }
 
     #[test]
-    fn dx12_ui_features_runtime_deps_and_wgpu_are_rejected() {
-        let workspace = workspace_with(vec![pkg(
+    fn dx12_ui_features_feature_forwarding_runtime_deps_and_backend_families_are_rejected() {
+        let workspace = workspace_with(vec![pkg_with_features(
             "zenui-dx12",
             vec![
                 ws_dep("zenui-runtime", DepKind::Dev, None),
-                ext_dep("wgpu", DepKind::Normal, None, &[]),
+                ext_dep("wgpu-hal", DepKind::Normal, None, &[]),
+                ext_dep("naga-types", DepKind::Normal, None, &[]),
+                ext_dep("ash", DepKind::Normal, None, &[]),
+                ext_dep("winapi-util", DepKind::Normal, Some("cfg(windows)"), &[]),
                 ext_dep("windows-sys", DepKind::Normal, Some("cfg(windows)"), &[]),
-                ext_dep(
+                renamed_ext_dep(
                     "windows",
+                    "win_api",
                     DepKind::Normal,
                     None,
                     &[
@@ -693,6 +1164,11 @@ mod tests {
                     ],
                 ),
             ],
+            &[
+                ("default", &["win_api/Win32_Graphics_DirectWrite"]),
+                ("weak_leak", &["win_api?/Win32_UI_Input_Ime"]),
+                ("direct_leak", &["windows/Win32_UI_Shell"]),
+            ],
         )]);
         let violations = check(&workspace).err().expect("must fail");
         assert!(
@@ -701,36 +1177,38 @@ mod tests {
                 .any(|message| message.contains("只允许依赖 workspace crate `zenui-gpu`")),
             "{violations:?}"
         );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("不得依赖 `wgpu`")),
-            "{violations:?}"
-        );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("不得依赖 `windows-sys`")),
-            "{violations:?}"
-        );
+        for forbidden in [
+            "wgpu-hal",
+            "naga-types",
+            "ash",
+            "winapi-util",
+            "windows-sys",
+        ] {
+            assert!(
+                violations
+                    .iter()
+                    .any(|message| message.contains(&format!("不得依赖 `{forbidden}`"))),
+                "missing violation for {forbidden}: {violations:?}"
+            );
+        }
         assert!(
             violations
                 .iter()
                 .any(|message| message.contains("必须用 cfg(windows) 限定")),
             "{violations:?}"
         );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("Win32_UI_Accessibility")),
-            "{violations:?}"
-        );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("Win32_System_Ole")),
-            "{violations:?}"
-        );
+        for bad_feat in [
+            "Win32_UI_Accessibility",
+            "Win32_System_Ole",
+            "Win32_Graphics_DirectWrite",
+            "Win32_UI_Input_Ime",
+            "Win32_UI_Shell",
+        ] {
+            assert!(
+                violations.iter().any(|message| message.contains(bad_feat)),
+                "missing feature violation for {bad_feat}: {violations:?}"
+            );
+        }
     }
 
     #[test]
@@ -741,7 +1219,10 @@ mod tests {
                 vec![
                     ws_dep("zenui-style", DepKind::Dev, None),
                     ext_dep("windows", DepKind::Normal, Some("cfg(windows)"), &[]),
-                    ext_dep("wgpu", DepKind::Normal, None, &[]),
+                    ext_dep("winapi-util", DepKind::Normal, None, &[]),
+                    ext_dep("wgpu-core", DepKind::Normal, None, &[]),
+                    ext_dep("naga-types", DepKind::Normal, None, &[]),
+                    ext_dep("objc2-metal", DepKind::Normal, None, &[]),
                 ],
             ),
             pkg(
@@ -772,18 +1253,20 @@ mod tests {
                 .any(|message| message.contains("zenui-gpu 必须保持零 workspace 依赖")),
             "{violations:?}"
         );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("zenui-gpu 不得依赖平台或具体后端 crate `windows`")),
-            "{violations:?}"
-        );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("zenui-gpu 不得依赖平台或具体后端 crate `wgpu`")),
-            "{violations:?}"
-        );
+        for forbidden in [
+            "windows",
+            "winapi-util",
+            "wgpu-core",
+            "naga-types",
+            "objc2-metal",
+        ] {
+            assert!(
+                violations.iter().any(|message| message.contains(&format!(
+                    "zenui-gpu 不得依赖平台或具体后端 crate `{forbidden}`"
+                ))),
+                "missing zenui-gpu violation for {forbidden}: {violations:?}"
+            );
+        }
         assert!(
             violations
                 .iter()
@@ -811,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_sources_forbid_raw_win32_tokens() {
+    fn gpu_sources_forbid_raw_win32_ffi_and_backend_paths_without_comment_false_positives() {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "zenui-xtask-edges-gpu-{}-{}",
@@ -821,10 +1304,15 @@ mod tests {
         let src_dir = dir.join("src");
         fs::create_dir_all(&src_dir).expect("create temp src");
         fs::write(
-            src_dir.join("lib.rs"),
-            "#![forbid(unsafe_code)]\nextern \"system\" fn bad() {}\n",
+            src_dir.join("clean.rs"),
+            "#![forbid(unsafe_code)]\n// windows::Win32 wgpu_core::Device extern \"system\"\npub const DOC: &str = \"wgpu::Device extern \\\"C\\\"\";\n",
         )
-        .expect("write temp lib.rs");
+        .expect("write clean.rs");
+        fs::write(
+            src_dir.join("bad.rs"),
+            "pub fn a() { let _ = wgpu_core::id::DeviceId::from(0); }\nextern \"C\" fn bad_ffi() {}\n",
+        )
+        .expect("write bad.rs");
 
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
@@ -841,14 +1329,27 @@ mod tests {
                 name: "zenui-gpu".to_owned(),
                 dir,
                 targets: Vec::new(),
+                features: BTreeMap::new(),
                 dependencies: Vec::new(),
             }],
         };
         let violations = check(&workspace).err().expect("must fail");
         assert!(
+            !violations
+                .iter()
+                .any(|message| message.contains("clean.rs")),
+            "comments/strings in clean.rs must not trigger violations: {violations:?}"
+        );
+        assert!(
+            violations.iter().any(
+                |message| message.contains("bad.rs:1") && message.contains("具体 GPU 后端路径")
+            ),
+            "{violations:?}"
+        );
+        assert!(
             violations
                 .iter()
-                .any(|message| message.contains("GPU 后端契约") && message.contains("Win32 调用面")),
+                .any(|message| message.contains("bad.rs:2") && message.contains("外部 FFI 声明")),
             "{violations:?}"
         );
     }
