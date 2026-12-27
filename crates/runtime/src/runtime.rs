@@ -1020,7 +1020,7 @@ pub(crate) struct State {
     pub(crate) memo_walk_seen: RefCell<Vec<u32>>,
     pub(crate) memo_poison_scratch: RefCell<Vec<u32>>,
     pub(crate) memo_walk_stamp: Cell<u32>,
-    pub(crate) computing: Vec<(u32, Vec<DepKey>)>,
+    pub(crate) computing: Vec<crate::signal::ComputingFrame>,
     pub(crate) once_reads: u64,
     owners: BTreeMap<u32, OwnerRecord>,
     next_owner: u32,

@@ -5,10 +5,43 @@ use super::DepKey;
 pub(super) enum PoisonDepsState {
     Settled,
     Retry,
-    HitsComputing(usize),
+    HitsComputing {
+        min_tracked: Option<usize>,
+        hit_untracked: bool,
+    },
+}
+
+pub(super) enum DepsStatus {
+    Settled,
+    NeedsRecompute,
+    HitsComputing {
+        min_tracked: Option<usize>,
+        hit_untracked: bool,
+    },
 }
 
 impl crate::runtime::State {
+    /// 返回当前计算栈中满足“从该帧到栈顶全为追踪边”的最小栈下标。
+    ///
+    /// 命中 `pos >= tracked_root` 且叶子读取为追踪读时，才构成真正的持久依赖环；
+    /// 命中 `pos < tracked_root` 说明环路跨越了父帧的非追踪 `try_get_once()` 边界。
+    pub(super) fn tracked_computing_root(&self) -> usize {
+        self.computing
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rev()
+            .find(|(_, frame)| !frame.tracked_from_parent)
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    /// 标记从当前非追踪边界 `tracked_root` 到栈顶的所有活动帧命中了跨未追踪边界的瞬态环路。
+    pub(super) fn mark_untracked_computing_frames(&mut self, tracked_root: usize) {
+        for frame in &mut self.computing[tracked_root..] {
+            frame.hit_untracked_cycle = true;
+        }
+    }
+
     /// 分配连续 `count` 个 memo 遍历 stamp，仅在溢出回绕时清零 `memo_walk_seen`。
     fn alloc_memo_walk_stamps(&self, count: u32) -> u32 {
         debug_assert!(count >= 1);
@@ -27,19 +60,21 @@ impl crate::runtime::State {
         base
     }
 
-    /// 枚举 `memo` 在活跃依赖图中的出边：正在计算的节点使用求值栈上的实时依赖与活动子帧，
+    /// 枚举 `memo` 在活跃依赖图中的出边：正在计算的节点使用求值栈上的实时依赖与追踪子帧，
     /// 其余节点使用已提交的 `memo_deps`。
     fn for_each_live_memo_dep(&self, memo: u32, mut f: impl FnMut(u32)) {
         let cell = &self.memos[self.memo_index(memo)];
         if cell.word.computing() {
-            if let Some(pos) = self.computing.iter().rposition(|(m, _)| *m == memo) {
-                for key in &self.computing[pos].1 {
+            if let Some(pos) = self.computing.iter().rposition(|frame| frame.memo == memo) {
+                for key in &self.computing[pos].deps {
                     if let DepKey::Memo(dep) = *key {
                         f(dep);
                     }
                 }
-                if let Some(&(next, _)) = self.computing.get(pos + 1) {
-                    f(next);
+                if let Some(next) = self.computing.get(pos + 1)
+                    && next.tracked_from_parent
+                {
+                    f(next.memo);
                 }
             }
             return;
@@ -78,8 +113,9 @@ impl crate::runtime::State {
         self.memo_walk_seen.borrow()[self.memo_index(target)] == stamp
     }
 
-    /// 收集位于 `id ->* computing` 路径交集上的全部已毒化环成员，排除无关毒化旁支与干净节点。
-    pub(super) fn collect_poisoned_cycle_members(&self, id: u32) -> Vec<u32> {
+    /// 收集位于 `id ->* computing[tracked_root..]` 路径交集上的全部已毒化环成员，
+    /// 排除无关毒化旁支、干净节点与跨越未追踪边界的祖先帧。
+    pub(super) fn collect_poisoned_cycle_members(&self, id: u32, tracked_root: usize) -> Vec<u32> {
         let base = self.alloc_memo_walk_stamps(2);
         let (fwd_stamp, bwd_stamp) = (base, base + 1);
         let mut seen = self.memo_walk_seen.borrow_mut();
@@ -103,7 +139,13 @@ impl crate::runtime::State {
                     continue;
                 }
                 if cell.word.computing() {
-                    if !hits.contains(&dep) {
+                    if self
+                        .computing
+                        .iter()
+                        .rposition(|frame| frame.memo == dep)
+                        .is_some_and(|pos| pos >= tracked_root)
+                        && !hits.contains(&dep)
+                    {
                         hits.push(dep);
                     }
                     continue;
@@ -231,13 +273,75 @@ impl crate::runtime::State {
         self.flush_inv_walk_consumers(stamp);
     }
 
+    /// `abort_memo` 未捕获到任何存活依赖时，保留非环路旧依赖（保障非环路 panic-before-read
+    /// 恢复），同时裁剪掉仍能沿 `reverse` 回到 `id` 的旧 `DepKey::Memo` 环路边并唤醒断环同伴，
+    /// 防止残留幽灵边在后续读取中触发伪 `HitsComputing`。
+    pub(super) fn prune_cyclic_memo_deps(&mut self, id: u32) {
+        let list = self.memos[self.memo_index(id)].word.list();
+        let old_len = self.memo_deps.len(list);
+        if old_len == 0 {
+            return;
+        }
+        let has_memo_dep = (0..old_len)
+            .any(|offset| matches!(self.memo_deps.entry(list, offset), DepKey::Memo(_)));
+        if !has_memo_dep {
+            return;
+        }
+        let kept = {
+            let stamp = self.alloc_memo_walk_stamps(1);
+            let mut seen = self.memo_walk_seen.borrow_mut();
+            let mut stack = self.memo_walk_stack.borrow_mut();
+            stack.clear();
+            let id_idx = self.memo_index(id);
+            seen[id_idx] = stamp;
+            stack.push(id);
+            while let Some(curr) = stack.pop() {
+                let Some(parents) = self.reverse.get(&DepKey::Memo(curr)) else {
+                    continue;
+                };
+                for &parent in parents {
+                    let idx = self.memo_index(parent);
+                    let Some(cell) = self.memos.get(idx) else {
+                        continue;
+                    };
+                    if cell.word.disposed() || seen[idx] == stamp {
+                        continue;
+                    }
+                    seen[idx] = stamp;
+                    stack.push(parent);
+                }
+            }
+            let mut kept = Vec::with_capacity(old_len);
+            for offset in 0..old_len {
+                let key = self.memo_deps.entry(list, offset);
+                if let DepKey::Memo(dep) = key
+                    && seen[self.memo_index(dep)] == stamp
+                {
+                    continue;
+                }
+                kept.push(key);
+            }
+            kept
+        };
+        if kept.len() < old_len {
+            self.replace_memo_deps(id, &kept);
+        }
+    }
+
     /// 该 memo 的 memo 依赖（传递闭包）里是否还有未结算的节点。
     ///
     /// 失效只标直接消费者；flush 的 worklist 会把变化逐级传播。事件阶段读取
     /// 一个仍 clean 的下游 memo 时，必须沿订阅边确认上游已经结算，否则会拿到
     /// 旧缓存。这里只遍历 memo 边，源（Signal/Field/Rows）的变化已经直接标脏。
     pub(crate) fn memo_deps_unsettled(&self, id: u32) -> bool {
-        let (direct_unsettled, poisoned_len) = {
+        !matches!(self.memo_deps_status(id), DepsStatus::Settled)
+    }
+
+    /// 精确区分 clean memo 依赖的三种状态：已稳态、存在脏/已释放上游须重算、
+    /// 或仅命中当前计算栈祖先（供非追踪 `try_get_once()` 直接返回 `GraphCycle` 而不污染目标）。
+    pub(super) fn memo_deps_status(&self, id: u32) -> DepsStatus {
+        let tracked_root = self.tracked_computing_root();
+        let (needs_recompute, mut min_tracked, mut hit_untracked, poisoned_len) = {
             let stamp = self.alloc_memo_walk_stamps(1);
             let mut seen = self.memo_walk_seen.borrow_mut();
             let mut stack = self.memo_walk_stack.borrow_mut();
@@ -254,7 +358,9 @@ impl crate::runtime::State {
                         _ => None,
                     }),
             );
-            let mut unsettled = false;
+            let mut needs_recompute = false;
+            let mut min_tracked: Option<usize> = None;
+            let mut hit_untracked = false;
             while let Some(memo) = stack.pop() {
                 let index = self.memo_index(memo);
                 if seen[index] == stamp {
@@ -263,8 +369,18 @@ impl crate::runtime::State {
                 seen[index] = stamp;
                 let cell = &self.memos[index];
                 if cell.word.disposed() {
-                    unsettled = true;
+                    needs_recompute = true;
                     break;
+                }
+                if cell.word.computing() {
+                    if let Some(pos) = self.computing.iter().rposition(|frame| frame.memo == memo) {
+                        if pos >= tracked_root {
+                            min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
+                        } else {
+                            hit_untracked = true;
+                        }
+                    }
+                    continue;
                 }
                 if cell.word.poisoned() {
                     // 无论毒化上游是否带旧缓存，都统一由 `poison_deps_state` 探测是否
@@ -272,8 +388,8 @@ impl crate::runtime::State {
                     poisoned_memos.push(memo);
                     continue;
                 }
-                if cell.word.computing() || cell.word.dirty() {
-                    unsettled = true;
+                if cell.word.dirty() {
+                    needs_recompute = true;
                     break;
                 }
                 let list = cell.word.list();
@@ -287,25 +403,45 @@ impl crate::runtime::State {
                         }),
                 );
             }
-            (unsettled, poisoned_memos.len())
+            (
+                needs_recompute,
+                min_tracked,
+                hit_untracked,
+                poisoned_memos.len(),
+            )
         };
-        if direct_unsettled {
-            return true;
+        if needs_recompute {
+            return DepsStatus::NeedsRecompute;
         }
         for i in 0..poisoned_len {
             let p = self.memo_poison_scratch.borrow()[i];
-            if matches!(
-                self.poison_deps_state(p),
-                PoisonDepsState::Retry | PoisonDepsState::HitsComputing(_)
-            ) {
-                return true;
+            match self.poison_deps_state(p) {
+                PoisonDepsState::Retry => return DepsStatus::NeedsRecompute,
+                PoisonDepsState::HitsComputing {
+                    min_tracked: p_min,
+                    hit_untracked: p_untracked,
+                } => {
+                    if let Some(pos) = p_min {
+                        min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
+                    }
+                    hit_untracked |= p_untracked;
+                }
+                PoisonDepsState::Settled => {}
             }
         }
-        false
+        if min_tracked.is_some() || hit_untracked {
+            DepsStatus::HitsComputing {
+                min_tracked,
+                hit_untracked,
+            }
+        } else {
+            DepsStatus::Settled
+        }
     }
 
     /// 探测已毒化 memo `id` 的传递上游：区分稳态、应清毒重试，或命中当前计算栈祖先。
     pub(super) fn poison_deps_state(&self, id: u32) -> PoisonDepsState {
+        let tracked_root = self.tracked_computing_root();
         let stamp = self.alloc_memo_walk_stamps(1);
         let mut seen = self.memo_walk_seen.borrow_mut();
         seen[self.memo_index(id)] = stamp;
@@ -321,7 +457,8 @@ impl crate::runtime::State {
                     _ => None,
                 }),
         );
-        let mut min_computing_pos: Option<usize> = None;
+        let mut min_tracked: Option<usize> = None;
+        let mut hit_untracked = false;
         while let Some(memo) = stack.pop() {
             let index = self.memo_index(memo);
             if seen[index] == stamp {
@@ -333,9 +470,12 @@ impl crate::runtime::State {
                 return PoisonDepsState::Retry;
             }
             if cell.word.computing() {
-                if let Some(pos) = self.computing.iter().rposition(|(m, _)| *m == memo) {
-                    min_computing_pos =
-                        Some(min_computing_pos.map_or(pos, |cur: usize| cur.min(pos)));
+                if let Some(pos) = self.computing.iter().rposition(|frame| frame.memo == memo) {
+                    if pos >= tracked_root {
+                        min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
+                    } else {
+                        hit_untracked = true;
+                    }
                 }
                 continue;
             }
@@ -353,9 +493,13 @@ impl crate::runtime::State {
                     }),
             );
         }
-        match min_computing_pos {
-            Some(pos) => PoisonDepsState::HitsComputing(pos),
-            None => PoisonDepsState::Settled,
+        if min_tracked.is_some() || hit_untracked {
+            PoisonDepsState::HitsComputing {
+                min_tracked,
+                hit_untracked,
+            }
+        } else {
+            PoisonDepsState::Settled
         }
     }
 

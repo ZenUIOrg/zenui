@@ -731,87 +731,115 @@ fn partial_cycle_breaks_preserve_remaining_chord_second_cycle_and_self_cycle_wit
         chord_app.texts()
     );
 
-    // 2. 独立第二环 m_a <-> m_x 与自环 m_a -> m_a：m_b 撤掉 m_a 后不振荡且不冻结 KeySelector。
+    // 2. 独立第二环 m_a <-> m_x 与自环 m_self -> m_self：先建立内环再合上 m_b，
+    // 随后 m_b 撤掉边时 m_a 因仍在活跃第二环中不得被无谓重算，且 KeySelector 不冻结。
+    let a_runs = Rc::new(Cell::new(0_u32));
     let mut self_and_second = Runtime::with_clock(FakeClock::new());
     self_and_second
-        .mount(move || {
-            let b_close = signal(false);
-            let self_loop = signal(false);
-            let x_close = signal(false);
-            let choice = signal("x");
-            let a_slot: MemoSlot = Rc::new(RefCell::new(None));
-            let s_slot: MemoSlot = Rc::new(RefCell::new(None));
-            let x_slot: MemoSlot = Rc::new(RefCell::new(None));
-            let m_b = {
-                let a_slot = Rc::clone(&a_slot);
-                let s_slot = Rc::clone(&s_slot);
-                memo(move || {
-                    if b_close.get() {
-                        let _ = a_slot.borrow().expect("a").try_get();
-                        let _ = s_slot.borrow().expect("s").try_get();
-                    }
-                    10
-                })
-            };
-            let m_x = {
-                let a_slot = Rc::clone(&a_slot);
-                memo(move || {
-                    if x_close.get() {
-                        a_slot.borrow().expect("a").try_get().unwrap_or(5)
-                    } else {
-                        5
-                    }
-                })
-            };
-            let m_a = {
-                let x_slot = Rc::clone(&x_slot);
-                memo(move || m_b.get() + x_slot.borrow().expect("x").get())
-            };
-            let m_self = {
-                let s_slot = Rc::clone(&s_slot);
-                memo(move || {
-                    let v = m_b.get();
-                    if self_loop.get() {
-                        s_slot.borrow().expect("s").get()
-                    } else {
-                        v
-                    }
-                })
-            };
-            *a_slot.borrow_mut() = Some(m_a);
-            *s_slot.borrow_mut() = Some(m_self);
-            *x_slot.borrow_mut() = Some(m_x);
-            let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
-            let is_y = sel.watch("y");
-            let txt = memo(move || {
-                format!(
-                    "a={:?},s={:?},y={}",
-                    m_a.try_get(),
-                    m_self.try_get(),
-                    is_y.get()
-                )
-            });
-            view! {
-                <view>
-                    <text>{txt}</text>
-                    <button aria:label="close-all" on:click={move || {
-                        b_close.set(true);
-                        x_close.set(true);
-                        self_loop.set(true);
-                    }}>"CloseAll"</button>
-                    <button aria:label="drop-b" on:click={move || {
-                        b_close.set(false);
-                        choice.set("y");
-                    }}>"DropB"</button>
-                </view>
+        .mount({
+            let a_runs = Rc::clone(&a_runs);
+            move || {
+                let b_close = signal(false);
+                let self_loop = signal(false);
+                let x_close = signal(false);
+                let choice = signal("x");
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let s_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let x_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    let s_slot = Rc::clone(&s_slot);
+                    memo(move || {
+                        if b_close.get() {
+                            let _ = a_slot.borrow().expect("a").try_get();
+                            let _ = s_slot.borrow().expect("s").try_get();
+                        }
+                        10
+                    })
+                };
+                let m_x = {
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if x_close.get() {
+                            a_slot.borrow().expect("a").try_get().unwrap_or(5)
+                        } else {
+                            5
+                        }
+                    })
+                };
+                let m_a = {
+                    let x_slot = Rc::clone(&x_slot);
+                    let a_runs = Rc::clone(&a_runs);
+                    memo(move || {
+                        a_runs.set(a_runs.get() + 1);
+                        x_slot.borrow().expect("x").get() + m_b.get()
+                    })
+                };
+                let m_self = {
+                    let s_slot = Rc::clone(&s_slot);
+                    memo(move || {
+                        let v = m_b.get();
+                        if self_loop.get() {
+                            s_slot.borrow().expect("s").get()
+                        } else {
+                            v
+                        }
+                    })
+                };
+                *a_slot.borrow_mut() = Some(m_a);
+                *s_slot.borrow_mut() = Some(m_self);
+                *x_slot.borrow_mut() = Some(m_x);
+                let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
+                let is_y = sel.watch("y");
+                let txt = memo(move || {
+                    format!(
+                        "a={:?},s={:?},y={}",
+                        m_a.try_get(),
+                        m_self.try_get(),
+                        is_y.get()
+                    )
+                });
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="close-inner" on:click={move || {
+                            x_close.set(true);
+                            self_loop.set(true);
+                        }}>"CloseInner"</button>
+                        <button aria:label="close-b" on:click={move || b_close.set(true)}>"CloseB"</button>
+                        <button aria:label="drop-b" on:click={move || {
+                            b_close.set(false);
+                            choice.set("y");
+                        }}>"DropB"</button>
+                    </view>
+                }
             }
         })
         .expect("mount second-cycle and self-cycle");
 
-    self_and_second.click_label("close-all").expect("close all");
+    self_and_second
+        .click_label("close-inner")
+        .expect("pre-establish m_a<->m_x and m_self->m_self");
+    assert!(
+        self_and_second
+            .texts()
+            .iter()
+            .any(|t| t == "a=Err(GraphCycle),s=Err(GraphCycle),y=false"),
+        "expected inner cycles established first: {:?}",
+        self_and_second.texts()
+    );
+    self_and_second
+        .click_label("close-b")
+        .expect("close outer m_b edges");
+    let runs_before_drop = a_runs.get();
     self_and_second
         .click_label("drop-b")
         .expect("drop b while keeping m_a<->m_x and m_self->m_self");
+    assert_eq!(
+        a_runs.get(),
+        runs_before_drop,
+        "m_a stays in live second cycle m_a<->m_x and must not be woken when m_b drops its edge"
+    );
     assert!(
         self_and_second
             .texts()
@@ -933,36 +961,55 @@ fn untracked_try_get_once_does_not_taint_poisoned_peer_and_settled_virgin_poison
 
 #[test]
 fn retry_precedes_hits_computing_when_dirty_upstream_breaks_cycle_in_same_turn() {
-    // m_a (poisoned, cycle) 依赖 [m_x, m_b]；同 turn 内 s_x 使 m_x 变脏以断环且 m_b 先跑。
+    // 必须先分配 m_b 再分配 m_x（id(m_b) < id(m_x)），保证同 turn 内 m_b 先进入计算，
+    // 读取 m_a 时真正命中 poison_deps_state(m_a) 同时可见 dirty m_x 与 computing m_b 的分支。
+    let order: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.mount(move || {
-        let s_x = signal(true);
-        let s_b = signal(0_u8);
-        let a_slot: MemoSlot = Rc::new(RefCell::new(None));
-        let m_x = memo(move || s_x.get());
-        let m_b = {
-            let a_slot = Rc::clone(&a_slot);
-            memo(move || {
-                let mode = s_b.get();
-                if mode == 0 {
-                    10
-                } else {
-                    a_slot.borrow().expect("a").try_get().unwrap_or(10)
-                }
-            })
-        };
-        let m_a = memo(move || if m_x.get() { m_b.get() + 5 } else { 77 });
-        *a_slot.borrow_mut() = Some(m_a);
-        let txt = memo(move || format!("b={},a={:?}", m_b.get(), m_a.try_get()));
-        view! {
-            <view>
-                <text>{txt}</text>
-                <button aria:label="close" on:click={move || s_b.set(1)}>"Close"</button>
-                <button aria:label="break-via-x" on:click={move || {
-                    s_b.set(2);
-                    s_x.set(false);
-                }}>"BreakViaX"</button>
-            </view>
+    app.mount({
+        let order = Rc::clone(&order);
+        move || {
+            let s_x = signal(true);
+            let s_b = signal(0_u8);
+            let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let m_b = {
+                let a_slot = Rc::clone(&a_slot);
+                let order = Rc::clone(&order);
+                memo(move || {
+                    order.borrow_mut().push("m_b");
+                    let mode = s_b.get();
+                    if mode == 0 {
+                        10
+                    } else {
+                        a_slot.borrow().expect("a").try_get().unwrap_or(10)
+                    }
+                })
+            };
+            let m_x = {
+                let order = Rc::clone(&order);
+                memo(move || {
+                    order.borrow_mut().push("m_x");
+                    s_x.get()
+                })
+            };
+            let m_a = {
+                let order = Rc::clone(&order);
+                memo(move || {
+                    order.borrow_mut().push("m_a");
+                    if m_x.get() { m_b.get() + 5 } else { 77 }
+                })
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            let txt = memo(move || format!("b={},a={:?}", m_b.get(), m_a.try_get()));
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="close" on:click={move || s_b.set(1)}>"Close"</button>
+                    <button aria:label="break-via-x" on:click={move || {
+                        s_b.set(2);
+                        s_x.set(false);
+                    }}>"BreakViaX"</button>
+                </view>
+            }
         }
     })
     .expect("mount retry precedence");
@@ -970,11 +1017,348 @@ fn retry_precedes_hits_computing_when_dirty_upstream_breaks_cycle_in_same_turn()
     assert!(app.texts().iter().any(|t| t == "b=10,a=Ok(15)"));
     app.click_label("close").expect("close cycle");
     assert!(app.texts().iter().any(|t| t == "b=10,a=Err(GraphCycle)"));
+    order.borrow_mut().clear();
     app.click_label("break-via-x")
         .expect("dirty m_x breaks cycle while m_b computes first");
+    let seq = order.borrow().clone();
+    let pos_b = seq.iter().position(|&k| k == "m_b").expect("m_b ran");
+    let pos_x = seq.iter().position(|&k| k == "m_x").expect("m_x ran");
+    assert!(
+        pos_b < pos_x,
+        "m_b must enter computation before m_x so poison_deps_state sees both computing m_b and dirty m_x; got {seq:?}"
+    );
     assert!(
         app.texts().iter().any(|t| t == "b=77,a=Ok(77)"),
         "Retry must take precedence over HitsComputing so m_a and m_b settle cleanly in one turn: {:?}",
         app.texts()
+    );
+}
+
+#[test]
+fn untracked_try_get_once_across_clean_bridge_and_dirty_peer_never_locks_graph_cycle() {
+    // 1. 两个干净 memo：m_b 用 try_get_once 窥探干净 m_a，m_a 不得被重算或锁死为 GraphCycle。
+    let clean_probe: PairProbe = Rc::new(RefCell::new(None));
+    let mut clean_app = Runtime::with_clock(FakeClock::new());
+    clean_app
+        .mount({
+            let clean_probe = Rc::clone(&clean_probe);
+            move || {
+                let s_b = signal(0_u8);
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if s_b.get() == 0 {
+                            10
+                        } else {
+                            a_slot.borrow().expect("a").try_get_once().unwrap_or(10)
+                        }
+                    })
+                };
+                let m_a = memo(move || m_b.get() + 32);
+                *a_slot.borrow_mut() = Some(m_a);
+                let txt = memo(move || format!("b={},a={:?}", m_b.get(), m_a.try_get()));
+                let out = Rc::clone(&clean_probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="peek" on:click={move || s_b.set(1)}>"Peek"</button>
+                        <button aria:label="unpeek" on:click={move || s_b.set(0)}>"Unpeek"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *out.borrow_mut() = Some((m_a.try_get_once(), m_a.try_get_once_strict()));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount clean untracked peek");
+
+    assert!(clean_app.texts().iter().any(|t| t == "b=10,a=Ok(42)"));
+    clean_app.click_label("peek").expect("peek clean m_a");
+    assert!(
+        clean_app.texts().iter().any(|t| t == "b=10,a=Ok(42)"),
+        "untracked peek into clean m_a must not poison m_a: {:?}",
+        clean_app.texts()
+    );
+    clean_app.click_label("unpeek").expect("unpeek clean m_a");
+    clean_app.click_label("probe").expect("probe clean m_a");
+    assert_eq!(*clean_probe.borrow(), Some((Ok(42), Ok(42))));
+
+    // 2. 经由干净桥 m_a 窥探普通毒化 m_c：m_c 不得被粘成 GraphCycle，m_a 不得覆写为兜底值 0。
+    let bridge_probe: TripleProbe = Rc::new(RefCell::new(None));
+    let mut bridge_app = Runtime::with_clock(FakeClock::new());
+    bridge_app
+        .mount({
+            let bridge_probe = Rc::clone(&bridge_probe);
+            move || {
+                let s_b = signal(0_u8);
+                let s_c = signal(0_u8);
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if s_b.get() == 0 {
+                            10
+                        } else {
+                            let _ = a_slot.borrow().expect("a").try_get_once();
+                            10
+                        }
+                    })
+                };
+                let m_c = memo(move || {
+                    let _ = m_b.get();
+                    if s_c.get() == 0 {
+                        100
+                    } else {
+                        panic!("ordinary poison c")
+                    }
+                });
+                let m_a = memo(move || m_c.try_get().unwrap_or(-1) + 1);
+                *a_slot.borrow_mut() = Some(m_a);
+                let txt = memo(move || format!("b={},a={}", m_b.get(), m_a.get()));
+                let out = Rc::clone(&bridge_probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="poison-c" on:click={move || s_c.set(1)}>"PoisonC"</button>
+                        <button aria:label="peek" on:click={move || s_b.set(1)}>"Peek"</button>
+                        <button aria:label="unpeek" on:click={move || s_b.set(0)}>"Unpeek"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *out.borrow_mut() = Some((
+                                m_c.try_get_once(),
+                                m_c.try_get_once_strict(),
+                                m_a.try_get_once(),
+                            ));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount clean-bridge untracked peek");
+
+    bridge_app.click_label("poison-c").expect("poison c");
+    bridge_app.click_label("peek").expect("peek clean bridge");
+    bridge_app
+        .click_label("unpeek")
+        .expect("unpeek clean bridge");
+    bridge_app.click_label("probe").expect("probe bridge");
+    assert_eq!(
+        *bridge_probe.borrow(),
+        Some((Ok(100), Err(ReadFault::ComputedPanicked), Ok(101))),
+        "untracked try_get_once through clean bridge must not taint m_c or corrupt m_a"
+    );
+
+    // 3. 脏目标（panic 型与兜底捕获型）跨 try_get_once 边界执行后，祖先退出即在同一 turn 收敛到真值；
+    //    同时验证祖先在捕获 try_get_once 的 GraphCycle 后再触发无关 panic 时按 ComputedPanicked 归类。
+    let dirty_probe: TripleProbe = Rc::new(RefCell::new(None));
+    let mut dirty_app = Runtime::with_clock(FakeClock::new());
+    dirty_app
+        .mount({
+            let dirty_probe = Rc::clone(&dirty_probe);
+            move || {
+                let s_b = signal(0_u8);
+                let s_bump = signal(0_i32);
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let d_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    let d_slot = Rc::clone(&d_slot);
+                    memo(move || match s_b.get() {
+                        0 => 10,
+                        1 => {
+                            let _ = a_slot.borrow().expect("a").try_get_once();
+                            let _ = d_slot.borrow().expect("d").try_get_once();
+                            10
+                        }
+                        _ => {
+                            let _ = a_slot.borrow().expect("a").try_get_once();
+                            panic!("unrelated after untracked peek")
+                        }
+                    })
+                };
+                let m_a = memo(move || m_b.get() + s_bump.get() + 30);
+                let m_d = memo(move || m_b.try_get().unwrap_or(-99) + s_bump.get() + 1);
+                *a_slot.borrow_mut() = Some(m_a);
+                *d_slot.borrow_mut() = Some(m_d);
+                let txt = memo(move || format!("a={:?},d={:?}", m_a.try_get(), m_d.try_get()));
+                let out = Rc::clone(&dirty_probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="dirty-peek" on:click={move || {
+                            s_b.set(1);
+                            s_bump.set(5);
+                        }}>"DirtyPeek"</button>
+                        <button aria:label="unrelated-panic" on:click={move || s_b.set(2)}>"UnrelatedPanic"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *out.borrow_mut() = Some((
+                                m_a.try_get_once(),
+                                m_d.try_get_once(),
+                                m_b.try_get_once_strict(),
+                            ));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount dirty untracked peek");
+
+    dirty_app
+        .click_label("dirty-peek")
+        .expect("peek dirty m_a and m_d");
+    assert!(
+        dirty_app.texts().iter().any(|t| t == "a=Ok(45),d=Ok(16)"),
+        "dirty peers peeked across try_get_once must settle to true values once m_b exits: {:?}",
+        dirty_app.texts()
+    );
+    dirty_app
+        .click_label("unrelated-panic")
+        .expect("unrelated panic after caught untracked peek");
+    dirty_app.click_label("probe").expect("probe after panic");
+    assert_eq!(
+        *dirty_probe.borrow(),
+        Some((Ok(45), Ok(16), Err(ReadFault::ComputedPanicked))),
+        "unrelated panic after caught untracked try_get_once must be ComputedPanicked, not GraphCycle"
+    );
+}
+
+#[test]
+fn abort_memo_with_empty_captured_deps_prunes_stale_cyclic_edges() {
+    // 1. 纯 <Show> 销毁 Signal(mode) 导致 m_b 在捕获任何依赖前即 panic：
+    //    必须裁剪 m_b 残留的旧环路边 Memo(m_a)，避免后续读取 m_b 触发幽灵 HitsComputing。
+    let direct_probe: TripleProbe = Rc::new(RefCell::new(None));
+    let mut direct_app = Runtime::with_clock(FakeClock::new());
+    direct_app
+        .mount({
+            let direct_probe = Rc::clone(&direct_probe);
+            move || {
+                let hide_mode = signal(false);
+                let mode_slot: Rc<RefCell<Option<Signal<u8>>>> = Rc::new(RefCell::new(None));
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let m_b = {
+                    let mode_slot = Rc::clone(&mode_slot);
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if mode_slot.borrow().expect("mode").get() == 0 {
+                            10
+                        } else {
+                            a_slot.borrow().expect("a").try_get().unwrap_or(10)
+                        }
+                    })
+                };
+                let m_a = memo(move || m_b.get() + 30);
+                *a_slot.borrow_mut() = Some(m_a);
+                let txt = memo(move || format!("b={:?},a={:?}", m_b.try_get(), m_a.try_get()));
+                let mode_slot_child = Rc::clone(&mode_slot);
+                let out = Rc::clone(&direct_probe);
+                view! {
+                    <view>
+                        <Show
+                            when={move || hide_mode.get()}
+                            fallback={move || {
+                                let mode = signal(0_u8);
+                                *mode_slot_child.borrow_mut() = Some(mode);
+                                view! {
+                                    <button aria:label="close" on:click={move || mode.set(1)}>"Close"</button>
+                                }
+                            }}
+                        >
+                            <text>"gone"</text>
+                        </Show>
+                        <text>{txt}</text>
+                        <button aria:label="unmount" on:click={move || hide_mode.set(true)}>"Unmount"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *out.borrow_mut() = Some((
+                                m_b.try_get_once(),
+                                m_b.try_get_once_strict(),
+                                m_a.try_get_once(),
+                            ));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount disposed-signal cycle");
+
+    assert!(direct_app.texts().iter().any(|t| t == "b=Ok(10),a=Ok(40)"));
+    direct_app.click_label("close").expect("close cycle");
+    assert!(
+        direct_app
+            .texts()
+            .iter()
+            .any(|t| t == "b=Ok(10),a=Err(GraphCycle)")
+    );
+    direct_app
+        .click_label("unmount")
+        .expect("dispose mode signal");
+    direct_app
+        .click_label("probe")
+        .expect("probe after mode disposal");
+    assert_eq!(
+        *direct_probe.borrow(),
+        Some((Ok(10), Err(ReadFault::ComputedPanicked), Ok(40))),
+        "disposed-signal abort with empty captured_deps must prune stale Memo(m_a) edge and recover m_a"
+    );
+    assert!(
+        direct_app.texts().iter().any(|t| t == "b=Ok(10),a=Ok(40)"),
+        "expected b=Ok(10),a=Ok(40) after pruning stale cyclic edge, got {:?}",
+        direct_app.texts()
+    );
+
+    // 2. 干净桥 m_b -> m_a -> m_w2 -> m_b 下，m_b 在读取追踪依赖前通过未追踪条件直接 panic：
+    //    裁剪旧环路边仍须触发 wake_broken_cycle_peers，即使 m_w2 维持不变值 11，m_a 也要恢复 41。
+    let mut bridge_app = Runtime::with_clock(FakeClock::new());
+    bridge_app
+        .mount(move || {
+            let hide_mode = signal(false);
+            let mode_slot: Rc<RefCell<Option<Signal<u8>>>> = Rc::new(RefCell::new(None));
+            let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let m_b = {
+                let mode_slot = Rc::clone(&mode_slot);
+                let a_slot = Rc::clone(&a_slot);
+                memo(move || {
+                    if mode_slot.borrow().expect("mode").get() == 0 {
+                        10
+                    } else {
+                        a_slot.borrow().expect("a").try_get().unwrap_or(10)
+                    }
+                })
+            };
+            let m_w2 = memo(move || m_b.try_get().unwrap_or(10) + 1);
+            let m_a = memo(move || m_w2.get() + 30);
+            *a_slot.borrow_mut() = Some(m_a);
+            let txt = memo(move || format!("a={:?}", m_a.try_get()));
+            let mode_slot_child = Rc::clone(&mode_slot);
+            view! {
+                <view>
+                    <Show
+                        when={move || hide_mode.get()}
+                        fallback={move || {
+                            let mode = signal(0_u8);
+                            *mode_slot_child.borrow_mut() = Some(mode);
+                            view! {
+                                <button aria:label="close" on:click={move || mode.set(1)}>"Close"</button>
+                            }
+                        }}
+                    >
+                        <text>"gone"</text>
+                    </Show>
+                    <text>{txt}</text>
+                    <button aria:label="unmount" on:click={move || hide_mode.set(true)}>"Unmount"</button>
+                </view>
+            }
+        })
+        .expect("mount clean-bridge disposed-signal cycle");
+
+    assert!(bridge_app.texts().iter().any(|t| t == "a=Ok(41)"));
+    bridge_app.click_label("close").expect("close bridge cycle");
+    assert!(bridge_app.texts().iter().any(|t| t == "a=Err(GraphCycle)"));
+    bridge_app
+        .click_label("unmount")
+        .expect("dispose mode signal behind clean bridge");
+    assert!(
+        bridge_app.texts().iter().any(|t| t == "a=Ok(41)"),
+        "pruning stale cyclic edge on empty captured_deps must wake m_a behind unchanged m_w2: {:?}",
+        bridge_app.texts()
     );
 }

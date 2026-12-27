@@ -315,17 +315,25 @@ impl<T: ReactiveValue> Memo<T> {
         if let Some(value) = ready {
             return Ok(value);
         }
-        let (compute, previous) = with_state_of(self.runtime, |state| state.begin_memo(self.id));
+        let (compute, previous) = with_state_of(self.runtime, |state| {
+            state.begin_memo_with_track(self.id, track)
+        });
         match catch_panic(|| compute.call()) {
             Ok(value) => with_state_of(self.runtime, |state| {
-                state.finish_memo(self.id, value, previous, compute);
+                if let Some(transient) =
+                    state.finish_memo_or_transient(self.id, value, previous, compute)
+                {
+                    return Ok(*transient.downcast::<T>().expect("memo value type"));
+                }
                 if track && state.phase == Phase::Memo {
                     state.note_dep(DepKey::Memo(self.id));
                 }
                 Ok(state.memo_value(self.id))
             }),
             Err(panic) => with_state_of(self.runtime, |state| {
-                state.abort_memo(self.id, panic, previous);
+                if state.abort_memo_checked(self.id, panic, previous) {
+                    return Err(zenui_view::ReadFault::GraphCycle);
+                }
                 let index = state.memo_index(self.id);
                 let word = state.memos[index].word;
                 if word.disposed() || state.memos[index].generation != self.generation {
@@ -504,7 +512,15 @@ pub fn memo_in<T: ReactiveValue>(
     })
 }
 
-use self::signal_cycle::PoisonDepsState;
+use self::signal_cycle::{DepsStatus, PoisonDepsState};
+
+/// 正在求值的 memo 栈帧：记录本次读取的依赖、进入边界是否追踪以及是否命中跨未追踪环。
+pub(crate) struct ComputingFrame {
+    pub(crate) memo: u32,
+    pub(crate) deps: Vec<DepKey>,
+    pub(crate) tracked_from_parent: bool,
+    pub(crate) hit_untracked_cycle: bool,
+}
 
 fn rejected_signal<T>(runtime: u32) -> Signal<T> {
     Signal {
@@ -955,7 +971,7 @@ impl crate::runtime::State {
     fn caller_can_track_memo(&self, target: u32) -> bool {
         self.computing
             .last()
-            .is_some_and(|&(caller, _)| caller != target)
+            .is_some_and(|frame| frame.memo != target)
     }
 
     fn memo_try_ready_mode<T: ReactiveValue>(
@@ -980,23 +996,28 @@ impl crate::runtime::State {
             return Err(zenui_view::ReadFault::Disposed);
         }
         if self.memos[index].word.computing() {
-            // 仅标记从 `id` 首次出现位置开始的真正环内参与者，避免污染环外调用方
-            // （如对上游执行严格读的安全门控包装 memo）。
             let start = self
                 .computing
                 .iter()
-                .rposition(|(memo, _)| *memo == id)
+                .rposition(|frame| frame.memo == id)
                 .unwrap_or(0);
-            let cycle: Vec<u32> = self.computing[start..]
-                .iter()
-                .map(|(memo, _)| *memo)
-                .collect();
-            for memo in cycle {
-                self.memos[memo as usize].word.set_cycle(true);
-            }
-            // 多节点环内的非自环边仍须记录，使上游恢复时能沿反向边唤醒环内其余参与者。
-            if track && self.phase == Phase::Memo && self.caller_can_track_memo(id) {
-                self.note_dep(DepKey::Memo(id));
+            let tracked_root = self.tracked_computing_root();
+            if start >= tracked_root && track && self.phase == Phase::Memo {
+                // 仅当从 `id` 到当前读取的整条链全为追踪边时，才构成真正的持久依赖环。
+                let cycle: Vec<u32> = self.computing[start..]
+                    .iter()
+                    .map(|frame| frame.memo)
+                    .collect();
+                for memo in cycle {
+                    self.memos[memo as usize].word.set_cycle(true);
+                }
+                if self.caller_can_track_memo(id) {
+                    self.note_dep(DepKey::Memo(id));
+                }
+            } else if start < tracked_root {
+                // 跨越了父帧的非追踪 `try_get_once()` 边界：标记边界内活动帧为瞬态环，
+                // 防止非环路节点被永久毒化或提交受污染的兜底值。
+                self.mark_untracked_computing_frames(tracked_root);
             }
             return Err(zenui_view::ReadFault::GraphCycle);
         }
@@ -1015,19 +1036,23 @@ impl crate::runtime::State {
                     self.memo_panics.remove(&id);
                     return Ok(None);
                 }
-                PoisonDepsState::HitsComputing(start) => {
-                    let cycle: Vec<u32> = self.computing[start..]
-                        .iter()
-                        .map(|(memo, _)| *memo)
-                        .collect();
-                    for memo in cycle {
-                        self.memos[memo as usize].word.set_cycle(true);
-                    }
-                    // 仅追踪读取会在依赖图中建立闭合边：找出 id 到当前计算栈路径上的
-                    // 全部已毒化环成员并推进其 cycle 标记与非同环下游失效；非追踪读取
-                    // 不建边，只标记当前计算栈，避免把未订阅的上游永久粘在 cycle=true。
-                    if track && self.phase == Phase::Memo {
-                        let members = self.collect_poisoned_cycle_members(id);
+                PoisonDepsState::HitsComputing {
+                    min_tracked,
+                    hit_untracked,
+                } => {
+                    let tracked_root = self.tracked_computing_root();
+                    if let Some(start) = min_tracked
+                        && track
+                        && self.phase == Phase::Memo
+                    {
+                        let cycle: Vec<u32> = self.computing[start..]
+                            .iter()
+                            .map(|frame| frame.memo)
+                            .collect();
+                        for memo in cycle {
+                            self.memos[memo as usize].word.set_cycle(true);
+                        }
+                        let members = self.collect_poisoned_cycle_members(id, tracked_root);
                         if self.caller_can_track_memo(id) {
                             self.note_dep(DepKey::Memo(id));
                         }
@@ -1044,6 +1069,8 @@ impl crate::runtime::State {
                             self.mark_consumers_dirty(DepKey::Memo(member));
                             self.invalidate_dependents_mode(DepKey::Memo(member), true);
                         }
+                    } else if hit_untracked {
+                        self.mark_untracked_computing_frames(tracked_root);
                     }
                     return Err(zenui_view::ReadFault::GraphCycle);
                 }
@@ -1078,14 +1105,34 @@ impl crate::runtime::State {
             return Ok(None);
         }
         // 失效只标直接消费者，因此一个仍 clean 的下游可能藏着已脏的上游。
-        // 读取时沿 memo 边确认上游已结算；flush 的 worklist 已结算的路径不会
-        // 触发重算，只在处理期直接读取或结构挂载绕过了 worklist 时才补救。
-        if self.memo_deps_unsettled(id) {
-            let index = self.memo_index(id);
-            self.memos[index].word.set_dirty(true);
-            self.enqueue_dirty_memo(index, id);
-            return Ok(None);
+        // 若唯一未结算原因是命中活动计算栈且当前读取未形成全追踪闭环（例如非追踪
+        // `try_get_once()`），直接返回 `GraphCycle` 而不标脏或重算该 clean memo。
+        match self.memo_deps_status(id) {
+            DepsStatus::Settled => {}
+            DepsStatus::NeedsRecompute => {
+                let index = self.memo_index(id);
+                self.memos[index].word.set_dirty(true);
+                self.enqueue_dirty_memo(index, id);
+                return Ok(None);
+            }
+            DepsStatus::HitsComputing {
+                min_tracked,
+                hit_untracked,
+            } => {
+                if track && self.phase == Phase::Memo && min_tracked.is_some() {
+                    let index = self.memo_index(id);
+                    self.memos[index].word.set_dirty(true);
+                    self.enqueue_dirty_memo(index, id);
+                    return Ok(None);
+                }
+                if hit_untracked {
+                    let tracked_root = self.tracked_computing_root();
+                    self.mark_untracked_computing_frames(tracked_root);
+                }
+                return Err(zenui_view::ReadFault::GraphCycle);
+            }
         }
+        let cell = &self.memos[index];
         Ok(cell
             .value
             .as_ref()
@@ -1149,6 +1196,10 @@ impl crate::runtime::State {
     }
 
     pub(crate) fn begin_memo(&mut self, id: u32) -> (Rc<dyn MemoCompute>, Phase) {
+        self.begin_memo_with_track(id, false)
+    }
+
+    fn begin_memo_with_track(&mut self, id: u32, track: bool) -> (Rc<dyn MemoCompute>, Phase) {
         let index = self.memo_index(id);
         let cell = &mut self.memos[index];
         assert!(!cell.word.disposed(), "memo belongs to a disposed owner");
@@ -1161,8 +1212,14 @@ impl crate::runtime::State {
         cell.word.set_computing(true);
         cell.word.set_cycle(false);
         let previous = self.phase;
+        let tracked_from_parent = track && previous == Phase::Memo && !self.computing.is_empty();
         self.phase = Phase::Memo;
-        self.computing.push((id, Vec::new()));
+        self.computing.push(ComputingFrame {
+            memo: id,
+            deps: Vec::new(),
+            tracked_from_parent,
+            hit_untracked_cycle: false,
+        });
         (compute, previous)
     }
 
@@ -1175,10 +1232,38 @@ impl crate::runtime::State {
         previous_phase: Phase,
         compute: Rc<dyn MemoCompute>,
     ) {
+        let _ = self.finish_memo_or_transient(id, value, previous_phase, compute);
+    }
+
+    fn finish_memo_or_transient(
+        &mut self,
+        id: u32,
+        value: Box<dyn Any>,
+        previous_phase: Phase,
+        compute: Rc<dyn MemoCompute>,
+    ) -> Option<Box<dyn Any>> {
         self.phase = previous_phase;
         self.memo_recomputes = self.memo_recomputes.saturating_add(1);
-        let (_, deps) = self.computing.pop().expect("memo compute stack");
+        let frame = self.computing.pop().expect("memo compute stack");
         let index = self.memo_index(id);
+        if frame.hit_untracked_cycle {
+            // 本帧因跨未追踪 `try_get_once()` 边界命中祖先而拿到了临时兜底值：保留原缓存
+            // 与 dirty 状态，待祖先退出后由结算回路或后续读取重算真实值。
+            let cell = &mut self.memos[index];
+            cell.word.set_computing(false);
+            cell.word.set_dirty(true);
+            cell.word.set_cycle(false);
+            cell.compute = Some(compute);
+            self.enqueue_dirty_memo(index, id);
+            self.subtree_structure.dirty_memo_epoch =
+                self.subtree_structure.dirty_memo_epoch.wrapping_add(1);
+            let stamp = self.alloc_inv_walk_stamp();
+            self.mark_consumers_dirty(DepKey::Memo(id));
+            self.inv_walk_seen[index] = stamp;
+            self.inv_walk_stack.push(id);
+            self.flush_inv_walk_consumers(stamp);
+            return Some(value);
+        }
         let cell = &mut self.memos[index];
         cell.word.set_computing(false);
         cell.word.set_dirty(false);
@@ -1200,7 +1285,7 @@ impl crate::runtime::State {
         }
         cell.value = Some(Rc::from(value));
 
-        self.replace_memo_deps(id, &deps);
+        self.replace_memo_deps(id, &frame.deps);
         // 毒化恢复（即使恢复后与旧缓存值相等）也须唤醒严格读下游 memo，使其从安全态恢复；
         // 若存在毒化环路成员，按活跃图可达性跳过仍与本节点同环的已毒化环同伴，避免结算振荡。
         if changed || was_poisoned {
@@ -1216,10 +1301,11 @@ impl crate::runtime::State {
                 self.visible_writes = self.visible_writes.wrapping_add(1);
             }
         }
+        None
     }
 
     /// 用新依赖集合原子替换 memo 的反向边与 `SubtreeStructure` 观察者登记。
-    fn replace_memo_deps(&mut self, id: u32, deps: &[DepKey]) {
+    pub(super) fn replace_memo_deps(&mut self, id: u32, deps: &[DepKey]) {
         let index = self.memo_index(id);
         let list = self.memos[index].word.list();
         let old_len = self.memo_deps.len(list);
@@ -1261,25 +1347,51 @@ impl crate::runtime::State {
     /// 中，[`Memo::get`] 在毒化期间返回它；panic 前已读取的合法依赖会被保留，
     /// 使首次计算即 panic 的 memo 在上游恢复后也能自动重试摆脱毒化。
     pub(crate) fn abort_memo(&mut self, id: u32, panic: PanicInfo, previous_phase: Phase) {
+        let _ = self.abort_memo_checked(id, panic, previous_phase);
+    }
+
+    /// 返回 `true` 表示本次中止由跨非追踪 `try_get_once()` 边界命中活动祖先触发：
+    /// 目标节点不入毒化集、保留 `dirty` 等祖先退出后正常结算，本次读取返回 `GraphCycle`。
+    fn abort_memo_checked(&mut self, id: u32, panic: PanicInfo, previous_phase: Phase) -> bool {
         self.phase = previous_phase;
-        let captured_deps = if matches!(self.computing.last(), Some((top, _)) if *top == id) {
-            self.computing.pop().map(|(_, deps)| deps)
-        } else if let Some(pos) = self.computing.iter().rposition(|(memo, _)| *memo == id) {
+        let frame = if matches!(self.computing.last(), Some(top) if top.memo == id) {
+            self.computing.pop()
+        } else if let Some(pos) = self.computing.iter().rposition(|frame| frame.memo == id) {
             // 防御性恢复：嵌套 panic 可能已经弹出更深的栈项；摘除并取出当前 memo 的部分依赖。
-            Some(self.computing.remove(pos).1)
+            Some(self.computing.remove(pos))
         } else {
             None
         };
         let index = self.memo_index(id);
+        let id_in_cycle = self.memos[index].word.cycle();
+        if frame
+            .as_ref()
+            .is_some_and(|f| f.hit_untracked_cycle && !id_in_cycle)
+        {
+            let cell = &mut self.memos[index];
+            cell.word.set_computing(false);
+            cell.word.set_dirty(true);
+            cell.word.set_poisoned(false);
+            cell.word.set_cycle(false);
+            self.enqueue_dirty_memo(index, id);
+            self.subtree_structure.dirty_memo_epoch =
+                self.subtree_structure.dirty_memo_epoch.wrapping_add(1);
+            let stamp = self.alloc_inv_walk_stamp();
+            self.mark_consumers_dirty(DepKey::Memo(id));
+            self.inv_walk_seen[index] = stamp;
+            self.inv_walk_stack.push(id);
+            self.flush_inv_walk_consumers(stamp);
+            return true;
+        }
         let cell = &mut self.memos[index];
         cell.word.set_computing(false);
         cell.word.set_dirty(true);
         cell.word.set_poisoned(true);
         cell.word.set_recovering_poison(false);
-        let id_in_cycle = cell.word.cycle();
         self.memo_panics.insert(id, panic);
-        if let Some(deps) = captured_deps {
-            let filtered: Vec<DepKey> = deps
+        if let Some(frame) = frame {
+            let filtered: Vec<DepKey> = frame
+                .deps
                 .into_iter()
                 .filter(|dep| match *dep {
                     DepKey::Memo(m) => {
@@ -1299,20 +1411,23 @@ impl crate::runtime::State {
                 .collect();
             if !filtered.is_empty() {
                 self.replace_memo_deps(id, &filtered);
+            } else {
+                self.prune_cyclic_memo_deps(id);
             }
         }
         // 依赖它的绑定在下一帧读到 typed fault，同时唤醒非环路下游 memo（如 fail-closed
         // 严格读包装 memo）在同一轮重算并进入安全态；若本次因成环中止则跳过同环节点避免重入。
         self.mark_consumers_dirty(DepKey::Memo(id));
         self.invalidate_dependents_mode(DepKey::Memo(id), id_in_cycle);
+        false
     }
 
     /// 记录一次源读取；依赖集合去重，重复读取同一来源不占额外条目。
     pub(crate) fn note_dep(&mut self, key: DepKey) {
-        if let Some((_, deps)) = self.computing.last_mut()
-            && !deps.contains(&key)
+        if let Some(frame) = self.computing.last_mut()
+            && !frame.deps.contains(&key)
         {
-            deps.push(key);
+            frame.deps.push(key);
         }
     }
 
