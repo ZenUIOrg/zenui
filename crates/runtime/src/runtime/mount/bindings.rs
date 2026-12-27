@@ -468,6 +468,13 @@ impl Drop for ShowPayloadGuard {
                 {
                     data.structure_round = u64::MAX;
                 }
+                if state
+                    .subtree_structure
+                    .pending_values_round_resets
+                    .remove(&data.node)
+                {
+                    data.values_round = u64::MAX;
+                }
                 state.nodes.put_show(self.payload, data);
             });
         }

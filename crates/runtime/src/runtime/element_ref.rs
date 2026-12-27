@@ -33,6 +33,9 @@ pub(crate) struct SubtreeStructureState {
     /// 载荷借出期间收到真实响应式失效的祖先 `<Show>`/`<For>` 节点集合，在守卫归还载荷时
     /// 清除其 `structure_round` 以便同一 turn 的下一结构轮次立即收敛。
     pub(crate) pending_structure_round_resets: BTreeSet<NodeRef>,
+    /// 载荷借出期间有后代值节点标脏的祖先 `<Show>` 节点集合，在 `ShowPayloadGuard` 归还时
+    /// 清除其 `values_round`，避免 Phase 2 误按同轮预刷新跳过新标脏后代。
+    pub(crate) pending_values_round_resets: BTreeSet<NodeRef>,
 }
 
 /// 子树结构待派发队列的回滚标记，用于撤销失败的拟议结构挂载。
@@ -484,11 +487,14 @@ impl State {
             let kind = slot.kind;
             let payload = slot.payload;
             cursor = slot.parent;
-            if kind == Some(NodeKindTag::Show)
-                && payload != NO_PAYLOAD
-                && let Some(show) = self.nodes.show_mut_opt(payload)
-            {
-                show.values_round = u64::MAX;
+            if kind == Some(NodeKindTag::Show) && payload != NO_PAYLOAD {
+                if let Some(show) = self.nodes.show_mut_opt(payload) {
+                    show.values_round = u64::MAX;
+                } else {
+                    self.subtree_structure
+                        .pending_values_round_resets
+                        .insert(ancestor);
+                }
             }
         }
     }

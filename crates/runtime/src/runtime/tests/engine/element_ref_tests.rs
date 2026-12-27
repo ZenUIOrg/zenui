@@ -2569,4 +2569,136 @@ fn post_structure_quarantine_releases_for_rows_and_non_turn_refresh_resets_focus
         "ancestor Show invalidated while its payload was taken for child traversal must unmount in the same turn: {:?}",
         ancestor_app.texts()
     );
+
+    // 4a. 借出外层 `<Show>` 在同轮第二次 Phase 1 迭代中因兄弟分支释放信号并被另一分支求值而
+    //     标脏兄弟 `<text>`：`pending_values_round_resets` 确保 Phase 2 不跳过该 `<Show>`，无撕裂旧文本。
+    let mut torn_app = Runtime::with_clock(FakeClock::new());
+    torn_app
+        .mount(|| {
+            let root_ref = element_ref();
+            let show_a = signal(false);
+            let sig_slot: Rc<RefCell<Option<Signal<()>>>> = Rc::new(RefCell::new(None));
+            let committed = memo(move || {
+                root_ref.track_subtree_structure();
+                root_ref
+                    .compare_document_order(root_ref)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
+            let show_b_when = memo(move || !committed.get());
+            let show_c_when = memo(move || committed.get());
+            let status = {
+                let sig_slot = Rc::clone(&sig_slot);
+                memo(move || {
+                    let _ = show_a.get();
+                    sig_slot
+                        .borrow()
+                        .map_or("none", |s| {
+                            if s.try_get().is_ok() { "alive" } else { "gone" }
+                        })
+                        .to_owned()
+                })
+            };
+            let outer_show = zenui_view::Children::from(move || {
+                let sig_slot = Rc::clone(&sig_slot);
+                Ok(MountPlan::new(vec![zenui_view::show(
+                    show_a,
+                    move || {
+                        let sig_slot = Rc::clone(&sig_slot);
+                        let show_b = zenui_view::Children::from(move || {
+                            let sig_slot = Rc::clone(&sig_slot);
+                            Ok(MountPlan::new(vec![zenui_view::show(
+                                show_b_when,
+                                move || {
+                                    *sig_slot.borrow_mut() = Some(signal(()));
+                                    view! { <text>"b"</text> }
+                                },
+                                None,
+                            )]))
+                        });
+                        let show_c = zenui_view::Children::from(move || {
+                            Ok(MountPlan::new(vec![zenui_view::show(
+                                show_c_when,
+                                move || {
+                                    let txt = memo(move || format!("c={}", status.get()));
+                                    view! { <text>{txt}</text> }
+                                },
+                                None,
+                            )]))
+                        });
+                        view! {
+                            <view ref={root_ref}>
+                                {show_b}
+                                {show_c}
+                                <text>{status}</text>
+                            </view>
+                        }
+                    },
+                    None,
+                )]))
+            });
+            view! {
+                <view>
+                    {outer_show}
+                    <button aria:label="open-torn" on:click={move || show_a.set(true)}>"Open"</button>
+                </view>
+            }
+        })
+        .expect("mount torn_app");
+    torn_app.click_label("open-torn").expect("open torn");
+    let torn_texts = torn_app.texts();
+    assert!(
+        torn_texts.iter().any(|t| t == "c=gone")
+            && torn_texts.iter().any(|t| t == "gone")
+            && !torn_texts.iter().any(|t| t == "alive"),
+        "taken outer Show must reset values_round so sibling text updates to gone in the same turn: {torn_texts:?}"
+    );
+
+    // 4b. `<Show>` 从 `then` 切到 `fallback` 时，旧 `then` 分支释放信号失效 `fallback` 内的直接绑定，
+    //     同 turn Phase 2 必须重跑并报告 `ReadFault::Disposed`。
+    let mut fb_disposed_app = Runtime::with_clock(FakeClock::new());
+    fb_disposed_app
+        .mount(|| {
+            let show_then = signal(true);
+            let leaked_sig: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
+            let switch_show = {
+                let leaked_then = Rc::clone(&leaked_sig);
+                let leaked_fb = Rc::clone(&leaked_sig);
+                zenui_view::Children::from(move || {
+                    let leaked_then = Rc::clone(&leaked_then);
+                    let leaked_fb = Rc::clone(&leaked_fb);
+                    Ok(MountPlan::new(vec![zenui_view::show(
+                        show_then,
+                        move || {
+                            let s = signal(String::from("from-then"));
+                            *leaked_then.borrow_mut() = Some(s);
+                            view! { <text>{s}</text> }
+                        },
+                        Some(zenui_view::ChildrenFactory::from(move || {
+                            let s = leaked_fb.borrow().expect("then signal");
+                            view! { <text>{s}</text> }
+                        })),
+                    )]))
+                })
+            };
+            view! {
+                <view>
+                    {switch_show}
+                    <button aria:label="to-fallback" on:click={move || show_then.set(false)}>"Flip"</button>
+                </view>
+            }
+        })
+        .expect("mount fb_disposed_app");
+    let flip_rep = fb_disposed_app
+        .click_label("to-fallback")
+        .expect("flip to fallback");
+    assert!(
+        flip_rep
+            .errors()
+            .iter()
+            .any(|e| matches!(e, TurnError::FieldFault(ReadFault::Disposed))),
+        "disposing outgoing Show branch must reset values_round so fallback reports ReadFault::Disposed in the same turn: {:?}",
+        flip_rep.errors()
+    );
 }

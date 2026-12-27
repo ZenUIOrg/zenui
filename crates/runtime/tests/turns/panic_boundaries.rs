@@ -1438,4 +1438,73 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
         Some((Err(ReadFault::GraphCycle), Err(ReadFault::GraphCycle))),
         "repeated non-strict reads of a cached cyclic memo must be idempotent GraphCycle"
     );
+
+    // 5. 普通毒化 memo（`cycle=false`, 带缓存值）经 `HitsComputing` 跃迁为 `cycle=true` 时，
+    //    必须立即失效非环下游 memo 与绑定，不能滞留在旧缓存值。
+    type TransitionPair = (Result<i32, ReadFault>, Result<i32, ReadFault>);
+    let transition_probe: Rc<RefCell<Option<TransitionPair>>> = Rc::new(RefCell::new(None));
+    let mut trans_app = Runtime::with_clock(FakeClock::new());
+    trans_app
+        .mount({
+            let transition_probe = Rc::clone(&transition_probe);
+            move || {
+                let s_a = signal(0_u8);
+                let s_b = signal(0_u8);
+                let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if s_b.get() == 0 {
+                            10
+                        } else {
+                            a_slot.borrow().expect("a").get()
+                        }
+                    })
+                };
+                let m_a = {
+                    let b_slot = Rc::clone(&b_slot);
+                    memo(move || {
+                        let _ = b_slot.borrow().expect("b").get();
+                        if s_a.get() == 0 {
+                            42
+                        } else {
+                            panic!("ordinary poison before cycle")
+                        }
+                    })
+                };
+                *a_slot.borrow_mut() = Some(m_a);
+                *b_slot.borrow_mut() = Some(m_b);
+                let m_d = memo(move || m_a.try_get().unwrap_or(-1));
+                let txt = memo(move || format!("d={}", m_d.get()));
+                let out = Rc::clone(&transition_probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="poison-a" on:click={move || s_a.set(1)}>"PoisonA"</button>
+                        <button aria:label="close-cycle" on:click={move || s_b.set(1)}>"CloseCycle"</button>
+                        <button aria:label="probe-trans" on:click={move || {
+                            *out.borrow_mut() = Some((m_a.try_get_once(), m_d.try_get_once()));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount transition");
+
+    assert!(trans_app.texts().iter().any(|t| t == "d=42"));
+    trans_app.click_label("poison-a").expect("poison a");
+    assert!(trans_app.texts().iter().any(|t| t == "d=42"));
+    trans_app.click_label("close-cycle").expect("close cycle");
+    trans_app.click_label("probe-trans").expect("probe trans");
+    assert_eq!(
+        *transition_probe.borrow(),
+        Some((Err(ReadFault::GraphCycle), Ok(-1))),
+        "HitsComputing cycle false->true transition must invalidate non-strict downstream memos"
+    );
+    assert!(
+        trans_app.texts().iter().any(|t| t == "d=-1"),
+        "UI text bound to non-strict downstream must update to d=-1 after cycle closes: {:?}",
+        trans_app.texts()
+    );
 }

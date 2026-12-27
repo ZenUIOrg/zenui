@@ -798,6 +798,19 @@ impl Runtime {
             }
         };
 
+        // 拟议分支的预刷新已经提交了分支里的值；先写入 `values_round` 并清除暂存期间
+        // 记录的本节点标记，再释放旧分支，使旧分支释放所触发的后代值失效在归还守卫时
+        // 能把 `values_round` 复原为 `u64::MAX` 并由 Phase 2 补跑。
+        let node = show.node;
+        if replacement.is_some() {
+            show.values_round = round;
+            with_state(|state| {
+                state
+                    .subtree_structure
+                    .pending_values_round_resets
+                    .remove(&node);
+            });
+        }
         if let Some(branch) = &show.active {
             with_state(|state| clear_history_in_nodes(state, &branch.children));
         }
@@ -807,11 +820,6 @@ impl Runtime {
                 state.unmounts += 1;
             });
         }
-        // 拟议分支的预刷新已经提交了分支里的值；值阶段不再重跑这一轮。
-        if replacement.is_some() {
-            show.values_round = round;
-        }
-        let node = show.node;
         show.active = replacement;
         if branch_changed {
             with_state(|state| {

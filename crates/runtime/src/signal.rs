@@ -1035,7 +1035,12 @@ impl crate::runtime::State {
                     for memo in cycle {
                         self.memos[memo as usize].word.set_cycle(true);
                     }
+                    let was_cycle = self.memos[index].word.cycle();
                     self.memos[index].word.set_cycle(true);
+                    if !was_cycle {
+                        self.mark_consumers_dirty(DepKey::Memo(id));
+                        self.invalidate_dependents_mode(DepKey::Memo(id), true);
+                    }
                     if track && self.phase == Phase::Memo && self.caller_can_track_memo(id) {
                         self.note_dep(DepKey::Memo(id));
                     }
