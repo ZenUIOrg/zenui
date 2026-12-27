@@ -313,8 +313,9 @@ pub fn SliderThumb(
         return Err(MountError::Component("SliderThumb"));
     }
     let el_ref = element_ref();
+    let thumb_alive = signal(true);
     let mut cx = mount_cx()?;
-    let thumb_id = core.register_thumb(index, el_ref, cx.owner())?;
+    let thumb_id = core.register_thumb(index, el_ref, cx.owner(), thumb_alive)?;
     let cleanup_core = Rc::downgrade(&core);
     cx.on_cleanup(move || {
         if let Some(core) = cleanup_core.upgrade() {

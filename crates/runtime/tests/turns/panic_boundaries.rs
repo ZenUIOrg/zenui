@@ -976,3 +976,94 @@ fn virgin_panicking_memo_retains_partial_deps_and_first_cycle_read_reports_graph
         "first non-strict read of cyclic memo must classify as GraphCycle, not ComputedPanicked"
     );
 }
+
+#[test]
+fn cyclic_memo_clears_cycle_flag_on_retry_and_recovers_downstream() {
+    let probe_mode0: Rc<RefCell<Option<Result<i32, ReadFault>>>> = Rc::new(RefCell::new(None));
+    let probe_mode1: Rc<RefCell<Option<Result<i32, ReadFault>>>> = Rc::new(RefCell::new(None));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let probe_mode0 = Rc::clone(&probe_mode0);
+        let probe_mode1 = Rc::clone(&probe_mode1);
+        move || {
+            let mode = signal(0_u8);
+            let show_safe = signal(false);
+            let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let m_a = {
+                let b_slot = Rc::clone(&b_slot);
+                memo(move || match mode.get() {
+                    0 => b_slot.borrow().expect("b").get(),
+                    1 => panic!("ordinary panic after cycle"),
+                    _ => 42,
+                })
+            };
+            let m_b = {
+                let a_slot = Rc::clone(&a_slot);
+                memo(move || a_slot.borrow().expect("a").get())
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            *b_slot.borrow_mut() = Some(m_b);
+
+            let safe = memo(move || match m_a.try_get_strict() {
+                Ok(v) => format!("val={v}"),
+                Err(ReadFault::GraphCycle) => String::from("fault=cycle"),
+                Err(ReadFault::ComputedPanicked) => String::from("fault=panic"),
+                Err(other) => format!("fault={other:?}"),
+            });
+
+            let p0 = Rc::clone(&probe_mode0);
+            let p1 = Rc::clone(&probe_mode1);
+            view! {
+                <view>
+                    <Show when={show_safe}>
+                        <text>{safe}</text>
+                    </Show>
+                    <button
+                        aria:label="step0"
+                        on:click={move || {
+                            *p0.borrow_mut() = Some(m_a.try_get_once_strict());
+                        }}
+                    >"S0"</button>
+                    <button
+                        aria:label="step1"
+                        on:click={move || {
+                            mode.set(1);
+                            show_safe.set(true);
+                            *p1.borrow_mut() = Some(m_a.try_get_once_strict());
+                        }}
+                    >"S1"</button>
+                    <button
+                        aria:label="step2"
+                        on:click={move || {
+                            mode.set(2);
+                        }}
+                    >"S2"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    app.click_label("step0").expect("mode 0 cycle");
+    assert_eq!(*probe_mode0.borrow(), Some(Err(ReadFault::GraphCycle)));
+
+    app.click_label("step1").expect("mode 1 ordinary panic");
+    assert_eq!(
+        *probe_mode1.borrow(),
+        Some(Err(ReadFault::ComputedPanicked)),
+        "retrying after cycle into an ordinary panic must clear stale CYCLE and return ComputedPanicked"
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "fault=panic"),
+        "downstream strict memo must observe ComputedPanicked, not stale GraphCycle: {:?}",
+        app.texts()
+    );
+
+    app.click_label("step2").expect("mode 2 heal");
+    assert!(
+        app.texts().iter().any(|t| t == "val=42"),
+        "downstream strict memo must retain DepKey::Memo and recover when memo heals: {:?}",
+        app.texts()
+    );
+}

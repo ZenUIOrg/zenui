@@ -85,12 +85,11 @@ impl Runtime {
         &mut self,
         saved_creation: &mut Option<CreationError>,
     ) -> Result<(), MountError> {
-        const MAX_SETTLEMENTS: usize = 8;
-
         let state = self.state.clone();
         context::install(&state, || {
-            for round in 1..=MAX_SETTLEMENTS {
-                with_state(|state| state.turn.structure_rounds = round as u32);
+            while with_state(|state| {
+                state.turn.structure_rounds < TurnBudget::DEFAULT.structure_rounds
+            }) {
                 let settled = match self.settle_round(true) {
                     Ok(v) => v,
                     Err(err) => {
@@ -103,10 +102,13 @@ impl Runtime {
                 if !settled {
                     return Ok(());
                 }
+                with_state(|state| {
+                    state.charge_structure_round();
+                });
                 let consumed = self.prepare_pending_commits();
                 self.flush_prepared_round(consumed, saved_creation)?;
             }
-            // 第 8 轮恰好收敛时焦点仍然有效；只有确实还有待结算的目标才做兜底清理。
+            // 共享结构/焦点结算轮次耗尽时若恰好收敛，焦点仍然有效；只有仍有待结算目标才做兜底清理。
             let fallback = match self.settle_round(false) {
                 Ok(v) => v,
                 Err(err) => {
@@ -118,7 +120,6 @@ impl Runtime {
             };
             if fallback {
                 with_state(|state| {
-                    state.turn.structure_rounds = MAX_SETTLEMENTS as u32 + 1;
                     state.turn.budget_exceeded = true;
                 });
                 let consumed = self.prepare_pending_commits();

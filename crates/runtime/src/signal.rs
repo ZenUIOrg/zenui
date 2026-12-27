@@ -938,6 +938,8 @@ impl crate::runtime::State {
             (id, 0)
         };
         self.enqueue_dirty_memo(id as usize, id);
+        self.subtree_structure.dirty_memo_epoch =
+            self.subtree_structure.dirty_memo_epoch.wrapping_add(1);
         (id, generation)
     }
 
@@ -1191,6 +1193,7 @@ impl crate::runtime::State {
             .expect("memo compute closure is present")
             .clone();
         cell.word.set_computing(true);
+        cell.word.set_cycle(false);
         let previous = self.phase;
         self.phase = Phase::Memo;
         self.computing.push((id, Vec::new()));
@@ -1268,6 +1271,7 @@ impl crate::runtime::State {
             self.reverse.entry(*key).or_default().insert(id);
             if let DepKey::SubtreeStructure(watched) = *key {
                 self.subtree_structure.watchers.insert(watched);
+                self.note_staged_subtree_watcher(watched);
             }
         }
         self.memo_deps.replace(list, deps);
@@ -1548,8 +1552,11 @@ impl crate::runtime::State {
                 self.memos[index].word.set_recovering_poison(true);
             }
             self.memos[index].word.set_poisoned(false);
+            self.memos[index].word.set_cycle(false);
             self.memos[index].word.set_dirty(true);
             self.enqueue_dirty_memo(index, *memo);
+            self.subtree_structure.dirty_memo_epoch =
+                self.subtree_structure.dirty_memo_epoch.wrapping_add(1);
             self.memo_panics.remove(memo);
             // 读取该 memo 的绑定也要重新求值：即使 settle 后值相等，绑定
             // 读取本身也是 quarantined memo 的惰性结算路径。

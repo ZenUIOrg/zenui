@@ -30,10 +30,14 @@ use super::types::{
 enum DragGeometry {
     /// 命中了 `SliderTrack` 本身，携带轨道逆变换与本地尺寸（兼容旋转/缩放与带内边距控制区）。
     TrackLevel(HitLevel),
-    /// 未命中轨道但控制区无旋转/斜切（轴对齐），按轨道已提交矩形做场景坐标投影。
+    /// 未命中轨道（如点击兄弟 thumb 或控制区内边距）：始终经控制区逆变换进入本地坐标系，
+    /// 再按轨道相对控制区的本地原点与尺寸计算比例（兼容缩放、镜像、旋转与内边距）。
+    ControlLevel {
+        level: HitLevel,
+        track_in_control: Option<(Point, (f32, f32))>,
+    },
+    /// 兜底：事件命中路径无可用逆变换时按轨道已提交矩形做坐标投影。
     TrackRect(Rect),
-    /// 旋转/斜切控制区且指针未落在轨道上（如点击兄弟 thumb 或外圈热区）：退回控制区逆变换。
-    ControlLevel(HitLevel),
 }
 
 struct DragSession {
@@ -41,8 +45,12 @@ struct DragSession {
     pointer_id: u32,
     control_id: u64,
     active_thumb: Option<usize>,
+    /// 本会话绑定到的活跃 thumb 注册 ID（卸载时立即作废会话并同一 turn 清零 `data-dragging`）。
+    active_thumb_id: Option<u64>,
     /// 重叠 thumb 堆叠（按下在重合点时等首次移动方向仲裁）。
     pending_stack: Vec<usize>,
+    /// 重叠 thumb 堆叠对应的 `(thumb_index, thumb_id)`。
+    pending_thumb_ids: Vec<(usize, u64)>,
     press_value: f64,
     start_values: Vec<f64>,
     last_committed: Option<Vec<f64>>,
@@ -59,6 +67,8 @@ struct RegisteredThumb {
     index: usize,
     element: ElementRef,
     owner: Owner,
+    /// 随 thumb owner 释放的存活哨兵，供 `dragging_thumb_tracked` 在卸载同一 turn 清零 `data-dragging`。
+    alive: Signal<bool>,
 }
 
 pub(crate) struct SliderCore {
@@ -177,25 +187,55 @@ impl SliderCore {
         id
     }
 
-    /// 响应式读取当前仍在拖拽的 thumb；严格校验拖拽代际与对应 `SliderControl` 的存活哨兵，
-    /// 拖拽中卸载时随哨兵释放同一 turn 清零 `data-dragging`，重挂后再拖同 thumb 必推进代际。
+    /// 响应式读取当前仍在拖拽的 thumb；严格校验拖拽代际、对应 `SliderControl` 与活跃 thumb
+    /// 的存活哨兵，任一卸载都在同一 turn 清零 `data-dragging`，重挂后再拖同 thumb 必推进代际。
     pub(crate) fn dragging_thumb_tracked(&self) -> Option<usize> {
         let (drag_id, thumb) = self.dragging_thumb.try_get().ok().flatten()?;
-        let control_id = {
+        let (control_id, active_thumb_id, pending_thumb_ids) = {
             let guard = self.drag.borrow();
             let session = guard.as_ref()?;
             if session.drag_id != drag_id {
                 return None;
             }
-            session.control_id
+            (
+                session.control_id,
+                session.active_thumb_id,
+                session.pending_thumb_ids.clone(),
+            )
         };
-        let alive_sig = self
+        let ctrl_alive = self
             .control_alives
             .borrow()
             .iter()
             .find(|(id, _)| *id == control_id)
             .map(|(_, s)| *s)?;
-        (alive_sig.try_get() == Ok(true)).then_some(thumb)
+        if ctrl_alive.try_get() != Ok(true) {
+            return None;
+        }
+        if let Some(tid) = active_thumb_id {
+            let thumb_alive = self
+                .thumbs
+                .borrow()
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.alive)?;
+            if thumb_alive.try_get() != Ok(true) {
+                return None;
+            }
+        } else if !pending_thumb_ids.is_empty() {
+            let alives: Option<Vec<Signal<bool>>> = {
+                let thumbs = self.thumbs.borrow();
+                pending_thumb_ids
+                    .iter()
+                    .map(|&(_, tid)| thumbs.iter().find(|t| t.id == tid).map(|t| t.alive))
+                    .collect()
+            };
+            let alives = alives?;
+            if alives.into_iter().any(|sig| sig.try_get() != Ok(true)) {
+                return None;
+            }
+        }
+        Some(thumb)
     }
 
     pub(crate) fn current_values(&self) -> Vec<f64> {
@@ -236,6 +276,7 @@ impl SliderCore {
         index: usize,
         element: ElementRef,
         owner: Owner,
+        alive: Signal<bool>,
     ) -> Result<u64, MountError> {
         let limit = if self.is_dynamic_thumb_count() {
             self.current_values().len().max(1)
@@ -261,12 +302,36 @@ impl SliderCore {
             index,
             element,
             owner,
+            alive,
         });
         Ok(id)
     }
 
     pub(crate) fn unregister_thumb(&self, id: u64) {
         self.thumbs.borrow_mut().retain(|t| t.id != id);
+        if let Ok(mut guard) = self.drag.try_borrow_mut()
+            && guard.as_ref().is_some_and(|s| {
+                s.active_thumb_id == Some(id)
+                    || s.pending_thumb_ids.iter().any(|&(_, tid)| tid == id)
+            })
+        {
+            guard.take();
+        }
+    }
+
+    fn live_thumb_id(&self, index: usize) -> Option<u64> {
+        self.thumbs
+            .borrow()
+            .iter()
+            .find(|t| t.index == index && !t.owner.is_being_replaced())
+            .map(|t| t.id)
+    }
+
+    fn thumb_id_live(&self, id: u64) -> bool {
+        self.thumbs
+            .borrow()
+            .iter()
+            .any(|t| t.id == id && !t.owner.is_being_replaced())
     }
 
     fn is_internal_node(&self, node: NodeId) -> bool {
@@ -428,13 +493,29 @@ impl SliderCore {
             .copied()
             .filter(|l| l.inv_world_transform().is_some())
         {
-            let rotated = ctrl_level
-                .inv_world_transform()
-                .is_some_and(|[_, b, c, _, _, _]| b.abs() > 1e-5 || c.abs() > 1e-5);
-            if !rotated && let Some(rect) = track_rect {
-                return Some(DragGeometry::TrackRect(rect));
-            }
-            return Some(DragGeometry::ControlLevel(ctrl_level));
+            // `ElementRef::rect()` 是未应用 CSS 变换的绝对布局边框盒；与同坐标系的控制区
+            // 布局盒相减即得到轨道在控制区本地坐标中的精确原点与尺寸，兼容缩放、镜像、旋转与内边距。
+            let ctrl_layout_rect = self.control_ref.rect().ok().flatten().or_else(|| {
+                ctrl_level
+                    .inv_world_transform()
+                    .filter(|&[a, b, c, d, _, _]| {
+                        (a - 1.0).abs() <= 1e-5
+                            && b.abs() <= 1e-5
+                            && c.abs() <= 1e-5
+                            && (d - 1.0).abs() <= 1e-5
+                    })
+                    .map(|_| ctrl_level.rect())
+            });
+            let track_in_control = track_rect.zip(ctrl_layout_rect).map(|(tr, cr)| {
+                (
+                    Point::new(tr.x() - cr.x(), tr.y() - cr.y()),
+                    (tr.width(), tr.height()),
+                )
+            });
+            return Some(DragGeometry::ControlLevel {
+                level: ctrl_level,
+                track_in_control,
+            });
         }
         if cached.is_some() {
             return cached;
@@ -451,7 +532,7 @@ impl SliderCore {
         let vertical = self.orientation.is_vertical();
         let rtl = self.direction.is_rtl_once();
         let frac = match geom {
-            Some(DragGeometry::TrackLevel(level) | DragGeometry::ControlLevel(level))
+            Some(DragGeometry::TrackLevel(level))
                 if level.scene_to_local(event.position()).is_some() =>
             {
                 let local = level.scene_to_local(event.position()).unwrap();
@@ -462,6 +543,15 @@ impl SliderCore {
                     vertical,
                     rtl,
                 )
+            }
+            Some(DragGeometry::ControlLevel {
+                level,
+                track_in_control,
+            }) if level.scene_to_local(event.position()).is_some() => {
+                let local = level.scene_to_local(event.position()).unwrap();
+                let (origin, size) =
+                    track_in_control.unwrap_or((Point::new(0.0, 0.0), level.local_size()));
+                fraction_along(local, origin, size, vertical, rtl)
             }
             Some(DragGeometry::TrackRect(rect)) => fraction_along(
                 event.position(),
@@ -542,6 +632,11 @@ impl SliderCore {
 
                 let drag_id = self.next_drag_id.get();
                 self.next_drag_id.set(drag_id.wrapping_add(1).max(1));
+                let active_thumb_id = picked.and_then(|idx| self.live_thumb_id(idx));
+                let pending_thumb_ids: Vec<(usize, u64)> = stack
+                    .iter()
+                    .filter_map(|&idx| self.live_thumb_id(idx).map(|tid| (idx, tid)))
+                    .collect();
                 let _ = self.focus_thumb(focus_idx);
                 let _ = self.control_ref.capture_pointer();
                 self.last_active_thumb.set(Some(focus_idx));
@@ -562,8 +657,12 @@ impl SliderCore {
                     last_committed = Some(self.resolve_committed_values(&values, next));
                 }
 
-                // 若按下回调把控件切为禁用或只读，立即释放捕获并中止建立拖拽会话。
-                if self.disabled.read_once_or(true) || self.read_only.read_once_or(true) {
+                // 若按下回调把控件切为禁用/只读或卸载了目标 thumb，立即释放捕获并中止建立拖拽会话。
+                let active_missing = active_thumb_id.is_some_and(|tid| !self.thumb_id_live(tid));
+                if active_missing
+                    || self.disabled.read_once_or(true)
+                    || self.read_only.read_once_or(true)
+                {
                     let _ = self.control_ref.release_pointer();
                     self.dragging_thumb.set(None);
                     return true;
@@ -574,7 +673,9 @@ impl SliderCore {
                     pointer_id,
                     control_id,
                     active_thumb: picked,
+                    active_thumb_id,
                     pending_stack: stack,
+                    pending_thumb_ids,
                     press_value: pressed_val,
                     start_values: values,
                     last_committed,
@@ -591,7 +692,9 @@ impl SliderCore {
                     drag_id,
                     cached_geom,
                     active_thumb,
+                    active_thumb_id,
                     pending_stack,
+                    pending_thumb_ids,
                     press_value,
                     start_values,
                     last_committed,
@@ -599,6 +702,11 @@ impl SliderCore {
                 ) = {
                     let guard = self.drag.borrow();
                     let Some(session) = guard.as_ref() else {
+                        drop(guard);
+                        if self.dragging_thumb.try_get_once().ok().flatten().is_some() {
+                            let _ = self.control_ref.release_pointer();
+                            self.dragging_thumb.set(None);
+                        }
                         return false;
                     };
                     if session.pointer_id != pointer_id || session.control_id != control_id {
@@ -608,14 +716,21 @@ impl SliderCore {
                         session.drag_id,
                         session.geometry,
                         session.active_thumb,
+                        session.active_thumb_id,
                         session.pending_stack.clone(),
+                        session.pending_thumb_ids.clone(),
                         session.press_value,
                         session.start_values.clone(),
                         session.last_committed.clone(),
                         session.invalidated_by_gate.get(),
                     )
                 };
+                let thumb_gone = active_thumb_id.is_some_and(|tid| !self.thumb_id_live(tid))
+                    || pending_thumb_ids
+                        .iter()
+                        .any(|&(_, tid)| !self.thumb_id_live(tid));
                 if invalidated
+                    || thumb_gone
                     || self.disabled.read_once_or(true)
                     || self.read_only.read_once_or(true)
                 {
@@ -623,8 +738,10 @@ impl SliderCore {
                     return true;
                 }
                 let (raw_val, next_geom) = self.pointer_to_value(event, cached_geom);
-                if matches!(next_geom, Some(DragGeometry::TrackLevel(_)))
-                    && let Some(s) = self.drag.borrow_mut().as_mut()
+                if matches!(
+                    next_geom,
+                    Some(DragGeometry::TrackLevel(_) | DragGeometry::ControlLevel { .. })
+                ) && let Some(s) = self.drag.borrow_mut().as_mut()
                     && s.drag_id == drag_id
                 {
                     s.geometry = next_geom;
@@ -636,10 +753,17 @@ impl SliderCore {
                         if dir.abs() > f64::EPSILON {
                             let resolved = thumb_for_direction(&pending_stack, dir);
                             if let Some(idx) = resolved {
+                                let resolved_id = self.live_thumb_id(idx);
+                                if !pending_thumb_ids.is_empty() && resolved_id.is_none() {
+                                    self.cancel_drag(control_id, pointer_id);
+                                    return true;
+                                }
                                 if let Some(s) = self.drag.borrow_mut().as_mut()
                                     && s.drag_id == drag_id
                                 {
                                     s.active_thumb = Some(idx);
+                                    s.active_thumb_id = resolved_id;
+                                    s.pending_thumb_ids.clear();
                                 }
                                 self.last_active_thumb.set(Some(idx));
                                 self.dragging_thumb.set(Some((drag_id, idx)));
@@ -701,12 +825,20 @@ impl SliderCore {
                     }
                 };
                 let Some(session) = finished else {
+                    if self.dragging_thumb.try_get_once().ok().flatten().is_some() {
+                        let _ = self.control_ref.release_pointer();
+                        self.dragging_thumb.set(None);
+                    }
                     return false;
                 };
                 let invalidated = session.invalidated_by_gate.get();
+                let thumb_gone = session
+                    .active_thumb_id
+                    .is_some_and(|tid| !self.thumb_id_live(tid));
                 let _ = self.control_ref.release_pointer();
                 self.dragging_thumb.set(None);
                 if !invalidated
+                    && !thumb_gone
                     && session.changed
                     && !self.disabled.read_once_or(true)
                     && !self.read_only.read_once_or(true)

@@ -204,6 +204,24 @@ struct RegisteredToggleItem {
     owner: Owner,
 }
 
+struct TransitionGuard<'a>(&'a Cell<bool>);
+
+impl<'a> TransitionGuard<'a> {
+    fn enter(flag: &'a Cell<bool>) -> Option<Self> {
+        if flag.get() {
+            return None;
+        }
+        flag.set(true);
+        Some(Self(flag))
+    }
+}
+
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 pub(super) struct ToggleGroupCore {
     pub(super) root: ElementRef,
     source: ToggleGroupValue,
@@ -218,6 +236,8 @@ pub(super) struct ToggleGroupCore {
     synced_epoch: Cell<u64>,
     /// 用户是否已显式聚焦或交互过；为 `false` 时初始 tab stop 优先落到首个已按下的启用项。
     has_explicit_stop: Cell<bool>,
+    /// 组级状态转换重入守卫：回调内重入 `press_item`/`set_values` 一律按 fail-closed 拒绝。
+    in_transition: Cell<bool>,
     pub(super) multiple: bool,
     deselectable: bool,
     pub(super) disabled: BoolProp,
@@ -308,6 +328,7 @@ impl ToggleGroupCore {
             roster_epoch: Cell::new(0),
             synced_epoch: Cell::new(0),
             has_explicit_stop: Cell::new(false),
+            in_transition: Cell::new(false),
             multiple,
             deselectable,
             disabled,
@@ -585,6 +606,9 @@ impl ToggleGroupCore {
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) -> bool {
+        let Some(_transition) = TransitionGuard::enter(&self.in_transition) else {
+            return false;
+        };
         self.sync_model();
         let Some((item_disabled, item_handler)) = ({
             let items = self.items.borrow();
@@ -635,6 +659,7 @@ impl ToggleGroupCore {
                 return false;
             }
             if self.model.borrow().is_pressed(value) == desired_pressed {
+                self.model.borrow_mut().note_focus(value);
                 self.has_explicit_stop.set(true);
                 self.bump_stop();
                 return true;
@@ -674,6 +699,9 @@ impl ToggleGroupCore {
         reason: ChangeReason,
         source: Option<ChangeSource>,
     ) -> bool {
+        let Some(_transition) = TransitionGuard::enter(&self.in_transition) else {
+            return false;
+        };
         if self.disabled.read_once_or(true) {
             return false;
         }
@@ -690,7 +718,7 @@ impl ToggleGroupCore {
         // 拒绝借命令式写入口修改禁用成员的按下态；先释放 items 借用再求值读源。
         let item_snapshots = self.active_item_callbacks();
         let mut changed_keys: Vec<(String, bool)> = Vec::new();
-        let mut changed_callbacks: Vec<(bool, BoolChange)> = Vec::new();
+        let mut changed_callbacks: Vec<(String, bool, BoolChange)> = Vec::new();
         for (value, disabled, handler) in item_snapshots {
             let was = before.iter().any(|v| v == &value);
             let will = change.values.iter().any(|v| v == &value);
@@ -698,35 +726,56 @@ impl ToggleGroupCore {
                 if disabled.read_once_or(true) {
                     return false;
                 }
-                changed_keys.push((value, will));
+                changed_keys.push((value.clone(), will));
                 if let Some(cb) = handler {
-                    changed_callbacks.push((will, cb));
+                    changed_callbacks.push((value, will, cb));
                 }
             }
         }
-        // 成员 on_pressed_change 按文档序先于组 on_value_change 运行；取消、重入或新禁用均中止。
+        // 成员 on_pressed_change 按文档序先于组 on_value_change 运行；
+        // 每次派发前重验组/成员存活与禁用门控，取消、重入、新禁用或未通知成员变更均 fail-closed 中止。
         if !changed_callbacks.is_empty() {
-            for (will, handler) in changed_callbacks {
+            let mut notified_keys: Vec<String> = Vec::new();
+            for (key, will, handler) in changed_callbacks {
+                if self.disabled.read_once_or(true) {
+                    return false;
+                }
+                let item_disabled = {
+                    let items = self.items.borrow();
+                    items
+                        .iter()
+                        .find(|it| !it.owner.is_being_replaced() && it.value == key)
+                        .map(|it| it.disabled.clone())
+                };
+                if item_disabled.is_none_or(|prop| prop.read_once_or(true)) {
+                    return false;
+                }
+                // 前序成员回调已把受控值同步收敛到目标态时跳过重复派发。
+                if self.current_values().iter().any(|v| v == &key) == will {
+                    continue;
+                }
                 let item_details = ChangeDetails::new(reason, resolved_source);
                 if !handler.emit(will, item_details.clone()) || item_details.is_canceled() {
                     return false;
                 }
+                notified_keys.push(key);
                 if self.disabled.read_once_or(true) {
                     return false;
                 }
             }
             self.sync_model();
-            let post_props = self.active_item_props();
+            let post_items = self.active_item_callbacks();
             let newly_blocked = changed_keys.iter().any(|(key, _)| {
-                post_props
+                post_items
                     .iter()
-                    .find(|(v, _)| v == key)
-                    .is_none_or(|(_, dis)| dis.read_once_or(true))
+                    .find(|(v, _, _)| v == key)
+                    .is_none_or(|(_, dis, _)| dis.read_once_or(true))
             });
             if newly_blocked {
                 return false;
             }
-            if self.current_values() == change.values {
+            let post_before = self.current_values();
+            if post_before == change.values {
                 self.has_explicit_stop.set(true);
                 self.bump_stop();
                 return true;
@@ -737,6 +786,19 @@ impl ToggleGroupCore {
             }) else {
                 return false;
             };
+            // 检查回调后实际发生状态跃迁的所有存活成员：不得无声改写新禁用或未走过回调的第三方成员。
+            for (v, dis, handler) in &post_items {
+                let was = post_before.iter().any(|k| k == v);
+                let will = next_change.values.iter().any(|k| k == v);
+                if was != will {
+                    if dis.read_once_or(true) {
+                        return false;
+                    }
+                    if handler.is_some() && !notified_keys.iter().any(|k| k == v) {
+                        return false;
+                    }
+                }
+            }
             change = next_change;
         }
         let details = ChangeDetails::new(reason, resolved_source);

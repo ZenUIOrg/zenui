@@ -49,6 +49,9 @@ impl SliderRange {
             return 0.0;
         }
         let raw_steps = (self.max - self.min) / self.step;
+        if raw_steps.is_infinite() && raw_steps.is_sign_positive() {
+            return f64::INFINITY;
+        }
         if !raw_steps.is_finite() || raw_steps <= 0.0 {
             return 0.0;
         }

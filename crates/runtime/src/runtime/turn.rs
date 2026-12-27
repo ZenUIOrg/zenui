@@ -366,9 +366,7 @@ impl State {
             }
         }
         self.turn.pending_errors = retained;
-        if std::mem::take(&mut self.turn.budget_exceeded) {
-            errors.push(MountError::BudgetExceeded);
-        }
+        let budget_exceeded = std::mem::take(&mut self.turn.budget_exceeded);
         errors.extend(
             std::mem::take(&mut self.turn.field_faults)
                 .into_iter()
@@ -385,9 +383,25 @@ impl State {
         if let Some(error) = self.take_structure_write() {
             errors.push(error);
         }
+        if budget_exceeded
+            && !errors
+                .iter()
+                .any(|e| matches!(e, MountError::BudgetExceeded))
+        {
+            errors.push(MountError::BudgetExceeded);
+        }
         self.turn.active = false;
         self.structure_write_scopes.clear();
         errors
+    }
+
+    /// 扣减一次本 turn 共享的结构/焦点收敛轮次；超出预算返回 `false`。
+    pub(crate) fn charge_structure_round(&mut self) -> bool {
+        if self.turn.structure_rounds >= TurnBudget::DEFAULT.structure_rounds {
+            return false;
+        }
+        self.turn.structure_rounds += 1;
+        true
     }
 
     /// 记录一个被捕获的 cleanup 或释放批次析构 panic；同一消息在同一窗口
@@ -1147,299 +1161,362 @@ impl Runtime {
         // 每轮开始新的求值轮次；同一 binding 每轮最多求值一次。
         // 这里不在已安装的上下文里，直接借 state。
         self.state.borrow_mut().bump_refresh_round();
-        // 一棵树的错误只影响它自己：后续树仍然刷新，错误在最后统一报告。
-        // 第一棵树的错误经返回值传播；其余树的错误留给活动 turn 的收尾，
-        // 保证一次多树 flush 的每个失败都出现在 TurnReport.errors。非 turn
-        // 刷新没有 turn 报告可写，后续失败树交给 `RefreshReport::errors`。
-        let mut errors = Vec::new();
-        for key in self.tree_keys() {
-            if let Err(error) = self.refresh_tree_once(key) {
-                errors.push(error);
-            }
-        }
-        let mut errors = errors.into_iter();
-        let Some(first) = errors.next() else {
-            return Ok(());
-        };
-        let rest: Vec<MountError> = errors.collect();
-        if !rest.is_empty() {
-            let mut state = self.state.borrow_mut();
-            if state.turn.active {
-                // 活动 turn 收尾时把其余失败树并入它的 TurnReport。
-                state.turn.extra_flush_errors.extend(rest);
-            } else {
-                // 非 turn 刷新（`Runtime::refresh`、宿主结构入口）把其余
-                // 失败树交给 `RefreshReport::errors`，不能只保留第一棵。
-                state.refresh_errors.extend(rest);
-            }
-        }
-        Err(first)
+        let keys = self.tree_keys();
+        self.refresh_trees(&keys).map(|_| ())
     }
 
     /// 刷新一棵树；返回本次是否推进了这棵树的 revision。
     pub(super) fn refresh_tree_once(&mut self, key: TreeSlot) -> Result<bool, MountError> {
+        self.refresh_trees(&[key])
+    }
+
+    /// 统一的多树/单树刷新协议：
+    /// Phase 1 在全树范围运行有界结构收敛（兼容跨窗口 `SubtreeStructure` 订阅、跨子树释放
+    /// 失效与新增 memo 结算）；Phase 2 在全树结构稳定后顺序执行值阶段与 revision 提交。
+    fn refresh_trees(&mut self, keys: &[TreeSlot]) -> Result<bool, MountError> {
+        #[derive(Default)]
+        struct TreePass {
+            captured_settle_before: bool,
+            structure_error: Option<MountError>,
+            panicked: Option<PanicInfo>,
+            dropped_focus: Option<NodeId>,
+            fault: Option<ContextFault>,
+            write_error: Option<WriteError>,
+            creation: Option<CreationError>,
+            deferred: Vec<MountError>,
+        }
+        impl TreePass {
+            fn merge_side(
+                &mut self,
+                fault: Option<ContextFault>,
+                write: Option<WriteError>,
+                creation: Option<CreationError>,
+            ) {
+                if let Some(f) = fault {
+                    if self.fault.is_none() {
+                        self.fault = Some(f);
+                    } else {
+                        self.deferred.push(State::context_error(f));
+                    }
+                }
+                if let Some(w) = write {
+                    if self.write_error.is_none() {
+                        self.write_error = Some(w);
+                    } else {
+                        self.deferred.push(MountError::Write(w));
+                    }
+                }
+                if let Some(c) = creation {
+                    if self.creation.is_none() {
+                        self.creation = Some(c);
+                    } else {
+                        self.deferred.push(MountError::Creation(c));
+                    }
+                }
+            }
+        }
+
+        if keys.is_empty() {
+            return Ok(false);
+        }
         let state = self.state.clone();
         context::install(&state, || {
-            let (previous_phase, previous_tree, has_dirty_structure, initial_dirty_value) =
-                with_state(|state| {
-                    state.fault = None;
-                    let previous_phase = state.phase;
-                    let previous_tree = state.building_tree;
-                    let (has_dirty_structure, has_dirty_value) = match state.tree(key) {
-                        Some(tree) => (
-                            !state.dirty_structure_nodes.is_empty()
-                                && state.any_node_dirty(
-                                    &tree.nodes,
-                                    crate::node::DirtyFlags::SUBTREE_STRUCTURE,
-                                ),
-                            !state.dirty_value_nodes.is_empty()
-                                && state.any_node_dirty(
-                                    &tree.nodes,
-                                    crate::node::DirtyFlags::SUBTREE_VALUE,
-                                ),
-                        ),
-                        None => (false, false),
-                    };
-                    if !has_dirty_structure && !has_dirty_value {
-                        if let Some(entry) = state.tree_mut(key) {
-                            entry.settle_before = None;
-                        }
-                        return (previous_phase, previous_tree, false, false);
-                    }
-                    state.phase = Phase::Binding;
-                    let focused = state.tree(key).and_then(|tree| tree.focused);
-                    let focused_id = state.tree(key).and_then(|tree| tree.focused_id);
-                    // 窗口化 For 在刷新里据此判断聚焦行是否仍在挂载窗口内；
-                    // 槽位可能在同帧被兄弟子树复用，身份要一起捕获。
-                    state.refresh_focus = focused;
-                    state.refresh_focus_id = focused.zip(focused_id).map(|(_, id)| id);
-                    // 仅当存在结构脏节点时才提前捕获旧元素顺序；无结构变化时元素顺序不变，
-                    // 若值刷新令焦点失活，`focus_settlement` 按需惰性读取当前元素顺序。
-                    let settle_before = (focused.is_some() && has_dirty_structure).then(|| {
-                        state
-                            .element_order(key)
-                            .into_iter()
-                            .filter_map(|slot| {
-                                state.elements.get(slot).map(|element| (slot, element.id))
-                            })
-                            .collect()
+            let (previous_phase, previous_tree, initial_structure_work) = with_state(|state| {
+                let any_dirty = !state.dirty_structure_nodes.is_empty()
+                    && keys.iter().any(|&key| {
+                        state.tree(key).is_some_and(|tree| {
+                            state.any_node_dirty(
+                                &tree.nodes,
+                                crate::node::DirtyFlags::SUBTREE_STRUCTURE,
+                            )
+                        })
                     });
-                    if let Some(entry) = state.tree_mut(key) {
-                        entry.settle_before = settle_before;
-                    }
-                    (
-                        previous_phase,
-                        previous_tree,
-                        has_dirty_structure,
-                        has_dirty_value,
-                    )
-                });
-            if !has_dirty_structure && !initial_dirty_value {
-                return Ok(with_state(|state| state.commit_tree_revision(key)));
-            }
+                (
+                    state.phase,
+                    state.building_tree,
+                    any_dirty || state.subtree_structure.has_pending(),
+                )
+            });
 
-            let mut structure_result: Result<(), MountError> = Ok(());
-            let mut panicked: Option<PanicInfo> = None;
+            let mut slots: Vec<(TreeSlot, TreePass)> = keys
+                .iter()
+                .copied()
+                .map(|k| (k, TreePass::default()))
+                .collect();
+            let mut convergence_errors: Vec<MountError> = Vec::new();
 
-            if has_dirty_structure {
-                let max_passes = TurnBudget::DEFAULT.structure_rounds.max(1) as usize;
-                let mut pass = 0usize;
+            // Phase 1：全树有界结构收敛。
+            if initial_structure_work {
+                let max_extra = TurnBudget::DEFAULT.structure_rounds.max(1) as usize;
+                let mut extra_passes = 0usize;
                 loop {
-                    let taken = with_state(|state| {
-                        state.building_tree = Some(key);
-                        state.take_tree(key)
+                    let (before_struct_epoch, before_memo_epoch) = with_state(|state| {
+                        (
+                            state.subtree_structure.structure_invalidation_epoch,
+                            state.subtree_structure.dirty_memo_epoch,
+                        )
                     });
-                    let Some(tree) = taken else {
-                        with_state(|state| {
+                    for (key, slot) in &mut slots {
+                        if slot.panicked.is_some() {
+                            continue;
+                        }
+                        let key = *key;
+                        let taken = with_state(|state| {
+                            let has_dirty = !state.dirty_structure_nodes.is_empty()
+                                && state.tree(key).is_some_and(|tree| {
+                                    state.any_node_dirty(
+                                        &tree.nodes,
+                                        crate::node::DirtyFlags::SUBTREE_STRUCTURE,
+                                    )
+                                });
+                            if !has_dirty {
+                                return None;
+                            }
+                            state.fault = None;
+                            state.write_error = None;
+                            state.creation_error = None;
+                            state.window_focus_dropped = None;
+                            state.phase = Phase::Binding;
+                            let focused = state.tree(key).and_then(|t| t.focused);
+                            let focused_id = state.tree(key).and_then(|t| t.focused_id);
+                            state.refresh_focus = focused;
+                            state.refresh_focus_id = focused.zip(focused_id).map(|(_, id)| id);
+                            if !slot.captured_settle_before {
+                                let settle_before = focused.is_some().then(|| {
+                                    state
+                                        .element_order(key)
+                                        .into_iter()
+                                        .filter_map(|i| state.elements.get(i).map(|e| (i, e.id)))
+                                        .collect()
+                                });
+                                if let Some(entry) = state.tree_mut(key) {
+                                    entry.settle_before = settle_before;
+                                }
+                                slot.captured_settle_before = true;
+                            }
+                            state.building_tree = Some(key);
+                            state.take_tree(key)
+                        });
+                        let Some(tree) = taken else {
+                            continue;
+                        };
+                        let mut guard =
+                            TreeRefreshGuard::new(key, tree, previous_phase, previous_tree);
+                        let step1 = catch_panic(std::panic::AssertUnwindSafe(|| {
+                            self.refresh_structure_nodes(guard.nodes())
+                        }));
+                        guard.restore();
+                        let (dropped, f, w, c) = with_state(|state| {
+                            if !state.dirty_structure_nodes.is_empty()
+                                || !state.dirty_value_nodes.is_empty()
+                            {
+                                state.repropagate_dirty_flags();
+                            }
                             state.refresh_focus = None;
                             state.refresh_focus_id = None;
-                            state.building_tree = previous_tree;
-                            state.phase = previous_phase;
+                            (
+                                state.window_focus_dropped.take(),
+                                state.fault.take(),
+                                state.write_error.take(),
+                                state.creation_error.take(),
+                            )
                         });
-                        return Ok(false);
-                    };
-                    let mut guard = TreeRefreshGuard::new(key, tree, previous_phase, previous_tree);
-                    let step1 = catch_panic(std::panic::AssertUnwindSafe(|| {
-                        self.refresh_structure_nodes(guard.nodes())
-                    }));
-                    guard.restore();
-                    with_state(|state| {
-                        if !state.dirty_structure_nodes.is_empty()
-                            || !state.dirty_value_nodes.is_empty()
-                        {
-                            state.repropagate_dirty_flags();
+                        slot.dropped_focus = slot.dropped_focus.or(dropped);
+                        slot.merge_side(f, w, c);
+                        match step1 {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) if slot.structure_error.is_none() => {
+                                slot.structure_error = Some(error);
+                            }
+                            Ok(Err(error)) => slot.deferred.push(error),
+                            Err(panic) => {
+                                with_state(|state| state.value_stage_incomplete = true);
+                                slot.panicked = Some(panic);
+                            }
                         }
+                    }
+
+                    // 守卫全部归还后派发子树结构失效并在值阶段前结算新标脏 memo。
+                    let any_live = slots.iter().any(|(_, s)| s.panicked.is_none());
+                    let woke = with_state(|state| state.flush_subtree_structure_changes());
+                    if !any_live {
+                        break;
+                    }
+                    let memos_dirtied = with_state(|state| {
+                        state.subtree_structure.dirty_memo_epoch != before_memo_epoch
+                            || state.has_pending_selectors()
                     });
-                    match step1 {
-                        Ok(res) => {
-                            if structure_result.is_ok() {
-                                structure_result = res;
-                            }
-                            // 所有刷新守卫均已归还，树已完整提交；此时派发子树结构失效并在
-                            // 值阶段前结算相关 memo，保证 `compare_document_order` 读到最新序。
-                            let (woke_watchers, before_struct_epoch) = with_state(|state| {
-                                let epoch = state.subtree_structure.structure_invalidation_epoch;
-                                (state.flush_subtree_structure_changes(), epoch)
-                            });
-                            if !woke_watchers {
-                                break;
-                            }
-                            let quarantined = with_state(|state| state.quarantined_rows());
-                            self.settle_memos(&quarantined);
-                            // 仅当观察者结算确实新失效了本树的结构消费者（如 `<Show when={ordered}>`）
-                            // 才进入下一轮有界结构收敛，避免重跑同轮已失败的兄弟结构节点。
-                            let triggered_more_structure = with_state(|state| {
-                                state.subtree_structure.structure_invalidation_epoch
-                                    != before_struct_epoch
-                                    && !state.dirty_structure_nodes.is_empty()
-                                    && state.tree(key).is_some_and(|tree| {
+                    if woke || memos_dirtied {
+                        let quarantined = with_state(|state| state.quarantined_rows());
+                        self.settle_memos(&quarantined);
+                        let (sw, f, w, c) = with_state(|state| {
+                            (
+                                state.take_structure_write(),
+                                state.fault.take(),
+                                state.write_error.take(),
+                                state.creation_error.take(),
+                            )
+                        });
+                        convergence_errors.extend(
+                            sw.into_iter()
+                                .chain(f.map(State::context_error))
+                                .chain(w.map(MountError::Write))
+                                .chain(c.map(MountError::Creation)),
+                        );
+                    }
+                    let triggered_more = with_state(|state| {
+                        state.subtree_structure.structure_invalidation_epoch != before_struct_epoch
+                            && !state.dirty_structure_nodes.is_empty()
+                            && slots.iter().any(|(key, s)| {
+                                s.panicked.is_none()
+                                    && state.tree(*key).is_some_and(|tree| {
                                         state.any_node_dirty(
                                             &tree.nodes,
                                             crate::node::DirtyFlags::SUBTREE_STRUCTURE,
                                         )
                                     })
-                            });
-                            if !triggered_more_structure {
-                                break;
-                            }
-                            pass += 1;
-                            if pass >= max_passes {
-                                with_state(|state| state.turn.budget_exceeded = true);
-                                if structure_result.is_ok() {
-                                    structure_result = Err(MountError::BudgetExceeded);
-                                }
-                                break;
-                            }
+                            })
+                    });
+                    if !triggered_more {
+                        break;
+                    }
+                    let allowed = with_state(|state| {
+                        if state.turn.active {
+                            state.charge_structure_round()
+                        } else if extra_passes < max_extra {
+                            extra_passes += 1;
+                            true
+                        } else {
+                            false
                         }
-                        Err(panic) => {
-                            with_state(|state| {
-                                // 先标脏已提交前序兄弟对应的子树观察者（不在 panic 展开中
-                                // 运行 settle_memos），留待下一次刷新恢复一致性。
-                                state.flush_subtree_structure_changes();
-                                state.value_stage_incomplete = true;
-                            });
-                            panicked = Some(panic);
-                            break;
-                        }
+                    });
+                    if !allowed {
+                        convergence_errors.push(MountError::BudgetExceeded);
+                        break;
                     }
                 }
             }
 
-            let result: Result<(), MountError> = if let Some(panic) = panicked {
-                Err(MountError::Panic(panic))
-            } else {
-                // 结构阶段（如跨子树来源释放或 SubtreeStructure 失效）可能新标脏了值节点，
-                // 因此在此处重检值脏位而不覆盖 `settle_before` 或清空 `state.fault`。
-                let has_dirty_value = with_state(|state| {
-                    !state.dirty_value_nodes.is_empty()
-                        && state.tree(key).is_some_and(|tree| {
-                            state
-                                .any_node_dirty(&tree.nodes, crate::node::DirtyFlags::SUBTREE_VALUE)
-                        })
-                });
-                let values_result = if has_dirty_value {
+            // Phase 2：全树结构稳定后顺序刷新各树值绑定并提交 revision。
+            let _val_guard = element_ref::ValueRefreshGuard::enter(&state);
+            let mut errors: Vec<MountError> = Vec::new();
+            let mut any_changed = false;
+            for (key, mut slot) in slots {
+                if !slot.captured_settle_before {
+                    with_state(|state| {
+                        if let Some(entry) = state.tree_mut(key) {
+                            entry.settle_before = None;
+                        }
+                    });
+                }
+                let result: Result<(), MountError> = if let Some(panic) = slot.panicked.take() {
+                    Err(MountError::Panic(panic))
+                } else {
                     let taken = with_state(|state| {
+                        let has_dirty_value = !state.dirty_value_nodes.is_empty()
+                            && state.tree(key).is_some_and(|tree| {
+                                state.any_node_dirty(
+                                    &tree.nodes,
+                                    crate::node::DirtyFlags::SUBTREE_VALUE,
+                                )
+                            });
+                        if !has_dirty_value {
+                            return None;
+                        }
+                        state.fault = None;
+                        state.write_error = None;
+                        state.creation_error = None;
+                        state.phase = Phase::Binding;
                         state.building_tree = Some(key);
                         state.take_tree(key)
                     });
-                    let Some(tree) = taken else {
-                        with_state(|state| {
-                            state.refresh_focus = None;
-                            state.refresh_focus_id = None;
-                            state.building_tree = previous_tree;
-                            state.phase = previous_phase;
+                    let values_result = if let Some(tree) = taken {
+                        let mut guard =
+                            TreeRefreshGuard::new(key, tree, previous_phase, previous_tree);
+                        let step3 = catch_panic(std::panic::AssertUnwindSafe(|| {
+                            self.refresh_value_nodes(guard.nodes())
+                        }));
+                        guard.restore();
+                        let (f, w, c) = with_state(|state| {
+                            if !state.dirty_structure_nodes.is_empty()
+                                || !state.dirty_value_nodes.is_empty()
+                            {
+                                state.repropagate_dirty_flags();
+                            }
+                            (
+                                state.fault.take(),
+                                state.write_error.take(),
+                                state.creation_error.take(),
+                            )
                         });
-                        return Ok(false);
+                        slot.merge_side(f, w, c);
+                        match step3 {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => {
+                                with_state(|state| state.value_stage_incomplete = true);
+                                Err(error)
+                            }
+                            Err(panic) => {
+                                with_state(|state| state.value_stage_incomplete = true);
+                                Err(MountError::Panic(panic))
+                            }
+                        }
+                    } else {
+                        Ok(())
                     };
-                    let mut guard = TreeRefreshGuard::new(key, tree, previous_phase, previous_tree);
-                    let step3 = catch_panic(std::panic::AssertUnwindSafe(|| {
-                        self.refresh_value_nodes(guard.nodes())
-                    }));
-                    guard.restore();
-                    with_state(|state| {
-                        if !state.dirty_structure_nodes.is_empty()
-                            || !state.dirty_value_nodes.is_empty()
-                        {
-                            state.repropagate_dirty_flags();
+                    match (slot.structure_error.take(), values_result) {
+                        (Some(first), Err(second)) => {
+                            slot.deferred.push(second);
+                            Err(first)
                         }
-                    });
-                    match step3 {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(error)) => {
-                            with_state(|state| state.value_stage_incomplete = true);
-                            Err(error)
-                        }
-                        Err(panic) => {
-                            with_state(|state| state.value_stage_incomplete = true);
-                            Err(MountError::Panic(panic))
-                        }
+                        (Some(first), Ok(())) => Err(first),
+                        (None, res) => res,
                     }
-                } else {
-                    Ok(())
                 };
-                structure_result.and(values_result)
-            };
-            let (fault, creation, write_error) = with_state(|state| {
-                state.refresh_focus = None;
-                state.refresh_focus_id = None;
-                // 焦点行被滚动窗口卸载时直接清除焦点；它不能结算到相邻行，
-                // 那会把 Tab 的语义变成一次隐式焦点跳转（ADR-0011）。按身份
-                // 比较：复用同一槽位的兄弟子树不算原焦点。
-                if let Some(dropped) = state.window_focus_dropped.take()
-                    && let Some((slot, id)) = state
-                        .tree(key)
-                        .and_then(|tree| Some((tree.focused?, tree.focused_id?)))
-                    && id == dropped
-                    && !state.element_is_current(slot, id)
-                {
-                    state.set_focused_in(key, None);
+                any_changed |= with_state(|state| {
+                    state.refresh_focus = None;
+                    state.refresh_focus_id = None;
+                    if let Some(dropped) = slot.dropped_focus
+                        && let Some((fs, id)) = state
+                            .tree(key)
+                            .and_then(|t| Some((t.focused?, t.focused_id?)))
+                        && id == dropped
+                        && !state.element_is_current(fs, id)
+                    {
+                        state.set_focused_in(key, None);
+                    }
+                    state.phase = previous_phase;
+                    state.commit_tree_revision(key)
+                });
+                let mut tree_errors = result
+                    .err()
+                    .into_iter()
+                    .chain(slot.fault.map(State::context_error))
+                    .chain(slot.write_error.map(MountError::Write))
+                    .chain(slot.creation.map(MountError::Creation))
+                    .chain(slot.deferred);
+                if let Some(primary) = tree_errors.next() {
+                    self.defer_flush_errors(tree_errors);
+                    errors.push(primary);
                 }
-                state.phase = previous_phase;
-                (
-                    state.fault.take(),
-                    state.creation_error.take(),
-                    state.write_error.take(),
-                )
-            });
-            // revision 在焦点清理之后提交，聚焦行被窗口卸载也算本树变化。
-            let changed = with_state(|state| state.commit_tree_revision(key));
-            if let Err(error) = result {
-                // 失败树的次要与并发 typed 失败不再写回 `state.fault`/
-                // `state.write_error`：下一棵树的刷新会在入口清空 fault，
-                // 后一棵树也会把上一棵的 write 当成自己的主错误，失效的
-                // 通道最终还会被无关的关闭请求误领。这里按本树记录，与
-                // 成功路径相同的 Context → Write → Creation 顺序暂存到本轮
-                // 报告（活动 turn 的 drain、Delivery 批次，或非 turn 刷新
-                // 留给下一次普通 turn）；多树刷新里每棵失败树各一次、按
-                // 树序进入报告，不会因为只保留 `first_error` 而消失。
-                self.defer_flush_errors(
-                    fault
-                        .map(State::context_error)
-                        .into_iter()
-                        .chain(write_error.map(MountError::Write))
-                        .chain(creation.map(MountError::Creation)),
-                );
-                return Err(error);
             }
-            // 一棵树的 refresh 可能同时记录三类错误；保留全部，主错误返回，
-            // 其余进入本轮 turn 报告。
-            if let Some(fault) = fault {
-                self.defer_flush_errors(
-                    write_error
-                        .map(MountError::Write)
-                        .into_iter()
-                        .chain(creation.map(MountError::Creation)),
-                );
-                return Err(State::context_error(fault));
+            drop(_val_guard);
+            errors.extend(convergence_errors);
+            let mut errors = errors.into_iter();
+            let Some(first) = errors.next() else {
+                return Ok(any_changed);
+            };
+            let rest: Vec<MountError> = errors.collect();
+            if !rest.is_empty() {
+                with_state(|state| {
+                    if state.turn.active {
+                        state.turn.extra_flush_errors.extend(rest);
+                    } else {
+                        state.refresh_errors.extend(rest);
+                    }
+                });
             }
-            if let Some(error) = write_error {
-                self.defer_flush_errors(creation.map(MountError::Creation));
-                return Err(MountError::Write(error));
-            }
-            if let Some(error) = creation {
-                return Err(MountError::Creation(error));
-            }
-            Ok(changed)
+            Err(first)
         })
     }
 
@@ -1458,6 +1535,7 @@ impl Runtime {
     pub(super) fn refresh_values_once(&mut self, key: TreeSlot) -> Result<(), MountError> {
         let state = self.state.clone();
         context::install(&state, || {
+            let _val_guard = element_ref::ValueRefreshGuard::enter(&state);
             let (taken, previous_phase, previous_tree) = with_state(|state| {
                 let previous_phase = state.phase;
                 let previous_tree = state.building_tree;
@@ -1633,7 +1711,12 @@ impl Runtime {
         errors.extend(cleanup.into_iter().map(TurnError::CleanupPanicked));
         errors.extend(extra.into_iter().map(turn_error_from_mount));
         report.errors.extend(errors);
-        if exceeded {
+        if exceeded
+            && !report
+                .errors
+                .iter()
+                .any(|e| matches!(e, TurnError::BudgetExceeded(_)))
+        {
             report.push_error(TurnError::BudgetExceeded(TurnBudget::DEFAULT));
         }
     }

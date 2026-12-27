@@ -351,4 +351,17 @@ fn high_precision_huge_span_and_irrational_step_grid_invariants() {
     assert_eq!(finite_r.snap(f64::INFINITY), 90.0);
     assert_eq!(finite_r.snap(f64::NEG_INFINITY), 10.0);
     assert_eq!(finite_r.snap(f64::NAN), 10.0);
+
+    // 7. 极端合法区间（(max - min) / step 溢出为 +∞）走连续回退而不塌缩到 min。
+    let extreme = SliderRange {
+        min: 0.0,
+        max: 1e300,
+        step: 1e-100,
+        large_step: 1e299,
+        min_steps_between_thumbs: 1,
+    };
+    assert!(extreme.is_valid());
+    assert_eq!(extreme.max_on_grid(), 1e300);
+    assert_eq!(extreme.snap(5e299), 5e299);
+    assert!(extreme.can_fit_thumbs(2));
 }

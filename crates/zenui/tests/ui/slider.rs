@@ -1771,8 +1771,14 @@ fn slider_thumb_count_invariants_for_each_thumb_interleaving_and_duplicate_thumb
         );
     }
 
-    // 同长度改值后 settle_observations 零交付、零变更。
+    // 同长度改值不得推进 schedule_revision，且 settle_observations 零错误、无额外帧变更。
+    let rev_after_grow = dyn_rt.schedule_revision();
     dyn_rt.click_label("DragSameLen").expect("drag same len");
+    assert_eq!(
+        dyn_rt.schedule_revision(),
+        rev_after_grow,
+        "same-length value update must not reschedule dynamic thumb reconciliation"
+    );
     let idle_settle = dyn_rt.settle_observations().expect("idle settle");
     assert!(idle_settle.errors().is_empty());
     assert!(
@@ -2081,5 +2087,119 @@ fn slider_thumb_count_invariants_for_each_thumb_interleaving_and_duplicate_thumb
     assert_eq!(
         element(&snapshot(&reent_s), "ReentSB").text_value(),
         Some("20")
+    );
+}
+
+#[test]
+fn slider_unmounting_active_thumb_mid_drag_clears_dragging_and_blocks_commit() {
+    use zenui::ui::SliderValues;
+    let commits: Rc<RefCell<Vec<(Vec<f64>, Option<usize>)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let commits = Rc::clone(&commits);
+        move || {
+            let vals = signal(vec![20.0, 80.0]);
+            let ctx = SliderContext::builder(SliderValues::controlled(vals))
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .on_value_change(SliderChange::new(move |next, _| {
+                    vals.set(next.to_vec());
+                }))
+                .on_value_commit(SliderCommit::new(move |final_v, details| {
+                    commits
+                        .borrow_mut()
+                        .push((final_v.to_vec(), details.thumb()));
+                }))
+                .build();
+            let thumbs = zenui::view::Children::from(move || {
+                ctx.for_each_thumb(move |idx| {
+                    let label = once(format!("LiveThumb{idx}"));
+                    view! { <SliderThumb context={ctx} index={idx} aria:label={label} /> }
+                })
+            });
+            view! {
+                <view>
+                    <Slider context={ctx} aria:label="ShrinkDragRoot">
+                        <SliderControl context={ctx} aria:label="ShrinkDragCtrl">
+                            <SliderTrack context={ctx}>
+                                <SliderIndicator context={ctx} />
+                                {thumbs}
+                            </SliderTrack>
+                        </SliderControl>
+                    </Slider>
+                    <button
+                        aria:label="ShrinkMidDrag"
+                        on:click={move |_| vals.set(vec![20.0])}
+                    >"Shrink"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount dynamic shrink drag");
+
+    let ctrl_id = element(&snapshot(&rt), "ShrinkDragCtrl").id();
+    // 按下靠近 thumb 1（85%）开始拖拽 thumb 1。
+    let _ = rt.dispatch_pointer(pointer_input(
+        &rt,
+        PointerEventKind::Down,
+        170.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        10,
+    ));
+    assert_eq!(
+        element(&snapshot(&rt), "ShrinkDragRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(true),
+        "drag must start active on thumb 1"
+    );
+
+    // 拖拽途中缩容卸载 thumb 1：零错误且同一 turn 内 data-dragging 立即翻回 false。
+    let shrink_rep = rt.click_label("ShrinkMidDrag").expect("shrink");
+    assert!(shrink_rep.errors().is_empty(), "{:?}", shrink_rep.errors());
+    let settle_rep = rt.settle_observations().expect("settle shrink");
+    assert!(settle_rep.errors().is_empty(), "{:?}", settle_rep.errors());
+    assert!(snapshot(&rt).find_label("LiveThumb1").is_none());
+    assert_eq!(
+        element(&snapshot(&rt), "ShrinkDragRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false),
+        "unmounting active thumb mid-drag must clear data-dragging in the same turn"
+    );
+
+    // 后续指针 Move / Up 不得再派发 on_value_commit，且幸存 thumb 0 的键盘步进立即可用。
+    let _ = rt.dispatch_pointer(pointer_input(
+        &rt,
+        PointerEventKind::Move,
+        180.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        20,
+    ));
+    let _ = rt.dispatch_pointer(pointer_input(
+        &rt,
+        PointerEventKind::Up,
+        180.0,
+        12.0,
+        Some(hit(ctrl_id, TRACK)),
+        30,
+    ));
+    assert!(
+        commits.borrow().is_empty(),
+        "releasing pointer after active thumb unmounted must not emit stale on_value_commit: {:?}",
+        commits.borrow()
+    );
+
+    let thumb0 = element(&snapshot(&rt), "LiveThumb0").id();
+    rt.focus_node(thumb0).expect("focus thumb 0");
+    rt.keydown_node(thumb0, Key::ArrowRight)
+        .expect("step thumb 0");
+    assert_eq!(
+        element(&snapshot(&rt), "LiveThumb0").text_value(),
+        Some("21"),
+        "surviving thumb 0 keyboard navigation must not be blocked by cancelled drag"
     );
 }

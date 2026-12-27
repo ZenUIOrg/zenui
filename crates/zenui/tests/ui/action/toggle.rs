@@ -1166,3 +1166,205 @@ fn toggle_group_show_swap_rollback_set_values_member_cancel_reentrant_cb_and_cac
     assert!(snapshot(&cb_rt).find_label("OrdA").expect("a").pressed());
     assert!(snapshot(&cb_rt).find_label("OrdB").expect("b").pressed());
 }
+
+#[test]
+fn toggle_group_set_values_revalidates_disabled_third_member_reentrancy_and_rejected_show_dup() {
+    use zenui::ui::{BoolChange, StringsChange};
+    // 1. 成员 "a" 的 on_pressed_change 在批量 set_values 中途禁用 "b"：
+    // 不得再派发 "b" 的 on_pressed_change，且 set_values 返回 false。
+    let b_calls = Rc::new(Cell::new(0_u32));
+    let reent_res: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let outer_res: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let ctrl = ToggleGroupController::new();
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let b_calls = Rc::clone(&b_calls);
+        let reent_res = Rc::clone(&reent_res);
+        let outer_res = Rc::clone(&outer_res);
+        let ctrl = ctrl.clone();
+        move || {
+            let b_dis = signal(false);
+            let ctx = ToggleGroupContext::builder(ToggleGroupValue::default())
+                .multiple(true)
+                .build();
+            let ctrl_in_a = ctrl.clone();
+            let rr = Rc::clone(&reent_res);
+            let bc = Rc::clone(&b_calls);
+            let ctrl_run = ctrl.clone();
+            let or = Rc::clone(&outer_res);
+            view! {
+                <view>
+                    <ToggleGroup context={ctx} controller={ctrl} aria:label="RevalGroup">
+                        <Toggle
+                            group={ctx}
+                            value={String::from("a")}
+                            aria:label="RvA"
+                            on_pressed_change={BoolChange::new(move |_, _| {
+                                rr.borrow_mut().push(ctrl_in_a.set_values(&[String::from("b")]));
+                                rr.borrow_mut().push(ctrl_in_a.toggle("b"));
+                                b_dis.set(true);
+                            })}
+                        >"A"</Toggle>
+                        <Toggle
+                            group={ctx}
+                            value={String::from("b")}
+                            disabled={b_dis}
+                            aria:label="RvB"
+                            on_pressed_change={BoolChange::new(move |_, _| {
+                                bc.set(bc.get() + 1);
+                            })}
+                        >"B"</Toggle>
+                    </ToggleGroup>
+                    <button
+                        aria:label="RunAB"
+                        on:click={move |_| {
+                            or.borrow_mut()
+                                .push(ctrl_run.set_values(&[String::from("a"), String::from("b")]));
+                        }}
+                    >"RunAB"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount reval");
+
+    rt.click_label("RunAB").expect("run ab");
+    assert_eq!(
+        *reent_res.borrow(),
+        vec![false, false],
+        "reentrant set_values and toggle inside on_pressed_change must return false"
+    );
+    assert_eq!(
+        b_calls.get(),
+        0,
+        "member newly disabled by earlier callback must not receive on_pressed_change"
+    );
+    assert_eq!(*outer_res.borrow(), vec![false]);
+    assert!(!snapshot(&rt).find_label("RvA").expect("a").pressed());
+    assert!(!snapshot(&rt).find_label("RvB").expect("b").pressed());
+
+    // 2. 受控组中 "a" 回调把控制信号改写为包含已禁用第三方成员 "c"：
+    // 外层 set_values(&["a", "b"]) 必须 fail-closed（返回 false），不得无声取消禁用成员 "c"。
+    let c_calls = Rc::new(Cell::new(0_u32));
+    let third_res: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let ctrl2 = ToggleGroupController::new();
+    let mut rt2 = Runtime::with_clock(FakeClock::new());
+    rt2.mount({
+        let c_calls = Rc::clone(&c_calls);
+        let third_res = Rc::clone(&third_res);
+        let ctrl2 = ctrl2.clone();
+        move || {
+            let vals = signal(Vec::<String>::new());
+            let c_dis = signal(false);
+            let ctx = ToggleGroupContext::builder(ToggleGroupValue::controlled(vals))
+                .multiple(true)
+                .on_value_change(StringsChange::new(move |next, _| {
+                    vals.set(next);
+                }))
+                .build();
+            let cc = Rc::clone(&c_calls);
+            let ctrl_run = ctrl2.clone();
+            let tr = Rc::clone(&third_res);
+            view! {
+                <view>
+                    <ToggleGroup context={ctx} controller={ctrl2} aria:label="ThirdGroup">
+                        <Toggle
+                            group={ctx}
+                            value={String::from("a")}
+                            aria:label="ThA"
+                            on_pressed_change={BoolChange::new(move |_, _| {
+                                vals.set(vec![String::from("c")]);
+                                c_dis.set(true);
+                            })}
+                        >"A"</Toggle>
+                        <Toggle group={ctx} value={String::from("b")} aria:label="ThB">"B"</Toggle>
+                        <Toggle
+                            group={ctx}
+                            value={String::from("c")}
+                            disabled={c_dis}
+                            aria:label="ThC"
+                            on_pressed_change={BoolChange::new(move |_, _| {
+                                cc.set(cc.get() + 1);
+                            })}
+                        >"C"</Toggle>
+                    </ToggleGroup>
+                    <button
+                        aria:label="RunThird"
+                        on:click={move |_| {
+                            tr.borrow_mut()
+                                .push(ctrl_run.set_values(&[String::from("a"), String::from("b")]));
+                        }}
+                    >"RunThird"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount third");
+
+    rt2.click_label("RunThird").expect("run third");
+    assert_eq!(*third_res.borrow(), vec![false]);
+    assert_eq!(c_calls.get(), 0);
+    assert!(
+        snapshot(&rt2).find_label("ThC").expect("c").pressed(),
+        "disabled third member c must remain pressed"
+    );
+
+    // 3. 外层 `<Show>` 拟议替换失败时，幸存旧分支里的嵌套 `<Show>` 不得借残留 OutgoingOwnersGuard 挂载重复键。
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount(|| {
+        let outer = signal(false);
+        let inner = signal(false);
+        let bad_slider = zenui::ui::SliderContext::builder(0.0)
+            .min(10.0)
+            .max(0.0)
+            .build();
+        let outer_show = zenui::view::Children::from(move || {
+            Ok(MountPlan::new(vec![zenui::view::show(
+                outer,
+                move || view! { <zenui::ui::Slider context={bad_slider} /> },
+                Some(zenui::view::ChildrenFactory::from(move || {
+                    let ctx = ToggleGroupContext::new(ToggleGroupValue::default());
+                    let inner_show = zenui::view::Children::from(move || {
+                        Ok(MountPlan::new(vec![zenui::view::show(
+                            inner,
+                            move || {
+                                view! {
+                                    <Toggle group={ctx} value={String::from("a")} aria:label="DupA">"DupA"</Toggle>
+                                }
+                            },
+                            None,
+                        )]))
+                    });
+                    view! {
+                        <ToggleGroup context={ctx} aria:label="SurvivingGroup">
+                            <Toggle group={ctx} value={String::from("a")} aria:label="OldA">"OldA"</Toggle>
+                            {inner_show}
+                        </ToggleGroup>
+                    }
+                })),
+            )]))
+        });
+        view! {
+            <view>
+                {outer_show}
+                <button
+                    aria:label="FailAndDup"
+                    on:click={move |_| {
+                        outer.set(true);
+                        inner.set(true);
+                    }}
+                >"FailAndDup"</button>
+            </view>
+        }
+    })
+    .expect("mount dup check");
+
+    let rep3 = rt3.click_label("FailAndDup").expect("fail and dup");
+    assert!(!rep3.errors().is_empty());
+    let snap3 = snapshot(&rt3);
+    assert!(snap3.find_label("OldA").is_some());
+    assert!(
+        snap3.find_label("DupA").is_none(),
+        "duplicate key inside surviving branch must still be rejected when outer Show replacement fails"
+    );
+}

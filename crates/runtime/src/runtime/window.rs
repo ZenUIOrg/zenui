@@ -454,6 +454,7 @@ impl Runtime {
         tree: Option<Vec<MountedNode>>,
         pending_mark: usize,
         subtree_mark: element_ref::SubtreeStructureMark,
+        refreshed: bool,
     ) {
         with_state(|state| state.abort_window(key, activation, owner));
         if let Some(mut nodes) = tree {
@@ -469,7 +470,7 @@ impl Runtime {
         // 被放弃的 activation 不能把 factory/memo/cleanup 的错误旁路留给
         // 后续 turn：在收尾之后取走并清掉。失败的打开没有 turn 报告可以
         // 交付它们；已释放 Store 的读取器也在这里一并回收。
-        with_state(|state| {
+        let woke = with_state(|state| {
             state.fault = None;
             state.write_error = None;
             state.creation_error = None;
@@ -477,9 +478,18 @@ impl Runtime {
             state.structure_write_scopes.clear();
             state.refresh_errors.clear();
             state.turn.pending_errors.truncate(pending_mark);
-            state.subtree_structure.truncate(subtree_mark);
             state.prune_store_readers();
+            if !refreshed {
+                state.subtree_structure.truncate(subtree_mark);
+                false
+            } else {
+                state.prune_retired_pending_nodes();
+                state.flush_subtree_structure_changes()
+            }
         });
+        if woke && with_state(|state| !state.trees.is_empty()) {
+            let _ = self.refresh_internal();
+        }
         // 被放弃的挂载是最后一棵树时，之后没有绑定会再运行刷新 step 0 与
         // 值阶段：与其它无窗口入口一样立即结算延迟清理并丢弃已消费的提交
         // 日志。仍存活的树还要在下一步值阶段消费这份日志，不能提前丢弃。
@@ -801,18 +811,42 @@ impl Runtime {
                 Ok(Ok(plan)) => plan,
                 Ok(Err(error)) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None, pending_mark, subtree_mark);
+                    self.abort_open(
+                        key,
+                        activation,
+                        owner,
+                        None,
+                        pending_mark,
+                        subtree_mark,
+                        false,
+                    );
                     return Err(WindowError::Mount(error));
                 }
                 Err(panic) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None, pending_mark, subtree_mark);
+                    self.abort_open(
+                        key,
+                        activation,
+                        owner,
+                        None,
+                        pending_mark,
+                        subtree_mark,
+                        false,
+                    );
                     return Err(WindowError::Mount(MountError::Panic(panic)));
                 }
             };
             if let Some(id) = with_state(|state| state.missing_command_handler(key)) {
                 with_state(|state| state.binding_patches.rollback(patch_mark));
-                self.abort_open(key, activation, owner, None, pending_mark, subtree_mark);
+                self.abort_open(
+                    key,
+                    activation,
+                    owner,
+                    None,
+                    pending_mark,
+                    subtree_mark,
+                    false,
+                );
                 return Err(WindowError::Command(CommandError::MissingHandler(id)));
             }
             let tree = match with_tree_context(TreeSlot::Window(key), || {
@@ -821,7 +855,15 @@ impl Runtime {
                 Ok(tree) => tree,
                 Err(error) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None, pending_mark, subtree_mark);
+                    self.abort_open(
+                        key,
+                        activation,
+                        owner,
+                        None,
+                        pending_mark,
+                        subtree_mark,
+                        false,
+                    );
                     return Err(WindowError::Mount(error));
                 }
             };
@@ -834,6 +876,7 @@ impl Runtime {
                     Some(tree),
                     pending_mark,
                     subtree_mark,
+                    false,
                 );
                 return Err(WindowError::Mount(MountError::Context {
                     operation: fault.operation,
@@ -869,7 +912,15 @@ impl Runtime {
                         .remove(&TreeSlot::Window(key))
                         .map(|tree| tree.nodes)
                 });
-                self.abort_open(key, activation, owner, nodes, pending_mark, subtree_mark);
+                self.abort_open(
+                    key,
+                    activation,
+                    owner,
+                    nodes,
+                    pending_mark,
+                    subtree_mark,
+                    true,
+                );
                 return Err(WindowError::Mount(error));
             }
             with_state(|state| state.focused_window = Some(key));

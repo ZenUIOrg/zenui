@@ -1559,7 +1559,15 @@ impl State {
         if !deps.contains(&key) {
             deps.push(key);
         }
-        self.mark_node_dirty(tree, node, kind);
+        // 挂载期初次登记不推进响应式 `structure_invalidation_epoch`，避免新建结构节点误触发额外收敛轮次。
+        match kind {
+            crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
+                self.mark_value_node_dirty(tree, node);
+            }
+            crate::node::ConsumerKind::Structural => {
+                self.mark_structure_node_dirty(tree, node);
+            }
+        }
     }
 
     /// 节点卸载时移除它登记的全部消费者边与脏标记。

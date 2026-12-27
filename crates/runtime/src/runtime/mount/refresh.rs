@@ -77,10 +77,14 @@ impl Runtime {
                     result
                 }
                 MountedNode::Show(payload) => {
-                    // 只有来源写入/刚挂载的触发需要重跑；分支里的值绑定由
-                    // 自己的消费者边驱动，值阶段单独处理。
+                    // 只有来源写入/刚挂载且本轮尚未求值的触发需要重跑；
+                    // 本轮因失败/fault 保留在脏集里的节点不得消耗其下一轮重试标记，直接下钻保留分支。
                     let (node, dirty) = with_state(|state| {
-                        let node = state.nodes.show(*payload).node;
+                        let show = state.nodes.show(*payload);
+                        let node = show.node;
+                        if show.structure_round == state.refresh_round {
+                            return (node, false);
+                        }
                         let dirty = state
                             .nodes
                             .tree_of(node)
@@ -96,13 +100,17 @@ impl Runtime {
                         }
                         result
                     } else {
-                        // 自身触发未变时仍要下钻：分支里可能有独立变脏的嵌套触发。
+                        // 自身触发未变或本轮已求值时仍要下钻：分支里可能有独立变脏的嵌套触发。
                         self.refresh_show_branch_structure(*payload)
                     }
                 }
                 MountedNode::For(payload) => {
                     let (node, dirty) = with_state(|state| {
-                        let node = state.nodes.for_node(*payload).node;
+                        let for_node = state.nodes.for_node(*payload);
+                        let node = for_node.node;
+                        if for_node.structure_round == state.refresh_round {
+                            return (node, false);
+                        }
                         let dirty = state
                             .nodes
                             .tree_of(node)
@@ -563,8 +571,11 @@ impl Runtime {
         };
         let show = guard.data_mut();
         let round = with_state(|state| state.refresh_round);
-        // 同一触发每轮最多求值一次；本轮挂载的行/分支不会在尾随结构遍历里重跑。
+        // 同一触发每轮最多求值一次；本轮已求值（或直接挂载完成）的节点只下钻其保留分支。
         if show.structure_round == round {
+            if let Some(branch) = &mut show.active {
+                self.refresh_structure_nodes(&mut branch.children)?;
+            }
             return Ok(());
         }
         show.structure_round = round;
@@ -573,8 +584,15 @@ impl Runtime {
         let write_scope = StructureWriteScope::enter();
         let node = show.node;
         let binding = show.when;
-        let tree = with_state(|state| state.nodes.tree_of(node))
-            .expect("a mounted Show node belongs to a tree");
+        let tree = with_state(|state| {
+            let tree = state
+                .nodes
+                .tree_of(node)
+                .expect("a mounted Show node belongs to a tree");
+            // 直接挂载入口（`mount_node`）跳过 `refresh_structure_nodes`，在此统一清除本节点脏位。
+            state.take_structure_dirty(tree, node);
+            tree
+        });
         let (source, committed, skip) = with_state(|state| {
             let table = state
                 .nodes
@@ -676,119 +694,101 @@ impl Runtime {
         // 拟议分支的预挂载/预刷新会写补丁；被拒绝的分支必须把补丁和
         // dirty 标记回滚到拟议之前，快照与 revision 都保持原样。
         let speculation = with_state(|state| state.mark_speculation());
-        // factory 返回的 Children/Factory 节点在 mount_plan 中运行，嵌套
-        // 组件 setup 与预刷新也会执行用户代码；整个拟议结构都处于显式
-        // staging 作用域，发布前统一检查写入拒绝。
-        let _staging = StructureStagingGuard::enter();
-        let outgoing_owner = show.active.as_ref().map(|branch| branch.owner);
-        let outgoing_guard = OutgoingOwnersGuard::enter(outgoing_owner.as_slice());
-        let replacement = match wanted {
-            Some(which) => {
-                let owner = with_state(|state| state.create_owner(Some(show.owner)));
-                let factory = if which {
-                    &show.then
-                } else {
-                    show.fallback.as_ref().expect("fallback is present")
-                };
-                let mounted = with_owner(owner, || catch_panic(|| factory.mount()));
-                // Show 分支 factory 与行 factory 同属结构 staging；写入拒绝
-                // 让拟议分支整批失败，旧分支保持挂载。用户 panic 优先于写入
-                // 标记（标记仍被消费，不能泄漏），返回的 Err 则让写入拒绝
-                // 胜出，避免 setup 的 `?` 把同一个拒绝误报成 Reactive(Write)。
-                let structure_write = write_scope.take();
-                let plan = match mounted {
-                    Ok(Ok(plan)) => match structure_write {
-                        Some(error) => {
-                            with_state(|state| {
-                                state.dispose_owner(owner);
-                                state.rollback_speculation(speculation);
-                            });
-                            return self.reject_show_branch(show, error);
+        // 严格把 staging 与 `OutgoingOwnersGuard` 限定在拟议构建与预刷新内：
+        // 任一失败路径在释放拟议分支或刷新幸存旧分支之前必须先释放 `outgoing_guard`，
+        // 避免幸存旧分支里的组件误判 `owner.is_being_replaced() == true`。
+        let staged = {
+            let _staging = StructureStagingGuard::enter();
+            let outgoing_owner = show.active.as_ref().map(|branch| branch.owner);
+            let _outgoing_guard = OutgoingOwnersGuard::enter(outgoing_owner.as_slice());
+            let mut build_result: Result<
+                Option<MountedBranch>,
+                (Option<MountedBranch>, Option<u32>, MountError),
+            > = match wanted {
+                Some(which) => {
+                    let owner = with_state(|state| state.create_owner(Some(show.owner)));
+                    let factory = if which {
+                        &show.then
+                    } else {
+                        show.fallback.as_ref().expect("fallback is present")
+                    };
+                    let mounted = with_owner(owner, || catch_panic(|| factory.mount()));
+                    let structure_write = write_scope.take();
+                    let plan = match mounted {
+                        Ok(Ok(plan)) => match structure_write {
+                            Some(error) => Err((None, Some(owner), error)),
+                            None => Ok(plan),
+                        },
+                        Ok(Err(error)) => {
+                            Err((None, Some(owner), structure_write.unwrap_or(error)))
                         }
-                        None => plan,
-                    },
-                    Ok(Err(error)) => {
-                        with_state(|state| {
-                            state.dispose_owner(owner);
-                            state.rollback_speculation(speculation);
-                        });
-                        return self.reject_show_branch(show, structure_write.unwrap_or(error));
+                        Err(panic) => Err((None, Some(owner), MountError::Panic(panic))),
+                    };
+                    match plan {
+                        Ok(plan) => match self.mount_plan(plan, owner, Some(show.node)) {
+                            Ok(children) => Ok(Some(MountedBranch {
+                                which,
+                                owner,
+                                children,
+                            })),
+                            Err(error) => Err((
+                                None,
+                                Some(owner),
+                                structure_failure(error, write_scope.take()),
+                            )),
+                        },
+                        Err(err) => Err(err),
                     }
-                    Err(panic) => {
-                        with_state(|state| {
-                            state.dispose_owner(owner);
-                            state.rollback_speculation(speculation);
-                        });
-                        return self.reject_show_branch(show, MountError::Panic(panic));
-                    }
+                }
+                None => Ok(None),
+            };
+
+            // 先刷新拟议分支；失败时释放它并保留旧分支，结构提交是最后一步。
+            if let Ok(Some(mut branch)) = build_result {
+                let result = catch_panic(std::panic::AssertUnwindSafe(|| {
+                    self.refresh_nodes(&mut branch.children)
+                }));
+                let failure = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error),
+                    Err(panic) => Some(MountError::Panic(panic)),
                 };
-                let children = match self.mount_plan(plan, owner, Some(show.node)) {
-                    Ok(children) => children,
-                    Err(error) => {
-                        // mount_plan 自身失败已经拒绝了拟议结构；同一作用域里
-                        // 已记录的写入拒绝仍优先报告（panic 除外），不能让
-                        // 后来的挂载错误把它降级成静默丢弃。
-                        with_state(|state| {
-                            state.dispose_owner(owner);
-                            state.rollback_speculation(speculation);
-                        });
-                        return self.reject_show_branch(
-                            show,
-                            structure_failure(error, write_scope.take()),
-                        );
-                    }
-                };
-                Some(MountedBranch {
-                    which,
-                    owner,
-                    children,
-                })
+                if let Some(error) = failure {
+                    build_result = Err((
+                        Some(branch),
+                        None,
+                        structure_failure(error, write_scope.take()),
+                    ));
+                } else if let Some(error) = write_scope.take() {
+                    // 整个拟议分支（factory、mount_plan 展开与预刷新）已完整展开；
+                    // 发布前再检查一次 staging 写入拒绝。
+                    build_result = Err((Some(branch), None, error));
+                } else {
+                    build_result = Ok(Some(branch));
+                }
             }
-            None => None,
+            build_result
+        };
+        let replacement = match staged {
+            Ok(replacement) => replacement,
+            Err((failed_branch, failed_owner, error)) => {
+                if let Some(branch) = failed_branch {
+                    with_state(|state| {
+                        clear_history_in_nodes(state, &branch.children);
+                        state.dispose_owner(branch.owner);
+                        state.rollback_speculation(speculation);
+                        state.unmounts += 1;
+                    });
+                } else if let Some(owner) = failed_owner {
+                    with_state(|state| {
+                        state.dispose_owner(owner);
+                        state.rollback_speculation(speculation);
+                    });
+                }
+                return self.reject_show_branch(show, error);
+            }
         };
 
-        // 先刷新拟议分支；失败时释放它并保留旧分支，结构提交是最后一步。
-        let mut replacement = replacement;
-        if let Some(branch) = &mut replacement {
-            let result = catch_panic(std::panic::AssertUnwindSafe(|| {
-                self.refresh_nodes(&mut branch.children)
-            }));
-            let failure = match result {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error),
-                Err(panic) => Some(MountError::Panic(panic)),
-            };
-            if let Some(error) = failure {
-                // 预刷新失败已经拒绝拟议分支；同一分支展开里已记录的写入
-                // 拒绝优先于预刷新返回的错误（panic 除外）。
-                with_state(|state| {
-                    clear_history_in_nodes(state, &branch.children);
-                    state.dispose_owner(branch.owner);
-                    state.rollback_speculation(speculation);
-                    state.unmounts += 1;
-                });
-                return self.reject_show_branch(show, structure_failure(error, write_scope.take()));
-            }
-        }
-
-        // 整个拟议分支（factory、mount_plan 展开与预刷新）已完整展开；
-        // 发布前再检查一次。factory 之后才执行的 Children/Factory 节点、
-        // 嵌套组件 setup 与预刷新里的嵌套结构都可能在早期检查之后写入。
-        if replacement.is_some()
-            && let Some(error) = write_scope.take()
-        {
-            if let Some(branch) = &mut replacement {
-                with_state(|state| {
-                    clear_history_in_nodes(state, &branch.children);
-                    state.dispose_owner(branch.owner);
-                    state.rollback_speculation(speculation);
-                    state.unmounts += 1;
-                });
-            }
-            return self.reject_show_branch(show, error);
-        }
-
-        drop(outgoing_guard);
         if let Some(branch) = &show.active {
             with_state(|state| clear_history_in_nodes(state, &branch.children));
         }
@@ -855,9 +855,12 @@ impl Runtime {
         };
         let for_node = guard.data_mut();
         let round = with_state(|state| state.refresh_round);
-        // 同一触发每轮最多求值一次；本轮挂载的行不会在尾随结构遍历里重跑。
+        // 同一触发每轮最多求值一次；本轮已求值（或直接挂载完成）的节点只下钻其已提交行。
         if for_node.structure_round == round {
-            return Ok(());
+            return match self.refresh_committed_for_rows(for_node) {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
         for_node.structure_round = round;
         // 本次 For 求值的写入标记归属：行集来源、key 选择器、行 factory 与
@@ -865,8 +868,14 @@ impl Runtime {
         // 压入更深的作用域，只结算自己的标记。
         let write_scope = StructureWriteScope::enter();
         let node = for_node.node;
-        let tree = with_state(|state| state.nodes.tree_of(node))
-            .expect("a mounted For node belongs to a tree");
+        let tree = with_state(|state| {
+            let tree = state
+                .nodes
+                .tree_of(node)
+                .expect("a mounted For node belongs to a tree");
+            state.take_structure_dirty(tree, node);
+            tree
+        });
         // 1) 求值行集来源。源失败时保留最后一次提交的行；首次失败视为空列表。
         let mut source_error = None;
         let rows: Option<RowSet> = match for_node.rows {
@@ -1097,139 +1106,130 @@ impl Runtime {
         // 预挂载的 fresh 行会写入补丁和 dirty 标记；行挂载失败并释放时
         // 一起回滚，未提交的行不影响 revision。
         let speculation = with_state(|state| state.mark_speculation());
-        // 整批拟议行（行 factory、每个返回计划的 mount_plan 展开）都属于
-        // 结构 staging；写入拒绝在发布前统一检查。
-        let _staging = StructureStagingGuard::enter();
-        let outgoing_owners: Vec<u32> = if for_node.items.is_empty() {
-            Vec::new()
-        } else if let Some(rows) = &rows {
-            let mut next_live_ids = BTreeSet::new();
-            for index in first..first + count {
-                let id = rows.ids()[index];
-                if driver.row_live(id) {
-                    next_live_ids.insert(id);
+        // 严格把 staging 与 `OutgoingOwnersGuard` 限定在拟议行挂载与发布前检查内，
+        // 失败路径释放拟议行和刷新保留行之前先卸下守卫，避免保留行误判 `is_being_replaced`。
+        let mount_failure = {
+            let _staging = StructureStagingGuard::enter();
+            let outgoing_owners: Vec<u32> = if for_node.items.is_empty() {
+                Vec::new()
+            } else if let Some(rows) = &rows {
+                let mut next_live_ids = BTreeSet::new();
+                for index in first..first + count {
+                    let id = rows.ids()[index];
+                    if driver.row_live(id) {
+                        next_live_ids.insert(id);
+                    }
                 }
-            }
-            for_node
-                .items
-                .iter()
-                .filter(|(id, _)| !next_live_ids.contains(id))
-                .map(|(_, item)| item.owner)
-                .collect()
-        } else {
-            for_node.items.values().map(|item| item.owner).collect()
-        };
-        let outgoing_guard = OutgoingOwnersGuard::enter(&outgoing_owners);
-        let mut mount_failure = None;
-        if let Some(rows) = &rows {
-            for index in first..first + count {
-                let id = rows.ids()[index];
-                // 静态快照可能早于删除：已删除的行不再挂载，也不进入已提交顺序，
-                // 已挂载的旧项随普通卸载路径移除。遗留身份的完整策略属于行身份工作。
-                if !driver.row_live(id) {
-                    continue;
-                }
-                order.push(id);
-                if for_node.items.contains_key(&id) {
-                    row_indices.push((id, index));
-                    continue;
-                }
-                let owner = with_state(|state| state.create_owner(Some(for_node.owner)));
-                let snapshot = match catch_panic(|| driver.row_snapshot(id)) {
-                    Ok(Some(snapshot)) => snapshot,
-                    Ok(None) => {
-                        with_state(|state| state.dispose_owner(owner));
-                        order.pop();
+                for_node
+                    .items
+                    .iter()
+                    .filter(|(id, _)| !next_live_ids.contains(id))
+                    .map(|(_, item)| item.owner)
+                    .collect()
+            } else {
+                for_node.items.values().map(|item| item.owner).collect()
+            };
+            let _outgoing_guard = OutgoingOwnersGuard::enter(&outgoing_owners);
+            let mut mount_failure = None;
+            if let Some(rows) = &rows {
+                for index in first..first + count {
+                    let id = rows.ids()[index];
+                    // 静态快照可能早于删除：已删除的行不再挂载，也不进入已提交顺序，
+                    // 已挂载的旧项随普通卸载路径移除。遗留身份的完整策略属于行身份工作。
+                    if !driver.row_live(id) {
                         continue;
                     }
-                    Err(panic) => {
-                        with_state(|state| state.dispose_owner(owner));
-                        mount_failure = Some(MountError::Panic(panic));
-                        break;
+                    order.push(id);
+                    if for_node.items.contains_key(&id) {
+                        row_indices.push((id, index));
+                        continue;
                     }
-                };
-                let erased = ErasedRowView {
-                    id,
-                    store: ErasedStore {
-                        store: for_node.store,
-                    },
-                    row: snapshot,
-                };
-                let mounted = with_owner(owner, || catch_panic(|| driver.mount_row(erased)));
-                // 行 factory 是结构 staging 的用户入口：返回 Ok 也不能带着
-                // 被拒绝的写入提交；返回 Err 时写入拒绝优先，避免 setup 的
-                // `?` 误报为 Reactive(Write)；用户 panic 优先于写入标记。
-                let structure_write = write_scope.take();
-                let plan = match mounted {
-                    Ok(Ok(plan)) => match structure_write {
-                        Some(error) => {
+                    let owner = with_state(|state| state.create_owner(Some(for_node.owner)));
+                    let snapshot = match catch_panic(|| driver.row_snapshot(id)) {
+                        Ok(Some(snapshot)) => snapshot,
+                        Ok(None) => {
                             with_state(|state| state.dispose_owner(owner));
-                            mount_failure = Some(error);
+                            order.pop();
+                            continue;
+                        }
+                        Err(panic) => {
+                            with_state(|state| state.dispose_owner(owner));
+                            mount_failure = Some(MountError::Panic(panic));
                             break;
                         }
-                        None => plan,
-                    },
-                    Ok(Err(error)) => {
-                        with_state(|state| state.dispose_owner(owner));
-                        mount_failure = Some(
-                            structure_write
-                                .unwrap_or_else(|| MountError::FactoryFailed(Box::new(error))),
-                        );
-                        break;
-                    }
-                    Err(panic) => {
-                        with_state(|state| state.dispose_owner(owner));
-                        mount_failure = Some(MountError::FactoryPanicked(panic));
-                        break;
-                    }
-                };
-                let children = self.mount_plan(plan, owner, Some(for_node.node));
-                // 行 factory 返回的计划此时才展开：Children/Factory 节点与
-                // 嵌套组件 setup 都在 factory 检查之后运行。行的拟议结构
-                // 完成后再检查一次；mount_plan 自身失败时消费标记，保留
-                // 首个错误（包括 panic）。
-                let structure_write = write_scope.take();
-                let children = match children {
-                    Ok(children) => match structure_write {
-                        Some(error) => {
+                    };
+                    let erased = ErasedRowView {
+                        id,
+                        store: ErasedStore {
+                            store: for_node.store,
+                        },
+                        row: snapshot,
+                    };
+                    let mounted = with_owner(owner, || catch_panic(|| driver.mount_row(erased)));
+                    let structure_write = write_scope.take();
+                    let plan = match mounted {
+                        Ok(Ok(plan)) => match structure_write {
+                            Some(error) => {
+                                with_state(|state| state.dispose_owner(owner));
+                                mount_failure = Some(error);
+                                break;
+                            }
+                            None => plan,
+                        },
+                        Ok(Err(error)) => {
                             with_state(|state| state.dispose_owner(owner));
-                            mount_failure = Some(error);
+                            mount_failure = Some(
+                                structure_write
+                                    .unwrap_or_else(|| MountError::FactoryFailed(Box::new(error))),
+                            );
                             break;
                         }
-                        None => children,
-                    },
-                    Err(error) => {
-                        // 行 factory 返回的计划此时才展开；Children/Factory
-                        // 节点与嵌套 setup 的写入拒绝记录在同一 staging 作用域，
-                        // 优先于展开时遇到的错误（panic 除外）。
-                        with_state(|state| state.dispose_owner(owner));
-                        mount_failure = Some(structure_failure(error, structure_write));
-                        break;
-                    }
-                };
-                let instance = with_state(|state| {
-                    let instance = state.next_instance;
-                    state.next_instance += 1;
-                    instance
-                });
-                fresh.push((
-                    id,
-                    MountedItem {
-                        owner,
-                        row_index: index,
-                        instance,
-                        children,
-                    },
-                ));
+                        Err(panic) => {
+                            with_state(|state| state.dispose_owner(owner));
+                            mount_failure = Some(MountError::FactoryPanicked(panic));
+                            break;
+                        }
+                    };
+                    let children = self.mount_plan(plan, owner, Some(for_node.node));
+                    let structure_write = write_scope.take();
+                    let children = match children {
+                        Ok(children) => match structure_write {
+                            Some(error) => {
+                                with_state(|state| state.dispose_owner(owner));
+                                mount_failure = Some(error);
+                                break;
+                            }
+                            None => children,
+                        },
+                        Err(error) => {
+                            with_state(|state| state.dispose_owner(owner));
+                            mount_failure = Some(structure_failure(error, structure_write));
+                            break;
+                        }
+                    };
+                    let instance = with_state(|state| {
+                        let instance = state.next_instance;
+                        state.next_instance += 1;
+                        instance
+                    });
+                    fresh.push((
+                        id,
+                        MountedItem {
+                            owner,
+                            row_index: index,
+                            instance,
+                            children,
+                        },
+                    ));
+                }
             }
-        }
-        // 最后一道发布前检查：整批拟议行已经全部展开。任何在行检查之后
-        // 才落下的 staging 写入都让本批不提交，错误留在同一个 turn。
-        if rows.is_some()
-            && let Some(error) = write_scope.take()
-        {
-            mount_failure.get_or_insert(error);
-        }
+            if rows.is_some()
+                && let Some(error) = write_scope.take()
+            {
+                mount_failure.get_or_insert(error);
+            }
+            mount_failure
+        };
         if let Some(error) = mount_failure {
             // 先释放拟议预挂载行（释放过程中可能记录 `release_element_ref_binding`），
             // 再统一回滚补丁、dirty 标记与待派发子树结构队列。
@@ -1240,7 +1240,6 @@ impl Runtime {
             return Err(error);
         }
 
-        drop(outgoing_guard);
         let keep: BTreeSet<RowId> = order.iter().copied().collect();
         let removed: Vec<RowId> = for_node
             .items
