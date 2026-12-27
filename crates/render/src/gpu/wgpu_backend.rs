@@ -14,9 +14,9 @@ use zenui_gpu::{
     BindSlotResource, BufferDescriptor, BufferId, BufferUsages, ColorSpace, ColorSpaceSupportFlags,
     ComputePipelineDescriptor, ComputePipelineId, DeviceEpoch, DeviceRequest, Extent3d,
     ExternalTextureDesc, ExternalTextureHandle, GpuAdapterInfo, GpuError, LiveResourceCounts,
-    Origin3d, PowerPreference, PresentParams, PrimitiveTopology, ReadbackPixels, RenderBackend,
-    RenderDevice, RenderPipelineDescriptor, RenderPipelineId, RenderSurface, SamplerDescriptor,
-    SamplerId, ShaderSourcePayload, StaticBindLayoutDescriptor, SurfaceAlphaMode, SurfaceConfig,
+    PowerPreference, PresentParams, PrimitiveTopology, ReadbackPixels, RenderBackend, RenderDevice,
+    RenderPipelineDescriptor, RenderPipelineId, RenderSurface, SamplerDescriptor, SamplerId,
+    ShaderSourcePayload, StaticBindLayoutDescriptor, SurfaceAlphaMode, SurfaceConfig,
     TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureFormat, TextureId,
     TextureViewDescriptor, TextureViewId, TransientPoolStats, TransientResourceRole,
     UploadRingSlice, VertexStepMode,
@@ -30,7 +30,6 @@ use super::wgpu_conv::{
 };
 use super::wgpu_recorder::{
     PassBuffer, WgpuBorrowedRecorder, WgpuCommandBuffer, WgpuCommandRecorder,
-    validate_linear_texture_copy, validate_texture_copy_bounds,
 };
 
 static NEXT_WGPU_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -134,8 +133,8 @@ pub(super) struct ResourceTables {
     pub(super) samplers: HashMap<u64, wgpu::Sampler>,
     pub(super) bind_slot_layouts: HashMap<u64, wgpu::BindGroupLayout>,
     pub(super) bind_groups: HashMap<u64, wgpu::BindGroup>,
-    pub(super) render_pipelines: HashMap<u64, wgpu::RenderPipeline>,
-    pub(super) compute_pipelines: HashMap<u64, wgpu::ComputePipeline>,
+    pub(super) render_pipelines: HashMap<u64, (wgpu::RenderPipeline, u32)>,
+    pub(super) compute_pipelines: HashMap<u64, (wgpu::ComputePipeline, u32)>,
     pub(super) external_textures: HashMap<u64, (ExternalTextureHandle, ExternalTextureDesc)>,
     pub(super) transient_textures: HashMap<u64, (TransientResourceRole, u64)>,
     pub(super) aliasing_barriers_issued: u64,
@@ -182,7 +181,11 @@ impl WgpuDevice {
             max_texture_dimension_3d: limits.max_texture_dimension_3d,
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             min_storage_buffer_offset_alignment: limits.min_storage_buffer_offset_alignment,
-            max_root_constants_bytes: limits.max_immediate_size,
+            max_root_constants_bytes: if features.contains(wgpu::Features::IMMEDIATES) {
+                limits.max_immediate_size
+            } else {
+                0
+            },
             // `R16Float` 在 DX12/Metal/Vulkan/WebGPU 均原生保证线性滤波（`FLOAT32_FILTERABLE` 仅针对 32-bit 浮点纹理）。
             r16_float_linear_filtering: true,
             dual_source_blending: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
@@ -223,6 +226,11 @@ impl WgpuDevice {
         f(&tables)
     }
 
+    fn with_tables_write<R>(&self, f: impl FnOnce(&mut ResourceTables) -> R) -> R {
+        let mut tables = self.inner.tables.write().expect("wgpu tables lock");
+        f(&mut tables)
+    }
+
     pub(super) fn note_aliasing_barriers(&self, count: u64) {
         if count > 0 {
             let mut tables = self.inner.tables.write().expect("wgpu tables lock");
@@ -257,12 +265,7 @@ impl WgpuDevice {
     /// 临时将外部调用方传入的 `&wgpu::TextureView` 纳管为作用域 [`TextureViewId`]；离开作用域自动回收。
     pub(crate) fn adopt_external_view(&self, view: &wgpu::TextureView) -> AdoptedTextureView {
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .texture_views
-            .insert(raw, view.clone());
+        self.with_tables_write(|t| t.texture_views.insert(raw, view.clone()));
         AdoptedTextureView {
             device: self.clone(),
             id: TextureViewId::from_raw(raw).expect("non-zero id"),
@@ -297,17 +300,82 @@ impl WgpuDevice {
         )
     }
 
-    fn validate_root_constants_size(&self, bytes: u32) -> Result<(), GpuError> {
-        let align = wgpu::COPY_BUFFER_ALIGNMENT as u32;
-        let max_bytes = self.inner.capabilities.max_root_constants_bytes;
-        if !bytes.is_multiple_of(align) || bytes > max_bytes {
+    /// 在线程局部 `Internal` / `OutOfMemory` / `Validation` 错误作用域内执行 `wgpu` 调用，
+    /// 直接复用 `wgpu-core` 唯一真源校验并按 LIFO 顺序无阻塞回收首个错误（绝不触发默认错误处理器 panic）。
+    pub(super) fn with_error_scope_output<R>(
+        &self,
+        f: impl FnOnce() -> R,
+    ) -> (R, Option<GpuError>) {
+        let internal = self
+            .inner
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Internal);
+        let oom = self
+            .inner
+            .device
+            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self
+            .inner
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        let out = f();
+        let val_err = pollster::block_on(validation.pop());
+        let oom_err = pollster::block_on(oom.pop());
+        let int_err = pollster::block_on(internal.pop());
+        let err = if let Some(e) = val_err {
+            Some(GpuError::InvalidDescriptor {
+                message: e.to_string(),
+            })
+        } else if let Some(e) = oom_err {
+            Some(GpuError::OutOfMemory {
+                message: e.to_string(),
+            })
+        } else {
+            int_err.map(|e| GpuError::Validation {
+                message: e.to_string(),
+            })
+        };
+        (out, err)
+    }
+
+    pub(super) fn with_error_scope<R>(&self, f: impl FnOnce() -> R) -> Result<R, GpuError> {
+        let (out, err) = self.with_error_scope_output(f);
+        match err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    fn raw_buffer(&self, id: BufferId) -> Option<wgpu::Buffer> {
+        self.with_tables_read(|t| t.buffers.get(&id.raw()).cloned())
+    }
+
+    fn resolve_bind_group_layouts(
+        &self,
+        ids: &[BindSlotLayoutId],
+    ) -> Result<Vec<wgpu::BindGroupLayout>, GpuError> {
+        let max_bg = self.inner.device.limits().max_bind_groups as usize;
+        if ids.len() > max_bg {
             return Err(GpuError::InvalidDescriptor {
                 message: format!(
-                    "pipeline root_constants_bytes={bytes} violates 4-byte alignment or max_root_constants_bytes={max_bytes}"
+                    "bind_slot_layouts count {} exceeds max_bind_groups {max_bg}",
+                    ids.len()
                 ),
             });
         }
-        Ok(())
+        self.with_tables_read(|tables| {
+            ids.iter()
+                .map(|id| {
+                    tables
+                        .bind_slot_layouts
+                        .get(&id.raw())
+                        .cloned()
+                        .ok_or_else(|| GpuError::InvalidDescriptor {
+                            message: format!("unknown bind slot layout id {}", id.raw()),
+                        })
+                })
+                .collect()
+        })
     }
 }
 
@@ -352,67 +420,32 @@ impl RenderDevice for WgpuDevice {
                 message: String::from("buffer size must be non-zero"),
             });
         }
-        let buffer = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-            label: desc.label,
-            size: desc.size,
-            usage: to_wgpu_buffer_usages(desc.usage),
-            mapped_at_creation: false,
-        });
+        let buffer = self.with_error_scope(|| {
+            self.inner.device.create_buffer(&wgpu::BufferDescriptor {
+                label: desc.label,
+                size: desc.size,
+                usage: to_wgpu_buffer_usages(desc.usage),
+                mapped_at_creation: false,
+            })
+        })?;
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .buffers
-            .insert(raw, buffer);
+        self.with_tables_write(|t| t.buffers.insert(raw, buffer));
         Ok(BufferId::from_raw(raw).expect("non-zero id"))
     }
 
     fn destroy_buffer(&self, id: BufferId) {
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .buffers
-            .remove(&id.raw());
+        self.with_tables_write(|t| t.buffers.remove(&id.raw()));
     }
 
     fn write_buffer(&self, buffer: BufferId, offset: u64, data: &[u8]) -> Result<(), GpuError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let align = wgpu::COPY_BUFFER_ALIGNMENT;
-        if !offset.is_multiple_of(align) || !(data.len() as u64).is_multiple_of(align) {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!(
-                    "write_buffer offset ({offset}) and len ({}) must be multiples of {align}",
-                    data.len()
-                ),
-            });
-        }
-        let tables = self.inner.tables.read().expect("wgpu tables lock");
-        let buf = tables
-            .buffers
-            .get(&buffer.raw())
+        let buf = self
+            .raw_buffer(buffer)
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown buffer id {}", buffer.raw()),
             })?;
-        let end =
-            offset
-                .checked_add(data.len() as u64)
-                .ok_or_else(|| GpuError::InvalidDescriptor {
-                    message: String::from("write_buffer offset + len overflow"),
-                })?;
-        if end > buf.size() {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!(
-                    "write_buffer range {offset}..{end} exceeds buffer size {}",
-                    buf.size()
-                ),
-            });
-        }
-        self.inner.queue.write_buffer(buf, offset, data);
-        Ok(())
+        self.with_error_scope(|| {
+            self.inner.queue.write_buffer(&buf, offset, data);
+        })
     }
 
     fn stage_upload_slice(&self, alignment: u64, data: &[u8]) -> Result<UploadRingSlice, GpuError> {
@@ -511,39 +544,24 @@ impl RenderDevice for WgpuDevice {
     }
 
     fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Result<TextureId, GpuError> {
-        if desc.size.width == 0
-            || desc.size.height == 0
-            || desc.size.depth_or_array_layers == 0
-            || desc.mip_level_count == 0
-            || desc.sample_count == 0
-        {
-            return Err(GpuError::InvalidDescriptor {
-                message: String::from(
-                    "texture dimensions, mip levels and sample count must be > 0",
-                ),
-            });
-        }
-        let texture = self.inner.device.create_texture(&wgpu::TextureDescriptor {
-            label: desc.label,
-            size: wgpu::Extent3d {
-                width: desc.size.width,
-                height: desc.size.height,
-                depth_or_array_layers: desc.size.depth_or_array_layers,
-            },
-            mip_level_count: desc.mip_level_count,
-            sample_count: desc.sample_count,
-            dimension: to_wgpu_dimension(desc.dimension),
-            format: to_wgpu_format(desc.format),
-            usage: to_wgpu_texture_usages(desc.usage),
-            view_formats: &[],
-        });
+        let texture = self.with_error_scope(|| {
+            self.inner.device.create_texture(&wgpu::TextureDescriptor {
+                label: desc.label,
+                size: wgpu::Extent3d {
+                    width: desc.size.width,
+                    height: desc.size.height,
+                    depth_or_array_layers: desc.size.depth_or_array_layers,
+                },
+                mip_level_count: desc.mip_level_count,
+                sample_count: desc.sample_count,
+                dimension: to_wgpu_dimension(desc.dimension),
+                format: to_wgpu_format(desc.format),
+                usage: to_wgpu_texture_usages(desc.usage),
+                view_formats: &[],
+            })
+        })?;
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .textures
-            .insert(raw, texture);
+        self.with_tables_write(|t| t.textures.insert(raw, texture));
         Ok(TextureId::from_raw(raw).expect("non-zero id"))
     }
 
@@ -557,35 +575,28 @@ impl RenderDevice for WgpuDevice {
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown texture id {}", texture.raw()),
             })?;
-        let view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: desc.label,
-            format: desc.format.map(to_wgpu_format),
-            dimension: desc.dimension.map(to_wgpu_view_dimension),
-            ..Default::default()
-        });
+        let view = self.with_error_scope(|| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                label: desc.label,
+                format: desc.format.map(to_wgpu_format),
+                dimension: desc.dimension.map(to_wgpu_view_dimension),
+                ..Default::default()
+            })
+        })?;
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .texture_views
-            .insert(raw, view);
+        self.with_tables_write(|t| t.texture_views.insert(raw, view));
         Ok(TextureViewId::from_raw(raw).expect("non-zero id"))
     }
 
     fn destroy_texture(&self, id: TextureId) {
-        let mut tables = self.inner.tables.write().expect("wgpu tables lock");
-        tables.textures.remove(&id.raw());
-        tables.transient_textures.remove(&id.raw());
+        self.with_tables_write(|t| {
+            t.textures.remove(&id.raw());
+            t.transient_textures.remove(&id.raw());
+        });
     }
 
     fn destroy_texture_view(&self, id: TextureViewId) {
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .texture_views
-            .remove(&id.raw());
+        self.with_tables_write(|t| t.texture_views.remove(&id.raw()));
     }
 
     fn write_texture_region(
@@ -600,76 +611,53 @@ impl RenderDevice for WgpuDevice {
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown texture id {}", dst.texture.raw()),
             })?;
-        if !tex.usage().contains(wgpu::TextureUsages::COPY_DST) {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!(
-                    "write_texture_region dst texture {} lacks COPY_DST usage",
-                    dst.texture.raw()
-                ),
-            });
-        }
-        validate_texture_copy_bounds(&tex, dst.mip_level, dst.origin, extent)
-            .map_err(|message| GpuError::InvalidDescriptor { message })?;
-        let should_emit =
-            validate_linear_texture_copy(&tex, data.len() as u64, layout, extent, false, false)
-                .map_err(|message| GpuError::InvalidDescriptor { message })?;
-        if !should_emit {
-            return Ok(());
-        }
-        self.inner.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: dst.mip_level,
-                origin: wgpu::Origin3d {
-                    x: dst.origin.x,
-                    y: dst.origin.y,
-                    z: dst.origin.z,
+        self.with_error_scope(|| {
+            self.inner.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: dst.mip_level,
+                    origin: wgpu::Origin3d {
+                        x: dst.origin.x,
+                        y: dst.origin.y,
+                        z: dst.origin.z,
+                    },
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: layout.offset,
-                bytes_per_row: Some(layout.bytes_per_row),
-                rows_per_image: layout.rows_per_image,
-            },
-            wgpu::Extent3d {
-                width: extent.width,
-                height: extent.height,
-                depth_or_array_layers: extent.depth_or_array_layers,
-            },
-        );
-        Ok(())
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: layout.offset,
+                    bytes_per_row: Some(layout.bytes_per_row),
+                    rows_per_image: layout.rows_per_image,
+                },
+                wgpu::Extent3d {
+                    width: extent.width,
+                    height: extent.height,
+                    depth_or_array_layers: extent.depth_or_array_layers,
+                },
+            );
+        })
     }
 
     fn create_sampler(&self, desc: &SamplerDescriptor<'_>) -> Result<SamplerId, GpuError> {
-        let sampler = self.inner.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: desc.label,
-            address_mode_u: to_wgpu_address(desc.address_mode_u),
-            address_mode_v: to_wgpu_address(desc.address_mode_v),
-            address_mode_w: to_wgpu_address(desc.address_mode_w),
-            mag_filter: to_wgpu_filter(desc.mag_filter),
-            min_filter: to_wgpu_filter(desc.min_filter),
-            mipmap_filter: to_wgpu_mipmap_filter(desc.mipmap_filter),
-            ..Default::default()
-        });
+        let sampler = self.with_error_scope(|| {
+            self.inner.device.create_sampler(&wgpu::SamplerDescriptor {
+                label: desc.label,
+                address_mode_u: to_wgpu_address(desc.address_mode_u),
+                address_mode_v: to_wgpu_address(desc.address_mode_v),
+                address_mode_w: to_wgpu_address(desc.address_mode_w),
+                mag_filter: to_wgpu_filter(desc.mag_filter),
+                min_filter: to_wgpu_filter(desc.min_filter),
+                mipmap_filter: to_wgpu_mipmap_filter(desc.mipmap_filter),
+                ..Default::default()
+            })
+        })?;
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .samplers
-            .insert(raw, sampler);
+        self.with_tables_write(|t| t.samplers.insert(raw, sampler));
         Ok(SamplerId::from_raw(raw).expect("non-zero id"))
     }
 
     fn destroy_sampler(&self, id: SamplerId) {
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .samplers
-            .remove(&id.raw());
+        self.with_tables_write(|t| t.samplers.remove(&id.raw()));
     }
 
     fn create_bind_slot_layout(
@@ -686,49 +674,52 @@ impl RenderDevice for WgpuDevice {
                 count: None,
             })
             .collect();
-        let layout = self
-            .inner
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: desc.label,
-                entries: &entries,
-            });
+        let layout = self.with_error_scope(|| {
+            self.inner
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: desc.label,
+                    entries: &entries,
+                })
+        })?;
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .bind_slot_layouts
-            .insert(raw, layout);
+        self.with_tables_write(|t| t.bind_slot_layouts.insert(raw, layout));
         Ok(BindSlotLayoutId::from_raw(raw).expect("non-zero id"))
     }
 
     fn destroy_bind_slot_layout(&self, id: BindSlotLayoutId) {
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .bind_slot_layouts
-            .remove(&id.raw());
+        self.with_tables_write(|t| t.bind_slot_layouts.remove(&id.raw()));
     }
 
     fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> Result<BindGroupId, GpuError> {
-        let bind_group = self.with_tables_read(|tables| {
+        enum ResolvedBindResource {
+            Buffer {
+                buffer: wgpu::Buffer,
+                offset: u64,
+                size: Option<NonZeroU64>,
+            },
+            TextureView(wgpu::TextureView),
+            Sampler(wgpu::Sampler),
+        }
+
+        // 先克隆句柄再释放 `tables` 读锁，确保锁序严格满足 `tables -> wgpu`。
+        let (layout, resolved_entries) = self.with_tables_read(|tables| {
             let layout = tables
                 .bind_slot_layouts
                 .get(&desc.layout.raw())
+                .cloned()
                 .ok_or_else(|| GpuError::InvalidDescriptor {
                     message: format!("unknown bind slot layout id {}", desc.layout.raw()),
                 })?;
-            let mut entries = Vec::with_capacity(desc.entries.len());
+            let mut resolved = Vec::with_capacity(desc.entries.len());
             for entry in desc.entries {
-                let resource = match entry.resource {
+                let res = match entry.resource {
                     BindSlotResource::Buffer {
                         buffer,
                         offset,
                         size,
                     } => {
-                        let buf = tables.buffers.get(&buffer.raw()).ok_or_else(|| {
+                        let buf = tables.buffers.get(&buffer.raw()).cloned().ok_or_else(|| {
                             GpuError::InvalidDescriptor {
                                 message: format!("unknown buffer id {}", buffer.raw()),
                             }
@@ -741,120 +732,151 @@ impl RenderDevice for WgpuDevice {
                                     ),
                                 });
                             }
-                            Some(n) => {
-                                let end = offset.checked_add(n).ok_or_else(|| {
-                                    GpuError::InvalidDescriptor {
-                                        message: String::from(
-                                            "bind group buffer slice offset + size overflow",
-                                        ),
-                                    }
-                                })?;
-                                if end > buf.size() {
-                                    return Err(GpuError::InvalidDescriptor {
-                                        message: format!(
-                                            "bind group buffer slice {offset}..{end} exceeds buffer size {}",
-                                            buf.size()
-                                        ),
-                                    });
-                                }
-                                NonZeroU64::new(n)
-                            }
-                            None => {
-                                if offset >= buf.size() {
-                                    return Err(GpuError::InvalidDescriptor {
-                                        message: format!(
-                                            "bind group buffer offset {offset} exceeds buffer size {}",
-                                            buf.size()
-                                        ),
-                                    });
-                                }
-                                None
-                            }
+                            Some(n) => NonZeroU64::new(n),
+                            None => None,
                         };
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        ResolvedBindResource::Buffer {
                             buffer: buf,
                             offset,
                             size: non_zero_size,
-                        })
+                        }
                     }
                     BindSlotResource::TextureView(view_id) => {
-                        let view = tables.texture_views.get(&view_id.raw()).ok_or_else(|| {
-                            GpuError::InvalidDescriptor {
+                        let view = tables
+                            .texture_views
+                            .get(&view_id.raw())
+                            .cloned()
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
                                 message: format!("unknown texture view id {}", view_id.raw()),
-                            }
-                        })?;
-                        wgpu::BindingResource::TextureView(view)
+                            })?;
+                        ResolvedBindResource::TextureView(view)
                     }
                     BindSlotResource::Sampler(sampler_id) => {
-                        let sampler = tables.samplers.get(&sampler_id.raw()).ok_or_else(|| {
-                            GpuError::InvalidDescriptor {
-                                message: format!("unknown sampler id {}", sampler_id.raw()),
-                            }
-                        })?;
-                        wgpu::BindingResource::Sampler(sampler)
+                        let sampler =
+                            tables
+                                .samplers
+                                .get(&sampler_id.raw())
+                                .cloned()
+                                .ok_or_else(|| GpuError::InvalidDescriptor {
+                                    message: format!("unknown sampler id {}", sampler_id.raw()),
+                                })?;
+                        ResolvedBindResource::Sampler(sampler)
                     }
                 };
-                entries.push(wgpu::BindGroupEntry {
-                    binding: entry.binding,
-                    resource,
-                });
+                resolved.push((entry.binding, res));
             }
-            Ok(self
-                .inner
+            Ok((layout, resolved))
+        })?;
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = resolved_entries
+            .iter()
+            .map(|(binding, res)| wgpu::BindGroupEntry {
+                binding: *binding,
+                resource: match res {
+                    ResolvedBindResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    } => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer,
+                        offset: *offset,
+                        size: *size,
+                    }),
+                    ResolvedBindResource::TextureView(view) => {
+                        wgpu::BindingResource::TextureView(view)
+                    }
+                    ResolvedBindResource::Sampler(sampler) => {
+                        wgpu::BindingResource::Sampler(sampler)
+                    }
+                },
+            })
+            .collect();
+        let bind_group = self.with_error_scope(|| {
+            self.inner
                 .device
                 .create_bind_group(&wgpu::BindGroupDescriptor {
                     label: desc.label,
-                    layout,
+                    layout: &layout,
                     entries: &entries,
-                }))
+                })
         })?;
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .bind_groups
-            .insert(raw, bind_group);
+        self.with_tables_write(|t| t.bind_groups.insert(raw, bind_group));
         Ok(BindGroupId::from_raw(raw).expect("non-zero id"))
     }
 
     fn destroy_bind_group(&self, id: BindGroupId) {
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .bind_groups
-            .remove(&id.raw());
+        self.with_tables_write(|t| t.bind_groups.remove(&id.raw()));
     }
 
     fn create_render_pipeline(
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipelineId, GpuError> {
-        self.validate_root_constants_size(desc.root_constants_bytes)?;
         let ShaderSourcePayload::Wgsl(wgsl) = desc.shader.source else {
             return Err(GpuError::UnsupportedFeature {
                 feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
             });
         };
-        let module = self
-            .inner
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: desc.shader.label.or(desc.label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        let max_vb = self.inner.device.limits().max_vertex_buffers as usize;
+        if desc.vertex_buffers.len() > max_vb {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "vertex_buffers count {} exceeds max_vertex_buffers {max_vb}",
+                    desc.vertex_buffers.len()
+                ),
             });
-        let pipeline = self.with_tables_read(|tables| {
-            let mut bgls = Vec::with_capacity(desc.bind_slot_layouts.len());
-            for &layout_id in desc.bind_slot_layouts {
-                let bgl = tables
-                    .bind_slot_layouts
-                    .get(&layout_id.raw())
-                    .ok_or_else(|| GpuError::InvalidDescriptor {
-                        message: format!("unknown bind slot layout id {}", layout_id.raw()),
-                    })?;
-                bgls.push(Some(bgl));
-            }
+        }
+        let owned_bgls = self.resolve_bind_group_layouts(desc.bind_slot_layouts)?;
+        let bgls: Vec<Option<&wgpu::BindGroupLayout>> = owned_bgls.iter().map(Some).collect();
+        let attr_vecs: Vec<Vec<wgpu::VertexAttribute>> = desc
+            .vertex_buffers
+            .iter()
+            .map(|vb| {
+                vb.attributes
+                    .iter()
+                    .map(|a| wgpu::VertexAttribute {
+                        format: to_wgpu_vertex_format(a.format),
+                        offset: a.offset,
+                        shader_location: a.shader_location,
+                    })
+                    .collect()
+            })
+            .collect();
+        let vb_layouts: Vec<Option<wgpu::VertexBufferLayout<'_>>> = desc
+            .vertex_buffers
+            .iter()
+            .zip(attr_vecs.iter())
+            .map(|(vb, attrs)| {
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: vb.array_stride,
+                    step_mode: match vb.step_mode {
+                        VertexStepMode::Vertex => wgpu::VertexStepMode::Vertex,
+                        VertexStepMode::Instance => wgpu::VertexStepMode::Instance,
+                    },
+                    attributes: attrs,
+                })
+            })
+            .collect();
+        let targets: Vec<Option<wgpu::ColorTargetState>> = desc
+            .color_targets
+            .iter()
+            .map(|t| {
+                Some(wgpu::ColorTargetState {
+                    format: to_wgpu_format(t.format),
+                    blend: t.blend.to_blend_state().map(to_wgpu_blend_state),
+                    write_mask: to_wgpu_color_writes(t.write_mask),
+                })
+            })
+            .collect();
+        let depth_stencil = desc.depth_stencil.map(to_wgpu_depth_stencil);
+        let pipeline = self.with_error_scope(|| {
+            let module = self
+                .inner
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: desc.shader.label.or(desc.label),
+                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                });
             let pipeline_layout =
                 self.inner
                     .device
@@ -863,55 +885,13 @@ impl RenderDevice for WgpuDevice {
                         bind_group_layouts: &bgls,
                         immediate_size: desc.root_constants_bytes,
                     });
-            let attr_vecs: Vec<Vec<wgpu::VertexAttribute>> = desc
-                .vertex_buffers
-                .iter()
-                .map(|vb| {
-                    vb.attributes
-                        .iter()
-                        .map(|a| wgpu::VertexAttribute {
-                            format: to_wgpu_vertex_format(a.format),
-                            offset: a.offset,
-                            shader_location: a.shader_location,
-                        })
-                        .collect()
-                })
-                .collect();
-            let vb_layouts: Vec<Option<wgpu::VertexBufferLayout<'_>>> = desc
-                .vertex_buffers
-                .iter()
-                .zip(attr_vecs.iter())
-                .map(|(vb, attrs)| {
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: vb.array_stride,
-                        step_mode: match vb.step_mode {
-                            VertexStepMode::Vertex => wgpu::VertexStepMode::Vertex,
-                            VertexStepMode::Instance => wgpu::VertexStepMode::Instance,
-                        },
-                        attributes: attrs,
-                    })
-                })
-                .collect();
-            let targets: Vec<Option<wgpu::ColorTargetState>> = desc
-                .color_targets
-                .iter()
-                .map(|t| {
-                    Some(wgpu::ColorTargetState {
-                        format: to_wgpu_format(t.format),
-                        blend: t.blend.to_blend_state().map(to_wgpu_blend_state),
-                        write_mask: to_wgpu_color_writes(t.write_mask),
-                    })
-                })
-                .collect();
             let fragment = desc.shader.fragment_entry.map(|entry| wgpu::FragmentState {
                 module: &module,
                 entry_point: Some(entry),
                 targets: &targets,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             });
-            let depth_stencil = desc.depth_stencil.map(to_wgpu_depth_stencil);
-            Ok(self
-                .inner
+            self.inner
                 .device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: desc.label,
@@ -938,55 +918,39 @@ impl RenderDevice for WgpuDevice {
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
                     cache: None,
-                }))
+                })
         })?;
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .render_pipelines
-            .insert(raw, pipeline);
+        self.with_tables_write(|t| {
+            t.render_pipelines
+                .insert(raw, (pipeline, desc.root_constants_bytes))
+        });
         Ok(RenderPipelineId::from_raw(raw).expect("non-zero id"))
     }
 
     fn destroy_render_pipeline(&self, id: RenderPipelineId) {
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .render_pipelines
-            .remove(&id.raw());
+        self.with_tables_write(|t| t.render_pipelines.remove(&id.raw()));
     }
 
     fn create_compute_pipeline(
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
-        self.validate_root_constants_size(desc.root_constants_bytes)?;
         let ShaderSourcePayload::Wgsl(wgsl) = desc.shader.source else {
             return Err(GpuError::UnsupportedFeature {
                 feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
             });
         };
-        let module = self
-            .inner
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: desc.shader.label.or(desc.label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            });
-        let pipeline = self.with_tables_read(|tables| {
-            let mut bgls = Vec::with_capacity(desc.bind_slot_layouts.len());
-            for &layout_id in desc.bind_slot_layouts {
-                let bgl = tables
-                    .bind_slot_layouts
-                    .get(&layout_id.raw())
-                    .ok_or_else(|| GpuError::InvalidDescriptor {
-                        message: format!("unknown bind slot layout id {}", layout_id.raw()),
-                    })?;
-                bgls.push(Some(bgl));
-            }
+        let owned_bgls = self.resolve_bind_group_layouts(desc.bind_slot_layouts)?;
+        let bgls: Vec<Option<&wgpu::BindGroupLayout>> = owned_bgls.iter().map(Some).collect();
+        let pipeline = self.with_error_scope(|| {
+            let module = self
+                .inner
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: desc.shader.label.or(desc.label),
+                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                });
             let pipeline_layout =
                 self.inner
                     .device
@@ -995,8 +959,7 @@ impl RenderDevice for WgpuDevice {
                         bind_group_layouts: &bgls,
                         immediate_size: desc.root_constants_bytes,
                     });
-            Ok(self
-                .inner
+            self.inner
                 .device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: desc.label,
@@ -1005,25 +968,18 @@ impl RenderDevice for WgpuDevice {
                     entry_point: desc.shader.compute_entry,
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     cache: None,
-                }))
+                })
         })?;
         let raw = self.alloc_raw_id();
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .compute_pipelines
-            .insert(raw, pipeline);
+        self.with_tables_write(|t| {
+            t.compute_pipelines
+                .insert(raw, (pipeline, desc.root_constants_bytes))
+        });
         Ok(ComputePipelineId::from_raw(raw).expect("non-zero id"))
     }
 
     fn destroy_compute_pipeline(&self, id: ComputePipelineId) {
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .compute_pipelines
-            .remove(&id.raw());
+        self.with_tables_write(|t| t.compute_pipelines.remove(&id.raw()));
     }
 
     fn acquire_transient_texture(
@@ -1043,12 +999,7 @@ impl RenderDevice for WgpuDevice {
             .saturating_mul(u64::from(desc.size.height))
             .saturating_mul(u64::from(desc.size.depth_or_array_layers))
             .saturating_mul(u64::from(desc.format.bytes_per_pixel()));
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .transient_textures
-            .insert(tex_id.raw(), (role, bytes));
+        self.with_tables_write(|t| t.transient_textures.insert(tex_id.raw(), (role, bytes)));
         Ok((tex_id, view_id))
     }
 
@@ -1087,12 +1038,7 @@ impl RenderDevice for WgpuDevice {
         let raw = self.alloc_raw_id();
         let handle =
             ExternalTextureHandle::new(raw, 1, self.inner.epoch).expect("non-zero external id");
-        self.inner
-            .tables
-            .write()
-            .expect("wgpu tables lock")
-            .external_textures
-            .insert(raw, (handle, desc));
+        self.with_tables_write(|t| t.external_textures.insert(raw, (handle, desc)));
         Ok(handle)
     }
 
@@ -1120,14 +1066,15 @@ impl RenderDevice for WgpuDevice {
     }
 
     fn create_command_recorder(&self, label: Option<&str>) -> Self::Recorder {
-        let encoder = self
-            .inner
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
+        let (encoder, err) = self.with_error_scope_output(|| {
+            self.inner
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label })
+        });
         WgpuCommandRecorder {
             device: self.clone(),
             encoder,
-            pass_buf: PassBuffer::default(),
+            pass_buf: PassBuffer::with_error(err),
         }
     }
 
@@ -1137,8 +1084,9 @@ impl RenderDevice for WgpuDevice {
 
     fn submit(&self, command_buffer: Self::CommandBuffer) -> Result<(), GpuError> {
         let cb = command_buffer.0?;
-        self.inner.queue.submit(std::iter::once(cb));
-        Ok(())
+        self.with_error_scope(|| {
+            self.inner.queue.submit(std::iter::once(cb));
+        })
     }
 
     fn readback_texture(
@@ -1166,9 +1114,20 @@ impl RenderDevice for WgpuDevice {
                 ),
             });
         }
-        if !tex.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        if extent.width > tex.width()
+            || extent.height > tex.height()
+            || extent.depth_or_array_layers > tex.depth_or_array_layers()
+        {
             return Err(GpuError::InvalidDescriptor {
-                message: format!("readback texture {} lacks COPY_SRC usage", texture.raw()),
+                message: format!(
+                    "readback extent ({}, {}, {}) exceeds texture size ({}, {}, {})",
+                    extent.width,
+                    extent.height,
+                    extent.depth_or_array_layers,
+                    tex.width(),
+                    tex.height(),
+                    tex.depth_or_array_layers()
+                ),
             });
         }
         let bpp = format.bytes_per_pixel();
@@ -1190,59 +1149,56 @@ impl RenderDevice for WgpuDevice {
             .ok_or_else(|| GpuError::ReadbackFailed {
                 message: String::from("readback buffer size overflow"),
             })?;
-        let layout = TextureDataLayout {
-            offset: 0,
-            bytes_per_row,
-            rows_per_image: Some(extent.height),
-        };
-        validate_texture_copy_bounds(&tex, 0, Origin3d::ZERO, extent)
-            .and_then(|()| {
-                validate_linear_texture_copy(&tex, total_bytes, layout, extent, true, true)
-                    .map(|_| ())
+        let staging = self.with_error_scope(|| {
+            self.inner.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("zenui gpu readback staging"),
+                size: total_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
             })
-            .map_err(|message| GpuError::InvalidDescriptor { message })?;
-
-        let staging = self.inner.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("zenui gpu readback staging"),
-            size: total_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder =
-            self.inner
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("zenui gpu readback encoder"),
-                });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(extent.height),
+        })?;
+        let cmd = self.with_error_scope(|| {
+            let mut encoder =
+                self.inner
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("zenui gpu readback encoder"),
+                    });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            },
-            wgpu::Extent3d {
-                width: extent.width,
-                height: extent.height,
-                depth_or_array_layers: extent.depth_or_array_layers,
-            },
-        );
-        self.inner.queue.submit(std::iter::once(encoder.finish()));
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(extent.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: extent.width,
+                    height: extent.height,
+                    depth_or_array_layers: extent.depth_or_array_layers,
+                },
+            );
+            encoder.finish()
+        })?;
+        self.with_error_scope(|| {
+            self.inner.queue.submit(std::iter::once(cmd));
+        })?;
 
         let (tx, rx) = std::sync::mpsc::channel();
-        staging
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
+        self.with_error_scope(|| {
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+        })?;
         self.inner
             .device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -1313,6 +1269,7 @@ pub struct WgpuSurface<'window> {
     surface: wgpu::Surface<'window>,
     device: WgpuDevice,
     config: SurfaceConfig,
+    configured: bool,
 }
 
 /// [`WgpuSurface`] 获取的单帧后备缓冲，呈递或丢弃时自动注销临时纹理/视图句柄。
@@ -1334,10 +1291,12 @@ impl<'window> WgpuSurface<'window> {
     /// 包装已有 `wgpu::Surface`、关联 [`WgpuDevice`] 与初始表面配置。
     #[must_use]
     pub fn new(surface: wgpu::Surface<'window>, device: WgpuDevice, config: SurfaceConfig) -> Self {
+        let configured = surface.get_configuration().is_some();
         Self {
             surface,
             device,
             config,
+            configured,
         }
     }
 }
@@ -1367,44 +1326,63 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
             SurfaceAlphaMode::Opaque => wgpu::CompositeAlphaMode::Opaque,
             SurfaceAlphaMode::PreMultiplied => wgpu::CompositeAlphaMode::PreMultiplied,
         };
+        device.with_error_scope(|| {
+            self.surface.configure(
+                device.wgpu_device(),
+                &wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                    format: to_wgpu_format(config.format),
+                    width: config.width,
+                    height: config.height,
+                    present_mode: wgpu::PresentMode::Fifo,
+                    desired_maximum_frame_latency: config.buffer_count.saturating_sub(1).max(1),
+                    alpha_mode,
+                    view_formats: vec![],
+                    color_space: Default::default(),
+                },
+            );
+        })?;
         self.device = device.clone();
-        self.surface.configure(
-            device.wgpu_device(),
-            &wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
-                format: to_wgpu_format(config.format),
-                width: config.width,
-                height: config.height,
-                present_mode: wgpu::PresentMode::Fifo,
-                desired_maximum_frame_latency: config.buffer_count.saturating_sub(1).max(1),
-                alpha_mode,
-                view_formats: vec![],
-                color_space: Default::default(),
-            },
-        );
         self.config = config;
+        self.configured = true;
         Ok(())
     }
 
     fn acquire_next_frame(&mut self) -> AcquireOutcome<Self::Frame> {
-        let wrap = |frame: wgpu::SurfaceTexture| {
-            let view = frame
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
+        if !self.configured {
+            return AcquireOutcome::Validation;
+        }
+        let Ok(acquired) = self
+            .device
+            .with_error_scope(|| self.surface.get_current_texture())
+        else {
+            return AcquireOutcome::Validation;
+        };
+        let wrap = |frame: wgpu::SurfaceTexture| -> Option<WgpuSurfaceFrame> {
+            let view = self
+                .device
+                .with_error_scope(|| {
+                    frame
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default())
+                })
+                .ok()?;
             let (tex_id, view_id) = self
                 .device
                 .adopt_surface_texture(frame.texture.clone(), view);
-            WgpuSurfaceFrame {
+            Some(WgpuSurfaceFrame {
                 device: self.device.clone(),
                 frame: Some(frame),
                 tex_id,
                 view_id,
-            }
+            })
         };
-        match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => AcquireOutcome::Ok(wrap(frame)),
+        match acquired {
+            wgpu::CurrentSurfaceTexture::Success(frame) => {
+                wrap(frame).map_or(AcquireOutcome::Validation, AcquireOutcome::Ok)
+            }
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                AcquireOutcome::Suboptimal(wrap(frame))
+                wrap(frame).map_or(AcquireOutcome::Validation, AcquireOutcome::Suboptimal)
             }
             wgpu::CurrentSurfaceTexture::Timeout => AcquireOutcome::Timeout,
             wgpu::CurrentSurfaceTexture::Occluded => AcquireOutcome::Occluded,
@@ -1428,7 +1406,9 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
         frame.device.destroy_texture_view(frame.view_id);
         frame.device.destroy_texture(frame.tex_id);
         if let Some(surface_tex) = frame.frame.take() {
-            frame.device.wgpu_queue().present(surface_tex);
+            frame.device.with_error_scope(|| {
+                frame.device.wgpu_queue().present(surface_tex);
+            })?;
         }
         Ok(())
     }

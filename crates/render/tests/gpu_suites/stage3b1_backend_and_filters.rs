@@ -451,7 +451,7 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
     let dev = ctx.backend_device();
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 
-    // 1. `write_buffer` 拒绝非 4 字节对齐偏移/长度及越界写入（不 panic）。
+    // 1. `write_buffer` 拒绝非 4 字节对齐、越界、缺 `COPY_DST` 以及空切片绕过校验（不 panic）。
     let buf = dev
         .create_buffer(&BufferDescriptor {
             label: Some("stage3b1 validation buf"),
@@ -459,6 +459,13 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         })
         .expect("buf");
+    let buf_no_dst = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("stage3b1 no copy_dst"),
+            size: 16,
+            usage: BufferUsages::UNIFORM,
+        })
+        .expect("buf_no_dst");
     assert!(matches!(
         dev.write_buffer(buf, 2, &[0u8; 4]),
         Err(GpuError::InvalidDescriptor { .. })
@@ -469,6 +476,29 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
     ));
     assert!(matches!(
         dev.write_buffer(buf, 12, &[0u8; 8]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.write_buffer(buf_no_dst, 0, &[0u8; 4]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.write_buffer(buf_no_dst, 0, &[]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.write_buffer(buf, 2, &[]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.write_buffer(buf, 32, &[]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    dev.write_buffer(buf, 0, &[])
+        .expect("valid empty write_buffer should succeed");
+    dev.destroy_buffer(buf_no_dst);
+    assert!(matches!(
+        dev.write_buffer(buf_no_dst, 0, &[]),
         Err(GpuError::InvalidDescriptor { .. })
     ));
 
@@ -538,16 +568,18 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         dev.submit(dev.finish_recorder(same_buf_copy)),
         Err(GpuError::InvalidDescriptor { .. })
     ));
-    let mut bad_rc = dev.create_command_recorder(Some("bad root const"));
+    let mut bad_rc = dev.create_command_recorder(Some("bad root const outside pass"));
     bad_rc.set_root_constants(2, &[1, 2, 3]);
     assert!(matches!(
         dev.submit(dev.finish_recorder(bad_rc)),
         Err(GpuError::InvalidDescriptor { .. })
     ));
-    let mut empty_rc = dev.create_command_recorder(Some("empty root const"));
-    empty_rc.set_root_constants(0, &[]);
-    dev.submit(dev.finish_recorder(empty_rc))
-        .expect("empty root constants should be no-op");
+    let mut empty_rc_outside = dev.create_command_recorder(Some("empty root const outside pass"));
+    empty_rc_outside.set_root_constants(0, &[]);
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(empty_rc_outside)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
 
     use zenui_render::zenui_gpu::{
         Origin3d, TextureCopyOrigin, TextureDataLayout, TextureDimension,
@@ -707,6 +739,59 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         dev.submit(dev.finish_recorder(bad_3d_copy)),
         Err(GpuError::InvalidDescriptor { .. })
     ));
+    // 3D 同纹理非重叠 Z 切片拷贝符合 `wgpu-core` 语义（必须成功），重叠 Z 切片必须拒绝，D2<->D3 跨维度必须拒绝。
+    let mut ok_3d_z_copy = dev.create_command_recorder(Some("3d disjoint z copy"));
+    ok_3d_z_copy.copy_texture_region(
+        TextureCopyOrigin {
+            texture: tex_3d,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        TextureCopyOrigin {
+            texture: tex_3d,
+            mip_level: 0,
+            origin: Origin3d { x: 0, y: 0, z: 1 },
+        },
+        Extent3d::d3(4, 4, 1),
+    );
+    dev.submit(dev.finish_recorder(ok_3d_z_copy))
+        .expect("disjoint D3 z-slice same-texture copy should succeed");
+    let mut bad_3d_z_overlap = dev.create_command_recorder(Some("3d overlap z copy"));
+    bad_3d_z_overlap.copy_texture_region(
+        TextureCopyOrigin {
+            texture: tex_3d,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        TextureCopyOrigin {
+            texture: tex_3d,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        Extent3d::d3(4, 4, 1),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_3d_z_overlap)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let mut bad_d2_to_d3 = dev.create_command_recorder(Some("d2 to d3 cross dim copy"));
+    bad_d2_to_d3.copy_texture_region(
+        TextureCopyOrigin {
+            texture: tex_rgba,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        TextureCopyOrigin {
+            texture: tex_3d,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        Extent3d::d3(4, 4, 1),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_d2_to_d3)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
     // `Rgba16Float`（8B 纹素）要求缓冲偏移按 8 对齐；`R8Unorm`（1B 纹素）允许奇数偏移。
     let tex_fp16 = dev
         .create_texture(&TextureDescriptor::d2(
@@ -841,6 +926,26 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         dev.readback_texture(tex_rgba, Extent3d::d2(8, 4), TextureFormat::Rgba8Unorm),
         Err(GpuError::InvalidDescriptor { .. })
     ));
+    assert!(matches!(
+        dev.readback_texture(
+            tex_rgba,
+            Extent3d::d2(u32::MAX, 1),
+            TextureFormat::Rgba8Unorm
+        ),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.readback_texture(tex_rgba, Extent3d::d2(4, 4), TextureFormat::Bgra8Unorm),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.readback_texture(tex_d24, Extent3d::d2(4, 4), TextureFormat::Depth24Plus),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.readback_texture(tex_rgba, Extent3d::d2(0, 4), TextureFormat::Rgba8Unorm),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
     dev.destroy_texture(tex_d32);
     dev.destroy_texture(tex_d24);
     dev.destroy_texture(tex_r8);
@@ -849,6 +954,370 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
     dev.destroy_texture(tex_rgba);
     dev.destroy_buffer(buf_rw);
     dev.destroy_buffer(buf);
+
+    // 2c. 通道状态与资源创建全量校验（`wgpu` 单源错误作用域 + 客户端 panic 守卫），零 panic 且零句柄泄漏。
+    use zenui_render::zenui_gpu::{
+        BlendMode, ColorTargetState, ColorWrites, ComputePassDescriptor, IndexFormat,
+        PrimitiveTopology, RectU32, RenderPipelineDescriptor, ShaderModuleDescriptor,
+        ShaderSourcePayload, VertexBufferLayout, VertexStepMode, ViewportRect,
+    };
+    assert_eq!(dev.capabilities().max_root_constants_bytes, 0);
+    assert!(matches!(
+        dev.create_buffer(&BufferDescriptor {
+            label: Some("zero buf"),
+            size: 0,
+            usage: BufferUsages::UNIFORM,
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.create_buffer(&BufferDescriptor {
+            label: Some("huge buf"),
+            size: u64::MAX,
+            usage: BufferUsages::UNIFORM,
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.create_buffer(&BufferDescriptor {
+            label: Some("empty usage buf"),
+            size: 16,
+            usage: BufferUsages::EMPTY,
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.create_texture(&TextureDescriptor::d2(
+            Some("zero tex"),
+            0,
+            4,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::COPY_SRC,
+        )),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.create_texture(&TextureDescriptor {
+            label: Some("bad samples"),
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 1,
+            sample_count: 3,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+
+    let valid_wgsl = "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    let color_targets = [ColorTargetState {
+        format: TextureFormat::Rgba8Unorm,
+        blend: BlendMode::Replace,
+        write_mask: ColorWrites::ALL,
+    }];
+    let valid_shader = ShaderModuleDescriptor {
+        label: Some("stage3b1 minimal shader"),
+        source: ShaderSourcePayload::Wgsl(valid_wgsl),
+        vertex_entry: Some("vs"),
+        fragment_entry: Some("fs"),
+        compute_entry: None,
+        sha256: None,
+    };
+    let pipe = dev
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("stage3b1 minimal pipe"),
+            bind_slot_layouts: &[],
+            root_constants_bytes: 0,
+            shader: valid_shader,
+            vertex_buffers: &[],
+            topology: PrimitiveTopology::TriangleList,
+            color_targets: &color_targets,
+            depth_stencil: None,
+        })
+        .expect("minimal render pipeline");
+    // 无效 WGSL、超上限 bind_slot_layouts（守卫 `ArrayVec`）、超上限 vertex_buffers、无 `IMMEDIATES` 特性时非零根常量均返回 `InvalidDescriptor`。
+    assert!(matches!(
+        dev.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("bad wgsl"),
+            bind_slot_layouts: &[],
+            root_constants_bytes: 0,
+            shader: ShaderModuleDescriptor {
+                source: ShaderSourcePayload::Wgsl("not valid wgsl @@@"),
+                ..valid_shader
+            },
+            vertex_buffers: &[],
+            topology: PrimitiveTopology::TriangleList,
+            color_targets: &color_targets,
+            depth_stencil: None,
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let dummy_bgl = dev
+        .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+            label: Some("stage3b1 dummy bgl"),
+            entries: &[],
+        })
+        .expect("dummy bgl");
+    let too_many_bgls = [dummy_bgl; 9];
+    assert!(matches!(
+        dev.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("too many bgls"),
+            bind_slot_layouts: &too_many_bgls,
+            root_constants_bytes: 0,
+            shader: valid_shader,
+            vertex_buffers: &[],
+            topology: PrimitiveTopology::TriangleList,
+            color_targets: &color_targets,
+            depth_stencil: None,
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let too_many_vbs = [VertexBufferLayout {
+        array_stride: 4,
+        step_mode: VertexStepMode::Vertex,
+        attributes: &[],
+    }; 17];
+    assert!(matches!(
+        dev.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("too many vbs"),
+            bind_slot_layouts: &[],
+            root_constants_bytes: 0,
+            shader: valid_shader,
+            vertex_buffers: &too_many_vbs,
+            topology: PrimitiveTopology::TriangleList,
+            color_targets: &color_targets,
+            depth_stencil: None,
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("rc without feature"),
+            bind_slot_layouts: &[],
+            root_constants_bytes: 4,
+            shader: valid_shader,
+            vertex_buffers: &[],
+            topology: PrimitiveTopology::TriangleList,
+            color_targets: &color_targets,
+            depth_stencil: None,
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+
+    let pass_tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 pass test target"),
+            8,
+            8,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::RENDER_ATTACHMENT,
+        ))
+        .expect("pass_tex");
+    let pass_view = dev
+        .create_texture_view(pass_tex, &TextureViewDescriptor::default())
+        .expect("pass_view");
+    let pass_att = ColorAttachment {
+        view: pass_view,
+        load_op: LoadOp::Clear(ClearColor::TRANSPARENT),
+        store_op: StoreOp::Store,
+    };
+    let pass_desc = RenderPassDescriptor {
+        label: Some("stage3b1 state check pass"),
+        color_attachments: &[pass_att],
+        depth_stencil_attachment: None,
+        opacity_class: TargetOpacityClass::AlphaBearing,
+    };
+    let vb = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("stage3b1 vb"),
+            size: 16,
+            usage: BufferUsages::VERTEX,
+        })
+        .expect("vb");
+    let ib = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("stage3b1 ib"),
+            size: 16,
+            usage: BufferUsages::INDEX,
+        })
+        .expect("ib");
+    let ub = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("stage3b1 ub only"),
+            size: 16,
+            usage: BufferUsages::UNIFORM,
+        })
+        .expect("ub");
+    let empty_bg = dev
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("stage3b1 empty bg"),
+            layout: dummy_bgl,
+            entries: &[],
+        })
+        .expect("empty_bg");
+
+    let run_pass_err = |label: &str, f: &dyn Fn(&mut dyn CommandRecorder)| {
+        let mut r = dev.create_command_recorder(Some(label));
+        r.begin_render_pass(&pass_desc);
+        f(&mut r);
+        r.end_render_pass();
+        assert!(
+            matches!(
+                dev.submit(dev.finish_recorder(r)),
+                Err(GpuError::InvalidDescriptor { .. })
+            ),
+            "expected InvalidDescriptor for case: {label}"
+        );
+    };
+    run_pass_err("vb empty Some(0)", &|r| {
+        r.set_vertex_buffer(0, vb, 0, Some(0))
+    });
+    run_pass_err("vb empty offset==size", &|r| {
+        r.set_vertex_buffer(0, vb, 16, None)
+    });
+    run_pass_err("vb oob overflow", &|r| {
+        r.set_vertex_buffer(0, vb, u64::MAX, Some(4))
+    });
+    run_pass_err("vb missing VERTEX usage", &|r| {
+        r.set_vertex_buffer(0, ub, 0, None)
+    });
+    run_pass_err("vb unaligned offset", &|r| {
+        r.set_vertex_buffer(0, vb, 2, Some(4))
+    });
+    run_pass_err("vb slot oob", &|r| r.set_vertex_buffer(32, vb, 0, None));
+    run_pass_err("ib empty Some(0)", &|r| {
+        r.set_index_buffer(ib, IndexFormat::Uint16, 0, Some(0))
+    });
+    run_pass_err("ib empty offset==size", &|r| {
+        r.set_index_buffer(ib, IndexFormat::Uint32, 16, None)
+    });
+    run_pass_err("ib missing INDEX usage", &|r| {
+        r.set_index_buffer(ub, IndexFormat::Uint16, 0, None)
+    });
+    run_pass_err("ib u16 unaligned", &|r| {
+        r.set_index_buffer(ib, IndexFormat::Uint16, 1, Some(4))
+    });
+    run_pass_err("ib u32 unaligned", &|r| {
+        r.set_index_buffer(ib, IndexFormat::Uint32, 2, Some(4))
+    });
+    run_pass_err("viewport neg width", &|r| {
+        r.set_viewport(ViewportRect {
+            x: 0.0,
+            y: 0.0,
+            width: -1.0,
+            height: 4.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        })
+    });
+    run_pass_err("viewport nan", &|r| {
+        r.set_viewport(ViewportRect {
+            x: f32::NAN,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        })
+    });
+    run_pass_err("viewport inverted depth", &|r| {
+        r.set_viewport(ViewportRect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+            min_depth: 0.8,
+            max_depth: 0.2,
+        })
+    });
+    run_pass_err("scissor oob", &|r| {
+        r.set_scissor_rect(RectU32::new(0, 0, 16, 8))
+    });
+    run_pass_err("bind slot group oob", &|r| {
+        r.set_bind_slots(16, empty_bg, &[])
+    });
+    run_pass_err("root const before pipeline", &|r| {
+        r.set_root_constants(0, &[])
+    });
+    run_pass_err("root const nonzero on zero-limit pipe", &|r| {
+        r.set_pipeline(pipe);
+        r.set_root_constants(0, &[0u8; 4]);
+    });
+    run_pass_err("root const offset>0 on zero-limit pipe", &|r| {
+        r.set_pipeline(pipe);
+        r.set_root_constants(4, &[]);
+    });
+    run_pass_err("draw inverted vertices", &|r| {
+        r.set_pipeline(pipe);
+        r.draw(std::ops::Range { start: 5, end: 2 }, 0..1);
+    });
+    run_pass_err("draw_indexed inverted indices", &|r| {
+        r.set_pipeline(pipe);
+        r.draw_indexed(std::ops::Range { start: 3, end: 1 }, 0, 0..1);
+    });
+    run_pass_err("dispatch inside render pass", &|r| r.dispatch(1, 1, 1));
+    // 合法通道内绑定管线后空根常量返回 `Ok(())`（不触发 DX12 `immediates_info.unwrap()`）。
+    let mut ok_pass = dev.create_command_recorder(Some("ok empty root const"));
+    ok_pass.begin_render_pass(&pass_desc);
+    ok_pass.set_pipeline(pipe);
+    ok_pass.set_root_constants(0, &[]);
+    ok_pass.end_render_pass();
+    dev.submit(dev.finish_recorder(ok_pass))
+        .expect("empty root constants with bound pipeline should succeed");
+    // 计算通道内误调图形绘制必须锁存 `InvalidDescriptor`。
+    let mut bad_cp = dev.create_command_recorder(Some("draw in compute pass"));
+    bad_cp.begin_compute_pass(&ComputePassDescriptor {
+        label: Some("cp mismatch"),
+    });
+    bad_cp.draw(0..3, 0..1);
+    bad_cp.end_compute_pass();
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_cp)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+
+    dev.destroy_bind_group(empty_bg);
+    dev.destroy_bind_slot_layout(dummy_bgl);
+    dev.destroy_buffer(ub);
+    dev.destroy_buffer(ib);
+    dev.destroy_buffer(vb);
+    dev.destroy_texture_view(pass_view);
+    dev.destroy_texture(pass_tex);
+    dev.destroy_render_pipeline(pipe);
+
+    // 2d. 多线程并发错误作用域隔离：坏调用线程绝不污染并发正常线程。
+    let dev_ok = dev.clone();
+    let dev_err = dev.clone();
+    let t_err = std::thread::spawn(move || {
+        for _ in 0..32 {
+            assert!(matches!(
+                dev_err.create_buffer(&BufferDescriptor {
+                    label: None,
+                    size: u64::MAX,
+                    usage: BufferUsages::UNIFORM,
+                }),
+                Err(GpuError::InvalidDescriptor { .. })
+            ));
+        }
+    });
+    let t_ok = std::thread::spawn(move || {
+        for _ in 0..32 {
+            let b = dev_ok
+                .create_buffer(&BufferDescriptor {
+                    label: Some("concurrent ok buf"),
+                    size: 16,
+                    usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
+                })
+                .expect("concurrent valid create_buffer must not observe sibling error");
+            dev_ok
+                .write_buffer(b, 0, &[1, 2, 3, 4])
+                .expect("concurrent valid write_buffer must succeed");
+            dev_ok.destroy_buffer(b);
+        }
+    });
+    t_err.join().expect("err thread");
+    t_ok.join().expect("ok thread");
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 
     // 3. `stage_upload_slice`：支持非 4 字节数据长度与非 4 字节对齐要求、拒绝 0 对齐、帧内扩容延退旧缓冲并在 `reset_upload_ring` 回收。
     assert!(matches!(
