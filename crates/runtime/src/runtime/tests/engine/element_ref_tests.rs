@@ -1066,3 +1066,1639 @@ fn unmounting_dynamic_active_descendant_target_without_element_ref_clears_relati
         "active_descendant must clear immediately when target unmounts"
     );
 }
+
+#[test]
+fn compare_document_order_tracks_show_insertion_and_nested_containers() {
+    use std::cmp::Ordering;
+
+    type OrderResult = Result<Option<Ordering>, ElementRefError>;
+    let order_log: Rc<RefCell<Vec<OrderResult>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let order_log = Rc::clone(&order_log);
+        move || {
+            let show_first = signal(false);
+            let parent_ref = element_ref();
+            let first_ref = element_ref();
+            let second_ref = element_ref();
+            let log_check = Rc::clone(&order_log);
+            view! {
+                <view ref={parent_ref}>
+                    <Show when={move || show_first.get()}>
+                        <view>
+                            <button ref={first_ref} aria:label="first">"First"</button>
+                        </view>
+                    </Show>
+                    <button ref={second_ref} aria:label="second">"Second"</button>
+                    <button aria:label="show" on:click={move || show_first.set(true)}>"Show"</button>
+                    <button
+                        aria:label="probe"
+                        on:click={move || {
+                            let mut out = log_check.borrow_mut();
+                            out.clear();
+                            out.push(first_ref.compare_document_order(second_ref));
+                            out.push(second_ref.compare_document_order(first_ref));
+                            out.push(parent_ref.compare_document_order(second_ref));
+                            out.push(second_ref.compare_document_order(second_ref));
+                        }}
+                    >"Probe"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    // 动态分支未挂载前 first_ref 未绑定，应返回 Err(Unbound)。
+    app.click_label("probe").expect("probe before show");
+    assert_eq!(
+        *order_log.borrow(),
+        vec![
+            Err(ElementRefError::Unbound),
+            Err(ElementRefError::Unbound),
+            Ok(Some(Ordering::Less)),
+            Ok(Some(Ordering::Equal)),
+        ]
+    );
+
+    // 动态挂载位于 second 之前的 first 后，文档序应为 first < second。
+    app.click_label("show").expect("show first");
+    app.click_label("probe").expect("probe after show");
+    assert_eq!(
+        *order_log.borrow(),
+        vec![
+            Ok(Some(Ordering::Less)),
+            Ok(Some(Ordering::Greater)),
+            Ok(Some(Ordering::Less)),
+            Ok(Some(Ordering::Equal)),
+        ]
+    );
+}
+
+#[test]
+fn compare_document_order_staging_no_payload_reentrant_and_for_reorder() {
+    use std::cmp::Ordering;
+    use zenui_core::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ItemRow {
+        key: &'static str,
+    }
+    impl Row for ItemRow {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<ItemRow> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui_core::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &ItemRow) -> bool {
+            true
+        }
+    }
+
+    type OrderResult = Result<Option<Ordering>, ElementRefError>;
+    let setup_result: Rc<RefCell<Option<OrderResult>>> = Rc::new(RefCell::new(None));
+    let staging_result: Rc<RefCell<Option<OrderResult>>> = Rc::new(RefCell::new(None));
+    let reorder_results: Rc<RefCell<Vec<OrderResult>>> = Rc::new(RefCell::new(Vec::new()));
+    let reentrant_refs: Rc<RefCell<Option<(ElementRef, ElementRef)>>> = Rc::new(RefCell::new(None));
+
+    #[component]
+    fn SetupProbe(
+        a: ElementRef,
+        b: ElementRef,
+        slot: Rc<RefCell<Option<OrderResult>>>,
+    ) -> MountResult<MountPlan> {
+        *slot.borrow_mut() = Some(a.compare_document_order(b));
+        view! { <view /> }
+    }
+
+    #[component]
+    fn StagedShowProbe(
+        committed: ElementRef,
+        slot: Rc<RefCell<Option<OrderResult>>>,
+    ) -> MountResult<MountPlan> {
+        let staged = element_ref();
+        // 嵌套组件在父 `<Show>` 暂存分支提交前执行，不能凭单边命中编造顺序。
+        #[component]
+        fn Inner(
+            committed: ElementRef,
+            staged: ElementRef,
+            slot: Rc<RefCell<Option<OrderResult>>>,
+        ) -> MountResult<MountPlan> {
+            *slot.borrow_mut() = Some(committed.compare_document_order(staged));
+            view! { <view /> }
+        }
+        view! {
+            <view>
+                <button ref={staged} aria:label="staged">"Staged"</button>
+                <Inner committed={committed} staged={staged} slot={slot} />
+            </view>
+        }
+    }
+
+    let schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (id_a, _) = store.insert(ItemRow { key: "a" }).expect("insert a");
+    let (id_b, _) = store.insert(ItemRow { key: "b" }).expect("insert b");
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let setup_result = Rc::clone(&setup_result);
+        let staging_result = Rc::clone(&staging_result);
+        let reorder_results = Rc::clone(&reorder_results);
+        let reentrant_refs = Rc::clone(&reentrant_refs);
+        let store = store.clone();
+        move || {
+            let a_ref = element_ref();
+            let b_ref = element_ref();
+            let show_staged = signal(false);
+            let rows = store.rows(AllFilter).expect("rows");
+            let row_refs: Rc<RefCell<Vec<(&'static str, ElementRef)>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let row_refs_probe = Rc::clone(&row_refs);
+            let store_reorder = store.clone();
+            *reentrant_refs.borrow_mut() = Some((a_ref, b_ref));
+            let staged_show = zenui_view::Children::from(move || {
+                let slot = Rc::clone(&staging_result);
+                Ok(MountPlan::new(vec![zenui_view::show(
+                    show_staged,
+                    move || {
+                        let slot = Rc::clone(&slot);
+                        view! { <StagedShowProbe committed={a_ref} slot={slot} /> }
+                    },
+                    None,
+                )]))
+            });
+            view! {
+                <view>
+                    <button ref={a_ref} aria:label="a">"A"</button>
+                    <button ref={b_ref} aria:label="b">"B"</button>
+                    <SetupProbe a={a_ref} b={b_ref} slot={setup_result} />
+                    {staged_show}
+                    <For each={rows} key={|r: &ItemRow| r.key}>
+                        {move |row: RowView<ItemRow>| {
+                            let r = element_ref();
+                            row_refs.borrow_mut().push((row.key(), r));
+                            view! { <button ref={r} aria:label={once(row.key().to_owned())}>{once(row.key().to_owned())}</button> }
+                        }}
+                    </For>
+                    <button aria:label="open-staged" on:click={move || show_staged.set(true)}>"Open"</button>
+                    <button aria:label="reorder" on:click={move || {
+                        let _ = store_reorder.reorder(&[id_b, id_a]);
+                    }}>"Reorder"</button>
+                    <button aria:label="probe-for" on:click={move || {
+                        let refs = row_refs_probe.borrow();
+                        let ra = refs.iter().find(|(k, _)| *k == "a").expect("a").1;
+                        let rb = refs.iter().find(|(k, _)| *k == "b").expect("b").1;
+                        reorder_results.borrow_mut().push(ra.compare_document_order(rb));
+                    }}>"ProbeFor"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    // 1. LCA 尚未提交 payload (`NO_PAYLOAD`) 时安全返回 Ok(None)，不越界 panic。
+    assert_eq!(*setup_result.borrow(), Some(Ok(None)));
+
+    // 2. `<Show>` 暂存分支中已提交节点与未提交节点比较返回 Ok(None)，不编造顺序。
+    app.click_label("open-staged").expect("open staged");
+    assert_eq!(*staging_result.borrow(), Some(Ok(None)));
+
+    // 3. Keyed `<For>` 纯重排后，compare_document_order 立即反映新顺序。
+    app.click_label("probe-for").expect("probe before reorder");
+    app.click_label("reorder").expect("reorder");
+    app.click_label("probe-for").expect("probe after reorder");
+    assert_eq!(
+        *reorder_results.borrow(),
+        vec![Ok(Some(Ordering::Less)), Ok(Some(Ordering::Greater))]
+    );
+
+    // 4. `State` 处于可变借用中重入调用返回 `Err(Reentrant)` 而非 `WrongRuntime`。
+    let (a_ref, b_ref) = reentrant_refs.borrow().expect("refs");
+    let state = Rc::clone(&app.state);
+    crate::context::install(&state, || {
+        let _borrowed = state.borrow_mut();
+        assert_eq!(
+            a_ref.compare_document_order(b_ref),
+            Err(ElementRefError::Reentrant)
+        );
+    });
+}
+
+#[test]
+fn owner_is_being_replaced_and_subtree_structure_tracking_zero_leak() {
+    use zenui_core::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RowItem {
+        key: &'static str,
+    }
+    impl Row for RowItem {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<RowItem> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui_core::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &RowItem) -> bool {
+            true
+        }
+    }
+
+    let owner_a: Rc<Cell<Option<Owner>>> = Rc::new(Cell::new(None));
+    let owner_sibling: Rc<Cell<Option<Owner>>> = Rc::new(Cell::new(None));
+    let swap_observations: Rc<RefCell<Vec<(bool, bool, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let watched_runs = Rc::new(Cell::new(0_u32));
+    let unrelated_runs = Rc::new(Cell::new(0_u32));
+
+    #[component]
+    fn RecordOwner(slot: Rc<Cell<Option<Owner>>>) -> MountResult<MountPlan> {
+        let cx = mount_cx()?;
+        slot.set(Some(cx.owner()));
+        view! { <view /> }
+    }
+
+    #[component]
+    fn ReplacementProbe(
+        old_owner: Rc<Cell<Option<Owner>>>,
+        sibling_owner: Rc<Cell<Option<Owner>>>,
+        log: Rc<RefCell<Vec<(bool, bool, bool)>>>,
+    ) -> MountResult<MountPlan> {
+        let cx = mount_cx()?;
+        let old_replacing = old_owner.get().is_some_and(Owner::is_being_replaced);
+        let sib_replacing = sibling_owner.get().is_some_and(Owner::is_being_replaced);
+        let self_replacing = cx.owner().is_being_replaced();
+        log.borrow_mut()
+            .push((old_replacing, sib_replacing, self_replacing));
+        view! { <view /> }
+    }
+
+    let schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (id_a, _) = store.insert(RowItem { key: "a" }).expect("a");
+    let (id_b, _) = store.insert(RowItem { key: "b" }).expect("b");
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let owner_a = Rc::clone(&owner_a);
+        let owner_sibling = Rc::clone(&owner_sibling);
+        let swap_observations = Rc::clone(&swap_observations);
+        let watched_runs = Rc::clone(&watched_runs);
+        let unrelated_runs = Rc::clone(&unrelated_runs);
+        let store = store.clone();
+        move || {
+            let swap = signal(false);
+            let show_watched = signal(true);
+            let watched_root = element_ref();
+            let unrelated_root = element_ref();
+            let rows = store.rows(AllFilter).expect("rows");
+            let store_reorder = store.clone();
+            let w_runs = Rc::clone(&watched_runs);
+            let u_runs = Rc::clone(&unrelated_runs);
+            let watched_text = memo(move || {
+                watched_root.track_subtree_structure();
+                w_runs.set(w_runs.get() + 1);
+                format!("w={}", w_runs.get())
+            });
+            let unrelated_text = memo(move || {
+                unrelated_root.track_subtree_structure();
+                u_runs.set(u_runs.get() + 1);
+                format!("u={}", u_runs.get())
+            });
+            let owner_a_fb = Rc::clone(&owner_a);
+            let owner_a_then = Rc::clone(&owner_a);
+            let owner_sib_then = Rc::clone(&owner_sibling);
+            let swap_obs_then = Rc::clone(&swap_observations);
+            let swap_show = zenui_view::Children::from(move || {
+                let oa_then = Rc::clone(&owner_a_then);
+                let os_then = Rc::clone(&owner_sib_then);
+                let lg_then = Rc::clone(&swap_obs_then);
+                let oa_fb = Rc::clone(&owner_a_fb);
+                Ok(MountPlan::new(vec![zenui_view::show(
+                    swap,
+                    move || {
+                        let oa = Rc::clone(&oa_then);
+                        let os = Rc::clone(&os_then);
+                        let lg = Rc::clone(&lg_then);
+                        view! {
+                            <ReplacementProbe
+                                old_owner={oa}
+                                sibling_owner={os}
+                                log={lg}
+                            />
+                        }
+                    },
+                    Some(zenui_view::ChildrenFactory::from(move || {
+                        let oa = Rc::clone(&oa_fb);
+                        view! { <RecordOwner slot={oa} /> }
+                    })),
+                )]))
+            });
+            let reversed = Cell::new(false);
+            view! {
+                <view>
+                    <RecordOwner slot={Rc::clone(&owner_sibling)} />
+                    {swap_show}
+                    <Show when={move || show_watched.get()}>
+                        <view ref={watched_root}>
+                            <text>{watched_text}</text>
+                            <For each={rows.clone()} key={|r: &RowItem| r.key}>
+                                {move |row: RowView<RowItem>| view! { <text>{once(row.key().to_owned())}</text> }}
+                            </For>
+                        </view>
+                    </Show>
+                    <view ref={unrelated_root}>
+                        <text>{unrelated_text}</text>
+                    </view>
+                    <button aria:label="do-swap" on:click={move || swap.set(true)}>"Swap"</button>
+                    <button aria:label="do-reorder" on:click={move || {
+                        let next = !reversed.get();
+                        reversed.set(next);
+                        let order = if next { [id_b, id_a] } else { [id_a, id_b] };
+                        let _ = store_reorder.reorder(&order);
+                    }}>"Reorder"</button>
+                    <button aria:label="toggle-watched" on:click={move || show_watched.set(!show_watched.get())}>"Toggle"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    // 1. `<Show>` 替换暂存期内仅即将被替换的旧分支 owner 返回 `is_being_replaced() == true`。
+    app.click_label("do-swap").expect("swap");
+    assert_eq!(*swap_observations.borrow(), vec![(true, false, false)]);
+    assert!(!owner_sibling.get().expect("sib").is_being_replaced());
+
+    // 2. 纯 `<For>` 重排在同一 turn 唤醒其祖先 `track_subtree_structure` 观察者，不唤醒无关兄弟观察者。
+    let before_w = watched_runs.get();
+    let before_u = unrelated_runs.get();
+    app.click_label("do-reorder").expect("reorder");
+    assert!(
+        watched_runs.get() > before_w,
+        "ancestor SubtreeStructure watcher must recompute in the same turn on For reorder"
+    );
+    assert_eq!(
+        unrelated_runs.get(),
+        before_u,
+        "unrelated sibling SubtreeStructure watcher must not be woken"
+    );
+
+    // 3. 反复挂载/卸载后外层观察者按 ElementRef 槽位持续存活，重挂后继续唤醒且零存储增长。
+    app.click_label("toggle-watched").expect("unmount watched");
+    let baseline = app.storage_report();
+    assert_eq!(
+        app.state.borrow().subtree_structure.watchers.len(),
+        2,
+        "outer watcher stays registered by ElementRef slot while alive"
+    );
+    for _ in 0..3 {
+        app.click_label("toggle-watched").expect("remount watched");
+        let after_remount_w = watched_runs.get();
+        app.click_label("do-reorder")
+            .expect("reorder after remount");
+        assert!(
+            watched_runs.get() > after_remount_w,
+            "remounted watched root must resume waking SubtreeStructure watcher on For reorder"
+        );
+        app.click_label("toggle-watched").expect("unmount watched");
+        let after = app.storage_report();
+        assert_eq!(after.dep_entries, baseline.dep_entries);
+        assert_eq!(after.consumer_edges, baseline.consumer_edges);
+        assert_eq!(app.state.borrow().subtree_structure.watchers.len(), 2);
+    }
+}
+
+#[test]
+fn subtree_structure_initial_show_structural_consumer_sibling_error_and_owner_cleanup() {
+    use zenui_core::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Item {
+        key: &'static str,
+    }
+    impl Row for Item {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllItems;
+    impl FilterSpec<Item> for AllItems {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui_core::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &Item) -> bool {
+            true
+        }
+    }
+    #[component]
+    fn NestedWatcher() -> MountResult<MountPlan> {
+        let local_root = element_ref();
+        let text = memo(move || {
+            local_root.track_subtree_structure();
+            String::from("nested-watcher")
+        });
+        view! {
+            <view ref={local_root}>
+                <text>{text}</text>
+            </view>
+        }
+    }
+    #[component]
+    fn FailingBranch() -> MountResult<MountPlan> {
+        Err(MountError::Component("boom"))
+    }
+
+    let schema = SchemaBuilder::new()
+        .filter(AllItems)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (id_a, _) = store.insert(Item { key: "a" }).expect("a");
+    let (id_b, _) = store.insert(Item { key: "b" }).expect("b");
+    let rows = store.rows(AllItems).expect("rows");
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let store_rev = store.clone();
+        let rows = rows.clone();
+        move || {
+            let root_ref = element_ref();
+            let ref_a = element_ref();
+            let ref_b = element_ref();
+            let show_nested = signal(true);
+            let show_fail = signal(false);
+            let show_extra = signal(false);
+            let show_target = signal(true);
+            let ref_extra = element_ref();
+            let target_ref = element_ref();
+            let target_status = memo(move || {
+                target_ref.track_subtree_structure();
+                if matches!(
+                    target_ref.compare_document_order(target_ref),
+                    Ok(Some(std::cmp::Ordering::Equal))
+                ) {
+                    String::from("target=mounted")
+                } else {
+                    String::from("target=unmounted")
+                }
+            });
+            // 挂在 `<Show when={true}>` 内，首次预刷新时 `root_ref` 尚未绑定。
+            let order_text = memo(move || {
+                root_ref.track_subtree_structure();
+                match ref_a.compare_document_order(ref_b) {
+                    Ok(Some(std::cmp::Ordering::Less)) => String::from("order=a<b"),
+                    Ok(Some(std::cmp::Ordering::Greater)) => String::from("order=b<a"),
+                    _ => String::from("order=unbound"),
+                }
+            });
+            let is_a_first = memo(move || {
+                root_ref.track_subtree_structure();
+                matches!(
+                    ref_a.compare_document_order(ref_b),
+                    Ok(Some(std::cmp::Ordering::Less))
+                )
+            });
+            let extra_text = memo(move || {
+                root_ref.track_subtree_structure();
+                match ref_extra.compare_document_order(ref_a) {
+                    Ok(Some(std::cmp::Ordering::Less)) => String::from("extra<a"),
+                    Ok(Some(std::cmp::Ordering::Greater)) => String::from("a<extra"),
+                    _ => String::from("extra=none"),
+                }
+            });
+            let store_click = store_rev.clone();
+            let rows_view = rows.clone();
+            view! {
+                <view>
+                    <view ref={root_ref}>
+                        <Show when={move || true}>
+                            <text>{order_text}</text>
+                        </Show>
+                        <Show
+                            when={is_a_first}
+                            fallback={move || view! { <text>"branch=b-first"</text> }}
+                        >
+                            <text>"branch=a-first"</text>
+                        </Show>
+                        <Show when={move || show_extra.get()}>
+                            <button ref={ref_extra} aria:label="Extra">"Extra"</button>
+                        </Show>
+                        <text>{extra_text}</text>
+                        <For each={rows_view} key={|r: &Item| r.key}>
+                            {move |row: RowView<Item>| {
+                                let target = if row.key() == "a" { ref_a } else { ref_b };
+                                view! { <button ref={target}>{once(row.key().to_owned())}</button> }
+                            }}
+                        </For>
+                    </view>
+                    <Show when={move || show_nested.get()}>
+                        <NestedWatcher />
+                    </Show>
+                    <Show when={move || show_fail.get()}>
+                        <FailingBranch />
+                    </Show>
+                    <text>{target_status}</text>
+                    <Show when={move || show_target.get()}>
+                        <view ref={target_ref} />
+                    </Show>
+                    <button
+                        aria:label="toggle-target"
+                        on:click={move || show_target.set(!show_target.get())}
+                    >"ToggleTarget"</button>
+                    <button
+                        aria:label="flip-order"
+                        on:click={move || {
+                            let _ = store_click.reorder(&[id_b, id_a]);
+                        }}
+                    >"Flip"</button>
+                    <button
+                        aria:label="commit-and-fail"
+                        on:click={move || {
+                            show_extra.set(true);
+                            show_fail.set(true);
+                        }}
+                    >"CommitAndFail"</button>
+                    <button
+                        aria:label="hide-nested"
+                        on:click={move || show_nested.set(false)}
+                    >"HideNested"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    // 1. 初始挂载期 `<Show when={true}>` 子树在 `bind_element_ref` 补派发后立即收敛为真实文档序。
+    assert!(
+        app.texts().iter().any(|t| t == "order=a<b"),
+        "initial mount must flush bind_element_ref watchers: {:?}",
+        app.texts()
+    );
+    assert!(app.texts().iter().any(|t| t == "branch=a-first"));
+    assert!(app.texts().iter().any(|t| t == "target=mounted"));
+    assert_eq!(app.state.borrow().subtree_structure.watchers.len(), 3);
+
+    // 1b. 被观察的 ElementRef 卸载/重挂时，外层存活观察者在同一 turn 立即感知 Unbound 与重新挂载。
+    app.click_label("toggle-target").expect("unmount target");
+    assert!(
+        app.texts().iter().any(|t| t == "target=unmounted"),
+        "surviving outer watcher must recompute to unmounted in the same turn: {:?}",
+        app.texts()
+    );
+    app.click_label("toggle-target").expect("remount target");
+    assert!(
+        app.texts().iter().any(|t| t == "target=mounted"),
+        "surviving outer watcher must recompute to mounted after remount: {:?}",
+        app.texts()
+    );
+
+    // 2. `<For>` 重排在同一 turn 内不仅刷新值文本，还驱动依赖 `SubtreeStructure` 的 `<Show>` 切分支。
+    app.click_label("flip-order").expect("flip order");
+    assert!(
+        app.texts().iter().any(|t| t == "order=b<a"),
+        "order text must update in same turn: {:?}",
+        app.texts()
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "branch=b-first"),
+        "structural Show driven by SubtreeStructure watcher must switch in same turn: {:?}",
+        app.texts()
+    );
+
+    // 3. 兄弟 `<Show>` 返回 typed MountError 时，前序已提交分支的子树结构通知不得被吞掉。
+    let err_report = app.click_label("commit-and-fail").expect("commit and fail");
+    assert!(!err_report.errors().is_empty());
+    assert!(
+        app.texts().iter().any(|t| t == "extra<a"),
+        "committed sibling Show must still wake SubtreeStructure watchers despite sibling MountError: {:?}",
+        app.texts()
+    );
+
+    // 4. 嵌套 owner 卸载后，其局部 ElementRef 观察者与 watchers 集合彻底回收。
+    app.click_label("hide-nested").expect("hide nested");
+    assert_eq!(
+        app.state.borrow().subtree_structure.watchers.len(),
+        2,
+        "disposing nested owner must release its SubtreeStructure watcher slot"
+    );
+}
+
+#[test]
+fn fixpoint_retry_disposal_cross_window_staged_abort_and_outgoing_guard() {
+    use crate::window::WindowSpec;
+    use std::cmp::Ordering;
+    use zenui_core::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Item {
+        key: &'static str,
+    }
+    impl Row for Item {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<Item> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui_core::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &Item) -> bool {
+            true
+        }
+    }
+
+    // --- T1 & T5: Pass 1+ 保留失败 Show 重试位、下钻保留分支内嵌套 Show，并及时卸下 OutgoingOwnersGuard ---
+    #[component]
+    fn FailOnceBranch(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+        if armed.get() {
+            return Err(MountError::Component("transient"));
+        }
+        view! { <text>"recovered"</text> }
+    }
+    #[component]
+    fn RecordOwnerCmp(slot: Rc<Cell<Option<Owner>>>) -> MountResult<MountPlan> {
+        let cx = mount_cx()?;
+        slot.set(Some(cx.owner()));
+        view! { <view /> }
+    }
+    #[component]
+    fn CheckNotReplacing(
+        old_owner: Rc<Cell<Option<Owner>>>,
+        observed: Rc<RefCell<Vec<bool>>>,
+    ) -> MountResult<MountPlan> {
+        let flag = old_owner.get().is_some_and(Owner::is_being_replaced);
+        observed.borrow_mut().push(flag);
+        view! { <text>"nested-switched"</text> }
+    }
+
+    let schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (id_a, _) = store.insert(Item { key: "a" }).expect("a");
+    let (id_b, _) = store.insert(Item { key: "b" }).expect("b");
+    let fail_armed = Rc::new(Cell::new(true));
+    let fallback_owner: Rc<Cell<Option<Owner>>> = Rc::new(Cell::new(None));
+    let nested_replacing_obs: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let mut t1_app = Runtime::with_clock(FakeClock::new());
+    t1_app
+        .mount({
+            let store = store.clone();
+            let fail_armed = Rc::clone(&fail_armed);
+            let fallback_owner = Rc::clone(&fallback_owner);
+            let nested_replacing_obs = Rc::clone(&nested_replacing_obs);
+            move || {
+                let root_ref = element_ref();
+                let show_outer = signal(false);
+                let show_nested = signal(false);
+                let ref_a = element_ref();
+                let ref_b = element_ref();
+                let rows = store.rows(AllFilter).expect("rows");
+                let a_first = memo(move || {
+                    root_ref.track_subtree_structure();
+                    matches!(ref_a.compare_document_order(ref_b), Ok(Some(Ordering::Less)))
+                });
+                let outer_show = zenui_view::Children::from({
+                    let fail_armed = Rc::clone(&fail_armed);
+                    let fallback_owner = Rc::clone(&fallback_owner);
+                    let nested_replacing_obs = Rc::clone(&nested_replacing_obs);
+                    move || {
+                        let fail_armed = Rc::clone(&fail_armed);
+                        let fallback_owner = Rc::clone(&fallback_owner);
+                        let nested_replacing_obs = Rc::clone(&nested_replacing_obs);
+                        Ok(MountPlan::new(vec![zenui_view::show(
+                            show_outer,
+                            move || {
+                                let a = Rc::clone(&fail_armed);
+                                view! { <FailOnceBranch armed={a} /> }
+                            },
+                            Some(zenui_view::ChildrenFactory::from(move || {
+                                let fb_owner = Rc::clone(&fallback_owner);
+                                let fb_owner_nested = Rc::clone(&fallback_owner);
+                                let obs = Rc::clone(&nested_replacing_obs);
+                                let nested = zenui_view::Children::from(move || {
+                                    let fb_owner_nested = Rc::clone(&fb_owner_nested);
+                                    let obs = Rc::clone(&obs);
+                                    Ok(MountPlan::new(vec![zenui_view::show(
+                                        show_nested,
+                                        move || {
+                                            let f = Rc::clone(&fb_owner_nested);
+                                            let o = Rc::clone(&obs);
+                                            view! { <CheckNotReplacing old_owner={f} observed={o} /> }
+                                        },
+                                        Some(zenui_view::ChildrenFactory::from(|| {
+                                            view! { <text>"nested-idle"</text> }
+                                        })),
+                                    )]))
+                                });
+                                view! {
+                                    <view>
+                                        <RecordOwnerCmp slot={fb_owner} />
+                                        {nested}
+                                    </view>
+                                }
+                            })),
+                        )]))
+                    }
+                });
+                let store_flip = store.clone();
+                view! {
+                    <view ref={root_ref}>
+                        {outer_show}
+                        <Show when={a_first} fallback={|| view! { <text>"order=b-first"</text> }}>
+                            <text>"order=a-first"</text>
+                        </Show>
+                        <For each={rows} key={|r: &Item| r.key}>
+                            {move |row: RowView<Item>| {
+                                let r = if row.key() == "a" { ref_a } else { ref_b };
+                                view! { <button ref={r}>{once(row.key().to_owned())}</button> }
+                            }}
+                        </For>
+                        <button
+                            aria:label="trigger-all"
+                            on:click={move || {
+                                show_outer.set(true);
+                                show_nested.set(true);
+                                let _ = store_flip.reorder(&[id_b, id_a]);
+                            }}
+                        >"Trigger"</button>
+                        <button aria:label="noop" on:click={|| {}}>"Noop"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount t1");
+
+    assert!(t1_app.texts().iter().any(|t| t == "order=a-first"));
+    let rep1 = t1_app.click_label("trigger-all").expect("turn 1");
+    assert!(
+        !rep1.errors().is_empty(),
+        "outer Show must report transient error"
+    );
+    assert!(
+        t1_app.texts().iter().any(|t| t == "order=b-first"),
+        "Pass 1 must converge watcher-driven Show: {:?}",
+        t1_app.texts()
+    );
+    assert!(
+        t1_app.texts().iter().any(|t| t == "nested-switched"),
+        "surviving fallback branch nested Show must still converge: {:?}",
+        t1_app.texts()
+    );
+    assert_eq!(
+        *nested_replacing_obs.borrow(),
+        vec![false],
+        "OutgoingOwnersGuard must be dropped before reject_show_branch refreshes surviving branch"
+    );
+
+    fail_armed.set(false);
+    let rep2 = t1_app.click_label("noop").expect("turn 2 retry");
+    assert!(
+        rep2.errors().is_empty(),
+        "retry must succeed: {:?}",
+        rep2.errors()
+    );
+    assert!(
+        t1_app.texts().iter().any(|t| t == "recovered"),
+        "Pass 1+ must preserve failed Show retry dirty bit for next turn: {:?}",
+        t1_app.texts()
+    );
+
+    // --- T2: 跨子树释放同一 turn 收敛前序 `<Show>` 与 `KeySelector` ---
+    let mut t2_app = Runtime::with_clock(FakeClock::new());
+    t2_app
+        .mount(|| {
+            let show_owner = signal(true);
+            let armed = signal(false);
+            let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+            let ref_slot: Rc<RefCell<Option<ElementRef>>> = Rc::new(RefCell::new(None));
+            let sig_for_memo = Rc::clone(&sig_slot);
+            let ref_for_memo = Rc::clone(&ref_slot);
+            let sig_alive = memo(move || {
+                if !armed.get() {
+                    return true;
+                }
+                sig_for_memo
+                    .borrow()
+                    .is_some_and(|s| s.try_get() == Ok(true))
+            });
+            let ref_alive = memo(move || {
+                if !armed.get() {
+                    return true;
+                }
+                let Some(el) = *ref_for_memo.borrow() else {
+                    return false;
+                };
+                el.track_subtree_structure();
+                el.anchor().is_ok()
+            });
+            let sel_key = memo(move || sig_alive.get().then_some(1_u32));
+            let sel = crate::key_selector(sel_key);
+            let is_live_sel = sel.watch(1_u32);
+            let owner_show = zenui_view::Children::from(move || {
+                let ss = Rc::clone(&sig_slot);
+                let rs = Rc::clone(&ref_slot);
+                Ok(MountPlan::new(vec![zenui_view::show(
+                    show_owner,
+                    move || {
+                        let owned_sig = signal(true);
+                        let owned_ref = element_ref();
+                        *ss.borrow_mut() = Some(owned_sig);
+                        *rs.borrow_mut() = Some(owned_ref);
+                        view! { <view ref={owned_ref} /> }
+                    },
+                    None,
+                )]))
+            });
+            view! {
+                <view>
+                    <Show when={sig_alive} fallback={|| view! { <text>"sig=gone"</text> }}>
+                        <text>"sig=alive"</text>
+                    </Show>
+                    <Show when={ref_alive} fallback={|| view! { <text>"ref=gone"</text> }}>
+                        <text>"ref=alive"</text>
+                    </Show>
+                    <Show when={is_live_sel} fallback={|| view! { <text>"sel=gone"</text> }}>
+                        <text>"sel=alive"</text>
+                    </Show>
+                    {owner_show}
+                    <button aria:label="arm" on:click={move || armed.set(true)}>"Arm"</button>
+                    <button aria:label="drop" on:click={move || show_owner.set(false)}>"Drop"</button>
+                </view>
+            }
+        })
+        .expect("mount t2");
+
+    t2_app.click_label("arm").expect("arm");
+    assert!(t2_app.texts().iter().any(|t| t == "sig=alive"));
+    assert!(t2_app.texts().iter().any(|t| t == "ref=alive"));
+    assert!(t2_app.texts().iter().any(|t| t == "sel=alive"));
+    t2_app.click_label("drop").expect("drop owner");
+    assert!(
+        t2_app.texts().iter().any(|t| t == "sig=gone")
+            && t2_app.texts().iter().any(|t| t == "ref=gone")
+            && t2_app.texts().iter().any(|t| t == "sel=gone"),
+        "inline cross-subtree disposal must converge earlier Show and KeySelector in same turn: {:?}",
+        t2_app.texts()
+    );
+
+    // --- T3 & T4b: 跨窗口（树 "a" 早于树 "b"）同一 turn 收敛 + 失败 open_window_at 解绑回滚 ---
+    let mut t3_app = Runtime::with_clock(FakeClock::new());
+    let (shared_root, shared_a, shared_b, shared_abort) = t3_app
+        .setup(|| (element_ref(), element_ref(), element_ref(), element_ref()))
+        .expect("shared refs");
+    let win_schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let win_store = RowStore::new(win_schema);
+    let (wa, _) = win_store.insert(Item { key: "a" }).expect("wa");
+    let (wb, _) = win_store.insert(Item { key: "b" }).expect("wb");
+    t3_app
+        .declare_windows({
+            let win_store = win_store.clone();
+            move |catalog| {
+                catalog.window(WindowSpec::new("a").primary(), move |_| {
+                    let order_text = memo(move || {
+                        shared_root.track_subtree_structure();
+                        match shared_a.compare_document_order(shared_b) {
+                            Ok(Some(Ordering::Less)) => String::from("win=a<b"),
+                            Ok(Some(Ordering::Greater)) => String::from("win=b<a"),
+                            _ => String::from("win=none"),
+                        }
+                    });
+                    let abort_text = memo(move || {
+                        shared_abort.track_subtree_structure();
+                        if shared_abort.compare_document_order(shared_abort).is_ok() {
+                            String::from("abort=bound")
+                        } else {
+                            String::from("abort=unbound")
+                        }
+                    });
+                    view! {
+                        <view>
+                            <text>{order_text}</text>
+                            <text>{abort_text}</text>
+                        </view>
+                    }
+                })?;
+                catalog.window(WindowSpec::new("b"), {
+                    let win_store = win_store.clone();
+                    move |_| {
+                        let rows = win_store.rows(AllFilter).expect("rows");
+                        view! {
+                            <view ref={shared_root}>
+                                <For each={rows} key={|r: &Item| r.key}>
+                                    {move |row: RowView<Item>| {
+                                        let r = if row.key() == "a" { shared_a } else { shared_b };
+                                        view! { <button ref={r}>{once(row.key().to_owned())}</button> }
+                                    }}
+                                </For>
+                            </view>
+                        }
+                    }
+                })?;
+                catalog.window(WindowSpec::new("z"), move |_| {
+                    let bad = memo(|| {
+                        let _ = signal(1_u32);
+                        String::from("bad")
+                    });
+                    view! {
+                        <view ref={shared_abort}>
+                            <text>{bad}</text>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare windows");
+
+    fn snap_texts(snap: &zenui_presentation::PresentationSnapshot) -> Vec<String> {
+        fn walk<'a>(
+            nodes: impl Iterator<Item = &'a zenui_presentation::SnapshotNode>,
+            out: &mut Vec<String>,
+        ) {
+            for node in nodes {
+                match node {
+                    zenui_presentation::SnapshotNode::Text(t) => out.push(t.text().to_owned()),
+                    zenui_presentation::SnapshotNode::Element(el) => walk(el.children(), out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(snap.roots().iter(), &mut out);
+        out
+    }
+
+    let h_a = t3_app.show("a").expect("show a");
+    let _h_b = t3_app.show("b").expect("show b");
+    assert!(
+        snap_texts(&t3_app.presentation_of(h_a).expect("snap a"))
+            .iter()
+            .any(|t| t == "win=a<b")
+    );
+    win_store.reorder(&[wb, wa]).expect("reorder b");
+    t3_app.refresh().expect("single refresh");
+    let a_texts_after = snap_texts(&t3_app.presentation_of(h_a).expect("snap a after reorder"));
+    assert!(
+        a_texts_after.iter().any(|t| t == "win=b<a"),
+        "earlier window 'a' watching later window 'b' must converge in the same refresh: {:?}",
+        a_texts_after
+    );
+    // T4b: 失败的 open_window("z") 在 refresh_internal 失败回滚后，窗口 "a" 立即恢复 unbound。
+    assert!(
+        t3_app.show("z").is_err(),
+        "window z must fail with CreationError"
+    );
+    let a_texts_abort = snap_texts(&t3_app.presentation_of(h_a).expect("snap a after abort"));
+    assert!(
+        a_texts_abort.iter().any(|t| t == "abort=unbound"),
+        "failed open_window_at after refresh_internal must flush unbind to surviving window: {:?}",
+        a_texts_abort
+    );
+
+    // --- T4a: `<Show>` 内部新建的 `ElementRef` 观察者在分支提交后立即从 Ok(None) 收敛到 Ok(Some(Less)) ---
+    let mut t4a_app = Runtime::with_clock(FakeClock::new());
+    t4a_app
+        .mount(|| {
+            let open = signal(false);
+            let inner = zenui_view::Children::from(move || {
+                Ok(MountPlan::new(vec![zenui_view::show(
+                    open,
+                    || {
+                        let r_root = element_ref();
+                        let r_a = element_ref();
+                        let r_b = element_ref();
+                        let txt = memo(move || {
+                            r_root.track_subtree_structure();
+                            match r_a.compare_document_order(r_b) {
+                                Ok(Some(Ordering::Less)) => String::from("staged=a<b"),
+                                Ok(None) => String::from("staged=none"),
+                                _ => String::from("staged=other"),
+                            }
+                        });
+                        view! {
+                            <view ref={r_root}>
+                                <button ref={r_a}>"A"</button>
+                                <button ref={r_b}>"B"</button>
+                                <text>{txt}</text>
+                            </view>
+                        }
+                    },
+                    None,
+                )]))
+            });
+            view! {
+                <view>
+                    {inner}
+                    <button aria:label="open" on:click={move || open.set(true)}>"Open"</button>
+                </view>
+            }
+        })
+        .expect("mount t4a");
+
+    t4a_app.click_label("open").expect("open");
+    assert!(
+        t4a_app.texts().iter().any(|t| t == "staged=a<b"),
+        "watcher bound inside newly mounted Show branch must converge after commit: {:?}",
+        t4a_app.texts()
+    );
+
+    // --- T4b (Runtime::mount 失败) + T3 (BudgetExceeded 单次去重) ---
+    let mut mount_fail_app = Runtime::with_clock(FakeClock::new());
+    let app_owner = mount_fail_app.app_owner();
+    let (app_ref, app_memo) = crate::context::install(&mount_fail_app.state, || {
+        let r = crate::element_ref_in(app_owner).expect("app_ref");
+        let m = crate::memo_in(app_owner, move || {
+            r.track_subtree_structure();
+            if r.compare_document_order(r).is_ok() {
+                String::from("bound")
+            } else {
+                String::from("unbound")
+            }
+        })
+        .expect("app_memo");
+        assert_eq!(m.try_get_once().as_deref(), Ok("unbound"));
+        (r, m)
+    });
+    let mount_err = mount_fail_app.mount(move || {
+        let bad = memo(|| {
+            let _ = signal(1_u32);
+            String::new()
+        });
+        view! {
+            <view ref={app_ref}>
+                <text>{bad}</text>
+            </view>
+        }
+    });
+    assert!(mount_err.is_err());
+    let after_mount_fail =
+        crate::context::install(&mount_fail_app.state, || app_memo.try_get_once());
+    assert_eq!(
+        after_mount_fail.as_deref(),
+        Ok("unbound"),
+        "failed Runtime::mount after refresh_internal must invalidate app-owner watcher back to unbound"
+    );
+
+    // 结构振荡（SubtreeStructure 每次把 Show 翻转到另一侧）必须只报告 1 条 BudgetExceeded。
+    let mut osc_app = Runtime::with_clock(FakeClock::new());
+    osc_app
+        .mount(|| {
+            let osc_root = element_ref();
+            let probe_ref = element_ref();
+            let arm = signal(false);
+            let show_probe = memo(move || {
+                osc_root.track_subtree_structure();
+                if !arm.get() {
+                    return false;
+                }
+                probe_ref.anchor().is_err()
+            });
+            view! {
+                <view ref={osc_root}>
+                    <Show when={show_probe}>
+                        <button ref={probe_ref}>"Osc"</button>
+                    </Show>
+                    <button aria:label="start-osc" on:click={move || arm.set(true)}>"Start"</button>
+                </view>
+            }
+        })
+        .expect("mount osc");
+    let osc_rep = osc_app.click_label("start-osc").expect("oscillate");
+    let budget_errors = osc_rep
+        .errors()
+        .iter()
+        .filter(|e| matches!(e, TurnError::BudgetExceeded(_)))
+        .count();
+    assert_eq!(
+        budget_errors,
+        1,
+        "oscillating SubtreeStructure fixpoint must emit exactly one BudgetExceeded: {:?}",
+        osc_rep.errors()
+    );
+}
+
+#[test]
+fn post_structure_quarantine_releases_for_rows_and_non_turn_refresh_resets_focus_budget() {
+    use std::cmp::Ordering;
+    use zenui_core::model::{FilterId, FilterSpec, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ItemRow {
+        key: &'static str,
+    }
+    impl Row for ItemRow {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<ItemRow> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui_core::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &ItemRow) -> bool {
+            true
+        }
+    }
+
+    // 1. `<For>` 行内 `SubtreeStructure` + `compare_document_order` 同时驱动 `<Show>` 与 `<text>`：
+    //    `store.insert` 后，新行与幸存行都必须在同一 turn 内解除 quarantine，不触发 BudgetExceeded、不退化为 none。
+    let schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let _ = store.insert(ItemRow { key: "a" }).expect("insert a");
+    let _ = store.insert(ItemRow { key: "b" }).expect("insert b");
+
+    let mut for_app = Runtime::with_clock(FakeClock::new());
+    for_app
+        .mount({
+            let store = store.clone();
+            move || {
+                let rows = store.rows(AllFilter).expect("rows");
+                let store_ins = store.clone();
+                view! {
+                    <view>
+                        <For each={rows} key={|r: &ItemRow| r.key}>
+                            {move |row: RowView<ItemRow>| {
+                                let k = row.key();
+                                let row_root = element_ref();
+                                let a = element_ref();
+                                let b = element_ref();
+                                let order_ok = memo(move || {
+                                    row_root.track_subtree_structure();
+                                    matches!(
+                                        a.compare_document_order(b),
+                                        Ok(Some(Ordering::Less))
+                                    )
+                                });
+                                let order_text = memo(move || {
+                                    row_root.track_subtree_structure();
+                                    if matches!(
+                                        a.compare_document_order(b),
+                                        Ok(Some(Ordering::Less))
+                                    ) {
+                                        format!("text-{k}=ordered")
+                                    } else {
+                                        format!("text-{k}=none")
+                                    }
+                                });
+                                view! {
+                                    <view ref={row_root}>
+                                        <button ref={a}>"A"</button>
+                                        <button ref={b}>"B"</button>
+                                        <text>{order_text}</text>
+                                        <Show when={order_ok}>
+                                            <text>{once(format!("show-{k}=ordered"))}</text>
+                                        </Show>
+                                    </view>
+                                }
+                            }}
+                        </For>
+                        <button
+                            aria:label="insert-c"
+                            on:click={move || {
+                                let _ = store_ins.insert(ItemRow { key: "c" });
+                            }}
+                        >"Insert"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount for_app");
+
+    let init_texts = for_app.texts();
+    for k in ["a", "b"] {
+        assert!(init_texts.iter().any(|t| t == &format!("text-{k}=ordered")));
+        assert!(init_texts.iter().any(|t| t == &format!("show-{k}=ordered")));
+    }
+
+    let ins_rep = for_app.click_label("insert-c").expect("insert c");
+    assert!(
+        ins_rep.errors().is_empty(),
+        "reconciled <For> row SubtreeStructure memos must not hit BudgetExceeded: {:?}",
+        ins_rep.errors()
+    );
+    let after_texts = for_app.texts();
+    for k in ["a", "b", "c"] {
+        assert!(
+            after_texts
+                .iter()
+                .any(|t| t == &format!("text-{k}=ordered")),
+            "row {k} text binding must stay ordered after store.insert: {after_texts:?}"
+        );
+        assert!(
+            after_texts
+                .iter()
+                .any(|t| t == &format!("show-{k}=ordered")),
+            "row {k} Show binding must converge to ordered after store.insert: {after_texts:?}"
+        );
+    }
+
+    // 1b. 纯 `<text>` 绑定（行内无 `<Show>`）的新增 `<For>` 行在首次插入同 turn 内即可看到已提交文档序。
+    let text_only_schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("text only schema");
+    let text_only_store = RowStore::new(text_only_schema);
+    let _ = text_only_store
+        .insert(ItemRow { key: "a" })
+        .expect("insert a");
+    let mut text_only_app = Runtime::with_clock(FakeClock::new());
+    text_only_app
+        .mount({
+            let store = text_only_store.clone();
+            move || {
+                let rows = store.rows(AllFilter).expect("rows");
+                let store_ins = store.clone();
+                view! {
+                    <view>
+                        <For each={rows} key={|r: &ItemRow| r.key}>
+                            {move |row: RowView<ItemRow>| {
+                                let k = row.key();
+                                let row_root = element_ref();
+                                let a = element_ref();
+                                let b = element_ref();
+                                let order_text = memo(move || {
+                                    row_root.track_subtree_structure();
+                                    if matches!(
+                                        a.compare_document_order(b),
+                                        Ok(Some(Ordering::Less))
+                                    ) {
+                                        format!("only-{k}=ordered")
+                                    } else {
+                                        format!("only-{k}=none")
+                                    }
+                                });
+                                view! {
+                                    <view ref={row_root}>
+                                        <button ref={a}>"A"</button>
+                                        <button ref={b}>"B"</button>
+                                        <text>{order_text}</text>
+                                    </view>
+                                }
+                            }}
+                        </For>
+                        <button
+                            aria:label="insert-b"
+                            on:click={move || {
+                                let _ = store_ins.insert(ItemRow { key: "b" });
+                            }}
+                        >"InsertB"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount text_only_app");
+    assert!(text_only_app.texts().iter().any(|t| t == "only-a=ordered"));
+    let ins_b = text_only_app.click_label("insert-b").expect("insert b");
+    assert!(ins_b.errors().is_empty(), "{:?}", ins_b.errors());
+    assert!(
+        text_only_app.texts().iter().any(|t| t == "only-a=ordered")
+            && text_only_app.texts().iter().any(|t| t == "only-b=ordered"),
+        "text-only <For> row must converge to ordered in same turn: {:?}",
+        text_only_app.texts()
+    );
+
+    // 2. 连续 9 次非 turn `store.remove(focused); app.refresh()`：
+    //    每次非 turn refresh 必须重置结构/焦点共享预算，第 9 次删除仍把焦点移到最后一行而非清空。
+    let keys = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
+    let focus_schema = SchemaBuilder::new()
+        .filter(AllFilter)
+        .build()
+        .expect("focus schema");
+    let focus_store = RowStore::new(focus_schema);
+    let mut row_ids = Vec::new();
+    for k in keys {
+        let (id, _) = focus_store.insert(ItemRow { key: k }).expect("insert row");
+        row_ids.push(id);
+    }
+    let mut focus_app = Runtime::with_clock(FakeClock::new());
+    focus_app
+        .mount({
+            let store = focus_store.clone();
+            move || {
+                let rows = store.rows(AllFilter).expect("rows");
+                let osc_root = element_ref();
+                let osc_probe = element_ref();
+                let arm_osc = signal(false);
+                let show_osc = memo(move || {
+                    osc_root.track_subtree_structure();
+                    if !arm_osc.get() {
+                        return false;
+                    }
+                    osc_probe.anchor().is_err()
+                });
+                view! {
+                    <view>
+                        <view ref={osc_root}>
+                            <Show when={show_osc}>
+                                <button ref={osc_probe}>"Osc"</button>
+                            </Show>
+                            <button aria:label="arm-osc" on:click={move || arm_osc.set(true)}>"Arm"</button>
+                            <button aria:label="stop-osc" on:click={move || arm_osc.set(false)}>"Stop"</button>
+                        </view>
+                        <For each={rows} key={|r: &ItemRow| r.key}>
+                            {move |row: RowView<ItemRow>| {
+                                let label = row.key().to_owned();
+                                view! { <button aria:label={once(label.clone())}>{once(label)}</button> }
+                            }}
+                        </For>
+                    </view>
+                }
+            }
+        })
+        .expect("mount focus_app");
+
+    // 先触发一次耗尽 8 轮预算的 turn，再停止振荡，验证后续非 turn refresh 不会沿用旧预算。
+    let osc_rep = focus_app.click_label("arm-osc").expect("osc turn");
+    assert!(
+        osc_rep
+            .errors()
+            .iter()
+            .any(|e| matches!(e, TurnError::BudgetExceeded(_)))
+    );
+    focus_app.click_label("stop-osc").expect("stop osc");
+
+    let first_id = labelled(&focus_app.presentation().expect("snap"), "r0");
+    focus_app.focus_node(first_id).expect("focus r0");
+    for idx in 0..9 {
+        focus_store.remove(row_ids[idx]).expect("remove row");
+        let rep = focus_app.refresh().expect("non-turn refresh");
+        assert!(
+            rep.errors().is_empty(),
+            "non-turn refresh #{idx} must stay clean: {:?}",
+            rep.errors()
+        );
+        let snap = focus_app.presentation().expect("snap after remove");
+        let expected = labelled(&snap, keys[idx + 1]);
+        assert_eq!(
+            snap.focus(),
+            Some(expected),
+            "non-turn refresh #{idx} must settle focus onto {} instead of dropping it",
+            keys[idx + 1]
+        );
+    }
+
+    // 3. 祖先 `<Show>` 在遍历子分支期间因兄弟卸载 + 惰性重算被失效：
+    //    `StructureSourceEvalGuard` 只豁免自身 `source.evaluate()`，祖先失效必须推进 epoch 并清 `structure_round` 同 turn 收敛。
+    let mut ancestor_app = Runtime::with_clock(FakeClock::new());
+    ancestor_app
+        .mount(|| {
+            let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+            let kick = signal(0_u8);
+            let show_b = signal(true);
+            let show_c = signal(false);
+            let outer_when = {
+                let sig_slot = Rc::clone(&sig_slot);
+                memo(move || {
+                    let _ = kick.get();
+                    sig_slot.borrow().is_none_or(|s| s.try_get().is_ok())
+                })
+            };
+            let outer_show = {
+                let sig_slot = Rc::clone(&sig_slot);
+                zenui_view::Children::from(move || {
+                    let sig_slot = Rc::clone(&sig_slot);
+                    Ok(MountPlan::new(vec![zenui_view::show(
+                        outer_when,
+                        move || {
+                            let sig_slot = Rc::clone(&sig_slot);
+                            let show_b_view = zenui_view::Children::from(move || {
+                                let sig_slot = Rc::clone(&sig_slot);
+                                Ok(MountPlan::new(vec![zenui_view::show(
+                                    show_b,
+                                    move || {
+                                        let inner_sig = signal(true);
+                                        *sig_slot.borrow_mut() = Some(inner_sig);
+                                        view! { <text>"inner-b"</text> }
+                                    },
+                                    None,
+                                )]))
+                            });
+                            let show_c_view = zenui_view::Children::from(move || {
+                                Ok(MountPlan::new(vec![zenui_view::show(
+                                    show_c,
+                                    move || {
+                                        let txt =
+                                            memo(move || format!("outer={}", outer_when.get()));
+                                        view! { <text>{txt}</text> }
+                                    },
+                                    None,
+                                )]))
+                            });
+                            view! {
+                                <view>
+                                    <text>"outer-alive"</text>
+                                    {show_b_view}
+                                    {show_c_view}
+                                </view>
+                            }
+                        },
+                        None,
+                    )]))
+                })
+            };
+            view! {
+                <view>
+                    {outer_show}
+                    <button aria:label="kick" on:click={move || kick.set(1)}>"Kick"</button>
+                    <button
+                        aria:label="drop-and-read"
+                        on:click={move || {
+                            show_b.set(false);
+                            show_c.set(true);
+                        }}
+                    >"DropAndRead"</button>
+                </view>
+            }
+        })
+        .expect("mount ancestor invalidation");
+
+    ancestor_app.click_label("kick").expect("kick");
+    assert!(ancestor_app.texts().iter().any(|t| t == "outer-alive"));
+    ancestor_app
+        .click_label("drop-and-read")
+        .expect("drop b and read outer_when in c");
+    assert!(
+        !ancestor_app.texts().iter().any(|t| t == "outer-alive"),
+        "ancestor Show invalidated while its payload was taken for child traversal must unmount in the same turn: {:?}",
+        ancestor_app.texts()
+    );
+
+    // 4a. 借出外层 `<Show>` 在同轮第二次 Phase 1 迭代中因兄弟分支释放信号并被另一分支求值而
+    //     标脏兄弟 `<text>`：`pending_values_round_resets` 确保 Phase 2 不跳过该 `<Show>`，无撕裂旧文本。
+    let mut torn_app = Runtime::with_clock(FakeClock::new());
+    torn_app
+        .mount(|| {
+            let root_ref = element_ref();
+            let show_a = signal(false);
+            let sig_slot: Rc<RefCell<Option<Signal<()>>>> = Rc::new(RefCell::new(None));
+            let committed = memo(move || {
+                root_ref.track_subtree_structure();
+                root_ref
+                    .compare_document_order(root_ref)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
+            let show_b_when = memo(move || !committed.get());
+            let show_c_when = memo(move || committed.get());
+            let status = {
+                let sig_slot = Rc::clone(&sig_slot);
+                memo(move || {
+                    let _ = show_a.get();
+                    sig_slot
+                        .borrow()
+                        .map_or("none", |s| {
+                            if s.try_get().is_ok() { "alive" } else { "gone" }
+                        })
+                        .to_owned()
+                })
+            };
+            let outer_show = zenui_view::Children::from(move || {
+                let sig_slot = Rc::clone(&sig_slot);
+                Ok(MountPlan::new(vec![zenui_view::show(
+                    show_a,
+                    move || {
+                        let sig_slot = Rc::clone(&sig_slot);
+                        let show_b = zenui_view::Children::from(move || {
+                            let sig_slot = Rc::clone(&sig_slot);
+                            Ok(MountPlan::new(vec![zenui_view::show(
+                                show_b_when,
+                                move || {
+                                    *sig_slot.borrow_mut() = Some(signal(()));
+                                    view! { <text>"b"</text> }
+                                },
+                                None,
+                            )]))
+                        });
+                        let show_c = zenui_view::Children::from(move || {
+                            Ok(MountPlan::new(vec![zenui_view::show(
+                                show_c_when,
+                                move || {
+                                    let txt = memo(move || format!("c={}", status.get()));
+                                    view! { <text>{txt}</text> }
+                                },
+                                None,
+                            )]))
+                        });
+                        view! {
+                            <view ref={root_ref}>
+                                {show_b}
+                                {show_c}
+                                <text>{status}</text>
+                            </view>
+                        }
+                    },
+                    None,
+                )]))
+            });
+            view! {
+                <view>
+                    {outer_show}
+                    <button aria:label="open-torn" on:click={move || show_a.set(true)}>"Open"</button>
+                </view>
+            }
+        })
+        .expect("mount torn_app");
+    torn_app.click_label("open-torn").expect("open torn");
+    let torn_texts = torn_app.texts();
+    assert!(
+        torn_texts.iter().any(|t| t == "c=gone")
+            && torn_texts.iter().any(|t| t == "gone")
+            && !torn_texts.iter().any(|t| t == "alive"),
+        "taken outer Show must reset values_round so sibling text updates to gone in the same turn: {torn_texts:?}"
+    );
+
+    // 4b. `<Show>` 从 `then` 切到 `fallback` 时，旧 `then` 分支释放信号失效 `fallback` 内的直接绑定，
+    //     同 turn Phase 2 必须重跑并报告 `ReadFault::Disposed`。
+    let mut fb_disposed_app = Runtime::with_clock(FakeClock::new());
+    fb_disposed_app
+        .mount(|| {
+            let show_then = signal(true);
+            let leaked_sig: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
+            let switch_show = {
+                let leaked_then = Rc::clone(&leaked_sig);
+                let leaked_fb = Rc::clone(&leaked_sig);
+                zenui_view::Children::from(move || {
+                    let leaked_then = Rc::clone(&leaked_then);
+                    let leaked_fb = Rc::clone(&leaked_fb);
+                    Ok(MountPlan::new(vec![zenui_view::show(
+                        show_then,
+                        move || {
+                            let s = signal(String::from("from-then"));
+                            *leaked_then.borrow_mut() = Some(s);
+                            view! { <text>{s}</text> }
+                        },
+                        Some(zenui_view::ChildrenFactory::from(move || {
+                            let s = leaked_fb.borrow().expect("then signal");
+                            view! { <text>{s}</text> }
+                        })),
+                    )]))
+                })
+            };
+            view! {
+                <view>
+                    {switch_show}
+                    <button aria:label="to-fallback" on:click={move || show_then.set(false)}>"Flip"</button>
+                </view>
+            }
+        })
+        .expect("mount fb_disposed_app");
+    let flip_rep = fb_disposed_app
+        .click_label("to-fallback")
+        .expect("flip to fallback");
+    assert!(
+        flip_rep
+            .errors()
+            .iter()
+            .any(|e| matches!(e, TurnError::FieldFault(ReadFault::Disposed))),
+        "disposing outgoing Show branch must reset values_round so fallback reports ReadFault::Disposed in the same turn: {:?}",
+        flip_rep.errors()
+    );
+}

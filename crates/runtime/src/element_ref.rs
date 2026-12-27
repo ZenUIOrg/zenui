@@ -389,6 +389,74 @@ impl ElementRef {
         })
     }
 
+    /// 比较两个已绑定元素在当前已提交挂载树中的前序文档顺序。
+    ///
+    /// 返回 `Ok(Some(Ordering))` 表示两者位于同一棵树（含 `<Show>` 分支与 `<For>`
+    /// 重排后的真实提交序）；位于不同树或其中一棵树正在暂存刷新而暂不可比时返回
+    /// `Ok(None)`。只读查询，可在 setup/binding、事件处理器与截止回调中安全调用。
+    ///
+    /// # Errors
+    ///
+    /// 跨 runtime 返回 [`ElementRefError::WrongRuntime`]；任一引用未绑定或已释放
+    /// 返回 [`ElementRefError::Unbound`] / [`ElementRefError::Stale`]；没有安装
+    /// runtime 返回 [`ElementRefError::NoRuntime`]。
+    pub fn compare_document_order(
+        self,
+        other: ElementRef,
+    ) -> Result<Option<std::cmp::Ordering>, ElementRefError> {
+        if self.runtime != other.runtime {
+            return Err(ElementRefError::WrongRuntime);
+        }
+        let Some(state) = context::current_state() else {
+            return Err(ElementRefError::NoRuntime);
+        };
+        let Ok(borrowed) = state.try_borrow() else {
+            return Err(ElementRefError::Reentrant);
+        };
+        if borrowed.id != self.runtime {
+            return Err(ElementRefError::WrongRuntime);
+        }
+        let node_a = borrowed
+            .element_ref_target(self.id())
+            .map_err(|lookup| match lookup {
+                ElementRefLookup::Stale => ElementRefError::Stale,
+                ElementRefLookup::Unbound => ElementRefError::Unbound,
+            })?;
+        let node_b = borrowed
+            .element_ref_target(other.id())
+            .map_err(|lookup| match lookup {
+                ElementRefLookup::Stale => ElementRefError::Stale,
+                ElementRefLookup::Unbound => ElementRefError::Unbound,
+            })?;
+        let id_a = NodeId::mint(self.runtime, node_a);
+        let id_b = NodeId::mint(self.runtime, node_b);
+        if borrowed.element_slot(id_a).is_none() || borrowed.element_slot(id_b).is_none() {
+            return Err(ElementRefError::Stale);
+        }
+        Ok(borrowed.compare_nodes_document_order(node_a, node_b))
+    }
+
+    /// 在 `Phase::Memo` 求值中订阅本元素引用所指向子树内的结构变更（`<Show>` 切分支、
+    /// `<For>` 增删/重排以及该引用的绑定/解绑）；只要引用仍存活（含挂载期尚未绑定的活引用）
+    /// 即可登记订阅，非 memo 阶段、跨 runtime、已释放或重入借用时静默无操作。
+    pub fn track_subtree_structure(self) {
+        let Some(state) = context::current_state() else {
+            return;
+        };
+        let Ok(mut borrowed) = state.try_borrow_mut() else {
+            return;
+        };
+        if borrowed.id != self.runtime || borrowed.phase != crate::context::Phase::Memo {
+            return;
+        }
+        if borrowed.element_ref_cell(self.id()).is_err() {
+            return;
+        }
+        // 只记录依赖边，由 `finish_memo`/`abort_memo` 统一维护 `subtree_structure.watchers`，
+        // 避免 compute panic 或中止时留下孤立观察者。
+        borrowed.note_dep(crate::context::DepKey::SubtreeStructure(self.slot));
+    }
+
     /// 请求关闭引用元素所在的窗口；遵循窗口目录的关闭策略。
     ///
     /// 这是窗口 `request_close` 的引用入口：与 [`crate::WindowCtx::request_close`]

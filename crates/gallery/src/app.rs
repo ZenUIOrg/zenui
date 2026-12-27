@@ -10,8 +10,9 @@ use zenui::ui::behavior::announce::Announcer;
 
 use crate::pages::{
     AlertPage, AspectRatioPage, AvatarPage, BadgePage, ButtonGroupPage, ButtonPage, CardPage,
-    EmptyPage, IconsPage, ItemPage, KbdPage, LabelPage, MarkerPage, Page, PageSection,
-    ProgressPage, SeparatorPage, SkeletonPage, SpinnerPage,
+    CheckboxPage, EmptyPage, IconsPage, ItemPage, KbdPage, LabelPage, MarkerPage, Page,
+    PageSection, ProgressPage, RadioGroupPage, SeparatorPage, SkeletonPage, SliderPage,
+    SpinnerPage, SwitchPage, ToggleGroupPage, TogglePage,
 };
 
 /// 可见 gallery 的窗口目录键。
@@ -139,6 +140,13 @@ pub fn GalleryApp(
             String::from("ltr")
         }
     });
+    let direction = memo(move || {
+        if rtl.get() {
+            Direction::Rtl
+        } else {
+            Direction::Ltr
+        }
+    });
     let root_font_size = memo(move || text_scale.get().root_font_size().to_owned());
     let is_icons = memo(move || page.get() == Page::Icons);
     let is_alert = memo(move || page.get() == Page::Alert);
@@ -148,15 +156,21 @@ pub fn GalleryApp(
     let is_button = memo(move || page.get() == Page::Button);
     let is_button_group = memo(move || page.get() == Page::ButtonGroup);
     let is_card = memo(move || page.get() == Page::Card);
+    let is_checkbox = memo(move || page.get() == Page::Checkbox);
     let is_empty = memo(move || page.get() == Page::Empty);
     let is_item = memo(move || page.get() == Page::Item);
     let is_kbd = memo(move || page.get() == Page::Kbd);
     let is_label = memo(move || page.get() == Page::Label);
     let is_marker = memo(move || page.get() == Page::Marker);
     let is_progress = memo(move || page.get() == Page::Progress);
+    let is_radio_group = memo(move || page.get() == Page::RadioGroup);
     let is_separator = memo(move || page.get() == Page::Separator);
     let is_skeleton = memo(move || page.get() == Page::Skeleton);
+    let is_slider = memo(move || page.get() == Page::Slider);
     let is_spinner = memo(move || page.get() == Page::Spinner);
+    let is_switch = memo(move || page.get() == Page::Switch);
+    let is_toggle = memo(move || page.get() == Page::Toggle);
+    let is_toggle_group = memo(move || page.get() == Page::ToggleGroup);
 
     let toggle_theme = move || {
         let next = !dark.get();
@@ -210,15 +224,21 @@ pub fn GalleryApp(
                         <SidebarNavItem page={Page::Button} active_page={page} />
                         <SidebarNavItem page={Page::ButtonGroup} active_page={page} />
                         <SidebarNavItem page={Page::Card} active_page={page} />
+                        <SidebarNavItem page={Page::Checkbox} active_page={page} />
                         <SidebarNavItem page={Page::Empty} active_page={page} />
                         <SidebarNavItem page={Page::Item} active_page={page} />
                         <SidebarNavItem page={Page::Kbd} active_page={page} />
                         <SidebarNavItem page={Page::Label} active_page={page} />
                         <SidebarNavItem page={Page::Marker} active_page={page} />
                         <SidebarNavItem page={Page::Progress} active_page={page} />
+                        <SidebarNavItem page={Page::RadioGroup} active_page={page} />
                         <SidebarNavItem page={Page::Separator} active_page={page} />
                         <SidebarNavItem page={Page::Skeleton} active_page={page} />
+                        <SidebarNavItem page={Page::Slider} active_page={page} />
                         <SidebarNavItem page={Page::Spinner} active_page={page} />
+                        <SidebarNavItem page={Page::Switch} active_page={page} />
+                        <SidebarNavItem page={Page::Toggle} active_page={page} />
+                        <SidebarNavItem page={Page::ToggleGroup} active_page={page} />
                     </view>
                 </view>
             </view>
@@ -295,6 +315,9 @@ pub fn GalleryApp(
                     <Show when={is_card}>
                         <CardPage />
                     </Show>
+                    <Show when={is_checkbox}>
+                        <CheckboxPage />
+                    </Show>
                     <Show when={is_empty}>
                         <EmptyPage />
                     </Show>
@@ -313,14 +336,29 @@ pub fn GalleryApp(
                     <Show when={is_progress}>
                         <ProgressPage />
                     </Show>
+                    <Show when={is_radio_group}>
+                        <RadioGroupPage direction={direction} />
+                    </Show>
                     <Show when={is_separator}>
                         <SeparatorPage />
                     </Show>
                     <Show when={is_skeleton}>
                         <SkeletonPage />
                     </Show>
+                    <Show when={is_slider}>
+                        <SliderPage direction={direction} />
+                    </Show>
                     <Show when={is_spinner}>
                         <SpinnerPage />
+                    </Show>
+                    <Show when={is_switch}>
+                        <SwitchPage />
+                    </Show>
+                    <Show when={is_toggle}>
+                        <TogglePage />
+                    </Show>
+                    <Show when={is_toggle_group}>
+                        <ToggleGroupPage direction={direction} />
                     </Show>
                 </view>
             </view>
@@ -803,7 +841,14 @@ mod tests {
                         "toggling busy button off must flip label to Start Busy"
                     );
                 }
-                Page::Icons | Page::Button => {}
+                Page::Icons
+                | Page::Button
+                | Page::Checkbox
+                | Page::RadioGroup
+                | Page::Slider
+                | Page::Switch
+                | Page::Toggle
+                | Page::ToggleGroup => {}
             }
 
             let light =
@@ -952,6 +997,261 @@ mod tests {
         assert!(
             !persistent.has_scratch_texture(),
             "real GalleryApp Page::Button pure-SDF partial ticks must never allocate scratch_texture"
+        );
+    }
+
+    #[test]
+    fn selection_toggle_slider_gallery_pages_navigate_interact_and_build_scenes() {
+        let mut runtime = Runtime::new();
+        let window = open_gallery_window(&mut runtime).expect("open gallery window");
+        let viewport = Viewport::new(1280.0, 840.0, 1.0).expect("viewport");
+        let light_env = SceneEnv::default()
+            .with_icons(crate::gallery_icons())
+            .with_images(crate::gallery_images());
+        let dark_rtl_env = SceneEnv::default()
+            .with_icons(crate::gallery_icons())
+            .with_images(crate::gallery_images())
+            .with_theme(zenui::style::theme::Theme::dark())
+            .with_direction(zenui_render::Direction::Rtl);
+
+        // 1. Checkbox: 三态“全选”激活后三子项全部选中。
+        assert_eq!(Page::from_name("checkbox"), Some(Page::Checkbox));
+        runtime.click_label("Checkbox page").expect("checkbox page");
+        let snap = runtime.presentation_of(window).expect("checkbox snap");
+        assert_eq!(
+            snap.find_label("All notifications")
+                .expect("all notifications")
+                .semantics()
+                .state(SnapshotState::Indeterminate),
+            Some(true)
+        );
+        runtime
+            .click_label("All notifications")
+            .expect("toggle select all");
+        let snap = runtime
+            .presentation_of(window)
+            .expect("checkbox snap after");
+        assert_eq!(
+            snap.find_label("All notifications")
+                .expect("all notifications")
+                .checked(),
+            Some(true)
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &light_env, &InteractionPaths::default())
+                .expect("checkbox light scene")
+                .elements()
+                .len()
+                > 15
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &dark_rtl_env, &InteractionPaths::default())
+                .expect("checkbox dark rtl scene")
+                .elements()
+                .len()
+                > 15
+        );
+
+        // 2. Switch: 点击 Airplane Mode 翻转开关状态。
+        assert_eq!(Page::from_name("switch"), Some(Page::Switch));
+        runtime.click_label("Switch page").expect("switch page");
+        runtime.click_label("Airplane Mode").expect("toggle switch");
+        let snap = runtime.presentation_of(window).expect("switch snap");
+        assert_eq!(
+            snap.find_label("Airplane Mode")
+                .expect("airplane mode")
+                .checked(),
+            Some(true)
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &light_env, &InteractionPaths::default())
+                .expect("switch light scene")
+                .elements()
+                .len()
+                > 15
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &dark_rtl_env, &InteractionPaths::default())
+                .expect("switch dark rtl scene")
+                .elements()
+                .len()
+                > 15
+        );
+
+        // 3. RadioGroup: 点击 Compact density 切换组值。
+        assert_eq!(Page::from_name("radio-group"), Some(Page::RadioGroup));
+        runtime
+            .click_label("Radio Group page")
+            .expect("radio group page");
+        runtime
+            .click_label("Compact density")
+            .expect("select compact");
+        let snap = runtime.presentation_of(window).expect("radio snap");
+        assert_eq!(
+            snap.find_label("Compact density")
+                .expect("compact radio")
+                .semantics()
+                .state(SnapshotState::Selected),
+            Some(true)
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &light_env, &InteractionPaths::default())
+                .expect("radio light scene")
+                .elements()
+                .len()
+                > 15
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &dark_rtl_env, &InteractionPaths::default())
+                .expect("radio dark rtl scene")
+                .elements()
+                .len()
+                > 15
+        );
+
+        // 4. Toggle: 点击 Toggle italic 翻转 pressed 语义。
+        assert_eq!(Page::from_name("toggle"), Some(Page::Toggle));
+        runtime.click_label("Toggle page").expect("toggle page");
+        runtime.click_label("Toggle italic").expect("toggle italic");
+        let snap = runtime.presentation_of(window).expect("toggle snap");
+        assert_eq!(
+            snap.find_label("Toggle italic")
+                .expect("toggle italic")
+                .semantics()
+                .state(SnapshotState::Pressed),
+            Some(true)
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &light_env, &InteractionPaths::default())
+                .expect("toggle light scene")
+                .elements()
+                .len()
+                > 15
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &dark_rtl_env, &InteractionPaths::default())
+                .expect("toggle dark rtl scene")
+                .elements()
+                .len()
+                > 15
+        );
+
+        // 5. ToggleGroup: 多选点击 Italic + 单选点击 Align center。
+        assert_eq!(Page::from_name("toggle-group"), Some(Page::ToggleGroup));
+        runtime
+            .click_label("Toggle Group page")
+            .expect("toggle group page");
+        runtime.click_label("Italic").expect("press italic");
+        runtime
+            .click_label("Align center")
+            .expect("press align center");
+        let snap = runtime.presentation_of(window).expect("toggle group snap");
+        assert_eq!(
+            snap.find_label("Italic")
+                .expect("italic item")
+                .semantics()
+                .state(SnapshotState::Pressed),
+            Some(true)
+        );
+        assert_eq!(
+            snap.find_label("Align center")
+                .expect("align center item")
+                .semantics()
+                .state(SnapshotState::Pressed),
+            Some(true)
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &light_env, &InteractionPaths::default())
+                .expect("toggle group light scene")
+                .elements()
+                .len()
+                > 15
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &dark_rtl_env, &InteractionPaths::default())
+                .expect("toggle group dark rtl scene")
+                .elements()
+                .len()
+                > 15
+        );
+
+        // 6. Slider: 键盘递增 Master Volume 与 Minimum price，验证响应式百分比场景构建。
+        assert_eq!(Page::from_name("slider"), Some(Page::Slider));
+        runtime.click_label("Slider page").expect("slider page");
+        let snap = runtime.presentation_of(window).expect("slider snap");
+        let vol_id = snap
+            .find_label("Master Volume")
+            .expect("master volume thumb")
+            .id();
+        runtime
+            .keydown_node(vol_id, Key::ArrowRight)
+            .expect("step volume up");
+        let snap = runtime.presentation_of(window).expect("slider snap after");
+        assert_eq!(
+            snap.find_label("Master Volume")
+                .expect("master volume thumb")
+                .text_value(),
+            Some("61")
+        );
+        assert!(
+            Scene::build_with(&snap, viewport, &light_env, &InteractionPaths::default())
+                .expect("slider light scene")
+                .elements()
+                .len()
+                > 15
+        );
+
+        // 7. 真 RTL + Dark 切换：点击顶栏 Toggle direction 与 Toggle theme，验证根节点 dir="rtl"
+        //    与滑块水平方向键 RTL 镜像（ArrowRight 在 RTL 下递减 61 -> 60）。
+        runtime
+            .click_label("Toggle direction")
+            .expect("toggle direction to rtl");
+        runtime
+            .click_label("Toggle theme")
+            .expect("toggle theme to dark");
+        let rtl_snap = runtime
+            .presentation_of(window)
+            .expect("slider dark rtl snap");
+        let root_dir = rtl_snap
+            .roots()
+            .first()
+            .and_then(|n| n.as_element())
+            .and_then(|el| el.attr("dir"))
+            .and_then(SnapshotAttr::as_text);
+        assert_eq!(
+            root_dir,
+            Some("rtl"),
+            "toggling direction in GalleryApp must publish dir=rtl on root"
+        );
+        let vol_rtl_id = rtl_snap
+            .find_label("Master Volume")
+            .expect("master volume thumb rtl")
+            .id();
+        runtime
+            .keydown_node(vol_rtl_id, Key::ArrowRight)
+            .expect("step volume down in rtl");
+        let rtl_after = runtime
+            .presentation_of(window)
+            .expect("slider rtl snap after");
+        assert_eq!(
+            rtl_after
+                .find_label("Master Volume")
+                .expect("master volume thumb rtl after")
+                .text_value(),
+            Some("60"),
+            "ArrowRight in RTL gallery Slider must decrement Master Volume"
+        );
+        assert!(
+            Scene::build_with(
+                &rtl_after,
+                viewport,
+                &dark_rtl_env,
+                &InteractionPaths::default()
+            )
+            .expect("slider real dark rtl scene")
+            .elements()
+            .len()
+                > 15
         );
     }
 }

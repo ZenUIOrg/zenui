@@ -18,6 +18,8 @@ pub(crate) enum DepKey {
     Rows(u8),
     /// 通用行 Store 的投影来源；任一提交都保守地标脏该 Store 的 `For`。
     Projection(zenui_core::model::StoreId),
+    /// 元素引用所指向子树内的结构变更（`<Show>` 切分支、`<For>` 增删/重排或引用绑定变化），按 `ElementRef` 槽位索引。
+    SubtreeStructure(u32),
 }
 
 pub(crate) const fn filter_slot(filter: Filter) -> u8 {

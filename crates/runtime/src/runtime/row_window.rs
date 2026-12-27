@@ -215,6 +215,16 @@ impl Runtime {
                         // Creation 时在这里转成 detached；作为次要错误被
                         // `refresh_values_once` 暂存的 Creation 由它自己按
                         // detached 记录（同样留给下一次普通 turn）。
+                        let woke = with_state(|state| state.flush_subtree_structure_changes());
+                        if woke
+                            || with_state(|state| {
+                                !state.dirty_memos.is_empty() || state.has_pending_selectors()
+                            })
+                        {
+                            let quarantined =
+                                with_state(|state| state.post_structure_quarantined_rows(&[key]));
+                            self.settle_memos(&quarantined);
+                        }
                         if let Err(MountError::Creation(error)) = self.refresh_values_once(key) {
                             with_state(|state| {
                                 state.record_detached_mount_error(MountError::Creation(error));

@@ -7,6 +7,7 @@ extern crate zenui_runtime as zenui;
 
 mod acceptance;
 mod change_tracking;
+mod cycle_recovery;
 mod deferred_rejections;
 mod flush_quarantine;
 mod panic_boundaries;

@@ -420,6 +420,37 @@ impl Drop for ElementScratchGuard {
     }
 }
 
+/// 标记 `<Show>`/`<For>` 正在求值自身 `when`/`each` 来源的 RAII 守卫。
+pub(super) struct StructureSourceEvalGuard {
+    previous: Option<NodeRef>,
+}
+
+impl StructureSourceEvalGuard {
+    pub(super) fn enter(node: NodeRef) -> Self {
+        let previous = with_state(|state| {
+            state
+                .subtree_structure
+                .evaluating_structure_source
+                .replace(node)
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for StructureSourceEvalGuard {
+    fn drop(&mut self) {
+        with_state(|state| {
+            state.subtree_structure.evaluating_structure_source = self.previous;
+        });
+    }
+}
+
+/// 刷新期间临时借出 Show payload；返回或 unwind 时放回同一个槽位。
+pub(super) struct ShowPayloadGuard {
+    pub(super) payload: u32,
+    pub(super) data: Option<ShowData>,
+}
+
 impl ShowPayloadGuard {
     pub(super) fn data_mut(&mut self) -> &mut ShowData {
         self.data.as_mut().expect("the Show payload is taken")
@@ -428,10 +459,32 @@ impl ShowPayloadGuard {
 
 impl Drop for ShowPayloadGuard {
     fn drop(&mut self) {
-        if let Some(data) = self.data.take() {
-            with_state(|state| state.nodes.put_show(self.payload, data));
+        if let Some(mut data) = self.data.take() {
+            with_state(|state| {
+                if state
+                    .subtree_structure
+                    .pending_structure_round_resets
+                    .remove(&data.node)
+                {
+                    data.structure_round = u64::MAX;
+                }
+                if state
+                    .subtree_structure
+                    .pending_values_round_resets
+                    .remove(&data.node)
+                {
+                    data.values_round = u64::MAX;
+                }
+                state.nodes.put_show(self.payload, data);
+            });
         }
     }
+}
+
+/// 刷新期间临时借出 For payload；返回或 unwind 时放回同一个槽位。
+pub(super) struct ForPayloadGuard {
+    pub(super) payload: u32,
+    pub(super) data: Option<ForData>,
 }
 
 impl ForPayloadGuard {
@@ -442,10 +495,31 @@ impl ForPayloadGuard {
 
 impl Drop for ForPayloadGuard {
     fn drop(&mut self) {
-        if let Some(data) = self.data.take() {
-            with_state(|state| state.nodes.put_for(self.payload, data));
+        if let Some(mut data) = self.data.take() {
+            with_state(|state| {
+                if state
+                    .subtree_structure
+                    .pending_structure_round_resets
+                    .remove(&data.node)
+                {
+                    data.structure_round = u64::MAX;
+                }
+                state.nodes.put_for(self.payload, data);
+            });
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ChildrenOwner {
+    Element(usize),
+    Component(usize),
+}
+
+/// 刷新子节点期间临时借出 children；unwind 时放回，旧结构不会丢。
+pub(super) struct ChildrenGuard {
+    owner: ChildrenOwner,
+    children: Option<Vec<MountedNode>>,
 }
 
 impl ChildrenGuard {
@@ -490,5 +564,31 @@ impl Drop for ChildrenGuard {
                 }
             });
         }
+    }
+}
+
+/// 在 `<Show>` 分支切换与 `<For>` 行替换的事务暂存期记录即将被原子替换的旧 owner 根。
+pub(super) struct OutgoingOwnersGuard {
+    prev_len: usize,
+}
+
+impl OutgoingOwnersGuard {
+    pub(super) fn enter(owners: &[u32]) -> Self {
+        let prev_len = with_state(|state| {
+            let prev = state.outgoing_staging_owners.len();
+            if !owners.is_empty() {
+                state.outgoing_staging_owners.extend_from_slice(owners);
+            }
+            prev
+        });
+        Self { prev_len }
+    }
+}
+
+impl Drop for OutgoingOwnersGuard {
+    fn drop(&mut self) {
+        with_state(|state| {
+            state.outgoing_staging_owners.truncate(self.prev_len);
+        });
     }
 }

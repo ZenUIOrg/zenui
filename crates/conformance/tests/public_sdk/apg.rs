@@ -10,9 +10,12 @@
 #![allow(unused_braces)]
 
 use std::collections::BTreeSet;
-use zenui::ui::behavior::kernel::ChangeDetails;
 
 use zenui::prelude::*;
+use zenui::shadcn::{
+    Checkbox as ShadcnCheckbox, RadioGroup as ShadcnRadioGroup,
+    RadioGroupItem as ShadcnRadioGroupItem, Slider as ShadcnSlider, Switch as ShadcnSwitch,
+};
 use zenui::ui::{
     Accordion, AccordionExpansion, AccordionItem, AccordionOptions, AlertDialog,
     AlertDialogOptions, Autocomplete, AutocompleteHandle, AutocompleteOptions, Checkbox,
@@ -22,11 +25,12 @@ use zenui::ui::{
     DragReorder, DragReorderOptions, Drawer, DropdownMenu, DropdownMenuOptions, ListEntry,
     ListOption, ListSelection, Listbox, ListboxOptions, Menu, MenuEntry, MenuHandle, MenuItem,
     MenuOptions, MenuSelection, Popconfirm, PopconfirmOptions, Popover, PopoverController,
-    PopoverOptions, RadioGroup, RadioGroupConfig, RadioItem, RangeSlider, ReorderItem,
+    PopoverOptions, Radio, RadioGroup, RadioGroupContext, RadioOrientation, ReorderItem,
     ReorderOrder, ReorderSelection, Select, SelectHandle, SelectOptions, Sheet, SheetController,
-    SheetOptions, SheetSide, Slider, SliderOptions, Switch, TabEntry, Tabs, TabsOptions,
-    TabsSelection, ToggleControlConfig, Toolbar, ToolbarButton, ToolbarGroup, ToolbarIconButton,
-    ToolbarItem, ToolbarOptions, Tree, TreeExpansion, TreeNode, TreeOptions, TreeSelection,
+    SheetOptions, SheetSide, Slider, SliderContext, SliderControl, SliderIndicator, SliderThumb,
+    SliderTrack, Switch, TabEntry, Tabs, TabsOptions, TabsSelection, Toolbar, ToolbarButton,
+    ToolbarGroup, ToolbarIconButton, ToolbarItem, ToolbarOptions, Tree, TreeExpansion, TreeNode,
+    TreeOptions, TreeSelection,
 };
 use zenui_test::apg::{self, Pattern, PatternError, PatternProblem, PatternRoot};
 use zenui_test::{TestApp, TestError, TestWindow};
@@ -93,8 +97,43 @@ const CATALOG: &[Fixture] = &[
         pinned: &[],
     },
     Fixture {
-        name: "RangeSlider",
+        name: "Slider (range)",
         root: range_slider,
+        prepare: None,
+        patterns: &[],
+        pinned: &[],
+    },
+    Fixture {
+        name: "shadcn::Checkbox",
+        root: shadcn_checkbox,
+        prepare: None,
+        patterns: &[],
+        pinned: &[],
+    },
+    Fixture {
+        name: "shadcn::Switch",
+        root: shadcn_switch,
+        prepare: None,
+        patterns: &[],
+        pinned: &[],
+    },
+    Fixture {
+        name: "shadcn::RadioGroup",
+        root: shadcn_radio_group,
+        prepare: None,
+        patterns: &[],
+        pinned: &[],
+    },
+    Fixture {
+        name: "shadcn::Slider",
+        root: shadcn_slider,
+        prepare: None,
+        patterns: &[],
+        pinned: &[],
+    },
+    Fixture {
+        name: "shadcn::Slider (range)",
+        root: shadcn_range_slider,
         prepare: None,
         patterns: &[],
         pinned: &[],
@@ -371,75 +410,119 @@ fn menu_items() -> Vec<MenuEntry> {
 
 fn checkbox() -> MountResult<MountPlan> {
     view! {
-        <Checkbox
-            checked={false}
-            label="Select all"
-            config={ToggleControlConfig::default()}
-            on_change={|_: bool, _: ChangeDetails| {}}
-        />
+        <Checkbox checked={false} aria:label="Select all" />
     }
 }
 
 fn checkbox_mixed() -> MountResult<MountPlan> {
     view! {
-        <Checkbox
-            checked={CheckboxValue::mixed()}
-            label="Select all"
-            config={ToggleControlConfig::default()}
-            on_change={|_: bool, _: ChangeDetails| {}}
-        />
+        <Checkbox checked={CheckboxValue::indeterminate()} aria:label="Select all" />
     }
 }
 
 fn switch() -> MountResult<MountPlan> {
     view! {
-        <Switch
-            checked={false}
-            label="Wi-Fi"
-            config={ToggleControlConfig::default()}
-            on_change={|_: bool, _: ChangeDetails| {}}
-        />
+        <Switch checked={false} aria:label="Wi-Fi" />
     }
 }
 
 fn radio_group() -> MountResult<MountPlan> {
+    let ctx = RadioGroupContext::builder("one")
+        .orientation(RadioOrientation::Both)
+        .build();
     view! {
-        <RadioGroup
-            items={vec![RadioItem::new("One"), RadioItem::new("Two")]}
-            selected={Some(0)}
-            label="Size"
-            config={RadioGroupConfig::both()}
-            on_change={|_: usize| {}}
-        />
+        <RadioGroup context={ctx} aria:label="Size">
+            <Radio context={ctx} value="one" aria:label="One" />
+            <Radio context={ctx} value="two" aria:label="Two" />
+        </RadioGroup>
     }
 }
 
 fn slider() -> MountResult<MountPlan> {
+    let ctx = SliderContext::builder(40.0)
+        .min(0.0)
+        .max(100.0)
+        .step(1.0)
+        .build();
     view! {
-        <Slider
-            label="Volume"
-            value={40.0}
-            min={0.0}
-            max={100.0}
-            step={1.0}
-            on_change={|_: f64, _| {}}
-            on_change_end={|_: f64, _| {}}
-            options={SliderOptions::default()}
-        />
+        <Slider context={ctx}>
+            <SliderControl context={ctx}>
+                <SliderTrack context={ctx}>
+                    <SliderIndicator context={ctx} />
+                </SliderTrack>
+                <SliderThumb context={ctx} index={0usize} aria:label="Volume" />
+            </SliderControl>
+        </Slider>
     }
 }
 
 fn range_slider() -> MountResult<MountPlan> {
+    let ctx = SliderContext::builder((20.0, 80.0))
+        .min(0.0)
+        .max(100.0)
+        .step(1.0)
+        .build();
     view! {
-        <RangeSlider
-            label="Price"
+        <Slider context={ctx} aria:label="Price">
+            <SliderControl context={ctx}>
+                <SliderTrack context={ctx}>
+                    <SliderIndicator context={ctx} />
+                </SliderTrack>
+                <SliderThumb context={ctx} index={0usize} aria:label="Price minimum" />
+                <SliderThumb context={ctx} index={1usize} aria:label="Price maximum" />
+            </SliderControl>
+        </Slider>
+    }
+}
+
+fn shadcn_checkbox() -> MountResult<MountPlan> {
+    view! {
+        <ShadcnCheckbox checked={false} aria:label="Accept terms" />
+    }
+}
+
+fn shadcn_switch() -> MountResult<MountPlan> {
+    view! {
+        <ShadcnSwitch checked={false} aria:label="Notifications" />
+    }
+}
+
+fn shadcn_radio_group() -> MountResult<MountPlan> {
+    let ctx = RadioGroupContext::builder("a")
+        .orientation(RadioOrientation::Both)
+        .build();
+    view! {
+        <ShadcnRadioGroup context={ctx} aria:label="Density">
+            <ShadcnRadioGroupItem context={ctx} value="a" aria:label="Default" />
+            <ShadcnRadioGroupItem context={ctx} value="b" aria:label="Compact" />
+        </ShadcnRadioGroup>
+    }
+}
+
+fn shadcn_slider() -> MountResult<MountPlan> {
+    view! {
+        <ShadcnSlider
+            value={40.0}
+            min={0.0}
+            max={100.0}
+            step={1.0}
+            thumb_labels={vec![String::from("Volume")]}
+        />
+    }
+}
+
+fn shadcn_range_slider() -> MountResult<MountPlan> {
+    view! {
+        <ShadcnSlider
             value={(20.0, 80.0)}
             min={0.0}
             max={100.0}
             step={1.0}
-            on_change={|_: f64, _: f64, _| {}}
-            on_change_end={|_: f64, _: f64, _| {}}
-            options={SliderOptions::default()}
+            aria:label="Price"
+            thumb_labels={vec![
+                String::from("Price minimum"),
+                String::from("Price maximum"),
+            ]}
         />
     }
 }

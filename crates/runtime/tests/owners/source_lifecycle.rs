@@ -171,3 +171,114 @@ fn unmounting_a_branch_drops_signal_values_and_memo_edges() {
         assert_eq!(report.consumer_edges, released.consumer_edges);
     }
 }
+
+#[test]
+fn live_disposal_of_signal_and_memo_invalidates_surviving_fail_closed_wrapper_in_same_turn() {
+    #[derive(Clone, Copy)]
+    struct SigSlot(Signal<bool>);
+    impl PartialEq for SigSlot {
+        fn eq(&self, _: &Self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct MemoSlot(Memo<bool>);
+    impl PartialEq for MemoSlot {
+        fn eq(&self, _: &Self) -> bool {
+            false
+        }
+    }
+
+    #[component]
+    fn ShortLivedSource(
+        sig_out: Signal<Option<SigSlot>>,
+        memo_out: Signal<Option<MemoSlot>>,
+    ) -> MountResult<MountPlan> {
+        let local_sig = signal(false);
+        let local_memo = memo(move || local_sig.get());
+        view! {
+            <button
+                aria:label="capture"
+                on:click={move || {
+                    sig_out.set(Some(SigSlot(local_sig)));
+                    memo_out.set(Some(MemoSlot(local_memo)));
+                }}
+            >"Capture"</button>
+        }
+    }
+
+    #[component]
+    fn SurvivingConsumer(
+        sig_in: Signal<Option<SigSlot>>,
+        memo_in: Signal<Option<MemoSlot>>,
+    ) -> MountResult<MountPlan> {
+        let s = sig_in.try_get_once().ok().flatten().expect("sig").0;
+        let m = memo_in.try_get_once().ok().flatten().expect("memo").0;
+        let wrapped_sig = memo(move || {
+            if s.try_get().unwrap_or(true) {
+                String::from("sig=closed")
+            } else {
+                String::from("sig=open")
+            }
+        });
+        let wrapped_memo = memo(move || {
+            if m.try_get().unwrap_or(true) {
+                String::from("memo=closed")
+            } else {
+                String::from("memo=open")
+            }
+        });
+        view! {
+            <view>
+                <text>{wrapped_sig}</text>
+                <text>{wrapped_memo}</text>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let source_alive = signal(true);
+        let show_consumer = signal(false);
+        let sig_slot: Signal<Option<SigSlot>> = signal(None);
+        let memo_slot: Signal<Option<MemoSlot>> = signal(None);
+        view! {
+            <view>
+                <Show when={move || source_alive.get()}>
+                    <ShortLivedSource sig_out={sig_slot} memo_out={memo_slot} />
+                </Show>
+                <Show when={move || show_consumer.get()}>
+                    <SurvivingConsumer sig_in={sig_slot} memo_in={memo_slot} />
+                </Show>
+                <button aria:label="mount-consumer" on:click={move || show_consumer.set(true)}>"Mount"</button>
+                <button aria:label="kill-source" on:click={move || source_alive.set(false)}>"Kill"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    app.click_label("capture").expect("capture handles");
+    app.click_label("mount-consumer")
+        .expect("mount surviving consumer while live");
+    assert!(app.texts().iter().any(|t| t == "sig=open"));
+    assert!(app.texts().iter().any(|t| t == "memo=open"));
+
+    // 存活期内销毁源 owner：幸存的 fail-closed 包装 memo 须在同一 turn 重算并投影安全态。
+    let report = app.click_label("kill-source").expect("dispose live source");
+    assert!(
+        report.errors().is_empty(),
+        "live disposal must not emit unexpected turn errors: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "sig=closed"),
+        "surviving signal wrapper memo must flip to closed in same turn: {:?}",
+        app.texts()
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "memo=closed"),
+        "surviving memo wrapper memo must flip to closed in same turn: {:?}",
+        app.texts()
+    );
+}

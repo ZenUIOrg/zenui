@@ -15,6 +15,18 @@ use super::turn::*;
 use super::*;
 use zenui_style::vocabulary::Intrinsic;
 
+/// 拟议结构的回滚标记：补丁日志位置、子树结构队列位置 + 当前树的 dirty 标记。
+///
+/// 被拒绝的 Show 分支或 For 行不可见，因此它们产生的补丁、子树结构通知和“树已变化”
+/// 标记都必须回到拟议之前的状态，revision 不能因未提交的结构推进。
+#[derive(Clone, Copy)]
+pub(super) struct SpeculationMark {
+    patches: BindingPatchMark,
+    subtree: element_ref::SubtreeStructureMark,
+    tree: Option<TreeSlot>,
+    was_dirty: bool,
+}
+
 impl State {
     /// 标记当前正在挂载/刷新的树；没有树上下文时无操作。
     pub(super) fn mark_building_tree_changed(&mut self) {
@@ -23,9 +35,10 @@ impl State {
         }
     }
 
-    /// 开启一个新的刷新轮次；同一 binding 每轮最多求值一次。
+    /// 开启一个新的刷新轮次；同一 binding 每轮最多求值一次（跳过哨兵 `u64::MAX`）。
     pub(super) fn bump_refresh_round(&mut self) {
-        self.refresh_round = self.refresh_round.wrapping_add(1);
+        let next = self.refresh_round.wrapping_add(1);
+        self.refresh_round = if next == u64::MAX { 0 } else { next };
     }
 
     /// 记录拟议结构的起点；被拒绝时用 [`State::rollback_speculation`] 还原。
@@ -33,14 +46,16 @@ impl State {
         let tree = self.building_tree;
         SpeculationMark {
             patches: self.binding_patches.mark(),
+            subtree: self.subtree_structure.mark(),
             tree,
             was_dirty: tree.is_some_and(|key| self.dirty_trees.contains(&key)),
         }
     }
 
-    /// 丢弃拟议结构记录的补丁；没有其他变化时同时撤销它的 dirty 标记。
+    /// 丢弃拟议结构记录的补丁与子树结构通知；没有其他变化时同时撤销它的 dirty 标记。
     pub(super) fn rollback_speculation(&mut self, mark: SpeculationMark) {
         self.binding_patches.rollback(mark.patches);
+        self.subtree_structure.truncate(mark.subtree);
         if let Some(tree) = mark.tree
             && !mark.was_dirty
         {
@@ -270,6 +285,8 @@ impl Runtime {
         }
         // 失败只丢弃本操作新建的暂存记录；更早的非 turn 刷新暂存项必须保留。
         let pending_mark = self.state.borrow().turn.pending_errors.len();
+        let subtree_mark = self.state.borrow().subtree_structure.mark();
+        let mut refreshed = false;
         let state = self.state.clone();
         let result = context::install(&state, || {
             // 失败的挂载把本 turn 已经记录的结构/值补丁一并回滚，不能把
@@ -353,6 +370,7 @@ impl Runtime {
                 state.mark_tree_changed(TreeSlot::Root);
                 state.phase = Phase::Idle;
             });
+            refreshed = true;
             if let Err(error) = self.refresh_internal() {
                 // 首次刷新失败：根界面并未成功挂载，撤销这次提交，释放
                 // 它的节点、绑定表和 owner 0 资源，允许调用方重新 mount。
@@ -384,9 +402,16 @@ impl Runtime {
             state.structure_write = None;
             state.structure_write_scopes.clear();
             state.refresh_errors.clear();
-            // 只撤销本次失败挂载记录的暂存错误；更早的非 turn 刷新暂存项
-            // 属于另一次操作，不能因为这次挂载失败被静默丢弃。
+            // 只撤销本次失败挂载记录的暂存错误；若尚未进入 `refresh_internal`，一并截断
+            // 本次暂存的子树通知；若 `refresh_internal` 已执行并可能让存活应用级 memo 观测到
+            // 临时绑定，则保留卸载产生的解绑通知并立即派发，使其恢复 `Unbound`。
             state.turn.pending_errors.truncate(pending_mark);
+            if !refreshed {
+                state.subtree_structure.truncate(subtree_mark);
+            } else {
+                state.prune_retired_pending_nodes();
+                state.flush_subtree_structure_changes();
+            }
         }
         result
     }
@@ -1156,8 +1181,8 @@ impl Runtime {
                     // 不能再消费外层作用域（或 turn 级）的标记，否则会把
                     // 外层先前的拒绝算到这次挂载错误上。
                     with_state(|state| {
-                        state.rollback_speculation(speculation);
                         state.dispose_owner(owner);
+                        state.rollback_speculation(speculation);
                     });
                     return Err(error);
                 }
@@ -1244,8 +1269,8 @@ impl Runtime {
                     // 与 Show 相同：refresh_for 自己的拟议作用域已经按拒绝
                     // 优先结算；外层作用域先前的标记必须留给外层检查。
                     with_state(|state| {
-                        state.rollback_speculation(speculation);
                         state.dispose_owner(owner);
+                        state.rollback_speculation(speculation);
                     });
                     return Err(error);
                 }

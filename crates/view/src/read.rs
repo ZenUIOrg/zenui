@@ -21,7 +21,8 @@ pub enum ReadValue<T> {
 pub enum ReadFault {
     /// 行已经不存在；绑定保留最后一次成功值。
     FieldMissing(FieldError),
-    /// memo 计算 panic 且没有最后已提交值。
+    /// memo 计算 panic：常规读取在没有最后已提交值时返回此 fault；
+    /// 绑定求值与安全门控等严格读路径在非环路毒化期间即使仍有旧缓存值也返回此 fault（环路毒化返回 `GraphCycle`）。
     ComputedPanicked,
     /// memo 读取形成环。
     GraphCycle,
@@ -113,6 +114,14 @@ pub enum ReadIdentity {
 pub trait ReadSource<T>: fmt::Debug {
     fn read_once(&self) -> Result<T, ReadFault>;
     fn read_tracked(&self) -> Result<T, ReadFault>;
+    /// 严格一次性读取：毒化 memo 即使保留最后值也返回 typed `ReadFault`，供安全门控失败关闭使用。
+    fn read_once_strict(&self) -> Result<T, ReadFault> {
+        self.read_once()
+    }
+    /// 严格追踪读取：在 `memo` 中注册依赖，毒化 memo 即使保留最后值也返回 typed `ReadFault`。
+    fn read_tracked_strict(&self) -> Result<T, ReadFault> {
+        self.read_tracked()
+    }
     fn identity(&self) -> ReadIdentity;
 }
 
@@ -178,6 +187,32 @@ impl<T> Read<T> {
             Self::Static(value) => Ok(value),
             Self::Once(value) => Ok(value.into_inner()),
             Self::Dynamic(source) => source.read_tracked(),
+        }
+    }
+
+    /// 严格一次性读取：与 [`Read::read_once`] 相同，但上游 `Memo` 处于毒化态时
+    /// 不返回旧缓存，而是返回 [`ReadFault::ComputedPanicked`] / [`ReadFault::GraphCycle`]。
+    ///
+    /// 内部过渡缝隙，仅供 `zenui-ui` 安全门控实现使用；后续统一并入 Outcome-as-a-Value 读 API。
+    #[doc(hidden)]
+    pub fn read_once_strict(self) -> Result<T, ReadFault> {
+        match self {
+            Self::Static(value) => Ok(value),
+            Self::Once(value) => Ok(value.into_inner()),
+            Self::Dynamic(source) => source.read_once_strict(),
+        }
+    }
+
+    /// 严格响应式追踪读取：在 `memo` 计算中注册依赖，上游 `Memo` 处于毒化态时
+    /// 返回 typed fault 而不返回旧缓存（非环路毒化仍保留依赖边以便恢复后自动重算）。
+    ///
+    /// 内部过渡缝隙，仅供 `zenui-ui` 安全门控实现使用；后续统一并入 Outcome-as-a-Value 读 API。
+    #[doc(hidden)]
+    pub fn read_tracked_strict(self) -> Result<T, ReadFault> {
+        match self {
+            Self::Static(value) => Ok(value),
+            Self::Once(value) => Ok(value.into_inner()),
+            Self::Dynamic(source) => source.read_tracked_strict(),
         }
     }
 

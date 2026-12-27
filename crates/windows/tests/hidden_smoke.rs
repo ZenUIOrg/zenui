@@ -5107,3 +5107,216 @@ fn shadcn_batch2_primitives_publish_windows_uia_contracts() {
     post_close(&host);
     host.run().expect("close host");
 }
+
+#[test]
+fn shadcn_batch3a_selection_toggle_slider_windows_uia_smoke() {
+    use zenui_presentation::SnapshotOrientation;
+    use zenui_shadcn::{
+        Checkbox, RadioGroup, RadioGroupItem, Slider, Switch, SwitchSize, Toggle, ToggleGroup,
+        ToggleGroupItem, ToggleGroupStyle, ToggleVariant,
+    };
+    use zenui_ui::{
+        CheckboxValue, RadioGroupContext, SliderOrientation, ToggleGroupContext, ToggleGroupValue,
+    };
+
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("Shadcn Batch 3A Smoke")
+                    .sized(640, 480),
+                |_| {
+                    let radio_ctx = RadioGroupContext::new("pro");
+                    let tg_ctx = ToggleGroupContext::new(ToggleGroupValue::single("bold"));
+                    let tg_style = ToggleGroupStyle::new()
+                        .variant(ToggleVariant::Outline)
+                        .spacing(0);
+                    view! {
+                        <view class="flex flex-col gap-3 p-4 bg-background">
+                            <Checkbox aria:label="UiaCbOff" checked={false} />
+                            <Checkbox aria:label="UiaCbOn" checked={true} />
+                            <Checkbox aria:label="UiaCbMixed" checked={CheckboxValue::indeterminate()} />
+                            <Switch aria:label="UiaSwOn" size={SwitchSize::Default} checked={true} />
+                            <Switch aria:label="UiaSwOff" size={SwitchSize::Sm} checked={false} />
+                            <RadioGroup aria:label="UiaRadioGroup" context={radio_ctx}>
+                                <view class="flex items-center gap-2" aria:label="UiaRadioRowFree">
+                                    <RadioGroupItem context={radio_ctx} value="free" aria:label="UiaRadioFree" />
+                                </view>
+                                <view class="flex items-center gap-2" aria:label="UiaRadioRowPro">
+                                    <RadioGroupItem context={radio_ctx} value="pro" aria:label="UiaRadioPro" />
+                                </view>
+                            </RadioGroup>
+                            <Toggle aria:label="UiaToggleOn" pressed={true}>"Pin"</Toggle>
+                            <Toggle
+                                aria:label="UiaToggleSoftDisabled"
+                                disabled={true}
+                                focusable_when_disabled={true}
+                            >
+                                "Locked"
+                            </Toggle>
+                            <ToggleGroup aria:label="UiaToggleGroup" context={tg_ctx} style_config={tg_style}>
+                                <ToggleGroupItem context={tg_ctx} value="bold" style_config={tg_style} aria:label="UiaTgBold">"B"</ToggleGroupItem>
+                                <ToggleGroupItem context={tg_ctx} value="italic" style_config={tg_style} aria:label="UiaTgItalic">"I"</ToggleGroupItem>
+                            </ToggleGroup>
+                            <Slider
+                                value={45.0}
+                                min={0.0}
+                                max={100.0}
+                                step={5.0}
+                                thumb_labels={vec![String::from("UiaSliderSingle")]}
+                            />
+                            <Slider
+                                value={(20.0, 70.0)}
+                                min={0.0}
+                                max={100.0}
+                                step={5.0}
+                                min_steps_between_thumbs={2u32}
+                                aria:label="UiaSliderRange"
+                                thumb_labels={vec![
+                                    String::from("UiaRangeLo"),
+                                    String::from("UiaRangeHi"),
+                                ]}
+                            />
+                            <Slider
+                                value={30.0}
+                                min={0.0}
+                                max={100.0}
+                                step={1.0}
+                                read_only={true}
+                                orientation={SliderOrientation::Vertical}
+                                thumb_labels={vec![String::from("UiaSliderReadOnly")]}
+                            />
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare batch3a smoke window");
+    runtime.show(MAIN).expect("show window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open hidden host");
+    host.render().expect("render batch3a frame");
+
+    let tree = host.accessibility_tree(MAIN).expect("published a11y tree");
+
+    // 1. Checkbox 3-state TogglePattern
+    let cb_off = tree.find_name("UiaCbOff").expect("UiaCbOff");
+    assert_eq!(cb_off.control_type(), ControlType::CheckBox);
+    assert_eq!(cb_off.toggle_state(), Some(false));
+    assert_eq!(cb_off.indeterminate(), Some(false));
+    assert!(cb_off.focusable());
+
+    let cb_on = tree.find_name("UiaCbOn").expect("UiaCbOn");
+    assert_eq!(cb_on.toggle_state(), Some(true));
+
+    let cb_mixed = tree.find_name("UiaCbMixed").expect("UiaCbMixed");
+    assert_eq!(cb_mixed.toggle_state(), Some(false));
+    assert_eq!(cb_mixed.indeterminate(), Some(true));
+
+    // 2. Switch 2-state TogglePattern
+    let sw_on = tree.find_name("UiaSwOn").expect("UiaSwOn");
+    assert_eq!(sw_on.control_type(), ControlType::Button);
+    assert_eq!(sw_on.toggle_state(), Some(true));
+    assert!(sw_on.focusable());
+    let sw_off = tree.find_name("UiaSwOff").expect("UiaSwOff");
+    assert_eq!(sw_off.toggle_state(), Some(false));
+
+    // 3. RadioGroup Selection + RadioButton SelectionItem WITHOUT spurious TogglePattern
+    //    (even when wrapped inside intermediate layout `<view>` rows).
+    let rg = tree.find_name("UiaRadioGroup").expect("UiaRadioGroup");
+    assert_eq!(rg.control_type(), ControlType::Group);
+    assert!(
+        rg.is_selection_container(),
+        "RadioGroup must expose Selection even when radios are wrapped in layout views"
+    );
+    assert!(
+        !tree
+            .find_name("UiaRadioRowFree")
+            .expect("UiaRadioRowFree")
+            .is_selection_container(),
+        "layout wrapper row must not steal Selection container from RadioGroup"
+    );
+    assert!(
+        !tree
+            .find_name("UiaRadioRowPro")
+            .expect("UiaRadioRowPro")
+            .is_selection_container(),
+        "layout wrapper row must not steal Selection container from RadioGroup"
+    );
+    assert_eq!(rg.multi_selectable(), None);
+    let r_free = tree.find_name("UiaRadioFree").expect("UiaRadioFree");
+    let r_pro = tree.find_name("UiaRadioPro").expect("UiaRadioPro");
+    assert_eq!(r_free.control_type(), ControlType::RadioButton);
+    assert_eq!(r_pro.control_type(), ControlType::RadioButton);
+    assert!(r_pro.is_selection_item());
+    assert_eq!(r_pro.selected(), Some(true));
+    assert_eq!(r_free.selected(), Some(false));
+    assert_eq!(
+        r_pro.toggle_state(),
+        None,
+        "RadioButton must not falsely expose TogglePattern"
+    );
+
+    // 4. Toggle & ToggleGroup TogglePattern + soft-disabled discoverability
+    let t_on = tree.find_name("UiaToggleOn").expect("UiaToggleOn");
+    assert_eq!(t_on.control_type(), ControlType::Button);
+    assert_eq!(t_on.toggle_state(), Some(true));
+    let t_soft = tree
+        .find_name("UiaToggleSoftDisabled")
+        .expect("UiaToggleSoftDisabled");
+    assert!(!t_soft.enabled());
+    assert!(t_soft.focusable());
+    assert_eq!(
+        tree.find_name("UiaTgBold")
+            .expect("UiaTgBold")
+            .toggle_state(),
+        Some(true)
+    );
+    assert_eq!(
+        tree.find_name("UiaTgItalic")
+            .expect("UiaTgItalic")
+            .toggle_state(),
+        Some(false)
+    );
+
+    // 5. Slider single, neighbor-bounded range (min_steps_between_thumbs=2), and vertical read-only
+    let s_single = tree.find_name("UiaSliderSingle").expect("UiaSliderSingle");
+    assert_eq!(s_single.control_type(), ControlType::Slider);
+    let r_single = s_single.range_value().expect("single range");
+    assert_eq!(
+        (
+            r_single.value(),
+            r_single.min(),
+            r_single.max(),
+            r_single.step()
+        ),
+        (45.0, 0.0, 100.0, Some(5.0))
+    );
+
+    let s_lo = tree.find_name("UiaRangeLo").expect("UiaRangeLo");
+    let s_hi = tree.find_name("UiaRangeHi").expect("UiaRangeHi");
+    let r_lo = s_lo.range_value().expect("lo range");
+    let r_hi = s_hi.range_value().expect("hi range");
+    assert_eq!(
+        (r_lo.value(), r_lo.min(), r_lo.max()),
+        (20.0, 0.0, 60.0),
+        "lower thumb UIA max respects neighbor - min_gap (70 - 10 = 60)"
+    );
+    assert_eq!(
+        (r_hi.value(), r_hi.min(), r_hi.max()),
+        (70.0, 30.0, 100.0),
+        "upper thumb UIA min respects neighbor + min_gap (20 + 10 = 30)"
+    );
+
+    let s_ro = tree
+        .find_name("UiaSliderReadOnly")
+        .expect("UiaSliderReadOnly");
+    assert_eq!(s_ro.orientation(), Some(SnapshotOrientation::Vertical));
+    assert!(s_ro.focusable());
+    assert!(s_ro.range_value().expect("ro range").read_only());
+
+    post_close(&host);
+    host.run().expect("close host");
+}

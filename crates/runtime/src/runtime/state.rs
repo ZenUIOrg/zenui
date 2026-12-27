@@ -152,66 +152,6 @@ pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>)
 /// 在 State 借用之外执行已摘除 owner 的 cleanup、资源释放与用户值析构。
 ///
 /// `with_state`/`with_state_of` 在闭包返回、释放借用后调用；cleanup 因此
-/// 可以安全地通过公开句柄读取仍存活的 Signal/Memo。批次内先按后序执行
-/// 全部 cleanup，再释放资源，保证父/子 cleanup 都能看到本批次的存活状态。
-///
-/// 资源释放只把 Signal/Memo 值、memo 计算闭包、事件处理器与 Show/For
-/// factory 从槽位取出并放进 [`State::pending_value_drops`]；被拒绝的 API
-/// 参数（创建值、memo 计算闭包、写入值、窗口处理器与 cleanup）同样在那里
-/// 排队。真正的用户 `Drop` 在同一个借用之外逐个执行。单条 panic 收敛为
-/// [`RuntimeDiagnostic::CleanupPanicked`]，同批次其余值继续析构，槽位已经
-/// 回到 free list。
-pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
-    loop {
-        let mut batch = {
-            let mut borrowed = state.borrow_mut();
-            if borrowed.pending_disposals.is_empty() {
-                break;
-            }
-            std::mem::take(&mut borrowed.pending_disposals)
-        };
-        state.borrow_mut().disposing += 1;
-        for disposal in &mut batch {
-            // 同层 cleanup 按注册逆序执行；每条独立捕获 panic。
-            for cleanup in disposal.cleanups.drain(..).rev() {
-                if let Err(panic) = catch_panic(cleanup) {
-                    state.borrow_mut().record_cleanup_panic(panic);
-                }
-            }
-        }
-        {
-            let mut borrowed = state.borrow_mut();
-            for disposal in &mut batch {
-                borrowed.release_resources(std::mem::take(&mut disposal.resources));
-            }
-        }
-        drop_pending_values(state);
-        state.borrow_mut().disposing -= 1;
-    }
-    // 防御性收尾：析构登记不依赖释放批次的存在；登记后即使批次已经被
-    // 内层 drain 取走，也要在借用之外执行。
-    drop_pending_values(state);
-}
-
-/// 在 State 借用之外析构释放批次取出的用户值。
-///
-/// 每条 `Drop` 独立捕获 panic；panic 记为 `CleanupPanicked` 后继续析构
-/// 同批次其余值。`Drop` 里重新进入 runtime（读取存活 Signal、cleanup）
-/// 时借用已经释放，不会再触发 `RefCell` borrow panic。
-pub(super) fn drop_pending_values(state: &Rc<RefCell<State>>) {
-    loop {
-        let values = std::mem::take(&mut state.borrow_mut().pending_value_drops);
-        if values.is_empty() {
-            return;
-        }
-        for value in values {
-            if let Err(panic) = catch_panic(move || drop(value)) {
-                state.borrow_mut().record_cleanup_panic(panic);
-            }
-        }
-    }
-}
-
 /// 记录一个绑定来源的 memo 槽位；其他来源与惰性哨兵没有 memo 依赖。
 pub(super) fn collect_slot_memo(slot: Option<ReadSlot>, live: &mut BTreeSet<u32>) {
     if let Some(ReadSlot::Memo(source)) = slot
@@ -541,6 +481,128 @@ impl State {
         rows
     }
 
+    pub(super) fn has_pending_quarantine(&self) -> bool {
+        !self.pending_quarantine_stores.is_empty() || !self.pending_quarantine_rows.is_empty() || {
+            let pending = self.pending.borrow();
+            pending.removed().next().is_some() || pending.changed_stores().next().is_some()
+        }
+    }
+
+    pub(super) fn has_live_element_refs(&self) -> bool {
+        self.element_refs.iter().any(|cell| !cell.disposed)
+    }
+
+    /// 结构刷新后的剩余 quarantine 集合：已删除行始终隔离；成员变化 Store 的
+    /// 已挂载行只在所属树未包含在 `reconciled_trees`（例如未参与本次刷新或
+    /// 本轮 panic）、或所属 `<For>` 仍在 `dirty_structure_nodes` / 其行集源
+    /// 仍脏时继续隔离。已提交的幸存行与新行立刻释放，以便 `SubtreeStructure`
+    /// 观察者与行内 memo 在值阶段前基于已提交树完成结算。
+    pub(super) fn post_structure_quarantined_rows(
+        &self,
+        reconciled_trees: &[TreeSlot],
+    ) -> BTreeSet<RowId> {
+        let pending = self.pending.borrow();
+        let mut rows: BTreeSet<RowId> = pending.removed().collect();
+        let mut changed_stores: BTreeSet<StoreId> = pending.changed_stores().collect();
+        drop(pending);
+        rows.extend(self.pending_quarantine_rows.iter().copied());
+        changed_stores.extend(self.pending_quarantine_stores.iter().copied());
+        if changed_stores.is_empty() {
+            return rows;
+        }
+        for (&slot, tree) in &self.trees {
+            let tree_key = self.arena_trees.get(&slot).copied();
+            let tree_unreconciled = !reconciled_trees.contains(&slot);
+            self.walk_unreconciled_for_rows(
+                tree_key,
+                &tree.nodes,
+                &changed_stores,
+                tree_unreconciled,
+                false,
+                &mut rows,
+            );
+        }
+        rows
+    }
+
+    fn walk_unreconciled_for_rows(
+        &self,
+        tree_key: Option<TreeKey>,
+        nodes: &[MountedNode],
+        changed_stores: &BTreeSet<StoreId>,
+        tree_unreconciled: bool,
+        ancestor_unreconciled: bool,
+        rows: &mut BTreeSet<RowId>,
+    ) {
+        for node in nodes {
+            match node {
+                MountedNode::Text(_) => {}
+                MountedNode::Element(id) => {
+                    self.walk_unreconciled_for_rows(
+                        tree_key,
+                        &self.elements[*id].children,
+                        changed_stores,
+                        tree_unreconciled,
+                        ancestor_unreconciled,
+                        rows,
+                    );
+                }
+                MountedNode::Component(id) => {
+                    self.walk_unreconciled_for_rows(
+                        tree_key,
+                        &self.components[*id].children,
+                        changed_stores,
+                        tree_unreconciled,
+                        ancestor_unreconciled,
+                        rows,
+                    );
+                }
+                MountedNode::Show(payload) => {
+                    if let Some(branch) = &self.nodes.show(*payload).active {
+                        self.walk_unreconciled_for_rows(
+                            tree_key,
+                            &branch.children,
+                            changed_stores,
+                            tree_unreconciled,
+                            ancestor_unreconciled,
+                            rows,
+                        );
+                    }
+                }
+                MountedNode::For(payload) => {
+                    let data = self.nodes.for_node(*payload);
+                    let for_dirty = tree_key.is_none_or(|tk| {
+                        self.dirty_structure_nodes.contains(&(tk, data.node))
+                            || match data.rows {
+                                MountedForRows::Read(binding) => self
+                                    .nodes
+                                    .binding_table(tk)
+                                    .and_then(|table| table.slot::<RowSet>(binding))
+                                    .is_some_and(|slot| slot.source.is_dirty(self)),
+                                MountedForRows::Projection(_) => false,
+                            }
+                    });
+                    let unreconciled = ancestor_unreconciled
+                        || (changed_stores.contains(&data.store)
+                            && (tree_unreconciled || for_dirty));
+                    for (row, item) in &data.items {
+                        if unreconciled {
+                            rows.insert(*row);
+                        }
+                        self.walk_unreconciled_for_rows(
+                            tree_key,
+                            &item.children,
+                            changed_stores,
+                            tree_unreconciled,
+                            unreconciled,
+                            rows,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// 遍历所有已挂载的 For 行：`(行 Store, RowId)`；嵌套 For 一并遍历。
     pub(super) fn walk_for_rows(
         &self,
@@ -715,6 +777,8 @@ impl State {
             structure_write: None,
             structure_write_scopes: Vec::new(),
             structure_staging: 0,
+            outgoing_staging_owners: Vec::new(),
+            subtree_structure: element_ref::SubtreeStructureState::default(),
             refresh_errors: Vec::new(),
             todo_store: todo_store.clone(),
             store_readers,
@@ -764,6 +828,10 @@ impl State {
             pointer: pointer::PointerState::default(),
             memo_deps: crate::runtime::memo_deps::MemoDepsArena::new(),
             memo_panics: BTreeMap::new(),
+            cycle_memo_count: 0,
+            wave_settled_memos: BTreeMap::new(),
+            wave_cycle_roots: BTreeSet::new(),
+            wave_active: false,
             free_signals: Vec::new(),
             free_memos: Vec::new(),
             reverse: BTreeMap::new(),
@@ -773,6 +841,7 @@ impl State {
             dirty_structure_nodes: BTreeSet::new(),
             memo_walk_stack: RefCell::new(Vec::new()),
             memo_walk_seen: RefCell::new(Vec::new()),
+            memo_poison_scratch: RefCell::new(Vec::new()),
             memo_walk_stamp: Cell::new(0),
             computing: Vec::new(),
             once_reads: 0,
@@ -1617,7 +1686,15 @@ impl State {
         if !deps.contains(&key) {
             deps.push(key);
         }
-        self.mark_node_dirty(tree, node, kind);
+        // 挂载期初次登记不推进响应式 `structure_invalidation_epoch`，避免新建结构节点误触发额外收敛轮次。
+        match kind {
+            crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
+                self.mark_value_node_dirty(tree, node);
+            }
+            crate::node::ConsumerKind::Structural => {
+                self.mark_structure_node_dirty(tree, node);
+            }
+        }
     }
 
     /// 节点卸载时移除它登记的全部消费者边与脏标记。
@@ -1675,14 +1752,10 @@ impl State {
                 hit = true;
                 match consumer.kind() {
                     crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
-                        self.dirty_value_nodes.insert((tree, node));
-                        self.nodes
-                            .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+                        self.mark_value_node_dirty(tree, node);
                     }
                     crate::node::ConsumerKind::Structural => {
-                        self.dirty_structure_nodes.insert((tree, node));
-                        self.nodes
-                            .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+                        self.invalidate_structure_node(tree, node);
                     }
                 }
             }
@@ -1704,9 +1777,7 @@ impl State {
             }
             let node = consumer.node();
             if let Some(tree) = self.nodes.tree_of(node) {
-                self.dirty_value_nodes.insert((tree, node));
-                self.nodes
-                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+                self.mark_value_node_dirty(tree, node);
             }
         }
         self.consumer_edges.insert(key, edges);
@@ -1720,14 +1791,10 @@ impl State {
     ) {
         match kind {
             crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
-                self.dirty_value_nodes.insert((tree, node));
-                self.nodes
-                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+                self.mark_value_node_dirty(tree, node);
             }
             crate::node::ConsumerKind::Structural => {
-                self.dirty_structure_nodes.insert((tree, node));
-                self.nodes
-                    .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+                self.invalidate_structure_node(tree, node);
             }
         }
     }
@@ -1801,6 +1868,7 @@ impl State {
         self.dirty_value_nodes.insert((tree, node));
         self.nodes
             .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_VALUE);
+        self.invalidate_ancestor_show_values_round(node);
     }
 
     /// 取走一个结构触发节点的脏标记。
@@ -1808,10 +1876,49 @@ impl State {
         self.dirty_structure_nodes.remove(&(tree, node))
     }
 
+    /// 仅保留结构脏标记与 `structure_round`（用于失败/fault 后的延后重试，不在同一轮死循环）。
     pub(crate) fn mark_structure_node_dirty(&mut self, tree: TreeKey, node: NodeRef) {
         self.dirty_structure_nodes.insert((tree, node));
         self.nodes
             .propagate_dirty(node, crate::node::DirtyFlags::SUBTREE_STRUCTURE);
+    }
+
+    /// 响应式依赖变化引起的结构失效：标脏并清除本轮 `structure_round` 跳过标记，
+    /// 使由 `SubtreeStructure` 观察者新触发的 `<Show>`/`<For>` 能在同一 turn 内立即收敛。
+    pub(crate) fn invalidate_structure_node(&mut self, tree: TreeKey, node: NodeRef) {
+        self.mark_structure_node_dirty(tree, node);
+        let self_eval = self.subtree_structure.evaluating_structure_source == Some(node);
+        if !self_eval {
+            self.subtree_structure.structure_invalidation_epoch = self
+                .subtree_structure
+                .structure_invalidation_epoch
+                .wrapping_add(1);
+        }
+        if let Ok(slot) = self.nodes.get(node)
+            && slot.payload != NO_PAYLOAD
+        {
+            match slot.kind {
+                Some(NodeKindTag::Show) => {
+                    if let Some(show) = self.nodes.show_mut_opt(slot.payload) {
+                        show.structure_round = u64::MAX;
+                    } else if !self_eval {
+                        self.subtree_structure
+                            .pending_structure_round_resets
+                            .insert(node);
+                    }
+                }
+                Some(NodeKindTag::For) => {
+                    if let Some(for_node) = self.nodes.for_node_mut_opt(slot.payload) {
+                        for_node.structure_round = u64::MAX;
+                    } else if !self_eval {
+                        self.subtree_structure
+                            .pending_structure_round_resets
+                            .insert(node);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 刷新期发生跳过、fault 保留或 panic 后按剩余脏集无条件修复至根节点的祖先链标志。
@@ -2097,152 +2204,6 @@ impl State {
     }
 
     /// 释放 owner 直接持有的资源。
-    ///
-    /// Signal/Memo 槽位回收复用：释放时先与所有消费方互相解绑（消费方的
-    /// `deps` 与反向边两向清理），再把槽位放回 free list。这样复用槽位不会
-    /// 让新值的写入沿旧订阅边失效无关 memo，旧绑定也不会读到新代际的值；
-    /// 代际校验兜住残留句柄。
-    ///
-    /// 用户值不在这里析构：Signal/Memo 值、memo 计算闭包、事件处理器与
-    /// Show/For factory 只是从槽位取出并登记到
-    /// [`State::pending_value_drops`]，由 [`drop_pending_values`] 在 State
-    /// 借用之外执行。`Drop` 里的重入读取因此不会命中 `RefCell` borrow
-    /// panic；单条析构 panic 也不会中止同批次的槽位回收。
-    pub(super) fn release_resources(&mut self, resources: Vec<Resource>) {
-        for resource in resources {
-            match resource {
-                Resource::Selector(slot, generation) => {
-                    let Some(cell) = self.selectors.get_mut(slot as usize) else {
-                        continue;
-                    };
-                    if cell.generation != generation || cell.disposed {
-                        continue;
-                    }
-                    cell.disposed = true;
-                    if let Some(reconcile) = cell.reconcile.take() {
-                        self.pending_value_drops.push(Box::new(reconcile));
-                    }
-                    if cell.generation != u32::MAX {
-                        self.free_selectors.push(slot);
-                    }
-                }
-                Resource::ElementRef(slot, generation) => {
-                    self.release_element_ref(slot, generation);
-                }
-                Resource::Signal(signal, generation) => {
-                    let Some(cell) = self.signals.get_mut(signal as usize) else {
-                        continue;
-                    };
-                    if cell.generation != generation {
-                        continue;
-                    }
-                    cell.disposed = true;
-                    // 释放值的堆分配；disposed 保证任何旧句柄都不能读它。
-                    let value = std::mem::replace(
-                        &mut cell.value,
-                        std::rc::Rc::new(()) as std::rc::Rc<dyn Any>,
-                    );
-                    cell.value_bytes = 0;
-                    // generation 用尽的槽位 retire，不回绕复用；旧句柄永远失效。
-                    let retired = cell.generation == u32::MAX;
-                    self.pending_value_drops.push(Box::new(value));
-                    let key = DepKey::Signal(signal);
-                    self.unlink_consumers(key);
-                    self.detach_source_consumers(key);
-                    self.write_epochs.remove(&key);
-                    if !retired {
-                        self.free_signals.push(signal);
-                    }
-                }
-                Resource::Memo(memo, generation) => {
-                    let Some(cell) = self.memos.get_mut(memo as usize) else {
-                        continue;
-                    };
-                    if cell.generation != generation {
-                        continue;
-                    }
-                    cell.word.set_disposed(true);
-                    let compute = cell.compute.take();
-                    let value = cell.value.take();
-                    cell.word.set_dirty(true);
-                    cell.word.set_poisoned(false);
-                    cell.word.set_cycle(false);
-                    // generation 用尽的槽位同样 retire，不回绕复用。
-                    let retired = cell.generation == u32::MAX;
-                    // 句柄先改回哨兵再归还列表：列表 id 会被新 memo 复用，
-                    // 已释放槽位此后只能读到空列表。
-                    let list = cell.word.list();
-                    cell.word.set_list(crate::runtime::memo_deps::EMPTY_LIST);
-                    let deps_len = self.memo_deps.len(list);
-                    if let Some(compute) = compute {
-                        self.pending_value_drops.push(Box::new(compute));
-                    }
-                    if let Some(value) = value {
-                        self.pending_value_drops.push(Box::new(value));
-                    }
-                    for offset in 0..deps_len {
-                        let dep = self.memo_deps.entry(list, offset);
-                        let empty = self.reverse.get_mut(&dep).is_some_and(|consumers| {
-                            consumers.remove(&memo);
-                            consumers.is_empty()
-                        });
-                        if empty {
-                            self.reverse.remove(&dep);
-                        }
-                    }
-                    self.memo_deps.release(list);
-                    self.memo_panics.remove(&memo);
-                    let key = DepKey::Memo(memo);
-                    self.unlink_consumers(key);
-                    self.detach_source_consumers(key);
-                    self.write_epochs.remove(&key);
-                    if !retired {
-                        self.free_memos.push(memo);
-                    }
-                }
-                Resource::Event(event) => {
-                    if let Some(cell) = self.events.get_mut(event) {
-                        let handler = cell.take();
-                        self.free_events.push(event);
-                        if let Some(handler) = handler {
-                            self.pending_value_drops.push(Box::new(handler));
-                        }
-                    }
-                }
-                Resource::Node(node) => self.retire_node(node),
-                Resource::Deadline(slot, generation) => {
-                    // 代际不匹配说明槽位已经复用给新登记；旧资源项只丢弃
-                    // 自己的记录，不能移除新登记。
-                    if let Some(source) = self.deadline.remove(slot, generation) {
-                        self.pending_value_drops.push(Box::new(source));
-                        self.bump_deadline_revision();
-                    }
-                }
-                Resource::Observation(tree, id) => {
-                    if let Some(entries) = self.observations.get_mut(&tree)
-                        && let Some(index) = entries.iter().position(|entry| entry.id == id)
-                    {
-                        let entry = entries.remove(index);
-                        self.pending_value_drops.push(Box::new(entry.callback));
-                    }
-                }
-            }
-        }
-    }
-
-    /// 移除一个来源的反向边，并从每个消费方 memo 的依赖表中删掉该来源。
-    pub(super) fn unlink_consumers(&mut self, key: DepKey) {
-        let Some(consumers) = self.reverse.remove(&key) else {
-            return;
-        };
-        for consumer in consumers {
-            if let Some(cell) = self.memos.get_mut(consumer as usize) {
-                let list = cell.word.list();
-                self.memo_deps.retain(list, |dep| *dep != key);
-            }
-        }
-    }
-
     /// 应用 owner 当前登记的资源数；失败的 setup/挂载用它做回滚检查点。
     pub(crate) fn owner_resource_mark(&self, owner: u32) -> usize {
         self.owners
@@ -2350,7 +2311,7 @@ impl State {
     ///
     /// 创建入口的 `Box<dyn Any>` 参数不能在被拒绝时就地析构：用户 `Drop`
     /// 可能重入 runtime（读取仍存活的 Signal/Memo），在借用内会得到
-    /// `BorrowMutError`。这里只入队，[`drop_pending_values`] 在同一借用之外
+    /// `BorrowMutError`。这里只入队，[`super::disposal::drop_pending_values`] 在同一借用之外
     /// 析构并收敛单条 panic。
     pub(crate) fn defer_rejected_value(&mut self, value: Box<dyn Any>) {
         self.pending_value_drops.push(value);

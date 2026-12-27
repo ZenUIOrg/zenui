@@ -55,6 +55,26 @@ impl Owner {
     pub(crate) const fn slot(self) -> u32 {
         self.slot
     }
+
+    /// 当前是否正处于 `<Show>` 分支切换或 `<For>` 行替换的事务暂存期，且该 owner
+    /// 属于即将被原子替换并释放的旧子树。
+    ///
+    /// 无活动 runtime、跨 runtime、重入借用或不在替换窗口内时均返回 `false`。
+    pub fn is_being_replaced(self) -> bool {
+        let Some(state) = crate::context::current_state() else {
+            return false;
+        };
+        let Ok(borrowed) = state.try_borrow() else {
+            return false;
+        };
+        if borrowed.id != self.runtime || borrowed.outgoing_staging_owners.is_empty() {
+            return false;
+        }
+        borrowed
+            .outgoing_staging_owners
+            .iter()
+            .any(|&root| borrowed.owner_is_within(self.slot, root))
+    }
 }
 
 impl fmt::Debug for Owner {

@@ -44,6 +44,7 @@ impl MemoSlotWord {
     const CYCLE: u32 = 1 << (LIST_BITS + 3);
     const POISONED: u32 = 1 << (LIST_BITS + 4);
     const IN_DIRTY_QUEUE: u32 = 1 << (LIST_BITS + 5);
+    const RECOVERING_POISON: u32 = 1 << (LIST_BITS + 6);
 
     /// 新槽位：绑定列表句柄并标脏；首次读取触发重算。
     pub(crate) fn new(list: u32) -> Self {
@@ -112,6 +113,15 @@ impl MemoSlotWord {
 
     pub(crate) fn set_in_dirty_queue(&mut self, value: bool) {
         self.set_flag(Self::IN_DIRTY_QUEUE, value);
+    }
+
+    /// 上游失效清除了毒化位后置位，待下次成功 `finish_memo` 时传播恢复通知（即使恢复值与旧缓存相等）。
+    pub(crate) const fn recovering_poison(self) -> bool {
+        self.0 & Self::RECOVERING_POISON != 0
+    }
+
+    pub(crate) fn set_recovering_poison(&mut self, value: bool) {
+        self.set_flag(Self::RECOVERING_POISON, value);
     }
 
     fn set_flag(&mut self, mask: u32, value: bool) {

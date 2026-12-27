@@ -16,7 +16,7 @@ use zenui::style::vocabulary::Role;
 use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{
     Checkbox, ListEntry, ListOption, ListSelection, Listbox, ListboxOptions, TabEntry, Tabs,
-    TabsOptions, TabsSelection, ToggleControlConfig,
+    TabsOptions, TabsSelection,
 };
 use zenui::view::Key;
 use zenui::view::{PartContext, PartRenderer, attr, element, on_focus, on_keydown, semantic_role};
@@ -193,9 +193,7 @@ fn the_public_checkbox_listbox_and_tabs_satisfy_their_patterns() {
                 <view>
                     <Checkbox
                         checked={false}
-                        label="Select all"
-                        config={ToggleControlConfig::default()}
-                        on_change={|_: bool, _: ChangeDetails| {}}
+                        aria:label="Select all"
                     />
                     <Listbox
                         items={vec![

@@ -75,6 +75,7 @@ pub(crate) use crate::clock::FakeClock;
 mod access_key;
 mod context_menu;
 mod diagnostics;
+mod disposal;
 mod element_query;
 mod element_ref;
 pub(crate) mod facts;
@@ -118,7 +119,8 @@ mod tray;
 mod turn;
 mod window;
 
-pub(crate) use state::{drain_disposals, observe_store_commits};
+pub(crate) use disposal::drain_disposals;
+pub(crate) use state::observe_store_commits;
 
 pub use context_menu::{ContextMenuError, ContextMenuReport, NodeContextMenuRequest};
 pub use text_pointer::{TextKeyHint, TextPressHint};
@@ -889,6 +891,11 @@ pub(crate) struct State {
     /// 这些用户代码都不在 `Phase::Binding` 的检查点之后；用作用域而不是
     /// 单个 phase 标记，写入拒绝才能覆盖整个拟议结构并在发布前检查。
     pub(crate) structure_staging: u32,
+    /// 当前 `<Show>` 分支切换或 `<For>` 行替换窗口中即将被原子替换释放的旧 owner 根。
+    pub(crate) outgoing_staging_owners: Vec<u32>,
+    /// 按 `ElementRef` 槽位维护的子树结构观察者集合与待派发通知队列；
+    /// 观察者集合为空时结构刷新走 O(1) 快路径。
+    pub(crate) subtree_structure: element_ref::SubtreeStructureState,
     /// 非 turn 的公开刷新收集的额外失败树；由 `RefreshReport::errors` 交付。
     ///
     /// turn 内的多树失败进入该 turn 的报告（`TurnReport::errors`），不走
@@ -996,6 +1003,14 @@ pub(crate) struct State {
     ///
     /// 诊断是冷路径，槽位内联 `PanicInfo`（24 B）会破坏 48 B 预算。
     pub(crate) memo_panics: BTreeMap<u32, PanicInfo>,
+    /// 当前带有 `cycle` 标记的 memo 数量；为 0 时断环唤醒零开销跳过。
+    pub(crate) cycle_memo_count: u32,
+    /// `settle_memos` 当前选择器波次内已作为顶层根求值过的 memo 次数表。
+    pub(crate) wave_settled_memos: BTreeMap<u32, u32>,
+    /// `settle_memos` 当前选择器波次内已作为捕获环入口（`computing[start]`）提交过的 memo。
+    pub(crate) wave_cycle_roots: BTreeSet<u32>,
+    /// 是否处于 `settle_memos` 结算波次。
+    pub(crate) wave_active: bool,
     /// 已释放的 Signal/Memo 槽位；复用时递增代际。
     pub(crate) free_signals: Vec<u32>,
     pub(crate) free_memos: Vec<u32>,
@@ -1011,8 +1026,9 @@ pub(crate) struct State {
     /// `memo_deps_unsettled` 的复用工作区；避免每次绑定检查都分配集合。
     pub(crate) memo_walk_stack: RefCell<Vec<u32>>,
     pub(crate) memo_walk_seen: RefCell<Vec<u32>>,
+    pub(crate) memo_poison_scratch: RefCell<Vec<u32>>,
     pub(crate) memo_walk_stamp: Cell<u32>,
-    pub(crate) computing: Vec<(u32, Vec<DepKey>)>,
+    pub(crate) computing: Vec<crate::signal::ComputingFrame>,
     pub(crate) once_reads: u64,
     owners: BTreeMap<u32, OwnerRecord>,
     next_owner: u32,
@@ -1106,17 +1122,6 @@ pub(crate) struct State {
     unmounts: u64,
     /// 文本编辑谱系归约的有界记录；测试据此刻画分类顺序，不是公开 API。
     text_trace: VecDeque<TextTrace>,
-}
-
-/// 拟议结构的回滚标记：补丁日志位置 + 当前树的 dirty 标记。
-///
-/// 被拒绝的 Show 分支或 For 行不可见，因此它们产生的补丁和“树已变化”
-/// 标记都必须回到拟议之前的状态，revision 不能因未提交的结构推进。
-#[derive(Clone, Copy)]
-struct SpeculationMark {
-    patches: BindingPatchMark,
-    tree: Option<TreeSlot>,
-    was_dirty: bool,
 }
 
 /// 一个已打开的焦点作用域。
@@ -1832,30 +1837,6 @@ struct ElementScratchGuard {
     id: usize,
     aux: AuxHandles,
     attrs: Option<Vec<MountedAttr>>,
-}
-
-/// 刷新期间临时借出 Show payload；返回或 unwind 时放回同一个槽位。
-struct ShowPayloadGuard {
-    payload: u32,
-    data: Option<ShowData>,
-}
-
-/// 刷新期间临时借出 For payload；返回或 unwind 时放回同一个槽位。
-struct ForPayloadGuard {
-    payload: u32,
-    data: Option<ForData>,
-}
-
-#[derive(Clone, Copy)]
-enum ChildrenOwner {
-    Element(usize),
-    Component(usize),
-}
-
-/// 刷新子节点期间临时借出 children；unwind 时放回，旧结构不会丢。
-struct ChildrenGuard {
-    owner: ChildrenOwner,
-    children: Option<Vec<MountedNode>>,
 }
 
 /// 运行时内存报告（诊断）。

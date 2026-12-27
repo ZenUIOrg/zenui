@@ -2,7 +2,7 @@
 //!
 //! - [`Button`]（[`button`] 模块）已是全新纯无样式 `@ui-sdk` 按钮原语，零视觉样式、
 //!   零 `Pressable` 双桥接；视觉皮肤由 `zenui::shadcn::Button` 组合叠加。
-//! - `ToggleButton`、`Link` 及 `Toolbar` 成员在各自 C 迁移单落地前暂沿用本模块的
+//! - `Link` 及 `Toolbar` 成员在各自迁移单落地前暂沿用本模块的
 //!   `Pressable` 适配与 `ActionOptions` / `ActionVariant` / `ActionSize`。
 
 use std::cell::RefCell;
@@ -10,7 +10,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+    BehaviorHost, BehaviorKey, ChangeReason, ChangeSource, Command, RuntimeClock,
 };
 use zenui_behavior::pressable::{ActivationKey, Pressable, PressableEvent};
 use zenui_runtime::{
@@ -22,22 +22,17 @@ use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
     Attr, CssInlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown, on_keyup,
-    on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role,
-    semantic_state, style_css,
+    on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role, style_css,
 };
-use zenui_view::{ChangeEvent, ClickEvent, EventSource, on_change, on_click};
+use zenui_view::{ClickEvent, EventSource, on_click};
 
 use crate::control::BoolProp;
 
 mod button;
 mod link;
-mod toggle;
 
 pub use button::{Button, ButtonType, DEFAULT_PENDING_ANNOUNCEMENT, PENDING_ANNOUNCEMENT_DELAY};
 pub use link::Link;
-pub use toggle::{ToggleButton, TogglePressed};
-
-pub(crate) use toggle::toggle_button_node;
 
 /// 动作回调：指针、键盘、助记符或 UIA 激活时调用一次。
 ///
@@ -71,38 +66,7 @@ impl fmt::Debug for ActivateHandler {
     }
 }
 
-/// 切换按钮的变化回调：接收这次激活之后的目标按下状态。
-///
-/// 受控模式下组件不写外部值，只把目标值交给回调；外部值是否跟随由应用
-/// 决定。非受控模式下回调先运行，`details.cancel()` 之后不写入本地 signal。
-#[derive(Clone)]
-pub struct ToggleHandler(Rc<dyn Fn(bool, ChangeDetails)>);
-
-impl ToggleHandler {
-    /// 从接收目标状态与变化详情的闭包构造。
-    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
-        Self(Rc::new(handler))
-    }
-
-    /// 调用一次变化回调。
-    pub fn call(&self, pressed: bool, details: ChangeDetails) {
-        (self.0)(pressed, details);
-    }
-}
-
-impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for ToggleHandler {
-    fn from(handler: F) -> Self {
-        Self::new(handler)
-    }
-}
-
-impl fmt::Debug for ToggleHandler {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ToggleHandler")
-    }
-}
-
-/// 未迁移动作控件（`ToggleButton`、`Toolbar`）的视觉权重。
+/// 未迁移动作控件（`Toolbar`）的视觉权重。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ActionVariant {
     /// 主要操作：强调色底、反色文字。
@@ -116,7 +80,7 @@ pub enum ActionVariant {
     Destructive,
 }
 
-/// 未迁移动作控件（`ToggleButton`、`Toolbar`）的尺寸。
+/// 未迁移动作控件（`Toolbar` 成员）的尺寸。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ActionSize {
     /// 小号。
@@ -141,7 +105,7 @@ pub enum ActionIconPosition {
     Trailing,
 }
 
-/// `ToggleButton` 与 `Toolbar` 成员的变体、尺寸与状态选项。
+/// `Toolbar` 成员的变体、尺寸与状态选项。
 ///
 /// 用链式 setter 构造；未设置的字段取主题中立默认值。
 #[derive(Clone, Debug, Default)]
@@ -911,18 +875,6 @@ pub(crate) fn focusable_attrs() -> Vec<Attr> {
 
 pub(crate) fn link_role() -> Attr {
     semantic_role(Role::Link)
-}
-
-pub(crate) fn pressed_attr(pressed: Read<bool>) -> Attr {
-    semantic_state(AttrKey::Pressed, pressed)
-}
-
-/// 声明一个布尔 change 处理器；辅助技术动作走这条路径。
-pub(crate) fn change_attr(mut handler: impl FnMut(bool, Option<ChangeSource>) + 'static) -> Attr {
-    on_change(move |event: &mut ChangeEvent| {
-        let source = ChangeSource::of_input(event.source(), None);
-        handler(event.proposed(), Some(source));
-    })
 }
 
 #[cfg(test)]

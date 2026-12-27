@@ -3,9 +3,9 @@
 //! 工具栏自己只拥有导航状态：成员顺序、组内唯一 tab stop、方向/Home/End、
 //! 循环、禁用跳过由跨原语 [`RovingScope`](zenui_behavior::roving::RovingScope) 协调，
 //! 每个成员只订阅与自身键相关的 tab stop 变更通知（`follow`），配合注入时钟的
-//! [`Typeahead`] 完成字符查找。每个成员的按下瞬态与激活属于动作组件的
-//! [`Pressable`](zenui_behavior::pressable)；适配器只把方向/字符键接到
-//! `RovingScope`，并把焦点落到成员引用。
+//! [`Typeahead`] 完成字符查找。`ToolbarButton`/`ToolbarIconButton` 的按下瞬态与
+//! 激活属于 [`Pressable`](zenui_behavior::pressable)，`ToolbarToggleButton` 使用原生
+//! `<button>` 切换路径；适配器只把方向/字符键接到 `RovingScope`，并把焦点落到成员引用。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,9 +30,10 @@ use super::{PreparedItem, PreparedKind, ToolbarFocus, ToolbarGroup, ToolbarOptio
 /// 已挂载的适配槽与每个成员的 tab stop 镜像。
 type MountedAdapter = (Rc<RefCell<ToolbarAdapter>>, Vec<Signal<bool>>);
 use crate::action::{
-    ActionKeyHook, action_button_node, action_icon_button_node, require_access_key, require_icon,
-    require_label, toggle_button_node,
+    ActionKeyHook, action_button_node, action_button_styles, action_children,
+    action_icon_button_node, require_access_key, require_icon, require_label,
 };
+use crate::toggle::toolbar_toggle_element;
 
 /// 工具栏 roving 组的共享适配槽。
 pub(crate) struct ToolbarAdapter {
@@ -392,8 +393,28 @@ fn member_node(
             pressed,
             on_change,
             options,
-        } => toggle_button_node(
-            target, item.label, pressed, on_change, options, attrs, key_hook,
-        ),
+        } => {
+            require_label(&item.label, "ToolbarToggleButton")?;
+            if let Some(icon) = options.icon {
+                require_icon(icon, "ToolbarToggleButton")?;
+            }
+            require_access_key(options.access_key, "ToolbarToggleButton")?;
+            let mut extra = attrs;
+            if let Some(ch) = options.access_key_value() {
+                extra.push(zenui_view::attr("access-key", Read::Static(ch.to_string())));
+            }
+            let children = action_children(item.label.clone(), options.icon, options.icon_position);
+            Ok(toolbar_toggle_element(
+                target,
+                item.label,
+                pressed,
+                on_change,
+                item.disabled,
+                extra,
+                key_hook,
+                action_button_styles(options.variant, options.size),
+                children,
+            ))
+        }
     }
 }
