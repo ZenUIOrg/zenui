@@ -8,7 +8,7 @@
 //! `extern crate … as zenui` 别名。宏不依赖 runtime、view、render、host 或
 //! facade，也不在展开期执行用户代码；语法错误经 `syn::Error` 变成编译错误。
 //! 展开产物里带进程级状态的地方只有 `zenui-style` 的驻留表调用
-//! （`Sheet::interned_lowered_class` / `Sheet::interned_class_tokens`）、
+//! （`Sheet::interned_compiled_blob` / `Sheet::interned_class_tokens`）、
 //! `#[component]` 声明的组件级作用域表与懒编译缓存 `static`，以及 `view!` / `recipe!`
 //! 调用点为静态类、内联样式与块级样式表生成的 `OnceLock` 缓存 `static`。
 

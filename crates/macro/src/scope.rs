@@ -413,7 +413,6 @@ pub(crate) fn rewrite_component_body(
     validator.finish()?;
     let compiled = crate::css_block::compile_css_blocks(&blocks)?;
     let hooks = &compiled.hooks;
-    let css = &compiled.css;
     let scope: syn::Path = syn::parse_str(SCOPE_CONST).expect("a plain identifier is a path");
     let root_override = propagate_root.then_some(root);
     let mut injector = ScopeInjector::new((!blocks.is_empty()).then_some(&scope), root_override);
@@ -424,6 +423,8 @@ pub(crate) fn rewrite_component_body(
     }
     let name = format_ident!("{SCOPE_CONST}");
     let cache_name = format_ident!("{SCOPE_CONST}_CACHE");
+    let blob_name = format_ident!("{SCOPE_CONST}_BLOB");
+    let blob_lit = syn::LitByteStr::new(&compiled.blob, proc_macro2::Span::call_site());
     Ok(quote! {
         // 只有函数体里的 `view!` 引用这张表；表是组件级的 static：函数体里每个
         // `view!` 根引用的是同一张表。宏生成的 static 不触发 dead_code，
@@ -433,8 +434,15 @@ pub(crate) fn rewrite_component_body(
         static #cache_name: ::std::sync::OnceLock<#root::style::cascade::CompiledSheet> =
             ::std::sync::OnceLock::new();
         #[doc(hidden)]
+        #[allow(dead_code)]
+        const #blob_name: &[u8] = #blob_lit;
+        #[doc(hidden)]
         static #name: #root::style::cascade::Sheet =
-            #root::style::cascade::Sheet::scope_css(&[#(#hooks),*], #css, &#cache_name);
+            #root::style::cascade::Sheet::scope_compiled_blob(
+                &[#(#hooks),*],
+                #blob_name,
+                &#cache_name,
+            );
     })
 }
 

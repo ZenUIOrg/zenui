@@ -9,20 +9,24 @@ use proc_macro2::{Delimiter as PmDelimiter, LineColumn, Spacing, Span, TokenStre
 use syn::spanned::Spanned;
 use zenui_css::lexer::{MacroToken, tokens_to_css};
 use zenui_css::syntax::Delimiter as CssDelimiter;
-use zenui_style::cascade::{CapabilityMatrix, CompiledSheet};
+use zenui_style::cascade::{CapabilityMatrix, CompiledSheet, encode_compiled_sheet};
 
 /// `#[component]` 内全部 `css!` 块的编译期汇总结果。
 pub(crate) struct CompiledCssBlocks {
     /// 全部有效规则声明的 class hook（按首次出现顺序去重）。
     pub(crate) hooks: Vec<String>,
-    /// 供 `Sheet::scope_css` 携带的规范化 CSS 原文（首次 resolve 懒编译）。
+    /// 合并后的规范化 CSS 原文（供单测核对词法重建保真性）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) css: String,
+    /// 供 `Sheet::scope_compiled_blob` 携带的 `ZCS1` 编译期二进制载荷（运行期零解析水合）。
+    pub(crate) blob: Vec<u8>,
 }
 
-/// 校验全部 `css!` 块并提取去重 hook 与合并后的 CSS 原文。
+/// 校验全部 `css!` 块并提取去重 hook、规范化 CSS 原文与 `ZCS1` 编译期载荷。
 pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledCssBlocks> {
     let mut hooks: Vec<String> = Vec::new();
     let mut parts: Vec<String> = Vec::with_capacity(blocks.len());
+    let mut last_sheet: Option<CompiledSheet> = None;
     for block in blocks {
         let tokens = to_macro_tokens(block.tokens.clone(), false)?;
         let css = tokens_to_css(&tokens)
@@ -35,17 +39,24 @@ pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledC
             }
         }
         parts.push(css);
+        last_sheet = Some(sheet);
     }
     let css = parts.join("\n");
-    // 多个 `css!` 块合并后会由 `Sheet::scope_css` 整体解析一次；编译期同步复核合并结果，
-    // 保证运行期 `OnceLock` 懒编译绝不出现跨块解析失败。
-    if parts.len() > 1 {
+    // 多个 `css!` 块合并后会以单一 `ZCS1` 载荷进入 `Sheet::scope_compiled_blob`；
+    // 编译期整体解析一次并编码，运行期零 CSS 词法/语法解析。
+    let blob = if parts.len() > 1 {
         let span = blocks[0].span();
-        CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).map_err(|err| {
-            syn::Error::new(span, format!("invalid combined `css!` blocks: {err}"))
-        })?;
-    }
-    Ok(CompiledCssBlocks { hooks, css })
+        let combined =
+            CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).map_err(|err| {
+                syn::Error::new(span, format!("invalid combined `css!` blocks: {err}"))
+            })?;
+        encode_compiled_sheet(&combined)
+    } else if let Some(sheet) = last_sheet {
+        encode_compiled_sheet(&sheet)
+    } else {
+        Vec::new()
+    };
+    Ok(CompiledCssBlocks { hooks, css, blob })
 }
 
 #[derive(Clone, Copy)]

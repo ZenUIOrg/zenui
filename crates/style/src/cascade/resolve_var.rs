@@ -78,6 +78,10 @@ pub(crate) fn has_real_var_or_attr_token(s: &str) -> bool {
 }
 
 pub(crate) fn parse_single_wide_keyword(raw: &str) -> Option<CssWideKeyword> {
+    let trimmed = zenui_css::lexer::trim_css_ascii_ws(raw);
+    if !trimmed.contains("/*") && !trimmed.contains('\\') && trimmed.len() > "revert-layer".len() {
+        return None;
+    }
     let tokens = tokenize(raw).ok()?;
     let mut non_ws = tokens
         .iter()

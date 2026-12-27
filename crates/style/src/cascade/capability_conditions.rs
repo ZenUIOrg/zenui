@@ -10,11 +10,21 @@ use zenui_css::parser::RuleCondition;
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::is_static_length_value;
 pub(super) use super::property_syntax::check_property_rule;
+use super::property_syntax::truncate_diag_text;
 
 pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), CapabilityError> {
     match cond {
         RuleCondition::StartingStyle => Ok(()),
         RuleCondition::Media(list) => {
+            if list.queries.is_empty() {
+                return Err(CapabilityError::new(
+                    "@media",
+                    CapabilityStatus::Unsupported {
+                        reason: "empty `@media` query lists are outside ZenUI's S01 CURRENT profile",
+                        suggestion: "provide at least one supported media type or viewport/preference condition",
+                    },
+                ));
+            }
             for query in &list.queries {
                 if matches!(query.media_type, Some(MediaType::Print | MediaType::Other)) {
                     return Err(CapabilityError::new(
@@ -52,13 +62,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             }
                         }
                         MediaFeature::Orientation(v)
-                            if !matches!(
-                                v.to_ascii_lowercase().as_str(),
-                                "portrait" | "landscape"
-                            ) =>
+                            if !v.eq_ignore_ascii_case("portrait")
+                                && !v.eq_ignore_ascii_case("landscape") =>
                         {
+                            let v_diag = truncate_diag_text(v, 128);
                             return Err(CapabilityError::new(
-                                format!("@media (orientation: {v})"),
+                                format!("@media (orientation: {v_diag})"),
                                 CapabilityStatus::Unsupported {
                                     reason: "`orientation` only accepts `portrait` or `landscape`",
                                     suggestion: "use `(orientation: portrait)` or `(orientation: landscape)`",
@@ -66,10 +75,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                         MediaFeature::PrefersColorScheme(v)
-                            if !matches!(v.to_ascii_lowercase().as_str(), "light" | "dark") =>
+                            if !v.eq_ignore_ascii_case("light")
+                                && !v.eq_ignore_ascii_case("dark") =>
                         {
+                            let v_diag = truncate_diag_text(v, 128);
                             return Err(CapabilityError::new(
-                                format!("@media (prefers-color-scheme: {v})"),
+                                format!("@media (prefers-color-scheme: {v_diag})"),
                                 CapabilityStatus::Unsupported {
                                     reason: "`prefers-color-scheme` only accepts `light` or `dark`",
                                     suggestion: "use `(prefers-color-scheme: light)` or `(prefers-color-scheme: dark)`",
@@ -77,13 +88,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                         MediaFeature::PrefersReducedMotion(v)
-                            if !matches!(
-                                v.to_ascii_lowercase().as_str(),
-                                "no-preference" | "reduce"
-                            ) =>
+                            if !v.eq_ignore_ascii_case("no-preference")
+                                && !v.eq_ignore_ascii_case("reduce") =>
                         {
+                            let v_diag = truncate_diag_text(v, 128);
                             return Err(CapabilityError::new(
-                                format!("@media (prefers-reduced-motion: {v})"),
+                                format!("@media (prefers-reduced-motion: {v_diag})"),
                                 CapabilityStatus::Unsupported {
                                     reason: "`prefers-reduced-motion` only accepts `no-preference` or `reduce`",
                                     suggestion: "use `(prefers-reduced-motion: reduce)` or `(prefers-reduced-motion: no-preference)`",
@@ -91,13 +101,13 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                         MediaFeature::PrefersContrast(v)
-                            if !matches!(
-                                v.to_ascii_lowercase().as_str(),
-                                "no-preference" | "more" | "less" | "custom"
-                            ) =>
+                            if !["no-preference", "more", "less", "custom"]
+                                .iter()
+                                .any(|k| v.eq_ignore_ascii_case(k)) =>
                         {
+                            let v_diag = truncate_diag_text(v, 128);
                             return Err(CapabilityError::new(
-                                format!("@media (prefers-contrast: {v})"),
+                                format!("@media (prefers-contrast: {v_diag})"),
                                 CapabilityStatus::Unsupported {
                                     reason: "`prefers-contrast` only accepts `no-preference`, `more`, `less`, or `custom`",
                                     suggestion: "use `(prefers-contrast: more)` or `(prefers-contrast: less)`",
@@ -105,10 +115,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                         MediaFeature::ForcedColors(v)
-                            if !matches!(v.to_ascii_lowercase().as_str(), "none" | "active") =>
+                            if !v.eq_ignore_ascii_case("none")
+                                && !v.eq_ignore_ascii_case("active") =>
                         {
+                            let v_diag = truncate_diag_text(v, 128);
                             return Err(CapabilityError::new(
-                                format!("@media (forced-colors: {v})"),
+                                format!("@media (forced-colors: {v_diag})"),
                                 CapabilityStatus::Unsupported {
                                     reason: "`forced-colors` only accepts `none` or `active`",
                                     suggestion: "use `(forced-colors: active)` or `(forced-colors: none)`",
@@ -116,13 +128,13 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                         MediaFeature::Pointer(v) | MediaFeature::AnyPointer(v)
-                            if !matches!(
-                                v.to_ascii_lowercase().as_str(),
-                                "none" | "coarse" | "fine"
-                            ) =>
+                            if !["none", "coarse", "fine"]
+                                .iter()
+                                .any(|k| v.eq_ignore_ascii_case(k)) =>
                         {
+                            let v_diag = truncate_diag_text(v, 128);
                             return Err(CapabilityError::new(
-                                format!("@media (pointer: {v})"),
+                                format!("@media (pointer: {v_diag})"),
                                 CapabilityStatus::Unsupported {
                                     reason: "`pointer`/`any-pointer` only accept `none`, `coarse`, or `fine`",
                                     suggestion: "use `none`, `coarse`, or `fine`",
@@ -130,10 +142,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                         MediaFeature::Hover(v) | MediaFeature::AnyHover(v)
-                            if !matches!(v.to_ascii_lowercase().as_str(), "none" | "hover") =>
+                            if !v.eq_ignore_ascii_case("none")
+                                && !v.eq_ignore_ascii_case("hover") =>
                         {
+                            let v_diag = truncate_diag_text(v, 128);
                             return Err(CapabilityError::new(
-                                format!("@media (hover: {v})"),
+                                format!("@media (hover: {v_diag})"),
                                 CapabilityStatus::Unsupported {
                                     reason: "`hover`/`any-hover` only accept `none` or `hover`",
                                     suggestion: "use `(hover: hover)` or `(hover: none)`",
@@ -155,8 +169,9 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             ));
                         }
                         MediaFeature::Other { name, .. } => {
+                            let name_diag = truncate_diag_text(name, 128);
                             return Err(CapabilityError::new(
-                                format!("@media ({name})"),
+                                format!("@media ({name_diag})"),
                                 CapabilityStatus::Unsupported {
                                     reason: "unsupported `@media` feature in ZenUI",
                                     suggestion: "use supported width/height, color-scheme, reduced-motion, contrast, forced-colors, orientation, or pointer queries",
@@ -181,22 +196,24 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
             }
             let cq = &list.queries[0];
             if let Some(name) = &cq.name
-                && matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "none"
-                        | "and"
-                        | "or"
-                        | "not"
-                        | "default"
-                        | "initial"
-                        | "inherit"
-                        | "unset"
-                        | "revert"
-                        | "revert-layer"
-                )
+                && [
+                    "none",
+                    "and",
+                    "or",
+                    "not",
+                    "default",
+                    "initial",
+                    "inherit",
+                    "unset",
+                    "revert",
+                    "revert-layer",
+                ]
+                .iter()
+                .any(|k| name.eq_ignore_ascii_case(k))
             {
+                let name_diag = truncate_diag_text(name, 128);
                 return Err(CapabilityError::new(
-                    format!("@container {name}"),
+                    format!("@container {name_diag}"),
                     CapabilityStatus::Unsupported {
                         reason: "reserved keyword cannot be used as an `@container` query name",
                         suggestion: "choose a valid container identifier such as `card` or `sidebar`",
@@ -227,8 +244,9 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                         }
                     }
                     ContainerFeature::Orientation(val) => {
+                        let val_diag = truncate_diag_text(val, 128);
                         return Err(CapabilityError::new(
-                            format!("@container (orientation: {val})"),
+                            format!("@container (orientation: {val_diag})"),
                             CapabilityStatus::Unsupported {
                                 reason: "`@container (orientation: ...)` is not enabled in S01 CURRENT profile",
                                 suggestion: "use inline-size or block-size range conditions",
@@ -245,8 +263,9 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                         ));
                     }
                     ContainerFeature::Boolean(name) => {
+                        let name_diag = truncate_diag_text(name, 128);
                         return Err(CapabilityError::new(
-                            format!("@container ({name})"),
+                            format!("@container ({name_diag})"),
                             CapabilityStatus::Unsupported {
                                 reason: "boolean `@container` size features require explicit range comparisons in ZenUI",
                                 suggestion: "use an explicit range such as `@container (width > 0px)` or `@container (min-width: 30rem)`",
@@ -263,8 +282,9 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                         ));
                     }
                     ContainerFeature::Other(name) => {
+                        let name_diag = truncate_diag_text(name, 128);
                         return Err(CapabilityError::new(
-                            format!("@container {name}(…)"),
+                            format!("@container {name_diag}(…)"),
                             CapabilityStatus::Unsupported {
                                 reason: "unsupported `@container` query function in ZenUI",
                                 suggestion: "use inline-size or block-size range conditions",

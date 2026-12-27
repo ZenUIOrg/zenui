@@ -16,6 +16,17 @@ fn push_delim_bounded(
     tok: &SpannedToken,
     base_depth: usize,
 ) -> Result<bool, ParseError> {
+    // 未加引号的 `url(...)` 虽在词法层为单记号，但语义上等价于 `url("...")` 函数节点（逻辑深度 +1），
+    // 在此按与 `CssToken::Function("url")` 一致的边界约束最大嵌套深度，确保规范序列化重解析等价。
+    if matches!(tok.token, CssToken::Url(_)) {
+        if base_depth + stack.len() >= MAX_VALUE_DEPTH {
+            return Err(ParseError::new(
+                "CSS declaration value nesting exceeds maximum depth",
+                tok.span.offset,
+            ));
+        }
+        return Ok(true);
+    }
     let open = match tok.token {
         CssToken::LeftParen | CssToken::Function(_) => Some(DelimKind::Paren),
         CssToken::LeftBracket => Some(DelimKind::Bracket),
@@ -177,11 +188,21 @@ pub(crate) fn tokens_contain_var_or_attr(tokens: &[SpannedToken]) -> bool {
 /// 校验任意 `<declaration-value>` 记号流（用于自定义属性、`var()`/`attr()` 回退值、
 /// `@supports` 与 `@property initial-value`）：要求 `()`/`[]`/`{}` 严格平衡且不超过最大深度、
 /// 顶层不含 `;` 或 `!`，并且内部任意嵌套（含未求值回退分支）的 `var(...)` 与 `attr(...)` 均符合语法。
-pub(crate) fn validate_declaration_value_tokens(
+///
+/// # Errors
+///
+/// 括号不匹配、嵌套超限、顶层出现 `;`/`!` 或包含畸形 `var()`/`attr()` 时返回 [`ParseError`]。
+pub fn validate_declaration_value_tokens(
     tokens: &[SpannedToken],
     initial_depth: usize,
     allow_subst: bool,
 ) -> Result<(), ParseError> {
+    if initial_depth > MAX_VALUE_DEPTH {
+        return Err(ParseError::new(
+            "CSS declaration value nesting exceeds maximum depth",
+            tokens.first().map_or(0, |t| t.span.offset),
+        ));
+    }
     let mut stack: Vec<(DelimKind, usize)> = Vec::new();
     let mut idx = 0usize;
     while idx < tokens.len() {
@@ -368,7 +389,13 @@ pub(crate) fn parse_attr_depth(
     offset: usize,
     depth: usize,
 ) -> Result<CssValue, ParseError> {
-    let (header, fallback) = validate_attr_inner_tokens(inner, offset, depth + 1, true)?;
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ParseError::new(
+            "CSS value nesting exceeds maximum depth",
+            offset,
+        ));
+    }
+    let (header, fallback) = validate_attr_inner_tokens(inner, offset, depth, true)?;
     let header_val = match parse_space_list_depth(header, depth) {
         Ok(v) => v,
         Err(_) => CssValue::RawTokens(crate::at_rule::render_tokens_raw(header)),
@@ -378,7 +405,7 @@ pub(crate) fn parse_attr_depth(
         if trim_ws(fb_tokens).is_empty() {
             args.push(CssValue::Empty);
         } else {
-            let fb_val = match parse_value_tokens_depth(fb_tokens, depth + 1) {
+            let fb_val = match parse_value_tokens_depth(fb_tokens, depth) {
                 Ok(v) => v,
                 Err(_) => CssValue::RawTokens(crate::at_rule::render_tokens_raw(fb_tokens)),
             };
@@ -396,6 +423,12 @@ pub(crate) fn parse_var_depth(
     offset: usize,
     depth: usize,
 ) -> Result<CssValue, ParseError> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ParseError::new(
+            "CSS value nesting exceeds maximum depth",
+            offset,
+        ));
+    }
     let Some(name_idx) = inner
         .iter()
         .position(|t| !matches!(t.token, CssToken::Whitespace))
@@ -441,9 +474,10 @@ pub(crate) fn parse_var_depth(
     let fb_tokens = &after_name[rel_comma + 1..];
     // `var()` 回退值在 CSS Custom Properties 中是任意 `<declaration-value>?`：
     // 先校验无顶层 `;`/`!`、分组平衡且内部嵌套 `var()`/`attr()` 同样合法，再优先结构化解析，无法归类为常规值 AST 时保留为 `RawTokens`。
-    validate_declaration_value_tokens(fb_tokens, depth + 1, true)?;
+    // 调用方进入 `var(` 时已将 `depth` 加一，此处不再重复递增以与 `validate_declaration_value_tokens` 深度口径一致。
+    validate_declaration_value_tokens(fb_tokens, depth, true)?;
     let fallback_raw = crate::at_rule::render_tokens_raw(fb_tokens);
-    let fallback = match parse_value_tokens_depth(fb_tokens, depth + 1) {
+    let fallback = match parse_value_tokens_depth(fb_tokens, depth) {
         Ok(v) => v,
         Err(_) => CssValue::RawTokens(fallback_raw.clone()),
     };

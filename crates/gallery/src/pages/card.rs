@@ -170,9 +170,9 @@ fn LiveCardSample(
 ) -> MountResult<MountPlan> {
     let header_class = memo(move || {
         if header_border.get() {
-            String::from("border-b")
+            SheetRef::new(recipe!("border-b"))
         } else {
-            String::new()
+            SheetRef::EMPTY
         }
     });
     view! {

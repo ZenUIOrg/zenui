@@ -71,7 +71,10 @@ pub use scene::{
     ScrollContainer, ScrollOffset, ScrollSnapTarget, Shadow, SmoothScrollTracker, SnapScrollKind,
     TextRun, Ticker, Visual,
 };
-pub use text::{ColorGlyphFormat, HyphenationProvider};
+pub use text::{
+    ColorGlyphFormat, HyphenationProvider, SystemFontFamilyFiles, SystemFontFileRef,
+    SystemFontProvider, SystemGenericFamily,
+};
 pub use wgpu;
 pub use zenui_style::cascade::{
     OverscrollVal, PointerEventsVal, ScrollBehaviorVal, ScrollSnapAlignAxis, ScrollSnapAlignVal,

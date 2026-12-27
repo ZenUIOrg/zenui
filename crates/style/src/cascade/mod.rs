@@ -20,6 +20,10 @@
 pub mod animate;
 mod animate_complex;
 mod animate_keyframes;
+mod blob_codec;
+mod blob_decode;
+#[cfg(any(feature = "blob-encode", test))]
+mod blob_encode;
 mod calc_eval;
 mod calc_eval_ops;
 mod calc_size;
@@ -37,6 +41,7 @@ mod capability_s04;
 mod capability_s05;
 mod capability_s08;
 mod capability_s09;
+mod capability_selectors;
 mod capability_values;
 mod capability_values_sizing;
 mod clip_path_ir;
@@ -62,6 +67,7 @@ mod matcher_attr;
 mod matcher_conditions;
 mod matcher_media_supports;
 mod matcher_style_query;
+mod matcher_tree;
 mod math_canonical;
 pub mod motion_ir;
 pub mod property;
@@ -106,6 +112,9 @@ mod viewport_deps;
 mod written;
 
 pub use animate::AnimateInput;
+pub use blob_decode::{decode_compiled_sheet, decode_inline_decls};
+#[cfg(any(feature = "blob-encode", test))]
+pub use blob_encode::{encode_compiled_sheet, encode_inline_decls};
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use clip_path_ir::parse_svg_path_data;
 pub use computed::{
@@ -201,6 +210,8 @@ pub enum StyleSetInternError {
         /// 触发的容量上限。
         limit: usize,
     },
+    /// 编译期二进制载荷解码或 `CapabilityMatrix::CURRENT` 核验失败，拒绝静默丢弃节点 class。
+    InvalidCompiledBlob,
 }
 
 impl fmt::Display for StyleSetInternError {
@@ -214,6 +225,9 @@ impl fmt::Display for StyleSetInternError {
                     f,
                     "class token sheet interner reached its capacity limit ({limit})"
                 )
+            }
+            Self::InvalidCompiledBlob => {
+                f.write_str("compiled style blob failed decode or capability verification")
             }
         }
     }
@@ -418,6 +432,13 @@ impl InlineDecl {
         }
     }
 
+    pub(crate) const fn from_decoded_decl(decl: Decl, checked_current: bool) -> Self {
+        Self {
+            decl,
+            checked_current,
+        }
+    }
+
     #[inline]
     pub(crate) const fn is_checked_current(self) -> bool {
         self.checked_current
@@ -475,6 +496,24 @@ impl InlineDecl {
         }
         let parsed = Self::parse_css(input, matrix)?.into_boxed_slice();
         Ok(cache.get_or_init(|| parsed))
+    }
+
+    /// 供 `view!` 宏静态 `style="…"` 字面量使用的 `CURRENT` 二进制载荷懒水合入口：
+    /// 首次成功时强制核验 `checked_current == true` 与 Phase 1 `CapabilityMatrix::CURRENT` 门禁，
+    /// 随后原子水合 `ZCI1` 载荷并驻留于调用点静态 [`OnceLock`]，后续挂载零锁借用，错误不污染缓存。
+    ///
+    /// # Errors
+    ///
+    /// 载荷格式/ABI 校验失败、缺失 `checked_current` 标志、未通过 `CURRENT` 门禁或全局驻留池满时返回 [`SheetParseError`]。
+    pub fn from_compiled_blob_cached(
+        cache: &'static OnceLock<Box<[Self]>>,
+        blob: &'static [u8],
+    ) -> Result<&'static [Self], SheetParseError> {
+        if let Some(decls) = cache.get() {
+            return Ok(decls);
+        }
+        let decoded = blob_decode::decode_inline_decls_checked(blob, true)?.into_boxed_slice();
+        Ok(cache.get_or_init(|| decoded))
     }
 
     /// 是否携带 `!important`。
@@ -721,15 +760,15 @@ impl StyleSetParts {
             && self.inline.is_empty()
     }
 
-    /// 每个原点内按末次出现去重（保持级联「后者胜」覆盖顺序，如 `[A, B, A]` 归约为 `[B, A]`）；
-    /// inline 声明不去重。
+    /// 每个原点内按末次出现去重（保持级联「后者胜」覆盖顺序，如 `[A, B, A]` 归约为 `[B, A]`，
+    /// 并遵循 [`SheetRef`] 的规范空表身份等价性）；inline 声明不去重。
     fn normalized(self) -> Self {
         fn dedup_keep_last(sheets: Vec<SheetRef>) -> Vec<SheetRef> {
-            let mut seen_ptrs: std::collections::HashSet<usize> =
+            let mut seen: std::collections::HashSet<usize> =
                 std::collections::HashSet::with_capacity(sheets.len());
             let mut out: Vec<SheetRef> = Vec::with_capacity(sheets.len());
             for sheet in sheets.into_iter().rev() {
-                if seen_ptrs.insert(std::ptr::from_ref(sheet.sheet()) as usize) {
+                if seen.insert(sheet.canonical_ptr() as usize) {
                     out.push(sheet);
                 }
             }
@@ -757,23 +796,28 @@ impl StyleSet {
     /// 没有任何 sheet 与声明的样式集。
     pub const EMPTY: Self = Self(0);
 
-    /// 规范化并在有界表内驻留内容，返回句柄；容量耗尽时返回错误而不 panic。
+    /// 规范化并在有界表内驻留内容，返回句柄；容量耗尽或输入携带无效载荷哨兵时返回错误而不 panic。
     ///
     /// # Errors
     ///
-    /// 全局表达到 [`MAX_INTERNED_STYLE_SETS`] 上限时返回 [`StyleSetInternError::Capacity`]；
-    /// 输入包含因 class token 池满载而标记的溢出哨兵表时返回 [`StyleSetInternError::ClassSheetCapacity`]。
+    /// - 输入包含无效编译载荷哨兵表时返回 [`StyleSetInternError::InvalidCompiledBlob`]；
+    /// - 输入包含因 class token 池满载而标记的溢出哨兵表时返回 [`StyleSetInternError::ClassSheetCapacity`]；
+    /// - 全局表达到 [`MAX_INTERNED_STYLE_SETS`] 上限时返回 [`StyleSetInternError::Capacity`]。
     pub fn try_intern(parts: StyleSetParts) -> Result<Self, StyleSetInternError> {
-        if parts
+        for sheet in parts
             .base
             .iter()
             .chain(parts.components.iter())
             .chain(parts.utilities.iter())
-            .any(|sheet| sheet.sheet().is_capacity_exceeded())
         {
-            return Err(StyleSetInternError::ClassSheetCapacity {
-                limit: MAX_INTERNED_CLASS_SHEETS,
-            });
+            if sheet.sheet().is_invalid_compiled_blob() {
+                return Err(StyleSetInternError::InvalidCompiledBlob);
+            }
+            if sheet.sheet().is_capacity_exceeded() {
+                return Err(StyleSetInternError::ClassSheetCapacity {
+                    limit: MAX_INTERNED_CLASS_SHEETS,
+                });
+            }
         }
         let parts = parts.normalized();
         {

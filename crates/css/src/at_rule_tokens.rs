@@ -400,15 +400,31 @@ pub fn render_tokens_raw(tokens: &[SpannedToken]) -> String {
 
 fn render_tokens_inner(tokens: &[SpannedToken]) -> String {
     let mut out = String::new();
+    let mut prev_prev: Option<&CssToken> = None;
     let mut prev: Option<&CssToken> = None;
     for tok in tokens {
         if matches!(prev, Some(CssToken::Whitespace)) && matches!(tok.token, CssToken::Whitespace) {
             continue;
         }
-        if let Some(p) = prev
-            && needs_comment_separator(p, &tok.token)
-        {
-            out.push_str("/**/");
+        if let Some(p) = prev {
+            let prevents_cdc = matches!(p, CssToken::Ident(s) if s == "--")
+                && matches!(tok.token, CssToken::Delim('>'));
+            let prevents_cdo = matches!(prev_prev, Some(CssToken::Delim('<')))
+                && matches!(p, CssToken::Delim('!'))
+                && matches!(
+                    &tok.token,
+                    CssToken::Cdc
+                        | CssToken::Ident(_)
+                        | CssToken::Function(_)
+                        if match &tok.token {
+                            CssToken::Cdc => true,
+                            CssToken::Ident(s) | CssToken::Function(s) => s.starts_with("--"),
+                            _ => false,
+                        }
+                );
+            if needs_comment_separator(p, &tok.token) || prevents_cdc || prevents_cdo {
+                out.push_str("/**/");
+            }
         }
         match &tok.token {
             CssToken::Ident(s) => write_css_ident(&mut out, s, true),
@@ -497,6 +513,7 @@ fn render_tokens_inner(tokens: &[SpannedToken]) -> String {
             CssToken::BadString => out.push_str("\"\n"),
             CssToken::BadUrl => out.push_str("url(bad url)"),
         }
+        prev_prev = prev;
         prev = Some(&tok.token);
     }
     out

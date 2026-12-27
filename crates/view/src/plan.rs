@@ -11,7 +11,9 @@ use zenui_style::cascade::{ComposeInput, InlineDecl, Sheet, SheetParseError, She
 use zenui_style::vocabulary::{AttrKey, Intrinsic, Role};
 use zenui_style::{Color, Length, Opacity};
 
-use crate::{ClassInput, Event, IntoAttr, IntoClass, IntoText, MountResult, Read};
+use crate::{
+    ClassInput, DynamicClassSource, Event, IntoAttr, IntoClass, IntoText, MountResult, Read,
+};
 
 /// `ElementRef` 在视图计划中的来源身份：runtime、槽位与槽位代际。
 ///
@@ -171,23 +173,34 @@ impl PlanNode {
         }
     }
 
-    /// 宏专用：按 [`IntoClass`] 挂载 `class={expr}`（支持 `&'static Sheet` 与动态 `Read<String>`）。
+    /// 宏专用：按 [`IntoClass`] 挂载 `class={expr}`（支持 `&'static Sheet`、动态 `Read<SheetRef>` 与动态 `Read<String>`）。
     #[doc(hidden)]
     pub fn with_class_input(self, class: impl IntoClass) -> Self {
         match class.into_class() {
             ClassInput::Empty => self,
             ClassInput::Sheet(sheet) => self.with_caller_sheet(sheet),
-            ClassInput::Dynamic(read) => self.with_dynamic_class(read),
+            ClassInput::DynamicSheet(read) => {
+                self.with_dynamic_class_source(DynamicClassSource::Sheet(read))
+            }
+            ClassInput::Dynamic(read) => {
+                self.with_dynamic_class_source(DynamicClassSource::Text(read))
+            }
         }
     }
 
-    /// 宏专用：给节点附加动态 `class={expr}` 读源（挂载与刷新期下沉到 utilities 原点）。
+    /// 宏专用：给节点附加动态字符串 `class={expr}` 读源（挂载与刷新期下沉到 utilities 原点）。
     #[doc(hidden)]
     pub fn with_dynamic_class(self, read: Read<String>) -> Self {
+        self.with_dynamic_class_source(DynamicClassSource::Text(read))
+    }
+
+    /// 宏专用：给节点附加动态 [`DynamicClassSource`] 读源（挂载与刷新期进入 utilities 原点）。
+    #[doc(hidden)]
+    pub fn with_dynamic_class_source(self, source: DynamicClassSource) -> Self {
         match self {
             Self::Element(mut el) => {
                 let caller_insert_idx = el.compose.as_deref().map_or(0, ComposeInput::callers_len);
-                el.push_dynamic_class(read, caller_insert_idx);
+                el.push_dynamic_class_source(source, caller_insert_idx);
                 Self::Element(el)
             }
             Self::Component(plan) => Self::Component(ComponentPlan {
@@ -197,7 +210,7 @@ impl PlanNode {
                         nodes: p
                             .nodes
                             .into_iter()
-                            .map(|n| n.with_dynamic_class(read.clone()))
+                            .map(|n| n.with_dynamic_class_source(source.clone()))
                             .collect(),
                     })
                 }),
@@ -208,47 +221,47 @@ impl PlanNode {
                         nodes: p
                             .nodes
                             .into_iter()
-                            .map(|n| n.with_dynamic_class(read.clone()))
+                            .map(|n| n.with_dynamic_class_source(source.clone()))
                             .collect(),
                     })
                 }),
             }),
             Self::Factory(factory) => Self::Factory(ChildrenFactory {
                 mount: Box::new(move || {
-                    let read = read.clone();
+                    let source = source.clone();
                     factory.mount().map(|p| MountPlan {
                         nodes: p
                             .nodes
                             .into_iter()
-                            .map(|n| n.with_dynamic_class(read.clone()))
+                            .map(|n| n.with_dynamic_class_source(source.clone()))
                             .collect(),
                     })
                 }),
             }),
             Self::Show(plan) => {
-                let then_read = read.clone();
+                let then_source = source.clone();
                 Self::Show(ShowPlan {
                     when: plan.when,
                     then: ChildrenFactory {
                         mount: Box::new(move || {
-                            let read = then_read.clone();
+                            let source = then_source.clone();
                             plan.then.mount().map(|p| MountPlan {
                                 nodes: p
                                     .nodes
                                     .into_iter()
-                                    .map(|n| n.with_dynamic_class(read.clone()))
+                                    .map(|n| n.with_dynamic_class_source(source.clone()))
                                     .collect(),
                             })
                         }),
                     },
                     fallback: plan.fallback.map(|fb| ChildrenFactory {
                         mount: Box::new(move || {
-                            let read = read.clone();
+                            let source = source.clone();
                             fb.mount().map(|p| MountPlan {
                                 nodes: p
                                     .nodes
                                     .into_iter()
-                                    .map(|n| n.with_dynamic_class(read.clone()))
+                                    .map(|n| n.with_dynamic_class_source(source.clone()))
                                     .collect(),
                             })
                         }),
@@ -260,7 +273,7 @@ impl PlanNode {
                 rows: plan.rows,
                 driver: Rc::new(DynamicClassForDriver {
                     inner: plan.driver,
-                    read,
+                    source,
                 }),
                 row_height: plan.row_height,
             }),
@@ -499,7 +512,7 @@ pub struct ElementPlan {
     /// 有序动态 `class={expr}` 读源列表及其在 `compose.caller` 中的插入位置（按非递减序保留全部部件与调用方动态 class）。
     #[doc(hidden)]
     #[allow(clippy::box_collection, clippy::type_complexity)]
-    pub dynamic_classes: Option<Box<Vec<(Read<String>, usize)>>>,
+    pub dynamic_classes: Option<Box<Vec<(DynamicClassSource, usize)>>>,
     /// 静态 `style="..."` 懒缓存解析失败时的延迟错误（挂载期由 runtime 转为 `MountError::Style`）。
     #[doc(hidden)]
     pub inline_style_error: Option<SheetParseError>,
@@ -584,14 +597,24 @@ impl ElementPlan {
     /// 追加一条动态 `class={expr}` 绑定及其在静态 `compose.caller` 中的插入位置。
     #[doc(hidden)]
     pub fn push_dynamic_class(&mut self, read: Read<String>, caller_insert_idx: usize) {
+        self.push_dynamic_class_source(DynamicClassSource::Text(read), caller_insert_idx);
+    }
+
+    /// 追加一条动态 [`DynamicClassSource`] 绑定及其在静态 `compose.caller` 中的插入位置。
+    #[doc(hidden)]
+    pub fn push_dynamic_class_source(
+        &mut self,
+        source: DynamicClassSource,
+        caller_insert_idx: usize,
+    ) {
         self.dynamic_classes
             .get_or_insert_with(|| Box::new(Vec::new()))
-            .push((read, caller_insert_idx));
+            .push((source, caller_insert_idx));
     }
 
     /// 取出全部动态 `class={expr}` 绑定列表；未设置时返回空 `Vec`。
     #[doc(hidden)]
-    pub fn take_dynamic_classes(&mut self) -> Vec<(Read<String>, usize)> {
+    pub fn take_dynamic_classes(&mut self) -> Vec<(DynamicClassSource, usize)> {
         self.dynamic_classes.take().map_or_else(Vec::new, |b| *b)
     }
 }
@@ -1037,7 +1060,7 @@ impl ForDriver for ScopedForDriver {
 /// 给 `For` 行 factory 产出的顶层节点附加动态 `class={expr}` 的驱动包装。
 struct DynamicClassForDriver {
     inner: Rc<dyn ForDriver>,
-    read: Read<String>,
+    source: DynamicClassSource,
 }
 
 impl ForDriver for DynamicClassForDriver {
@@ -1074,7 +1097,7 @@ impl ForDriver for DynamicClassForDriver {
             nodes: plan
                 .nodes
                 .into_iter()
-                .map(|n| n.with_dynamic_class(self.read.clone()))
+                .map(|n| n.with_dynamic_class_source(self.source.clone()))
                 .collect(),
         })
     }

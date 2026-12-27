@@ -9,6 +9,7 @@
 //! 3. 对允许在解析期进入级联的上下文相关 CSS-wide 关键字（`revert-layer`、`inherit` 及继承属性
 //!    `cursor` 上的 `unset`/`revert`），在 resolve 落定后核验最终计算值是否落入 S01 排除集合。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use zenui_css::parser::RuleCondition;
@@ -27,7 +28,7 @@ use super::sheet::{CompiledSheet, StyleLayers};
 use super::shorthand::serialize_css_value_raw;
 use super::value::Decl;
 
-fn check_supports_syntax_and_active(
+pub(super) fn check_supports_syntax_and_active(
     conditions: &[Arc<RuleCondition>],
 ) -> Result<bool, CapabilityError> {
     let mut active = true;
@@ -44,22 +45,38 @@ fn check_supports_syntax_and_active(
     Ok(active)
 }
 
+/// `CURRENT` 运行期复核缓存：跨同次 resolve 的未审核样式表与内联声明按
+/// `(ValuePoolId, PropertyId, RuleTargetContext)` 去重，并复用最近一次序列化的无原文池项，
+/// 杜绝多条声明复用同一池条目引发的 `O(N × M)` 重复序列化与重复值树遍历。
+#[derive(Default)]
+pub(super) struct CurrentDeclMemo {
+    checked: HashSet<(u32, PropertyId, u8)>,
+    last_raw: Option<(u32, String)>,
+}
+
+#[inline]
+fn target_ctx_bits(ctx: RuleTargetContext) -> u8 {
+    u8::from(ctx.has_dynamic_condition) | (u8::from(ctx.targets_generated_pseudo) << 1)
+}
+
 /// 在 `CURRENT` 下校验全部输入样式表（已标记 `checked_current` 的样式表走 O(1) 快路径）。
 pub(super) fn check_layers_for_current(layers: &StyleLayers<'_>) -> Result<(), CapabilityError> {
+    let mut memo = CurrentDeclMemo::default();
     for sheet in layers
         .base
         .iter()
         .chain(layers.components)
         .chain(layers.utilities)
     {
-        check_compiled_sheet_for_current(sheet)?;
+        check_compiled_sheet_for_current_with_memo(sheet, &mut memo)?;
     }
     Ok(())
 }
 
 /// 对未经 `CURRENT` 审核的 [`CompiledSheet`] 执行全表面 fail-closed 准入校验。
-pub(super) fn check_compiled_sheet_for_current(
+fn check_compiled_sheet_for_current_with_memo(
     sheet: &CompiledSheet,
+    memo: &mut CurrentDeclMemo,
 ) -> Result<(), CapabilityError> {
     if sheet.data.checked_current {
         return Ok(());
@@ -90,7 +107,7 @@ pub(super) fn check_compiled_sheet_for_current(
         }
         for stop in kf.stops.iter() {
             for &decl in stop.decls.iter() {
-                check_compiled_decl_for_current(decl, RuleTargetContext::INLINE)?;
+                check_compiled_decl_for_current_memoized(decl, RuleTargetContext::INLINE, memo)?;
             }
         }
     }
@@ -127,7 +144,7 @@ pub(super) fn check_compiled_sheet_for_current(
             rule.match_subject_directly,
         );
         for &decl in rule.decls.iter() {
-            check_compiled_decl_for_current(decl, target_ctx)?;
+            check_compiled_decl_for_current_memoized(decl, target_ctx, memo)?;
         }
     }
     Ok(())
@@ -153,45 +170,102 @@ pub(super) fn allows_inline_decl_in_full_cascade(decl: Decl) -> bool {
 ///
 /// 始终先判定标准属性是否在 S01 支持集合内，再委托 `check_property_value`；
 /// 绝不对含 `var()`/`attr()` 的未支持/延后属性提前放行。
-pub(super) fn check_compiled_decl_for_current(
-    decl: Decl,
+pub(super) fn check_custom_decl_raw_for_current(
+    prop_name: &str,
+    raw_opt: Option<&str>,
+) -> Result<(), CapabilityError> {
+    if let Some(raw) = raw_opt {
+        zenui_css::value::validate_declaration_value_str(raw, false, true).map_err(|_| {
+            CapabilityError::new(
+                prop_name,
+                CapabilityStatus::Unsupported {
+                    reason: "malformed `var()` or `attr()` inside custom property value",
+                    suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
+                },
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_standard_decl_header_for_current(
+    std_prop: StandardProperty,
     target_ctx: RuleTargetContext,
 ) -> Result<(), CapabilityError> {
+    let status = standard_property_status(std_prop);
+    if !status.is_supported() {
+        return Err(CapabilityError::new(std_prop.css_name(), status));
+    }
+    check_target_property_constraints(std_prop, target_ctx)
+}
+
+pub(super) fn check_standard_decl_parts_for_current(
+    std_prop: StandardProperty,
+    css_val: &zenui_css::value::CssValue,
+    raw_opt: Option<&str>,
+    target_ctx: RuleTargetContext,
+) -> Result<(), CapabilityError> {
+    check_standard_decl_header_for_current(std_prop, target_ctx)?;
+    let raw_owned;
+    let raw = match raw_opt {
+        Some(r) => r,
+        None => {
+            raw_owned = serialize_css_value_raw(css_val);
+            raw_owned.as_str()
+        }
+    };
+    check_property_value(std_prop, css_val, raw)
+}
+
+pub(super) fn check_compiled_decl_for_current_memoized(
+    decl: Decl,
+    target_ctx: RuleTargetContext,
+    memo: &mut CurrentDeclMemo,
+) -> Result<(), CapabilityError> {
+    let pool_key = decl
+        .value
+        .pool_id_raw()
+        .map(|pid| (pid, decl.property, target_ctx_bits(target_ctx)));
+    if let Some(key) = pool_key
+        && memo.checked.contains(&key)
+    {
+        return Ok(());
+    }
     match decl.property {
         PropertyId::Custom(id) => {
-            if let Some(raw) = decl.value.raw_var_text_ref() {
-                zenui_css::value::validate_declaration_value_str(raw, false, true).map_err(
-                    |_| {
-                        CapabilityError::new(
-                            id.as_str(),
-                            CapabilityStatus::Unsupported {
-                                reason: "malformed `var()` or `attr()` inside custom property value",
-                                suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
-                            },
-                        )
-                    },
-                )?;
+            let raw = decl.value.raw_var_text_ref();
+            check_custom_decl_raw_for_current(id.as_str(), raw)?;
+            if let Some(author) = decl.value.author_custom_text_ref()
+                && raw != Some(author)
+            {
+                check_custom_decl_raw_for_current(id.as_str(), Some(author))?;
             }
-            Ok(())
         }
         PropertyId::Standard(std_prop) => {
-            let status = standard_property_status(std_prop);
-            if !status.is_supported() {
-                return Err(CapabilityError::new(std_prop.css_name(), status));
-            }
-            check_target_property_constraints(std_prop, target_ctx)?;
+            check_standard_decl_header_for_current(std_prop, target_ctx)?;
             let css_val = decl.value.to_css_value_cow();
-            let raw_owned;
-            let raw = match decl.value.raw_var_text_ref() {
-                Some(r) => r,
-                None => {
-                    raw_owned = serialize_css_value_raw(&css_val);
-                    raw_owned.as_str()
-                }
-            };
-            check_property_value(std_prop, &css_val, raw)
+            if let Some(raw) = decl.value.raw_var_text_ref() {
+                check_property_value(std_prop, &css_val, raw)?;
+            } else if let Some((pid, _, _)) = pool_key {
+                let raw = match memo.last_raw {
+                    Some((last_pid, ref cached)) if last_pid == pid => cached.as_str(),
+                    _ => {
+                        let s = serialize_css_value_raw(&css_val);
+                        memo.last_raw = Some((pid, s));
+                        memo.last_raw.as_ref().expect("just inserted").1.as_str()
+                    }
+                };
+                check_property_value(std_prop, &css_val, raw)?;
+            } else {
+                let raw_owned = serialize_css_value_raw(&css_val);
+                check_property_value(std_prop, &css_val, raw_owned.as_str())?;
+            }
         }
     }
+    if let Some(key) = pool_key {
+        memo.checked.insert(key);
+    }
+    Ok(())
 }
 
 fn has_text_override(style: &ComputedStyle, prop: StandardProperty) -> bool {

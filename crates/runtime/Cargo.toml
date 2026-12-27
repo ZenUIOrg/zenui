@@ -22,8 +22,9 @@ zenui-macro.workspace = true
 
 [features]
 default = ["dynamic-class"]
-# 启用运行期动态 `class={Signal<String>}` 的 Tailwind 4.3.5 即时编译；纯静态 `class="..."` / `recipe!`
-# 应用可关闭本 feature 以移除运行期 `zenui-tailwind` 符号与表体积。
+# 启用运行期动态 `class={Signal<String>}` 的 Tailwind 4.3.5 即时编译；纯静态 `class="..."` /
+# `recipe!` 以及响应式 `Signal<SheetRef>` / `Memo<SheetRef>` 样式切换在关闭本 feature 后仍完全可用，
+# 可移除运行期 `zenui-tailwind` 符号与表体积。
 dynamic-class = ["dep:zenui-tailwind"]
 # 仅供 zenui-test-support 驱动差分 oracle：暴露绑定表、memo 槽与树快照的
 # 只读钩子。生产依赖图不启用，也不反向依赖测试 crate。

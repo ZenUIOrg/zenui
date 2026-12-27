@@ -10,9 +10,9 @@ rust-version.workspace = true
 description = "Public headless test host for ZenUI applications"
 
 [dependencies]
-zenui.workspace = true
+zenui = { workspace = true, features = ["dynamic-class"] }
 zenui-host.workspace = true
-zenui-render = { workspace = true, features = ["complex-scripts"] }
+zenui-render = { workspace = true, features = ["complex-scripts", "system-fonts"] }
 
 [dev-dependencies]
 zenui-demo.workspace = true

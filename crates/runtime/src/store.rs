@@ -918,6 +918,18 @@ impl From<Field<String>> for zenui_view::ClassInput {
     }
 }
 
+impl zenui_view::IntoClass for Field<zenui_style::cascade::SheetRef> {
+    fn into_class(self) -> zenui_view::ClassInput {
+        zenui_view::ClassInput::DynamicSheet(zenui_view::Read::from(self))
+    }
+}
+
+impl From<Field<zenui_style::cascade::SheetRef>> for zenui_view::ClassInput {
+    fn from(value: Field<zenui_style::cascade::SheetRef>) -> Self {
+        zenui_view::IntoClass::into_class(value)
+    }
+}
+
 impl zenui_view::IntoAttr for Field<String> {
     fn into_attr(self) -> zenui_view::AttrValue {
         zenui_view::AttrValue::Text(zenui_view::Read::from(self))

@@ -1158,6 +1158,7 @@ fn verify_bindings(runtime: &Runtime) -> Result<(), String> {
         check_slots::<Length>(runtime, tree)?;
         check_slots::<Opacity>(runtime, tree)?;
         check_slots::<RowSet>(runtime, tree)?;
+        check_slots::<zenui_runtime::style::cascade::SheetRef>(runtime, tree)?;
     }
     Ok(())
 }

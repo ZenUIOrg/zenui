@@ -196,7 +196,7 @@ impl fmt::Display for SheetParseError {
 
 impl std::error::Error for SheetParseError {}
 
-/// 样式表驻留错误（有界池耗尽时不 panic）。
+/// 样式表驻留错误（有界池耗尽或同线程重入时不 panic、不死锁）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SheetInternError {
@@ -205,6 +205,8 @@ pub enum SheetInternError {
         /// 触发的容量上限。
         limit: usize,
     },
+    /// 同一线程在尚未完成的同键编译回调内重入驻留同一规范化 token 集合。
+    ReentrantCompile,
 }
 
 impl fmt::Display for SheetInternError {
@@ -212,6 +214,12 @@ impl fmt::Display for SheetInternError {
         match self {
             Self::Capacity { limit } => {
                 write!(f, "sheet interner reached its capacity limit ({limit})")
+            }
+            Self::ReentrantCompile => {
+                write!(
+                    f,
+                    "reentrant sheet compilation for the same canonical key on the same thread"
+                )
             }
         }
     }

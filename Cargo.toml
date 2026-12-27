@@ -44,7 +44,7 @@ rust-version = "1.90.0"
 # 依赖图的一部分：升级必须显式改这里的版本并更新 Cargo.lock，不会因为
 # 成员改写依赖范围而静默漂移。
 [workspace.dependencies]
-zenui = { path = "crates/zenui" }
+zenui = { path = "crates/zenui", default-features = false }
 zenui-behavior = { path = "crates/behavior" }
 zenui-core = { path = "crates/core" }
 zenui-css = { path = "crates/css" }
@@ -69,7 +69,7 @@ glifo = "=0.5.0"
 skrifa = "=0.49.0"
 # `complex-scripts`（阿拉伯/天城/高棉/缅甸等复杂文字 ICU 正规化表，约 3.65 MB）改为
 # `zenui-render` 默认开启的可选 feature，让拉丁/CJK 轻量二进制可按需裁剪而不影响默认能力。
-parley = { version = "=0.13.0" }
+parley = { version = "=0.13.0", default-features = false, features = ["std"] }
 parley_engine = { version = "=0.13.0", features = ["complex-scripts"] }
 pollster = "=0.4.0"
 taffy = "=0.15.1"
@@ -104,6 +104,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_Globalization",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",

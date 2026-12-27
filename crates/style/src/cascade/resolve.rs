@@ -317,11 +317,13 @@ pub(crate) fn resolve_layers_with_trace_inner(
 }
 
 fn validate_inline_for_current(inline: &[InlineDecl]) -> Result<(), ResolveError> {
+    let mut memo = super::capability_resolve::CurrentDeclMemo::default();
     for &entry in inline {
         if !entry.is_checked_current() {
-            super::capability_resolve::check_compiled_decl_for_current(
+            super::capability_resolve::check_compiled_decl_for_current_memoized(
                 entry.decl(),
                 super::capability::RuleTargetContext::INLINE,
+                &mut memo,
             )?;
         }
     }
@@ -335,13 +337,15 @@ fn collect_inline_candidates(
     raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
     raw_standard: &mut Vec<RawCandidate>,
 ) -> Result<(), ResolveError> {
+    let mut memo = super::capability_resolve::CurrentDeclMemo::default();
     for (idx, &entry) in inline.iter().enumerate() {
         let decl = entry.decl();
         if is_current {
             if !entry.is_checked_current() {
-                super::capability_resolve::check_compiled_decl_for_current(
+                super::capability_resolve::check_compiled_decl_for_current_memoized(
                     decl,
                     super::capability::RuleTargetContext::INLINE,
+                    &mut memo,
                 )?;
             }
         } else if !super::capability_resolve::allows_inline_decl_in_full_cascade(decl) {
