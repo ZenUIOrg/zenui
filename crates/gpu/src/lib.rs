@@ -1,0 +1,69 @@
+//! 平台与后端无关的安全 GPU 抽象契约（Tier 2，`#![forbid(unsafe_code)]`）。
+//!
+//! 本 crate 不依赖任何 workspace crate、Win32 crate 或具体图形后端，仅冻结
+//! `RenderBackend`、`RenderDevice`、`RenderSurface`、`CommandRecorder` 与配套值类型，
+//! 供 `zenui-render`、过渡 `wgpu` 适配器以及独立原生后端（`zenui-dx12` / `zenui-metal` /
+//! `zenui-vulkan`）共同遵守。
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod adapter;
+mod backend;
+mod command;
+mod external;
+mod format;
+mod handle;
+mod pipeline;
+mod shader_bundle;
+mod transient;
+
+pub use adapter::{
+    AcquireOutcome, AcquireStatus, BackendCapabilities, DeviceEpoch, DeviceLossEvent,
+    DeviceLossReason, DeviceRequest, GpuAdapterInfo, GpuError, HardwareGateDecision,
+    PowerPreference, ResourceBindingTier, ShaderModel, evaluate_dx12_hardware_gate,
+};
+pub use backend::{
+    BindGroupDescriptor, BufferDescriptor, LiveResourceCounts, ReadbackPixels, RenderBackend,
+    RenderDevice, RenderSurface, TextureDescriptor, TextureViewDescriptor,
+};
+pub use command::{
+    ClearColor, ColorAttachment, CommandRecorder, ComputePassDescriptor, DepthStencilAttachment,
+    IndexFormat, LoadOp, PresentParams, RenderPassDescriptor, StoreOp, TextureCopyOrigin,
+    TextureDataLayout, UploadRingSlice,
+};
+pub use external::{
+    ExternalAlphaMode, ExternalOrientation, ExternalSyncKind, ExternalTextureDesc, SurfaceLease,
+};
+pub use format::{
+    AddressMode, BlendComponent, BlendFactor, BlendMode, BlendOperation, BlendState, BufferUsages,
+    ColorSpace, ColorSpaceSupportFlags, ColorWrites, CompareFunction, DepthStencilState, Extent3d,
+    FilterMode, Origin3d, RectU32, SamplerDescriptor, SubpixelLayout, SurfaceAlphaMode,
+    SurfaceConfig, TargetOpacityClass, TextureDimension, TextureFormat, TextureUsages,
+    ViewportRect, WindowsColorMode,
+};
+pub use handle::{
+    BindGroupId, BindSlotLayoutId, BufferId, ComputePipelineId, ExternalTextureHandle,
+    RenderPipelineId, SamplerId, TextureId, TextureViewId,
+};
+pub use pipeline::{
+    AotBindingManifest, BindSlotEntry, BindSlotResource, BindingSlotKind, ColorTargetState,
+    ComputePipelineDescriptor, HlslAotBindingMap, HlslBindingTarget, HlslSamplerBindingTarget,
+    MslAotEntryPointMap, MslBindingTarget, NAGA_SAMPLER_HEAP_CAPACITY, PrimitiveTopology,
+    RESERVED_MSL_SIZES_BUFFER_SLOT, RenderPipelineDescriptor, SamplerHeapSlot, ShaderArtifactKind,
+    ShaderBackendTarget, ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags,
+    SpirvAotBindingMap, SpirvBindingTarget, StaticBindLayoutDescriptor, StaticBindSlotEntry,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+};
+pub use shader_bundle::{
+    DXBC_BYPASS_DIGEST, DXBC_MAGIC, DXBC_PREVIEW_BYPASS_DIGEST, DxbcContainerInfo,
+    DxbcValidationError, PsoCacheKey, PsoCachePolicy, ShaderBundleEntry, ShaderBundleManifest,
+    compute_dxbc_checksum, validate_dxbc_container,
+};
+pub use transient::{
+    AliasingBarrier, BarrierResource, ResourceBarrier, ResourceState, TransientFirstUseOp,
+    TransientHeapClass, TransientPoolStats, TransientResourceRole,
+};
+
+#[cfg(test)]
+mod tests;

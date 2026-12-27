@@ -226,3 +226,129 @@ fn coalesce_independent_slot_passes_groups_by_dst_and_preserves_per_slot_fifo() 
         assert!(p0 < p1, "slot {i} pass order violated");
     }
 }
+
+#[test]
+fn linear_blur_taps_reproduce_discrete_gaussian_convolution_within_1e6() {
+    use super::super::filter_pipeline::compute_gaussian_linear_taps;
+
+    let n = 128usize;
+    let mut signal = vec![0.0_f64; n];
+    for (i, slot) in signal.iter_mut().enumerate() {
+        // 混合冲激、阶跃与平滑波，覆盖任意离散输入分布。
+        *slot = if i == 64 {
+            1.0
+        } else if (20..45).contains(&i) {
+            0.75
+        } else {
+            0.25 + 0.25 * (i as f64 * 0.17).sin()
+        };
+    }
+    let sample_linear = |pos: f64| -> f64 {
+        let clamped = pos.clamp(0.0, (n - 1) as f64);
+        let lo = clamped.floor() as usize;
+        let hi = (lo + 1).min(n - 1);
+        let frac = clamped - lo as f64;
+        signal[lo] * (1.0 - frac) + signal[hi] * frac
+    };
+
+    for sigma in [0.5_f32, 1.5, 2.5, 4.0, 6.0, 12.0] {
+        let radius = (sigma * 3.0).ceil().clamp(1.0, 48.0) as i32;
+        let discrete = compute_gaussian_weights(sigma, radius);
+        let linear = compute_gaussian_linear_taps(sigma, radius);
+        assert_eq!(
+            linear.pair_count as usize,
+            (radius as usize).div_ceil(2),
+            "linear pairing must halve single-sided taps for sigma={sigma}"
+        );
+        let weight_sum = f64::from(linear.w0)
+            + 2.0
+                * linear.weights[..linear.pair_count as usize]
+                    .iter()
+                    .map(|&w| f64::from(w))
+                    .sum::<f64>();
+        assert!(
+            (weight_sum - 1.0).abs() < 1e-5,
+            "paired Gaussian weights must sum to 1.0, got {weight_sum}"
+        );
+
+        for x in 48..80 {
+            let mut ref_val = f64::from(discrete[0]) * signal[x];
+            for k in 1..=(radius as usize) {
+                ref_val += f64::from(discrete[k]) * (signal[x + k] + signal[x - k]);
+            }
+            let mut hw_val = f64::from(linear.w0) * signal[x];
+            for j in 0..(linear.pair_count as usize) {
+                let off = f64::from(linear.offsets[j]);
+                let w = f64::from(linear.weights[j]);
+                hw_val += w * (sample_linear(x as f64 + off) + sample_linear(x as f64 - off));
+            }
+            assert!(
+                (ref_val - hw_val).abs() < 1e-5,
+                "sigma={sigma} x={x}: discrete={ref_val} vs linear_taps={hw_val}"
+            );
+        }
+    }
+}
+
+#[test]
+fn blur_schedule_engages_pyramid_above_direct_max_sigma_4() {
+    let slot = AtlasSlot {
+        x0: 0,
+        y0: 0,
+        width: 256,
+        height: 256,
+    };
+    let sizes = PoolSizes {
+        a: (256, 256),
+        b: (256, 256),
+        c: (256, 256),
+        out: (256, 256),
+    };
+
+    let mut staging_direct = UniformStaging::new(256);
+    let mut passes_direct = Vec::new();
+    schedule_gaussian_blur(
+        TexRole::ScratchA,
+        slot,
+        TexRole::LevelOutput,
+        TexRole::ScratchB,
+        TexRole::ScratchC,
+        DIRECT_BLUR_MAX_SIGMA,
+        DIRECT_BLUR_MAX_SIGMA,
+        EdgeMode::Transparent,
+        sizes,
+        &mut staging_direct,
+        &mut passes_direct,
+    );
+    assert_eq!(passes_direct.len(), 2);
+    assert!(passes_direct.iter().all(|p| p.kind == FilterPassKind::Blur));
+
+    let mut staging_pyr = UniformStaging::new(256);
+    let mut passes_pyr = Vec::new();
+    schedule_gaussian_blur(
+        TexRole::ScratchA,
+        slot,
+        TexRole::LevelOutput,
+        TexRole::ScratchB,
+        TexRole::ScratchC,
+        12.0,
+        12.0,
+        EdgeMode::Transparent,
+        sizes,
+        &mut staging_pyr,
+        &mut passes_pyr,
+    );
+    let scale_count = passes_pyr
+        .iter()
+        .filter(|p| p.kind == FilterPassKind::Scale)
+        .count();
+    let blur_count = passes_pyr
+        .iter()
+        .filter(|p| p.kind == FilterPassKind::Blur)
+        .count();
+    assert!(
+        scale_count >= 4,
+        "sigma=12 (> DIRECT_BLUR_MAX_SIGMA=4) must downsample and upsample across >=2 pyramid levels, got {scale_count}"
+    );
+    assert_eq!(blur_count, 2);
+}

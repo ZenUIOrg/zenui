@@ -1,8 +1,7 @@
 //! 文本装饰线与文本阴影绘制原语（含 `::selection` 选区阴影掩码与亚像素粗细缩放）。
 
-use vello_gpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
-use vello_gpu::kurbo::{Affine, BezPath, Cap, Rect as KurboRect, Shape, Stroke};
-use vello_gpu::peniko::Fill;
+use vello_common::kurbo::{Affine, BezPath, Cap, Rect as KurboRect, Shape, Stroke};
+use vello_common::peniko::Fill;
 use zenui_style::cascade::{
     LengthPercentageOrAuto, TextDecorationLineFlags, TextDecorationStyleVal,
     TextDecorationThicknessVal,
@@ -22,6 +21,7 @@ use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 use super::clip_stack::ActiveClipStack;
 use super::scale::PaintScale;
 use super::shape::append_path;
+use super::sink::{PaintFilter, PaintSink};
 use super::{
     FilterBlurCtx, border, clamp_filter_blur_sigma, color, fill, glyphs_offset, gradient_build,
     logical_rect, with_opacity,
@@ -37,7 +37,7 @@ pub(super) enum TextShadowMask<'a> {
 /// 绘制单条文本装饰线（`solid`/`double`/`dotted`/`dashed`/`wavy`），支持 `< 1px` 亚像素粗细，
 /// 并按物理像素分辨极限、可见裁剪窗与周期上限防护超长装饰线 DoS。
 pub(super) fn paint_text_decoration(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     rect: KurboRect,
     paint: [u8; 4],
     style: TextDecorationStyleVal,
@@ -163,9 +163,8 @@ pub(super) fn paint_text_decoration(
 /// 经 [`ActiveClipStack::with_filter_layer`] 保证模糊前源字形不被裁剪且模糊后严格受全部祖先与自身裁剪；
 /// 选区掩码在模糊前作用于平移后的源字形，使偏移与模糊晕影自由伸出选区边界）。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_text_shadows(
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+pub(super) fn paint_text_shadows<S: PaintSink>(
+    target: &mut S,
     runs: &[TextRun],
     shadows: Option<&[zenui_style::cascade::TextShadowLayer]>,
     mask: TextShadowMask<'_>,
@@ -251,14 +250,13 @@ pub(super) fn paint_text_shadows(
                 })
                 .collect()
         };
-        let mut draw_masked = |scene: &mut vello_gpu::Scene| {
+        let mut draw_masked = |scene: &mut S| {
             scene.set_paint(color(rgba));
             match mask {
                 TextShadowMask::All => {
                     for run in runs {
                         glyphs_offset(
                             scene,
-                            resources,
                             run,
                             ox,
                             oy,
@@ -280,7 +278,6 @@ pub(super) fn paint_text_shadows(
                     for run in runs {
                         glyphs_offset(
                             scene,
-                            resources,
                             run,
                             ox,
                             oy,
@@ -300,7 +297,6 @@ pub(super) fn paint_text_shadows(
                         for run in runs {
                             glyphs_offset(
                                 scene,
-                                resources,
                                 run,
                                 ox,
                                 oy,
@@ -315,8 +311,9 @@ pub(super) fn paint_text_shadows(
             }
         };
         if safe_sigma > 0.0 {
-            let filter =
-                Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
+            let filter = PaintFilter::GaussianBlur {
+                std_deviation: safe_sigma,
+            };
             let _ = clip_stack.with_filter_layer(
                 target,
                 item_transform,
@@ -435,7 +432,7 @@ pub(super) fn merge_horizontal_spans(
 /// 同时将有效裁剪窗收窄至 `slice_clip ∩ visible_local_clip` 避免超长行短选区触发周期上限回退。
 #[allow(clippy::too_many_arguments)]
 fn paint_clipped_decoration_slice(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     full_line: KurboRect,
     clip_x0: f64,
     clip_x1: f64,
@@ -654,8 +651,8 @@ pub(super) fn build_union_path(rects: &[KurboRect]) -> Option<BezPath> {
 
 /// 按统一 `SelectionDecorationPlan` 依次绘制祖先传播装饰、元素自身装饰与 `::selection` 覆写/重染色装饰。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_text_decorations_and_selection(
-    target: &mut vello_gpu::Scene,
+pub(super) fn paint_text_decorations_and_selection<S: PaintSink>(
+    target: &mut S,
     element: &PaintElement,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
@@ -776,7 +773,7 @@ pub(super) fn paint_text_decorations_and_selection(
         }
     }
 
-    let paint_cutout_decoration = |target: &mut vello_gpu::Scene,
+    let paint_cutout_decoration = |target: &mut S,
                                    dec_rect: KurboRect,
                                    paint: [u8; 4],
                                    d_style: TextDecorationStyleVal,
@@ -972,7 +969,7 @@ pub(super) fn paint_text_decorations_and_selection(
         }
     }
 
-    let paint_selection_lines = |target: &mut vello_gpu::Scene,
+    let paint_selection_lines = |target: &mut S,
                                  flags: TextDecorationLineFlags,
                                  line_color: [u8; 4],
                                  line_style: TextDecorationStyleVal,
@@ -981,7 +978,7 @@ pub(super) fn paint_text_decorations_and_selection(
         if flags == TextDecorationLineFlags::NONE || dec_selection_rects.is_empty() {
             return;
         }
-        let paint_line_spans = |target: &mut vello_gpu::Scene,
+        let paint_line_spans = |target: &mut S,
                                 li: Option<usize>,
                                 baseline: f64,
                                 fs: f32,
@@ -1101,7 +1098,7 @@ pub(super) fn paint_text_decorations_and_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vello_gpu::kurbo::Shape;
+    use vello_common::kurbo::Shape;
 
     #[test]
     fn disjoint_rect_union_and_cutout_handle_overlapping_and_protruding_rects() {

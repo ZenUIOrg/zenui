@@ -3,9 +3,11 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use vello_gpu::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
-use vello_gpu::kurbo::{Affine, BezPath, Ellipse, Point as KurboPoint, Rect as KurboRect, Shape};
-use vello_gpu::peniko::{
+use vello_common::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
+use vello_common::kurbo::{
+    Affine, BezPath, Ellipse, Point as KurboPoint, Rect as KurboRect, Shape,
+};
+use vello_common::peniko::{
     BlendMode, ColorStops, Compose, Extend, Fill, Gradient, GradientKind, Mix,
     RadialGradientPosition, SweepGradientPosition,
 };
@@ -28,6 +30,7 @@ use super::shape::{
     append_path, clip_poly_by_halfplane, poly_area_and_centroid, poly_bbox, poly_to_bezpath,
     rect_corners,
 };
+use super::sink::PaintSink;
 
 /// `BuiltGradient::Layered` 的底图与叠加层画笔（支持纯色或渐变）。
 pub(super) enum OverlayPaint {
@@ -470,7 +473,7 @@ fn overlay_paint_opaque(paint: &OverlayPaint) -> bool {
 ///   其余情形统一使用外扩 `2/perp` 的 `EvenOdd(outer, ellipse)` + `Compose::Plus(ellipse)` 精确合成。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_overlay_tiles(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     base_paint: &OverlayPaint,
     overlay: &LeadingOverlay,
     primary_tile: KurboRect,
@@ -564,7 +567,7 @@ pub(super) fn emit_overlay_tiles(
 
     let mut emitted = 0usize;
     if need_tile_iso {
-        target.push_layer(None, None, None, None, None);
+        target.push_layer(None, None, None);
     }
     let mut first_batch = true;
     for bx in 0..s_x {
@@ -659,7 +662,7 @@ pub(super) fn emit_overlay_tiles(
                         let mut complement = vis.inflate(pad_x, pad_y).to_path(0.1);
                         append_path(&mut complement, &ov_path);
                         target.push_clip_rect(&vis);
-                        target.push_layer(None, None, None, None, None);
+                        target.push_layer(None, None, None);
                         target.set_fill_rule(Fill::EvenOdd);
                         draw_overlay_paint(target, base_paint, &complement, dx, dy);
                         target.set_fill_rule(Fill::NonZero);
@@ -680,7 +683,7 @@ pub(super) fn emit_overlay_tiles(
 }
 
 fn draw_overlay_rect(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     paint: &OverlayPaint,
     rect: KurboRect,
     dx: f64,
@@ -710,7 +713,7 @@ fn draw_overlay_rect(
 }
 
 fn draw_overlay_paint(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     paint: &OverlayPaint,
     path: &BezPath,
     dx: f64,
@@ -827,8 +830,8 @@ pub(super) fn fan_sector_count(span: f64, ms: f64, eval_r_phys: f64) -> u16 {
 /// 每个扇区中轴对齐 `+Y`（`φ = 0.25`，绕过 45° 八分跳转与 `0°/360°` 回绕），
 /// 亚像素中心正 K 边形折叠为单纯色凸多边形，按精确极坐标模步长 `s` 以 `Compose::Plus` 合批（常规仅 3 批）。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_repeating_conic_fan_tiles(
-    target: &mut vello_gpu::Scene,
+pub(super) fn emit_repeating_conic_fan_tiles<S: PaintSink>(
+    target: &mut S,
     sectors: u16,
     cx_spec: LengthPercentage,
     cy_spec: LengthPercentage,
@@ -872,12 +875,12 @@ pub(super) fn emit_repeating_conic_fan_tiles(
     let mut emitted = 0usize;
     let mut opened_iso = false;
     let mut first_pass = true;
-    let mut emit_pass = |target: &mut vello_gpu::Scene, items: &[(BezPath, LeafPaint)]| {
+    let mut emit_pass = |target: &mut S, items: &[(BezPath, LeafPaint)]| {
         if items.is_empty() {
             return;
         }
         if !opened_iso {
-            target.push_layer(None, None, None, None, None);
+            target.push_layer(None, None, None);
             opened_iso = true;
         }
         let use_plus = !first_pass;

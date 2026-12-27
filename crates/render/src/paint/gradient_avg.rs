@@ -8,8 +8,8 @@
 
 use std::f64::consts::PI;
 
-use vello_gpu::color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Missing, Srgb};
-use vello_gpu::kurbo::Rect as KurboRect;
+use vello_common::color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Missing, Srgb};
+use vello_common::kurbo::Rect as KurboRect;
 
 use super::gradient_stops::{
     ResolvedEntry, degenerate_hint_color, eval_hint_progress, eval_wrapped_entries_at,

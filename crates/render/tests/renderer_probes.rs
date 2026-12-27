@@ -216,20 +216,63 @@ mod windows_gpu_probe {
     const TEXT: &str = "Zenui 中文 wrap";
 
     #[test]
+    fn zenui_gpu_backend_clear_and_readback_roundtrip_leaves_zero_live_resources() {
+        use zenui_render::gpu::WgpuBackend;
+        use zenui_render::zenui_gpu::{
+            ClearColor, CommandRecorder, DeviceRequest, Extent3d, LiveResourceCounts,
+            RenderBackend, RenderDevice, TextureDescriptor, TextureFormat, TextureUsages,
+            TextureViewDescriptor,
+        };
+
+        let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+            eprintln!("skipping zenui-gpu backend probe: no adapter");
+            return;
+        };
+        let tex = device
+            .create_texture(&TextureDescriptor::d2(
+                Some("probe target"),
+                32,
+                16,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .expect("create target texture");
+        let view = device
+            .create_texture_view(tex, &TextureViewDescriptor::default())
+            .expect("create target view");
+        let mut rec = device.create_command_recorder(Some("probe clear"));
+        rec.clear_resource(view, ClearColor::from_premul_rgba8([0, 255, 0, 255]));
+        let cmd = device.finish_recorder(rec);
+        device.submit(cmd).expect("submit clear");
+
+        let readback = device
+            .readback_texture(tex, Extent3d::d2(32, 16), TextureFormat::Rgba8Unorm)
+            .expect("readback cleared texture");
+        assert_eq!(readback.pixel_4(0, 0), Some([0, 255, 0, 255]));
+        assert_eq!(readback.pixel_4(31, 15), Some([0, 255, 0, 255]));
+
+        device.destroy_texture_view(view);
+        device.destroy_texture(tex);
+        assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+    }
+
+    #[test]
     fn external_texture_and_gpu_alpha_match_the_software_reference() {
-        let Some((device, queue)) = gpu() else {
+        let Some(context) = gpu() else {
             eprintln!("skipping GPU probe: no adapter");
             return;
         };
+        let device = context.device();
+        let queue = context.queue();
         let external = texture(
-            &device,
+            device,
             "external opaque viewport placeholder",
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
         let view = external.create_view(&Default::default());
-        record_clear_viewport(&device, &queue, &view);
+        record_clear_viewport(device, queue, &view);
         let target = texture(
-            &device,
+            device,
             "sparse strips readback target",
             wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -237,8 +280,8 @@ mod windows_gpu_probe {
         );
         let target_view = target.create_view(&Default::default());
         let (mut renderer, mut resources) = vello_gpu::Renderer::new(
-            &device,
-            &queue,
+            device,
+            queue,
             &RenderTargetConfig {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 width: WIDTH as u16,
@@ -279,7 +322,7 @@ mod windows_gpu_probe {
             )
             .expect("render the probe scene");
         queue.submit([encoder.finish()]);
-        let pixels = readback(&target, &device, &queue);
+        let pixels = readback(&target, device, queue);
         let at = |x, y| pixel(&pixels, x, y);
         assert_eq!(
             at(16, 20),
@@ -319,7 +362,7 @@ mod windows_gpu_probe {
             )
             .expect("render the alpha probe");
         queue.submit([encoder.finish()]);
-        let gpu_alpha = pixel(&readback(&target, &device, &queue), 8, 8);
+        let gpu_alpha = pixel(&readback(&target, device, queue), 8, 8);
         assert_eq!(
             gpu_alpha,
             super::transparent_cpu(),
@@ -327,10 +370,8 @@ mod windows_gpu_probe {
         );
     }
 
-    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    fn gpu() -> Option<zenui_render::GpuContext> {
+        zenui_render::GpuContext::new().ok()
     }
 
     fn build_layout(

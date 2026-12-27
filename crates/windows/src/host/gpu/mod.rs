@@ -563,55 +563,60 @@ impl Host {
             let frame = match status {
                 wgpu::CurrentSurfaceTexture::Success(frame)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                    // 没有拿到可呈现的帧：仅在此类跳过呈现路径标记系统更新区域与未提交脏区，
-                    // 正常成功呈现路径跳过冗余 `InvalidateRect` 内核往返。
-                    self.mark_damage_region(window, &scene, &stats);
-                    window
-                        .persistent_target
-                        .note_uncommitted(stats.damage(), scene.viewport());
-                    window.paint_requested = true;
-                    schedule_motion_frame_for(
-                        self,
-                        window,
-                        scene.cpu_frame_delay(window.offload.realized_ids()),
-                        scene.is_animating(),
-                    );
-                    return Ok(false);
-                }
-                wgpu::CurrentSurfaceTexture::Outdated => {
-                    window.persistent_target.invalidate();
-                    window.surface_needs_present = true;
-                    window.last_presented_geom = None;
-                    if reconfigured {
-                        return Err(HostError::Surface(String::from(
-                            "the surface stayed outdated after reconfiguration",
-                        )));
+                other => match zenui_render::gpu::acquire_status_from_wgpu(&other) {
+                    zenui_gpu::AcquireStatus::Timeout | zenui_gpu::AcquireStatus::Occluded => {
+                        // 没有拿到可呈现的帧：仅在此类跳过呈现路径标记系统更新区域与未提交脏区，
+                        // 正常成功呈现路径跳过冗余 `InvalidateRect` 内核往返。
+                        self.mark_damage_region(window, &scene, &stats);
+                        window
+                            .persistent_target
+                            .note_uncommitted(stats.damage(), scene.viewport());
+                        window.paint_requested = true;
+                        schedule_motion_frame_for(
+                            self,
+                            window,
+                            scene.cpu_frame_delay(window.offload.realized_ids()),
+                            scene.is_animating(),
+                        );
+                        return Ok(false);
                     }
-                    self.current_surface(window)?
-                        .configure(&self.device, &window.surface_config);
-                    if !offload_stage.dcomp_dirty
-                        && let Some(dcomp) = window.dcomp.as_ref()
-                    {
-                        dcomp.commit()?;
+                    zenui_gpu::AcquireStatus::Outdated => {
+                        window.persistent_target.invalidate();
+                        window.surface_needs_present = true;
+                        window.last_presented_geom = None;
+                        if reconfigured {
+                            return Err(HostError::Surface(String::from(
+                                "the surface stayed outdated after reconfiguration",
+                            )));
+                        }
+                        self.current_surface(window)?
+                            .configure(&self.device, &window.surface_config);
+                        if !offload_stage.dcomp_dirty
+                            && let Some(dcomp) = window.dcomp.as_ref()
+                        {
+                            dcomp.commit()?;
+                        }
+                        reconfigured = true;
+                        continue;
                     }
-                    reconfigured = true;
-                    continue;
-                }
-                wgpu::CurrentSurfaceTexture::Lost => {
-                    window.persistent_target.invalidate();
-                    window.last_presented_geom = None;
-                    window.paint_requested = true;
-                    self.surface_lost()?;
-                    return Ok(false);
-                }
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    window.persistent_target.invalidate();
-                    window.last_presented_geom = None;
-                    window.paint_requested = true;
-                    self.validation_status()?;
-                    return Ok(false);
-                }
+                    zenui_gpu::AcquireStatus::DeviceLost => {
+                        window.persistent_target.invalidate();
+                        window.last_presented_geom = None;
+                        window.paint_requested = true;
+                        self.surface_lost()?;
+                        return Ok(false);
+                    }
+                    zenui_gpu::AcquireStatus::Validation => {
+                        window.persistent_target.invalidate();
+                        window.last_presented_geom = None;
+                        window.paint_requested = true;
+                        self.validation_status()?;
+                        return Ok(false);
+                    }
+                    zenui_gpu::AcquireStatus::Ok | zenui_gpu::AcquireStatus::Suboptimal => {
+                        unreachable!("frame variants handled above")
+                    }
+                },
             };
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let swap_exact =
@@ -1827,24 +1832,7 @@ fn sync_motion_clock(window: &mut WindowHost, now: Instant, delta: Duration) {
     window.motion_clock = Some(now);
 }
 
-/// 当前 device 使用的适配器诊断信息。
-///
-/// 用于日志、验收记录与 [`DeviceLostError`]；不参与渲染能力协商。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GpuAdapterInfo {
-    /// 适配器名称。
-    pub name: String,
-    /// 后端（`Dx12`、`Vulkan` 等）。
-    pub backend: String,
-    /// 设备类型（`DiscreteGpu`、`IntegratedGpu`、`Cpu` 等）。
-    pub device_type: String,
-    /// 驱动名称。
-    pub driver: String,
-    /// 驱动版本或附加信息。
-    pub driver_info: String,
-    /// 是否是软件回退适配器（WARP）；`device_type` 为 `Cpu`。
-    pub fallback: bool,
-}
+pub use zenui_gpu::GpuAdapterInfo;
 
 /// 三次恢复尝试后设备仍不可用时的终止错误。
 #[derive(Clone, Debug)]
@@ -1935,15 +1923,7 @@ pub(super) fn request_backend_inner(
 
 /// 读取适配器的诊断信息；`Cpu` 设备类型表示软件回退（WARP）。
 pub(super) fn adapter_info_of(adapter: &wgpu::Adapter) -> GpuAdapterInfo {
-    let info = adapter.get_info();
-    GpuAdapterInfo {
-        name: info.name,
-        backend: format!("{:?}", info.backend),
-        device_type: format!("{:?}", info.device_type),
-        driver: info.driver,
-        driver_info: info.driver_info,
-        fallback: info.device_type == wgpu::DeviceType::Cpu,
-    }
+    zenui_render::gpu::adapter_info_from_wgpu(adapter)
 }
 
 /// 第一遍场景与需要随后结算的行窗口目标。

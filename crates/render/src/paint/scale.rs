@@ -5,7 +5,7 @@
 //! $\lambda_{\text{phys}}(p) = \text{span} \cdot |\det M| / \|M(J \nabla t(p))\|$，
 //! 对旋转、各向异性缩放与极端斜切变换均严格成立。
 
-use vello_gpu::kurbo::{Affine, Rect as KurboRect};
+use vello_common::kurbo::{Affine, Rect as KurboRect};
 
 /// 逻辑坐标到物理像素的 2×2 线性缩放度量（来自 `item_transform = window_scale * item.transform`）。
 #[derive(Clone, Copy, Debug)]

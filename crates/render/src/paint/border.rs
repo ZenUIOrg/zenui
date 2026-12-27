@@ -4,11 +4,11 @@
 //! 边框严格画在边框盒内侧（`[border_box, padding_box]`），不再使用中心线描边导致
 //! 0.5px 越界外溢；逐边通过四角斜切扇区裁剪无接缝拼接，无半透明重叠加深。
 
-use vello_gpu::kurbo::{
+use vello_common::kurbo::{
     Affine, BezPath, Cap, CubicBez, Join, ParamCurve, ParamCurveArclen, PathSeg,
     Point as KurboPoint, Rect as KurboRect, Stroke,
 };
-use vello_gpu::peniko::Fill;
+use vello_common::peniko::Fill;
 use zenui_style::BorderStyle;
 use zenui_style::cascade::BorderStyleVal;
 
@@ -17,6 +17,7 @@ use crate::scene::{PaintVisuals, ResolvedStyle, Visual};
 
 use super::gradient_build::SUBPIXEL_REPEAT_THRESHOLD;
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
+use super::sink::PaintSink;
 use super::{PaintScale, color};
 
 /// 单条边框/外轮廓允许提交给 `kurbo` 展开的最大虚线/点线周期数，防止超大盒或极细线宽引发 CPU/内存 DoS。
@@ -54,7 +55,7 @@ pub(crate) fn effective_border_widths(
 /// 绘制元素边框：四边等宽同色实线走单次 `EvenOdd` 环带快路径，其余走逐边斜切扇区裁剪。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_border(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     rect: KurboRect,
     visual: Visual,
     corners: CornerRadii,
@@ -207,7 +208,7 @@ pub(super) fn paint_border(
 /// 绘制元素外轮廓（支持 `solid`/`dashed`/`dotted`/`double`/`groove`/`ridge`/`inset`/`outset`/`auto`）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_outline(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     rect: KurboRect,
     corners: CornerRadii,
     style: ResolvedStyle,
@@ -332,7 +333,7 @@ pub(crate) fn outline_outer_corners(
 }
 
 fn fill_border_ring(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     outer_rect: KurboRect,
     widths: [f32; 4],
     outer_corners: CornerRadii,
@@ -439,8 +440,8 @@ fn fill_border_ring(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_styled_ring(
-    target: &mut vello_gpu::Scene,
+fn paint_styled_ring<S: PaintSink>(
+    target: &mut S,
     outer_rect: KurboRect,
     widths: [f32; 4],
     side_width: f32,
@@ -544,7 +545,7 @@ fn paint_styled_ring(
                 (pattern, period, duty, Cap::Round, Join::Round)
             };
 
-            let fill_ring_duty = |target: &mut vello_gpu::Scene, factor: f32| {
+            let fill_ring_duty = |target: &mut S, factor: f32| {
                 let mut avg = paint;
                 avg[3] = (f32::from(paint[3]) * factor).round().clamp(0.0, 255.0) as u8;
                 if avg[3] == 0 {

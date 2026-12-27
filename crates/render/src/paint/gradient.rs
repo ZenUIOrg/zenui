@@ -7,9 +7,9 @@
 //! - 连续的 `background-clip: text` 图层合批进单次 `vello_gpu` 隔离 `Compose::SrcIn` 字形蒙版层，
 //!   既严格维持混合裁剪时的 CSS 图层堆叠顺序，又避免按 tile 重复提交字形。
 
-use vello_gpu::color::{AlphaColor, Srgb};
-use vello_gpu::kurbo::{Affine, Rect as KurboRect};
-use vello_gpu::peniko::{BlendMode, Compose, Extend, Mix};
+use vello_common::color::{AlphaColor, Srgb};
+use vello_common::kurbo::{Affine, Rect as KurboRect};
+use vello_common::peniko::{BlendMode, Compose, Extend, Mix};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundImageLayer, BackgroundRepeatAxis, BackgroundRepeatLayer,
     BlendModeVal, FixedPercent, LengthPercentage,
@@ -33,6 +33,7 @@ use super::gradient_radial::resolve_radial_geom;
 use super::gradient_stops::{map_color_space, map_hue_direction, resolve_author_entries};
 use super::gradient_subdiv::{AdaptivePlan, emit_adaptive_tiles};
 use super::shape::{CornerRadii, build_rounded_rect_path};
+use super::sink::PaintSink;
 use super::{color, push_self_overflow_clip, with_opacity};
 
 /// 单帧所有背景图层共享的最大 tile 绘制预算，防止多层小尺寸 2D 渐变放大为帧级 CPU/GPU DoS。
@@ -86,8 +87,8 @@ impl AxisTiles {
 
 /// 按 CSS Backgrounds 3 单相从底到顶绘制背景底色与全部背景图像图层（含 `background-clip: text`）。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_background_layers(
-    target: &mut vello_gpu::Scene,
+pub(super) fn paint_background_layers<S: PaintSink>(
+    target: &mut S,
     border_rect: KurboRect,
     border_widths: [f32; 4],
     padding_widths: [f32; 4],
@@ -101,7 +102,7 @@ pub(super) fn paint_background_layers(
     has_text: bool,
     text_mask_bounds: KurboRect,
     tile_budget: &mut usize,
-    mut draw_glyph_mask: impl FnMut(&mut vello_gpu::Scene),
+    mut draw_glyph_mask: impl FnMut(&mut S),
 ) {
     if !paint_scale.is_invertible() || !item_transform.inverse().is_finite() {
         return;
@@ -300,7 +301,7 @@ pub(super) fn paint_background_layers(
         )
     });
     if any_bg_blend {
-        target.push_layer(None, None, None, None, None);
+        target.push_layer(None, None, None);
     }
 
     // 3. 单相从底到顶执行：盒裁剪层直接绘制，连续 `background-clip: text` 层合批进一次 `SrcIn` 字形蒙版层。
@@ -334,7 +335,7 @@ pub(super) fn paint_background_layers(
                 for op in &ops[start..i] {
                     match op {
                         BgLayerOp::Color { rgba, .. } => {
-                            target.push_layer(None, None, None, None, None);
+                            target.push_layer(None, None, None);
                             draw_glyph_mask(target);
                             target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::SrcIn));
                             target.set_paint(color(*rgba));
@@ -352,7 +353,7 @@ pub(super) fn paint_background_layers(
                             ..
                         } => {
                             let blend = blend_mode_to_vello(*blend_mode);
-                            target.push_layer(None, blend, None, None, None);
+                            target.push_layer(None, blend, None);
                             draw_glyph_mask(target);
                             target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::SrcIn));
                             paint_tiled_image_layer(
@@ -375,7 +376,7 @@ pub(super) fn paint_background_layers(
                 }
             } else {
                 // 隔离图层绘制不透明白色字形蒙版一次，再以 `Compose::SrcIn` 合成全部连续 `text` 背景层。
-                target.push_layer(None, None, None, None, None);
+                target.push_layer(None, None, None);
                 draw_glyph_mask(target);
                 target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::SrcIn));
                 for op in &ops[start..i] {
@@ -506,7 +507,7 @@ fn scale_alpha(c: AlphaColor<Srgb>, factor: f32) -> AlphaColor<Srgb> {
 /// 并对未折叠且相邻瓦片共享设备像素的网格按 `(s_x, s_y)` 以 `Compose::Plus` 无损合批。
 #[allow(clippy::too_many_arguments)]
 fn fill_solid_bands(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     paint: AlphaColor<Srgb>,
     xs: &AxisTiles,
     ys: &AxisTiles,
@@ -558,7 +559,7 @@ fn fill_solid_bands(
             }
         }
     } else {
-        target.push_layer(None, None, None, None, None);
+        target.push_layer(None, None, None);
         let mut first = true;
         for bx in 0..s_x {
             for by in 0..s_y {
@@ -613,7 +614,7 @@ fn anchor_tile_repeat_xf(
 /// 2D 瓦片预检：处理双轴亚像素无缝均值填充、计算可见网格并在截断或预算溢出时整带均色回退。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_2d_tiles(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     resolve_avg: impl FnOnce() -> AlphaColor<Srgb>,
     origin_rect: KurboRect,
     primary_tile: KurboRect,
@@ -742,8 +743,8 @@ pub(super) fn prepare_2d_tiles(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_tiled_image_layer(
-    target: &mut vello_gpu::Scene,
+pub(super) fn paint_tiled_image_layer<S: PaintSink>(
+    target: &mut S,
     image: &BackgroundImageLayer,
     built: &BuiltGradient,
     opacity: f32,
@@ -773,7 +774,7 @@ pub(super) fn paint_tiled_image_layer(
     let full_x = AxisTiles::full(cull_rect.x0, cull_rect.width());
     let full_y = AxisTiles::full(cull_rect.y0, cull_rect.height());
 
-    let try_fold_subpixel_linear_axis = |target: &mut vello_gpu::Scene,
+    let try_fold_subpixel_linear_axis = |target: &mut S,
                                          axis: LinearAxis,
                                          resolve_avg: &dyn Fn() -> AlphaColor<Srgb>,
                                          tile_budget: &mut usize|
@@ -1178,7 +1179,7 @@ pub(super) fn paint_tiled_image_layer(
         } => {
             let resolve_avg =
                 || avg_color.unwrap_or_else(|| compute_tile_average(image, primary_tile, opacity));
-            let emit_or_fallback = |target: &mut vello_gpu::Scene,
+            let emit_or_fallback = |target: &mut S,
                                     xs: &AxisTiles,
                                     ys: &AxisTiles,
                                     tile_budget: &mut usize| {
@@ -1475,7 +1476,7 @@ fn compute_tile_average(
     }
 }
 
-fn fill_box(target: &mut vello_gpu::Scene, rect: KurboRect, corners: CornerRadii, rgba: [u8; 4]) {
+fn fill_box(target: &mut impl PaintSink, rect: KurboRect, corners: CornerRadii, rgba: [u8; 4]) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }

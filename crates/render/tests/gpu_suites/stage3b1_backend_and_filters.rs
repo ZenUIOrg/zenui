@@ -1,0 +1,525 @@
+//! Stage 3B-1 端到端 GPU 回归与 4K 模糊基准套件（挂入 `tests/gpu.rs` 串行执行）：
+//! 1. 纯 `zenui-gpu::RenderBackend` / `RenderDevice` / `CommandRecorder` 渲染与零句柄泄漏校验；
+//! 2. 硬件双线性 `filter.wgsl` 零串槽渗色、跨帧零脏 gutter 残留与多级降采样金字塔边界安全回归；
+//! 3. `mask_accum_a/b` 迁移至 `R8Unorm` 后多层 `luminance`/`alpha` 与 `subtract`/`intersect`/`exclude` 像素精确度；
+//! 4. WARP 软件回退适配器无头设备创建与清屏回读闭环；
+//! 5. 4K (`3840×2160`) 硬件双线性模糊显式基准用例（`--release -- --ignored --nocapture`）。
+
+use zenui::prelude::*;
+use zenui::style::theme::Theme;
+use zenui::style::token::{ColorToken, TokenId, TokenValue};
+use zenui_presentation::PresentationSnapshot;
+use zenui_render::gpu::WgpuBackend;
+use zenui_render::zenui_gpu::{
+    ClearColor, CommandRecorder, DeviceRequest, Extent3d, LiveResourceCounts, RenderBackend,
+    RenderDevice, TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor,
+};
+use zenui_render::{
+    GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
+    RenderTargetConfig, Scene, SceneEnv, Viewport,
+};
+
+fn gpu_context() -> Option<GpuContext> {
+    match GpuContext::new() {
+        Ok(ctx) => Some(ctx),
+        Err(error @ (RenderError::NoAdapter | RenderError::NoDevice { .. })) => {
+            eprintln!("skipping Stage 3B-1 GPU test: {error}");
+            None
+        }
+        Err(error) => panic!("unexpected GPU context error: {error}"),
+    }
+}
+
+fn white_canvas_theme() -> Theme {
+    let mut theme = Theme::light();
+    theme
+        .set(
+            TokenId::Color(ColorToken::Background),
+            TokenValue::Color([255, 255, 255, 255]),
+        )
+        .expect("set background");
+    theme
+        .set(
+            TokenId::Color(ColorToken::Surface),
+            TokenValue::Color([255, 255, 255, 255]),
+        )
+        .expect("set surface");
+    theme
+}
+
+fn build_scene(snap: &PresentationSnapshot, w: u16, h: u16, env: &SceneEnv) -> Scene {
+    let vp = Viewport::new(f32::from(w), f32::from(h), 1.0).expect("viewport");
+    Scene::build_with(snap, vp, env, &InteractionPaths::default()).expect("build scene")
+}
+
+/// 将 `Bgra8Unorm` 回读字节转为 `[r, g, b, a]`。
+fn bgra_to_rgba(bgra: [u8; 4]) -> [u8; 4] {
+    [bgra[2], bgra[1], bgra[0], bgra[3]]
+}
+
+#[test]
+fn stage3b1_gpu_renderer_via_zenui_gpu_recorder_and_zero_leak_on_drop() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let backend = ctx.backend_device();
+    assert_eq!(backend.live_resource_counts(), LiveResourceCounts::ZERO);
+
+    let env = SceneEnv::default().with_theme(white_canvas_theme());
+    let w = 256u16;
+    let h = 160u16;
+    {
+        let config =
+            RenderTargetConfig::from_gpu_format(TextureFormat::Bgra8Unorm, w, h).expect("config");
+        let mut renderer = GpuRenderer::new(&ctx, config);
+        let mut paint = PaintCache::new();
+        let mut persistent = PersistentTarget::new();
+
+        let target_tex = backend
+            .create_texture(&TextureDescriptor::d2(
+                Some("stage3b1 recorder target"),
+                u32::from(w),
+                u32::from(h),
+                TextureFormat::Bgra8Unorm,
+                TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::COPY_SRC
+                    | TextureUsages::COPY_DST,
+            ))
+            .expect("target texture");
+        let target_view = backend
+            .create_texture_view(target_tex, &TextureViewDescriptor::default())
+            .expect("target view");
+
+        // 帧 1：覆盖 SDF 矩形/阴影/文字 + 隔离不透明度组 + CSS filter + mask + backdrop-filter。
+        let mut rt = Runtime::new();
+        rt.mount(|| {
+            view! {
+                <view style="position: relative; width: 256px; height: 160px">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 50px; height: 50px; background: rgb(220, 40, 40); border-radius: 8px; opacity: 0.6" />
+                    <view style="position: absolute; left: 80px; top: 16px; width: 48px; height: 48px; background: rgb(0, 180, 0); filter: blur(6px) drop-shadow(6px 6px 2px rgb(0, 0, 200))" />
+                    <view style="position: absolute; left: 150px; top: 16px; width: 64px; height: 64px; background: rgb(255, 160, 0); mask-image: linear-gradient(90deg, rgb(255, 255, 255), rgba(0, 0, 0, 0)), linear-gradient(180deg, rgb(255, 255, 255), rgba(0, 0, 0, 0)); mask-mode: luminance, alpha; mask-composite: intersect" />
+                    <view style="position: absolute; left: 20px; top: 96px; width: 120px; height: 40px; background: rgb(30, 80, 220)" />
+                    <view style="position: absolute; left: 40px; top: 102px; width: 80px; height: 28px; background: rgba(255, 255, 255, 0.25); backdrop-filter: blur(6px)" />
+                </view>
+            }
+        })
+        .expect("mount");
+        let scene = build_scene(&rt.presentation().expect("snap"), w, h, &env);
+
+        let mut rec = backend.create_command_recorder(Some("stage3b1 direct frame"));
+        renderer
+            .render_with_recorder(&scene, target_view, &mut rec)
+            .expect("render via CommandRecorder");
+        let cmd = backend.finish_recorder(rec);
+        backend.submit(cmd).expect("submit direct frame");
+
+        let px = ctx
+            .readback_texture(
+                target_tex,
+                Extent3d::d2(u32::from(w), u32::from(h)),
+                TextureFormat::Bgra8Unorm,
+            )
+            .expect("readback direct frame");
+        let green_center = bgra_to_rgba(px.pixel_4(104, 40).expect("pixel"));
+        assert!(
+            green_center[1] > 120 && green_center[0] < 120,
+            "blurred green box must render via RenderBackend recorder, got {green_center:?}"
+        );
+
+        // 帧 2：经 `PersistentTarget` + `render_prepared_persistent_with_recorder` 渲染并回读。
+        let mut rec2 = backend.create_command_recorder(Some("stage3b1 persistent frame"));
+        renderer
+            .render_prepared_persistent_with_recorder(
+                &scene,
+                &mut paint,
+                &mut persistent,
+                &mut rec2,
+            )
+            .expect("render persistent via CommandRecorder");
+        let cmd2 = backend.finish_recorder(rec2);
+        backend.submit(cmd2).expect("submit persistent frame");
+        persistent.commit_submitted(scene.build_id(), true);
+
+        let p_tex_id = persistent
+            .texture_id()
+            .expect("managed persistent texture id");
+        let p_px = ctx
+            .readback_texture(
+                p_tex_id,
+                Extent3d::d2(u32::from(w), u32::from(h)),
+                TextureFormat::Bgra8Unorm,
+            )
+            .expect("readback persistent frame");
+        assert_eq!(
+            p_px.pixel_4(104, 40),
+            px.pixel_4(104, 40),
+            "persistent target pixel must match direct render"
+        );
+
+        backend.destroy_texture_view(target_view);
+        backend.destroy_texture(target_tex);
+    }
+
+    assert_eq!(
+        backend.live_resource_counts(),
+        LiveResourceCounts::ZERO,
+        "dropping GpuRenderer and PersistentTarget must leave zero leaked GPU handles"
+    );
+}
+
+#[test]
+fn stage3b1_hardware_bilinear_zero_cross_slot_bleed_and_zero_dirty_gutter_across_frames() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let backend = ctx.backend_device();
+    let env = SceneEnv::default().with_theme(white_canvas_theme());
+    let w = 256u16;
+    let h = 160u16;
+    let config =
+        RenderTargetConfig::from_gpu_format(TextureFormat::Bgra8Unorm, w, h).expect("config");
+    let mut renderer = GpuRenderer::new(&ctx, config);
+    let target_tex = backend
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 bleed target"),
+            u32::from(w),
+            u32::from(h),
+            TextureFormat::Bgra8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("target tex");
+    let target_view = backend
+        .create_texture_view(target_tex, &TextureViewDescriptor::default())
+        .expect("target view");
+
+    // 帧 1：用满屏亮洋红 `rgb(255, 0, 255)` + 大半径金字塔模糊 `blur(16px)` 充分写脏 `ScratchB`/`ScratchC`/`LevelOutput`。
+    let mut rt1 = Runtime::new();
+    rt1.mount(|| {
+        view! {
+            <view style="position: relative; width: 256px; height: 160px">
+                <view style="position: absolute; left: 0px; top: 0px; width: 256px; height: 160px; background: rgb(255, 0, 255); filter: blur(16px)" />
+            </view>
+        }
+    })
+    .expect("mount frame 1");
+    let scene1 = build_scene(&rt1.presentation().expect("snap1"), w, h, &env);
+    let mut rec1 = backend.create_command_recorder(Some("dirty pool frame 1"));
+    renderer
+        .render_with_recorder(&scene1, target_view, &mut rec1)
+        .expect("render frame 1");
+    backend
+        .submit(backend.finish_recorder(rec1))
+        .expect("submit frame 1");
+
+    // 帧 2（复用同一渲染器与池化纹理）：同深度并排排布纯红 `blur(3px)`、纯蓝 `blur(12px)`（金字塔）与 1×1 极小过滤元素。
+    let mut rt2 = Runtime::new();
+    rt2.mount(|| {
+        view! {
+            <view style="position: relative; width: 256px; height: 160px">
+                <view style="position: absolute; left: 16px; top: 30px; width: 44px; height: 44px; background: rgb(255, 0, 0); filter: blur(3px)" />
+                <view style="position: absolute; left: 130px; top: 30px; width: 44px; height: 44px; background: rgb(0, 0, 255); filter: blur(12px)" />
+                <view style="position: absolute; left: 220px; top: 120px; width: 1px; height: 1px; background: rgb(0, 200, 0); filter: blur(2px)" />
+            </view>
+        }
+    })
+    .expect("mount frame 2");
+    let scene2 = build_scene(&rt2.presentation().expect("snap2"), w, h, &env);
+    let mut rec2 = backend.create_command_recorder(Some("clean slots frame 2"));
+    renderer
+        .render_with_recorder(&scene2, target_view, &mut rec2)
+        .expect("render frame 2");
+    backend
+        .submit(backend.finish_recorder(rec2))
+        .expect("submit frame 2");
+
+    let px = ctx
+        .readback_texture(
+            target_tex,
+            Extent3d::d2(u32::from(w), u32::from(h)),
+            TextureFormat::Bgra8Unorm,
+        )
+        .expect("readback frame 2");
+
+    // 1. 纯红槽位中心与水平光晕不得混入任何上一帧洋红（B 通道）或隔壁蓝槽位渗色。
+    let red_center = bgra_to_rgba(px.pixel_4(38, 52).expect("red center"));
+    assert!(
+        red_center[0] >= 250 && red_center[1] <= 5 && red_center[2] <= 5,
+        "red blur(3px) center must stay pure red without magenta/blue bleed, got {red_center:?}"
+    );
+    // 红色在白底上模糊：R 恒 255，G 与 B 必须同步从 0 单调升向 255（绝不出现 B > G + 4 的洋红/蓝色渗入）。
+    for x in 58..72 {
+        let p = bgra_to_rgba(px.pixel_4(x, 52).expect("red halo"));
+        assert!(
+            p[0] >= 250 && (i16::from(p[1]) - i16::from(p[2])).abs() <= 4,
+            "red halo at x={x} must remain clean red-on-white without blue/magenta bleed, got {p:?}"
+        );
+    }
+    let red_halo_near = bgra_to_rgba(px.pixel_4(61, 52).expect("near halo"));
+    let red_halo_far = bgra_to_rgba(px.pixel_4(66, 52).expect("far halo"));
+    assert!(
+        red_halo_near[1] < red_halo_far[1] && red_halo_near[1] > 50 && red_halo_near[1] < 245,
+        "red blur(3px) halo must decay monotonically: near={red_halo_near:?} far={red_halo_far:?}"
+    );
+
+    // 2. 纯蓝金字塔模糊槽位中心与四周不得混入任何红色或上一帧洋红（R 必须接近 G）。
+    let blue_center = bgra_to_rgba(px.pixel_4(152, 52).expect("blue center"));
+    assert!(
+        blue_center[2] >= 245 && (i16::from(blue_center[0]) - i16::from(blue_center[1])).abs() <= 4,
+        "blue blur(12px) pyramid center must have zero red/magenta bleed, got {blue_center:?}"
+    );
+    for x in 105..195 {
+        let p = bgra_to_rgba(px.pixel_4(x, 52).expect("blue halo"));
+        assert!(
+            (i16::from(p[0]) - i16::from(p[1])).abs() <= 4,
+            "blue blur(12px) pyramid at x={x} must have zero red/magenta bleed, got {p:?}"
+        );
+    }
+
+    // 3. 远离所有槽位的白底必须严格为纯白（零上一帧洋红残留）。
+    let bg_corner = bgra_to_rgba(px.pixel_4(2, 155).expect("bg corner"));
+    assert_eq!(
+        bg_corner,
+        [255, 255, 255, 255],
+        "white background must have zero magenta residue from frame 1"
+    );
+
+    backend.destroy_texture_view(target_view);
+    backend.destroy_texture(target_tex);
+    drop(renderer);
+    assert_eq!(backend.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn stage3b1_r8unorm_mask_accum_multilayer_luminance_and_composites() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let backend = ctx.backend_device();
+    let env = SceneEnv::default().with_theme(white_canvas_theme());
+    let w = 240u16;
+    let h = 100u16;
+    let config =
+        RenderTargetConfig::from_gpu_format(TextureFormat::Bgra8Unorm, w, h).expect("config");
+    let mut renderer = GpuRenderer::new(&ctx, config);
+    let target_tex = backend
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 r8 mask target"),
+            u32::from(w),
+            u32::from(h),
+            TextureFormat::Bgra8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("target tex");
+    let target_view = backend
+        .create_texture_view(target_tex, &TextureViewDescriptor::default())
+        .expect("target view");
+
+    // 左侧：2 层蒙版（上层左半黑、右半白 + 下层全白，`mask-mode: luminance, luminance`，`mask-composite: subtract`）：
+    // W3C 顺序底到顶：step 0 (bottom, full white) -> accum_a = 1.0；step 1 (top: left=0, right=1, subtract: s*(1-d))
+    // 若 R8Unorm 误读 `.a`（恒为 1.0），subtract/exclude/intersect 都会被破坏！
+    // 右侧：3 层蒙版触发 `accum_a -> accum_b -> accum_a` 完整乒乓（`exclude`）。
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view style="position: relative; width: 240px; height: 100px">
+                <view style="position: absolute; left: 10px; top: 10px; width: 80px; height: 80px; background: rgb(255, 0, 0); mask-image: linear-gradient(90deg, rgb(255, 255, 255) 0% 50%, rgb(0, 0, 0) 50% 100%), linear-gradient(90deg, rgb(0, 0, 0) 0% 25%, rgb(255, 255, 255) 25% 100%); mask-mode: luminance, luminance; mask-composite: subtract" />
+                <view style="position: absolute; left: 120px; top: 10px; width: 80px; height: 80px; background: rgb(0, 0, 255); mask-image: linear-gradient(90deg, rgb(255, 255, 255) 0% 50%, rgb(0, 0, 0) 50% 100%), linear-gradient(180deg, rgb(255, 255, 255) 0% 50%, rgb(0, 0, 0) 50% 100%), linear-gradient(90deg, rgb(0, 0, 0), rgb(0, 0, 0)); mask-mode: luminance, luminance, luminance; mask-composite: exclude, add" />
+            </view>
+        }
+    })
+    .expect("mount mask test");
+    let scene = build_scene(&rt.presentation().expect("snap"), w, h, &env);
+    let mut rec = backend.create_command_recorder(Some("stage3b1 r8 mask"));
+    renderer
+        .render_with_recorder(&scene, target_view, &mut rec)
+        .expect("render mask scene");
+    backend
+        .submit(backend.finish_recorder(rec))
+        .expect("submit mask scene");
+
+    let px = ctx
+        .readback_texture(
+            target_tex,
+            Extent3d::d2(u32::from(w), u32::from(h)),
+            TextureFormat::Bgra8Unorm,
+        )
+        .expect("readback mask scene");
+
+    // 左侧元素 [10..90]:
+    // - x = 20 (12.5%): top=1, bottom=0 -> subtract `s*(1-d) = 1` -> 纯红！
+    // - x = 40 (37.5%): top=1, bottom=1 -> subtract `s*(1-d) = 0` -> 透明 -> 纯白！
+    // - x = 70 (75%): top=0, bottom=1 -> subtract `s*(1-d) = 0` -> 透明 -> 纯白！
+    let left_keep = bgra_to_rgba(px.pixel_4(20, 50).expect("left_keep"));
+    let left_sub = bgra_to_rgba(px.pixel_4(40, 50).expect("left_sub"));
+    let left_zero = bgra_to_rgba(px.pixel_4(70, 50).expect("left_zero"));
+    assert!(
+        left_keep[0] >= 250 && left_keep[1] <= 5 && left_keep[2] <= 5,
+        "R8Unorm subtract kept region must be red, got {left_keep:?}"
+    );
+    assert!(
+        left_sub[0] >= 250 && left_sub[1] >= 250 && left_sub[2] >= 250,
+        "R8Unorm subtract erased overlap must be white, got {left_sub:?}"
+    );
+    assert!(
+        left_zero[0] >= 250 && left_zero[1] >= 250 && left_zero[2] >= 250,
+        "R8Unorm subtract non-source region must be white, got {left_zero:?}"
+    );
+
+    // 右侧 3 层乒乓元素 [120..200] × [10..90]：
+    // layer2 (bottom)=0 -> accum_a=0; layer1 (add, top half=1) -> accum_b (top=1, bot=0);
+    // layer0 (exclude, left half=1) -> accum_a: top-left=0 (白), top-right=1 (蓝), bot-left=1 (蓝), bot-right=0 (白)。
+    let tl = bgra_to_rgba(px.pixel_4(140, 30).expect("tl"));
+    let tr = bgra_to_rgba(px.pixel_4(180, 30).expect("tr"));
+    let bl = bgra_to_rgba(px.pixel_4(140, 70).expect("bl"));
+    let br = bgra_to_rgba(px.pixel_4(180, 70).expect("br"));
+    assert!(
+        tl[0] >= 250 && tl[1] >= 250 && tl[2] >= 250,
+        "TL exclude=0 -> white, got {tl:?}"
+    );
+    assert!(
+        tr[2] >= 250 && tr[0] <= 5 && tr[1] <= 5,
+        "TR exclude=1 -> blue, got {tr:?}"
+    );
+    assert!(
+        bl[2] >= 250 && bl[0] <= 5 && bl[1] <= 5,
+        "BL exclude=1 -> blue, got {bl:?}"
+    );
+    assert!(
+        br[0] >= 250 && br[1] >= 250 && br[2] >= 250,
+        "BR exclude=0 -> white, got {br:?}"
+    );
+
+    backend.destroy_texture_view(target_view);
+    backend.destroy_texture(target_tex);
+    drop(renderer);
+    assert_eq!(backend.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn stage3b1_warp_fallback_adapter_creates_valid_headless_device() {
+    let req = DeviceRequest {
+        force_fallback_adapter: true,
+        label: Some(String::from("stage3b1 warp test")),
+        ..DeviceRequest::default()
+    };
+    let Ok(device) = WgpuBackend.create_headless_device(&req) else {
+        eprintln!("skipping WARP fallback probe: no software adapter");
+        return;
+    };
+    assert!(
+        device.adapter_info().fallback,
+        "forced fallback adapter must report fallback=true: {:?}",
+        device.adapter_info()
+    );
+    let tex = device
+        .create_texture(&TextureDescriptor::d2(
+            Some("warp clear"),
+            16,
+            16,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("warp tex");
+    let view = device
+        .create_texture_view(tex, &TextureViewDescriptor::default())
+        .expect("warp view");
+    let mut rec = device.create_command_recorder(Some("warp clear"));
+    rec.clear_resource(view, ClearColor::from_premul_rgba8([32, 64, 192, 255]));
+    device
+        .submit(device.finish_recorder(rec))
+        .expect("warp submit");
+    let px = device
+        .readback_texture(tex, Extent3d::d2(16, 16), TextureFormat::Rgba8Unorm)
+        .expect("warp readback");
+    assert_eq!(px.pixel_4(8, 8), Some([32, 64, 192, 255]));
+    device.destroy_texture_view(view);
+    device.destroy_texture(tex);
+    assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+#[ignore = "4K GPU blur timing benchmark; run with --release -- --ignored --nocapture"]
+fn bench_4k_blur_hardware_bilinear() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let backend = ctx.backend_device();
+    let env = SceneEnv::default().with_theme(white_canvas_theme());
+    let w = 3840u16;
+    let h = 2160u16;
+    let config =
+        RenderTargetConfig::from_gpu_format(TextureFormat::Bgra8Unorm, w, h).expect("4k config");
+    let mut renderer = GpuRenderer::new(&ctx, config);
+    let target_tex = backend
+        .create_texture(&TextureDescriptor::d2(
+            Some("4k blur bench target"),
+            u32::from(w),
+            u32::from(h),
+            TextureFormat::Bgra8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("4k target");
+    let target_view = backend
+        .create_texture_view(target_tex, &TextureViewDescriptor::default())
+        .expect("4k view");
+
+    for (label, use_pyramid) in [
+        ("4K blur(4px) direct linear-tap", false),
+        ("4K blur(12px) 2x pyramid", true),
+    ] {
+        let mut rt = Runtime::new();
+        rt.mount(move || {
+            if use_pyramid {
+                view! {
+                    <view style="position: relative; width: 3840px; height: 2160px">
+                        <view style="position: absolute; left: 40px; top: 40px; width: 3760px; height: 2080px; background: linear-gradient(45deg, rgb(255, 64, 64), rgb(64, 128, 255)); filter: blur(12px)" />
+                    </view>
+                }
+            } else {
+                view! {
+                    <view style="position: relative; width: 3840px; height: 2160px">
+                        <view style="position: absolute; left: 40px; top: 40px; width: 3760px; height: 2080px; background: linear-gradient(45deg, rgb(255, 64, 64), rgb(64, 128, 255)); filter: blur(4px)" />
+                    </view>
+                }
+            }
+        })
+        .expect("mount 4k");
+        let scene = build_scene(&rt.presentation().expect("4k snap"), w, h, &env);
+        let mut paint = PaintCache::new();
+
+        // 预热 3 帧（编译管线 + 分配池化纹理）。
+        for _ in 0..3 {
+            let mut rec = backend.create_command_recorder(Some("4k warmup"));
+            renderer
+                .render_prepared_with_recorder(&scene, &mut paint, target_view, &mut rec)
+                .expect("warmup");
+            backend
+                .submit(backend.finish_recorder(rec))
+                .expect("submit warmup");
+            backend.signal_and_wait_fence(10_000).expect("wait warmup");
+        }
+
+        const ITERS: usize = 20;
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let mut rec = backend.create_command_recorder(Some("4k bench"));
+            renderer
+                .render_prepared_with_recorder(&scene, &mut paint, target_view, &mut rec)
+                .expect("bench frame");
+            backend
+                .submit(backend.finish_recorder(rec))
+                .expect("submit bench");
+            backend.signal_and_wait_fence(10_000).expect("wait bench");
+        }
+        let elapsed = start.elapsed();
+        let avg_ms = elapsed.as_secs_f64() * 1000.0 / (ITERS as f64);
+        println!(
+            "[BENCH] {label} on {} ({}): {avg_ms:.2} ms/frame avg over {ITERS} frames",
+            backend.adapter_info().name,
+            backend.adapter_info().backend
+        );
+    }
+
+    backend.destroy_texture_view(target_view);
+    backend.destroy_texture(target_tex);
+}

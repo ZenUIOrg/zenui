@@ -7,9 +7,10 @@
 //! `mask`、`clip-path`、`mix-blend-mode` 等）时按需创建。
 
 use vello_gpu::{MemorySettings, RenderSettings, SizeU16};
-use wgpu::{Device, Queue};
+use zenui_gpu::RenderDevice;
 
 use super::RenderTargetConfig;
+use super::wgpu_backend::WgpuDevice;
 
 /// 惰性初始化的 `vello_gpu` 渲染器、资源池与复用场景编码缓冲。
 pub(super) struct VelloState {
@@ -20,11 +21,15 @@ pub(super) struct VelloState {
 }
 
 impl VelloState {
-    pub(super) fn new(device: &Device, queue: &Queue, config: RenderTargetConfig) -> Self {
+    pub(super) fn new(device: &WgpuDevice, config: RenderTargetConfig) -> Self {
         let settings =
             RenderSettings::default().with_memory_settings(vello_memory_settings(device));
-        let (renderer, resources) =
-            vello_gpu::Renderer::new_with(device, queue, &config.vello(), settings);
+        let (renderer, resources) = vello_gpu::Renderer::new_with(
+            device.wgpu_device(),
+            device.wgpu_queue(),
+            &config.vello(),
+            settings,
+        );
         let main_scene = vello_gpu::Scene::new(config.width.max(1), config.height.max(1));
         Self {
             renderer,
@@ -38,8 +43,9 @@ impl VelloState {
 /// - 将默认 `4096×4096`（64 MiB）字形图集缩减为 `1024×1024`（4 MiB，最多 4 页按需自动扩容），
 ///   同步缩小 CPU 侧字形录制场景；
 /// - 将中间图层纹理起步下限降至 `256px`（按需扩至设备上限），避免小不透明层默认占满 `512²` 同时保持 4K/5K 宽层兼容。
-fn vello_memory_settings(device: &Device) -> MemorySettings {
-    let max_layer_dim = u16::try_from(device.limits().max_texture_dimension_2d).unwrap_or(u16::MAX);
+fn vello_memory_settings(device: &WgpuDevice) -> MemorySettings {
+    let max_layer_dim =
+        u16::try_from(device.capabilities().max_texture_dimension_2d).unwrap_or(u16::MAX);
     let mut memory = MemorySettings::default();
     memory.layers_config.min_texture_size = SizeU16::new(256);
     memory.layers_config.max_texture_size = SizeU16::new(max_layer_dim);

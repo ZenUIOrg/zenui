@@ -7,14 +7,14 @@
 //! - 等径正圆模糊阴影走 `vello_gpu` 单遍解析 `fill_blurred_rounded_rect_in`，
 //!   非等径/逐角椭圆模糊阴影走单原语 `GaussianBlur` 滤镜层。
 
-use vello_gpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
-use vello_gpu::kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
-use vello_gpu::peniko::Fill;
+use vello_common::kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
+use vello_common::peniko::Fill;
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
 
 use super::clip_stack::{ActiveClipStack, ExtraClip};
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
+use super::sink::{PaintFilter, PaintSink};
 use super::{FilterBlurCtx, clamp_filter_blur_sigma, color};
 
 struct ShadowSpec {
@@ -55,8 +55,8 @@ fn collect_shadows(style: ResolvedStyle, visuals: Option<&PaintVisuals>) -> Vec<
 
 /// 绘制全部外阴影（背景之前）；逆序叠放并挖空元素自身边框盒。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_outer_shadows(
-    target: &mut vello_gpu::Scene,
+pub(super) fn paint_outer_shadows<S: PaintSink>(
+    target: &mut S,
     rect: KurboRect,
     corners: CornerRadii,
     style: ResolvedStyle,
@@ -108,7 +108,7 @@ pub(super) fn paint_outer_shadows(
             cutout
         };
 
-        let draw_sharp_outer = |target: &mut vello_gpu::Scene| {
+        let draw_sharp_outer = |target: &mut S| {
             let cutout = build_cutout(4.0);
             target.set_fill_rule(Fill::EvenOdd);
             target.push_clip_path(&cutout);
@@ -149,8 +149,9 @@ pub(super) fn paint_outer_shadows(
             }
             let cutout = build_cutout(f64::from(safe_sigma) * 3.0 + 4.0);
             let shadow_path = build_rounded_rect_path(shadow_rect, shadow_corners);
-            let filter =
-                Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
+            let filter = PaintFilter::GaussianBlur {
+                std_deviation: safe_sigma,
+            };
             let _ = clip_stack.with_filter_layer(
                 target,
                 item_transform,
@@ -172,8 +173,8 @@ pub(super) fn paint_outer_shadows(
 
 /// 绘制全部 `inset` 内阴影（背景之后、边框之前）；严格裁剪至内边距盒。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_inset_shadows(
-    target: &mut vello_gpu::Scene,
+pub(super) fn paint_inset_shadows<S: PaintSink>(
+    target: &mut S,
     rect: KurboRect,
     border_widths: [f32; 4],
     corners: CornerRadii,
@@ -236,7 +237,7 @@ pub(super) fn paint_inset_shadows(
             .adjust_for_shadow(-shadow.spread)
             .clamp_overlap(hole_rect.width(), hole_rect.height());
 
-        let draw_sharp_inset = |target: &mut vello_gpu::Scene| {
+        let draw_sharp_inset = |target: &mut S| {
             let hole_path = build_rounded_rect_path(hole_rect, hole_corners);
             let mut ring = pad_rect.inflate(2.0, 2.0).to_path(0.1);
             append_path(&mut ring, &hole_path);
@@ -303,8 +304,9 @@ pub(super) fn paint_inset_shadows(
             );
             let mut ring: BezPath = outer_shell.to_path(0.1);
             append_path(&mut ring, &build_rounded_rect_path(hole_rect, hole_corners));
-            let filter =
-                Filter::from_primitive(FilterPrimitive::gaussian_blur(safe_sigma, EdgeMode::None));
+            let filter = PaintFilter::GaussianBlur {
+                std_deviation: safe_sigma,
+            };
             let _ = clip_stack.with_filter_layer(
                 target,
                 item_transform,

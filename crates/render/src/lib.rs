@@ -76,6 +76,7 @@ pub use text::{
     SystemFontProvider, SystemGenericFamily,
 };
 pub use wgpu;
+pub use zenui_gpu;
 pub use zenui_style::cascade::{
     OverscrollVal, PointerEventsVal, ScrollBehaviorVal, ScrollSnapAlignAxis, ScrollSnapAlignVal,
     ScrollSnapAxis, ScrollSnapStopVal, ScrollSnapStrictness, ScrollSnapTypeVal, ScrollbarGutterVal,

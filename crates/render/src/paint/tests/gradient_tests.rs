@@ -21,7 +21,7 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
     assert_eq!(spaced.spans.len(), 2);
     assert!((spaced.spans[1].0 - 1001.0).abs() < 1e-6);
 
-    let mut scene = vello_gpu::Scene::new(100, 100);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(100, 100);
     let mut budget = 1000usize;
     let full_y = AxisTiles::full(0.0, 100.0);
     fill_solid_bands(
@@ -163,7 +163,7 @@ fn emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
         ]
         .into(),
     };
-    let mut scene = vello_gpu::Scene::new(800, 800);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(800, 800);
     let mut budget = 10_000usize;
     emit_adaptive_tiles(
         &mut scene,
@@ -246,7 +246,7 @@ fn far_radial_tangential_splits_and_conic_seam_leaves() {
         color: GradientStopColor::srgb(ColorRgba(rgba)),
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
-    let mut scene = vello_gpu::Scene::new(800, 800);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(800, 800);
 
     // 1. All 4 far-radial repros converge in 2..=4 leaves via tangential Y-splits.
     let cases = [
@@ -416,7 +416,7 @@ fn cost_budget_fan_wide_seam_and_skew_subdiv() {
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
 
-    let mut scene = vello_gpu::Scene::new(4000, 4000);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(4000, 4000);
     let repeat_both = BackgroundRepeatLayer {
         x: BackgroundRepeatAxis::Repeat,
         y: BackgroundRepeatAxis::Repeat,
@@ -617,7 +617,7 @@ fn linear_bands_emission_and_solid_space_collapse() {
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
 
-    let mut scene = vello_gpu::Scene::new(800, 100);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(800, 100);
 
     // 1. 2M px tile at pos 100px 0 on 800x100: clamps per visible tile -> exact 2 leaves!
     let huge_2m = BackgroundImageLayer::LinearGradient {
@@ -815,7 +815,7 @@ fn singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
         })),
         ..PaintVisuals::default()
     };
-    let mut scene = vello_gpu::Scene::new(200, 200);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(200, 200);
     for xf in singular_affines {
         let ps = PaintScale::from_affine(xf);
         assert!(!ps.is_invertible());
@@ -1158,7 +1158,7 @@ fn projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
             ),
             "{label} must route to ProjectedLinear1D(Horizontal)"
         );
-        let mut scene = vello_gpu::Scene::new(200, 100);
+        let mut scene = crate::paint::sink::RecordingPaintSink::new(200, 100);
         let mut budget = 1000usize;
         emit_adaptive_tiles(
             &mut scene,

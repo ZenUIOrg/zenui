@@ -11,9 +11,9 @@
 use std::borrow::Cow;
 use std::f64::consts::PI;
 
-use vello_gpu::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
-use vello_gpu::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
-use vello_gpu::peniko::{ColorStops, Extend, Gradient, GradientKind, SweepGradientPosition};
+use vello_common::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
+use vello_common::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
+use vello_common::peniko::{ColorStops, Extend, Gradient, GradientKind, SweepGradientPosition};
 use zenui_style::cascade::{
     BackgroundImageLayer, BackgroundRepeatAxis, BackgroundRepeatLayer, GradientColorInterpolation,
     GradientStopItem, LinearGradientDirection, RadialShape, RadialSize,

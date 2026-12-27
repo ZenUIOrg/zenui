@@ -14,9 +14,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use vello_gpu::RectU16;
-use vello_gpu::kurbo::{Affine, Rect as KurboRect};
-use vello_gpu::peniko::Fill;
+use vello_common::geometry::RectU16;
+use vello_common::kurbo::{Affine, Rect as KurboRect};
+use vello_common::peniko::{Fill, ImageQuality};
 use zenui_style::cascade::BlendModeVal;
 
 use crate::gpu::{RenderError, RenderPalette};
@@ -26,6 +26,7 @@ use crate::scene::{ClipId, Damage, DisplayPayload, EffectId, effective_paint_bou
 use super::blend::ResolvedFilterSlot;
 use super::clip_stack::ActiveClipStack;
 use super::records::PaintFrame;
+use super::sink::{PaintExternalImage, PaintSink, PaintTextureRegion};
 
 /// 局部编码允许的最大物理脏矩形个数（超过则直接回退全帧，避免复杂裁剪路径拖慢光栅化）。
 const MAX_PARTIAL_DAMAGE_RECTS: usize = 16;
@@ -532,8 +533,7 @@ pub(crate) fn encode_partial(
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     tile_budget: &mut usize,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
 ) -> Result<super::EncodeStats, RenderError> {
     if frame.display_list.effect_spans.is_empty()
         || (plan.included_items.is_empty() && plan.active_filter_spans.is_empty())
@@ -562,7 +562,6 @@ pub(crate) fn encode_partial(
         resolved_backdrops,
         &mut clip_stack,
         target,
-        resources,
         &mut glyph_fallbacks,
         &mut ops_encoded,
         tile_budget,
@@ -598,13 +597,12 @@ pub(crate) fn encode_span_range(
     offscreen_slot_clip: Option<KurboRect>,
     offscreen_root_clip_ignore: Option<ClipId>,
     baked_effect_id: Option<EffectId>,
-    seed_backdrop_tex: Option<(vello_gpu::TextureId, u32, u32)>,
+    seed_backdrop_tex: Option<(u64, u32, u32)>,
     fill_root_bg: Option<[u8; 4]>,
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     tile_budget: &mut usize,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
 ) -> Result<super::EncodeStats, RenderError> {
     let dl = &frame.display_list;
     if dl.effect_spans.is_empty() {
@@ -616,17 +614,12 @@ pub(crate) fn encode_span_range(
     if let Some((tex_id, tw, th)) = seed_backdrop_tex {
         target.reset_transform();
         target.reset_paint_transform();
-        target.set_paint(vello_gpu::peniko::ImageBrush {
-            image: vello_gpu::ImageSource::external_texture(
-                tex_id,
-                vello_gpu::TextureRegion::Rect(RectU16::new(0, 0, tw as u16, th as u16)),
-                true,
-            ),
-            sampler: vello_gpu::peniko::ImageSampler {
-                alpha: 1.0,
-                quality: vello_gpu::peniko::ImageQuality::Low,
-                ..Default::default()
-            },
+        target.set_paint(PaintExternalImage {
+            texture_id: tex_id,
+            region: PaintTextureRegion::Rect(RectU16::new(0, 0, tw as u16, th as u16)),
+            has_transparency: true,
+            alpha: 1.0,
+            quality: ImageQuality::Low,
         });
         target.fill_rect(&KurboRect::new(0.0, 0.0, f64::from(tw), f64::from(th)));
     } else if let Some(bg) = fill_root_bg {
@@ -676,7 +669,6 @@ pub(crate) fn encode_span_range(
         resolved_backdrops,
         &mut clip_stack,
         target,
-        resources,
         &mut glyph_fallbacks,
         &mut ops_encoded,
         tile_budget,
@@ -714,8 +706,7 @@ fn encode_span_body_range(
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
     glyph_fallbacks: &mut u64,
     ops_encoded: &mut u64,
     tile_budget: &mut usize,
@@ -744,7 +735,6 @@ fn encode_span_body_range(
                 resolved_backdrops,
                 clip_stack,
                 target,
-                resources,
                 glyph_fallbacks,
                 ops_encoded,
                 tile_budget,
@@ -769,7 +759,6 @@ fn encode_span_body_range(
                     resolved_backdrops,
                     clip_stack,
                     target,
-                    resources,
                     glyph_fallbacks,
                     ops_encoded,
                     tile_budget,
@@ -800,7 +789,6 @@ fn encode_span_body_range(
                         resolved_backdrops,
                         clip_stack,
                         target,
-                        resources,
                         glyph_fallbacks,
                         ops_encoded,
                         tile_budget,
@@ -829,7 +817,6 @@ fn encode_span_body_range(
             resolved_backdrops,
             clip_stack,
             target,
-            resources,
             glyph_fallbacks,
             ops_encoded,
             tile_budget,
@@ -854,8 +841,7 @@ pub(super) fn encode_item_range(
     offscreen_slot_clip: Option<KurboRect>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
     glyph_fallbacks: &mut u64,
     ops_encoded: &mut u64,
     tile_budget: &mut usize,
@@ -887,7 +873,6 @@ pub(super) fn encode_item_range(
             resolved_backdrops,
             clip_stack,
             target,
-            resources,
             glyph_fallbacks,
             tile_budget,
         )

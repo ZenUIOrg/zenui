@@ -1,0 +1,15 @@
+[package]
+name = "zenui-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Backend-neutral safe GPU contracts for ZenUI renderers and native backends"
+
+[dependencies]
+
+[lints]
+workspace = true
