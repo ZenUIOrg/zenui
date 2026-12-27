@@ -772,7 +772,7 @@ fn partial_cycle_breaks_preserve_remaining_chord_second_cycle_and_self_cycle_wit
                     let a_runs = Rc::clone(&a_runs);
                     memo(move || {
                         a_runs.set(a_runs.get() + 1);
-                        x_slot.borrow().expect("x").get() + m_b.get()
+                        m_b.get() + x_slot.borrow().expect("x").get()
                     })
                 };
                 let m_self = {
@@ -1305,7 +1305,7 @@ fn abort_memo_with_empty_captured_deps_prunes_stale_cyclic_edges() {
         direct_app.texts()
     );
 
-    // 2. 干净桥 m_b -> m_a -> m_w2 -> m_b 下，m_b 在读取追踪依赖前通过未追踪条件直接 panic：
+    // 2. 干净桥 m_b -> m_a -> m_w2 -> m_b 下，<Show> 销毁 Signal(mode) 使 m_b 在捕获任何依赖前即 panic：
     //    裁剪旧环路边仍须触发 wake_broken_cycle_peers，即使 m_w2 维持不变值 11，m_a 也要恢复 41。
     let mut bridge_app = Runtime::with_clock(FakeClock::new());
     bridge_app
@@ -1360,5 +1360,571 @@ fn abort_memo_with_empty_captured_deps_prunes_stale_cyclic_edges() {
         bridge_app.texts().iter().any(|t| t == "a=Ok(41)"),
         "pruning stale cyclic edge on empty captured_deps must wake m_a behind unchanged m_w2: {:?}",
         bridge_app.texts()
+    );
+}
+
+#[test]
+fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_acyclic_peers() {
+    // 1. 嵌套两层 try_get_once：m_b ->(once) m_a ->(once) m_d -> m_b（外层 m_a 与内层 m_d 均为脏）。
+    //    命中 m_b 时必须从最外层未追踪边界 m_a 起标为瞬态，不得把兜底值 -59 永久提交给 m_a。
+    let nested_probe: PairProbe = Rc::new(RefCell::new(None));
+    let mut nested_app = Runtime::with_clock(FakeClock::new());
+    nested_app
+        .mount({
+            let nested_probe = Rc::clone(&nested_probe);
+            move || {
+                let s_b = signal(0_u8);
+                let s_bump = signal(0_i32);
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let d_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if s_b.get() == 1 {
+                            let _ = a_slot.borrow().expect("a").try_get_once();
+                        }
+                        10
+                    })
+                };
+                let m_a = {
+                    let d_slot = Rc::clone(&d_slot);
+                    memo(move || {
+                        d_slot.borrow().expect("d").try_get_once().unwrap_or(-99)
+                            + s_bump.get()
+                            + 30
+                    })
+                };
+                let m_d = memo(move || m_b.try_get().unwrap_or(-100) + s_bump.get() + 1);
+                *a_slot.borrow_mut() = Some(m_a);
+                *d_slot.borrow_mut() = Some(m_d);
+                let txt = memo(move || format!("a={:?},d={:?}", m_a.try_get(), m_d.try_get()));
+                let out = Rc::clone(&nested_probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="dirty" on:click={move || {
+                            s_b.set(1);
+                            s_bump.set(5);
+                        }}>"Dirty"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *out.borrow_mut() = Some((m_a.try_get_once(), m_d.try_get_once()));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount nested untracked peek");
+
+    assert!(nested_app.texts().iter().any(|t| t == "a=Ok(41),d=Ok(11)"));
+    nested_app.click_label("dirty").expect("dirty nested turn");
+    assert!(
+        nested_app.texts().iter().any(|t| t == "a=Ok(51),d=Ok(16)"),
+        "outer untracked frame m_a must stay transient and converge to 51: {:?}",
+        nested_app.texts()
+    );
+    nested_app.click_label("probe").expect("probe nested");
+    assert_eq!(*nested_probe.borrow(), Some((Ok(51), Ok(16))));
+
+    // 2A. 帧内先命中跨未追踪环（m_0）再落入兜底分支调用内层 m_1.get()：
+    //     top_tainted 必须阻止持久写 cycle=true，m_1/m_2 暂态退避后恢复真值 11。
+    let mut after_taint_app = Runtime::with_clock(FakeClock::new());
+    after_taint_app
+        .mount(move || {
+            let s_0 = signal(0_u8);
+            let s_1 = signal(0_u8);
+            let m1_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let m2_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let m_0 = {
+                let m1_slot = Rc::clone(&m1_slot);
+                memo(move || {
+                    if s_0.get() == 1 {
+                        let _ = m1_slot.borrow().expect("m1").try_get_once();
+                    }
+                    10
+                })
+            };
+            let m_1 = {
+                let m2_slot = Rc::clone(&m2_slot);
+                memo(move || {
+                    let _ = s_1.get();
+                    m2_slot.borrow().expect("m2").try_get().unwrap_or(-1)
+                })
+            };
+            let m_2 = {
+                let m1_slot = Rc::clone(&m1_slot);
+                memo(move || {
+                    let _ = s_1.get();
+                    match m_0.try_get() {
+                        Ok(v) => v + 1,
+                        Err(_) => m1_slot.borrow().expect("m1").get() + 1,
+                    }
+                })
+            };
+            *m1_slot.borrow_mut() = Some(m_1);
+            *m2_slot.borrow_mut() = Some(m_2);
+            let txt = memo(move || format!("m1={:?},m2={:?}", m_1.try_get(), m_2.try_get()));
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="go" on:click={move || {
+                        s_0.set(1);
+                        s_1.set(1);
+                    }}>"Go"</button>
+                    <button aria:label="stop" on:click={move || s_0.set(0)}>"Stop"</button>
+                </view>
+            }
+        })
+        .expect("mount tainted fallback inner cycle");
+
+    assert!(
+        after_taint_app
+            .texts()
+            .iter()
+            .any(|t| t == "m1=Ok(11),m2=Ok(11)")
+    );
+    after_taint_app.click_label("go").expect("tainted fallback");
+    after_taint_app.click_label("stop").expect("stop peek");
+    assert!(
+        after_taint_app
+            .texts()
+            .iter()
+            .any(|t| t == "m1=Ok(11),m2=Ok(11)"),
+        "fallback inner cycle inside already-tainted frame must not lock m1/m2: {:?}",
+        after_taint_app.texts()
+    );
+
+    // 2B. 帧内先捕获内层追踪环（将 m_b/m_a 置 cycle=true）再命中外层未追踪边界 m_outer.get() panic：
+    //     abort_memo_checked 必须无条件暂态退避，祖先退出后无环收敛到 b=Ok(15),a=Ok(10)。
+    let mut inner_abort_app = Runtime::with_clock(FakeClock::new());
+    inner_abort_app
+        .mount(move || {
+            let s_outer = signal(0_u8);
+            let s_bump = signal(0_i32);
+            let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let step = Rc::new(Cell::new(0_u8));
+            let m_outer = {
+                let b_slot = Rc::clone(&b_slot);
+                memo(move || {
+                    if s_outer.get() == 1 {
+                        let _ = b_slot.borrow().expect("b").try_get_once();
+                    }
+                    10
+                })
+            };
+            let m_b = {
+                let a_slot = Rc::clone(&a_slot);
+                memo(move || a_slot.borrow().expect("a").get() + s_bump.get())
+            };
+            let m_a = {
+                let step = Rc::clone(&step);
+                memo(move || {
+                    if s_bump.get() > 0 && step.get() == 0 {
+                        step.set(1);
+                        let _ = m_b.try_get();
+                    }
+                    m_outer.get()
+                })
+            };
+            *b_slot.borrow_mut() = Some(m_b);
+            *a_slot.borrow_mut() = Some(m_a);
+            let txt = memo(move || format!("b={:?},a={:?}", m_b.try_get(), m_a.try_get()));
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="go" on:click={move || {
+                        s_outer.set(1);
+                        s_bump.set(5);
+                    }}>"Go"</button>
+                </view>
+            }
+        })
+        .expect("mount inner tracked catch + untracked abort");
+
+    assert!(
+        inner_abort_app
+            .texts()
+            .iter()
+            .any(|t| t == "b=Ok(10),a=Ok(10)"),
+        "expected initial mount b=Ok(10),a=Ok(10), got {:?}",
+        inner_abort_app.texts()
+    );
+    inner_abort_app
+        .click_label("go")
+        .expect("trigger untracked abort after caught inner cycle");
+    assert!(
+        inner_abort_app
+            .texts()
+            .iter()
+            .any(|t| t == "b=Ok(15),a=Ok(10)"),
+        "transient abort must not permanently lock catching tracked peers into GraphCycle: {:?}",
+        inner_abort_app.texts()
+    );
+
+    // 3. 瞬态帧内读写普通毒化同伴 m_p（两种顺序：先命中未追踪环再读 m_p，以及先读 m_p 后命中未追踪环），
+    //    以及先让子帧 m_c 因内环毒化后再命中未追踪环：回滚后 m_p 保持普通毒化 Ok(5)/ComputedPanicked，
+    //    m_c 脱离 GraphCycle 正常恢复。
+    for read_p_before_untracked in [false, true] {
+        let taint_probe: TripleProbe = Rc::new(RefCell::new(None));
+        let mut taint_app = Runtime::with_clock(FakeClock::new());
+        taint_app
+            .mount({
+                let taint_probe = Rc::clone(&taint_probe);
+                move || {
+                    let s_a = signal(false);
+                    let s_b = signal(0_u8);
+                    let s_p = signal(false);
+                    let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                    let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+                    let p_slot: MemoSlot = Rc::new(RefCell::new(None));
+                    let c_slot: MemoSlot = Rc::new(RefCell::new(None));
+                    let m_a = {
+                        let b_slot = Rc::clone(&b_slot);
+                        memo(move || {
+                            if s_a.get() {
+                                b_slot.borrow().expect("b").try_get_once().unwrap_or(0)
+                            } else {
+                                100
+                            }
+                        })
+                    };
+                    let m_b = if read_p_before_untracked {
+                        let a_slot = Rc::clone(&a_slot);
+                        let p_slot = Rc::clone(&p_slot);
+                        let c_slot = Rc::clone(&c_slot);
+                        let step = Rc::new(Cell::new(0_u8));
+                        memo(move || {
+                            if s_b.get() == 0 {
+                                10
+                            } else if step.get() == 0 {
+                                step.set(1);
+                                let _ = p_slot.borrow().expect("p").try_get();
+                                let _ = c_slot.borrow().expect("c").try_get();
+                                let _ = a_slot.borrow().expect("a").try_get_once();
+                                0
+                            } else {
+                                10
+                            }
+                        })
+                    } else {
+                        let a_slot = Rc::clone(&a_slot);
+                        let p_slot = Rc::clone(&p_slot);
+                        let c_slot = Rc::clone(&c_slot);
+                        memo(move || {
+                            if s_b.get() == 0 {
+                                10
+                            } else {
+                                let a = a_slot.borrow().expect("a").try_get_once().unwrap_or(-1);
+                                if a == -1 {
+                                    let _ = c_slot.borrow().expect("c").try_get();
+                                    p_slot.borrow().expect("p").try_get().unwrap_or(0)
+                                } else {
+                                    10
+                                }
+                            }
+                        })
+                    };
+                    let m_p = {
+                        let b_slot = Rc::clone(&b_slot);
+                        memo(move || {
+                            let _ = b_slot.borrow().expect("b").get();
+                            if s_p.get() {
+                                panic!("ordinary poison p")
+                            } else {
+                                5
+                            }
+                        })
+                    };
+                    let m_c = {
+                        let b_slot = Rc::clone(&b_slot);
+                        memo(move || b_slot.borrow().expect("b").get() + 20)
+                    };
+                    *a_slot.borrow_mut() = Some(m_a);
+                    *b_slot.borrow_mut() = Some(m_b);
+                    *p_slot.borrow_mut() = Some(m_p);
+                    *c_slot.borrow_mut() = Some(m_c);
+                    let txt = memo(move || {
+                        format!(
+                            "a={:?},p={:?},c={:?}",
+                            m_a.try_get(),
+                            m_p.try_get(),
+                            m_c.try_get()
+                        )
+                    });
+                    let out = Rc::clone(&taint_probe);
+                    view! {
+                        <view>
+                            <text>{txt}</text>
+                            <button aria:label="poison-p" on:click={move || s_p.set(true)}>"PoisonP"</button>
+                            <button aria:label="close" on:click={move || {
+                                s_a.set(true);
+                                s_b.set(1);
+                            }}>"Close"</button>
+                            <button aria:label="probe" on:click={move || {
+                                *out.borrow_mut() = Some((
+                                    m_p.try_get_once(),
+                                    m_p.try_get_once_strict(),
+                                    m_c.try_get_once(),
+                                ));
+                            }}>"Probe"</button>
+                        </view>
+                    }
+                }
+            })
+            .expect("mount transient taint rollback");
+
+        taint_app.click_label("poison-p").expect("poison p");
+        taint_app
+            .click_label("close")
+            .expect("close transient taint");
+        taint_app
+            .click_label("probe")
+            .expect("probe after rollback");
+        assert_eq!(
+            *taint_probe.borrow(),
+            Some((Ok(5), Err(ReadFault::ComputedPanicked), Ok(30))),
+            "read_p_before_untracked={read_p_before_untracked}: transient frame rollback must restore m_p to ordinary poison and recover m_c"
+        );
+        assert!(
+            taint_app
+                .texts()
+                .iter()
+                .any(|t| t == "a=Ok(0),p=Ok(5),c=Ok(30)"),
+            "read_p_before_untracked={read_p_before_untracked}: expected a=Ok(0),p=Ok(5),c=Ok(30), got {:?}",
+            taint_app.texts()
+        );
+    }
+
+    // 4. 已受污染父帧沿兜底分支进入跟踪子帧 `m_c` 时，`m_c` 命中 `m_a`（直接或经毒化 `m_p`）
+    //    也须把 `m_c` 标为瞬态并跳过持久化，不能让 `m_p` 被推成 `GraphCycle` 或 `m_c` 锁死兜底值。
+    type ChildTaintProbe = Rc<RefCell<Option<(Result<i32, ReadFault>, Result<i32, ReadFault>)>>>;
+    let child_taint_probe: ChildTaintProbe = Rc::new(RefCell::new(None));
+    let mut child_taint_app = Runtime::with_clock(FakeClock::new());
+    child_taint_app
+        .mount({
+            let child_taint_probe = Rc::clone(&child_taint_probe);
+            move || {
+                let s_a = signal(false);
+                let s_b = signal(0_u8);
+                let s_p = signal(false);
+                let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let c_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let p_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+
+                let m_a = {
+                    let b_slot = Rc::clone(&b_slot);
+                    memo(move || {
+                        if s_a.get() {
+                            let _ = b_slot.borrow().expect("b").try_get_once();
+                        }
+                        0
+                    })
+                };
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    let c_slot = Rc::clone(&c_slot);
+                    memo(move || {
+                        if s_b.get() == 0 {
+                            10
+                        } else {
+                            // 先命中 `m_a`（跨未追踪边界使 `m_b` 标为瞬态），再沿兜底分支调 `m_c`。
+                            match a_slot.borrow().expect("a").try_get() {
+                                Ok(v) => v + 10,
+                                Err(_) => c_slot.borrow().expect("c").try_get().unwrap_or(0),
+                            }
+                        }
+                    })
+                };
+                let m_p = {
+                    let b_slot = Rc::clone(&b_slot);
+                    memo(move || {
+                        let _ = b_slot.borrow().expect("b").get();
+                        if s_p.get() {
+                            panic!("ordinary poison p child")
+                        } else {
+                            5
+                        }
+                    })
+                };
+                let m_c = {
+                    let b_slot = Rc::clone(&b_slot);
+                    let p_slot = Rc::clone(&p_slot);
+                    memo(move || {
+                        let _ = s_b.get();
+                        let p = p_slot.borrow().expect("p").try_get().unwrap_or(-1);
+                        let b = b_slot.borrow().expect("b").try_get().unwrap_or(-2);
+                        p + b
+                    })
+                };
+                *a_slot.borrow_mut() = Some(m_a);
+                *b_slot.borrow_mut() = Some(m_b);
+                *c_slot.borrow_mut() = Some(m_c);
+                *p_slot.borrow_mut() = Some(m_p);
+                let txt = memo(move || {
+                    format!(
+                        "a={:?},b={:?},c={:?},p={:?}",
+                        m_a.try_get(),
+                        m_b.try_get(),
+                        m_c.try_get(),
+                        m_p.try_get()
+                    )
+                });
+                let out = Rc::clone(&child_taint_probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="poison-p" on:click={move || s_p.set(true)}>"PoisonP"</button>
+                        <button aria:label="trigger" on:click={move || {
+                            s_a.set(true);
+                            s_b.set(1);
+                        }}>"Trigger"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *out.borrow_mut() = Some((m_p.try_get_once_strict(), m_c.try_get_once()));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount tainted child rollback");
+    child_taint_app.click_label("poison-p").expect("poison p");
+    child_taint_app
+        .click_label("trigger")
+        .expect("trigger tainted child");
+    child_taint_app
+        .click_label("probe")
+        .expect("probe tainted child");
+    assert_eq!(
+        *child_taint_probe.borrow(),
+        Some((Err(ReadFault::ComputedPanicked), Ok(15))),
+        "tracked child invoked from already-tainted parent must remain transient and keep m_p at ordinary poison"
+    );
+
+    // 5. 捕获 `GraphCycle` 后提交干净兜底值的同伴：
+    //    (A) 外层瞬态帧回滚且 `m_b` 重算值不变（10 == 10）时，`m_c` 仍须从兜底 999 恢复到 10；
+    //    (B) 纯追踪环断环且断环方重算值不变（10 == 10）时，捕获 `GraphCycle` 的同伴同样须恢复。
+    let mut caught_transient_app = Runtime::with_clock(FakeClock::new());
+    caught_transient_app
+        .mount(move || {
+            let s_a = signal(false);
+            let s_b = signal(0_u8);
+            let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let c_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+
+            let m_a = {
+                let b_slot = Rc::clone(&b_slot);
+                memo(move || {
+                    if s_a.get() {
+                        let _ = b_slot.borrow().expect("b").try_get_once();
+                    }
+                    0
+                })
+            };
+            let m_b = {
+                let a_slot = Rc::clone(&a_slot);
+                let c_slot = Rc::clone(&c_slot);
+                let step = Rc::new(Cell::new(0_u8));
+                memo(move || {
+                    if s_b.get() == 0 {
+                        10
+                    } else if step.get() == 0 {
+                        step.set(1);
+                        // 瞬态首算先调 `m_c`（`m_c` 命中 `m_b` 并捕获 `GraphCycle` 提交 999），
+                        // 再命中 `m_a` 转为瞬态退出（不提交对 `m_c` 的依赖边）；
+                        // `m_a` 结算后 `m_b` 重算回 10（与原缓存相等），仅靠瞬态回滚唤醒 `m_c`。
+                        let _ = c_slot.borrow().expect("c").try_get();
+                        let _ = a_slot.borrow().expect("a").try_get();
+                        0
+                    } else {
+                        10
+                    }
+                })
+            };
+            let m_c = {
+                let b_slot = Rc::clone(&b_slot);
+                memo(move || b_slot.borrow().expect("b").try_get().unwrap_or(999))
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            *b_slot.borrow_mut() = Some(m_b);
+            *c_slot.borrow_mut() = Some(m_c);
+            let txt = memo(move || format!("a={},b={},c={}", m_a.get(), m_b.get(), m_c.get()));
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="trigger" on:click={move || {
+                        s_a.set(true);
+                        s_b.set(1);
+                    }}>"Trigger"</button>
+                </view>
+            }
+        })
+        .expect("mount caught transient rollback");
+    assert!(
+        caught_transient_app
+            .texts()
+            .iter()
+            .any(|t| t == "a=0,b=10,c=10")
+    );
+    caught_transient_app
+        .click_label("trigger")
+        .expect("trigger caught transient");
+    assert!(
+        caught_transient_app
+            .texts()
+            .iter()
+            .any(|t| t == "a=0,b=10,c=10"),
+        "caught-cycle peer m_c must wake from fallback 999 after m_b transient rollback even when m_b stays 10; got {:?}",
+        caught_transient_app.texts()
+    );
+
+    let mut caught_break_app = Runtime::with_clock(FakeClock::new());
+    caught_break_app
+        .mount(move || {
+            let gate = signal(false);
+            let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+
+            let m_a = {
+                let b_slot = Rc::clone(&b_slot);
+                memo(move || {
+                    if gate.get() {
+                        let _ = b_slot.borrow().expect("b").try_get();
+                    }
+                    10
+                })
+            };
+            let m_b = {
+                let a_slot = Rc::clone(&a_slot);
+                memo(move || a_slot.borrow().expect("a").try_get().unwrap_or(999))
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            *b_slot.borrow_mut() = Some(m_b);
+            let txt = memo(move || format!("a={},b={}", m_a.get(), m_b.get()));
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="close" on:click={move || gate.set(true)}>"Close"</button>
+                    <button aria:label="open" on:click={move || gate.set(false)}>"Open"</button>
+                </view>
+            }
+        })
+        .expect("mount caught tracked break");
+    assert!(caught_break_app.texts().iter().any(|t| t == "a=10,b=10"));
+    caught_break_app
+        .click_label("close")
+        .expect("close caught cycle");
+    assert!(
+        caught_break_app.texts().iter().any(|t| t == "a=10,b=999"),
+        "expected caught cycle fallback a=10,b=999, got {:?}",
+        caught_break_app.texts()
+    );
+    caught_break_app
+        .click_label("open")
+        .expect("break caught cycle");
+    assert!(
+        caught_break_app.texts().iter().any(|t| t == "a=10,b=10"),
+        "caught-cycle peer m_b must recover from 999 back to 10 even when cycle-breaker m_a stays 10; got {:?}",
+        caught_break_app.texts()
     );
 }

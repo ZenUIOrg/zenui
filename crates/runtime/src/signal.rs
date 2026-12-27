@@ -514,12 +514,14 @@ pub fn memo_in<T: ReactiveValue>(
 
 use self::signal_cycle::{DepsStatus, PoisonDepsState};
 
-/// 正在求值的 memo 栈帧：记录本次读取的依赖、进入边界是否追踪以及是否命中跨未追踪环。
+/// 正在求值的 memo 栈帧：记录本次读取的依赖、进入边界是否追踪、是否命中跨未追踪环，
+/// 以及本帧内被推入 `cycle=true` 的同伴节点（供帧事后转为瞬态退出时事务性回滚）。
 pub(crate) struct ComputingFrame {
     pub(crate) memo: u32,
     pub(crate) deps: Vec<DepKey>,
     pub(crate) tracked_from_parent: bool,
     pub(crate) hit_untracked_cycle: bool,
+    pub(crate) tainted_cycle_peers: Vec<u32>,
 }
 
 fn rejected_signal<T>(runtime: u32) -> Signal<T> {
@@ -1002,22 +1004,33 @@ impl crate::runtime::State {
                 .rposition(|frame| frame.memo == id)
                 .unwrap_or(0);
             let tracked_root = self.tracked_computing_root();
-            if start >= tracked_root && track && self.phase == Phase::Memo {
-                // 仅当从 `id` 到当前读取的整条链全为追踪边时，才构成真正的持久依赖环。
+            if start < tracked_root {
+                // 跨越了父帧的非追踪 `try_get_once()` 边界：从该祖先之上的最外层未追踪帧
+                // 到栈顶全部标为瞬态环，防止非环路节点被永久毒化或提交受污染的兜底值。
+                if let Some(boundary) = self.first_untracked_above(start) {
+                    self.mark_untracked_computing_frames(boundary);
+                }
+                return Err(zenui_view::ReadFault::GraphCycle);
+            }
+            if self.taint_if_range_untracked(start) {
+                return Err(zenui_view::ReadFault::GraphCycle);
+            }
+            if track && self.phase == Phase::Memo {
+                // 仅当从 `id` 到当前读取的整条链全为追踪边且区间内无瞬态环污染时，
+                // 才持久化 `cycle=true` 与依赖边，并把内层同伴登记在 `computing[start]` 供回滚。
                 let cycle: Vec<u32> = self.computing[start..]
                     .iter()
                     .map(|frame| frame.memo)
                     .collect();
-                for memo in cycle {
-                    self.memos[memo as usize].word.set_cycle(true);
+                for &memo in &cycle {
+                    self.set_memo_cycle(memo as usize, true);
                 }
+                self.computing[start]
+                    .tainted_cycle_peers
+                    .extend(cycle.iter().copied().skip(1));
                 if self.caller_can_track_memo(id) {
                     self.note_dep(DepKey::Memo(id));
                 }
-            } else if start < tracked_root {
-                // 跨越了父帧的非追踪 `try_get_once()` 边界：标记边界内活动帧为瞬态环，
-                // 防止非环路节点被永久毒化或提交受污染的兜底值。
-                self.mark_untracked_computing_frames(tracked_root);
             }
             return Err(zenui_view::ReadFault::GraphCycle);
         }
@@ -1030,7 +1043,7 @@ impl crate::runtime::State {
                     let index = self.memo_index(id);
                     self.memos[index].word.set_recovering_poison(true);
                     self.memos[index].word.set_poisoned(false);
-                    self.memos[index].word.set_cycle(false);
+                    self.set_memo_cycle(index, false);
                     self.memos[index].word.set_dirty(true);
                     self.enqueue_dirty_memo(index, id);
                     self.memo_panics.remove(&id);
@@ -1038,39 +1051,49 @@ impl crate::runtime::State {
                 }
                 PoisonDepsState::HitsComputing {
                     min_tracked,
-                    hit_untracked,
+                    min_untracked_boundary,
                 } => {
-                    let tracked_root = self.tracked_computing_root();
-                    if let Some(start) = min_tracked
-                        && track
-                        && self.phase == Phase::Memo
-                    {
-                        let cycle: Vec<u32> = self.computing[start..]
-                            .iter()
-                            .map(|frame| frame.memo)
-                            .collect();
-                        for memo in cycle {
-                            self.memos[memo as usize].word.set_cycle(true);
+                    if let Some(boundary) = min_untracked_boundary {
+                        self.mark_untracked_computing_frames(boundary);
+                        return Err(zenui_view::ReadFault::GraphCycle);
+                    }
+                    if let Some(start) = min_tracked {
+                        if self.taint_if_range_untracked(start) {
+                            return Err(zenui_view::ReadFault::GraphCycle);
                         }
-                        let members = self.collect_poisoned_cycle_members(id, tracked_root);
-                        if self.caller_can_track_memo(id) {
-                            self.note_dep(DepKey::Memo(id));
-                        }
-                        let mut transitioned = Vec::new();
-                        for member in members {
-                            let member_idx = self.memo_index(member);
-                            let was_cycle = self.memos[member_idx].word.cycle();
-                            self.memos[member_idx].word.set_cycle(true);
-                            if !was_cycle {
-                                transitioned.push(member);
+                        if track && self.phase == Phase::Memo {
+                            let tracked_root = self.tracked_computing_root();
+                            let cycle: Vec<u32> = self.computing[start..]
+                                .iter()
+                                .map(|frame| frame.memo)
+                                .collect();
+                            for &memo in &cycle {
+                                self.set_memo_cycle(memo as usize, true);
+                            }
+                            self.computing[start]
+                                .tainted_cycle_peers
+                                .extend(cycle.iter().copied().skip(1));
+                            let members = self.collect_poisoned_cycle_members(id, tracked_root);
+                            if self.caller_can_track_memo(id) {
+                                self.note_dep(DepKey::Memo(id));
+                            }
+                            let mut transitioned = Vec::new();
+                            for member in members {
+                                let member_idx = self.memo_index(member);
+                                let was_cycle = self.memos[member_idx].word.cycle();
+                                self.set_memo_cycle(member_idx, true);
+                                if !was_cycle {
+                                    transitioned.push(member);
+                                }
+                            }
+                            self.computing[start]
+                                .tainted_cycle_peers
+                                .extend(transitioned.iter().copied());
+                            for member in transitioned {
+                                self.mark_consumers_dirty(DepKey::Memo(member));
+                                self.invalidate_dependents_mode(DepKey::Memo(member), true);
                             }
                         }
-                        for member in transitioned {
-                            self.mark_consumers_dirty(DepKey::Memo(member));
-                            self.invalidate_dependents_mode(DepKey::Memo(member), true);
-                        }
-                    } else if hit_untracked {
-                        self.mark_untracked_computing_frames(tracked_root);
                     }
                     return Err(zenui_view::ReadFault::GraphCycle);
                 }
@@ -1117,17 +1140,22 @@ impl crate::runtime::State {
             }
             DepsStatus::HitsComputing {
                 min_tracked,
-                hit_untracked,
+                min_untracked_boundary,
             } => {
-                if track && self.phase == Phase::Memo && min_tracked.is_some() {
-                    let index = self.memo_index(id);
-                    self.memos[index].word.set_dirty(true);
-                    self.enqueue_dirty_memo(index, id);
-                    return Ok(None);
+                if let Some(boundary) = min_untracked_boundary {
+                    self.mark_untracked_computing_frames(boundary);
+                    return Err(zenui_view::ReadFault::GraphCycle);
                 }
-                if hit_untracked {
-                    let tracked_root = self.tracked_computing_root();
-                    self.mark_untracked_computing_frames(tracked_root);
+                if let Some(start) = min_tracked {
+                    if self.taint_if_range_untracked(start) {
+                        return Err(zenui_view::ReadFault::GraphCycle);
+                    }
+                    if track && self.phase == Phase::Memo {
+                        let index = self.memo_index(id);
+                        self.memos[index].word.set_dirty(true);
+                        self.enqueue_dirty_memo(index, id);
+                        return Ok(None);
+                    }
                 }
                 return Err(zenui_view::ReadFault::GraphCycle);
             }
@@ -1210,7 +1238,7 @@ impl crate::runtime::State {
             .expect("memo compute closure is present")
             .clone();
         cell.word.set_computing(true);
-        cell.word.set_cycle(false);
+        self.set_memo_cycle(index, false);
         let previous = self.phase;
         let tracked_from_parent = track && previous == Phase::Memo && !self.computing.is_empty();
         self.phase = Phase::Memo;
@@ -1219,6 +1247,7 @@ impl crate::runtime::State {
             deps: Vec::new(),
             tracked_from_parent,
             hit_untracked_cycle: false,
+            tainted_cycle_peers: Vec::new(),
         });
         (compute, previous)
     }
@@ -1252,8 +1281,8 @@ impl crate::runtime::State {
             let cell = &mut self.memos[index];
             cell.word.set_computing(false);
             cell.word.set_dirty(true);
-            cell.word.set_cycle(false);
             cell.compute = Some(compute);
+            self.set_memo_cycle(index, false);
             self.enqueue_dirty_memo(index, id);
             self.subtree_structure.dirty_memo_epoch =
                 self.subtree_structure.dirty_memo_epoch.wrapping_add(1);
@@ -1262,6 +1291,7 @@ impl crate::runtime::State {
             self.inv_walk_seen[index] = stamp;
             self.inv_walk_stack.push(id);
             self.flush_inv_walk_consumers(stamp);
+            self.release_transient_tainted_peers(frame.tainted_cycle_peers);
             return Some(value);
         }
         let cell = &mut self.memos[index];
@@ -1279,7 +1309,8 @@ impl crate::runtime::State {
             cell.word.set_recovering_poison(false);
             self.memo_panics.remove(&id);
         }
-        cell.word.set_cycle(false);
+        // `begin_memo_with_track` 已在求值入口清零 `cycle`；若此刻仍为 `true`，说明本帧
+        // 通过 `try_get` 捕获并提交了依赖环内的兜底结果，保留标记以便后续断环或外层瞬态回滚唤醒。
         if changed {
             cell.revision = cell.revision.wrapping_add(1);
         }
@@ -1309,7 +1340,7 @@ impl crate::runtime::State {
         let index = self.memo_index(id);
         let list = self.memos[index].word.list();
         let old_len = self.memo_deps.len(list);
-        let track_dropped = !self.memo_panics.is_empty();
+        let track_dropped = self.cycle_memo_count > 0;
         let mut dropped_memos = Vec::new();
         for offset in 0..old_len {
             let key = self.memo_deps.entry(list, offset);
@@ -1363,16 +1394,13 @@ impl crate::runtime::State {
             None
         };
         let index = self.memo_index(id);
-        let id_in_cycle = self.memos[index].word.cycle();
-        if frame
-            .as_ref()
-            .is_some_and(|f| f.hit_untracked_cycle && !id_in_cycle)
-        {
+        if frame.as_ref().is_some_and(|f| f.hit_untracked_cycle) {
+            let frame = frame.expect("checked transient frame");
             let cell = &mut self.memos[index];
             cell.word.set_computing(false);
             cell.word.set_dirty(true);
             cell.word.set_poisoned(false);
-            cell.word.set_cycle(false);
+            self.set_memo_cycle(index, false);
             self.enqueue_dirty_memo(index, id);
             self.subtree_structure.dirty_memo_epoch =
                 self.subtree_structure.dirty_memo_epoch.wrapping_add(1);
@@ -1381,8 +1409,10 @@ impl crate::runtime::State {
             self.inv_walk_seen[index] = stamp;
             self.inv_walk_stack.push(id);
             self.flush_inv_walk_consumers(stamp);
+            self.release_transient_tainted_peers(frame.tainted_cycle_peers);
             return true;
         }
+        let id_in_cycle = self.memos[index].word.cycle();
         let cell = &mut self.memos[index];
         cell.word.set_computing(false);
         cell.word.set_dirty(true);
@@ -1631,7 +1661,7 @@ impl crate::runtime::State {
             self.memos[index].word.set_recovering_poison(true);
         }
         self.memos[index].word.set_poisoned(false);
-        self.memos[index].word.set_cycle(false);
+        self.set_memo_cycle(index, false);
         self.memos[index].word.set_dirty(true);
         self.enqueue_dirty_memo(index, memo);
         self.subtree_structure.dirty_memo_epoch =

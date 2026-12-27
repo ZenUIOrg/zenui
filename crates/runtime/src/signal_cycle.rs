@@ -7,7 +7,7 @@ pub(super) enum PoisonDepsState {
     Retry,
     HitsComputing {
         min_tracked: Option<usize>,
-        hit_untracked: bool,
+        min_untracked_boundary: Option<usize>,
     },
 }
 
@@ -16,11 +16,27 @@ pub(super) enum DepsStatus {
     NeedsRecompute,
     HitsComputing {
         min_tracked: Option<usize>,
-        hit_untracked: bool,
+        min_untracked_boundary: Option<usize>,
     },
 }
 
 impl crate::runtime::State {
+    /// 统一更新 memo 槽位的 `cycle` 位并维护 `cycle_memo_count` 计数，确保断环唤醒与快路径一致。
+    pub(crate) fn set_memo_cycle(&mut self, index: usize, value: bool) {
+        let Some(cell) = self.memos.get_mut(index) else {
+            return;
+        };
+        if cell.word.cycle() != value {
+            cell.word.set_cycle(value);
+            if value {
+                self.cycle_memo_count = self.cycle_memo_count.saturating_add(1);
+            } else {
+                debug_assert!(self.cycle_memo_count > 0);
+                self.cycle_memo_count = self.cycle_memo_count.saturating_sub(1);
+            }
+        }
+    }
+
     /// 返回当前计算栈中满足“从该帧到栈顶全为追踪边”的最小栈下标。
     ///
     /// 命中 `pos >= tracked_root` 且叶子读取为追踪读时，才构成真正的持久依赖环；
@@ -35,11 +51,75 @@ impl crate::runtime::State {
             .map_or(0, |(idx, _)| idx)
     }
 
-    /// 标记从当前非追踪边界 `tracked_root` 到栈顶的所有活动帧命中了跨未追踪边界的瞬态环路。
-    pub(super) fn mark_untracked_computing_frames(&mut self, tracked_root: usize) {
-        for frame in &mut self.computing[tracked_root..] {
+    /// 返回严格位于命中祖先 `hit_pos` 之上的最外层未追踪边界下标。
+    ///
+    /// 嵌套 `try_get_once()` 命中外层祖先时，从最外层未追踪帧到栈顶的所有活动帧都处于
+    /// 该祖先的瞬态窥探域内，均须标为 `hit_untracked_cycle` 并在祖先退出后重算。
+    pub(super) fn first_untracked_above(&self, hit_pos: usize) -> Option<usize> {
+        self.computing
+            .get(hit_pos + 1..)?
+            .iter()
+            .position(|frame| !frame.tracked_from_parent)
+            .map(|rel| hit_pos + 1 + rel)
+    }
+
+    /// 标记从指定未追踪边界 `boundary` 到栈顶的所有活动帧命中了跨未追踪边界的瞬态环路。
+    pub(super) fn mark_untracked_computing_frames(&mut self, boundary: usize) {
+        for frame in &mut self.computing[boundary..] {
             frame.hit_untracked_cycle = true;
         }
+    }
+
+    /// 若 `start..` 范围内已存在命中跨未追踪环路的瞬态帧，则把 `start..` 全部标为瞬态并返回 `true`，
+    /// 避免沿受污染兜底分支进入的子 memo 提交伪环、伪毒化或受污染缓存。
+    pub(super) fn taint_if_range_untracked(&mut self, start: usize) -> bool {
+        if self.computing[start..]
+            .iter()
+            .any(|frame| frame.hit_untracked_cycle)
+        {
+            self.mark_untracked_computing_frames(start);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 瞬态帧退出时回滚该帧期间给其他节点打上的 `cycle=true`：若外层父帧同样处于瞬态，
+    /// 则上抛到最外层瞬态帧退出后再统一对照已提交图唤醒，避免把非环路同伴（无论毒化还是
+    /// 捕获 `GraphCycle` 后提交兜底值的干净节点）永久留在过期状态。
+    pub(super) fn release_transient_tainted_peers(&mut self, tainted_peers: Vec<u32>) {
+        if tainted_peers.is_empty() {
+            return;
+        }
+        if let Some(parent) = self.computing.last_mut()
+            && parent.hit_untracked_cycle
+        {
+            parent.tainted_cycle_peers.extend(tainted_peers);
+            return;
+        }
+        let mut to_wake: Vec<u32> = tainted_peers
+            .into_iter()
+            .filter(|&peer| {
+                let idx = self.memo_index(peer);
+                self.memos.get(idx).is_some_and(|cell| {
+                    let word = cell.word;
+                    !word.disposed()
+                        && !word.computing()
+                        && word.cycle()
+                        && !self.memo_in_live_cycle(peer)
+                })
+            })
+            .collect();
+        if to_wake.is_empty() {
+            return;
+        }
+        to_wake.sort_unstable();
+        to_wake.dedup();
+        let stamp = self.alloc_inv_walk_stamp();
+        for peer in to_wake {
+            self.wake_memo_slot(peer, stamp);
+        }
+        self.flush_inv_walk_consumers(stamp);
     }
 
     /// 分配连续 `count` 个 memo 遍历 stamp，仅在溢出回绕时清零 `memo_walk_seen`。
@@ -188,7 +268,7 @@ impl crate::runtime::State {
         dropped_memos: &[u32],
         allow_disposed_bridges: bool,
     ) {
-        if dropped_memos.is_empty() || self.memo_panics.is_empty() {
+        if dropped_memos.is_empty() || self.cycle_memo_count == 0 {
             return;
         }
         let candidates = {
@@ -244,12 +324,7 @@ impl crate::runtime::State {
                     seen[idx] = bwd_stamp;
                     stack.push(parent);
                     let word = self.memos[idx].word;
-                    if parent != source
-                        && !word.disposed()
-                        && !word.computing()
-                        && word.poisoned()
-                        && word.cycle()
-                    {
+                    if parent != source && !word.disposed() && !word.computing() && word.cycle() {
                         candidates.push(parent);
                     }
                 }
@@ -341,7 +416,7 @@ impl crate::runtime::State {
     /// 或仅命中当前计算栈祖先（供非追踪 `try_get_once()` 直接返回 `GraphCycle` 而不污染目标）。
     pub(super) fn memo_deps_status(&self, id: u32) -> DepsStatus {
         let tracked_root = self.tracked_computing_root();
-        let (needs_recompute, mut min_tracked, mut hit_untracked, poisoned_len) = {
+        let (needs_recompute, mut min_tracked, mut min_untracked_boundary, poisoned_len) = {
             let stamp = self.alloc_memo_walk_stamps(1);
             let mut seen = self.memo_walk_seen.borrow_mut();
             let mut stack = self.memo_walk_stack.borrow_mut();
@@ -360,7 +435,7 @@ impl crate::runtime::State {
             );
             let mut needs_recompute = false;
             let mut min_tracked: Option<usize> = None;
-            let mut hit_untracked = false;
+            let mut min_untracked_boundary: Option<usize> = None;
             while let Some(memo) = stack.pop() {
                 let index = self.memo_index(memo);
                 if seen[index] == stamp {
@@ -373,11 +448,15 @@ impl crate::runtime::State {
                     break;
                 }
                 if cell.word.computing() {
-                    if let Some(pos) = self.computing.iter().rposition(|frame| frame.memo == memo) {
+                    let pos = self.computing.iter().rposition(|frame| frame.memo == memo);
+                    debug_assert!(pos.is_some(), "computing memo must exist on active stack");
+                    if let Some(pos) = pos {
                         if pos >= tracked_root {
                             min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
-                        } else {
-                            hit_untracked = true;
+                        } else if let Some(boundary) = self.first_untracked_above(pos) {
+                            min_untracked_boundary = Some(
+                                min_untracked_boundary.map_or(boundary, |cur| cur.min(boundary)),
+                            );
                         }
                     }
                     continue;
@@ -406,7 +485,7 @@ impl crate::runtime::State {
             (
                 needs_recompute,
                 min_tracked,
-                hit_untracked,
+                min_untracked_boundary,
                 poisoned_memos.len(),
             )
         };
@@ -419,20 +498,23 @@ impl crate::runtime::State {
                 PoisonDepsState::Retry => return DepsStatus::NeedsRecompute,
                 PoisonDepsState::HitsComputing {
                     min_tracked: p_min,
-                    hit_untracked: p_untracked,
+                    min_untracked_boundary: p_untracked,
                 } => {
                     if let Some(pos) = p_min {
                         min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
                     }
-                    hit_untracked |= p_untracked;
+                    if let Some(boundary) = p_untracked {
+                        min_untracked_boundary =
+                            Some(min_untracked_boundary.map_or(boundary, |cur| cur.min(boundary)));
+                    }
                 }
                 PoisonDepsState::Settled => {}
             }
         }
-        if min_tracked.is_some() || hit_untracked {
+        if min_tracked.is_some() || min_untracked_boundary.is_some() {
             DepsStatus::HitsComputing {
                 min_tracked,
-                hit_untracked,
+                min_untracked_boundary,
             }
         } else {
             DepsStatus::Settled
@@ -458,7 +540,7 @@ impl crate::runtime::State {
                 }),
         );
         let mut min_tracked: Option<usize> = None;
-        let mut hit_untracked = false;
+        let mut min_untracked_boundary: Option<usize> = None;
         while let Some(memo) = stack.pop() {
             let index = self.memo_index(memo);
             if seen[index] == stamp {
@@ -470,11 +552,14 @@ impl crate::runtime::State {
                 return PoisonDepsState::Retry;
             }
             if cell.word.computing() {
-                if let Some(pos) = self.computing.iter().rposition(|frame| frame.memo == memo) {
+                let pos = self.computing.iter().rposition(|frame| frame.memo == memo);
+                debug_assert!(pos.is_some(), "computing memo must exist on active stack");
+                if let Some(pos) = pos {
                     if pos >= tracked_root {
                         min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
-                    } else {
-                        hit_untracked = true;
+                    } else if let Some(boundary) = self.first_untracked_above(pos) {
+                        min_untracked_boundary =
+                            Some(min_untracked_boundary.map_or(boundary, |cur| cur.min(boundary)));
                     }
                 }
                 continue;
@@ -493,10 +578,10 @@ impl crate::runtime::State {
                     }),
             );
         }
-        if min_tracked.is_some() || hit_untracked {
+        if min_tracked.is_some() || min_untracked_boundary.is_some() {
             PoisonDepsState::HitsComputing {
                 min_tracked,
-                hit_untracked,
+                min_untracked_boundary,
             }
         } else {
             PoisonDepsState::Settled

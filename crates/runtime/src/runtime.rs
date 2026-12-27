@@ -1003,6 +1003,8 @@ pub(crate) struct State {
     ///
     /// 诊断是冷路径，槽位内联 `PanicInfo`（24 B）会破坏 48 B 预算。
     pub(crate) memo_panics: BTreeMap<u32, PanicInfo>,
+    /// 当前带有 `cycle` 标记的 memo 数量；为 0 时断环唤醒零开销跳过。
+    pub(crate) cycle_memo_count: u32,
     /// 已释放的 Signal/Memo 槽位；复用时递增代际。
     pub(crate) free_signals: Vec<u32>,
     pub(crate) free_memos: Vec<u32>,

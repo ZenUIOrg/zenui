@@ -828,6 +828,7 @@ impl State {
             pointer: pointer::PointerState::default(),
             memo_deps: crate::runtime::memo_deps::MemoDepsArena::new(),
             memo_panics: BTreeMap::new(),
+            cycle_memo_count: 0,
             free_signals: Vec::new(),
             free_memos: Vec::new(),
             reverse: BTreeMap::new(),

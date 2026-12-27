@@ -116,7 +116,7 @@ impl State {
         for &key in &disposed_sources {
             self.invalidate_dependents(key);
         }
-        if !self.memo_panics.is_empty() {
+        if self.cycle_memo_count > 0 {
             for &key in &disposed_sources {
                 if let DepKey::Memo(memo) = key {
                     let list = self.memos[memo as usize].word.list();
@@ -155,6 +155,7 @@ impl State {
                     }
                 }
                 DepKey::Memo(memo) => {
+                    self.set_memo_cycle(memo as usize, false);
                     let Some(cell) = self.memos.get_mut(memo as usize) else {
                         continue;
                     };
@@ -163,7 +164,6 @@ impl State {
                     cell.word.set_dirty(true);
                     cell.word.set_poisoned(false);
                     cell.word.set_recovering_poison(false);
-                    cell.word.set_cycle(false);
                     let retired = cell.generation == u32::MAX;
                     let list = cell.word.list();
                     cell.word.set_list(crate::runtime::memo_deps::EMPTY_LIST);
