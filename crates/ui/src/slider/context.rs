@@ -898,6 +898,10 @@ impl SliderCore {
             self.dragging_thumb.set(None);
             true
         } else {
+            if self.dragging_thumb.try_get_once().ok().flatten().is_some() {
+                let _ = self.control_ref.release_pointer();
+                self.dragging_thumb.set(None);
+            }
             false
         }
     }

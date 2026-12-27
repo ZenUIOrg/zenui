@@ -1182,3 +1182,211 @@ fn non_cycle_strict_downstream_recovers_after_transient_upstream_cycle() {
         assert!(lasso_app.texts().iter().any(|t| t == "lasso=7"));
     }
 }
+
+#[test]
+fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cached_poison() {
+    // 1. 已有缓存值的双节点环在无关 turn 中不得反复重算、不得丢失 last_panic、
+    //    不得阻断更高 ID 的 KeySelector 结算；换分支再次成环不返回旧缓存，恢复后全部复原。
+    let a_runs = Rc::new(Cell::new(0_u32));
+    let b_runs = Rc::new(Cell::new(0_u32));
+    let probe_panics: Rc<RefCell<Option<(bool, bool)>>> = Rc::new(RefCell::new(None));
+    let probe_b_healed: Rc<RefCell<Option<Result<i32, ReadFault>>>> = Rc::new(RefCell::new(None));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let a_runs = Rc::clone(&a_runs);
+        let b_runs = Rc::clone(&b_runs);
+        let probe_panics = Rc::clone(&probe_panics);
+        let probe_b_healed = Rc::clone(&probe_b_healed);
+        move || {
+            let mode = signal(2_u8);
+            let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let m_a = {
+                let b_slot = Rc::clone(&b_slot);
+                let a_runs = Rc::clone(&a_runs);
+                memo(move || {
+                    a_runs.set(a_runs.get() + 1);
+                    match mode.get() {
+                        0 | 3 => b_slot.borrow().expect("b").get(),
+                        _ => 42,
+                    }
+                })
+            };
+            let m_b = {
+                let a_slot = Rc::clone(&a_slot);
+                let b_runs = Rc::clone(&b_runs);
+                memo(move || {
+                    b_runs.set(b_runs.get() + 1);
+                    a_slot.borrow().expect("a").get()
+                })
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            *b_slot.borrow_mut() = Some(m_b);
+            // 预先把 m_a 和 m_b 都求值并写入缓存值 42。
+            assert_eq!(m_b.try_get_once(), Ok(42));
+
+            let safe = memo(move || match m_a.try_get_strict() {
+                Ok(v) => format!("safe={v}"),
+                Err(ReadFault::GraphCycle) => String::from("safe=cycle"),
+                Err(other) => format!("safe={other:?}"),
+            });
+
+            // 更高 ID 的独立 KeySelector：环路存在期间也必须在无关 turn 中正常结算。
+            let sel_sig = signal(Some(0_u32));
+            let sel_src = memo(move || sel_sig.get());
+            let selector = zenui_runtime::key_selector(sel_src);
+            let is_one = selector.watch(1);
+            let sel_one = memo(move || format!("sel1={}", is_one.get()));
+
+            let pp = Rc::clone(&probe_panics);
+            let pbh = Rc::clone(&probe_b_healed);
+            view! {
+                <view>
+                    <text>{safe}</text>
+                    <text>{sel_one}</text>
+                    <button aria:label="to-cycle" on:click={move || mode.set(0)}>"Cycle"</button>
+                    <button aria:label="to-cycle-alt" on:click={move || mode.set(3)}>"CycleAlt"</button>
+                    <button aria:label="to-heal" on:click={move || mode.set(2)}>"Heal"</button>
+                    <button aria:label="select-1" on:click={move || sel_sig.set(Some(1))}>"Select1"</button>
+                    <button aria:label="probe-panics" on:click={move || {
+                        *pp.borrow_mut() = Some((m_a.last_panic().is_some(), m_b.last_panic().is_some()));
+                    }}>"ProbePanics"</button>
+                    <button aria:label="probe-b" on:click={move || {
+                        *pbh.borrow_mut() = Some(m_b.try_get_once_strict());
+                    }}>"ProbeB"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+
+    assert!(app.texts().iter().any(|t| t == "safe=42"));
+    assert!(app.texts().iter().any(|t| t == "sel1=false"));
+
+    app.click_label("to-cycle").expect("enter cycle");
+    assert!(app.texts().iter().any(|t| t == "safe=cycle"));
+    let runs_after_cycle = (a_runs.get(), b_runs.get());
+
+    // 无关 turn 更新 KeySelector：零错误、sel1 立刻切为 true、环成员不再重复执行且保留 last_panic。
+    let sel_rep = app.click_label("select-1").expect("select 1");
+    assert!(
+        sel_rep.errors().is_empty(),
+        "unrelated KeySelector turn while cycle is poisoned must stay error-free: {:?}",
+        sel_rep.errors()
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "sel1=true"),
+        "KeySelector must reconcile even when a lower-ID cycle is poisoned: {:?}",
+        app.texts()
+    );
+    assert_eq!(
+        (a_runs.get(), b_runs.get()),
+        runs_after_cycle,
+        "poisoned cycle peers must not re-run on unrelated turns"
+    );
+    app.click_label("probe-panics").expect("probe panics");
+    assert_eq!(*probe_panics.borrow(), Some((true, true)));
+
+    // 切到另一条仍读取已毒化缓存 m_b 的成环分支（mode=3）：必须继续判为 GraphCycle，不得吞掉旧缓存 42。
+    app.click_label("to-cycle-alt").expect("re-enter cycle alt");
+    assert!(
+        app.texts().iter().any(|t| t == "safe=cycle"),
+        "re-entering cycle against a poisoned peer with cached value must stay GraphCycle: {:?}",
+        app.texts()
+    );
+
+    // 恢复：safe 与 m_b 全部自动回到 42。
+    app.click_label("to-heal").expect("heal");
+    assert!(app.texts().iter().any(|t| t == "safe=42"));
+    app.click_label("probe-b").expect("probe b healed");
+    assert_eq!(*probe_b_healed.borrow(), Some(Ok(42)));
+
+    // 2. panic-before-read 的已缓存 memo 在上游变脏时，非严格 try_get / get 仍返回最后已提交值且保留 last_panic。
+    type NonStrictSeen = (Result<String, ReadFault>, String, bool);
+    let non_strict_seen: Rc<RefCell<Option<NonStrictSeen>>> = Rc::new(RefCell::new(None));
+    let mut fallback_app = Runtime::with_clock(FakeClock::new());
+    fallback_app
+        .mount({
+            let non_strict_seen = Rc::clone(&non_strict_seen);
+            move || {
+                let source = signal(0_u32);
+                let armed = signal(false);
+                let upstream = memo(move || source.get() + 10);
+                let derived = memo(move || {
+                    if armed.try_get_once().unwrap_or(false) {
+                        panic!("panic before reading tracked dep");
+                    }
+                    format!("value={}", upstream.get())
+                });
+                assert_eq!(derived.try_get(), Ok(String::from("value=10")));
+                let slot = Rc::clone(&non_strict_seen);
+                view! {
+                    <view>
+                        <button
+                            aria:label="probe-fallback"
+                            on:click={move || {
+                                armed.set(true);
+                                source.set(1);
+                                let first = derived.try_get();
+                                let second = derived.get();
+                                let has_panic = derived.last_panic().is_some();
+                                *slot.borrow_mut() = Some((first, second, has_panic));
+                            }}
+                        >"ProbeFallback"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount fallback");
+    let fb_rep = fallback_app
+        .click_label("probe-fallback")
+        .expect("probe fallback");
+    assert!(fb_rep.errors().is_empty(), "{:?}", fb_rep.errors());
+    assert_eq!(
+        *non_strict_seen.borrow(),
+        Some((Ok(String::from("value=10")), String::from("value=10"), true)),
+        "non-strict post-panic fallback must return last committed value and retain last_panic"
+    );
+
+    // 3. 穿透已缓存毒化中间节点的 clean 严格读下游（无 DOM 绑定 & 同 turn 直读）在上游恢复后立即可见。
+    let lazy_reads: Rc<RefCell<Vec<Result<bool, ReadFault>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut chain_app = Runtime::with_clock(FakeClock::new());
+    chain_app
+        .mount({
+            let lazy_reads = Rc::clone(&lazy_reads);
+            move || {
+                let mode = signal(false);
+                let x = memo(move || mode.get());
+                let y = memo(move || {
+                    if x.get() {
+                        panic!("middle boom");
+                    }
+                    false
+                });
+                let safe = memo(move || y.try_get_strict().unwrap_or(true));
+                assert_eq!(safe.try_get_once(), Ok(false));
+                let reads = Rc::clone(&lazy_reads);
+                view! {
+                    <view>
+                        <button
+                            aria:label="run-chain"
+                            on:click={move || {
+                                mode.set(true);
+                                reads.borrow_mut().push(safe.try_get_once());
+                                mode.set(false);
+                                reads.borrow_mut().push(safe.try_get_once());
+                            }}
+                        >"RunChain"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount chain");
+    let ch_rep = chain_app.click_label("run-chain").expect("run chain");
+    assert!(ch_rep.errors().is_empty(), "{:?}", ch_rep.errors());
+    assert_eq!(
+        *lazy_reads.borrow(),
+        vec![Ok(true), Ok(false)],
+        "clean downstream memo behind a cached poisoned middle memo must observe upstream recovery"
+    );
+}

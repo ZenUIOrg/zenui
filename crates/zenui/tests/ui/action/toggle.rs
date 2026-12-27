@@ -1368,3 +1368,50 @@ fn toggle_group_set_values_revalidates_disabled_third_member_reentrancy_and_reje
         "duplicate key inside surviving branch must still be rejected when outer Show replacement fails"
     );
 }
+
+#[test]
+fn toggle_group_is_pressed_works_in_event_handlers_without_creation_error() {
+    let seen: Rc<RefCell<Vec<(bool, bool, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let seen = Rc::clone(&seen);
+        move || {
+            let ctx = ToggleGroupContext::builder(ToggleGroupValue::from(vec![String::from("a")]))
+                .multiple(true)
+                .build();
+            let log = Rc::clone(&seen);
+            view! {
+                <view>
+                    <ToggleGroup context={ctx} aria:label="EventReadGroup">
+                        <Toggle group={ctx} value={String::from("a")} aria:label="EvA">"A"</Toggle>
+                        <Toggle group={ctx} value={String::from("b")} aria:label="EvB">"B"</Toggle>
+                    </ToggleGroup>
+                    <button
+                        aria:label="ReadPressedInEvent"
+                        on:click={move |_| {
+                            let a = ctx.is_pressed("a").read_once().unwrap();
+                            let b = ctx.is_pressed("b").read_once().unwrap();
+                            let ghost = ctx.is_pressed("ghost").read_once().unwrap();
+                            log.borrow_mut().push((a, b, ghost));
+                        }}
+                    >"ReadPressed"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount event read toggle group");
+
+    let rep0 = rt.click_label("ReadPressedInEvent").expect("read 0");
+    assert!(
+        rep0.errors().is_empty(),
+        "ToggleGroupContext::is_pressed in event handler must not record CreationError: {:?}",
+        rep0.errors()
+    );
+    rt.click_label("EvB").expect("toggle b on");
+    let rep1 = rt.click_label("ReadPressedInEvent").expect("read 1");
+    assert!(rep1.errors().is_empty(), "{:?}", rep1.errors());
+    assert_eq!(
+        *seen.borrow(),
+        vec![(true, false, false), (true, true, false)]
+    );
+}

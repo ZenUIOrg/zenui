@@ -122,6 +122,8 @@ impl Runtime {
                 with_state(|state| {
                     if state.turn.active {
                         state.turn.budget_exceeded = true;
+                    } else {
+                        state.refresh_errors.push(MountError::BudgetExceeded);
                     }
                 });
                 let consumed = self.prepare_pending_commits();

@@ -2077,3 +2077,95 @@ fn radio_group_for_prepend_same_turn_tab_stop_and_cyclic_disabled_gate_recovery(
         .expect("click after recovery");
     assert_eq!(checked(&gate_rt, "CyclicGateCb"), Some(true));
 }
+
+#[test]
+fn self_disabling_callbacks_keep_clean_turns_and_radio_is_checked_works_in_event() {
+    use zenui::ui::{RadioValue, StringChange};
+
+    // 1. Checkbox 与 RadioGroup 在激活回调中立即禁用自身/整组时，排队中的焦点命令静默丢弃、零 TurnError。
+    // 2. 在事件处理器内调用 `RadioGroupContext::is_checked`（含已注册与未注册键）零 CreationError 且返回准确值。
+    let event_checks: Rc<RefCell<Vec<(bool, bool, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let event_checks = Rc::clone(&event_checks);
+        move || {
+            let cb_checked = signal(false);
+            let cb_dis = signal(false);
+            let rg_val = signal(Some(String::from("a")));
+            let rg_dis = signal(false);
+            let rg_ctx = RadioGroupContext::builder(RadioValue::controlled(rg_val))
+                .disabled(rg_dis)
+                .on_value_change(StringChange::new(move |next, _| {
+                    rg_val.set(Some(next));
+                    rg_dis.set(true);
+                }))
+                .build();
+            let checks = Rc::clone(&event_checks);
+            view! {
+                <view>
+                    <Checkbox
+                        checked={CheckboxValue::controlled(cb_checked)}
+                        disabled={cb_dis}
+                        on_checked_change={BoolChange::new(move |next, _| {
+                            cb_checked.set(next);
+                            cb_dis.set(true);
+                        })}
+                        aria:label="SelfDisCb"
+                    />
+                    <RadioGroup context={rg_ctx} aria:label="SelfDisRg">
+                        <Radio context={rg_ctx} value="a" aria:label="SelfDisA" />
+                        <Radio context={rg_ctx} value="b" aria:label="SelfDisB" />
+                    </RadioGroup>
+                    <button
+                        aria:label="CheckInEvent"
+                        on:click={move |_| {
+                            let a = rg_ctx.is_checked("a").read_once().unwrap();
+                            let b = rg_ctx.is_checked("b").read_once().unwrap();
+                            let ghost = rg_ctx.is_checked("ghost").read_once().unwrap();
+                            checks.borrow_mut().push((a, b, ghost));
+                        }}
+                    >"CheckInEvent"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount self disabling");
+
+    let chk_rep0 = rt.click_label("CheckInEvent").expect("check in event 0");
+    assert!(
+        chk_rep0.errors().is_empty(),
+        "RadioGroupContext::is_checked in event handler must not record CreationError: {:?}",
+        chk_rep0.errors()
+    );
+
+    let cb_rep = rt
+        .click_label("SelfDisCb")
+        .expect("click self-disabling cb");
+    assert!(
+        cb_rep.errors().is_empty(),
+        "self-disabling Checkbox on_checked_change must not emit HandlerFailed on queued focus: {:?}",
+        cb_rep.errors()
+    );
+    assert_eq!(checked(&rt, "SelfDisCb"), Some(true));
+    assert!(labeled(&rt.presentation().expect("snap"), "SelfDisCb").disabled());
+
+    let a_id = labeled(&rt.presentation().expect("snap"), "SelfDisA").id();
+    rt.focus_node(a_id).expect("focus radio a");
+    let nav_rep = rt
+        .keydown_node(a_id, Key::ArrowRight)
+        .expect("arrow right self-disabling radio group");
+    assert!(
+        nav_rep.errors().is_empty(),
+        "self-disabling RadioGroup arrow navigation must not emit HandlerFailed on queued focus: {:?}",
+        nav_rep.errors()
+    );
+    assert_eq!(selected(&rt, "SelfDisB"), Some(true));
+    assert!(labeled(&rt.presentation().expect("snap"), "SelfDisB").disabled());
+
+    let chk_rep1 = rt.click_label("CheckInEvent").expect("check in event 1");
+    assert!(chk_rep1.errors().is_empty(), "{:?}", chk_rep1.errors());
+    assert_eq!(
+        *event_checks.borrow(),
+        vec![(true, false, false), (false, true, false)]
+    );
+}

@@ -339,12 +339,22 @@ impl<T: ReactiveValue> Memo<T> {
                 } else {
                     zenui_view::ReadFault::ComputedPanicked
                 };
-                if fault_on_poison {
+                // 严格读与环路中止直接向上传播 fault：环内节点即便残留旧缓存值也不能
+                // 喂给正在计算的环路调用方；非严格普通 panic 直接读取已提交缓存值，
+                // 绝不重入 `memo_try_ready_mode` 以免误清刚写入的毒化标志。
+                if fault_on_poison || is_cycle {
                     return Err(fault);
                 }
-                match with_state_of(self.runtime, |state| {
-                    state.memo_try_ready_mode::<T>(self.id, self.generation, track, false)
-                })? {
+                let cached = with_state_of(self.runtime, |state| {
+                    let cell = state.memos.get(state.memo_index(self.id))?;
+                    if cell.word.disposed() || cell.generation != self.generation {
+                        return None;
+                    }
+                    cell.value
+                        .as_ref()
+                        .map(|value| value.downcast_ref::<T>().expect("memo value type").clone())
+                });
+                match cached {
                     Some(value) => Ok(value),
                     None => Err(fault),
                 }
@@ -500,6 +510,12 @@ pub fn memo_in<T: ReactiveValue>(
         _marker: PhantomData,
         _not_send: PhantomData,
     })
+}
+
+enum PoisonDepsState {
+    Settled,
+    Retry,
+    HitsComputing(usize),
 }
 
 fn rejected_signal<T>(runtime: u32) -> Signal<T> {
@@ -997,17 +1013,35 @@ impl crate::runtime::State {
             return Err(zenui_view::ReadFault::GraphCycle);
         }
         if self.memos[index].word.poisoned() {
-            // 若上游依赖中已有未毒化的脏/计算中/已释放节点（例如多跳链或环路
-            // 上游已发生变化但尚未结算到本节点），说明旧毒化已过期，清除毒化重算。
-            if self.memo_deps_unsettled_mode(id, true) {
-                let index = self.memo_index(id);
-                self.memos[index].word.set_recovering_poison(true);
-                self.memos[index].word.set_poisoned(false);
-                self.memos[index].word.set_cycle(false);
-                self.memos[index].word.set_dirty(true);
-                self.enqueue_dirty_memo(index, id);
-                self.memo_panics.remove(&id);
-                return Ok(None);
+            // 区分三种上游状态：未毒化的非计算中脏/已释放上游（旧毒化过期，清除重算）、
+            // 命中当前计算栈祖先（活跃环路，直接标记环成员并返回 GraphCycle，不喂旧缓存也不清毒化）、
+            // 其余情况保持已毒化稳态。
+            match self.poison_deps_state(id) {
+                PoisonDepsState::Retry => {
+                    let index = self.memo_index(id);
+                    self.memos[index].word.set_recovering_poison(true);
+                    self.memos[index].word.set_poisoned(false);
+                    self.memos[index].word.set_cycle(false);
+                    self.memos[index].word.set_dirty(true);
+                    self.enqueue_dirty_memo(index, id);
+                    self.memo_panics.remove(&id);
+                    return Ok(None);
+                }
+                PoisonDepsState::HitsComputing(start) => {
+                    let cycle: Vec<u32> = self.computing[start..]
+                        .iter()
+                        .map(|(memo, _)| *memo)
+                        .collect();
+                    for memo in cycle {
+                        self.memos[memo as usize].word.set_cycle(true);
+                    }
+                    self.memos[index].word.set_cycle(true);
+                    if track && self.phase == Phase::Memo && self.caller_can_track_memo(id) {
+                        self.note_dep(DepKey::Memo(id));
+                    }
+                    return Err(zenui_view::ReadFault::GraphCycle);
+                }
+                PoisonDepsState::Settled => {}
             }
             let is_cycle = self.memos[index].word.cycle();
             // 环外下游（例如 fail-closed 严格读包装 memo）在读取毒化/环路上游时仍须
@@ -1058,12 +1092,84 @@ impl crate::runtime::State {
     /// 一个仍 clean 的下游 memo 时，必须沿订阅边确认上游已经结算，否则会拿到
     /// 旧缓存。这里只遍历 memo 边，源（Signal/Field/Rows）的变化已经直接标脏。
     pub(crate) fn memo_deps_unsettled(&self, id: u32) -> bool {
-        self.memo_deps_unsettled_mode(id, false)
+        let mut poisoned_with_cache: Vec<u32> = Vec::new();
+        let direct_unsettled = {
+            // 复用 State 上的工作区：绑定刷新每帧都会调用这里，不能按调用分配
+            // 集合。`seen` 用 stamp 标记访问，仅在 stamp 回绕时清零一次，避免 O(M) memset。
+            let mut stamp = self.memo_walk_stamp.get().wrapping_add(1);
+            let mut seen = self.memo_walk_seen.borrow_mut();
+            if stamp == 0 {
+                stamp = 1;
+                seen.fill(0);
+            }
+            self.memo_walk_stamp.set(stamp);
+            if seen.len() < self.memos.len() {
+                seen.resize(self.memos.len(), 0);
+            }
+            let mut stack = self.memo_walk_stack.borrow_mut();
+            stack.clear();
+            let list = self.memos[self.memo_index(id)].word.list();
+            stack.extend(
+                self.memo_deps
+                    .slice(list)
+                    .iter()
+                    .filter_map(|key| match key {
+                        DepKey::Memo(dep) => Some(*dep),
+                        _ => None,
+                    }),
+            );
+            let mut unsettled = false;
+            while let Some(memo) = stack.pop() {
+                let index = self.memo_index(memo);
+                if seen[index] == stamp {
+                    continue;
+                }
+                seen[index] = stamp;
+                let cell = &self.memos[index];
+                if cell.word.disposed() {
+                    unsettled = true;
+                    break;
+                }
+                if cell.word.poisoned() {
+                    // 无缓存值的毒化上游视作未结算；带缓存值的毒化上游记录后进一步
+                    // 探测其上游是否已有未毒化的脏/释放变化，避免多跳严格读下游失活。
+                    if cell.value.is_none() {
+                        unsettled = true;
+                        break;
+                    }
+                    poisoned_with_cache.push(memo);
+                    continue;
+                }
+                if cell.word.dirty() {
+                    unsettled = true;
+                    break;
+                }
+                let list = cell.word.list();
+                stack.extend(
+                    self.memo_deps
+                        .slice(list)
+                        .iter()
+                        .filter_map(|key| match key {
+                            DepKey::Memo(dep) => Some(*dep),
+                            _ => None,
+                        }),
+                );
+            }
+            unsettled
+        };
+        if direct_unsettled {
+            return true;
+        }
+        poisoned_with_cache.into_iter().any(|p| {
+            matches!(
+                self.poison_deps_state(p),
+                PoisonDepsState::Retry | PoisonDepsState::HitsComputing(_)
+            )
+        })
     }
 
-    fn memo_deps_unsettled_mode(&self, id: u32, for_poisoned_retry: bool) -> bool {
-        // 复用 State 上的工作区：绑定刷新每帧都会调用这里，不能按调用分配
-        // 集合。`seen` 用 stamp 标记访问，仅在 stamp 回绕时清零一次，避免 O(M) memset。
+    /// 探测已毒化 memo `id` 的传递上游：区分稳态、应清毒重试，或命中当前计算栈祖先。
+    fn poison_deps_state(&self, id: u32) -> PoisonDepsState {
         let mut stamp = self.memo_walk_stamp.get().wrapping_add(1);
         let mut seen = self.memo_walk_seen.borrow_mut();
         if stamp == 0 {
@@ -1086,6 +1192,7 @@ impl crate::runtime::State {
                     _ => None,
                 }),
         );
+        let mut min_computing_pos: Option<usize> = None;
         while let Some(memo) = stack.pop() {
             let index = self.memo_index(memo);
             if seen[index] == stamp {
@@ -1094,32 +1201,17 @@ impl crate::runtime::State {
             seen[index] = stamp;
             let cell = &self.memos[index];
             if cell.word.disposed() {
-                return true;
+                return PoisonDepsState::Retry;
             }
-            if cell.word.poisoned() {
-                // 已毒化节点判断自身是否应重试时，继续穿透已毒化的中间上游，
-                // 只在遇到“未毒化且已脏/计算中/已释放”的真正变化源时返回 true；
-                // 常规 clean 下游则沿用“无缓存值的毒化上游视作未结算”规则。
-                if for_poisoned_retry {
-                    let list = cell.word.list();
-                    stack.extend(
-                        self.memo_deps
-                            .slice(list)
-                            .iter()
-                            .filter_map(|key| match key {
-                                DepKey::Memo(dep) => Some(*dep),
-                                _ => None,
-                            }),
-                    );
-                    continue;
-                }
-                if cell.value.is_none() {
-                    return true;
+            if cell.word.computing() {
+                if let Some(pos) = self.computing.iter().rposition(|(m, _)| *m == memo) {
+                    min_computing_pos =
+                        Some(min_computing_pos.map_or(pos, |cur: usize| cur.min(pos)));
                 }
                 continue;
             }
-            if cell.word.dirty() || (for_poisoned_retry && cell.word.computing()) {
-                return true;
+            if !cell.word.poisoned() && cell.word.dirty() {
+                return PoisonDepsState::Retry;
             }
             let list = cell.word.list();
             stack.extend(
@@ -1132,7 +1224,10 @@ impl crate::runtime::State {
                     }),
             );
         }
-        false
+        match min_computing_pos {
+            Some(pos) => PoisonDepsState::HitsComputing(pos),
+            None => PoisonDepsState::Settled,
+        }
     }
 
     /// flush 前的 memo worklist：反复结算脏 memo，直到没有可重算的节点。

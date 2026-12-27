@@ -16,6 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -29,7 +30,7 @@ use zenui_macro::{component, view};
 use zenui_runtime::{
     ChangeEvent, ClickEvent, DeadlineSource, DeadlineSourceError, ElementRef, ElementRefError,
     FocusEvent, Key, KeyEvent, Memo, MountError, Once, Owner, PreparedDeadlines, Read, Signal,
-    element_ref, memo, mount_cx, signal,
+    element_ref, memo, memo_in, mount_cx, signal,
 };
 #[allow(
     unused_imports,
@@ -269,10 +270,13 @@ struct RegisteredRadio {
 }
 
 struct RadioGroupCore {
+    owner: Option<Owner>,
     root: ElementRef,
     source: RadioValue,
     local_value: Signal<Option<String>>,
     value_read: Read<Option<String>>,
+    /// 按成员键缓存的响应式选中读源（闭包仅持有 `Weak<RadioGroupCore>`，无循环引用且跨阶段安全）。
+    checked_reads: RefCell<BTreeMap<String, Read<bool>>>,
     /// 记住的焦点落点（随交互与聚焦变化更新）。
     remembered_stop: Signal<Option<String>>,
     /// 成员列表变更修订号，驱动各成员 `tab-index` 派生自动刷新。
@@ -350,10 +354,12 @@ impl RadioGroupCore {
         let disabled_read = builder.disabled.as_fail_closed_read();
         let read_only_read = builder.read_only.as_fail_closed_read();
         Self {
+            owner: mount_cx().ok().map(|cx| cx.owner()),
             root: element_ref(),
             source: builder.value,
             local_value,
             value_read,
+            checked_reads: RefCell::new(BTreeMap::new()),
             remembered_stop: signal(initial),
             roster_version: signal(0),
             roster_epoch: Cell::new(0),
@@ -747,15 +753,30 @@ impl RadioGroupContext {
             .map_or(Read::Static(None), |c| c.value_read.clone())
     }
 
-    /// 判断给定成员值当前是否被选中（响应式）。
+    /// 判断给定成员值当前是否被选中（挂载期缓存响应式读源，事件/非挂载阶段零分配无错误返回当前值）。
     pub fn is_checked(&self, value: impl Into<String>) -> Read<bool> {
         let Some(core) = self.slot.get() else {
             return Read::Static(false);
         };
         let target = value.into();
-        Read::from(memo(move || {
-            core.value_tracked().as_deref() == Some(&target)
-        }))
+        if let Some(cached) = core.checked_reads.borrow().get(&target) {
+            return cached.clone();
+        }
+        if mount_cx().is_ok()
+            && let Some(owner) = core.owner
+        {
+            let weak = Rc::downgrade(&core);
+            let key = target.clone();
+            if let Ok(m) = memo_in(owner, move || {
+                weak.upgrade()
+                    .is_some_and(|c| c.value_tracked().as_deref() == Some(&key))
+            }) {
+                let read = Read::from(m);
+                core.checked_reads.borrow_mut().insert(target, read.clone());
+                return read;
+            }
+        }
+        Read::Static(core.value_tracked().as_deref() == Some(target.as_str()))
     }
 
     /// 组级禁用读源（源故障时 fail-closed 投影为 `true`）。

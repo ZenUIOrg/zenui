@@ -2349,3 +2349,58 @@ fn slider_overlapping_thumbs_picked_vs_pending_shrink_symmetry() {
         "cancelled pending-stack drag must emit zero commits"
     );
 }
+
+#[test]
+fn slider_self_disabling_track_press_reports_zero_turn_errors() {
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount(|| {
+        let dis = signal(false);
+        let ctx = SliderContext::builder(20.0)
+            .min(0.0)
+            .max(100.0)
+            .step(1.0)
+            .disabled(dis)
+            .on_value_change(SliderChange::new(move |_, d| {
+                if d.reason() == ChangeReason::TrackPress {
+                    dis.set(true);
+                }
+            }))
+            .build();
+        view! {
+            <Slider context={ctx} aria:label="SelfDisSliderRoot">
+                <SliderControl context={ctx} aria:label="SelfDisSliderCtrl">
+                    <SliderTrack context={ctx}>
+                        <SliderIndicator context={ctx} />
+                        <SliderThumb context={ctx} index={0usize} aria:label="SelfDisSliderThumb" />
+                    </SliderTrack>
+                </SliderControl>
+            </Slider>
+        }
+    })
+    .expect("mount self disabling slider");
+
+    let ctrl_id = element(&snapshot(&rt), "SelfDisSliderCtrl").id();
+    let down_rep = rt
+        .dispatch_pointer(pointer_input(
+            &rt,
+            PointerEventKind::Down,
+            120.0,
+            12.0,
+            Some(hit(ctrl_id, TRACK)),
+            10,
+        ))
+        .expect("pointer down");
+    assert!(
+        down_rep.errors().is_empty(),
+        "TrackPress callback disabling slider must not emit HandlerFailed for queued thumb focus: {:?}",
+        down_rep.errors()
+    );
+    let snap = snapshot(&rt);
+    assert!(element(&snap, "SelfDisSliderThumb").disabled());
+    assert_eq!(
+        element(&snap, "SelfDisSliderRoot")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+}

@@ -1882,10 +1882,7 @@ impl State {
     /// 使由 `SubtreeStructure` 观察者新触发的 `<Show>`/`<For>` 能在同一 turn 内立即收敛。
     pub(crate) fn invalidate_structure_node(&mut self, tree: TreeKey, node: NodeRef) {
         self.mark_structure_node_dirty(tree, node);
-        self.subtree_structure.structure_invalidation_epoch = self
-            .subtree_structure
-            .structure_invalidation_epoch
-            .wrapping_add(1);
+        let mut currently_taken = false;
         if let Ok(slot) = self.nodes.get(node)
             && slot.payload != NO_PAYLOAD
         {
@@ -1893,15 +1890,25 @@ impl State {
                 Some(NodeKindTag::Show) => {
                     if let Some(show) = self.nodes.show_mut_opt(slot.payload) {
                         show.structure_round = u64::MAX;
+                    } else {
+                        currently_taken = true;
                     }
                 }
                 Some(NodeKindTag::For) => {
                     if let Some(for_node) = self.nodes.for_node_mut_opt(slot.payload) {
                         for_node.structure_round = u64::MAX;
+                    } else {
+                        currently_taken = true;
                     }
                 }
                 _ => {}
             }
+        }
+        if !currently_taken {
+            self.subtree_structure.structure_invalidation_epoch = self
+                .subtree_structure
+                .structure_invalidation_epoch
+                .wrapping_add(1);
         }
     }
 

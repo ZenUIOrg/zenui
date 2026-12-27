@@ -1874,13 +1874,17 @@ impl Runtime {
             };
             match result {
                 Ok(report) => absorb(report),
-                // 目标在排队后失效：与排队 Intent 相同，静默丢弃。
+                // 目标在排队后失效（卸载、隐藏、挂起、inert 或因同 turn 回调变为不可聚焦）：静默丢弃。
                 Err(
                     DispatchError::UnknownNode(_)
                     | DispatchError::StaleNode(_)
                     | DispatchError::Hidden(_)
                     | DispatchError::Suspended(_)
                     | DispatchError::Inert(_)
+                    | DispatchError::WrongKind {
+                        operation: NodeOperation::Focus,
+                        ..
+                    }
                     | DispatchError::TargetClosed,
                 ) => {}
                 Err(error) => {
