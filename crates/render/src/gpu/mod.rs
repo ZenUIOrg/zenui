@@ -44,7 +44,7 @@ use vello_gpu::{
 };
 use wgpu::{CommandEncoder, Device, Queue, TextureView};
 use zenui_gpu::{
-    Extent3d, Origin3d, RenderDevice, TextureCopyOrigin, TextureDataLayout,
+    Extent3d, Origin3d, RenderDevice, TargetOpacityClass, TextureCopyOrigin, TextureDataLayout,
     TextureDescriptor as GpuTextureDescriptor, TextureFormat as GpuTextureFormat,
     TextureId as GpuTextureId, TextureUsages as GpuTextureUsages,
     TextureViewDescriptor as GpuTextureViewDescriptor, TextureViewId,
@@ -105,10 +105,11 @@ pub struct GpuRenderer {
     image_uploads: u64,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
-    /// 原生 GPU 实例化 SDF 管线、共享 `R8Unorm` 掩码图集、隔离不透明度离屏池与复用规划缓冲。
-    sdf_pipelines: Option<sdf_pipeline::SdfPipelines>,
+    /// 共享 `R8Unorm` 掩码图集与隔离不透明度离屏池（声明在 `sdf_pipelines` 之前，确保析构时子 `BindGroupId` 先于父 `BindSlotLayoutId` 销毁）。
     sdf_atlas: sdf_atlas::SdfMaskAtlas,
     sdf_opacity: sdf_opacity::SdfOpacityScratch,
+    /// 原生 GPU 实例化 SDF 管线与复用规划缓冲。
+    sdf_pipelines: Option<sdf_pipeline::SdfPipelines>,
     sdf_batches: sdf_pipeline::SdfBatchBuffers,
     sdf_scratch: sdf_planner::SdfPlannerScratch,
     /// 最近一帧通过原生 SDF 管线绘制的实例统计 `(quads, shadows)` 与精灵数（用于诊断与测试验证）。
@@ -184,6 +185,9 @@ impl GpuRenderer {
         if let Some(sdf) = self.sdf_pipelines.as_mut()
             && sdf.format() != next_gpu_fmt
         {
+            // 先释放引用旧 `atlas_bgl` / `layer_bgl` 的子绑定组，再销毁 `SdfPipelines`。
+            self.sdf_atlas.clear_gpu_for_layout_change();
+            self.sdf_opacity.clear_for_format_change();
             self.sdf_pipelines = None;
         }
         self.last_sdf_stats = (0, 0);
@@ -221,6 +225,7 @@ impl GpuRenderer {
         target_view_id: TextureViewId,
         raw_target_view: &TextureView,
         target_tex_size: (u32, u32),
+        opacity_class: TargetOpacityClass,
         allow_fallback_depth: bool,
         recorder: &mut R,
         glyph_fallbacks: &mut u64,
@@ -372,6 +377,7 @@ impl GpuRenderer {
             sdf.encode_runs(
                 recorder,
                 target_view_id,
+                opacity_class,
                 Some(bg_clear),
                 &self.sdf_batches.pre_runs,
                 atlas_bg,
@@ -461,6 +467,7 @@ impl GpuRenderer {
             sdf.encode_runs(
                 recorder,
                 target_view_id,
+                opacity_class,
                 post_clear,
                 &self.sdf_batches.post_runs,
                 atlas_bg,
@@ -552,13 +559,19 @@ impl GpuRenderer {
         // 声明顺序确保 `recorder` 先于 `adopted` 析构并刷空通道缓冲，随后回收临时视图句柄。
         let adopted = self.backend.adopt_external_view(target);
         let mut recorder = self.backend.borrow_recorder(encoder);
-        self.render_prepared_with_omissions_inner(
+        let stats = self.render_prepared_with_omissions_inner(
             scene,
             paint,
             omitted_items,
             adopted.id(),
             &mut recorder,
-        )
+        )?;
+        recorder
+            .finish_borrowed()
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
+        Ok(stats)
     }
 
     fn render_prepared_with_omissions_inner<R: WgpuVelloBridge>(
@@ -682,6 +695,7 @@ impl GpuRenderer {
             target_view_id,
             &raw_target,
             target_tex_size,
+            TargetOpacityClass::OpaqueScanout,
             true,
             recorder,
             &mut glyph_fallbacks,
@@ -756,13 +770,19 @@ impl GpuRenderer {
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
         let mut recorder = self.backend.borrow_recorder(encoder);
-        self.render_prepared_persistent_with_omissions_inner(
+        let stats = self.render_prepared_persistent_with_omissions_inner(
             scene,
             paint,
             omitted_items,
             persistent,
             &mut recorder,
-        )
+        )?;
+        recorder
+            .finish_borrowed()
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
+        Ok(stats)
     }
 
     fn render_prepared_persistent_with_omissions_inner<R: WgpuVelloBridge>(
@@ -944,6 +964,7 @@ impl GpuRenderer {
                 sdf.encode_runs_scissored(
                     recorder,
                     persistent_view_id,
+                    TargetOpacityClass::OpaqueScanout,
                     &clear_rects,
                     &self.sdf_batches.pre_runs,
                     &self.sdf_batches.post_runs,
@@ -971,6 +992,7 @@ impl GpuRenderer {
                 scratch_view_id,
                 &scratch_raw,
                 persistent_tex_size,
+                TargetOpacityClass::AlphaBearing,
                 false,
                 recorder,
                 &mut glyph_fallbacks,
@@ -1080,6 +1102,7 @@ impl GpuRenderer {
             persistent_view_id,
             &target_raw,
             persistent_tex_size,
+            TargetOpacityClass::OpaqueScanout,
             true,
             recorder,
             &mut glyph_fallbacks,

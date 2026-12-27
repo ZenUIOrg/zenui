@@ -101,7 +101,7 @@ impl PaintStats {
         self.records_compared
     }
 
-    /// 本帧实际编码进 `vello_gpu::Scene` 的绘制条目数（含离屏滤镜回贴；局部编码仅计相交项）。
+    /// 本帧实际编码进绘制汇聚（`PaintSink`）的绘制条目数（含离屏滤镜回贴；局部编码仅计相交项）。
     pub fn ops_encoded(&self) -> u64 {
         self.ops_encoded
     }

@@ -1030,10 +1030,12 @@ impl SdfPipelines {
     }
 
     /// 录制单阶段（Pre-Vello 或 Post-Vello）全部 SDF 绘制段进单个 `RenderPass`。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_runs(
         &self,
         recorder: &mut impl CommandRecorder,
         target_view: TextureViewId,
+        opacity_class: TargetOpacityClass,
         clear_color: Option<ClearColor>,
         runs: &[SdfDrawRun],
         atlas_bg: Option<BindGroupId>,
@@ -1055,7 +1057,7 @@ impl SdfPipelines {
             label: Some("zenui sdf pass"),
             color_attachments: &[att],
             depth_stencil_attachment: None,
-            opacity_class: TargetOpacityClass::OpaqueScanout,
+            opacity_class,
         });
         if !runs.is_empty() {
             self.record_runs_into_pass(recorder, self.viewport_bg, runs, atlas_bg, layer_bg);
@@ -1070,6 +1072,7 @@ impl SdfPipelines {
         &self,
         recorder: &mut impl CommandRecorder,
         target_view: TextureViewId,
+        opacity_class: TargetOpacityClass,
         clear_rects: &[[u32; 4]],
         pre_runs: &[SdfDrawRun],
         post_runs: &[SdfDrawRun],
@@ -1089,7 +1092,7 @@ impl SdfPipelines {
             label: Some("zenui sdf scissored partial pass"),
             color_attachments: &[att],
             depth_stencil_attachment: None,
-            opacity_class: TargetOpacityClass::OpaqueScanout,
+            opacity_class,
         });
         for &[x, y, w, h] in clear_rects {
             if w == 0 || h == 0 {
@@ -1289,7 +1292,7 @@ fn upload_instance_buffer(
         .expect("sdf instance upload");
 }
 
-/// 将 RGBA 字节转换为与 `vello_gpu` `ClearSettings` 一致的预乘 [`ClearColor`]。
+/// 将 8-bit 直通（非预乘）RGBA 字节转换为与 `vello_gpu` `ClearSettings` 一致的预乘 [`ClearColor`]。
 pub(super) fn premul_clear_color(rgba: [u8; 4]) -> ClearColor {
-    ClearColor::from_premul_rgba8(rgba)
+    ClearColor::from_straight_rgba8(rgba)
 }

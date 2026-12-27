@@ -501,7 +501,36 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         }),
         Err(GpuError::InvalidDescriptor { .. })
     ));
+    assert!(matches!(
+        dev.create_bind_group(&BindGroupDescriptor {
+            label: Some("oob size bg"),
+            layout: bgl,
+            entries: &[BindSlotEntry {
+                binding: 0,
+                resource: BindSlotResource::Buffer {
+                    buffer: buf,
+                    offset: 8,
+                    size: Some(16),
+                },
+            }],
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
     dev.destroy_bind_slot_layout(bgl);
+
+    // 2b. `copy_buffer_to_buffer` 越界拷贝与 `set_root_constants` 非对齐写入均锁存 `InvalidDescriptor`，不触发 wgpu panic。
+    let mut bad_copy = dev.create_command_recorder(Some("oob copy"));
+    bad_copy.copy_buffer_to_buffer(buf, 0, buf, 0, 1024);
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_copy)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let mut bad_rc = dev.create_command_recorder(Some("bad root const"));
+    bad_rc.set_root_constants(2, &[1, 2, 3]);
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_rc)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
     dev.destroy_buffer(buf);
 
     // 3. `stage_upload_slice`：支持非 4 字节数据长度与非 4 字节对齐要求、拒绝 0 对齐、帧内扩容延退旧缓冲并在 `reset_upload_ring` 回收。

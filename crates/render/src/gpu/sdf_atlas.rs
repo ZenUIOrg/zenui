@@ -483,6 +483,13 @@ impl SdfMaskAtlas {
         self.gpu.as_ref().map(|g| g.bind_group)
     }
 
+    /// 当 `SdfPipelines` 因格式变化被重建前释放引用旧 `atlas_bgl` 的 GPU 绑定组与纹理，并在下次冲刷时整页重传。
+    pub(super) fn clear_gpu_for_layout_change(&mut self) {
+        if self.gpu.take().is_some() && !self.cpu_pixels.is_empty() {
+            self.dirty_rect = Some([0, 0, ATLAS_DIM, ATLAS_DIM]);
+        }
+    }
+
     /// 查找或光栅化单个单色轮廓字形。
     ///
     /// 返回 `None` 表示字体缺少轮廓（须回退 Vello 以保留 `glyph_fallbacks` 计数与占位盒）、

@@ -19,7 +19,8 @@ mod shader_bundle;
 mod transient;
 
 pub use adapter::{
-    AcquireOutcome, AcquireStatus, BackendCapabilities, DeviceEpoch, DeviceLossEvent,
+    AcquireOutcome, AcquireStatus, BackendCapabilities, DEFAULT_MAX_NON_SAMPLER_BINDINGS,
+    DEFAULT_SUBALLOCATED_MAX_BYTES, DEFAULT_SUBALLOCATED_MIN_BYTES, DeviceEpoch, DeviceLossEvent,
     DeviceLossReason, DeviceRequest, GpuAdapterInfo, GpuError, HardwareGateDecision,
     PowerPreference, ResourceBindingTier, ShaderModel, evaluate_dx12_hardware_gate,
 };

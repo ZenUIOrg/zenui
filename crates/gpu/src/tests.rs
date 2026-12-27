@@ -154,7 +154,9 @@ fn dxbc_validation_checks_structure_checksum_and_rejects_bypass_sentinels() {
 }
 
 #[test]
-fn transient_heap_tier1_segregation_and_first_use_ops() {
+fn transient_heap_tier1_segregation_and_command_recorder_contracts() {
+    use std::ops::Range;
+
     for role in [
         TransientResourceRole::FilterScratch,
         TransientResourceRole::MaskScratch,
@@ -163,25 +165,73 @@ fn transient_heap_tier1_segregation_and_first_use_ops() {
     ] {
         assert_eq!(role.heap_class(), TransientHeapClass::RtDsTexturesOnly);
     }
-    // 三类 D3D12 Heap Tier 1 互斥堆分类互不相等，保证不会混放于同一 Placed-Heap。
-    assert_ne!(
-        TransientHeapClass::BuffersOnly,
-        TransientHeapClass::NonRtDsTexturesOnly
-    );
-    assert_ne!(
-        TransientHeapClass::BuffersOnly,
-        TransientHeapClass::RtDsTexturesOnly
-    );
-    assert_ne!(
-        TransientHeapClass::NonRtDsTexturesOnly,
-        TransientHeapClass::RtDsTexturesOnly
-    );
-    // 穷举验证 `TransientFirstUseOp` 仅允许 `Clear` / `Discard`，在类型层面杜绝别名后首帧 `Load`。
-    for op in [TransientFirstUseOp::Clear, TransientFirstUseOp::Discard] {
-        match op {
-            TransientFirstUseOp::Clear | TransientFirstUseOp::Discard => {}
+
+    // 校验 `from_premul_rgba8` 不二次预乘，而 `from_straight_rgba8` 对非预乘输入执行预乘。
+    let straight = ClearColor::from_straight_rgba8([128, 64, 0, 128]);
+    let premul = ClearColor::from_premul_rgba8([128, 64, 0, 128]);
+    let half = 128.0 / 255.0;
+    assert!((premul.r - half).abs() < 1e-12);
+    assert!((premul.g - (64.0 / 255.0)).abs() < 1e-12);
+    assert!((premul.a - half).abs() < 1e-12);
+    assert!((straight.r - half * half).abs() < 1e-12);
+    assert!((straight.g - (64.0 / 255.0) * half).abs() < 1e-12);
+    assert!((straight.a - half).abs() < 1e-12);
+
+    // 校验 `CommandRecorder::draw_instanced` 默认转发与 `aliasing_barrier` 携带互斥堆类别及首次清零语义。
+    #[derive(Default)]
+    struct MockRecorder {
+        draws: Vec<(Range<u32>, Range<u32>)>,
+        barriers: Vec<AliasingBarrier>,
+    }
+
+    impl CommandRecorder for MockRecorder {
+        fn begin_render_pass(&mut self, _desc: &RenderPassDescriptor<'_>) {}
+        fn end_render_pass(&mut self) {}
+        fn begin_compute_pass(&mut self, _desc: &ComputePassDescriptor<'_>) {}
+        fn end_compute_pass(&mut self) {}
+        fn set_pipeline(&mut self, _pipeline: RenderPipelineId) {}
+        fn set_compute_pipeline(&mut self, _pipeline: ComputePipelineId) {}
+        fn set_bind_slots(&mut self, _group: u32, _bind_group: BindGroupId, _offsets: &[u32]) {}
+        fn set_vertex_buffer(&mut self, _: u32, _: BufferId, _: u64, _: Option<u64>) {}
+        fn set_index_buffer(&mut self, _: BufferId, _: IndexFormat, _: u64, _: Option<u64>) {}
+        fn set_root_constants(&mut self, _offset: u32, _data: &[u8]) {}
+        fn set_scissor_rect(&mut self, _rect: RectU32) {}
+        fn set_viewport(&mut self, _viewport: ViewportRect) {}
+        fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+            self.draws.push((vertices, instances));
+        }
+        fn draw_indexed(&mut self, _: Range<u32>, _: i32, _: Range<u32>) {}
+        fn dispatch(&mut self, _: u32, _: u32, _: u32) {}
+        fn copy_buffer_to_buffer(&mut self, _: BufferId, _: u64, _: BufferId, _: u64, _: u64) {}
+        fn copy_texture_region(&mut self, _: TextureCopyOrigin, _: TextureCopyOrigin, _: Extent3d) {
+        }
+        fn copy_texture_to_buffer(
+            &mut self,
+            _: TextureCopyOrigin,
+            _: BufferId,
+            _: TextureDataLayout,
+            _: Extent3d,
+        ) {
+        }
+        fn clear_resource(&mut self, _: TextureViewId, _: ClearColor) {}
+        fn resource_barrier(&mut self, _: &[ResourceBarrier]) {}
+        fn aliasing_barrier(&mut self, barriers: &[AliasingBarrier]) {
+            self.barriers.extend_from_slice(barriers);
         }
     }
+
+    let mut rec = MockRecorder::default();
+    rec.draw_instanced(0..6, 4, 2);
+    assert_eq!(rec.draws, vec![(0..6, 2..6)]);
+    let after_tex = TextureId::from_raw(1).expect("tex id");
+    let barrier = AliasingBarrier {
+        before: None,
+        after: after_tex,
+        heap_class: TransientResourceRole::FilterScratch.heap_class(),
+        first_use: TransientFirstUseOp::Clear,
+    };
+    rec.aliasing_barrier(&[barrier]);
+    assert_eq!(rec.barriers, vec![barrier]);
 }
 
 #[test]

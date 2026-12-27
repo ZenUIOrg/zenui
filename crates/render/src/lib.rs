@@ -10,15 +10,15 @@
 //! 不改变快照或 Node ID。重复构建复用 [`SceneCache`] 的文本 layout 与保留
 //! 布局；场景不持有闭包、平台句柄或第二棵可修改界面树，也不读取运行时内部。
 //!
-//! 本 crate 只依赖 `zenui-presentation` 与 `zenui-style`；Taffy、Parley、glifo、
-//! skrifa 与 vello_gpu 只在这里接入，`wgpu` 由设备层与宿主 surface 共用。它不依赖
-//! runtime、host、windows 或 facade；`scene` 是替换渲染后端的 seam。
+//! 本 crate 依赖 `zenui-gpu`、`zenui-presentation` 与 `zenui-style`；Taffy、Parley、glifo、
+//! skrifa 与过渡期 `vello_gpu`/`wgpu` 适配器只在这里接入。它不依赖 runtime、host、
+//! windows 或 facade；`scene`、`PaintSink` 与 `zenui-gpu` 共同构成替换渲染后端的 seam。
 //!
 //! 模块按职责拆分：`layout` 是 Taffy 布局与几何，`text` 是整形、测量与彩色
 //! 字形格式识别，`assets` 是应用文本资产，`scene` 是场景构建、层叠顺序、
-//! overlay 放置与
-//! 交互环境，`paint` 是绘制入口与滚动条几何，`gpu` 是 wgpu/vello 设备与
-//! 渲染器。公共类型在 crate 根 re-export；`gpu` 是唯一公开子模块。
+//! overlay 放置与交互环境，`paint` 是面向后端无关 `PaintSink` 的绘制入口与滚动条几何，
+//! `gpu` 是基于 `zenui-gpu` 的渲染器与过渡期 `wgpu`/`vello_gpu` 设备适配器。公共类型在
+//! crate 根 re-export；`accessibility` 与 `gpu` 是公开子模块。
 //!
 //! 场景元素按绘制顺序排列：同级按 `z-index` 排序，页面内容层之后是窗口
 //! overlay 层；命中反向扫描同一顺序。辅助功能树仍按快照逻辑顺序发布。

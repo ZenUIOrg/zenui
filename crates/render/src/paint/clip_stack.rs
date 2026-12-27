@@ -1,4 +1,4 @@
-//! 基于 [`ClipTree`] 的 LCA 裁剪栈（[`ActiveClipStack`]）与面向 `vello_gpu 0.4.0` 的泛化 N 层裁剪屏障（[`ClipBarrier`]）。
+//! 基于 [`ClipTree`] 的 LCA 裁剪栈（[`ActiveClipStack`]）与面向 [`PaintSink`]（过渡期 `vello_gpu 0.4.0`）的泛化 N 层裁剪屏障（[`ClipBarrier`]）。
 //!
 //! 关键 `vello_gpu 0.4.0` 机械契约：
 //! 1. 非隔离裁剪（`push_clip_rect` / `push_clip_path`）在 CPU `ClipContext` 上维护，零 GPU 纹理；
@@ -19,7 +19,7 @@ use crate::scene::{ClipId, ClipShape, ClipTree, EffectId, TransformTree};
 use super::shape::build_rounded_rect_path;
 use super::sink::{PaintFilter, PaintSink};
 
-/// 压入 `vello_gpu::Scene` 的单条 `raw_clips` 记录（用于退出滤镜屏障后原样恢复）。
+/// 压入 [`PaintSink`] 裁剪栈的单条 `raw_clips` 记录（用于退出滤镜屏障后原样恢复）。
 #[derive(Clone)]
 pub(crate) struct PushedRawClip {
     pub(crate) clip_id: ClipId,
@@ -54,11 +54,11 @@ pub(crate) struct ExtraClip<'a> {
 const PINNED_CLIP_ID: ClipId = ClipId(u32::MAX - 1);
 const EPHEMERAL_CLIP_ID: ClipId = ClipId(u32::MAX);
 
-/// 跟踪当前已压入 `vello_gpu::Scene` `raw_clips` 栈的 [`ClipTree`] 节点链。
+/// 跟踪当前已压入 [`PaintSink`] 裁剪栈的 [`ClipTree`] 节点链。
 pub(crate) struct ActiveClipStack {
     /// 当前逻辑裁剪目标（位于 `ClipTree`）。
     current_clip: ClipId,
-    /// 实际已压入 `vello_gpu::Scene` 的 `raw_clips` 条目（跳过已被外层 `EffectNode` 图层烘焙的 `clip-path`）。
+    /// 实际已压入 [`PaintSink`] 的 `raw_clips` 条目（跳过已被外层 `EffectNode` 图层烘焙的 `clip-path`）。
     pushed: Vec<PushedRawClip>,
     /// 位于 `pushed` 最底层、跨越 [`Self::clear`] 仍保持生效的固定裁剪数量（如离屏滤镜图集 slot 边界）。
     pinned_count: usize,

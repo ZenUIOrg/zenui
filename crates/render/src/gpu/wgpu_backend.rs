@@ -51,11 +51,11 @@ impl RenderBackend for WgpuBackend {
             PowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
         };
         let label = request.label.as_deref().unwrap_or("zenui render device");
-        let block_min = request.suballocated_block_bytes.0.max(4 * 1024 * 1024);
-        let block_max = request
+        let block_min = request
             .suballocated_block_bytes
-            .1
-            .max(block_min.saturating_add(1));
+            .0
+            .clamp(4 * 1024 * 1024, u64::MAX - 1);
+        let block_max = request.suballocated_block_bytes.1.max(block_min + 1);
 
         pollster::block_on(async {
             let instance = wgpu::Instance::default();
@@ -719,8 +719,35 @@ impl RenderDevice for WgpuDevice {
                                     ),
                                 });
                             }
-                            Some(n) => NonZeroU64::new(n),
-                            None => None,
+                            Some(n) => {
+                                let end = offset.checked_add(n).ok_or_else(|| {
+                                    GpuError::InvalidDescriptor {
+                                        message: String::from(
+                                            "bind group buffer slice offset + size overflow",
+                                        ),
+                                    }
+                                })?;
+                                if end > buf.size() {
+                                    return Err(GpuError::InvalidDescriptor {
+                                        message: format!(
+                                            "bind group buffer slice {offset}..{end} exceeds buffer size {}",
+                                            buf.size()
+                                        ),
+                                    });
+                                }
+                                NonZeroU64::new(n)
+                            }
+                            None => {
+                                if offset >= buf.size() {
+                                    return Err(GpuError::InvalidDescriptor {
+                                        message: format!(
+                                            "bind group buffer offset {offset} exceeds buffer size {}",
+                                            buf.size()
+                                        ),
+                                    });
+                                }
+                                None
+                            }
                         };
                         wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: buf,
@@ -1276,6 +1303,14 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
         if config.width == 0 || config.height == 0 {
             return Err(GpuError::InvalidDescriptor {
                 message: String::from("surface dimensions must be non-zero"),
+            });
+        }
+        if !self.supports_color_space(config.color_space) {
+            return Err(GpuError::UnsupportedFeature {
+                feature: format!(
+                    "wgpu transitional surface does not support color space {:?}",
+                    config.color_space
+                ),
             });
         }
         let alpha_mode = match config.alpha_mode {

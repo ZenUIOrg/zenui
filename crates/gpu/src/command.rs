@@ -44,9 +44,20 @@ impl ClearColor {
         a: 1.0,
     };
 
-    /// 从 8-bit 预乘 RGBA 字节构造清屏色。
+    /// 从 8-bit 预乘 RGBA 字节直接归一化构造清屏色（不再次乘以 Alpha）。
     #[must_use]
     pub fn from_premul_rgba8(rgba: [u8; 4]) -> Self {
+        Self {
+            r: f64::from(rgba[0]) / 255.0,
+            g: f64::from(rgba[1]) / 255.0,
+            b: f64::from(rgba[2]) / 255.0,
+            a: f64::from(rgba[3]) / 255.0,
+        }
+    }
+
+    /// 从 8-bit 直通（非预乘）RGBA 字节构造预乘清屏色。
+    #[must_use]
+    pub fn from_straight_rgba8(rgba: [u8; 4]) -> Self {
         let a = f64::from(rgba[3]) / 255.0;
         Self {
             r: (f64::from(rgba[0]) / 255.0) * a,
