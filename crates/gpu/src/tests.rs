@@ -232,6 +232,24 @@ fn transient_heap_tier1_segregation_and_command_recorder_contracts() {
     };
     rec.aliasing_barrier(&[barrier]);
     assert_eq!(rec.barriers, vec![barrier]);
+
+    // `ReadbackPixels::pixel_4` 在 `start = usize::MAX - 3` 边界处用 `checked_add(4)` 防溢出，不触发 debug panic。
+    let rb_overflow = ReadbackPixels {
+        bytes: Vec::new(),
+        bytes_per_row: u32::MAX - 1,
+        width: u32::MAX,
+        height: u32::MAX,
+        format: TextureFormat::Rgba8Unorm,
+    };
+    assert_eq!(rb_overflow.pixel_4(u32::MAX - 1, u32::MAX - 1), None);
+    let rb_valid = ReadbackPixels {
+        bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        bytes_per_row: 8,
+        width: 2,
+        height: 1,
+        format: TextureFormat::Rgba8Unorm,
+    };
+    assert_eq!(rb_valid.pixel_4(1, 0), Some([5, 6, 7, 8]));
 }
 
 #[test]

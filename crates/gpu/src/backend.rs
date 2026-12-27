@@ -119,7 +119,8 @@ impl ReadbackPixels {
         let start = (y as usize)
             .checked_mul(self.bytes_per_row as usize)?
             .checked_add((x as usize).checked_mul(4)?)?;
-        let slice = self.bytes.get(start..start + 4)?;
+        let end = start.checked_add(4)?;
+        let slice = self.bytes.get(start..end)?;
         Some([slice[0], slice[1], slice[2], slice[3]])
     }
 }

@@ -556,8 +556,8 @@ impl GpuRenderer {
         target: &TextureView,
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
-        // 声明顺序确保 `recorder` 先于 `adopted` 析构并刷空通道缓冲，随后回收临时视图句柄。
-        // 无论内部是否返回 `Err`，都先调用 `finish_borrowed()` 消费锁存错误，避免调试期 `Drop` 误触发断言。
+        // 声明顺序确保 `recorder` 先于 `adopted` 结束并释放，随后再回收临时视图句柄。
+        // 无论内部是否返回 `Err`，都先调用 `finish_borrowed()` 校验无未闭合通道并消费锁存错误，避免调试期 `Drop` 误触发断言。
         let adopted = self.backend.adopt_external_view(target);
         let mut recorder = self.backend.borrow_recorder(encoder);
         let res = self.render_prepared_with_omissions_inner(
