@@ -346,6 +346,22 @@ impl WgpuDevice {
         }
     }
 
+    /// 过渡期桥接：在错误作用域内结束调用方持有的 `wgpu::CommandEncoder`，捕获 `wgpu-core` 延迟的通道/拷贝校验错误。
+    pub fn finish_raw_encoder(
+        &self,
+        encoder: wgpu::CommandEncoder,
+    ) -> Result<wgpu::CommandBuffer, GpuError> {
+        self.with_error_scope(|| encoder.finish())
+    }
+
+    /// 过渡期桥接：在错误作用域内结束并提交调用方持有的 `wgpu::CommandEncoder`，不触发 `wgpu` 默认错误处理器 panic。
+    pub fn finish_and_submit_encoder(&self, encoder: wgpu::CommandEncoder) -> Result<(), GpuError> {
+        let cb = self.finish_raw_encoder(encoder)?;
+        self.with_error_scope(|| {
+            self.inner.queue.submit(std::iter::once(cb));
+        })
+    }
+
     fn raw_buffer(&self, id: BufferId) -> Option<wgpu::Buffer> {
         self.with_tables_read(|t| t.buffers.get(&id.raw()).cloned())
     }
@@ -828,20 +844,30 @@ impl RenderDevice for WgpuDevice {
         }
         let owned_bgls = self.resolve_bind_group_layouts(desc.bind_slot_layouts)?;
         let bgls: Vec<Option<&wgpu::BindGroupLayout>> = owned_bgls.iter().map(Some).collect();
-        let attr_vecs: Vec<Vec<wgpu::VertexAttribute>> = desc
-            .vertex_buffers
-            .iter()
-            .map(|vb| {
-                vb.attributes
-                    .iter()
-                    .map(|a| wgpu::VertexAttribute {
-                        format: to_wgpu_vertex_format(a.format),
-                        offset: a.offset,
-                        shader_location: a.shader_location,
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut attr_vecs: Vec<Vec<wgpu::VertexAttribute>> =
+            Vec::with_capacity(desc.vertex_buffers.len());
+        for vb in desc.vertex_buffers {
+            let mut attrs = Vec::with_capacity(vb.attributes.len());
+            for a in vb.attributes {
+                let format = to_wgpu_vertex_format(a.format);
+                // 守卫 `wgpu-core` 校验中 `attribute.offset + attribute.format.size()` 的无检查 `u64` 加法溢出 panic。
+                if a.offset.checked_add(format.size()).is_none() {
+                    return Err(GpuError::InvalidDescriptor {
+                        message: format!(
+                            "vertex attribute offset {} + format size {} overflows u64",
+                            a.offset,
+                            format.size()
+                        ),
+                    });
+                }
+                attrs.push(wgpu::VertexAttribute {
+                    format,
+                    offset: a.offset,
+                    shader_location: a.shader_location,
+                });
+            }
+            attr_vecs.push(attrs);
+        }
         let vb_layouts: Vec<Option<wgpu::VertexBufferLayout<'_>>> = desc
             .vertex_buffers
             .iter()
@@ -1219,7 +1245,7 @@ impl RenderDevice for WgpuDevice {
                 message: error.to_string(),
             })?
             .to_vec();
-        staging.unmap();
+        let _ = self.with_error_scope(|| staging.unmap());
         Ok(ReadbackPixels {
             bytes,
             bytes_per_row,
@@ -1246,10 +1272,9 @@ impl RenderDevice for WgpuDevice {
 
     fn live_resource_counts(&self) -> LiveResourceCounts {
         // 内部持久上传环缓冲由设备统一管理并随 `reset_upload_ring` / `Drop` 回收，不计入调用方显式持有的缓冲计数。
-        let ring_count = {
-            let ring = self.inner.upload_ring.lock().expect("upload ring lock");
-            usize::from(ring.buffer.is_some()) + ring.retired.len()
-        };
+        // 保持 `upload_ring < tables` 全局锁序，同时使 `buffers - ring_count` 快照在并发上传/重置下原子一致。
+        let ring = self.inner.upload_ring.lock().expect("upload ring lock");
+        let ring_count = usize::from(ring.buffer.is_some()) + ring.retired.len();
         self.with_tables_read(|tables| LiveResourceCounts {
             buffers: tables.buffers.len().saturating_sub(ring_count),
             textures: tables.textures.len(),
@@ -1284,11 +1309,18 @@ impl Drop for WgpuSurfaceFrame {
     fn drop(&mut self) {
         self.device.destroy_texture_view(self.view_id);
         self.device.destroy_texture(self.tex_id);
+        // 未呈递帧在析构时由 `wgpu::SurfaceTexture::drop` 触发 discard/release；
+        // 在错误作用域内释放，避免表面失效或展开期间触发未捕获校验错误 panic / 双重 panic。
+        if let Some(surface_tex) = self.frame.take() {
+            let _ = self.device.with_error_scope(|| drop(surface_tex));
+        }
     }
 }
 
 impl<'window> WgpuSurface<'window> {
     /// 包装已有 `wgpu::Surface`、关联 [`WgpuDevice`] 与初始表面配置。
+    ///
+    /// 前置条件：若 `surface` 在包装前已经配置，则该配置必须成功且归属于同一 `device`。
     #[must_use]
     pub fn new(surface: wgpu::Surface<'window>, device: WgpuDevice, config: SurfaceConfig) -> Self {
         let configured = surface.get_configuration().is_some();
@@ -1326,7 +1358,7 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
             SurfaceAlphaMode::Opaque => wgpu::CompositeAlphaMode::Opaque,
             SurfaceAlphaMode::PreMultiplied => wgpu::CompositeAlphaMode::PreMultiplied,
         };
-        device.with_error_scope(|| {
+        if let Err(err) = device.with_error_scope(|| {
             self.surface.configure(
                 device.wgpu_device(),
                 &wgpu::SurfaceConfiguration {
@@ -1341,7 +1373,11 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
                     color_space: Default::default(),
                 },
             );
-        })?;
+        }) {
+            // 失败时 `wgpu::Surface::configure` 仍会覆盖其内部配置或卸下 presentation，必须标记未配置。
+            self.configured = false;
+            return Err(err);
+        }
         self.device = device.clone();
         self.config = config;
         self.configured = true;
@@ -1359,14 +1395,17 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
             return AcquireOutcome::Validation;
         };
         let wrap = |frame: wgpu::SurfaceTexture| -> Option<WgpuSurfaceFrame> {
-            let view = self
-                .device
-                .with_error_scope(|| {
-                    frame
-                        .texture
-                        .create_view(&wgpu::TextureViewDescriptor::default())
-                })
-                .ok()?;
+            let view = match self.device.with_error_scope(|| {
+                frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            }) {
+                Ok(view) => view,
+                Err(_) => {
+                    let _ = self.device.with_error_scope(|| drop(frame));
+                    return None;
+                }
+            };
             let (tex_id, view_id) = self
                 .device
                 .adopt_surface_texture(frame.texture.clone(), view);

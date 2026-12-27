@@ -594,6 +594,16 @@ impl GpuRenderer {
                 message: format!("unknown target texture view id {}", target_view_id.raw()),
             })?;
         let target_tex = raw_target.texture();
+        let expected_fmt = self.config.format();
+        if target_tex.format() != expected_fmt {
+            return Err(RenderError::Render {
+                message: format!(
+                    "target texture format {:?} does not match renderer config format {:?}",
+                    target_tex.format(),
+                    expected_fmt
+                ),
+            });
+        }
         let target_tex_size = (target_tex.width(), target_tex.height());
         let palette = frame.palette;
         let gpu_fmt = self.config.gpu_format();

@@ -675,7 +675,19 @@ impl Host {
                 }
                 None
             };
-            self.queue.submit([encoder.finish()]);
+            if let Err(error) = self
+                .renderer
+                .backend_device()
+                .finish_and_submit_encoder(encoder)
+            {
+                if reconfigured {
+                    return Err(HostError::Render(zenui_render::RenderError::Render {
+                        message: error.to_string(),
+                    }));
+                }
+                self.surface_lost()?;
+                return Ok(false);
+            }
             if !self.presented_since_rebuild {
                 crate::host::window::trace_startup("render:encode_submit_done");
             }
@@ -1017,7 +1029,10 @@ impl Host {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit([encoder.finish()]);
+        self.renderer
+            .backend_device()
+            .finish_and_submit_encoder(encoder)
+            .map_err(|error| HostError::Readback(error.to_string()))?;
         buffer
             .slice(..)
             .map_async(wgpu::MapMode::Read, |_result| {});

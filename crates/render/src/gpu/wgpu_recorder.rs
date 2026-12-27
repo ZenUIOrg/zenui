@@ -4,9 +4,11 @@
 //! `Arc` 计数 `wgpu` 句柄（保证录制后即便宿主销毁句柄表槽位也不会触发悬空或跨锁持有），并在
 //! `end_render_pass` / `end_compute_pass` 或桥接 `vello_gpu` 前一次性回放至 `wgpu::CommandEncoder`。
 //! 除防御 `wgpu` 客户端侧 Rust panic（空/越界缓冲切片、倒序绘制区间、`NaN` 视口、跨维度纹理拷贝、
-//! 空根常量在零上限管线上的 HAL 解包）与通道作用域检查外，全部 WebGPU 规则统一交由 `wgpu-core`
-//! 通过线程局部错误作用域（`with_error_scope`）单源校验并锁存为 [`GpuError`]，在 `submit` 或
-//! `finish_borrowed` 时诚实返回。
+//! 根常量对齐/上限与零上限管线空写入）与严格通道作用域纪律外，全部 WebGPU 规则统一交由 `wgpu-core`
+//! 通过线程局部错误作用域（`with_error_scope`）单源校验并锁存为 [`GpuError`]：自有录制器在
+//! `finish` -> `submit` 阶段捕获并诚实返回全部录制期与 `wgpu-core` 延迟通道/拷贝校验错误；
+//! 借用录制器在 `finish_borrowed` 返回录制期与即时错误，延迟通道/拷贝校验由外部调用方经
+//! [`WgpuDevice::finish_raw_encoder`] / [`WgpuDevice::finish_and_submit_encoder`] 捕获。
 
 use std::ops::Range;
 
@@ -36,12 +38,8 @@ pub struct WgpuCommandRecorder {
 }
 
 impl WgpuCommandRecorder {
-    pub(super) fn flush_open_pass(&mut self) {
-        self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
-    }
-
     pub(super) fn finish(mut self) -> WgpuCommandBuffer {
-        self.flush_open_pass();
+        let _ = self.pass_buf.require_no_active_pass("finish_recorder");
         if let Some(error) = self.pass_buf.take_error() {
             return WgpuCommandBuffer(Err(error));
         }
@@ -51,7 +49,7 @@ impl WgpuCommandRecorder {
 
 impl WgpuVelloBridge for WgpuCommandRecorder {
     fn raw_encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
-        self.flush_open_pass();
+        let _ = self.pass_buf.require_no_active_pass("raw_encoder_mut");
         &mut self.encoder
     }
 }
@@ -64,9 +62,11 @@ pub(crate) struct WgpuBorrowedRecorder<'a> {
 }
 
 impl WgpuBorrowedRecorder<'_> {
-    /// 刷空剩余开放通道并取出录制期间锁存的首个错误，供借用录制入口诚实上报。
+    /// 校验已无未闭合通道并取出录制期/即时错误，供借用录制入口诚实上报；
+    /// `wgpu-core` 延迟至 `encoder.finish()` 的通道/拷贝校验由调用方通过
+    /// [`WgpuDevice::finish_raw_encoder`] / [`WgpuDevice::finish_and_submit_encoder`] 捕获。
     pub(crate) fn finish_borrowed(mut self) -> Result<(), GpuError> {
-        self.pass_buf.flush_if_open(&self.device, self.encoder);
+        let _ = self.pass_buf.require_no_active_pass("finish_borrowed");
         if let Some(error) = self.pass_buf.take_error() {
             return Err(error);
         }
@@ -76,15 +76,18 @@ impl WgpuBorrowedRecorder<'_> {
 
 impl WgpuVelloBridge for WgpuBorrowedRecorder<'_> {
     fn raw_encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
-        self.pass_buf.flush_if_open(&self.device, self.encoder);
+        let _ = self.pass_buf.require_no_active_pass("raw_encoder_mut");
         self.encoder
     }
 }
 
 impl Drop for WgpuBorrowedRecorder<'_> {
     fn drop(&mut self) {
-        self.pass_buf.flush_if_open(&self.device, self.encoder);
         if !std::thread::panicking() {
+            debug_assert!(
+                self.pass_buf.active.is_none(),
+                "borrowed GPU command recording dropped with an unclosed pass"
+            );
             debug_assert!(
                 self.pass_buf.error.is_none(),
                 "borrowed GPU command recording encountered error: {:?}",
@@ -208,6 +211,18 @@ impl PassBuffer {
         self.error.take()
     }
 
+    fn require_no_active_pass(&mut self, op: &str) -> bool {
+        if self.active.is_some() {
+            self.latch_invalid(format!(
+                "{op} cannot be called while a pass is still active"
+            ));
+            self.active = None;
+            self.clear_scratch();
+            return false;
+        }
+        !self.has_error()
+    }
+
     fn require_render_pass(&mut self, op: &str) -> bool {
         match self.active {
             Some(ActivePass::Render { invalid, .. }) => !invalid && self.error.is_none(),
@@ -270,24 +285,11 @@ impl PassBuffer {
         }
     }
 
-    fn begin_render_pass(
-        &mut self,
-        device: &WgpuDevice,
-        encoder: &mut wgpu::CommandEncoder,
-        desc: &RenderPassDescriptor<'_>,
-    ) {
-        self.flush_if_open(device, encoder);
-        self.clear_scratch();
-        if self.error.is_some() {
-            self.active = Some(ActivePass::Render {
-                label: None,
-                color_attachments: Vec::new(),
-                depth_stencil: None,
-                bound_root_constants_bytes: None,
-                invalid: true,
-            });
+    fn begin_render_pass(&mut self, device: &WgpuDevice, desc: &RenderPassDescriptor<'_>) {
+        if !self.require_no_active_pass("begin_render_pass") {
             return;
         }
+        self.clear_scratch();
         let mut color_attachments = Vec::with_capacity(desc.color_attachments.len());
         let mut missing_msg: Option<String> = None;
         let depth_stencil = device.with_tables_read(|tables| {
@@ -353,19 +355,15 @@ impl PassBuffer {
         self.flush_if_open(device, encoder);
     }
 
-    fn begin_compute_pass(
-        &mut self,
-        device: &WgpuDevice,
-        encoder: &mut wgpu::CommandEncoder,
-        desc: &ComputePassDescriptor<'_>,
-    ) {
-        self.flush_if_open(device, encoder);
+    fn begin_compute_pass(&mut self, desc: &ComputePassDescriptor<'_>) {
+        if !self.require_no_active_pass("begin_compute_pass") {
+            return;
+        }
         self.clear_scratch();
-        let invalid = self.error.is_some();
         self.active = Some(ActivePass::Compute {
             label: desc.label.map(str::to_owned),
             bound_root_constants_bytes: None,
-            invalid,
+            invalid: false,
         });
     }
 
@@ -619,8 +617,7 @@ macro_rules! impl_wgpu_command_recorder {
     ($ty:ty) => {
         impl CommandRecorder for $ty {
             fn begin_render_pass(&mut self, desc: &RenderPassDescriptor<'_>) {
-                self.pass_buf
-                    .begin_render_pass(&self.device, &mut self.encoder, desc);
+                self.pass_buf.begin_render_pass(&self.device, desc);
             }
 
             fn end_render_pass(&mut self) {
@@ -629,8 +626,7 @@ macro_rules! impl_wgpu_command_recorder {
             }
 
             fn begin_compute_pass(&mut self, desc: &ComputePassDescriptor<'_>) {
-                self.pass_buf
-                    .begin_compute_pass(&self.device, &mut self.encoder, desc);
+                self.pass_buf.begin_compute_pass(desc);
             }
 
             fn end_compute_pass(&mut self) {
@@ -770,15 +766,22 @@ macro_rules! impl_wgpu_command_recorder {
                         .latch_invalid("set_root_constants requires a bound pipeline");
                     return;
                 };
+                let align = wgpu::COPY_BUFFER_ALIGNMENT as u32;
+                let data_len = u32::try_from(data.len()).ok();
+                let end = data_len.and_then(|n| offset_bytes.checked_add(n));
+                if !offset_bytes.is_multiple_of(align)
+                    || !data.len().is_multiple_of(align as usize)
+                    || end.is_none_or(|e| e > pipeline_limit)
+                {
+                    self.pass_buf.latch_invalid(format!(
+                        "set_root_constants offset={offset_bytes} len={} violates 4-byte alignment or pipeline root_constants_bytes={pipeline_limit}",
+                        data.len()
+                    ));
+                    return;
+                }
                 // `wgpu-hal` DX12 在管线 `immediate_size == 0` 时收到空切片会解包 `immediates_info.unwrap()`；
-                // 对齐与偏移合法的空写入直接作为空操作返回，非空写入交由 `wgpu-core` 统一校验。
+                // 对齐与偏移合法的空写入直接作为空操作返回。
                 if data.is_empty() {
-                    let align = wgpu::COPY_BUFFER_ALIGNMENT as u32;
-                    if !offset_bytes.is_multiple_of(align) || offset_bytes > pipeline_limit {
-                        self.pass_buf.latch_invalid(format!(
-                            "set_root_constants offset={offset_bytes} violates 4-byte alignment or pipeline root_constants_bytes={pipeline_limit}"
-                        ));
-                    }
                     return;
                 }
                 let start = self.pass_buf.root_constant_bytes.len();
@@ -874,8 +877,7 @@ macro_rules! impl_wgpu_command_recorder {
                 dst_offset: u64,
                 size: u64,
             ) {
-                self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
-                if self.pass_buf.has_error() {
+                if !self.pass_buf.require_no_active_pass("copy_buffer_to_buffer") {
                     return;
                 }
                 let resolved = self.device.with_tables_read(|tables| {
@@ -886,6 +888,7 @@ macro_rules! impl_wgpu_command_recorder {
                 });
                 match resolved {
                     (Some(s), Some(d)) => {
+                        // 仅捕获编码器状态即时错误；拷贝参数合法性由 `wgpu-core` 在 `encoder.finish()` 统一校验。
                         if let Err(err) = self.device.with_error_scope(|| {
                             self.encoder
                                 .copy_buffer_to_buffer(&s, src_offset, &d, dst_offset, size);
@@ -907,8 +910,7 @@ macro_rules! impl_wgpu_command_recorder {
                 dst: TextureCopyOrigin,
                 extent: Extent3d,
             ) {
-                self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
-                if self.pass_buf.has_error() {
+                if !self.pass_buf.require_no_active_pass("copy_texture_region") {
                     return;
                 }
                 let resolved = self.device.with_tables_read(|tables| {
@@ -966,8 +968,10 @@ macro_rules! impl_wgpu_command_recorder {
                 layout: TextureDataLayout,
                 extent: Extent3d,
             ) {
-                self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
-                if self.pass_buf.has_error() {
+                if !self
+                    .pass_buf
+                    .require_no_active_pass("copy_texture_to_buffer")
+                {
                     return;
                 }
                 let resolved = self.device.with_tables_read(|tables| {
@@ -1013,6 +1017,9 @@ macro_rules! impl_wgpu_command_recorder {
             }
 
             fn clear_resource(&mut self, view: TextureViewId, color: ClearColor) {
+                if !self.pass_buf.require_no_active_pass("clear_resource") {
+                    return;
+                }
                 let att = ColorAttachment {
                     view,
                     load_op: LoadOp::Clear(color),
