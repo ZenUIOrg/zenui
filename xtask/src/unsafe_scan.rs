@@ -1,18 +1,22 @@
 //! unsafe 边界扫描。
 //!
-//! 只有 `zenui-windows` 可以包含平台 unsafe；`zenui-perf` 的计数分配器是
-//! 唯一登记在案的例外（验证专用，不进入产品依赖图）。其余 crate 必须声明
-//! `#![forbid(unsafe_code)]` 且不出现 unsafe 构造。
+//! 只有平台白名单 crate（`zenui-windows` 与按 ADR-0095 登记的独立 DX12 后端
+//! `zenui-dx12`）可以包含平台 unsafe；`zenui-perf` 的计数分配器是唯一登记在案的
+//! 例外（验证专用，不进入产品依赖图）。其余 crate（含 `zenui-gpu` 与
+//! `zenui-render`）必须声明 `#![forbid(unsafe_code)]` 且不出现 unsafe 构造。
 //!
-//! `zenui-windows` 内部要求：每个 `unsafe fn`/`unsafe impl`/`unsafe trait`
+//! 白名单平台 crate 内部要求：每个 `unsafe fn`/`unsafe impl`/`unsafe trait`
 //! 有安全注释；每个生产 `unsafe` 块必须能被说明——所在 item 的安全注释、
-//! 相邻注释或块内注释至少命中一条。同一函数内的一组 Windows 调用共享一条
+//! 相邻注释或块内注释至少命中一条。同一函数内的一组平台调用共享一条
 //! 说明，因此不要求每个块单独重复。集成测试与内联 `#[cfg(test)]` 不审计。
 
 use std::path::Path;
 
 use crate::files;
 use crate::metadata::Workspace;
+
+/// 允许包含平台 `unsafe` 并执行同级生产安全注释审计的 crate 白名单（ADR-0001、ADR-0095）。
+pub const PLATFORM_UNSAFE_CRATES: [&str; 2] = ["zenui-windows", "zenui-dx12"];
 
 /// perf 例外只覆盖计数分配器。
 const PERF_ALLOWED_FILE: &str = "crates/perf/src/alloc.rs";
@@ -23,29 +27,33 @@ struct Site {
 }
 
 pub struct UnsafeReport {
-    pub windows_blocks: usize,
-    pub windows_production_blocks: usize,
-    pub windows_documented_blocks: usize,
-    pub windows_comments: usize,
-    pub windows_items: usize,
+    pub audited_crates: Vec<String>,
+    pub platform_blocks: usize,
+    pub platform_production_blocks: usize,
+    pub platform_documented_blocks: usize,
+    pub platform_comments: usize,
+    pub platform_items: usize,
     pub notes: Vec<String>,
 }
 
 pub fn check(workspace: &Workspace) -> Result<UnsafeReport, Vec<String>> {
     let mut violations = Vec::new();
     let mut report = UnsafeReport {
-        windows_blocks: 0,
-        windows_production_blocks: 0,
-        windows_documented_blocks: 0,
-        windows_comments: 0,
-        windows_items: 0,
+        audited_crates: Vec::new(),
+        platform_blocks: 0,
+        platform_production_blocks: 0,
+        platform_documented_blocks: 0,
+        platform_comments: 0,
+        platform_items: 0,
         notes: Vec::new(),
     };
 
     for package in &workspace.packages {
-        let is_windows = package.name == "zenui-windows";
+        let is_platform_unsafe = PLATFORM_UNSAFE_CRATES.contains(&package.name.as_str());
         let is_perf = package.name == "zenui-perf";
-        if !is_windows && !is_perf {
+        if is_platform_unsafe {
+            report.audited_crates.push(package.name.clone());
+        } else if !is_perf {
             check_forbid_attribute(workspace, package, &mut violations);
         }
 
@@ -70,8 +78,8 @@ pub fn check(workspace: &Workspace) -> Result<UnsafeReport, Vec<String>> {
             if sites.is_empty() {
                 continue;
             }
-            if is_windows {
-                audit_windows_file(
+            if is_platform_unsafe {
+                audit_platform_file(
                     &relative,
                     &path,
                     &text,
@@ -94,8 +102,10 @@ pub fn check(workspace: &Workspace) -> Result<UnsafeReport, Vec<String>> {
             } else {
                 for site in &sites {
                     violations.push(format!(
-                        "unsafe 边界：{relative}:{} 出现 {}；只有 zenui-windows 可以包含平台 unsafe",
-                        site.line, site.kind
+                        "unsafe 边界：{relative}:{} 出现 {}；只有 {} 可以包含平台 unsafe",
+                        site.line,
+                        site.kind,
+                        PLATFORM_UNSAFE_CRATES.join(" / ")
                     ));
                 }
             }
@@ -144,7 +154,7 @@ fn check_forbid_attribute(
     }
 }
 
-fn audit_windows_file(
+fn audit_platform_file(
     relative: &str,
     path: &Path,
     text: &str,
@@ -174,11 +184,11 @@ fn audit_windows_file(
         .iter()
         .filter(|site| site.kind != "unsafe 块")
         .collect();
-    report.windows_blocks += blocks.len();
-    report.windows_items += items.len();
+    report.platform_blocks += blocks.len();
+    report.platform_items += items.len();
     if production {
-        report.windows_comments += comments;
-        report.windows_production_blocks += production_blocks.len();
+        report.platform_comments += comments;
+        report.platform_production_blocks += production_blocks.len();
     }
 
     for site in &items {
@@ -201,13 +211,13 @@ fn audit_windows_file(
     let depths = line_depths(&clean_lines);
     for site in production_blocks {
         // 三种说明方式任一成立：函数/实现的 SAFETY 注释（含 `# Safety` 文档）、
-        // 块前 10 行的注释、块内注释。同一组 Windows 调用共享一条说明。
+        // 块前 10 行的注释、块内注释。同一组平台调用共享一条说明。
         let documented = enclosing_item_start(&clean_lines, &depths, site.line)
             .is_some_and(|start| has_safety_comment_between(&lines, start, site.line))
             || has_comment_before(&lines, site.line, 10)
             || block_body_has_comment(&lines, site.line);
         if documented {
-            report.windows_documented_blocks += 1;
+            report.platform_documented_blocks += 1;
             continue;
         }
         violations.push(format!(
@@ -514,4 +524,123 @@ fn is_ident_byte(byte: u8) -> bool {
 
 fn is_ident_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '_'
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::metadata::Package;
+
+    struct TempWorkspace {
+        root: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "zenui-xtask-unsafe-{label}-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&root).expect("create temp workspace");
+            Self { root }
+        }
+
+        fn add_crate(&self, name: &str, lib_source: &str) -> Package {
+            let dir = self.root.join("crates").join(name);
+            let src = dir.join("src");
+            fs::create_dir_all(&src).expect("create temp crate src");
+            fs::write(src.join("lib.rs"), lib_source).expect("write temp lib.rs");
+            Package {
+                name: name.to_owned(),
+                dir,
+                targets: Vec::new(),
+                dependencies: Vec::new(),
+            }
+        }
+
+        fn workspace(&self, packages: Vec<Package>) -> Workspace {
+            Workspace {
+                root: self.root.clone(),
+                target_directory: self.root.join("target"),
+                packages,
+            }
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn dx12_documented_unsafe_and_forbid_gpu_pass() {
+        let temp = TempWorkspace::new("dx12-ok");
+        let gpu = temp.add_crate("zenui-gpu", "#![forbid(unsafe_code)]\npub fn ok() {}\n");
+        let dx12 = temp.add_crate(
+            "zenui-dx12",
+            "/// # Safety\n/// 调用方保证指针有效。\npub unsafe fn submit() {\n    // SAFETY: 示例安全说明。\n    unsafe {}\n}\n",
+        );
+        let report = check(&temp.workspace(vec![gpu, dx12])).expect("valid unsafe boundary");
+        assert_eq!(report.audited_crates, vec!["zenui-dx12"]);
+        assert_eq!(report.platform_blocks, 1);
+        assert_eq!(report.platform_production_blocks, 1);
+        assert_eq!(report.platform_documented_blocks, 1);
+        assert_eq!(report.platform_items, 1);
+    }
+
+    #[test]
+    fn dx12_undocumented_unsafe_fails_audit() {
+        let temp = TempWorkspace::new("dx12-undoc");
+        let dx12 = temp.add_crate("zenui-dx12", "pub unsafe fn submit() {\n    unsafe {}\n}\n");
+        let violations = check(&temp.workspace(vec![dx12]))
+            .err()
+            .expect("undocumented dx12 unsafe must fail");
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("unsafe fn 缺少安全注释")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("没有任何安全注释")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("unsafe 块缺少说明")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_crate_must_forbid_unsafe_code_and_reject_unsafe_blocks() {
+        let temp = TempWorkspace::new("gpu-forbid");
+        let gpu = temp.add_crate("zenui-gpu", "pub fn bad() { unsafe {} }\n");
+        let violations = check(&temp.workspace(vec![gpu]))
+            .err()
+            .expect("zenui-gpu unsafe must fail");
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("缺少 #![forbid(unsafe_code)]")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|message| message
+                    .contains("只有 zenui-windows / zenui-dx12 可以包含平台 unsafe")),
+            "{violations:?}"
+        );
+    }
 }

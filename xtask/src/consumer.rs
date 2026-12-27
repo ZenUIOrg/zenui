@@ -166,7 +166,7 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
 
     if violations.is_empty() {
         Ok(vec![
-            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-render / zenui-host / zenui-windows"
+            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-render / zenui-host / zenui-windows"
                 .to_owned(),
         ])
     } else {
@@ -187,7 +187,13 @@ fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
     if !names.contains(&"zenui") {
         violations.push("最小 consumer 的依赖树里没有 zenui".to_owned());
     }
-    for forbidden in ["zenui-render", "zenui-host", "zenui-windows"] {
+    for forbidden in [
+        "zenui-gpu",
+        "zenui-dx12",
+        "zenui-render",
+        "zenui-host",
+        "zenui-windows",
+    ] {
         if names.contains(&forbidden) {
             violations.push(format!(
                 "最小 consumer 的 headless 依赖树包含 {forbidden}；facade 不得链接它"
@@ -217,5 +223,44 @@ fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
         violations.push(format!(
             "最小 consumer 的直接依赖必须只有 zenui，实际为 {direct:?}"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_consumer_tree_rejects_gpu_and_dx12_crates() {
+        let metadata = serde_json::json!({
+            "packages": [
+                { "name": "zenui" },
+                { "name": "zenui-gpu" },
+                { "name": "zenui-dx12" }
+            ],
+            "resolve": {
+                "root": "consumer",
+                "nodes": [
+                    {
+                        "id": "consumer",
+                        "deps": [{ "name": "zenui" }]
+                    }
+                ]
+            }
+        });
+        let mut violations = Vec::new();
+        check_tree(&metadata, &mut violations);
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("zenui-gpu")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("zenui-dx12")),
+            "{violations:?}"
+        );
     }
 }

@@ -75,7 +75,8 @@ impl Workspace {
 }
 
 /// SDK crate 的稳定集合；验证 crate 与 xtask 不参与生产文件预算。
-pub const SDK_CRATES: [&str; 15] = [
+/// `zenui-gpu` 与 `zenui-dx12` 按 ADR-0095 预登记，落地进入 workspace 后自动受预算与文档检查约束。
+pub const SDK_CRATES: [&str; 17] = [
     "zenui",
     "zenui-core",
     "zenui-css",
@@ -84,6 +85,8 @@ pub const SDK_CRATES: [&str; 15] = [
     "zenui-presentation",
     "zenui-view",
     "zenui-runtime",
+    "zenui-gpu",
+    "zenui-dx12",
     "zenui-render",
     "zenui-host",
     "zenui-windows",
