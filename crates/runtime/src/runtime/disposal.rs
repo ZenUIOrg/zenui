@@ -156,6 +156,7 @@ impl State {
                 }
                 DepKey::Memo(memo) => {
                     self.set_memo_cycle(memo as usize, false);
+                    self.wave_cycle_roots.remove(&memo);
                     let Some(cell) = self.memos.get_mut(memo as usize) else {
                         continue;
                     };

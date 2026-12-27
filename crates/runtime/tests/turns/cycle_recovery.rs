@@ -2601,7 +2601,12 @@ fn cycle_abort_wakes_settled_clean_dependents_fail_closed_and_propagates_through
         })
         .expect("mount cycle abort clean dependent wake");
 
-        let _ = app.click_label("close").expect("close cycle abort");
+        let close_report = app.click_label("close").expect("close cycle abort");
+        assert!(
+            close_report.errors().is_empty(),
+            "cycle abort turn should not leak settle errors: {:?}",
+            close_report.errors()
+        );
         app.click_label("probe").expect("probe after cycle abort");
         match mode {
             DependentMode::StrictFailClosed => {
@@ -2648,4 +2653,290 @@ fn cycle_abort_wakes_settled_clean_dependents_fail_closed_and_propagates_through
             }
         }
     }
+}
+
+#[test]
+fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanup_never_spurious_cycle()
+ {
+    // 1. 100% 无环图：低 ID 下游 `m_low` 先读 `m_x`（`m_x` 首算 panic-before-read 保留旧依赖 `m_src`），
+    //    随后 `m_src` 结算唤醒 `m_x` 恢复并再次唤醒 `m_low`；`enter_wave_memo` 不得误报 GraphCycle 或冻结 KeySelector。
+    let mut acyclic_app = Runtime::with_clock(FakeClock::new());
+    acyclic_app
+        .mount(move || {
+            let gate = signal(false);
+            let choice = signal("a");
+            let fail_once = Rc::new(Cell::new(false));
+            let x_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+            let m_low = {
+                let x_slot = Rc::clone(&x_slot);
+                memo(move || {
+                    let _ = gate.get();
+                    x_slot.borrow().expect("x").try_get_strict().unwrap_or(999)
+                })
+            };
+            let m_src = memo(move || if gate.get() { 42 } else { 0 });
+            let m_x = {
+                let fail_once = Rc::clone(&fail_once);
+                memo(move || {
+                    if fail_once.replace(false) {
+                        panic!("boom before read");
+                    }
+                    m_src.get() + 10
+                })
+            };
+            *x_slot.borrow_mut() = Some(m_x);
+
+            let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
+            let is_b = sel.watch("b");
+            let txt = memo(move || format!("low={},sel={}", m_low.get(), is_b.get()));
+            let fail_click = Rc::clone(&fail_once);
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="go" on:click={move || {
+                        fail_click.set(true);
+                        gate.set(true);
+                        choice.set("b");
+                    }}>"Go"</button>
+                </view>
+            }
+        })
+        .expect("mount acyclic mid-wave panic recovery");
+    assert!(acyclic_app.texts().iter().any(|t| t == "low=10,sel=false"));
+    let r_acyclic = acyclic_app
+        .click_label("go")
+        .expect("acyclic mid-wave recovery click");
+    assert!(
+        r_acyclic.errors().is_empty(),
+        "100% acyclic mid-wave panic-before-read recovery must not emit GraphCycle: {:?}",
+        r_acyclic.errors()
+    );
+    assert!(
+        acyclic_app.texts().iter().any(|t| t == "low=52,sel=true"),
+        "expected low=52,sel=true, got {:?}",
+        acyclic_app.texts()
+    );
+
+    // 2. 已登记进 `wave_cycle_roots` 的根经由 `NeedsRecompute` + 瞬态 `hit_untracked_cycle` 回滚重新入队后，
+    //    `wave_cycle_roots` 必须及时清退旧根，不得在重算时误报 `GraphCycle` 或冻结 `KeySelector`。
+    let mut transient_root_app = Runtime::with_clock(FakeClock::new());
+    transient_root_app
+        .mount(move || {
+            let gate = signal(false);
+            let choice = signal("a");
+            let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let m_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+            let m_a = {
+                let b_slot = Rc::clone(&b_slot);
+                memo(move || {
+                    if gate.get() {
+                        b_slot.borrow().expect("b").try_get().unwrap_or(0) + 1
+                    } else {
+                        10
+                    }
+                })
+            };
+            let m_m = {
+                let a_slot = Rc::clone(&a_slot);
+                memo(move || {
+                    if gate.get() {
+                        a_slot
+                            .borrow()
+                            .expect("a")
+                            .try_get_once()
+                            .unwrap_or_else(|_| a_slot.borrow().expect("a").try_get().unwrap_or(0))
+                    } else {
+                        10
+                    }
+                })
+            };
+            let m_b = {
+                let a_slot = Rc::clone(&a_slot);
+                let m_slot = Rc::clone(&m_slot);
+                memo(move || {
+                    if gate.get() {
+                        a_slot.borrow().expect("a").try_get().unwrap_or(999)
+                            + m_slot.borrow().expect("m").try_get().unwrap_or(0)
+                    } else {
+                        10
+                    }
+                })
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            *m_slot.borrow_mut() = Some(m_m);
+            *b_slot.borrow_mut() = Some(m_b);
+
+            let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
+            let is_b = sel.watch("b");
+            let txt = memo(move || {
+                format!(
+                    "a={},m={},b={},sel={}",
+                    m_a.get(),
+                    m_m.get(),
+                    m_b.get(),
+                    is_b.get()
+                )
+            });
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="go" on:click={move || {
+                        gate.set(true);
+                        choice.set("b");
+                    }}>"Go"</button>
+                </view>
+            }
+        })
+        .expect("mount stale wave_cycle_roots transient rollback");
+    assert!(
+        transient_root_app
+            .texts()
+            .iter()
+            .any(|t| t == "a=10,m=10,b=10,sel=false")
+    );
+    let r_transient = transient_root_app
+        .click_label("go")
+        .expect("transient rollback on prior wave_cycle_root");
+    assert!(
+        r_transient.errors().is_empty(),
+        "transient rollback of prior wave_cycle_root must not report spurious GraphCycle: {:?}",
+        r_transient.errors()
+    );
+    assert!(
+        transient_root_app
+            .texts()
+            .iter()
+            .any(|t| t.ends_with(",sel=true")),
+        "KeySelector must flip to sel=true without freezing, got {:?}",
+        transient_root_app.texts()
+    );
+
+    // 3. 旧环成员在 `NeedsRecompute` 懒重算期间脱离旧环并加入新严格环 `m_d -> m_a -> m_d`：
+    //    `NeedsRecompute` 清退旧 `wave_cycle_roots` 后，`m_d` 必须唤醒 `m_a` 并以 `Err(GraphCycle)` fail-closed。
+    let strict_probe: PairProbe = Rc::new(RefCell::new(None));
+    let mut switched_strict_app = Runtime::with_clock(FakeClock::new());
+    switched_strict_app
+        .mount({
+            let strict_probe = Rc::clone(&strict_probe);
+            move || {
+                let gate = signal(false);
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let x_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let y_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let d_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+                let m_a = {
+                    let b_slot = Rc::clone(&b_slot);
+                    let d_slot = Rc::clone(&d_slot);
+                    memo(move || {
+                        if gate.get() {
+                            let v = b_slot.borrow().expect("b").try_get().unwrap_or(0);
+                            if v == 1 {
+                                d_slot.borrow().expect("d").try_get().unwrap_or(777)
+                            } else {
+                                v + 1
+                            }
+                        } else {
+                            10
+                        }
+                    })
+                };
+                let m_x = {
+                    let y_slot = Rc::clone(&y_slot);
+                    memo(move || {
+                        if gate.get() {
+                            y_slot.borrow().expect("y").try_get().unwrap_or(0) + 1
+                        } else {
+                            10
+                        }
+                    })
+                };
+                let m_y = {
+                    let x_slot = Rc::clone(&x_slot);
+                    memo(move || {
+                        if gate.get() {
+                            x_slot.borrow().expect("x").try_get().unwrap_or(99)
+                        } else {
+                            10
+                        }
+                    })
+                };
+                let m_d = {
+                    let x_slot = Rc::clone(&x_slot);
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if gate.get() {
+                            if x_slot.borrow().expect("x").get() == 1 {
+                                a_slot.borrow().expect("a").get() + 1
+                            } else {
+                                5
+                            }
+                        } else {
+                            5
+                        }
+                    })
+                };
+                let m_b = {
+                    let x_slot = Rc::clone(&x_slot);
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if gate.get() {
+                            if x_slot.borrow().expect("x").get() == 1 {
+                                1
+                            } else {
+                                a_slot.borrow().expect("a").try_get().unwrap_or(999)
+                            }
+                        } else {
+                            10
+                        }
+                    })
+                };
+                *a_slot.borrow_mut() = Some(m_a);
+                *x_slot.borrow_mut() = Some(m_x);
+                *y_slot.borrow_mut() = Some(m_y);
+                *d_slot.borrow_mut() = Some(m_d);
+                *b_slot.borrow_mut() = Some(m_b);
+
+                let txt = memo(move || format!("d={:?},a={:?}", m_d.try_get(), m_a.try_get()));
+                let out = Rc::clone(&strict_probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="go" on:click={move || gate.set(true)}>"Go"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *out.borrow_mut() = Some((m_d.try_get_once_strict(), m_a.try_get_once()));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount switched strict cycle via NeedsRecompute");
+    let r_switch = switched_strict_app
+        .click_label("go")
+        .expect("switch to strict cycle");
+    assert!(
+        r_switch.errors().is_empty(),
+        "switched strict cycle turn errors: {:?}",
+        r_switch.errors()
+    );
+    switched_strict_app
+        .click_label("probe")
+        .expect("probe switched strict cycle");
+    assert_eq!(
+        *strict_probe.borrow(),
+        Some((Err(ReadFault::GraphCycle), Ok(777))),
+        "strict m_d must fail closed with GraphCycle rather than keeping stale Ok(778)"
+    );
+    assert!(
+        switched_strict_app
+            .texts()
+            .iter()
+            .any(|t| t == "d=Err(GraphCycle),a=Ok(777)"),
+        "expected d=Err(GraphCycle),a=Ok(777), got {:?}",
+        switched_strict_app.texts()
+    );
 }

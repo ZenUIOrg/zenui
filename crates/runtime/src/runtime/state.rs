@@ -832,7 +832,6 @@ impl State {
             wave_settled_memos: BTreeMap::new(),
             wave_cycle_roots: BTreeSet::new(),
             wave_active: false,
-            wave_saw_cycle: false,
             free_signals: Vec::new(),
             free_memos: Vec::new(),
             reverse: BTreeMap::new(),

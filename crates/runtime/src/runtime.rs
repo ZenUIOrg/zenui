@@ -1009,9 +1009,8 @@ pub(crate) struct State {
     pub(crate) wave_settled_memos: BTreeMap<u32, u32>,
     /// `settle_memos` 当前选择器波次内已作为捕获环入口（`computing[start]`）提交过的 memo。
     pub(crate) wave_cycle_roots: BTreeSet<u32>,
-    /// 是否处于 `settle_memos` 结算波次，以及本波次是否曾观察到 `cycle` 标记（单调锁存）。
+    /// 是否处于 `settle_memos` 结算波次。
     pub(crate) wave_active: bool,
-    pub(crate) wave_saw_cycle: bool,
     /// 已释放的 Signal/Memo 槽位；复用时递增代际。
     pub(crate) free_signals: Vec<u32>,
     pub(crate) free_memos: Vec<u32>,

@@ -1096,7 +1096,7 @@ impl Runtime {
         }
         let state = self.state.clone();
         context::install(&state, || {
-            with_state(State::begin_memo_wave);
+            let _wave = State::enter_memo_wave(&state);
             let mut selector_waves = 0usize;
             let mut live_quarantined: Option<BTreeSet<u32>> = None;
             let quarantined_owners = with_state(|state| state.quarantined_for_owners(quarantined));
@@ -1156,7 +1156,6 @@ impl Runtime {
                 }
                 break;
             }
-            with_state(State::end_memo_wave);
         });
     }
 

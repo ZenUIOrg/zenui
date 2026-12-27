@@ -279,11 +279,17 @@ impl<T: ReactiveValue> Memo<T> {
     }
 
     /// 严格追踪读取：在 `memo` 计算中注册依赖，毒化 memo 即使保留最后值也返回 typed fault。
+    ///
+    /// 内部过渡缝隙，仅供 `zenui-ui` 安全门控实现使用；后续统一并入 Outcome-as-a-Value 读 API。
+    #[doc(hidden)]
     pub fn try_get_strict(self) -> Result<T, zenui_view::ReadFault> {
         self.read_result(true, true)
     }
 
     /// 严格一次性读取：不注册依赖，毒化 memo 即使保留最后值也返回 typed fault。
+    ///
+    /// 内部过渡缝隙，仅供 `zenui-ui` 安全门控实现使用；后续统一并入 Outcome-as-a-Value 读 API。
+    #[doc(hidden)]
     pub fn try_get_once_strict(self) -> Result<T, zenui_view::ReadFault> {
         self.read_result(false, true)
     }
@@ -1047,6 +1053,7 @@ impl crate::runtime::State {
                     self.memos[index].word.set_recovering_poison(true);
                     self.memos[index].word.set_poisoned(false);
                     self.set_memo_cycle(index, false);
+                    self.wave_cycle_roots.remove(&id);
                     self.memos[index].word.set_dirty(true);
                     self.enqueue_dirty_memo(index, id);
                     self.memo_panics.remove(&id);
@@ -1139,6 +1146,7 @@ impl crate::runtime::State {
             DepsStatus::Settled => {}
             DepsStatus::NeedsRecompute => {
                 let index = self.memo_index(id);
+                self.wave_cycle_roots.remove(&id);
                 self.memos[index].word.set_dirty(true);
                 self.enqueue_dirty_memo(index, id);
                 return Ok(None);
@@ -1284,6 +1292,7 @@ impl crate::runtime::State {
             cell.word.set_dirty(true);
             cell.compute = Some(compute);
             self.set_memo_cycle(index, false);
+            self.wave_cycle_roots.remove(&id);
             self.enqueue_dirty_memo(index, id);
             self.subtree_structure.dirty_memo_epoch =
                 self.subtree_structure.dirty_memo_epoch.wrapping_add(1);
@@ -1318,8 +1327,12 @@ impl crate::runtime::State {
         cell.value = Some(Rc::from(value));
 
         self.replace_memo_deps(id, &frame.deps);
-        if self.wave_active && frame.cycle_entry {
-            self.wave_cycle_roots.insert(id);
+        if self.wave_active {
+            if frame.cycle_entry {
+                self.wave_cycle_roots.insert(id);
+            } else if !self.memos[index].word.cycle() {
+                self.wave_cycle_roots.remove(&id);
+            }
         }
         // 毒化恢复（即使恢复后与旧缓存值相等）也须唤醒严格读下游 memo，使其从安全态恢复；
         // 若存在带 `cycle` 标记的成员，按活跃图可达性跳过同环的已毒化同伴及本波次已作为环
@@ -1411,6 +1424,7 @@ impl crate::runtime::State {
             cell.word.set_dirty(true);
             cell.word.set_poisoned(false);
             self.set_memo_cycle(index, false);
+            self.wave_cycle_roots.remove(&id);
             self.enqueue_dirty_memo(index, id);
             self.subtree_structure.dirty_memo_epoch =
                 self.subtree_structure.dirty_memo_epoch.wrapping_add(1);
@@ -1423,6 +1437,7 @@ impl crate::runtime::State {
             return true;
         }
         let id_in_cycle = self.memos[index].word.cycle();
+        self.wave_cycle_roots.remove(&id);
         let cell = &mut self.memos[index];
         cell.word.set_computing(false);
         cell.word.set_dirty(true);

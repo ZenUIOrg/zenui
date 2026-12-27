@@ -1,6 +1,23 @@
 //! Memo 依赖图可达性、毒化重试探测与环路断裂唤醒。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::DepKey;
+
+/// `settle_memos` 波次生命周期守卫：即使 `PartialEq::eq` 等用户回调异常展开，
+/// 仍保证退出时清空 `wave_active` 与波次集合。
+pub(crate) struct MemoWaveGuard {
+    state: Rc<RefCell<crate::runtime::State>>,
+}
+
+impl Drop for MemoWaveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.end_memo_wave();
+        }
+    }
+}
 
 pub(super) enum PoisonDepsState {
     Settled,
@@ -30,9 +47,6 @@ impl crate::runtime::State {
             cell.word.set_cycle(value);
             if value {
                 self.cycle_memo_count = self.cycle_memo_count.saturating_add(1);
-                if self.wave_active {
-                    self.wave_saw_cycle = true;
-                }
             } else {
                 debug_assert!(self.cycle_memo_count > 0);
                 self.cycle_memo_count = self.cycle_memo_count.saturating_sub(1);
@@ -40,39 +54,42 @@ impl crate::runtime::State {
         }
     }
 
-    pub(crate) fn begin_memo_wave(&mut self) {
-        self.wave_active = true;
-        self.reset_memo_wave();
+    pub(crate) fn enter_memo_wave(state: &Rc<RefCell<Self>>) -> MemoWaveGuard {
+        {
+            let mut s = state.borrow_mut();
+            s.wave_active = true;
+            s.reset_memo_wave();
+        }
+        MemoWaveGuard {
+            state: Rc::clone(state),
+        }
     }
 
     pub(crate) fn reset_memo_wave(&mut self) {
         self.wave_settled_memos.clear();
         self.wave_cycle_roots.clear();
-        self.wave_saw_cycle = self.cycle_memo_count > 0;
     }
 
     pub(crate) fn end_memo_wave(&mut self) {
         self.wave_active = false;
-        self.wave_saw_cycle = false;
         self.wave_settled_memos.clear();
         self.wave_cycle_roots.clear();
     }
 
     /// 在 `settle_memos` 当前选择器波次内登记即将作为顶层根求值的 memo。
     ///
-    /// 首次进入始终允许；若本波次曾观察到捕获环（单调锁存 `wave_saw_cycle`，不因环路中
-    /// 途收敛清零 `cycle_memo_count` 而收缩）且当前节点不在 `wave_cycle_roots` 中，允许其
-    /// 在上游捕获环收敛或毒化屏障传播后有限次重新结算，避免低 ID 下游误报 `GraphCycle`。
+    /// 首次进入始终允许；非环入口节点（不在 `wave_cycle_roots` 中）允许在同波次内有限次
+    /// 重新结算（覆盖捕获环收敛、上游毒化屏障传播与无环图同波次 panic-before-read 恢复
+    /// 等合法二次唤醒场景），同时通过上界与 `wave_cycle_roots` 拦截真正的动态环振荡。
     pub(crate) fn enter_wave_memo(&mut self, id: u32) -> bool {
         let is_cycle_root = self.wave_cycle_roots.contains(&id);
-        let saw_cycle = self.wave_saw_cycle;
         let count = self.wave_settled_memos.entry(id).or_insert(0);
         if *count == 0 {
             *count = 1;
             return true;
         }
         const MAX_ACYCLIC_REVISITS: u32 = 16;
-        if !is_cycle_root && saw_cycle && *count <= MAX_ACYCLIC_REVISITS {
+        if !is_cycle_root && *count <= MAX_ACYCLIC_REVISITS {
             *count += 1;
             true
         } else {
