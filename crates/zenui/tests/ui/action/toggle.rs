@@ -1414,4 +1414,54 @@ fn toggle_group_is_pressed_works_in_event_handlers_without_creation_error() {
         *seen.borrow(),
         vec![(true, false, false), (true, true, false)]
     );
+
+    // 2. `<ToggleGroup>` 内成员动态周转 40 个唯一键：`is_pressed` 派生 memo 归属成员 owner，
+    //    卸载后全部回收，`live_memos` 严格回到基线，零泄漏。
+    let mut churn_rt = Runtime::with_clock(FakeClock::new());
+    churn_rt
+        .mount(|| {
+            let key = signal(String::from("t0"));
+            let show_item = signal(true);
+            let ctx = ToggleGroupContext::new(ToggleGroupValue::default());
+            let dynamic_toggle = zenui::view::Children::from(move || {
+                Ok(MountPlan::new(vec![zenui::view::show(
+                    show_item,
+                    move || {
+                        let k = key.try_get_once().unwrap_or_default();
+                        view! { <Toggle group={ctx} value={k} aria:label="ChurnToggle">"T"</Toggle> }
+                    },
+                    None,
+                )]))
+            });
+            let next_idx = Rc::new(Cell::new(1_u32));
+            view! {
+                <view>
+                    <button aria:label="HideTgChurn" on:click={move |_| show_item.set(false)}>"Hide"</button>
+                    <button
+                        aria:label="ShowNextTgChurn"
+                        on:click={move |_| {
+                            let i = next_idx.get();
+                            next_idx.set(i + 1);
+                            key.set(format!("t{i}"));
+                            show_item.set(true);
+                        }}
+                    >"Next"</button>
+                    <ToggleGroup context={ctx} aria:label="ChurnTg">
+                        {dynamic_toggle}
+                    </ToggleGroup>
+                </view>
+            }
+        })
+        .expect("mount toggle churn");
+
+    let base_memos = churn_rt.memory_report().live_memos;
+    for _ in 0..40 {
+        churn_rt.click_label("HideTgChurn").expect("hide");
+        churn_rt.click_label("ShowNextTgChurn").expect("show next");
+    }
+    let after_memos = churn_rt.memory_report().live_memos;
+    assert_eq!(
+        after_memos, base_memos,
+        "churning Toggle items must not leak is_pressed memos onto group owner (base={base_memos}, after={after_memos})"
+    );
 }

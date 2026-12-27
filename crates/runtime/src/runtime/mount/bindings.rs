@@ -420,6 +420,31 @@ impl Drop for ElementScratchGuard {
     }
 }
 
+/// 标记 `<Show>`/`<For>` 正在求值自身 `when`/`each` 来源的 RAII 守卫。
+pub(super) struct StructureSourceEvalGuard {
+    previous: Option<NodeRef>,
+}
+
+impl StructureSourceEvalGuard {
+    pub(super) fn enter(node: NodeRef) -> Self {
+        let previous = with_state(|state| {
+            state
+                .subtree_structure
+                .evaluating_structure_source
+                .replace(node)
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for StructureSourceEvalGuard {
+    fn drop(&mut self) {
+        with_state(|state| {
+            state.subtree_structure.evaluating_structure_source = self.previous;
+        });
+    }
+}
+
 /// 刷新期间临时借出 Show payload；返回或 unwind 时放回同一个槽位。
 pub(super) struct ShowPayloadGuard {
     pub(super) payload: u32,
@@ -434,8 +459,17 @@ impl ShowPayloadGuard {
 
 impl Drop for ShowPayloadGuard {
     fn drop(&mut self) {
-        if let Some(data) = self.data.take() {
-            with_state(|state| state.nodes.put_show(self.payload, data));
+        if let Some(mut data) = self.data.take() {
+            with_state(|state| {
+                if state
+                    .subtree_structure
+                    .pending_structure_round_resets
+                    .remove(&data.node)
+                {
+                    data.structure_round = u64::MAX;
+                }
+                state.nodes.put_show(self.payload, data);
+            });
         }
     }
 }
@@ -454,8 +488,17 @@ impl ForPayloadGuard {
 
 impl Drop for ForPayloadGuard {
     fn drop(&mut self) {
-        if let Some(data) = self.data.take() {
-            with_state(|state| state.nodes.put_for(self.payload, data));
+        if let Some(mut data) = self.data.take() {
+            with_state(|state| {
+                if state
+                    .subtree_structure
+                    .pending_structure_round_resets
+                    .remove(&data.node)
+                {
+                    data.structure_round = u64::MAX;
+                }
+                state.nodes.put_for(self.payload, data);
+            });
         }
     }
 }

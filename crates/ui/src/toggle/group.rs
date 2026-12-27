@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -15,7 +14,7 @@ use zenui_behavior::toggle_group::{
 use zenui_macro::{component, view};
 use zenui_runtime::{
     DeadlineSource, DeadlineSourceError, ElementRef, ElementRefError, Key, Memo, MountError, Once,
-    Owner, PreparedDeadlines, Read, Signal, element_ref, memo, memo_in, mount_cx, signal,
+    Owner, PreparedDeadlines, Read, Signal, element_ref, memo, mount_cx, signal,
 };
 #[allow(
     unused_imports,
@@ -224,14 +223,11 @@ impl Drop for TransitionGuard<'_> {
 }
 
 pub(super) struct ToggleGroupCore {
-    owner: Option<Owner>,
     pub(super) root: ElementRef,
     source: ToggleGroupValue,
     local_values: Signal<Vec<String>>,
     /// 缓存的响应式值读源（仅持有 `Weak<ToggleGroupCore>`，无循环引用且跨阶段安全）。
     values_read: OnceCell<Read<Vec<String>>>,
-    /// 按成员键缓存的响应式按下读源（闭包仅持有 `Weak<ToggleGroupCore>`，无循环引用且跨阶段安全）。
-    pressed_reads: RefCell<BTreeMap<String, Read<bool>>>,
     /// 成员与 tab stop 变更修订号，驱动各成员 `tab-index` 响应式更新。
     stop_version: Signal<u64>,
     /// 挂载/卸载期纯本地递增的成员列表代际（不触碰 Signal::set，避免挂载/cleanup 期违例）。
@@ -324,12 +320,10 @@ impl ToggleGroupCore {
         let model = ToggleGroupModel::new(config, Vec::new(), initial.clone());
         let disabled_read = disabled.as_fail_closed_read();
         Self {
-            owner: mount_cx().ok().map(|cx| cx.owner()),
             root: element_ref(),
             source: value,
             local_values: signal(initial),
             values_read: OnceCell::new(),
-            pressed_reads: RefCell::new(BTreeMap::new()),
             stop_version: signal(0),
             roster_epoch: Cell::new(0),
             synced_epoch: Cell::new(0),
@@ -923,28 +917,19 @@ impl ToggleGroupContext {
             .unwrap_or_else(|| Read::Static(Vec::new()))
     }
 
-    /// 判断指定键当前是否被按下（挂载期缓存响应式读源，事件/非挂载阶段零分配无错误返回当前值）。
+    /// 判断指定键当前是否被按下（挂载期按调用方 owner 派生响应式读源并随卸载回收；
+    /// 事件/非挂载阶段零分配无错误返回当前值）。
     pub fn is_pressed(&self, value: impl Into<String>) -> Read<bool> {
         let Some(core) = self.slot.get() else {
             return Read::Static(false);
         };
         let target = value.into();
-        if let Some(cached) = core.pressed_reads.borrow().get(&target) {
-            return cached.clone();
-        }
-        if mount_cx().is_ok()
-            && let Some(owner) = core.owner
-        {
+        if mount_cx().is_ok() {
             let weak = Rc::downgrade(&core);
-            let key = target.clone();
-            if let Ok(m) = memo_in(owner, move || {
+            return Read::from(memo(move || {
                 weak.upgrade()
-                    .is_some_and(|c| c.values_tracked().iter().any(|v| v == &key))
-            }) {
-                let read = Read::from(m);
-                core.pressed_reads.borrow_mut().insert(target, read.clone());
-                return read;
-            }
+                    .is_some_and(|c| c.values_tracked().iter().any(|v| v == &target))
+            }));
         }
         Read::Static(core.values_tracked().iter().any(|v| v == &target))
     }

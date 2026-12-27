@@ -587,10 +587,24 @@ impl SliderCore {
         }
     }
 
+    /// 仅在已无任何活动 `DragSession` 时清理残留的 `dragging_thumb` 与捕获
+    /// （例如 `unregister_thumb` 已清空 `self.drag`）；存在另一指针/控件的活动会话时
+    /// 绝不误清或释放捕获，避免第二指针劫持主拖拽。
+    fn clear_stale_drag_marker(&self) {
+        if self.drag.borrow().is_none()
+            && self.dragging_thumb.try_get_once().ok().flatten().is_some()
+        {
+            let _ = self.control_ref.release_pointer();
+            self.dragging_thumb.set(None);
+        }
+    }
+
     pub(crate) fn cancel_active_drag(&self) {
         if self.drag.borrow_mut().take().is_some() {
             let _ = self.control_ref.release_pointer();
             self.dragging_thumb.set(None);
+        } else {
+            self.clear_stale_drag_marker();
         }
     }
 
@@ -711,10 +725,7 @@ impl SliderCore {
                     let guard = self.drag.borrow();
                     let Some(session) = guard.as_ref() else {
                         drop(guard);
-                        if self.dragging_thumb.try_get_once().ok().flatten().is_some() {
-                            let _ = self.control_ref.release_pointer();
-                            self.dragging_thumb.set(None);
-                        }
+                        self.clear_stale_drag_marker();
                         return false;
                     };
                     if session.pointer_id != pointer_id || session.control_id != control_id {
@@ -833,10 +844,7 @@ impl SliderCore {
                     }
                 };
                 let Some(session) = finished else {
-                    if self.dragging_thumb.try_get_once().ok().flatten().is_some() {
-                        let _ = self.control_ref.release_pointer();
-                        self.dragging_thumb.set(None);
-                    }
+                    self.clear_stale_drag_marker();
                     return false;
                 };
                 let invalidated = session.invalidated_by_gate.get();
@@ -898,10 +906,7 @@ impl SliderCore {
             self.dragging_thumb.set(None);
             true
         } else {
-            if self.dragging_thumb.try_get_once().ok().flatten().is_some() {
-                let _ = self.control_ref.release_pointer();
-                self.dragging_thumb.set(None);
-            }
+            self.clear_stale_drag_marker();
             false
         }
     }

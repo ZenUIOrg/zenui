@@ -1389,4 +1389,53 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
         vec![Ok(true), Ok(false)],
         "clean downstream memo behind a cached poisoned middle memo must observe upstream recovery"
     );
+
+    // 4. 已缓存成环 memo 的连续两次非严格读取必须幂等（均返回 GraphCycle，不依赖求值顺序）。
+    type ReadPair = (Result<i32, ReadFault>, Result<i32, ReadFault>);
+    let idempotent_reads: Rc<RefCell<Option<ReadPair>>> = Rc::new(RefCell::new(None));
+    let mut idem_app = Runtime::with_clock(FakeClock::new());
+    idem_app
+        .mount({
+            let idempotent_reads = Rc::clone(&idempotent_reads);
+            move || {
+                let mode = signal(2_u8);
+                let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let m_a = {
+                    let b_slot = Rc::clone(&b_slot);
+                    memo(move || match mode.get() {
+                        0 => b_slot.borrow().expect("b").get(),
+                        _ => 42,
+                    })
+                };
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || a_slot.borrow().expect("a").get())
+                };
+                *a_slot.borrow_mut() = Some(m_a);
+                *b_slot.borrow_mut() = Some(m_b);
+                assert_eq!(m_b.try_get_once(), Ok(42));
+                let out = Rc::clone(&idempotent_reads);
+                view! {
+                    <view>
+                        <button
+                            aria:label="double-read"
+                            on:click={move || {
+                                mode.set(0);
+                                let first = m_a.try_get_once();
+                                let second = m_a.try_get_once();
+                                *out.borrow_mut() = Some((first, second));
+                            }}
+                        >"DoubleRead"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount idempotent");
+    idem_app.click_label("double-read").expect("double read");
+    assert_eq!(
+        *idempotent_reads.borrow(),
+        Some((Err(ReadFault::GraphCycle), Err(ReadFault::GraphCycle))),
+        "repeated non-strict reads of a cached cyclic memo must be idempotent GraphCycle"
+    );
 }

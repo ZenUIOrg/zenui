@@ -2483,4 +2483,90 @@ fn post_structure_quarantine_releases_for_rows_and_non_turn_refresh_resets_focus
             keys[idx + 1]
         );
     }
+
+    // 3. 祖先 `<Show>` 在遍历子分支期间因兄弟卸载 + 惰性重算被失效：
+    //    `StructureSourceEvalGuard` 只豁免自身 `source.evaluate()`，祖先失效必须推进 epoch 并清 `structure_round` 同 turn 收敛。
+    let mut ancestor_app = Runtime::with_clock(FakeClock::new());
+    ancestor_app
+        .mount(|| {
+            let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+            let kick = signal(0_u8);
+            let show_b = signal(true);
+            let show_c = signal(false);
+            let outer_when = {
+                let sig_slot = Rc::clone(&sig_slot);
+                memo(move || {
+                    let _ = kick.get();
+                    sig_slot.borrow().is_none_or(|s| s.try_get().is_ok())
+                })
+            };
+            let outer_show = {
+                let sig_slot = Rc::clone(&sig_slot);
+                zenui_view::Children::from(move || {
+                    let sig_slot = Rc::clone(&sig_slot);
+                    Ok(MountPlan::new(vec![zenui_view::show(
+                        outer_when,
+                        move || {
+                            let sig_slot = Rc::clone(&sig_slot);
+                            let show_b_view = zenui_view::Children::from(move || {
+                                let sig_slot = Rc::clone(&sig_slot);
+                                Ok(MountPlan::new(vec![zenui_view::show(
+                                    show_b,
+                                    move || {
+                                        let inner_sig = signal(true);
+                                        *sig_slot.borrow_mut() = Some(inner_sig);
+                                        view! { <text>"inner-b"</text> }
+                                    },
+                                    None,
+                                )]))
+                            });
+                            let show_c_view = zenui_view::Children::from(move || {
+                                Ok(MountPlan::new(vec![zenui_view::show(
+                                    show_c,
+                                    move || {
+                                        let txt =
+                                            memo(move || format!("outer={}", outer_when.get()));
+                                        view! { <text>{txt}</text> }
+                                    },
+                                    None,
+                                )]))
+                            });
+                            view! {
+                                <view>
+                                    <text>"outer-alive"</text>
+                                    {show_b_view}
+                                    {show_c_view}
+                                </view>
+                            }
+                        },
+                        None,
+                    )]))
+                })
+            };
+            view! {
+                <view>
+                    {outer_show}
+                    <button aria:label="kick" on:click={move || kick.set(1)}>"Kick"</button>
+                    <button
+                        aria:label="drop-and-read"
+                        on:click={move || {
+                            show_b.set(false);
+                            show_c.set(true);
+                        }}
+                    >"DropAndRead"</button>
+                </view>
+            }
+        })
+        .expect("mount ancestor invalidation");
+
+    ancestor_app.click_label("kick").expect("kick");
+    assert!(ancestor_app.texts().iter().any(|t| t == "outer-alive"));
+    ancestor_app
+        .click_label("drop-and-read")
+        .expect("drop b and read outer_when in c");
+    assert!(
+        !ancestor_app.texts().iter().any(|t| t == "outer-alive"),
+        "ancestor Show invalidated while its payload was taken for child traversal must unmount in the same turn: {:?}",
+        ancestor_app.texts()
+    );
 }

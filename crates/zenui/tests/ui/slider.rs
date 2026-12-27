@@ -2403,4 +2403,99 @@ fn slider_self_disabling_track_press_reports_zero_turn_errors() {
             .and_then(SnapshotAttr::as_bool),
         Some(false)
     );
+
+    // 2. 主指针 1 活动拖拽期间，第二指针 2 派发 Down / Move / Up / Cancel 均必须被忽略：
+    //    `data-dragging` 全程保持 true，不释放主指针捕获，最终主指针 1 抬起正常提交 on_value_commit。
+    let commits: Rc<RefCell<Vec<Vec<f64>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut p2_rt = Runtime::with_clock(FakeClock::new());
+    p2_rt
+        .mount({
+            let commits = Rc::clone(&commits);
+            move || {
+                let ctx = SliderContext::builder(20.0)
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .on_value_commit(SliderCommit::new(move |vals, _| {
+                        commits.borrow_mut().push(vals.to_vec());
+                    }))
+                    .build();
+                view! {
+                    <Slider context={ctx} aria:label="P2Root">
+                        <SliderControl context={ctx} aria:label="P2Ctrl">
+                            <SliderTrack context={ctx}>
+                                <SliderIndicator context={ctx} />
+                                <SliderThumb context={ctx} index={0usize} aria:label="P2Thumb" />
+                            </SliderTrack>
+                        </SliderControl>
+                    </Slider>
+                }
+            }
+        })
+        .expect("mount p2 slider");
+
+    let p2_ctrl = element(&snapshot(&p2_rt), "P2Ctrl").id();
+    p2_rt
+        .dispatch_pointer(pointer_input(
+            &p2_rt,
+            PointerEventKind::Down,
+            120.0,
+            12.0,
+            Some(hit(p2_ctrl, TRACK)),
+            10,
+        ))
+        .expect("p1 down");
+    p2_rt
+        .dispatch_pointer(pointer_input(
+            &p2_rt,
+            PointerEventKind::Move,
+            160.0,
+            12.0,
+            Some(hit(p2_ctrl, TRACK)),
+            20,
+        ))
+        .expect("p1 move");
+
+    for kind in [
+        PointerEventKind::Down,
+        PointerEventKind::Move,
+        PointerEventKind::Up,
+        PointerEventKind::Cancel,
+    ] {
+        let mut stray = PointerInput::new(kind, 2, PointerType::Touch, Point::new(40.0, 12.0))
+            .with_hit_path(Some(hit(p2_ctrl, TRACK)));
+        if matches!(kind, PointerEventKind::Down | PointerEventKind::Up) {
+            stray = stray.with_button(Some(MouseButton::Primary));
+        }
+        p2_rt.dispatch_pointer(stray).expect("stray p2 event");
+        assert_eq!(
+            element(&snapshot(&p2_rt), "P2Root")
+                .attr("data-dragging")
+                .and_then(SnapshotAttr::as_bool),
+            Some(true),
+            "second-pointer {kind:?} must not cancel or hijack active primary drag"
+        );
+    }
+
+    p2_rt
+        .dispatch_pointer(pointer_input(
+            &p2_rt,
+            PointerEventKind::Up,
+            160.0,
+            12.0,
+            Some(hit(p2_ctrl, TRACK)),
+            30,
+        ))
+        .expect("p1 up");
+    assert_eq!(
+        element(&snapshot(&p2_rt), "P2Root")
+            .attr("data-dragging")
+            .and_then(SnapshotAttr::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        *commits.borrow(),
+        vec![vec![80.0]],
+        "primary pointer Up after ignored second-pointer events must still commit [80.0]"
+    );
 }

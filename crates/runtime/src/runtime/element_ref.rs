@@ -27,6 +27,12 @@ pub(crate) struct SubtreeStructureState {
     pub(crate) created_memo_epoch: u64,
     /// 值阶段刷新守卫标志：防止 Phase 2 借出树期间的惰性 memo 评估向 `pending_refs` 误塞通知。
     pub(crate) in_value_refresh: bool,
+    /// 当前正在执行 `source.evaluate()` 的 `<Show>`/`<For>` 节点：仅该节点自身的惰性重算
+    /// 回调不推进 `structure_invalidation_epoch`，避免无意义重入。
+    pub(crate) evaluating_structure_source: Option<NodeRef>,
+    /// 载荷借出期间收到真实响应式失效的祖先 `<Show>`/`<For>` 节点集合，在守卫归还载荷时
+    /// 清除其 `structure_round` 以便同一 turn 的下一结构轮次立即收敛。
+    pub(crate) pending_structure_round_resets: BTreeSet<NodeRef>,
 }
 
 /// 子树结构待派发队列的回滚标记，用于撤销失败的拟议结构挂载。

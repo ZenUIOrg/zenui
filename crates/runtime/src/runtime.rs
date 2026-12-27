@@ -1018,6 +1018,7 @@ pub(crate) struct State {
     /// `memo_deps_unsettled` 的复用工作区；避免每次绑定检查都分配集合。
     pub(crate) memo_walk_stack: RefCell<Vec<u32>>,
     pub(crate) memo_walk_seen: RefCell<Vec<u32>>,
+    pub(crate) memo_poison_scratch: RefCell<Vec<u32>>,
     pub(crate) memo_walk_stamp: Cell<u32>,
     pub(crate) computing: Vec<(u32, Vec<DepKey>)>,
     pub(crate) once_reads: u64,

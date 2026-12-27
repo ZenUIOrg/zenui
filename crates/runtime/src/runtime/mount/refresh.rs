@@ -5,6 +5,7 @@ use super::super::turn::*;
 use super::super::*;
 use super::bindings::{
     ChildrenGuard, ChildrenOwner, ForPayloadGuard, OutgoingOwnersGuard, ShowPayloadGuard,
+    StructureSourceEvalGuard,
 };
 use super::clear_history_in_nodes;
 
@@ -622,7 +623,11 @@ impl Runtime {
             with_state(|state| {
                 state.binding_evaluations = state.binding_evaluations.saturating_add(1);
             });
-            match source.evaluate::<bool>() {
+            let eval_result = {
+                let _eval = StructureSourceEvalGuard::enter(node);
+                source.evaluate::<bool>()
+            };
+            match eval_result {
                 ReadValue::Value(value) => {
                     let changed = committed != Some(value);
                     // 若条件源是延迟重算的 memo，其 `finish_memo` 可能顺带重新标脏本节点；
@@ -908,7 +913,11 @@ impl Runtime {
                     with_state(|state| {
                         state.binding_evaluations = state.binding_evaluations.saturating_add(1);
                     });
-                    match source.evaluate::<RowSet>() {
+                    let eval_result = {
+                        let _eval = StructureSourceEvalGuard::enter(node);
+                        source.evaluate::<RowSet>()
+                    };
+                    match eval_result {
                         ReadValue::Value(next) => {
                             let changed = committed.as_ref() != Some(&next);
                             // 若行集源是延迟重算的 memo，其 `finish_memo` 可能顺带重新标脏本节点；

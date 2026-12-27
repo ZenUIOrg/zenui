@@ -837,6 +837,7 @@ impl State {
             dirty_structure_nodes: BTreeSet::new(),
             memo_walk_stack: RefCell::new(Vec::new()),
             memo_walk_seen: RefCell::new(Vec::new()),
+            memo_poison_scratch: RefCell::new(Vec::new()),
             memo_walk_stamp: Cell::new(0),
             computing: Vec::new(),
             once_reads: 0,
@@ -1882,7 +1883,13 @@ impl State {
     /// 使由 `SubtreeStructure` 观察者新触发的 `<Show>`/`<For>` 能在同一 turn 内立即收敛。
     pub(crate) fn invalidate_structure_node(&mut self, tree: TreeKey, node: NodeRef) {
         self.mark_structure_node_dirty(tree, node);
-        let mut currently_taken = false;
+        let self_eval = self.subtree_structure.evaluating_structure_source == Some(node);
+        if !self_eval {
+            self.subtree_structure.structure_invalidation_epoch = self
+                .subtree_structure
+                .structure_invalidation_epoch
+                .wrapping_add(1);
+        }
         if let Ok(slot) = self.nodes.get(node)
             && slot.payload != NO_PAYLOAD
         {
@@ -1890,25 +1897,23 @@ impl State {
                 Some(NodeKindTag::Show) => {
                     if let Some(show) = self.nodes.show_mut_opt(slot.payload) {
                         show.structure_round = u64::MAX;
-                    } else {
-                        currently_taken = true;
+                    } else if !self_eval {
+                        self.subtree_structure
+                            .pending_structure_round_resets
+                            .insert(node);
                     }
                 }
                 Some(NodeKindTag::For) => {
                     if let Some(for_node) = self.nodes.for_node_mut_opt(slot.payload) {
                         for_node.structure_round = u64::MAX;
-                    } else {
-                        currently_taken = true;
+                    } else if !self_eval {
+                        self.subtree_structure
+                            .pending_structure_round_resets
+                            .insert(node);
                     }
                 }
                 _ => {}
             }
-        }
-        if !currently_taken {
-            self.subtree_structure.structure_invalidation_epoch = self
-                .subtree_structure
-                .structure_invalidation_epoch
-                .wrapping_add(1);
         }
     }
 

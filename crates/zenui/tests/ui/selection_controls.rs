@@ -2168,4 +2168,57 @@ fn self_disabling_callbacks_keep_clean_turns_and_radio_is_checked_works_in_event
         *event_checks.borrow(),
         vec![(true, false, false), (false, true, false)]
     );
+
+    // 3. `<RadioGroup>` 内动态周转 40 个唯一键：`is_checked` 派生 memo 归属成员 owner，
+    //    卸载后全部回收，`live_memos` 严格回到基线，零泄漏。
+    let mut churn_rt = Runtime::with_clock(FakeClock::new());
+    churn_rt
+        .mount(|| {
+            let key = signal(String::from("k0"));
+            let show_item = signal(true);
+            let ctx = RadioGroupContext::new(None::<String>);
+            let dynamic_radio = zenui::view::Children::from(move || {
+                Ok(MountPlan::new(vec![zenui::view::show(
+                    show_item,
+                    move || {
+                        let k = key.try_get_once().unwrap_or_default();
+                        view! { <Radio context={ctx} value={k} aria:label="ChurnRadio" /> }
+                    },
+                    None,
+                )]))
+            });
+            let next_idx = Rc::new(Cell::new(1_u32));
+            view! {
+                <view>
+                    <button
+                        aria:label="HideChurn"
+                        on:click={move |_| show_item.set(false)}
+                    >"Hide"</button>
+                    <button
+                        aria:label="ShowNextChurn"
+                        on:click={move |_| {
+                            let i = next_idx.get();
+                            next_idx.set(i + 1);
+                            key.set(format!("k{i}"));
+                            show_item.set(true);
+                        }}
+                    >"ShowNext"</button>
+                    <RadioGroup context={ctx} aria:label="ChurnRg">
+                        {dynamic_radio}
+                    </RadioGroup>
+                </view>
+            }
+        })
+        .expect("mount radio churn");
+
+    let base_memos = churn_rt.memory_report().live_memos;
+    for _ in 0..40 {
+        churn_rt.click_label("HideChurn").expect("hide");
+        churn_rt.click_label("ShowNextChurn").expect("show next");
+    }
+    let after_memos = churn_rt.memory_report().live_memos;
+    assert_eq!(
+        after_memos, base_memos,
+        "churning Radio items must not leak is_checked memos onto group owner (base={base_memos}, after={after_memos})"
+    );
 }

@@ -1049,7 +1049,7 @@ impl crate::runtime::State {
             if track && self.phase == Phase::Memo && self.caller_can_track_memo(id) {
                 self.note_dep(DepKey::Memo(id));
             }
-            if fault_on_poison {
+            if fault_on_poison || is_cycle {
                 return Err(if is_cycle {
                     zenui_view::ReadFault::GraphCycle
                 } else {
@@ -1092,8 +1092,7 @@ impl crate::runtime::State {
     /// 一个仍 clean 的下游 memo 时，必须沿订阅边确认上游已经结算，否则会拿到
     /// 旧缓存。这里只遍历 memo 边，源（Signal/Field/Rows）的变化已经直接标脏。
     pub(crate) fn memo_deps_unsettled(&self, id: u32) -> bool {
-        let mut poisoned_with_cache: Vec<u32> = Vec::new();
-        let direct_unsettled = {
+        let (direct_unsettled, poisoned_len) = {
             // 复用 State 上的工作区：绑定刷新每帧都会调用这里，不能按调用分配
             // 集合。`seen` 用 stamp 标记访问，仅在 stamp 回绕时清零一次，避免 O(M) memset。
             let mut stamp = self.memo_walk_stamp.get().wrapping_add(1);
@@ -1108,6 +1107,8 @@ impl crate::runtime::State {
             }
             let mut stack = self.memo_walk_stack.borrow_mut();
             stack.clear();
+            let mut poisoned_with_cache = self.memo_poison_scratch.borrow_mut();
+            poisoned_with_cache.clear();
             let list = self.memos[self.memo_index(id)].word.list();
             stack.extend(
                 self.memo_deps
@@ -1155,17 +1156,21 @@ impl crate::runtime::State {
                         }),
                 );
             }
-            unsettled
+            (unsettled, poisoned_with_cache.len())
         };
         if direct_unsettled {
             return true;
         }
-        poisoned_with_cache.into_iter().any(|p| {
-            matches!(
+        for i in 0..poisoned_len {
+            let p = self.memo_poison_scratch.borrow()[i];
+            if matches!(
                 self.poison_deps_state(p),
                 PoisonDepsState::Retry | PoisonDepsState::HitsComputing(_)
-            )
-        })
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 探测已毒化 memo `id` 的传递上游：区分稳态、应清毒重试，或命中当前计算栈祖先。
