@@ -650,14 +650,50 @@ impl ReadSlot {
         matches!(self, Self::Static | Self::Once(_))
     }
 
-    /// 动态来源的依赖键；静态/once 不参与订阅。
-    pub(crate) const fn dep_key(self) -> Option<crate::context::DepKey> {
+    /// 将动态绑定槽解析为 4 B 紧凑依赖键（字段按需惰性驻留）；静态/once 返回 `None`。
+    pub(crate) fn compact_dep(
+        self,
+        state: &mut crate::runtime::State,
+    ) -> Option<crate::reactive::compact_dep::CompactDep> {
         match self {
             Self::Static | Self::Once(_) => None,
-            Self::Signal(source) => Some(crate::context::DepKey::Signal(source.id)),
-            Self::Memo(source) => Some(crate::context::DepKey::Memo(source.id)),
-            Self::Field(key) => Some(crate::context::DepKey::Field(key)),
+            Self::Signal(source) => {
+                if source.id == crate::signal::REJECTED_SOURCE {
+                    None
+                } else {
+                    Some(crate::reactive::compact_dep::CompactDep::signal(source.id))
+                }
+            }
+            Self::Memo(source) => {
+                if source.id == crate::signal::REJECTED_SOURCE {
+                    None
+                } else {
+                    Some(crate::reactive::compact_dep::CompactDep::memo(source.id))
+                }
+            }
+            Self::Field(key) => {
+                let fid = state
+                    .reactive
+                    .fields
+                    .intern(crate::reactive::compact_dep::CompactFieldKey::from_field_key(key));
+                Some(crate::reactive::compact_dep::CompactDep::field(fid))
+            }
         }
+    }
+
+    /// 若来源是处于 `Check | Dirty` 态的存活 `Memo`，先执行按需验证/结算，
+    /// 使紧随其后的 `change_epoch` 比较能对菱形早截断实现零绑定求值跳过。
+    pub(crate) fn ensure_clean(self) {
+        let Self::Memo(source) = self else {
+            return;
+        };
+        if source.id == crate::signal::REJECTED_SOURCE {
+            return;
+        }
+        let Some(state_rc) = crate::context::current_state() else {
+            return;
+        };
+        crate::reactive::engine::ensure_memo_clean(&state_rc, source.id, source.generation);
     }
 }
 
@@ -710,25 +746,28 @@ impl ReadSlot {
         match self {
             Self::Static | Self::Once(_) => None,
             Self::Signal(source) => Some(state.source_write_epoch(source)),
-            Self::Memo(source) => Some(state.source_memo_revision(source)),
+            Self::Memo(source) => Some(state.source_memo_value_rev(source)),
             Self::Field(key) => Some(state.field_write_epoch(key)),
         }
     }
 
-    /// 来源 memo 是否仍有未结算的脏状态。
+    /// 来源 memo 是否仍有未结算的脏状态或非 `Value` 结果（`Panicked`/`Cycle`/`Uninit`）。
     ///
-    /// 值变化代数只在 memo 完成计算后推进；dirty 但尚未结算的 memo 必须
-    /// 通过绑定求值触发的读取路径补救，不能按代数相等跳过。
+    /// 处于 `Check | Dirty` 或故障态的 memo 不能按代数相等跳过求值。
     pub(crate) fn is_dirty(self, state: &crate::runtime::State) -> bool {
         let Self::Memo(source) = self else {
             return false;
         };
-        state.memos.get(source.id as usize).is_none_or(|cell| {
-            cell.word.disposed()
-                || cell.generation != source.generation
-                || cell.word.dirty()
-                || cell.word.computing()
-        }) || state.memo_deps_unsettled(source.id)
+        state
+            .reactive
+            .memos_hot
+            .get(source.id as usize)
+            .is_none_or(|hot| {
+                hot.disposed()
+                    || hot.generation != source.generation
+                    || hot.state() != crate::reactive::graph::MemoState::Clean
+                    || hot.outcome() != crate::reactive::graph::MemoOutcome::Value
+            })
     }
 
     /// 来源是否已经释放；释放不推进值变化代数，跳过求值前必须单独检查。
@@ -738,49 +777,38 @@ impl ReadSlot {
         match self {
             Self::Static | Self::Once(_) => false,
             Self::Signal(source) => state
-                .signals
+                .reactive
+                .signals_hot
                 .get(source.id as usize)
-                .is_none_or(|cell| cell.disposed || cell.generation != source.generation),
+                .is_none_or(|hot| hot.disposed() || hot.generation != source.generation),
             Self::Memo(source) => state
-                .memos
+                .reactive
+                .memos_hot
                 .get(source.id as usize)
-                .is_none_or(|cell| cell.word.disposed() || cell.generation != source.generation),
+                .is_none_or(|hot| hot.disposed() || hot.generation != source.generation),
             Self::Field(_) => false,
         }
     }
 
-    /// 值变化代数：只有值真的改变才推进。
+    /// 值变化代数：只有值或结果态真的改变才推进。
     ///
-    /// 绑定刷新用它判断能否跳过求值；memo 的相等重算不推进 revision，
+    /// 绑定刷新用它判断能否跳过求值；memo 的相等重算不推进 `outcome_rev`，
     /// 因此下游绑定也不需要重算。
     pub(crate) fn change_epoch(self, state: &crate::runtime::State) -> Option<u64> {
         match self {
             Self::Static | Self::Once(_) => None,
             Self::Signal(source) => Some(
-                // 槽位复用后旧来源不再对应任何写入代数；按 0 处理，实际
-                // 拦截由 is_disposed 的代际校验完成。
-                if state
-                    .signals
-                    .get(source.id as usize)
-                    .is_none_or(|cell| cell.disposed || cell.generation != source.generation)
-                {
-                    0
-                } else {
-                    state
-                        .write_epochs
-                        .get(&crate::context::DepKey::Signal(source.id))
-                        .copied()
-                        .unwrap_or(0)
-                },
-            ),
-            Self::Memo(source) => Some(state.source_memo_revision(source)),
-            Self::Field(key) => Some(
                 state
-                    .write_epochs
-                    .get(&crate::context::DepKey::Field(key))
-                    .copied()
-                    .unwrap_or(0),
+                    .reactive
+                    .signals_hot
+                    .get(source.id as usize)
+                    .filter(|hot| !hot.disposed() && hot.generation == source.generation)
+                    .map_or(0, |hot| hot.version),
             ),
+            Self::Memo(source) => Some(state.source_memo_outcome_rev(source)),
+            Self::Field(key) => Some(state.reactive.fields.version_of_key(
+                crate::reactive::compact_dep::CompactFieldKey::from_field_key(key),
+            )),
         }
     }
 }
@@ -1700,31 +1728,6 @@ impl BindingPatchLog {
     }
 }
 
-/// 绑定消费者的打包引用；`State::consumers` 把来源 DepKey 映射到它们。
-///
-/// 固定 16 B：NodeRef 8 B + PartId 2 B + kind/padding。
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(crate) struct ConsumerRef {
-    node: NodeRef,
-    part: u16,
-    kind: ConsumerKind,
-}
-
-impl ConsumerRef {
-    pub(crate) const fn new(node: NodeRef, part: u16, kind: ConsumerKind) -> Self {
-        Self { node, part, kind }
-    }
-
-    pub(crate) const fn node(self) -> NodeRef {
-        self.node
-    }
-
-    pub(crate) const fn kind(self) -> ConsumerKind {
-        self.kind
-    }
-}
-
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum ConsumerKind {
@@ -1736,12 +1739,10 @@ pub(crate) enum ConsumerKind {
     Editor = 2,
 }
 
-const _: () = assert!(std::mem::size_of::<ConsumerRef>() == 16);
-
 /// 挂载期把公开读源转成绑定槽。
 ///
 /// `Static`/`Once` 的值在这里写入绑定槽的当前值，之后不再求值；动态源只
-/// 保存带 generation 的来源描述。静态值没有依赖，也不注册 `DepKey`。
+/// 保存带 generation 的来源描述。静态值没有依赖，也不注册紧凑依赖边。
 pub(crate) fn read_into_binding<T: BindingValue>(
     read: Read<T>,
     table: &mut BindingTable,

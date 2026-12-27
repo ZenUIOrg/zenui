@@ -21,8 +21,9 @@ pub enum ReadValue<T> {
 pub enum ReadFault {
     /// 行已经不存在；绑定保留最后一次成功值。
     FieldMissing(FieldError),
-    /// memo 计算 panic：常规读取在没有最后已提交值时返回此 fault；
-    /// 绑定求值与安全门控等严格读路径在非环路毒化期间即使仍有旧缓存值也返回此 fault（环路毒化返回 `GraphCycle`）。
+    /// memo 计算 panic：可失败读取（`try_get` / `try_get_once` / `try_with` / `Read`）与绑定求值
+    /// 在非环路毒化期间一律返回此 fault（环路毒化返回 `GraphCycle`）；`Memo::get` / `Memo::with`
+    /// 在存在最后已提交值时保留最后值，否则 panic。
     ComputedPanicked,
     /// memo 读取形成环。
     GraphCycle,
@@ -114,14 +115,6 @@ pub enum ReadIdentity {
 pub trait ReadSource<T>: fmt::Debug {
     fn read_once(&self) -> Result<T, ReadFault>;
     fn read_tracked(&self) -> Result<T, ReadFault>;
-    /// 严格一次性读取：毒化 memo 即使保留最后值也返回 typed `ReadFault`，供安全门控失败关闭使用。
-    fn read_once_strict(&self) -> Result<T, ReadFault> {
-        self.read_once()
-    }
-    /// 严格追踪读取：在 `memo` 中注册依赖，毒化 memo 即使保留最后值也返回 typed `ReadFault`。
-    fn read_tracked_strict(&self) -> Result<T, ReadFault> {
-        self.read_tracked()
-    }
     fn identity(&self) -> ReadIdentity;
 }
 
@@ -168,57 +161,34 @@ impl<T> Read<T> {
         Self::Dynamic(source)
     }
 
-    /// 组件 setup 的一次性读取（行字段走不注册依赖的读取）。
+    /// 当前读源是否为静态或一次性快照（不会在挂载后触发响应式更新）。
+    pub const fn is_static(&self) -> bool {
+        !matches!(self, Self::Dynamic(_))
+    }
+}
+
+impl<T: Clone> Read<T> {
+    /// 组件 setup 与事件处理器的一次性读取（不注册依赖）。
     ///
     /// 失败实现 `From<ReadFault> for MountError`，因此组件里可以直接写
-    /// `read.read_once()?` 把 typed fault 交给挂载错误通道。
-    pub fn read_once(self) -> Result<T, ReadFault> {
+    /// `read.read_once()?` 把 typed fault 交给挂载错误通道。上游 `Memo` 处于
+    /// 毒化或成环态时严格返回 typed `ReadFault`。
+    pub fn read_once(&self) -> Result<T, ReadFault> {
         match self {
-            Self::Static(value) => Ok(value),
-            Self::Once(value) => Ok(value.into_inner()),
+            Self::Static(value) => Ok(value.clone()),
+            Self::Once(value) => Ok(value.value.clone()),
             Self::Dynamic(source) => source.read_once(),
         }
     }
 
     /// 响应式追踪读取：在 `memo` 计算中向 `Signal`/`Memo`/`Field` 注册依赖，
-    /// 并在资源释放或行缺失时返回 typed `ReadFault` 而不 panic。
-    pub fn read_tracked(self) -> Result<T, ReadFault> {
+    /// 并在资源释放、行缺失或上游 `Memo` 毒化/成环时返回 typed `ReadFault` 而不 panic。
+    pub fn read_tracked(&self) -> Result<T, ReadFault> {
         match self {
-            Self::Static(value) => Ok(value),
-            Self::Once(value) => Ok(value.into_inner()),
+            Self::Static(value) => Ok(value.clone()),
+            Self::Once(value) => Ok(value.value.clone()),
             Self::Dynamic(source) => source.read_tracked(),
         }
-    }
-
-    /// 严格一次性读取：与 [`Read::read_once`] 相同，但上游 `Memo` 处于毒化态时
-    /// 不返回旧缓存，而是返回 [`ReadFault::ComputedPanicked`] / [`ReadFault::GraphCycle`]。
-    ///
-    /// 内部过渡缝隙，仅供 `zenui-ui` 安全门控实现使用；后续统一并入 Outcome-as-a-Value 读 API。
-    #[doc(hidden)]
-    pub fn read_once_strict(self) -> Result<T, ReadFault> {
-        match self {
-            Self::Static(value) => Ok(value),
-            Self::Once(value) => Ok(value.into_inner()),
-            Self::Dynamic(source) => source.read_once_strict(),
-        }
-    }
-
-    /// 严格响应式追踪读取：在 `memo` 计算中注册依赖，上游 `Memo` 处于毒化态时
-    /// 返回 typed fault 而不返回旧缓存（非环路毒化仍保留依赖边以便恢复后自动重算）。
-    ///
-    /// 内部过渡缝隙，仅供 `zenui-ui` 安全门控实现使用；后续统一并入 Outcome-as-a-Value 读 API。
-    #[doc(hidden)]
-    pub fn read_tracked_strict(self) -> Result<T, ReadFault> {
-        match self {
-            Self::Static(value) => Ok(value),
-            Self::Once(value) => Ok(value.into_inner()),
-            Self::Dynamic(source) => source.read_tracked_strict(),
-        }
-    }
-
-    /// [`Read::read_once`] 的别名，强调读取可能失败。
-    pub fn try_get(self) -> Result<T, ReadFault> {
-        self.read_once()
     }
 }
 

@@ -37,8 +37,8 @@
 | [0033](0033-external-renderer-composition.md) | 外部渲染器叠加合成与原型退役 | superseded-in-part | 2026-12-01 | supersedes [0028](0028-virtual-workspace-and-facade.md); superseded by [0096](0096-zero-vello-parity-gate-inline-sparse-strips-and-external-textures.md) |
 | [0034](0034-documentation-lifecycle.md) | 文档按生命周期分区，并让可判定的事实进入 check-docs | accepted | 2026-12-01 | - |
 | [0035](0035-event-routing-turn-and-handler-outcomes.md) | 事件路由、turn 与处理器结果契约 | accepted | 2026-12-01 | - |
-| [0036](0036-user-closure-panic-containment.md) | 用户闭包 panic containment 与恢复 | accepted | 2026-12-01 | - |
-| [0037](0037-data-positions-read-sources-and-once.md) | 数据位置、读源与一次性快照 | accepted | 2026-12-01 | - |
+| [0036](0036-user-closure-panic-containment.md) | 用户闭包 panic containment 与恢复 | superseded-in-part | 2026-12-01 | superseded by [0099](0099-reactive-engine-v2-push-pull-tarjan-scc-and-soa-arenas.md) |
+| [0037](0037-data-positions-read-sources-and-once.md) | 数据位置、读源与一次性快照 | superseded-in-part | 2026-12-01 | superseded by [0099](0099-reactive-engine-v2-push-pull-tarjan-scc-and-soa-arenas.md) |
 | [0038](0038-reactive-commit-pipeline-and-structure-write-gate.md) | 响应式提交管线与结构写入门 | accepted | 2026-12-01 | - |
 | [0039](0039-generic-row-identity-and-for-data-entry.md) | 通用行身份与 `For` 数据入口 | accepted | 2026-12-01 | - |
 | [0040](0040-unified-ui-node-arena-and-presentation-identity.md) | 统一 UI 节点 arena 与呈现身份 | accepted | 2026-12-01 | - |
@@ -100,6 +100,7 @@
 | [0096](0096-zero-vello-parity-gate-inline-sparse-strips-and-external-textures.md) | `vello_gpu` 退休判据、内联 `SparseStrips` 与外部纹理句柄 | accepted | 2026-12-27 | supersedes [0003](0003-native-renderer-stack.md), [0033](0033-external-renderer-composition.md), [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md), [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) |
 | [0097](0097-dual-track-color-pipeline-visual-slices-and-render-graph-v3.md) | 每窗口双轨色彩契约、跨视觉切片与 Render-Graph v3 单队列多 Pass 调度 | accepted | 2026-12-27 | supersedes [0003](0003-native-renderer-stack.md), [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md), [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) |
 | [0098](0098-dxgi-flip-sequential-dirty-rects-and-low-latency-frame-pacing.md) | DXGI `FLIP_SEQUENTIAL` 零越界局部呈现状态机与低延迟帧调度 | accepted | 2026-12-27 | supersedes [0017](0017-device-loss-recovery.md), [0094](0094-incremental-viewport-resize-and-native-dcomp-sync.md) |
+| [0099](0099-reactive-engine-v2-push-pull-tarjan-scc-and-soa-arenas.md) | 响应式内核 2.0：6 态 Push-Pull、Tarjan 原子 SCC 与安全 SoA 存储 | accepted | 2026-12-27 | supersedes [0036](0036-user-closure-panic-containment.md), [0037](0037-data-positions-read-sources-and-once.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

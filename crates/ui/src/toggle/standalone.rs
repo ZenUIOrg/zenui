@@ -42,14 +42,14 @@ impl ToggleValue {
     pub(super) fn read_once(&self) -> bool {
         match &self.0 {
             ToggleValueSource::Uncontrolled(v) => *v,
-            ToggleValueSource::Controlled(r) => r.clone().read_once().unwrap_or(false),
+            ToggleValueSource::Controlled(r) => r.read_once().unwrap_or(false),
         }
     }
 
     pub(super) fn read_tracked(&self) -> bool {
         match &self.0 {
             ToggleValueSource::Uncontrolled(v) => *v,
-            ToggleValueSource::Controlled(r) => r.clone().read_tracked().unwrap_or(false),
+            ToggleValueSource::Controlled(r) => r.read_tracked().unwrap_or(false),
         }
     }
 }

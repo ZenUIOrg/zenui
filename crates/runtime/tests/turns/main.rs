@@ -11,6 +11,7 @@ mod cycle_recovery;
 mod deferred_rejections;
 mod flush_quarantine;
 mod panic_boundaries;
+mod reactive_v2_fuzz;
 mod task_wake;
 mod tasks;
 mod turnreport_contract;

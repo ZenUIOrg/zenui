@@ -86,12 +86,11 @@ pub fn Checkbox(
     let hide_check = {
         let s = state_r.clone();
         Read::from(memo(move || {
-            !s.clone().read_tracked().is_ok_and(CheckedState::is_checked)
+            !s.read_tracked().is_ok_and(CheckedState::is_checked)
         }))
     };
     let hide_minus = Read::from(memo(move || {
         !state_r
-            .clone()
             .read_tracked()
             .is_ok_and(CheckedState::is_indeterminate)
     }));

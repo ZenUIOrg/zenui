@@ -28,7 +28,13 @@ pub(crate) struct SelectorCell {
     pub(crate) generation: u32,
     pub(crate) source_memo: u32,
     pub(crate) source_generation: u32,
-    pub(crate) last_revision: u64,
+    /// 最近一次同步到本选择器的 `MemoValueSlot::value_rev`；`None` 表示创建时上游未产出有效值。
+    pub(crate) last_synced_value_rev: Option<u64>,
+    /// 挂在同一 `source_memo` 下的侵入式双向链表前驱/后继（`SELECTOR_NONE` 表示无）。
+    pub(crate) prev_for_memo: u32,
+    pub(crate) next_for_memo: u32,
+    /// 是否已在 `State::dirty_selectors` 去重队列中。
+    pub(crate) in_dirty_queue: bool,
     pub(crate) reconcile: Option<SelectorReconcile>,
 }
 

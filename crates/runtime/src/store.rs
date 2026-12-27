@@ -15,8 +15,9 @@ use zenui_core::model::{
 };
 use zenui_core::{Filter, RowKey};
 
-use crate::context::{DepKey, Phase, filter_slot, with_state, with_state_of};
+use crate::context::{Phase, filter_slot, with_state, with_state_of};
 use crate::node::FieldKey;
+use crate::reactive::compact_dep::{CompactDep, CompactFieldKey};
 use crate::runtime::ModelFieldRead;
 
 /// Todo 行的业务键。
@@ -636,7 +637,8 @@ impl crate::runtime::State {
         {
             let rows = cached.set.clone();
             if self.phase == Phase::Memo {
-                self.note_dep(DepKey::Rows(filter_slot(filter)));
+                self.reactive
+                    .note_dep_if_eval(CompactDep::rows(filter_slot(filter)));
             }
             return rows;
         }
@@ -662,7 +664,8 @@ impl crate::runtime::State {
             set: set.clone(),
         });
         if self.phase == Phase::Memo {
-            self.note_dep(DepKey::Rows(filter_slot(filter)));
+            self.reactive
+                .note_dep_if_eval(CompactDep::rows(filter_slot(filter)));
         }
         set
     }
@@ -681,7 +684,8 @@ impl crate::runtime::State {
             .filter_is_empty(filter_id(filter))
             .expect("the Todo filter is registered");
         if self.phase == Phase::Memo {
-            self.note_dep(DepKey::Rows(filter_slot(filter)));
+            self.reactive
+                .note_dep_if_eval(CompactDep::rows(filter_slot(filter)));
         }
         empty
     }
@@ -696,8 +700,12 @@ impl crate::runtime::State {
         key: FieldKey,
         once: bool,
     ) -> Result<Box<dyn std::any::Any>, FieldError> {
-        if !once && self.phase == Phase::Memo {
-            self.note_dep(DepKey::Field(key));
+        if !once && self.phase == Phase::Memo && self.reactive.is_eval_tracking() {
+            let fid = self
+                .reactive
+                .fields
+                .intern(CompactFieldKey::from_field_key(key));
+            self.reactive.note_dep_if_eval(CompactDep::field(fid));
         }
         if once {
             self.once_reads += 1;
@@ -756,7 +764,8 @@ impl crate::runtime::State {
             Ok(((), commit)) => {
                 self.next_todo_key = next_key;
                 // 相等写入不脏任何依赖，但仍是应用对字段的处理；
-                // 文本编辑器用尝试代数区分“写了旧值”和“没有写”。
+                // 文本编辑器用尝试代数区分“写了旧值”和“没有写”。仅对存在观察者的
+                // 字段记录尝试，避免插入大量未挂载行时污染字段历史表。
                 for (id, field) in log.fields {
                     if let Some(row) = self.todo_store.id_of_key(id) {
                         self.note_field_write(self.todo_store.id(), row, field);
@@ -779,11 +788,10 @@ impl crate::runtime::State {
         }
     }
 
-    /// 把通用 ChangeSet 映射为现有的响应式依赖代数。
+    /// 把通用 ChangeSet 映射为紧凑响应式依赖版本。
     ///
-    /// 字段变化精确到 `(行, 字段)`；成员迁移只推进真正变化的 filter。插入/
-    /// 删除沿用旧的粗粒度行为（三个 filter 都标脏），让既有 memo 调度保持
-    /// 不变；精确的成员列表仍保留在 ChangeSet 里供后续阶段使用。
+    /// 字段变化仅针对已存在观察者的 `(行, 字段)` 惰性推进，未挂载/未观察行零条目、零分配；
+    /// 成员迁移只推进真正变化的 filter，插入/删除按三个 filter 标脏。
     fn apply_commit(&mut self, commit: &Commit<TodoRow>) {
         let changes: &ChangeSet = commit.changes();
         if changes.is_empty() {
@@ -797,56 +805,53 @@ impl crate::runtime::State {
             let Some(key) = commit.key_of(*row) else {
                 continue;
             };
-            self.bump(DepKey::Field(FieldKey::new(
+            self.bump_field_if_observed(FieldKey::new(
                 runtime,
                 store,
                 Some(*row),
                 TITLE_FIELD,
                 Some(key.0),
-            )));
-            self.bump(DepKey::Field(FieldKey::new(
+            ));
+            self.bump_field_if_observed(FieldKey::new(
                 runtime,
                 store,
                 Some(*row),
                 COMPLETED_FIELD,
                 Some(key.0),
-            )));
+            ));
         }
         let mut purged = Vec::new();
         for row in &changes.removed {
             coarse_rows = true;
-            let Some(key) = commit.key_of(*row) else {
-                continue;
-            };
-            // 先标脏消费者并推进写入尝试代数：文本与文本输入绑定本帧仍会
-            // 求值并读到 FieldMissing。历史留到值阶段之后丢弃，否则代数
-            // 回落到 0，绑定会把删除误判为“没有变化”。
-            for field in [TITLE_FIELD, COMPLETED_FIELD] {
-                let field_key = FieldKey::new(runtime, store, Some(*row), field, Some(key.0));
-                self.bump(DepKey::Field(field_key));
-                self.note_field_key_write(field_key);
+            // 仅对存在存活观察者的已驻留字段推进值版本与写尝试代数，使文本与
+            // 文本输入绑定本帧读到 `FieldMissing`，并在值阶段后精准回收。
+            let observed: Vec<u32> = self.reactive.fields.observed_ids_for_row(*row).to_vec();
+            for fid in observed {
+                self.bump_compact(CompactDep::field(fid));
+                self.reactive.fields.bump_write_attempt_by_id(fid);
+                self.mark_editor_consumers_dirty_compact(CompactDep::field(fid));
             }
             purged.push(*row);
         }
         self.queue_row_purge(&purged);
         for (row, field) in &changes.fields {
             if let Some(key) = self.todo_store.key_of(*row) {
-                self.bump(DepKey::Field(FieldKey::new(
+                self.bump_field_if_observed(FieldKey::new(
                     runtime,
                     store,
                     Some(*row),
                     *field,
                     Some(key.0),
-                )));
+                ));
             }
         }
         if coarse_rows || changes.order {
             for filter in [Filter::All, Filter::Active, Filter::Completed] {
-                self.bump(DepKey::Rows(filter_slot(filter)));
+                self.bump_compact(CompactDep::rows(filter_slot(filter)));
             }
         } else {
             for filter in &changes.membership {
-                self.bump(DepKey::Rows(filter_slot(filter_kind(*filter))));
+                self.bump_compact(CompactDep::rows(filter_slot(filter_kind(*filter))));
             }
         }
     }

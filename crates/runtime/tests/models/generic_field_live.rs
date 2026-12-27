@@ -685,12 +685,12 @@ fn a_failed_flush_before_the_value_stage_keeps_the_deletion_for_the_retry() {
         "the value stage did not run; the deletion must wait for a retry"
     );
     assert_eq!(
-        storage.field_write_entries, 2,
-        "both registered fields keep their deletion attempts until the value stage"
+        storage.field_write_entries, 0,
+        "no editor observes this row, so unobserved write-attempt entries are never allocated"
     );
     assert_eq!(
-        storage.write_epoch_entries, 3,
-        "both field epochs plus the trip Signal write stay readable until the value stage"
+        storage.write_epoch_entries, 2,
+        "the observed TEXT field epoch plus the trip Signal write stay readable until the value stage"
     );
 
     let report = app

@@ -821,9 +821,9 @@ fn strict_poison_memo_fails_closed_in_same_turn_and_heals_on_equal_recovery() {
             }
             false
         });
-        // 同时覆盖直接 Memo::try_get_strict 与类型擦除 Read::read_tracked_strict。
+        // 同时覆盖直接 Memo::try_get 与类型擦除 Read::read_tracked 的严格 Outcome-as-a-Value 语义。
         let direct_guard = memo(move || {
-            if upstream.try_get_strict().unwrap_or(true) {
+            if upstream.try_get().unwrap_or(true) {
                 String::from("direct=closed")
             } else {
                 String::from("direct=open")
@@ -831,7 +831,7 @@ fn strict_poison_memo_fails_closed_in_same_turn_and_heals_on_equal_recovery() {
         });
         let read_source = Read::from(upstream);
         let erased_guard = memo(move || {
-            if read_source.clone().read_tracked_strict().unwrap_or(true) {
+            if read_source.read_tracked().unwrap_or(true) {
                 String::from("erased=closed")
             } else {
                 String::from("erased=open")
@@ -899,7 +899,7 @@ fn virgin_panicking_memo_retains_partial_deps_and_first_cycle_read_reports_graph
                 false
             });
             let safe = memo(move || {
-                if gate.try_get_strict().unwrap_or(true) {
+                if gate.try_get().unwrap_or(true) {
                     String::from("gate=closed")
                 } else {
                     String::from("gate=open")
@@ -942,7 +942,7 @@ fn virgin_panicking_memo_retains_partial_deps_and_first_cycle_read_reports_graph
                     <button
                         aria:label="probe-cycles"
                         on:click={move || {
-                            *fs.borrow_mut() = Some(cyc_strict.try_get_once_strict());
+                            *fs.borrow_mut() = Some(cyc_strict.try_get_once());
                             *fp.borrow_mut() = Some(cyc_plain.try_get_once());
                         }}
                     >"ProbeCycles"</button>
@@ -1005,7 +1005,7 @@ fn cyclic_memo_clears_cycle_flag_on_retry_and_recovers_downstream() {
             *a_slot.borrow_mut() = Some(m_a);
             *b_slot.borrow_mut() = Some(m_b);
 
-            let safe = memo(move || match m_a.try_get_strict() {
+            let safe = memo(move || match m_a.try_get() {
                 Ok(v) => format!("val={v}"),
                 Err(ReadFault::GraphCycle) => String::from("fault=cycle"),
                 Err(ReadFault::ComputedPanicked) => String::from("fault=panic"),
@@ -1022,7 +1022,7 @@ fn cyclic_memo_clears_cycle_flag_on_retry_and_recovers_downstream() {
                     <button
                         aria:label="step0"
                         on:click={move || {
-                            *p0.borrow_mut() = Some(m_a.try_get_once_strict());
+                            *p0.borrow_mut() = Some(m_a.try_get_once());
                         }}
                     >"S0"</button>
                     <button
@@ -1030,7 +1030,7 @@ fn cyclic_memo_clears_cycle_flag_on_retry_and_recovers_downstream() {
                         on:click={move || {
                             mode.set(1);
                             show_safe.set(true);
-                            *p1.borrow_mut() = Some(m_a.try_get_once_strict());
+                            *p1.borrow_mut() = Some(m_a.try_get_once());
                         }}
                     >"S1"</button>
                     <button
@@ -1091,7 +1091,7 @@ fn non_cycle_strict_downstream_recovers_after_transient_upstream_cycle() {
         *b_slot.borrow_mut() = Some(m_b);
 
         // 从初始挂载就保持存活的环外严格读下游（模拟 fail-closed 安全门控包装 memo）。
-        let safe = memo(move || match m_a.try_get_strict() {
+        let safe = memo(move || match m_a.try_get() {
             Ok(v) => format!("safe={v}"),
             Err(ReadFault::GraphCycle) => String::from("safe=cycle"),
             Err(ReadFault::ComputedPanicked) => String::from("safe=panic"),
@@ -1159,7 +1159,7 @@ fn non_cycle_strict_downstream_recovers_after_transient_upstream_cycle() {
             *a_slot.borrow_mut() = Some(m_a);
             *b_slot.borrow_mut() = Some(m_b);
             *c_slot.borrow_mut() = Some(m_c);
-            let safe = memo(move || match m_a.try_get_strict() {
+            let safe = memo(move || match m_a.try_get() {
                 Ok(v) => format!("lasso={v}"),
                 Err(ReadFault::GraphCycle) => String::from("lasso=cycle"),
                 Err(other) => format!("lasso={other:?}"),
@@ -1225,7 +1225,7 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
             // 预先把 m_a 和 m_b 都求值并写入缓存值 42。
             assert_eq!(m_b.try_get_once(), Ok(42));
 
-            let safe = memo(move || match m_a.try_get_strict() {
+            let safe = memo(move || match m_a.try_get() {
                 Ok(v) => format!("safe={v}"),
                 Err(ReadFault::GraphCycle) => String::from("safe=cycle"),
                 Err(other) => format!("safe={other:?}"),
@@ -1252,7 +1252,7 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
                         *pp.borrow_mut() = Some((m_a.last_panic().is_some(), m_b.last_panic().is_some()));
                     }}>"ProbePanics"</button>
                     <button aria:label="probe-b" on:click={move || {
-                        *pbh.borrow_mut() = Some(m_b.try_get_once_strict());
+                        *pbh.borrow_mut() = Some(m_b.try_get_once());
                     }}>"ProbeB"</button>
                 </view>
             }
@@ -1301,13 +1301,14 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
     app.click_label("probe-b").expect("probe b healed");
     assert_eq!(*probe_b_healed.borrow(), Some(Ok(42)));
 
-    // 2. panic-before-read 的已缓存 memo 在上游变脏时，非严格 try_get / get 仍返回最后已提交值且保留 last_panic。
-    type NonStrictSeen = (Result<String, ReadFault>, String, bool);
-    let non_strict_seen: Rc<RefCell<Option<NonStrictSeen>>> = Rc::new(RefCell::new(None));
+    // 2. panic-before-read 的已缓存 memo 在上游变脏时：
+    //    try_get 严格报告 ComputedPanicked，get/with 保留最后已提交值，并保留 last_panic。
+    type PostPanicSeen = (Result<String, ReadFault>, String, String, bool);
+    let post_panic_seen: Rc<RefCell<Option<PostPanicSeen>>> = Rc::new(RefCell::new(None));
     let mut fallback_app = Runtime::with_clock(FakeClock::new());
     fallback_app
         .mount({
-            let non_strict_seen = Rc::clone(&non_strict_seen);
+            let post_panic_seen = Rc::clone(&post_panic_seen);
             move || {
                 let source = signal(0_u32);
                 let armed = signal(false);
@@ -1319,7 +1320,7 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
                     format!("value={}", upstream.get())
                 });
                 assert_eq!(derived.try_get(), Ok(String::from("value=10")));
-                let slot = Rc::clone(&non_strict_seen);
+                let slot = Rc::clone(&post_panic_seen);
                 view! {
                     <view>
                         <button
@@ -1329,8 +1330,9 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
                                 source.set(1);
                                 let first = derived.try_get();
                                 let second = derived.get();
+                                let third = derived.with(Clone::clone);
                                 let has_panic = derived.last_panic().is_some();
-                                *slot.borrow_mut() = Some((first, second, has_panic));
+                                *slot.borrow_mut() = Some((first, second, third, has_panic));
                             }}
                         >"ProbeFallback"</button>
                     </view>
@@ -1343,9 +1345,14 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
         .expect("probe fallback");
     assert!(fb_rep.errors().is_empty(), "{:?}", fb_rep.errors());
     assert_eq!(
-        *non_strict_seen.borrow(),
-        Some((Ok(String::from("value=10")), String::from("value=10"), true)),
-        "non-strict post-panic fallback must return last committed value and retain last_panic"
+        *post_panic_seen.borrow(),
+        Some((
+            Err(ReadFault::ComputedPanicked),
+            String::from("value=10"),
+            String::from("value=10"),
+            true,
+        )),
+        "post-panic try_get must return ComputedPanicked while get/with retain last committed value and last_panic"
     );
 
     // 3. 穿透已缓存毒化中间节点的 clean 严格读下游（无 DOM 绑定 & 同 turn 直读）在上游恢复后立即可见。
@@ -1363,7 +1370,7 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
                     }
                     false
                 });
-                let safe = memo(move || y.try_get_strict().unwrap_or(true));
+                let safe = memo(move || y.try_get().unwrap_or(true));
                 assert_eq!(safe.try_get_once(), Ok(false));
                 let reads = Rc::clone(&lazy_reads);
                 view! {
@@ -1475,8 +1482,14 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
                 };
                 *a_slot.borrow_mut() = Some(m_a);
                 *b_slot.borrow_mut() = Some(m_b);
-                let m_d = memo(move || m_a.try_get().unwrap_or(-1));
-                let txt = memo(move || format!("d={}", m_d.get()));
+                let m_d = memo(move || match m_a.try_get() {
+                    Ok(v) => v,
+                    Err(ReadFault::ComputedPanicked) => -2,
+                    Err(ReadFault::GraphCycle) => -1,
+                    Err(_) => -9,
+                });
+                let m_g = memo(move || m_a.get());
+                let txt = memo(move || format!("d={},g={:?}", m_d.get(), m_g.try_get()));
                 let out = Rc::clone(&transition_probe);
                 view! {
                     <view>
@@ -1492,19 +1505,22 @@ fn cycle_settling_preserves_selectors_last_value_and_clean_downstream_behind_cac
         })
         .expect("mount transition");
 
-    assert!(trans_app.texts().iter().any(|t| t == "d=42"));
+    assert!(trans_app.texts().iter().any(|t| t == "d=42,g=Ok(42)"));
     trans_app.click_label("poison-a").expect("poison a");
-    assert!(trans_app.texts().iter().any(|t| t == "d=42"));
+    assert!(trans_app.texts().iter().any(|t| t == "d=-2,g=Ok(42)"));
     trans_app.click_label("close-cycle").expect("close cycle");
     trans_app.click_label("probe-trans").expect("probe trans");
     assert_eq!(
         *transition_probe.borrow(),
         Some((Err(ReadFault::GraphCycle), Ok(-1))),
-        "HitsComputing cycle false->true transition must invalidate non-strict downstream memos"
+        "Panicked -> Cycle transition must invalidate downstream memos"
     );
     assert!(
-        trans_app.texts().iter().any(|t| t == "d=-1"),
-        "UI text bound to non-strict downstream must update to d=-1 after cycle closes: {:?}",
+        trans_app
+            .texts()
+            .iter()
+            .any(|t| t == "d=-1,g=Err(ComputedPanicked)"),
+        "UI text bound to downstream memos must update after cycle closes: {:?}",
         trans_app.texts()
     );
 }

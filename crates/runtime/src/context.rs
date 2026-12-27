@@ -8,20 +8,6 @@ use crate::runtime::State;
 /// 运行时阶段定义位于 `zenui-view`；这里只保持 `crate::context::Phase` 路径。
 pub use zenui_view::Phase;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(crate) enum DepKey {
-    Appearance,
-    Signal(u32),
-    Memo(u32),
-    /// 行字段：`StoreId + RowId + FieldId`；RowId 携带代际。
-    Field(crate::node::FieldKey),
-    Rows(u8),
-    /// 通用行 Store 的投影来源；任一提交都保守地标脏该 Store 的 `For`。
-    Projection(zenui_core::model::StoreId),
-    /// 元素引用所指向子树内的结构变更（`<Show>` 切分支、`<For>` 增删/重排或引用绑定变化），按 `ElementRef` 槽位索引。
-    SubtreeStructure(u32),
-}
-
 pub(crate) const fn filter_slot(filter: Filter) -> u8 {
     match filter {
         Filter::All => 0,
@@ -91,14 +77,26 @@ pub(crate) fn current_state() -> Option<Rc<RefCell<State>>> {
     CURRENT.with(|current| current.borrow().last().cloned())
 }
 
+/// 零 `Rc::clone` 借用当前已安装的 runtime 状态指针；仅限绝不重入 `install()` 的短路径使用。
+#[inline]
+pub(crate) fn with_current_state_rc<R>(f: impl FnOnce(&Rc<RefCell<State>>) -> R) -> R {
+    CURRENT.with(|current| {
+        let stack = current.borrow();
+        let state = stack
+            .last()
+            .expect("state access requires an installed ZenUI runtime");
+        f(state)
+    })
+}
+
 pub(crate) fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let state = CURRENT.with(|current| current.borrow().last().cloned());
     let state = state.expect("state access requires an installed ZenUI runtime");
     let (result, needs_drain) = {
         let mut borrowed = state.borrow_mut();
         let result = f(&mut borrowed);
-        let needs_drain =
-            !borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty();
+        let needs_drain = borrowed.reactive.stack.is_empty()
+            && (!borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty());
         (result, needs_drain)
     };
     // owner 释放把用户 cleanup 推迟到这里：借用已释放，回调可以再进 runtime。
@@ -118,8 +116,8 @@ pub(crate) fn with_state_of<R>(runtime: u32, f: impl FnOnce(&mut State) -> R) ->
             "a handle from another ZenUI Runtime must not access this one"
         );
         let result = f(&mut borrowed);
-        let needs_drain =
-            !borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty();
+        let needs_drain = borrowed.reactive.stack.is_empty()
+            && (!borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty());
         (result, needs_drain)
     };
     if needs_drain {

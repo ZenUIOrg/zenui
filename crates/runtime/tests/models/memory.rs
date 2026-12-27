@@ -510,12 +510,12 @@ fn memo_dependency_arena_replaces_lists_without_growing_storage() {
         texts(&app)
     );
 
-    // 重复读取 first 不复制条目；新增 second 只增加一条。旧的两条区间
-    // 留作下次 2 条列表复用，存储因此是两段区间的和。
+    // 重复读取 first 不复制条目；新增 second 只增加一条。侵入式 Link32 池直接复用单节点，
+    // 存储高水位严格等于峰值活边数（3），无按长度分桶碎片。
     app.click_label("both").expect("read both sources");
     let both = app.storage_report();
     assert_eq!(both.memo_deps_live, 3, "{both:?}");
-    assert_eq!(both.memo_deps_storage, 5, "{both:?}");
+    assert_eq!(both.memo_deps_storage, 3, "{both:?}");
     assert_eq!(both.dep_entries, 3, "{both:?}");
     assert_eq!(both.consumer_edges, 3, "{both:?}");
     assert!(
@@ -524,21 +524,20 @@ fn memo_dependency_arena_replaces_lists_without_growing_storage() {
         texts(&app)
     );
 
-    // 顺序变化是整体替换：条目数与存储不变。
+    // 顺序变化通过事务游标原地 diff 完成：条目数与存储均保持 3。
     app.click_label("swapped").expect("swap the read order");
     let swapped = app.storage_report();
     assert_eq!(swapped.memo_deps_live, 3, "{swapped:?}");
-    assert_eq!(swapped.memo_deps_storage, 5, "{swapped:?}");
+    assert_eq!(swapped.memo_deps_storage, 3, "{swapped:?}");
     assert!(shows(&app, "3"), "second + first: {:?}", texts(&app));
 
-    // 清空 second 后重新装回：条目数回落，两条区间被复用，不再追加。
+    // 清空 second 后重新装回：活边回落为 2，槽位留在空闲链表复用，反向活跃源桶即时降为 2。
     app.click_label("first-only")
         .expect("read only the first source");
     let first_only = app.storage_report();
     assert_eq!(first_only.memo_deps_live, 2, "{first_only:?}");
-    assert_eq!(first_only.memo_deps_storage, 5, "{first_only:?}");
-    // 反向表保留一条空的 second 桶直到来源释放；边本身已经消失。
-    assert_eq!(first_only.dep_entries, 3, "{first_only:?}");
+    assert_eq!(first_only.memo_deps_storage, 3, "{first_only:?}");
+    assert_eq!(first_only.dep_entries, 2, "{first_only:?}");
     assert_eq!(first_only.consumer_edges, 2, "{first_only:?}");
     assert!(
         shows(&app, "1"),
