@@ -22,8 +22,8 @@ pub enum ReadFault {
     /// 行已经不存在；绑定保留最后一次成功值。
     FieldMissing(FieldError),
     /// memo 计算 panic：可失败读取（`try_get` / `try_get_once` / `try_with` / `Read`）与绑定求值
-    /// 在非环路毒化期间一律返回此 fault（环路毒化返回 `GraphCycle`）；`Memo::get` / `Memo::with`
-    /// 在存在最后已提交值时保留最后值，否则 panic。
+    /// 在非环路毒化期间一律返回此 fault（环路毒化返回 `GraphCycle`）；非环路毒化时，
+    /// `Memo::get` / `Memo::with` 在存在最后已提交值时保留最后值，否则（或处于环路时）panic。
     ComputedPanicked,
     /// memo 读取形成环。
     GraphCycle,

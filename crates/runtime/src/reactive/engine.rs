@@ -928,8 +928,13 @@ impl State {
         if !captured.is_empty() {
             self.commit_memo_links(memo, &captured);
         } else {
-            let lifted = self.clean_frontier_lift(memo);
+            let (saved_direct_deps, saved_memo_gens) = self.snapshot_old_direct_deps(memo);
+            let (lifted, needs_deferred_lift) =
+                self.clean_frontier_lift_from(memo, &saved_direct_deps, None);
             self.commit_memo_links(memo, &lifted);
+            if needs_deferred_lift {
+                self.push_pending_panic_lift(memo, saved_direct_deps, saved_memo_gens);
+            }
         }
 
         if prev_outcome != MemoOutcome::Panicked {
@@ -943,91 +948,6 @@ impl State {
         if self.reactive.stack.len() == base_depth && track {
             self.reactive.note_dep_if_eval(CompactDep::memo(memo));
         }
-    }
-
-    /// 空捕获 panic-before-read 的 Clean-Frontier Lifting：
-    /// 剔除自身、已释放源、活跃栈节点及指向 `memo` 的反向订阅闭包（防形成静默环），
-    /// 将 `Check | Dirty` 旧依赖提升至非 Memo 源与 `Clean` Memo 前沿，保证 `I-STATE` 零例外。
-    fn clean_frontier_lift(&mut self, memo: u32) -> Vec<CompactDep> {
-        let old_head = self.reactive.memos_hot[memo as usize].deps_head();
-        if old_head == LINK_NONE {
-            return Vec::new();
-        }
-
-        // 1) 一次性分配一对不冲突的 stamp，先标记从 `memo` 沿反向订阅者可达的全部节点。
-        let (cycle_stamp, visit_stamp) = self.reactive.alloc_lift_stamp_pair();
-        self.reactive.lift_stack.clear();
-        self.reactive.lift_seen[memo as usize] = cycle_stamp;
-        self.reactive.lift_stack.push(memo);
-        while let Some(curr) = self.reactive.lift_stack.pop() {
-            let mut sub_link = self.reactive.memos_hot[curr as usize].subs_head();
-            while sub_link != LINK_NONE {
-                let entry = self.reactive.links.get(sub_link);
-                let sub = entry.sub;
-                sub_link = entry.next_sub;
-                if self.reactive.lift_seen[sub as usize] != cycle_stamp {
-                    self.reactive.lift_seen[sub as usize] = cycle_stamp;
-                    self.reactive.lift_stack.push(sub);
-                }
-            }
-        }
-
-        // 2) 沿旧 Link32 向前提升：非 Memo 源与非环 Clean Memo 直接保留，Check/Dirty Memo 继续向上展开。
-        let mut lifted: Vec<CompactDep> = Vec::new();
-        self.reactive.lift_stack.clear();
-
-        let enqueue_dep = |dep: CompactDep,
-                           graph: &mut super::graph::ReactiveGraph,
-                           lifted: &mut Vec<CompactDep>| {
-            if dep == CompactDep::memo(memo) || graph.dep_is_disposed(dep) {
-                return;
-            }
-            match dep.kind() {
-                CompactDepKind::Memo(dep_memo) => {
-                    let idx = dep_memo as usize;
-                    if graph.lift_seen[idx] == visit_stamp {
-                        return;
-                    }
-                    let in_cycle = graph.lift_seen[idx] == cycle_stamp;
-                    graph.lift_seen[idx] = visit_stamp;
-                    let state = graph.memos_hot[idx].state();
-                    if !in_cycle && state == MemoState::Clean && !lifted.contains(&dep) {
-                        lifted.push(dep);
-                    }
-                    // 无论上游 Memo 当前是 `Clean`、`Dirty`、`Active` 还是 `in_cycle`，
-                    // 均继续沿其完整旧 `Link32` 链向上提升非 Memo 源与非环干净前沿，
-                    // 避免不同求值顺序在早停/持续毒化桥后留下不同的唤醒边集合。
-                    graph.lift_stack.push(dep_memo);
-                }
-                _ => {
-                    if !lifted.contains(&dep) {
-                        lifted.push(dep);
-                    }
-                }
-            }
-        };
-
-        let mut cursor = old_head;
-        while cursor != LINK_NONE {
-            let link = *self.reactive.links.get(cursor);
-            cursor = link.next_dep;
-            if let Some(dep) = link.dep {
-                enqueue_dep(dep, &mut self.reactive, &mut lifted);
-            }
-        }
-
-        while let Some(curr) = self.reactive.lift_stack.pop() {
-            let mut dep_link = self.reactive.memos_hot[curr as usize].deps_head();
-            while dep_link != LINK_NONE {
-                let link = *self.reactive.links.get(dep_link);
-                dep_link = link.next_dep;
-                if let Some(dep) = link.dep {
-                    enqueue_dep(dep, &mut self.reactive, &mut lifted);
-                }
-            }
-        }
-
-        lifted
     }
 
     /// 零分配热路径：直接从 `eval_deps_buf[deps_start..]` 填充复用暂存区并截断缓冲，
@@ -1048,7 +968,7 @@ impl State {
     }
 
     /// 事务游标写入 `memo` 的最新 `Link32` 依赖，并触发 `SubtreeStructure` 暂存钩子与字段回收。
-    fn commit_memo_links(&mut self, memo: u32, raw_deps: &[CompactDep]) {
+    pub(crate) fn commit_memo_links(&mut self, memo: u32, raw_deps: &[CompactDep]) {
         self.reactive.resolved_deps_scratch.clear();
         for &dep in raw_deps {
             if dep == CompactDep::memo(memo) || self.reactive.dep_is_disposed(dep) {
@@ -1146,14 +1066,31 @@ fn commit_eval_step(
 }
 
 #[inline(never)]
-fn drain_if_outermost(state: &Rc<RefCell<State>>) {
-    let needs_drain = {
+fn finish_outermost_resolve(state: &Rc<RefCell<State>>) {
+    let (needs_lifts, needs_drain) = {
         let borrowed = state.borrow();
-        borrowed.reactive.stack.is_empty()
-            && (!borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty())
+        if !borrowed.reactive.stack.is_empty() || borrowed.reactive.draining_panic_lifts {
+            return;
+        }
+        (
+            !borrowed.reactive.pending_panic_lifts.is_empty(),
+            !borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty(),
+        )
     };
-    if needs_drain {
-        crate::runtime::drain_disposals(state);
+    if needs_lifts {
+        super::panic_lift::drain_pending_panic_lifts(state);
+    }
+    if needs_lifts || needs_drain {
+        let still_needs_drain = {
+            let borrowed = state.borrow();
+            borrowed.reactive.stack.is_empty()
+                && !borrowed.reactive.draining_panic_lifts
+                && (!borrowed.pending_disposals.is_empty()
+                    || !borrowed.pending_value_drops.is_empty())
+        };
+        if still_needs_drain {
+            crate::runtime::drain_disposals(state);
+        }
     }
 }
 
@@ -1381,7 +1318,7 @@ fn resolve_memo_inline(
         }
     };
 
-    drain_if_outermost(state);
+    finish_outermost_resolve(state);
     outcome
 }
 

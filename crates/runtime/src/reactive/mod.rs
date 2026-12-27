@@ -4,7 +4,8 @@
 //! - [`value_slot`]：24 B 安全内联值槽、24 B 延迟析构枚举与单次分配 `MemoComputeSlot`；
 //! - [`compact_dep`]：4 B `CompactDep`、16 B `CompactFieldKey`、32 B 惰性 `FieldDepEntry` 与投影驻留表；
 //! - [`link_arena`]：32 B 双向依赖边 arena 与零分配事务游标原地 diff；
-//! - [`consumer_arena`]：32 B 绑定/编辑器消费者双向链表与 $O(1)$ 等值写快速路径。
+//! - [`consumer_arena`]：32 B 绑定/编辑器消费者双向链表与 $O(1)$ 等值写快速路径；
+//! - [`graph`] / [`engine`] / [`panic_lift`]：SoA 响应式图、6 态 Tarjan SCC 引擎与空捕获 panic 两阶段前沿复提。
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -14,6 +15,7 @@ pub(crate) mod consumer_arena;
 pub(crate) mod engine;
 pub(crate) mod graph;
 pub(crate) mod link_arena;
+pub(crate) mod panic_lift;
 pub(crate) mod value_slot;
 
 #[cfg(test)]

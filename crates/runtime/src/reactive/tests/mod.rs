@@ -31,6 +31,14 @@ fn assert_quiescent_invariants(state: &State, ctx: &str) {
         r.pending_field_reclaims.is_empty(),
         "{ctx}: pending_field_reclaims non-empty"
     );
+    assert!(
+        r.pending_panic_lifts.is_empty(),
+        "{ctx}: pending_panic_lifts non-empty"
+    );
+    assert!(
+        !r.draining_panic_lifts,
+        "{ctx}: draining_panic_lifts leaked"
+    );
 
     // I-STATE + I-LINK：逐个存活 Memo 校验状态、依赖边版本与双向链对称性。
     for (idx, hot) in r.memos_hot.iter().enumerate() {

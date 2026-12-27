@@ -537,6 +537,19 @@ impl SccEntry {
 }
 
 /// 统一的 SoA 响应式图容器：归属 `State::reactive`，支持细粒度不相交字段借用。
+/// 空捕获 panic-before-read 时存在未结算上游的延迟复提记录。
+///
+/// 当无环 `Memo` 在未捕获任何追踪依赖前 panic，且其旧依赖闭包触及尚未 `Clean`（或待复提）的上游
+/// `Memo` 时，先按当前已知干净前沿提交临时 `Link32` 保持 `I-STATE`，待整个求值栈排空后再按
+/// 两阶段结算上游并基于当轮最终前沿重写 `Link32`。
+#[derive(Clone, Debug)]
+pub(crate) struct PendingPanicLift {
+    pub(crate) memo: u32,
+    pub(crate) generation: u32,
+    pub(crate) saved_direct_deps: Vec<CompactDep>,
+    pub(crate) saved_memo_gens: Vec<(u32, u32)>,
+}
+
 pub(crate) struct ReactiveGraph {
     // Signal SoA 表
     pub(crate) signals_hot: Vec<SignalHot16>,
@@ -595,6 +608,8 @@ pub(crate) struct ReactiveGraph {
     pub(crate) lift_seen: Vec<u32>,
     pub(crate) lift_stamp: u32,
     pub(crate) lift_stack: Vec<u32>,
+    pub(crate) pending_panic_lifts: Vec<PendingPanicLift>,
+    pub(crate) draining_panic_lifts: bool,
 }
 
 impl ReactiveGraph {
@@ -646,6 +661,8 @@ impl ReactiveGraph {
             lift_seen: Vec::new(),
             lift_stamp: 0,
             lift_stack: Vec::new(),
+            pending_panic_lifts: Vec::new(),
+            draining_panic_lifts: false,
         }
     }
 
@@ -1003,14 +1020,23 @@ impl ReactiveGraph {
         }
     }
 
-    /// 仅当全部执行栈与未提交依赖缓冲均已排空（图处于静默点）时才回收待释放字段槽，
-    /// 避免嵌套求值或 SCC 成员提交尚未消费外层暂存切片时触发提前回收或 ID 复用别名。
+    /// 仅当全部执行栈、未提交依赖缓冲与延迟 panic 前沿复提均已排空（图处于静默点）时
+    /// 才回收待释放字段槽，避免嵌套求值、SCC 成员提交或两阶段复提尚未完成时触发提前回收或 ID 复用别名。
     #[inline]
     pub(crate) fn is_quiescent(&self) -> bool {
         self.stack.is_empty()
             && self.scc_stack.is_empty()
             && self.eval_deps_buf.is_empty()
             && self.scc_deps_buf.is_empty()
+            && self.pending_panic_lifts.is_empty()
+            && !self.draining_panic_lifts
+    }
+
+    #[inline]
+    pub(crate) fn is_pending_panic_lift(&self, memo: u32) -> bool {
+        self.pending_panic_lifts
+            .iter()
+            .any(|entry| entry.memo == memo)
     }
 
     pub(crate) fn drain_pending_field_reclaims(&mut self) {

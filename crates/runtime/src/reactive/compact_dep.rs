@@ -520,7 +520,7 @@ impl FieldDepTable {
             .count()
     }
 
-    /// 拥有至少一条 memo 订阅边或消费者边的字段条目数（供 `StorageReport` 统计）。
+    /// 拥有至少一条存活 memo 订阅边的字段条目数（供 `StorageReport` 统计）。
     pub(crate) fn active_dep_entries(&self) -> usize {
         self.entries
             .iter()

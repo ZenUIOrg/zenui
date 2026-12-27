@@ -350,7 +350,7 @@ _Avoid_: creation panic, context error (for creation)
 _Avoid_: destructor, drop hook
 
 **Source generation**:
-Signal/Memo 槽位的 32-bit 代际。槽位随 owner 释放进入 free list，复用时递增；句柄、SourceRef、绑定来源与 oracle 缓存都按代际校验。旧代际读取被拒绝（可失败读取为 `ReadFault::Disposed`），并由 `RuntimeDiagnostic::StaleSource` 上报。`DepKey` 仍以槽位索引为键，释放时的双向解绑保证索引不会命中新代际。
+Signal/Memo 槽位的 32-bit 代际。槽位随 owner 释放进入 free list，复用时递增；句柄、SourceRef、绑定来源与 oracle 缓存都按代际校验。旧代际读取被拒绝（可失败读取为 `ReadFault::Disposed`），并由 `RuntimeDiagnostic::StaleSource` 上报。内部 4 B `CompactDep` 仍以槽位索引为键，释放时的双向解绑保证索引不会命中新代际。
 _Avoid_: handle id, source id
 
 **BindingPart**:

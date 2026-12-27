@@ -1063,7 +1063,7 @@ fn cyclic_memo_clears_cycle_flag_on_retry_and_recovers_downstream() {
     app.click_label("step2").expect("mode 2 heal");
     assert!(
         app.texts().iter().any(|t| t == "val=42"),
-        "downstream strict memo must retain DepKey::Memo and recover when memo heals: {:?}",
+        "downstream strict memo must retain its upstream Memo dependency edge and recover when memo heals: {:?}",
         app.texts()
     );
 }

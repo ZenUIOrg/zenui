@@ -1619,3 +1619,366 @@ fn clean_frontier_lift_expands_through_cyclic_and_active_old_edges_with_dual_ord
         "b must recover via lifted Signal(gate) through active Evaluating ancestor"
     );
 }
+
+#[test]
+fn clean_frontier_lift_settles_dirty_branch_switching_upstream_confluently() {
+    type PairProbe = (Result<i32, ReadFault>, Result<i32, ReadFault>);
+
+    // 1) 上游 `a` 在当轮动态切换依赖（s1 -> s2），正反读取顺序下 `m` 必须合流恢复。
+    for reverse_order in [false, true] {
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let probed: Rc<RefCell<Vec<PairProbe>>> = Rc::new(RefCell::new(Vec::new()));
+        app.mount({
+            let probed = Rc::clone(&probed);
+            move || {
+                let mode = signal(0_u8);
+                let s1 = signal(0_u8);
+                let s2 = signal(0_u8);
+
+                let a = memo(move || {
+                    if mode.get() == 0 {
+                        s1.get() as i32
+                    } else {
+                        s2.get() as i32
+                    }
+                });
+                let m = memo(move || {
+                    if mode.try_get_once().unwrap_or(0) == 1
+                        && (s2.try_get_once().unwrap_or(0) & 1) == 1
+                    {
+                        panic!("panic before read");
+                    }
+                    let _ = mode.get();
+                    a.try_get().unwrap_or(7)
+                });
+
+                assert_eq!(a.try_get_once(), Ok(0));
+                assert_eq!(m.try_get_once(), Ok(0));
+
+                let probed_t2 = Rc::clone(&probed);
+                let probed_t3 = Rc::clone(&probed);
+                view! {
+                    <view>
+                        <button aria:label="t1" on:click={move || s2.set(1)}>"T1"</button>
+                        <button aria:label="t2" on:click={move || {
+                            mode.set(1);
+                            let pair = if reverse_order {
+                                let rm = m.try_get();
+                                let ra = a.try_get();
+                                (ra, rm)
+                            } else {
+                                let ra = a.try_get();
+                                let rm = m.try_get();
+                                (ra, rm)
+                            };
+                            probed_t2.borrow_mut().push(pair);
+                        }}>"T2"</button>
+                        <button aria:label="t3" on:click={move || {
+                            s2.set(2);
+                            let pair = if reverse_order {
+                                let rm = m.try_get();
+                                let ra = a.try_get();
+                                (ra, rm)
+                            } else {
+                                let ra = a.try_get();
+                                let rm = m.try_get();
+                                (ra, rm)
+                            };
+                            probed_t3.borrow_mut().push(pair);
+                        }}>"T3"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount branch switching frontier lift");
+
+        app.click_label("t1").expect("t1");
+        app.click_label("t2").expect("t2");
+        app.click_label("t3").expect("t3");
+        let results = probed.borrow();
+        assert_eq!(
+            results[0],
+            (Ok(1), Err(ReadFault::ComputedPanicked)),
+            "reverse_order={reverse_order}: Turn 2 mismatch"
+        );
+        assert_eq!(
+            results[1],
+            (Ok(2), Ok(2)),
+            "reverse_order={reverse_order}: Turn 3 must wake m via a's current-turn s2 dependency"
+        );
+    }
+
+    // 2) 传递级联空捕获 panic（m -> a -> c），当轮 `c` 切换至 `s2`，正反序均须在 `s2` 变化时全链恢复。
+    for reverse_order in [false, true] {
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let final_m: Rc<RefCell<Option<Result<i32, ReadFault>>>> = Rc::new(RefCell::new(None));
+        app.mount({
+            let final_m = Rc::clone(&final_m);
+            move || {
+                let mode = signal(0_u8);
+                let s1 = signal(0_u8);
+                let s2 = signal(0_u8);
+
+                let c = memo(move || {
+                    if mode.get() == 0 {
+                        s1.get() as i32
+                    } else {
+                        s2.get() as i32
+                    }
+                });
+                let a = memo(move || {
+                    if mode.try_get_once().unwrap_or(0) == 1
+                        && (s2.try_get_once().unwrap_or(0) & 1) == 1
+                    {
+                        panic!("a panic before read");
+                    }
+                    let _ = mode.get();
+                    c.try_get().unwrap_or(-1)
+                });
+                let m = memo(move || {
+                    if mode.try_get_once().unwrap_or(0) == 1
+                        && (s2.try_get_once().unwrap_or(0) & 1) == 1
+                    {
+                        panic!("m panic before read");
+                    }
+                    let _ = mode.get();
+                    a.try_get().unwrap_or(-2)
+                });
+
+                assert_eq!(m.try_get_once(), Ok(0));
+                view! {
+                    <view>
+                        <button aria:label="p1" on:click={move || {
+                            s2.set(1);
+                            mode.set(1);
+                            if reverse_order {
+                                assert_eq!(m.try_get(), Err(ReadFault::ComputedPanicked));
+                                assert_eq!(a.try_get(), Err(ReadFault::ComputedPanicked));
+                                assert_eq!(c.try_get(), Ok(1));
+                            } else {
+                                assert_eq!(c.try_get(), Ok(1));
+                                assert_eq!(a.try_get(), Err(ReadFault::ComputedPanicked));
+                                assert_eq!(m.try_get(), Err(ReadFault::ComputedPanicked));
+                            }
+                        }}>"P1"</button>
+                        <button aria:label="p2" on:click={move || {
+                            s2.set(4);
+                            *final_m.borrow_mut() = Some(m.try_get());
+                        }}>"P2"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount transitive panic lift");
+
+        app.click_label("p1").expect("p1");
+        app.click_label("p2").expect("p2");
+        assert_eq!(
+            *final_m.borrow(),
+            Some(Ok(4)),
+            "reverse_order={reverse_order}: transitive double panic-before-read must converge to Ok(4)"
+        );
+    }
+
+    // 3) 干净早停桥（`a` 恒返 0）下的空捕获 panic 恢复：即使 `a` 重算等值截断，`s2` 仍直接唤醒 `m`。
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let early_res: Rc<RefCell<Option<Result<i32, ReadFault>>>> = Rc::new(RefCell::new(None));
+    app.mount({
+        let early_res = Rc::clone(&early_res);
+        move || {
+            let trigger = signal(0_u8);
+            let s2 = signal(0_u8);
+            let a = memo(move || {
+                let _ = s2.get();
+                0_i32
+            });
+            let m = memo(move || {
+                if (s2.try_get_once().unwrap_or(0) & 1) == 1 {
+                    panic!("early cutoff panic before read");
+                }
+                let _ = trigger.get();
+                a.get() + 5
+            });
+            assert_eq!(m.try_get_once(), Ok(5));
+            view! {
+                <view>
+                    <button aria:label="trip" on:click={move || {
+                        s2.set(1);
+                        assert_eq!(a.try_get(), Ok(0));
+                        trigger.set(1);
+                        assert_eq!(m.try_get(), Err(ReadFault::ComputedPanicked));
+                    }}>"Trip"</button>
+                    <button aria:label="heal" on:click={move || {
+                        s2.set(2);
+                        *early_res.borrow_mut() = Some(m.try_get());
+                    }}>"Heal"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount clean early cutoff");
+    app.click_label("trip").expect("trip");
+    app.click_label("heal").expect("heal");
+    assert_eq!(
+        *early_res.borrow(),
+        Some(Ok(5)),
+        "Clean memo expansion must lift s2 directly so early-cutoff a does not starve m"
+    );
+
+    // 4) 外层 `Eval(P)` 内先使 `a` 进入待复提、再令 `x` 干净读 `a`、再令 `m` 经 `x` 空捕获 panic：
+    //    `m` 必须识别传递待复提节点 `a`，待栈排空后把 `c` 当轮新依赖 `s2` 复提到 `m` 与 `a`。
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let nested_res: Rc<RefCell<Option<Result<i32, ReadFault>>>> = Rc::new(RefCell::new(None));
+    app.mount({
+        let nested_res = Rc::clone(&nested_res);
+        move || {
+            let mode = signal(0_u8);
+            let s1 = signal(0_u8);
+            let s2 = signal(0_u8);
+
+            let c = memo(move || {
+                if mode.get() == 0 {
+                    s1.get() as i32
+                } else {
+                    s2.get() as i32
+                }
+            });
+            let a = memo(move || {
+                if mode.try_get_once().unwrap_or(0) == 1
+                    && (s2.try_get_once().unwrap_or(0) & 1) == 1
+                {
+                    panic!("a panic before read inside outer");
+                }
+                let _ = mode.get();
+                c.try_get().unwrap_or(-1)
+            });
+            let x = memo(move || {
+                let _ = mode.get();
+                let _ = a.try_get();
+                // 恒返 0 以制造早停桥，确保 `m` 只能通过复提到的 `s2`（或 `a`）唤醒。
+                0_i32
+            });
+            let m = memo(move || {
+                if mode.try_get_once().unwrap_or(0) == 1
+                    && (s2.try_get_once().unwrap_or(0) & 1) == 1
+                {
+                    panic!("m panic before read inside outer");
+                }
+                let _ = mode.get();
+                x.get() + 10
+            });
+            let p = memo(move || {
+                let _ = mode.get();
+                let _ = a.try_get();
+                let _ = x.try_get();
+                let _ = m.try_get();
+                1_i32
+            });
+            assert_eq!(p.try_get_once(), Ok(1));
+            view! {
+                <view>
+                    <button aria:label="run_p" on:click={move || {
+                        s2.set(1);
+                        mode.set(1);
+                        assert_eq!(p.try_get(), Ok(1));
+                        assert_eq!(a.try_get(), Err(ReadFault::ComputedPanicked));
+                        assert_eq!(m.try_get(), Err(ReadFault::ComputedPanicked));
+                    }}>"RunP"</button>
+                    <button aria:label="wake_s2" on:click={move || {
+                        s2.set(2);
+                        *nested_res.borrow_mut() = Some(m.try_get());
+                    }}>"WakeS2"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount nested pending panic lift through clean bridge");
+    app.click_label("run_p").expect("run_p");
+    app.click_label("wake_s2").expect("wake_s2");
+    assert_eq!(
+        *nested_res.borrow(),
+        Some(Ok(10)),
+        "m must detect pending panic lift a through clean bridge x and lift c's current-turn s2"
+    );
+}
+
+#[test]
+fn clean_frontier_lift_preserves_cross_subtree_disposal_wakeup_in_both_orders() {
+    for reverse_order in [false, true] {
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let after_dispose: Rc<RefCell<Option<Result<i32, ReadFault>>>> =
+            Rc::new(RefCell::new(None));
+        app.mount({
+            let after_dispose = Rc::clone(&after_dispose);
+            move || {
+                let gate = signal(0_i32);
+                let show_branch = signal(true);
+                let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let a_slot_show = Rc::clone(&a_slot);
+                let a_slot_b = Rc::clone(&a_slot);
+                let a_slot_btn = Rc::clone(&a_slot);
+
+                let branch_host = ChildrenFactory::from(move || {
+                    let slot = Rc::clone(&a_slot_show);
+                    Ok(MountPlan::new(vec![zenui_runtime::view::show(
+                        show_branch,
+                        ChildrenFactory::from(move || {
+                            let a = memo(move || gate.get() + 10);
+                            *slot.borrow_mut() = Some(a);
+                            view! { <text>"branch"</text> }
+                        }),
+                        None,
+                    )]))
+                });
+
+                let b = memo(move || {
+                    if gate.try_get_once().unwrap_or(0) == 1
+                        && show_branch.try_get_once().unwrap_or(false)
+                    {
+                        panic!("panic before read");
+                    }
+                    let g = gate.get();
+                    a_slot_b
+                        .borrow()
+                        .and_then(|a| a.try_get().ok())
+                        .unwrap_or(-1)
+                        + g
+                });
+
+                view! {
+                    <view>
+                        {branch_host}
+                        <text aria:label="out">{memo(move || format!("{:?}", b.try_get()))}</text>
+                        <button aria:label="t1" on:click={move || {
+                            gate.set(1);
+                            let a = a_slot_btn.borrow().expect("a mounted");
+                            if reverse_order {
+                                assert_eq!(b.try_get(), Err(ReadFault::ComputedPanicked));
+                                assert_eq!(a.try_get(), Ok(11));
+                            } else {
+                                assert_eq!(a.try_get(), Ok(11));
+                                assert_eq!(b.try_get(), Err(ReadFault::ComputedPanicked));
+                            }
+                        }}>"T1"</button>
+                        <button aria:label="t2" on:click={move || {
+                            show_branch.set(false);
+                        }}>"T2"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *after_dispose.borrow_mut() = Some(b.try_get());
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount cross-subtree disposal lift");
+
+        app.click_label("t1").expect("t1");
+        app.click_label("t2").expect("t2");
+        app.click_label("probe").expect("probe");
+        assert_eq!(
+            *after_dispose.borrow(),
+            Some(Ok(0)),
+            "reverse_order={reverse_order}: disposing upstream Show-owned memo must wake b in both orders"
+        );
+    }
+}
