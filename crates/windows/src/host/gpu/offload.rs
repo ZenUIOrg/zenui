@@ -71,13 +71,16 @@ struct AtlasShelf {
     cursor_x: u16,
 }
 
-/// 测试诊断：单个活跃离载图层的位姿与图集局部旋转中心（物理像素）。
+/// 测试诊断：单个活跃离载图层的位姿、图集瓦片槽位、局部旋转中心与 COM 视觉身份。
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::host) struct ActiveLayerGeometry {
     pub(in crate::host) id: CompositorAnimationId,
     pub(in crate::host) offset_px: (f32, f32),
     pub(in crate::host) local_pivot_px: (f32, f32),
+    pub(in crate::host) tile_rect_px: (f32, f32, f32, f32),
+    pub(in crate::host) visual_ptr: usize,
+    pub(in crate::host) transform_ptr: usize,
 }
 
 /// 单个正在由 DComp 驱动的旋转图层及其持有的 COM 对象。
@@ -143,6 +146,8 @@ pub(in crate::host) struct CompositorOffloadHost {
     atlas_dirty: bool,
     dcomp_commit_pending: bool,
     fence_sync_pending: bool,
+    #[cfg(test)]
+    in_place_updates: usize,
     atlas_swap_chain: Option<IDXGISwapChain3>,
     atlas_surface: Option<wgpu::Surface<'static>>,
     atlas_config: Option<wgpu::SurfaceConfiguration>,
@@ -171,7 +176,7 @@ impl CompositorOffloadHost {
         self.active_layers.len()
     }
 
-    /// 测试诊断：返回各活跃离载图层的位姿与图集局部旋转中心。
+    /// 测试诊断：返回各活跃离载图层的位姿、图集瓦片槽位、局部旋转中心与 COM 身份。
     #[cfg(test)]
     pub(in crate::host) fn active_layer_geometries(&self) -> Vec<ActiveLayerGeometry> {
         self.active_layers
@@ -180,8 +185,22 @@ impl CompositorOffloadHost {
                 id: l.id,
                 offset_px: l.offset_px,
                 local_pivot_px: l.local_pivot_px,
+                tile_rect_px: (
+                    f32::from(l.tile.padded_x),
+                    f32::from(l.tile.padded_y),
+                    f32::from(l.tile.padded_x + l.tile.padded_w),
+                    f32::from(l.tile.padded_y + l.tile.padded_h),
+                ),
+                visual_ptr: l.sprite_visual.as_raw() as usize,
+                transform_ptr: l.rotate_transform.as_raw() as usize,
             })
             .collect()
+    }
+
+    /// 测试诊断：累计成功命中 `try_update_in_place` 原位更新的次数。
+    #[cfg(test)]
+    pub(in crate::host) fn in_place_update_count(&self) -> usize {
+        self.in_place_updates
     }
 
     /// 彻底卸除全部离载视觉与共享图集交换链（设备丢失、窗口隐藏/最小化、模态缩放与销毁前调用）。
@@ -208,6 +227,10 @@ impl CompositorOffloadHost {
         self.atlas_dirty = false;
         self.dcomp_commit_pending = false;
         self.fence_sync_pending = false;
+        #[cfg(test)]
+        {
+            self.in_place_updates = 0;
+        }
         self.atlas_swap_chain = None;
         self.atlas_surface = None;
         self.atlas_config = None;
@@ -486,7 +509,9 @@ impl CompositorOffloadHost {
             .iter()
             .zip(desired.iter().zip(tiles.iter()))
             .all(|(cur, (want, &tile))| {
-                cur.tile == tile && cur.clip_chain.len() == want.clip_chain.len()
+                cur.id == want.id
+                    && cur.tile == tile
+                    && cur.clip_chain.len() == want.clip_chain.len()
             })
         {
             return false;
@@ -519,16 +544,10 @@ impl CompositorOffloadHost {
                 period_sec,
             );
             let geom = compute_sprite_geometry_px(want, tile);
-            let (ox, oy) = geom.offset_px;
-            let (cx, cy) = geom.local_pivot_px;
             // 安全：所有视觉、变换、裁剪均由当前窗口的 `IDCompositionDevice` 创建且在 UI 线程更新。
             let ok = unsafe {
-                let mut res = cur
-                    .sprite_visual
-                    .SetOffsetX2(ox)
-                    .and_then(|()| cur.sprite_visual.SetOffsetY2(oy))
-                    .and_then(|()| cur.rotate_transform.SetCenterX2(cx))
-                    .and_then(|()| cur.rotate_transform.SetCenterY2(cy));
+                let mut res =
+                    apply_sprite_geometry(&cur.sprite_visual, &cur.rotate_transform, geom);
                 if res.is_ok() && !anim_same {
                     match create_spin_animation(
                         dc.device(),
@@ -570,6 +589,10 @@ impl CompositorOffloadHost {
             cur.local_pivot_px = geom.local_pivot_px;
             cur.clip_chain.clear();
             cur.clip_chain.extend_from_slice(&want.clip_chain);
+        }
+        #[cfg(test)]
+        {
+            self.in_place_updates += 1;
         }
         true
     }
@@ -850,6 +873,23 @@ fn compute_sprite_geometry_from_points(
     }
 }
 
+/// 单源将 [`SpriteTransformGeometry`] 的视觉位移与图集局部旋转中心写入 DComp COM 对象，
+/// 供初次构图（`build_or_update_layer`）与原位更新（`try_update_in_place`）共用。
+fn apply_sprite_geometry(
+    sprite_visual: &IDCompositionVisual,
+    rotate_transform: &IDCompositionRotateTransform,
+    geom: SpriteTransformGeometry,
+) -> windows_core::Result<()> {
+    // 安全：`sprite_visual` 与 `rotate_transform` 均由当前窗口的 `IDCompositionDevice` 在 UI 线程创建并持有。
+    unsafe {
+        sprite_visual
+            .SetOffsetX2(geom.offset_px.0)
+            .and_then(|()| sprite_visual.SetOffsetY2(geom.offset_px.1))
+            .and_then(|()| rotate_transform.SetCenterX2(geom.local_pivot_px.0))
+            .and_then(|()| rotate_transform.SetCenterY2(geom.local_pivot_px.1))
+    }
+}
+
 fn query_frame_stats_guarded(
     dcomp: &DCompWindowState,
     straddle_guard: bool,
@@ -982,8 +1022,6 @@ fn build_or_update_layer(
         layer.epoch_start_ms,
     );
     let geom = compute_sprite_geometry_px(layer, tile);
-    let (ox, oy) = geom.offset_px;
-    let (cx, cy) = geom.local_pivot_px;
 
     let anim = match reusable {
         Some(prev)
@@ -1022,17 +1060,13 @@ fn build_or_update_layer(
             .and_then(|()| sprite_clip.SetBottom2(f32::from(tile.padded_y + tile.padded_h)))
             .map_err(|_| ())?;
 
-        rotate_transform
-            .SetCenterX2(cx)
-            .and_then(|()| rotate_transform.SetCenterY2(cy))
-            .and_then(|()| rotate_transform.SetAngle(&anim))
-            .map_err(|_| ())?;
+        rotate_transform.SetAngle(&anim).map_err(|_| ())?;
+
+        apply_sprite_geometry(&sprite_visual, &rotate_transform, geom).map_err(|_| ())?;
 
         sprite_visual
             .SetContent(swap_chain)
             .and_then(|()| sprite_visual.SetClip(&sprite_clip))
-            .and_then(|()| sprite_visual.SetOffsetX2(ox))
-            .and_then(|()| sprite_visual.SetOffsetY2(oy))
             .and_then(|()| sprite_visual.SetTransform(&rotate_transform))
             .and_then(|()| {
                 sprite_visual
@@ -1274,7 +1308,45 @@ mod tests {
                     bearing_y: -2,
                 },
             ),
+            // 1.0x DPI、靠近左上角且落在非零图集槽位（触发负 `offset_px`）+ 正向 `bearing_x/y`
+            (
+                Point::new(6.0, 8.0),
+                Point::new(14.0, 16.0),
+                16.0_f32,
+                1.0_f32,
+                AtlasTile {
+                    padded_x: 40,
+                    padded_y: 60,
+                    padded_w: 18,
+                    padded_h: 18,
+                    bearing_x: 2,
+                    bearing_y: 3,
+                },
+            ),
+            // 极端盒外枢轴（`local_pivot_px.0 < 0`）+ 负 `offset_px.1`
+            (
+                Point::new(120.0, 10.0),
+                Point::new(90.0, 22.0),
+                16.0_f32,
+                1.0_f32,
+                AtlasTile {
+                    padded_x: 10,
+                    padded_y: 50,
+                    padded_w: 20,
+                    padded_h: 20,
+                    bearing_x: -1,
+                    bearing_y: -1,
+                },
+            ),
         ];
+
+        // 显式校验用例矩阵覆盖负 `offset_px` 与负 `local_pivot_px` 边界。
+        let neg_off =
+            compute_sprite_geometry_from_points(cases[3].0, cases[3].1, cases[3].3, cases[3].4);
+        assert!(neg_off.offset_px.0 < 0.0 && neg_off.offset_px.1 < 0.0);
+        let neg_piv =
+            compute_sprite_geometry_from_points(cases[4].0, cases[4].1, cases[4].3, cases[4].4);
+        assert!(neg_piv.local_pivot_px.0 < 0.0 && neg_piv.offset_px.1 < 0.0);
 
         for (icon_origin_world, pivot_world, icon_size, dpi_scale, tile) in cases {
             let geom = compute_sprite_geometry_from_points(
