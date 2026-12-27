@@ -2276,3 +2276,376 @@ fn tainted_parent_tracked_child_with_nested_try_get_once_stays_transient_for_dir
         assert_eq!(*probe.borrow(), Some((Ok(12), expected_bridge)));
     }
 }
+
+#[test]
+fn low_id_acyclic_downstream_revisits_cleanly_when_caught_cycle_resolves_mid_wave() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(move || {
+        let step = Rc::new(Cell::new(false));
+        let s_d = signal(0_i32);
+        let s_b = signal(0_u8);
+        let choice = signal("a");
+        let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+        let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+        let m_d = {
+            let a_slot = Rc::clone(&a_slot);
+            memo(move || s_d.get() + a_slot.borrow().expect("a").try_get().unwrap_or(0))
+        };
+        let m_a = {
+            let b_slot = Rc::clone(&b_slot);
+            let step = Rc::clone(&step);
+            memo(move || {
+                if s_b.get() == 0 {
+                    b_slot.borrow().expect("b").get() + 1
+                } else if step.get() {
+                    5
+                } else {
+                    step.set(true);
+                    b_slot.borrow().expect("b").get() + 1
+                }
+            })
+        };
+        let m_b = {
+            let a_slot = Rc::clone(&a_slot);
+            memo(move || {
+                if s_b.get() == 0 {
+                    10
+                } else {
+                    a_slot.borrow().expect("a").try_get().unwrap_or(99)
+                }
+            })
+        };
+        *a_slot.borrow_mut() = Some(m_a);
+        *b_slot.borrow_mut() = Some(m_b);
+
+        let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
+        let is_b = sel.watch("b");
+        let txt = memo(move || format!("d={},b={},sel={}", m_d.get(), m_b.get(), is_b.get()));
+        view! {
+            <view>
+                <text>{txt}</text>
+                <button aria:label="go" on:click={move || {
+                    s_d.set(1);
+                    s_b.set(1);
+                    choice.set("b");
+                }}>"Go"</button>
+            </view>
+        }
+    })
+    .expect("mount mid-wave resolving cycle");
+
+    assert!(app.texts().iter().any(|t| t == "d=11,b=10,sel=false"));
+    let report = app
+        .click_label("go")
+        .expect("mid-wave resolving cycle click");
+    assert!(
+        report.errors().is_empty(),
+        "resolving caught cycle mid-wave must keep wave_saw_cycle latched for acyclic revisit: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.texts().iter().any(|t| t == "d=6,b=5,sel=true"),
+        "expected d=6,b=5,sel=true, got {:?}",
+        app.texts()
+    );
+}
+
+#[test]
+fn low_id_acyclic_wrappers_over_oscillating_caught_cycle_converge_without_freezing_key_selector() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(move || {
+        let gate = signal(false);
+        let choice = signal("a");
+        let unrelated = signal(0_i32);
+        let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+        let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+        let m_x = {
+            let a_slot = Rc::clone(&a_slot);
+            memo(move || {
+                if gate.get() {
+                    a_slot.borrow().expect("a").get()
+                } else {
+                    0
+                }
+            })
+        };
+        let m_y = {
+            let b_slot = Rc::clone(&b_slot);
+            memo(move || {
+                if gate.get() {
+                    b_slot.borrow().expect("b").get()
+                } else {
+                    0
+                }
+            })
+        };
+        let m_a = {
+            let b_slot = Rc::clone(&b_slot);
+            memo(move || {
+                if gate.get() {
+                    b_slot.borrow().expect("b").try_get().unwrap_or(0) + 1
+                } else {
+                    10
+                }
+            })
+        };
+        let m_b = {
+            let a_slot = Rc::clone(&a_slot);
+            memo(move || {
+                if gate.get() {
+                    a_slot.borrow().expect("a").try_get().unwrap_or(999)
+                } else {
+                    10
+                }
+            })
+        };
+        *a_slot.borrow_mut() = Some(m_a);
+        *b_slot.borrow_mut() = Some(m_b);
+
+        let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
+        let is_b = sel.watch("b");
+        let is_c = sel.watch("c");
+        let txt = memo(move || {
+            format!(
+                "x={},y={},b={},c={},u={}",
+                m_x.get(),
+                m_y.get(),
+                is_b.get(),
+                is_c.get(),
+                unrelated.get()
+            )
+        });
+        view! {
+            <view>
+                <text>{txt}</text>
+                <button aria:label="close" on:click={move || {
+                    gate.set(true);
+                    choice.set("b");
+                }}>"Close"</button>
+                <button aria:label="other" on:click={move || {
+                    choice.set("c");
+                    unrelated.set(1);
+                }}>"Other"</button>
+                <button aria:label="open" on:click={move || {
+                    gate.set(false);
+                    choice.set("a");
+                }}>"Open"</button>
+            </view>
+        }
+    })
+    .expect("mount low-id wrappers over oscillating caught cycle");
+
+    assert!(
+        app.texts()
+            .iter()
+            .any(|t| t == "x=0,y=0,b=false,c=false,u=0")
+    );
+    let r1 = app.click_label("close").expect("close oscillating cycle");
+    assert!(
+        r1.errors().is_empty(),
+        "nested cycle entry tracking must prevent ping-pong abort: {:?}",
+        r1.errors()
+    );
+    assert!(
+        app.texts()
+            .iter()
+            .any(|t| t == "x=1,y=1,b=true,c=false,u=0"),
+        "expected x=1,y=1,b=true,c=false,u=0, got {:?}",
+        app.texts()
+    );
+
+    let r2 = app.click_label("other").expect("follow-up selector turn");
+    assert!(
+        r2.errors().is_empty(),
+        "subsequent turn must not see leftover dirty ping-pong: {:?}",
+        r2.errors()
+    );
+    assert!(
+        app.texts()
+            .iter()
+            .any(|t| t == "x=1,y=1,b=false,c=true,u=1"),
+        "expected x=1,y=1,b=false,c=true,u=1, got {:?}",
+        app.texts()
+    );
+
+    let r3 = app.click_label("open").expect("open oscillating cycle");
+    assert!(r3.errors().is_empty(), "open errors: {:?}", r3.errors());
+    assert!(
+        app.texts()
+            .iter()
+            .any(|t| t == "x=0,y=0,b=false,c=false,u=1"),
+        "expected clean recovery after breaking cycle: {:?}",
+        app.texts()
+    );
+}
+
+#[test]
+fn cycle_abort_wakes_settled_clean_dependents_fail_closed_and_propagates_through_catching_bridge() {
+    #[derive(Clone, Copy)]
+    enum DependentMode {
+        StrictFailClosed,
+        CatchingFallback,
+        TwoHopCatchingBridge,
+    }
+
+    for mode in [
+        DependentMode::StrictFailClosed,
+        DependentMode::CatchingFallback,
+        DependentMode::TwoHopCatchingBridge,
+    ] {
+        let probe: PairProbe = Rc::new(RefCell::new(None));
+        let mut app = Runtime::with_clock(FakeClock::new());
+        app.mount({
+            let probe = Rc::clone(&probe);
+            move || {
+                let gate = signal(false);
+                let d_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let c_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let p_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+                // 在 TwoHopCatchingBridge 下由 m_d -> m_c -> m_b -> m_p -> m_d 构成二跳干净链，
+                // 其余模式下由 m_c -> m_b -> m_p -> m_c 构成单跳依赖。
+                let m_d = {
+                    let c_slot = Rc::clone(&c_slot);
+                    memo(move || {
+                        if gate.get() {
+                            c_slot.borrow().expect("c").get()
+                        } else {
+                            10
+                        }
+                    })
+                };
+                let m_c = {
+                    let b_slot = Rc::clone(&b_slot);
+                    memo(move || {
+                        if !gate.get() {
+                            10
+                        } else if matches!(mode, DependentMode::StrictFailClosed) {
+                            b_slot.borrow().expect("b").get()
+                        } else {
+                            b_slot.borrow().expect("b").try_get().unwrap_or(555)
+                        }
+                    })
+                };
+                let m_p = {
+                    let d_slot = Rc::clone(&d_slot);
+                    let c_slot = Rc::clone(&c_slot);
+                    memo(move || {
+                        if gate.get() {
+                            if matches!(mode, DependentMode::TwoHopCatchingBridge) {
+                                let _ = d_slot.borrow().expect("d").try_get();
+                            } else {
+                                let _ = c_slot.borrow().expect("c").try_get();
+                            }
+                            panic!("p boom")
+                        } else {
+                            1
+                        }
+                    })
+                };
+                let m_a = {
+                    let b_slot = Rc::clone(&b_slot);
+                    memo(move || {
+                        if gate.get() {
+                            b_slot.borrow().expect("b").try_get().unwrap_or(999)
+                        } else {
+                            10
+                        }
+                    })
+                };
+                let m_b = {
+                    let p_slot = Rc::clone(&p_slot);
+                    let a_slot = Rc::clone(&a_slot);
+                    memo(move || {
+                        if gate.get() {
+                            let _ = p_slot.borrow().expect("p").try_get();
+                            a_slot.borrow().expect("a").get() + 1
+                        } else {
+                            10
+                        }
+                    })
+                };
+                *d_slot.borrow_mut() = Some(m_d);
+                *c_slot.borrow_mut() = Some(m_c);
+                *p_slot.borrow_mut() = Some(m_p);
+                *a_slot.borrow_mut() = Some(m_a);
+                *b_slot.borrow_mut() = Some(m_b);
+
+                let txt = memo(move || {
+                    if matches!(mode, DependentMode::TwoHopCatchingBridge) {
+                        format!("d={:?},c={:?},b={:?}", m_d.try_get(), m_c.try_get(), m_b.try_get())
+                    } else {
+                        format!("c={:?},b={:?}", m_c.try_get(), m_b.try_get())
+                    }
+                });
+                let out = Rc::clone(&probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="close" on:click={move || gate.set(true)}>"Close"</button>
+                        <button aria:label="probe" on:click={move || {
+                            let first = if matches!(mode, DependentMode::TwoHopCatchingBridge) {
+                                m_d.try_get_once_strict()
+                            } else {
+                                m_c.try_get_once_strict()
+                            };
+                            *out.borrow_mut() = Some((first, m_b.try_get_once()));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount cycle abort clean dependent wake");
+
+        let _ = app.click_label("close").expect("close cycle abort");
+        app.click_label("probe").expect("probe after cycle abort");
+        match mode {
+            DependentMode::StrictFailClosed => {
+                assert_eq!(
+                    *probe.borrow(),
+                    Some((Err(ReadFault::GraphCycle), Err(ReadFault::GraphCycle))),
+                    "strict dependent m_c must fail closed with GraphCycle, not stay stale at 1000"
+                );
+                assert!(
+                    app.texts()
+                        .iter()
+                        .any(|t| t == "c=Err(GraphCycle),b=Err(GraphCycle)"),
+                    "got {:?}",
+                    app.texts()
+                );
+            }
+            DependentMode::CatchingFallback => {
+                assert_eq!(
+                    *probe.borrow(),
+                    Some((Ok(555), Err(ReadFault::GraphCycle))),
+                    "catching dependent m_c must update from 1000 to fallback 555"
+                );
+                assert!(
+                    app.texts()
+                        .iter()
+                        .any(|t| t == "c=Ok(555),b=Err(GraphCycle)"),
+                    "got {:?}",
+                    app.texts()
+                );
+            }
+            DependentMode::TwoHopCatchingBridge => {
+                assert_eq!(
+                    *probe.borrow(),
+                    Some((Ok(555), Err(ReadFault::GraphCycle))),
+                    "two-hop clean dependent m_d behind catching m_c must update from 1000 to 555"
+                );
+                assert!(
+                    app.texts()
+                        .iter()
+                        .any(|t| t == "d=Ok(555),c=Ok(555),b=Err(GraphCycle)"),
+                    "got {:?}",
+                    app.texts()
+                );
+            }
+        }
+    }
+}

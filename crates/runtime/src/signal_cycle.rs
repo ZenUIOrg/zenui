@@ -30,6 +30,9 @@ impl crate::runtime::State {
             cell.word.set_cycle(value);
             if value {
                 self.cycle_memo_count = self.cycle_memo_count.saturating_add(1);
+                if self.wave_active {
+                    self.wave_saw_cycle = true;
+                }
             } else {
                 debug_assert!(self.cycle_memo_count > 0);
                 self.cycle_memo_count = self.cycle_memo_count.saturating_sub(1);
@@ -37,23 +40,39 @@ impl crate::runtime::State {
         }
     }
 
+    pub(crate) fn begin_memo_wave(&mut self) {
+        self.wave_active = true;
+        self.reset_memo_wave();
+    }
+
+    pub(crate) fn reset_memo_wave(&mut self) {
+        self.wave_settled_memos.clear();
+        self.wave_cycle_roots.clear();
+        self.wave_saw_cycle = self.cycle_memo_count > 0;
+    }
+
+    pub(crate) fn end_memo_wave(&mut self) {
+        self.wave_active = false;
+        self.wave_saw_cycle = false;
+        self.wave_settled_memos.clear();
+        self.wave_cycle_roots.clear();
+    }
+
     /// 在 `settle_memos` 当前选择器波次内登记即将作为顶层根求值的 memo。
     ///
-    /// 首次进入始终允许并登记进 `wave_settled_memos`；若图中存在捕获环且当前节点本身
-    /// 非环路成员（`!word.cycle()`），允许其在上游捕获环收敛后有限次重新结算以吸收
-    /// 最终值，避免因低 ID 下游先求值而误报 `GraphCycle` 或留下过期值。
+    /// 首次进入始终允许；若本波次曾观察到捕获环（单调锁存 `wave_saw_cycle`，不因环路中
+    /// 途收敛清零 `cycle_memo_count` 而收缩）且当前节点不在 `wave_cycle_roots` 中，允许其
+    /// 在上游捕获环收敛或毒化屏障传播后有限次重新结算，避免低 ID 下游误报 `GraphCycle`。
     pub(crate) fn enter_wave_memo(&mut self, id: u32) -> bool {
-        let is_cycle = self
-            .memos
-            .get(self.memo_index(id))
-            .is_some_and(|cell| cell.word.cycle());
-        let max_revisits = self.cycle_memo_count.min(16);
+        let is_cycle_root = self.wave_cycle_roots.contains(&id);
+        let saw_cycle = self.wave_saw_cycle;
         let count = self.wave_settled_memos.entry(id).or_insert(0);
         if *count == 0 {
             *count = 1;
             return true;
         }
-        if !is_cycle && max_revisits > 0 && *count <= max_revisits {
+        const MAX_ACYCLIC_REVISITS: u32 = 16;
+        if !is_cycle_root && saw_cycle && *count <= MAX_ACYCLIC_REVISITS {
             *count += 1;
             true
         } else {
@@ -189,6 +208,54 @@ impl crate::runtime::State {
                 f(dep);
             }
         }
+    }
+
+    /// 沿活跃依赖图从 `source` 出发做单次双 stamp 前向可达标记（不预标 `source` 本身），
+    /// 返回 `(clean_stamp, any_stamp)`：
+    /// - `seen[idx] == clean_stamp` 表示存在全未毒化前向路径（干净捕获环同伴仅在此条件下跳过，
+    ///   因为被毒化节点阻断的路径不会把失效反传回 `source`）；
+    /// - `seen[idx] == clean_stamp || seen[idx] == any_stamp` 表示存在任意活跃前向路径（供已毒化环同伴判定）。
+    pub(super) fn mark_forward_reachability_stamps(&self, source: u32) -> (u32, u32) {
+        let base = self.alloc_memo_walk_stamps(2);
+        let (clean_stamp, any_stamp) = (base, base + 1);
+        let mut seen = self.memo_walk_seen.borrow_mut();
+        let mut stack = self.memo_walk_stack.borrow_mut();
+        let mut poisoned_frontier = self.memo_poison_scratch.borrow_mut();
+        stack.clear();
+        poisoned_frontier.clear();
+        self.for_each_live_memo_dep(source, |dep| stack.push(dep));
+        while let Some(curr) = stack.pop() {
+            let idx = self.memo_index(curr);
+            let Some(cell) = self.memos.get(idx) else {
+                continue;
+            };
+            if cell.word.disposed() || seen[idx] == clean_stamp {
+                continue;
+            }
+            if cell.word.poisoned() {
+                if seen[idx] != any_stamp {
+                    seen[idx] = any_stamp;
+                    poisoned_frontier.push(curr);
+                }
+                continue;
+            }
+            seen[idx] = clean_stamp;
+            self.for_each_live_memo_dep(curr, |dep| stack.push(dep));
+        }
+        while let Some(curr) = poisoned_frontier.pop() {
+            self.for_each_live_memo_dep(curr, |dep| {
+                let idx = self.memo_index(dep);
+                let Some(cell) = self.memos.get(idx) else {
+                    return;
+                };
+                if cell.word.disposed() || seen[idx] == clean_stamp || seen[idx] == any_stamp {
+                    return;
+                }
+                seen[idx] = any_stamp;
+                poisoned_frontier.push(dep);
+            });
+        }
+        (clean_stamp, any_stamp)
     }
 
     /// 沿活跃依赖图从 `source` 出发做前向可达标记（不预标 `source` 本身），返回本次 stamp。

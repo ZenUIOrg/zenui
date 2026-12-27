@@ -528,6 +528,7 @@ pub(crate) struct ComputingFrame {
     pub(crate) deps: Vec<DepKey>,
     pub(crate) tracked_from_parent: bool,
     pub(crate) hit_untracked_cycle: bool,
+    pub(crate) cycle_entry: bool,
     pub(crate) tainted_cycle_peers: Vec<u32>,
 }
 
@@ -1026,6 +1027,7 @@ impl crate::runtime::State {
                 for &memo in &cycle {
                     self.set_memo_cycle(memo as usize, true);
                 }
+                self.computing[start].cycle_entry = true;
                 self.computing[start]
                     .tainted_cycle_peers
                     .extend(cycle.iter().copied().skip(1));
@@ -1070,6 +1072,7 @@ impl crate::runtime::State {
                         for &memo in &cycle {
                             self.set_memo_cycle(memo as usize, true);
                         }
+                        self.computing[start].cycle_entry = true;
                         self.computing[start]
                             .tainted_cycle_peers
                             .extend(cycle.iter().copied().skip(1));
@@ -1244,6 +1247,7 @@ impl crate::runtime::State {
             deps: Vec::new(),
             tracked_from_parent,
             hit_untracked_cycle: false,
+            cycle_entry: false,
             tainted_cycle_peers: Vec::new(),
         });
         (compute, previous)
@@ -1314,9 +1318,12 @@ impl crate::runtime::State {
         cell.value = Some(Rc::from(value));
 
         self.replace_memo_deps(id, &frame.deps);
+        if self.wave_active && frame.cycle_entry {
+            self.wave_cycle_roots.insert(id);
+        }
         // 毒化恢复（即使恢复后与旧缓存值相等）也须唤醒严格读下游 memo，使其从安全态恢复；
-        // 若存在带 `cycle` 标记的成员，按活跃图可达性跳过同环的已毒化同伴及本波次已作为顶层
-        // 根结算过的干净捕获同伴，既让未求值环同伴有机会暴露真实 panic，也避免双捕获环乒乓冻结选择器。
+        // 若存在带 `cycle` 标记的成员，按活跃图可达性跳过同环的已毒化同伴及本波次已作为环
+        // 入口提交过的干净捕获同伴，既让未求值环同伴有机会暴露真实 panic，也防止嵌套捕获环乒乓。
         if changed || was_poisoned {
             let skip = if self.cycle_memo_count > 0 {
                 CyclePeerSkip::SettledOrPoisoned
@@ -1450,9 +1457,11 @@ impl crate::runtime::State {
         }
         // 依赖它的绑定在下一帧读到 typed fault，同时唤醒非环路下游 memo（如 fail-closed
         // 严格读包装 memo）在同一轮重算并进入安全态；若本次因成环中止则跳过同环节点避免重入。
+        // 干净节点转毒化时仅跳过已毒化同环同伴：本节点本身已成毒化屏障不会再乒乓回弹，
+        // 必须唤醒此前提交过旧值的干净依赖方（含本波次已结算的环入口）以防 fail-open。
         self.mark_consumers_dirty(DepKey::Memo(id));
         let skip = if id_in_cycle {
-            CyclePeerSkip::SettledOrPoisoned
+            CyclePeerSkip::PoisonedOnly
         } else {
             CyclePeerSkip::None
         };
@@ -1670,6 +1679,7 @@ impl crate::runtime::State {
         }
         self.memos[index].word.set_poisoned(false);
         self.set_memo_cycle(index, false);
+        self.wave_cycle_roots.remove(&memo);
         self.memos[index].word.set_dirty(true);
         self.enqueue_dirty_memo(index, memo);
         self.subtree_structure.dirty_memo_epoch =
@@ -1727,27 +1737,26 @@ impl crate::runtime::State {
             }
             CyclePeerSkip::SettledOrPoisoned => {
                 self.cycle_memo_count > 0
-                    && (!self.memo_panics.is_empty() || !self.wave_settled_memos.is_empty())
+                    && (!self.memo_panics.is_empty() || !self.wave_cycle_roots.is_empty())
             }
         };
-        let should_skip_peer =
+        let is_skip_candidate =
             |state: &Self, dep: u32, word: crate::runtime::memo_deps::MemoSlotWord| {
                 match skip_cycle_peers {
                     CyclePeerSkip::None => false,
                     CyclePeerSkip::PoisonedOnly => word.poisoned() && word.cycle(),
                     CyclePeerSkip::SettledOrPoisoned => {
-                        word.cycle()
-                            && (word.poisoned() || state.wave_settled_memos.contains_key(&dep))
+                        word.cycle() && (word.poisoned() || state.wave_cycle_roots.contains(&dep))
                     }
                 }
             };
-        let cycle_stamp = if has_skip_candidates
+        let reach_stamps = if has_skip_candidates
             && let DepKey::Memo(source) = key
             && dependents.iter().any(|&dep| {
                 let word = self.memos[self.memo_index(dep)].word;
-                !word.disposed() && !word.computing() && should_skip_peer(self, dep, word)
+                !word.disposed() && !word.computing() && is_skip_candidate(self, dep, word)
             }) {
-            Some(self.mark_forward_reachable_memos(source))
+            Some(self.mark_forward_reachability_stamps(source))
         } else {
             None
         };
@@ -1755,12 +1764,18 @@ impl crate::runtime::State {
         for memo in &dependents {
             let index = self.memo_index(*memo);
             let word = self.memos[index].word;
-            if word.disposed()
-                || word.computing()
-                || cycle_stamp.is_some_and(|s| {
-                    should_skip_peer(self, *memo, word) && self.memo_walk_seen.borrow()[index] == s
-                })
-            {
+            let skip = reach_stamps.is_some_and(|(clean_stamp, any_stamp)| {
+                if !is_skip_candidate(self, *memo, word) {
+                    return false;
+                }
+                let seen = self.memo_walk_seen.borrow()[index];
+                if word.poisoned() {
+                    seen == clean_stamp || seen == any_stamp
+                } else {
+                    seen == clean_stamp
+                }
+            });
+            if word.disposed() || word.computing() || skip {
                 continue;
             }
             // 只标直接消费者。它们重算后若值变化，再自行传播；相等重算因此

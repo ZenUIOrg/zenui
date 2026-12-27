@@ -1096,7 +1096,7 @@ impl Runtime {
         }
         let state = self.state.clone();
         context::install(&state, || {
-            with_state(|state| state.wave_settled_memos.clear());
+            with_state(State::begin_memo_wave);
             let mut selector_waves = 0usize;
             let mut live_quarantined: Option<BTreeSet<u32>> = None;
             let quarantined_owners = with_state(|state| state.quarantined_for_owners(quarantined));
@@ -1151,12 +1151,12 @@ impl Runtime {
                     }
                     // 选择器翻转目标键信号开启新一轮无环下游波次：清空本波次已结算集，
                     // 允许合法菱形依赖（同时依赖源信号与选择器信号的下游 memo）二次收敛。
-                    with_state(|state| state.wave_settled_memos.clear());
+                    with_state(State::reset_memo_wave);
                     continue;
                 }
                 break;
             }
-            with_state(|state| state.wave_settled_memos.clear());
+            with_state(State::end_memo_wave);
         });
     }
 
