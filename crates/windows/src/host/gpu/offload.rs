@@ -8,8 +8,10 @@
 //!    `256×256`）的 `Bgra8Unorm` `PreMultiplied` DX12 组合交换链（仅 128–512 KiB VRAM），
 //!    借 `wgpu_hal::api::Dx12::Surface::swap_chain()` 取出底层 `IDXGISwapChain3`，供所有旋转
 //!    视觉经 `SetContent` 共享；仅在精灵内容新增或变化时写入并呈现一次，稳态零重传；
-//! 2. **严格 DComp 属性求值序**：`Content -> Clip(瓦片+1px保护环) -> Offset(物理原点) ->
-//!    RotateTransform(窗口物理枢轴 + IDCompositionAnimation)`；祖先圆角/矩形裁剪挂载于外层
+//! 2. **严格 DComp 属性求值序**：`Content -> Clip(瓦片+1px保护环) -> RotateTransform(图集局部枢轴
+//!    pivot_phys - offset_px + IDCompositionAnimation) -> Offset(物理原点)`；`IDCompositionVisual`
+//!    对内容与裁剪先在视觉局部空间施加 `SetTransform`，再叠加 `SetOffsetX`/`SetOffsetY` 平移到父视觉
+//!    坐标系，因此旋转中心必须扣回视觉偏移量，避免精灵绕远点公转；祖先圆角/矩形裁剪挂载于外层
 //!    未旋转 `clip_visual` 上，避免裁剪盒随图标一起旋转；
 //! 3. **原子单 VBlank 切换**：挂载与卸载前若距下一 VBlank 不足 0.6ms 先 `DwmFlush()` 避开边界，
 //!    主交换链绘制并经可复用 `ResizeSyncFence` 确认 VRAM 落地后，紧邻执行 `queue.present` 与
@@ -69,6 +71,15 @@ struct AtlasShelf {
     cursor_x: u16,
 }
 
+/// 测试诊断：单个活跃离载图层的位姿与图集局部旋转中心（物理像素）。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::host) struct ActiveLayerGeometry {
+    pub(in crate::host) id: CompositorAnimationId,
+    pub(in crate::host) offset_px: (f32, f32),
+    pub(in crate::host) local_pivot_px: (f32, f32),
+}
+
 /// 单个正在由 DComp 驱动的旋转图层及其持有的 COM 对象。
 struct ActiveOffloadLayer {
     id: CompositorAnimationId,
@@ -80,7 +91,7 @@ struct ActiveOffloadLayer {
     deg_per_sec: f32,
     period_sec: f64,
     offset_px: (f32, f32),
-    pivot_px: (f32, f32),
+    local_pivot_px: (f32, f32),
     clip_chain: Vec<CompositorClip>,
     // 以下 COM 字段按子先于父、动画先于变换先于视觉的顺序释放。
     _animation: IDCompositionAnimation,
@@ -158,6 +169,19 @@ impl CompositorOffloadHost {
     #[cfg(test)]
     pub(in crate::host) fn active_count(&self) -> usize {
         self.active_layers.len()
+    }
+
+    /// 测试诊断：返回各活跃离载图层的位姿与图集局部旋转中心。
+    #[cfg(test)]
+    pub(in crate::host) fn active_layer_geometries(&self) -> Vec<ActiveLayerGeometry> {
+        self.active_layers
+            .iter()
+            .map(|l| ActiveLayerGeometry {
+                id: l.id,
+                offset_px: l.offset_px,
+                local_pivot_px: l.local_pivot_px,
+            })
+            .collect()
     }
 
     /// 彻底卸除全部离载视觉与共享图集交换链（设备丢失、窗口隐藏/最小化、模态缩放与销毁前调用）。
@@ -421,9 +445,7 @@ impl CompositorOffloadHost {
                 want.sample_time_ms,
                 want.epoch_start_ms,
             );
-            let (ox, oy) = compute_sprite_offset_px(want, cur.tile);
-            let px = want.pivot_world.x * want.dpi_scale;
-            let py = want.pivot_world.y * want.dpi_scale;
+            let geom = compute_sprite_geometry_px(want, cur.tile);
             if cur.id != want.id
                 || cur.item_index != want.item_index
                 || cur.sprite != want.sprite
@@ -437,10 +459,10 @@ impl CompositorOffloadHost {
                     deg_per_sec,
                     period_sec,
                 )
-                || (cur.offset_px.0 - ox).abs() > 1e-3
-                || (cur.offset_px.1 - oy).abs() > 1e-3
-                || (cur.pivot_px.0 - px).abs() > 1e-3
-                || (cur.pivot_px.1 - py).abs() > 1e-3
+                || (cur.offset_px.0 - geom.offset_px.0).abs() > 1e-3
+                || (cur.offset_px.1 - geom.offset_px.1).abs() > 1e-3
+                || (cur.local_pivot_px.0 - geom.local_pivot_px.0).abs() > 1e-3
+                || (cur.local_pivot_px.1 - geom.local_pivot_px.1).abs() > 1e-3
                 || cur.clip_chain.as_slice() != want.clip_chain.as_ref()
             {
                 return false;
@@ -456,14 +478,24 @@ impl CompositorOffloadHost {
         tiles: &[AtlasTile],
         stats: &DCOMPOSITION_FRAME_STATISTICS,
     ) -> bool {
+        if self.active_layers.len() != desired.len() || desired.len() != tiles.len() {
+            return false;
+        }
+        if !self
+            .active_layers
+            .iter()
+            .zip(desired.iter().zip(tiles.iter()))
+            .all(|(cur, (want, &tile))| {
+                cur.tile == tile && cur.clip_chain.len() == want.clip_chain.len()
+            })
+        {
+            return false;
+        }
         for (cur, (want, &tile)) in self
             .active_layers
             .iter_mut()
             .zip(desired.iter().zip(tiles.iter()))
         {
-            if cur.tile != tile || cur.clip_chain.len() != want.clip_chain.len() {
-                return false;
-            }
             let CompositorAnimation::LinearInfiniteRotate {
                 start_deg,
                 deg_per_sec,
@@ -486,17 +518,17 @@ impl CompositorOffloadHost {
                 deg_per_sec,
                 period_sec,
             );
-            let (ox, oy) = compute_sprite_offset_px(want, tile);
-            let px = want.pivot_world.x * want.dpi_scale;
-            let py = want.pivot_world.y * want.dpi_scale;
+            let geom = compute_sprite_geometry_px(want, tile);
+            let (ox, oy) = geom.offset_px;
+            let (cx, cy) = geom.local_pivot_px;
             // 安全：所有视觉、变换、裁剪均由当前窗口的 `IDCompositionDevice` 创建且在 UI 线程更新。
             let ok = unsafe {
                 let mut res = cur
                     .sprite_visual
                     .SetOffsetX2(ox)
                     .and_then(|()| cur.sprite_visual.SetOffsetY2(oy))
-                    .and_then(|()| cur.rotate_transform.SetCenterX2(px))
-                    .and_then(|()| cur.rotate_transform.SetCenterY2(py));
+                    .and_then(|()| cur.rotate_transform.SetCenterX2(cx))
+                    .and_then(|()| cur.rotate_transform.SetCenterY2(cy));
                 if res.is_ok() && !anim_same {
                     match create_spin_animation(
                         dc.device(),
@@ -534,8 +566,8 @@ impl CompositorOffloadHost {
             }
             cur.item_index = want.item_index;
             cur.sprite = want.sprite.clone();
-            cur.offset_px = (ox, oy);
-            cur.pivot_px = (px, py);
+            cur.offset_px = geom.offset_px;
+            cur.local_pivot_px = geom.local_pivot_px;
             cur.clip_chain.clear();
             cur.clip_chain.extend_from_slice(&want.clip_chain);
         }
@@ -776,13 +808,46 @@ fn extract_dx12_swap_chain(surface: &wgpu::Surface<'_>) -> Option<IDXGISwapChain
     }
 }
 
-fn compute_sprite_offset_px(layer: &CompositorOffloadLayer, tile: AtlasTile) -> (f32, f32) {
-    let origin_x = layer.icon_origin_world.x * layer.dpi_scale + (f32::from(tile.bearing_x) - 1.0);
-    let origin_y = layer.icon_origin_world.y * layer.dpi_scale + (f32::from(tile.bearing_y) - 1.0);
-    (
-        origin_x - f32::from(tile.padded_x),
-        origin_y - f32::from(tile.padded_y),
+/// 精灵视觉在 DirectComposition 中的位移与图集局部旋转中心（物理像素）。
+///
+/// `IDCompositionVisual` 对 2D 点的求值顺序为先在视觉局部空间裁剪并应用 `SetTransform`，
+/// 再叠加 `SetOffsetX`/`SetOffsetY` 平移到父视觉坐标系（`p_parent = Offset + Transform(p_local)`）。
+/// 旋转中心必须取窗口物理枢轴扣回视觉偏移后的局部坐标 `pivot_phys - offset_px`，
+/// 保证图标在任意屏幕坐标、图集瓦片槽位与 `transform-origin` 下均严格绕世界枢轴原地旋转。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpriteTransformGeometry {
+    offset_px: (f32, f32),
+    local_pivot_px: (f32, f32),
+}
+
+fn compute_sprite_geometry_px(
+    layer: &CompositorOffloadLayer,
+    tile: AtlasTile,
+) -> SpriteTransformGeometry {
+    compute_sprite_geometry_from_points(
+        layer.icon_origin_world,
+        layer.pivot_world,
+        layer.dpi_scale,
+        tile,
     )
+}
+
+fn compute_sprite_geometry_from_points(
+    icon_origin_world: zenui_render::Point,
+    pivot_world: zenui_render::Point,
+    dpi_scale: f32,
+    tile: AtlasTile,
+) -> SpriteTransformGeometry {
+    let origin_x = icon_origin_world.x * dpi_scale + (f32::from(tile.bearing_x) - 1.0);
+    let origin_y = icon_origin_world.y * dpi_scale + (f32::from(tile.bearing_y) - 1.0);
+    let ox = origin_x - f32::from(tile.padded_x);
+    let oy = origin_y - f32::from(tile.padded_y);
+    let px = pivot_world.x * dpi_scale;
+    let py = pivot_world.y * dpi_scale;
+    SpriteTransformGeometry {
+        offset_px: (ox, oy),
+        local_pivot_px: (px - ox, py - oy),
+    }
 }
 
 fn query_frame_stats_guarded(
@@ -916,9 +981,9 @@ fn build_or_update_layer(
         layer.sample_time_ms,
         layer.epoch_start_ms,
     );
-    let (ox, oy) = compute_sprite_offset_px(layer, tile);
-    let px = layer.pivot_world.x * layer.dpi_scale;
-    let py = layer.pivot_world.y * layer.dpi_scale;
+    let geom = compute_sprite_geometry_px(layer, tile);
+    let (ox, oy) = geom.offset_px;
+    let (cx, cy) = geom.local_pivot_px;
 
     let anim = match reusable {
         Some(prev)
@@ -943,7 +1008,7 @@ fn build_or_update_layer(
         None => create_spin_animation(device, stats, start_deg, deg_per_sec, period_sec)?,
     };
 
-    // 安全：`device` 与 `swap_chain` 在调用期间有效；按 `Content -> Clip -> Offset -> Transform`
+    // 安全：`device` 与 `swap_chain` 在调用期间有效；按 `Content -> Clip -> Transform(局部枢轴) -> Offset`
     // 求值序配置精灵视觉，并将祖先裁剪挂载到外层未旋转 `clip_chain_visuals` 链上。
     unsafe {
         let sprite_visual = device.CreateVisual().map_err(|_| ())?;
@@ -958,8 +1023,8 @@ fn build_or_update_layer(
             .map_err(|_| ())?;
 
         rotate_transform
-            .SetCenterX2(px)
-            .and_then(|()| rotate_transform.SetCenterY2(py))
+            .SetCenterX2(cx)
+            .and_then(|()| rotate_transform.SetCenterY2(cy))
             .and_then(|()| rotate_transform.SetAngle(&anim))
             .map_err(|_| ())?;
 
@@ -1007,8 +1072,8 @@ fn build_or_update_layer(
             phase_deg: want_phase,
             deg_per_sec,
             period_sec,
-            offset_px: (ox, oy),
-            pivot_px: (px, py),
+            offset_px: geom.offset_px,
+            local_pivot_px: geom.local_pivot_px,
             clip_chain: layer.clip_chain.to_vec(),
             _animation: anim,
             rotate_transform,
@@ -1158,5 +1223,115 @@ mod tests {
         assert!(animation_identity_matches(
             0.0, 359.95, 360.0, 1.0, 0.0, 0.02, 360.0, 1.0
         ));
+    }
+
+    #[test]
+    fn sprite_geometry_uses_local_atlas_pivot_invariant_across_angles_dpi_and_scroll() {
+        use zenui_render::{ICON_DESIGN_SIZE, Point};
+
+        let cases = [
+            // (icon_origin_world, pivot_world, icon_size, dpi_scale, tile)
+            (
+                Point::new(291.0, 204.0),
+                Point::new(297.0, 210.0),
+                12.0_f32,
+                1.5_f32,
+                AtlasTile {
+                    padded_x: 0,
+                    padded_y: 0,
+                    padded_w: 22,
+                    padded_h: 22,
+                    bearing_x: -1,
+                    bearing_y: -1,
+                },
+            ),
+            (
+                Point::new(368.5, 204.0),
+                Point::new(376.5, 212.0),
+                16.0_f32,
+                1.5_f32,
+                AtlasTile {
+                    padded_x: 28,
+                    padded_y: 22,
+                    padded_w: 28,
+                    padded_h: 28,
+                    bearing_x: -1,
+                    bearing_y: -2,
+                },
+            ),
+            // 偏心 `transform-origin`（例如带 `padding-left` 或显式 `transform-origin: 20% 80%`）
+            (
+                Point::new(500.0, 240.0),
+                Point::new(504.8, 259.2),
+                24.0_f32,
+                2.0_f32,
+                AtlasTile {
+                    padded_x: 40,
+                    padded_y: 50,
+                    padded_w: 54,
+                    padded_h: 54,
+                    bearing_x: -2,
+                    bearing_y: -2,
+                },
+            ),
+        ];
+
+        for (icon_origin_world, pivot_world, icon_size, dpi_scale, tile) in cases {
+            let geom = compute_sprite_geometry_from_points(
+                icon_origin_world,
+                pivot_world,
+                dpi_scale,
+                tile,
+            );
+            let pivot_phys = (pivot_world.x * dpi_scale, pivot_world.y * dpi_scale);
+            // 不变量 1：`offset_px + local_pivot_px == pivot_phys`。
+            assert!((geom.offset_px.0 + geom.local_pivot_px.0 - pivot_phys.0).abs() < 1e-4);
+            assert!((geom.offset_px.1 + geom.local_pivot_px.1 - pivot_phys.1).abs() < 1e-4);
+
+            // 不变量 2：模拟 DComp 真实求值 `p_parent = Offset + Center + R(θ)*(p_atlas - Center)`，
+            // 对任意设计空间采样点与全圆周角度，必须与 `emit_icon_sprite` 绕 `pivot_phys` 旋转严格等价。
+            let design_to_phys = (icon_size / ICON_DESIGN_SIZE) * dpi_scale;
+            let sample_design_points =
+                [(12.0_f32, 12.0_f32), (21.0, 12.0), (3.0, 12.0), (12.0, 3.0)];
+            for &(dx, dy) in &sample_design_points {
+                let p_atlas_x = f32::from(tile.padded_x) + 1.0 + dx * design_to_phys
+                    - f32::from(tile.bearing_x);
+                let p_atlas_y = f32::from(tile.padded_y) + 1.0 + dy * design_to_phys
+                    - f32::from(tile.bearing_y);
+                let unrot_x = icon_origin_world.x * dpi_scale + dx * design_to_phys;
+                let unrot_y = icon_origin_world.y * dpi_scale + dy * design_to_phys;
+                for deg in [0.0_f32, 20.0, 45.0, 90.0, 180.0, 270.0] {
+                    let (s, c) = deg.to_radians().sin_cos();
+                    // DComp: Offset + Rotate(p_atlas, local_pivot_px, deg)
+                    let lx = p_atlas_x - geom.local_pivot_px.0;
+                    let ly = p_atlas_y - geom.local_pivot_px.1;
+                    let dcomp_x = geom.offset_px.0 + geom.local_pivot_px.0 + lx * c - ly * s;
+                    let dcomp_y = geom.offset_px.1 + geom.local_pivot_px.1 + lx * s + ly * c;
+                    // 期望世界物理位置：Rotate(unrot, pivot_phys, deg)
+                    let wx = unrot_x - pivot_phys.0;
+                    let wy = unrot_y - pivot_phys.1;
+                    let want_x = pivot_phys.0 + wx * c - wy * s;
+                    let want_y = pivot_phys.1 + wx * s + wy * c;
+                    assert!(
+                        (dcomp_x - want_x).abs() < 1e-3 && (dcomp_y - want_y).abs() < 1e-3,
+                        "mismatch at deg={deg}: dcomp=({dcomp_x},{dcomp_y}) want=({want_x},{want_y})"
+                    );
+                }
+            }
+
+            // 不变量 3：纯滚动平移后 `offset_px` 随世界位移变化，`local_pivot_px` 保持严格不变。
+            let scrolled_geom = compute_sprite_geometry_from_points(
+                Point::new(icon_origin_world.x, icon_origin_world.y - 80.0),
+                Point::new(pivot_world.x, pivot_world.y - 80.0),
+                dpi_scale,
+                tile,
+            );
+            assert!((scrolled_geom.offset_px.0 - geom.offset_px.0).abs() < 1e-4);
+            assert!(
+                (scrolled_geom.offset_px.1 - (geom.offset_px.1 - 80.0 * dpi_scale)).abs() < 1e-3
+            );
+            assert!((scrolled_geom.local_pivot_px.0 - geom.local_pivot_px.0).abs() < 1e-3);
+            assert!((scrolled_geom.local_pivot_px.1 - geom.local_pivot_px.1).abs() < 1e-3);
+        }
     }
 }

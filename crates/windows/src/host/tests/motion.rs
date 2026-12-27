@@ -377,3 +377,221 @@ fn compositor_offload_stage_and_clear_lifecycle_preserves_readback() {
     let frame = host.read_frame(MAIN).expect("readback frame");
     assert!(frame.width() > 0 && frame.height() > 0);
 }
+
+#[component]
+fn MultiSpinnerOffloadProbe() -> MountResult<MountPlan> {
+    use zenui_shadcn::Spinner;
+
+    let shifted = signal(false);
+    let eccentric = signal(false);
+
+    css! {
+        .pivot-host[data-eccentric="true"] .pivot-target {
+            transform-origin: 25% 75%;
+        }
+    }
+
+    view! {
+        <view
+            class="pivot-host flex flex-col gap-4 bg-background"
+            style="width: 640px; height: 320px; padding-left: 140px;"
+            data:eccentric={memo(move || if eccentric.get() { "true".to_owned() } else { "false".to_owned() })}
+        >
+            <view
+                class="bg-transparent"
+                style:height={memo(move || px(if shifted.get() { 40.0 } else { 120.0 }))}
+            />
+            <view class="flex flex-row items-center gap-8 bg-transparent">
+                <Spinner class="size-3 text-foreground" aria:label="Small" />
+                <Spinner class="size-4 text-foreground" aria:label="Default" />
+                <Spinner class="pivot-target size-6 text-primary" aria:label="Primary" />
+                <Spinner class="size-8 text-destructive" aria:label="Destructive" />
+            </view>
+            <view class="flex flex-row gap-2 bg-transparent">
+                <button
+                    class="px-2 py-1 bg-muted"
+                    label="Shift"
+                    on:click={move || shifted.set(!shifted.get())}
+                >"Shift"</button>
+                <button
+                    class="px-2 py-1 bg-muted"
+                    label="Pivot"
+                    on:click={move || eccentric.set(!eccentric.get())}
+                >"Pivot"</button>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn compositor_offload_multi_spinner_local_pivots_and_in_place_updates() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(640, 320), |_| {
+                view! { <MultiSpinnerOffloadProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare multi spinner window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open multi spinner host");
+    host.render().expect("initial frame");
+
+    let s0 = host.scene(MAIN).expect("scene 0").clone();
+    let layers0 = s0.compositor_plan().layers();
+    assert_eq!(layers0.len(), 4, "all 4 spinners must qualify for offload");
+
+    if host.adapter_is_warp {
+        return;
+    }
+
+    // 1. 首次挂载：4 个不同尺寸旋转图标分槽落入共享图集，局部旋转中心必须满足
+    //    `offset_px + local_pivot_px == pivot_phys` 且严格位于图集局部空间（而非窗口坐标）。
+    let mut geoms0 = Vec::new();
+    with_main(&mut host, |host, window| {
+        let stage = window.offload.sync_stage(
+            &host._instance,
+            &host.adapter,
+            &host.device,
+            &host.queue,
+            window.dcomp.as_ref(),
+            &s0,
+            true,
+        );
+        assert_eq!(window.offload.active_count(), 4);
+        assert_eq!(stage.omitted_items.len(), 4);
+        assert!(stage.dcomp_dirty);
+        geoms0 = window.offload.active_layer_geometries();
+        if let Some(dcomp) = window.dcomp.as_ref() {
+            dcomp.commit()?;
+            window.offload.mark_committed();
+        }
+        Ok(())
+    });
+    assert_eq!(geoms0.len(), 4);
+    for (layer, geom) in layers0.iter().zip(geoms0.iter()) {
+        assert_eq!(geom.id, layer.id);
+        let offset_px = geom.offset_px;
+        let local_pivot_px = geom.local_pivot_px;
+        let pivot_phys = (
+            layer.pivot_world.x * layer.dpi_scale,
+            layer.pivot_world.y * layer.dpi_scale,
+        );
+        assert!(
+            (offset_px.0 + local_pivot_px.0 - pivot_phys.0).abs() < 1e-3
+                && (offset_px.1 + local_pivot_px.1 - pivot_phys.1).abs() < 1e-3,
+            "offset {offset_px:?} + local_pivot {local_pivot_px:?} must equal pivot_phys {pivot_phys:?}"
+        );
+        assert!(
+            offset_px.0.abs() > 80.0 && offset_px.1.abs() > 20.0,
+            "test fixture must place spinners far from origin to catch world-vs-local pivot regressions: {offset_px:?}"
+        );
+        assert!(
+            local_pivot_px.0 > 0.0
+                && local_pivot_px.0 < 256.0
+                && local_pivot_px.1 > 0.0
+                && local_pivot_px.1 < 256.0,
+            "local_pivot must lie inside the sprite atlas tile space, got {local_pivot_px:?}"
+        );
+    }
+
+    // 2. 相同场景重复同步：`matches_current_exact` 零 COM 写入快路径不得标脏。
+    with_main(&mut host, |host, window| {
+        let stage = window.offload.sync_stage(
+            &host._instance,
+            &host.adapter,
+            &host.device,
+            &host.queue,
+            window.dcomp.as_ref(),
+            &s0,
+            true,
+        );
+        assert!(!stage.dcomp_dirty);
+        assert_eq!(stage.omitted_items.len(), 4);
+        Ok(())
+    });
+
+    // 3. 纯平移位移（顶部占位 `120px -> 40px`）：`try_update_in_place` 原位更新 `offset_px.1`
+    //    （偏移 `-80 * dpi_scale`），同时 `local_pivot_px` 严格保持不变。
+    click_label_in(&mut host, MAIN, "Shift");
+    host.render().expect("shifted frame");
+    let s1 = host.scene(MAIN).expect("scene 1").clone();
+    let layers1 = s1.compositor_plan().layers();
+    assert_eq!(layers1.len(), 4);
+    let mut geoms1 = Vec::new();
+    with_main(&mut host, |host, window| {
+        let stage = window.offload.sync_stage(
+            &host._instance,
+            &host.adapter,
+            &host.device,
+            &host.queue,
+            window.dcomp.as_ref(),
+            &s1,
+            true,
+        );
+        assert_eq!(window.offload.active_count(), 4);
+        assert!(stage.dcomp_dirty);
+        geoms1 = window.offload.active_layer_geometries();
+        if let Some(dcomp) = window.dcomp.as_ref() {
+            dcomp.commit()?;
+            window.offload.mark_committed();
+        }
+        Ok(())
+    });
+    for (i, ((layer, g0), g1)) in layers1
+        .iter()
+        .zip(geoms0.iter())
+        .zip(geoms1.iter())
+        .enumerate()
+    {
+        let (off0, piv0) = (g0.offset_px, g0.local_pivot_px);
+        let (off1, piv1) = (g1.offset_px, g1.local_pivot_px);
+        let dy_phys = -80.0 * layer.dpi_scale;
+        assert!(
+            (off1.0 - off0.0).abs() < 1e-3 && (off1.1 - (off0.1 + dy_phys)).abs() < 1e-2,
+            "layer {i} offset_px did not shift by {dy_phys}: before={off0:?} after={off1:?}"
+        );
+        assert!(
+            (piv1.0 - piv0.0).abs() < 1e-3 && (piv1.1 - piv0.1).abs() < 1e-3,
+            "layer {i} local_pivot_px must remain invariant under pure translation: before={piv0:?} after={piv1:?}"
+        );
+    }
+
+    // 4. 仅变更第 3 枚图标 `transform-origin: 50% 50% -> 25% 75%`：`matches_current_exact` 须感知
+    //    `local_pivot_px` 变化并原位更新旋转中心，同时 `offset_px` 保持不变。
+    click_label_in(&mut host, MAIN, "Pivot");
+    host.render().expect("eccentric pivot frame");
+    let s2 = host.scene(MAIN).expect("scene 2").clone();
+    let layers2 = s2.compositor_plan().layers();
+    assert_eq!(layers2.len(), 4);
+    let mut geoms2 = Vec::new();
+    with_main(&mut host, |host, window| {
+        let stage = window.offload.sync_stage(
+            &host._instance,
+            &host.adapter,
+            &host.device,
+            &host.queue,
+            window.dcomp.as_ref(),
+            &s2,
+            true,
+        );
+        assert_eq!(window.offload.active_count(), 4);
+        assert!(stage.dcomp_dirty);
+        geoms2 = window.offload.active_layer_geometries();
+        window.offload.clear(window.dcomp.as_ref());
+        Ok(())
+    });
+    let dpi = layers2[2].dpi_scale;
+    let (off_before, piv_before) = (geoms1[2].offset_px, geoms1[2].local_pivot_px);
+    let (off_after, piv_after) = (geoms2[2].offset_px, geoms2[2].local_pivot_px);
+    assert!(
+        (off_after.0 - off_before.0).abs() < 1e-3 && (off_after.1 - off_before.1).abs() < 1e-3,
+        "changing transform-origin must keep offset_px unchanged: before={off_before:?} after={off_after:?}"
+    );
+    // `size-6` = 24px；`50% -> 25%` 对应 `-6 * dpi`，`50% -> 75%` 对应 `+6 * dpi`。
+    assert!(
+        (piv_after.0 - (piv_before.0 - 6.0 * dpi)).abs() < 1e-2
+            && (piv_after.1 - (piv_before.1 + 6.0 * dpi)).abs() < 1e-2,
+        "local_pivot_px must track transform-origin shift: before={piv_before:?} after={piv_after:?} dpi={dpi}"
+    );
+}
