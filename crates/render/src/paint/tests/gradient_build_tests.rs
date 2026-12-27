@@ -1,7 +1,7 @@
 use super::super::gradient_stops::project_nonlinear_stops_1d;
 use super::*;
-use vello_gpu::color::{DynamicColor, Flags, Missing};
-use vello_gpu::peniko::ColorStop;
+use vello_common::color::{DynamicColor, Flags, Missing};
+use vello_common::peniko::ColorStop;
 use zenui_style::cascade::{
     BackgroundRepeatAxis, ColorRgba, FixedDeg, FixedPercent, FixedPx, GradientColorSpace,
     GradientHueDirection, GradientStopColor, GradientStopPos, LengthPercentage, ObjectPositionVal,
@@ -3132,7 +3132,7 @@ fn tile_repeat_overlay_fan_narrow_radial_and_nyquist() {
 fn linear_lut_safety_chord_fan_centered_conic_and_elliptical_wings() {
     use super::super::gradient_bands::is_tile_repeat_lut_safe;
     use super::super::gradient_overlay::{fan_sector_count, sweep_poly_chord_scale};
-    use vello_gpu::peniko::{ColorStop, ColorStops};
+    use vello_common::peniko::{ColorStop, ColorStops};
 
     let repeat_both = BackgroundRepeatLayer::both(BackgroundRepeatAxis::Repeat);
     let no_repeat = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
@@ -4277,8 +4277,8 @@ fn flat_ellipse_batch_cap_conic_seam_half_bounds_and_color_space_avg() {
     };
     use super::super::gradient_stops::resolve_author_entries;
     use super::super::gradient_subdiv::conic_seam_half_bounds;
-    use vello_gpu::color::DynamicColor;
-    use vello_gpu::peniko::{ColorStop, ColorStops};
+    use vello_common::color::DynamicColor;
+    use vello_common::peniko::{ColorStop, ColorStops};
 
     let px_stop = |rgba: [u8; 4], px: f64| GradientStopItem::ColorStop {
         color: GradientStopColor::srgb(ColorRgba(rgba)),
@@ -4752,7 +4752,7 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
     use super::super::gradient_subdiv::{
         LeafPaint, collect_non_repeating_conic_leaves, collect_repeating_conic_leaves,
     };
-    use vello_gpu::kurbo::Point as KurboPoint;
+    use vello_common::kurbo::Point as KurboPoint;
 
     let hard_stops = [
         solid_stop([255, 0, 0, 255], 0.0),
@@ -4971,10 +4971,10 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
     assert!(wedge_leaves.iter().all(|l| match &l.paint {
         LeafPaint::Solid(_) => true,
         LeafPaint::Gradient(g, xf) => match g.kind {
-            vello_gpu::peniko::GradientKind::Linear(_) => {
+            vello_common::peniko::GradientKind::Linear(_) => {
                 is_linear_grad_lut_safe(g, *xf, PaintScale::IDENTITY)
             }
-            vello_gpu::peniko::GradientKind::Sweep(s) => {
+            vello_common::peniko::GradientKind::Sweep(s) => {
                 let b = l.bbox;
                 let max_r = [
                     (b.x0 - 10_000.0).hypot(b.y0 - 10_000.0),
@@ -4987,7 +4987,7 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
                 let arc_phys = max_r * f64::from((s.end_angle - s.start_angle).abs());
                 is_linear_stops_lut_safe(&g.stops, g.interpolation_cs, arc_phys)
             }
-            vello_gpu::peniko::GradientKind::Radial(_) => {
+            vello_common::peniko::GradientKind::Radial(_) => {
                 is_radial_grad_lut_safe(g, *xf, PaintScale::IDENTITY)
             }
         },
@@ -5067,9 +5067,8 @@ fn lut_safety_exhaustion_across_radial_linear_and_conic_paths() {
     let mut target_scene = crate::paint::sink::RecordingPaintSink::new(128, 128);
     let one_tile = KurboRect::new(0.0, 0.0, 100.0, 100.0);
     let no_rep = BackgroundRepeatLayer::both(BackgroundRepeatAxis::NoRepeat);
-    let solid_avg = vello_gpu::peniko::color::AlphaColor::<vello_gpu::peniko::color::Srgb>::new([
-        0.5, 0.0, 0.5, 1.0,
-    ]);
+    let solid_avg =
+        vello_common::color::AlphaColor::<vello_common::color::Srgb>::new([0.5, 0.0, 0.5, 1.0]);
     let mut budget_zero = 0_usize;
     assert!(
         super::super::gradient::prepare_2d_tiles(

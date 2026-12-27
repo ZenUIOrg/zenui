@@ -86,16 +86,30 @@ fn surface_config_pq_bt2020_requires_opaque_hdr_and_present_support() {
 
 #[test]
 fn dxbc_validation_checks_structure_checksum_and_rejects_bypass_sentinels() {
-    // 覆盖 rem < 56 与 rem >= 56 两条 DXBC 零售校验和填充分支。
+    // 覆盖 rem < 56 与 rem >= 56 两条 DXBC 零售校验和填充分支，并用独立预计算的标准摘要固定回归基线。
     let short_blob = build_signed_dxbc(&[(*b"DXIL", &[1, 2, 3, 4])]);
     assert!((short_blob.len() - 20) % 64 < 56);
     let info = validate_dxbc_container(&short_blob).expect("valid short dxbc");
     assert_eq!(info.part_count, 1);
+    assert_eq!(
+        info.digest,
+        [
+            0xc1, 0xd3, 0x40, 0x8d, 0x0e, 0x0a, 0x4c, 0x69, 0xb4, 0x89, 0x32, 0x72, 0xc8, 0xe5,
+            0x36, 0x1e,
+        ]
+    );
 
     let long_payload = vec![0xABu8; 36];
     let long_blob = build_signed_dxbc(&[(*b"DXIL", &long_payload)]);
     assert!((long_blob.len() - 20) % 64 >= 56);
-    validate_dxbc_container(&long_blob).expect("valid long dxbc");
+    let long_info = validate_dxbc_container(&long_blob).expect("valid long dxbc");
+    assert_eq!(
+        long_info.digest,
+        [
+            0xd8, 0x25, 0xf8, 0xb2, 0xa5, 0x23, 0xf6, 0x27, 0x7c, 0x6e, 0x09, 0xac, 0xdd, 0xcb,
+            0xdf, 0x24,
+        ]
+    );
 
     // 篡改单字节负载必须触发校验和失配。
     let mut tampered = short_blob.clone();
@@ -211,6 +225,20 @@ fn surface_lease_enforces_epoch_adapter_and_crop_invariants() {
     assert!(lease.validate_for_consume(e1, Some(0x5678)).is_err());
     lease.invalidate();
     assert!(lease.validate_for_consume(e1, Some(0x1234)).is_err());
+
+    // 校验 `source_crop` 的 `u32` 加法溢出不会因饱和截断绕过边界检查。
+    let overflow_desc = ExternalTextureDesc {
+        width: u32::MAX,
+        height: 64,
+        source_crop: Some(RectU32::new(u32::MAX - 4, 0, 16, 16)),
+        ..desc
+    };
+    let overflow_lease = SurfaceLease::new(handle, 1, 11, Some(0x1234), overflow_desc);
+    assert!(
+        overflow_lease
+            .validate_for_consume(e1, Some(0x1234))
+            .is_err()
+    );
 }
 
 #[test]

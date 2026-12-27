@@ -601,13 +601,20 @@ impl PaintSink for VelloSceneSink<'_> {
     fn fill_glyphs(
         &mut self,
         _params: &PaintGlyphRun<'_>,
-        _glyphs: &[glifo::Glyph],
+        glyphs: &[glifo::Glyph],
     ) -> Result<(), GlyphDrawError> {
         debug_assert!(
             false,
             "VelloSceneSink cannot render glyphs without Resources"
         );
-        Ok(())
+        if glyphs.is_empty() {
+            Ok(())
+        } else {
+            Err(GlyphDrawError {
+                first_skipped_index: 0,
+                skipped_count: glyphs.len(),
+            })
+        }
     }
 
     fn probe_skipped_glyphs(

@@ -34,7 +34,7 @@ pub use wgpu_backend::{
     WgpuBackend, WgpuDevice, WgpuSurface, WgpuSurfaceFrame, adapter_info_from_wgpu,
 };
 pub use wgpu_conv::acquire_status_from_wgpu;
-pub use wgpu_recorder::WgpuCommandRecorder;
+pub use wgpu_recorder::{WgpuCommandBuffer, WgpuCommandRecorder};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};

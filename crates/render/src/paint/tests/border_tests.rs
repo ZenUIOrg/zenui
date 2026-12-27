@@ -1,5 +1,5 @@
 use super::*;
-use vello_gpu::kurbo::{PathEl, Shape};
+use vello_common::kurbo::{PathEl, Shape};
 
 #[test]
 fn side_miter_sector_handles_thick_single_asymmetric_and_css_triangle_borders() {

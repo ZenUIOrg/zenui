@@ -2290,6 +2290,10 @@ name = "zenui-css"
 version = "0.1.0"
 
 [[package]]
+name = "zenui-gpu"
+version = "0.1.0"
+
+[[package]]
 name = "zenui-host"
 version = "0.1.0"
 dependencies = [
@@ -2329,6 +2333,7 @@ dependencies = [
  "vello_common",
  "vello_gpu",
  "wgpu",
+ "zenui-gpu",
  "zenui-presentation",
  "zenui-style",
 ]
@@ -2401,6 +2406,7 @@ dependencies = [
  "wgpu",
  "windows",
  "windows-core",
+ "zenui-gpu",
  "zenui-host",
  "zenui-presentation",
  "zenui-render",

@@ -228,7 +228,7 @@ fn coalesce_independent_slot_passes_groups_by_dst_and_preserves_per_slot_fifo() 
 }
 
 #[test]
-fn linear_blur_taps_reproduce_discrete_gaussian_convolution_within_1e6() {
+fn linear_blur_taps_reproduce_discrete_gaussian_convolution_within_1e5() {
     use super::super::filter_pipeline::compute_gaussian_linear_taps;
 
     let n = 128usize;

@@ -1,5 +1,5 @@
 use super::*;
-use vello_gpu::color::{Flags, Missing};
+use vello_common::color::{Flags, Missing};
 
 fn srgb(r: f32, g: f32, b: f32) -> DynamicColor {
     DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([r, g, b, 1.0]))

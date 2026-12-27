@@ -183,8 +183,14 @@ impl SurfaceLease {
             });
         }
         if let Some(crop) = self.desc.source_crop
-            && (crop.x.saturating_add(crop.width) > self.desc.width
-                || crop.y.saturating_add(crop.height) > self.desc.height
+            && (crop
+                .x
+                .checked_add(crop.width)
+                .is_none_or(|end| end > self.desc.width)
+                || crop
+                    .y
+                    .checked_add(crop.height)
+                    .is_none_or(|end| end > self.desc.height)
                 || crop.is_empty())
         {
             return Err(GpuError::ExternalSurfaceInvalid {

@@ -314,8 +314,8 @@ fn stage3b1_r8unorm_mask_accum_multilayer_luminance_and_composites() {
         .create_texture_view(target_tex, &TextureViewDescriptor::default())
         .expect("target view");
 
-    // 左侧：2 层蒙版（上层左半黑、右半白 + 下层全白，`mask-mode: luminance, luminance`，`mask-composite: subtract`）：
-    // W3C 顺序底到顶：step 0 (bottom, full white) -> accum_a = 1.0；step 1 (top: left=0, right=1, subtract: s*(1-d))
+    // 左侧：2 层蒙版（上层左半白 0–50%、右半黑 50–100%；下层 0–25% 黑、25–100% 白，`mask-mode: luminance, luminance`，`mask-composite: subtract`）：
+    // W3C 顺序底到顶：step 0 (bottom: 0–25% = 0, 25–100% = 1) -> accum_a；step 1 (top: 0–50% = 1, 50–100% = 0, subtract: s*(1-d))
     // 若 R8Unorm 误读 `.a`（恒为 1.0），subtract/exclude/intersect 都会被破坏！
     // 右侧：3 层蒙版触发 `accum_a -> accum_b -> accum_a` 完整乒乓（`exclude`）。
     let mut rt = Runtime::new();
@@ -435,6 +435,145 @@ fn stage3b1_warp_fallback_adapter_creates_valid_headless_device() {
     device.destroy_texture_view(view);
     device.destroy_texture(tex);
     assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
+    use zenui_render::zenui_gpu::{
+        BindGroupDescriptor, BindSlotEntry, BindSlotResource, BindingSlotKind, BufferDescriptor,
+        BufferUsages, ColorAttachment, GpuError, LoadOp, RenderPassDescriptor, ShaderStageFlags,
+        StaticBindLayoutDescriptor, StaticBindSlotEntry, StoreOp, TargetOpacityClass,
+    };
+
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let dev = ctx.backend_device();
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
+
+    // 1. `write_buffer` 拒绝非 4 字节对齐偏移/长度及越界写入（不 panic）。
+    let buf = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("stage3b1 validation buf"),
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        })
+        .expect("buf");
+    assert!(matches!(
+        dev.write_buffer(buf, 2, &[0u8; 4]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.write_buffer(buf, 0, &[1, 2, 3]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    assert!(matches!(
+        dev.write_buffer(buf, 12, &[0u8; 8]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+
+    // 2. `create_bind_group` 拒绝 `size: Some(0)`，不再静默回退为整块缓冲绑定。
+    let bgl = dev
+        .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+            label: Some("stage3b1 bgl"),
+            entries: &[StaticBindSlotEntry {
+                binding: 0,
+                visibility: ShaderStageFlags::VERTEX_FRAGMENT,
+                kind: BindingSlotKind::UniformBuffer {
+                    dynamic_offset: false,
+                    min_size: 4,
+                },
+            }],
+        })
+        .expect("bgl");
+    assert!(matches!(
+        dev.create_bind_group(&BindGroupDescriptor {
+            label: Some("zero size bg"),
+            layout: bgl,
+            entries: &[BindSlotEntry {
+                binding: 0,
+                resource: BindSlotResource::Buffer {
+                    buffer: buf,
+                    offset: 0,
+                    size: Some(0),
+                },
+            }],
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    dev.destroy_bind_slot_layout(bgl);
+    dev.destroy_buffer(buf);
+
+    // 3. `stage_upload_slice`：支持非 4 字节数据长度与非 4 字节对齐要求、拒绝 0 对齐、帧内扩容延退旧缓冲并在 `reset_upload_ring` 回收。
+    assert!(matches!(
+        dev.stage_upload_slice(0, &[1, 2, 3, 4]),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let s1 = dev.stage_upload_slice(4, &[1, 2, 3]).expect("3B slice");
+    assert_eq!(s1.offset % 4, 0);
+    assert_eq!(s1.size, 3);
+    let s2 = dev
+        .stage_upload_slice(6, &[4, 5, 6, 7, 8, 9])
+        .expect("6B slice with align=6");
+    assert_eq!(s2.offset % 6, 0);
+    assert_eq!(s2.offset % 4, 0);
+    assert_eq!(s2.size, 6);
+    // 触发超过默认 64 KiB 上限的帧内扩容。
+    let big = vec![0x5Au8; 80 * 1024 + 3];
+    let s3 = dev
+        .stage_upload_slice(256, &big)
+        .expect("grown upload ring slice");
+    assert_eq!(s3.offset, 0);
+    assert_eq!(s3.size, big.len() as u64);
+    assert_ne!(s3.buffer, s1.buffer);
+    dev.reset_upload_ring();
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
+
+    // 4. `PassBuffer` 录制期急切持有 `wgpu` 句柄：通道开启后立即销毁句柄表中的 view 仍可正确回放清屏。
+    let tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage3b1 eager handle tex"),
+            8,
+            8,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("tex");
+    let view = dev
+        .create_texture_view(tex, &TextureViewDescriptor::default())
+        .expect("view");
+    let mut rec = dev.create_command_recorder(Some("eager retention"));
+    let att = ColorAttachment {
+        view,
+        load_op: LoadOp::Clear(ClearColor::from_premul_rgba8([12, 180, 96, 255])),
+        store_op: StoreOp::Store,
+    };
+    rec.begin_render_pass(&RenderPassDescriptor {
+        label: Some("eager retention pass"),
+        color_attachments: &[att],
+        depth_stencil_attachment: None,
+        opacity_class: TargetOpacityClass::AlphaBearing,
+    });
+    // 销毁表内视图槽位早于 `end_render_pass`，验证已捕获的句柄仍有效。
+    dev.destroy_texture_view(view);
+    rec.end_render_pass();
+    dev.submit(dev.finish_recorder(rec))
+        .expect("submit eager retained pass");
+    let px = dev
+        .readback_texture(tex, Extent3d::d2(8, 8), TextureFormat::Rgba8Unorm)
+        .expect("readback eager retained");
+    assert_eq!(px.pixel_4(4, 4), Some([12, 180, 96, 255]));
+    dev.destroy_texture(tex);
+
+    // 5. 对已销毁的句柄录制通道必须锁存 `GpuError::InvalidDescriptor` 并在 `submit` 时返回错误。
+    let mut bad_rec = dev.create_command_recorder(Some("stale view pass"));
+    bad_rec.clear_resource(view, ClearColor::TRANSPARENT);
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(bad_rec)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }
 
 #[test]

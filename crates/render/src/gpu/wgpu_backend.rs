@@ -28,7 +28,9 @@ use super::wgpu_conv::{
     to_wgpu_mipmap_filter, to_wgpu_stages, to_wgpu_texture_usages, to_wgpu_vertex_format,
     to_wgpu_view_dimension,
 };
-use super::wgpu_recorder::{PassBuffer, WgpuBorrowedRecorder, WgpuCommandRecorder};
+use super::wgpu_recorder::{
+    PassBuffer, WgpuBorrowedRecorder, WgpuCommandBuffer, WgpuCommandRecorder,
+};
 
 static NEXT_WGPU_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -50,7 +52,10 @@ impl RenderBackend for WgpuBackend {
         };
         let label = request.label.as_deref().unwrap_or("zenui render device");
         let block_min = request.suballocated_block_bytes.0.max(4 * 1024 * 1024);
-        let block_max = request.suballocated_block_bytes.1.max(block_min);
+        let block_max = request
+            .suballocated_block_bytes
+            .1
+            .max(block_min.saturating_add(1));
 
         pollster::block_on(async {
             let instance = wgpu::Instance::default();
@@ -312,7 +317,7 @@ impl Drop for AdoptedTextureView {
 }
 
 impl RenderDevice for WgpuDevice {
-    type CommandBuffer = wgpu::CommandBuffer;
+    type CommandBuffer = WgpuCommandBuffer;
     type Recorder = WgpuCommandRecorder;
 
     fn epoch(&self) -> DeviceEpoch {
@@ -362,6 +367,15 @@ impl RenderDevice for WgpuDevice {
         if data.is_empty() {
             return Ok(());
         }
+        let align = wgpu::COPY_BUFFER_ALIGNMENT;
+        if !offset.is_multiple_of(align) || !(data.len() as u64).is_multiple_of(align) {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_buffer offset ({offset}) and len ({}) must be multiples of {align}",
+                    data.len()
+                ),
+            });
+        }
         let tables = self.inner.tables.read().expect("wgpu tables lock");
         let buf = tables
             .buffers
@@ -369,24 +383,66 @@ impl RenderDevice for WgpuDevice {
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown buffer id {}", buffer.raw()),
             })?;
+        let end =
+            offset
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    message: String::from("write_buffer offset + len overflow"),
+                })?;
+        if end > buf.size() {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_buffer range {offset}..{end} exceeds buffer size {}",
+                    buf.size()
+                ),
+            });
+        }
         self.inner.queue.write_buffer(buf, offset, data);
         Ok(())
     }
 
     fn stage_upload_slice(&self, alignment: u64, data: &[u8]) -> Result<UploadRingSlice, GpuError> {
-        let align = alignment.max(4);
+        if alignment == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("upload slice alignment must be non-zero"),
+            });
+        }
+        let copy_align = wgpu::COPY_BUFFER_ALIGNMENT;
+        // 取 `lcm(alignment, 4)`，同时满足调用方对齐约束与 WebGPU `COPY_BUFFER_ALIGNMENT = 4`。
+        let gcd = gcd_u64(alignment, copy_align);
+        let step_align =
+            alignment
+                .checked_mul(copy_align / gcd)
+                .ok_or_else(|| GpuError::OutOfMemory {
+                    message: String::from("upload ring alignment overflow"),
+                })?;
         let size = data.len() as u64;
-        let advance = size.max(4);
+        let advance = size
+            .checked_next_multiple_of(copy_align)
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("upload slice size alignment overflow"),
+            })?
+            .max(copy_align);
         let mut ring = self.inner.upload_ring.lock().expect("upload ring lock");
-        let offset = ring.cursor.next_multiple_of(align);
+        let offset = ring
+            .cursor
+            .checked_next_multiple_of(step_align)
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("upload ring cursor alignment overflow"),
+            })?;
         let end = offset
             .checked_add(advance)
             .ok_or_else(|| GpuError::OutOfMemory {
                 message: String::from("upload ring offset overflow"),
             })?;
-        if end > ring.capacity || ring.buffer.is_none() {
-            let new_cap = end.next_power_of_two().max(64 * 1024);
-            let old = ring.buffer.take();
+        let (buf_id, write_offset) = if end > ring.capacity || ring.buffer.is_none() {
+            let new_cap = end
+                .max(64 * 1024)
+                .checked_next_power_of_two()
+                .ok_or_else(|| GpuError::OutOfMemory {
+                    message: String::from("upload ring capacity overflow"),
+                })?;
+            // 先创建新缓冲成功再替换并退旧，避免创建失败时旧句柄泄露。
             let new_buf = self.create_buffer(&BufferDescriptor {
                 label: Some("zenui gpu upload ring"),
                 size: new_cap,
@@ -397,31 +453,34 @@ impl RenderDevice for WgpuDevice {
                     | BufferUsages::COPY_SRC
                     | BufferUsages::COPY_DST,
             })?;
-            if let Some(old_id) = old {
+            if let Some(old_id) = ring.buffer.replace(new_buf) {
                 ring.retired.push(old_id);
             }
-            ring.buffer = Some(new_buf);
             ring.capacity = new_cap;
             ring.cursor = advance;
-            drop(ring);
-            if !data.is_empty() {
-                self.write_buffer(new_buf, 0, data)?;
-            }
-            return Ok(UploadRingSlice {
-                buffer: new_buf,
-                offset: 0,
-                size,
-            });
-        }
-        let buf_id = ring.buffer.expect("ring buffer present");
-        ring.cursor = end;
-        drop(ring);
+            (new_buf, 0)
+        } else {
+            let buf_id = ring.buffer.expect("ring buffer present");
+            ring.cursor = end;
+            (buf_id, offset)
+        };
+        // 保持 `upload_ring -> tables` 锁序写入，杜绝与并发 `reset_upload_ring` 的 TOCTOU 竞态；
+        // 对非 4 字节倍数的 `data` 分段写入并零填充末 4 字节块（`advance` 已预留齐整容量）。
         if !data.is_empty() {
-            self.write_buffer(buf_id, offset, data)?;
+            let prefix_len = data.len() & !(copy_align as usize - 1);
+            if prefix_len > 0 {
+                self.write_buffer(buf_id, write_offset, &data[..prefix_len])?;
+            }
+            if prefix_len < data.len() {
+                let mut tail = [0u8; 4];
+                let rem = data.len() - prefix_len;
+                tail[..rem].copy_from_slice(&data[prefix_len..]);
+                self.write_buffer(buf_id, write_offset + prefix_len as u64, &tail)?;
+            }
         }
         Ok(UploadRingSlice {
             buffer: buf_id,
-            offset,
+            offset: write_offset,
             size,
         })
     }
@@ -652,10 +711,21 @@ impl RenderDevice for WgpuDevice {
                                 message: format!("unknown buffer id {}", buffer.raw()),
                             }
                         })?;
+                        let non_zero_size = match size {
+                            Some(0) => {
+                                return Err(GpuError::InvalidDescriptor {
+                                    message: String::from(
+                                        "bind group buffer slice size must be non-zero",
+                                    ),
+                                });
+                            }
+                            Some(n) => NonZeroU64::new(n),
+                            None => None,
+                        };
                         wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: buf,
                             offset,
-                            size: size.and_then(NonZeroU64::new),
+                            size: non_zero_size,
                         })
                     }
                     BindSlotResource::TextureView(view_id) => {
@@ -946,7 +1016,8 @@ impl RenderDevice for WgpuDevice {
                 .fold(0u64, u64::saturating_add);
             TransientPoolStats {
                 active_textures: count,
-                pooled_textures: count,
+                // 过渡期 `wgpu` 适配器按需创建并在 `release_transient_texture` 时立即销毁，不驻留空闲池。
+                pooled_textures: 0,
                 estimated_bytes: bytes,
                 aliasing_barriers_issued: tables.aliasing_barriers_issued,
             }
@@ -1009,13 +1080,13 @@ impl RenderDevice for WgpuDevice {
         }
     }
 
-    fn finish_recorder(&self, mut recorder: Self::Recorder) -> Self::CommandBuffer {
-        recorder.flush_open_pass();
-        recorder.encoder.finish()
+    fn finish_recorder(&self, recorder: Self::Recorder) -> Self::CommandBuffer {
+        recorder.finish()
     }
 
     fn submit(&self, command_buffer: Self::CommandBuffer) -> Result<(), GpuError> {
-        self.inner.queue.submit(std::iter::once(command_buffer));
+        let cb = command_buffer.0?;
+        self.inner.queue.submit(std::iter::once(cb));
         Ok(())
     }
 
@@ -1268,10 +1339,11 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
         _params: PresentParams<'_>,
     ) -> Result<(), GpuError> {
         // 过渡 `wgpu` 后端使用 `FLIP_DISCARD`，忽略 `dirty_rects`；原生 `zenui-dx12` 执行精确 `Present1`。
-        self.device.destroy_texture_view(frame.view_id);
-        self.device.destroy_texture(frame.tex_id);
+        // 经 `frame.device` 销毁句柄并呈现，避免期间 `configure` 切换设备后在错误句柄表上释放。
+        frame.device.destroy_texture_view(frame.view_id);
+        frame.device.destroy_texture(frame.tex_id);
         if let Some(surface_tex) = frame.frame.take() {
-            self.device.wgpu_queue().present(surface_tex);
+            frame.device.wgpu_queue().present(surface_tex);
         }
         Ok(())
     }
@@ -1279,4 +1351,13 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
     fn supports_color_space(&self, color_space: ColorSpace) -> bool {
         color_space == ColorSpace::LegacySrgb8
     }
+}
+
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
 }

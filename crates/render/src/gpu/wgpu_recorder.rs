@@ -1,20 +1,24 @@
-//! 过渡 `wgpu` 后端的命令录制器（[`WgpuCommandRecorder`] 与 [`WgpuBorrowedRecorder`]）。
+//! 过渡 `wgpu` 后端的命令录制器（[`WgpuCommandRecorder`]、[`WgpuBorrowedRecorder`] 与 [`WgpuCommandBuffer`]）。
 //!
-//! 两者共享同一份无 `unsafe` 扁平通道暂存缓冲 [`PassBuffer`]，在 `end_render_pass` /
-//! `end_compute_pass` 或桥接 `vello_gpu` 前一次性回放至底层 `wgpu::CommandEncoder`，
-//! 保证零生命周期自引用且命令时序与录制顺序严格一致。
+//! 两者共享同一份无 `unsafe` 扁平通道暂存缓冲 [`PassBuffer`]：在录制期即急切解析并克隆底层
+//! `Arc` 计数 `wgpu` 句柄（保证录制后即便宿主销毁句柄表槽位也不会触发悬空或跨锁持有），并在
+//! `end_render_pass` / `end_compute_pass` 或桥接 `vello_gpu` 前一次性回放至 `wgpu::CommandEncoder`；
+//! 任意无效句柄或越界缓冲切片立即锁存 [`GpuError::InvalidDescriptor`]，在 `submit` 时诚实返回。
 
 use std::ops::Range;
 
 use zenui_gpu::{
     AliasingBarrier, BindGroupId, BufferId, ClearColor, ColorAttachment, CommandRecorder,
-    ComputePassDescriptor, ComputePipelineId, DepthStencilAttachment, Extent3d, IndexFormat,
-    LoadOp, RectU32, RenderPassDescriptor, RenderPipelineId, ResourceBarrier, StoreOp,
-    TargetOpacityClass, TextureCopyOrigin, TextureDataLayout, TextureViewId, ViewportRect,
+    ComputePassDescriptor, ComputePipelineId, Extent3d, GpuError, IndexFormat, LoadOp, RectU32,
+    RenderPassDescriptor, RenderPipelineId, ResourceBarrier, StoreOp, TargetOpacityClass,
+    TextureCopyOrigin, TextureDataLayout, TextureViewId, ViewportRect,
 };
 
 use super::wgpu_backend::WgpuDevice;
 use super::wgpu_conv::to_wgpu_origin;
+
+/// [`zenui_gpu::RenderDevice::finish_recorder`] 产出的已结束命令缓冲（可携带录制期锁存的无效句柄错误）。
+pub struct WgpuCommandBuffer(pub(super) Result<wgpu::CommandBuffer, GpuError>);
 
 /// 过渡期内部桥接：`wgpu` 命令录制器在刷空已缓存通道后可借出底层 `wgpu::CommandEncoder` 供 `vello_gpu` 录制。
 pub(crate) trait WgpuVelloBridge: CommandRecorder {
@@ -30,7 +34,15 @@ pub struct WgpuCommandRecorder {
 
 impl WgpuCommandRecorder {
     pub(super) fn flush_open_pass(&mut self) {
-        self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
+        self.pass_buf.flush_if_open(&mut self.encoder);
+    }
+
+    pub(super) fn finish(mut self) -> WgpuCommandBuffer {
+        self.flush_open_pass();
+        if let Some(error) = self.pass_buf.take_error() {
+            return WgpuCommandBuffer(Err(error));
+        }
+        WgpuCommandBuffer(Ok(self.encoder.finish()))
     }
 }
 
@@ -50,14 +62,19 @@ pub(crate) struct WgpuBorrowedRecorder<'a> {
 
 impl WgpuVelloBridge for WgpuBorrowedRecorder<'_> {
     fn raw_encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
-        self.pass_buf.flush_if_open(&self.device, self.encoder);
+        self.pass_buf.flush_if_open(self.encoder);
         self.encoder
     }
 }
 
 impl Drop for WgpuBorrowedRecorder<'_> {
     fn drop(&mut self) {
-        self.pass_buf.flush_if_open(&self.device, self.encoder);
+        self.pass_buf.flush_if_open(self.encoder);
+        debug_assert!(
+            self.pass_buf.error.is_none(),
+            "borrowed GPU command recording encountered invalid handle: {:?}",
+            self.pass_buf.error
+        );
     }
 }
 
@@ -67,35 +84,51 @@ pub(super) struct PassBuffer {
     ops: Vec<PassOp>,
     dynamic_offsets: Vec<u32>,
     root_constant_bytes: Vec<u8>,
+    error: Option<GpuError>,
+}
+
+struct RecordedColorAttachment {
+    view: wgpu::TextureView,
+    load_op: LoadOp<ClearColor>,
+    store_op: StoreOp,
+}
+
+struct RecordedDepthAttachment {
+    view: wgpu::TextureView,
+    depth_load_op: LoadOp<f32>,
+    depth_store_op: StoreOp,
 }
 
 enum ActivePass {
     Render {
         label: Option<String>,
-        color_attachments: Vec<ColorAttachment>,
-        depth_stencil: Option<DepthStencilAttachment>,
+        /// 与输入附件数组严格等长；缺失视图保留 `None` 占位以绝不偏移后续 MRT `@location(n)` 槽位。
+        color_attachments: Vec<Option<RecordedColorAttachment>>,
+        depth_stencil: Option<RecordedDepthAttachment>,
+        invalid: bool,
     },
     Compute {
         label: Option<String>,
+        invalid: bool,
     },
 }
 
 enum PassOp {
-    SetPipeline(RenderPipelineId),
-    SetComputePipeline(ComputePipelineId),
+    SetPipeline(wgpu::RenderPipeline),
+    SetComputePipeline(wgpu::ComputePipeline),
     SetBindSlots {
         group: u32,
-        bind_group: BindGroupId,
+        bind_group: wgpu::BindGroup,
         offsets_range: Range<usize>,
     },
     SetVertexBuffer {
         slot: u32,
-        buffer: BufferId,
+        buffer: wgpu::Buffer,
         offset: u64,
         size: Option<u64>,
     },
     SetIndexBuffer {
-        buffer: BufferId,
+        buffer: wgpu::Buffer,
         format: IndexFormat,
         offset: u64,
         size: Option<u64>,
@@ -125,73 +158,145 @@ impl PassBuffer {
         self.root_constant_bytes.clear();
     }
 
+    fn latch_invalid(&mut self, message: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(GpuError::InvalidDescriptor {
+                message: message.into(),
+            });
+        }
+        if let Some(active) = self.active.as_mut() {
+            match active {
+                ActivePass::Render { invalid, .. } | ActivePass::Compute { invalid, .. } => {
+                    *invalid = true;
+                }
+            }
+        }
+    }
+
+    fn take_error(&mut self) -> Option<GpuError> {
+        self.error.take()
+    }
+
     fn begin_render_pass(
         &mut self,
         device: &WgpuDevice,
         encoder: &mut wgpu::CommandEncoder,
         desc: &RenderPassDescriptor<'_>,
     ) {
-        self.flush_if_open(device, encoder);
+        self.flush_if_open(encoder);
         self.clear_scratch();
+        let mut color_attachments = Vec::with_capacity(desc.color_attachments.len());
+        let mut missing_msg: Option<String> = None;
+        let depth_stencil = device.with_tables_read(|tables| {
+            for att in desc.color_attachments {
+                if let Some(view) = tables.texture_views.get(&att.view.raw()) {
+                    color_attachments.push(Some(RecordedColorAttachment {
+                        view: view.clone(),
+                        load_op: att.load_op,
+                        store_op: att.store_op,
+                    }));
+                } else {
+                    color_attachments.push(None);
+                    if missing_msg.is_none() {
+                        missing_msg = Some(format!(
+                            "render pass referenced unknown color texture view id {}",
+                            att.view.raw()
+                        ));
+                    }
+                }
+            }
+            desc.depth_stencil_attachment.and_then(|ds| {
+                if let Some(view) = tables.texture_views.get(&ds.view.raw()) {
+                    Some(RecordedDepthAttachment {
+                        view: view.clone(),
+                        depth_load_op: ds.depth_load_op,
+                        depth_store_op: ds.depth_store_op,
+                    })
+                } else {
+                    if missing_msg.is_none() {
+                        missing_msg = Some(format!(
+                            "render pass referenced unknown depth texture view id {}",
+                            ds.view.raw()
+                        ));
+                    }
+                    None
+                }
+            })
+        });
+        let has_valid_target =
+            color_attachments.iter().any(Option::is_some) || depth_stencil.is_some();
+        let invalid = missing_msg.is_some() || !has_valid_target;
         self.active = Some(ActivePass::Render {
             label: desc.label.map(str::to_owned),
-            color_attachments: desc.color_attachments.to_vec(),
-            depth_stencil: desc.depth_stencil_attachment,
+            color_attachments,
+            depth_stencil,
+            invalid,
         });
+        if let Some(msg) = missing_msg {
+            self.latch_invalid(msg);
+        } else if !has_valid_target {
+            self.latch_invalid("render pass has neither color nor depth attachments");
+        }
     }
 
     fn begin_compute_pass(
         &mut self,
-        device: &WgpuDevice,
         encoder: &mut wgpu::CommandEncoder,
         desc: &ComputePassDescriptor<'_>,
     ) {
-        self.flush_if_open(device, encoder);
+        self.flush_if_open(encoder);
         self.clear_scratch();
         self.active = Some(ActivePass::Compute {
             label: desc.label.map(str::to_owned),
+            invalid: false,
         });
     }
 
-    fn flush_if_open(&mut self, device: &WgpuDevice, encoder: &mut wgpu::CommandEncoder) {
+    fn flush_if_open(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(active) = self.active.take() else {
             return;
         };
-        device.with_tables_read(|tables| match active {
+        match active {
             ActivePass::Render {
                 label,
                 color_attachments,
                 depth_stencil,
+                invalid,
             } => {
-                let mut wgpu_colors = Vec::with_capacity(color_attachments.len());
-                for att in &color_attachments {
-                    let Some(view) = tables.texture_views.get(&att.view.raw()) else {
-                        continue;
-                    };
-                    let load = match att.load_op {
-                        LoadOp::Load => wgpu::LoadOp::Load,
-                        LoadOp::Clear(c) => wgpu::LoadOp::Clear(wgpu::Color {
-                            r: c.r,
-                            g: c.g,
-                            b: c.b,
-                            a: c.a,
-                        }),
-                        // `wgpu` 30 的 `LoadOp::DontCare` 需要 `unsafe` 构造；在 `#![forbid(unsafe_code)]` 下以透明清屏替代。
-                        LoadOp::DontCare => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    };
-                    let store = match att.store_op {
-                        StoreOp::Store => wgpu::StoreOp::Store,
-                        StoreOp::Discard => wgpu::StoreOp::Discard,
-                    };
-                    wgpu_colors.push(Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load, store },
-                    }));
+                if invalid {
+                    self.clear_scratch();
+                    return;
                 }
-                let wgpu_depth = depth_stencil.and_then(|ds| {
-                    let view = tables.texture_views.get(&ds.view.raw())?;
+                let mut wgpu_colors = Vec::with_capacity(color_attachments.len());
+                for slot in &color_attachments {
+                    match slot {
+                        Some(att) => {
+                            let load = match att.load_op {
+                                LoadOp::Load => wgpu::LoadOp::Load,
+                                LoadOp::Clear(c) => wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: c.r,
+                                    g: c.g,
+                                    b: c.b,
+                                    a: c.a,
+                                }),
+                                // `wgpu` 30 的 `LoadOp::DontCare` 需要 `unsafe` 构造；在 `#![forbid(unsafe_code)]` 下以透明清屏替代。
+                                LoadOp::DontCare => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            };
+                            let store = match att.store_op {
+                                StoreOp::Store => wgpu::StoreOp::Store,
+                                StoreOp::Discard => wgpu::StoreOp::Discard,
+                            };
+                            wgpu_colors.push(Some(wgpu::RenderPassColorAttachment {
+                                view: &att.view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations { load, store },
+                            }));
+                        }
+                        None => wgpu_colors.push(None),
+                    }
+                }
+                let wgpu_depth = depth_stencil.as_ref().map(|ds| {
                     let load = match ds.depth_load_op {
                         LoadOp::Load => wgpu::LoadOp::Load,
                         LoadOp::Clear(v) => wgpu::LoadOp::Clear(v),
@@ -202,19 +307,12 @@ impl PassBuffer {
                         StoreOp::Store => wgpu::StoreOp::Store,
                         StoreOp::Discard => wgpu::StoreOp::Discard,
                     };
-                    Some(wgpu::RenderPassDepthStencilAttachment {
-                        view,
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view: &ds.view,
                         depth_ops: Some(wgpu::Operations { load, store }),
                         stencil_ops: None,
-                    })
+                    }
                 });
-                if wgpu_colors.is_empty() && wgpu_depth.is_none() {
-                    debug_assert!(
-                        color_attachments.is_empty() && depth_stencil.is_none(),
-                        "render pass referenced destroyed or unknown texture view"
-                    );
-                    return;
-                }
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: label.as_deref(),
                     color_attachments: &wgpu_colors,
@@ -225,23 +323,17 @@ impl PassBuffer {
                 });
                 for op in &self.ops {
                     match op {
-                        PassOp::SetPipeline(id) => {
-                            if let Some(p) = tables.render_pipelines.get(&id.raw()) {
-                                rp.set_pipeline(p);
-                            }
-                        }
+                        PassOp::SetPipeline(p) => rp.set_pipeline(p),
                         PassOp::SetBindSlots {
                             group,
                             bind_group,
                             offsets_range,
                         } => {
-                            if let Some(bg) = tables.bind_groups.get(&bind_group.raw()) {
-                                rp.set_bind_group(
-                                    *group,
-                                    bg,
-                                    &self.dynamic_offsets[offsets_range.clone()],
-                                );
-                            }
+                            rp.set_bind_group(
+                                *group,
+                                bind_group,
+                                &self.dynamic_offsets[offsets_range.clone()],
+                            );
                         }
                         PassOp::SetVertexBuffer {
                             slot,
@@ -249,13 +341,11 @@ impl PassBuffer {
                             offset,
                             size,
                         } => {
-                            if let Some(buf) = tables.buffers.get(&buffer.raw()) {
-                                let slice = match size {
-                                    Some(len) => buf.slice(*offset..offset.saturating_add(*len)),
-                                    None => buf.slice(*offset..),
-                                };
-                                rp.set_vertex_buffer(*slot, slice);
-                            }
+                            let slice = match size {
+                                Some(len) => buffer.slice(*offset..offset + *len),
+                                None => buffer.slice(*offset..),
+                            };
+                            rp.set_vertex_buffer(*slot, slice);
                         }
                         PassOp::SetIndexBuffer {
                             buffer,
@@ -263,17 +353,15 @@ impl PassBuffer {
                             offset,
                             size,
                         } => {
-                            if let Some(buf) = tables.buffers.get(&buffer.raw()) {
-                                let slice = match size {
-                                    Some(len) => buf.slice(*offset..offset.saturating_add(*len)),
-                                    None => buf.slice(*offset..),
-                                };
-                                let fmt = match format {
-                                    IndexFormat::Uint16 => wgpu::IndexFormat::Uint16,
-                                    IndexFormat::Uint32 => wgpu::IndexFormat::Uint32,
-                                };
-                                rp.set_index_buffer(slice, fmt);
-                            }
+                            let slice = match size {
+                                Some(len) => buffer.slice(*offset..offset + *len),
+                                None => buffer.slice(*offset..),
+                            };
+                            let fmt = match format {
+                                IndexFormat::Uint16 => wgpu::IndexFormat::Uint16,
+                                IndexFormat::Uint32 => wgpu::IndexFormat::Uint32,
+                            };
+                            rp.set_index_buffer(slice, fmt);
                         }
                         PassOp::SetRootConstants {
                             offset_bytes,
@@ -307,30 +395,28 @@ impl PassBuffer {
                     }
                 }
             }
-            ActivePass::Compute { label } => {
+            ActivePass::Compute { label, invalid } => {
+                if invalid {
+                    self.clear_scratch();
+                    return;
+                }
                 let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: label.as_deref(),
                     timestamp_writes: None,
                 });
                 for op in &self.ops {
                     match op {
-                        PassOp::SetComputePipeline(id) => {
-                            if let Some(p) = tables.compute_pipelines.get(&id.raw()) {
-                                cp.set_pipeline(p);
-                            }
-                        }
+                        PassOp::SetComputePipeline(p) => cp.set_pipeline(p),
                         PassOp::SetBindSlots {
                             group,
                             bind_group,
                             offsets_range,
                         } => {
-                            if let Some(bg) = tables.bind_groups.get(&bind_group.raw()) {
-                                cp.set_bind_group(
-                                    *group,
-                                    bg,
-                                    &self.dynamic_offsets[offsets_range.clone()],
-                                );
-                            }
+                            cp.set_bind_group(
+                                *group,
+                                bind_group,
+                                &self.dynamic_offsets[offsets_range.clone()],
+                            );
                         }
                         PassOp::SetRootConstants {
                             offset_bytes,
@@ -348,9 +434,25 @@ impl PassBuffer {
                     }
                 }
             }
-        });
+        }
         self.clear_scratch();
     }
+}
+
+fn validate_buffer_slice(buf: &wgpu::Buffer, offset: u64, size: Option<u64>) -> Result<(), String> {
+    let total = buf.size();
+    let end = match size {
+        Some(len) => offset
+            .checked_add(len)
+            .ok_or_else(|| String::from("buffer slice offset + size overflow"))?,
+        None => offset,
+    };
+    if end > total {
+        return Err(format!(
+            "buffer slice {offset}..{end} exceeds buffer size {total}"
+        ));
+    }
+    Ok(())
 }
 
 macro_rules! impl_wgpu_command_recorder {
@@ -362,24 +464,39 @@ macro_rules! impl_wgpu_command_recorder {
             }
 
             fn end_render_pass(&mut self) {
-                self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
+                self.pass_buf.flush_if_open(&mut self.encoder);
             }
 
             fn begin_compute_pass(&mut self, desc: &ComputePassDescriptor<'_>) {
-                self.pass_buf
-                    .begin_compute_pass(&self.device, &mut self.encoder, desc);
+                self.pass_buf.begin_compute_pass(&mut self.encoder, desc);
             }
 
             fn end_compute_pass(&mut self) {
-                self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
+                self.pass_buf.flush_if_open(&mut self.encoder);
             }
 
             fn set_pipeline(&mut self, pipeline: RenderPipelineId) {
-                self.pass_buf.ops.push(PassOp::SetPipeline(pipeline));
+                let resolved = self
+                    .device
+                    .with_tables_read(|t| t.render_pipelines.get(&pipeline.raw()).cloned());
+                match resolved {
+                    Some(p) => self.pass_buf.ops.push(PassOp::SetPipeline(p)),
+                    None => self
+                        .pass_buf
+                        .latch_invalid(format!("unknown render pipeline id {}", pipeline.raw())),
+                }
             }
 
             fn set_compute_pipeline(&mut self, pipeline: ComputePipelineId) {
-                self.pass_buf.ops.push(PassOp::SetComputePipeline(pipeline));
+                let resolved = self
+                    .device
+                    .with_tables_read(|t| t.compute_pipelines.get(&pipeline.raw()).cloned());
+                match resolved {
+                    Some(p) => self.pass_buf.ops.push(PassOp::SetComputePipeline(p)),
+                    None => self
+                        .pass_buf
+                        .latch_invalid(format!("unknown compute pipeline id {}", pipeline.raw())),
+                }
             }
 
             fn set_bind_slots(
@@ -388,16 +505,26 @@ macro_rules! impl_wgpu_command_recorder {
                 bind_group: BindGroupId,
                 dynamic_offsets: &[u32],
             ) {
-                let start = self.pass_buf.dynamic_offsets.len();
-                self.pass_buf
-                    .dynamic_offsets
-                    .extend_from_slice(dynamic_offsets);
-                let end = self.pass_buf.dynamic_offsets.len();
-                self.pass_buf.ops.push(PassOp::SetBindSlots {
-                    group,
-                    bind_group,
-                    offsets_range: start..end,
-                });
+                let resolved = self
+                    .device
+                    .with_tables_read(|t| t.bind_groups.get(&bind_group.raw()).cloned());
+                match resolved {
+                    Some(bg) => {
+                        let start = self.pass_buf.dynamic_offsets.len();
+                        self.pass_buf
+                            .dynamic_offsets
+                            .extend_from_slice(dynamic_offsets);
+                        let end = self.pass_buf.dynamic_offsets.len();
+                        self.pass_buf.ops.push(PassOp::SetBindSlots {
+                            group,
+                            bind_group: bg,
+                            offsets_range: start..end,
+                        });
+                    }
+                    None => self
+                        .pass_buf
+                        .latch_invalid(format!("unknown bind group id {}", bind_group.raw())),
+                }
             }
 
             fn set_vertex_buffer(
@@ -407,12 +534,23 @@ macro_rules! impl_wgpu_command_recorder {
                 offset: u64,
                 size: Option<u64>,
             ) {
-                self.pass_buf.ops.push(PassOp::SetVertexBuffer {
-                    slot,
-                    buffer,
-                    offset,
-                    size,
-                });
+                let resolved = self
+                    .device
+                    .with_tables_read(|t| t.buffers.get(&buffer.raw()).cloned());
+                match resolved {
+                    Some(buf) => match validate_buffer_slice(&buf, offset, size) {
+                        Ok(()) => self.pass_buf.ops.push(PassOp::SetVertexBuffer {
+                            slot,
+                            buffer: buf,
+                            offset,
+                            size,
+                        }),
+                        Err(msg) => self.pass_buf.latch_invalid(msg),
+                    },
+                    None => self
+                        .pass_buf
+                        .latch_invalid(format!("unknown vertex buffer id {}", buffer.raw())),
+                }
             }
 
             fn set_index_buffer(
@@ -422,12 +560,23 @@ macro_rules! impl_wgpu_command_recorder {
                 offset: u64,
                 size: Option<u64>,
             ) {
-                self.pass_buf.ops.push(PassOp::SetIndexBuffer {
-                    buffer,
-                    format,
-                    offset,
-                    size,
-                });
+                let resolved = self
+                    .device
+                    .with_tables_read(|t| t.buffers.get(&buffer.raw()).cloned());
+                match resolved {
+                    Some(buf) => match validate_buffer_slice(&buf, offset, size) {
+                        Ok(()) => self.pass_buf.ops.push(PassOp::SetIndexBuffer {
+                            buffer: buf,
+                            format,
+                            offset,
+                            size,
+                        }),
+                        Err(msg) => self.pass_buf.latch_invalid(msg),
+                    },
+                    None => self
+                        .pass_buf
+                        .latch_invalid(format!("unknown index buffer id {}", buffer.raw())),
+                }
             }
 
             fn set_root_constants(&mut self, offset_bytes: u32, data: &[u8]) {
@@ -482,16 +631,24 @@ macro_rules! impl_wgpu_command_recorder {
                 dst_offset: u64,
                 size: u64,
             ) {
-                self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
-                self.device.with_tables_read(|tables| {
-                    if let (Some(s), Some(d)) = (
-                        tables.buffers.get(&src.raw()),
-                        tables.buffers.get(&dst.raw()),
-                    ) {
-                        self.encoder
-                            .copy_buffer_to_buffer(s, src_offset, d, dst_offset, size);
-                    }
+                self.pass_buf.flush_if_open(&mut self.encoder);
+                let resolved = self.device.with_tables_read(|tables| {
+                    (
+                        tables.buffers.get(&src.raw()).cloned(),
+                        tables.buffers.get(&dst.raw()).cloned(),
+                    )
                 });
+                match resolved {
+                    (Some(s), Some(d)) => {
+                        self.encoder
+                            .copy_buffer_to_buffer(&s, src_offset, &d, dst_offset, size);
+                    }
+                    _ => self.pass_buf.latch_invalid(format!(
+                        "copy_buffer_to_buffer referenced unknown buffer src={} or dst={}",
+                        src.raw(),
+                        dst.raw()
+                    )),
+                }
             }
 
             fn copy_texture_region(
@@ -500,21 +657,24 @@ macro_rules! impl_wgpu_command_recorder {
                 dst: TextureCopyOrigin,
                 extent: Extent3d,
             ) {
-                self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
-                self.device.with_tables_read(|tables| {
-                    if let (Some(s), Some(d)) = (
-                        tables.textures.get(&src.texture.raw()),
-                        tables.textures.get(&dst.texture.raw()),
-                    ) {
+                self.pass_buf.flush_if_open(&mut self.encoder);
+                let resolved = self.device.with_tables_read(|tables| {
+                    (
+                        tables.textures.get(&src.texture.raw()).cloned(),
+                        tables.textures.get(&dst.texture.raw()).cloned(),
+                    )
+                });
+                match resolved {
+                    (Some(s), Some(d)) => {
                         self.encoder.copy_texture_to_texture(
                             wgpu::TexelCopyTextureInfo {
-                                texture: s,
+                                texture: &s,
                                 mip_level: src.mip_level,
                                 origin: to_wgpu_origin(src.origin),
                                 aspect: wgpu::TextureAspect::All,
                             },
                             wgpu::TexelCopyTextureInfo {
-                                texture: d,
+                                texture: &d,
                                 mip_level: dst.mip_level,
                                 origin: to_wgpu_origin(dst.origin),
                                 aspect: wgpu::TextureAspect::All,
@@ -526,7 +686,12 @@ macro_rules! impl_wgpu_command_recorder {
                             },
                         );
                     }
-                });
+                    _ => self.pass_buf.latch_invalid(format!(
+                        "copy_texture_region referenced unknown texture src={} or dst={}",
+                        src.texture.raw(),
+                        dst.texture.raw()
+                    )),
+                }
             }
 
             fn copy_texture_to_buffer(
@@ -536,21 +701,24 @@ macro_rules! impl_wgpu_command_recorder {
                 layout: TextureDataLayout,
                 extent: Extent3d,
             ) {
-                self.pass_buf.flush_if_open(&self.device, &mut self.encoder);
-                self.device.with_tables_read(|tables| {
-                    if let (Some(s), Some(d)) = (
-                        tables.textures.get(&src.texture.raw()),
-                        tables.buffers.get(&dst.raw()),
-                    ) {
+                self.pass_buf.flush_if_open(&mut self.encoder);
+                let resolved = self.device.with_tables_read(|tables| {
+                    (
+                        tables.textures.get(&src.texture.raw()).cloned(),
+                        tables.buffers.get(&dst.raw()).cloned(),
+                    )
+                });
+                match resolved {
+                    (Some(s), Some(d)) => {
                         self.encoder.copy_texture_to_buffer(
                             wgpu::TexelCopyTextureInfo {
-                                texture: s,
+                                texture: &s,
                                 mip_level: src.mip_level,
                                 origin: to_wgpu_origin(src.origin),
                                 aspect: wgpu::TextureAspect::All,
                             },
                             wgpu::TexelCopyBufferInfo {
-                                buffer: d,
+                                buffer: &d,
                                 layout: wgpu::TexelCopyBufferLayout {
                                     offset: layout.offset,
                                     bytes_per_row: Some(layout.bytes_per_row),
@@ -564,7 +732,12 @@ macro_rules! impl_wgpu_command_recorder {
                             },
                         );
                     }
-                });
+                    _ => self.pass_buf.latch_invalid(format!(
+                        "copy_texture_to_buffer referenced unknown texture={} or buffer={}",
+                        src.texture.raw(),
+                        dst.raw()
+                    )),
+                }
             }
 
             fn clear_resource(&mut self, view: TextureViewId, color: ClearColor) {

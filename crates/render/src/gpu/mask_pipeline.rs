@@ -285,10 +285,22 @@ pub(super) struct S09Pipelines {
     bd_output_trim_frames: u32,
     recent_peak_bd_surfaces: usize,
     bd_surface_trim_frames: u32,
+    destroyed: bool,
 }
 
 impl Drop for S09Pipelines {
     fn drop(&mut self) {
+        self.destroy_gpu_resources();
+    }
+}
+
+impl S09Pipelines {
+    /// 幂等地按子先父后顺序销毁 `S09Pipelines` 自有管线、绑定组、缓冲与布局（供 `FilterPipelines::drop` 在销毁共享资源前先行调用）。
+    pub(super) fn destroy_gpu_resources(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
         self.release_textures();
         for p in [
             self.mask_comp_pipeline,
@@ -315,9 +327,6 @@ impl Drop for S09Pipelines {
             self.device.destroy_bind_slot_layout(bgl);
         }
     }
-}
-
-impl S09Pipelines {
     pub(super) fn new(
         device: &WgpuDevice,
         format: TextureFormat,
@@ -498,6 +507,7 @@ impl S09Pipelines {
             bd_output_trim_frames: 0,
             recent_peak_bd_surfaces: 0,
             bd_surface_trim_frames: 0,
+            destroyed: false,
         }
     }
 

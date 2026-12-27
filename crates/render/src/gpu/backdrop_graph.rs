@@ -595,7 +595,7 @@ impl BackdropGraphCtx<'_> {
                         snap_surf,
                         surface_w,
                         surface_h,
-                    );
+                    )?;
                     self.execute_backdrop_wave(
                         &wave.span_indices,
                         snapshot_surf,
@@ -631,7 +631,7 @@ impl BackdropGraphCtx<'_> {
                         snap_surf,
                         surface_w,
                         surface_h,
-                    );
+                    )?;
                     let (p_ops, p_surf) = self.render_backdrop_scope(
                         *p_span_idx,
                         depth + 1,
@@ -647,7 +647,7 @@ impl BackdropGraphCtx<'_> {
                     total_ops += p_ops;
 
                     // 将已独立隔离合成完成的 `p_surf` 一次性预乘 `SrcOver` 回贴到当前作用域表面。
-                    self.composite_surface_src_over(p_surf, cur_surf, surface_w, surface_h);
+                    self.composite_surface_src_over(p_surf, cur_surf, surface_w, surface_h)?;
                     cursor = p_span.item_end;
                 }
             }
@@ -836,9 +836,9 @@ impl BackdropGraphCtx<'_> {
         snap_surf: usize,
         surface_w: u32,
         surface_h: u32,
-    ) -> usize {
+    ) -> Result<usize, RenderError> {
         let Some(outer_surf) = outer_backdrop_surf else {
-            return cur_surf;
+            return Ok(cur_surf);
         };
         let pipes = self.pipelines.as_mut().expect("pipelines");
         pipes
@@ -901,8 +901,12 @@ impl BackdropGraphCtx<'_> {
             ],
         );
         let cmd = self.device.finish_recorder(sub_recorder);
-        let _ = self.device.submit(cmd);
-        snap_surf
+        self.device
+            .submit(cmd)
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
+        Ok(snap_surf)
     }
 
     /// 将 `src_surf` 的 `[0..surface_w, 0..surface_h)` 区域以预乘 `SrcOver` 合成到 `dst_surf`。
@@ -912,7 +916,7 @@ impl BackdropGraphCtx<'_> {
         dst_surf: usize,
         surface_w: u32,
         surface_h: u32,
-    ) {
+    ) -> Result<(), RenderError> {
         let pipes = self.pipelines.as_mut().expect("pipelines");
         let dst_size = {
             let t = &pipes.s09.backdrop_surfaces[dst_surf];
@@ -950,7 +954,11 @@ impl BackdropGraphCtx<'_> {
             over_off,
         );
         let cmd = self.device.finish_recorder(sub_recorder);
-        let _ = self.device.submit(cmd);
+        self.device
+            .submit(cmd)
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })
     }
 
     /// 解析严格落在 `[range_start, range_end)` 内的所有 `needs_offscreen_slot()` 后代 span。

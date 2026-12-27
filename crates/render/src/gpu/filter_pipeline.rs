@@ -847,7 +847,10 @@ pub(super) struct FilterPipelines {
 
 impl Drop for FilterPipelines {
     fn drop(&mut self) {
+        // 严格遵守子先父后析构顺序：先清绑定组缓存与池化纹理、再销毁引用共享布局/采样器/UBO 的 `s09`，
+        // 最后销毁共享 `uniform_buffer`、`linear_sampler` 与布局。
         self.release_textures();
+        self.s09.destroy_gpu_resources();
         for p in [
             self.color_pipeline,
             self.blur_pipeline,
@@ -1178,12 +1181,13 @@ impl FilterPipelines {
 
     /// 释放全部池化离屏纹理（保留已编译的管线对象）。
     pub(super) fn release_textures(&mut self) {
+        // 先销毁引用池化纹理视图的绑定组，再释放底层纹理与视图，保证严格子先父后顺序。
+        self.bg_cache.clear();
         self.scratch_a = None;
         self.scratch_b = None;
         self.scratch_c = None;
         self.level_outputs.clear();
         self.s09.release_textures();
-        self.bg_cache.clear();
         self.idle_frames = 0;
         self.recent_peak_outputs = 0;
         self.output_trim_frames = 0;

@@ -9,8 +9,8 @@ use super::filter_pipeline::{
     PackedColorOp, UniformStaging,
 };
 
-/// 大模糊降采样金字塔最大层数（5 层 = 1/32 边长）。
-const MAX_PYRAMID_LEVELS: usize = 5;
+/// 大模糊降采样金字塔最大层数（7 层 = 1/128 边长，配合 `DIRECT_BLUR_MAX_SIGMA = 4.0` 覆盖至 `sigma = 512px`）。
+const MAX_PYRAMID_LEVELS: usize = 7;
 
 #[derive(Clone, Copy)]
 pub(super) struct PoolSizes {
