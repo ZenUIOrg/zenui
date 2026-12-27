@@ -1096,7 +1096,7 @@ impl Runtime {
         }
         let state = self.state.clone();
         context::install(&state, || {
-            let mut settled = BTreeSet::new();
+            with_state(|state| state.wave_settled_memos.clear());
             let mut selector_waves = 0usize;
             let mut live_quarantined: Option<BTreeSet<u32>> = None;
             let quarantined_owners = with_state(|state| state.quarantined_for_owners(quarantined));
@@ -1111,9 +1111,9 @@ impl Runtime {
                     with_state(|state| state.next_dirty_live_memo(live))
                 };
                 if let Some(id) = next_id {
-                    // 无环图里每个 memo 在同一选择器波次内最多结算一次：依赖都在读取时先结算，
-                    // 之后的源写入在本帧被禁止。同波次内再次被选中说明动态依赖成环。
-                    if !settled.insert(id) {
+                    // 无环图里每个 memo 在同一选择器波次内最多结算一次；若存在捕获环，仅允许
+                    // 非环路下游在环路稳定后有限次重算，同环节点或超限重入均判为 GraphCycle。
+                    if !with_state(|state| state.enter_wave_memo(id)) {
                         with_state(|state| state.record_read_fault(ReadFault::GraphCycle));
                         break;
                     }
@@ -1151,11 +1151,12 @@ impl Runtime {
                     }
                     // 选择器翻转目标键信号开启新一轮无环下游波次：清空本波次已结算集，
                     // 允许合法菱形依赖（同时依赖源信号与选择器信号的下游 memo）二次收敛。
-                    settled.clear();
+                    with_state(|state| state.wave_settled_memos.clear());
                     continue;
                 }
                 break;
             }
+            with_state(|state| state.wave_settled_memos.clear());
         });
     }
 

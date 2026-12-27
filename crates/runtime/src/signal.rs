@@ -514,6 +514,13 @@ pub fn memo_in<T: ReactiveValue>(
 
 use self::signal_cycle::{DepsStatus, PoisonDepsState};
 
+#[derive(Clone, Copy)]
+enum CyclePeerSkip {
+    None,
+    PoisonedOnly,
+    SettledOrPoisoned,
+}
+
 /// 正在求值的 memo 栈帧：记录本次读取的依赖、进入边界是否追踪、是否命中跨未追踪环，
 /// 以及本帧内被推入 `cycle=true` 的同伴节点（供帧事后转为瞬态退出时事务性回滚）。
 pub(crate) struct ComputingFrame {
@@ -1003,16 +1010,10 @@ impl crate::runtime::State {
                 .iter()
                 .rposition(|frame| frame.memo == id)
                 .unwrap_or(0);
-            let tracked_root = self.tracked_computing_root();
-            if start < tracked_root {
-                // 跨越了父帧的非追踪 `try_get_once()` 边界：从该祖先之上的最外层未追踪帧
-                // 到栈顶全部标为瞬态环，防止非环路节点被永久毒化或提交受污染的兜底值。
-                if let Some(boundary) = self.first_untracked_above(start) {
-                    self.mark_untracked_computing_frames(boundary);
-                }
-                return Err(zenui_view::ReadFault::GraphCycle);
-            }
-            if self.taint_if_range_untracked(start) {
+            if let Some(boundary) = self.transient_boundary_for(start) {
+                // 跨越了父帧的非追踪 `try_get_once()` 边界，或区间内已有受污染的瞬态帧：
+                // 从最外层瞬态边界到栈顶全部标为瞬态环，防止提交伪环、伪毒化或兜底缓存。
+                self.mark_untracked_computing_frames(boundary);
                 return Err(zenui_view::ReadFault::GraphCycle);
             }
             if track && self.phase == Phase::Memo {
@@ -1057,42 +1058,43 @@ impl crate::runtime::State {
                         self.mark_untracked_computing_frames(boundary);
                         return Err(zenui_view::ReadFault::GraphCycle);
                     }
-                    if let Some(start) = min_tracked {
-                        if self.taint_if_range_untracked(start) {
-                            return Err(zenui_view::ReadFault::GraphCycle);
+                    if let Some(start) = min_tracked
+                        && track
+                        && self.phase == Phase::Memo
+                    {
+                        let tracked_root = self.tracked_computing_root();
+                        let cycle: Vec<u32> = self.computing[start..]
+                            .iter()
+                            .map(|frame| frame.memo)
+                            .collect();
+                        for &memo in &cycle {
+                            self.set_memo_cycle(memo as usize, true);
                         }
-                        if track && self.phase == Phase::Memo {
-                            let tracked_root = self.tracked_computing_root();
-                            let cycle: Vec<u32> = self.computing[start..]
-                                .iter()
-                                .map(|frame| frame.memo)
-                                .collect();
-                            for &memo in &cycle {
-                                self.set_memo_cycle(memo as usize, true);
+                        self.computing[start]
+                            .tainted_cycle_peers
+                            .extend(cycle.iter().copied().skip(1));
+                        let members = self.collect_poisoned_cycle_members(id, tracked_root);
+                        if self.caller_can_track_memo(id) {
+                            self.note_dep(DepKey::Memo(id));
+                        }
+                        let mut transitioned = Vec::new();
+                        for member in members {
+                            let member_idx = self.memo_index(member);
+                            let was_cycle = self.memos[member_idx].word.cycle();
+                            self.set_memo_cycle(member_idx, true);
+                            if !was_cycle {
+                                transitioned.push(member);
                             }
-                            self.computing[start]
-                                .tainted_cycle_peers
-                                .extend(cycle.iter().copied().skip(1));
-                            let members = self.collect_poisoned_cycle_members(id, tracked_root);
-                            if self.caller_can_track_memo(id) {
-                                self.note_dep(DepKey::Memo(id));
-                            }
-                            let mut transitioned = Vec::new();
-                            for member in members {
-                                let member_idx = self.memo_index(member);
-                                let was_cycle = self.memos[member_idx].word.cycle();
-                                self.set_memo_cycle(member_idx, true);
-                                if !was_cycle {
-                                    transitioned.push(member);
-                                }
-                            }
-                            self.computing[start]
-                                .tainted_cycle_peers
-                                .extend(transitioned.iter().copied());
-                            for member in transitioned {
-                                self.mark_consumers_dirty(DepKey::Memo(member));
-                                self.invalidate_dependents_mode(DepKey::Memo(member), true);
-                            }
+                        }
+                        self.computing[start]
+                            .tainted_cycle_peers
+                            .extend(transitioned.iter().copied());
+                        for member in transitioned {
+                            self.mark_consumers_dirty(DepKey::Memo(member));
+                            self.invalidate_dependents_mode(
+                                DepKey::Memo(member),
+                                CyclePeerSkip::PoisonedOnly,
+                            );
                         }
                     }
                     return Err(zenui_view::ReadFault::GraphCycle);
@@ -1146,16 +1148,11 @@ impl crate::runtime::State {
                     self.mark_untracked_computing_frames(boundary);
                     return Err(zenui_view::ReadFault::GraphCycle);
                 }
-                if let Some(start) = min_tracked {
-                    if self.taint_if_range_untracked(start) {
-                        return Err(zenui_view::ReadFault::GraphCycle);
-                    }
-                    if track && self.phase == Phase::Memo {
-                        let index = self.memo_index(id);
-                        self.memos[index].word.set_dirty(true);
-                        self.enqueue_dirty_memo(index, id);
-                        return Ok(None);
-                    }
+                if min_tracked.is_some() && track && self.phase == Phase::Memo {
+                    let index = self.memo_index(id);
+                    self.memos[index].word.set_dirty(true);
+                    self.enqueue_dirty_memo(index, id);
+                    return Ok(None);
                 }
                 return Err(zenui_view::ReadFault::GraphCycle);
             }
@@ -1318,9 +1315,15 @@ impl crate::runtime::State {
 
         self.replace_memo_deps(id, &frame.deps);
         // 毒化恢复（即使恢复后与旧缓存值相等）也须唤醒严格读下游 memo，使其从安全态恢复；
-        // 若存在毒化环路成员，按活跃图可达性跳过仍与本节点同环的已毒化环同伴，避免结算振荡。
+        // 若存在带 `cycle` 标记的成员，按活跃图可达性跳过同环的已毒化同伴及本波次已作为顶层
+        // 根结算过的干净捕获同伴，既让未求值环同伴有机会暴露真实 panic，也避免双捕获环乒乓冻结选择器。
         if changed || was_poisoned {
-            self.invalidate_dependents_mode(DepKey::Memo(id), !self.memo_panics.is_empty());
+            let skip = if self.cycle_memo_count > 0 {
+                CyclePeerSkip::SettledOrPoisoned
+            } else {
+                CyclePeerSkip::None
+            };
+            self.invalidate_dependents_mode(DepKey::Memo(id), skip);
         }
         // 值变化让绑定重新求值；毒化清除时，之前带 fault 的绑定也要重试。
         if changed || was_poisoned {
@@ -1448,7 +1451,12 @@ impl crate::runtime::State {
         // 依赖它的绑定在下一帧读到 typed fault，同时唤醒非环路下游 memo（如 fail-closed
         // 严格读包装 memo）在同一轮重算并进入安全态；若本次因成环中止则跳过同环节点避免重入。
         self.mark_consumers_dirty(DepKey::Memo(id));
-        self.invalidate_dependents_mode(DepKey::Memo(id), id_in_cycle);
+        let skip = if id_in_cycle {
+            CyclePeerSkip::SettledOrPoisoned
+        } else {
+            CyclePeerSkip::None
+        };
+        self.invalidate_dependents_mode(DepKey::Memo(id), skip);
         false
     }
 
@@ -1704,20 +1712,40 @@ impl crate::runtime::State {
 
     /// 标脏直接依赖的 memo 与它们的已挂载消费者。
     pub(crate) fn invalidate_dependents(&mut self, key: DepKey) {
-        self.invalidate_dependents_mode(key, false);
+        self.invalidate_dependents_mode(key, CyclePeerSkip::None);
     }
 
-    fn invalidate_dependents_mode(&mut self, key: DepKey, skip_cycle_peers: bool) {
+    fn invalidate_dependents_mode(&mut self, key: DepKey, skip_cycle_peers: CyclePeerSkip) {
         // 移出反向边再放回：集合本身不需要在每次源写入时克隆。
         let Some(dependents) = self.reverse.remove(&key) else {
             return;
         };
-        let cycle_stamp = if skip_cycle_peers
-            && !self.memo_panics.is_empty()
+        let has_skip_candidates = match skip_cycle_peers {
+            CyclePeerSkip::None => false,
+            CyclePeerSkip::PoisonedOnly => {
+                !self.memo_panics.is_empty() && self.cycle_memo_count > 0
+            }
+            CyclePeerSkip::SettledOrPoisoned => {
+                self.cycle_memo_count > 0
+                    && (!self.memo_panics.is_empty() || !self.wave_settled_memos.is_empty())
+            }
+        };
+        let should_skip_peer =
+            |state: &Self, dep: u32, word: crate::runtime::memo_deps::MemoSlotWord| {
+                match skip_cycle_peers {
+                    CyclePeerSkip::None => false,
+                    CyclePeerSkip::PoisonedOnly => word.poisoned() && word.cycle(),
+                    CyclePeerSkip::SettledOrPoisoned => {
+                        word.cycle()
+                            && (word.poisoned() || state.wave_settled_memos.contains_key(&dep))
+                    }
+                }
+            };
+        let cycle_stamp = if has_skip_candidates
             && let DepKey::Memo(source) = key
             && dependents.iter().any(|&dep| {
                 let word = self.memos[self.memo_index(dep)].word;
-                !word.disposed() && !word.computing() && word.poisoned() && word.cycle()
+                !word.disposed() && !word.computing() && should_skip_peer(self, dep, word)
             }) {
             Some(self.mark_forward_reachable_memos(source))
         } else {
@@ -1730,7 +1758,7 @@ impl crate::runtime::State {
             if word.disposed()
                 || word.computing()
                 || cycle_stamp.is_some_and(|s| {
-                    word.poisoned() && word.cycle() && self.memo_walk_seen.borrow()[index] == s
+                    should_skip_peer(self, *memo, word) && self.memo_walk_seen.borrow()[index] == s
                 })
             {
                 continue;

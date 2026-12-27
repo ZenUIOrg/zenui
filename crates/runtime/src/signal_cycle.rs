@@ -37,6 +37,30 @@ impl crate::runtime::State {
         }
     }
 
+    /// 在 `settle_memos` 当前选择器波次内登记即将作为顶层根求值的 memo。
+    ///
+    /// 首次进入始终允许并登记进 `wave_settled_memos`；若图中存在捕获环且当前节点本身
+    /// 非环路成员（`!word.cycle()`），允许其在上游捕获环收敛后有限次重新结算以吸收
+    /// 最终值，避免因低 ID 下游先求值而误报 `GraphCycle` 或留下过期值。
+    pub(crate) fn enter_wave_memo(&mut self, id: u32) -> bool {
+        let is_cycle = self
+            .memos
+            .get(self.memo_index(id))
+            .is_some_and(|cell| cell.word.cycle());
+        let max_revisits = self.cycle_memo_count.min(16);
+        let count = self.wave_settled_memos.entry(id).or_insert(0);
+        if *count == 0 {
+            *count = 1;
+            return true;
+        }
+        if !is_cycle && max_revisits > 0 && *count <= max_revisits {
+            *count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// 返回当前计算栈中满足“从该帧到栈顶全为追踪边”的最小栈下标。
     ///
     /// 命中 `pos >= tracked_root` 且叶子读取为追踪读时，才构成真正的持久依赖环；
@@ -51,36 +75,37 @@ impl crate::runtime::State {
             .map_or(0, |(idx, _)| idx)
     }
 
-    /// 返回严格位于命中祖先 `hit_pos` 之上的最外层未追踪边界下标。
+    /// 返回命中计算栈祖先 `hit_pos` 时对应的最外层瞬态边界下标；返回 `None` 表示从 `hit_pos`
+    /// 到栈顶全为追踪边且不存在已受污染的瞬态帧（构成真正的持久依赖环）。
     ///
-    /// 嵌套 `try_get_once()` 命中外层祖先时，从最外层未追踪帧到栈顶的所有活动帧都处于
-    /// 该祖先的瞬态窥探域内，均须标为 `hit_untracked_cycle` 并在祖先退出后重算。
-    pub(super) fn first_untracked_above(&self, hit_pos: usize) -> Option<usize> {
-        self.computing
+    /// 同时检查 `hit_pos + 1..` 中的最外层非追踪 `try_get_once()` 边界，以及 `hit_pos..`
+    /// 中已标为 `hit_untracked_cycle` 的最外层瞬态父帧，取较小者作为回退域起点，确保嵌套
+    /// `try_get_once()` 下介于已污染父帧与内层未追踪边界之间的跟踪子帧也被标为瞬态。
+    pub(super) fn transient_boundary_for(&self, hit_pos: usize) -> Option<usize> {
+        let first_untracked = self
+            .computing
             .get(hit_pos + 1..)?
             .iter()
             .position(|frame| !frame.tracked_from_parent)
-            .map(|rel| hit_pos + 1 + rel)
+            .map(|rel| hit_pos + 1 + rel);
+        let first_tainted = self
+            .computing
+            .get(hit_pos..)?
+            .iter()
+            .position(|frame| frame.hit_untracked_cycle)
+            .map(|rel| hit_pos + rel);
+        match (first_untracked, first_tainted) {
+            (Some(u), Some(t)) => Some(u.min(t)),
+            (Some(u), None) => Some(u),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        }
     }
 
     /// 标记从指定未追踪边界 `boundary` 到栈顶的所有活动帧命中了跨未追踪边界的瞬态环路。
     pub(super) fn mark_untracked_computing_frames(&mut self, boundary: usize) {
         for frame in &mut self.computing[boundary..] {
             frame.hit_untracked_cycle = true;
-        }
-    }
-
-    /// 若 `start..` 范围内已存在命中跨未追踪环路的瞬态帧，则把 `start..` 全部标为瞬态并返回 `true`，
-    /// 避免沿受污染兜底分支进入的子 memo 提交伪环、伪毒化或受污染缓存。
-    pub(super) fn taint_if_range_untracked(&mut self, start: usize) -> bool {
-        if self.computing[start..]
-            .iter()
-            .any(|frame| frame.hit_untracked_cycle)
-        {
-            self.mark_untracked_computing_frames(start);
-            true
-        } else {
-            false
         }
     }
 
@@ -415,7 +440,6 @@ impl crate::runtime::State {
     /// 精确区分 clean memo 依赖的三种状态：已稳态、存在脏/已释放上游须重算、
     /// 或仅命中当前计算栈祖先（供非追踪 `try_get_once()` 直接返回 `GraphCycle` 而不污染目标）。
     pub(super) fn memo_deps_status(&self, id: u32) -> DepsStatus {
-        let tracked_root = self.tracked_computing_root();
         let (needs_recompute, mut min_tracked, mut min_untracked_boundary, poisoned_len) = {
             let stamp = self.alloc_memo_walk_stamps(1);
             let mut seen = self.memo_walk_seen.borrow_mut();
@@ -451,12 +475,12 @@ impl crate::runtime::State {
                     let pos = self.computing.iter().rposition(|frame| frame.memo == memo);
                     debug_assert!(pos.is_some(), "computing memo must exist on active stack");
                     if let Some(pos) = pos {
-                        if pos >= tracked_root {
-                            min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
-                        } else if let Some(boundary) = self.first_untracked_above(pos) {
+                        if let Some(boundary) = self.transient_boundary_for(pos) {
                             min_untracked_boundary = Some(
                                 min_untracked_boundary.map_or(boundary, |cur| cur.min(boundary)),
                             );
+                        } else {
+                            min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
                         }
                     }
                     continue;
@@ -523,7 +547,6 @@ impl crate::runtime::State {
 
     /// 探测已毒化 memo `id` 的传递上游：区分稳态、应清毒重试，或命中当前计算栈祖先。
     pub(super) fn poison_deps_state(&self, id: u32) -> PoisonDepsState {
-        let tracked_root = self.tracked_computing_root();
         let stamp = self.alloc_memo_walk_stamps(1);
         let mut seen = self.memo_walk_seen.borrow_mut();
         seen[self.memo_index(id)] = stamp;
@@ -555,11 +578,11 @@ impl crate::runtime::State {
                 let pos = self.computing.iter().rposition(|frame| frame.memo == memo);
                 debug_assert!(pos.is_some(), "computing memo must exist on active stack");
                 if let Some(pos) = pos {
-                    if pos >= tracked_root {
-                        min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
-                    } else if let Some(boundary) = self.first_untracked_above(pos) {
+                    if let Some(boundary) = self.transient_boundary_for(pos) {
                         min_untracked_boundary =
                             Some(min_untracked_boundary.map_or(boundary, |cur| cur.min(boundary)));
+                    } else {
+                        min_tracked = Some(min_tracked.map_or(pos, |cur| cur.min(pos)));
                     }
                 }
                 continue;

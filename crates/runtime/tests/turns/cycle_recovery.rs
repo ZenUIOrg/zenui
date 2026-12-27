@@ -1928,3 +1928,351 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
         caught_break_app.texts()
     );
 }
+
+#[test]
+fn clean_caught_cycle_value_change_converges_without_freezing_key_selector_and_recovers_on_break() {
+    for reverse_ids in [false, true] {
+        let mut app = Runtime::with_clock(FakeClock::new());
+        app.mount(move || {
+            let gate = signal(false);
+            let val = signal(20_i32);
+            let choice = signal("a");
+            let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+            let make_a = {
+                let b_slot = Rc::clone(&b_slot);
+                move || {
+                    memo(move || {
+                        if gate.get() {
+                            let _ = b_slot.borrow().expect("b").try_get();
+                            val.get()
+                        } else {
+                            10
+                        }
+                    })
+                }
+            };
+            let make_b = {
+                let a_slot = Rc::clone(&a_slot);
+                move || {
+                    memo(move || {
+                        let _ = gate.get();
+                        a_slot.borrow().expect("a").try_get().unwrap_or(999)
+                    })
+                }
+            };
+
+            let (m_a, m_b) = if reverse_ids {
+                let m_b = make_b();
+                let m_a = make_a();
+                (m_a, m_b)
+            } else {
+                let m_a = make_a();
+                let m_b = make_b();
+                (m_a, m_b)
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            *b_slot.borrow_mut() = Some(m_b);
+
+            let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
+            let is_b = sel.watch("b");
+            let is_c = sel.watch("c");
+            let txt = memo(move || {
+                format!(
+                    "a={},b={},is_b={},is_c={}",
+                    m_a.get(),
+                    m_b.get(),
+                    is_b.get(),
+                    is_c.get()
+                )
+            });
+
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="close" on:click={move || {
+                        gate.set(true);
+                        choice.set("b");
+                    }}>"Close"</button>
+                    <button aria:label="bump" on:click={move || {
+                        val.set(30);
+                        choice.set("c");
+                    }}>"Bump"</button>
+                    <button aria:label="open" on:click={move || {
+                        gate.set(false);
+                        choice.set("a");
+                    }}>"Open"</button>
+                </view>
+            }
+        })
+        .expect("mount clean caught-cycle value change");
+
+        assert!(
+            app.texts()
+                .iter()
+                .any(|t| t == "a=10,b=10,is_b=false,is_c=false")
+        );
+
+        let r1 = app.click_label("close").expect("close caught cycle");
+        assert!(
+            r1.errors().is_empty(),
+            "reverse_ids={reverse_ids}: close must not abort settle_memos: {:?}",
+            r1.errors()
+        );
+        let expected_after_close = if reverse_ids {
+            "a=20,b=999,is_b=true,is_c=false"
+        } else {
+            "a=20,b=20,is_b=true,is_c=false"
+        };
+        assert!(
+            app.texts().iter().any(|t| t == expected_after_close),
+            "reverse_ids={reverse_ids}: expected {expected_after_close}, got {:?}",
+            app.texts()
+        );
+
+        let r2 = app
+            .click_label("bump")
+            .expect("bump value while caught cycle closed");
+        assert!(
+            r2.errors().is_empty(),
+            "reverse_ids={reverse_ids}: bump while closed must not abort settle_memos: {:?}",
+            r2.errors()
+        );
+        assert!(
+            app.texts()
+                .iter()
+                .any(|t| t == "a=30,b=30,is_b=false,is_c=true"),
+            "reverse_ids={reverse_ids}: expected a=30,b=30,is_b=false,is_c=true, got {:?}",
+            app.texts()
+        );
+
+        let r3 = app.click_label("open").expect("open caught cycle");
+        assert!(
+            r3.errors().is_empty(),
+            "reverse_ids={reverse_ids}: open must converge cleanly: {:?}",
+            r3.errors()
+        );
+        assert!(
+            app.texts()
+                .iter()
+                .any(|t| t == "a=10,b=10,is_b=false,is_c=false"),
+            "reverse_ids={reverse_ids}: expected full recovery a=10,b=10,is_b=false,is_c=false, got {:?}",
+            app.texts()
+        );
+    }
+
+    // 额外覆盖低 ID 无环下游 `m_d` 先于捕获环求值：环路收敛唤醒 `m_d` 时不得误报 GraphCycle 或冻结选择器。
+    let mut low_id_downstream = Runtime::with_clock(FakeClock::new());
+    low_id_downstream
+        .mount(move || {
+            let s_d = signal(0_i32);
+            let s_a = signal(0_u8);
+            let s_b = signal(0_u8);
+            let choice = signal("a");
+            let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+            let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+            let m_d = {
+                let a_slot = Rc::clone(&a_slot);
+                memo(move || s_d.get() + a_slot.borrow().expect("a").try_get().unwrap_or(0))
+            };
+            let m_a = {
+                let b_slot = Rc::clone(&b_slot);
+                memo(move || {
+                    let _ = s_a.get();
+                    b_slot.borrow().expect("b").get() + 1
+                })
+            };
+            let m_b = {
+                let a_slot = Rc::clone(&a_slot);
+                memo(move || {
+                    if s_b.get() == 0 {
+                        10
+                    } else {
+                        a_slot.borrow().expect("a").try_get().unwrap_or(99)
+                    }
+                })
+            };
+            *a_slot.borrow_mut() = Some(m_a);
+            *b_slot.borrow_mut() = Some(m_b);
+
+            let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
+            let is_b = sel.watch("b");
+            let txt = memo(move || format!("d={},b={},sel={}", m_d.get(), m_b.get(), is_b.get()));
+            view! {
+                <view>
+                    <text>{txt}</text>
+                    <button aria:label="close" on:click={move || {
+                        s_d.set(1);
+                        s_a.set(1);
+                        s_b.set(1);
+                        choice.set("b");
+                    }}>"Close"</button>
+                </view>
+            }
+        })
+        .expect("mount low-id acyclic downstream");
+    assert!(
+        low_id_downstream
+            .texts()
+            .iter()
+            .any(|t| t == "d=11,b=10,sel=false")
+    );
+    let r = low_id_downstream
+        .click_label("close")
+        .expect("close with low-id acyclic downstream");
+    assert!(r.errors().is_empty(), "errors: {:?}", r.errors());
+    assert!(
+        low_id_downstream
+            .texts()
+            .iter()
+            .any(|t| t == "d=1,b=99,sel=true"),
+        "low-id acyclic downstream m_d must re-settle to 1 and KeySelector must flip to true: {:?}",
+        low_id_downstream.texts()
+    );
+}
+
+#[test]
+fn tainted_parent_tracked_child_with_nested_try_get_once_stays_transient_for_direct_poisoned_and_clean_hits()
+ {
+    #[derive(Clone, Copy)]
+    enum HitKind {
+        Direct,
+        PoisonedBridge,
+        CleanBridge,
+    }
+
+    for kind in [
+        HitKind::Direct,
+        HitKind::PoisonedBridge,
+        HitKind::CleanBridge,
+    ] {
+        let probe: PairProbe = Rc::new(RefCell::new(None));
+        let mut app = Runtime::with_clock(FakeClock::new());
+        app.mount({
+            let probe = Rc::clone(&probe);
+            move || {
+                let s_a = signal(false);
+                let s_b = signal(0_u8);
+                let s_p = signal(false);
+                let a_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let b_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let c_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let d_slot: MemoSlot = Rc::new(RefCell::new(None));
+                let bridge_slot: MemoSlot = Rc::new(RefCell::new(None));
+
+                let m_a = {
+                    let b_slot = Rc::clone(&b_slot);
+                    memo(move || {
+                        if s_a.get() {
+                            let _ = b_slot.borrow().expect("b").try_get_once();
+                        }
+                        0
+                    })
+                };
+                let m_b = {
+                    let a_slot = Rc::clone(&a_slot);
+                    let c_slot = Rc::clone(&c_slot);
+                    memo(move || {
+                        if s_b.get() == 0 {
+                            10
+                        } else {
+                            match a_slot.borrow().expect("a").try_get() {
+                                Ok(v) => v + 10,
+                                Err(_) => c_slot.borrow().expect("c").try_get().unwrap_or(0),
+                            }
+                        }
+                    })
+                };
+                let m_c = {
+                    let d_slot = Rc::clone(&d_slot);
+                    memo(move || {
+                        let _ = s_b.get();
+                        d_slot.borrow().expect("d").try_get_once().unwrap_or(-99) + 1
+                    })
+                };
+                let m_bridge = {
+                    let b_slot = Rc::clone(&b_slot);
+                    memo(move || {
+                        let v = b_slot.borrow().expect("b").get();
+                        if matches!(kind, HitKind::PoisonedBridge) && s_p.get() {
+                            panic!("ordinary poisoned bridge")
+                        } else {
+                            v
+                        }
+                    })
+                };
+                let m_d = {
+                    let b_slot = Rc::clone(&b_slot);
+                    let bridge_slot = Rc::clone(&bridge_slot);
+                    memo(move || {
+                        let _ = s_b.get();
+                        let base = match kind {
+                            HitKind::Direct => {
+                                b_slot.borrow().expect("b").try_get().unwrap_or(-100)
+                            }
+                            HitKind::PoisonedBridge | HitKind::CleanBridge => bridge_slot
+                                .borrow()
+                                .expect("bridge")
+                                .try_get()
+                                .unwrap_or(-100),
+                        };
+                        base + 1
+                    })
+                };
+                *a_slot.borrow_mut() = Some(m_a);
+                *b_slot.borrow_mut() = Some(m_b);
+                *c_slot.borrow_mut() = Some(m_c);
+                *d_slot.borrow_mut() = Some(m_d);
+                *bridge_slot.borrow_mut() = Some(m_bridge);
+
+                let txt = memo(move || {
+                    format!(
+                        "a={},b={},c={},d={}",
+                        m_a.get(),
+                        m_b.get(),
+                        m_c.get(),
+                        m_d.get()
+                    )
+                });
+                let out = Rc::clone(&probe);
+                view! {
+                    <view>
+                        <text>{txt}</text>
+                        <button aria:label="poison" on:click={move || s_p.set(true)}>"Poison"</button>
+                        <button aria:label="trigger" on:click={move || {
+                            s_a.set(true);
+                            s_b.set(1);
+                        }}>"Trigger"</button>
+                        <button aria:label="probe" on:click={move || {
+                            *out.borrow_mut() = Some((m_c.try_get_once(), m_bridge.try_get_once_strict()));
+                        }}>"Probe"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount nested try_get_once under tainted parent");
+
+        assert!(app.texts().iter().any(|t| t == "a=0,b=10,c=12,d=11"));
+        if matches!(kind, HitKind::PoisonedBridge) {
+            app.click_label("poison").expect("poison bridge");
+        }
+        let report = app
+            .click_label("trigger")
+            .expect("trigger nested untracked under tainted parent");
+        assert!(report.errors().is_empty(), "errors: {:?}", report.errors());
+        assert!(
+            app.texts().iter().any(|t| t == "a=0,b=10,c=12,d=11"),
+            "m_c must stay transient and converge to 12 rather than -98; got {:?}",
+            app.texts()
+        );
+        app.click_label("probe").expect("probe m_c");
+        let expected_bridge = if matches!(kind, HitKind::PoisonedBridge) {
+            Err(ReadFault::ComputedPanicked)
+        } else {
+            Ok(10)
+        };
+        assert_eq!(*probe.borrow(), Some((Ok(12), expected_bridge)));
+    }
+}
