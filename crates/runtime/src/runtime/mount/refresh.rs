@@ -758,7 +758,10 @@ impl Runtime {
                 .expect("a mounted Show binding slot is live");
             (slot.source, slot.current)
         });
-        source.ensure_clean();
+        {
+            let _eval = StructureSourceEvalGuard::enter(node);
+            source.ensure_clean();
+        }
         let skip = with_state(|state| {
             let table = state
                 .nodes
@@ -1067,7 +1070,10 @@ impl Runtime {
                         .expect("a mounted For binding slot is live");
                     (slot.source, slot.current.clone())
                 });
-                source.ensure_clean();
+                {
+                    let _eval = StructureSourceEvalGuard::enter(node);
+                    source.ensure_clean();
+                }
                 let skip = with_state(|state| {
                     let table = state
                         .nodes

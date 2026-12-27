@@ -1888,28 +1888,28 @@ pub struct StorageReport {
     pub free_memo_slots: usize,
     /// owner 记录数；普通元素不单独创建 owner，只有组件/Show/For/窗口/应用。
     pub owner_records: usize,
-    /// 已挂载 memo 的依赖条目总数。
+    /// 已挂载 memo 的存活双向依赖边总数。
     pub memo_deps_live: usize,
-    /// memo 依赖 arena 的条目存储长度；含已归还但尚未复用的区间。
+    /// `Link32` 双向依赖边 arena 的条目存储长度（含已归还空闲槽）。
     ///
-    /// soak 用它确认存储不按重算/churn 历史增长：同容量的列表复用同一
-    /// 区间，只有长度不同的列表会追加一次性区间。
+    /// soak 用它确认存储不按重算/churn 历史增长：原地 diff 复用稳定边，
+    /// 卸载后归还槽位进入空闲表，稳态容量保持有界。
     pub memo_deps_storage: usize,
-    /// memo 槽数组容量对应的字节数（48 B/槽）。
+    /// Memo SoA 槽数组（`MemoHot16`、`MemoValueSlot`、`memos_compute` 与消费者链头）容量字节数。
     pub memo_storage_bytes: usize,
-    /// memo 依赖 arena 条目容量对应的字节数。
+    /// `Link32` 双向依赖边 arena 容量字节数。
     pub memo_deps_storage_bytes: usize,
-    /// 响应式依赖表中被依赖来源的条目数。
+    /// 响应式图中存在存活订阅者的源桶数。
     pub dep_entries: usize,
-    /// memo 之间的依赖边（`State::reverse`）。
+    /// memo 依赖边总数（`LinkArena::live_entries`）。
     pub consumer_edges: usize,
     /// 绑定/结构触发消费者边与节点数；来源写入只沿这些边标脏。
     pub binding_consumer_edges: usize,
     /// 登记了绑定/结构消费者的节点数。
     pub binding_consumer_nodes: usize,
-    /// 字段写入尝试与失效代数条目；删除行后必须释放。
+    /// 活跃字段写尝试记录数（仅由编辑器消费者登记，删除行或卸载编辑器后回收）。
     pub field_write_entries: usize,
-    /// 值失效代数表的条目数；删除行与其字段后应回落。
+    /// 已推进过真实值版本的活跃来源数；删除行与其字段后应回落。
     pub write_epoch_entries: usize,
     /// 等待值阶段结束后清理的删除行；没有已提交界面时在 turn 收尾结算。
     pub pending_row_purges: usize,

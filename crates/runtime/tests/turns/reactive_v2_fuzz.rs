@@ -405,6 +405,13 @@ fn run_tracked_graph(
                 let memo_slots = Rc::clone(&memo_slots);
                 let branch_sig = Rc::clone(&branch_sig);
                 memo(move || {
+                    let peek_mode = (msig.try_get_once().unwrap_or(0) as usize) & 3;
+                    if let TrackedRule::PanicBeforeRead { sig, .. } = rules[peek_mode]
+                        && sigs[sig].try_get_once().unwrap_or(0) & 1 == 1
+                    {
+                        // 真正的空捕获 panic-before-read，使双序模糊测试覆盖 `clean_frontier_lift`。
+                        panic!("fuzz panic before read");
+                    }
                     let mode = (msig.get() as usize) & 3;
                     match rules[mode] {
                         TrackedRule::Const(c) => c,
@@ -433,10 +440,7 @@ fn run_tracked_graph(
                             let _ = sigs[sig].get();
                             panic!("fuzz ordinary panic");
                         }
-                        TrackedRule::PanicBeforeRead { sig, target } => {
-                            if sigs[sig].try_get_once().unwrap_or(0) & 1 == 1 {
-                                panic!("fuzz panic before read");
-                            }
+                        TrackedRule::PanicBeforeRead { target, .. } => {
                             let m = memo_slots.borrow()[target].expect("target");
                             m.try_get().unwrap_or(7)
                         }
@@ -1120,4 +1124,498 @@ fn signal_update_boxed_defers_replaced_value_drop_and_contains_panic() {
         rep_eq.errors()
     );
     test_active.set(false);
+}
+
+#[test]
+fn structure_source_ensure_clean_inside_guard_avoids_duplicate_factory_and_fault_eval() {
+    use zenui_runtime::model::{FieldDef, FieldId, FilterId, FilterSpec, Row, SchemaBuilder};
+    use zenui_runtime::{MountError, TurnError};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct GuardRow {
+        key: u32,
+        title: String,
+    }
+    impl Row for GuardRow {
+        type Key = u32;
+        fn key(&self) -> u32 {
+            self.key
+        }
+    }
+    const TITLE: FieldId = FieldId::new(0);
+    const ALL: FilterId = FilterId::new(0);
+    struct AllGuardRows;
+    impl FilterSpec<GuardRow> for AllGuardRows {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [FieldId] {
+            &[]
+        }
+        fn matches(&self, _row: &GuardRow) -> bool {
+            true
+        }
+    }
+
+    // 子用例 1：隔离 `<For>` 行内脏 `<Show>` 失败 factory 与新挂载故障 `<Show>`。
+    {
+        let schema = SchemaBuilder::new()
+            .field(FieldDef::comparing(TITLE, |r: &GuardRow| &r.title))
+            .filter(AllGuardRows)
+            .build()
+            .expect("schema");
+        let store = RowStore::new(schema);
+        store
+            .insert(GuardRow {
+                key: 1,
+                title: String::from("r1"),
+            })
+            .expect("seed r1");
+
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let show_calls = Rc::new(Cell::new(0_u32));
+        let fault_evals = Rc::new(Cell::new(0_u32));
+        let store_m = store.clone();
+
+        app.mount({
+            let show_calls = Rc::clone(&show_calls);
+            let fault_evals = Rc::clone(&fault_evals);
+            move || {
+                let flag = signal(false);
+                let outer_show = signal(false);
+                let rows_all = store_m.rows(AllGuardRows).expect("rows");
+                let store_btn = store_m.clone();
+                let show_calls_row = Rc::clone(&show_calls);
+                let fault_evals_inner = Rc::clone(&fault_evals);
+
+                let outer_host = ChildrenFactory::from(move || {
+                    let evals = Rc::clone(&fault_evals_inner);
+                    Ok(MountPlan::new(vec![zenui_runtime::view::show(
+                        outer_show,
+                        ChildrenFactory::from(move || {
+                            let evals = Rc::clone(&evals);
+                            let faulty = memo(move || {
+                                evals.set(evals.get() + 1);
+                                panic!("inner show fault");
+                            });
+                            Ok(MountPlan::new(vec![zenui_runtime::view::show(
+                                faulty,
+                                ChildrenFactory::from(|| view! { <text>"never"</text> }),
+                                None,
+                            )]))
+                        }),
+                        None,
+                    )]))
+                });
+
+                view! {
+                    <view>
+                        <button aria:label="trip_show" on:click={move || {
+                            flag.set(true);
+                            store_btn
+                                .insert(GuardRow {
+                                    key: 2,
+                                    title: String::from("r2"),
+                                })
+                                .expect("insert r2");
+                        }}>"Trip"</button>
+                        <button aria:label="open_outer" on:click={move || {
+                            outer_show.set(true);
+                        }}>"Open"</button>
+                        <For each={rows_all} key={|row: &GuardRow| row.key}>
+                            {move |row: RowView<GuardRow>| {
+                                if row.get().title == "r1" {
+                                    let cond = memo(move || flag.get());
+                                    let show_calls_f = Rc::clone(&show_calls_row);
+                                    let show_host = ChildrenFactory::from(move || {
+                                        let calls = Rc::clone(&show_calls_f);
+                                        Ok(MountPlan::new(vec![zenui_runtime::view::show(
+                                            cond,
+                                            ChildrenFactory::from(move || {
+                                                calls.set(calls.get() + 1);
+                                                Err(MountError::Component("show boom"))
+                                            }),
+                                            None,
+                                        )]))
+                                    });
+                                    view! { <view>{show_host}</view> }
+                                } else {
+                                    view! { <text>"r2"</text> }
+                                }
+                            }}
+                        </For>
+                        {outer_host}
+                    </view>
+                }
+            }
+        })
+        .expect("mount show guard test");
+
+        let rep = app.click_label("trip_show").expect("trip show");
+        assert_eq!(
+            show_calls.get(),
+            1,
+            "failing Show factory inside quarantined row must run once per turn"
+        );
+        let show_errs = rep
+            .errors()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    TurnError::FactoryFailed(MountError::Component("show boom"))
+                )
+            })
+            .count();
+        assert_eq!(
+            show_errs,
+            1,
+            "duplicate Show error emitted in one turn: {:?}",
+            rep.errors()
+        );
+
+        let rep_outer = app.click_label("open_outer").expect("open outer");
+        assert_eq!(
+            fault_evals.get(),
+            1,
+            "newly mounted faulting inner Show memo must evaluate once, not twice"
+        );
+        assert!(
+            rep_outer
+                .errors()
+                .iter()
+                .any(|e| matches!(e, TurnError::FieldFault(ReadFault::ComputedPanicked))),
+            "expected ComputedPanicked fault: {:?}",
+            rep_outer.errors()
+        );
+    }
+
+    // 子用例 2：隔离 `<For>` 行内脏嵌套 `<For each={memo}>` 失败 factory。
+    {
+        let schema = SchemaBuilder::new()
+            .field(FieldDef::comparing(TITLE, |r: &GuardRow| &r.title))
+            .filter(AllGuardRows)
+            .build()
+            .expect("schema");
+        let store = RowStore::new(schema);
+        let (r1_id, _) = store
+            .insert(GuardRow {
+                key: 1,
+                title: String::from("r1"),
+            })
+            .expect("seed r1");
+        let r2_slot: Rc<Cell<Option<RowId>>> = Rc::new(Cell::new(None));
+
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let for_calls = Rc::new(Cell::new(0_u32));
+        let store_m = store.clone();
+
+        app.mount({
+            let for_calls = Rc::clone(&for_calls);
+            let r2_slot = Rc::clone(&r2_slot);
+            move || {
+                let flag = signal(false);
+                let rows_all = store_m.rows(AllGuardRows).expect("rows");
+                let store_btn = store_m.clone();
+                let store_row = store_m.clone();
+                let r2_btn = Rc::clone(&r2_slot);
+                let r2_row = Rc::clone(&r2_slot);
+                let for_calls_row = Rc::clone(&for_calls);
+
+                view! {
+                    <view>
+                        <button aria:label="trip_for" on:click={move || {
+                            flag.set(true);
+                            let (r2, _) = store_btn
+                                .insert(GuardRow {
+                                    key: 2,
+                                    title: String::from("r2"),
+                                })
+                                .expect("insert r2");
+                            r2_btn.set(Some(r2));
+                        }}>"TripFor"</button>
+                        <For each={rows_all} key={|row: &GuardRow| row.key}>
+                            {move |row: RowView<GuardRow>| {
+                                if row.get().title == "r1" {
+                                    let sub_store = store_row.clone();
+                                    let r2_for_memo = Rc::clone(&r2_row);
+                                    let sub_memo = memo(move || {
+                                        if flag.get() {
+                                            let mut ids = vec![r1_id];
+                                            if let Some(r2) = r2_for_memo.get() {
+                                                ids.push(r2);
+                                            }
+                                            sub_store.rowset(ids)
+                                        } else {
+                                            sub_store.rowset([r1_id])
+                                        }
+                                    });
+                                    let for_calls_f = Rc::clone(&for_calls_row);
+                                    view! {
+                                        <For each={sub_memo} store={store_row.clone()} key={|r: &GuardRow| r.key}>
+                                            {move |r: RowView<GuardRow>| {
+                                                if r.get().title == "r2" {
+                                                    for_calls_f.set(for_calls_f.get() + 1);
+                                                    return Err(MountError::Component("for boom"));
+                                                }
+                                                view! { <text>"ok"</text> }
+                                            }}
+                                        </For>
+                                    }
+                                } else {
+                                    view! { <text>"r2"</text> }
+                                }
+                            }}
+                        </For>
+                    </view>
+                }
+            }
+        })
+        .expect("mount for guard test");
+
+        let rep = app.click_label("trip_for").expect("trip for");
+        assert_eq!(
+            for_calls.get(),
+            1,
+            "failing For row factory inside quarantined row must run once per turn"
+        );
+        let for_errs = rep
+            .errors()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    TurnError::FactoryFailed(MountError::Component("for boom"))
+                )
+            })
+            .count();
+        assert_eq!(
+            for_errs,
+            1,
+            "duplicate For error emitted in one turn: {:?}",
+            rep.errors()
+        );
+    }
+}
+
+#[test]
+fn boxed_eq_transient_abort_rolls_back_without_committing_stale_or_poisoned_state() {
+    #[derive(Clone)]
+    struct BoxedProbe {
+        val: i32,
+        panic_on_hit: bool,
+        outer: Rc<RefCell<Option<Memo<i32>>>>,
+    }
+    impl PartialEq for BoxedProbe {
+        fn eq(&self, other: &Self) -> bool {
+            if let Some(o) = *self.outer.borrow() {
+                if self.panic_on_hit {
+                    // 变体 A：在 `PartialEq::eq` 中读活跃外层触发 panic，应走瞬态回滚而非毒化。
+                    let _ = o.get();
+                } else if o.try_get().is_err() {
+                    // 变体 B：捕获错误并假装相等，应走瞬态回滚而非提交陈旧 `last_good`。
+                    return true;
+                }
+            }
+            self.val == other.val
+        }
+    }
+
+    for panic_on_hit in [true, false] {
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let after = Rc::new(RefCell::new(None::<Result<i32, ReadFault>>));
+        app.mount({
+            let after = Rc::clone(&after);
+            move || {
+                let s = signal(1_i32);
+                let trig = signal(0_i32);
+                let outer_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let m = memo({
+                    let outer_slot = Rc::clone(&outer_slot);
+                    move || BoxedProbe {
+                        val: s.get(),
+                        panic_on_hit,
+                        outer: Rc::clone(&outer_slot),
+                    }
+                });
+                assert_eq!(m.with(|p| p.val), 1);
+
+                let outer = memo(move || {
+                    let _ = trig.get();
+                    let _ = m.try_get_once();
+                    10_i32
+                });
+                *outer_slot.borrow_mut() = Some(outer);
+                assert_eq!(outer.get(), 10);
+
+                view! {
+                    <view>
+                        <button aria:label="step" on:click={move || {
+                            s.set(2);
+                            trig.set(1);
+                            assert_eq!(outer.try_get(), Ok(10));
+                            *after.borrow_mut() = Some(m.try_get().map(|p| p.val));
+                        }}>"Step"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount boxed eq transient test");
+
+        let rep = app.click_label("step").expect("step");
+        assert!(rep.errors().is_empty(), "{:?}", rep.errors());
+        assert_eq!(
+            *after.borrow(),
+            Some(Ok(2)),
+            "panic_on_hit={panic_on_hit}: PartialEq::eq transient abort must roll back cleanly instead of committing poisoned/stale cache"
+        );
+    }
+}
+
+#[test]
+fn clean_frontier_lift_expands_through_cyclic_and_active_old_edges_with_dual_order_confluence() {
+    type PairProbe = (Result<i32, ReadFault>, Result<i32, ReadFault>);
+    for reverse_order in [false, true] {
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let probed: Rc<RefCell<Vec<PairProbe>>> = Rc::new(RefCell::new(Vec::new()));
+        app.mount({
+            let probed = Rc::clone(&probed);
+            move || {
+                let gate = signal(0_i32);
+                let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+                let b_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+
+                let a = memo({
+                    let b_slot = Rc::clone(&b_slot);
+                    move || {
+                        let g = gate.get();
+                        if g == 0 {
+                            b_slot.borrow().expect("b").try_get().unwrap_or(0)
+                        } else {
+                            g
+                        }
+                    }
+                });
+                let b = memo({
+                    let a_slot = Rc::clone(&a_slot);
+                    move || {
+                        if gate.try_get_once().unwrap_or(0) == 1 {
+                            panic!("panic before read");
+                        }
+                        a_slot.borrow().expect("a").get()
+                    }
+                });
+                *a_slot.borrow_mut() = Some(a);
+                *b_slot.borrow_mut() = Some(b);
+
+                // Turn 0：成环，`a.deps = [Signal(gate), Memo(b)]`, `b.deps = [Memo(a)]`。
+                let _ = (a.try_get_once(), b.try_get_once());
+
+                let probed_1 = Rc::clone(&probed);
+                view! {
+                    <view>
+                        <button aria:label="step1" on:click={move || {
+                            gate.set(1);
+                            let res = if reverse_order {
+                                let rb = b.try_get();
+                                let ra = a.try_get();
+                                (ra, rb)
+                            } else {
+                                let ra = a.try_get();
+                                let rb = b.try_get();
+                                (ra, rb)
+                            };
+                            probed_1.borrow_mut().push(res);
+                        }}>"Step1"</button>
+                        <button aria:label="step2" on:click={move || {
+                            gate.set(2);
+                            let res = if reverse_order {
+                                let rb = b.try_get();
+                                let ra = a.try_get();
+                                (ra, rb)
+                            } else {
+                                let ra = a.try_get();
+                                let rb = b.try_get();
+                                (ra, rb)
+                            };
+                            probed.borrow_mut().push(res);
+                        }}>"Step2"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount clean frontier lift test");
+
+        app.click_label("step1").expect("step1");
+        app.click_label("step2").expect("step2");
+        let results = probed.borrow();
+        assert_eq!(
+            results[0],
+            (Ok(1), Err(ReadFault::ComputedPanicked)),
+            "reverse_order={reverse_order}: Turn 1 mismatch"
+        );
+        assert_eq!(
+            results[1],
+            (Ok(2), Ok(2)),
+            "reverse_order={reverse_order}: Turn 2 must wake b via lifted Signal(gate) edge in both orders"
+        );
+    }
+
+    // 额外覆盖：活跃 `Evaluating` 祖先 `a` 调用 `b`，`b` 空捕获 panic 时必须沿 `a` 完整旧链提升 `Signal(gate)`。
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let active_res = Rc::new(RefCell::new(None::<Result<i32, ReadFault>>));
+    app.mount({
+        let active_res = Rc::clone(&active_res);
+        move || {
+            let gate = signal(0_i32);
+            let a_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let b = memo({
+                let a_slot = Rc::clone(&a_slot);
+                move || {
+                    let g = gate.try_get_once().unwrap_or(0);
+                    if g == 1 {
+                        panic!("panic before read under active ancestor");
+                    }
+                    if g == 0 {
+                        a_slot.borrow().expect("a").try_get().unwrap_or(0)
+                    } else {
+                        g * 10
+                    }
+                }
+            });
+            let a = memo(move || {
+                let g = gate.get();
+                b.try_get().unwrap_or(g)
+            });
+            *a_slot.borrow_mut() = Some(a);
+
+            // Turn 0：成环 `a <-> b` 且 `a` 挂有 `Signal(gate)`。
+            let _ = a.try_get_once();
+
+            view! {
+                <view>
+                    <button aria:label="t1" on:click={move || {
+                        gate.set(1);
+                        // 先读 `a`：`a` 处于 `Evaluating` 并调用 `b`，`b` 空捕获 panic；
+                        // `clean_frontier_lift(b)` 须穿过活跃 `a` 的旧链提升 `Signal(gate)`。
+                        assert_eq!(a.try_get(), Ok(1));
+                        assert_eq!(b.try_get(), Err(ReadFault::ComputedPanicked));
+                    }}>"T1"</button>
+                    <button aria:label="t2" on:click={move || {
+                        gate.set(2);
+                        *active_res.borrow_mut() = Some(b.try_get());
+                    }}>"T2"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount active ancestor frontier lift");
+
+    app.click_label("t1").expect("t1");
+    app.click_label("t2").expect("t2");
+    assert_eq!(
+        *active_res.borrow(),
+        Some(Ok(20)),
+        "b must recover via lifted Signal(gate) through active Evaluating ancestor"
+    );
 }

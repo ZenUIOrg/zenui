@@ -83,7 +83,6 @@ const MEMO_STATE_MASK: u32 = 0b111 << MEMO_STATE_SHIFT;
 const MEMO_OUTCOME_SHIFT: u32 = 27;
 const MEMO_OUTCOME_MASK: u32 = 0b11 << MEMO_OUTCOME_SHIFT;
 const MEMO_DISPOSED_BIT: u32 = 1 << 29;
-const MEMO_HAS_UI_CONSUMERS_BIT: u32 = 1 << 30;
 const MEMO_HAS_SELECTORS_BIT: u32 = 1 << 31;
 
 // MemoHot16::subs_and_aux 位布局
@@ -170,15 +169,6 @@ impl MemoHot16 {
     }
 
     #[inline]
-    pub(crate) fn set_has_ui_consumers(&mut self, has: bool) {
-        if has {
-            self.deps_and_flags |= MEMO_HAS_UI_CONSUMERS_BIT;
-        } else {
-            self.deps_and_flags &= !MEMO_HAS_UI_CONSUMERS_BIT;
-        }
-    }
-
-    #[inline]
     pub(crate) const fn has_selectors(self) -> bool {
         (self.deps_and_flags & MEMO_HAS_SELECTORS_BIT) != 0
     }
@@ -241,7 +231,6 @@ impl MemoValueSlot {
 // SignalHot16::subs_and_flags 位布局
 const SIG_DISPOSED_BIT: u32 = 1 << 24;
 const SIG_HAS_EDITOR_BIT: u32 = 1 << 25;
-const SIG_HAS_UI_CONSUMERS_BIT: u32 = 1 << 26;
 const SIG_BUMPED_BIT: u32 = 1 << 27;
 
 /// 16 B Signal 热槽头。
@@ -300,15 +289,6 @@ impl SignalHot16 {
             self.subs_and_flags |= SIG_HAS_EDITOR_BIT;
         } else {
             self.subs_and_flags &= !SIG_HAS_EDITOR_BIT;
-        }
-    }
-
-    #[inline]
-    pub(crate) fn set_has_ui_consumers(&mut self, has: bool) {
-        if has {
-            self.subs_and_flags |= SIG_HAS_UI_CONSUMERS_BIT;
-        } else {
-            self.subs_and_flags &= !SIG_HAS_UI_CONSUMERS_BIT;
         }
     }
 
@@ -1103,7 +1083,6 @@ impl ReactiveGraph {
         self.memo_panics.remove(&id);
         self.memo_selectors_head.remove(&id);
         self.memos_hot[idx].set_has_selectors(false);
-        self.memos_hot[idx].set_has_ui_consumers(false);
         self.memos_hot[idx].set_has_editor_consumer(false);
         let retired = self.memos_hot[idx].generation == u32::MAX;
         if !retired {
@@ -1195,24 +1174,6 @@ pub(crate) struct GraphConsumersView<'a> {
     pub(crate) subtree_versions: &'a mut Vec<u64>,
 }
 
-impl GraphConsumersView<'_> {
-    #[inline]
-    fn sync_signal_ui_flag(&mut self, id: u32) {
-        let idx = id as usize;
-        let has = self.signal_consumers_head[idx] != CONSUMER_NONE
-            || self.signals_hot[idx].has_editor_consumer();
-        self.signals_hot[idx].set_has_ui_consumers(has);
-    }
-
-    #[inline]
-    fn sync_memo_ui_flag(&mut self, id: u32) {
-        let idx = id as usize;
-        let has = self.memo_consumers_head[idx] != CONSUMER_NONE
-            || self.memos_hot[idx].has_editor_consumer();
-        self.memos_hot[idx].set_has_ui_consumers(has);
-    }
-}
-
 impl ConsumerHeadStore for GraphConsumersView<'_> {
     #[inline]
     fn consumers_head(&self, dep: CompactDep) -> u32 {
@@ -1247,11 +1208,9 @@ impl ConsumerHeadStore for GraphConsumersView<'_> {
         match dep.kind() {
             CompactDepKind::Signal(id) => {
                 self.signal_consumers_head[id as usize] = head;
-                self.sync_signal_ui_flag(id);
             }
             CompactDepKind::Memo(id) => {
                 self.memo_consumers_head[id as usize] = head;
-                self.sync_memo_ui_flag(id);
             }
             CompactDepKind::Field(id) => {
                 if let Some(entry) = self.fields.get_mut(id) {
@@ -1299,11 +1258,9 @@ impl ConsumerHeadStore for GraphConsumersView<'_> {
         match dep.kind() {
             CompactDepKind::Signal(id) => {
                 self.signals_hot[id as usize].set_has_editor_consumer(has);
-                self.sync_signal_ui_flag(id);
             }
             CompactDepKind::Memo(id) => {
                 self.memos_hot[id as usize].set_has_editor_consumer(has);
-                self.sync_memo_ui_flag(id);
             }
             CompactDepKind::Field(id) => {
                 if let Some(entry) = self.fields.get_mut(id) {

@@ -118,6 +118,11 @@ fn whitebox_quiescent_five_invariants_across_256_random_seeds() {
                 for (i, row) in table.iter().copied().enumerate() {
                     let slots = Rc::clone(&slots);
                     created[i] = Some(memo(move || {
+                        let peek_m = (mode.try_get_once().unwrap_or(0) as usize) % 3;
+                        if row[peek_m].0 == 4 && extra.try_get_once().unwrap_or(0) & 1 == 1 {
+                            // 真正的空捕获 panic-before-read，直接覆盖 `clean_frontier_lift`。
+                            panic!("wb panic before read");
+                        }
                         let m = (mode.get() as usize) % 3;
                         let (kind, target) = row[m];
                         match kind {
@@ -128,12 +133,7 @@ fn whitebox_quiescent_five_invariants_across_256_random_seeds() {
                                 let _ = slots.borrow()[target].expect("t").try_get_once();
                                 extra.get() as i32
                             }
-                            4 => {
-                                if extra.try_get_once().unwrap_or(0) & 1 == 1 {
-                                    panic!("wb panic before read");
-                                }
-                                slots.borrow()[target].expect("t").try_get().unwrap_or(7)
-                            }
+                            4 => slots.borrow()[target].expect("t").try_get().unwrap_or(7),
                             _ => {
                                 let _ = extra.get();
                                 panic!("wb ordinary panic");

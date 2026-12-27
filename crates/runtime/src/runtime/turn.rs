@@ -685,9 +685,12 @@ impl Runtime {
                         }
                         let src_memo = sel.source_memo;
                         let src_gen = sel.source_generation;
-                        state.selectors[slot as usize].in_dirty_queue = false;
                         if src_memo != crate::signal::REJECTED_SOURCE {
+                            // 保持 `in_dirty_queue = true` 跨过 `ensure_memo_clean`，防止源 memo
+                            // 结算时的自推失效把同一选择器重复压回队列引发多余波次。
                             runnable.push((slot, sel_gen, src_memo, src_gen));
+                        } else {
+                            state.selectors[slot as usize].in_dirty_queue = false;
                         }
                     }
                     state.dirty_selectors.truncate(write);
@@ -698,54 +701,76 @@ impl Runtime {
                     crate::reactive::engine::ensure_memo_clean(&state_rc, src_memo, src_gen);
                 }
 
-                let pending_reconciles: Vec<(Rc<dyn Any>, crate::selector::SelectorReconcile)> =
-                    with_state(|state| {
-                        let mut out = Vec::new();
-                        for &(slot, sel_gen, src_memo, src_gen) in &runnable_selectors {
-                            let Some(sel) = state.selectors.get(slot as usize) else {
-                                continue;
-                            };
-                            if sel.disposed || sel.generation != sel_gen {
-                                continue;
-                            }
-                            let Some(&hot) = state.reactive.memos_hot.get(src_memo as usize) else {
-                                continue;
-                            };
-                            if hot.disposed()
-                                || hot.generation != src_gen
-                                || hot.state() != crate::reactive::graph::MemoState::Clean
-                                || hot.outcome() != crate::reactive::graph::MemoOutcome::Value
-                            {
-                                continue;
-                            }
-                            let value_rev = state.reactive.memos_value[src_memo as usize].value_rev;
-                            if sel.last_synced_value_rev == Some(value_rev) {
-                                continue;
-                            }
-                            let Some(value) = state.reactive.memos_value[src_memo as usize]
-                                .last_good
-                                .to_rc_any()
-                            else {
-                                continue;
-                            };
-                            let Some(reconcile) = sel.reconcile.clone() else {
-                                continue;
-                            };
-                            state.selectors[slot as usize].last_synced_value_rev = Some(value_rev);
-                            out.push((value, reconcile));
+                struct PendingReconcile {
+                    slot: u32,
+                    generation: u32,
+                    prev_rev: Option<u64>,
+                    value: Rc<dyn Any>,
+                    reconcile: crate::selector::SelectorReconcile,
+                }
+                let pending_reconciles: Vec<PendingReconcile> = with_state(|state| {
+                    let mut out = Vec::new();
+                    for &(slot, sel_gen, src_memo, src_gen) in &runnable_selectors {
+                        let Some(sel) = state.selectors.get_mut(slot as usize) else {
+                            continue;
+                        };
+                        if sel.disposed || sel.generation != sel_gen {
+                            continue;
                         }
-                        out
-                    });
+                        sel.in_dirty_queue = false;
+                        let Some(&hot) = state.reactive.memos_hot.get(src_memo as usize) else {
+                            continue;
+                        };
+                        if hot.disposed()
+                            || hot.generation != src_gen
+                            || hot.state() != crate::reactive::graph::MemoState::Clean
+                            || hot.outcome() != crate::reactive::graph::MemoOutcome::Value
+                        {
+                            continue;
+                        }
+                        let value_rev = state.reactive.memos_value[src_memo as usize].value_rev;
+                        if sel.last_synced_value_rev == Some(value_rev) {
+                            continue;
+                        }
+                        let Some(value) = state.reactive.memos_value[src_memo as usize]
+                            .last_good
+                            .to_rc_any()
+                        else {
+                            continue;
+                        };
+                        let Some(reconcile) = sel.reconcile.clone() else {
+                            continue;
+                        };
+                        let prev_rev = sel.last_synced_value_rev;
+                        sel.last_synced_value_rev = Some(value_rev);
+                        out.push(PendingReconcile {
+                            slot,
+                            generation: sel_gen,
+                            prev_rev,
+                            value,
+                            reconcile,
+                        });
+                    }
+                    out
+                });
 
                 if !pending_reconciles.is_empty() {
                     scratch.flips.clear();
-                    for (value, reconcile) in pending_reconciles {
+                    for item in pending_reconciles {
                         let mark = scratch.flips.len();
-                        if let Err(_panic) = catch_panic(|| reconcile(&*value, &mut scratch.flips))
+                        if let Err(_panic) =
+                            catch_panic(|| (item.reconcile)(&*item.value, &mut scratch.flips))
                         {
                             scratch.flips.truncate(mark);
                             with_state(|state| {
-                                state.record_read_fault(ReadFault::ComputedPanicked)
+                                if let Some(sel) = state.selectors.get_mut(item.slot as usize)
+                                    && !sel.disposed
+                                    && sel.generation == item.generation
+                                {
+                                    // `reconcile` 中途 panic 时回退游标，避免同值恢复后永久失步。
+                                    sel.last_synced_value_rev = item.prev_rev;
+                                }
+                                state.record_read_fault(ReadFault::ComputedPanicked);
                             });
                         }
                     }

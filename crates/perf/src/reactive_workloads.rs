@@ -389,7 +389,7 @@ pub(crate) fn shared_signal_10k_churn() -> PerfResult<Measurement> {
 
     Ok(Measurement {
         counters,
-        limits: limits(&[("equal_write_bindings", 0)]),
+        limits: limits(&[("equal_write_bindings", 0), ("unmounted_live_bytes", 0)]),
         times_ns: Vec::new(),
         repeats: 0,
         clock_ns: clock_probe(),

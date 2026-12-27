@@ -555,6 +555,36 @@ impl State {
         EvalStep::Done(ResolveOutcome::SettledClean)
     }
 
+    /// 退出优先级 1 & 2 公共回滚路径：`finish_eval_compute` 与 `finish_boxed_eq` 共享同一实现。
+    fn abort_eval_frame(
+        &mut self,
+        discarded_slot: Option<ValueSlot>,
+        base_depth: usize,
+    ) -> FinishStep {
+        let frame = self.reactive.stack.pop().expect("pop aborted eval");
+        let outcome = if frame.is_transient() {
+            ResolveOutcome::TransientAbort
+        } else {
+            ResolveOutcome::AbortToVerify(frame.abort_to as usize)
+        };
+        if let Some(slot) = discarded_slot
+            && let Some(drop_item) = slot.into_pending_drop()
+        {
+            self.pending_value_drops.push(drop_item);
+        }
+        let start = frame.deps_start as usize;
+        self.reactive.defer_field_reclaims_from_eval_buf(start);
+        self.reactive.eval_deps_buf.truncate(start);
+        self.rollback_scc_from(frame.scc_pos as usize);
+        self.phase = frame.previous_phase();
+        self.reactive.finish_if_stack_empty();
+        if self.reactive.stack.len() == base_depth {
+            FinishStep::Done(outcome)
+        } else {
+            FinishStep::Continue
+        }
+    }
+
     /// 规则 4：`Eval` 闭包返回后的状态提交入口（含退出优先级、开放 SCC、原子 `SettleSCC`、
     /// 内联快速等价与借用外 `PartialEq::eq` 调度）。
     #[inline(never)]
@@ -572,27 +602,7 @@ impl State {
 
         // 退出优先级 1 & 2：transient > abort_to
         if top.is_transient() || top.abort_to != NO_ABORT_TARGET {
-            let outcome = if top.is_transient() {
-                ResolveOutcome::TransientAbort
-            } else {
-                ResolveOutcome::AbortToVerify(top.abort_to as usize)
-            };
-            if let Ok(slot) = result
-                && let Some(drop_item) = slot.into_pending_drop()
-            {
-                self.pending_value_drops.push(drop_item);
-            }
-            let frame = self.reactive.stack.pop().expect("pop aborted eval");
-            let start = frame.deps_start as usize;
-            self.reactive.defer_field_reclaims_from_eval_buf(start);
-            self.reactive.eval_deps_buf.truncate(start);
-            self.rollback_scc_from(frame.scc_pos as usize);
-            self.phase = frame.previous_phase();
-            self.reactive.finish_if_stack_empty();
-            if self.reactive.stack.len() == base_depth {
-                return FinishStep::Done(outcome);
-            }
-            return FinishStep::Continue;
+            return self.abort_eval_frame(result.ok(), base_depth);
         }
 
         // 分支 A：lowlink < dfs_index — 开放 SCC 非根成员，暂存 SccPending 等根统一结算。
@@ -706,8 +716,16 @@ impl State {
         track: bool,
     ) -> FinishStep {
         self.read_only = self.read_only.saturating_sub(1);
-        if let Some(frame) = self.reactive.stack.last_mut() {
+        let top = {
+            let frame = self.reactive.stack.last_mut().expect("boxed eq frame");
             frame.set_in_eq(false);
+            *frame
+        };
+        debug_assert_eq!(top.memo, memo);
+        // 若借用外 `PartialEq::eq` 期间跨未追踪边界命中活跃帧并标记了 `transient`/`abort_to`，
+        // 必须与 `finish_eval_compute` 同源走原子回滚，严禁提交未定态或毒化结果。
+        if top.is_transient() || top.abort_to != NO_ABORT_TARGET {
+            return self.abort_eval_frame(Some(new_slot), base_depth);
         }
         match eq_result {
             Ok(eq) => self.commit_acyclic_value(memo, new_slot, !eq, base_depth, track),
@@ -967,21 +985,19 @@ impl State {
             match dep.kind() {
                 CompactDepKind::Memo(dep_memo) => {
                     let idx = dep_memo as usize;
-                    if graph.lift_seen[idx] == cycle_stamp || graph.lift_seen[idx] == visit_stamp {
+                    if graph.lift_seen[idx] == visit_stamp {
                         return;
                     }
-                    let state = graph.memos_hot[idx].state();
-                    if state.is_active() {
-                        return;
-                    }
+                    let in_cycle = graph.lift_seen[idx] == cycle_stamp;
                     graph.lift_seen[idx] = visit_stamp;
-                    if state == MemoState::Clean {
-                        if !lifted.contains(&dep) {
-                            lifted.push(dep);
-                        }
-                    } else {
-                        graph.lift_stack.push(dep_memo);
+                    let state = graph.memos_hot[idx].state();
+                    if !in_cycle && state == MemoState::Clean && !lifted.contains(&dep) {
+                        lifted.push(dep);
                     }
+                    // 无论上游 Memo 当前是 `Clean`、`Dirty`、`Active` 还是 `in_cycle`，
+                    // 均继续沿其完整旧 `Link32` 链向上提升非 Memo 源与非环干净前沿，
+                    // 避免不同求值顺序在早停/持续毒化桥后留下不同的唤醒边集合。
+                    graph.lift_stack.push(dep_memo);
                 }
                 _ => {
                     if !lifted.contains(&dep) {

@@ -18,7 +18,8 @@
     "fail": 0.15
   },
   "limits": {
-    "equal_write_bindings": 0
+    "equal_write_bindings": 0,
+    "unmounted_live_bytes": 0
   },
   "measured": {
     "equal_write_allocations": 9,

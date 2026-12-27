@@ -137,7 +137,7 @@ impl SliderCore {
                 } else {
                     local_values
                         .try_with(|raw| normalize_values(raw, range))
-                        .unwrap_or_default()
+                        .unwrap_or_else(|_| normalize_values(&[], range))
                 }
             }))
         };
@@ -257,7 +257,7 @@ impl SliderCore {
         } else {
             self.local_values
                 .try_with(|raw| normalize_values(raw, self.range))
-                .unwrap_or_default()
+                .unwrap_or_else(|_| normalize_values(&[], self.range))
         }
     }
 
