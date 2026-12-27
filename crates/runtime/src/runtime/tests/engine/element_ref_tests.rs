@@ -1808,16 +1808,16 @@ fn fixpoint_retry_disposal_cross_window_staged_abort_and_outgoing_guard() {
                                 view! { <FailOnceBranch armed={a} /> }
                             },
                             Some(zenui_view::ChildrenFactory::from(move || {
-                                let fo = Rc::clone(&fallback_owner);
-                                let fo2 = Rc::clone(&fallback_owner);
+                                let fb_owner = Rc::clone(&fallback_owner);
+                                let fb_owner_nested = Rc::clone(&fallback_owner);
                                 let obs = Rc::clone(&nested_replacing_obs);
                                 let nested = zenui_view::Children::from(move || {
-                                    let fo2 = Rc::clone(&fo2);
+                                    let fb_owner_nested = Rc::clone(&fb_owner_nested);
                                     let obs = Rc::clone(&obs);
                                     Ok(MountPlan::new(vec![zenui_view::show(
                                         show_nested,
                                         move || {
-                                            let f = Rc::clone(&fo2);
+                                            let f = Rc::clone(&fb_owner_nested);
                                             let o = Rc::clone(&obs);
                                             view! { <CheckNotReplacing old_owner={f} observed={o} /> }
                                         },
@@ -1828,7 +1828,7 @@ fn fixpoint_retry_disposal_cross_window_staged_abort_and_outgoing_guard() {
                                 });
                                 view! {
                                     <view>
-                                        <RecordOwnerCmp slot={fo} />
+                                        <RecordOwnerCmp slot={fb_owner} />
                                         {nested}
                                     </view>
                                 }

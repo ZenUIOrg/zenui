@@ -2093,7 +2093,8 @@ fn slider_thumb_count_invariants_for_each_thumb_interleaving_and_duplicate_thumb
 #[test]
 fn slider_unmounting_active_thumb_mid_drag_clears_dragging_and_blocks_commit() {
     use zenui::ui::SliderValues;
-    let commits: Rc<RefCell<Vec<(Vec<f64>, Option<usize>)>>> = Rc::new(RefCell::new(Vec::new()));
+    type CommitRecord = (Vec<f64>, Option<usize>);
+    let commits: Rc<RefCell<Vec<CommitRecord>>> = Rc::new(RefCell::new(Vec::new()));
     let mut rt = Runtime::with_clock(FakeClock::new());
     rt.mount({
         let commits = Rc::clone(&commits);

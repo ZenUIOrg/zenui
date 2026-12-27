@@ -453,8 +453,7 @@ impl Runtime {
         owner: u32,
         tree: Option<Vec<MountedNode>>,
         pending_mark: usize,
-        subtree_mark: element_ref::SubtreeStructureMark,
-        refreshed: bool,
+        subtree_mark: Option<element_ref::SubtreeStructureMark>,
     ) {
         with_state(|state| state.abort_window(key, activation, owner));
         if let Some(mut nodes) = tree {
@@ -479,8 +478,8 @@ impl Runtime {
             state.refresh_errors.clear();
             state.turn.pending_errors.truncate(pending_mark);
             state.prune_store_readers();
-            if !refreshed {
-                state.subtree_structure.truncate(subtree_mark);
+            if let Some(mark) = subtree_mark {
+                state.subtree_structure.truncate(mark);
                 false
             } else {
                 state.prune_retired_pending_nodes();
@@ -817,8 +816,7 @@ impl Runtime {
                         owner,
                         None,
                         pending_mark,
-                        subtree_mark,
-                        false,
+                        Some(subtree_mark),
                     );
                     return Err(WindowError::Mount(error));
                 }
@@ -830,8 +828,7 @@ impl Runtime {
                         owner,
                         None,
                         pending_mark,
-                        subtree_mark,
-                        false,
+                        Some(subtree_mark),
                     );
                     return Err(WindowError::Mount(MountError::Panic(panic)));
                 }
@@ -844,8 +841,7 @@ impl Runtime {
                     owner,
                     None,
                     pending_mark,
-                    subtree_mark,
-                    false,
+                    Some(subtree_mark),
                 );
                 return Err(WindowError::Command(CommandError::MissingHandler(id)));
             }
@@ -861,8 +857,7 @@ impl Runtime {
                         owner,
                         None,
                         pending_mark,
-                        subtree_mark,
-                        false,
+                        Some(subtree_mark),
                     );
                     return Err(WindowError::Mount(error));
                 }
@@ -875,8 +870,7 @@ impl Runtime {
                     owner,
                     Some(tree),
                     pending_mark,
-                    subtree_mark,
-                    false,
+                    Some(subtree_mark),
                 );
                 return Err(WindowError::Mount(MountError::Context {
                     operation: fault.operation,
@@ -912,15 +906,7 @@ impl Runtime {
                         .remove(&TreeSlot::Window(key))
                         .map(|tree| tree.nodes)
                 });
-                self.abort_open(
-                    key,
-                    activation,
-                    owner,
-                    nodes,
-                    pending_mark,
-                    subtree_mark,
-                    true,
-                );
+                self.abort_open(key, activation, owner, nodes, pending_mark, None);
                 return Err(WindowError::Mount(error));
             }
             with_state(|state| state.focused_window = Some(key));
