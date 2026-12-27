@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-22
 supersedes: [0087]
+superseded_by: [0096, 0097]
 ---
 
 # 统一 WGSL Render-Graph v2：`mask-*` 与 `backdrop-filter` 合成架构

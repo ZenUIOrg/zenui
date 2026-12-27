@@ -2,7 +2,7 @@
 status: superseded-in-part
 date: 2026-12-20
 supersedes: [0077]
-superseded_by: [0090]
+superseded_by: [0090, 0096, 0097]
 ---
 
 # 统一 WGSL Render-Graph 滤镜与效果合成架构

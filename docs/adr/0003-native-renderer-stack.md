@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-11-20
+superseded_by: [0095, 0096, 0097]
 ---
 
 # First native renderer reuses the native_poc stack

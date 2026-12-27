@@ -5,9 +5,9 @@
 
 | 编号 | 标题 | 状态 | 日期 | 取代关系 |
 |---|---|---|---|---|
-| [0001](0001-windows-host-raw-win32.md) | Windows host uses raw Win32 in a separate crate | accepted | 2026-11-20 | - |
+| [0001](0001-windows-host-raw-win32.md) | Windows host uses raw Win32 in a separate crate | superseded-in-part | 2026-11-20 | superseded by [0095](0095-acyclic-gpu-crate-dag-and-backend-boundary.md) |
 | [0002](0002-presentation-pipeline.md) | Presentation is a one-way snapshot → scene → surface pipeline | accepted | 2026-11-20 | - |
-| [0003](0003-native-renderer-stack.md) | First native renderer reuses the native_poc stack | accepted | 2026-11-20 | - |
+| [0003](0003-native-renderer-stack.md) | First native renderer reuses the native_poc stack | superseded-in-part | 2026-11-20 | superseded by [0095](0095-acyclic-gpu-crate-dag-and-backend-boundary.md), [0096](0096-zero-vello-parity-gate-inline-sparse-strips-and-external-textures.md), [0097](0097-dual-track-color-pipeline-visual-slices-and-render-graph-v3.md) |
 | [0004](0004-native-input-identity.md) | Native input dispatches by stable node ID and edits in the runtime | accepted | 2026-11-20 | - |
 | [0005](0005-windows-acceptance-environment.md) | Windows acceptance combines a CI smoke test with real-machine checks | accepted | 2026-11-20 | - |
 | [0006](0006-presentation-transients-and-style-resolution.md) | Host owns presentation transients; the scene resolves styles | accepted | 2026-11-22 | - |
@@ -21,7 +21,7 @@
 | [0014](0014-text-edit-history.md) | Text edit history is runtime-local and the model stays the value authority | superseded-in-part | 2026-11-22 | superseded by [0019](0019-text-edit-origin-and-revision.md) |
 | [0015](0015-clipboard-host-capability.md) | Clipboard is a host capability over the committed selection and edit reducer | accepted | 2026-11-25 | - |
 | [0016](0016-ole-file-drop-target.md) | File drops use one OLE IDropTarget per visible handled window | accepted | 2026-11-25 | supersedes [0008](0008-file-picker-host-tasks.md) |
-| [0017](0017-device-loss-recovery.md) | Device loss is signal-classified and recovered with bounded attempts | accepted | 2026-11-25 | - |
+| [0017](0017-device-loss-recovery.md) | Device loss is signal-classified and recovered with bounded attempts | superseded-in-part | 2026-11-25 | superseded by [0098](0098-dxgi-flip-sequential-dirty-rects-and-low-latency-frame-pacing.md) |
 | [0018](0018-application-session-and-quit.md) | 应用会话按显式策略结束，不依赖最后一个窗口的隐式退出 | accepted | 2026-11-24 | - |
 | [0019](0019-text-edit-origin-and-revision.md) | Text edit lineage classifies settlements, stale values and external resets | accepted | 2026-11-26 | supersedes [0014](0014-text-edit-history.md) |
 | [0020](0020-application-segmentation-data.md) | Application segmentation data enters Parley through its dictionary provider | accepted | 2026-11-26 | - |
@@ -34,7 +34,7 @@
 | [0030](0030-view-contract.md) | `zenui-view` 输入契约 | accepted | 2026-12-01 | - |
 | [0031](0031-host-contract.md) | `zenui-host` 宿主能力契约 | accepted | 2026-12-01 | - |
 | [0032](0032-public-api-tiers.md) | 公共 API 分层与发布策略 | superseded | 2026-12-01 | superseded by [0055](0055-ui-crate-and-facade.md) |
-| [0033](0033-external-renderer-composition.md) | 外部渲染器叠加合成与原型退役 | accepted | 2026-12-01 | supersedes [0028](0028-virtual-workspace-and-facade.md) |
+| [0033](0033-external-renderer-composition.md) | 外部渲染器叠加合成与原型退役 | superseded-in-part | 2026-12-01 | supersedes [0028](0028-virtual-workspace-and-facade.md); superseded by [0096](0096-zero-vello-parity-gate-inline-sparse-strips-and-external-textures.md) |
 | [0034](0034-documentation-lifecycle.md) | 文档按生命周期分区，并让可判定的事实进入 check-docs | accepted | 2026-12-01 | - |
 | [0035](0035-event-routing-turn-and-handler-outcomes.md) | 事件路由、turn 与处理器结果契约 | accepted | 2026-12-01 | - |
 | [0036](0036-user-closure-panic-containment.md) | 用户闭包 panic containment 与恢复 | accepted | 2026-12-01 | - |
@@ -88,14 +88,18 @@
 | [0084](0084-shared-live-region-announcer.md) | 共享实时区域播报器 | accepted | 2026-12-07 | - |
 | [0085](0085-change-reason-desktop-vocabulary.md) | 桌面组件 ChangeReason 词表补齐与 Web-only 边界 | accepted | 2026-12-08 | supersedes [0080](0080-change-reason-and-source.md) |
 | [0086](0086-css-compatibility-boundary-and-verification-profile.md) | 样式引擎 CSS 兼容性边界、参考验证档与收敛策略 | accepted | 2026-12-15 | - |
-| [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) | 统一 WGSL Render-Graph 滤镜与效果合成架构 | superseded-in-part | 2026-12-20 | supersedes [0077](0077-paint-groups-and-transform-aware-hit-testing.md); superseded by [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) |
+| [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) | 统一 WGSL Render-Graph 滤镜与效果合成架构 | superseded-in-part | 2026-12-20 | supersedes [0077](0077-paint-groups-and-transform-aware-hit-testing.md); superseded by [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md), [0096](0096-zero-vello-parity-gate-inline-sparse-strips-and-external-textures.md), [0097](0097-dual-track-color-pipeline-visual-slices-and-render-graph-v3.md) |
 | [0088](0088-unified-computed-value-motion-presence-and-target-layout.md) | 统一计算值动效引擎、渲染器托管 Presence 与缓存目标布局 | superseded-in-part | 2026-12-20 | superseded by [0091](0091-css-scroll-behavior-and-scrollbar-extensions.md), [0093](0093-decouple-motion-from-high-contrast.md) |
 | [0089](0089-unified-optimal-line-breaking-and-text-engine.md) | 统一最优断行引擎与 S08 文本排版扩展 | accepted | 2026-12-21 | - |
-| [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) | 统一 WGSL Render-Graph v2：`mask-*` 与 `backdrop-filter` 合成架构 | accepted | 2026-12-22 | supersedes [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) |
+| [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) | 统一 WGSL Render-Graph v2：`mask-*` 与 `backdrop-filter` 合成架构 | superseded-in-part | 2026-12-22 | supersedes [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md); superseded by [0096](0096-zero-vello-parity-gate-inline-sparse-strips-and-external-textures.md), [0097](0097-dual-track-color-pipeline-visual-slices-and-render-graph-v3.md) |
 | [0091](0091-css-scroll-behavior-and-scrollbar-extensions.md) | CSS 滚动扩展与滚动条样式：单源场景求解与宿主共享平滑状态机 | accepted | 2026-12-22 | supersedes [0088](0088-unified-computed-value-motion-presence-and-target-layout.md) |
 | [0092](0092-css-will-change-contain-and-all-shorthand.md) | CSS `will-change`、`contain` 与 `all` 简写支持 | accepted | 2026-12-22 | - |
 | [0093](0093-decouple-motion-from-high-contrast.md) | 动效门控与系统高对比度正交解耦 | accepted | 2026-12-23 | supersedes [0088](0088-unified-computed-value-motion-presence-and-target-layout.md) |
-| [0094](0094-incremental-viewport-resize-and-native-dcomp-sync.md) | 视口增量级联布局与原生标题栏 DirectComposition 同步缩放 | accepted | 2026-12-25 | supersedes [0042](0042-incremental-presentation-contract.md) |
+| [0094](0094-incremental-viewport-resize-and-native-dcomp-sync.md) | 视口增量级联布局与原生标题栏 DirectComposition 同步缩放 | superseded-in-part | 2026-12-25 | supersedes [0042](0042-incremental-presentation-contract.md); superseded by [0098](0098-dxgi-flip-sequential-dirty-rects-and-low-latency-frame-pacing.md) |
+| [0095](0095-acyclic-gpu-crate-dag-and-backend-boundary.md) | 无环对称 GPU Crate DAG、安全后端抽象与 `unsafe` 审计边界 | accepted | 2026-12-27 | supersedes [0001](0001-windows-host-raw-win32.md), [0003](0003-native-renderer-stack.md) |
+| [0096](0096-zero-vello-parity-gate-inline-sparse-strips-and-external-textures.md) | `vello_gpu` 退休判据、内联 `SparseStrips` 与外部纹理句柄 | accepted | 2026-12-27 | supersedes [0003](0003-native-renderer-stack.md), [0033](0033-external-renderer-composition.md), [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md), [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) |
+| [0097](0097-dual-track-color-pipeline-visual-slices-and-render-graph-v3.md) | 每窗口双轨色彩契约、跨视觉切片与 Render-Graph v3 单队列多 Pass 调度 | accepted | 2026-12-27 | supersedes [0003](0003-native-renderer-stack.md), [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md), [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) |
+| [0098](0098-dxgi-flip-sequential-dirty-rects-and-low-latency-frame-pacing.md) | DXGI `FLIP_SEQUENTIAL` 零越界局部呈现状态机与低延迟帧调度 | accepted | 2026-12-27 | supersedes [0017](0017-device-loss-recovery.md), [0094](0094-incremental-viewport-resize-and-native-dcomp-sync.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-11-25
+superseded_by: [0098]
 ---
 
 # Device loss is signal-classified and recovered with bounded attempts
