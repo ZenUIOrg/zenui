@@ -236,20 +236,22 @@ impl<T: ReactiveValue> Signal<T> {
             });
             return;
         }
-        let old_rc = old_slot
-            .clone_boxed()
-            .unwrap_or_else(|| panic!("signal {} has a different value type", self.id));
-        let (next, equal) = {
+        let (old_rc, next, equal) = {
             let _guard = ReadOnlyGuard {
                 runtime: self.runtime,
             };
+            // 消费 `old_slot` 交出 `old_rc`，避免保留多余强引用导致 `commit_boxed_signal_write`
+            // 误判 `strong_count > 1` 而把旧值析构漏出延迟隔离队列。
+            let old_rc = old_slot
+                .into_boxed()
+                .unwrap_or_else(|| panic!("signal {} has a different value type", self.id));
             let current = old_rc
                 .downcast_ref::<T>()
                 .unwrap_or_else(|| panic!("signal {} has a different value type", self.id));
             let mut next = current.clone();
             f(&mut next);
             let equal = current.equivalent(&next);
-            (next, equal)
+            (old_rc, next, equal)
         };
         with_state_of(self.runtime, |state| {
             state.commit_boxed_signal_write(
@@ -1037,12 +1039,15 @@ impl crate::runtime::State {
             .write_attempt_epoch(CompactFieldKey::from_field_key(key))
     }
 
-    /// 行删除后丢弃它的字段写入历史，并对失去所有观察者的字段立即回收槽位。
+    /// 行删除后丢弃它的字段写入历史，并把候选回收槽位排入静默回收队列。
     pub(crate) fn purge_row_history(&mut self, rows: &[zenui_core::model::RowId]) {
         if rows.is_empty() {
             return;
         }
-        self.reactive.fields.purge_rows(rows);
+        self.reactive
+            .fields
+            .purge_rows_into(rows, &mut self.reactive.pending_field_reclaims);
+        self.reactive.drain_pending_field_reclaims();
     }
 
     /// 记录一次应用字段写入尝试；由 `Store` 事务在提交时调用。
@@ -1106,12 +1111,10 @@ impl crate::runtime::State {
             .get(fid)
             .is_some_and(|entry| entry.has_editor_consumer());
         if !has_editor {
-            self.reactive
-                .fields
-                .clear_write_attempt_and_maybe_reclaim(fid);
-        } else {
-            self.reactive.fields.maybe_reclaim(fid);
+            self.reactive.fields.clear_write_attempt(fid);
         }
+        self.reactive.defer_field_reclaim(fid);
+        self.reactive.drain_pending_field_reclaims();
     }
 
     /// 把删除行的写入历史留到本次值阶段之后丢弃。

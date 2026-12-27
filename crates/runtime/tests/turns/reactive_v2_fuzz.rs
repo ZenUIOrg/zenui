@@ -704,3 +704,420 @@ fn randomized_mixed_untracked_boundaries_and_acyclic_recovery_512_seeds() {
         }
     }
 }
+
+#[test]
+fn nested_high_fanin_eval_preserves_dedup_and_dependencies() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let observed = Rc::new(Cell::new(0_i32));
+    app.mount({
+        let observed = Rc::clone(&observed);
+        move || {
+            let s: Vec<Signal<i32>> = (0..18).map(signal).collect();
+            let t: Vec<Signal<i32>> = (0..18).map(|_| signal(0_i32)).collect();
+            let t_b = t.clone();
+            let b = memo(move || {
+                let _sum: i32 = t_b.iter().map(|sig| sig.get()).sum();
+                0_i32
+            });
+            let s_a = s.clone();
+            let t0 = t[0];
+            let a = memo(move || {
+                let mut acc: i32 = s_a.iter().map(|sig| sig.get()).sum();
+                acc += b.get();
+                // `t0` 已被内层 `b` 记入去重集，外层必须独立捕获；`s_a[0]` 已被外层读过，必须去重。
+                acc + t0.get() + s_a[0].get()
+            });
+            let out = memo(move || a.get().to_string());
+            let t0_btn = t[0];
+            let s0_btn = s[0];
+            view! {
+                <view>
+                    <text aria:label="out">{out}</text>
+                    <button aria:label="bump_t0" on:click={move || {
+                        t0_btn.set(t0_btn.get() + 100);
+                        observed.set(a.get());
+                    }}>"T0"</button>
+                    <button aria:label="bump_s0" on:click={move || {
+                        s0_btn.set(s0_btn.get() + 1);
+                    }}>"S0"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount high fan-in nested eval");
+
+    // 初始：`s[0..18]` 之和为 153，t0=0，s[0]=0 → 153。
+    let initial_links = app.storage_report().memo_deps_live;
+    // b(18) + a(18 s + b + t0 = 20) + out(1) = 39 条唯一边，严禁重复 `Link32`。
+    assert_eq!(
+        initial_links, 39,
+        "duplicate Link32 edges leaked on nested >16-dep eval"
+    );
+
+    let rep = app.click_label("bump_t0").expect("bump t0");
+    assert!(rep.errors().is_empty(), "{:?}", rep.errors());
+    assert_eq!(
+        observed.get(),
+        253,
+        "outer memo lost dependency on t[0] after nested >16-dep eval"
+    );
+
+    for _ in 0..4 {
+        let rep = app.click_label("bump_s0").expect("bump s0");
+        assert!(rep.errors().is_empty(), "{:?}", rep.errors());
+    }
+    assert_eq!(
+        app.storage_report().memo_deps_live,
+        39,
+        "repeated >16-dep recomputes must not accumulate duplicate Link32 entries"
+    );
+}
+
+#[test]
+fn nested_field_unlink_defers_reclaim_until_quiescent_and_avoids_aba() {
+    use zenui_runtime::model::{FieldDef, FieldId, Row, SchemaBuilder};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct PairRow {
+        key: u32,
+        text: String,
+        other: String,
+    }
+    impl Row for PairRow {
+        type Key = u32;
+        fn key(&self) -> u32 {
+            self.key
+        }
+    }
+
+    const TEXT: FieldId = FieldId::new(0);
+    const OTHER: FieldId = FieldId::new(1);
+
+    let schema = SchemaBuilder::new()
+        .field(FieldDef::comparing(TEXT, |r: &PairRow| &r.text))
+        .field(FieldDef::comparing(OTHER, |r: &PairRow| &r.other))
+        .build()
+        .expect("build schema");
+    let store = RowStore::new(schema);
+    let (r1, _) = store
+        .insert(PairRow {
+            key: 1,
+            text: String::from("alpha"),
+            other: String::from("omega"),
+        })
+        .expect("insert r1");
+    let (r2, _) = store
+        .insert(PairRow {
+            key: 2,
+            text: String::from("transient"),
+            other: String::from("unused"),
+        })
+        .expect("insert r2");
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let probed = Rc::new(RefCell::new(String::new()));
+    let store_m = store.clone();
+    app.mount({
+        let probed = Rc::clone(&probed);
+        move || {
+            let text1 = store_m.field::<String>(r1, TEXT);
+            let other1 = store_m.field::<String>(r1, OTHER);
+            let text2 = store_m.field::<String>(r2, TEXT);
+            let gate = signal(true);
+
+            // `b` 先持有 `Field(r1, TEXT)` 边，关闭 `gate` 后解绑 `TEXT` 并驻留 `OTHER`。
+            let b = memo(move || {
+                if gate.get() {
+                    text1.get().unwrap_or_default()
+                } else {
+                    other1.get().unwrap_or_default()
+                }
+            });
+            assert_eq!(b.get(), "alpha");
+
+            // `a` 尚未初始化：先读 `text1`（暂存进 `eval_deps_buf`），再读脏 `b`。
+            let a = memo(move || format!("{}:{}", text1.get().unwrap_or_default(), b.get()));
+
+            // 构造跨未追踪边界中止的瞬态读，验证瞬态截断不会永久泄漏已驻留 `text2` 槽。
+            let cyc_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+            let cyc_peer = Rc::clone(&cyc_slot);
+            let cyc_inner = memo(move || {
+                let _ = text2.get();
+                let _ = cyc_peer.borrow().expect("cyc").try_get_once();
+                0_i32
+            });
+            let cyc_outer = memo(move || cyc_inner.try_get_once().unwrap_or(1));
+            *cyc_slot.borrow_mut() = Some(cyc_outer);
+
+            let probed_sw = Rc::clone(&probed);
+            view! {
+                <view>
+                    <button aria:label="switch" on:click={move || {
+                        gate.set(false);
+                        *probed_sw.borrow_mut() = a.get();
+                        let _ = cyc_outer.try_get_once();
+                    }}>"Switch"</button>
+                    <button aria:label="read_a" on:click={move || {
+                        *probed.borrow_mut() = a.get();
+                    }}>"Read"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount nested field reclaim");
+
+    app.click_label("switch").expect("switch");
+    assert_eq!(*probed.borrow(), "alpha:omega");
+
+    // 若 `b` 卸载 `TEXT` 时提前回收字段槽（甚至被 `OTHER` 复用导致 ABA），`a` 将丢失对 `r1.text` 的订阅。
+    store
+        .update(r1, |row| row.text = String::from("beta"))
+        .expect("update r1.text");
+    app.refresh().expect("refresh after update");
+    app.click_label("read_a").expect("read a");
+    assert_eq!(
+        *probed.borrow(),
+        "beta:omega",
+        "outer memo lost or aliased Field dependency after nested unlink"
+    );
+}
+
+#[test]
+fn drain_disposals_defers_pending_drops_while_reactive_stack_is_active() {
+    use zenui_runtime::{element_ref_in, mount_cx};
+
+    struct DropProbe {
+        val: i32,
+        on_drop: Option<Rc<dyn Fn()>>,
+    }
+    impl Clone for DropProbe {
+        fn clone(&self) -> Self {
+            Self {
+                val: self.val,
+                on_drop: None,
+            }
+        }
+    }
+    impl PartialEq for DropProbe {
+        fn eq(&self, other: &Self) -> bool {
+            self.val == other.val
+        }
+    }
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if let Some(cb) = self.on_drop.take() {
+                cb();
+            }
+        }
+    }
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let outer_runs = Rc::new(Cell::new(0_u32));
+    let drop_ran = Rc::new(Cell::new(false));
+    let test_active = Rc::new(Cell::new(true));
+    let probed: Rc<RefCell<Option<Result<i32, ReadFault>>>> = Rc::new(RefCell::new(None));
+
+    app.mount({
+        let outer_runs = Rc::clone(&outer_runs);
+        let drop_ran = Rc::clone(&drop_ran);
+        let test_active = Rc::clone(&test_active);
+        let probed = Rc::clone(&probed);
+        move || {
+            let app_owner = mount_cx().expect("mount cx").owner();
+            let trigger = signal(0_i32);
+            let ghost = signal(10_i32);
+            let outer_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+
+            let inner = memo({
+                let outer_slot = Rc::clone(&outer_slot);
+                let drop_ran = Rc::clone(&drop_ran);
+                let test_active = Rc::clone(&test_active);
+                move || {
+                    let v = trigger.get();
+                    let slot = Rc::clone(&outer_slot);
+                    let flag = Rc::clone(&drop_ran);
+                    let active = Rc::clone(&test_active);
+                    DropProbe {
+                        val: v,
+                        on_drop: Some(Rc::new(move || {
+                            if !active.get() {
+                                return;
+                            }
+                            flag.set(true);
+                            let _ = ghost.get();
+                            if let Some(m) = *slot.borrow() {
+                                let _ = m.try_get();
+                            }
+                        })),
+                    }
+                }
+            });
+
+            let outer = memo({
+                let outer_runs = Rc::clone(&outer_runs);
+                move || {
+                    outer_runs.set(outer_runs.get() + 1);
+                    let v = inner.with(|d| d.val);
+                    // `element_ref_in` 合法运行于 `Phase::Memo`，不得在栈非空时排空 `pending_value_drops`。
+                    let _ = element_ref_in(app_owner);
+                    v
+                }
+            });
+            *outer_slot.borrow_mut() = Some(outer);
+
+            let text = memo(move || format!("{:?}", outer.try_get()));
+            view! {
+                <view>
+                    <text aria:label="out">{text}</text>
+                    <button aria:label="bump" on:click={move || {
+                        trigger.set(1);
+                        *probed.borrow_mut() = Some(outer.try_get());
+                    }}>"Bump"</button>
+                    <button aria:label="bump_ghost" on:click={move || {
+                        ghost.set(99);
+                    }}>"Ghost"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount deferred drop test");
+
+    let rep = app.click_label("bump").expect("bump");
+    assert!(rep.errors().is_empty(), "{:?}", rep.errors());
+    assert!(
+        drop_ran.get(),
+        "deferred Drop must still run once reactive stack empties"
+    );
+    assert_eq!(
+        *probed.borrow(),
+        Some(Ok(1)),
+        "premature Drop inside Phase::Memo must not poison acyclic memo as GraphCycle"
+    );
+
+    let runs_before_ghost = outer_runs.get();
+    let rep = app.click_label("bump_ghost").expect("bump ghost");
+    assert!(rep.errors().is_empty(), "{:?}", rep.errors());
+    assert_eq!(
+        outer_runs.get(),
+        runs_before_ghost,
+        "deferred Drop read must not inject ghost dependency into outer memo"
+    );
+    test_active.set(false);
+}
+
+#[test]
+fn signal_update_boxed_defers_replaced_value_drop_and_contains_panic() {
+    use zenui_runtime::TurnError;
+
+    struct DropBoom {
+        val: i32,
+        arm_drop: bool,
+        other: Option<Signal<i32>>,
+        active: Rc<Cell<bool>>,
+    }
+    impl Clone for DropBoom {
+        fn clone(&self) -> Self {
+            Self {
+                val: self.val,
+                arm_drop: false,
+                other: self.other,
+                active: Rc::clone(&self.active),
+            }
+        }
+    }
+    impl PartialEq for DropBoom {
+        fn eq(&self, other: &Self) -> bool {
+            self.val == other.val
+        }
+    }
+    impl Drop for DropBoom {
+        fn drop(&mut self) {
+            if !self.active.get() {
+                return;
+            }
+            if let Some(sig) = self.other {
+                // `DisposingGuard` 激活期间禁止写入其它信号。
+                sig.set(999);
+            }
+            if self.arm_drop {
+                panic!("old update drop boom");
+            }
+        }
+    }
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let after_ran = Rc::new(Cell::new(false));
+    let observed = Rc::new(Cell::new((0_i32, 0_i32)));
+    let test_active = Rc::new(Cell::new(true));
+
+    app.mount({
+        let after_ran = Rc::clone(&after_ran);
+        let observed = Rc::clone(&observed);
+        let test_active = Rc::clone(&test_active);
+        move || {
+            let other = signal(0_i32);
+            let sig = signal(DropBoom {
+                val: 1,
+                arm_drop: true,
+                other: Some(other),
+                active: Rc::clone(&test_active),
+            });
+            view! {
+                <view>
+                    <button aria:label="diff_update" on:click={move || {
+                        sig.update(|v| {
+                            v.val = 2;
+                            v.arm_drop = false;
+                        });
+                        after_ran.set(true);
+                        observed.set((sig.with(|v| v.val), other.get()));
+                    }}>"Diff"</button>
+                    <button aria:label="eq_update" on:click={move || {
+                        sig.update(|v| {
+                            // 保持 `val == 2` 等值，但在临时副本上武装 drop panic。
+                            v.arm_drop = true;
+                        });
+                    }}>"Eq"</button>
+                </view>
+            }
+        }
+    })
+    .expect("mount boxed update drop test");
+
+    let rep = app.click_label("diff_update").expect("diff update");
+    assert!(
+        after_ran.get(),
+        "Drop panic from replaced Signal::update value must be contained without unwinding handler"
+    );
+    assert_eq!(
+        observed.get(),
+        (2, 0),
+        "new value must commit and Drop's signal write must be rejected under DisposingGuard"
+    );
+    assert!(
+        rep.errors().iter().any(|e| matches!(
+            e,
+            TurnError::CleanupPanicked(info) if info.message().contains("old update drop boom")
+        )),
+        "expected CleanupPanicked, got {:?}",
+        rep.errors()
+    );
+    assert!(
+        !rep.errors()
+            .iter()
+            .any(|e| matches!(e, TurnError::HandlerPanicked(_))),
+        "must not leak as HandlerPanicked: {:?}",
+        rep.errors()
+    );
+
+    let rep_eq = app.click_label("eq_update").expect("equal update");
+    assert!(
+        rep_eq.errors().iter().any(|e| matches!(
+            e,
+            TurnError::CleanupPanicked(info) if info.message().contains("old update drop boom")
+        )),
+        "equal update drop panic must also be contained as CleanupPanicked: {:?}",
+        rep_eq.errors()
+    );
+    test_active.set(false);
+}

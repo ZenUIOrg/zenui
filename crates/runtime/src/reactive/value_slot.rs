@@ -399,6 +399,15 @@ impl ValueSlot {
         out
     }
 
+    /// 消费自身并取出装箱值 `Rc<dyn Any>`，不额外增加引用计数。
+    #[inline]
+    pub(crate) fn into_boxed(self) -> Option<Rc<dyn Any>> {
+        match self {
+            Self::Boxed(rc) => Some(rc),
+            _ => None,
+        }
+    }
+
     /// 零拷贝按引用访问槽内值（应在释放 `RefCell<State>` 借用之后调用）。
     ///
     /// 对 `Boxed(Rc<dyn Any>)` 直接借用 `&*rc`，不触发 `T::clone()` 或堆分配；
@@ -530,7 +539,8 @@ impl ValueSlot {
     }
 }
 
-/// 24 B 延迟析构枚举：消除旧路径 `Box::new(rc)` 双重装箱。
+/// 24 B 延迟析构枚举：消除旧路径 `Box::new(rc)` 双重装箱；变体载荷仅用于延长所有权至延迟 `Drop`。
+#[allow(dead_code)]
 pub(crate) enum PendingDrop {
     RcAny(Rc<dyn Any>),
     MemoCompute(Rc<dyn MemoComputeSlot>),

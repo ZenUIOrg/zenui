@@ -198,6 +198,12 @@ impl QuarantineCtx {
         self.removed_rows.is_empty() && self.changed_stores.is_empty()
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn contains_row(&self, row: RowId) -> bool {
+        self.removed_rows.contains(&row)
+    }
+
     /// 沿 owner 父链 $O(\text{depth})$ 判定指定 owner 是否位于被隔离的 `<For>` 行内。
     pub(crate) fn is_owner_quarantined(&self, state: &State, owner: u32) -> bool {
         if self.is_empty() || state.for_row_owners.is_empty() {

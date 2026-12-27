@@ -279,8 +279,8 @@ fn memo_try_ready_mode_maintains_in_dirty_queue_dedup_on_two_hop_chain() {
                     vec![
                         semantic_label("trigger"),
                         on_click(move |_| {
-                            // 构造未结算两跳读取（`memo_try_ready_mode`）后再触发第二依赖失效：
-                            // `dirty_memos` 严禁出现重复条目。
+                            // 构造未结算两跳读取后再触发第二依赖失效：
+                            // 结算后不得残留活跃帧或未收敛脏槽。
                             s1.set(s1.get() + 1);
                             let _ = leaf.try_get();
                             s2.set(s2.get() + 1);

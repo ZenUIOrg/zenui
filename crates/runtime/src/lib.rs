@@ -21,7 +21,6 @@ pub mod file_dialog;
 pub mod menu;
 mod node;
 pub mod owner;
-#[allow(dead_code)]
 mod reactive;
 pub mod roving;
 pub mod runtime;

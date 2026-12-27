@@ -23,6 +23,14 @@ fn assert_quiescent_invariants(state: &State, ctx: &str) {
     assert!(r.eval_deps_buf.is_empty(), "{ctx}: eval_deps_buf non-empty");
     assert!(r.scc_deps_buf.is_empty(), "{ctx}: scc_deps_buf non-empty");
     assert_eq!(r.next_dfs_index, 0, "{ctx}: next_dfs_index leaked");
+    assert_eq!(
+        r.eval_dedup_owner_dfs, 0,
+        "{ctx}: eval_dedup_owner_dfs leaked"
+    );
+    assert!(
+        r.pending_field_reclaims.is_empty(),
+        "{ctx}: pending_field_reclaims non-empty"
+    );
 
     // I-STATE + I-LINK：逐个存活 Memo 校验状态、依赖边版本与双向链对称性。
     for (idx, hot) in r.memos_hot.iter().enumerate() {
@@ -177,4 +185,77 @@ fn whitebox_quiescent_five_invariants_across_256_random_seeds() {
             assert_quiescent_invariants(&app.state.borrow(), &format!("seed={seed} step={step}"));
         }
     }
+}
+
+#[test]
+fn aborted_transient_eval_reclaims_interned_field_entry_at_quiescent_point() {
+    use crate::store::RowStoreField;
+    use zenui_core::model::{FieldDef, FieldId, Row, SchemaBuilder, Store as RowStore};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Item {
+        key: u32,
+        name: String,
+    }
+    impl Row for Item {
+        type Key = u32;
+        fn key(&self) -> u32 {
+            self.key
+        }
+    }
+
+    const NAME: FieldId = FieldId::new(0);
+    let schema = SchemaBuilder::new()
+        .field(FieldDef::comparing(NAME, |r: &Item| &r.name))
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let (row, _) = store
+        .insert(Item {
+            key: 1,
+            name: String::from("transient"),
+        })
+        .expect("insert item");
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let store_m = store.clone();
+    app.mount(move || {
+        let field = store_m.field::<String>(row, NAME);
+        let outer_slot: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+        let inner = memo({
+            let outer_slot = Rc::clone(&outer_slot);
+            move || {
+                let _ = field.get();
+                let _ = outer_slot.borrow().expect("outer").try_get_once();
+                1_i32
+            }
+        });
+        let outer = memo(move || inner.try_get_once().unwrap_or(0));
+        *outer_slot.borrow_mut() = Some(outer);
+
+        Ok(zenui_view::MountPlan::new(vec![zenui_view::element(
+            "view",
+            Vec::new(),
+            vec![zenui_view::element(
+                "button",
+                vec![
+                    zenui_view::semantic_label(zenui_view::Read::Static(String::from("trip"))),
+                    zenui_view::on_click(move |_| {
+                        let _ = outer.try_get_once();
+                    }),
+                ],
+                Vec::new(),
+            )],
+        )]))
+    })
+    .expect("mount");
+
+    assert_eq!(app.state.borrow().reactive.fields.live_entries(), 0);
+    app.click_label("trip").expect("trip transient abort");
+    assert_quiescent_invariants(&app.state.borrow(), "after transient field abort");
+    assert_eq!(
+        app.state.borrow().reactive.fields.live_entries(),
+        0,
+        "aborted eval must reclaim newly interned FieldDepEntry once quiescent"
+    );
 }

@@ -170,11 +170,6 @@ impl MemoHot16 {
     }
 
     #[inline]
-    pub(crate) const fn has_ui_consumers(self) -> bool {
-        (self.deps_and_flags & MEMO_HAS_UI_CONSUMERS_BIT) != 0
-    }
-
-    #[inline]
     pub(crate) fn set_has_ui_consumers(&mut self, has: bool) {
         if has {
             self.deps_and_flags |= MEMO_HAS_UI_CONSUMERS_BIT;
@@ -306,11 +301,6 @@ impl SignalHot16 {
         } else {
             self.subs_and_flags &= !SIG_HAS_EDITOR_BIT;
         }
-    }
-
-    #[inline]
-    pub(crate) const fn has_ui_consumers(self) -> bool {
-        (self.subs_and_flags & SIG_HAS_UI_CONSUMERS_BIT) != 0
     }
 
     #[inline]
@@ -618,6 +608,8 @@ pub(crate) struct ReactiveGraph {
     pub(crate) next_dfs_index: u32,
     pub(crate) eval_deps_buf: Vec<CompactDep>,
     pub(crate) eval_dedup_set: FxHashSet<CompactDep>,
+    pub(crate) eval_dedup_owner_dfs: u32,
+    pub(crate) pending_field_reclaims: Vec<u32>,
     pub(crate) push_stack: Vec<u32>,
     pub(crate) resolved_deps_scratch: Vec<(CompactDep, u64)>,
     pub(crate) lift_seen: Vec<u32>,
@@ -667,6 +659,8 @@ impl ReactiveGraph {
             next_dfs_index: 0,
             eval_deps_buf: Vec::new(),
             eval_dedup_set: fx_set(),
+            eval_dedup_owner_dfs: 0,
+            pending_field_reclaims: Vec::new(),
             push_stack: Vec::new(),
             resolved_deps_scratch: Vec::new(),
             lift_seen: Vec::new(),
@@ -986,15 +980,19 @@ impl ReactiveGraph {
             return;
         }
         let start = top.deps_start as usize;
+        let dfs = top.dfs_index;
         let slice = &self.eval_deps_buf[start..];
         if slice.len() <= 16 {
             if !slice.contains(&dep) {
                 self.eval_deps_buf.push(dep);
             }
         } else {
-            if slice.len() == 17 {
+            // `eval_dedup_set` 由单个图共享；按唯一单调的 `dfs_index` 绑定归属帧，
+            // 嵌套高扇入帧改写集合后回到外层帧时必须按外层切片重建。
+            if self.eval_dedup_owner_dfs != dfs {
                 self.eval_dedup_set.clear();
                 self.eval_dedup_set.extend(slice.iter().copied());
+                self.eval_dedup_owner_dfs = dfs;
             }
             if self.eval_dedup_set.insert(dep) {
                 self.eval_deps_buf.push(dep);
@@ -1003,17 +1001,75 @@ impl ReactiveGraph {
     }
 
     #[inline]
-    pub(crate) fn alloc_lift_stamp(&mut self) -> u32 {
-        let mut stamp = self.lift_stamp.wrapping_add(1);
-        if stamp == 0 {
-            stamp = 1;
+    pub(crate) fn defer_field_reclaim(&mut self, id: u32) {
+        self.pending_field_reclaims.push(id);
+    }
+
+    /// 截断 `eval_deps_buf[from..]` 前，把其中尚未建边的字段依赖排入延迟回收队列。
+    pub(crate) fn defer_field_reclaims_from_eval_buf(&mut self, from: usize) {
+        for &dep in &self.eval_deps_buf[from..] {
+            if let Some(fid) = dep.as_field() {
+                self.pending_field_reclaims.push(fid);
+            }
+        }
+    }
+
+    /// 截断 `scc_deps_buf[from..]` 前，把其中尚未建边的字段依赖排入延迟回收队列。
+    pub(crate) fn defer_field_reclaims_from_scc_buf(&mut self, from: usize) {
+        for &dep in &self.scc_deps_buf[from..] {
+            if let Some(fid) = dep.as_field() {
+                self.pending_field_reclaims.push(fid);
+            }
+        }
+    }
+
+    /// 仅当全部执行栈与未提交依赖缓冲均已排空（图处于静默点）时才回收待释放字段槽，
+    /// 避免嵌套求值或 SCC 成员提交尚未消费外层暂存切片时触发提前回收或 ID 复用别名。
+    #[inline]
+    pub(crate) fn is_quiescent(&self) -> bool {
+        self.stack.is_empty()
+            && self.scc_stack.is_empty()
+            && self.eval_deps_buf.is_empty()
+            && self.scc_deps_buf.is_empty()
+    }
+
+    pub(crate) fn drain_pending_field_reclaims(&mut self) {
+        if !self.is_quiescent() || self.pending_field_reclaims.is_empty() {
+            return;
+        }
+        let mut idx = 0;
+        while idx < self.pending_field_reclaims.len() {
+            let fid = self.pending_field_reclaims[idx];
+            idx += 1;
+            self.fields.maybe_reclaim(fid);
+        }
+        self.pending_field_reclaims.clear();
+    }
+
+    /// 栈彻底排空时复位单调 DFS 序号、去重集合归属，并排空延迟字段回收队列。
+    #[inline]
+    pub(crate) fn finish_if_stack_empty(&mut self) {
+        if self.stack.is_empty() {
+            self.next_dfs_index = 0;
+            self.eval_dedup_owner_dfs = 0;
+            self.drain_pending_field_reclaims();
+        }
+    }
+
+    /// 一次性分配一对连续且不回绕冲突的 stamp（供 Clean-Frontier Lifting 两段遍历共享）。
+    #[inline]
+    pub(crate) fn alloc_lift_stamp_pair(&mut self) -> (u32, u32) {
+        if self.lift_stamp >= u32::MAX - 1 {
+            self.lift_stamp = 0;
             self.lift_seen.fill(0);
         }
-        self.lift_stamp = stamp;
+        let first = self.lift_stamp + 1;
+        let second = first + 1;
+        self.lift_stamp = second;
         if self.lift_seen.len() < self.memos_hot.len() {
             self.lift_seen.resize(self.memos_hot.len(), 0);
         }
-        stamp
+        (first, second)
     }
 
     /// 释放一个已退订 Signal 槽位并回收其值（无堆分配）。

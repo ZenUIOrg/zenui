@@ -31,6 +31,9 @@ impl Drop for DisposingGuard {
 /// 都能看到本批次的存活状态，同时让跨子树幸存的派生 memo（含曾处于环中的同伴）
 /// 在来源卸载的同一 turn 内立即失效重算。
 pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
+    if !state.borrow().reactive.stack.is_empty() {
+        return;
+    }
     loop {
         let mut batch = {
             let mut borrowed = state.borrow_mut();
@@ -65,7 +68,10 @@ pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
 /// 同批次其余值。`Drop` 里重新进入 runtime 读取存活 Signal 时借用已经释放，
 /// 不会再触发 `RefCell` borrow panic。
 pub(super) fn drop_pending_values(state: &Rc<RefCell<State>>) {
-    let has_values = !state.borrow().pending_value_drops.is_empty();
+    let has_values = {
+        let borrowed = state.borrow();
+        borrowed.reactive.stack.is_empty() && !borrowed.pending_value_drops.is_empty()
+    };
     if !has_values {
         return;
     }
@@ -163,8 +169,9 @@ impl State {
                         }
                     });
                     for &fid in &removed_fields {
-                        self.reactive.fields.maybe_reclaim(fid);
+                        self.reactive.defer_field_reclaim(fid);
                     }
+                    self.reactive.drain_pending_field_reclaims();
                     self.reactive.unlink_all_subscribers(dep);
                     self.detach_all_selectors_for_memo(memo);
                     self.reactive

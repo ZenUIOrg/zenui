@@ -200,6 +200,13 @@ impl State {
                         self.reactive.stack.iter_mut().rev().find(|f| f.memo == sub)
                     {
                         frame.set_pre_state(MemoState::Dirty);
+                        if frame.is_eval() {
+                            let scc_pos = frame.scc_pos as usize;
+                            if let Some(scc) = self.reactive.scc_stack.get_mut(scc_pos) {
+                                debug_assert_eq!(scc.memo, sub);
+                                scc.set_pre_state(MemoState::Dirty);
+                            }
+                        }
                     }
                 }
                 MemoState::SccPending => {
@@ -341,6 +348,8 @@ impl State {
 
     /// 将 `scc_stack[scc_pos..]` 原子回滚到各自 `pre_state` 并清理暂存依赖与 panic。
     fn rollback_scc_from(&mut self, scc_pos: usize) {
+        // `scc_pending_deps` 按 DFS 后序写入 `scc_deps_buf`，弹出时取最小起始偏移一次截断。
+        let mut min_deps_start = self.reactive.scc_deps_buf.len();
         while self.reactive.scc_stack.len() > scc_pos {
             let entry = self.reactive.scc_stack.pop().expect("non-empty scc_stack");
             let (deps_start, _deps_end) = self
@@ -349,13 +358,18 @@ impl State {
                 .pop()
                 .expect("parallel scc_pending_deps");
             if deps_start != u32::MAX {
-                self.reactive.scc_deps_buf.truncate(deps_start as usize);
+                min_deps_start = min_deps_start.min(deps_start as usize);
             }
             self.reactive.scc_panics.remove(&entry.memo);
             let hot = &mut self.reactive.memos_hot[entry.memo as usize];
             if !hot.disposed() {
                 hot.set_state(entry.pre_state());
             }
+        }
+        if min_deps_start < self.reactive.scc_deps_buf.len() {
+            self.reactive
+                .defer_field_reclaims_from_scc_buf(min_deps_start);
+            self.reactive.scc_deps_buf.truncate(min_deps_start);
         }
     }
 
@@ -369,17 +383,15 @@ impl State {
             if top.is_transient() {
                 let frame = self.reactive.stack.pop().expect("pop transient");
                 if frame.is_eval() {
-                    self.reactive
-                        .eval_deps_buf
-                        .truncate(frame.deps_start as usize);
+                    let start = frame.deps_start as usize;
+                    self.reactive.defer_field_reclaims_from_eval_buf(start);
+                    self.reactive.eval_deps_buf.truncate(start);
                     self.rollback_scc_from(frame.scc_pos as usize);
                     self.phase = frame.previous_phase();
                 } else {
                     self.reactive.memos_hot[frame.memo as usize].set_state(frame.pre_state());
                 }
-                if self.reactive.stack.is_empty() {
-                    self.reactive.next_dfs_index = 0;
-                }
+                self.reactive.finish_if_stack_empty();
                 if self.reactive.stack.len() == base_depth {
                     return EvalStep::Done(ResolveOutcome::TransientAbort);
                 }
@@ -391,17 +403,15 @@ impl State {
                 let target_idx = top.abort_to as usize;
                 let frame = self.reactive.stack.pop().expect("pop abort_to");
                 if frame.is_eval() {
-                    self.reactive
-                        .eval_deps_buf
-                        .truncate(frame.deps_start as usize);
+                    let start = frame.deps_start as usize;
+                    self.reactive.defer_field_reclaims_from_eval_buf(start);
+                    self.reactive.eval_deps_buf.truncate(start);
                     self.rollback_scc_from(frame.scc_pos as usize);
                     self.phase = frame.previous_phase();
                 } else {
                     self.reactive.memos_hot[frame.memo as usize].set_state(frame.pre_state());
                 }
-                if self.reactive.stack.is_empty() {
-                    self.reactive.next_dfs_index = 0;
-                }
+                self.reactive.finish_if_stack_empty();
                 if self.reactive.stack.len() == base_depth {
                     return EvalStep::Done(ResolveOutcome::AbortToVerify(target_idx));
                 }
@@ -414,9 +424,7 @@ impl State {
                 let Some(compute) = self.reactive.memos_compute[memo as usize].clone() else {
                     let frame = self.reactive.stack.pop().expect("pop missing compute");
                     self.reactive.memos_hot[memo as usize].set_state(frame.pre_state());
-                    if self.reactive.stack.is_empty() {
-                        self.reactive.next_dfs_index = 0;
-                    }
+                    self.reactive.finish_if_stack_empty();
                     return EvalStep::Done(ResolveOutcome::Disposed);
                 };
                 self.reactive.next_dfs_index = self.reactive.next_dfs_index.saturating_add(1);
@@ -457,9 +465,7 @@ impl State {
                 // 全部依赖均 Clean 且 seen_version 完全匹配 → 零重算翻回 Clean！
                 let frame = self.reactive.stack.pop().expect("pop verified clean");
                 self.reactive.memos_hot[frame.memo as usize].set_state(MemoState::Clean);
-                if self.reactive.stack.is_empty() {
-                    self.reactive.next_dfs_index = 0;
-                }
+                self.reactive.finish_if_stack_empty();
                 if self.reactive.stack.len() == base_depth {
                     if track {
                         self.reactive.note_dep_if_eval(CompactDep::memo(frame.memo));
@@ -577,14 +583,12 @@ impl State {
                 self.pending_value_drops.push(drop_item);
             }
             let frame = self.reactive.stack.pop().expect("pop aborted eval");
-            self.reactive
-                .eval_deps_buf
-                .truncate(frame.deps_start as usize);
+            let start = frame.deps_start as usize;
+            self.reactive.defer_field_reclaims_from_eval_buf(start);
+            self.reactive.eval_deps_buf.truncate(start);
             self.rollback_scc_from(frame.scc_pos as usize);
             self.phase = frame.previous_phase();
-            if self.reactive.stack.is_empty() {
-                self.reactive.next_dfs_index = 0;
-            }
+            self.reactive.finish_if_stack_empty();
             if self.reactive.stack.len() == base_depth {
                 return FinishStep::Done(outcome);
             }
@@ -804,9 +808,7 @@ impl State {
             self.push_invalidate(CompactDep::memo(u), &member_ids);
         }
 
-        if self.reactive.stack.is_empty() {
-            self.reactive.next_dfs_index = 0;
-        }
+        self.reactive.finish_if_stack_empty();
         if self.reactive.stack.len() == base_depth && track {
             self.reactive.note_dep_if_eval(CompactDep::memo(root_memo));
         }
@@ -868,9 +870,7 @@ impl State {
             }
         }
 
-        if self.reactive.stack.is_empty() {
-            self.reactive.next_dfs_index = 0;
-        }
+        self.reactive.finish_if_stack_empty();
         if self.reactive.stack.len() == base_depth && track {
             self.reactive.note_dep_if_eval(CompactDep::memo(memo));
         }
@@ -921,9 +921,7 @@ impl State {
             self.mark_consumers_dirty_compact(CompactDep::memo(memo));
         }
 
-        if self.reactive.stack.is_empty() {
-            self.reactive.next_dfs_index = 0;
-        }
+        self.reactive.finish_if_stack_empty();
         if self.reactive.stack.len() == base_depth && track {
             self.reactive.note_dep_if_eval(CompactDep::memo(memo));
         }
@@ -938,8 +936,8 @@ impl State {
             return Vec::new();
         }
 
-        // 1) 标记从 `memo` 沿反向订阅者可达的全部节点（即能前向回到 `memo` 构成环的节点）。
-        let cycle_stamp = self.reactive.alloc_lift_stamp();
+        // 1) 一次性分配一对不冲突的 stamp，先标记从 `memo` 沿反向订阅者可达的全部节点。
+        let (cycle_stamp, visit_stamp) = self.reactive.alloc_lift_stamp_pair();
         self.reactive.lift_stack.clear();
         self.reactive.lift_seen[memo as usize] = cycle_stamp;
         self.reactive.lift_stack.push(memo);
@@ -957,7 +955,6 @@ impl State {
         }
 
         // 2) 沿旧 Link32 向前提升：非 Memo 源与非环 Clean Memo 直接保留，Check/Dirty Memo 继续向上展开。
-        let visit_stamp = self.reactive.alloc_lift_stamp();
         let mut lifted: Vec<CompactDep> = Vec::new();
         self.reactive.lift_stack.clear();
 
@@ -1069,7 +1066,7 @@ impl State {
         self.reactive.resolved_deps_scratch = resolved;
 
         for field_id in removed_fields {
-            self.reactive.fields.maybe_reclaim(field_id);
+            self.reactive.defer_field_reclaim(field_id);
         }
         for slot in subtree_hooks {
             self.note_staged_subtree_watcher(slot);
@@ -1116,11 +1113,11 @@ fn commit_eval_step(
             new_slot,
         } => {
             let eq_result = catch_panic(|| compute.eq_boxed(&*old_rc, &*new_rc));
+            // 在重新借用 State 前释放临时克隆句柄（last_good 与 new_slot 各自保留有效强引用）。
+            drop(old_rc);
+            drop(new_rc);
             let post_eq = {
                 let mut borrowed = state.borrow_mut();
-                // 释放借用内仅释放多余克隆句柄（old_rc/new_rc 在 last_good/new_slot 中仍持有 >=1 计数）。
-                drop(old_rc);
-                drop(new_rc);
                 borrowed.finish_boxed_eq(memo, new_slot, eq_result, base_depth, effective_track)
             };
             match post_eq {

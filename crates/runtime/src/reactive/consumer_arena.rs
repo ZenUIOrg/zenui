@@ -373,6 +373,7 @@ impl ConsumerArena {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_any_consumer(&self, dep: CompactDep, store: &impl ConsumerHeadStore) -> bool {
         store.consumers_head(dep) != CONSUMER_NONE || store.has_editor_consumer(dep)

@@ -70,12 +70,6 @@ impl LinkArena {
     }
 
     #[inline]
-    pub(crate) fn get_mut(&mut self, link: u32) -> &mut Link32 {
-        debug_assert_ne!(link, LINK_NONE);
-        &mut self.links[link as usize]
-    }
-
-    #[inline]
     pub(crate) const fn live_entries(&self) -> usize {
         self.live
     }
@@ -347,6 +341,7 @@ impl LinkArena {
     }
 
     /// 按依赖顺序迭代 `sub` 的 `(dep, seen_version)`。
+    #[cfg(test)]
     pub(crate) fn iter_deps(&self, head: u32) -> DepIter<'_> {
         DepIter {
             arena: self,
@@ -355,6 +350,7 @@ impl LinkArena {
     }
 
     /// 迭代 `dep` 的全部订阅者 Memo ID。
+    #[cfg(test)]
     pub(crate) fn iter_subs(&self, head: u32) -> SubIter<'_> {
         SubIter {
             arena: self,
@@ -363,11 +359,13 @@ impl LinkArena {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct DepIter<'a> {
     arena: &'a LinkArena,
     curr: u32,
 }
 
+#[cfg(test)]
 impl Iterator for DepIter<'_> {
     type Item = (CompactDep, u64);
 
@@ -382,11 +380,13 @@ impl Iterator for DepIter<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct SubIter<'a> {
     arena: &'a LinkArena,
     curr: u32,
 }
 
+#[cfg(test)]
 impl Iterator for SubIter<'_> {
     type Item = u32;
 

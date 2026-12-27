@@ -820,16 +820,28 @@ impl crate::runtime::State {
                 Some(key.0),
             ));
         }
+        let store_idx = store.index();
         let mut purged = Vec::new();
         for row in &changes.removed {
             coarse_rows = true;
-            // 仅对存在存活观察者的已驻留字段推进值版本与写尝试代数，使文本与
-            // 文本输入绑定本帧读到 `FieldMissing`，并在值阶段后精准回收。
+            // 仅对所属 Store 且存在存活观察者的已驻留字段推进值版本，仅当挂有编辑器消费者时
+            // 推进写尝试代数并标脏编辑器，避免为普通观察者残留写尝试条目。
             let observed: Vec<u32> = self.reactive.fields.observed_ids_for_row(*row).to_vec();
             for fid in observed {
+                let Some(has_editor) = self
+                    .reactive
+                    .fields
+                    .get(fid)
+                    .filter(|entry| entry.key.store == store_idx)
+                    .map(|entry| entry.has_editor_consumer())
+                else {
+                    continue;
+                };
                 self.bump_compact(CompactDep::field(fid));
-                self.reactive.fields.bump_write_attempt_by_id(fid);
-                self.mark_editor_consumers_dirty_compact(CompactDep::field(fid));
+                if has_editor {
+                    self.reactive.fields.bump_write_attempt_by_id(fid);
+                    self.mark_editor_consumers_dirty_compact(CompactDep::field(fid));
+                }
             }
             purged.push(*row);
         }

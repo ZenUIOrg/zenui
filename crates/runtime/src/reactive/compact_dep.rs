@@ -198,11 +198,6 @@ impl CompactFieldKey {
     }
 
     #[inline]
-    pub(crate) const fn is_row(self) -> bool {
-        self.kind == FIELD_KIND_ROW
-    }
-
-    #[inline]
     pub(crate) const fn row_parts(self) -> Option<(u32, u32)> {
         if self.kind == FIELD_KIND_ROW {
             Some((self.id_lo, self.id_hi))
@@ -377,17 +372,6 @@ impl FieldDepTable {
         id
     }
 
-    /// 推进已驻留字段的值变化版本；未驻留字段返回 `None`（零写入、零分配）。
-    #[inline]
-    pub(crate) fn bump_if_present(&mut self, key: CompactFieldKey) -> Option<(u32, u64)> {
-        let id = *self.by_key.get(&key)?;
-        let ver = self.alloc_version();
-        let entry = &mut self.entries[id as usize];
-        entry.version = ver;
-        entry.set_bumped(true);
-        Some((id, ver))
-    }
-
     /// 直接按槽位推进版本。
     #[inline]
     pub(crate) fn bump_id(&mut self, id: u32) -> u64 {
@@ -429,7 +413,8 @@ impl FieldDepTable {
             .unwrap_or(0)
     }
 
-    /// 为指定键记录写尝试代数；若该键尚未驻留则按需驻留（Todo 显式写尝试与删除帧使用）。
+    /// 为指定键记录写尝试代数；若该键尚未驻留则按需驻留。
+    #[cfg(test)]
     pub(crate) fn bump_write_attempt(&mut self, key: CompactFieldKey) -> (u32, u64) {
         let id = self.intern(key);
         let entry = self.write_attempts.entry(id).or_insert(0);
@@ -448,7 +433,14 @@ impl FieldDepTable {
         Some(id)
     }
 
-    /// 清理字段的写尝试代数（最后一个编辑器消费者卸载时调用），并在无剩余观察者时回收槽位。
+    /// 清理字段的写尝试代数（最后一个编辑器消费者卸载时调用）。
+    #[inline]
+    pub(crate) fn clear_write_attempt(&mut self, id: u32) {
+        self.write_attempts.remove(&id);
+    }
+
+    /// 清理字段的写尝试代数，并在无剩余观察者时立即回收槽位。
+    #[cfg(test)]
     pub(crate) fn clear_write_attempt_and_maybe_reclaim(&mut self, id: u32) {
         self.write_attempts.remove(&id);
         self.maybe_reclaim(id);
@@ -490,8 +482,8 @@ impl FieldDepTable {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// 值阶段结束后清理删除行的写尝试记录与瞬态推进标记，并对失去所有观察者的字段立即回收槽位。
-    pub(crate) fn purge_rows(&mut self, rows: &[RowId]) {
+    /// 值阶段结束后清理删除行的写尝试记录与瞬态推进标记，并把候选回收槽位排入延迟队列。
+    pub(crate) fn purge_rows_into(&mut self, rows: &[RowId], pending_reclaims: &mut Vec<u32>) {
         for &row in rows {
             let parts = (row.slot(), row.generation().raw());
             let Some(ids) = self.by_row.get(&parts).cloned() else {
@@ -504,11 +496,12 @@ impl FieldDepTable {
                 {
                     entry.set_bumped(false);
                 }
-                self.maybe_reclaim(id);
+                pending_reclaims.push(id);
             }
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn live_entries(&self) -> usize {
         self.live
@@ -712,10 +705,11 @@ mod tests {
         ));
 
         let mut table = FieldDepTable::new();
-        assert!(table.bump_if_present(key).is_none());
+        assert!(table.lookup(key).is_none());
         let id1 = table.intern(key);
         let v1 = table.version_of_id(id1);
         assert!(v1 >= 1);
+        assert!(table.bump_id(id1) > v1);
 
         // 存在订阅边时禁止回收。
         table.get_mut(id1).unwrap().set_subs_head(1);
