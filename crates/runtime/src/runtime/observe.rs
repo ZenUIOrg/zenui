@@ -555,22 +555,12 @@ impl Runtime {
 
     /// 当前未释放的 Signal 数；已释放但槽位尚未回收的不计入。
     pub fn live_signals(&self) -> usize {
-        self.state
-            .borrow()
-            .signals
-            .iter()
-            .filter(|cell| !cell.disposed)
-            .count()
+        self.state.borrow().reactive.live_signal_count()
     }
 
     /// 当前未释放的 Memo 数；已释放但槽位尚未回收的不计入。
     pub fn live_memos(&self) -> usize {
-        self.state
-            .borrow()
-            .memos
-            .iter()
-            .filter(|cell| !cell.word.disposed())
-            .count()
+        self.state.borrow().reactive.live_memo_count()
     }
 
     /// 卸载时释放 owner 的累计次数。

@@ -21,6 +21,7 @@ pub mod file_dialog;
 pub mod menu;
 mod node;
 pub mod owner;
+mod reactive;
 pub mod roving;
 pub mod runtime;
 pub mod selector;
@@ -129,7 +130,7 @@ pub mod prelude {
         FileFilter, FocusCause, FocusEvent, FocusInfo, FocusOrigin, For, ForSource, ForStore,
         GestureEvent, GestureEventKind, GestureSettings, HandlerError, HandlerOutcome, HitLevel,
         HitPath, InputEvent, Intent, IntentPayload, IntoForSource, IntoHandlerOutcome, Key,
-        KeyEvent, KeySelector, LongPressMenuRequest, Memo, MemoCompute, MemoryReport, MenuCommand,
+        KeyEvent, KeySelector, LongPressMenuRequest, Memo, MemoryReport, MenuCommand,
         MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountCx,
         MountError, MountPlan, MountResult, MouseButton, NodeContextMenuRequest, NodeOperation,
         Once, Owner, Phase, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,

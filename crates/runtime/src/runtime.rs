@@ -23,7 +23,7 @@ use zenui_presentation::{NodeRef, PresentationKey};
 use zenui_style::Length;
 use zenui_style::vocabulary::{AttrKey, Role, access_key_character, access_key_matches};
 
-use crate::context::{self, ContextFault, DepKey, Phase, with_state};
+use crate::context::{self, ContextFault, Phase, with_state};
 use crate::dispatch::{DispatchError, NodeOperation};
 use crate::menu::{
     CommandError, CommandEvent, CommandHandler, CommandSource, MenuCommand, MenuCommandState,
@@ -36,8 +36,11 @@ use crate::node::{
     SemanticsId, SlotArena, TagId, TreeKey,
 };
 use crate::owner::{CreationError, MountCx, Owner};
+use crate::reactive::compact_dep::CompactDep;
+use crate::reactive::graph::ReactiveGraph;
+use crate::reactive::value_slot::PendingDrop;
+use crate::reactive::{FxHashMap, FxHashSet, SELECTOR_NONE, fx_map, fx_set};
 use crate::session::{SessionAction, SessionCtx, SessionError, SessionPolicy};
-use crate::signal::{MemoCell, SignalCell};
 use crate::store::{CachedRowSet, TodoRow, WriteError};
 use crate::task::{TaskRecord, WakeCallback};
 use crate::text_edit::{self, Edit, Movement};
@@ -100,7 +103,6 @@ pub use schedule::{
     DeadlineSourceError, DeadlineSourceId, PreparedDeadlines, ScheduleQuery,
 };
 pub(crate) use spacers::{ensure_spacers, set_spacer_height};
-pub(crate) mod memo_deps;
 mod menu;
 mod mount;
 mod node_arena;
@@ -117,6 +119,7 @@ mod text_nav;
 mod text_pointer;
 mod tray;
 mod turn;
+mod turn_report;
 mod window;
 
 pub(crate) use disposal::drain_disposals;
@@ -816,7 +819,7 @@ pub(crate) struct State {
     /// 参数（创建值、写入值、窗口处理器、cleanup）。它们在 State 借用之外
     /// 逐个析构；单条 `Drop` panic 记为 `CleanupPanicked`，同批次其余值继续
     /// 析构。
-    pub(crate) pending_value_drops: Vec<Box<dyn Any>>,
+    pub(crate) pending_value_drops: Vec<PendingDrop>,
     /// 正在挂载或刷新的树；元素挂载时记录自己的树，查找为 O(1)。
     building_tree: Option<TreeSlot>,
     /// 统一 UI 节点身份；旧 payload 存储仍由 elements/components/trees 承担。
@@ -846,15 +849,10 @@ pub(crate) struct State {
     pending: Rc<RefCell<PendingChanges>>,
     /// 刷新轮次；同一 binding 每轮最多求值一次，焦点结算会开启新一轮。
     refresh_round: u64,
-    /// 脏依赖代数；值绑定不直接读它，相等写入不推进。
-    pub(crate) write_epochs: BTreeMap<DepKey, u64>,
     /// 命中已挂载消费者的真实值失效总数（单调）。change 与文本 panic 的
     /// 收尾据此区分“处理器写了可见状态”和控件本地默认/回滚的临时脏标记；
     /// 等值写入不推进。
     pub(crate) visible_writes: u64,
-    /// 字段写入尝试代数；相等写入同样推进，文本编辑器据此判断处理器
-    /// 是否处理过这次编辑。
-    pub(crate) field_writes: BTreeMap<crate::node::FieldKey, u64>,
     /// 删除提交留下的行；值阶段仍能读到本帧的失效代数，值阶段完成后才
     /// 丢弃它们的写入历史，避免事务历史随删除行数增长。
     pub(crate) pending_row_purges: BTreeSet<RowId>,
@@ -929,16 +927,20 @@ pub(crate) struct State {
     /// 下一个 turn 的单调身份；0 保留给“不在任何 turn 内”的记录。
     next_turn_epoch: u64,
     pub(crate) appearance: Appearance,
-    pub(crate) signals: Vec<SignalCell>,
-    pub(crate) memos: Vec<MemoCell>,
-    /// 布尔信号零堆分配共享单例。
-    pub(crate) bool_false: Rc<dyn Any>,
-    pub(crate) bool_true: Rc<dyn Any>,
-    /// 按键扇出选择器槽位与空闲表。
+    /// 响应式内核 2.0 SoA 图存储（Signal/Memo/Link32/ConsumerArena/Tarjan 栈）。
+    pub(crate) reactive: ReactiveGraph,
+    /// 按键扇出选择器槽位、空闲表与持久化待结算队列（按 `in_dirty_queue` 去重）。
     pub(crate) selectors: Vec<crate::selector::SelectorCell>,
     pub(crate) free_selectors: Vec<u32>,
-    /// 脏 memo 候选列表，避免 `settle_memos` 在零脏 memo 时全树扫描。
-    pub(crate) dirty_memos: Vec<u32>,
+    pub(crate) dirty_selectors: Vec<(u32, u32)>,
+    /// Phase 2 值阶段遍历与 Root-Driven 结算复用的零分配暂存缓冲。
+    pub(crate) value_walk_scratch: Vec<MountedNode>,
+    pub(crate) memo_roots_scratch: Vec<(u32, u32)>,
+    pub(crate) selector_flips_scratch: Vec<(u32, u32, bool)>,
+    /// 节点槽位到所属 owner 的密集映射（供 O(depth) quarantine 判定）。
+    pub(crate) node_owners: Vec<u32>,
+    /// `<For>` 行 owner 到 `(StoreId, RowId, ForNodeRef)` 的稀疏索引（供 O(depth) quarantine 判定）。
+    pub(crate) for_row_owners: FxHashMap<u32, (StoreId, RowId, NodeRef)>,
     /// 声明了 `modal` 属性的存活元素槽位集合；为空时 `modal_roots` 走 O(1) 快路径。
     pub(crate) modal_elements: BTreeSet<usize>,
     /// `ElementRef` 绑定/解绑/释放单调版本号；未变时带引用关系的元素也可复用缓存快照。
@@ -947,10 +949,6 @@ pub(crate) struct State {
     pub(crate) active_descendant_owners: Vec<usize>,
     /// 每棵树的增量已提交影子缓存。
     committed_caches: BTreeMap<TreeSlot, CommittedTreeCache>,
-    /// `invalidate_dependents` 复用工作区（零堆分配下游消费者标脏）。
-    pub(crate) inv_walk_stack: Vec<u32>,
-    pub(crate) inv_walk_seen: Vec<u32>,
-    pub(crate) inv_walk_stamp: u32,
     /// 元素引用槽位；绑定目标与 owner 归属保存在这里。
     pub(crate) element_refs: Vec<element_ref::ElementRefCell>,
     /// 已释放的引用槽位；复用时递增代际。
@@ -997,38 +995,9 @@ pub(crate) struct State {
     pub(crate) terminating_windows: BTreeSet<&'static str>,
     /// 统一指针状态：hover 路径、捕获、按压序列与 click 合成设置。
     pub(crate) pointer: pointer::PointerState,
-    /// memo 依赖条目；槽位只保存 24-bit 列表句柄，条目在这里连续存放。
-    pub(crate) memo_deps: crate::runtime::memo_deps::MemoDepsArena,
-    /// 毒化 memo 的 compute panic 诊断；槽位只保留 poison 标志。
-    ///
-    /// 诊断是冷路径，槽位内联 `PanicInfo`（24 B）会破坏 48 B 预算。
-    pub(crate) memo_panics: BTreeMap<u32, PanicInfo>,
-    /// 当前带有 `cycle` 标记的 memo 数量；为 0 时断环唤醒零开销跳过。
-    pub(crate) cycle_memo_count: u32,
-    /// `settle_memos` 当前选择器波次内已作为顶层根求值过的 memo 次数表。
-    pub(crate) wave_settled_memos: BTreeMap<u32, u32>,
-    /// `settle_memos` 当前选择器波次内已作为捕获环入口（`computing[start]`）提交过的 memo。
-    pub(crate) wave_cycle_roots: BTreeSet<u32>,
-    /// 是否处于 `settle_memos` 结算波次。
-    pub(crate) wave_active: bool,
-    /// 已释放的 Signal/Memo 槽位；复用时递增代际。
-    pub(crate) free_signals: Vec<u32>,
-    pub(crate) free_memos: Vec<u32>,
-    pub(crate) reverse: BTreeMap<DepKey, BTreeSet<u32>>,
-    /// 绑定消费者索引：来源 → 依赖它的挂载节点；`by_node` 是释放时的反向表。
-    ///
-    /// 与 `reverse`（memo 之间的依赖边）分开：这里只登记绑定/结构触发。
-    pub(crate) consumer_edges: BTreeMap<DepKey, Vec<crate::node::ConsumerRef>>,
-    consumer_nodes: BTreeMap<(TreeKey, NodeRef), Vec<DepKey>>,
     /// 待求值的值绑定节点与结构触发节点；来源写入/挂载时标脏。
     dirty_value_nodes: BTreeSet<(TreeKey, NodeRef)>,
     dirty_structure_nodes: BTreeSet<(TreeKey, NodeRef)>,
-    /// `memo_deps_unsettled` 的复用工作区；避免每次绑定检查都分配集合。
-    pub(crate) memo_walk_stack: RefCell<Vec<u32>>,
-    pub(crate) memo_walk_seen: RefCell<Vec<u32>>,
-    pub(crate) memo_poison_scratch: RefCell<Vec<u32>>,
-    pub(crate) memo_walk_stamp: Cell<u32>,
-    pub(crate) computing: Vec<crate::signal::ComputingFrame>,
     pub(crate) once_reads: u64,
     owners: BTreeMap<u32, OwnerRecord>,
     next_owner: u32,
@@ -1240,9 +1209,10 @@ pub struct RefreshReport {
     diagnostics: Vec<RuntimeDiagnostic>,
 }
 
-/// 已提交挂载树中的一个节点位置。
+/// 已提交挂载树中的一个节点位置（16 B `Copy` 句柄，支持 Phase 2 零借出刷新）。
 ///
 /// payload 下标指向 runtime 的 arena，只在所属挂载树存活期间有效。
+#[derive(Clone, Copy)]
 pub enum MountedNode {
     /// 文本节点；payload 是文本数据槽位。
     Text(u32),
@@ -1918,28 +1888,28 @@ pub struct StorageReport {
     pub free_memo_slots: usize,
     /// owner 记录数；普通元素不单独创建 owner，只有组件/Show/For/窗口/应用。
     pub owner_records: usize,
-    /// 已挂载 memo 的依赖条目总数。
+    /// 已挂载 memo 的存活双向依赖边总数。
     pub memo_deps_live: usize,
-    /// memo 依赖 arena 的条目存储长度；含已归还但尚未复用的区间。
+    /// `Link32` 双向依赖边 arena 的条目存储长度（含已归还空闲槽）。
     ///
-    /// soak 用它确认存储不按重算/churn 历史增长：同容量的列表复用同一
-    /// 区间，只有长度不同的列表会追加一次性区间。
+    /// soak 用它确认存储不按重算/churn 历史增长：原地 diff 复用稳定边，
+    /// 卸载后归还槽位进入空闲表，稳态容量保持有界。
     pub memo_deps_storage: usize,
-    /// memo 槽数组容量对应的字节数（48 B/槽）。
+    /// Memo SoA 槽数组（`MemoHot16`、`MemoValueSlot`、`memos_compute` 与消费者链头）容量字节数。
     pub memo_storage_bytes: usize,
-    /// memo 依赖 arena 条目容量对应的字节数。
+    /// `Link32` 双向依赖边 arena 容量字节数。
     pub memo_deps_storage_bytes: usize,
-    /// 响应式依赖表中被依赖来源的条目数。
+    /// 响应式图中存在存活订阅者的源桶数。
     pub dep_entries: usize,
-    /// memo 之间的依赖边（`State::reverse`）。
+    /// memo 依赖边总数（`LinkArena::live_entries`）。
     pub consumer_edges: usize,
     /// 绑定/结构触发消费者边与节点数；来源写入只沿这些边标脏。
     pub binding_consumer_edges: usize,
     /// 登记了绑定/结构消费者的节点数。
     pub binding_consumer_nodes: usize,
-    /// 字段写入尝试与失效代数条目；删除行后必须释放。
+    /// 活跃字段写尝试记录数（仅由编辑器消费者登记，删除行或卸载编辑器后回收）。
     pub field_write_entries: usize,
-    /// 值失效代数表的条目数；删除行与其字段后应回落。
+    /// 已推进过真实值版本的活跃来源数；删除行与其字段后应回落。
     pub write_epoch_entries: usize,
     /// 等待值阶段结束后清理的删除行；没有已提交界面时在 turn 收尾结算。
     pub pending_row_purges: usize,

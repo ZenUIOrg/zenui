@@ -452,9 +452,12 @@ impl ElementRef {
         if borrowed.element_ref_cell(self.id()).is_err() {
             return;
         }
-        // 只记录依赖边，由 `finish_memo`/`abort_memo` 统一维护 `subtree_structure.watchers`，
+        // 仅在活跃 `Eval` 帧中登记依赖，由 `commit_memo_links` 统一维护观察者集合，
         // 避免 compute panic 或中止时留下孤立观察者。
-        borrowed.note_dep(crate::context::DepKey::SubtreeStructure(self.slot));
+        borrowed.reactive.ensure_subtree_slot(self.slot);
+        borrowed.reactive.note_dep_if_eval(
+            crate::reactive::compact_dep::CompactDep::subtree_structure(self.slot),
+        );
     }
 
     /// 请求关闭引用元素所在的窗口；遵循窗口目录的关闭策略。

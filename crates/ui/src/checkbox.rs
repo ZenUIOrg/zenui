@@ -163,16 +163,16 @@ impl CheckboxValue {
             } => {
                 if indeterminate
                     .as_ref()
-                    .and_then(|r| r.clone().read_once().ok())
+                    .and_then(|r| r.read_once().ok())
                     .unwrap_or(false)
                 {
                     CheckedState::Indeterminate
                 } else {
-                    CheckedState::from(checked.clone().read_once().unwrap_or(false))
+                    CheckedState::from(checked.read_once().unwrap_or(false))
                 }
             }
             CheckboxSource::ControlledState(state) => {
-                state.clone().read_once().unwrap_or(CheckedState::Unchecked)
+                state.read_once().unwrap_or(CheckedState::Unchecked)
             }
         }
     }
@@ -186,18 +186,17 @@ impl CheckboxValue {
             } => {
                 if indeterminate
                     .as_ref()
-                    .and_then(|r| r.clone().read_tracked().ok())
+                    .and_then(|r| r.read_tracked().ok())
                     .unwrap_or(false)
                 {
                     CheckedState::Indeterminate
                 } else {
-                    CheckedState::from(checked.clone().read_tracked().unwrap_or(false))
+                    CheckedState::from(checked.read_tracked().unwrap_or(false))
                 }
             }
-            CheckboxSource::ControlledState(state) => state
-                .clone()
-                .read_tracked()
-                .unwrap_or(CheckedState::Unchecked),
+            CheckboxSource::ControlledState(state) => {
+                state.read_tracked().unwrap_or(CheckedState::Unchecked)
+            }
         }
     }
 }

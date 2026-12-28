@@ -201,12 +201,15 @@ fn dirty_memos_does_not_accumulate_duplicates_on_repeated_panic_retry() {
         let _ = app.click_label("step");
     }
     let state = app.state.borrow();
-    let unique: std::collections::HashSet<u32> = state.dirty_memos.iter().copied().collect();
-    assert_eq!(
-        state.dirty_memos.len(),
-        unique.len(),
-        "dirty_memos must never contain duplicate memo IDs: {:?}",
-        state.dirty_memos
+    assert!(
+        state.reactive.stack.is_empty(),
+        "reactive evaluation stack must drain cleanly after repeated panics"
+    );
+    assert!(
+        state.reactive.memos_hot.iter().all(|hot| {
+            hot.disposed() || hot.state() == crate::reactive::graph::MemoState::Clean
+        }),
+        "panicking memo must settle cleanly to Clean(Panicked) without leaving active or dirty slots"
     );
 }
 
@@ -276,8 +279,8 @@ fn memo_try_ready_mode_maintains_in_dirty_queue_dedup_on_two_hop_chain() {
                     vec![
                         semantic_label("trigger"),
                         on_click(move |_| {
-                            // 构造未结算两跳读取（`memo_try_ready_mode`）后再触发第二依赖失效：
-                            // `dirty_memos` 严禁出现重复条目。
+                            // 构造未结算两跳读取后再触发第二依赖失效：
+                            // 结算后不得残留活跃帧或未收敛脏槽。
                             s1.set(s1.get() + 1);
                             let _ = leaf.try_get();
                             s2.set(s2.get() + 1);
@@ -295,12 +298,15 @@ fn memo_try_ready_mode_maintains_in_dirty_queue_dedup_on_two_hop_chain() {
         let _ = app.click_label("trigger");
     }
     let state = app.state.borrow();
-    let unique: std::collections::HashSet<u32> = state.dirty_memos.iter().copied().collect();
-    assert_eq!(
-        state.dirty_memos.len(),
-        unique.len(),
-        "dirty_memos must never contain duplicates after memo_try_ready_mode: {:?}",
-        state.dirty_memos
+    assert!(
+        state.reactive.stack.is_empty(),
+        "reactive evaluation stack must drain cleanly after two-hop chain panics"
+    );
+    assert!(
+        state.reactive.memos_hot.iter().all(|hot| {
+            hot.disposed() || hot.state() == crate::reactive::graph::MemoState::Clean
+        }),
+        "all memos on two-hop chain must settle cleanly without lingering dirty state"
     );
 }
 

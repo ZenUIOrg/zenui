@@ -5,10 +5,33 @@ use zenui_presentation::PresentationKey;
 fn fixed_layouts_match_the_arena_contract() {
     assert_eq!(std::mem::size_of::<NodeSlot>(), 64);
     assert!(std::mem::size_of::<ElementData>() <= 96);
-    assert_eq!(std::mem::size_of::<ConsumerRef>(), 16);
+    assert_eq!(
+        std::mem::size_of::<crate::reactive::consumer_arena::ConsumerLink>(),
+        32
+    );
+    assert_eq!(
+        std::mem::size_of::<crate::reactive::link_arena::Link32>(),
+        32
+    );
+    assert_eq!(
+        std::mem::size_of::<crate::reactive::compact_dep::CompactDep>(),
+        4
+    );
     assert_eq!(std::mem::size_of::<Option<NodeRef>>(), 8);
     assert_eq!(std::mem::size_of::<PresentationKey>(), 8);
-    assert_eq!(std::mem::size_of::<crate::signal::MemoCell>(), 48);
+    assert_eq!(std::mem::size_of::<crate::reactive::graph::MemoHot16>(), 16);
+    assert_eq!(
+        std::mem::size_of::<crate::reactive::graph::MemoValueSlot>(),
+        32
+    );
+    assert_eq!(
+        std::mem::size_of::<crate::reactive::graph::SignalHot16>(),
+        16
+    );
+    assert_eq!(
+        std::mem::size_of::<crate::reactive::graph::SignalCold>(),
+        32
+    );
 }
 
 /// 与 [`BindingSlot`] 相同的字段，去掉跳过求值的源代数。

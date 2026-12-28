@@ -580,7 +580,7 @@ pub fn SwitchThumb(
     let checked_r = core.checked_read();
     let unchecked_r = {
         let c = checked_r.clone();
-        Read::from(memo(move || !c.clone().read_tracked().unwrap_or(false)))
+        Read::from(memo(move || !c.read_tracked().unwrap_or(false)))
     };
     let mut part = PartContext::new()
         .attr(semantic_role(Role::Presentation))

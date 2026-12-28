@@ -143,6 +143,8 @@ pub struct MemoState {
 /// 只借用当前安装的 `State`，不触发 owner 释放批次：oracle 在验证期间
 /// 观察生产状态，不能因为读取顺序改变 disposals 的结算时机。
 pub fn memo_state(runtime: u32, id: u32) -> Option<MemoState> {
+    use crate::reactive::graph::{MemoOutcome, MemoState as EngineMemoState};
+
     let state =
         crate::context::current_state().expect("state access requires an installed ZenUI runtime");
     let state = state.borrow();
@@ -150,21 +152,58 @@ pub fn memo_state(runtime: u32, id: u32) -> Option<MemoState> {
         state.id, runtime,
         "a handle from another ZenUI Runtime must not access this one"
     );
-    state.memos.get(id as usize).map(|cell| MemoState {
-        compute: cell.compute.clone(),
-        value: cell.value.clone(),
-        generation: cell.generation,
-        dirty: cell.word.dirty(),
-        disposed: cell.word.disposed(),
-        poisoned: cell.word.poisoned(),
+    let idx = id as usize;
+    let hot = *state.reactive.memos_hot.get(idx)?;
+    let compute: Option<Rc<dyn MemoCompute>> = state.reactive.memos_compute[idx]
+        .as_ref()
+        .map(|slot| Rc::clone(slot) as Rc<dyn MemoCompute>);
+    let value = state.reactive.memos_value[idx].last_good.to_rc_any();
+    let dirty = match hot.state() {
+        EngineMemoState::Dirty => true,
+        EngineMemoState::Check => {
+            // Check 节点仅在任一依赖已失效或非 Clean 时对外呈 dirty，与惰性验证语义一致。
+            let mut stale = false;
+            let mut link = hot.deps_head();
+            while link != crate::reactive::LINK_NONE {
+                let entry = state.reactive.links.get(link);
+                link = entry.next_dep;
+                if let Some(dep) = entry.dep {
+                    if state.reactive.dep_is_disposed(dep)
+                        || state.reactive.dep_version(dep) != entry.seen_version
+                    {
+                        stale = true;
+                        break;
+                    }
+                    if let Some(dep_memo) = dep.as_memo()
+                        && state
+                            .reactive
+                            .memos_hot
+                            .get(dep_memo as usize)
+                            .is_some_and(|m| m.state() != EngineMemoState::Clean)
+                    {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
+            stale
+        }
+        _ => false,
+    };
+    Some(MemoState {
+        compute,
+        value,
+        generation: hot.generation,
+        dirty,
+        disposed: hot.disposed(),
+        poisoned: matches!(hot.outcome(), MemoOutcome::Panicked | MemoOutcome::Cycle),
     })
 }
 
 /// 把一个存活 memo 标记为未结算；用于证明 oracle 能检测 dirty 的 memo。
 pub fn set_memo_dirty(runtime: &Runtime, id: u32) {
-    runtime.state.borrow_mut().memos[id as usize]
-        .word
-        .set_dirty(true);
+    runtime.state.borrow_mut().reactive.memos_hot[id as usize]
+        .set_state(crate::reactive::graph::MemoState::Dirty);
 }
 
 /// 被拒绝的隐式创建使用的哨兵槽位。

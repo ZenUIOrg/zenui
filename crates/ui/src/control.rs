@@ -41,8 +41,8 @@ impl BoolProp {
         match &self.0 {
             BoolPropInner::Static(value) => *value,
             BoolPropInner::Signal(signal) => signal.try_get().unwrap_or(fallback),
-            BoolPropInner::Memo(memo) => memo.try_get_strict().unwrap_or(fallback),
-            BoolPropInner::Read(read) => read.clone().read_tracked_strict().unwrap_or(fallback),
+            BoolPropInner::Memo(memo) => memo.try_get().unwrap_or(fallback),
+            BoolPropInner::Read(read) => read.read_tracked().unwrap_or(fallback),
         }
     }
 
@@ -52,8 +52,8 @@ impl BoolProp {
         match &self.0 {
             BoolPropInner::Static(value) => *value,
             BoolPropInner::Signal(signal) => signal.try_get_once().unwrap_or(fallback),
-            BoolPropInner::Memo(memo) => memo.try_get_once_strict().unwrap_or(fallback),
-            BoolPropInner::Read(read) => read.clone().read_once_strict().unwrap_or(fallback),
+            BoolPropInner::Memo(memo) => memo.try_get_once().unwrap_or(fallback),
+            BoolPropInner::Read(read) => read.read_once().unwrap_or(fallback),
         }
     }
 
@@ -115,7 +115,7 @@ impl DirectionProp {
             DirectionPropInner::Static(value) => *value,
             DirectionPropInner::Signal(signal) => signal.try_get().unwrap_or(Direction::Ltr),
             DirectionPropInner::Memo(memo) => memo.try_get().unwrap_or(Direction::Ltr),
-            DirectionPropInner::Read(read) => read.clone().read_tracked().unwrap_or(Direction::Ltr),
+            DirectionPropInner::Read(read) => read.read_tracked().unwrap_or(Direction::Ltr),
         }
     }
 
@@ -125,7 +125,7 @@ impl DirectionProp {
             DirectionPropInner::Static(value) => *value,
             DirectionPropInner::Signal(signal) => signal.try_get_once().unwrap_or(Direction::Ltr),
             DirectionPropInner::Memo(memo) => memo.try_get_once().unwrap_or(Direction::Ltr),
-            DirectionPropInner::Read(read) => read.clone().read_once().unwrap_or(Direction::Ltr),
+            DirectionPropInner::Read(read) => read.read_once().unwrap_or(Direction::Ltr),
         }
     }
 

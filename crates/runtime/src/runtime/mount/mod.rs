@@ -8,6 +8,8 @@
 mod bindings;
 mod refresh;
 
+pub(super) use refresh::ValueWalkBuf;
+
 use super::input::*;
 use super::observe::*;
 use super::state::*;
@@ -558,8 +560,8 @@ impl Runtime {
                         let adjusted_idx = insert_idx + static_inserted;
                         match source {
                             zenui_view::DynamicClassSource::Text(read) => {
-                                if matches!(read, Read::Dynamic(_)) {
-                                    let initial_sheet = match read.clone().read_once() {
+                                if !read.is_static() {
+                                    let initial_sheet = match read.read_once() {
                                         Ok(initial_text) => {
                                             style_mount::compile_dynamic_class_sheet(
                                                 &initial_text,
@@ -588,8 +590,8 @@ impl Runtime {
                                 }
                             }
                             zenui_view::DynamicClassSource::Sheet(read) => {
-                                if matches!(read, Read::Dynamic(_)) {
-                                    let initial_sheet = match read.clone().read_once() {
+                                if !read.is_static() {
+                                    let initial_sheet = match read.read_once() {
                                         Ok(sheet) if !sheet.is_empty() => Some(sheet),
                                         _ => None,
                                     };

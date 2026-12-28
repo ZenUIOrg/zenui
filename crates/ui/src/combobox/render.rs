@@ -320,7 +320,7 @@ fn row(inner: &Rc<ComboboxInner>, index: usize) -> PlanNode {
     let slot = &inner.options[index];
     let slot_disabled = slot.disabled;
     let view = inner.view;
-    let highlighted: Read<bool> = Read::from(memo(move || view.get().active == Some(index)));
+    let highlighted: Read<bool> = Read::from(memo(move || view.with(|v| v.active == Some(index))));
     let disabled: Read<bool> = Read::from(memo({
         let inner = Rc::clone(inner);
         move || inner.is_disabled() || slot_disabled
@@ -342,7 +342,7 @@ fn row(inner: &Rc<ComboboxInner>, index: usize) -> PlanNode {
         }),
     ];
     if inner.policy == CommitPolicy::Selection {
-        let selected: Read<bool> = Read::from(memo(move || view.get().is_selected(index)));
+        let selected: Read<bool> = Read::from(memo(move || view.with(|v| v.is_selected(index))));
         attrs.push(semantic_state(AttrKey::Selected, selected));
         attrs.push(on_change({
             let inner = Rc::clone(inner);

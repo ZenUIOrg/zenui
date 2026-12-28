@@ -2928,46 +2928,41 @@ fn equal_store_writes_do_not_bump_field_or_row_dependencies() {
         crate::store::COMPLETED_FIELD,
         Some(id.key()),
     );
-    let fields = [DepKey::Field(title), DepKey::Field(completed)];
-    let rows = [
-        DepKey::Rows(filter_slot(Filter::All)),
-        DepKey::Rows(filter_slot(Filter::Active)),
-        DepKey::Rows(filter_slot(Filter::Completed)),
+    let title_ck = crate::reactive::compact_dep::CompactFieldKey::from_field_key(title);
+    let completed_ck = crate::reactive::compact_dep::CompactFieldKey::from_field_key(completed);
+    let row_slots = [
+        filter_slot(Filter::All) as usize,
+        filter_slot(Filter::Active) as usize,
+        filter_slot(Filter::Completed) as usize,
     ];
-    let before: Vec<u64> = {
-        let state = app.state.borrow();
-        fields
-            .iter()
-            .chain(rows.iter())
-            .map(|key| state.write_epochs.get(key).copied().unwrap_or(0))
-            .collect()
+    let snapshot_versions = |state: &State| -> Vec<u64> {
+        let mut v = vec![
+            state.reactive.fields.version_of_key(title_ck),
+            state.reactive.fields.version_of_key(completed_ck),
+        ];
+        for slot in row_slots {
+            v.push(state.reactive.rows_versions[slot]);
+        }
+        v
     };
+    let before = snapshot_versions(&app.state.borrow());
     let revision = app.presentation_revision_of(window).expect("revision");
-    let attempts = {
-        let state = app.state.borrow();
-        [
-            state.field_write_epoch(title),
-            state.field_write_epoch(completed),
-        ]
-    };
     let io_writes = app.counters().io_writes;
 
     app.click_label("equal").expect("equal writes are allowed");
     {
         let state = app.state.borrow();
-        let after: Vec<u64> = fields
-            .iter()
-            .chain(rows.iter())
-            .map(|key| state.write_epochs.get(key).copied().unwrap_or(0))
-            .collect();
+        let after = snapshot_versions(&state);
         assert_eq!(after, before, "equal writes bump no field or row epoch");
-        assert!(
-            state.field_write_epoch(title) > attempts[0],
-            "the title write attempt is still recorded"
+        assert_eq!(
+            state.field_write_epoch(title),
+            0,
+            "plain text binding without an editor allocates no write-attempt history"
         );
-        assert!(
-            state.field_write_epoch(completed) > attempts[1],
-            "the completed write attempt is still recorded"
+        assert_eq!(
+            state.field_write_epoch(completed),
+            0,
+            "unobserved field allocates no write-attempt history"
         );
     }
     assert_eq!(
@@ -3353,12 +3348,13 @@ fn dispose_width_source(app: &Runtime, clear_current: bool) {
         slot.fault = None;
     }
     state
-        .signals
+        .reactive
+        .signals_hot
         .get_mut(source.id as usize)
         .expect("the width signal")
-        .disposed = true;
+        .set_disposed(true);
     // 复刻生产释放路径：卸载消费者边并让绑定重新求值。
-    state.detach_source_consumers(DepKey::Signal(source.id));
+    state.detach_source_consumers(crate::reactive::compact_dep::CompactDep::signal(source.id));
 }
 
 #[test]
@@ -3447,16 +3443,13 @@ fn a_first_failed_for_evaluation_mounts_an_empty_row_set() {
         // 注入“首次求值前源已释放”：没有最后值，也没有可重算的 compute。
         slot.current = None;
         slot.fault = None;
-        let memo = state
-            .memos
-            .get_mut(source.id as usize)
-            .expect("the For memo cell");
-        memo.word.set_disposed(true);
-        memo.compute = None;
-        memo.value = None;
-        memo.word.set_dirty(true);
-        memo.word.set_poisoned(false);
-        state.detach_source_consumers(DepKey::Memo(source.id));
+        let idx = source.id as usize;
+        state.reactive.memos_hot[idx].set_disposed(true);
+        state.reactive.memos_hot[idx].set_state(crate::reactive::graph::MemoState::Dirty);
+        state.reactive.memos_hot[idx].set_outcome(crate::reactive::graph::MemoOutcome::Uninit);
+        state.reactive.memos_compute[idx] = None;
+        state.reactive.memos_value[idx].last_good = crate::reactive::value_slot::ValueSlot::Empty;
+        state.detach_source_consumers(crate::reactive::compact_dep::CompactDep::memo(source.id));
     }
 
     let report = app.refresh().expect("refresh");
@@ -3507,8 +3500,8 @@ fn a_disposed_for_source_keeps_the_committed_rows() {
         // 槽位没有最后值，但已提交投影仍在：失败帧必须保留它。
         slot.current = None;
         slot.fault = None;
-        state.memos[source.id as usize].word.set_disposed(true);
-        state.detach_source_consumers(DepKey::Memo(source.id));
+        state.reactive.memos_hot[source.id as usize].set_disposed(true);
+        state.detach_source_consumers(crate::reactive::compact_dep::CompactDep::memo(source.id));
     }
 
     let report = app
@@ -3580,8 +3573,10 @@ fn a_faulting_for_source_keeps_the_committed_projection() {
             .todo_store
             .update(b, |row| row.title = String::from("bb"))
             .expect("heal b");
-        state.memos[memo_id].word.set_disposed(true);
-        state.detach_source_consumers(DepKey::Memo(memo_id as u32));
+        state.reactive.memos_hot[memo_id].set_disposed(true);
+        state.detach_source_consumers(crate::reactive::compact_dep::CompactDep::memo(
+            memo_id as u32,
+        ));
     }
 
     let report = app.refresh().expect("a fault keeps the committed rows");

@@ -131,12 +131,14 @@ impl SliderCore {
         let values_read = {
             let src = source.clone();
             Read::from(memo(move || {
-                let raw = if src.is_controlled() {
-                    src.read_tracked()
+                if src.is_controlled() {
+                    let raw = src.read_tracked();
+                    normalize_values(&raw, range)
                 } else {
-                    local_values.try_get().unwrap_or_default()
-                };
-                normalize_values(&raw, range)
+                    local_values
+                        .try_with(|raw| normalize_values(raw, range))
+                        .unwrap_or_else(|_| normalize_values(&[], range))
+                }
             }))
         };
         let disabled_read = disabled.as_fail_closed_read();
@@ -249,12 +251,14 @@ impl SliderCore {
     }
 
     pub(crate) fn values_tracked(&self) -> Vec<f64> {
-        let raw = if self.source.is_controlled() {
-            self.source.read_tracked()
+        if self.source.is_controlled() {
+            let raw = self.source.read_tracked();
+            normalize_values(&raw, self.range)
         } else {
-            self.local_values.try_get().unwrap_or_default()
-        };
-        normalize_values(&raw, self.range)
+            self.local_values
+                .try_with(|raw| normalize_values(raw, self.range))
+                .unwrap_or_else(|_| normalize_values(&[], self.range))
+        }
     }
 
     pub(crate) fn format_one(&self, value: f64) -> String {

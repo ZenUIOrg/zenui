@@ -22,6 +22,7 @@ mod alloc;
 mod baseline;
 mod fingerprint;
 mod harness;
+mod reactive_workloads;
 mod workloads;
 
 use std::path::{Path, PathBuf};
