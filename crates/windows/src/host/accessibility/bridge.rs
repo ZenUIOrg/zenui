@@ -53,13 +53,15 @@ fn publish_accessibility_for(window: &WindowHost, snapshot: &PresentationSnapsho
         Some((build_id, generation, window.enabled, window.title.clone()));
 }
 
-/// 退出 `WM_EXITSIZEMOVE` 模态缩放循环后补发被延后的无障碍树发布。
+/// 退出 `WM_EXITSIZEMOVE` 模态缩放或滚动条拖动后补发被延后的无障碍树发布。
 pub(in crate::host) fn flush_deferred_accessibility(
     runtime: &zenui_runtime::Runtime,
     window: &WindowHost,
 ) {
     if window.a11y_suppressed
         || window.close_requested
+        || window.in_size_move
+        || window.scrollbar_drag.is_some()
         || !runtime.window_visible(window.ctx)
         || !(window.uia_active || crate::host::uia_clients_listening())
     {
@@ -92,7 +94,10 @@ pub(in crate::host) fn commit_scene(
         *window.a11y_published_meta.borrow_mut() = None;
     } else {
         window.a11y_suppressed = false;
-        if !window.in_size_move && (window.uia_active || crate::host::uia_clients_listening()) {
+        if !window.in_size_move
+            && window.scrollbar_drag.is_none()
+            && (window.uia_active || crate::host::uia_clients_listening())
+        {
             publish_accessibility_for(window, snapshot, &scene);
         }
     }

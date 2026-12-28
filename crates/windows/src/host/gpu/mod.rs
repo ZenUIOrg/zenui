@@ -1425,6 +1425,7 @@ impl Host {
         )> = None;
         let mut scene = if let Some(point) = window.pointer
             && !window.in_size_move
+            && window.scrollbar_drag.is_none()
         {
             let sig = window_non_pointer_env_sig(
                 window,
@@ -1555,6 +1556,9 @@ impl Host {
             if !window.in_size_move {
                 window.hover_convergence.reset();
             }
+            if window.scrollbar_drag.is_some() {
+                window.hovered = None;
+            }
             refresh_interaction_paths(snapshot, window, kb_pressed);
             sync_motion_clock(window, motion_now, motion_delta);
             build_once(self, window, delta)?
@@ -1562,6 +1566,9 @@ impl Host {
         // 仅在收敛提交的最终场景上采用滚动偏移，杜绝被丢弃的试探 Pass 污染宿主滚动状态与环境代际。
         adopt_scroll_offset(window, &scene, requested_scroll);
         adopt_container_offsets(window, &scene);
+        if let Some(drag) = window.scrollbar_drag.as_mut() {
+            drag.drag_env_generation = window.env_generation;
+        }
         window.smooth_scroll.retain_containers(|target| {
             scene
                 .scroll_container(target)

@@ -841,16 +841,7 @@ impl Host {
     pub(super) fn menu_loop_entered(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         self.in_message_batch = false;
         let pressed = window.pressed.take().is_some();
-        let dragging = if let Some(drag) = window.scrollbar_drag.take() {
-            if drag.scrolled
-                && let Some(node) = drag.target
-            {
-                queue_scroll_event(window, node, false, true);
-            }
-            true
-        } else {
-            false
-        };
+        let dragging = self.abort_scrollbar_drag(window);
         let hovered = window.hovered.take().is_some();
         window.pointer = None;
         window.tracking_leave = false;

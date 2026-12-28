@@ -149,6 +149,9 @@ fn window_cursor(runtime: &Runtime, window: &WindowHost) -> Cursor {
     if window.close_requested || !window.enabled || !runtime.window_visible(window.ctx) {
         return Cursor::Default;
     }
+    if window.scrollbar_drag.is_some() {
+        return Cursor::Default;
+    }
     let Some(scene) = window.scene.as_ref() else {
         return Cursor::Default;
     };

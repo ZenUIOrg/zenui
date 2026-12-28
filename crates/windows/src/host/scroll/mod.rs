@@ -200,6 +200,7 @@ impl Host {
         window: &mut WindowHost,
         bar: Scrollbar,
         point: Point,
+        pointer_id: u32,
     ) -> Result<(), HostError> {
         // 上一次拖动只会在捕获丢失后留下；按下总是重新开始一次手势。
         window.scrollbar_drag = None;
@@ -232,6 +233,8 @@ impl Host {
                 axis: bar.axis(),
                 grab,
                 scrolled: false,
+                pointer_id,
+                drag_env_generation: window.env_generation,
             });
             return Ok(());
         }
@@ -337,6 +340,9 @@ impl Host {
         window.smooth_scroll.cancel(drag.target);
         if next != current {
             self.scroll_container_to(window, drag.target, next);
+            if let Some(active_drag) = window.scrollbar_drag.as_mut() {
+                active_drag.drag_env_generation = window.env_generation;
+            }
         }
         Ok(())
     }
@@ -376,9 +382,15 @@ impl Host {
         {
             queue_scroll_event(window, node, false, true);
         }
+        crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
         window.release_capture = true;
         window.paint_requested = true;
         true
+    }
+
+    /// 异常中断 thumb 拖动（取消、失焦、捕获丢失或进入菜单）：排入 `scrollend` 并补发无障碍树。
+    pub(super) fn abort_scrollbar_drag(&self, window: &mut WindowHost) -> bool {
+        abort_scrollbar_drag_with(&self.runtime, window)
     }
 
     /// 接收组件能力的滚动请求。
@@ -1170,13 +1182,32 @@ pub(super) fn queue_scroll_event(
     }
 }
 
-/// 一次滚动条拖动：目标容器、轴、沿轴抓取偏移与是否产生过滚动。
+/// 异常中断滚动条拖动：按独立 `&Runtime` 借用排入 `scrollend` 并补发被延后的无障碍树。
+pub(super) fn abort_scrollbar_drag_with(
+    runtime: &zenui_runtime::Runtime,
+    window: &mut WindowHost,
+) -> bool {
+    let Some(drag) = window.scrollbar_drag.take() else {
+        return false;
+    };
+    if drag.scrolled
+        && let Some(node) = drag.target
+    {
+        queue_scroll_event(window, node, false, true);
+    }
+    crate::host::accessibility::flush_deferred_accessibility(runtime, window);
+    true
+}
+
+/// 一次滚动条拖动：目标容器、轴、沿轴抓取偏移、是否产生过滚动、发起指针 ID 与最近一次同步的环境代际。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ScrollbarDrag {
     pub(super) target: Option<NodeId>,
     pub(super) axis: ScrollAxis,
     pub(super) grab: f32,
     pub(super) scrolled: bool,
+    pub(super) pointer_id: u32,
+    pub(super) drag_env_generation: u64,
 }
 
 /// 宿主当前保存的容器偏移；根只有垂直轴。

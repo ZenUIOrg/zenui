@@ -1388,6 +1388,8 @@ fn entering_the_menu_loop_cancels_composition_and_pointer_transients() {
             axis: ScrollAxis::Vertical,
             grab: 2.0,
             scrolled: false,
+            pointer_id: 1,
+            drag_env_generation: window.env_generation,
         });
         window.tracking_leave = true;
         // 安全：捕获属于这个测试窗口；松开或窗口销毁时清除。

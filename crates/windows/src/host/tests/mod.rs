@@ -70,5 +70,6 @@ mod node_context_menu;
 mod pointer;
 mod preferences;
 mod scroll_extensions;
+mod scrollbar_drag;
 mod soak;
 mod support;

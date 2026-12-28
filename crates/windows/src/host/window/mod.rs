@@ -852,9 +852,27 @@ impl Host {
                 | WM_KEYDOWN
                 | WM_SYSKEYDOWN
         ) {
-            // 输入必须命中当前滚动偏移的场景；surface 被遮挡时渲染可能没有
-            // 更新 `window.scene`，这里先补一次只重建、不呈现的同步。
-            self.refresh_input_scene(window)?;
+            let skip_input_scene_refresh = matches!(message, WM_MOUSEMOVE | WM_POINTERUPDATE)
+                && window.scrollbar_drag.is_some_and(|drag| {
+                    let rev = self
+                        .runtime
+                        .presentation_revision_of(window.ctx)
+                        .unwrap_or(window.snapshot_revision);
+                    window.scene.as_ref().is_some_and(|scene| {
+                        scene.cache_key().snapshot_revision() == rev
+                            && window.env_generation == drag.drag_env_generation
+                            && !window.reveal_requested
+                            && window.reveal_node.is_none()
+                    })
+                });
+            if !skip_input_scene_refresh {
+                // 输入必须命中当前滚动偏移的场景；surface 被遮挡时渲染可能没有
+                // 更新 `window.scene`，这里先补一次只重建、不呈现的同步。
+                self.refresh_input_scene(window)?;
+                if let Some(drag) = window.scrollbar_drag.as_mut() {
+                    drag.drag_env_generation = window.env_generation;
+                }
+            }
         }
         if matches!(
             message,
@@ -862,7 +880,8 @@ impl Host {
         ) {
             self.pointer_message(window, message, wparam)
         } else if message == WM_POINTERCAPTURECHANGED {
-            self.capture_lost(window)
+            let pointer_id = (wparam.0 & 0xFFFF) as u32;
+            self.pointer_capture_lost(window, pointer_id)
         } else if matches!(message, WM_POINTERWHEEL | WM_POINTERHWHEEL) {
             self.pointer_wheel(window, wparam, message)
         } else if message == WM_LBUTTONDOWN {
@@ -1064,6 +1083,20 @@ impl Host {
         }
     }
 
+    /// 响应系统 `WM_CANCELMODE`：一并退出模态缩放与滚动条拖动，补发延后的无障碍树。
+    pub(super) fn cancel_mode(&mut self, hwnd: HWND) {
+        self.set_in_size_move(hwnd, false);
+        let Some(key) = self.key_for(hwnd) else {
+            return;
+        };
+        if let Some(window) = self.windows.get_mut(key)
+            && crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, window)
+        {
+            window.release_capture = true;
+            window.paint_requested = true;
+        }
+    }
+
     /// `WM_PAINT` 的宿主处理；错误留给消息循环返回。
     pub(super) fn paint(&mut self, hwnd: HWND) {
         let Some(key) = self.key_for(hwnd) else {
@@ -1259,22 +1292,19 @@ impl Host {
         }
     }
 
+    pub(super) fn has_dirty_scrollbar_drag(&self) -> bool {
+        self.windows
+            .values()
+            .any(|window| window.scrollbar_drag.is_some() && window.paint_requested)
+    }
+
     pub(super) fn clear_pressed_except(&mut self, key: &'static str) {
         for (other_key, other) in &mut self.windows {
             if *other_key == key {
                 continue;
             }
             let pressed = other.pressed.take().is_some();
-            let drag = if let Some(drag) = other.scrollbar_drag.take() {
-                if drag.scrolled
-                    && let Some(node) = drag.target
-                {
-                    queue_scroll_event(other, node, false, true);
-                }
-                true
-            } else {
-                false
-            };
+            let drag = crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, other);
             if pressed || drag {
                 other.paint_requested = true;
             }
@@ -1534,6 +1564,8 @@ impl Host {
         window.enabled = enabled;
         if !enabled {
             let was_size_move = std::mem::replace(&mut window.in_size_move, false);
+            let was_scrollbar_drag =
+                crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, window);
             window.staged_resize_frame = None;
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
@@ -1545,7 +1577,7 @@ impl Host {
             let had_offload = !window.offload.realized_ids().is_empty();
             window.motion_clock = None;
             window.clear_pointer_transients();
-            if was_size_move {
+            if was_size_move && !was_scrollbar_drag {
                 crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
             }
             if had_offload {

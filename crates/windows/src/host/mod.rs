@@ -145,9 +145,7 @@ use crate::host::input::pointer_point;
 pub(crate) use crate::host::input::post_drop_drain;
 #[cfg(test)]
 use crate::host::preferences::{WHEEL_PAGESCROLL, sample_system_preferences, wheel_lines_from};
-use crate::host::scroll::{
-    PendingScrollEvent, ScrollbarDrag, WheelLines, WheelScroll, queue_scroll_event,
-};
+use crate::host::scroll::{PendingScrollEvent, ScrollbarDrag, WheelLines, WheelScroll};
 #[cfg(test)]
 use crate::host::scroll::{percent_offset, scrollbar_drag_offset};
 #[cfg(test)]
