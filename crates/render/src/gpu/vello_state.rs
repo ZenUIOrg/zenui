@@ -1,10 +1,9 @@
-//! 惰性初始化的 `vello_gpu` 后端状态包装（`#![forbid(unsafe_code)]`）。
+//! 惰性初始化的 `vello_gpu` 过渡后端状态包装（`#![forbid(unsafe_code)]`）。
 //!
-//! 常规纯 SDF 桌面界面（矩形、圆角、边框、线性渐变、阴影、单色字形、旋转矢量图标、
-//! 非嵌套不透明度组与滚动条）完全不触发 [`VelloState::new`]，从而彻底省去 15 条 `vello_gpu`
-//! WGSL 着色器编译、4 MiB+ 字形图集与深度/暂存缓冲的冷启动时间与常驻显存/内存开销。
-//! 仅当页面真实命中复杂回退特性（图像、COLR/CBDT 彩色字形、CSS `filter`/`backdrop-filter`、
-//! `mask`、`clip-path`、`mix-blend-mode` 等）时按需创建。
+//! 所有常规桌面 UI 与高级矢量/裁剪/混合/隔离层/模糊阴影主通道帧均由原生 Tier-0 SDF +
+//! Tier-1 `SparseStrips` + `IsolationLayerEngine` 完成，完全不触发 [`VelloState::new`]；
+//! 仅当页面命中尚未迁移至 Render-Graph v3 单提交图的离屏 `filter`/`backdrop-filter`/`mask`
+//! 效果组时按需创建，用于驱动既有离屏子图渲染。
 
 use vello_gpu::{MemorySettings, RenderSettings, SizeU16};
 use zenui_gpu::RenderDevice;
@@ -12,12 +11,10 @@ use zenui_gpu::RenderDevice;
 use super::RenderTargetConfig;
 use super::wgpu_backend::WgpuDevice;
 
-/// 惰性初始化的 `vello_gpu` 渲染器、资源池与复用场景编码缓冲。
+/// 惰性初始化的 `vello_gpu` 离屏滤镜/背景滤镜过渡渲染器与资源池。
 pub(super) struct VelloState {
     pub(super) renderer: vello_gpu::Renderer,
     pub(super) resources: vello_gpu::Resources,
-    /// 跨帧复用的主场景编码缓冲，通过 `reset`/`reset_and_resize` 避免每帧重新分配 `StripStorage`。
-    pub(super) main_scene: vello_gpu::Scene,
 }
 
 impl VelloState {
@@ -30,11 +27,9 @@ impl VelloState {
             &config.vello(),
             settings,
         );
-        let main_scene = vello_gpu::Scene::new(config.width.max(1), config.height.max(1));
         Self {
             renderer,
             resources,
-            main_scene,
         }
     }
 }

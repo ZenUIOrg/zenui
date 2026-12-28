@@ -445,7 +445,7 @@ pub(super) fn encode_external_surface_lease_draw(
         opacity_class: TargetOpacityClass::OpaqueScanout,
     });
     recorder.set_pipeline(image_pipeline);
-    recorder.set_bind_slots(0, vp_bg, &[]);
+    recorder.set_bind_slots(0, vp_bg, &[0]);
     recorder.set_bind_slots(1, ext_bg, &[]);
     recorder.set_vertex_buffer(0, inst_buf, 0, None);
     recorder.draw(0..4, 0..1);
@@ -718,6 +718,46 @@ impl ImageTextureCache {
             out.insert(id, bg);
         }
         out
+    }
+
+    /// 查询指定已上传图像纹理的物理尺寸（供 `SparseStrips` 图像画刷构造仿射 UV）。
+    pub(super) fn image_dimensions(&self, texture_id: u64) -> Option<(u32, u32)> {
+        let entry = self.images.get(&texture_id)?;
+        Some((entry.lease.desc().width, entry.lease.desc().height))
+    }
+
+    /// 按需为单个指定图像准备或复用 `@group(1)`/`@group(2)` 绑定组。
+    pub(super) fn prepare_single_bind_group(
+        &mut self,
+        backend: &WgpuDevice,
+        atlas_bgl: BindSlotLayoutId,
+        samplers: &SharedAtlasSamplers,
+        texture_id: u64,
+    ) -> Option<BindGroupId> {
+        let entry = self.images.get_mut(&texture_id)?;
+        let bg = *entry.bind_group.get_or_insert_with(|| {
+            backend
+                .create_bind_group(&BindGroupDescriptor {
+                    label: Some("zenui sdf image bg"),
+                    layout: atlas_bgl,
+                    entries: &[
+                        BindSlotEntry {
+                            binding: 0,
+                            resource: BindSlotResource::TextureView(entry.view_id),
+                        },
+                        BindSlotEntry {
+                            binding: 1,
+                            resource: BindSlotResource::Sampler(samplers.nearest),
+                        },
+                        BindSlotEntry {
+                            binding: 2,
+                            resource: BindSlotResource::Sampler(samplers.linear),
+                        },
+                    ],
+                })
+                .expect("sdf image bind group")
+        });
+        Some(bg)
     }
 
     /// 为本帧实际绘制到的图像准备 GPU 纹理并登记 [`ExternalTextureHandle`] / [`SurfaceLease`]。

@@ -46,7 +46,9 @@ fn vs_layer_blit(in: LayerBlitVsIn) -> LayerBlitVsOut {
 @fragment
 fn fs_layer_blit(in: LayerBlitVsOut) -> @location(0) vec4<f32> {
     let src = textureSample(t_layer, s_layer, in.uv);
-    let factor = in.opacity * box_pixel_coverage(in.position.xy, in.clip_rect);
+    let factor = in.opacity
+        * box_pixel_coverage(in.position.xy, in.clip_rect)
+        * active_clip_mask_coverage(in.position.xy);
     let out_pm = src * factor;
     if out_pm.a <= 0.0 {
         discard;

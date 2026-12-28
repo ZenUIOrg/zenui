@@ -97,7 +97,8 @@ fn fs_image(in: ImageVsOut) -> @location(0) vec4<f32> {
         min(in.bounds.w, in.clip_rect.w),
     );
     let cov = shape_coverage_clipped(in.position.xy, in.content_bounds, eff_clip, in.radii)
-        * clamp(in.params.w, 0.0, 1.0);
+        * clamp(in.params.w, 0.0, 1.0)
+        * active_clip_mask_coverage(in.position.xy);
 
     let o_uv = orient_uv(clamp(in.local_uv, vec2<f32>(0.0), vec2<f32>(1.0)), in.params.z);
     let raw_uv = mix(in.uv_rect.xy, in.uv_rect.zw, o_uv);

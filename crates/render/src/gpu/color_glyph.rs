@@ -7,12 +7,17 @@
 use std::io::Cursor;
 
 use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapGlyph, Origin};
-use skrifa::instance::Size;
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+use skrifa::outline::{
+    DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target,
+};
 use skrifa::raw::TableProvider;
 use skrifa::string::StringId;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use vello_common::geometry::RectU16;
-use vello_common::kurbo::{Affine, BezPath, Cap, Join, Rect, Shape, Stroke};
+use vello_common::kurbo::{
+    Affine, BezPath, Cap, Diagonal2, Join, Rect, Shape, Stroke, expand_path,
+};
 use vello_common::peniko::Fill;
 use vello_common::strip::{StripAlphaFillSegment, StripFillSegment, visit_strip_fill_segments};
 use vello_common::strip_generator::{StripGenerator, StripStorage};
@@ -495,6 +500,151 @@ fn blit_strips_u8(
             }
         },
     );
+}
+
+const MAX_HINT_CACHE_ENTRIES: usize = 16;
+
+const HINTING_OPTIONS: HintingOptions = HintingOptions {
+    engine: Engine::AutoFallback,
+    target: Target::Smooth {
+        mode: SmoothMode::Lcd,
+        symmetric_rendering: false,
+        preserve_linear_metrics: true,
+    },
+};
+
+struct BezPathPen<'a>(&'a mut BezPath);
+
+impl OutlinePen for BezPathPen<'_> {
+    #[inline]
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to((f64::from(x), f64::from(y)));
+    }
+
+    #[inline]
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to((f64::from(x), f64::from(y)));
+    }
+
+    #[inline]
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.0.curve_to(
+            (f64::from(cx0), f64::from(cy0)),
+            (f64::from(cx1), f64::from(cy1)),
+            (f64::from(x), f64::from(y)),
+        );
+    }
+
+    #[inline]
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.0
+            .quad_to((f64::from(cx), f64::from(cy)), (f64::from(x), f64::from(y)));
+    }
+
+    #[inline]
+    fn close(&mut self) {
+        self.0.close_path();
+    }
+}
+
+/// 单源单色字形轮廓提取（支持垂直提示缓存、`FontEmbolden` 扩张与合成倾斜），供
+/// `SdfMaskAtlas` 与 `NativeGpuPaintSink` 共同消费，消除双份轮廓提取逻辑。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extract_monochrome_outline_raw<K: PartialEq>(
+    font: &parley::FontData,
+    glyph_id: u32,
+    norm_size: f32,
+    hint_key: Option<K>,
+    norm_skew: f32,
+    embolden_amt: f32,
+    normalized_coords: &[i16],
+    hint_cache: &mut Vec<(K, HintingInstance)>,
+    out_path: &mut BezPath,
+) -> Result<bool, ()> {
+    let font_ref = FontRef::from_index(font.data.data(), font.index).map_err(|_| ())?;
+    let outlines = font_ref.outline_glyphs();
+    let outline = outlines.get(GlyphId::from(glyph_id)).ok_or(())?;
+
+    let mut stack_coords = [NormalizedCoord::default(); 4];
+    let heap_coords: Vec<NormalizedCoord>;
+    let skrifa_coords: &[NormalizedCoord] = if normalized_coords.len() <= 4 {
+        for (i, &bits) in normalized_coords.iter().enumerate() {
+            stack_coords[i] = NormalizedCoord::from_bits(bits);
+        }
+        &stack_coords[..normalized_coords.len()]
+    } else {
+        heap_coords = normalized_coords
+            .iter()
+            .map(|&bits| NormalizedCoord::from_bits(bits))
+            .collect();
+        &heap_coords
+    };
+
+    let mut unhinted_scale = 1.0_f64;
+    out_path.truncate(0);
+    let hinted_ok = if let Some(key) = hint_key {
+        let hinter = if let Some(pos) = hint_cache.iter().position(|(k, _)| *k == key) {
+            if pos + 1 != hint_cache.len() {
+                let entry = hint_cache.remove(pos);
+                hint_cache.push(entry);
+            }
+            hint_cache.last().map(|(_, h)| h)
+        } else if let Ok(h) = HintingInstance::new(
+            &outlines,
+            Size::new(norm_size),
+            LocationRef::new(skrifa_coords),
+            HINTING_OPTIONS,
+        ) {
+            if hint_cache.len() >= MAX_HINT_CACHE_ENTRIES {
+                hint_cache.remove(0);
+            }
+            hint_cache.push((key, h));
+            hint_cache.last().map(|(_, h)| h)
+        } else {
+            None
+        };
+        hinter.is_some_and(|h| {
+            outline
+                .draw(DrawSettings::hinted(h, false), &mut BezPathPen(out_path))
+                .is_ok()
+        })
+    } else {
+        false
+    };
+    let draw_ok = if hinted_ok {
+        true
+    } else {
+        out_path.truncate(0);
+        let upem = f32::from(font_ref.head().map_err(|_| ())?.units_per_em());
+        if !(upem.is_finite() && upem > 0.0) {
+            return Err(());
+        }
+        unhinted_scale = f64::from(norm_size / upem);
+        outline
+            .draw(
+                DrawSettings::unhinted(Size::new(upem), LocationRef::new(skrifa_coords)),
+                &mut BezPathPen(out_path),
+            )
+            .is_ok()
+    };
+    if !draw_ok {
+        return Err(());
+    }
+    if out_path.elements().is_empty() {
+        return Ok(false);
+    }
+
+    let scale_flip = Affine::scale_non_uniform(unhinted_scale, -unhinted_scale);
+    out_path.apply_affine(scale_flip);
+
+    if embolden_amt > 0.0 {
+        let amt = f64::from(embolden_amt);
+        *out_path = expand_path(&*out_path, Diagonal2::new(amt, amt), Join::Miter, 4.0, 0.1);
+    }
+    if norm_skew != 0.0 {
+        out_path.apply_affine(Affine::skew(-f64::from(norm_skew), 0.0));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

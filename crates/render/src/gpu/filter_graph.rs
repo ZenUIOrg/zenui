@@ -565,8 +565,11 @@ pub(super) fn execute_filter_graph_into(
                 )?;
             }
 
+            let out_page = &pipes.level_outputs[page_idx];
+            let out_view_id = out_page.view;
+            let out_atlas_size = (out_page.width, out_page.height);
             let out_raw = device
-                .raw_texture_view(pipes.level_outputs[page_idx].view)
+                .raw_texture_view(out_view_id)
                 .expect("level output raw view");
             bindings.insert(tex_id, out_raw);
 
@@ -581,6 +584,8 @@ pub(super) fn execute_filter_graph_into(
                     pt.task.span_idx,
                     ResolvedFilterSlot {
                         texture_id: tex_id.0,
+                        view_id: out_view_id,
+                        atlas_size: out_atlas_size,
                         region,
                         composite_transform: pt.task.composite_transform,
                         width: pt.task.slot_w,

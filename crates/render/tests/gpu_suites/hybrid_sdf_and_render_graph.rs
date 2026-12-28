@@ -2226,8 +2226,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             32,
         );
         assert!(
-            r_out.vello_initialized(),
-            "7x7 4px dashed outline with mid < w must fall back to Vello via shared guard"
+            !r_out.vello_initialized() && r_out.last_sparse_strip_count() > 0,
+            "7x7 4px dashed outline with mid < w must bypass SDF dashed quad and execute natively via Tier-1 SparseStrips without initializing Vello"
         );
         assert_eq!(
             px_out.at(7, 7),

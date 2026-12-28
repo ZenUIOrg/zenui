@@ -30,6 +30,9 @@ use zenui_gpu::{
 };
 
 use super::atlas_pool::AtlasPageKind;
+use super::clip_mask::{
+    DummyWhiteMask, VIEWPORT_UNIFORM_SIZE, create_viewport_bgl, pack_viewport_uniform_full,
+};
 use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
     IMAGE_STRIDE, ImageInstance, create_image_pipeline, create_lcd_text_pipeline,
@@ -119,8 +122,6 @@ const QUAD_STRIDE: u64 = 112;
 const SHADOW_STRIDE: u64 = 112;
 pub(super) const SPRITE_STRIDE: u64 = 80;
 const LAYER_BLIT_STRIDE: u64 = 64;
-const VIEWPORT_UNIFORM_SIZE: u64 = 48;
-const INTEGRAL_CAP_STEPS: u32 = 16;
 
 const fn f32x4_attr(slot: u32) -> VertexAttribute {
     VertexAttribute {
@@ -487,23 +488,7 @@ fn pack_viewport_uniform(
     th: u32,
     clear_rgba: [u8; 4],
 ) -> [u8; VIEWPORT_UNIFORM_SIZE as usize] {
-    let mut vp_bytes = [0_u8; VIEWPORT_UNIFORM_SIZE as usize];
-    let vals = [2.0 / tw as f32, 2.0 / th as f32, tw as f32, th as f32];
-    for (i, v) in vals.iter().enumerate() {
-        vp_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-    }
-    vp_bytes[16..20].copy_from_slice(&INTEGRAL_CAP_STEPS.to_le_bytes());
-    let a = f32::from(clear_rgba[3]) / 255.0;
-    let clear_pm = [
-        (f32::from(clear_rgba[0]) / 255.0) * a,
-        (f32::from(clear_rgba[1]) / 255.0) * a,
-        (f32::from(clear_rgba[2]) / 255.0) * a,
-        a,
-    ];
-    for (i, v) in clear_pm.iter().enumerate() {
-        vp_bytes[32 + i * 4..32 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-    }
-    vp_bytes
+    pack_viewport_uniform_full(tw, th, clear_rgba, [0.0, 0.0], 0, None)
 }
 
 fn create_quad_pipeline(
@@ -711,6 +696,8 @@ pub(super) struct SdfPipelines {
     opacity_vp_buffer: BufferId,
     opacity_vp_bg: BindGroupId,
     last_opacity_size: (u32, u32),
+    /// 持有 `viewport_bg`/`opacity_vp_bg` 绑定的 1×1 白色哑 `R8Unorm` 掩码，在 `SdfPipelines::drop` 销毁上述绑定组后自动释放。
+    _dummy_clip_mask: DummyWhiteMask,
     quad_buffer: Option<BufferId>,
     quad_capacity: u64,
     shadow_buffer: Option<BufferId>,
@@ -782,19 +769,8 @@ impl SdfPipelines {
         format: TextureFormat,
         use_spandrel_lut: bool,
     ) -> Self {
-        let vp_bgl = device
-            .create_bind_slot_layout(&StaticBindLayoutDescriptor {
-                label: Some("zenui sdf viewport bgl"),
-                entries: &[StaticBindSlotEntry {
-                    binding: 0,
-                    visibility: ShaderStageFlags::VERTEX_FRAGMENT,
-                    kind: BindingSlotKind::UniformBuffer {
-                        dynamic_offset: false,
-                        min_size: VIEWPORT_UNIFORM_SIZE,
-                    },
-                }],
-            })
-            .expect("sdf viewport bgl");
+        let vp_bgl = create_viewport_bgl(device);
+        let dummy_clip_mask = DummyWhiteMask::new(device);
         let atlas_bgl = SdfMaskAtlas::create_bind_group_layout(device);
         let layer_bgl = device
             .create_bind_slot_layout(&StaticBindLayoutDescriptor {
@@ -813,6 +789,7 @@ impl SdfPipelines {
                 ],
             })
             .expect("sdf layer blit bgl");
+        let dummy_mask_view = dummy_clip_mask.view();
         let make_vp = |label_buf, label_bg| {
             let buffer = device
                 .create_buffer(&BufferDescriptor {
@@ -825,14 +802,20 @@ impl SdfPipelines {
                 .create_bind_group(&BindGroupDescriptor {
                     label: Some(label_bg),
                     layout: vp_bgl,
-                    entries: &[BindSlotEntry {
-                        binding: 0,
-                        resource: BindSlotResource::Buffer {
-                            buffer,
-                            offset: 0,
-                            size: Some(VIEWPORT_UNIFORM_SIZE),
+                    entries: &[
+                        BindSlotEntry {
+                            binding: 0,
+                            resource: BindSlotResource::Buffer {
+                                buffer,
+                                offset: 0,
+                                size: Some(VIEWPORT_UNIFORM_SIZE),
+                            },
                         },
-                    }],
+                        BindSlotEntry {
+                            binding: 1,
+                            resource: BindSlotResource::TextureView(dummy_mask_view),
+                        },
+                    ],
                 })
                 .expect("sdf viewport bg");
             (buffer, bg)
@@ -868,6 +851,7 @@ impl SdfPipelines {
             opacity_vp_buffer,
             opacity_vp_bg,
             last_opacity_size: (0, 0),
+            _dummy_clip_mask: dummy_clip_mask,
             quad_buffer: None,
             quad_capacity: 0,
             shadow_buffer: None,
@@ -889,9 +873,21 @@ impl SdfPipelines {
         self.viewport_bg
     }
 
-    #[cfg(test)]
     pub(super) const fn viewport_bg_layout(&self) -> BindSlotLayoutId {
         self.vp_bgl
+    }
+
+    pub(super) fn ensure_sprite_pipeline(&mut self) -> RenderPipelineId {
+        *self.sprite_pipeline.get_or_insert_with(|| {
+            create_sprite_pipeline(
+                &self.device,
+                self.vp_bgl,
+                self.atlas_bgl,
+                self.format,
+                &SPRITE_ATTRS,
+                SPRITE_STRIDE,
+            )
+        })
     }
 
     pub(super) const fn atlas_bgl(&self) -> BindSlotLayoutId {
@@ -1219,7 +1215,7 @@ impl SdfPipelines {
             }
             recorder.set_scissor_rect(RectU32::new(x, y, w, h));
             recorder.set_pipeline(clear_pipe);
-            recorder.set_bind_slots(0, self.viewport_bg, &[]);
+            recorder.set_bind_slots(0, self.viewport_bg, &[0]);
             recorder.draw(0..3, 0..1);
             if !pre_runs.is_empty() {
                 self.record_runs_into_pass(
@@ -1245,7 +1241,7 @@ impl SdfPipelines {
         recorder.end_render_pass();
     }
 
-    fn record_runs_into_pass(
+    pub(super) fn record_runs_into_pass(
         &self,
         recorder: &mut impl CommandRecorder,
         vp_bg: BindGroupId,
@@ -1254,7 +1250,7 @@ impl SdfPipelines {
         image_bgs: &HashMap<u64, BindGroupId>,
         layer_bg: Option<BindGroupId>,
     ) {
-        recorder.set_bind_slots(0, vp_bg, &[]);
+        recorder.set_bind_slots(0, vp_bg, &[0]);
         // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText`
         let mut active_pipe = 0_u8;
         let mut active_vb = 0_u8;

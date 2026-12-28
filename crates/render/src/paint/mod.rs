@@ -35,7 +35,10 @@ pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 pub(crate) use scrollbar::{INSET as SCROLLBAR_INSET, RADIUS as SCROLLBAR_RADIUS};
-pub(crate) use sink::{VelloPaintSink, VelloSceneSink, font_embolden_logical_amount};
+pub(crate) use sink::{
+    GlyphDrawError, PaintBrush, PaintFilter, PaintGlyphRun, PaintSink, PaintTextureRegion,
+    VelloPaintSink, VelloSceneSink, font_embolden_logical_amount,
+};
 
 use std::collections::HashMap;
 
@@ -66,9 +69,7 @@ pub(crate) use self::records::PaintFrame;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 pub(crate) use self::shape::{CornerRadii, build_rounded_rect_path};
-use self::sink::{
-    GlyphDrawError, PaintExternalImage, PaintGlyphRun, PaintSink, PaintTextureRegion,
-};
+use self::sink::PaintExternalImage;
 pub(crate) use self::text_effects::disjoint_rect_union;
 use self::text_effects::{
     TextShadowMask, build_cutout_path, build_union_path, paint_text_decorations_and_selection,

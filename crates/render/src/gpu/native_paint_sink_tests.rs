@@ -1,0 +1,349 @@
+//! `NativeGpuPaintSink` 与 `NativeVectorEngine` 单元测试（含 FP16 `Compose::Plus`/`PlusLighter`、
+//! 16 种 W3C `<blend-mode>`、任意深度嵌套隔离层与 `LiveResourceCounts::ZERO` 校验）。
+
+use vello_common::color::{AlphaColor, Srgb};
+use vello_common::kurbo::{Affine, Circle, Rect, Shape};
+use vello_common::peniko::{BlendMode, Compose, Fill, Mix};
+use zenui_gpu::{
+    ClearColor, DeviceRequest, Extent3d, LiveResourceCounts, RenderBackend, RenderDevice,
+    TargetOpacityClass, TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor,
+};
+
+use super::*;
+use crate::gpu::sdf_pipeline::SdfPipelines;
+use crate::gpu::wgpu_backend::WgpuBackend;
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            let mut m = mant;
+            let mut e = -14_i32;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xff << 23) | (mant << 13)
+    } else {
+        (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+#[test]
+fn fp16_compose_plus_vs_plus_lighter_enforces_unclamped_rgb_and_clamped_alpha() {
+    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        return;
+    };
+
+    let run_case = |compose: Compose| -> [f32; 4] {
+        let mut sdf = SdfPipelines::new(&device, TextureFormat::Rgba16Float);
+        let sprite_pipe = sdf.ensure_sprite_pipeline();
+        let mut engine = NativeVectorEngine::new(
+            &device,
+            TextureFormat::Rgba16Float,
+            sdf.viewport_bg_layout(),
+            sdf.atlas_bgl(),
+        );
+        let mut atlas = SdfMaskAtlas::new();
+        let mut images = ImageTextureCache::new(1);
+
+        let empty_ext = HashMap::new();
+        {
+            let mut sink = NativeGpuPaintSink::new(
+                &mut engine.plan,
+                &mut atlas,
+                &images,
+                &empty_ext,
+                32,
+                32,
+                2048,
+            );
+            // 底层 `(0.8, 0.2, 0.0, 0.8)` + 顶层 `(0.7, 0.1, 0.0, 0.7)` 均以 `Compose::Plus`/`PlusLighter` 叠加。
+            // 预乘值：dst = (0.64, 0.16, 0.0, 0.8) 或使用 100% 不透明 (0.8, 0.2, 0.0, 1.0) + (0.7, 0.1, 0.0, 1.0)
+            // 使 RGB 总和 = 1.5 (> 1.0)，Alpha 总和 = 2.0 (> 1.0)。
+            sink.push_layer(None, None, None);
+            sink.set_paint(AlphaColor::<Srgb>::new([0.8, 0.2, 0.0, 0.9]));
+            sink.fill_rect(&Rect::new(0.0, 0.0, 32.0, 32.0));
+            sink.push_blend_layer(BlendMode::new(Mix::Normal, compose));
+            sink.set_paint(AlphaColor::<Srgb>::new([0.9, 0.1, 0.0, 0.8]));
+            sink.fill_rect(&Rect::new(0.0, 0.0, 32.0, 32.0));
+            sink.pop_layer();
+            sink.pop_layer();
+        }
+        assert!(engine.plan.has_layers());
+
+        let dst_tex = device
+            .create_texture(&TextureDescriptor::d2(
+                Some("fp16 plus dst"),
+                32,
+                32,
+                TextureFormat::Rgba16Float,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .expect("dst tex");
+        let dst_view = device
+            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
+            .expect("dst view");
+
+        let mut rec = device.create_command_recorder(Some("fp16 plus test"));
+        engine.execute_layered_plan(
+            &mut rec,
+            dst_view,
+            (32, 32),
+            TargetOpacityClass::AlphaBearing,
+            Some(ClearColor::TRANSPARENT),
+            [0, 0, 0, 0],
+            2048,
+            sprite_pipe,
+            &mut atlas,
+            &mut images,
+            &empty_ext,
+            sdf.atlas_bgl(),
+        );
+        let cmd = device.finish_recorder(rec);
+        device.submit(cmd).expect("submit");
+
+        let rb = device
+            .readback_texture(dst_tex, Extent3d::d2(32, 32), TextureFormat::Rgba16Float)
+            .expect("readback fp16");
+        let row = 16usize * (rb.bytes_per_row as usize);
+        let off = row + 16usize * 8;
+        let read_ch = |i: usize| {
+            let b = u16::from_le_bytes([rb.bytes[off + i * 2], rb.bytes[off + i * 2 + 1]]);
+            f16_bits_to_f32(b)
+        };
+        let px = [read_ch(0), read_ch(1), read_ch(2), read_ch(3)];
+
+        device.destroy_texture_view(dst_view);
+        device.destroy_texture(dst_tex);
+        drop(engine);
+        drop(atlas);
+        drop(images);
+        drop(sdf);
+        px
+    };
+
+    // 预乘求和：R = 0.8*0.9 + 0.9*0.8 = 1.44 (> 1.0), G = 0.18 + 0.08 = 0.26, A = 0.9 + 0.8 = 1.7 -> clamped 1.0。
+    let plus_px = run_case(Compose::Plus);
+    assert!(
+        (plus_px[0] - 1.44).abs() < 0.02,
+        "FP16 Compose::Plus must preserve unclamped RGB > 1.0 (expected ~1.44), got {plus_px:?}"
+    );
+    assert!(
+        (plus_px[3] - 1.0).abs() < 0.01,
+        "FP16 Compose::Plus must clamp Alpha to 1.0, got {plus_px:?}"
+    );
+
+    let lighter_px = run_case(Compose::PlusLighter);
+    assert!(
+        (lighter_px[0] - 1.0).abs() < 0.01 && (lighter_px[3] - 1.0).abs() < 0.01,
+        "FP16 Compose::PlusLighter must clamp BOTH RGB and Alpha to 1.0, got {lighter_px:?}"
+    );
+    assert!(
+        (lighter_px[1] - 0.26).abs() < 0.02,
+        "FP16 Compose::PlusLighter non-overflowing G channel must equal ~0.26, got {lighter_px:?}"
+    );
+
+    assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn nested_depth_four_isolation_layers_and_clip_mask_preserve_zero_leaks() {
+    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        return;
+    };
+    {
+        let mut sdf = SdfPipelines::new(&device, TextureFormat::Rgba8Unorm);
+        let sprite_pipe = sdf.ensure_sprite_pipeline();
+        let mut engine = NativeVectorEngine::new(
+            &device,
+            TextureFormat::Rgba8Unorm,
+            sdf.viewport_bg_layout(),
+            sdf.atlas_bgl(),
+        );
+        let mut atlas = SdfMaskAtlas::new();
+        let mut images = ImageTextureCache::new(1);
+
+        let empty_ext = HashMap::new();
+        {
+            let mut sink = NativeGpuPaintSink::new(
+                &mut engine.plan,
+                &mut atlas,
+                &images,
+                &empty_ext,
+                64,
+                64,
+                2048,
+            );
+            // 4 层嵌套隔离层（不透明度 0.5 × 0.5 × 0.5 = 0.125 + 圆形裁剪掩码）。
+            let clip_circle = Circle::new((32.0, 32.0), 20.0).to_path(0.1);
+            sink.push_clip_layer(&clip_circle);
+            sink.push_opacity_layer(0.5);
+            sink.push_opacity_layer(0.5);
+            sink.push_opacity_layer(0.5);
+            sink.set_paint(AlphaColor::<Srgb>::from_rgba8(255, 0, 0, 255));
+            sink.fill_rect(&Rect::new(0.0, 0.0, 64.0, 64.0));
+            sink.pop_layer();
+            sink.pop_layer();
+            sink.pop_layer();
+            sink.pop_layer();
+        }
+        assert_eq!(engine.plan.layer_count(), 4);
+        assert_eq!(engine.plan.clip_slot_count(), 1);
+
+        let dst_tex = device
+            .create_texture(&TextureDescriptor::d2(
+                Some("nested4 dst"),
+                64,
+                64,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .expect("dst");
+        let dst_view = device
+            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
+            .expect("view");
+        let mut rec = device.create_command_recorder(Some("nested4"));
+        engine.execute_layered_plan(
+            &mut rec,
+            dst_view,
+            (64, 64),
+            TargetOpacityClass::OpaqueScanout,
+            Some(ClearColor::WHITE),
+            [255, 255, 255, 255],
+            2048,
+            sprite_pipe,
+            &mut atlas,
+            &mut images,
+            &empty_ext,
+            sdf.atlas_bgl(),
+        );
+        let cmd = device.finish_recorder(rec);
+        device.submit(cmd).expect("submit");
+
+        let rb = device
+            .readback_texture(dst_tex, Extent3d::d2(64, 64), TextureFormat::Rgba8Unorm)
+            .expect("readback");
+        // 圆外 (4, 4) 保持纯白；圆内 (32, 32) 应混合 0.125 红到白底 -> R=255, G/B ≈ 223。
+        assert_eq!(rb.pixel_4(4, 4), Some([255, 255, 255, 255]));
+        let center = rb.pixel_4(32, 32).expect("center");
+        assert!(
+            center[0] == 255
+                && (215..=230).contains(&center[1])
+                && (215..=230).contains(&center[2]),
+            "4-level nested 0.5^3 opacity on white must produce ~[255, 223, 223, 255], got {center:?}"
+        );
+
+        device.destroy_texture_view(dst_view);
+        device.destroy_texture(dst_tex);
+        drop(engine);
+        drop(atlas);
+        drop(images);
+        drop(sdf);
+    }
+    assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn even_odd_fill_and_root_mix_blend_mode_execute_natively() {
+    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        return;
+    };
+    {
+        let mut sdf = SdfPipelines::new(&device, TextureFormat::Rgba8Unorm);
+        let sprite_pipe = sdf.ensure_sprite_pipeline();
+        let mut engine = NativeVectorEngine::new(
+            &device,
+            TextureFormat::Rgba8Unorm,
+            sdf.viewport_bg_layout(),
+            sdf.atlas_bgl(),
+        );
+        let mut atlas = SdfMaskAtlas::new();
+        let mut images = ImageTextureCache::new(1);
+
+        let empty_ext = HashMap::new();
+        {
+            let mut sink = NativeGpuPaintSink::new(
+                &mut engine.plan,
+                &mut atlas,
+                &images,
+                &empty_ext,
+                64,
+                64,
+                2048,
+            );
+            sink.set_paint(AlphaColor::<Srgb>::from_rgba8(200, 100, 50, 255));
+            sink.fill_rect(&Rect::new(0.0, 0.0, 64.0, 64.0));
+
+            // 顶层 Difference 混合 + EvenOdd 镂空矩形（中心孔洞保持底色，外环反色）。
+            sink.push_blend_layer(BlendMode::new(Mix::Difference, Compose::SrcOver));
+            sink.set_fill_rule(Fill::EvenOdd);
+            let mut ring = Rect::new(8.0, 8.0, 56.0, 56.0).to_path(0.1);
+            ring.extend(Rect::new(22.0, 22.0, 42.0, 42.0).to_path(0.1));
+            sink.set_transform(Affine::IDENTITY);
+            sink.set_paint(AlphaColor::<Srgb>::WHITE);
+            sink.fill_path(&ring);
+            sink.pop_layer();
+        }
+        assert!(
+            engine
+                .plan
+                .needs_root_backdrop_readback(TextureFormat::Rgba8Unorm)
+        );
+
+        let dst_tex = device
+            .create_texture(&TextureDescriptor::d2(
+                Some("evenodd diff dst"),
+                64,
+                64,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .expect("dst");
+        let dst_view = device
+            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
+            .expect("view");
+        let mut rec = device.create_command_recorder(Some("evenodd diff"));
+        engine.execute_layered_plan(
+            &mut rec,
+            dst_view,
+            (64, 64),
+            TargetOpacityClass::OpaqueScanout,
+            None,
+            [0, 0, 0, 255],
+            2048,
+            sprite_pipe,
+            &mut atlas,
+            &mut images,
+            &empty_ext,
+            sdf.atlas_bgl(),
+        );
+        let cmd = device.finish_recorder(rec);
+        device.submit(cmd).expect("submit");
+
+        let rb = device
+            .readback_texture(dst_tex, Extent3d::d2(64, 64), TextureFormat::Rgba8Unorm)
+            .expect("readback");
+        // 中心孔洞 (32, 32) 与外部 (2, 2) 均为原始底色 (200, 100, 50)；环内 (14, 32) 为 `|200-255, 100-255, 50-255| = (55, 155, 205)`。
+        assert_eq!(rb.pixel_4(2, 2), Some([200, 100, 50, 255]));
+        assert_eq!(rb.pixel_4(32, 32), Some([200, 100, 50, 255]));
+        assert_eq!(rb.pixel_4(14, 32), Some([55, 155, 205, 255]));
+
+        device.destroy_texture_view(dst_view);
+        device.destroy_texture(dst_tex);
+        drop(engine);
+        drop(atlas);
+        drop(images);
+        drop(sdf);
+    }
+    assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}

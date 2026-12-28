@@ -152,7 +152,7 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let cy1 = select(sy0, min(sy1, c_rect.w), has_cut);
     if !(has_cut && cx1 > cx0 && cy1 > cy0) {
         let cov = shape_box_area(sx0, sx1, sy0, sy1, s_rect, s_radii);
-        let alpha = cov * in.color.a;
+        let alpha = cov * active_clip_mask_coverage(pos) * in.color.a;
         if alpha <= 0.0 {
             discard;
         }
@@ -185,7 +185,7 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
     }
     area = clamp(area + mid_area, 0.0, 1.0);
 
-    let alpha = area * in.color.a;
+    let alpha = area * active_clip_mask_coverage(pos) * in.color.a;
     if alpha <= 0.0 {
         discard;
     }
