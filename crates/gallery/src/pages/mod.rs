@@ -113,7 +113,7 @@ pub enum Page {
     Item,
     /// `zenui::shadcn::Kbd` / `KbdGroup`（按键帽、组合与 tooltip 浮层反色）。
     Kbd,
-    /// `zenui::shadcn::Label`（无障碍 `labelled-by`、`group-data-[disabled=true]` 与 `peer-disabled`）。
+    /// `zenui::shadcn::Label`（无障碍 `labelled-by`、布尔 `group-data-[disabled]` 与 `peer-disabled`）。
     Label,
     /// `zenui::shadcn::Marker`（Default / Separator 伪元素分割线 / Border 章节标题）。
     Marker,
@@ -350,7 +350,7 @@ impl Page {
                 "Keycaps & KbdGroup with role=\"kbd\" and tooltip-content adaptive surface"
             }
             Self::Label => {
-                "Accessible field labels with group-data-[disabled=true] & peer-disabled states"
+                "Accessible field labels with group-data-[disabled] & peer-disabled states"
             }
             Self::Marker => {
                 "Default, ::before/::after Separator & Border section markers with MarkerIcon and MarkerContent"

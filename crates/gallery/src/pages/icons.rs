@@ -673,7 +673,7 @@ fn IconInspector(
                     <text class="text-xs text-muted-foreground">{meta}</text>
                 </view>
 
-                <view class="h-[56px] shrink-0 flex items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                <view class="min-h-14 shrink-0 flex items-center justify-center rounded-lg border border-border bg-background text-foreground">
                     <icon name={icon_name} class={hero_class} />
                 </view>
 

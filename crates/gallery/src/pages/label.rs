@@ -1,4 +1,4 @@
-//! `Label` 交互工作台：`labelled-by` 无障碍绑定、`group-data-[disabled=true]` 与 `peer-disabled` 联动态。
+//! `Label` 交互工作台：`labelled-by` 无障碍绑定、布尔 `group-data-[disabled]` 与 `peer-disabled` 联动态。
 
 use super::GalleryPageScroll;
 use zenui::prelude::*;

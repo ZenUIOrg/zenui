@@ -290,6 +290,36 @@ fn all_23_gallery_pages_preserve_card_borders_scroll_clearance_and_no_collapse_a
                         "{cfg_name}/{page:?}: tall page at 150% scale must scroll (max_y > 0) instead of crushing sections"
                     );
                 }
+            } else {
+                // Page::Icons：IconInspector 顶部 Hero 图标（size-12 = 3rem）必须在 100%/125%/150%
+                // 全部缩放下完整落在 1px 描边容器内部，不得越界压边。
+                let inspector = snap.find_label("Icon inspector").expect("Icon inspector");
+                let inner = inspector
+                    .children()
+                    .find_map(|n| n.as_element())
+                    .expect("IconInspector inner flex column");
+                let hero_box = inner
+                    .children()
+                    .filter_map(|n| n.as_element())
+                    .nth(1)
+                    .expect("IconInspector hero preview box");
+                let hero_icon = hero_box
+                    .children()
+                    .find_map(|n| n.as_element())
+                    .expect("IconInspector hero icon");
+                let box_rect = scene.node(hero_box.id()).expect("hero box rect").rect();
+                let icon_rect = scene.node(hero_icon.id()).expect("hero icon rect").rect();
+                assert!(
+                    icon_rect.width > 0.0 && icon_rect.height > 0.0,
+                    "{cfg_name}/Icons: hero icon must have positive size ({icon_rect:?})"
+                );
+                assert!(
+                    icon_rect.x >= box_rect.x + 1.0
+                        && icon_rect.y >= box_rect.y + 1.0
+                        && icon_rect.right() <= box_rect.right() - 1.0
+                        && icon_rect.bottom() <= box_rect.bottom() - 1.0,
+                    "{cfg_name}/Icons: hero size-12 icon overflowed its 1px bordered preview box (box={box_rect:?}, icon={icon_rect:?})"
+                );
             }
         }
     }

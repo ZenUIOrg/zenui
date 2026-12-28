@@ -172,9 +172,9 @@ mod tests {
     use std::sync::Arc;
 
     use zenui_style::cascade::{
-        Compose, ComposeInput, Environment, Facts, ForcedColorsPref, Inherited, LengthPercentage,
-        NodeFacts, PointerEventsVal, PseudoStateFlags, Resolve, ResolveInput, Sheet, SizeValue,
-        ThemeGeneration,
+        CapabilityMatrix, Compose, ComposeInput, Environment, Facts, ForcedColorsPref, Inherited,
+        InlineDecl, LengthPercentage, NodeFacts, PointerEventsVal, PseudoStateFlags, Resolve,
+        ResolveInput, Sheet, SizeValue, ThemeGeneration,
     };
     use zenui_style::theme::Theme;
     use zenui_style::token::ColorToken;
@@ -241,9 +241,10 @@ mod tests {
 
                 let mut hc_env = env.clone();
                 hc_env.forced_colors = ForcedColorsPref::Active;
+                let hovered_facts = facts.with_states(PseudoStateFlags::HOVER);
                 let hc_style = Resolve::run_with_written(ResolveInput::new(
                     set,
-                    &Facts::standalone(facts.with_states(PseudoStateFlags::HOVER)),
+                    &Facts::standalone(hovered_facts.clone()),
                     &Inherited::root(&hc_env),
                     &hc_env,
                     ThemeGeneration::INITIAL,
@@ -253,6 +254,32 @@ mod tests {
                 assert_eq!(
                     hc_style.paint.background_color,
                     hc_env.system_colors.highlight
+                );
+
+                // 同时在 `forced-color-adjust: none` 下直检级联胜者：防止 Stage 7 的
+                // `paired_background(HighlightText)` 掩盖变体表 `hover:bg-muted` 覆写基础表
+                // `forced-colors:data-pressed:bg-[Highlight]` 的回归。
+                let adjust_none = InlineDecl::parse_single_property(
+                    "forced-color-adjust",
+                    "none",
+                    CapabilityMatrix::CURRENT,
+                )
+                .expect("parse forced-color-adjust");
+                let hc_raw_winner = Resolve::run_with_extra_inline(
+                    ResolveInput::new(
+                        set,
+                        &Facts::standalone(hovered_facts),
+                        &Inherited::root(&hc_env),
+                        &hc_env,
+                        ThemeGeneration::INITIAL,
+                    ),
+                    &adjust_none,
+                )
+                .expect("hc raw cascade winner toggle")
+                .style;
+                assert_eq!(
+                    hc_raw_winner.paint.background_color, hc_env.system_colors.highlight,
+                    "{variant:?} hovered pressed toggle must win forced-colors:data-pressed:bg-[Highlight] in cascade without relying on paired_background"
                 );
             }
         }

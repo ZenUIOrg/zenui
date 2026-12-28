@@ -352,7 +352,6 @@ mod tests {
         };
         let vfirst = vtree.add_node(Some(vgroup), make_vbtn()).expect("vfirst");
         let vmid = vtree.add_node(Some(vgroup), make_vbtn()).expect("vmid");
-        let vlast = vtree.add_node(Some(vgroup), make_vbtn()).expect("vlast");
         let [ib_base, ib_var, ib_size] = button_variants(ButtonVariant::Outline, ButtonSize::Icon);
         let icon_btn_set = Compose::run(
             ComposeInput::new()
@@ -378,6 +377,7 @@ mod tests {
                 ),
             )
             .expect("vicon");
+        let vlast = vtree.add_node(Some(vgroup), make_vbtn()).expect("vlast");
         let _vpop = vtree
             .add_node(
                 Some(vgroup),
@@ -404,17 +404,20 @@ mod tests {
         };
         let vf = resolve_v(btn_set, vfirst);
         let vm = resolve_v(btn_set, vmid);
-        let vl = resolve_v(btn_set, vlast);
         let vi = resolve_v(icon_btn_set, vicon);
+        let vl = resolve_v(btn_set, vlast);
         assert!(lp_px(vf.paint.border_radius.top_left) > 4.0);
         assert!(lp_px(vf.paint.border_radius.bottom_left).abs() < 0.05);
         assert!(lp_px(vm.paint.border_radius.top_left).abs() < 0.05);
         assert!(lp_px(vm.paint.border_radius.bottom_left).abs() < 0.05);
         assert!(vm.layout.border_width.top.to_f64_px().abs() < 0.05);
+        assert!(lp_px(vi.paint.border_radius.top_left).abs() < 0.05);
+        assert!(lp_px(vi.paint.border_radius.bottom_left).abs() < 0.05);
+        assert!(vi.layout.border_width.top.to_f64_px().abs() < 0.05);
         assert!(lp_px(vl.paint.border_radius.top_left).abs() < 0.05);
         assert!(vl.layout.border_width.top.to_f64_px().abs() < 0.05);
         assert!(
-            lp_px(vi.paint.border_radius.bottom_left) > 4.0,
+            lp_px(vl.paint.border_radius.bottom_left) > 4.0,
             "trailing [popover] sibling must not flatten the last real button's bottom radius"
         );
         assert_eq!(

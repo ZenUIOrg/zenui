@@ -562,6 +562,14 @@ mod tests {
                     .with_attr("data-size", "lg"),
             )
             .expect("nested lg");
+        let _direct_non_avatar_lg = neg_tree
+            .add_node(
+                Some(neg_group),
+                NodeFacts::new("view")
+                    .with_attr("data-slot", "badge")
+                    .with_attr("data-size", "lg"),
+            )
+            .expect("direct non-avatar lg");
         let neg_count = neg_tree
             .add_node(
                 Some(neg_group),
