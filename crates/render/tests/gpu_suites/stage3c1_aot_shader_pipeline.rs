@@ -17,10 +17,10 @@ use zenui_gpu::{
     BindingSlotKind, BlendMode, BufferDescriptor, BufferUsages, ClearColor, ColorAttachment,
     ColorTargetState, ColorWrites, CommandRecorder, Extent3d, GpuError, LiveResourceCounts, LoadOp,
     PrimitiveTopology, RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor,
-    ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor,
-    StaticBindSlotEntry, StoreOp, TargetOpacityClass, TextureDescriptor, TextureFormat,
-    TextureUsages, TextureViewDescriptor, compute_sha256, format_sha256_hex,
-    validate_dxbc_container,
+    SAMPLER_HEAP_SLOT_LINEAR_CLAMP, SAMPLER_HEAP_SLOT_NEAREST_CLAMP, ShaderModuleDescriptor,
+    ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry,
+    StoreOp, TargetOpacityClass, TextureDescriptor, TextureFormat, TextureUsages,
+    TextureViewDescriptor, compute_sha256, format_sha256_hex, validate_dxbc_container,
 };
 use zenui_render::gpu::aot_shaders;
 
@@ -263,6 +263,81 @@ fn stage3c1_all_22_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
             snap.dxil_ps, direct.dxil_ps,
             "isolation_blend snapshot vs direct fragment DXIL must differ"
         );
+    }
+
+    // Lock every sampled shader's manifest heap_slot against runtime NearestClamp(0)/LinearClamp(1).
+    type SamplerSlotSpec = (u32, u32, u32);
+    let expected_sampler_slots: &[(&str, &[SamplerSlotSpec])] = &[
+        ("filter_blur", &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)]),
+        (
+            "filter_drop_shadow",
+            &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
+        ),
+        ("filter_scale", &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)]),
+        (
+            "mask_affine_sample",
+            &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
+        ),
+        (
+            "sdf_image",
+            &[
+                (1, 1, SAMPLER_HEAP_SLOT_NEAREST_CLAMP),
+                (1, 2, SAMPLER_HEAP_SLOT_LINEAR_CLAMP),
+            ],
+        ),
+        ("sdf_layer", &[(1, 1, SAMPLER_HEAP_SLOT_NEAREST_CLAMP)]),
+        (
+            "sdf_lcd_text",
+            &[
+                (1, 1, SAMPLER_HEAP_SLOT_NEAREST_CLAMP),
+                (1, 2, SAMPLER_HEAP_SLOT_LINEAR_CLAMP),
+            ],
+        ),
+        (
+            "sdf_shadow_blur_lut",
+            &[(1, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
+        ),
+        (
+            "sdf_sprite",
+            &[
+                (1, 1, SAMPLER_HEAP_SLOT_NEAREST_CLAMP),
+                (1, 2, SAMPLER_HEAP_SLOT_LINEAR_CLAMP),
+            ],
+        ),
+        (
+            "sparse_strips_image",
+            &[
+                (2, 1, SAMPLER_HEAP_SLOT_NEAREST_CLAMP),
+                (2, 2, SAMPLER_HEAP_SLOT_LINEAR_CLAMP),
+            ],
+        ),
+    ];
+    for &(shader_name, expected) in expected_sampler_slots {
+        let marker = format!("\"name\": \"{shader_name}\"");
+        let start = manifest_text
+            .find(&marker)
+            .unwrap_or_else(|| panic!("manifest missing shader `{shader_name}`"));
+        let rest = &manifest_text[start..];
+        let samplers_start = rest
+            .find("\"samplers\": [")
+            .unwrap_or_else(|| panic!("manifest `{shader_name}` missing samplers block"));
+        let samplers_end = rest[samplers_start..]
+            .find(']')
+            .map(|rel| samplers_start + rel + 1)
+            .unwrap_or_else(|| panic!("manifest `{shader_name}` unterminated samplers block"));
+        let block: String = rest[samplers_start..samplers_end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for &(group, binding, heap_slot) in expected {
+            let needle = format!(
+                "{{ \"group\": {group}, \"binding\": {binding}, \"index_buffer_space\": 8, \"index_buffer_register\": {group}, \"heap_slot\": {heap_slot} }}"
+            );
+            assert!(
+                block.contains(&needle),
+                "shader `{shader_name}` manifest sampler mismatch: expected ({group}, {binding}) -> heap_slot {heap_slot} in:\n{block}"
+            );
+        }
     }
 }
 

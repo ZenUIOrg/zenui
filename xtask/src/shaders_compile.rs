@@ -200,7 +200,12 @@ fn audit_naga_ir(
     let mut expected_set = BTreeSet::new();
     for spec in expected_entries {
         let stage = parse_stage(&spec.stage)?;
-        expected_set.insert((stage_tag(stage), spec.name.as_str()));
+        if !expected_set.insert((stage_tag(stage), spec.name.as_str())) {
+            return Err(format!(
+                "{shader_name}: shader_catalog.json 重复声明入口点 ({}, {})",
+                spec.stage, spec.name
+            ));
+        }
     }
     if actual_set != expected_set {
         return Err(format!(
@@ -253,6 +258,11 @@ fn lower_to_hlsl(
                 rb.group
             )
         })?;
+        if space == HLSL_SAMPLER_INDEX_BUFFER_SPACE {
+            return Err(format!(
+                "{shader_name}: @group({space}) 与 HLSL 采样器索引缓冲保留空间 space{HLSL_SAMPLER_INDEX_BUFFER_SPACE} 冲突"
+            ));
+        }
 
         if is_sampler {
             let Some(&heap_slot) = sampler_lookup.get(&(rb.group, rb.binding)) else {
@@ -758,7 +768,10 @@ pub fn validate_dxil_psv0_samplers(
         }
         let part_offset =
             u32::from_le_bytes(bytes[off_pos..off_pos + 4].try_into().unwrap()) as usize;
-        if part_offset + 8 > bytes.len() {
+        if part_offset
+            .checked_add(8)
+            .is_none_or(|end| end > bytes.len())
+        {
             return Err(format!("{shader_name}/{entry_name}: DXBC 块头越界"));
         }
         let fourcc = &bytes[part_offset..part_offset + 4];

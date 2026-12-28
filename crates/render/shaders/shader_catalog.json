@@ -77,7 +77,7 @@
         { "stage": "fragment", "name": "fs_layer_blit" }
       ],
       "samplers": [
-        { "group": 1, "binding": 1, "heap_slot": 1 }
+        { "group": 1, "binding": 1, "heap_slot": 0 }
       ]
     },
     {

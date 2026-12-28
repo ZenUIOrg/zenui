@@ -260,6 +260,10 @@ pub struct HlslBindingTarget {
 }
 
 /// HLSL 采样器组索引缓冲与全局采样器堆槽映射。
+///
+/// 离线 HLSL 将采样器 `BindTarget.register` 直接设为 `heap_slot`，使生成代码访问
+/// `nagaSamplerHeap[nagaGroup{G}SamplerIndexArray[heap_slot]]`；`zenui-dx12` 在 `space8`
+/// 共享单份设备期 2048×`u32` 恒等表（`index_array[i] = i`）即可零每帧分配完成解析。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HlslSamplerBindingTarget {
     /// 含采样器的 WGSL `@group`。
@@ -316,8 +320,20 @@ pub struct MslAotEntryPointMap {
 }
 
 impl MslAotEntryPointMap {
-    /// 校验所有普通缓冲槽位未与保留的 `_buffer_sizes` 槽位冲突。
+    /// 校验所有普通缓冲槽位未落入顶点/保留槽区间（`>= RESERVED_MSL_VERTEX_BUFFER_BASE`）且未与 `_buffer_sizes` 槽位冲突。
     pub fn validate(&self) -> Result<(), GpuError> {
+        for res in &self.resources {
+            if let Some(buf_slot) = res.buffer_slot
+                && u32::from(buf_slot) >= RESERVED_MSL_VERTEX_BUFFER_BASE
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!(
+                        "MSL entry `{}` binding ({}, {}) buffer slot {buf_slot} collides with reserved vertex/sizes range (>={RESERVED_MSL_VERTEX_BUFFER_BASE})",
+                        self.entry_point, res.group, res.binding
+                    ),
+                });
+            }
+        }
         if let Some(sizes_slot) = self.sizes_buffer_slot {
             for res in &self.resources {
                 if res.buffer_slot == Some(sizes_slot) {

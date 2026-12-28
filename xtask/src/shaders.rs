@@ -1072,6 +1072,7 @@ pub fn check(verify_dxc: bool) -> Result<(), String> {
         };
 
         let mut total_psv = Psv0AuditSummary::default();
+        let mut rebuilt_psv = Psv0AuditSummary::default();
         for (d_rec, ep) in rec.dxil.iter().zip(lowered.entry_points.iter()) {
             let expected_stage = stage_label(ep.stage)?;
             let expected_rel = format!("dxil/{}.{}.dxil", spec.name, ep.wgsl_entry_file_stem());
@@ -1120,11 +1121,17 @@ pub fn check(verify_dxc: bool) -> Result<(), String> {
                     hlsl_path,
                     &verify_out,
                 )?;
-                let _ = validate_dxil_psv0_samplers(&spec.name, &ep.wgsl_name, &rebuilt)?;
+                let r_psv = validate_dxil_psv0_samplers(&spec.name, &ep.wgsl_name, &rebuilt)?;
+                rebuilt_psv.sampler_heaps += r_psv.sampler_heaps;
+                rebuilt_psv.sampler_index_buffers += r_psv.sampler_index_buffers;
+                rebuilt_psv.raw_srvs += r_psv.raw_srvs;
             }
             dxil_count += 1;
         }
         verify_shader_psv_contract(&spec.name, spec, lowered, total_psv)?;
+        if verify_dxc {
+            verify_shader_psv_contract(&spec.name, spec, lowered, rebuilt_psv)?;
+        }
 
         let expected_art_sha = format_sha256_hex(&compute_shader_artifact_sha256(
             &spec.name,

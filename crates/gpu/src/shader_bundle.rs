@@ -240,7 +240,7 @@ pub fn compute_dxbc_checksum(bytes: &[u8]) -> Option<[u8; 16]> {
 
     let rem = tail.len();
     let bit_len = len_u32.wrapping_mul(8);
-    let last_word = (bit_len >> 2) | 1;
+    let last_word = len_u32.wrapping_shl(1) | 1;
 
     if rem >= 56 {
         let mut block1 = [0u8; 64];

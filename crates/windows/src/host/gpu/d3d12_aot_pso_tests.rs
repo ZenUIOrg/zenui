@@ -178,14 +178,23 @@ fn create_zenui_abi_root_signature(device: &ID3D12Device) -> ID3D12RootSignature
                 .map(|b| {
                     let ptr = b.GetBufferPointer().cast::<u8>();
                     let len = b.GetBufferSize();
-                    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+                    if ptr.is_null() || len == 0 {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+                    }
                 })
                 .unwrap_or_default();
             panic!("D3D12SerializeRootSignature failed: {err}: {msg}");
         }
         let blob = blob.expect("serialized root sig blob");
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let ptr = blob.GetBufferPointer().cast::<u8>();
+        let len = blob.GetBufferSize();
+        assert!(
+            !ptr.is_null() && len > 0,
+            "D3D12SerializeRootSignature returned empty root signature blob"
+        );
+        let bytes = std::slice::from_raw_parts(ptr, len);
         device
             .CreateRootSignature(0, bytes)
             .expect("CreateRootSignature")

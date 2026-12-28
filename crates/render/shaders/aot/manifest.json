@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "184d948c10c070ebf2ff161ab49a06d38771e6a8fe85a69137dba1a85eeb6c61",
+  "bundle_sha256": "2c28998f733ef1e2042bc4449c27373f07dda9a11b82c2be164c01eabd54bc21",
   "shaders": [
     {
       "name": "clip_mask",
@@ -1607,8 +1607,8 @@
     {
       "name": "sdf_layer",
       "wgsl_sha256": "95d0496edb916078c63f3a098102afcb21fee59c862b6159380e9e253702f5ce",
-      "hlsl_sha256": "09b06084242d265ebba192cffe9fb886d19aa9ece464e8965286170f40d3b2ac",
-      "artifact_sha256": "bcaaf7ac209496f7d16b94880b5a19ff645a35992fd0ea95c58ccfb833e52241",
+      "hlsl_sha256": "d3ba0c6abd2bdee65899dfb7bfbe55283025cdaf81669f80281243f80cd4b5fa",
+      "artifact_sha256": "de334591a4c4c7476e0cda549c96743ea5300404a50696f20391492e45adbf4f",
       "dxil": [
         {
           "stage": "vertex",
@@ -1625,7 +1625,7 @@
           "hlsl_entry": "fs_layer_blit",
           "msl_entry": "fs_layer_blit",
           "path": "dxil/sdf_layer.fs_layer_blit.dxil",
-          "sha256": "77d02088056b372e8ab56ed812b7e6ad7659e91bdc751a67659da1d574d9cf4f",
+          "sha256": "b9c849384c857057c8403ef8072aae6c5bf900516a2987cdb86da07bda66d242",
           "byte_len": 3666
         }
       ],
@@ -1667,7 +1667,7 @@
               "binding": 1,
               "index_buffer_space": 8,
               "index_buffer_register": 1,
-              "heap_slot": 1
+              "heap_slot": 0
             }
           ],
           "immediates_target": null

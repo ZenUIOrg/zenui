@@ -335,6 +335,24 @@ fn aot_binding_manifest_rejects_sampler_oob_and_msl_sizes_slot_collision() {
         ..Default::default()
     };
     assert!(bad_msl.validate().is_err());
+
+    let bad_vertex_overlap = AotBindingManifest {
+        msl_entries: vec![MslAotEntryPointMap {
+            entry_point: String::from("vs_main"),
+            resources: vec![MslBindingTarget {
+                group: 0,
+                binding: 0,
+                buffer_slot: Some(RESERVED_MSL_VERTEX_BUFFER_BASE as u8),
+                texture_slot: None,
+                sampler_slot: None,
+            }],
+            sizes_buffer_slot: None,
+            dummy_sizes_buffer_min_bytes: 0,
+            immediates_buffer_slot: None,
+        }],
+        ..Default::default()
+    };
+    assert!(bad_vertex_overlap.validate().is_err());
 }
 
 #[test]
