@@ -1261,15 +1261,20 @@ impl BackdropGraphCtx<'_> {
                 )?;
             }
             let pipes = self.pipelines.as_ref().expect("pipelines");
+            let out_page = &pipes.level_outputs[page_idx];
+            let out_view_id = out_page.view;
+            let out_atlas_size = (out_page.width, out_page.height);
             let out_raw = self
                 .device
-                .raw_texture_view(pipes.level_outputs[page_idx].view)
+                .raw_texture_view(out_view_id)
                 .expect("nested backdrop level output raw view");
             self.bindings.insert(tex_id, out_raw);
             self.resolved_filters.insert(
                 span_idx,
                 ResolvedFilterSlot {
                     texture_id: tex_id.0,
+                    view_id: out_view_id,
+                    atlas_size: out_atlas_size,
                     region: vello_gpu::RectU16::new(0, 0, slot_w as u16, slot_h as u16),
                     composite_transform,
                     width: slot_w,
@@ -1281,10 +1286,14 @@ impl BackdropGraphCtx<'_> {
             return Ok(());
         }
 
+        let pipes = self.pipelines.as_ref().expect("pipelines");
+        let out_page = &pipes.level_outputs[page_idx];
         self.resolved_filters.insert(
             span_idx,
             ResolvedFilterSlot {
                 texture_id: tex_id.0,
+                view_id: out_page.view,
+                atlas_size: (out_page.width, out_page.height),
                 region: vello_gpu::RectU16::new(0, 0, task.slot_w as u16, task.slot_h as u16),
                 composite_transform: task.composite_transform,
                 width: task.slot_w,
@@ -1438,9 +1447,12 @@ impl BackdropGraphCtx<'_> {
                 .map_err(|error| RenderError::Render {
                     message: error.to_string(),
                 })?;
+            let bd_page_tex = &pipes.s09.backdrop_outputs[bd_page];
+            let bd_view_id = bd_page_tex.view;
+            let bd_atlas_size = (bd_page_tex.width, bd_page_tex.height);
             let bd_out_raw = self
                 .device
-                .raw_texture_view(pipes.s09.backdrop_outputs[bd_page].view)
+                .raw_texture_view(bd_view_id)
                 .expect("backdrop output raw view");
             self.bindings.insert(tex_id, bd_out_raw);
 
@@ -1457,6 +1469,8 @@ impl BackdropGraphCtx<'_> {
                     eff_id,
                     ResolvedFilterSlot {
                         texture_id: tex_id.0,
+                        view_id: bd_view_id,
+                        atlas_size: bd_atlas_size,
                         region,
                         composite_transform: pt.task.composite_transform,
                         width: pt.task.slot_w,

@@ -54,6 +54,10 @@ fn vs_quad(in: QuadVsIn) -> QuadVsOut {
 @fragment
 fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let pos = in.position.xy;
+    let clip_m = active_clip_mask_coverage(pos);
+    if clip_m <= 0.0 {
+        discard;
+    }
     let cov_outer = shape_coverage_clipped(pos, in.bounds, in.clip_rect, in.radii);
     if cov_outer <= 0.0 {
         discard;
@@ -65,7 +69,7 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
         let t = clamp(dot(pos, in.extra.yz) - in.extra.w, 0.0, 1.0);
         let c0_pm = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);
         let c1_pm = vec4<f32>(in.border_or_bg2.rgb * in.border_or_bg2.a, in.border_or_bg2.a);
-        return mix(c0_pm, c1_pm, t) * cov_outer;
+        return mix(c0_pm, c1_pm, t) * (cov_outer * clip_m);
     }
 
     let bw = in.border_widths;
@@ -73,7 +77,7 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let bg_pm = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);
 
     if !has_border {
-        return bg_pm * cov_outer;
+        return bg_pm * (cov_outer * clip_m);
     }
 
     // `bw = [top, right, bottom, left]`；逐角内角半径严格遵循 CSS `max(0, r - w)` + 叠角等比缩减，
@@ -112,7 +116,7 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     // Mode 0.0（`border-box`）：边框叠于背景之上；Mode 1.0（`padding-box`）：仅内盒保留背景。
     let bd_pm = vec4<f32>(in.border_or_bg2.rgb * in.border_or_bg2.a, in.border_or_bg2.a);
     if mode > 0.5 && mode < 1.5 {
-        return bd_pm * cov_ring + bg_pm * cov_inner;
+        return (bd_pm * cov_ring + bg_pm * cov_inner) * clip_m;
     }
-    return bd_pm * cov_ring + bg_pm * (cov_outer - bd_pm.a * cov_ring);
+    return (bd_pm * cov_ring + bg_pm * (cov_outer - bd_pm.a * cov_ring)) * clip_m;
 }

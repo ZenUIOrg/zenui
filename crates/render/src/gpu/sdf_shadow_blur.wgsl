@@ -221,7 +221,7 @@ fn fs_shadow_blur(in: ShadowVsOut) -> @location(0) vec4<f32> {
             discard;
         }
         let hole_cov = blurred_rounded_box_alpha(pos, in.shadow_bounds, in.shadow_radii, in.params.x);
-        let alpha = clamp(1.0 - hole_cov, 0.0, 1.0) * mask_cov * in.color.a;
+        let alpha = clamp(1.0 - hole_cov, 0.0, 1.0) * mask_cov * active_clip_mask_coverage(pos) * in.color.a;
         if alpha <= 0.0 {
             discard;
         }
@@ -238,7 +238,7 @@ fn fs_shadow_blur(in: ShadowVsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let cov = blurred_rounded_box_alpha(pos, in.shadow_bounds, in.shadow_radii, in.params.x);
-    let alpha = cov * unmasked_clip_cov * in.color.a;
+    let alpha = cov * unmasked_clip_cov * active_clip_mask_coverage(pos) * in.color.a;
     if alpha <= 0.0 {
         discard;
     }

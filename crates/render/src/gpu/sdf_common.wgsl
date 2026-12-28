@@ -6,14 +6,36 @@
 struct ViewportUniform {
     // [2.0 / target_w, 2.0 / target_h, target_w, target_h]
     scale_size: vec4<f32>,
-    // [cap_steps (=16u), 0, 0, 0]：运行时 uniform 迭代次数，防止 FXC 静态展开高斯/积分循环。
+    // [cap_steps (=16u), clip_mask_enabled (0u/1u), lut_tex_width_bits, 0]
     params: vec4<u32>,
     // 预乘背景清屏色，供零 scratch 局部裁剪清屏管线直接复用同一视口 UBO。
     clear_color: vec4<f32>,
+    // [layer_origin_x, layer_origin_y, clip_offset_x, clip_offset_y]
+    // 其中 clip_offset = clip_slot_origin - clip_screen_origin
+    origin_clip_offset: vec4<f32>,
+    // 当前激活 R8Unorm 裁剪掩码在目标坐标系中的有效矩形 [cx0, cy0, cx1, cy1]
+    clip_mask_rect: vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> u_vp: ViewportUniform;
+
+@group(0) @binding(1)
+var t_clip_mask: texture_2d<f32>;
+
+// 读取当前激活的嵌套 R8Unorm 裁剪掩码覆盖率；未激活时零纹理采样直接返回 1.0。
+// `textureLoad` 无隐式导数依赖，在任意分支内均满足 WGSL 一致控制流且零采样器槽位占用。
+fn active_clip_mask_coverage(pos: vec2<f32>) -> f32 {
+    if u_vp.params.y == 0u {
+        return 1.0;
+    }
+    let r = u_vp.clip_mask_rect;
+    if pos.x < r.x || pos.y < r.y || pos.x >= r.z || pos.y >= r.w {
+        return 0.0;
+    }
+    let tex_xy = vec2<i32>(floor(pos + u_vp.origin_clip_offset.zw));
+    return clamp(textureLoad(t_clip_mask, tex_xy, 0).r, 0.0, 1.0);
+}
 
 fn px_to_ndc(px: vec2<f32>) -> vec4<f32> {
     let ndc_x = px.x * u_vp.scale_size.x - 1.0;

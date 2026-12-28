@@ -16,14 +16,11 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{
-    DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target,
-};
-use skrifa::raw::TableProvider;
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use skrifa::FontRef;
+use skrifa::instance::NormalizedCoord;
+use skrifa::outline::HintingInstance;
 use vello_common::fearless_simd::Level;
-use vello_common::kurbo::{Affine, BezPath, Diagonal2, Join, Shape, expand_path};
+use vello_common::kurbo::{Affine, BezPath, Shape};
 use vello_common::peniko::Fill;
 use vello_common::strip_generator::{StripGenerator, StripStorage};
 use zenui_gpu::{
@@ -54,18 +51,6 @@ use icon::{
 const MAX_MASK_PAGES: usize = 4;
 const MAX_LCD_PAGES: usize = 2;
 const MAX_COLOR_PAGES: usize = 4;
-/// `HintingInstance` 小型缓存上限，避免每字形重复构建 TrueType 提示器。
-const MAX_HINT_CACHE_ENTRIES: usize = 16;
-
-/// 与 `glifo 0.5.0` 完全一致的垂直平滑提示参数，确保字形基线与笔画对齐 0-LSB 契合。
-const HINTING_OPTIONS: HintingOptions = HintingOptions {
-    engine: Engine::AutoFallback,
-    target: Target::Smooth {
-        mode: SmoothMode::Lcd,
-        symmetric_rendering: false,
-        preserve_linear_metrics: true,
-    },
-};
 
 /// 轻量可变字体坐标存储（静态字体与 ≤4 轴可变字体零堆分配）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -317,38 +302,6 @@ impl Hash for IconAtlasKey {
 #[derive(Default)]
 struct OutlinePath {
     path: BezPath,
-}
-
-impl OutlinePen for OutlinePath {
-    #[inline]
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.path.move_to((f64::from(x), f64::from(y)));
-    }
-
-    #[inline]
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.path.line_to((f64::from(x), f64::from(y)));
-    }
-
-    #[inline]
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.path.curve_to(
-            (f64::from(cx0), f64::from(cy0)),
-            (f64::from(cx1), f64::from(cy1)),
-            (f64::from(x), f64::from(y)),
-        );
-    }
-
-    #[inline]
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        self.path
-            .quad_to((f64::from(cx), f64::from(cy)), (f64::from(x), f64::from(y)));
-    }
-
-    #[inline]
-    fn close(&mut self) {
-        self.path.close_path();
-    }
 }
 
 /// 挂在 [`super::GpuRenderer`] 内的多页格式分离 Shelf-LRU 图集与 CPU 解析光栅化器。
@@ -1055,6 +1008,85 @@ impl SdfMaskAtlas {
         Some(rect)
     }
 
+    /// 单源提取单个单色字形的轮廓路径（含 hinting、`FontEmbolden` 扩张与合成斜切），
+    /// 供 `NativeGpuPaintSink` 矢量回退路径复用，不施加图集单瓦片 `MAX_TILE_DIM` 尺寸上限。
+    ///
+    /// 返回 `Ok(Some(&BezPath))` 表示含可见轮廓、`Ok(None)` 表示合法空白字符、
+    /// `Err(())` 表示字体缺少轮廓（应计入 `GlyphDrawError` 并补绘豆腐块）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn extract_monochrome_outline(
+        &mut self,
+        font: &parley::FontData,
+        glyph_id: u32,
+        logical_size: f32,
+        hint: bool,
+        skew_tan: f32,
+        embolden_amt_logical: f32,
+        normalized_coords: &[i16],
+    ) -> Result<Option<&BezPath>, ()> {
+        if !(logical_size.is_finite() && logical_size > 0.0) {
+            return Ok(None);
+        }
+        let smoothing = if hint {
+            GlyphSmoothingMode::HintedSmooth
+        } else {
+            GlyphSmoothingMode::UnhintedSmooth
+        };
+        let norm_skew = if skew_tan.is_finite() { skew_tan } else { 0.0 };
+        let norm_emb = if embolden_amt_logical.is_finite() && embolden_amt_logical > 0.0 {
+            embolden_amt_logical
+        } else {
+            0.0
+        };
+        let coords = SmallCoords::from_bits_slice(normalized_coords);
+        match self.prepare_monochrome_outline_raw(
+            font,
+            glyph_id,
+            logical_size,
+            smoothing,
+            norm_skew,
+            norm_emb,
+            normalized_coords,
+            coords,
+        ) {
+            Ok(true) => Ok(Some(&self.outline_scratch.path)),
+            Ok(false) => Ok(None),
+            Err(()) => Err(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_monochrome_outline_raw(
+        &mut self,
+        font: &parley::FontData,
+        glyph_id: u32,
+        norm_size: f32,
+        smoothing: GlyphSmoothingMode,
+        norm_skew: f32,
+        embolden_amt: f32,
+        normalized_coords: &[i16],
+        coords: SmallCoords,
+    ) -> Result<bool, ()> {
+        let use_hint = matches!(smoothing, GlyphSmoothingMode::HintedSmooth);
+        let hint_key = use_hint.then_some(HintCacheKey {
+            font_id: font.data.id(),
+            font_index: font.index,
+            size_bits: norm_size.to_bits(),
+            coords,
+        });
+        super::color_glyph::extract_monochrome_outline_raw(
+            font,
+            glyph_id,
+            norm_size,
+            hint_key,
+            norm_skew,
+            embolden_amt,
+            normalized_coords,
+            &mut self.hint_cache,
+            &mut self.outline_scratch.path,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_monochrome_outline(
         &mut self,
@@ -1067,102 +1099,20 @@ impl SdfMaskAtlas {
         normalized_coords: &[i16],
         coords: SmallCoords,
     ) -> Result<OutlinePrep, MonoGlyphMiss> {
-        let font_ref = FontRef::from_index(font.data.data(), font.index)
-            .map_err(|_| MonoGlyphMiss::NoOutline)?;
-        let outlines = font_ref.outline_glyphs();
-        let outline = outlines
-            .get(GlyphId::from(glyph_id))
-            .ok_or(MonoGlyphMiss::NoOutline)?;
-
-        let mut stack_coords = [NormalizedCoord::default(); 4];
-        let heap_coords: Vec<NormalizedCoord>;
-        let skrifa_coords: &[NormalizedCoord] = if normalized_coords.len() <= 4 {
-            for (i, &bits) in normalized_coords.iter().enumerate() {
-                stack_coords[i] = NormalizedCoord::from_bits(bits);
-            }
-            &stack_coords[..normalized_coords.len()]
-        } else {
-            heap_coords = normalized_coords
-                .iter()
-                .map(|&bits| NormalizedCoord::from_bits(bits))
-                .collect();
-            &heap_coords
-        };
-
-        let mut unhinted_scale = 1.0_f64;
-        self.outline_scratch.path.truncate(0);
-        let hinted_ok = if matches!(smoothing, GlyphSmoothingMode::HintedSmooth) {
-            let hint_key = HintCacheKey {
-                font_id: font.data.id(),
-                font_index: font.index,
-                size_bits: norm_size.to_bits(),
-                coords,
-            };
-            get_or_create_hinter(
-                &mut self.hint_cache,
-                hint_key,
-                &outlines,
+        let has_elements = self
+            .prepare_monochrome_outline_raw(
+                font,
+                glyph_id,
                 norm_size,
-                skrifa_coords,
+                smoothing,
+                norm_skew,
+                embolden_amt_phys,
+                normalized_coords,
+                coords,
             )
-            .is_some_and(|hinter| {
-                outline
-                    .draw(
-                        DrawSettings::hinted(hinter, false),
-                        &mut self.outline_scratch,
-                    )
-                    .is_ok()
-            })
-        } else {
-            false
-        };
-        let draw_ok = if hinted_ok {
-            true
-        } else {
-            self.outline_scratch.path.truncate(0);
-            let upem = f32::from(
-                font_ref
-                    .head()
-                    .map_err(|_| MonoGlyphMiss::NoOutline)?
-                    .units_per_em(),
-            );
-            if !(upem.is_finite() && upem > 0.0) {
-                return Err(MonoGlyphMiss::NoOutline);
-            }
-            unhinted_scale = f64::from(norm_size / upem);
-            outline
-                .draw(
-                    DrawSettings::unhinted(Size::new(upem), LocationRef::new(skrifa_coords)),
-                    &mut self.outline_scratch,
-                )
-                .is_ok()
-        };
-        if !draw_ok {
-            return Err(MonoGlyphMiss::NoOutline);
-        }
-        if self.outline_scratch.path.elements().is_empty() {
+            .map_err(|()| MonoGlyphMiss::NoOutline)?;
+        if !has_elements {
             return Ok(OutlinePrep::Empty);
-        }
-
-        // 先按 `unhinted_scale` 缩放到物理像素空间并翻转 Y 轴（字体 Y 向上 -> 屏幕 Y 向下）。
-        let scale_flip = Affine::scale_non_uniform(unhinted_scale, -unhinted_scale);
-        self.outline_scratch.path.apply_affine(scale_flip);
-
-        // 合成加粗（`FontEmbolden`）：调用方已按逻辑字号夹紧再乘缩放比得到物理扩张量，保持 HiDPI 与 Vello 一致。
-        if embolden_amt_phys > 0.0 {
-            let amt = f64::from(embolden_amt_phys);
-            self.outline_scratch.path = expand_path(
-                &self.outline_scratch.path,
-                Diagonal2::new(amt, amt),
-                Join::Miter,
-                4.0,
-                0.1,
-            );
-        }
-        if norm_skew != 0.0 {
-            self.outline_scratch
-                .path
-                .apply_affine(Affine::skew(-f64::from(norm_skew), 0.0));
         }
 
         let bbox = self.outline_scratch.path.bounding_box();
@@ -1326,34 +1276,6 @@ enum OutlinePrep {
         w: u16,
         h: u16,
     },
-}
-
-fn get_or_create_hinter<'a>(
-    cache: &'a mut Vec<(HintCacheKey, HintingInstance)>,
-    key: HintCacheKey,
-    outlines: &skrifa::outline::OutlineGlyphCollection<'_>,
-    size: f32,
-    coords: &[NormalizedCoord],
-) -> Option<&'a HintingInstance> {
-    if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
-        if pos + 1 != cache.len() {
-            let entry = cache.remove(pos);
-            cache.push(entry);
-        }
-        return cache.last().map(|(_, h)| h);
-    }
-    let hinter = HintingInstance::new(
-        outlines,
-        Size::new(size),
-        LocationRef::new(coords),
-        HINTING_OPTIONS,
-    )
-    .ok()?;
-    if cache.len() >= MAX_HINT_CACHE_ENTRIES {
-        cache.remove(0);
-    }
-    cache.push((key, hinter));
-    cache.last().map(|(_, h)| h)
 }
 
 #[cfg(test)]

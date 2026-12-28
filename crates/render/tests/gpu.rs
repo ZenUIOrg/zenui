@@ -10020,3 +10020,5 @@ mod stage3b1_backend_and_filters;
 mod stage3b2a_spandrel_cmdc_cdbr;
 #[path = "gpu_suites/stage3b2b_atlas_images_color_glyphs.rs"]
 mod stage3b2b_atlas_images_color_glyphs;
+#[path = "gpu_suites/stage3b2c_sparse_strips_clip_blend_layers.rs"]
+mod stage3b2c_sparse_strips_clip_blend_layers;

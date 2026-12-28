@@ -417,7 +417,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-const WGSL_BLUR_ENTRY: &str = r#"
+pub(super) const WGSL_BLUR_ENTRY: &str = r#"
 struct BlurUniform {
     header: SlotHeader,
     // `[dir_x, dir_y, w0, edge_mode]`
@@ -468,7 +468,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-const WGSL_SCALE_ENTRY: &str = r#"
+pub(super) const WGSL_SCALE_ENTRY: &str = r#"
 struct ScaleUniform {
     header: SlotHeader,
     scale_edge_mode: vec4<f32>,

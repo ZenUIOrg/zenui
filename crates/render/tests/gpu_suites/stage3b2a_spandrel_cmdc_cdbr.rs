@@ -207,8 +207,10 @@ fn stage3b2a_spandrel_4corner_and_inset_shadows_zero_vello_and_accurate() {
     .expect("sc ell");
     let (rgba_ell, r_ell) = render_full_rgba(&ctx, &sc_ell, 160, 120);
     assert!(
-        r_ell.vello_initialized(),
-        "elliptical blurred shadow must not enter circular Spandrel 3D LUT"
+        !r_ell.vello_initialized()
+            && r_ell.last_sdf_instance_counts().1 == 0
+            && r_ell.last_isolation_layer_count() > 0,
+        "elliptical blurred shadow must bypass circular Spandrel 3D LUT and execute natively via SparseStrips + IsolationLayerEngine blur (zero Vello)"
     );
     let ell_shadow_px =
         &rgba_ell[((27 * 160 + 80) * 4) as usize..((27 * 160 + 80) * 4 + 4) as usize];

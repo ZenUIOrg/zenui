@@ -864,17 +864,19 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         render_full(&ctx, &sc, 280, 280)
     };
     let (sdf_2x_px, _, sdf_2x_r) = render_hidpi_bold(false);
-    let (vello_2x_px, _, vello_2x_r) = render_hidpi_bold(true);
+    let (native_2x_px, _, native_2x_r) = render_hidpi_bold(true);
     assert!(
-        !sdf_2x_r.vello_initialized() && vello_2x_r.vello_initialized(),
-        "must compare pure SDF vs Vello fallback at 2x HiDPI"
+        !sdf_2x_r.vello_initialized()
+            && !native_2x_r.vello_initialized()
+            && native_2x_r.last_sparse_strip_count() > 0,
+        "must compare pure SDF vs native Tier-1 SparseStrips outline path at 2x HiDPI without initializing Vello"
     );
     let sdf_2x_ink = dark_ink(&sdf_2x_px);
-    let vello_2x_ink = dark_ink(&vello_2x_px);
-    let rel_diff = (sdf_2x_ink as f32 - vello_2x_ink as f32).abs() / (vello_2x_ink.max(1) as f32);
+    let native_2x_ink = dark_ink(&native_2x_px);
+    let rel_diff = (sdf_2x_ink as f32 - native_2x_ink as f32).abs() / (native_2x_ink.max(1) as f32);
     assert!(
         rel_diff < 0.08,
-        "2x HiDPI FontEmbolden SDF ink ({sdf_2x_ink}) must match Vello/glifo ({vello_2x_ink}), rel_diff={rel_diff:.3}"
+        "2x HiDPI FontEmbolden SDF ink ({sdf_2x_ink}) must match native SparseStrips ({native_2x_ink}), rel_diff={rel_diff:.3}"
     );
 
     drop((
@@ -888,7 +890,7 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         reg_r,
         bold_r,
         sdf_2x_r,
-        vello_2x_r,
+        native_2x_r,
     ));
     assert_eq!(
         ctx.backend_device().live_resource_counts(),

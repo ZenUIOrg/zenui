@@ -534,7 +534,7 @@ fn gpu_dual_source_lcd_rgb_vs_bgr_swizzles_only_spatial_coverage_not_foreground_
             opacity_class: TargetOpacityClass::OpaqueScanout,
         });
         rec.set_pipeline(lcd_pipe);
-        rec.set_bind_slots(0, pipes.viewport_bg(), &[]);
+        rec.set_bind_slots(0, pipes.viewport_bg(), &[0]);
         rec.set_bind_slots(
             1,
             atlas

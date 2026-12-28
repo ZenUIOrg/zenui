@@ -90,7 +90,7 @@ fn fs_shadow_ring(in: ShadowVsOut) -> @location(0) vec4<f32> {
         );
         diff_cov = clamp(cov_s - cov_c, 0.0, 1.0);
     }
-    let alpha = diff_cov * in.color.a;
+    let alpha = diff_cov * active_clip_mask_coverage(pos) * in.color.a;
     if alpha <= 0.0 {
         discard;
     }

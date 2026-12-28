@@ -64,7 +64,8 @@ fn fs_lcd_text(in: LcdVsOut) -> LcdFragOut {
     // 共享 LCD 图集按物理左->右 (left, center, right) 存入 .rgb；
     // BGR 条纹屏仅将空间覆盖率重排为 .bgr 对应至帧缓冲 (R, G, B)，绝不重排前景色。
     let cov_rgb = select(raw_cov, raw_cov.bgr, in.flags.y > 0.5);
-    let clip_cov = box_pixel_coverage(in.position.xy, in.clip_rect);
+    let clip_cov = box_pixel_coverage(in.position.xy, in.clip_rect)
+        * active_clip_mask_coverage(in.position.xy);
     let alpha_rgb = clamp(cov_rgb * (in.color.a * clip_cov), vec3<f32>(0.0), vec3<f32>(1.0));
     if max(alpha_rgb.r, max(alpha_rgb.g, alpha_rgb.b)) <= 0.0 {
         discard;
