@@ -1425,6 +1425,7 @@ impl Host {
         )> = None;
         let mut scene = if let Some(point) = window.pointer
             && !window.in_size_move
+            && window.scrollbar_drag.is_none()
         {
             let sig = window_non_pointer_env_sig(
                 window,
@@ -1554,6 +1555,9 @@ impl Host {
         } else {
             if !window.in_size_move {
                 window.hover_convergence.reset();
+            }
+            if window.scrollbar_drag.is_some() {
+                window.hovered = None;
             }
             refresh_interaction_paths(snapshot, window, kb_pressed);
             sync_motion_clock(window, motion_now, motion_delta);

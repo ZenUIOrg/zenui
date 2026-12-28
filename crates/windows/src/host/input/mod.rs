@@ -107,14 +107,16 @@ impl Host {
         sample: PointerSample,
         focus: bool,
     ) -> Result<(), HostError> {
-        let scale = window
-            .scene
-            .as_ref()
-            .map_or(1.0, |scene| scene.viewport().scale());
-        let point = Point::new(
-            sample.physical.0 as f32 / scale,
-            sample.physical.1 as f32 / scale,
-        );
+        if let Some(drag) = window.scrollbar_drag {
+            // 拖动滚动条期间忽略其它指针（多指触控/笔）与次键/中键，避免劫持或破坏当前拖动；
+            // 若同一主指针再次按下（此前抬起消息遗失），先中止旧拖动并安排释放旧捕获。
+            if drag.pointer_id != sample.id || !focus {
+                return Ok(());
+            }
+            self.abort_scrollbar_drag(window);
+            window.release_capture = true;
+        }
+        let point = logical_point(window, sample.physical);
         window.pressed = None;
         window.text_drag = None;
         // 一次指针按下只属于一个窗口；其它窗口的按压瞬态立即结束。
@@ -127,8 +129,8 @@ impl Host {
         window.pointer_type = sample.pointer_type;
         window.paint_requested = true;
 
-        // 覆盖层滚动条先于内容获得命中：拖动 thumb 或点击轨道只滚动，
-        // 不移动焦点、不取消 IME 组合（ADR-0010：滚动永不提交或取消组合）。
+        // 覆盖层滚动条先于内容获得命中：仅主指针/主键拖动 thumb 或点击轨道，次键/中键
+        // 在覆盖层上也不得穿透到底下内容；滚动不移动焦点、不取消 IME 组合。
         if let Some(bar) = window
             .scene
             .as_ref()
@@ -136,7 +138,10 @@ impl Host {
         {
             window.hovered = None;
             self.refresh_cursor(window);
-            return self.scrollbar_pressed(window, bar, point);
+            if !focus {
+                return Ok(());
+            }
+            return self.scrollbar_pressed(window, bar, point, sample.id);
         }
 
         // 指针操作会移动焦点或 caret；先结束任何组合，避免 preedit 跟随到别处。
@@ -153,6 +158,7 @@ impl Host {
         // 触控使用同一入口，宿主在 up/cancel/捕获丢失时释放。
         // 安全：捕获转移会同步向旧捕获窗口送出 WM_CAPTURECHANGED；
         // 在禁止重入的窗口里调用 SetCapture。
+        window.release_capture = false;
         self.without_routing(Some(window.hwnd()), |_| unsafe {
             SetCapture(window.hwnd());
         });
@@ -268,22 +274,27 @@ impl Host {
         window: &mut WindowHost,
         sample: PointerSample,
     ) -> Result<(), HostError> {
-        let scale = window
-            .scene
-            .as_ref()
-            .map_or(1.0, |scene| scene.viewport().scale());
-        let point = Point::new(
-            sample.physical.0 as f32 / scale,
-            sample.physical.1 as f32 / scale,
-        );
+        if window
+            .scrollbar_drag
+            .is_some_and(|drag| drag.pointer_id != sample.id)
+        {
+            return Ok(());
+        }
+        let point = logical_point(window, sample.physical);
         window.hover_convergence.unlock_if_point_differs(point);
         window.pointer = Some(point);
         window.pointer_buttons = sample.buttons;
-        self.arm_leave_tracking(window);
         if window.scrollbar_drag.is_some() {
+            if window.scene.as_ref().is_some_and(|scene| {
+                let vp = scene.viewport();
+                point.x >= 0.0 && point.y >= 0.0 && point.x < vp.width() && point.y < vp.height()
+            }) {
+                self.arm_leave_tracking(window);
+            }
             self.refresh_cursor(window);
             return self.drag_scrollbar(window, point);
         }
+        self.arm_leave_tracking(window);
         // 拖选的 caret 必须来自最新已提交场景：按下/上一次移动可能已推进
         // 编辑器位置，而窗口尚未重绘。
         if window.text_drag.is_some() {
@@ -349,6 +360,11 @@ impl Host {
 
     /// 指针离开客户区：清除悬停并派发 leave；按住目标由松开或捕获丢失结束。
     pub(super) fn pointer_left(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        if window.scrollbar_drag.is_some() {
+            // 拖动滚动条期间指针归宿主捕获，移出客户区不得向内容派发 leave 或中断拖动。
+            window.tracking_leave = false;
+            return Ok(());
+        }
         let position = window.pointer.unwrap_or(Point::ZERO);
         let mut input = PointerInput::new(
             PointerEventKind::Leave,
@@ -392,6 +408,9 @@ impl Host {
         lparam: LPARAM,
         button: MouseButton,
     ) -> Result<(), HostError> {
+        if window.scrollbar_drag.is_some() {
+            return Ok(());
+        }
         let sample = mouse_sample(PointerEventKind::Up, button, lparam, false);
         self.pointer_up(window, sample)
     }
@@ -401,14 +420,13 @@ impl Host {
         window: &mut WindowHost,
         sample: PointerSample,
     ) -> Result<(), HostError> {
-        let scale = window
-            .scene
-            .as_ref()
-            .map_or(1.0, |scene| scene.viewport().scale());
-        let point = Point::new(
-            sample.physical.0 as f32 / scale,
-            sample.physical.1 as f32 / scale,
-        );
+        if window
+            .scrollbar_drag
+            .is_some_and(|drag| drag.pointer_id != sample.id)
+        {
+            return Ok(());
+        }
+        let point = logical_point(window, sample.physical);
         window.hover_convergence.unlock_if_point_differs(point);
         window.pointer = Some(point);
         window.pointer_buttons = sample.buttons;
@@ -416,18 +434,21 @@ impl Host {
             // 松开只结束拖动：不激活指针下的元素，也不改焦点。
             if sample.kind == PointerEventKind::Up {
                 self.end_scrollbar_drag(window);
-            } else if let Some(drag) = window.scrollbar_drag.take() {
-                if drag.scrolled
-                    && let Some(node) = drag.target
-                {
-                    queue_scroll_event(window, node, false, true);
-                }
+            } else {
+                self.abort_scrollbar_drag(window);
+                window.pointer_buttons = PointerButtons::NONE;
                 window.release_capture = true;
             }
             window.hovered = window
                 .scene
                 .as_ref()
-                .and_then(|scene| hover_at(scene, point));
+                .and_then(|scene| hover_at(scene, point))
+                .filter(|node| {
+                    !self
+                        .runtime
+                        .node_effectively_disabled(*node)
+                        .unwrap_or(true)
+                });
             window.paint_requested = true;
             self.refresh_cursor(window);
             return Ok(());
@@ -534,6 +555,23 @@ impl Host {
             _ => return Ok(()),
         };
         if kind == PointerEventKind::Leave {
+            const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
+            if (wparam.0 & POINTER_MSG_FLAG_CANCELED) != 0
+                && window
+                    .scrollbar_drag
+                    .is_some_and(|drag| drag.pointer_id == pointer_id)
+            {
+                self.abort_scrollbar_drag(window);
+                window.release_capture = true;
+                window.tracking_leave = false;
+                window.pointer = None;
+                window.pointer_buttons = PointerButtons::NONE;
+                window.hover_convergence.reset();
+                window.hovered = None;
+                window.paint_requested = true;
+                self.refresh_cursor(window);
+                return Ok(());
+            }
             return self.pointer_left(window);
         }
         // WM_POINTERENTER 与随后的 update 一样只更新命中路径。
@@ -546,11 +584,35 @@ impl Host {
             // 指针在消息派发前已经结束；这是一次正常竞态。
             return Ok(());
         };
-        let secondary_up =
-            sample.kind == PointerEventKind::Up && sample.button == Some(MouseButton::Secondary);
+        // `EnableMouseInPointer(true)` 下按住右键/中键时松开左键只发 `WM_POINTERUPDATE`（不发 `WM_POINTERUP`）：
+        // 主键已抬起时立即同步场景并结束鼠标滚动条拖动，防止后续最后键抬起或悬停造成拖动滞留。
+        if message == WM_POINTERUPDATE
+            && sample.kind == PointerEventKind::Move
+            && sample.pointer_type == PointerType::Mouse
+            && !sample.buttons.primary()
+            && window
+                .scrollbar_drag
+                .is_some_and(|drag| drag.pointer_id == sample.id)
+        {
+            self.refresh_input_scene(window)?;
+            let release = PointerSample {
+                kind: PointerEventKind::Up,
+                ..sample
+            };
+            return self.pointer_up(window, release);
+        }
+        let secondary_up = window.scrollbar_drag.is_none()
+            && sample.kind == PointerEventKind::Up
+            && sample.button == Some(MouseButton::Secondary);
         let screen = secondary_up.then(|| client_to_screen(window.hwnd(), sample.physical));
         let result = match sample.kind {
-            PointerEventKind::Down => self.pointer_down(window, sample, true),
+            PointerEventKind::Down => {
+                let focus = !matches!(
+                    sample.button,
+                    Some(MouseButton::Secondary | MouseButton::Middle | MouseButton::Other)
+                );
+                self.pointer_down(window, sample, focus)
+            }
             PointerEventKind::Move | PointerEventKind::Enter => self.pointer_move(window, sample),
             PointerEventKind::Up | PointerEventKind::Cancel => self.pointer_up(window, sample),
             PointerEventKind::Leave => self.pointer_left(window),
@@ -612,6 +674,10 @@ impl Host {
             POINTER_CHANGE_THIRDBUTTON_DOWN | POINTER_CHANGE_THIRDBUTTON_UP => {
                 Some(MouseButton::Middle)
             }
+            POINTER_CHANGE_FOURTHBUTTON_DOWN
+            | POINTER_CHANGE_FOURTHBUTTON_UP
+            | POINTER_CHANGE_FIFTHBUTTON_DOWN
+            | POINTER_CHANGE_FIFTHBUTTON_UP => Some(MouseButton::Other),
             _ => None,
         };
         let pressure = match pointer_type {
@@ -667,16 +733,7 @@ impl Host {
         let pointer_id = (wparam.0 & 0xFFFF) as u32;
         let point = self
             .os_pointer_sample(window, pointer_id, PointerEventKind::Move)
-            .map(|sample| {
-                let scale = window
-                    .scene
-                    .as_ref()
-                    .map_or(1.0, |scene| scene.viewport().scale());
-                Point::new(
-                    sample.physical.0 as f32 / scale,
-                    sample.physical.1 as f32 / scale,
-                )
-            })
+            .map(|sample| logical_point(window, sample.physical))
             .or(window.pointer)
             .unwrap_or(Point::ZERO);
         let wheel = if message == WM_POINTERHWHEEL {
@@ -728,18 +785,24 @@ impl Host {
         !window.close_requested && window.enabled && self.runtime.window_accepts_input(window.ctx)
     }
 
+    /// `WM_POINTERCAPTURECHANGED`：仅当丢失捕获的指针属于当前滚动条拖动或不存在活动拖动时才释放捕获。
+    pub(super) fn pointer_capture_lost(
+        &mut self,
+        window: &mut WindowHost,
+        pointer_id: u32,
+    ) -> Result<(), HostError> {
+        if window
+            .scrollbar_drag
+            .is_some_and(|drag| drag.pointer_id != pointer_id)
+        {
+            return Ok(());
+        }
+        self.capture_lost(window)
+    }
+
     /// 捕获丢失（例如系统抢走指针）：结束按压与 thumb 拖动，释放 runtime 捕获。
     pub(super) fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        let drag = if let Some(drag) = window.scrollbar_drag.take() {
-            if drag.scrolled
-                && let Some(node) = drag.target
-            {
-                queue_scroll_event(window, node, false, true);
-            }
-            true
-        } else {
-            false
-        };
+        let drag = self.abort_scrollbar_drag(window);
         let pressed = window.pressed.take().is_some();
         let had_keyboard_press = self
             .runtime
@@ -779,16 +842,7 @@ impl Host {
             window.paint_requested = true;
             bump_env_generation(window);
         }
-        let was_dragging = if let Some(drag) = window.scrollbar_drag.take() {
-            if drag.scrolled
-                && let Some(node) = drag.target
-            {
-                queue_scroll_event(window, node, false, true);
-            }
-            true
-        } else {
-            false
-        };
+        let was_dragging = self.abort_scrollbar_drag(window);
         let was_pressed = window.pressed.take().is_some();
         let was_keyboard_pressed = self
             .runtime
@@ -886,6 +940,9 @@ impl Host {
     /// 场景构建前与输入派发前调用。按压目标是 capture-based 的，不在这里
     /// 重新评估；目标失效由构建后的 [`Host::revalidate_pointer`] 清除。
     pub(super) fn rehit_hover(&self, window: &mut WindowHost) -> bool {
+        if window.scrollbar_drag.is_some() {
+            return window.hovered.take().is_some();
+        }
         let Some(point) = window.pointer else {
             return false;
         };
@@ -1268,6 +1325,15 @@ pub(super) fn pointer_point(lparam: LPARAM, scale: f32) -> Point {
     let x = (lparam.0 & 0xffff) as u16 as i16 as f32;
     let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as f32;
     Point::new(x / scale, y / scale)
+}
+
+/// 物理客户区坐标按当前已提交场景 scale 换算成逻辑坐标。
+fn logical_point(window: &WindowHost, physical: (i32, i32)) -> Point {
+    let scale = window
+        .scene
+        .as_ref()
+        .map_or(1.0, |scene| scene.viewport().scale());
+    Point::new(physical.0 as f32 / scale, physical.1 as f32 / scale)
 }
 
 /// 指针消息的物理客户区坐标；与 LPARAM 的打包格式一致。

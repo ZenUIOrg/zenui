@@ -50,7 +50,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::Pointer::{
     EnableMouseInPointer, GetPointerInfo, GetPointerPenInfo, GetPointerTouchInfo,
+    POINTER_CHANGE_FIFTHBUTTON_DOWN, POINTER_CHANGE_FIFTHBUTTON_UP,
     POINTER_CHANGE_FIRSTBUTTON_DOWN, POINTER_CHANGE_FIRSTBUTTON_UP,
+    POINTER_CHANGE_FOURTHBUTTON_DOWN, POINTER_CHANGE_FOURTHBUTTON_UP,
     POINTER_CHANGE_SECONDBUTTON_DOWN, POINTER_CHANGE_SECONDBUTTON_UP,
     POINTER_CHANGE_THIRDBUTTON_DOWN, POINTER_CHANGE_THIRDBUTTON_UP, POINTER_FLAG_CANCELED,
     POINTER_FLAG_FIRSTBUTTON, POINTER_FLAG_INCONTACT, POINTER_FLAG_PRIMARY,
@@ -145,9 +147,7 @@ use crate::host::input::pointer_point;
 pub(crate) use crate::host::input::post_drop_drain;
 #[cfg(test)]
 use crate::host::preferences::{WHEEL_PAGESCROLL, sample_system_preferences, wheel_lines_from};
-use crate::host::scroll::{
-    PendingScrollEvent, ScrollbarDrag, WheelLines, WheelScroll, queue_scroll_event,
-};
+use crate::host::scroll::{PendingScrollEvent, ScrollbarDrag, WheelLines, WheelScroll};
 #[cfg(test)]
 use crate::host::scroll::{percent_offset, scrollbar_drag_offset};
 #[cfg(test)]

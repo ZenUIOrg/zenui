@@ -14,7 +14,7 @@
 | [0007](0007-window-catalog-and-close-epoch.md) | Window activations own UI state; the runtime owns close epochs | accepted | 2026-11-22 | - |
 | [0008](0008-file-picker-host-tasks.md) | File pickers are host tasks with explicit job ownership | superseded-in-part | 2026-11-22 | superseded by [0009](0009-file-dialog-family.md), [0016](0016-ole-file-drop-target.md) |
 | [0009](0009-file-dialog-family.md) | File dialogs are one host-task family with kind-specific fields | accepted | 2026-11-23 | supersedes [0008](0008-file-picker-host-tasks.md) |
-| [0010](0010-scroll-is-presentation-state.md) | Scroll is host-owned presentation state over the full snapshot | superseded-in-part | 2026-11-22 | superseded by [0011](0011-windowed-for-mounting.md), [0048](0048-nested-scroll-containers.md) |
+| [0010](0010-scroll-is-presentation-state.md) | Scroll is host-owned presentation state over the full snapshot | superseded-in-part | 2026-11-22 | superseded by [0011](0011-windowed-for-mounting.md), [0048](0048-nested-scroll-containers.md), [0100](0100-scrollbar-drag-fast-path-and-pointer-consumption.md) |
 | [0011](0011-windowed-for-mounting.md) | ADR-0011: Windowed `For` mounting over a declared row extent | accepted | 2026-11-23 | supersedes [0010](0010-scroll-is-presentation-state.md); superseded by [0048](0048-nested-scroll-containers.md) |
 | [0012](0012-uia-derived-tree-and-action-queue.md) | ADR-0012: The UIA tree is derived per HWND and writes cross one action queue | accepted | 2026-11-24 | - |
 | [0013](0013-menu-and-tray-host-services.md) | 菜单与托盘是运行时命令路径上的宿主服务 | superseded-in-part | 2026-11-24 | 节点级上下文菜单由 [0043](0043-node-level-context-menu-runtime.md) 取代 |
@@ -101,6 +101,7 @@
 | [0097](0097-dual-track-color-pipeline-visual-slices-and-render-graph-v3.md) | 每窗口双轨色彩契约、跨视觉切片与 Render-Graph v3 单队列多 Pass 调度 | accepted | 2026-12-27 | supersedes [0003](0003-native-renderer-stack.md), [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md), [0090](0090-unified-render-graph-for-mask-and-backdrop-filter.md) |
 | [0098](0098-dxgi-flip-sequential-dirty-rects-and-low-latency-frame-pacing.md) | DXGI `FLIP_SEQUENTIAL` 零越界局部呈现状态机与低延迟帧调度 | accepted | 2026-12-27 | supersedes [0017](0017-device-loss-recovery.md), [0094](0094-incremental-viewport-resize-and-native-dcomp-sync.md) |
 | [0099](0099-reactive-engine-v2-push-pull-tarjan-scc-and-soa-arenas.md) | 响应式内核 2.0：6 态 Push-Pull、Tarjan 原子 SCC 与安全 SoA 存储 | accepted | 2026-12-27 | supersedes [0036](0036-user-closure-panic-containment.md), [0037](0037-data-positions-read-sources-and-once.md) |
+| [0100](0100-scrollbar-drag-fast-path-and-pointer-consumption.md) | 滚动条 thumb 拖动输入快路径、客户区 `WM_POINTER*` 消费与流式批处理预算 | accepted | 2026-12-28 | supersedes [0010](0010-scroll-is-presentation-state.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |
