@@ -172,6 +172,10 @@ fn all_23_gallery_pages_preserve_card_borders_scroll_clearance_and_no_collapse_a
                 let card_style = card_node.computed_style();
                 let card_rect = card_node.rect();
                 assert!(
+                    card_rect.width > 0.0 && card_rect.height > 0.0,
+                    "{cfg_name}/{page:?}: mounted Card must have positive non-collapsed geometry, got {card_rect:?}"
+                );
+                assert!(
                     (card_style.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05
                         && (card_style.layout.border_width.left.to_f64_px() - 1.0).abs() < 0.05
                         && (card_style.layout.border_width.right.to_f64_px() - 1.0).abs() < 0.05
@@ -184,25 +188,31 @@ fn all_23_gallery_pages_preserve_card_borders_scroll_clearance_and_no_collapse_a
                     0.0,
                     "{cfg_name}/{page:?}: Card must enforce shrink-0"
                 );
-                // 检查每个直接可见子部件（CardHeader / CardContent / CardFooter）完整落在卡片边框内。
+                // 检查每个直接结构子部件（CardHeader / CardContent / CardFooter）非折叠且完整落在卡片边框内。
                 for child in card_el.children() {
                     if let Some(child_el) = child.as_element()
                         && let Some(child_node) = scene.node(child_el.id())
                     {
+                        let slot = child_el.attr("data-slot").and_then(|a| a.as_text());
                         let cr = child_node.rect();
+                        if matches!(slot, Some("card-header" | "card-content" | "card-footer")) {
+                            assert!(
+                                cr.width > 0.0 && cr.height > 0.0,
+                                "{cfg_name}/{page:?}: mounted Card slot {slot:?} collapsed to zero size ({cr:?})"
+                            );
+                        }
                         if cr.width > 0.0 && cr.height > 0.0 {
                             assert!(
                                 rect_contains_with_tol(card_rect, cr, 1.0),
-                                "{cfg_name}/{page:?}: Card child {:?} overflowed/crushed Card border! card={card_rect:?}, child={cr:?}",
-                                child_el.attr("data-slot")
+                                "{cfg_name}/{page:?}: Card child {slot:?} overflowed/crushed Card border! card={card_rect:?}, child={cr:?}"
                             );
                         }
                     }
                 }
             }
 
-            // 3. 全部 22 个使用 GalleryPageScroll 的组件页（非 Icons）：
-            //    页面主滚动容器内所有顶层卡片均留足起止边安全距（起边 >= 3px 保护焦点环，尾边 >= 14px 避让 12px 覆盖式滚动条）。
+            // 3. 全部 22 个使用 GalleryPageScroll 的组件页（含未用 <Card> 的 Button 页）：
+            //    检查外层滚动容器唯一内层列壳的所有直接块级子项，确保起边 >= 3px 保护焦点环、尾边 >= 14px 避让 12px 覆盖式滚动条。
             if page != Page::Icons {
                 let page_scroll = scene
                     .scroll_containers()
@@ -216,57 +226,68 @@ fn all_23_gallery_pages_preserve_card_borders_scroll_clearance_and_no_collapse_a
                     });
                 let sp_id = page_scroll.node().expect("page scroll node");
                 let sp_vp = scene.node(sp_id).expect("page scroll rect").rect();
-
-                // 检查该页面直接属于 page_scroll 的顶层 Card 几何（排除嵌套在 Playground 内的样本卡片）。
-                let top_cards: Vec<_> = cards
-                    .iter()
-                    .filter(|c| {
-                        is_descendant_of(&parents, c.id(), sp_id)
-                            && !cards.iter().any(|other| {
-                                other.id() != c.id()
-                                    && is_descendant_of(&parents, c.id(), other.id())
-                            })
-                    })
+                let sp_el = snap
+                    .elements()
+                    .find(|el| el.id() == sp_id)
+                    .expect("page scroll element");
+                let inner_col = sp_el
+                    .children()
+                    .find_map(|n| n.as_element())
+                    .expect("GalleryPageScroll inner flex column");
+                let top_items: Vec<_> = inner_col
+                    .children()
+                    .filter_map(|n| n.as_element())
                     .collect();
-                if let Some(first_card) = top_cards.first() {
-                    let first_rect = scene.node(first_card.id()).expect("first card").rect();
+                assert!(
+                    !top_items.is_empty(),
+                    "{cfg_name}/{page:?}: GalleryPageScroll inner column must contain visible top-level sections"
+                );
+                let first_rect = scene.node(top_items[0].id()).expect("first section").rect();
+                assert!(
+                    first_rect.y - sp_vp.y >= 3.0,
+                    "{cfg_name}/{page:?}: first top-level section top edge too close to scrollport (item={first_rect:?}, vp={sp_vp:?})"
+                );
+                for item in &top_items {
+                    let r = scene.node(item.id()).expect("top section").rect();
                     assert!(
-                        first_rect.y - sp_vp.y >= 3.0,
-                        "{cfg_name}/{page:?}: first top-level Card top edge too close to scrollport (card={first_rect:?}, vp={sp_vp:?})"
+                        r.width > 0.0 && r.height > 0.0,
+                        "{cfg_name}/{page:?}: top-level section collapsed to zero size ({r:?})"
                     );
-                }
-                for tc in &top_cards {
-                    let r = scene.node(tc.id()).expect("top card").rect();
                     if rtl {
                         assert!(
                             r.x - sp_vp.x >= 14.0,
-                            "{cfg_name}/{page:?}: RTL top Card overlaps 12px overlay scrollbar (card={r:?}, vp={sp_vp:?})"
+                            "{cfg_name}/{page:?}: RTL top section overlaps 12px overlay scrollbar (item={r:?}, vp={sp_vp:?})"
                         );
                         assert!(
                             sp_vp.right() - r.right() >= 3.0,
-                            "{cfg_name}/{page:?}: RTL top Card clips inline-start focus ring (card={r:?}, vp={sp_vp:?})"
+                            "{cfg_name}/{page:?}: RTL top section clips inline-start focus ring (item={r:?}, vp={sp_vp:?})"
                         );
                     } else {
                         assert!(
                             sp_vp.right() - r.right() >= 14.0,
-                            "{cfg_name}/{page:?}: LTR top Card overlaps 12px overlay scrollbar (card={r:?}, vp={sp_vp:?})"
+                            "{cfg_name}/{page:?}: LTR top section overlaps 12px overlay scrollbar (item={r:?}, vp={sp_vp:?})"
                         );
                         assert!(
                             r.x - sp_vp.x >= 3.0,
-                            "{cfg_name}/{page:?}: LTR top Card clips inline-start focus ring (card={r:?}, vp={sp_vp:?})"
+                            "{cfg_name}/{page:?}: LTR top section clips inline-start focus ring (item={r:?}, vp={sp_vp:?})"
                         );
                     }
                 }
-                // 当 150% 缩放时高内容页（如 Card / AspectRatio / Badge / Item / Slider）必须真正产生滚动而不是压扁为 max_y == 0。
+                // 当 150% 缩放时高内容页必须真正产生滚动而不是压扁为 max_y == 0。
                 if scale_clicks == 2
                     && matches!(
                         page,
-                        Page::AspectRatio | Page::Badge | Page::Card | Page::Item | Page::Slider
+                        Page::AspectRatio
+                            | Page::Badge
+                            | Page::Button
+                            | Page::Card
+                            | Page::Item
+                            | Page::Slider
                     )
                 {
                     assert!(
                         page_scroll.max_offset().y() > 0,
-                        "{cfg_name}/{page:?}: tall page at 150% scale must scroll (max_y > 0) instead of crushing cards"
+                        "{cfg_name}/{page:?}: tall page at 150% scale must scroll (max_y > 0) instead of crushing sections"
                     );
                 }
             }
@@ -396,6 +417,35 @@ fn targeted_ui_regressions_card_toggle_group_slider_marker_icons_badge_progress_
             text_rect.y >= control_rect.bottom() + 4.0,
             "40 dB label must sit cleanly below vertical SliderControl without overlap (control={control_rect:?}, label={text_rect:?})"
         );
+        // 确认 `40 dB` 文本完整落在所属 CardContent 与 Card 边框内（旧版外层固定 h-44 会溢出 CardContent 底边）。
+        let mut cursor = Some(gain_text.id());
+        let mut content_rect = None;
+        let mut card_rect = None;
+        while let Some(id) = cursor {
+            if let Some(el) = snap.elements().find(|e| e.id() == id) {
+                match el.attr("data-slot").and_then(|a| a.as_text()) {
+                    Some("card-content") if content_rect.is_none() => {
+                        content_rect = Some(scene.node(id).expect("card-content node").rect());
+                    }
+                    Some("card") if card_rect.is_none() => {
+                        card_rect = Some(scene.node(id).expect("card node").rect());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            cursor = parents.get(&id).copied();
+        }
+        let content_rect = content_rect.expect("enclosing CardContent for 40 dB");
+        let card_rect = card_rect.expect("enclosing Card for 40 dB");
+        assert!(
+            text_rect.bottom() <= content_rect.bottom() + 0.5,
+            "40 dB label must stay inside enclosing CardContent without bottom overflow (label={text_rect:?}, content={content_rect:?})"
+        );
+        assert!(
+            text_rect.bottom() <= card_rect.bottom() - 1.0,
+            "40 dB label must stay inside enclosing Card bottom border (label={text_rect:?}, card={card_rect:?})"
+        );
     }
 
     // 4. Page::Marker: Border 变体下 `"Bordered section heading with"` 与 `"linked reference"` 同行排列不断成两行。
@@ -468,8 +518,8 @@ fn targeted_ui_regressions_card_toggle_group_slider_marker_icons_badge_progress_
         );
     }
 
-    // 7. Page::Icons: 1280×840 100% 缩放下右侧 Icon inspector 完整容纳 Usage 不溢出滚动，
-    //    且 RTL 模式下 Usage 保持 dir="ltr"。
+    // 7. Page::Icons & Page::Button: 1280×840 100% 缩放下右侧 Icon inspector 完整容纳 Usage 不溢出滚动，
+    //    且 RTL 模式下 Icons Usage 与 Button Generated view! Snippet 均保持 dir="ltr" 且解析为 LTR。
     {
         runtime.click_label("Icons page").expect("icons page");
         let snap = runtime.presentation_of(window).expect("icons snap");
@@ -487,6 +537,87 @@ fn targeted_ui_regressions_card_toggle_group_slider_marker_icons_badge_progress_
             0,
             "Icon inspector must fit all sections (incl. Usage) cleanly at 1280x840 100% without a clipped scrollbar (got max_y={})",
             inspector_scroll.max_offset().y()
+        );
+
+        runtime
+            .click_label("Toggle direction")
+            .expect("toggle direction to RTL");
+        let rtl_env = env.clone().with_direction(Direction::Rtl);
+        let rtl_snap = runtime.presentation_of(window).expect("rtl icons snap");
+        let rtl_root = rtl_snap
+            .roots()
+            .first()
+            .and_then(|n| n.as_element())
+            .expect("rtl root");
+        assert_eq!(
+            rtl_root.attr("dir").and_then(|a| a.as_text()),
+            Some("rtl"),
+            "toggling direction must switch gallery root to dir=rtl"
+        );
+        let rtl_scene =
+            Scene::build_with(&rtl_snap, viewport, &rtl_env, &InteractionPaths::default())
+                .expect("rtl icons scene");
+        let rtl_parents = build_parent_map(&rtl_snap);
+        let usage_text = rtl_snap
+            .elements()
+            .find(|el| el.text().starts_with("<icon name=\""))
+            .expect("Icons Usage snippet text");
+        let usage_wrapper_id = *rtl_parents.get(&usage_text.id()).expect("Usage wrapper");
+        let usage_wrapper = rtl_snap
+            .elements()
+            .find(|el| el.id() == usage_wrapper_id)
+            .expect("Usage wrapper el");
+        assert_eq!(
+            usage_wrapper.attr("dir").and_then(|a| a.as_text()),
+            Some("ltr"),
+            "Icons Usage wrapper must explicitly pin dir=ltr under RTL mode"
+        );
+        assert_eq!(
+            rtl_scene
+                .node(usage_text.id())
+                .expect("usage node")
+                .computed_style()
+                .props
+                .direction,
+            zenui::style::cascade::CascadeDirection::Ltr,
+            "Icons Usage snippet must resolve Direction::Ltr under RTL mode"
+        );
+
+        runtime.click_label("Button page").expect("button page");
+        let btn_rtl_snap = runtime.presentation_of(window).expect("rtl button snap");
+        let btn_rtl_scene = Scene::build_with(
+            &btn_rtl_snap,
+            viewport,
+            &rtl_env,
+            &InteractionPaths::default(),
+        )
+        .expect("rtl button scene");
+        let btn_parents = build_parent_map(&btn_rtl_snap);
+        let btn_snippet = btn_rtl_snap
+            .elements()
+            .find(|el| el.text().starts_with("<Button"))
+            .expect("Button generated view! snippet text");
+        let btn_wrapper_id = *btn_parents
+            .get(&btn_snippet.id())
+            .expect("Button snippet wrapper");
+        let btn_wrapper = btn_rtl_snap
+            .elements()
+            .find(|el| el.id() == btn_wrapper_id)
+            .expect("Button snippet wrapper el");
+        assert_eq!(
+            btn_wrapper.attr("dir").and_then(|a| a.as_text()),
+            Some("ltr"),
+            "Button snippet wrapper must explicitly pin dir=ltr under RTL mode"
+        );
+        assert_eq!(
+            btn_rtl_scene
+                .node(btn_snippet.id())
+                .expect("button snippet node")
+                .computed_style()
+                .props
+                .direction,
+            zenui::style::cascade::CascadeDirection::Ltr,
+            "Button snippet must resolve Direction::Ltr under RTL mode"
         );
     }
 }

@@ -36,13 +36,13 @@ cargo run -p zenui-gallery --locked --bin zenui-gallery -- --high-contrast
 | Components | `empty` | `zenui::shadcn::Empty` 6 部件空状态容器（`EmptyMediaVariant::{Icon, Default}`、虚线边框切换与操作区布局） |
 | Components | `item` | `zenui::shadcn::Item` 10 部件家族（3 变体 × 3 尺寸组合、`ItemGroup` `role="list"`、`ItemMediaVariant::{Default, Icon, Image}`、`ItemHeader`/`ItemFooter`、`ItemSeparator` 与多态 `role="link"` 行） |
 | Components | `kbd` | `zenui::shadcn::Kbd` / `KbdGroup`：单键、组合键、图标键、按钮内嵌快捷键与 `data-slot="tooltip-content"` 反色适配 |
-| Components | `label` | `zenui::shadcn::Label`：`labelled-by` 无障碍输入绑定、`group-data-[disabled=true]` 与 `peer-disabled` 联动态 |
+| Components | `label` | `zenui::shadcn::Label`：`labelled-by` 无障碍输入绑定、布尔 `group-data-[disabled]` 与 `peer-disabled` 联动态 |
 | Components | `marker` | `zenui::shadcn::Marker` 3 部件家族（`Default` / `Separator` `::before`+`::after` 细线 / `Border` 章节分割与单行内联链接） |
 | Components | `progress` | `zenui::shadcn::Progress` 5 部件家族（0%/25%/65%/100% 确定值与不确定态切换、`ProgressLabel`/`ProgressValue` 联动与 `custom_track={true}` 定制轨道） |
-| Components | `radio-group` | `zenui::shadcn::RadioGroup` 字符串键单选、水平/垂直方向键自动选择、禁用跳过与只读聚焦 |
+| Components | `radio-group` | `zenui::shadcn::RadioGroup` 字符串键单选、垂直方向键自动选择、只读水平聚焦与禁用跳过 |
 | Components | `separator` | `zenui::shadcn::Separator`（水平/垂直 1px 分隔线、装饰 `role="spacer"` 切换、内联工具栏与调用方工具类覆写） |
 | Components | `skeleton` | `zenui::shadcn::Skeleton`：脉冲/静止切换（`animate-none`）、头像+文本组合骨架、卡片骨架与无障碍跳过 |
-| Components | `slider` | `zenui::shadcn::Slider`：单值/双端范围/三 thumb 最小间距、水平与独立定高垂直轨道、`Edge` 对齐与只读/禁用态 |
+| Components | `slider` | `zenui::shadcn::Slider`：单值、双端范围（最小间距约束）、水平与独立定高垂直轨道、禁用态 |
 | Components | `spinner` | `zenui::shadcn::Spinner`：Lucide `loader-2` 旋转、尺寸与语义色覆盖、自定义 `render` 图标及按钮/徽标内嵌装饰态 |
 | Components | `switch` | `zenui::shadcn::Switch`：`Default`/`Sm` 双尺寸、LTR/RTL 滑块镜像平移动效、`aria-invalid`/禁用/只读与高对比度可见性 |
 | Components | `toggle` | `zenui::shadcn::Toggle`：`Default`/`Outline` 变体 × `Sm`/`Default`/`Lg` 尺寸、`aria-pressed` 与 `focusable_when_disabled` 软禁用 |

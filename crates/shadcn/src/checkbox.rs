@@ -127,8 +127,8 @@ mod tests {
     use std::sync::Arc;
 
     use zenui_style::cascade::{
-        Compose, ComposeInput, Environment, Facts, ForcedColorsPref, Inherited, LengthPercentage,
-        NodeFacts, Resolve, ResolveInput, Sheet, SizeValue, ThemeGeneration,
+        ColorSchemePref, Compose, ComposeInput, Environment, Facts, ForcedColorsPref, Inherited,
+        LengthPercentage, NodeFacts, Resolve, ResolveInput, Sheet, SizeValue, ThemeGeneration,
     };
     use zenui_style::theme::Theme;
     use zenui_style::token::ColorToken;
@@ -210,7 +210,14 @@ mod tests {
         .style;
         assert_eq!(invalid.paint.border_color.top.0, destructive);
 
-        let invalid_indet = Resolve::run_with_written(ResolveInput::new(
+        // 深色模式下 `dark:aria-invalid:border-destructive/50` 的变体位序高于 `data-indeterminate`，
+        // 必须由 (0,3,0) 的 `aria-invalid:data-indeterminate:border-primary` 维持 primary 边框。
+        let dark_theme = Theme::dark();
+        let mut dark_env = Environment::new();
+        dark_env.theme_vars = Arc::new(dark_theme.to_cascade_theme_vars());
+        dark_env.color_scheme = ColorSchemePref::Dark;
+        let dark_primary = dark_theme.color(ColorToken::Primary).expect("dark primary");
+        let dark_invalid_indet = Resolve::run_with_written(ResolveInput::new(
             set,
             &Facts::standalone(attach(
                 NodeFacts::new("view")
@@ -220,15 +227,15 @@ mod tests {
                     .with_attr("data-indeterminate", ""),
                 checkbox_recipe(),
             )),
-            &Inherited::root(&env),
-            &env,
+            &Inherited::root(&dark_env),
+            &dark_env,
             ThemeGeneration::INITIAL,
         ))
-        .expect("invalid indeterminate checkbox")
+        .expect("dark invalid indeterminate checkbox")
         .style;
         assert_eq!(
-            invalid_indet.paint.border_color.top.0, primary,
-            "aria-invalid indeterminate checkbox must keep primary border like checked state"
+            dark_invalid_indet.paint.border_color.top.0, dark_primary,
+            "dark aria-invalid indeterminate checkbox must beat dark:aria-invalid:border-destructive/50 and keep primary border"
         );
 
         let mut hc_env = env;
@@ -257,6 +264,31 @@ mod tests {
         assert_eq!(
             hc_checked.paint.border_color.top, hc_env.system_colors.highlight,
             "forced-colors checked+invalid checkbox must keep Highlight border instead of HighlightText"
+        );
+
+        let hc_indet = Resolve::run_with_written(ResolveInput::new(
+            set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view")
+                    .with_attr("role", "checkbox")
+                    .with_attr("data-slot", "checkbox")
+                    .with_attr("aria-invalid", "true")
+                    .with_attr("data-indeterminate", ""),
+                checkbox_recipe(),
+            )),
+            &Inherited::root(&hc_env),
+            &hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hc indeterminate invalid checkbox")
+        .style;
+        assert_eq!(
+            hc_indet.paint.background_color,
+            hc_env.system_colors.highlight
+        );
+        assert_eq!(
+            hc_indet.paint.border_color.top, hc_env.system_colors.highlight,
+            "forced-colors indeterminate+invalid checkbox must keep Highlight border"
         );
     }
 }

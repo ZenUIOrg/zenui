@@ -528,5 +528,63 @@ mod tests {
             hc_after.layout.display,
             zenui_style::cascade::DisplayVal::None
         );
+
+        // 负向用例：AvatarGroup 内部深层嵌套或非 Avatar 子节点携带 data-size="lg" 不应放大 AvatarGroupCount。
+        let mut neg_tree = ElementTree::new();
+        let neg_root = neg_tree
+            .add_node(None, NodeFacts::new("view"))
+            .expect("neg root");
+        let neg_group = neg_tree
+            .add_node(
+                Some(neg_root),
+                attach(
+                    NodeFacts::new("view").with_attr("data-slot", "avatar-group"),
+                    avatar_group_recipe(),
+                ),
+            )
+            .expect("neg group");
+        let neg_avatar = neg_tree
+            .add_node(
+                Some(neg_group),
+                attach(
+                    NodeFacts::new("view")
+                        .with_attr("data-slot", "avatar")
+                        .with_attr("data-size", "default"),
+                    avatar_recipe(),
+                ),
+            )
+            .expect("neg avatar");
+        let _nested_lg = neg_tree
+            .add_node(
+                Some(neg_avatar),
+                NodeFacts::new("view")
+                    .with_attr("data-slot", "avatar")
+                    .with_attr("data-size", "lg"),
+            )
+            .expect("nested lg");
+        let neg_count = neg_tree
+            .add_node(
+                Some(neg_group),
+                attach(
+                    NodeFacts::new("view").with_attr("data-slot", "avatar-group-count"),
+                    avatar_group_count_recipe(),
+                ),
+            )
+            .expect("neg count");
+        let neg_tree = Arc::new(neg_tree);
+        let neg_count_out = Resolve::run_with_written(ResolveInput::new(
+            count_set,
+            &Facts::in_tree(Arc::clone(&neg_tree), neg_count),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("neg count")
+        .style;
+        assert!(
+            (size_px(neg_count_out.layout.width) - 32.0).abs() < 0.05,
+            "nested non-direct-child data-size=lg must not resize AvatarGroupCount away from 32px, got {:?}",
+            neg_count_out.layout.width
+        );
     }
 }

@@ -279,7 +279,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
         <view class="w-full h-full flex flex-col gap-4 min-h-0 bg-transparent">
             <view class="flex flex-col gap-3 shrink-0 p-4 rounded-xl border border-border bg-card text-card-foreground">
                 <view class="flex flex-row flex-wrap items-center gap-3 bg-transparent">
-                    <view class="flex flex-row items-center gap-2 flex-1 min-w-[240px] px-3 h-9 rounded-lg border border-input bg-background">
+                    <view class="flex flex-row items-center gap-2 flex-1 min-w-[240px] px-3 h-9 rounded-lg border border-input bg-background focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50">
                         <icon name="search" class="size-4 stroke-2 text-muted-foreground" />
                         <text-input
                             aria:label="Filter icons"
@@ -436,7 +436,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                             <view class="flex flex-row flex-wrap items-center gap-3 bg-transparent">
                                 <button
                                     aria:label="Select custom app-mark icon"
-                                    class="w-[152px] h-[88px] flex flex-col items-center justify-center gap-2 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
+                                    class="w-[152px] min-h-[88px] flex flex-col items-center justify-center gap-2 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
                                     aria:pressed={memo(move || selected.get() == SelectedIcon::CustomMark)}
                                     on:click={move || selected.set(SelectedIcon::CustomMark)}
                                 >
@@ -447,7 +447,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                                     <text class="text-xs font-mono text-muted-foreground">"app-mark (SVG)"</text>
                                 </button>
 
-                                <view class="flex flex-row items-center gap-4 px-4 h-[88px] rounded-lg border border-border bg-card">
+                                <view class="flex flex-row items-center gap-4 px-4 py-2 min-h-[88px] rounded-lg border border-border bg-card">
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
                                         <icon name="info" class="size-6 stroke-2 text-info" />
                                         <text class="text-xs text-muted-foreground">"info dot"</text>
@@ -667,19 +667,19 @@ fn IconInspector(
             aria:label="Icon inspector"
             class="w-[312px] shrink-0 h-full rounded-xl border border-border bg-card text-card-foreground overflow-y-auto"
         >
-            <view class="flex flex-col gap-2.5 p-3.5 bg-transparent">
+            <view class="flex flex-col gap-2 p-3 bg-transparent">
                 <view class="flex flex-col gap-0.5 bg-transparent">
                     <text class="text-base font-semibold text-foreground">{icon_name}</text>
                     <text class="text-xs text-muted-foreground">{meta}</text>
                 </view>
 
-                <view class="h-[68px] shrink-0 flex items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                <view class="h-[56px] shrink-0 flex items-center justify-center rounded-lg border border-border bg-background text-foreground">
                     <icon name={icon_name} class={hero_class} />
                 </view>
 
                 <view class="flex flex-col gap-1 bg-transparent">
                     <text class="text-xs font-medium text-muted-foreground">"In shadcn::Button"</text>
-                    <view class="flex flex-row flex-wrap items-center gap-2 p-2.5 rounded-lg border border-border bg-background">
+                    <view class="flex flex-row flex-wrap items-center gap-2 p-2 rounded-lg border border-border bg-background">
                         <Button size={ButtonSize::Sm}>
                             <icon name={icon_name} data:icon="inline-start" class={button_icon_class} />
                             "Action"
@@ -700,7 +700,7 @@ fn IconInspector(
 
                 <view class="flex flex-col gap-1 bg-transparent">
                     <text class="text-xs font-medium text-muted-foreground">"Scale ladder"</text>
-                    <view class="flex flex-row items-end justify-between px-3 py-2 rounded-lg border border-border bg-background text-foreground">
+                    <view class="flex flex-row items-end justify-between px-3 py-1.5 rounded-lg border border-border bg-background text-foreground">
                         <view class="flex flex-col items-center gap-1 bg-transparent">
                             <icon name={icon_name} class={scale_16_class} />
                             <text class="text-[10px] text-muted-foreground">"16"</text>
@@ -722,7 +722,7 @@ fn IconInspector(
 
                 <view class="flex flex-col gap-1 bg-transparent">
                     <text class="text-xs font-medium text-muted-foreground">"Stroke weight"</text>
-                    <view class="flex flex-row items-center justify-around px-3 py-2 rounded-lg border border-border bg-background text-foreground">
+                    <view class="flex flex-row items-center justify-around px-3 py-1.5 rounded-lg border border-border bg-background text-foreground">
                         <view class="flex flex-col items-center gap-1 bg-transparent">
                             <icon name={icon_name} class={stroke_thin_class} />
                             <text class="text-[10px] text-muted-foreground">{StrokePreset::Thin.label()}</text>
@@ -741,7 +741,7 @@ fn IconInspector(
                 <Show when={is_directional}>
                     <view class="flex flex-col gap-1 bg-transparent">
                         <text class="text-xs font-medium text-muted-foreground">"Directional RTL (rtl:-scale-x-100)"</text>
-                        <view class="flex flex-row items-center justify-around px-3 py-2 rounded-lg border border-border bg-background text-foreground">
+                        <view class="flex flex-row items-center justify-around px-3 py-1.5 rounded-lg border border-border bg-background text-foreground">
                             <view class="flex flex-col items-center gap-1 bg-transparent">
                                 <icon name={icon_name} class="size-6 stroke-2" />
                                 <text class="text-[10px] text-muted-foreground">"LTR"</text>
@@ -756,7 +756,7 @@ fn IconInspector(
 
                 <view class="flex flex-col gap-1 bg-transparent">
                     <text class="text-xs font-medium text-muted-foreground">"Usage"</text>
-                    <view dir="ltr" class="p-2.5 rounded-lg border border-border bg-background">
+                    <view dir="ltr" class="p-2 rounded-lg border border-border bg-background">
                         <text class="text-xs font-mono text-foreground wrap-break-word">{snippet}</text>
                     </view>
                 </view>

@@ -354,7 +354,7 @@ mod tests {
             );
             assert!(
                 lp_px(card_out.style.layout.padding.bottom).abs() < 0.05,
-                "{size:?} with CardFooter must zero bottom padding via has-data-[slot=card-footer]:pb-0"
+                "{size:?} with CardFooter must zero bottom padding via has-[>[data-slot=card-footer]]:pb-0"
             );
 
             let card_inherited = Inherited::from_parent(&card_out.style);

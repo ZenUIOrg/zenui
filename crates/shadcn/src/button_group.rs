@@ -353,6 +353,31 @@ mod tests {
         let vfirst = vtree.add_node(Some(vgroup), make_vbtn()).expect("vfirst");
         let vmid = vtree.add_node(Some(vgroup), make_vbtn()).expect("vmid");
         let vlast = vtree.add_node(Some(vgroup), make_vbtn()).expect("vlast");
+        let [ib_base, ib_var, ib_size] = button_variants(ButtonVariant::Outline, ButtonSize::Icon);
+        let icon_btn_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(ib_base)
+                .with_recipe(ib_var)
+                .with_recipe(ib_size),
+        )
+        .unwrap();
+        let vicon = vtree
+            .add_node(
+                Some(vgroup),
+                attach(
+                    attach(
+                        attach(
+                            NodeFacts::new("button")
+                                .with_attr("data-slot", "button")
+                                .with_attr("data-size", "icon"),
+                            ib_base,
+                        ),
+                        ib_var,
+                    ),
+                    ib_size,
+                ),
+            )
+            .expect("vicon");
         let _vpop = vtree
             .add_node(
                 Some(vgroup),
@@ -363,10 +388,10 @@ mod tests {
             .expect("vpop");
         let vtree = Arc::new(vtree);
 
-        let resolve_v = |id| {
+        let resolve_v = |set, id| {
             Resolve::run_with_written(
                 ResolveInput::new(
-                    btn_set,
+                    set,
                     &Facts::in_tree(Arc::clone(&vtree), id),
                     &Inherited::root(&env),
                     &env,
@@ -377,9 +402,10 @@ mod tests {
             .expect("resolve vertical button")
             .style
         };
-        let vf = resolve_v(vfirst);
-        let vm = resolve_v(vmid);
-        let vl = resolve_v(vlast);
+        let vf = resolve_v(btn_set, vfirst);
+        let vm = resolve_v(btn_set, vmid);
+        let vl = resolve_v(btn_set, vlast);
+        let vi = resolve_v(icon_btn_set, vicon);
         assert!(lp_px(vf.paint.border_radius.top_left) > 4.0);
         assert!(lp_px(vf.paint.border_radius.bottom_left).abs() < 0.05);
         assert!(lp_px(vm.paint.border_radius.top_left).abs() < 0.05);
@@ -388,13 +414,22 @@ mod tests {
         assert!(lp_px(vl.paint.border_radius.top_left).abs() < 0.05);
         assert!(vl.layout.border_width.top.to_f64_px().abs() < 0.05);
         assert!(
-            lp_px(vl.paint.border_radius.bottom_left) > 4.0,
+            lp_px(vi.paint.border_radius.bottom_left) > 4.0,
             "trailing [popover] sibling must not flatten the last real button's bottom radius"
         );
         assert_eq!(
             vf.layout.width,
             zenui_style::cascade::SizeValue::Auto,
             "vertical ButtonGroup text buttons must resolve w-auto so items-stretch equalizes widths"
+        );
+        assert!(
+            matches!(
+                vi.layout.width,
+                zenui_style::cascade::SizeValue::Length(LengthPercentage::Px(px))
+                    if (px.to_f64_px() - 32.0).abs() < 0.05
+            ),
+            "vertical ButtonGroup icon buttons must keep fixed square 32px width via :not([data-size^=icon]), got {:?}",
+            vi.layout.width
         );
 
         // 单子项 ButtonGroup 保留四角圆角与全部边框；嵌套 ButtonGroup 自动获得 gap-2 (8px)。
