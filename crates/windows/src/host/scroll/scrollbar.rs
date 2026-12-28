@@ -215,7 +215,7 @@ impl Host {
     }
 }
 
-/// 异常中断滚动条拖动：按独立 `&Runtime` 借用排入 `scrollend` 并补发被延后的无障碍树。
+/// 异常中断滚动条拖动：仅在窗口仍存活且可见时排入 `scrollend` 并补发被延后的无障碍树。
 pub(in crate::host) fn abort_scrollbar_drag_with(
     runtime: &zenui_runtime::Runtime,
     window: &mut WindowHost,
@@ -223,12 +223,14 @@ pub(in crate::host) fn abort_scrollbar_drag_with(
     let Some(drag) = window.scrollbar_drag.take() else {
         return false;
     };
-    if drag.scrolled
-        && let Some(node) = drag.target
-    {
-        queue_scroll_event(window, node, false, true);
+    if !window.close_requested && runtime.window_visible(window.ctx) {
+        if drag.scrolled
+            && let Some(node) = drag.target
+        {
+            queue_scroll_event(window, node, false, true);
+        }
+        crate::host::accessibility::flush_deferred_accessibility(runtime, window);
     }
-    crate::host::accessibility::flush_deferred_accessibility(runtime, window);
     true
 }
 

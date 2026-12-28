@@ -844,6 +844,7 @@ impl Host {
         let dragging = self.abort_scrollbar_drag(window);
         let hovered = window.hovered.take().is_some();
         window.pointer = None;
+        window.pointer_buttons = PointerButtons::NONE;
         window.tracking_leave = false;
         window.hover_convergence.reset();
         if pressed || dragging {

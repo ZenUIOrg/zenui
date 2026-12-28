@@ -427,6 +427,7 @@ impl Host {
             window.last_presented_geom = None;
             window.scene_cache.clear_overlay_animations();
             window.smooth_scroll.clear();
+            window.pending_scroll_events.clear();
             window.vblank_active = false;
             window.last_snapshot = None;
             window.last_geom_sync = None;
@@ -1147,6 +1148,7 @@ impl Host {
                     && let Some(window) = self.windows.get_mut(key)
                 {
                     window.close_requested = true;
+                    window.pending_scroll_events.clear();
                     window.clear_pointer_transients();
                 }
                 self.focus_after_sync = true;
@@ -1570,8 +1572,14 @@ impl Host {
         window.enabled = enabled;
         if !enabled {
             let was_size_move = std::mem::replace(&mut window.in_size_move, false);
-            let was_scrollbar_drag =
-                crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, window);
+            let visible = !window.close_requested && self.runtime.window_visible(window.ctx);
+            let was_scrollbar_drag = if visible {
+                crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, window)
+            } else {
+                window.scrollbar_drag = None;
+                window.pending_scroll_events.clear();
+                false
+            };
             window.staged_resize_frame = None;
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
@@ -1583,7 +1591,7 @@ impl Host {
             let had_offload = !window.offload.realized_ids().is_empty();
             window.motion_clock = None;
             window.clear_pointer_transients();
-            if was_size_move && !was_scrollbar_drag {
+            if visible && was_size_move && !was_scrollbar_drag {
                 crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
             }
             if had_offload {

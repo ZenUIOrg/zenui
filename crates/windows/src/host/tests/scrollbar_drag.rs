@@ -110,6 +110,18 @@ fn set_test_pointer_on_main(
     });
 }
 
+fn send_win_msg(host: &mut Host, message: u32, wparam: WPARAM, lparam: LPARAM) {
+    send_msg(
+        host,
+        MSG {
+            message,
+            wParam: wparam,
+            lParam: lparam,
+            ..Default::default()
+        },
+    );
+}
+
 fn send_raw_msg(host: &mut Host, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let hwnd = host.hwnd(MAIN).expect("hwnd");
     let _pointer = HostPointer::install(host as *mut Host);
@@ -125,14 +137,11 @@ fn fast_scrollbar_drag_batch_skips_throwaway_rebuilds_and_isolates_hover_and_cur
     let thumb = bar.thumb();
     let grab = Point::new(thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5);
 
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_LBUTTONDOWN,
-            wParam: WPARAM(1),
-            lParam: lparam_for(grab, scale),
-            ..Default::default()
-        },
+        WM_LBUTTONDOWN,
+        WPARAM(1),
+        lparam_for(grab, scale),
     );
     assert!(
         host.windows[MAIN].scrollbar_drag.is_some(),
@@ -201,14 +210,11 @@ fn fast_scrollbar_drag_batch_skips_throwaway_rebuilds_and_isolates_hover_and_cur
     host.counters = RenderCounters::default();
     for step in (20..32).rev() {
         let y = (grab.y + (step as f32) * 10.0).min(bar.track().bottom() - 4.0);
-        send_msg(
+        send_win_msg(
             &mut host,
-            MSG {
-                message: WM_MOUSEMOVE,
-                wParam: WPARAM(1),
-                lParam: lparam_for(Point::new(300.0, y), scale),
-                ..Default::default()
-            },
+            WM_MOUSEMOVE,
+            WPARAM(1),
+            lparam_for(Point::new(300.0, y), scale),
         );
         assert!(
             host.windows[MAIN].hovered.is_none(),
@@ -241,14 +247,11 @@ fn fast_scrollbar_drag_batch_skips_throwaway_rebuilds_and_isolates_hover_and_cur
             })
             .expect("at least one visible card inside scrolled viewport")
     };
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_LBUTTONUP,
-            wParam: WPARAM(0),
-            lParam: lparam_for(visible_card_point, scale),
-            ..Default::default()
-        },
+        WM_LBUTTONUP,
+        WPARAM(0),
+        lparam_for(visible_card_point, scale),
     );
     assert!(host.windows[MAIN].scrollbar_drag.is_none());
     assert!(
@@ -328,14 +331,11 @@ fn run_loop_coalesces_scrollbar_drag_stream_and_presents_without_starvation() {
     let thumb = bar.thumb();
     let grab = Point::new(thumb.x + thumb.width * 0.5, thumb.y + thumb.height * 0.5);
 
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_LBUTTONDOWN,
-            wParam: WPARAM(1),
-            lParam: lparam_for(grab, scale),
-            ..Default::default()
-        },
+        WM_LBUTTONDOWN,
+        WPARAM(1),
+        lparam_for(grab, scale),
     );
     assert!(host.windows[MAIN].scrollbar_drag.is_some());
 
@@ -565,25 +565,19 @@ fn scrollbar_drag_defers_uia_publish_and_flushes_on_release_cancelmode_and_disab
     };
 
     // 1. 拖动期间渲染提交跳过 UIA 发布；松开时在重绘之前就立即经 flush_deferred_accessibility 补发。
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_LBUTTONDOWN,
-            wParam: WPARAM(1),
-            lParam: lparam_for(grab, scale),
-            ..Default::default()
-        },
+        WM_LBUTTONDOWN,
+        WPARAM(1),
+        lparam_for(grab, scale),
     );
     let before_drag_meta = published_gen(&host);
     let mid_pt = Point::new(300.0, grab.y + 60.0);
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_MOUSEMOVE,
-            wParam: WPARAM(1),
-            lParam: lparam_for(mid_pt, scale),
-            ..Default::default()
-        },
+        WM_MOUSEMOVE,
+        WPARAM(1),
+        lparam_for(mid_pt, scale),
     );
     let off1 = host.windows[MAIN]
         .container_offsets
@@ -625,24 +619,18 @@ fn scrollbar_drag_defers_uia_publish_and_flushes_on_release_cancelmode_and_disab
         bar2.thumb().x + bar2.thumb().width * 0.5,
         bar2.thumb().y + bar2.thumb().height * 0.5,
     );
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_LBUTTONDOWN,
-            wParam: WPARAM(1),
-            lParam: lparam_for(grab2, scale),
-            ..Default::default()
-        },
+        WM_LBUTTONDOWN,
+        WPARAM(1),
+        lparam_for(grab2, scale),
     );
     let before_cancel_meta = published_gen(&host);
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_MOUSEMOVE,
-            wParam: WPARAM(1),
-            lParam: lparam_for(Point::new(300.0, grab2.y + 60.0), scale),
-            ..Default::default()
-        },
+        WM_MOUSEMOVE,
+        WPARAM(1),
+        lparam_for(Point::new(300.0, grab2.y + 60.0), scale),
     );
     let off2 = host.windows[MAIN]
         .container_offsets
@@ -656,6 +644,21 @@ fn scrollbar_drag_defers_uia_publish_and_flushes_on_release_cancelmode_and_disab
     );
     assert_eq!(published_gen(&host), before_cancel_meta);
 
+    // 先在无路由状态下释放 OS 捕获，确保 DefWindowProcW(WM_CANCELMODE) 不会经 WM_CAPTURECHANGED 掩盖本路径：
+    // 只有 cancel_mode 与 WM_CANCELMODE 分支自身排空 release_capture、清零 pointer_buttons 才能通过断言。
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    host.without_routing(None, |_| {
+        // 安全：释放测试线程的捕获以便独立验证无 OS 捕获下的 WM_CANCELMODE 收口。
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    });
+    assert_ne!(
+        // 安全：只读查询本线程当前捕获窗口。
+        unsafe { GetCapture() },
+        hwnd,
+        "precondition: OS capture must not be held before sending WM_CANCELMODE"
+    );
     host.in_message_batch = true;
     host.windows.get_mut(MAIN).expect("main").pointer_buttons =
         PointerButtons::new(true, false, false);
@@ -685,27 +688,21 @@ fn scrollbar_drag_defers_uia_publish_and_flushes_on_release_cancelmode_and_disab
         bar3.thumb().x + bar3.thumb().width * 0.5,
         bar3.thumb().y + bar3.thumb().height * 0.5,
     );
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_LBUTTONDOWN,
-            wParam: WPARAM(1),
-            lParam: lparam_for(grab3, scale),
-            ..Default::default()
-        },
+        WM_LBUTTONDOWN,
+        WPARAM(1),
+        lparam_for(grab3, scale),
     );
     assert!(
         host.windows[MAIN].scrollbar_drag.is_some(),
         "new scrollbar drag after WM_CANCELMODE must stay active"
     );
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_MOUSEMOVE,
-            wParam: WPARAM(1),
-            lParam: lparam_for(Point::new(300.0, grab3.y + 60.0), scale),
-            ..Default::default()
-        },
+        WM_MOUSEMOVE,
+        WPARAM(1),
+        lparam_for(Point::new(300.0, grab3.y + 60.0), scale),
     );
     host.set_native_enabled(MAIN, false)
         .expect("disable window mid-drag");
@@ -760,14 +757,11 @@ fn scrollbar_drag_refreshes_input_scene_when_snapshot_or_env_changes_mid_drag() 
         bar.thumb().x + bar.thumb().width * 0.5,
         bar.thumb().y + bar.thumb().height * 0.5,
     );
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_LBUTTONDOWN,
-            wParam: WPARAM(1),
-            lParam: lparam_for(grab, scale),
-            ..Default::default()
-        },
+        WM_LBUTTONDOWN,
+        WPARAM(1),
+        lparam_for(grab, scale),
     );
     let hwnd = host.hwnd(MAIN).expect("hwnd");
 
@@ -875,14 +869,11 @@ fn scrollbar_drag_does_not_trust_uncommitted_occluded_build_after_external_env_b
         bar.thumb().x + bar.thumb().width * 0.5,
         bar.thumb().y + bar.thumb().height * 0.5,
     );
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_LBUTTONDOWN,
-            wParam: WPARAM(1),
-            lParam: lparam_for(grab, scale),
-            ..Default::default()
-        },
+        WM_LBUTTONDOWN,
+        WPARAM(1),
+        lparam_for(grab, scale),
     );
     assert!(host.windows[MAIN].scrollbar_drag.is_some());
 
@@ -990,14 +981,7 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
             PointerButtons::new(false, btn == MouseButton::Secondary, false),
             Some(btn),
         );
-        send_msg(
-            &mut host,
-            MSG {
-                message: WM_POINTERDOWN,
-                wParam: WPARAM(1),
-                ..Default::default()
-            },
-        );
+        send_win_msg(&mut host, WM_POINTERDOWN, WPARAM(1), LPARAM(0));
         assert!(host.windows[MAIN].scrollbar_drag.is_none());
         assert_eq!(
             content_downs.get(),
@@ -1014,14 +998,7 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         PointerButtons::new(true, false, false),
         Some(MouseButton::Primary),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERDOWN,
-            wParam: WPARAM(1),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERDOWN, WPARAM(1), LPARAM(0));
     assert!(host.windows[MAIN].scrollbar_drag.is_some());
 
     let step_pt = Point::new(200.0, grab.y + 40.0);
@@ -1036,14 +1013,7 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         PointerButtons::new(true, true, false),
         Some(MouseButton::Secondary),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERUPDATE,
-            wParam: WPARAM(1),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERUPDATE, WPARAM(1), LPARAM(0));
     assert!(
         host.windows[MAIN].scrollbar_drag.is_some(),
         "adding secondary button while primary is still held must keep dragging"
@@ -1064,18 +1034,21 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         PointerButtons::new(false, true, false),
         Some(MouseButton::Primary),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERUPDATE,
-            wParam: WPARAM(1),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERUPDATE, WPARAM(1), LPARAM(0));
     assert!(
         host.windows[MAIN].scrollbar_drag.is_none(),
         "releasing primary mouse button during chorded WM_POINTERUPDATE must immediately end scrollbar drag"
     );
+    // 随后松开最后一个按键（右键）：WM_POINTERUP 携带 Secondary 且 buttons=NONE，拖动保持结束态不滞留。
+    set_test_pointer_on_main(
+        &mut host,
+        PointerType::Mouse,
+        step_phys,
+        PointerButtons::NONE,
+        Some(MouseButton::Secondary),
+    );
+    send_win_msg(&mut host, WM_POINTERUP, WPARAM(1), LPARAM(0));
+    assert!(host.windows[MAIN].scrollbar_drag.is_none());
 
     // 3. 笔侧键抬起（WM_POINTERUP 携带 Secondary 且 buttons=NONE）：仍必须正常结束拖动。
     let (_, bar2) = find_scroll_body_bar(&host);
@@ -1094,14 +1067,7 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         PointerButtons::new(true, false, false),
         Some(MouseButton::Primary),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERDOWN,
-            wParam: WPARAM(7),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERDOWN, WPARAM(7), LPARAM(0));
     assert!(host.windows[MAIN].scrollbar_drag.is_some());
     set_test_pointer_on_main(
         &mut host,
@@ -1110,14 +1076,7 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         PointerButtons::NONE,
         Some(MouseButton::Secondary),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERUP,
-            wParam: WPARAM(7),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERUP, WPARAM(7), LPARAM(0));
     assert!(
         host.windows[MAIN].scrollbar_drag.is_none(),
         "WM_POINTERUP on dragging pointer_id must always end scrollbar drag even when button is Secondary"
@@ -1132,14 +1091,7 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         PointerButtons::new(true, false, false),
         Some(MouseButton::Primary),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERDOWN,
-            wParam: WPARAM(9),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERDOWN, WPARAM(9), LPARAM(0));
     assert!(host.windows[MAIN].scrollbar_drag.is_some());
     let hover_lp = public_label_center(&host, MAIN, "focus-btn");
     let hover_phys = crate::host::input::lparam_point(hover_lp);
@@ -1151,25 +1103,34 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         None,
     );
     host.windows.get_mut(MAIN).expect("main").tracking_leave = true;
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERUPDATE,
-            wParam: WPARAM(9),
-            ..Default::default()
-        },
+    send_win_msg(&mut host, WM_POINTERUPDATE, WPARAM(9), LPARAM(0));
+    // 提前在无路由状态下释放 OS 捕获，防止 ReleaseCapture -> WM_CAPTURECHANGED -> capture_lost 掩盖本分支清理。
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    host.without_routing(None, |_| {
+        // 安全：释放测试线程的捕获以便独立验证无 OS 捕获下的取消型 WM_POINTERLEAVE 收口。
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    });
+    assert_ne!(
+        // 安全：只读查询本线程当前捕获窗口。
+        unsafe { GetCapture() },
+        hwnd,
+        "precondition: OS capture must not be held before canceled WM_POINTERLEAVE"
     );
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_POINTERLEAVE,
-            wParam: WPARAM((0x8000usize << 16) | 9),
-            ..Default::default()
-        },
+        WM_POINTERLEAVE,
+        WPARAM((0x8000usize << 16) | 9),
+        LPARAM(0),
     );
     assert!(
         host.windows[MAIN].scrollbar_drag.is_none(),
         "canceled WM_POINTERLEAVE for dragging pointer_id must abort scrollbar drag"
+    );
+    assert!(
+        !host.windows[MAIN].release_capture,
+        "WM_POINTERLEAVE wndproc arm must drain release_capture"
     );
     assert!(
         host.windows[MAIN].pointer.is_none(),
@@ -1245,26 +1206,12 @@ fn scrollbar_drag_ignores_foreign_pointers_secondary_buttons_and_leave() {
             PointerButtons::new(false, btn == MouseButton::Secondary, false),
             Some(btn),
         );
-        send_msg(
-            &mut host,
-            MSG {
-                message: WM_POINTERDOWN,
-                wParam: WPARAM(1),
-                ..Default::default()
-            },
-        );
+        send_win_msg(&mut host, WM_POINTERDOWN, WPARAM(1), LPARAM(0));
         assert!(
             host.presentation(MAIN).expect("snap").focus().is_none(),
             "non-primary WM_POINTERDOWN ({btn:?}) must not move focus"
         );
-        send_msg(
-            &mut host,
-            MSG {
-                message: WM_POINTERUP,
-                wParam: WPARAM(1),
-                ..Default::default()
-            },
-        );
+        send_win_msg(&mut host, WM_POINTERUP, WPARAM(1), LPARAM(0));
     }
 
     // 2. 用 pointer_id = 1 主指针开始滚动条拖动。
@@ -1284,14 +1231,7 @@ fn scrollbar_drag_ignores_foreign_pointers_secondary_buttons_and_leave() {
         PointerButtons::new(true, false, false),
         Some(MouseButton::Primary),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERDOWN,
-            wParam: WPARAM(1),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERDOWN, WPARAM(1), LPARAM(0));
     assert!(host.windows[MAIN].scrollbar_drag.is_some());
 
     // 用 pointer_id = 1 拖动一小段。
@@ -1306,14 +1246,7 @@ fn scrollbar_drag_ignores_foreign_pointers_secondary_buttons_and_leave() {
         PointerButtons::new(true, false, false),
         None,
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERUPDATE,
-            wParam: WPARAM(1),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERUPDATE, WPARAM(1), LPARAM(0));
     let offset_after_p1 = host.windows[MAIN]
         .container_offsets
         .get(&body)
@@ -1340,46 +1273,22 @@ fn scrollbar_drag_ignores_foreign_pointers_secondary_buttons_and_leave() {
         WM_POINTERUP,
         WM_POINTERCAPTURECHANGED,
     ] {
-        send_msg(
-            &mut host,
-            MSG {
-                message: msg,
-                wParam: WPARAM(2),
-                ..Default::default()
-            },
-        );
+        send_win_msg(&mut host, msg, WPARAM(2), LPARAM(0));
     }
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_RBUTTONDOWN,
-            lParam: lparam_for(bottom, scale),
-            ..Default::default()
-        },
+        WM_RBUTTONDOWN,
+        WPARAM(0),
+        lparam_for(bottom, scale),
     );
-    send_msg(
+    send_win_msg(
         &mut host,
-        MSG {
-            message: WM_RBUTTONUP,
-            lParam: lparam_for(bottom, scale),
-            ..Default::default()
-        },
+        WM_RBUTTONUP,
+        WPARAM(0),
+        lparam_for(bottom, scale),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_MOUSELEAVE,
-            ..Default::default()
-        },
-    );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERLEAVE,
-            wParam: WPARAM(1),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+    send_win_msg(&mut host, WM_POINTERLEAVE, WPARAM(1), LPARAM(0));
 
     assert!(
         host.windows[MAIN].scrollbar_drag.is_some(),
@@ -1412,13 +1321,96 @@ fn scrollbar_drag_ignores_foreign_pointers_secondary_buttons_and_leave() {
         PointerButtons::NONE,
         Some(MouseButton::Primary),
     );
-    send_msg(
-        &mut host,
-        MSG {
-            message: WM_POINTERUP,
-            wParam: WPARAM(1),
-            ..Default::default()
-        },
-    );
+    send_win_msg(&mut host, WM_POINTERUP, WPARAM(1), LPARAM(0));
     assert!(host.windows[MAIN].scrollbar_drag.is_none());
+}
+
+#[test]
+fn scrollbar_drag_hide_mid_drag_clears_transients_without_leaking_scrollend_on_reshow() {
+    let scrollend_count = Rc::new(Cell::new(0usize));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows({
+            let scrollend_count = Rc::clone(&scrollend_count);
+            move |catalog| {
+                let scrollend_count = Rc::clone(&scrollend_count);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), move |_| {
+                    let scrollend_count = Rc::clone(&scrollend_count);
+                    view! {
+                        <view
+                            class="flex flex-col overflow-hidden"
+                            style:width={once(px(480.0))}
+                            style:height={once(px(360.0))}
+                        >
+                            <view
+                                aria:label="scroll-body"
+                                class="flex-1 min-h-0 overflow-y-auto"
+                                on:scrollend={move |_: &mut ScrollEvent| {
+                                    scrollend_count.set(scrollend_count.get() + 1);
+                                }}
+                            >
+                                <view style:height={once(px(1600.0))}>
+                                    <text>"tall"</text>
+                                </view>
+                            </view>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare hide-mid-drag scroll host");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("initial render");
+    let (body, bar) = find_scroll_body_bar(&host);
+    let scale = host.scene(MAIN).expect("scene").viewport().scale();
+    let grab = Point::new(
+        bar.thumb().x + bar.thumb().width * 0.5,
+        bar.thumb().y + bar.thumb().height * 0.5,
+    );
+
+    send_win_msg(
+        &mut host,
+        WM_LBUTTONDOWN,
+        WPARAM(1),
+        lparam_for(grab, scale),
+    );
+    send_win_msg(
+        &mut host,
+        WM_MOUSEMOVE,
+        WPARAM(1),
+        lparam_for(Point::new(200.0, grab.y + 60.0), scale),
+    );
+    assert!(host.windows[MAIN].scrollbar_drag.is_some());
+    assert!(
+        host.windows[MAIN]
+            .container_offsets
+            .get(&body)
+            .copied()
+            .unwrap_or(ScrollOffset::ZERO)
+            .y()
+            > 0
+    );
+
+    // 拖动中途隐藏窗口：清空拖动瞬态、待派发滚动事件与无障碍树，不排入或触发 scrollend。
+    host.hide(MAIN).expect("hide mid-drag");
+    assert!(host.windows[MAIN].scrollbar_drag.is_none());
+    assert!(
+        host.windows[MAIN].pending_scroll_events.is_empty(),
+        "hiding mid-drag must not leave queued scrollend in pending_scroll_events"
+    );
+    assert!(
+        host.accessibility_tree(MAIN).is_none(),
+        "hiding mid-drag must clear accessibility publication instead of flushing"
+    );
+    assert_eq!(scrollend_count.get(), 0);
+
+    // 重新显示窗口：首帧提交不得补发隐藏前残留的 scrollend。
+    host.show(MAIN).expect("show after hide");
+    host.render().expect("render after show");
+    assert_eq!(
+        scrollend_count.get(),
+        0,
+        "re-showing after hiding mid-drag must not spuriously emit scrollend"
+    );
 }
